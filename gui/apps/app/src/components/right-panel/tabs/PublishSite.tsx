@@ -3,19 +3,24 @@ import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tan
 import type { HostedSite, ThreadPublish } from "@cloudroom/sdk";
 import type { ThreadResponse } from "@cloudroom/server-contract";
 import { Button } from "@cloudroom/shared-ui/button";
+import { WHITE_BUTTON_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import { ToggleGroup, ToggleGroupItem } from "@cloudroom/shared-ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
 import { appToast } from "@/components/ui/app-toast";
 import { useSendThreadMessage } from "@/hooks/mutations/thread-runtime-mutations";
 import { threadPublishKey, useCloudroomAccount, useCloudroomSignIn, useThreadPublish } from "@/hooks/queries/cloudroom-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
 import { useBrowserDimmingOverlay } from "@/hooks/useBrowserDimmingModal";
-import { hostedSitesQuery, refreshSites } from "@/hooks/useThreadSite";
+import { askToPublish, HOSTING_PRICE, hostedSitesQuery, refreshSites } from "@/hooks/useThreadSite";
 import { useClipboardCopy } from "@/lib/clipboard";
+import { recordFeatureUse } from "@/lib/feature-usage";
 import { isCloudPreviewUrl } from "@/lib/loopback-hostname";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { inNativeApp } from "@/lib/native-app";
 import { formatRelativeTime } from "@/lib/relative-time";
 import { sdk } from "@/lib/sdk";
 import { openUpgrade, splitUpgradeLink, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
@@ -25,17 +30,17 @@ import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 const SLUG = /^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/;
 /** Same words as the Sites & files plugin. */
 const TROUBLE: Record<string, string> = {
-  grace: "Pauses soon: out of credits or no paid plan.",
-  paused: "Paused: out of credits or no paid plan.",
+  grace: "Pauses or turns private soon: it needs credits, and a paid plan to be public.",
+  paused: "Paused: out of credits.",
   killed: "Turned off by Cloudroom.",
 };
 type Who = "private" | "public";
 /** A publish without `public` is an update: the address keeps who can open it. */
 type Change = { action: "publish"; slug: string; public?: boolean } | { action: Who | "delete" };
 
-// White and neutral gray only (David). The Default theme tints --primary, --border and --ring lime, so none of those here.
+// White and neutral gray only (David), so never --primary here.
 export const RING = "focus-visible:ring-foreground/50";
-export const WHITE = cn(RING, "border-transparent bg-foreground text-background hover:border-transparent hover:bg-foreground/85 hover:text-background dark:bg-white dark:text-black dark:hover:bg-white/90 dark:hover:text-black");
+export const WHITE = cn(RING, WHITE_BUTTON_CLASS);
 const BUSY = "border-transparent bg-foreground/15 text-foreground disabled:opacity-100";
 export const LINE = "border-foreground/22";
 
@@ -53,24 +58,24 @@ function WhoToggle({ value, disabled, onChange }: { value: Who; disabled: boolea
 }
 
 /**
- * The built-in browser's Publish button (docs/scopes/hosting-offering.md#publish-button): puts the localhost page on
- * screen online at `<name>.cloudroom.page`. `visible`: its page is on screen, so its card may cover it.
+ * Puts a localhost page online at `<name>.cloudroom.page` (docs/scopes/hosting-offering.md#publish-button): the built-in
+ * browser's Publish button or, with `link`, a pill around that link in a reply. `link()` is the reply's own link, and
+ * `link(to)` a short one. `pages`: every localhost page of that reply, whose first one we can host gets the pill.
+ * `visible`: the page is on screen, so the card may cover it.
  */
-export function PublishSite({ threadId, url, visible }: { threadId: string; url: string; visible: boolean }) {
+export function PublishSite({ threadId, url, pages = [], visible = true, link }: { threadId: string; url: string; pages?: string[]; visible?: boolean; link?: (to?: string) => ReactNode }) {
   const thread = useThread(threadId).data;
   const account = useCloudroomAccount().data;
-  if (!thread || thread.archivedAt !== null || !account || (account.selfHosted && !account.account)) return null;
-  // A sandbox's preview link belongs to its Cloud thread, and any other localhost page to a Local one.
-  if ((thread.executionTarget === "cloud") !== isCloudPreviewUrl(url)) return null;
-  return <PublishButton key={thread.id} thread={thread} url={url} visible={visible} signedIn={account.account !== null} free={account.plan === "free"} />;
+  // A sandbox's preview link belongs to its Cloud thread, and any other localhost page to a Local one. The native app may show no price.
+  if (!thread || thread.archivedAt !== null || !account || (account.selfHosted && !account.account) || (link && inNativeApp()) || (thread.executionTarget === "cloud") !== isCloudPreviewUrl(url)) return link?.();
+  return <PublishButton key={thread.id} thread={thread} url={url} pages={pages.filter((page) => isCloudPreviewUrl(page) === isCloudPreviewUrl(url))} visible={visible} link={link} signedIn={account.account !== null} free={account.plan === "free"} />;
 }
 
-function PublishButton({ thread, url, visible, signedIn, free }: { thread: ThreadResponse; url: string; visible: boolean; signedIn: boolean; free: boolean }) {
+function PublishButton({ thread, url, pages, visible, link, signedIn, free }: { thread: ThreadResponse; url: string; pages: string[]; visible: boolean; link?: (to?: string) => ReactNode; signedIn: boolean; free: boolean }) {
   const client = useQueryClient();
   const [open, setOpen] = useState(false);
   const shown = open && visible;
   useBrowserDimmingOverlay(shown);
-  useUpgradePromptViewed(shown && signedIn && free ? "publish_site" : null);
 
   const queryKey = threadPublishKey(thread.id);
   const { data: state, refetch } = useThreadPublish(thread.id);
@@ -83,8 +88,8 @@ function PublishButton({ thread, url, visible, signedIn, free }: { thread: Threa
   }, [thread.latestAttentionAt, refetch]);
   // The website is asked once each time the card opens: a site can change elsewhere. The app's server follows its answer
   // (followSites in hosting-tab.ts), so the thread's site is read again after it.
-  const sites = useQuery({ ...hostedSitesQuery, enabled: shown && signedIn && (!free || slug !== undefined), staleTime: 0 });
-  useEffect(() => { if (sites.dataUpdatedAt) void refetch(); }, [sites.dataUpdatedAt, refetch]);
+  const sites = useQuery({ ...hostedSitesQuery, enabled: shown && signedIn, staleTime: 0 });
+  useEffect(() => { if (shown && sites.dataUpdatedAt) void refetch(); }, [shown, sites.dataUpdatedAt, refetch]);
   const change = useMutation({
     mutationFn: async (input: Change) => {
       if (input.action === "publish") return sdk.cloudroom.publishPage(thread.id, { url, slug: input.slug, public: input.public });
@@ -112,39 +117,105 @@ function PublishButton({ thread, url, visible, signedIn, free }: { thread: Threa
     wasBusy.current = step !== null;
   }, [step, failed, client]);
 
-  if (!state) return null;
+  const oneClick = useOneClick({ thread, url, pages, signedIn, state, publish: change.mutate, openCard: () => setOpen(true) });
+  const [again, setAgain] = useState(false);
+  if (!state || again) return link?.();
   const { site } = state;
-  const publishing = step !== null || (change.isPending && change.variables.action === "publish");
+  const publishing = step !== null || oneClick.busy || (change.isPending && change.variables.action === "publish");
+  if (link && !shown && !(site || publishing ? oneClick.mine : oneClick.offered)) return link();
   const update = () => { if (site) change.mutate({ action: "publish", slug: site.slug }); };
   const online = site !== null && site.status !== "paused" && site.status !== "killed";
-  const due = site !== null && state.behind && signedIn && !free && thread.runtime.displayStatus === "idle";
+  const due = site !== null && state.behind && signedIn && thread.runtime.displayStatus === "idle";
   const label = site ? (online ? "Live" : "Offline") : publishing ? "Publishing" : "Publish";
-  const card = { thread, publishing, step, change, state, main, close: () => setOpen(false) };
+  const card = { thread, free, publishing, step, change, state, main, close: () => setOpen(false) };
+  // The pill's button opens the card once the site is up to date. Before that it puts it online right away.
+  const acts = !shown && !publishing && (!site || due), live = online && !due && !publishing;
   return (
     <>
-      {site && (due || publishing) ? (
+      {!link && site && (due || publishing) ? (
         <Button type="button" size="sm" disabled={publishing} aria-label={publishing ? "Updating the site" : "Update the site"} onClick={update} className={cn("ml-0.5 h-7 min-w-[74px] shrink-0 rounded-full px-3 text-xs", publishing ? BUSY : WHITE)}>
           {publishing ? <Spin /> : "Update"}
         </Button>
       ) : null}
       <Popover open={shown} onOpenChange={(next) => { setOpen(next); if (!next) change.reset(); }}>
-        <PopoverTrigger asChild>
-          <Button type="button" variant="ghost" size="sm" aria-label={label} className={cn("h-7 shrink-0 gap-1.5 px-2 text-xs", RING, site || publishing ? "text-foreground" : "text-muted-foreground hover:text-foreground")}>
-            {site ? <Dot on={online} /> : publishing ? <Spin /> : <Icon name="Globe" className="size-3.5" />}
-            {/* A narrow panel keeps its room for the page's address. */}
-            <span className="@max-sm/browser-bar:hidden">{label}</span>
-          </Button>
-        </PopoverTrigger>
+        {link ? (
+          // A reply that repeats its link gets one pill, on the first.
+          <span data-publish-pill="" ref={(pill) => { if (pill && pill !== (pill.closest("[data-message-column]")?.querySelector("[data-publish-pill]") ?? pill)) setAgain(true); }} className="relative -top-px -my-1 inline-flex h-7 max-w-full items-center rounded-full bg-foreground/8 p-[3px] align-middle text-[13px] leading-5 text-foreground">
+            <span className="flex min-w-0 items-center gap-1.5 px-2.5 [&_a]:truncate [&_a]:no-underline"><Icon name={!live ? "Laptop" : site?.visibility === "public" ? "Globe" : "Lock"} className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />{link(live ? site?.url : url)}</span>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <PopoverTrigger asChild>
+                  <button type="button" disabled={publishing} onClick={(event) => { if (acts) { event.preventDefault(); oneClick.start(); } }} className={cn("flex h-full shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-full px-2.5 font-medium outline-none focus-visible:ring-2", publishing ? "text-muted-foreground" : WHITE)}>
+                    {publishing ? <><Spin />{site ? "Updating" : "Publishing"}</> : due ? "Update" : site ? <>{online ? "Share" : label}<Icon name="ChevronDown" className="size-3 opacity-70" aria-hidden /></> : label}
+                  </button>
+                </PopoverTrigger>
+              </TooltipTrigger>
+              {/* The price shows before the click that starts it. */}
+              {acts ? <TooltipContent side="bottom" className="rounded-lg border border-menu-border bg-menu-surface text-popover-foreground shadow-menu">{site ? "Puts the newest version online." : <>Only you can open it.<br />{HOSTING_PRICE}.</>}</TooltipContent> : null}
+            </Tooltip>
+          </span>
+        ) : (
+          <PopoverTrigger asChild>
+            <Button type="button" variant="ghost" size="sm" aria-label={label} className={cn("h-7 shrink-0 gap-1.5 px-2 text-xs", RING, site || publishing ? "text-foreground" : "text-muted-foreground hover:text-foreground")}>
+              {site ? <Dot on={online} /> : publishing ? <Spin /> : <Icon name="Globe" className="size-3.5" />}
+              {/* A narrow panel keeps its room for the page's address. */}
+              <span className="@max-sm/browser-bar:hidden">{label}</span>
+            </Button>
+          </PopoverTrigger>
+        )}
         <PopoverContent align="end" sideOffset={6} mobileTitle="Publish this site" autoFocusRef={main} className="w-[340px] rounded-xl border-menu-border bg-menu-surface p-4 shadow-menu">
-          {!signedIn ? <SignInCard main={main} live={site !== null} /> : site ? <LiveCard {...card} site={site} online={online} onUpdate={update} /> : <PublishForm {...card} free={free} sites={sites} />}
+          {!signedIn ? <SignInCard main={main} live={site !== null} /> : site ? <LiveCard {...card} site={site} online={online} onUpdate={update} /> : <PublishForm {...card} sites={sites} />}
         </PopoverContent>
       </Popover>
     </>
   );
 }
 
+/** A message to the agent, which waits its turn while it works. */
+const message = (id: string, text: string) => ({ id, input: [{ type: "text" as const, text, mentions: [] }], mode: "queue-if-active" as const, requestId: crypto.randomUUID() });
+/** Chats whose pill was counted since the app started. */
+const counted = new Set<string>();
+
+/** The pill's Publish or Update, in one click. A new site goes to a new address and only its user can open it. When that
+ *  isn't clear, or a touch screen can't show the price first, it opens the card. `mine`: the pill is for this page. */
+function useOneClick({ thread, url, pages, signedIn, state, publish, openCard }: { thread: ThreadResponse; url: string; pages: string[]; signedIn: boolean; state?: ThreadPublish; publish: (input: Change) => void; openCard: () => void }) {
+  const client = useQueryClient(), send = useSendThreadMessage(), touch = usePointerCoarse();
+  const { id, latestAttentionAt } = thread, idle = thread.runtime.displayStatus === "idle", cloud = thread.executionTarget === "cloud";
+  const used = cloud ? "cloud_sandbox" : "local", site = state?.site;
+  // Every reply can build or change the site, so it is looked at again after each one.
+  const found = useQuery({ queryKey: ["cloudroom-publishable", id, pages, latestAttentionAt], enabled: pages.length > 0 && idle, staleTime: Infinity, placeholderData: (last) => last, queryFn: () => sdk.cloudroom.publishable(id, pages) }).data;
+  // Not known yet, or not now: a site that is online keeps its pill only where the reply has no other page.
+  const mine = found ? found.url === url : found !== false && pages.length === 1;
+  const offered = mine && idle && site === null && Boolean(found);
+  useEffect(() => {
+    if (!offered || counted.has(id)) return;
+    counted.add(id);
+    recordFeatureUse("site_pill", used);
+  }, [offered, id, used]);
+  // The agent is on it until its turn ends, which moves `latestAttentionAt`, or the user stops it.
+  const [asked, setAsked] = useState(false);
+  useEffect(() => idle ? undefined : () => setAsked(false), [idle, latestAttentionAt]);
+  const start = useMutation({
+    meta: { errorMessage: "The message could not be sent." },
+    mutationFn: async () => {
+      recordFeatureUse("site_pill_click", used);
+      const slug = site?.slug ?? state!.form.slug;
+      if (!site) {
+        const mine = signedIn && !touch ? await client.fetchQuery({ ...hostedSitesQuery, staleTime: 0 }).catch(() => null) : null;
+        if (!mine || mine.some((one) => one.slug === slug && one.deployBytes > 0)) return openCard();
+      }
+      if (cloud || !found || !found.needsBuild) return publish({ action: "publish", slug, public: site ? undefined : false });
+      await send.mutateAsync(message(id, askToPublish(slug, { live: site?.url })));
+      setAsked(true);
+    },
+  });
+  return { mine, offered, busy: start.isPending || asked, start: () => start.mutate() };
+}
+
 type CardProps = {
   thread: ThreadResponse;
+  /** On the Free plan, where only the user can open a site. */
+  free: boolean;
   publishing: boolean;
   step: ThreadPublish["step"];
   change: { mutate: (input: Change) => void; isPending: boolean; variables?: Change; error: Error | null };
@@ -172,7 +243,7 @@ function SignInCard({ main, live }: Pick<CardProps, "main"> & { live: boolean })
   );
 }
 
-function PublishForm({ thread, publishing, step, change, state, main, close, free, sites }: CardProps & { free: boolean; sites: UseQueryResult<HostedSite[]> }) {
+function PublishForm({ thread, free, publishing, step, change, state, main, close, sites }: CardProps & { sites: UseQueryResult<HostedSite[]> }) {
   const [typed, setTyped] = useState<string | null>(null);
   const [picked, setPicked] = useState<boolean>();
   const slug = typed ?? state.form.slug;
@@ -180,11 +251,13 @@ function PublishForm({ thread, publishing, step, change, state, main, close, fre
   // Not picked: a site that is online keeps who can open it.
   const open = picked ?? state.form.public;
   const who: Who = (open ?? replaces?.visibility === "public") ? "public" : "private";
+  const upgrade = free && who === "public";
+  useUpgradePromptViewed(upgrade ? "publish_site" : null);
   // What is online comes first, so no site is replaced without a word. The button keeps the focus meanwhile.
   const ready = !publishing && !sites.isFetching && SLUG.test(slug);
   const publish = () => { if (sites.isError) void sites.refetch(); else if (ready) change.mutate({ action: "publish", slug, public: open }); };
   return (
-    <form className="grid grid-cols-1 gap-3" onSubmit={(event) => { event.preventDefault(); if (free) openUpgrade("publish_site"); else publish(); }}>
+    <form className="grid grid-cols-1 gap-3" onSubmit={(event) => { event.preventDefault(); if (upgrade) openUpgrade("publish_site"); else publish(); }}>
       <Heading icon={<Icon name="Globe" className="size-4" />} title="Publish this site">Stays online when your laptop is closed.</Heading>
       <div className="grid gap-1.5">
         <label className={cn("flex h-8 cursor-text items-center rounded-md border px-2 text-xs focus-within:border-foreground/50", LINE)}>
@@ -203,13 +276,13 @@ function PublishForm({ thread, publishing, step, change, state, main, close, fre
       </div>
       <WhoToggle value={who} disabled={publishing} onChange={(next) => setPicked(next === "public")} />
       <Trouble thread={thread} change={change} error={sites.isError ? { code: "", message: "Your sites could not be checked, so nothing can go online yet." } : slug === state.form.slug ? state.error : null} publishing={publishing} close={close} deploy={`room-cli deploy --name ${slug}${who === "public" ? " --public" : ""}`} onRetry={publish}>
-        {free ? (
-          <Button ref={main} type="submit" className={WHITE}>Upgrade to publish</Button>
+        {upgrade ? (
+          <Button ref={main} type="submit" className={WHITE}>Upgrade to share it</Button>
         ) : (
           <Button ref={main} type="submit" disabled={publishing || !SLUG.test(slug)} aria-disabled={!ready} className={publishing ? BUSY : cn(WHITE, "aria-disabled:opacity-60")}>{publishing ? <><Spin />{stepLabel(step)}</> : sites.isError ? "Try again" : "Publish"}</Button>
         )}
       </Trouble>
-      <p className="text-center text-[11px] text-subtle-foreground">{free ? "On every paid plan. 500 credits a month per site." : "500 credits a month. Take it down any time."}</p>
+      <p className="text-center text-[11px] text-subtle-foreground">{upgrade ? "Public sites come with every paid plan." : `${HOSTING_PRICE}. Take it down any time.`}</p>
     </form>
   );
 }
@@ -263,7 +336,7 @@ function Trouble({ thread, change, error, publishing, close, deploy, onRetry, ch
   const client = useQueryClient();
   const problem = change.error ? { code: "", message: getMutationErrorMessage({ error: change.error, fallbackMessage: "That didn’t work. Try again." }), output: undefined, folder: undefined } : error;
   if (!problem || publishing) return children;
-  const ask = (text: string) => send.mutate({ id: thread.id, input: [{ type: "text", text, mentions: [] }], mode: "queue-if-active", requestId: crypto.randomUUID() }, {
+  const ask = (text: string) => send.mutate(message(thread.id, text), {
     onSuccess: () => { void client.invalidateQueries({ queryKey: threadPublishKey(thread.id) }); close(); },
     onError: (error) => appToast.error(getMutationErrorMessage({ error, fallbackMessage: "The message could not be sent." })),
   });

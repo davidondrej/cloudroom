@@ -16,6 +16,10 @@ import {
   handleUpdateEnvironmentDirectoryToolCall,
   UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME,
 } from "../services/threads/thread-environment-directory.js";
+import {
+  handleConnectorToolCall,
+  isConnectorToolName,
+} from "../services/threads/thread-connectors.js";
 import { requireAuthenticatedDaemonSession } from "./session-state.js";
 
 const textEncoder = new TextEncoder();
@@ -80,6 +84,17 @@ export function registerInternalToolCallRoutes(app: Hono, deps: AppDeps): void {
             input: payload.arguments,
             thread,
             turnId: payload.turnId,
+          }),
+        );
+      }
+
+      if (isConnectorToolName(payload.tool)) {
+        return context.json(
+          await handleConnectorToolCall(deps, {
+            tool: payload.tool,
+            input: payload.arguments,
+            thread,
+            signal: context.req.raw.signal,
           }),
         );
       }

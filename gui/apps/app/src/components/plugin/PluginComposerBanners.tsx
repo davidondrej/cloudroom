@@ -9,55 +9,37 @@ import {
   useOptionalPluginComposerView,
 } from "./plugin-composer-host";
 
-export function ComposerBannersSlot({
-  view,
-  children,
-  ownerPlacement = "after",
-}: {
-  view?: ComposerView;
-  children?: ReactNode;
-  ownerPlacement?: "before" | "after";
-}) {
-  return view === undefined ? (
-    <ComposerBannerRows ownerPlacement={ownerPlacement}>
-      {children}
-    </ComposerBannerRows>
-  ) : (
-    <PluginComposerViewProvider value={view}>
-      <ComposerBannerRows ownerPlacement={ownerPlacement}>
-        {children}
-      </ComposerBannerRows>
-    </PluginComposerViewProvider>
-  );
-}
-
-function ComposerBannerRows({
-  children,
+function MountedComposerBanners({
   ownerPlacement,
+  children,
 }: {
-  children?: ReactNode;
   ownerPlacement: "before" | "after";
+  children?: ReactNode;
 }) {
-  const view = useOptionalPluginComposerView();
-  const banners = useResolvedComposerBanners(view?.scope.kind ?? null);
-  const scopeKey =
-    view === undefined ? null : composerScopeIdentity(view.scope);
-  const pluginRows = banners.map(
+  const currentView = useOptionalPluginComposerView();
+  const contributions = useResolvedComposerBanners(
+    currentView?.scope.kind ?? null,
+  );
+  const scopeTag = currentView
+    ? composerScopeIdentity(currentView.scope)
+    : "unbound";
+
+  const renderedBanners = contributions.map(
     ({ key, pluginId, customizationId, banner }) => {
-      const slotId = `${customizationId}/${banner.id}`;
+      const BannerBody = banner.component;
       return (
         <PluginSlotMount
-          key={`${key}/${scopeKey ?? "unbound"}`}
+          key={`${key}/${scopeTag}`}
           pluginId={pluginId}
           slotKind="composerBanner"
-          slotId={slotId}
+          slotId={`${customizationId}/${banner.id}`}
           crashFallback={<></>}
         >
           {banner.chrome === "bare" ? (
-            <banner.component />
+            <BannerBody />
           ) : (
             <PromptStackCard ariaLabel={pluginId} className="empty:hidden">
-              <banner.component />
+              <BannerBody />
             </PromptStackCard>
           )}
         </PluginSlotMount>
@@ -68,8 +50,29 @@ function ComposerBannerRows({
   return (
     <>
       {ownerPlacement === "before" ? children : null}
-      {pluginRows}
+      {renderedBanners}
       {ownerPlacement === "after" ? children : null}
     </>
+  );
+}
+
+export function ComposerBannersSlot({
+  view,
+  children,
+  ownerPlacement = "after",
+}: {
+  view?: ComposerView;
+  children?: ReactNode;
+  ownerPlacement?: "before" | "after";
+}) {
+  const rows = (
+    <MountedComposerBanners ownerPlacement={ownerPlacement}>
+      {children}
+    </MountedComposerBanners>
+  );
+
+  if (view === undefined) return rows;
+  return (
+    <PluginComposerViewProvider value={view}>{rows}</PluginComposerViewProvider>
   );
 }

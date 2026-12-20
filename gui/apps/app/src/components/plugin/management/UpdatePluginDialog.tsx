@@ -1,59 +1,25 @@
 import { useState } from "react";
+import { describedPlugin } from "@cloudroom/server-contract";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { UPDATE_ACTION_ICON } from "@cloudroom/domain/update-state";
-import { Button } from "@cloudroom/shared-ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@cloudroom/shared-ui/dialog";
-import { Icon } from "@cloudroom/shared-ui/icon";
-import { pluginToast } from "@/components/plugin/PluginNotificationDescription";
-import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
 import { invalidatePluginList } from "@/hooks/cache-owners/plugin-cache-owner";
 import {
   applyPluginUpdate,
   type PluginUpdateResult,
 } from "@/hooks/queries/plugin-catalog-queries";
 import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
-import {
-  DetailsDisclosure,
-  displayPluginVersion,
-  formatAbsoluteDate,
-  KeyValueGrid,
-  RollbackNote,
-  SUCCESS_TEXT_STYLE,
-} from "./plugin-ui";
+import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
+import { pluginToast } from "../PluginNotificationDescription";
+import { pluginPrint, Print, PrintDialog } from "../PluginPrint";
+import { cardArt } from "./PluginsFeatured";
+import { displayPluginVersion, formatAbsoluteDate } from "./plugin-ui";
 
-interface UpdatePluginDialogProps {
-  plugin: PluginListItem;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+interface UpdateFailureSummary {
+  version: string;
+  at: number | null;
+  detail: string;
 }
 
-export function UpdatePluginDialog({
-  plugin,
-  open,
-  onOpenChange,
-}: UpdatePluginDialogProps) {
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        {open ? (
-          <UpdatePluginDialogContent
-            plugin={plugin}
-            onOpenChange={onOpenChange}
-          />
-        ) : null}
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-function UpdatePluginDialogContent({
+function UpdateDialogBody({
   plugin,
   onOpenChange,
 }: {
@@ -61,272 +27,167 @@ function UpdatePluginDialogContent({
   onOpenChange: (open: boolean) => void;
 }) {
   const queryClient = useQueryClient();
-  const name = plugin.name ?? plugin.id;
-  const state = plugin.updateState;
-  const [rolledBack, setRolledBack] = useState<PluginUpdateResult | null>(null);
+  const [rollbackResult, setRollbackResult] =
+    useState<PluginUpdateResult | null>(null);
 
-  const update = useMutation({
+  const updateMutation = useMutation({
     meta: { showErrorToast: false },
     mutationFn: () => applyPluginUpdate(fetch, plugin.id),
-    onSuccess: (result) => {
+    onSuccess: (outcome) => {
       invalidatePluginList({ queryClient });
-      if (result.outcome === "rolled-back") {
-        setRolledBack(result);
+      if (outcome.outcome === "rolled-back") {
+        setRollbackResult(outcome);
         return;
       }
-      if (result.applied) {
-        pluginToast.success(
-          "Plugin updated",
-          plugin,
-          "installed",
-          result.to !== null
-            ? `Now running ${displayPluginVersion(result.to.display)}.`
-            : undefined,
-        );
+      if (outcome.applied) {
+        const detail =
+          outcome.to !== null
+            ? `Now running ${displayPluginVersion(outcome.to.display)}.`
+            : undefined;
+        pluginToast.success("Plugin updated", plugin, "installed", detail);
       } else {
         pluginToast.message("Plugin is up to date", plugin, "installed");
       }
       onOpenChange(false);
     },
-    onError: (error) => {
+    onError: (failure) => {
       pluginToast.error(
         "Plugin update failed",
         plugin,
         "installed",
-        pluginAdminErrorMessage(error),
+        pluginAdminErrorMessage(failure),
       );
     },
   });
 
-  const fromLine = `Currently ${displayPluginVersion(plugin.version)}`;
-  const persistedFailure = state.lastFailure;
-  const failure =
-    rolledBack !== null
+  const current = displayPluginVersion(plugin.version);
+  const updateState = plugin.updateState;
+  const closeDialog = () => onOpenChange(false);
+
+  const activeFailure: UpdateFailureSummary | null =
+    rollbackResult !== null
       ? {
           version:
-            rolledBack.to?.display ??
-            state.availableVersion ??
+            rollbackResult.to?.display ??
+            updateState.availableVersion ??
             "The new version",
           at: null,
-          detail: rolledBack.detail ?? "",
+          detail: rollbackResult.detail ?? "",
         }
-      : persistedFailure === null
-        ? null
-        : persistedFailure;
+      : updateState.lastFailure;
 
-  if (failure !== null) {
-    const retryVersion = state.availableVersion;
+  const print = (source: string) => ({
+    ...pluginPrint(
+      describedPlugin(
+        {
+          ...plugin,
+          name: plugin.name ?? plugin.id,
+          iconUrl: plugin.compactIconUrl,
+        },
+        source,
+        null,
+      ),
+    ),
+    art: plugin.source.startsWith("builtin:") ? cardArt(plugin.id) : null,
+    details: [
+      { label: "source", value: plugin.sourceDisplay },
+      { label: "installed", value: plugin.version },
+    ],
+    pending: updateMutation.isPending ? "Updating…" : null,
+  });
+  const close = (label: string) => ({ label, onClick: closeDialog });
+
+  if (activeFailure !== null) {
+    const retryVersion = updateState.availableVersion;
     return (
-      <>
-        <DialogHeader>
-          <DialogTitle>Update failed</DialogTitle>
-          <DialogDescription>
-            {failure.at === null
-              ? "The update couldn’t be completed."
-              : `Failed on ${formatAbsoluteDate(failure.at)}.`}
-          </DialogDescription>
-        </DialogHeader>
-        <div className="space-y-3">
-          <div className="flex items-start gap-2 text-sm">
-            <Icon
-              name="CircleX"
-              className="mt-0.5 size-4 shrink-0 text-destructive"
-              aria-hidden
-            />
-            <span>
-              Cloudroom couldn&rsquo;t activate{" "}
-              {displayPluginVersion(failure.version)}. It restored{" "}
-              {displayPluginVersion(plugin.version)} and its data.
-            </span>
-          </div>
-          {failure.detail.length > 0 ? (
-            <DetailsDisclosure
-              key="failure-details"
-              summary="Technical details"
-              defaultExpanded
-            >
-              <p className="break-words font-mono text-foreground">
-                {failure.detail}
-              </p>
-            </DetailsDisclosure>
-          ) : null}
-          <p className="text-xs text-muted-foreground">
-            {retryVersion === null
-              ? `The restored version can keep running. Try again when a compatible update becomes available.`
-              : `A compatible update to ${displayPluginVersion(retryVersion)} is still available. Retry when you’re ready.`}
-          </p>
-          {rolledBack === null ? null : (
-            <p className="text-xs text-subtle-foreground">
-              The plugin is marked &ldquo;Update failed&rdquo; in the installed
-              list until an update succeeds.
-            </p>
-          )}
-        </div>
-        <DialogFooter>
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => onOpenChange(false)}
-          >
-            Close
-          </Button>
-          {retryVersion === null ? null : (
-            <Button
-              type="button"
-              disabled={update.isPending}
-              aria-busy={update.isPending}
-              aria-label={`Retry update to ${retryVersion}`}
-              onClick={() => update.mutate()}
-            >
-              {update.isPending ? (
-                <Icon name="Spinner" className="animate-spin" />
-              ) : null}
-              Retry update
-            </Button>
-          )}
-        </DialogFooter>
-      </>
+      <Print
+        {...print(
+          `${displayPluginVersion(activeFailure.version)} failed${activeFailure.at === null ? "" : ` on ${formatAbsoluteDate(activeFailure.at)}`}`,
+        )}
+        failed={!updateMutation.isPending}
+        action={updateMutation.isPending ? "Updating plugin" : "Update failed"}
+        what={`It couldn't start, so ${current} and its data are back.`}
+        facts={
+          retryVersion === null
+            ? ["You can try again when a new version is out."]
+            : []
+        }
+        error={activeFailure.detail.length > 0 ? activeFailure.detail : null}
+        approve={
+          retryVersion === null
+            ? null
+            : {
+                label:
+                  retryVersion === activeFailure.version
+                    ? "Try again"
+                    : `Try ${displayPluginVersion(retryVersion)}`,
+                onClick: () => updateMutation.mutate(),
+              }
+        }
+        decline={close("Close")}
+      />
     );
   }
 
-  if (state.availableVersion !== null) {
-    const candidate = state.availableVersion;
+  if (updateState.availableVersion !== null) {
+    const next = displayPluginVersion(updateState.availableVersion);
     return (
-      <>
-        <DialogHeader>
-          <DialogTitle>
-            Update {name} to {displayPluginVersion(candidate)}?
-          </DialogTitle>
-          <DialogDescription>{fromLine}</DialogDescription>
-        </DialogHeader>
-        <div className="space-y-3">
-          <div className="flex items-center gap-2 text-sm">
-            <span className="font-medium" style={SUCCESS_TEXT_STYLE}>
-              ✓
-            </span>
-            <span>Compatible with your Cloudroom version and plugin SDK</span>
-          </div>
-          <DetailsDisclosure summary="Details — source, versions">
-            <KeyValueGrid
-              entries={[
-                { key: "Source", value: plugin.sourceDisplay },
-                { key: "Current", value: plugin.version },
-                { key: "Candidate", value: candidate },
-              ]}
-            />
-          </DetailsDisclosure>
-          <RollbackNote
-            fromVersion={displayPluginVersion(plugin.version)}
-            toVersion={displayPluginVersion(candidate)}
-          />
-        </div>
-        <DialogFooter>
-          <Button
-            type="button"
-            variant="outline"
-            disabled={update.isPending}
-            onClick={() => onOpenChange(false)}
-          >
-            Not now
-          </Button>
-          <Button
-            type="button"
-            disabled={update.isPending}
-            aria-busy={update.isPending}
-            onClick={() => update.mutate()}
-          >
-            {update.isPending ? (
-              <Icon name="Spinner" className="animate-spin" />
-            ) : (
-              <Icon name={UPDATE_ACTION_ICON} aria-hidden />
-            )}
-            Update
-          </Button>
-        </DialogFooter>
-      </>
+      <Print
+        {...print(`${current} → ${next}`)}
+        update
+        action={updateMutation.isPending ? "Updating plugin" : "Update plugin"}
+        facts={[
+          "Your data is saved first.",
+          `If it fails, ${current} comes back.`,
+        ]}
+        approve={{ label: "Update", onClick: () => updateMutation.mutate() }}
+        decline={close("Not now")}
+      />
     );
   }
 
-  if (state.blockedVersion !== null) {
-    const blocked = state.blockedVersion;
+  if (updateState.blockedVersion !== null) {
+    const blocked = displayPluginVersion(updateState.blockedVersion);
     return (
-      <>
-        <DialogHeader>
-          <DialogTitle>
-            Update {name} to {displayPluginVersion(blocked)}?
-          </DialogTitle>
-          <DialogDescription>{fromLine}</DialogDescription>
-        </DialogHeader>
-        <div className="space-y-3">
-          <div className="flex items-center gap-2 text-sm">
-            <Icon
-              name="AlertTriangle"
-              className="size-4 shrink-0 text-warning"
-              aria-hidden
-            />
-            <span>
-              {displayPluginVersion(blocked)} isn&rsquo;t compatible with this
-              Cloudroom
-            </span>
-          </div>
-          <DetailsDisclosure summary="Details" defaultExpanded>
-            <div className="space-y-1.5">
-              {state.blockedReasons.length > 0 ? (
-                <ul className="space-y-1">
-                  {state.blockedReasons.map((reason) => (
-                    <li key={reason} className="text-foreground">
-                      {reason}
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-              <KeyValueGrid
-                entries={[
-                  {
-                    key: "Newest compatible",
-                    value: `${plugin.version} — already installed`,
-                  },
-                ]}
-              />
-            </div>
-          </DetailsDisclosure>
-          <p className="text-xs text-subtle-foreground">
-            Keep using {plugin.version} and check again when a compatible plugin
-            version is available.
-          </p>
-        </div>
-        <DialogFooter>
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => onOpenChange(false)}
-          >
-            Close
-          </Button>
-          <Button type="button" disabled>
-            <Icon name={UPDATE_ACTION_ICON} aria-hidden />
-            Update
-          </Button>
-        </DialogFooter>
-      </>
+      <Print
+        {...print(`${current} → ${blocked}`)}
+        action="Can't update yet"
+        what={`${blocked} doesn't run on this Cloudroom. You keep ${current}.`}
+        facts={updateState.blockedReasons}
+        decline={close("Close")}
+      />
     );
   }
 
   return (
-    <>
-      <DialogHeader>
-        <DialogTitle>{name} is up to date</DialogTitle>
-        <DialogDescription>{fromLine}</DialogDescription>
-      </DialogHeader>
-      <DialogFooter>
-        <Button
-          type="button"
-          variant="outline"
-          onClick={() => onOpenChange(false)}
-        >
-          Close
-        </Button>
-      </DialogFooter>
-    </>
+    <Print
+      {...print(current)}
+      action="Up to date"
+      what="You have the newest version."
+      facts={[]}
+      decline={close("Close")}
+    />
+  );
+}
+
+export function UpdatePluginDialog({
+  plugin,
+  open,
+  onOpenChange,
+}: {
+  plugin: PluginListItem;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  return (
+    <PrintDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      testId="update-plugin-print"
+    >
+      {open ? (
+        <UpdateDialogBody plugin={plugin} onOpenChange={onOpenChange} />
+      ) : null}
+    </PrintDialog>
   );
 }

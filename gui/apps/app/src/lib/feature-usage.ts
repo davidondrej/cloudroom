@@ -4,7 +4,7 @@ export type FeatureUsageKey =
   | "slash_skill" | "slash_fast" | "slash_reasoning" | "slash_model" | "slash_location"
   | "mention_file" | "mention_thread" | "mention_plugin" | "snippet" | "voice" | "attachment"
   | "cmd_k" | "panel_diff" | "panel_files" | "panel_terminal" | "panel_preview"
-  | "thread_fork" | "thread_rewind" | "thread_stop" | "permission_switch";
+  | "thread_fork" | "thread_rewind" | "thread_stop" | "permission_switch" | "site_pill" | "site_pill_click";
 
 export type FeatureUsageExecution = "local" | "cloud_sandbox" | "app";
 

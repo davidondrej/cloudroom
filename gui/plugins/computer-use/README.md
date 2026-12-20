@@ -9,7 +9,9 @@ plugin asks the user once per thread, then forwards calls to a private
 - **Server** (`server.ts`): CLI, one-per-thread approval card persisted in SQLite (`plugin_kv`), one-thread-per-app lock.
 - **Host** (`host.ts`): downloads the pinned driver on first use, starts it on a private socket, runs calls, saves screenshots to files.
 - **App** (`app.tsx`): the approval card and the Settings section (macOS permissions, driver controls).
-- **Skill** (`skills/computer-use`): teaches agents the observe, act, verify loop.
+- **Multi-step calls** (`steps.ts`): keeps every step of Cua's `run_steps` in the one app the call names.
+- **Faster routes** (`routes.ts`): tells agents once per app about a better way than clicking, like Roblox Studio's MCP server.
+- **Skill** (`skills/computer-use`): teaches agents to look once, plan, act in one call, and read what changed.
 
 ## Lifecycle
 
@@ -22,7 +24,7 @@ plugin asks the user once per thread, then forwards calls to a private
 
 - `driver.ts` pins one release: version, asset names, and SHA-256 digests from the release's `checksums.txt`.
 - On macOS the binary must also be signed by Cua AI (team `YCK386LBJ7`). Nothing else is ever used: no PATH lookup, no `/Applications/CuaDriver.app`, no fallback (ADR 0147).
-- To update: bump `driver.ts`, re-copy the digests, and smoke-test background clicks, typing, and screenshots.
+- To update: bump `driver.ts`, re-copy the digests, re-read what `steps.ts` guards against (`run_steps` in the driver's `batch_tools.rs`), and smoke-test background clicks, typing, screenshots, and a multi-step call.
 
 ## macOS permissions
 

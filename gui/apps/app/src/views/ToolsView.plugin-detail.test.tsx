@@ -1139,16 +1139,14 @@ describe("plugin removal confirmation", () => {
     );
 
     expect(
-      await screen.findByRole("heading", {
-        name: "Remove plugin from Cloudroom?",
-      }),
+      await screen.findByRole("heading", { name: "Remove plugin GitHub" }),
     ).toBeTruthy();
-    const description = screen.getByText(/Remove "github" from Cloudroom/);
-    expect(description.textContent).toContain(
-      "delete its settings, secrets, and schedules",
-    );
-    expect(description.textContent).toContain("source files stay on disk");
-    expect(description.textContent).toContain("install the new path instead");
+    expect(
+      screen.getByText(
+        "Deletes its settings, secrets and schedules. Its folder stays on your disk.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText(/Install the new one instead/)).toBeTruthy();
   });
 });
 

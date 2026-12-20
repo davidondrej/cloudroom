@@ -110,7 +110,12 @@ pub fn apply(prompts: &mut BTreeMap<String, PromptState>, receipt: &Receipt) {
             {
                 prompt.revision = prompt.revision.saturating_add(1);
                 let mut updated = prompt_payload(&receipt.input);
-                for key in ["reasoning", "service_tier", "auto_compact_window"] {
+                for key in [
+                    "reasoning",
+                    "service_tier",
+                    "auto_compact_window",
+                    "hard_queue",
+                ] {
                     if updated.get(key).is_none()
                         && let Some(value) = prompt.input.get(key)
                     {
@@ -118,6 +123,13 @@ pub fn apply(prompts: &mut BTreeMap<String, PromptState>, receipt: &Receipt) {
                     }
                 }
                 prompt.input = updated;
+            }
+        }
+        "resume" if receipt.state == "accepted" => {
+            if let Some(target) = receipt.input["send_now"].as_str()
+                && let Some(prompt) = prompts.get_mut(target)
+            {
+                prompt.input["hard_queue"] = Value::Bool(false);
             }
         }
         "cancel" if matches!(receipt.state.as_str(), "accepted" | "completed") => {
@@ -880,6 +892,35 @@ pub(super) fn remove_transcript(state_dir: &Path, session: &str) {
 mod tests {
     use serde_json::json;
     const CODEX: crate::runtime::Kind = crate::runtime::Kind::Codex;
+
+    /// Hard Queue survives an edit of the held prompt; Send now on that prompt lifts it.
+    #[test]
+    fn hard_queue_survives_edits_until_send_now() {
+        let receipt = |request: &str, command: &str, input| super::super::Receipt {
+            request_id: request.into(),
+            command: command.into(),
+            input,
+            state: "accepted".into(),
+            model: None,
+            provider: None,
+            workspace: None,
+            error: None,
+        };
+        let mut prompts = std::collections::BTreeMap::new();
+        let held = json!({"text":"after","hard_queue":true});
+        super::apply(&mut prompts, &receipt("q", "prompt", held));
+        let edit = json!({"target_request_id":"q","text":"after all"});
+        super::apply(&mut prompts, &receipt("e", "edit", edit));
+        assert_eq!(prompts["q"].input["text"], "after all");
+        assert_eq!(prompts["q"].input["hard_queue"], true);
+        super::apply(&mut prompts, &receipt("r", "resume", json!({})));
+        assert_eq!(prompts["q"].input["hard_queue"], true);
+        super::apply(
+            &mut prompts,
+            &receipt("r2", "resume", json!({"send_now":"q"})),
+        );
+        assert_eq!(prompts["q"].input["hard_queue"], false);
+    }
 
     /// #3832: Cloudroom's own notice never expires, under either sender tag a relay reads; another thread's words do.
     #[test]

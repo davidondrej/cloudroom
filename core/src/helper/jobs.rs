@@ -213,9 +213,13 @@ pub(super) fn scope(answer: &Value) -> Result<Option<&'static str>> {
     })
 }
 
+/// `NO_MAC` and `LIMITED` as Core tells the agent: a child started with `--secrets` is no loop.
+pub(crate) const KEPT_OFF: &str = "This thread has no access to the user's computer. Do not retry. A loop gets it in its settings (`room-cli loop update ID --allow-mac`) from its next run, a child thread when it starts (`room-cli thread spawn --allow-mac`).";
+
 /// `scope`'s refusal for Core's `mac status` and `mac run` while the Mac is away (#4152). None for an unconfirmed answer.
 pub(crate) fn refusal(answer: &Value) -> Option<&'static str> {
-    scope(answer).ok().flatten()
+    let why = scope(answer).ok().flatten()?;
+    Some(if why == ENVIRONMENT { why } else { KEPT_OFF })
 }
 
 /// Older setups stored on/off; on meant full access.

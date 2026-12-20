@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@cloudroom/shared-ui/button";
-import { PersistentResponsiveDrawerShell } from "@cloudroom/shared-ui/responsive-overlay";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { PersistentResponsiveDrawerShell, POPUP_SURFACE_CLASS } from "@cloudroom/shared-ui/responsive-overlay";
 import { useInstallPercent } from "@/components/ClaudeConnection";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { sdk } from "@/lib/sdk";
@@ -125,11 +126,11 @@ function ConnectionPanel({ provider }: { provider: "codex" | "cursor" }) {
   return <PersistentResponsiveDrawerShell
     open={open} onOpenChange={value => { if (!value) close(); }} labelledBy={titleId} describedBy={descriptionId}
     backdropClassName="bg-black/25 backdrop-blur-xs"
-    contentClassName="inset-0 m-auto h-fit w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-xl p-8 shadow-2xl data-[state=closed]:invisible [&>[data-persistent-drawer-handle]]:hidden"
+    contentClassName={cn(POPUP_SURFACE_CLASS, "inset-0 m-auto h-fit w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-2xl p-8 data-[state=closed]:invisible [&>[data-persistent-drawer-handle]]:hidden")}
   >
-    <div className="space-y-5">
+    <div className="space-y-5 [&_button]:rounded-full">
       <div className="space-y-2">
-        <h2 id={titleId} className="text-xl font-semibold">Connect {name}</h2>
+        <h2 id={titleId} className="text-xl leading-tight font-semibold tracking-[-0.025em]">Connect {name}</h2>
         <p id={descriptionId} className="text-sm text-muted-foreground">{cursor ? "Use your Cursor account on your cloud VM." : "Use your ChatGPT subscription on your cloud VM."}</p>
       </div>
       {(action.error || auth.error) && <p role="alert" className="text-sm text-destructive">{action.error?.message ?? auth.error?.message}</p>}
@@ -142,7 +143,7 @@ function ConnectionPanel({ provider }: { provider: "codex" | "cursor" }) {
         <Button className="w-full" disabled={action.isPending} onClick={() => action.mutate("continue")}>{threadId || parent ? "Continue to task" : "Done"}</Button>
       </> : state === "waiting" ? <>
         <p role="status" className="text-sm">{cursor ? "Open Cursor’s sign-in page. Credentials will be saved on your cloud VM." : installing !== null ? "Installing Codex first. Your browser opens next." : auth.data?.user_code ? "Enter this code on OpenAI’s sign-in page." : "Finish signing in to ChatGPT in your browser."}</p>
-        {!cursor && auth.data?.user_code && <div className="flex items-center justify-between gap-3 border p-3">
+        {!cursor && auth.data?.user_code && <div className="flex items-center justify-between gap-3 rounded-xl bg-surface-recessed p-3 pl-4">
           <code className="text-lg tracking-wider">{auth.data?.user_code}</code>
           <Button variant="outline" size="sm" onClick={() => void copyToClipboardWithToast(auth.data?.user_code ?? "", { successMessage: null, errorMessage: "Copy failed. Select the code and copy it manually." }).then(setCopied)}>{copied ? "Copied" : "Copy code"}</Button>
         </div>}

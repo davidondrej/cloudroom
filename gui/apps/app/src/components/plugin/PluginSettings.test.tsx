@@ -633,6 +633,47 @@ describe("PluginSettingsForm", () => {
     expect(screen.queryByRole("status")).toBeNull();
     expect(enabled.getAttribute("data-state")).toBe("unchecked");
   });
+
+  it("adopts an outside revert back to the pre-save value after saving", async () => {
+    let serverGreeting = "hello";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        if (init?.method === "PUT") {
+          const body = JSON.parse(String(init.body)) as {
+            values: { greeting?: string };
+          };
+          if (typeof body.values.greeting === "string") {
+            serverGreeting = body.values.greeting;
+          }
+        }
+        return jsonOk({
+          ...SETTINGS_VIEW,
+          values: { ...SETTINGS_VIEW.values, greeting: serverGreeting },
+        });
+      }),
+    );
+
+    const { queryClient, wrapper } = createQueryClientTestHarness();
+    render(<PluginSettingsForm pluginId="demo" />, { wrapper });
+
+    const greeting = (await screen.findByLabelText(
+      "Greeting",
+    )) as HTMLInputElement;
+    expect(greeting.value).toBe("hello");
+
+    fireEvent.change(greeting, { target: { value: "updated" } });
+    fireEvent.blur(greeting);
+    await vi.waitFor(() => expect(serverGreeting).toBe("updated"));
+    expect(greeting.value).toBe("updated");
+
+    // Simulate another client or agent reverting the setting back to "hello".
+    serverGreeting = "hello";
+    await act(async () => {
+      await queryClient.invalidateQueries();
+    });
+    await vi.waitFor(() => expect(greeting.value).toBe("hello"));
+  });
 });
 
 function rowPlugin(
@@ -960,7 +1001,7 @@ describe("PluginSettingsPage", () => {
       "Settings are unavailable while the plugin is error.",
     );
     expect(hint.closest(".overflow-hidden")?.className).toContain(
-      "bg-surface-recessed/70",
+      "bg-surface-recessed",
     );
     expect(screen.queryByText("Custom connect settings")).toBeNull();
     expect(screen.getByRole("heading", { name: "Configuration" })).toBeTruthy();

@@ -179,8 +179,12 @@ const HANDLERS: readonly PromptKeyHandler[] = [
 
 /** Returns true when the key was handled and the editor must not act on it. */
 export function handlePromptKey(context: PromptKeyContext): boolean {
-  return (
-    context.runAppShortcut(context.event) ||
-    HANDLERS.some((handle) => handle(context))
-  );
+  const { event } = context;
+  if (context.runAppShortcut(event)) return true;
+  // An unavailable or rebound Hard Queue shortcut must never send as plain Enter.
+  if (event.key === "Enter" && event.altKey) {
+    event.preventDefault();
+    return true;
+  }
+  return HANDLERS.some((handle) => handle(context));
 }

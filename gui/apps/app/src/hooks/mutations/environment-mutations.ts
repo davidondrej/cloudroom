@@ -1,46 +1,75 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { assertNever } from "@cloudroom/core-ui";
 import type { Environment } from "@cloudroom/domain";
 import type {
   EnvironmentActionResponse,
   UpdateEnvironmentRequest,
 } from "@cloudroom/server-contract";
 import { sdk } from "@/lib/sdk";
-import type { RequestEnvironmentActionMutationRequest } from "./mutation-request-types";
 import { invalidateEnvironmentActionQueries } from "../cache-owners/environment-cache-effects";
 import { applyEnvironmentUpdateResult } from "../cache-owners/environment-workspace-cache-owner";
-type UpdateEnvironmentMutationRequest = {
-  id: string;
-} & UpdateEnvironmentRequest;
+import { useScopedMutation } from "./mutation-helpers";
+import type { RequestEnvironmentActionMutationRequest } from "./mutation-request-types";
+
+type EnvironmentUpdateInput = UpdateEnvironmentRequest & { id: string };
+
+function dispatchEnvironmentAction(
+  payload: RequestEnvironmentActionMutationRequest,
+): Promise<EnvironmentActionResponse> {
+  const { id } = payload;
+  switch (payload.action) {
+    case "commit":
+      return sdk.environments.commit({ environmentId: id });
+    case "pull_request_ready":
+      return sdk.environments.markPullRequestReady({ environmentId: id });
+    case "pull_request_draft":
+      return sdk.environments.markPullRequestDraft({ environmentId: id });
+    case "pull_request_merge":
+      return sdk.environments.mergePullRequest({
+        environmentId: id,
+        method: payload.options.method,
+      });
+    default:
+      return assertNever(payload);
+  }
+}
+
+function submitEnvironmentPatch({
+  id,
+  mergeBaseBranch,
+  name,
+}: EnvironmentUpdateInput): Promise<Environment> {
+  if (name === undefined && mergeBaseBranch === undefined) {
+    throw new Error("Environment update requires at least one field");
+  }
+  if (name !== undefined && mergeBaseBranch !== undefined) {
+    return sdk.environments.update({
+      environmentId: id,
+      mergeBaseBranch,
+      name,
+    });
+  }
+  if (name !== undefined) {
+    return sdk.environments.update({ environmentId: id, name });
+  }
+  return sdk.environments.update({
+    environmentId: id,
+    mergeBaseBranch: mergeBaseBranch!,
+  });
+}
 
 export function useRequestEnvironmentAction() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
+  return useScopedMutation<
+    EnvironmentActionResponse,
+    RequestEnvironmentActionMutationRequest
+  >({
     meta: {
       errorMessage: "Failed to run environment action.",
       showErrorToast: false,
     },
-    mutationFn: ({
-      id,
-      ...request
-    }: RequestEnvironmentActionMutationRequest): Promise<EnvironmentActionResponse> => {
-      switch (request.action) {
-        case "commit":
-          return sdk.environments.commit({ environmentId: id });
-        case "pull_request_ready":
-          return sdk.environments.markPullRequestReady({ environmentId: id });
-        case "pull_request_merge":
-          return sdk.environments.mergePullRequest({
-            environmentId: id,
-            method: request.options.method,
-          });
-        case "pull_request_draft":
-          return sdk.environments.markPullRequestDraft({ environmentId: id });
-      }
-    },
-    onSuccess: (_response, variables) => {
+    mutationFn: (payload) => dispatchEnvironmentAction(payload),
+    onSuccess: (_response, payload, _context, queryClient) => {
       invalidateEnvironmentActionQueries({
-        environmentId: variables.id,
+        environmentId: payload.id,
         queryClient,
       });
     },
@@ -48,32 +77,13 @@ export function useRequestEnvironmentAction() {
 }
 
 export function useUpdateEnvironment() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
+  return useScopedMutation<Environment, EnvironmentUpdateInput>({
     meta: {
       errorMessage: "Failed to update environment.",
       showErrorToast: false,
     },
-    mutationFn: ({ id, ...request }: UpdateEnvironmentMutationRequest) => {
-      if (request.name !== undefined) {
-        return sdk.environments.update({
-          environmentId: id,
-          name: request.name,
-          ...(request.mergeBaseBranch !== undefined
-            ? { mergeBaseBranch: request.mergeBaseBranch }
-            : {}),
-        });
-      }
-      if (request.mergeBaseBranch !== undefined) {
-        return sdk.environments.update({
-          environmentId: id,
-          mergeBaseBranch: request.mergeBaseBranch,
-        });
-      }
-      throw new Error("Environment update requires at least one field");
-    },
-    onSuccess: (environment: Environment) => {
+    mutationFn: (payload) => submitEnvironmentPatch(payload),
+    onSuccess: (environment, _variables, _context, queryClient) => {
       applyEnvironmentUpdateResult({ environment, queryClient });
     },
   });

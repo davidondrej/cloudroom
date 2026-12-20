@@ -302,7 +302,7 @@ export function DesktopUpdateCard({ attached }: { attached: boolean }) {
     <PromptStackCard
       ariaLabel="Update Cloudroom"
       className={cn(
-        "mx-3 overflow-hidden rounded-xl border-primary/40 bg-[color-mix(in_oklab,var(--primary)_10%,var(--surface-raised-solid))] sm:mx-4",
+        "mx-3 overflow-hidden rounded-xl border-border bg-[color-mix(in_oklab,var(--primary)_10%,var(--surface-raised-solid))] sm:mx-4",
         attached && PROMPT_STACK_ON_INPUT_CLASS,
       )}
     >

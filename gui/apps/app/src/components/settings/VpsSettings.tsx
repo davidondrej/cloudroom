@@ -139,7 +139,7 @@ export function Step({
 }) {
   return (
     <li className="flex items-start gap-3">
-      <span className="mt-px grid size-5.5 shrink-0 place-items-center rounded-full bg-primary text-xs font-semibold text-primary-foreground">{n}</span>
+      <span className="mt-px grid size-5.5 shrink-0 place-items-center rounded-full bg-foreground/10 text-xs font-semibold text-foreground">{n}</span>
       <div className="flex min-w-0 flex-1 flex-col gap-2">
         <div>
           <p className="text-sm text-foreground">{title}</p>

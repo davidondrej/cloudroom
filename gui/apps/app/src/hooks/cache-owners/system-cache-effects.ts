@@ -1,196 +1,132 @@
-import type { QueryKey } from "@tanstack/react-query";
+import type { Query, QueryClient, QueryKey } from "@tanstack/react-query";
 import type { Environment } from "@cloudroom/domain";
 import type { SystemConfigResponse } from "@cloudroom/server-contract";
+import type { QueryClientArg } from "../cache-effect-types";
 import {
-  allEnvironmentDiffFilesQueryKeyPrefix,
   allEnvironmentDiffPatchQueryKeyPrefix,
-  allEnvironmentFilePreviewQueryKeyPrefix,
-  allEnvironmentMergeBaseBranchesQueryKeyPrefix,
-  allEnvironmentQueryKeyPrefix,
-  allEnvironmentWorkStatusQueryKeyPrefix,
-  allHostQueryKeyPrefix,
-  allProjectPathsQueryKeyPrefix,
   allSystemExecutionOptionsQueryKeyPrefix,
   allSystemMachineProvidersQueryKeyPrefix,
   allSystemProvidersQueryKeyPrefix,
   allSystemThemesQueryKeyPrefix,
-  allTerminalsQueryKeyPrefix,
-  allThreadConversationOutlineQueryKeyPrefix,
-  allThreadDetailBootstrapQueryKeyPrefix,
-  allThreadHostFilePreviewQueryKeyPrefix,
-  allThreadPendingInteractionsQueryKeyPrefix,
-  allThreadQueuedMessagesQueryKeyPrefix,
-  allThreadQueryKeyPrefix,
-  allThreadStorageFilePreviewQueryKeyPrefix,
-  allThreadStorageFilesQueryKeyPrefix,
-  allThreadStorageLocationsQueryKeyPrefix,
-  allThreadStoragePathsQueryKeyPrefix,
   allThreadTimelineQueryKeyPrefix,
   allThreadTimelineTurnSummaryDetailsQueryKeyPrefix,
   environmentQueryKey,
-  hostPathExistenceQueryKeyPrefix,
-  hostsQueryKey,
-  projectsQueryKey,
-  sidebarNavigationQueryKey,
   systemConfigQueryKey,
-  threadPromptHistoryQueryKeyPrefix,
-  threadSearchQueryKeyPrefix,
-  threadsQueryKey,
 } from "../queries/query-keys";
-import { allThreadDefaultExecutionOptionsQueryKeyPrefix } from "../queries/thread-default-execution-options-query";
-import type { QueryClientArg } from "../cache-effect-types";
-import { bumpAllDiffPatchEvictionGenerations } from "./environment-diff-patch-cache-owner";
-import { invalidateSystemVersion } from "./system-version-cache-owner";
 import {
   invalidateQueryKeys,
   refetchFailedActiveQueryKeys,
 } from "./cache-effect-utils";
+import { bumpAllDiffPatchEvictionGenerations } from "./environment-diff-patch-cache-owner";
+import { collectRealtimeOwnedQueryPrefixes } from "./realtime-owned-query-prefixes";
+import { invalidateSystemVersion } from "./system-version-cache-owner";
 
-interface SystemExecutionOptionsInvalidationArgs extends QueryClientArg {
-  hostId: string;
-}
-
-interface ServerReconnectInvalidationArgs extends QueryClientArg {
-  disconnectedAt: number;
-}
-
-export function invalidateRealtimeQueriesAfterServerReconnect({
-  disconnectedAt,
-  queryClient,
-}: ServerReconnectInvalidationArgs): void {
-  for (const queryKey of getServerReconnectInvalidationQueryKeys()) {
-    void queryClient.invalidateQueries(
-      {
-        queryKey,
-        predicate: (query) => query.state.dataUpdatedAt < disconnectedAt,
-      },
-      { cancelRefetch: false },
-    );
+function invalidateRealtimeWhere(
+  queryClient: QueryClient,
+  matches: (query: Query) => boolean,
+  cancelRefetch?: boolean,
+): void {
+  const opts = cancelRefetch === undefined ? undefined : { cancelRefetch };
+  for (const queryKey of collectRealtimeOwnedQueryPrefixes()) {
+    void queryClient.invalidateQueries({ predicate: matches, queryKey }, opts);
   }
-  invalidateSystemVersion({ queryClient });
+}
+
+function matchesExecutionOptionHost(
+  queryClient: QueryClient,
+  queryKey: QueryKey,
+  hostId: string,
+  primaryHostId: string | null,
+): boolean {
+  const [, envId, routedHostId] = queryKey;
+  if (typeof routedHostId === "string") {
+    return routedHostId === hostId;
+  }
+  if (typeof envId === "string") {
+    const env = queryClient.getQueryData<Environment>(
+      environmentQueryKey(envId),
+    );
+    return env === undefined || env.hostId === hostId;
+  }
+  return primaryHostId === null || primaryHostId === hostId;
+}
+
+export function invalidateRealtimeQueriesAfterServerReconnect(
+  arg: QueryClientArg & { disconnectedAt: number },
+): void {
+  invalidateRealtimeWhere(
+    arg.queryClient,
+    (q) => q.state.dataUpdatedAt < arg.disconnectedAt,
+    false,
+  );
+  invalidateSystemVersion({ queryClient: arg.queryClient });
   bumpAllDiffPatchEvictionGenerations();
-  queryClient.removeQueries({
+  arg.queryClient.removeQueries({
     queryKey: allEnvironmentDiffPatchQueryKeyPrefix(),
   });
 }
 
-export function refetchErroredRealtimeQueriesOnInitialConnect({
-  queryClient,
-}: QueryClientArg): void {
+export const refetchErroredRealtimeQueriesOnInitialConnect = (
+  arg: QueryClientArg,
+): void =>
   refetchFailedActiveQueryKeys({
-    queryClient,
-    queryKeys: getServerReconnectInvalidationQueryKeys(),
+    queryClient: arg.queryClient,
+    queryKeys: collectRealtimeOwnedQueryPrefixes(),
   });
-}
 
-interface InitialConnectInvalidationArgs extends QueryClientArg {
-  connectedAt: number;
-}
+export const invalidateRealtimeQueriesFetchedBeforeInitialConnect = (
+  arg: QueryClientArg & { connectedAt: number },
+): void =>
+  invalidateRealtimeWhere(
+    arg.queryClient,
+    (q) =>
+      q.state.dataUpdatedAt !== 0 && q.state.dataUpdatedAt < arg.connectedAt,
+  );
 
-export function invalidateRealtimeQueriesFetchedBeforeInitialConnect({
-  connectedAt,
-  queryClient,
-}: InitialConnectInvalidationArgs): void {
-  for (const queryKey of getServerReconnectInvalidationQueryKeys()) {
-    queryClient.invalidateQueries({
-      queryKey,
-      predicate: (query) =>
-        query.state.dataUpdatedAt !== 0 &&
-        query.state.dataUpdatedAt < connectedAt,
-    });
-  }
-}
-
-export function invalidateSystemConfig({ queryClient }: QueryClientArg): void {
+export const invalidateSystemConfig = (arg: QueryClientArg): void =>
   invalidateQueryKeys({
-    queryClient,
+    queryClient: arg.queryClient,
     queryKeys: [systemConfigQueryKey(), allSystemThemesQueryKeyPrefix()],
   });
-}
 
-export function invalidateSystemProviders({
-  queryClient,
-}: QueryClientArg): Promise<void> {
-  return queryClient.invalidateQueries({
+export const invalidateSystemProviders = (arg: QueryClientArg): Promise<void> =>
+  arg.queryClient.invalidateQueries({
     queryKey: allSystemProvidersQueryKeyPrefix(),
   });
-}
 
-export function invalidateMachineProviders({
-  queryClient,
-}: QueryClientArg): Promise<void> {
-  return queryClient.invalidateQueries({
+export const invalidateMachineProviders = (
+  arg: QueryClientArg,
+): Promise<void> =>
+  arg.queryClient.invalidateQueries({
     queryKey: allSystemMachineProvidersQueryKeyPrefix(),
   });
-}
 
-export function invalidateSystemExecutionOptions({
-  hostId,
-  queryClient,
-}: SystemExecutionOptionsInvalidationArgs): Promise<void> {
+export function invalidateSystemExecutionOptions(
+  arg: QueryClientArg & { hostId: string },
+): Promise<void> {
   const primaryHostId =
-    queryClient.getQueryData<SystemConfigResponse>(systemConfigQueryKey())
+    arg.queryClient.getQueryData<SystemConfigResponse>(systemConfigQueryKey())
       ?.primaryHostId ?? null;
-  return queryClient.invalidateQueries({
+  return arg.queryClient.invalidateQueries({
+    predicate: (q) =>
+      matchesExecutionOptionHost(
+        arg.queryClient,
+        q.queryKey,
+        arg.hostId,
+        primaryHostId,
+      ),
     queryKey: allSystemExecutionOptionsQueryKeyPrefix(),
-    predicate: (query) => {
-      const [, environmentId, routedHostId] = query.queryKey;
-      if (typeof routedHostId === "string") return routedHostId === hostId;
-      if (typeof environmentId === "string") {
-        const environment = queryClient.getQueryData<Environment>(
-          environmentQueryKey(environmentId),
-        );
-        return environment === undefined || environment.hostId === hostId;
-      }
-      return primaryHostId === null || primaryHostId === hostId;
-    },
   });
 }
 
-export function invalidateGeneralSettingsDependencies({
-  queryClient,
-}: QueryClientArg): void {
+export const invalidateGeneralSettingsDependencies = (
+  arg: QueryClientArg,
+): void =>
   invalidateQueryKeys({
-    queryClient,
+    queryClient: arg.queryClient,
     queryKeys: [
       systemConfigQueryKey(),
       allThreadTimelineQueryKeyPrefix(),
       allThreadTimelineTurnSummaryDetailsQueryKeyPrefix(),
     ],
   });
-}
-
-function getServerReconnectInvalidationQueryKeys(): QueryKey[] {
-  return [
-    hostsQueryKey(),
-    allHostQueryKeyPrefix(),
-    projectsQueryKey(),
-    sidebarNavigationQueryKey(),
-    allProjectPathsQueryKeyPrefix(),
-    threadsQueryKey(),
-    threadSearchQueryKeyPrefix(),
-    allThreadQueryKeyPrefix(),
-    allThreadDetailBootstrapQueryKeyPrefix(),
-    allThreadTimelineQueryKeyPrefix(),
-    allThreadConversationOutlineQueryKeyPrefix(),
-    allThreadTimelineTurnSummaryDetailsQueryKeyPrefix(),
-    allThreadQueuedMessagesQueryKeyPrefix(),
-    threadPromptHistoryQueryKeyPrefix(),
-    allThreadPendingInteractionsQueryKeyPrefix(),
-    allThreadDefaultExecutionOptionsQueryKeyPrefix(),
-    allThreadStorageFilesQueryKeyPrefix(),
-    allThreadStorageLocationsQueryKeyPrefix(),
-    allThreadStoragePathsQueryKeyPrefix(),
-    allThreadStorageFilePreviewQueryKeyPrefix(),
-    allThreadHostFilePreviewQueryKeyPrefix(),
-    allTerminalsQueryKeyPrefix(),
-    allEnvironmentQueryKeyPrefix(),
-    allEnvironmentWorkStatusQueryKeyPrefix(),
-    allEnvironmentMergeBaseBranchesQueryKeyPrefix(),
-    allEnvironmentDiffFilesQueryKeyPrefix(),
-    allEnvironmentFilePreviewQueryKeyPrefix(),
-    hostPathExistenceQueryKeyPrefix(),
-    allSystemProvidersQueryKeyPrefix(),
-    allSystemExecutionOptionsQueryKeyPrefix(),
-  ];
-}

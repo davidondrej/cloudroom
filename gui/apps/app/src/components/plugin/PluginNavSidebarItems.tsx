@@ -1,83 +1,27 @@
-import {
-  useCallback,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-  type MouseEvent as ReactMouseEvent,
-  type PointerEventHandler,
-  type ReactNode,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
-import { useAtom } from "jotai";
 import { DndContext, type DragEndEvent } from "@dnd-kit/core";
-import { SortableContext, verticalListSortingStrategy } from "@/lib/sortable";
+import { useAtom } from "jotai";
 import { Button } from "@cloudroom/shared-ui/button";
-import { Checkbox } from "@cloudroom/shared-ui/checkbox";
-import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuSeparator,
-  ContextMenuTrigger,
-} from "@cloudroom/shared-ui/context-menu";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@cloudroom/shared-ui/dropdown-menu";
-import {
-  COARSE_POINTER_COMPACT_ROW_HEIGHT_CLASS,
-  COARSE_POINTER_ICON_SIZE_CLASS,
-  COARSE_POINTER_ROW_ACTION_SIZE_CLASS,
-} from "@cloudroom/shared-ui/coarse-pointer-sizing";
-import { CHROME_SECTION_LABEL_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import { PluginIcon } from "@/components/plugin/PluginIcon";
-import { PluginSlotMount } from "@/components/plugin/PluginSlotMount";
-import { PROJECT_LIST_ACTION_BUTTON_CLASS } from "@/components/sidebar/ProjectList";
-import {
-  AUTOMATIONS_PLUGIN_ID,
-  getPluginConfigurationRoutePath,
-  getPluginPanelRoutePath,
-} from "@/lib/route-paths";
-import {
-  usePluginNavPanelChrome,
-  type PluginNavPanelChrome,
-} from "@/lib/plugin-nav-panel-chrome";
+import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import type { PluginNavPanelSlot } from "@/lib/plugin-slots";
-import {
-  usePaneContentSplitActions,
-  usePaneContentSplitDrag,
-} from "@/components/sidebar/usePaneContentSplitDrag";
-import { usePaneContentSplitIndicator } from "@/components/sidebar/paneContentSplitIndicator";
-import type { MiniMapSlot } from "@/components/sidebar/paneContentSplitIndicator";
-import { SplitPaneMiniMap } from "@/components/sidebar/SplitPaneMiniMap";
-import {
-  SIDEBAR_CONTROL_STATE_CLASS,
-  SIDEBAR_MORE_ACTION_TRIGGER_CLASS,
-} from "@/components/sidebar/sidebarRowClasses";
-import {
-  SIDEBAR_HOVER_ACTIONS_CLASS,
-  SIDEBAR_HOVER_ACTIONS_FADE_CLASS,
-  SIDEBAR_HOVER_ACTIONS_MOBILE_ALWAYS_VALUE,
-  SIDEBAR_HOVER_ACTIONS_ROW_CLASS,
-} from "@/components/ui/sidebar-hover-actions";
-import { useSidebarSortable } from "@/components/sidebar/sortableMotion";
+import { PROJECT_LIST_ACTION_BUTTON_CLASS } from "@/components/sidebar/ProjectList";
+import { usePaneContentSplitActions } from "@/components/sidebar/usePaneContentSplitDrag";
 import { useSidebarReorderDnd } from "@/components/sidebar/useSidebarReorderDnd";
-import type { SidebarSortableDragBindings } from "@/components/sidebar/sortableMotion";
 import { appToast } from "@/components/ui/app-toast";
 import { invalidatePluginList } from "@/hooks/cache-owners/plugin-cache-owner";
+import type { InstalledPlugin } from "@cloudroom/server-contract";
 import { useLoadedPlugins } from "@/hooks/queries/plugin-settings-queries";
-import { useSetPluginEnabled } from "./useSetPluginEnabled";
 import { appQueryClient } from "@/lib/app-query-client";
+import { usePluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
+import {
+  AUTOMATIONS_PLUGIN_ID,
+  getPluginPanelRoutePath,
+} from "@/lib/route-paths";
 import { SITES_ROW, SITES_ROW_KEY, useSitesOffer } from "@/lib/sites-offer";
+import { SortableContext, verticalListSortingStrategy } from "@/lib/sortable";
+import { haveSameOrder, reorderStoredOrder } from "@/lib/stored-order";
 import {
   pluginNavPanelOrderAtom,
   pluginNavVisiblePanelKeysAtom,
@@ -89,224 +33,215 @@ import {
   seedSkillsNavigationPreference,
   togglePluginNavPanelVisibility,
 } from "./pluginNavSidebarOrder";
-import { haveSameOrder, reorderStoredOrder } from "@/lib/stored-order";
+import { formatPluginError } from "./plugin-runtime-helpers";
+import { SidebarNavCustomizePanel } from "./sidebar-nav/CustomizeMode";
+import {
+  BuiltInNavRow,
+  SidebarMoreOverflowRow,
+  SortablePluginNavRow,
+} from "./sidebar-nav/NavRowChrome";
+import {
+  isPluginNavRow,
+  MORE_MENU_TRIGGER_TEST_ID,
+  SITES_PLACEHOLDER_ROW,
+  type BuiltInSidebarNavEntry,
+  type PluginSidebarNavRow,
+  type SidebarNavActivationModifiers,
+  type SidebarNavRow,
+} from "./sidebar-nav/types";
+import { useSetPluginEnabled } from "./useSetPluginEnabled";
 
-const MORE_TRIGGER_TEST_ID = "sidebar-navigation-more-trigger";
+export type {
+  BuiltInSidebarNavEntry,
+  SidebarNavActivationModifiers,
+} from "./sidebar-nav/types";
 
-export interface SidebarNavActivationModifiers {
-  metaKey: boolean;
-  ctrlKey: boolean;
-}
+type SitesOfferState = ReturnType<typeof useSitesOffer>;
 
-function CustomizeMenuItemContent() {
-  return (
-    <>
-      <Icon name="FilterHorizontal" aria-hidden="true" />
-      Customize sidebar
-    </>
-  );
-}
-
-type PluginSidebarNavRow = {
-  kind: "plugin";
-  pluginId: string;
-  id: string;
-  title: string;
-  chrome: PluginNavPanelChrome;
-  panel: PluginNavPanelSlot | null;
-};
-
-export interface BuiltInSidebarNavEntry {
-  kind: "built-in";
-  pluginId: "__room__";
-  id: string;
-  title: string;
-  icon: ReactNode;
-  content: ReactNode;
-  disabled?: boolean;
-  onActivate: (event: SidebarNavActivationModifiers) => void;
-}
-
-type SidebarNavRow = PluginSidebarNavRow | BuiltInSidebarNavEntry;
-
-/** Sites & files, while its plugin is off or still loading. */
-const SITES_OFFER_ROW: PluginSidebarNavRow = {
-  kind: "plugin",
-  pluginId: SITES_ROW.pluginId,
-  id: SITES_ROW.id,
-  title: SITES_ROW.title,
-  chrome: SITES_ROW,
-  panel: null,
-};
-
-function isPluginSidebarNavRow(row: SidebarNavRow): row is PluginSidebarNavRow {
-  return row.kind === "plugin";
-}
-
-export function PluginNavSidebarItems(props: {
+interface PluginNavSidebarItemsProps {
   builtInEntries?: readonly BuiltInSidebarNavEntry[];
   compactCustomizeMode?: boolean;
   leadingOrderKeys?: readonly string[];
   onCompactCustomizeModeChange?: (isCustomizing: boolean) => void;
   onNavigate?: () => void;
   splitEnabled?: boolean;
-}) {
-  const entries = usePluginNavPanelChrome();
+}
+
+export function PluginNavSidebarItems({
+  builtInEntries,
+  compactCustomizeMode,
+  leadingOrderKeys: leadingOrderKeysProp,
+  onCompactCustomizeModeChange,
+  onNavigate,
+  splitEnabled = false,
+}: PluginNavSidebarItemsProps) {
   const offer = useSitesOffer();
-  const sitesRow = entries.find(
+  const loadedPlugins = useLoadedPlugins();
+  const chromeEntries = usePluginNavPanelChrome();
+  const sitesChromeEntry = chromeEntries.find(
     ({ chrome }) => chrome.pluginId === SITES_ROW.pluginId,
   );
-  // The row shows at the click. The plugin's own row replaces it once loaded.
-  const showSitesRow = offer.turningOn !== null && sitesRow === undefined;
-  const rows = useMemo<SidebarNavRow[]>(
-    () => [
-      ...(props.builtInEntries ?? []),
-      ...entries.map(({ chrome, panel }) => ({
-        kind: "plugin" as const,
-        pluginId:
-          chrome.pluginId === AUTOMATIONS_PLUGIN_ID
-            ? "__room__"
-            : chrome.pluginId,
-        id:
-          chrome.pluginId === AUTOMATIONS_PLUGIN_ID ? "automations" : chrome.id,
-        title: chrome.title,
-        chrome,
-        panel,
-      })),
-      ...(showSitesRow ? [SITES_OFFER_ROW] : []),
-    ],
-    [entries, props.builtInEntries, showSitesRow],
-  );
-  const leadingOrderKeys = useMemo(
+  const showPendingSitesRow =
+    offer.turningOn !== null && sitesChromeEntry === undefined;
+
+  const allRows = useMemo<SidebarNavRow[]>(() => {
+    const pluginRows: PluginSidebarNavRow[] = chromeEntries.map(
+      ({ chrome, panel }) => {
+        const isAutomations = chrome.pluginId === AUTOMATIONS_PLUGIN_ID;
+        return {
+          kind: "plugin",
+          pluginId: isAutomations ? "__room__" : chrome.pluginId,
+          id: isAutomations ? "automations" : chrome.id,
+          title: chrome.title,
+          chrome,
+          panel,
+        };
+      },
+    );
+    return [
+      ...(builtInEntries ?? []),
+      ...pluginRows,
+      ...(showPendingSitesRow ? [SITES_PLACEHOLDER_ROW] : []),
+    ];
+  }, [builtInEntries, chromeEntries, showPendingSitesRow]);
+
+  const leadingKeys = useMemo(
     () =>
-      props.leadingOrderKeys ??
-      (props.builtInEntries ?? []).map(getPluginNavPanelKey),
-    [props.builtInEntries, props.leadingOrderKeys],
+      leadingOrderKeysProp ?? (builtInEntries ?? []).map(getPluginNavPanelKey),
+    [builtInEntries, leadingOrderKeysProp],
   );
-  if (rows.length === 0) return null;
+
+  if (allRows.length === 0) return null;
+
   return (
-    <PluginNavSidebarItemList
-      rows={rows}
+    <SidebarNavListController
+      rows={allRows}
       offer={offer}
-      offered={
-        offer.listed && offer.turningOn === null && sitesRow === undefined
+      loadedPlugins={loadedPlugins}
+      sitesOffered={
+        offer.listed &&
+        offer.turningOn === null &&
+        sitesChromeEntry === undefined
       }
-      sitesLoaded={sitesRow != null && sitesRow.panel !== null}
-      leadingOrderKeys={leadingOrderKeys}
-      splitEnabled={props.splitEnabled ?? false}
-      {...(props.compactCustomizeMode === undefined
-        ? {}
-        : { compactCustomizeMode: props.compactCustomizeMode })}
-      {...(props.onCompactCustomizeModeChange
-        ? {
-            onCompactCustomizeModeChange: props.onCompactCustomizeModeChange,
-          }
-        : {})}
-      {...(props.onNavigate ? { onNavigate: props.onNavigate } : {})}
+      sitesLoaded={sitesChromeEntry != null && sitesChromeEntry.panel !== null}
+      leadingOrderKeys={leadingKeys}
+      splitEnabled={splitEnabled}
+      compactCustomizeMode={compactCustomizeMode}
+      onCompactCustomizeModeChange={onCompactCustomizeModeChange}
+      onNavigate={onNavigate}
     />
   );
 }
 
-function PluginNavSidebarItemList({
-  compactCustomizeMode,
-  leadingOrderKeys,
-  offer,
-  offered,
-  onCompactCustomizeModeChange,
-  onNavigate,
-  rows,
-  sitesLoaded,
-  splitEnabled = false,
-}: {
-  compactCustomizeMode?: boolean;
-  leadingOrderKeys: readonly string[];
-  offer: ReturnType<typeof useSitesOffer>;
-  /** Sites & files is off, and the account has something in it: list it, unticked. */
-  offered: boolean;
-  onCompactCustomizeModeChange?: (isCustomizing: boolean) => void;
-  onNavigate?: () => void;
-  rows: readonly SidebarNavRow[];
-  sitesLoaded: boolean;
-  splitEnabled?: boolean;
-}) {
-  const location = useLocation();
-  const navigate = useNavigate();
-  const setEnabled = useSetPluginEnabled();
-  const plugins = useLoadedPlugins();
-  const alwaysEnabledPluginIds = useMemo(
-    () =>
-      new Set(
-        (plugins ?? [])
-          .filter((plugin) => plugin.alwaysEnabled)
-          .map((plugin) => plugin.id),
-      ),
-    [plugins],
-  );
-  const isCompactViewport = useIsCompactViewport();
-  const splitActions = usePaneContentSplitActions();
+function useNavPanelPreferences(
+  rows: readonly SidebarNavRow[],
+  leadingOrderKeys: readonly string[],
+) {
   const [storedOrder, setStoredOrder] = useAtom(pluginNavPanelOrderAtom);
   const [storedVisibleKeys, setStoredVisibleKeys] = useAtom(
     pluginNavVisiblePanelKeysAtom,
   );
-  const [uncontrolledCustomizeOpen, setUncontrolledCustomizeOpen] =
-    useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const restoreCustomizeTriggerFocusRef = useRef(false);
-  const isCustomizeOpen =
-    isCompactViewport && compactCustomizeMode !== undefined
-      ? compactCustomizeMode
-      : uncontrolledCustomizeOpen;
-  const setIsCustomizeOpen = useCallback(
-    (isOpen: boolean) => {
-      if (!isCompactViewport || compactCustomizeMode === undefined) {
-        setUncontrolledCustomizeOpen(isOpen);
-      }
-      if (isCompactViewport) {
-        onCompactCustomizeModeChange?.(isOpen);
-      }
-    },
-    [compactCustomizeMode, isCompactViewport, onCompactCustomizeModeChange],
-  );
-  const seededPreferences = useMemo(
+
+  const seeded = useMemo(
     () => seedSkillsNavigationPreference(storedOrder, storedVisibleKeys),
     [storedOrder, storedVisibleKeys],
   );
-  const [disablePending, setDisablePending] = useState(false);
-  const handleDisable = useCallback(
-    async (row: PluginSidebarNavRow) => {
-      const pluginId = row.chrome.pluginId;
-      setDisablePending(true);
-      try {
-        await setEnabled(pluginId, false, onNavigate);
-        appToast.success(`${row.title} disabled`);
-      } catch (error) {
-        appToast.error(`Failed to disable ${row.title}`, {
-          description: error instanceof Error ? error.message : String(error),
-        });
-      } finally {
-        await invalidatePluginList({ queryClient: appQueryClient });
-        setDisablePending(false);
+
+  const unseenLeading = useMemo(
+    () => leadingOrderKeys.filter((key) => !seeded.order.includes(key)),
+    [leadingOrderKeys, seeded.order],
+  );
+
+  const unseenVisible = useMemo(() => {
+    const defaultHidden = new Set(DEFAULT_HIDDEN_SIDEBAR_NAVIGATION_KEYS);
+    return rows
+      .map(getPluginNavPanelKey)
+      .filter((key) => !seeded.order.includes(key) && !defaultHidden.has(key));
+  }, [rows, seeded.order]);
+
+  const arranged = useMemo(
+    () =>
+      arrangePluginNavPanelPreferences({
+        panels: rows,
+        storedOrder:
+          unseenLeading.length === 0
+            ? seeded.order
+            : [...unseenLeading, ...seeded.order],
+        storedVisibleKeys:
+          seeded.visibleKeys === null || unseenVisible.length === 0
+            ? seeded.visibleKeys
+            : [...unseenVisible, ...seeded.visibleKeys],
+        defaultHiddenKeys: DEFAULT_HIDDEN_SIDEBAR_NAVIGATION_KEYS,
+      }),
+    [rows, seeded, unseenLeading, unseenVisible],
+  );
+
+  const persist = useCallback(
+    (nextOrder: string[], nextVisible: string[] | null) => {
+      if (!haveSameOrder(storedOrder, nextOrder)) {
+        setStoredOrder(nextOrder);
+      }
+      const sameVisible =
+        storedVisibleKeys === nextVisible ||
+        (storedVisibleKeys !== null &&
+          nextVisible !== null &&
+          haveSameOrder(storedVisibleKeys, nextVisible));
+      if (!sameVisible) {
+        setStoredVisibleKeys(nextVisible);
       }
     },
-    [onNavigate, setEnabled],
+    [setStoredOrder, setStoredVisibleKeys, storedOrder, storedVisibleKeys],
   );
-  const newLeadingKeys = useMemo(
-    () =>
-      leadingOrderKeys.filter((key) => !seededPreferences.order.includes(key)),
-    [leadingOrderKeys, seededPreferences.order],
-  );
-  const newVisibleKeys = useMemo(
-    () =>
-      rows
-        .map(getPluginNavPanelKey)
-        .filter(
-          (key) =>
-            !seededPreferences.order.includes(key) &&
-            !DEFAULT_HIDDEN_SIDEBAR_NAVIGATION_KEYS.some(
-              (hiddenKey) => hiddenKey === key,
-            ),
+
+  const setPanelVisibility = useCallback(
+    (key: string, visible: boolean) => {
+      persist(
+        arranged.normalizedOrder,
+        togglePluginNavPanelVisibility(
+          arranged.normalizedVisibleKeys ?? arranged.visibleKeys,
+          key,
+          visible,
         ),
-    [rows, seededPreferences.order],
+      );
+    },
+    [arranged, persist],
+  );
+
+  return { arranged, persist, setPanelVisibility };
+}
+
+function SidebarNavListController({
+  rows,
+  offer,
+  loadedPlugins,
+  sitesOffered,
+  sitesLoaded,
+  leadingOrderKeys,
+  splitEnabled,
+  compactCustomizeMode,
+  onCompactCustomizeModeChange,
+  onNavigate,
+}: {
+  rows: readonly SidebarNavRow[];
+  offer: SitesOfferState;
+  loadedPlugins: InstalledPlugin[] | undefined;
+  sitesOffered: boolean;
+  sitesLoaded: boolean;
+  leadingOrderKeys: readonly string[];
+  splitEnabled: boolean;
+  compactCustomizeMode?: boolean;
+  onCompactCustomizeModeChange?: (isCustomizing: boolean) => void;
+  onNavigate?: () => void;
+}) {
+  const { pathname } = useLocation();
+  const navigate = useNavigate();
+  const setPluginEnabled = useSetPluginEnabled();
+  const compact = useIsCompactViewport();
+  const splitActions = usePaneContentSplitActions();
+
+  const { arranged, persist, setPanelVisibility } = useNavPanelPreferences(
+    rows,
+    leadingOrderKeys,
   );
   const {
     ordered,
@@ -314,68 +249,97 @@ function PluginNavSidebarItemList({
     normalizedVisibleKeys,
     visible,
     visibleKeys,
-  } = useMemo(
+  } = arranged;
+
+  const alwaysEnabledIds = useMemo(
     () =>
-      arrangePluginNavPanelPreferences({
-        panels: rows,
-        storedOrder:
-          newLeadingKeys.length === 0
-            ? seededPreferences.order
-            : [...newLeadingKeys, ...seededPreferences.order],
-        storedVisibleKeys:
-          seededPreferences.visibleKeys === null || newVisibleKeys.length === 0
-            ? seededPreferences.visibleKeys
-            : [...newVisibleKeys, ...seededPreferences.visibleKeys],
-        defaultHiddenKeys: DEFAULT_HIDDEN_SIDEBAR_NAVIGATION_KEYS,
-      }),
-    [newLeadingKeys, newVisibleKeys, rows, seededPreferences],
-  );
-  const hidden = useMemo(
-    () => [
-      ...ordered.filter(
-        (row) => !visibleKeys.includes(getPluginNavPanelKey(row)),
+      new Set(
+        (loadedPlugins ?? [])
+          .filter((plugin) => plugin.alwaysEnabled)
+          .map((plugin) => plugin.id),
       ),
-      ...(offered ? [SITES_OFFER_ROW] : []),
-    ],
-    [offered, ordered, visibleKeys],
+    [loadedPlugins],
   );
+
+  const [localCustomizeOpen, setLocalCustomizeOpen] = useState(false);
+  const [disablePending, setDisablePending] = useState(false);
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const shouldRestoreFocusRef = useRef(false);
+
+  const isCustomizing =
+    compact && compactCustomizeMode !== undefined
+      ? compactCustomizeMode
+      : localCustomizeOpen;
+
+  const updateCustomizeOpen = useCallback(
+    (nextOpen: boolean) => {
+      if (!compact || compactCustomizeMode === undefined) {
+        setLocalCustomizeOpen(nextOpen);
+      }
+      if (compact) {
+        onCompactCustomizeModeChange?.(nextOpen);
+      }
+    },
+    [compact, compactCustomizeMode, onCompactCustomizeModeChange],
+  );
+
+  const { check, setTurningOn, turningOn, turnOn } = offer;
+
+  const openCustomize = useCallback(() => {
+    check();
+    updateCustomizeOpen(true);
+  }, [check, updateCustomizeOpen]);
+
+  useEffect(() => {
+    if (turningOn === null || !sitesLoaded) return;
+    setTurningOn(null);
+    if (turningOn !== "page") return;
+    onNavigate?.();
+    void navigate(getPluginPanelRoutePath(SITES_ROW));
+  }, [navigate, onNavigate, setTurningOn, sitesLoaded, turningOn]);
+
+  useEffect(() => {
+    if (isCustomizing || !shouldRestoreFocusRef.current) return;
+    shouldRestoreFocusRef.current = false;
+    wrapperRef.current
+      ?.querySelector<HTMLElement>(
+        `[data-testid="${MORE_MENU_TRIGGER_TEST_ID}"]`,
+      )
+      ?.focus();
+  }, [isCustomizing]);
+
+  const disablePluginRow = useCallback(
+    async (row: PluginSidebarNavRow) => {
+      setDisablePending(true);
+      try {
+        await setPluginEnabled(row.chrome.pluginId, false, onNavigate);
+        appToast.success(`${row.title} disabled`);
+      } catch (failure) {
+        appToast.error(`Failed to disable ${row.title}`, {
+          description: formatPluginError(failure),
+        });
+      } finally {
+        await invalidatePluginList({ queryClient: appQueryClient });
+        setDisablePending(false);
+      }
+    },
+    [onNavigate, setPluginEnabled],
+  );
+
+  const hiddenRows = useMemo(() => {
+    const shownKeys = new Set(visibleKeys);
+    const list = ordered.filter(
+      (row) => !shownKeys.has(getPluginNavPanelKey(row)),
+    );
+    return sitesOffered ? [...list, SITES_PLACEHOLDER_ROW] : list;
+  }, [ordered, sitesOffered, visibleKeys]);
 
   const orderedKeys = useMemo(
     () => ordered.map(getPluginNavPanelKey),
     [ordered],
   );
 
-  const persistPreferences = useCallback(
-    (order: string[], nextVisibleKeys: string[] | null) => {
-      if (!haveSameOrder(storedOrder, order)) setStoredOrder(order);
-      if (
-        storedVisibleKeys === nextVisibleKeys ||
-        (storedVisibleKeys !== null &&
-          nextVisibleKeys !== null &&
-          haveSameOrder(storedVisibleKeys, nextVisibleKeys))
-      ) {
-        return;
-      }
-      setStoredVisibleKeys(nextVisibleKeys);
-    },
-    [setStoredOrder, setStoredVisibleKeys, storedOrder, storedVisibleKeys],
-  );
-
-  const setPanelVisible = useCallback(
-    (key: string, isVisible: boolean) => {
-      persistPreferences(
-        normalizedOrder,
-        togglePluginNavPanelVisibility(
-          normalizedVisibleKeys ?? visibleKeys,
-          key,
-          isVisible,
-        ),
-      );
-    },
-    [normalizedVisibleKeys, normalizedOrder, persistPreferences, visibleKeys],
-  );
-
-  const handleDragEnd = useCallback(
+  const handleInlineDragEnd = useCallback(
     (event: DragEndEvent) => {
       if (
         !event.over ||
@@ -384,74 +348,47 @@ function PluginNavSidebarItemList({
       ) {
         return;
       }
-      const nextOrder = reorderStoredOrder({
+      const reordered = reorderStoredOrder({
         activeId: event.active.id,
         overId: event.over.id,
         order: normalizedOrder,
         visibleIds: visibleKeys,
       });
-      if (nextOrder) persistPreferences(nextOrder, normalizedVisibleKeys);
+      if (reordered) persist(reordered, normalizedVisibleKeys);
     },
-    [normalizedOrder, normalizedVisibleKeys, persistPreferences, visibleKeys],
+    [normalizedOrder, normalizedVisibleKeys, persist, visibleKeys],
   );
+
   const { dndContextProps, onClickCapture } = useSidebarReorderDnd({
-    onDragEnd: handleDragEnd,
+    onDragEnd: handleInlineDragEnd,
   });
 
-  const handleCustomizeDragEnd = useCallback(
+  const handleCustomizeDrop = useCallback(
     (activeKey: string, overKey: string) => {
-      const nextOrder = reorderStoredOrder({
+      const reordered = reorderStoredOrder({
         activeId: activeKey,
         overId: overKey,
         order: normalizedOrder,
         visibleIds: orderedKeys,
       });
-      if (!nextOrder) return;
-      persistPreferences(nextOrder, normalizedVisibleKeys ?? visibleKeys);
+      if (reordered) {
+        persist(reordered, normalizedVisibleKeys ?? visibleKeys);
+      }
     },
-    [
-      normalizedOrder,
-      normalizedVisibleKeys,
-      orderedKeys,
-      persistPreferences,
-      visibleKeys,
-    ],
+    [normalizedOrder, normalizedVisibleKeys, orderedKeys, persist, visibleKeys],
   );
 
-  const reorderDisabled = ordered.length < 2;
-  const { check, setTurningOn, turningOn, turnOn } = offer;
-  const openCustomize = useCallback(() => {
-    check();
-    setIsCustomizeOpen(true);
-  }, [check, setIsCustomizeOpen]);
-  useEffect(() => {
-    if (turningOn === null || !sitesLoaded) return;
-    setTurningOn(null);
-    if (turningOn !== "page") return;
-    onNavigate?.();
-    void navigate(getPluginPanelRoutePath(SITES_ROW));
-  }, [navigate, onNavigate, setTurningOn, sitesLoaded, turningOn]);
-  const rowProps = {
-    onNavigate,
-    pathname: location.pathname,
-    splitEnabled,
-    onHide: (key: string) => setPanelVisible(key, false),
-    disablePending,
-    alwaysEnabledPluginIds,
-    onDisable: (row: PluginSidebarNavRow) => void handleDisable(row),
-  };
-
-  const handleActivate = useCallback(
-    (row: SidebarNavRow, event: SidebarNavActivationModifiers) => {
-      if (!isPluginSidebarNavRow(row)) {
-        row.onActivate(event);
+  const activateRow = useCallback(
+    (row: SidebarNavRow, modifiers: SidebarNavActivationModifiers) => {
+      if (!isPluginNavRow(row)) {
+        row.onActivate(modifiers);
         return;
       }
-      if (row === SITES_OFFER_ROW) {
+      if (row === SITES_PLACEHOLDER_ROW) {
         void turnOn("page");
         return;
       }
-      if (event.metaKey || event.ctrlKey) {
+      if (modifiers.metaKey || modifiers.ctrlKey) {
         splitActions.openInSplit({
           content: {
             kind: "plugin-panel",
@@ -476,48 +413,46 @@ function PluginNavSidebarItemList({
     [navigate, onNavigate, splitActions, splitEnabled, turnOn],
   );
 
-  useEffect(() => {
-    if (isCustomizeOpen || !restoreCustomizeTriggerFocusRef.current) return;
-    restoreCustomizeTriggerFocusRef.current = false;
-    containerRef.current
-      ?.querySelector<HTMLElement>(`[data-testid="${MORE_TRIGGER_TEST_ID}"]`)
-      ?.focus();
-  }, [isCustomizeOpen]);
-
-  if (isCustomizeOpen) {
+  if (isCustomizing) {
     return (
       <div
-        ref={containerRef}
+        ref={wrapperRef}
         className={cn(
           "px-2 py-2",
-          isCompactViewport ? "flex min-h-0 flex-1 flex-col" : "shrink-0",
+          compact ? "flex min-h-0 flex-1 flex-col" : "shrink-0",
         )}
         data-testid="plugin-nav-sidebar-items"
         data-sidebar-navigation-customize-mode="true"
       >
-        <SidebarNavigationInlineCustomizeMode
-          variant={isCompactViewport ? "compact" : "card"}
-          rows={offered ? [...ordered, SITES_OFFER_ROW] : ordered}
+        <SidebarNavCustomizePanel
+          variant={compact ? "compact" : "card"}
+          rows={sitesOffered ? [...ordered, SITES_PLACEHOLDER_ROW] : ordered}
           visibleKeys={visibleKeys}
-          onActivate={handleActivate}
+          onActivate={activateRow}
           onDone={() => {
-            restoreCustomizeTriggerFocusRef.current = true;
-            setIsCustomizeOpen(false);
+            shouldRestoreFocusRef.current = true;
+            updateCustomizeOpen(false);
           }}
-          onExit={() => setIsCustomizeOpen(false)}
-          onDragEnd={handleCustomizeDragEnd}
-          onVisibleChange={(key, isVisible) => {
-            if (offered && key === SITES_ROW_KEY) void turnOn("row");
-            else setPanelVisible(key, isVisible);
+          onExit={() => updateCustomizeOpen(false)}
+          onDragEnd={handleCustomizeDrop}
+          onVisibleChange={(key, nextVisible) => {
+            if (sitesOffered && key === SITES_ROW_KEY) {
+              void turnOn("row");
+            } else {
+              setPanelVisibility(key, nextVisible);
+            }
           }}
         />
       </div>
     );
   }
 
+  const reorderDisabled = ordered.length < 2;
+  const hideRow = (key: string) => setPanelVisibility(key, false);
+
   return (
     <div
-      ref={containerRef}
+      ref={wrapperRef}
       className="relative shrink-0 space-y-0.5 px-2 py-2"
       data-testid="plugin-nav-sidebar-items"
       onClickCapture={onClickCapture}
@@ -528,512 +463,38 @@ function PluginNavSidebarItemList({
           strategy={verticalListSortingStrategy}
         >
           {visible.map((row) =>
-            isPluginSidebarNavRow(row) ? (
-              <SortableSidebarNavRow
+            isPluginNavRow(row) ? (
+              <SortablePluginNavRow
                 key={getPluginNavPanelKey(row)}
                 row={row}
+                pathname={pathname}
+                onNavigate={onNavigate}
+                splitEnabled={splitEnabled}
+                disablePending={disablePending}
+                alwaysEnabledPluginIds={alwaysEnabledIds}
+                onHide={hideRow}
+                onDisable={(target) => void disablePluginRow(target)}
                 reorderDisabled={reorderDisabled}
-                {...rowProps}
               />
             ) : (
-              <BuiltInSidebarNavRow
+              <BuiltInNavRow
                 key={getPluginNavPanelKey(row)}
                 row={row}
-                onHide={rowProps.onHide}
+                onHide={hideRow}
                 onCustomize={openCustomize}
               />
             ),
           )}
         </SortableContext>
       </DndContext>
-      {hidden.length > 0 ? (
-        <SidebarNavigationMoreRow
-          hiddenRows={hidden}
-          onActivate={handleActivate}
+      {hiddenRows.length > 0 ? (
+        <SidebarMoreOverflowRow
+          hiddenRows={hiddenRows}
+          onActivate={activateRow}
           onCustomize={openCustomize}
         />
       ) : null}
     </div>
-  );
-}
-
-function SidebarNavigationMoreRow({
-  hiddenRows,
-  onActivate,
-  onCustomize,
-}: {
-  hiddenRows: readonly SidebarNavRow[];
-  onActivate: (
-    row: SidebarNavRow,
-    event: SidebarNavActivationModifiers,
-  ) => void;
-  onCustomize: () => void;
-}) {
-  const [isMenuOpen, setIsMenuOpen] = useState(false);
-  const modifiersRef = useRef<SidebarNavActivationModifiers>({
-    metaKey: false,
-    ctrlKey: false,
-  });
-
-  return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>
-        <div data-testid="sidebar-navigation-more-row">
-          <DropdownMenu open={isMenuOpen} onOpenChange={setIsMenuOpen}>
-            <DropdownMenuTrigger asChild>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                aria-label="More sidebar navigation"
-                className={cn(
-                  PROJECT_LIST_ACTION_BUTTON_CLASS,
-                  "w-full text-muted-foreground hover:text-sidebar-foreground focus-visible:text-sidebar-foreground data-[state=open]:text-sidebar-foreground",
-                  isMenuOpen && "bg-sidebar-accent",
-                )}
-                data-testid={MORE_TRIGGER_TEST_ID}
-              >
-                <Icon name="MoreHorizontal" aria-hidden="true" />
-                <span className="min-w-0 truncate text-left">More</span>
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent
-              side="right"
-              align="start"
-              sideOffset={8}
-              mobileTitle="More"
-            >
-              {hiddenRows.map((row) => (
-                <DropdownMenuItem
-                  key={getPluginNavPanelKey(row)}
-                  disabled={!isPluginSidebarNavRow(row) && row.disabled}
-                  data-sidebar-navigation-more-item={getPluginNavPanelKey(row)}
-                  onClick={(event) => {
-                    modifiersRef.current = {
-                      metaKey: event.metaKey,
-                      ctrlKey: event.ctrlKey,
-                    };
-                  }}
-                  onSelect={() => {
-                    const modifiers = modifiersRef.current;
-                    modifiersRef.current = { metaKey: false, ctrlKey: false };
-                    onActivate(row, modifiers);
-                  }}
-                >
-                  <span className="flex size-4 shrink-0 items-center justify-center">
-                    {isPluginSidebarNavRow(row) ? (
-                      <PluginIcon
-                        pluginId={row.chrome.pluginId}
-                        icon={row.chrome.icon}
-                      />
-                    ) : (
-                      row.icon
-                    )}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate">{row.title}</span>
-                </DropdownMenuItem>
-              ))}
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                data-testid="sidebar-navigation-customize-trigger"
-                onSelect={onCustomize}
-              >
-                <CustomizeMenuItemContent />
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-      </ContextMenuTrigger>
-      <ContextMenuContent aria-label="More sidebar navigation options">
-        <ContextMenuItem onSelect={onCustomize}>
-          <CustomizeMenuItemContent />
-        </ContextMenuItem>
-      </ContextMenuContent>
-    </ContextMenu>
-  );
-}
-
-function BuiltInSidebarNavRow({
-  row,
-  onHide,
-  onCustomize,
-}: {
-  row: BuiltInSidebarNavEntry;
-  onHide: (key: string) => void;
-  onCustomize: () => void;
-}) {
-  const rowKey = getPluginNavPanelKey(row);
-  return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>
-        <div data-sidebar-navigation-item={rowKey}>{row.content}</div>
-      </ContextMenuTrigger>
-      <ContextMenuContent aria-label={`${row.title} options`}>
-        <ContextMenuItem onSelect={() => onHide(rowKey)}>
-          <Icon name="EyeOff" aria-hidden="true" />
-          Hide from sidebar
-        </ContextMenuItem>
-        <ContextMenuSeparator />
-        <ContextMenuItem onSelect={onCustomize}>
-          <CustomizeMenuItemContent />
-        </ContextMenuItem>
-      </ContextMenuContent>
-    </ContextMenu>
-  );
-}
-
-function SidebarNavigationInlineCustomizeMode({
-  onActivate,
-  onDone,
-  onDragEnd,
-  onExit,
-  onVisibleChange,
-  rows,
-  variant,
-  visibleKeys,
-}: {
-  onActivate: (
-    row: SidebarNavRow,
-    event: SidebarNavActivationModifiers,
-  ) => void;
-  onDone: () => void;
-  onDragEnd: (activeKey: string, overKey: string) => void;
-  onExit: () => void;
-  onVisibleChange: (key: string, visible: boolean) => void;
-  rows: readonly SidebarNavRow[];
-  variant: "compact" | "card";
-  visibleKeys: readonly string[];
-}) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const doneButtonRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (variant === "compact") {
-      doneButtonRef.current?.focus();
-      return;
-    }
-    containerRef.current
-      ?.querySelector<HTMLElement>("[data-sidebar-navigation-customize-launch]")
-      ?.focus();
-  }, [variant]);
-
-  const list = (
-    <SidebarNavigationCustomizeList
-      rows={rows}
-      visibleKeys={visibleKeys}
-      onActivate={(row, event) => {
-        onActivate(row, event);
-        onExit();
-      }}
-      onDragEnd={onDragEnd}
-      onVisibleChange={onVisibleChange}
-    />
-  );
-
-  if (variant === "compact") {
-    return (
-      <div
-        ref={containerRef}
-        className="flex min-h-0 flex-1 flex-col"
-        data-testid="sidebar-navigation-customize-inline"
-      >
-        <div className="flex shrink-0 items-center gap-1">
-          <Button
-            ref={doneButtonRef}
-            type="button"
-            variant="ghost"
-            size="icon"
-            aria-label="Back to sidebar"
-            className={cn(
-              COARSE_POINTER_ROW_ACTION_SIZE_CLASS,
-              "shrink-0 text-muted-foreground ring-sidebar-ring hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:ring-2",
-            )}
-            onClick={onDone}
-          >
-            <Icon name="ChevronLeft" aria-hidden="true" />
-          </Button>
-          <div
-            className={cn("min-w-0 flex-1 px-1", CHROME_SECTION_LABEL_CLASS)}
-          >
-            Customize sidebar
-          </div>
-        </div>
-        <div className="min-h-0 flex-1 overflow-y-auto pt-1">{list}</div>
-      </div>
-    );
-  }
-
-  return (
-    <div
-      ref={containerRef}
-      className="rounded-lg border border-sidebar-border/40 bg-sidebar-accent/40 p-1"
-      data-testid="sidebar-navigation-customize-inline"
-      onKeyDown={(event) => {
-        if (event.key !== "Escape") return;
-        event.preventDefault();
-        onDone();
-      }}
-    >
-      <div className="flex items-center gap-1 pb-1">
-        <div
-          className={cn("min-w-0 flex-1 px-2 py-1", CHROME_SECTION_LABEL_CLASS)}
-        >
-          Customize sidebar
-        </div>
-        <Button
-          ref={doneButtonRef}
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="h-6 shrink-0 px-2 text-xs text-sidebar-foreground ring-sidebar-ring hover:bg-sidebar-accent focus-visible:ring-2"
-          onClick={onDone}
-        >
-          Done
-        </Button>
-      </div>
-      {list}
-    </div>
-  );
-}
-
-function SidebarNavigationCustomizeList({
-  onActivate,
-  onDragEnd,
-  onVisibleChange,
-  rows,
-  visibleKeys,
-}: {
-  onActivate: (
-    row: SidebarNavRow,
-    event: SidebarNavActivationModifiers,
-  ) => void;
-  onDragEnd: (activeKey: string, overKey: string) => void;
-  onVisibleChange: (key: string, visible: boolean) => void;
-  rows: readonly SidebarNavRow[];
-  visibleKeys: readonly string[];
-}) {
-  const orderedKeys = useMemo(() => rows.map(getPluginNavPanelKey), [rows]);
-  const visibleKeySet = useMemo(() => new Set(visibleKeys), [visibleKeys]);
-  const handleDragEnd = useCallback(
-    (event: DragEndEvent) => {
-      if (
-        typeof event.active.id !== "string" ||
-        typeof event.over?.id !== "string"
-      ) {
-        return;
-      }
-      onDragEnd(event.active.id, event.over.id);
-    },
-    [onDragEnd],
-  );
-  const { dndContextProps, onClickCapture } = useSidebarReorderDnd({
-    onDragEnd: handleDragEnd,
-  });
-
-  return (
-    <div
-      role="list"
-      aria-label="Sidebar navigation"
-      className="space-y-0.5"
-      onClickCapture={onClickCapture}
-    >
-      <DndContext {...dndContextProps}>
-        <SortableContext
-          items={orderedKeys}
-          strategy={verticalListSortingStrategy}
-        >
-          {rows.map((row) => {
-            const key = getPluginNavPanelKey(row);
-            return (
-              <SortableSidebarNavigationCustomizeItem
-                key={key}
-                row={row}
-                checked={visibleKeySet.has(key)}
-                reorderDisabled={rows.length < 2}
-                onActivate={(event) => onActivate(row, event)}
-                onCheckedChange={(checked) => onVisibleChange(key, checked)}
-              />
-            );
-          })}
-        </SortableContext>
-      </DndContext>
-    </div>
-  );
-}
-
-function SortableSidebarNavigationCustomizeItem({
-  checked,
-  onActivate,
-  onCheckedChange,
-  reorderDisabled,
-  row,
-}: {
-  checked: boolean;
-  onActivate: (event: ReactMouseEvent<HTMLButtonElement>) => void;
-  onCheckedChange: (checked: boolean) => void;
-  reorderDisabled: boolean;
-  row: SidebarNavRow;
-}) {
-  const panelKey = getPluginNavPanelKey(row);
-  const checkboxId = useId();
-  const { dragBindings, setNodeRef, style } = useSidebarSortable({
-    id: panelKey,
-    disabled: reorderDisabled,
-  });
-  const icon = isPluginSidebarNavRow(row) ? (
-    <PluginIcon pluginId={row.chrome.pluginId} icon={row.chrome.icon} />
-  ) : (
-    row.icon
-  );
-
-  return (
-    <div
-      ref={setNodeRef}
-      style={style}
-      role="listitem"
-      className={cn(
-        "group flex min-h-7 items-center rounded-md px-1 text-xs",
-        COARSE_POINTER_COMPACT_ROW_HEIGHT_CLASS,
-        "text-sidebar-foreground hover:bg-sidebar-accent focus-within:bg-sidebar-accent",
-      )}
-      data-plugin-nav-customize-item={panelKey}
-    >
-      <button
-        type="button"
-        ref={dragBindings.setActivatorNodeRef}
-        {...dragBindings.attributes}
-        {...dragBindings.listeners}
-        aria-label={`Reorder ${row.title}`}
-        className={cn(
-          "flex size-6 shrink-0 cursor-grab touch-none items-center justify-center rounded-sm text-subtle-foreground/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring active:cursor-grabbing",
-          COARSE_POINTER_ROW_ACTION_SIZE_CLASS,
-          "hover:text-sidebar-foreground focus-visible:text-sidebar-foreground",
-        )}
-        onClick={(event) => event.stopPropagation()}
-        data-plugin-nav-customize-drag-handle={panelKey}
-      >
-        <Icon
-          name="DragDropVertical"
-          className={COARSE_POINTER_ICON_SIZE_CLASS}
-        />
-      </button>
-      <button
-        type="button"
-        disabled={!isPluginSidebarNavRow(row) && row.disabled}
-        className={cn(
-          "flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-sm px-1 text-left outline-none disabled:cursor-default disabled:opacity-50",
-          COARSE_POINTER_COMPACT_ROW_HEIGHT_CLASS,
-        )}
-        onClick={onActivate}
-        data-sidebar-navigation-customize-launch={panelKey}
-      >
-        <span className="flex size-4 shrink-0 items-center justify-center">
-          {icon}
-        </span>
-        <span className="min-w-0 flex-1 truncate">{row.title}</span>
-      </button>
-      <label
-        htmlFor={checkboxId}
-        className={cn(
-          COARSE_POINTER_ROW_ACTION_SIZE_CLASS,
-          "flex shrink-0 cursor-pointer items-center justify-center",
-        )}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <Checkbox
-          id={checkboxId}
-          checked={checked}
-          aria-label={`Show ${row.title} in sidebar`}
-          onCheckedChange={(nextChecked) =>
-            onCheckedChange(nextChecked === true)
-          }
-          data-plugin-nav-customize-checkbox={panelKey}
-        />
-      </label>
-    </div>
-  );
-}
-
-const SortableSidebarNavRow = function SortableSidebarNavRow({
-  row,
-  reorderDisabled,
-  ...props
-}: SidebarNavRowItemProps & { reorderDisabled: boolean }) {
-  const { dragBindings, setNodeRef, style } = useSidebarSortable({
-    id: getPluginNavPanelKey(row),
-    disabled: reorderDisabled,
-  });
-  return (
-    <PluginNavSidebarItem
-      {...props}
-      row={row}
-      dragBindings={dragBindings}
-      rowRef={setNodeRef}
-      rowStyle={style}
-    />
-  );
-};
-
-interface SidebarNavRowItemProps {
-  row: PluginSidebarNavRow;
-  pathname: string;
-  onNavigate?: () => void;
-  splitEnabled: boolean;
-  disablePending: boolean;
-  alwaysEnabledPluginIds: ReadonlySet<string>;
-  onHide: (key: string) => void;
-  onDisable: (row: PluginSidebarNavRow) => void;
-  dragBindings?: SidebarSortableDragBindings;
-  rowRef?: (element: HTMLElement | null) => void;
-  rowStyle?: CSSProperties;
-}
-
-type PluginNavRowMenuSurface = "context" | "dropdown";
-
-function PluginNavRowMenuItems({
-  disablePending,
-  onDisable,
-  onHide,
-  onOpenInSplit,
-  onOpenDetails,
-  surface,
-}: {
-  disablePending: boolean;
-  onDisable?: () => void;
-  onHide: () => void;
-  onOpenInSplit?: () => void;
-  onOpenDetails: () => void;
-  surface: PluginNavRowMenuSurface;
-}) {
-  const Item = surface === "context" ? ContextMenuItem : DropdownMenuItem;
-  const Separator =
-    surface === "context" ? ContextMenuSeparator : DropdownMenuSeparator;
-  return (
-    <>
-      {onOpenInSplit !== undefined ? (
-        <Item onSelect={onOpenInSplit}>
-          <Icon name="Columns2" aria-hidden="true" />
-          Open in split
-        </Item>
-      ) : null}
-      <Item onSelect={onOpenDetails}>
-        <Icon name="Info" aria-hidden="true" />
-        View details
-      </Item>
-      <Item onSelect={onHide}>
-        <Icon name="EyeOff" aria-hidden="true" />
-        Hide from sidebar
-      </Item>
-      {onDisable !== undefined ? (
-        <>
-          <Separator />
-          <Item disabled={disablePending} onSelect={onDisable}>
-            <Icon name="Unavailable" aria-hidden="true" />
-            Disable
-          </Item>
-        </>
-      ) : null}
-    </>
   );
 }
 
@@ -1052,17 +513,18 @@ export function ResourceNavSidebarItem({
 }) {
   const navigate = useNavigate();
   const { pathname } = useLocation();
-  const isActive = isRouteActive(pathname);
+  const active = isRouteActive(pathname);
+
   return (
     <Button
       type="button"
       size="sm"
       variant="ghost"
-      aria-current={isActive ? "page" : undefined}
+      aria-current={active ? "page" : undefined}
       className={cn(
         PROJECT_LIST_ACTION_BUTTON_CLASS,
         "w-full",
-        isActive && "bg-sidebar-accent text-sidebar-foreground",
+        active && "bg-sidebar-accent text-sidebar-foreground",
       )}
       onClick={() => {
         onNavigate?.();
@@ -1072,257 +534,5 @@ export function ResourceNavSidebarItem({
       <Icon name={icon} aria-hidden="true" />
       <span className="min-w-0 truncate text-left">{title}</span>
     </Button>
-  );
-}
-
-function PluginNavSidebarItem({
-  row,
-  pathname,
-  onNavigate,
-  alwaysEnabledPluginIds,
-  onDisable,
-  splitEnabled,
-  ...props
-}: SidebarNavRowItemProps) {
-  const { chrome, panel } = row;
-  const navigate = useNavigate();
-  const isCompactViewport = useIsCompactViewport();
-  const path = getPluginPanelRoutePath({
-    pluginId: chrome.pluginId,
-    path: chrome.path,
-  });
-  const content = {
-    kind: "plugin-panel",
-    pluginId: chrome.pluginId,
-    panelPath: chrome.path,
-    subPath: "",
-  } as const;
-  const rowKey = getPluginNavPanelKey(row);
-  const { onPointerDown, openInSplit } = usePaneContentSplitDrag({
-    content,
-    enabled: splitEnabled,
-    label: chrome.title,
-  });
-  const splitIndicator = usePaneContentSplitIndicator(content, splitEnabled);
-  const SidebarAccessory = panel?.experimental_sidebarAccessory;
-  const sidebarAccessory =
-    panel !== null && !isCompactViewport && SidebarAccessory !== undefined ? (
-      <PluginSlotMount
-        key={`${panel.pluginId}/${panel.id}/${panel.generation}`}
-        pluginId={panel.pluginId}
-        slotKind="navPanelSidebarAccessory"
-        slotId={panel.id}
-        crashFallback={<></>}
-      >
-        <SidebarAccessory />
-      </PluginSlotMount>
-    ) : null;
-  const SidebarLabel = panel?.experimental_sidebarLabel;
-  const sidebarLabel =
-    panel !== null && SidebarLabel !== undefined ? (
-      <PluginSlotMount
-        key={`${panel.pluginId}/${panel.id}/${panel.generation}`}
-        pluginId={panel.pluginId}
-        slotKind="navPanelSidebarLabel"
-        slotId={panel.id}
-        crashFallback={<></>}
-      >
-        <SidebarLabel />
-      </PluginSlotMount>
-    ) : null;
-
-  return (
-    <SidebarNavRowChrome
-      {...props}
-      rowKey={rowKey}
-      loading={panel === null}
-      title={chrome.title}
-      icon={<PluginIcon pluginId={chrome.pluginId} icon={chrome.icon} />}
-      isActive={pathname === path || pathname.startsWith(`${path}/`)}
-      splitMiniMap={splitIndicator.miniMap}
-      accessory={sidebarAccessory}
-      label={sidebarLabel}
-      onPointerDown={onPointerDown}
-      onOpenInSplit={
-        splitEnabled && !isCompactViewport ? openInSplit : undefined
-      }
-      onOpenDetails={() => {
-        onNavigate?.();
-        void navigate(
-          getPluginConfigurationRoutePath({ pluginId: chrome.pluginId }),
-        );
-      }}
-      onDisable={
-        alwaysEnabledPluginIds.has(chrome.pluginId)
-          ? undefined
-          : () => onDisable(row)
-      }
-      onSelect={(event) => {
-        onNavigate?.();
-        if (event.metaKey || event.ctrlKey) {
-          openInSplit();
-          return;
-        }
-        void navigate(path);
-      }}
-    />
-  );
-}
-
-interface SidebarNavRowChromeProps {
-  rowKey: string;
-  loading?: boolean;
-  title: string;
-  icon: ReactNode;
-  isActive: boolean;
-  onSelect: (event: ReactMouseEvent<HTMLButtonElement>) => void;
-  onPointerDown?: PointerEventHandler<HTMLElement>;
-  onOpenInSplit?: () => void;
-  onOpenDetails: () => void;
-  onDisable?: () => void;
-  onHide: (key: string) => void;
-  disablePending: boolean;
-  splitMiniMap?: MiniMapSlot[] | null;
-  accessory?: ReactNode;
-  label?: ReactNode;
-  dragBindings?: SidebarSortableDragBindings;
-  rowRef?: (element: HTMLElement | null) => void;
-  rowStyle?: CSSProperties;
-}
-
-function SidebarNavRowChrome({
-  rowKey,
-  loading = false,
-  title,
-  icon,
-  isActive,
-  onSelect,
-  onPointerDown,
-  onOpenInSplit,
-  onOpenDetails,
-  onDisable,
-  onHide,
-  disablePending,
-  splitMiniMap = null,
-  accessory,
-  label,
-  dragBindings,
-  rowRef,
-  rowStyle,
-}: SidebarNavRowChromeProps) {
-  const [isActionsOpen, setIsActionsOpen] = useState(false);
-  const { onKeyDown: _keyboardDragActivator, ...pointerDragListeners } =
-    dragBindings?.listeners ?? {};
-  const menuItems = (surface: PluginNavRowMenuSurface): ReactNode => (
-    <PluginNavRowMenuItems
-      surface={surface}
-      disablePending={disablePending}
-      onDisable={onDisable}
-      onHide={() => onHide(rowKey)}
-      onOpenInSplit={onOpenInSplit}
-      onOpenDetails={onOpenDetails}
-    />
-  );
-
-  return (
-    <ContextMenu onOpenChange={setIsActionsOpen}>
-      <ContextMenuTrigger asChild>
-        <div
-          ref={rowRef}
-          style={rowStyle}
-          className={cn(
-            SIDEBAR_HOVER_ACTIONS_ROW_CLASS,
-            "relative",
-            !loading &&
-              "motion-safe:animate-in motion-safe:fade-in motion-safe:duration-200",
-          )}
-          data-sidebar-navigation-item={rowKey}
-        >
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className={cn(
-              PROJECT_LIST_ACTION_BUTTON_CLASS,
-              "w-full pr-7",
-              accessory && "pr-18",
-              isActive && "bg-sidebar-accent text-sidebar-foreground",
-              loading &&
-                "text-sidebar-foreground/55 dark:text-sidebar-foreground/55 [&_[data-icon-root]]:opacity-60",
-            )}
-            aria-busy={loading || undefined}
-            aria-current={isActive ? "page" : undefined}
-            ref={dragBindings?.setActivatorNodeRef}
-            {...dragBindings?.attributes}
-            {...pointerDragListeners}
-            onPointerDown={onPointerDown}
-            onClick={onSelect}
-          >
-            {icon}
-            <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
-              <span className="min-w-0 truncate">{title}</span>
-              {label}
-              {splitMiniMap ? (
-                <SplitPaneMiniMap
-                  slots={splitMiniMap}
-                  label={`${title} — open in split`}
-                />
-              ) : null}
-            </span>
-          </Button>
-          {accessory ? (
-            <span
-              data-plugin-nav-sidebar-accessory=""
-              data-sidebar-hover-actions-open={
-                isActionsOpen ? "true" : undefined
-              }
-              className={cn(
-                SIDEBAR_HOVER_ACTIONS_FADE_CLASS,
-                "pointer-events-none absolute right-1 top-1/2 block min-w-5 max-h-5 max-w-16 -translate-y-1/2 overflow-hidden text-xs text-ellipsis whitespace-nowrap text-center leading-5",
-              )}
-            >
-              {accessory}
-            </span>
-          ) : null}
-          <div
-            data-sidebar-hover-actions-open={isActionsOpen ? "true" : undefined}
-            data-sidebar-hover-actions-mobile={
-              SIDEBAR_HOVER_ACTIONS_MOBILE_ALWAYS_VALUE
-            }
-            className={cn(
-              SIDEBAR_HOVER_ACTIONS_CLASS,
-              "absolute inset-y-0 right-0 flex items-center",
-            )}
-          >
-            <DropdownMenu onOpenChange={setIsActionsOpen}>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  aria-label={`${title} panel options`}
-                  className={cn(
-                    "rounded-md p-0",
-                    SIDEBAR_MORE_ACTION_TRIGGER_CLASS,
-                    SIDEBAR_CONTROL_STATE_CLASS,
-                  )}
-                >
-                  <Icon
-                    name="MoreHorizontal"
-                    className={COARSE_POINTER_ICON_SIZE_CLASS}
-                  />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                {menuItems("dropdown")}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-        </div>
-      </ContextMenuTrigger>
-      <ContextMenuContent aria-label={`${title} panel options`}>
-        {menuItems("context")}
-      </ContextMenuContent>
-    </ContextMenu>
   );
 }

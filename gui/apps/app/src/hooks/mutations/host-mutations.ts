@@ -1,129 +1,101 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { Host, PermissionMode } from "@cloudroom/domain";
-import { apiClient } from "@/lib/api-server";
 import { request } from "@/lib/api";
+import { apiClient } from "@/lib/api-server";
 import { sdk } from "@/lib/sdk";
-import { hostsQueryKey } from "../queries/query-keys";
 import { invalidateHostListQueries } from "../cache-owners/mutation-cache-effects";
+import { hostsQueryKey } from "../queries/query-keys";
+import { useScopedMutation } from "./mutation-helpers";
 
-interface RenameHostRequest {
+interface HostRenameInput {
   hostId: string;
   name: string;
 }
 
-export function useRenameHost() {
-  const queryClient = useQueryClient();
+interface HostPermissionCeilingInput {
+  hostId: string;
+  maxPermissionMode: PermissionMode;
+}
 
-  return useMutation({
-    meta: {
-      showErrorToast: false,
-    },
-    mutationFn: ({ hostId, name }: RenameHostRequest) =>
-      sdk.hosts.update({ hostId, name }),
-    onSuccess: () => {
+const SILENT_TOAST_META = { showErrorToast: false } as const;
+
+function useHostListInvalidatingMutation<TData, TVariables>(
+  mutationFn: (variables: TVariables) => Promise<TData>,
+  silent = false,
+) {
+  return useScopedMutation<TData, TVariables>({
+    ...(silent ? { meta: SILENT_TOAST_META } : {}),
+    mutationFn: (variables) => mutationFn(variables),
+    onSuccess: (_result, _variables, _context, queryClient) => {
       invalidateHostListQueries({ queryClient });
     },
   });
 }
 
-export function useRemoveHost() {
-  const queryClient = useQueryClient();
+export function useRenameHost() {
+  return useHostListInvalidatingMutation(
+    ({ hostId, name }: HostRenameInput) => sdk.hosts.update({ hostId, name }),
+    true,
+  );
+}
 
-  return useMutation({
-    meta: {
-      showErrorToast: false,
-    },
-    mutationFn: async (hostId: string) => {
-      const result = await sdk.hosts.delete({ hostId });
-      if (result.removal === "removed") {
-        queryClient.setQueriesData<Host[]>({ queryKey: hostsQueryKey() }, hosts =>
-          hosts?.filter(host => host.id !== hostId),
+export function useRemoveHost() {
+  return useScopedMutation<void, string>({
+    meta: SILENT_TOAST_META,
+    mutationFn: async (hostId, queryClient) => {
+      const outcome = await sdk.hosts.delete({ hostId });
+      if (outcome.removal === "removed") {
+        queryClient.setQueriesData<Host[]>(
+          { queryKey: hostsQueryKey() },
+          (existing) => existing?.filter((entry) => entry.id !== hostId),
         );
       }
       invalidateHostListQueries({ queryClient });
-      if (result.removal === "pending" || result.removal === "failed") {
-        throw new Error(result.message);
+      if (outcome.removal === "pending" || outcome.removal === "failed") {
+        throw new Error(outcome.message);
       }
     },
   });
 }
 
 export function useForgetHost() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      showErrorToast: false,
-    },
-    mutationFn: async (hostId: string) => {
-      await sdk.hosts.experimental_forget({ hostId });
-    },
-    onSuccess: () => {
-      invalidateHostListQueries({ queryClient });
-    },
-  });
-}
-
-interface UpdateHostPermissionCeilingRequest {
-  hostId: string;
-  maxPermissionMode: PermissionMode;
+  return useHostListInvalidatingMutation(async (hostId: string) => {
+    await sdk.hosts.experimental_forget({ hostId });
+  }, true);
 }
 
 export function useUpdateHostPermissionCeiling() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      showErrorToast: false,
-    },
-    mutationFn: ({
-      hostId,
-      maxPermissionMode,
-    }: UpdateHostPermissionCeilingRequest) =>
+  return useHostListInvalidatingMutation(
+    ({ hostId, maxPermissionMode }: HostPermissionCeilingInput) =>
       request<Host>(
         apiClient.hosts[":id"]["permission-ceiling"].$patch({
-          param: { id: hostId },
           json: { maxPermissionMode },
+          param: { id: hostId },
         }),
       ),
-    onSuccess: () => {
-      invalidateHostListQueries({ queryClient });
-    },
-  });
+    true,
+  );
 }
 
 export function useRetryHostUpdate() {
-  return useMutation({
+  return useScopedMutation({
     mutationFn: (hostId: string) => sdk.hosts.retryUpdate({ hostId }),
   });
 }
 
-function useHostLifecycleMutation<Result>(
-  mutationFn: (hostId: string) => Promise<Result>,
-) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn,
-    onSuccess: () => {
-      invalidateHostListQueries({ queryClient });
-    },
-  });
-}
-
 export function useSuspendHost() {
-  return useHostLifecycleMutation((hostId) =>
+  return useHostListInvalidatingMutation((hostId: string) =>
     sdk.hosts.experimental_suspend({ hostId }),
   );
 }
 
 export function useResumeHost() {
-  return useHostLifecycleMutation((hostId) =>
+  return useHostListInvalidatingMutation((hostId: string) =>
     sdk.hosts.experimental_resume({ hostId }),
   );
 }
 
 export function useRetryHostCleanup() {
-  return useHostLifecycleMutation((hostId) =>
+  return useHostListInvalidatingMutation((hostId: string) =>
     sdk.hosts.experimental_retryCleanup({ hostId }),
   );
 }

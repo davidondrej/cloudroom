@@ -15,6 +15,7 @@ import computerUsePlugin, {
   outcomeOf,
   scrubTelemetryError,
 } from "./server.js";
+import { stepsReply } from "./steps.js";
 
 describe("Windows computer-use helpers", () => {
   it("resolves Windows x64 and arm64 driver assets", () => {
@@ -152,6 +153,24 @@ describe("Windows computer-use helpers", () => {
       route: "accessibility",
       delivery_mode: "background",
     });
+    // A working call can carry a code, and a failed run_steps is named by the step it stopped at.
+    expect(outcomeOf({ exitCode: 0, stdout: JSON.stringify({ code: "bring_to_front_focused" }) }).outcome).toBe("ok");
+    const step = (index: number, extra: object) => ({ index, tool: "click", ok: false, message: "why", ...extra });
+    const stopped = (extra: object) =>
+      JSON.stringify({ total: 3, failed_step: 1, steps: [step(0, { ok: true }), step(1, extra)], observation: { message: "gone" } });
+    expect(outcomeOf({ exitCode: 1, stdout: stopped({ code: "element_not_found", phase: "find" }) })).toEqual({
+      outcome: "element_not_found",
+      effect: null,
+      steps: 3,
+      failed_step: 1,
+      phase: "find",
+    });
+    // The agent must know if the step may have acted, or it presses the button twice.
+    expect(stepsReply(stopped({ phase: "find" }))).toBe(
+      "1. click ok: why\n2. click DID NOT RUN: why\n1 more not run\nNo window to read: gone\n",
+    );
+    expect(stepsReply(stopped({ phase: "action" }))).toContain("2. click FAILED (it may still have acted): why");
+    expect(stepsReply(stopped({ phase: "expect" }))).toContain("2. click CHECK FAILED (the step itself ran): why");
     expect(
       outcomeOf({ exitCode: 1, stdout: "", stderr: "Invalid window handle (0x80070578)" }),
     ).toEqual({ outcome: "stale_hwnd", effect: null });

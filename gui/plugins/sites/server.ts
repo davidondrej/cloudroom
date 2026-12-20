@@ -15,7 +15,7 @@ export interface StoredFile {
   size: number;
   modified_at: string;
 }
-/** One half of the page. `error`: the website's own words, like "Hosting is available on paid plans only". */
+/** One half of the page. `error`: the website's own words, like "Hosting is not set up yet". */
 export type Half<T> = { items: T[]; cost: string | null; error: string | null };
 export type View = { sites: Half<Site>; files: Half<StoredFile> };
 

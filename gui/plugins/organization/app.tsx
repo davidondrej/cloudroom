@@ -78,8 +78,11 @@ function OrgPanel() {
             <>
               {view.state.invites.map((invite) => (
                 <div key={invite.orgId} className="flex items-center justify-between gap-3 rounded-xl border border-border bg-surface-raised px-4 py-3">
-                  <span className="text-sm">You're invited to join <b>{invite.name}</b>.</span>
-                  <span className="flex gap-2">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm">You're invited to join <b className="wrap-anywhere">{invite.name}</b>.</p>
+                    <Admins emails={invite.admins} className="mt-0.5" />
+                  </div>
+                  <span className="flex shrink-0 gap-2">
                     <button type="button" className={button} disabled={busy} onClick={() => void answer(invite.orgId, false)}>Decline</button>
                     <button type="button" className={primary} disabled={busy} onClick={() => void answer(invite.orgId, true)}>Accept</button>
                   </span>
@@ -162,6 +165,17 @@ function LockButton({ threadId }: { threadId: string }) {
   );
 }
 
+// Who runs a team you're invited to, by full email and never cut off: its name is anyone's to pick, since anyone can
+// buy a team (security fix, 2026-12-20).
+function Admins({ emails, className = "" }: { emails: string[]; className?: string }) {
+  if (!emails.length) return null;
+  return (
+    <p className={`text-xs text-muted-foreground ${className}`}>
+      {emails.length > 1 ? "Admins" : "Admin"}: <span className="wrap-anywhere font-medium text-foreground">{emails.join(", ")}</span>
+    </p>
+  );
+}
+
 function InvitePopup() {
   const rpc = useRpc<typeof orgRpcContract>();
   const [view, setView] = useOrg();
@@ -179,7 +193,9 @@ function InvitePopup() {
   };
   return (
     <div style={corner.style} className={`${corner.className} w-80 space-y-3 rounded-xl border border-border bg-surface-raised-solid p-4 shadow-lg`}>
-      <p className="text-sm">You're invited to join <b>{invite.name}</b> on Cloudroom. Your team shares agent instructions and Cloud threads.</p>
+      <p className="text-sm">You're invited to join <b className="wrap-anywhere">{invite.name}</b> on Cloudroom. Your team shares agent instructions and Cloud threads.</p>
+      {/* A long list scrolls, so Accept and Decline stay in the window. */}
+      <Admins emails={invite.admins} className="max-h-32 overflow-y-auto" />
       <div className="flex justify-end gap-2">
         <button type="button" className={button} disabled={busy} onClick={() => void answer(false)}>Decline</button>
         <button type="button" className={primary} disabled={busy} onClick={() => void answer(true)}>Accept</button>

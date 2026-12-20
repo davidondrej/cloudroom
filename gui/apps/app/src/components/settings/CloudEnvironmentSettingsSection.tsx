@@ -43,7 +43,7 @@ const chipClass = (on: boolean) =>
   `group inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-mono text-xs transition duration-200 enabled:active:scale-95 ${GLOW} ${
     on
       ? "border-primary/40 bg-primary/15 text-primary-text enabled:hover:border-primary/70 enabled:hover:bg-primary/25"
-      : "border-dashed border-border text-muted-foreground enabled:hover:border-solid enabled:hover:border-primary/50 enabled:hover:text-foreground"
+      : "border-dashed border-border text-muted-foreground enabled:hover:border-solid enabled:hover:border-foreground/40 enabled:hover:text-foreground"
   }`;
 const ChipIcon = ({ on }: { on: boolean }) =>
   on ? <Icon key="on" name="Check" className="size-3 animate-in zoom-in-50 duration-300" /> : <Icon key="off" name="Plus" className="size-3 transition-transform duration-200 group-enabled:group-hover:rotate-90" />;
@@ -233,7 +233,7 @@ export function Card({ icon, title, description, action, children }: { icon: Rea
     <section className="group/card overflow-hidden rounded-lg bg-surface-recessed transition-shadow duration-200 hover:ring-1 hover:ring-foreground/10">
       <div className="flex items-center justify-between gap-3 px-4 py-3">
         <div className="flex min-w-0 items-center gap-3">
-          <span className="flex size-8 shrink-0 items-center justify-center rounded-md border border-border bg-surface-recessed text-subtle-foreground transition-colors duration-200 group-hover/card:border-primary/35 group-hover/card:text-primary-text/70">
+          <span className="flex size-8 shrink-0 items-center justify-center rounded-md border border-border bg-surface-recessed text-subtle-foreground transition-colors duration-200 group-hover/card:border-foreground/40 group-hover/card:text-primary-text/70">
             {typeof icon === "string" ? <Icon name={icon} className="size-4" /> : icon}
           </span>
           <div className="min-w-0">
@@ -501,7 +501,7 @@ function VariablesCard({
                   {environment.loops[variable.name]} {environment.loops[variable.name] === 1 ? "loop" : "loops"}
                 </span>
               ) : null}
-              <span className="rounded-full border border-primary/30 px-1.5 text-2xs text-primary-text">in cloud</span>
+              <span className="rounded-full border border-border px-1.5 text-2xs text-primary-text">in cloud</span>
               <span className="font-mono text-xs tracking-wider text-subtle-foreground" aria-label="Hidden value">
                 ••••••••{variable.hint}
               </span>

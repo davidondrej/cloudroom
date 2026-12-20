@@ -1,160 +1,147 @@
 import { useQuery } from "@tanstack/react-query";
+import { z } from "zod";
 import {
   normalizePluginMentionTriggers,
   type PluginMentionTrigger,
 } from "@cloudroom/client-core";
 import { pluginContributionsQueryKey } from "./query-keys";
 
-interface PluginMentionProviderContribution {
-  pluginId: string;
+const CONTRIBUTIONS_STALE_MS = 30_000;
+const MATCHED_SEARCH_STALE_MS = 15_000;
+
+const mentionItemSchema = z.object({
+  icon: z.string().nullable(),
+  itemId: z.string(),
+  subtitle: z.string().nullable(),
+  title: z.string(),
+});
+
+const mentionGroupSchema = z.object({
+  items: z.array(mentionItemSchema),
+  label: z.string(),
+  pluginId: z.string(),
+  providerId: z.string(),
+});
+
+const rawMentionProviderSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  pluginId: z.string(),
+  triggers: z.unknown().optional(),
+});
+
+export type PluginMentionSearchGroup = z.infer<typeof mentionGroupSchema>;
+
+interface MentionProviderEntry {
   id: string;
   label: string;
+  pluginId: string;
   triggers: readonly PluginMentionTrigger[];
 }
 
-interface PluginContributions {
-  mentionProviders: PluginMentionProviderContribution[];
+interface MentionSearchQueryInput {
+  projectId: string | null;
+  query: string;
+  threadId: string | null;
+  trigger: PluginMentionTrigger;
 }
 
-const EMPTY_CONTRIBUTIONS: PluginContributions = {
-  mentionProviders: [],
-};
-
-function toMentionProviderContribution(
-  value: unknown,
-): PluginMentionProviderContribution | null {
-  if (typeof value !== "object" || value === null) return null;
-  const provider = value as Record<string, unknown>;
-  const triggers = normalizePluginMentionTriggers(provider.triggers);
-  if (triggers === null) return null;
-  if (
-    typeof provider.pluginId !== "string" ||
-    typeof provider.id !== "string" ||
-    typeof provider.label !== "string"
-  ) {
+async function fetchJsonSafe(
+  url: string,
+  signal: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+  const response = await fetch(url, { signal });
+  if (!response.ok) {
     return null;
   }
-  return {
-    pluginId: provider.pluginId,
-    id: provider.id,
-    label: provider.label,
-    triggers,
-  };
+  const body: unknown = await response.json();
+  return typeof body === "object" && body !== null
+    ? (body as Record<string, unknown>)
+    : null;
 }
 
-async function fetchPluginContributions(
+async function fetchMentionProviders(
   signal: AbortSignal,
-): Promise<PluginContributions> {
-  const response = await fetch("/api/v1/plugins/contributions", { signal });
-  if (!response.ok) return EMPTY_CONTRIBUTIONS;
-  const body = (await response.json()) as {
-    mentionProviders?: unknown;
-  };
-  return {
-    mentionProviders: Array.isArray(body.mentionProviders)
-      ? body.mentionProviders
-          .map(toMentionProviderContribution)
-          .filter(
-            (provider): provider is PluginMentionProviderContribution =>
-              provider !== null,
-          )
-      : [],
-  };
+): Promise<{ mentionProviders: MentionProviderEntry[] }> {
+  const payload = await fetchJsonSafe("/api/v1/plugins/contributions", signal);
+  const rawList = Array.isArray(payload?.mentionProviders)
+    ? payload.mentionProviders
+    : [];
+  const mentionProviders: MentionProviderEntry[] = [];
+  for (const candidate of rawList) {
+    const parsed = rawMentionProviderSchema.safeParse(candidate);
+    if (!parsed.success) {
+      continue;
+    }
+    const triggers = normalizePluginMentionTriggers(parsed.data.triggers);
+    if (triggers) {
+      mentionProviders.push({
+        id: parsed.data.id,
+        label: parsed.data.label,
+        pluginId: parsed.data.pluginId,
+        triggers,
+      });
+    }
+  }
+  return { mentionProviders };
+}
+
+async function fetchMentionSearchGroups(
+  input: MentionSearchQueryInput,
+  signal: AbortSignal,
+): Promise<PluginMentionSearchGroup[]> {
+  const query = new URLSearchParams({
+    q: input.query,
+    trigger: input.trigger,
+  });
+  if (input.projectId !== null) {
+    query.set("projectId", input.projectId);
+  }
+  if (input.threadId !== null) {
+    query.set("threadId", input.threadId);
+  }
+  const payload = await fetchJsonSafe(
+    `/api/v1/plugins/mentions/search?${query.toString()}`,
+    signal,
+  );
+  const rawGroups = Array.isArray(payload?.groups) ? payload.groups : [];
+  const validGroups: PluginMentionSearchGroup[] = [];
+  for (const candidate of rawGroups) {
+    const parsed = mentionGroupSchema.safeParse(candidate);
+    if (parsed.success) {
+      validGroups.push(parsed.data);
+    }
+  }
+  return validGroups;
 }
 
 export function usePluginContributions() {
   return useQuery({
+    queryFn: ({ signal }) => fetchMentionProviders(signal),
     queryKey: pluginContributionsQueryKey(),
-    queryFn: ({ signal }) => fetchPluginContributions(signal),
-    staleTime: 30_000,
+    staleTime: CONTRIBUTIONS_STALE_MS,
   });
-}
-interface PluginMentionSearchItem {
-  itemId: string;
-  title: string;
-  subtitle: string | null;
-  icon: string | null;
-}
-
-export interface PluginMentionSearchGroup {
-  pluginId: string;
-  providerId: string;
-  label: string;
-  items: PluginMentionSearchItem[];
-}
-
-function isMentionSearchItem(value: unknown): value is PluginMentionSearchItem {
-  if (typeof value !== "object" || value === null) return false;
-  const item = value as Record<string, unknown>;
-  return (
-    typeof item.itemId === "string" &&
-    typeof item.title === "string" &&
-    (item.subtitle === null || typeof item.subtitle === "string") &&
-    (item.icon === null || typeof item.icon === "string")
-  );
-}
-
-function isMentionSearchGroup(
-  value: unknown,
-): value is PluginMentionSearchGroup {
-  if (typeof value !== "object" || value === null) return false;
-  const group = value as Record<string, unknown>;
-  return (
-    typeof group.pluginId === "string" &&
-    typeof group.providerId === "string" &&
-    typeof group.label === "string" &&
-    Array.isArray(group.items) &&
-    group.items.every(isMentionSearchItem)
-  );
-}
-
-interface PluginMentionSearchArgs {
-  trigger: PluginMentionTrigger;
-  query: string;
-  projectId: string | null;
-  threadId: string | null;
-}
-
-async function fetchPluginMentionSearch(
-  args: PluginMentionSearchArgs,
-  signal: AbortSignal,
-): Promise<PluginMentionSearchGroup[]> {
-  const params = new URLSearchParams({
-    q: args.query,
-    trigger: args.trigger,
-  });
-  if (args.projectId !== null) params.set("projectId", args.projectId);
-  if (args.threadId !== null) params.set("threadId", args.threadId);
-  const response = await fetch(
-    `/api/v1/plugins/mentions/search?${params.toString()}`,
-    { signal },
-  );
-  if (!response.ok) return [];
-  const body = (await response.json()) as { groups?: unknown };
-  return Array.isArray(body.groups)
-    ? body.groups.filter(isMentionSearchGroup)
-    : [];
 }
 
 export function usePluginMentionSearch(
-  args: PluginMentionSearchArgs,
+  input: MentionSearchQueryInput,
   options: { enabled: boolean },
 ) {
-  return useQuery({
+  return useQuery<PluginMentionSearchGroup[]>({
+    enabled: options.enabled,
+    placeholderData: (previous, previousQuery) =>
+      previousQuery?.queryKey[1] === input.trigger ? previous : undefined,
+    queryFn: ({ signal }) => fetchMentionSearchGroups(input, signal),
     queryKey: [
       "plugin-mention-search",
-      args.trigger,
-      args.query,
-      args.projectId,
-      args.threadId,
+      input.trigger,
+      input.query,
+      input.projectId,
+      input.threadId,
     ],
-    queryFn: ({ signal }) => fetchPluginMentionSearch(args, signal),
-    enabled: options.enabled,
-    // Keep non-empty matches cached briefly, but don't pin empty results from a
-    // warming plugin or transient search failure for 15 seconds.
     staleTime: (query) =>
-      query.state.data?.some((group) => group.items.length > 0) ? 15_000 : 0,
-    placeholderData: (previous, previousQuery) =>
-      previousQuery?.queryKey[1] === args.trigger ? previous : undefined,
+      query.state.data?.some((group) => group.items.length > 0)
+        ? MATCHED_SEARCH_STALE_MS
+        : 0,
   });
 }

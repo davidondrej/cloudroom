@@ -1681,4 +1681,70 @@ describe("useThreadCreationOptions", () => {
     });
     expect(sdk.system.providerStates).not.toHaveBeenCalled();
   });
+
+  it("never falls back to or latches Cloudroom Agent while readiness is pending, unknown, or empty (#4)", async () => {
+    const visible = (id: string | null | undefined) => id ?? "";
+    expect(
+      selectPreferredReadyProvider({
+        providers: [
+          { providerId: "claude-code", status: "unknown" },
+          { providerId: "cloudroom-agent", status: "ready" },
+        ],
+        visibleProvider: visible,
+      }),
+    ).toBeUndefined();
+    expect(
+      selectPreferredReadyProvider({
+        providers: [{ providerId: "cloudroom-agent", status: "unauthenticated" }],
+        visibleProvider: visible,
+      }),
+    ).toBeUndefined();
+
+    vi.mocked(sdk.system.executionOptions).mockResolvedValue({
+      ...claudeExecutionOptionsResponse(),
+      providers: [
+        makeProviderInfo({ id: "claude-code", displayName: "Claude Code" }),
+        makeProviderInfo({ id: "cloudroom-agent", displayName: "Cloudroom Agent" }),
+      ],
+    });
+    let resolveStates: (value: SystemProviderStatesResponse) => void = () => {};
+    vi.mocked(sdk.system.providerStates).mockReturnValueOnce(
+      new Promise<SystemProviderStatesResponse>((resolve) => {
+        resolveStates = resolve;
+      }),
+    );
+
+    const { wrapper } = createQueryClientTestHarness();
+    const { result } = renderHook(
+      () =>
+        useThreadCreationOptions({
+          scope: "new-thread",
+          preferReadyProviderWhenUnset: true,
+        }),
+      { wrapper },
+    );
+
+    // While providerStates is still pending, stay on Claude (matching loaded models) instead of jumping to Cloudroom Agent.
+    await waitFor(() => {
+      expect(result.current.selectedProviderId).toBe("claude-code");
+    });
+    expect(result.current.executionInputSources.providerId).toBeUndefined();
+
+    // Once providerStates resolves with definite unauthenticated Claude, then fall back to Cloudroom Agent.
+    act(() => {
+      resolveStates({
+        providers: [
+          { ...readyProviderStates("claude-code").providers[0]!, status: "unauthenticated" },
+          { ...readyProviderStates("cloudroom-agent").providers[0]!, status: "ready" },
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      expect(result.current.selectedProviderId).toBe("cloudroom-agent");
+      expect(result.current.executionInputSources.providerId).toBe(
+        "client-preference",
+      );
+    });
+  });
 });

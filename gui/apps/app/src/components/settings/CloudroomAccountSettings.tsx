@@ -12,7 +12,7 @@ import { useClipboardCopy } from "@/lib/clipboard";
 import { useCloudroomAccount, useSignInLinkOpener } from "@/hooks/queries/cloudroom-queries";
 import { MacAccessMenuItems, useMacAccessLevel, MAC_ACCESS_TITLE } from "@/components/sidebar/MacAccessChip";
 import { FixPrompt } from "@/components/ui/fix-prompt";
-import { ConfirmDeleteDialog, ConfirmDeleteDialogContent } from "@/components/dialogs/ConfirmDeleteDialog";
+import { ConfirmDialog, ConfirmDialogContent } from "@cloudroom/shared-ui/confirm-dialog";
 import { cloudUnavailableFixPrompt, plainError, syncFixPrompt } from "@/lib/fix-prompts";
 import { AccountOverview, StatusPill } from "./AccountOverview";
 import { SelfHostedCoreForm } from "./SelfHostedCoreForm";
@@ -147,14 +147,14 @@ export function SignOutDialog({ open, onOpenChange }: { open: boolean; onOpenCha
   const logout = useMutation({ mutationFn: () => isPhoneRelay() && !viewingOtherMac() ? signOutPhone() : sdk.cloudroom.logout(), onSuccess: async () => { onOpenChange(false); window.dispatchEvent(new Event("cloudroom:signed-out")); await refresh(); } });
   const resetLogout = logout.reset;
   useEffect(() => { if (open) resetLogout(); }, [open, resetLogout]);
-  return <ConfirmDeleteDialog open={open} onOpenChange={onOpenChange}>
-    <ConfirmDeleteDialogContent
+  return <ConfirmDialog open={open} onOpenChange={onOpenChange}>
+    <ConfirmDialogContent
       title="Sign out of this app?"
-      description={<>Cloud agents keep running and local history stays. To switch accounts, sign out first. Existing cloud threads stay on their original account and VM.{logout.error instanceof Error && <span role="alert" className="mt-2 block text-destructive">{logout.error.message}</span>}</>}
+      description="Cloud agents keep running and local history stays. To switch accounts, sign out first. Existing cloud threads stay on their original account and VM."
+      error={logout.error instanceof Error ? logout.error.message : null}
       confirmLabel="Sign out"
       pending={logout.isPending}
       onConfirm={() => logout.mutate()}
-      onCancel={() => onOpenChange(false)}
     />
-  </ConfirmDeleteDialog>;
+  </ConfirmDialog>;
 }

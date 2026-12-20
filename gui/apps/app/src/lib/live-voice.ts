@@ -1,5 +1,6 @@
-// Live voice: streams the microphone from the phone straight to ElevenLabs, so the words show while the user talks.
+// Live voice: streams the microphone straight to ElevenLabs, so the words show while the user talks.
 // It sits on top of the recording. If any of its text may be missing, the recording is transcribed as before.
+// The website hands out the connections and charges Cloud Credits for them (web/lib/live-voice.ts).
 import { isPhoneRelay } from "@/cloud/phone-relay";
 import { fetchWithAppSurface } from "./app-surface";
 import { withLocalStorage } from "./browser-storage";
@@ -26,8 +27,10 @@ const QUIET_MS = 600;
 const LAST_WORDS_LIMIT_MS = 3_000;
 /** ElevenLabs settles text about every 36 s. Keeping more would only cost mobile data after a lost connection. */
 const MAX_UNSETTLED_CHUNKS = 60_000 / CHUNK_MS;
-/** "1" on a phone whose account has live voice, so nobody else's ever opens a second audio path. */
+/** "1" where the account has live voice, so nobody else's app ever opens a second audio path. */
 const ACCESS_KEY = "cloudroom.live-voice";
+/** No live voice for this account, or no credits left. Voice works without it, so ask again later. */
+const OFF_MS = 10 * 60_000;
 
 // Runs on the audio thread, so a busy page never drops a word.
 const PCM_WORKLET = `registerProcessor("pcm", class extends AudioWorkletProcessor {
@@ -44,8 +47,7 @@ const PCM_WORKLET = `registerProcessor("pcm", class extends AudioWorkletProcesso
   }
 });`;
 
-// The website said this account has no live voice. Don't ask again until the app reloads.
-let isOff = false;
+let offUntil = 0;
 
 /** Call it as the mic starts to open, so everything is ready for the first word. Null where live voice is off. */
 export function startLiveVoice(
@@ -53,7 +55,7 @@ export function startLiveVoice(
   textBefore: string | undefined,
   onText: (text: LiveText) => void,
 ): StopLiveVoice | null {
-  if (isOff || !isPhoneRelay()) return null;
+  if (Date.now() < offUntil) return null;
 
   let audio: AudioContext | undefined;
   let source: MediaStreamAudioSourceNode | undefined;
@@ -63,8 +65,13 @@ export function startLiveVoice(
   /** Words can go missing where two connections meet. Good enough to look at, not to send. */
   let hasDropped = false;
   let reconnects = 0;
+  let retry: ReturnType<typeof setTimeout> | undefined;
   let unanswered = 0;
   let heardMs = 0;
+  let sentMs = 0;
+  let paidMs = 0;
+  /** An error only the app sees. The website knows which ones need an alert. */
+  let problem: string | undefined;
   /** Audio with no settled text yet. A new connection gets it again. */
   let unsettled: Int16Array[] = [];
   let settled = "";
@@ -72,6 +79,32 @@ export function startLiveVoice(
   /** Helps the model continue the sentence. Only a connection's first chunk may carry it. */
   let previousText: string | undefined;
   let onSettled: (() => void) | undefined;
+
+  /** Pays for the talking since the last call, and gets a token for the next connection unless this was the last one. */
+  const callWebsite = async (done: boolean) => {
+    // Sent audio can count twice after a lost connection, so never pay for more than was heard.
+    const ms = Math.min(heardMs, sentMs) - paidMs;
+    paidMs += ms;
+    try {
+      const response = await fetchWithAppSurface(
+        isPhoneRelay()
+          ? "/__cloud/voice-token"
+          : "/api/v1/cloudroom/voice-token",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ seconds: ms / 1_000, done, problem }),
+          keepalive: done,
+        },
+      );
+      if (!response.ok) throw new Error("No live voice token");
+      problem = undefined;
+      return ((await response.json()) as { token: string | null }).token;
+    } catch (error) {
+      paidMs -= ms;
+      throw error;
+    }
+  };
 
   const hangUp = () => {
     isReady = false;
@@ -81,24 +114,26 @@ export function startLiveVoice(
   };
   const close = () => {
     isClosed = true;
+    clearTimeout(retry);
     hangUp();
     source?.disconnect();
     void audio?.close().catch(() => {});
+    if (problem || Math.min(heardMs, sentMs) > paidMs)
+      void callWebsite(true).catch(() => {});
   };
   const reconnect = () => {
     hasDropped ||= isReady;
     hangUp();
     if (isClosed) return;
     if (reconnects === MAX_RECONNECTS) return close();
-    setTimeout(
-      () => {
-        if (!isClosed) void connect().catch(reconnect);
-      },
+    retry = setTimeout(
+      () => void connect().catch(reconnect),
       1_000 * 2 ** reconnects++,
     );
   };
 
   const send = (chunk: Int16Array, commit = false) => {
+    sentMs += (chunk.length / SAMPLE_RATE) * 1_000;
     socket?.send(
       JSON.stringify({
         message_type: "input_audio_chunk",
@@ -114,14 +149,12 @@ export function startLiveVoice(
   };
 
   const connect = async () => {
-    const response = await fetchWithAppSurface("/__cloud/voice-token", {
-      method: "POST",
-    });
-    if (!response.ok) throw new Error("No live voice token");
-    const { token } = (await response.json()) as { token: string | null };
-    isOff = token === null;
-    withLocalStorage((s) => s.setItem(ACCESS_KEY, isOff ? "" : "1"), undefined);
-    if (isOff) close();
+    const token = await callWebsite(false);
+    withLocalStorage((s) => s.setItem(ACCESS_KEY, token ? "1" : ""), undefined);
+    if (token === null) {
+      offUntil = Date.now() + OFF_MS;
+      close();
+    }
     await microphone; // ElevenLabs hangs up after 15 s without audio.
     if (isClosed) return;
     socket = new WebSocket(SOCKET_URL + token);
@@ -149,7 +182,7 @@ export function startLiveVoice(
         unsettled = [];
         onText({ settled, changing });
         onSettled?.();
-      }
+      } else problem = type;
     };
   };
 

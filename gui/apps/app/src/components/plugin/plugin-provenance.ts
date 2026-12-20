@@ -1,25 +1,40 @@
 import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
 
-const USER_FILTER_ID = "user";
+const LOCAL_USER_PUBLISHER_ID = "user";
+const PUBLISHER_ID_PREFIX = "publisher:";
 
 export function pluginPublisherFilterId(plugin: PluginListItem): string {
-  return plugin.publisherLabel === null
-    ? USER_FILTER_ID
-    : `publisher:${plugin.publisherLabel}`;
+  const publisher = plugin.publisherLabel;
+  return publisher === null
+    ? LOCAL_USER_PUBLISHER_ID
+    : `${PUBLISHER_ID_PREFIX}${publisher}`;
 }
 
 export function pluginPublisherFilterOptions(
   plugins: readonly PluginListItem[],
 ): { id: string; label: string }[] {
-  const publishers = new Set<string>();
-  let hasUserPlugin = false;
-  for (const plugin of plugins) {
-    if (plugin.publisherLabel === null) hasUserPlugin = true;
-    else publishers.add(plugin.publisherLabel);
+  const publisherLabels = new Set<string>();
+  let includesUserManaged = false;
+
+  for (const item of plugins) {
+    if (item.publisherLabel === null) {
+      includesUserManaged = true;
+    } else {
+      publisherLabels.add(item.publisherLabel);
+    }
   }
-  const options = [...publishers]
-    .sort((left, right) => left.localeCompare(right))
-    .map((label) => ({ id: `publisher:${label}`, label }));
-  if (hasUserPlugin) options.push({ id: USER_FILTER_ID, label: "User" });
-  return options;
+
+  const sortedLabels = Array.from(publisherLabels).sort((a, b) =>
+    a.localeCompare(b),
+  );
+  const result = sortedLabels.map((label) => ({
+    id: `${PUBLISHER_ID_PREFIX}${label}`,
+    label,
+  }));
+
+  if (includesUserManaged) {
+    result.push({ id: LOCAL_USER_PUBLISHER_ID, label: "User" });
+  }
+
+  return result;
 }

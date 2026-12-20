@@ -10,6 +10,9 @@ import { dirname, join, relative, sep } from "node:path";
 
 const SKIP = new Set(["node_modules", "coverage"]);
 const NEXT_CONFIGS = ["next.config.js", "next.config.mjs", "next.config.ts", "next.config.cjs"];
+const ASTRO_CONFIGS = ["astro.config.mjs", "astro.config.ts", "astro.config.js"];
+/** Tools that build a static site. Others may build a server, like Express, Nuxt or Remix. */
+const STATIC_TOOLS = ["react-scripts", "astro", "gatsby", "@docusaurus/core", "@11ty/eleventy", "vitepress", "@angular/core", "@sveltejs/adapter-static"];
 const VITE_CONFIGS = ["vite.config.ts", "vite.config.js", "vite.config.mts", "vite.config.mjs"];
 const LOCKFILES = { "pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn", "bun.lock": "bun", "bun.lockb": "bun", "package-lock.json": "npm" };
 /** Where builds put a site. On the user's computer, only a build already there goes online. */
@@ -113,10 +116,10 @@ function builtFolder(app, since) {
   return ["dist", "build", "out"].map((name) => join(app, name)).find((dir) => existsSync(join(dir, "index.html"))) ?? null;
 }
 
-/** A Local thread's site as its last build left it: the closest index.html in a build folder, unless something it may be
+/** A site as its last build left it: the closest index.html in a build folder. It is `fresh` unless something it may be
  *  built from changed after it. Those are the files of its repository (a monorepo's packages and root configs too),
  *  or of the app alone outside one. Times only hint: a deleted source file goes unseen. */
-function freshBuild(root, app) {
+function lastBuild(root, app) {
   let level = BUILD_FOLDERS.map((name) => join(app, name)).filter((dir) => lstatSync(dir, { throwIfNoEntry: false })?.isDirectory());
   let page = null;
   for (let depth = 0; level.length > 0 && depth < 4 && !page; depth++, level = level.flatMap(folders)) {
@@ -133,7 +136,7 @@ function freshBuild(root, app) {
   }
   // Looking inside the home folder's own folders makes macOS ask for access to them.
   if (sources === real(homedir())) sources = app;
-  if (sources === real(homedir())) return null;
+  if (sources === real(homedir())) return { dir: page.dir, fresh: false };
   // Hidden files count, like `.env` and `.postcssrc`: a build reads them. Build output, dependencies, logs, caches and
   // hidden folders don't: Git, editors, agents and tools write those all the time. Nor does a folder this account can't
   // read (a container's data).
@@ -142,8 +145,12 @@ function freshBuild(root, app) {
     if (entry.isDirectory()) return !SKIP.has(entry.name) && !entry.name.startsWith(".") && !BUILD_FOLDERS.includes(entry.name) && newer(join(dir, entry.name));
     return entry.isFile() && !NOT_SOURCES.test(entry.name) && (lstatSync(join(dir, entry.name), { throwIfNoEntry: false })?.mtimeMs ?? 0) > page.at;
   });
-  return newer(sources) ? null : page.dir;
+  return { dir: page.dir, fresh: !newer(sources) };
 }
+
+/** Whether a build that never ran would make a static site: the project has a page, or a tool that makes one. */
+const looksStatic = (app, tools) => ["index.html", "src/index.html"].some((page) => existsSync(join(app, page)))
+  || (STATIC_TOOLS.some((name) => tools[name]) && !/\boutput\s*:\s*["'`]server["'`]/.test(configText(app, ASTRO_CONFIGS)));
 
 const callsLocalServer = (dir) => entries(dir).some((entry) => {
   const path = join(dir, entry.name);
@@ -156,13 +163,17 @@ async function build() {
   let dir = app;
   if (built) {
     // Known before a build that can take minutes: only an exported Next.js app is static files.
-    const next = configText(app, NEXT_CONFIGS);
-    if ((next || packageJson(app).dependencies?.next) && !/\boutput\s*:\s*["'`]export["'`]/.test(next)) await fail("needs_server");
+    const { dependencies, devDependencies } = packageJson(app), tools = { ...dependencies, ...devDependencies };
+    const next = configText(app, NEXT_CONFIGS), exported = /\boutput\s*:\s*["'`]export["'`]/.test(next);
+    if ((next || tools.next) && !exported) await fail("needs_server");
     if (INPUT.build) {
       const since = Date.now() - 2000;
       await runBuild(root, app);
       dir = builtFolder(app, since) ?? await fail("needs_server");
-    } else dir = freshBuild(root, app) ?? await fail("needs_build", { folder: app });
+    } else {
+      const last = lastBuild(root, app);
+      dir = last?.fresh ? last.dir : await fail(last || exported || looksStatic(app, tools) ? "needs_build" : "needs_server", { folder: app });
+    }
   }
   await answer({ ok: true, root, folder: relative(root, dir).replaceAll("\\", "/") || ".", built, local: /\bproxy\s*:/.test(configText(app, VITE_CONFIGS)) || callsLocalServer(dir) });
 }

@@ -71,7 +71,7 @@ function RegistrySkillActions({
       className={cn(
         "min-w-0 px-2.5",
         featured &&
-          "border-ring bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground",
+          "border-primary bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground",
       )}
       onAction={onAdd}
     />
@@ -182,7 +182,7 @@ function FeaturedSkillCard({
   onSelect: (skill: RegistrySkill) => void;
 }) {
   return (
-    <div className="group relative flex min-h-[132px] flex-col justify-between rounded-lg border border-primary/40 bg-[radial-gradient(90%_70%_at_0%_0%,color-mix(in_oklab,var(--primary)_11%,transparent),transparent_65%)] bg-card p-3 text-left transition-[border-color,box-shadow] duration-150 hover:border-primary/65 hover:shadow-sm">
+    <div className="group relative flex min-h-[132px] flex-col justify-between rounded-lg border border-border bg-[radial-gradient(90%_70%_at_0%_0%,color-mix(in_oklab,var(--primary)_11%,transparent),transparent_65%)] bg-card p-3 text-left transition-[border-color,box-shadow] duration-150 hover:border-primary/65 hover:shadow-sm">
       <button
         type="button"
         aria-label={`View details for ${skill.name}`}
@@ -190,7 +190,7 @@ function FeaturedSkillCard({
         className="absolute inset-0 cursor-pointer rounded-[inherit] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       />
       <div className="relative flex items-center justify-between gap-2">
-        <span className="pointer-events-none flex size-7 shrink-0 items-center justify-center rounded-md border border-primary/40 bg-primary/10 text-primary">
+        <span className="pointer-events-none flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-primary/10 text-primary">
           <Icon name={icon} className="size-3.5" aria-hidden />
         </span>
         <span data-row-action className="relative shrink-0">
@@ -214,7 +214,7 @@ function FeaturedSkillCard({
         ) : null}
       </div>
       <div className="pointer-events-none relative mt-2 flex items-center">
-        <span className="rounded-full border border-primary/25 bg-primary/10 px-2 py-0.5 text-[10.5px] font-medium text-primary-text">
+        <span className="rounded-full border border-border bg-primary/10 px-2 py-0.5 text-[10.5px] font-medium text-primary-text">
           {category}
         </span>
       </div>

@@ -1,31 +1,31 @@
-import { useAtomValue } from "jotai";
-import { useQuery } from "@tanstack/react-query";
 import { useCallback } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useAtomValue } from "jotai";
 import { PERSONAL_PROJECT_ID, type ThreadListEntry } from "@cloudroom/domain";
 import type { SidebarBootstrapResponse } from "@cloudroom/server-contract";
-import { pendingArchiveIdsAtom } from "@/hooks/cache-owners/thread-archive-cache";
 import {
   listSidebarMentionableThreads,
   listSidebarNavigationThreads,
   mapSidebarNavigationThreads,
 } from "@/hooks/cache-owners/query-cache";
-import { apiClient } from "@/lib/api-server";
-import { request, requestOptions } from "@/lib/api";
+import { pendingArchiveIdsAtom } from "@/hooks/cache-owners/thread-archive-cache";
 import {
   useEnvironmentListRealtimeSubscription,
   useHostListRealtimeSubscription,
   useProjectListRealtimeSubscription,
   useThreadListRealtimeSubscription,
 } from "@/hooks/useRealtimeSubscription";
-import type { QueryOptions } from "./query-helpers";
-import { sidebarNavigationQueryKey } from "./query-keys";
-import { REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY } from "./query-policies";
+import { request, requestOptions } from "@/lib/api";
+import { apiClient } from "@/lib/api-server";
 import {
   readCachedSidebarBootstrap,
   writeCachedSidebarBootstrap,
 } from "@/lib/sidebar-bootstrap-cache";
+import type { QueryOptions } from "./query-helpers";
+import { sidebarNavigationQueryKey } from "./query-keys";
+import { REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY } from "./query-policies";
 
-function fetchSidebarNavigation(
+function loadSidebarBootstrap(
   signal?: AbortSignal,
 ): Promise<SidebarBootstrapResponse> {
   return request<SidebarBootstrapResponse>(
@@ -34,33 +34,34 @@ function fetchSidebarNavigation(
 }
 
 export function useSidebarNavigation(options?: QueryOptions) {
-  const hidden = useAtomValue(pendingArchiveIdsAtom);
-  const visibleNavigation = useCallback(
-    (data: SidebarBootstrapResponse) =>
-      hidden.size
-        ? mapSidebarNavigationThreads(data, (rows) =>
-            rows.filter((row) => !hidden.has(row.id)),
-          )
-        : data,
-    [hidden],
+  const pendingArchiveIds = useAtomValue(pendingArchiveIdsAtom);
+  const filterPendingArchives = useCallback(
+    (snapshot: SidebarBootstrapResponse) => {
+      if (pendingArchiveIds.size === 0) return snapshot;
+      return mapSidebarNavigationThreads(snapshot, (entries) =>
+        entries.filter((entry) => !pendingArchiveIds.has(entry.id)),
+      );
+    },
+    [pendingArchiveIds],
   );
-  const enabled = options?.enabled ?? true;
-  useEnvironmentListRealtimeSubscription({ enabled });
-  useHostListRealtimeSubscription({ enabled });
-  useProjectListRealtimeSubscription({ enabled });
-  useThreadListRealtimeSubscription({ enabled });
+
+  const isEnabled = options?.enabled ?? true;
+  useEnvironmentListRealtimeSubscription({ enabled: isEnabled });
+  useHostListRealtimeSubscription({ enabled: isEnabled });
+  useProjectListRealtimeSubscription({ enabled: isEnabled });
+  useThreadListRealtimeSubscription({ enabled: isEnabled });
 
   return useQuery<SidebarBootstrapResponse>({
-    queryKey: sidebarNavigationQueryKey(),
-    queryFn: async ({ signal }) => {
-      const response = await fetchSidebarNavigation(signal);
-      writeCachedSidebarBootstrap(response);
-      return response;
-    },
-    enabled,
-    select: visibleNavigation,
     ...REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY,
+    enabled: isEnabled,
     placeholderData: () => readCachedSidebarBootstrap() ?? undefined,
+    queryFn: async ({ signal }) => {
+      const payload = await loadSidebarBootstrap(signal);
+      writeCachedSidebarBootstrap(payload);
+      return payload;
+    },
+    queryKey: sidebarNavigationQueryKey(),
+    select: filterPendingArchives,
   });
 }
 
@@ -68,59 +69,51 @@ export function useProjectDisplayName(
   projectId: string | undefined,
 ): string | undefined {
   const { data } = useQuery<SidebarBootstrapResponse>({
-    queryKey: sidebarNavigationQueryKey(),
-    queryFn: ({ signal }) => fetchSidebarNavigation(signal),
     ...REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY,
     enabled: Boolean(projectId),
+    queryFn: ({ signal }) => loadSidebarBootstrap(signal),
+    queryKey: sidebarNavigationQueryKey(),
   });
-  if (!data || !projectId) {
-    return undefined;
-  }
-  if (projectId === PERSONAL_PROJECT_ID) {
-    return data.personalProject.name;
-  }
-  return data.projects.find((project) => project.id === projectId)?.name;
+  if (!data || !projectId) return undefined;
+  if (projectId === PERSONAL_PROJECT_ID) return data.personalProject.name;
+  return data.projects.find((entry) => entry.id === projectId)?.name;
 }
 
 export function useSidebarProjects(): SidebarBootstrapResponse["projects"] {
   const { data } = useQuery<SidebarBootstrapResponse>({
-    queryKey: sidebarNavigationQueryKey(),
-    queryFn: ({ signal }) => fetchSidebarNavigation(signal),
     ...REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY,
     enabled: false,
+    queryFn: ({ signal }) => loadSidebarBootstrap(signal),
+    queryKey: sidebarNavigationQueryKey(),
   });
   return data?.projects ?? [];
-}
-
-interface SidebarNavigationThreadSelection<T> {
-  data: T | undefined;
-  isBootstrapPending: boolean;
 }
 
 export function useSidebarNavigationThreadSelection<T>(
   select: (threads: ThreadListEntry[]) => T,
   options?: { includeMentionableHidden?: boolean },
-): SidebarNavigationThreadSelection<T> {
-  const includeMentionableHidden = options?.includeMentionableHidden ?? false;
-  const selectFromNavigation = useCallback(
-    (navigation: SidebarBootstrapResponse) =>
-      select(
-        includeMentionableHidden
-          ? listSidebarMentionableThreads(navigation)
-          : listSidebarNavigationThreads(navigation),
-      ),
-    [includeMentionableHidden, select],
+): { data: T | undefined; isBootstrapPending: boolean } {
+  const includeHidden = options?.includeMentionableHidden ?? false;
+  const projectThreads = useCallback(
+    (snapshot: SidebarBootstrapResponse) => {
+      const source = includeHidden
+        ? listSidebarMentionableThreads(snapshot)
+        : listSidebarNavigationThreads(snapshot);
+      return select(source);
+    },
+    [includeHidden, select],
   );
-  const result = useQuery<SidebarBootstrapResponse, Error, T>({
-    queryKey: sidebarNavigationQueryKey(),
-    queryFn: ({ signal }) => fetchSidebarNavigation(signal),
+
+  const query = useQuery<SidebarBootstrapResponse, Error, T>({
     ...REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY,
     enabled: false,
-    select: selectFromNavigation,
+    queryFn: ({ signal }) => loadSidebarBootstrap(signal),
+    queryKey: sidebarNavigationQueryKey(),
+    select: projectThreads,
   });
-  const data = result.data;
+
   return {
-    data,
-    isBootstrapPending: data === undefined && result.isFetching,
+    data: query.data,
+    isBootstrapPending: query.data === undefined && query.isFetching,
   };
 }

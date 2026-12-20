@@ -40,9 +40,9 @@ import {
   type ThreadDeleteDialogTarget,
 } from "@/components/dialogs/ThreadDeleteDialog";
 import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "@/components/dialogs/ConfirmDeleteDialog";
+  ConfirmDialog,
+  ConfirmDialogContent,
+} from "@cloudroom/shared-ui/confirm-dialog";
 import { useThreadArchive } from "./useThreadArchive";
 import { destroyPersistedBrowserViewsForThread } from "@/components/right-panel/tabs/browser-visibility";
 import { getThreadReadToggleAction } from "@cloudroom/client-core";
@@ -509,15 +509,13 @@ export function ThreadActionsProvider({
         onOpenChange={deleteDialog.onOpenChange}
         onDelete={confirmDelete}
       />
-      <ConfirmDeleteDialog
-        compact
+      <ConfirmDialog
         open={Boolean(confirmation)}
         onOpenChange={(open) => {
           if (!open) closeConfirmation();
         }}
       >
-        <ConfirmDeleteDialogContent
-          compact
+        <ConfirmDialogContent
           hint={archiveHint}
           title="Archive running thread?"
           description={
@@ -529,11 +527,9 @@ export function ThreadActionsProvider({
             </>
           }
           confirmLabel="Archive"
-          pending={false}
           onConfirm={confirmArchive}
-          onCancel={closeConfirmation}
         />
-      </ConfirmDeleteDialog>
+      </ConfirmDialog>
     </ThreadActionsContext.Provider>
   );
 }

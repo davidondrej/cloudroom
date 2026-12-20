@@ -652,6 +652,14 @@ impl Local {
         match record.kind.as_str() {
             "receipt" => {
                 let receipt = serde_json::from_value::<Receipt>(record.data.clone())?;
+                if receipt.command == "prompt" {
+                    session.pending_notices.remove(&receipt.request_id);
+                } else if receipt.command == "steer"
+                    && receipt.state == "completed"
+                    && let Some(request) = receipt.request_id.strip_suffix("_steer")
+                {
+                    session.pending_notices.remove(request);
+                }
                 // Only its first record sets the parent, so a later copy cannot undo a detach.
                 if receipt.command == "start" && !session.receipts.contains_key(&receipt.request_id)
                 {
@@ -1105,6 +1113,12 @@ impl Local {
                 }
             }
             "child_state" => {
+                if let Some(notice) = record.data["notice"].as_str() {
+                    let at = record
+                        .timestamp_ms
+                        .unwrap_or_else(crate::observability::now_ms);
+                    session.pending_notices.insert(notice.to_owned(), at);
+                }
                 if let (Some(child), Some(state)) =
                     (record.data["child"].as_str(), record.data["state"].as_str())
                 {

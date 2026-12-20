@@ -8,6 +8,8 @@ pub mod computer_use;
 #[cfg(unix)]
 pub mod config;
 #[cfg(unix)]
+pub mod connectors;
+#[cfg(unix)]
 pub mod decide;
 pub mod fs;
 pub mod git;
@@ -75,6 +77,7 @@ pub const FEATURES: &[&str] = &[
     "queue_edit",
     "queue_cancel",
     "queue_reorder",
+    "hard_queue",
     "resume_keep_paused",
     "steer",
     "steer_interrupt",

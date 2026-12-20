@@ -15,7 +15,7 @@ import { cloudGitThreadId } from "@cloudroom/domain";
 import { cloudGitResponse } from "./git.js";
 import { cloudroom, importedThreadIds, isCloudThread } from "./commands.js";
 import { hostedSiteSchema, openHostedBrowserTab } from "./hosting-tab.js";
-import { publishSchema, publishState, startPublish } from "./publish-site.js";
+import { publishable, publishSchema, publishState, startPublish } from "./publish-site.js";
 import { savePathSchema, saveState, startSave } from "./save-file.js";
 import { cloudroomAccount } from "./account.js";
 import { packPlugin } from "./plugin-publish.js";
@@ -59,6 +59,7 @@ import {
 } from "../threads/thread-teleport.js";
 import { emitPluginThreadUnarchived } from "../plugins/plugin-thread-events.js";
 import { assertValidParentThread } from "../threads/thread-parent.js";
+import { invalidateConnectorNamesCache } from "../threads/thread-connectors.js";
 import { queueChildThreadStuckNotice, queueChildThreadTurnNotificationBestEffort } from "../threads/child-thread-notifications.js";
 import { acceptThreadSendRequest } from "../threads/thread-send-request.js";
 import { reportBug } from "./bug-reports.js";
@@ -187,6 +188,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
   // The built-in browser's Publish button (docs/scopes/hosting-offering.md#publish-button).
   app.get("/api/v1/cloudroom/threads/:id/publish", context => context.json(publishState(deps, context.req.param("id"))));
+  app.get("/api/v1/cloudroom/threads/:id/publishable", async context => context.json(await publishable(deps, context.req.param("id"), z.array(publishSchema.shape.url).min(1).max(5).parse(context.req.queries("url")))));
   app.post("/api/v1/cloudroom/threads/:id/publish", async context => {
     const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
     if (problem) return context.json({ message: "Use the local Cloudroom app or CLI." }, problem.status);
@@ -498,6 +500,15 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     deps.telemetry.recordFeatureUsage(parsed.data.execution, parsed.data.counts);
     return context.json({ ok: true });
   });
+  app.post("/api/v1/cloudroom/voice-token", async (context) => {
+    const parsed = z.object({ seconds: z.number().min(0), done: z.boolean(), problem: z.string().max(64).optional() }).safeParse(await context.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiError(400, "invalid_request", "Invalid live voice request.");
+    // No live words is no error for the user: the recording is transcribed as before.
+    return context.json(await cloudroom(deps).sandboxes.voiceToken(parsed.data).catch((error: unknown) => {
+      if (error instanceof CloudroomError) throw new ApiError(502, "voice_token_unavailable", error.message);
+      throw error;
+    }));
+  });
   app.post("/api/v1/cloudroom/bug-reports", async (context) => {
     const parsed = z.object({ message: z.string().trim().min(1).max(4000), threadId: z.string().min(1).max(200).optional() }).strict().safeParse(await context.req.json().catch(() => null));
     if (!parsed.success) throw new ApiError(400, "invalid_request", "Feedback must be 1 to 4,000 characters. Send a longer report as several messages.");
@@ -670,6 +681,23 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_org", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>);
+  });
+
+  // Connectors (docs/scopes/connectors.md): cloud-native MCP auth & tool gateway. Tokens never leave the website.
+  app.post("/api/v1/cloudroom/account/connectors", async (context) => {
+    const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
+    if (problem) return context.json({ message: "Use the local Cloudroom app or CLI." }, problem.status);
+    const body = z.object({ action: z.string().min(1).max(40) }).passthrough().parse(await context.req.json());
+    const timeoutMs = body.action === "call" ? 55_000 : 30_000;
+    const reply = await cloudroom(deps).sandboxes.connectors(body, timeoutMs, context.req.raw.signal).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      const mapped = status === 401 || status === 403 || status === 404 || status === 409 || status === 502 ? status : status ? 400 : 503;
+      throw new ApiError(mapped, "cloud_connectors", error instanceof Error ? error.message : String(error));
+    });
+    if (body.action === "add" || body.action === "remove" || body.action === "refresh" || body.action === "startOAuth" || body.action === "list") {
+      invalidateConnectorNamesCache();
+    }
+    return context.json(reply as Record<string, unknown>);
   });
   // Publishing a plugin for everyone (docs/scopes/plugins.md): the folder is packed here, and the website stores it as this account.
   app.post("/api/v1/cloudroom/account/plugins", async (context) => {

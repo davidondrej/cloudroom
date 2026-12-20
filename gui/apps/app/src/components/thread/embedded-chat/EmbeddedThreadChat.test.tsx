@@ -216,9 +216,13 @@ vi.mock("@/components/ui/app-toast", () => ({
   appToast: { error: vi.fn() },
 }));
 
+vi.mock("@/components/promptbox/banner/CloudClaudeStrip", () => ({
+  useLocalThreadAuthGate: () => ({ blockedReason: null, header: undefined }),
+}));
+
 vi.mock("@/hooks/useThreadCreationOptions", () => ({
   useThreadCreationOptions: () => ({
-    executionOptionsRouting: undefined,
+    executionOptionsRouting: {},
     selectedProviderId: mocks.threadProviderId,
     setProviderModelReasoning: mocks.setProviderModelReasoning,
     providerOptions: mocks.providerOptions,

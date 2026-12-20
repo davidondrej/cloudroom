@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   authorText,
   catalogPluginRows,
@@ -7,24 +6,8 @@ import {
   listedPluginSource,
   type InstalledPlugin,
 } from "@cloudroom/server-contract";
-import { Button } from "@cloudroom/shared-ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@cloudroom/shared-ui/dialog";
-import { Icon } from "@cloudroom/shared-ui/icon";
-import { Input } from "@cloudroom/shared-ui/input";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { appToast } from "@/components/ui/app-toast.js";
-import {
-  PluginPrint,
-  PluginPrintDialog,
-} from "@/components/plugin/PluginPrint";
-import { pluginToast } from "@/components/plugin/PluginNotificationDescription";
-import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
 import {
   applyInstalledPlugin,
   invalidatePluginCatalogSearch,
@@ -36,8 +19,10 @@ import {
   useCatalogInstallPlan,
   type PluginCatalogSearchEntry,
 } from "@/hooks/queries/plugin-catalog-queries";
+import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
+import { pluginToast } from "../PluginNotificationDescription";
+import { pluginPrint, Print, PrintDialog, PrintField } from "../PluginPrint";
 import { cardArt } from "./PluginsFeatured";
-import { FullTrustWarning } from "./plugin-ui";
 
 /** The catalog plugin to install. */
 export type AddPluginInitial = Pick<
@@ -62,41 +47,14 @@ interface AddPluginDialogProps {
   initial?: AddPluginInitial | null;
 }
 
-export function AddPluginDialog({
-  open,
-  onOpenChange,
-  onInstalled,
-  initial = null,
-}: AddPluginDialogProps) {
-  const content = open ? (
-    <AddPluginDialogContent
-      initial={initial}
-      onOpenChange={onOpenChange}
-      onInstalled={onInstalled}
-    />
-  ) : null;
-  return initial === null ? (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">{content}</DialogContent>
-    </Dialog>
-  ) : (
-    <PluginPrintDialog
-      open={open}
-      onOpenChange={onOpenChange}
-      testId="install-plugin-print"
-    >
-      {content}
-    </PluginPrintDialog>
-  );
-}
-
-function buildRequest(
-  initial: AddPluginInitial | null,
-  sourceText: string,
-):
+type InstallTarget =
   | { kind: "catalog"; entryId: string; marketplace: string }
-  | { kind: "direct"; source: string }
-  | null {
+  | { kind: "direct"; source: string };
+
+function resolveInstallTarget(
+  initial: AddPluginInitial | null,
+  rawSource: string,
+): InstallTarget | null {
   if (initial !== null) {
     return {
       kind: "catalog",
@@ -104,11 +62,13 @@ function buildRequest(
       marketplace: initial.marketplace,
     };
   }
-  const trimmed = sourceText.trim();
-  return trimmed.length === 0 ? null : { kind: "direct", source: trimmed };
+  const cleanSource = rawSource.trim();
+  return cleanSource.length > 0
+    ? { kind: "direct", source: cleanSource }
+    : null;
 }
 
-function AddPluginDialogContent({
+function AddPluginDialogBody({
   initial,
   onOpenChange,
   onInstalled,
@@ -118,41 +78,47 @@ function AddPluginDialogContent({
   onInstalled?: (plugin: InstalledPlugin) => void;
 }) {
   const queryClient = useQueryClient();
-  const [sourceText, setSourceText] = useState("");
-  const request = buildRequest(initial, sourceText);
+  const [sourceInput, setSourceInput] = useState("");
+  const target = resolveInstallTarget(initial, sourceInput);
+
   // Only bundled plugins are reviewed. Every listed one shows its author and exact source, and installs pinned to it.
-  const listed = initial !== null && !initial.source.startsWith("builtin:");
+  const isExternalListing =
+    initial !== null && !initial.source.startsWith("builtin:");
   const planQuery = useCatalogInstallPlan(
-    listed && initial !== null
+    isExternalListing && initial !== null
       ? { entryId: initial.entryId, marketplace: initial.marketplace }
       : null,
   );
-  const plan = planQuery.data;
+  const installPlan = planQuery.data;
 
-  const install = useMutation({
+  const installMutation = useMutation({
     meta: { showErrorToast: false },
-    mutationFn: (body: NonNullable<typeof request>) =>
-      body.kind === "catalog"
-        ? installCatalogPlugin(fetch, {
-            entryId: body.entryId,
-            marketplace: body.marketplace,
-            ...(plan?.kind === "marketplace" && !plan.official
-              ? { confirmedSource: plan.resolvedSource }
-              : {}),
-          })
-        : installPlugin(fetch, body.source),
-    onSuccess: (plugin) => {
-      applyInstalledPlugin({ queryClient, plugin });
+    mutationFn: (req: InstallTarget) => {
+      if (req.kind === "direct") {
+        return installPlugin(fetch, req.source);
+      }
+      const needsConfirmedSource =
+        installPlan?.kind === "marketplace" && !installPlan.official;
+      return installCatalogPlugin(fetch, {
+        entryId: req.entryId,
+        marketplace: req.marketplace,
+        ...(needsConfirmedSource
+          ? { confirmedSource: installPlan.resolvedSource }
+          : {}),
+      });
+    },
+    onSuccess: (installed) => {
+      applyInstalledPlugin({ queryClient, plugin: installed });
       invalidatePluginList({ queryClient });
       invalidatePluginCatalogSearch({ queryClient });
-      pluginToast.success("Plugin installed", plugin, "installed");
+      pluginToast.success("Plugin installed", installed, "installed");
       onOpenChange(false);
-      onInstalled?.(plugin);
+      onInstalled?.(installed);
     },
-    onError: (error) => {
-      const detail = pluginAdminErrorMessage(error);
+    onError: (failure) => {
+      const detail = pluginAdminErrorMessage(failure);
       // The listed source may have moved: show what it resolves to now, and let the person click Install again.
-      if (listed) void planQuery.refetch();
+      if (isExternalListing) void planQuery.refetch();
       if (initial === null) {
         appToast.error("Plugin installation failed", { description: detail });
         return;
@@ -166,17 +132,79 @@ function AddPluginDialogContent({
     },
   });
 
-  if (initial !== null) {
-    const listing = plan?.kind === "marketplace" ? plan : null;
-    const author =
-      initial.author?.name ?? (listed ? "an unknown author" : "Cloudroom");
-    const by = `by ${authorText(author, 40)}`;
-    const unresolved = planQuery.error
-      ? pluginAdminErrorMessage(planQuery.error)
-      : listing?.resolvedSource.unresolvedReason;
+  const installError =
+    installMutation.error === null
+      ? null
+      : pluginAdminErrorMessage(installMutation.error);
+  const buttons = {
+    action: installMutation.isPending ? "Installing plugin" : "Install plugin",
+    pending: installMutation.isPending ? "Installing…" : null,
+    decline: { label: "Cancel", onClick: () => onOpenChange(false) },
+  };
+  const startInstall = () => {
+    if (target !== null) installMutation.mutate(target);
+  };
+
+  if (initial === null) {
     return (
-      <PluginPrint
-        plugin={describedPlugin(
+      <Print
+        {...buttons}
+        source="GitHub, npm or a folder"
+        name="From a link"
+        what="Paste where the plugin lives."
+        facts={["Not reviewed.", "Full access to your computer."]}
+        icon="Link"
+        error={installError}
+        approve={{
+          label: "Install",
+          blocked: target === null,
+          onClick: startInstall,
+        }}
+      >
+        <PrintField
+          value={sourceInput}
+          autoFocus
+          disabled={installMutation.isPending}
+          placeholder="https://github.com/owner/room-plugin-name"
+          aria-label="Plugin source"
+          onChange={(event) => setSourceInput(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing)
+              startInstall();
+          }}
+        />
+      </Print>
+    );
+  }
+
+  const marketplacePlan =
+    installPlan?.kind === "marketplace" ? installPlan : null;
+  const authorLabel =
+    initial.author?.name ??
+    (isExternalListing ? "an unknown author" : "Cloudroom");
+  const byline = `by ${authorText(authorLabel, 40)}`;
+  const subtitle =
+    marketplacePlan !== null
+      ? listedPluginSource(marketplacePlan)
+      : isExternalListing && planQuery.isFetching
+        ? `${byline} · checking the version…`
+        : byline;
+
+  const unresolvedReason = planQuery.error
+    ? pluginAdminErrorMessage(planQuery.error)
+    : marketplacePlan?.resolvedSource.unresolvedReason;
+
+  const detailRows = isExternalListing
+    ? marketplacePlan === null
+      ? [{ label: "source", value: initial.source }]
+      : catalogPluginRows(marketplacePlan)
+    : catalogPluginRows({ kind: "bundled", ...initial });
+
+  return (
+    <Print
+      {...buttons}
+      {...pluginPrint(
+        describedPlugin(
           {
             name: initial.displayName,
             description: initial.description,
@@ -184,112 +212,49 @@ function AddPluginDialogContent({
             // Only a one-color icon can be printed.
             iconUrl: initial.iconTinted ? initial.iconUrl : null,
           },
-          listing !== null
-            ? listedPluginSource(listing)
-            : listed && planQuery.isFetching
-              ? `${by} · checking the version…`
-              : by,
-          listed ? false : null,
-        )}
-        // Another marketplace can use the ID of one of our plugins, but not its drawing.
-        art={listed ? null : cardArt(initial.pluginId)}
-        verb="Install"
-        pendingVerb="Installing"
-        pending={install.isPending}
-        blocked={listed && (planQuery.isFetching || plan === undefined)}
-        declineLabel="Cancel"
-        error={
-          install.error !== null
-            ? pluginAdminErrorMessage(install.error)
-            : unresolved === undefined
-              ? null
-              : `Could not find the version to install: ${unresolved}`
-        }
-        details={
-          listed
-            ? listing === null
-              ? [{ label: "source", value: initial.source }]
-              : catalogPluginRows(listing)
-            : catalogPluginRows({ kind: "bundled", ...initial })
-        }
-        onApprove={() => {
-          if (request !== null) install.mutate(request);
-        }}
-        onDecline={() => onOpenChange(false)}
-      />
-    );
-  }
+          subtitle,
+          isExternalListing ? false : null,
+        ),
+      )}
+      // Another marketplace can use the ID of one of our plugins, but not its drawing.
+      art={isExternalListing ? null : cardArt(initial.pluginId)}
+      error={
+        installError ??
+        (unresolvedReason === undefined
+          ? null
+          : `Could not find the version to install: ${unresolvedReason}`)
+      }
+      details={detailRows}
+      approve={{
+        label: "Install",
+        blocked:
+          isExternalListing &&
+          (planQuery.isFetching || installPlan === undefined),
+        onClick: startInstall,
+      }}
+    />
+  );
+}
 
+export function AddPluginDialog({
+  open,
+  onOpenChange,
+  onInstalled,
+  initial = null,
+}: AddPluginDialogProps) {
   return (
-    <>
-      <DialogHeader>
-        <DialogTitle>Add plugin</DialogTitle>
-        <DialogDescription>
-          Install from npm, a Git repository, or a local path.
-        </DialogDescription>
-      </DialogHeader>
-      <div className="space-y-3">
-        <div>
-          <Input
-            value={sourceText}
-            autoFocus
-            placeholder="https://github.com/owner/room-plugin-name"
-            aria-label="Plugin source"
-            className="h-8 font-mono text-xs"
-            onChange={(event) => setSourceText(event.target.value)}
-          />
-          <p className="mt-1.5 text-2xs text-subtle-foreground">
-            GitHub repository URL · npm:package[@version] · ./local/path
-          </p>
-        </div>
-
-        {install.isError ? (
-          <p
-            role="alert"
-            className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-xs text-warning-text"
-          >
-            {pluginAdminErrorMessage(install.error)}
-          </p>
-        ) : null}
-
-        {install.isPending ? (
-          <div
-            className="h-0.5 overflow-hidden rounded-full bg-border"
-            role="progressbar"
-            aria-label="Installing plugin"
-          >
-            <div className="h-full w-1/3 animate-indeterminate-progress rounded-full bg-muted-foreground" />
-          </div>
-        ) : (
-          <FullTrustWarning />
-        )}
-      </div>
-      <DialogFooter>
-        <Button
-          type="button"
-          variant="outline"
-          onClick={() => onOpenChange(false)}
-        >
-          Cancel
-        </Button>
-        <Button
-          type="button"
-          disabled={request === null || install.isPending}
-          aria-busy={install.isPending}
-          onClick={() => {
-            if (request !== null) install.mutate(request);
-          }}
-        >
-          {install.isPending ? (
-            <>
-              <Icon name="Spinner" className="animate-spin" />
-              Installing plugin…
-            </>
-          ) : (
-            "Install plugin"
-          )}
-        </Button>
-      </DialogFooter>
-    </>
+    <PrintDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      testId="install-plugin-print"
+    >
+      {open ? (
+        <AddPluginDialogBody
+          initial={initial}
+          onOpenChange={onOpenChange}
+          onInstalled={onInstalled}
+        />
+      ) : null}
+    </PrintDialog>
   );
 }

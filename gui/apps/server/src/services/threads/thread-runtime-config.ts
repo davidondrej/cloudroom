@@ -33,6 +33,7 @@ import { discoverPluginSkillIds } from "../skills/injected-skills.js";
 import { resolveWorkspaceProjectSkills } from "../skills/workspace-skills.js";
 import { resolveSharedSkills } from "../skills/shared-skills.js";
 import { UPDATE_ENVIRONMENT_DIRECTORY_TOOL } from "./thread-environment-directory.js";
+import { buildConnectorToolContributions, resolveConnectedConnectorNames } from "./thread-connectors.js";
 import {
   DATA_DIR_AGENT_INSTRUCTIONS_RELATIVE_PATH,
   WORKSPACE_AGENT_INSTRUCTIONS_RELATIVE_PATH,
@@ -111,6 +112,7 @@ interface DynamicToolContribution {
 
 function resolveDynamicTools(
   pluginTools: ReturnType<typeof listPluginAgentTools>,
+  connectedConnectors: string[],
 ): DynamicToolContribution[] {
   return [
     {
@@ -118,6 +120,7 @@ function resolveDynamicTools(
       instructions: UPDATE_ENVIRONMENT_DIRECTORY_INSTRUCTIONS,
       pluginId: null,
     },
+    ...buildConnectorToolContributions(connectedConnectors),
     ...pluginTools.map((contribution) => ({
       tool: contribution.tool,
       instructions: contribution.instructions,
@@ -292,6 +295,7 @@ async function readThreadRuntimeCommandConfig(
     deps.config.dataDir,
   );
   const questionsEnabled = getAppSettings(deps.db).agentQuestionsEnabled;
+  const connectedConnectors = await resolveConnectedConnectorNames(deps);
   const dynamicToolContributions = resolveDynamicTools(
     questionsEnabled
       ? conditionalConfiguration.tools
@@ -299,6 +303,7 @@ async function readThreadRuntimeCommandConfig(
           (contribution) =>
             contribution.tool.name !== ASK_USER_QUESTION_TOOL_NAME,
         ),
+    connectedConnectors,
   );
   const dynamicTools = dynamicToolContributions.map(
     (contribution) => contribution.tool,

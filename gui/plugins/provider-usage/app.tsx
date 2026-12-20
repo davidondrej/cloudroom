@@ -331,7 +331,7 @@ function PlanUsage({ plan }: { plan: PlanSummary }) {
           target="_blank"
           rel="noreferrer"
           onClick={() => { lastPlanAt = 0; }}
-          className="ml-auto shrink-0 border border-primary/60 px-1.5 leading-5 text-primary-text no-underline hover:bg-primary/10"
+          className="ml-auto shrink-0 border border-border px-1.5 leading-5 text-primary-text no-underline hover:bg-primary/10"
         >
           + buy more
         </UrlLink>}

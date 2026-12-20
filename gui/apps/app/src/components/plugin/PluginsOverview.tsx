@@ -2,6 +2,10 @@ import { useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
+  SOFT_CONTROL_CLASS,
+  WHITE_BUTTON_CLASS,
+} from "@cloudroom/shared-ui/chrome-style-tokens";
+import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
@@ -253,6 +257,8 @@ export function PluginsOverview({
     });
   };
 
+  // The Plugins page's toolbar is soft gray with a white button, never lime (David, 2026-12-20). Settings keeps its look.
+  const soft = mode === "browse";
   const createActions = (
     <>
       <TooltipProvider delayDuration={250}>
@@ -260,9 +266,14 @@ export function PluginsOverview({
           <TooltipTrigger asChild>
             <Button
               type="button"
-              variant="outline"
+              variant={soft ? "ghost" : "outline"}
               size="icon"
-              className="size-8 shrink-0 rounded-md border border-input bg-background p-0 text-muted-foreground"
+              className={cn(
+                "size-8 shrink-0 p-0 text-muted-foreground",
+                soft
+                  ? [SOFT_CONTROL_CLASS, "hover:bg-foreground/17"]
+                  : "rounded-md border border-input bg-background",
+              )}
               aria-label="Install from source"
               onClick={() => setAddDialog({ open: true, initial: null })}
             >
@@ -275,7 +286,10 @@ export function PluginsOverview({
       <Button
         type="button"
         size="sm"
-        className="transition-[color,background-color,border-color,scale] hover:duration-150 motion-safe:hover:scale-105"
+        className={cn(
+          "transition-[color,background-color,border-color,scale] hover:duration-150 motion-safe:hover:scale-105",
+          soft && [WHITE_BUTTON_CLASS, "rounded-lg"],
+        )}
         onClick={startCreatePlugin}
       >
         <Icon name="MessageCirclePlus" className="size-4" aria-hidden />

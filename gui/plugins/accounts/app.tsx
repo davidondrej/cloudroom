@@ -22,13 +22,9 @@ import {
 } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@cloudroom/shared-ui/dialog";
+  ConfirmDialog,
+  ConfirmDialogContent,
+} from "@cloudroom/shared-ui/confirm-dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -357,14 +353,17 @@ function AccountRow({
           </div>
         ) : null}
         {/* A dead login shows even at a limit: the limit only hides usage-read errors. One click opens the sign-in page. */}
-        {children ? null : account.signedOut && onSignInAgain ? (
+        {children ? null : (account.signedOut || account.otherAccount) &&
+          onSignInAgain ? (
           // Clicks here never pick the row: a greyed-out button lets clicks through to it.
           <div
             className="mt-1.5 flex w-fit items-center gap-2"
             onClick={(event) => event.stopPropagation()}
           >
             <span className="text-xs text-warning-text" title={account.error ?? undefined}>
-              Signed out
+              {account.otherAccount
+                ? "This login belongs to another account."
+                : "Signed out"}
             </span>
             <Button
               variant="outline"
@@ -1250,55 +1249,40 @@ function AccountsSection({
         <div className="rounded-xl border border-dashed border-foreground/15 px-3.5">{signIn}</div>
       ) : null}
       {error ? <p className="text-xs text-destructive-text">{error}</p> : null}
-      <Dialog
+      <ConfirmDialog
         open={confirming !== null}
         onOpenChange={(open) => {
           if (!open && !signingOut) setConfirming(null);
         }}
       >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Remove {confirming?.name}?</DialogTitle>
-            <DialogDescription>
-              {confirming?.last
+        {confirming === null ? null : (
+          <ConfirmDialogContent
+            title={`Remove ${confirming.name}?`}
+            description={
+              confirming.last
                 ? `It's your last ${name} account, so this signs ${name} out on this ${computer.name}, including in Terminal, and removes its Cloud login. Sign in again anytime.`
-                : confirming?.alone
+                : confirming.alone
                   ? `Signs ${name} out on this ${computer.name}, including in Terminal. Cloud keeps its own ${name} login. Sign in again anytime.`
                   : `Signs ${name} out on this ${computer.name}, including in Terminal. Your other accounts stay${
-                      confirming?.inUse ? ", and the next one takes over" : ""
-                    }. Sign in again anytime.`}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={signingOut}
-              onClick={() => setConfirming(null)}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={signingOut}
-              onClick={() => {
-                setSigningOut(true);
-                void run(() =>
-                  confirming?.last
-                    ? sdk.cloudroom.disconnectAgent(provider)
-                    : rpc.call("accounts.remove", { provider, id: LOCAL }),
-                ).then(() => {
-                  setSigningOut(false);
-                  setConfirming(null);
-                });
-              }}
-            >
-              {signingOut ? "Removing…" : "Remove"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+                      confirming.inUse ? ", and the next one takes over" : ""
+                    }. Sign in again anytime.`
+            }
+            confirmLabel={signingOut ? "Removing…" : "Remove"}
+            pending={signingOut}
+            onConfirm={() => {
+              setSigningOut(true);
+              void run(() =>
+                confirming.last
+                  ? sdk.cloudroom.disconnectAgent(provider)
+                  : rpc.call("accounts.remove", { provider, id: LOCAL }),
+              ).then(() => {
+                setSigningOut(false);
+                setConfirming(null);
+              });
+            }}
+          />
+        )}
+      </ConfirmDialog>
     </section>
   );
 }

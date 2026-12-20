@@ -15,7 +15,7 @@ import { isLastInputKeyboard } from "@cloudroom/shared-ui/overlay-trigger";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import { ActionMenuItem } from "@/components/ui/action-menu-items";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { useRunning, useThreadSite } from "@/hooks/useThreadSite";
+import { HOSTING_PRICE, useRunning, useThreadSite } from "@/hooks/useThreadSite";
 import { useAppNavigationHost } from "@/lib/app-navigation-host";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
@@ -107,7 +107,7 @@ function SiteRow({ site: { online, ready, hasFolder, run, doing, error }, copied
   const busy = doing !== undefined, publish = () => run("publish");
   if (!online) {
     return (
-      <Row icon="Globe" title="The site" line={`${ready ? "Put it online" : "Needs a build"}. 500 credits a month`} error={error}>
+      <Row icon="Globe" title="The site" line={ready ? HOSTING_PRICE : `Needs a build. ${HOSTING_PRICE}`} error={error}>
         <RowButton white busy={busy} onClick={publish}>{ready ? (doing === "publish" ? "Publishing…" : "Publish") : doing === "publish" ? "Asking…" : "Ask agent"}</RowButton>
       </Row>
     );

@@ -642,6 +642,209 @@ impl Local {
     }
 }
 
+fn skip_after_restart(parent: Option<&Session>, child: &Session, r: &Receipt) -> bool {
+    if !matches!(r.state.as_str(), "unknown" | "unknown_after_restart") {
+        return false;
+    }
+    let steer = notice_ids(&child.session_id, &r.request_id).0;
+    let went_on = parent.and_then(|p| {
+        p.receipts
+            .values()
+            .filter(|r| r.state == "completed")
+            .filter_map(|r| r.input["ended"].as_u64())
+            .max()
+    });
+    !parent.is_some_and(|p| p.receipts.contains_key(&steer))
+        && (r.input["restart"] != true || r.input["ended"].as_u64() < went_on)
+}
+
+fn family<'a>(local: &'a Local, id: &'a str) -> impl Iterator<Item = &'a Session> {
+    local
+        .sessions
+        .values()
+        .filter(move |s| s.session_id == id || (!s.archived && under(local, id, s)))
+}
+
+// A report or a new remote child from any session in this subtree invalidates an
+// in-flight website check. Journal sequence numbers increase across all sessions.
+fn family_version(local: &Local, id: &str) -> u64 {
+    family(local, id)
+        .map(|s| s.last_sequence)
+        .max()
+        .unwrap_or_default()
+}
+
+/// How long a report whose status landed may take to reach the queue. A report that failed
+/// and was never retried (say, superseded by a newer turn) then stops holding a Hard Queue.
+const NOTICE_MS: u64 = 10 * 60_000;
+
+/// A finished shared child still counts until its notice reaches the parent. The notice may
+/// itself start a turn or more children, so the queue checks again when that turn ends.
+pub(super) fn shared_work(local: &Local, id: &str) -> bool {
+    let now = crate::observability::now_ms();
+    family(local, id).any(|child| {
+        if child
+            .pending_notices
+            .values()
+            .any(|at| now.saturating_sub(*at) < NOTICE_MS)
+            || child
+                .child_starts
+                .values()
+                .any(|start| !start.done && start.error.is_none())
+        {
+            return true;
+        }
+        if child.session_id == id {
+            return false;
+        }
+        if child.busy() || child.compacting || child.interrupt_pending() {
+            return true;
+        }
+        let Some(parent) = child
+            .parent_session
+            .as_ref()
+            .and_then(|p| local.sessions.get(p))
+        else {
+            return false;
+        };
+        notifies(child)
+            && (steering(parent, child)
+                || untold(child, |r| notified(parent, child, r))
+                    .iter()
+                    .any(|(r, _)| !skip_after_restart(Some(parent), child, r)))
+    })
+}
+
+impl Manager {
+    /// Only an idle thread with a held prompt watches for child changes. The website knows
+    /// about grandchildren and turns started from another device. A missing answer never
+    /// releases the prompt. A report normally wakes us before the fallback check.
+    pub(super) fn wait_for_children(self: &Arc<Self>, local: &mut Local, id: &str) {
+        let session = local.sessions.get_mut(id).unwrap();
+        if session.checking_children {
+            return;
+        }
+        session.checking_children = true;
+        let mut changed = local.changed.subscribe();
+        let manager = self.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            let interval = Duration::from_secs(60);
+            let mut due = Instant::now() + interval;
+            let mut checked = None;
+            loop {
+                let (version, remote, waiting) = {
+                    let mut local = manager.local.lock().unwrap();
+                    changed.borrow_and_update();
+                    let Some(s) = local.sessions.get_mut(&id) else {
+                        return;
+                    };
+                    if manager.is_stopping()
+                        || s.archived
+                        || !s.ready
+                        || s.state != SessionState::Idle
+                        || s.queue_paused
+                        || s.storage_paused
+                        || s.close_request.is_some()
+                        || !s.queue.first().is_some_and(|r| s.hard_queued(r))
+                    {
+                        s.checking_children = false;
+                        return;
+                    }
+                    let remote = manager.history.api.is_some()
+                        && (s.parent_session.is_none()
+                            || family(&local, &id).any(|c| !c.started.is_empty()));
+                    let waiting = family(&local, &id).any(|c| {
+                        c.child_states.iter().any(|(child, state)| {
+                            matches!(state.as_str(), "starting" | "running")
+                                && c.parent_thread() != Some(child.as_str())
+                        })
+                    });
+                    let version = family_version(&local, &id);
+                    let blocked = shared_work(&local, &id);
+                    let recent = Instant::now() < due && (waiting || checked == Some(version));
+                    (version, remote, blocked || recent || (waiting && !remote))
+                };
+                if !waiting {
+                    let children = match manager.history.api.as_ref().filter(|_| remote) {
+                        Some(api) => api.get("children", &[("archived", "0")]).await.ok(),
+                        None => Some(json!({"children":[]})),
+                    };
+                    let mut local = manager.local.lock().unwrap();
+                    let Some(s) = local.sessions.get(&id) else {
+                        return;
+                    };
+                    if family_version(&local, &id) != version || shared_work(&local, &id) {
+                        continue;
+                    }
+                    if let Some(rows) = children.as_ref().and_then(|v| v["children"].as_array())
+                        && !remote_work(&local, s, rows)
+                    {
+                        let request = s.queue[0].clone();
+                        local.sessions.get_mut(&id).unwrap().checking_children = false;
+                        manager.advance_queue(&mut local, &id, false, Some(&request));
+                        return;
+                    }
+                    checked = Some(version);
+                    due = Instant::now() + interval;
+                }
+                // A remote child can finish silently (repeat reply, archive or move), and a report
+                // that never arrives stops counting after `NOTICE_MS`: check again at least each minute.
+                let wake = if due > Instant::now() {
+                    due
+                } else {
+                    Instant::now() + interval
+                };
+                if matches!(
+                    tokio::time::timeout_at(wake.into(), changed.changed()).await,
+                    Ok(Err(_))
+                ) {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// The website lists descendants in parent-first order. A session sharing the sandbox
+/// owns the trees it or its shared descendants started.
+fn remote_work(local: &Local, s: &Session, rows: &[Value]) -> bool {
+    let mut mine = std::collections::BTreeSet::new();
+    if s.parent_session.is_some() {
+        for member in family(local, &s.session_id) {
+            mine.extend(member.started.iter().cloned());
+        }
+    }
+    for row in rows {
+        let Some(id) = row["id"].as_str() else {
+            continue;
+        };
+        if s.parent_session.is_some() && !mine.contains(id) {
+            if !row["parent"].as_str().is_some_and(|p| mine.contains(p)) {
+                continue;
+            }
+            mine.insert(id.to_owned());
+        }
+        match row["state"].as_str() {
+            Some("asleep" | "failed" | "archived" | "deleted") => continue,
+            Some("new") if row["issue"].is_string() => continue,
+            Some("awake") if matches!(row["turn_state"].as_str(), Some("idle" | "error")) => {
+                continue;
+            }
+            Some("awake")
+                if row["turn_state"].is_null()
+                    && s.child_states.get(id).is_some_and(|state| {
+                        matches!(state.as_str(), "replied" | "stopped" | "error" | "archived")
+                    }) =>
+            {
+                continue;
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Whether a thread whose parent is `parent` is under `ancestor`.
 fn below<'a>(local: &'a Local, ancestor: &str, mut parent: Option<&'a str>) -> bool {
     // Bounded, in case saved history ever holds a parent loop.
@@ -1474,24 +1677,10 @@ impl Manager {
         for child in local.sessions.values() {
             if notifies(child) {
                 let parent = (child.parent_session.as_ref()).and_then(|p| local.sessions.get(p));
-                let went_on = parent.and_then(|p| {
-                    (p.receipts.values())
-                        .filter(|r| r.state == "completed")
-                        .filter_map(|r| r.input["ended"].as_u64())
-                        .max()
-                });
                 let cut = child
                     .receipts
                     .values()
-                    .filter(|r| matches!(r.state.as_str(), "unknown" | "unknown_after_restart"))
-                    .filter(|r| {
-                        r.input["restart"] != true
-                            || went_on.is_some_and(|at| r.input["ended"].as_u64() < Some(at))
-                    })
-                    .filter(|r| {
-                        let steer = notice_ids(&child.session_id, &r.request_id).0;
-                        !parent.is_some_and(|p| p.receipts.contains_key(&steer))
-                    })
+                    .filter(|r| skip_after_restart(parent, child, r))
                     .map(|r| r.request_id.clone())
                     .collect();
                 self.watch_child(local, child.session_id.clone(), cut);
@@ -2473,6 +2662,68 @@ mod tests {
         // `thread tell` checks again when its message is accepted (command_from): after a resume, refused.
         assert_eq!(may_tell(&local, "after_crash", "lost_kid"), None);
         assert_eq!(may_tell(&local, "lost", "lost_kid"), Some(true));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Hard Queue: a held prompt waits for a child's report still on its way and for remote children the website
+    /// lists as working, and only those.
+    #[test]
+    fn hard_queue_waits_for_pending_reports_and_working_remote_children() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-hard-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
+        local.append("top", "receipt", start, None).unwrap();
+        assert!(!shared_work(&local, "top"));
+        // A child's status landed before its report entered the queue.
+        let noted = json!({"child":"thr_kid","state":"replied","notice":"n1"});
+        local.append("top", "child_state", noted, None).unwrap();
+        assert!(shared_work(&local, "top"));
+        let report = json!({"request_id":"n1","command":"prompt","state":"accepted","input":{"text":"done"}});
+        local.append("top", "receipt", report, None).unwrap();
+        assert!(!shared_work(&local, "top"));
+        // A report steered into a running turn counts once its steer completes.
+        let noted = json!({"child":"thr_kid","state":"replied","notice":"n2"});
+        local.append("top", "child_state", noted, None).unwrap();
+        let steer =
+            json!({"request_id":"n2_steer","command":"steer","state":"accepted","input":{}});
+        local.append("top", "receipt", steer, None).unwrap();
+        assert!(shared_work(&local, "top"));
+        local
+            .finish_receipt("top", "n2_steer", "completed")
+            .unwrap();
+        assert!(!shared_work(&local, "top"));
+        // A report that never arrives stops holding the queue.
+        let stale = crate::observability::now_ms() - NOTICE_MS;
+        let top = local.sessions.get_mut("top").unwrap();
+        top.pending_notices.insert("lost".into(), stale);
+        assert!(!shared_work(&local, "top"));
+        let top = local.sessions.get_mut("top").unwrap();
+        top.pending_notices.insert("late".into(), stale + 60_000);
+        assert!(shared_work(&local, "top"));
+        local
+            .sessions
+            .get_mut("top")
+            .unwrap()
+            .pending_notices
+            .clear();
+
+        let top = local.sessions["top"].clone();
+        let row = |state: &str, turn: Value| json!({"id":"thr_a","state":state,"turn_state":turn});
+        assert!(remote_work(&local, &top, &[row("awake", json!("working"))]));
+        assert!(remote_work(&local, &top, &[row("new", Value::Null)]));
+        for idle in [
+            row("awake", json!("idle")),
+            row("awake", json!("error")),
+            row("asleep", Value::Null),
+            row("archived", Value::Null),
+            json!({"id":"thr_a","state":"new","issue":"no credits"}),
+        ] {
+            assert!(
+                !remote_work(&local, &top, std::slice::from_ref(&idle)),
+                "{idle}"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -367,7 +367,7 @@ export async function retireKey(db: D1Database, credential: string): Promise<str
 }
 
 /** Retires every Mac key on the account (#1920). Each Mac registers again once its desktop app is signed in again.
- *  Remote hosts and the VPS keep theirs: the Mac or the website gave those out, not a desktop sign-in. */
+ *  Mac-owned remote hosts keep theirs; password reset disconnects any BYO VPS separately via `/api/vps/revoke` (#4677). */
 export function retireAccountMacs(db: D1Database, userId: string): Promise<string[]> {
   return retire(db, "user_id = ? AND owner_server_id IS NULL AND kind IS NULL", userId);
 }

@@ -345,7 +345,7 @@ describe("builtin plugin reconciliation", () => {
       ["organization", "UserRound"],
       ["shared-projects", "UserRoundPlus"],
       ["sites", "Globe"],
-      ["swarm", "GridView"],
+      ["swarm", "Bot"],
       ["time-in-cloudroom", "Clock"],
       ["wallpaper", "Image"],
       ["workflows", "Workflow"],

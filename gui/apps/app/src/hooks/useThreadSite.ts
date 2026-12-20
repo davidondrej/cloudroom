@@ -7,6 +7,11 @@ import { showMutationErrorToast } from "@/lib/mutation-errors";
 import { inNativeApp } from "@/lib/native-app";
 import { sdk } from "@/lib/sdk";
 
+/** What a site costs (ADR 20261219-222305). */
+export const HOSTING_PRICE = "1 credit a day, plus 1 per 20 visits";
+/** What the agent is asked when a site needs a build first. `live`: where it is online, which keeps who can open it. */
+export const askToPublish = (name: string, { live, open }: { live?: string; open?: boolean }) =>
+  `${live ? `Update the live site ${live}` : `Put this site online for ${open ? "anyone with the link" : "only me"}`}: build it if it needs a build, then run \`room-cli deploy <folder> --name ${name}${open ? " --public" : ""}\`.${live ? "" : " Then give me the link."}`;
 const SITES = ["cloudroom-hosted-sites"];
 /** The account's sites, from the website. */
 export const hostedSitesQuery = { queryKey: SITES, queryFn: async () => (await sdk.cloudroom.hosting({ action: "list" }) as { sites: HostedSite[] }).sites };
@@ -60,9 +65,7 @@ export function useThreadSite(threadId: string, { open, isOpen, close, copy }: {
     // Never the name of another site of theirs, which publishing would replace. The last one is this project's alone.
     const name = live?.slug ?? names.find((free) => !findOnline([free], mine)) ?? names.at(-1) ?? "";
     if (!ready) {
-      await sdk.threads.send({ threadId, mode: "auto", input: [{ type: "text", mentions: [], text: live
-        ? `Update the live site ${live.url}: build it if it needs a build, then run \`room-cli deploy <folder> --name ${name}\`.`
-        : `Put this site online for anyone with the link: build it if it needs a build, then run \`room-cli deploy <folder> --name ${name} --public\`. Then give me the link.` }] });
+      await sdk.threads.send({ threadId, mode: "auto", input: [{ type: "text", mentions: [], text: askToPublish(name, live ? { live: live.url } : { open: true }) }] });
       return "asked";
     }
     const site = await sdk.cloudroom.publishThreadSite(threadId, { name, update: Boolean(live) });

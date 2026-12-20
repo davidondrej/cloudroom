@@ -32,7 +32,7 @@ room-cli thread move --self --project PROJECT
 room-cli thread teleport --self [--to local]
 room-cli thread stop --self
 room-cli thread compact --self|CHILD_ID [--then TEXT|--no-then]
-room-cli thread spawn --provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero|omp|a0lite [--model MODEL] [--reasoning-level LEVEL] [--service-tier default|fast] [--title TITLE] [--project ID_OR_NAME] [--pin] [--shared-sandbox|--top-level] --prompt TEXT|--prompt-file PATH
+room-cli thread spawn --provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero|omp|a0lite [--model MODEL] [--reasoning-level LEVEL] [--service-tier default|fast] [--title TITLE] [--project ID_OR_NAME] [--pin] [--shared-sandbox|--top-level] [--secrets KEY,.env|none [--allow-mac]] --prompt TEXT|--prompt-file PATH
 room-cli thread fork [--provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero|omp|a0lite] [--model MODEL] [--reasoning-level LEVEL] [--title TITLE] --prompt TEXT|--prompt-file PATH
 room-cli thread list [--include-archived]
 room-cli thread search WORDS [--include-archived]
@@ -45,7 +45,8 @@ room-cli thread queue delete THREAD_ID|--self MESSAGE_ID
 room-cli thread queue clear THREAD_ID|--self
 room-cli thread stop THREAD_ID
 room-cli thread archive CHILD_ID...
-Flags go in any order.";
+Flags go in any order.
+--secrets gives a new thread only those API keys and .env files, for one that reads untrusted text: DEEPAPI_API_KEY for web research, or none. It then can't use the user's computer, unless you add --allow-mac.";
 const ABOUT: &str = "Shows, renames, pins, archives, moves, teleports, compacts or changes the effort of this cloud thread, or starts, checks, pins, compacts, stops and archives its child threads. `teleport --self` moves this thread to your computer once your turn ends (scoped loops or lower Mac access ask for one click to approve). `compact` waits for a running turn to end, then sends the --then message (by default, keep going). --top-level starts a top-level thread instead of a child, only when the user asks for one. `search`, `output`, `log`, `tell`, `stop` and `queue list|delete|clear` also reach the user's other threads, Local and Cloud, when Settings > Cloud > Thread access allows it. `tell` to a child you stopped starts it again; one the user stopped waits for the user. `tell` prints a request_id: to send the same message again after an unclear answer, rerun the exact command with --request-id ID, and it is delivered once.";
 /// `room-cli thread` commands only the app on the user's computer has.
 const LOCAL_ONLY: [&str; 24] = [
@@ -219,6 +220,9 @@ pub struct SpawnBody {
     #[serde(default)]
     project: Option<String>,
     service_tier: Option<String>,
+    /// The only API keys and `.env` files the new thread gets of this one's, as a loop's (ADR 20261219-172157).
+    secrets: Option<String>,
+    allow_mac: Option<bool>,
 }
 
 /// `thread fork`: a Cloud fork of the calling thread, made by the app.
@@ -653,6 +657,11 @@ async fn spawn(
             "A --shared-sandbox child runs in this thread's project. Omit --shared-sandbox or --project.",
         ));
     }
+    if input.secrets.is_some() || input.allow_mac.is_some() {
+        return Err(bad(
+            "A --shared-sandbox child has everything in this sandbox. Omit --shared-sandbox, or --secrets and --allow-mac.",
+        ));
+    }
     let spawn = super::Spawn {
         harness,
         model: input.model,
@@ -686,7 +695,7 @@ async fn launch(
             "Run room-cli thread spawn --top-level from a Cloudroom cloud thread",
         ));
     };
-    let mut body = json!({"request_id":key,"session":session,"prompt":input.prompt,"title":input.title,"harness":input.provider,"model":input.model,"reasoning":input.reasoning,"service_tier":input.service_tier});
+    let mut body = json!({"request_id":key,"session":session,"prompt":input.prompt,"title":input.title,"harness":input.provider,"model":input.model,"reasoning":input.reasoning,"service_tier":input.service_tier,"secrets":input.secrets,"allow_mac":input.allow_mac});
     if input.pin {
         body["pin"] = json!(true);
     }
@@ -777,7 +786,7 @@ async fn own_child(
         {
             reasoning = Some("none".into());
         }
-        let mut body = json!({"request_id":key,"session":parent,"prompt":input.prompt,"title":title,"harness":input.provider,"model":input.model,"reasoning":reasoning,"service_tier":input.service_tier});
+        let mut body = json!({"request_id":key,"session":parent,"prompt":input.prompt,"title":title,"harness":input.provider,"model":input.model,"reasoning":reasoning,"service_tier":input.service_tier,"secrets":input.secrets,"allow_mac":input.allow_mac});
         if input.pin {
             body["pin"] = json!(true);
         }
@@ -2298,7 +2307,7 @@ fn flag<'a>(words: &[&'a str], name: &str) -> Option<&'a str> {
 
 /// Flags `room-cli thread spawn` takes with a value. `--base-branch` (a Local habit: children copy this thread's
 /// code, see [`base_note`]) is accepted and ignored with a note.
-const SPAWN_VALUES: [&str; 12] = [
+const SPAWN_VALUES: [&str; 13] = [
     "--provider",
     "--model",
     "--reasoning-level",
@@ -2311,6 +2320,7 @@ const SPAWN_VALUES: [&str; 12] = [
     "--host",
     "--project",
     "--base-branch",
+    "--secrets",
 ];
 
 /// Flags `room-cli thread fork` takes with a value.
@@ -2393,7 +2403,13 @@ async fn spawn_cli(words: &[&str]) -> io::Result<i32> {
     if let Some(word) = unknown_word(
         words,
         &SPAWN_VALUES,
-        &["--shared-sandbox", "--parent-self", "--top-level", "--pin"],
+        &[
+            "--shared-sandbox",
+            "--parent-self",
+            "--top-level",
+            "--pin",
+            "--allow-mac",
+        ],
     ) {
         eprintln!(
             "Unknown option {word}. Cloud threads take only the options in `room-cli thread --help`."
@@ -2464,10 +2480,14 @@ async fn spawn_cli(words: &[&str]) -> io::Result<i32> {
         ("--service-tier", "service_tier"),
         ("--title", "title"),
         ("--request-id", "request_id"),
+        ("--secrets", "secrets"),
     ] {
         if let Some(value) = flag(words, name) {
             body[key] = json!(value);
         }
+    }
+    if words.contains(&"--allow-mac") {
+        body["allow_mac"] = json!(true);
     }
     if let Some(project) = project {
         body["project"] = json!(project);
@@ -3624,6 +3644,7 @@ mod tests {
     }
 
     // A child an unattended loop's agent spawns takes the loop's mark to the website; a person's thread's doesn't (#5005).
+    // Fewer keys asked for a child go there too (#3489).
     #[tokio::test]
     async fn an_unattended_loops_child_start_is_marked() {
         use super::{SpawnBody, own_child};
@@ -3634,6 +3655,8 @@ mod tests {
         let child = |Json(body): Json<serde_json::Value>| async move {
             let id = if body["unattended"] == true {
                 "thr_left"
+            } else if body["secrets"] == "A,.env" && body["allow_mac"] == true {
+                "thr_few"
             } else {
                 "thr_kid"
             };
@@ -3652,9 +3675,14 @@ mod tests {
             m.note(parent, "receipt", start).unwrap();
         }
         m.watch_child_starts(&m.local.lock().unwrap());
-        for (parent, child) in [("cr_auto_l", "thr_left"), ("cr_person", "thr_kid")] {
-            let input: SpawnBody = serde_json::from_value(json!({"prompt":"go"})).unwrap();
-            let started = own_child(&m, parent, "r".into(), None, input).await;
+        let few = json!({"prompt":"go","secrets":"A,.env","allow_mac":true});
+        for (parent, child, input) in [
+            ("cr_auto_l", "thr_left", json!({"prompt":"go"})),
+            ("cr_person", "thr_kid", json!({"prompt":"go"})),
+            ("cr_person", "thr_few", few),
+        ] {
+            let input: SpawnBody = serde_json::from_value(input).unwrap();
+            let started = own_child(&m, parent, child.into(), None, input).await;
             assert_eq!(started.unwrap().0["id"], child, "{parent}");
         }
         let _ = std::fs::remove_dir_all(&dir);

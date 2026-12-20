@@ -1,5 +1,5 @@
-import type { SystemProvidersQuery } from "@cloudroom/server-contract";
 import type { ExperimentalProviderModelPickerRouting } from "@cloudroom/plugin-sdk";
+import type { SystemProvidersQuery } from "@cloudroom/server-contract";
 
 export interface ResolvedPluginExecutionRouting {
   key: string;
@@ -9,17 +9,21 @@ export interface ResolvedPluginExecutionRouting {
 export function resolvePluginExecutionRouting(
   routing: ExperimentalProviderModelPickerRouting | undefined,
 ): ResolvedPluginExecutionRouting {
-  if (routing?.kind === "host") {
-    return {
-      key: `host:${routing.hostId}`,
-      query: { hostId: routing.hostId },
-    };
+  switch (routing?.kind) {
+    case "host":
+      return {
+        key: `host:${routing.hostId}`,
+        query: { hostId: routing.hostId },
+      };
+    case "environment":
+      return {
+        key: `environment:${routing.environmentId}`,
+        query: { environmentId: routing.environmentId },
+      };
+    default:
+      return {
+        key: "primary",
+        query: {},
+      };
   }
-  if (routing?.kind === "environment") {
-    return {
-      key: `environment:${routing.environmentId}`,
-      query: { environmentId: routing.environmentId },
-    };
-  }
-  return { key: "primary", query: {} };
 }

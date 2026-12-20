@@ -12,6 +12,14 @@ import {
 import type { PluginRowSignal } from "./plugin-status";
 import { isReadablePluginVersion, UPDATE_ICON_STYLE } from "./plugin-ui";
 
+const TONE_COLOR_CLASSES: Record<"error" | "warning" | "muted", string> = {
+  error: "text-destructive hover:text-destructive",
+  warning: "text-warning-text hover:text-warning-text",
+  muted: "text-muted-foreground hover:text-muted-foreground",
+};
+
+const NOOP = (): void => {};
+
 export function PluginSignalLogo({
   children,
   signal,
@@ -29,7 +37,7 @@ export function PluginSignalLogo({
           <PluginRowSignalView
             signal={signal}
             statusPresentation="badge"
-            onUpdateClick={() => {}}
+            onUpdateClick={NOOP}
             onStatusClick={onStatusClick}
           />
         </span>
@@ -49,38 +57,15 @@ export function PluginRowSignalView({
   onStatusClick: () => void;
   statusPresentation?: "standalone" | "badge";
 }) {
-  if (signal.kind === "update") {
-    const readableVersion = isReadablePluginVersion(signal.version)
-      ? signal.version
-      : null;
-    const updateDescription =
-      readableVersion === null
-        ? "Update available"
-        : `Update to ${readableVersion}`;
-    return (
-      <TooltipProvider delayDuration={250}>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="size-7 shrink-0 rounded-full"
-              style={UPDATE_ICON_STYLE}
-              aria-label={updateDescription}
-              onClick={onUpdateClick}
-            >
-              <Icon name={UPDATE_ACTION_ICON} className="size-4" aria-hidden />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>{updateDescription}</TooltipContent>
-        </Tooltip>
-      </TooltipProvider>
-    );
-  }
-
-  const statusDescription =
-    signal.detail === null ? signal.label : `${signal.label}: ${signal.detail}`;
+  const isUpdate = signal.kind === "update";
+  const isBadge = !isUpdate && statusPresentation === "badge";
+  const accessibleText = isUpdate
+    ? isReadablePluginVersion(signal.version)
+      ? `Update to ${signal.version}`
+      : "Update available"
+    : signal.detail !== null
+      ? `${signal.label}: ${signal.detail}`
+      : signal.label;
 
   return (
     <TooltipProvider delayDuration={250}>
@@ -90,28 +75,29 @@ export function PluginRowSignalView({
             type="button"
             variant="ghost"
             size="icon"
-            className={cn(
-              "shrink-0 rounded-full",
-              statusPresentation === "badge"
-                ? "size-4 bg-card ring-2 ring-card hover:bg-card"
-                : "size-7",
-              signal.tone === "error"
-                ? "text-destructive hover:text-destructive"
-                : signal.tone === "warning"
-                  ? "text-warning-text hover:text-warning-text"
-                  : "text-muted-foreground hover:text-muted-foreground",
-            )}
-            aria-label={statusDescription}
-            onClick={onStatusClick}
+            className={
+              isUpdate
+                ? "size-7 shrink-0 rounded-full"
+                : cn(
+                    "shrink-0 rounded-full",
+                    isBadge
+                      ? "size-4 bg-card ring-2 ring-card hover:bg-card"
+                      : "size-7",
+                    TONE_COLOR_CLASSES[signal.tone],
+                  )
+            }
+            style={isUpdate ? UPDATE_ICON_STYLE : undefined}
+            aria-label={accessibleText}
+            onClick={isUpdate ? onUpdateClick : onStatusClick}
           >
             <Icon
-              name={signal.icon}
-              className={statusPresentation === "badge" ? "size-3.5" : "size-4"}
+              name={isUpdate ? UPDATE_ACTION_ICON : signal.icon}
+              className={isBadge ? "size-3.5" : "size-4"}
               aria-hidden
             />
           </Button>
         </TooltipTrigger>
-        <TooltipContent>{statusDescription}</TooltipContent>
+        <TooltipContent>{accessibleText}</TooltipContent>
       </Tooltip>
     </TooltipProvider>
   );

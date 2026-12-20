@@ -193,6 +193,10 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Remove AI co-authors", "git commit co-authored-by attribution claude cursor"],
     ["Show Ultra effort levels", "ultracode ultra reasoning effort thinking parallel agents codex claude"],
   ]),
+  ...entries("connectors", "Connectors", [
+    ["Add MCP connector", "connectors mcp oauth auth gateway integrations apps tools linear notion"],
+    ["Connected", "connectors mcp oauth reconnect refresh remove tools"],
+  ]),
   ...entries("cloud-environment", "Cloud environment", [
     ["Auth my agents in the cloud automatically", "copy logins claude codex auth credentials mac"],
     ["GitHub", "account token gh push pr"],

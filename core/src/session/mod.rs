@@ -173,6 +173,9 @@ pub struct Session {
     pub receipts: BTreeMap<String, Receipt>,
     // Ordered prompts accepted while busy, delivered one turn at a time.
     pub queue: Vec<String>,
+    /// One waiter per idle thread. The queue itself is replayed from the journal.
+    #[serde(skip)]
+    checking_children: bool,
     #[serde(default)]
     pub prompts: BTreeMap<String, prompt::PromptState>,
     pub storage_paused: bool,
@@ -219,6 +222,10 @@ pub struct Session {
     // What this parent last heard of each child in its own sandbox, by thread ID (relay.rs).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub child_states: BTreeMap<String, String>,
+    // A remote child's status can land before its completion message enters this queue: each such report, by
+    // request ID, with when its status landed. One that never arrives stops counting after `NOTICE_MS` (children.rs).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_notices: BTreeMap<String, u64>,
     // The reports an archived child could still send, by thread ID: its turns not reported yet when it took this
     // parent's archive (relay.rs, #1000).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -569,6 +576,12 @@ impl Session {
             .values()
             .find(|r| r.command == "start" && r.state == "failed")
             .map(|r| r.request_id.clone())
+    }
+
+    fn hard_queued(&self, request: &str) -> bool {
+        self.prompts
+            .get(request)
+            .is_some_and(|p| p.input["hard_queue"] == true)
     }
 
     fn interrupt_pending(&self) -> bool {
@@ -3154,7 +3167,17 @@ impl Manager {
                     return Err(Error::Conflict("harness is not ready to rewind"));
                 }
             }
+            if command == "resume"
+                && let Some(target) = input["send_now"].as_str()
+                && !session.queue.iter().any(|id| id == target)
+            {
+                return Err(Error::Conflict("queued message is no longer pending"));
+            }
+            let idle_queue = command == "prompt"
+                && session.state == SessionState::Idle
+                && (input["hard_queue"] == true || !session.queue.is_empty());
             let deliver_now = command == "prompt"
+                && input["hard_queue"] != true
                 && !self.storage.blocks()
                 && session.ready
                 && session.state == SessionState::Idle
@@ -3192,6 +3215,7 @@ impl Manager {
                 local.drop_pending_sleep(id)?;
             }
             let next = match command {
+                "prompt" if idle_queue => Next::Resume,
                 "prompt" if deliver_now => {
                     self.begin_turn(&mut local, id, &request)?;
                     Next::Deliver(handle.expect("ready harness"), request.clone())
@@ -3937,6 +3961,16 @@ impl Manager {
     /// out a pending interrupt, or return to idle. `turn_ended` bypasses the active
     /// turn guard when the just-finished turn is the reason for advancing.
     fn advance(self: &Arc<Self>, local: &mut Local, id: &str, turn_ended: bool) {
+        self.advance_queue(local, id, turn_ended, None);
+    }
+
+    fn advance_queue(
+        self: &Arc<Self>,
+        local: &mut Local,
+        id: &str,
+        turn_ended: bool,
+        cleared: Option<&str>,
+    ) {
         if turn_ended && let Some(workspace) = &local.sessions[id].workspace {
             self.repo_sync.nudge(&workspace.path);
         }
@@ -4032,25 +4066,31 @@ impl Manager {
             }
             return;
         }
+        // Child reports and ordinary messages must be able to pass a held Hard Queue prompt, also one
+        // released just now: a report that landed while the release was checked goes first.
+        let next = (session.queue.iter())
+            .find(|r| !session.hard_queued(r))
+            .or_else(|| session.queue.iter().find(|r| cleared == Some(r.as_str())))
+            .cloned();
         // A queued `plan_only` loop run is checked again right before it starts (ADR 0292).
-        if let Some(next) = session.queue.first().cloned()
+        if let Some(next) = next.as_ref()
             && session
                 .receipts
-                .get(&next)
+                .get(next)
                 .is_some_and(|r| r.input["plan_only"] == true)
             && self.on_credits(session.harness)
         {
-            let _ = local.finish_receipt_with(id, &next, "failed", Some(PLAN_ONLY_REFUSED.into()));
+            let _ = local.finish_receipt_with(id, next, "failed", Some(PLAN_ONLY_REFUSED.into()));
             local
                 .sessions
                 .get_mut(id)
                 .unwrap()
                 .queue
-                .retain(|queued| queued != &next);
+                .retain(|queued| queued != next);
             return self.advance(local, id, turn_ended);
         }
-        let session = &local.sessions[id];
-        if let Some(next) = session.queue.first().cloned()
+        let held = next.is_none() && !session.queue.is_empty();
+        if let Some(next) = next
             && let Some(handle) = session.handle.clone()
             && self.begin_turn(local, id, &next).is_ok()
         {
@@ -4058,6 +4098,9 @@ impl Manager {
             return;
         }
         let _ = local.append(id, "state", json!({"state":SessionState::Idle}), None);
+        if held {
+            self.wait_for_children(local, id);
+        }
         // Kept through queued turns that still worked on the old login; dropped once the session settles.
         local.sessions.get_mut(id).unwrap().switched_mid_turn = false;
     }

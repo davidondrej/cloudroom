@@ -8,7 +8,7 @@ Let any agent in a Local thread, or a Cloud thread with Mac access, see and cont
 
 ## How it works
 
-The plugin downloads a pinned, verified [Cua Driver](https://github.com/trycua/cua) the first time an agent uses it. It runs as part of Cloudroom, so macOS asks for Accessibility and Screen Recording for Cloudroom only.
+The plugin downloads a pinned, verified [Cua Driver](https://github.com/trycua/cua) the first time an agent uses it. It runs as part of Cloudroom, so the macOS permissions for controlling apps and Screen Recording go to Cloudroom only.
 
 ## Requirements
 

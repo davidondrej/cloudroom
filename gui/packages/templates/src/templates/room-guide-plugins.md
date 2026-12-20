@@ -642,7 +642,7 @@ threads the generated `plugin-commands` skill lists the available plugin command
 
 Settings changes do not auto-reload a plugin — run `room-cli plugin reload <id>`
 after configuring. Add --json to plugin commands for machine-readable output.
-Plugin CLI stdout plus stderr is capped at 1,048,576 UTF-8 bytes from the
+Plugin CLI stdout plus stderr is capped at 8,388,608 UTF-8 bytes from the
 shared `@get-bb/plugin-sdk` constant. Results above the ceiling are rejected in
 full with a structured `plugin_cli_output_too_large` error; output is never
 silently clipped. Page growing collections and use file/streaming commands for
@@ -760,7 +760,7 @@ experimental_createHostEntryHarness from
 bb.realtime.publish (ephemeral signals to open app pages);
 bb.background.service (long-lived, AbortSignal, restart w/ backoff) and
 bb.background.schedule (durable cron rows); bb.cli.register (a top-level
-`room-cli <name>` command agents run through bash, with a shared 1 MiB combined
+`room-cli <name>` command agents run through bash, with a shared 8 MiB combined
 stdout/stderr ceiling and atomic structured over-limit errors); bb.agents.registerTool
 (static native tools with zod or JSON-schema parameters) and
 bb.agents.configure (one synchronous per-resolution callback selecting this

@@ -1,39 +1,36 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { PendingInteraction } from "@cloudroom/domain";
 import type { ResolvePendingInteractionRequest } from "@cloudroom/server-contract";
 import { sdk } from "@/lib/sdk";
 import { invalidateThreadPendingInteractionResolutionQueries } from "../cache-owners/mutation-cache-effects";
+import { useScopedMutation } from "./mutation-helpers";
 
-interface ResolveThreadPendingInteractionMutationRequest {
-  threadId: string;
+interface PendingInteractionResolutionInput {
   interactionId: string;
   resolution: ResolvePendingInteractionRequest;
+  threadId: string;
 }
 
 export function useResolveThreadPendingInteraction() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
+  return useScopedMutation<
+    PendingInteraction,
+    PendingInteractionResolutionInput
+  >({
     meta: {
       errorMessage: "Failed to resolve pending interaction.",
       showErrorToast: false,
     },
-    mutationFn: ({
-      threadId,
-      interactionId,
-      resolution,
-    }: ResolveThreadPendingInteractionMutationRequest): Promise<PendingInteraction> =>
+    mutationFn: ({ interactionId, resolution, threadId }) =>
       sdk.threads.interactions.resolve({
         interactionId,
         resolution,
         threadId,
       }),
-    onSuccess: (interaction, variables) => {
+    onSuccess: (resolved, variables, _context, queryClient) => {
       invalidateThreadPendingInteractionResolutionQueries({
         queryClient,
         threadId: variables.threadId,
       });
-      return interaction;
+      return resolved;
     },
   });
 }

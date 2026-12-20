@@ -2,108 +2,96 @@ import { useEffect, useMemo, useState } from "react";
 import type { WebSocketConnectionState } from "@/lib/ws";
 import { useServerConnectionState } from "../useServerConnectionState";
 
-const CONNECTION_GRACE_PERIOD_MS = 10_000;
+const DISCONNECT_GRACE_MS = 10_000;
 
 export type ConnectionAwareQueryStatus = "loading" | "ready" | "unavailable";
 
-interface ConnectionAwareQuerySnapshot {
+interface QueryAvailabilitySnapshot {
   hasResolvedData: boolean;
   isFetching: boolean;
   isLoadingError: boolean;
   isRecoverableLoadingError?: boolean;
 }
 
-export interface ConnectionAwareQueryStateArgs extends ConnectionAwareQuerySnapshot {
-  serverConnectionState: WebSocketConnectionState;
+export interface ConnectionAwareQueryStateArgs extends QueryAvailabilitySnapshot {
   connectionGracePeriodElapsed: boolean;
+  serverConnectionState: WebSocketConnectionState;
 }
 
-interface ConnectionAwareQueryState {
-  status: ConnectionAwareQueryStatus;
+export function getConnectionAwareQueryState(
+  args: ConnectionAwareQueryStateArgs,
+): { status: ConnectionAwareQueryStatus } {
+  if (args.hasResolvedData) {
+    return { status: "ready" };
+  }
+  if (args.isFetching) {
+    return { status: "loading" };
+  }
+  if (!args.isLoadingError) {
+    return { status: "ready" };
+  }
+
+  const disconnectedWithinGrace =
+    args.serverConnectionState !== "connected" &&
+    !args.connectionGracePeriodElapsed;
+  const recoverableWhileOnlineOrInGrace =
+    Boolean(args.isRecoverableLoadingError) &&
+    (args.serverConnectionState === "connected" ||
+      !args.connectionGracePeriodElapsed);
+
+  return disconnectedWithinGrace || recoverableWhileOnlineOrInGrace
+    ? { status: "loading" }
+    : { status: "unavailable" };
 }
 
-export function getConnectionAwareQueryState({
-  hasResolvedData,
-  isFetching,
-  isLoadingError,
-  isRecoverableLoadingError = false,
-  serverConnectionState,
-  connectionGracePeriodElapsed,
-}: ConnectionAwareQueryStateArgs): ConnectionAwareQueryState {
-  if (!hasResolvedData && isFetching) {
-    return { status: "loading" };
-  }
-
-  if (
-    !hasResolvedData &&
-    isLoadingError &&
-    serverConnectionState !== "connected" &&
-    !connectionGracePeriodElapsed
-  ) {
-    return { status: "loading" };
-  }
-
-  if (
-    !hasResolvedData &&
-    isLoadingError &&
-    isRecoverableLoadingError &&
-    (serverConnectionState === "connected" || !connectionGracePeriodElapsed)
-  ) {
-    return { status: "loading" };
-  }
-
-  if (!hasResolvedData && isLoadingError) {
-    return { status: "unavailable" };
-  }
-
-  return { status: "ready" };
-}
-
-function useServerConnectionGracePeriodElapsed(): boolean {
-  const connectionState = useServerConnectionState();
-  const [elapsed, setElapsed] = useState(false);
+function useDisconnectGraceElapsed(
+  connectionState: WebSocketConnectionState,
+): boolean {
+  const [graceExpired, setGraceExpired] = useState(false);
 
   useEffect(() => {
     if (connectionState === "connected") {
-      setElapsed(false);
+      setGraceExpired(false);
       return;
     }
-    const timer = setTimeout(
-      () => setElapsed(true),
-      CONNECTION_GRACE_PERIOD_MS,
-    );
-    return () => clearTimeout(timer);
+    const handle = setTimeout(() => setGraceExpired(true), DISCONNECT_GRACE_MS);
+    return () => clearTimeout(handle);
   }, [connectionState]);
 
-  return elapsed;
+  return graceExpired;
 }
 
-export function useConnectionAwareQueryState({
-  hasResolvedData,
-  isFetching,
-  isLoadingError,
-  isRecoverableLoadingError,
-}: ConnectionAwareQuerySnapshot): ConnectionAwareQueryState {
+export function useConnectionAwareQueryState(
+  snapshot: QueryAvailabilitySnapshot,
+): { status: ConnectionAwareQueryStatus } {
   const serverConnectionState = useServerConnectionState();
-  const connectionGracePeriodElapsed = useServerConnectionGracePeriodElapsed();
+  const connectionGracePeriodElapsed = useDisconnectGraceElapsed(
+    serverConnectionState,
+  );
+  const {
+    hasResolvedData,
+    isFetching,
+    isLoadingError,
+    isRecoverableLoadingError,
+  } = snapshot;
 
   return useMemo(
     () =>
       getConnectionAwareQueryState({
+        connectionGracePeriodElapsed,
         hasResolvedData,
         isFetching,
         isLoadingError,
         isRecoverableLoadingError,
         serverConnectionState,
-        connectionGracePeriodElapsed,
       }),
     [
+      connectionGracePeriodElapsed,
       hasResolvedData,
       isFetching,
       isLoadingError,
       isRecoverableLoadingError,
       serverConnectionState,
-      connectionGracePeriodElapsed,
     ],
   );
 }

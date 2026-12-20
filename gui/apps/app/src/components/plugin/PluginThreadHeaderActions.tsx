@@ -1,6 +1,7 @@
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import { PluginSlotMount } from "./PluginSlotMount";
 import { usePluginSlots } from "@/lib/plugin-slots";
+import { PluginSlotMount } from "./PluginSlotMount";
+import { createPluginRemountKey } from "./plugin-runtime-helpers";
 
 export function PluginThreadHeaderActions({
   threadId,
@@ -10,32 +11,32 @@ export function PluginThreadHeaderActions({
   projectId: string;
 }) {
   const { threadHeaderActions } = usePluginSlots();
-  const isCompactViewport = useIsCompactViewport();
+  const compact = useIsCompactViewport();
 
   if (threadHeaderActions.length === 0) return null;
 
   return (
     <>
-      {threadHeaderActions.map((slot) => {
-        const Component = slot.component;
+      {threadHeaderActions.map((actionSlot) => {
+        const HeaderWidget = actionSlot.component;
         return (
           <PluginSlotMount
-            key={`${slot.pluginId}/${slot.id}/${slot.generation}/${threadId}`}
-            pluginId={slot.pluginId}
+            key={createPluginRemountKey(actionSlot, { suffix: [threadId] })}
+            pluginId={actionSlot.pluginId}
             slotKind="threadHeaderAction"
-            slotId={slot.id}
+            slotId={actionSlot.id}
             instanceId={threadId}
             crashFallback={null}
           >
             <span
               role="group"
-              aria-label={slot.title}
+              aria-label={actionSlot.title}
               className="flex max-h-7 max-w-64 shrink-0 items-center"
             >
-              <Component
+              <HeaderWidget
                 threadId={threadId}
                 projectId={projectId}
-                isCompactViewport={isCompactViewport}
+                isCompactViewport={compact}
               />
             </span>
           </PluginSlotMount>

@@ -605,6 +605,8 @@ export interface CloudroomArea {
   snippets(input: { action: string } & Record<string, unknown>): Promise<unknown>;
   /** Organizations (docs/scopes/organizations.md): passes one request to the website's `/api/desktop/org`, signed in as this account. */
   org(input: { action: string } & Record<string, unknown>): Promise<unknown>;
+  /** Connectors (docs/scopes/connectors.md): cloud-native MCP auth & tool gateway. */
+  connectors(input: { action: string } & Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
   /** Shared projects (docs/scopes/shared-projects.md): passes one request to the website's `/api/desktop/project-shares`, signed in as this account. */
   projectShares(input: { action: string } & Record<string, unknown>): Promise<unknown>;
   /** Phone push (ADR 20261119-190200): a Local thread's notification for the account's phones. Title and text only when
@@ -724,6 +726,8 @@ export interface CloudroomArea {
   publishThreadSite(threadId: string, input: { name: string; update: boolean }): Promise<HostedSite>;
   /** What the thread has online, and what its localhost page's publish is doing. Never calls the website. */
   threadPublish(threadId: string, signal?: AbortSignal): Promise<ThreadPublish>;
+  /** The first of the thread's localhost pages (`urls`, up to 5) that can go online, now or after a build. False: none can. Null: that can't be told now. */
+  publishable(threadId: string, urls: string[]): Promise<{ url: string; needsBuild: boolean } | false | null>;
   /** Builds the thread's localhost page (`url`) and puts it on cloudroom.page as `slug`. `threadPublish` tells how it goes. Without `public`, the address keeps who can open it. */
   publishPage(threadId: string, input: { url: string; slug: string; public?: boolean }): Promise<ThreadPublish>;
   /** How saving a thread's file to cloud storage goes, and its size for the price. Never calls the website or wakes a sandbox. */
@@ -751,6 +755,28 @@ export interface SetupShareLink {
   token: string;
   updatedAt: string;
   expiresAt: string;
+}
+
+export interface ConnectorSummary {
+  id: string;
+  name: string;
+  kind: "mcp";
+  transport: "http" | "sse";
+  url: string;
+  authKind: "oauth" | "headers" | "none";
+  status: "pending" | "connected" | "error";
+  lastError: string | null;
+  toolCount: number;
+  headerKeys: string[];
+  oauthExpiresAt: string | null;
+  toolsUpdatedAt: string | null;
+  updatedAt: string;
+}
+
+export interface ConnectorTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
 }
 
 export interface SetupApplySummary {
@@ -941,6 +967,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     tokenUsage: (input) => transport.readJson(request("/token-usage", input)) as Promise<TokenUsageResponse>,
     snippets: (input) => transport.readJson(request("/snippets", input)),
     org: (input) => transport.readJson(request("/org", input)),
+    connectors: (input, signal) => transport.readJson(request("/connectors", input, signal)),
     projectShares: (input) => transport.readJson(request("/project-shares", input)),
     director: (input) => transport.readJson(request("/director", input)),
     gpu: (input) => transport.readJson(request("/gpu", input)),
@@ -1029,6 +1056,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     threadSite: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/site`, { signal })) as Promise<ThreadSite>,
     publishThreadSite: (threadId, input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/site`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<HostedSite>,
     threadPublish: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/publish`, { signal })) as Promise<ThreadPublish>,
+    publishable: (threadId, urls) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/publishable?${new URLSearchParams(urls.map((url) => ["url", url]))}`)) as Promise<{ url: string; needsBuild: boolean } | false | null>,
     publishPage: (threadId, input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/publish`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<ThreadPublish>,
     threadFileSave: (threadId, path, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/save-file?${new URLSearchParams({ path })}`, { signal })) as Promise<ThreadFileSave>,
     saveThreadFile: (threadId, path) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/save-file`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) })) as Promise<ThreadFileSave>,

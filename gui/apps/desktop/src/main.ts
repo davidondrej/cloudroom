@@ -2844,7 +2844,10 @@ async function startOwnedRuntime(
       return;
     }
     setCurrentRuntime(null);
-    saveCrash({ what: "backend", reason: formatExitResult(exit), exit_code: exit.code, logs: buildBackendCrashLogs(roomProcess.logs.text(), { offsets: backendLogOffsets }), attempt });
+    // Clean exits and Windows session-end termination (0x40010004) are not crashes.
+    if (exit.code !== 0 && exit.code !== 1073807364) {
+      saveCrash({ what: "backend", reason: formatExitResult(exit), exit_code: exit.code, logs: buildBackendCrashLogs(roomProcess.logs.text(), { offsets: backendLogOffsets }), attempt });
+    }
     // Before it was ready, the start below shows the error or tries again.
     if (!ready) return;
     // A crash while windows still restore shows once they exist.

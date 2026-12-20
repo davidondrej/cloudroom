@@ -284,7 +284,7 @@ export function UncensoredGateDialog({
                 Model pricing
               </a>}
               <div className="flex items-center gap-2">
-                <Button type="button" variant="ghost" onClick={handleDismiss} disabled={busy}>
+                <Button type="button" variant="secondary" onClick={handleDismiss} disabled={busy}>
                   Cancel
                 </Button>
                 <Button
@@ -538,7 +538,7 @@ export function UncensoredGateDialog({
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>
-              <Button type="button" variant="ghost" onClick={handleDismiss}>
+              <Button type="button" variant="secondary" onClick={handleDismiss}>
                 Cancel
               </Button>
               {canNavigate ? <OpenAccountSettingsButton onClose={onClose} /> : null}
@@ -551,7 +551,7 @@ export function UncensoredGateDialog({
               <DialogDescription>{gate.message}</DialogDescription>
             </DialogHeader>
             <DialogFooter>
-              <Button type="button" variant="ghost" onClick={onClose}>
+              <Button type="button" variant="secondary" onClick={onClose}>
                 Close
               </Button>
               <Button

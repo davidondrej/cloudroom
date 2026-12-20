@@ -288,7 +288,7 @@ function compactInline(children: ReactNode): ReactElement {
 const QUEUED_MARKDOWN_COMPONENTS: Components = {
   a: ({ children }) => <span>{children}</span>,
   blockquote: ({ children }) => (
-    <span className="inline border-l-2 border-surface-selected-border pl-2 text-muted-foreground">
+    <span className="inline border-l-2 border-foreground/20 pl-2 text-muted-foreground">
       {children}
     </span>
   ),

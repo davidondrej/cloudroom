@@ -744,7 +744,7 @@ export class CloudroomClient {
     id: string,
     prompt: string,
     reasoning?: string,
-    extra: { content?: Json; attachments?: Json; service_tier?: string; sender?: string; auto_compact_window?: number; person?: boolean; unattended?: boolean } = {},
+    extra: { content?: Json; attachments?: Json; service_tier?: string; hard_queue?: boolean; sender?: string; auto_compact_window?: number; person?: boolean; unattended?: boolean } = {},
     signal?: AbortSignal,
   ) {
     if ((!prompt.trim() && extra.attachments === undefined) || new TextEncoder().encode(prompt).length > 256 * 1024) {
@@ -760,6 +760,7 @@ export class CloudroomClient {
         ...(extra.content === undefined ? {} : { content: extra.content }),
         ...(extra.attachments === undefined ? {} : { attachments: extra.attachments }),
         ...(extra.service_tier ? { service_tier: extra.service_tier } : {}),
+        ...(extra.hard_queue ? { hard_queue: true } : {}),
         ...(extra.auto_compact_window === undefined ? {} : { auto_compact_window: extra.auto_compact_window }),
       },
       sessionId,
@@ -964,8 +965,8 @@ export class CloudroomClient {
     return archived;
   }
 
-  resume(sessionId: string, id: string, keepPaused = false, signal?: AbortSignal) {
-    return this.#command(`${sessionPath(sessionId)}/resume`, "resume", { request_id: id, ...(keepPaused ? { keep_paused: true } : {}) }, sessionId, {}, signal);
+  resume(sessionId: string, id: string, keepPaused = false, signal?: AbortSignal, sendNow?: string) {
+    return this.#command(`${sessionPath(sessionId)}/resume`, "resume", { request_id: id, ...(keepPaused ? { keep_paused: true } : {}), ...(sendNow ? { send_now: sendNow } : {}) }, sessionId, {}, signal);
   }
 
   sleep(sessionId: string, id: string, signal?: AbortSignal) {

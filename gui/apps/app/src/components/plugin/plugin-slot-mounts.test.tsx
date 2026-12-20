@@ -17,6 +17,7 @@ import {
 } from "@testing-library/react";
 import { createStore, Provider } from "jotai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import type {
   PluginComposerApi,
@@ -1446,11 +1447,13 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
 
   it("keeps the Automations row in the nav list", () => {
     registerAutomationsPanel();
+    const { wrapper } = createQueryClientTestHarness();
 
     render(
       <MemoryRouter>
         <PluginNavSidebarItems />
       </MemoryRouter>,
+      { wrapper },
     );
 
     expect(screen.getByRole("button", { name: "Automations" })).toBeDefined();
@@ -1471,6 +1474,7 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
         ],
       }),
     );
+    const { wrapper } = createQueryClientTestHarness();
     render(
       <MemoryRouter initialEntries={["/"]}>
         <PluginNavSidebarItems />
@@ -1482,6 +1486,7 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
           />
         </Routes>
       </MemoryRouter>,
+      { wrapper },
     );
     fireEvent.click(screen.getByText("Demo board"));
     expect(screen.getByText("board panel body")).toBeDefined();
@@ -1592,12 +1597,14 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
       },
     });
 
+    const { wrapper } = createQueryClientTestHarness();
     render(
       <Provider store={store}>
         <MemoryRouter initialEntries={["/"]}>
           <PluginNavSidebarItems splitEnabled />
         </MemoryRouter>
       </Provider>,
+      { wrapper },
     );
 
     const splitMap = screen.getByRole("img", {
@@ -1622,6 +1629,7 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
         ],
       }),
     );
+    const { wrapper } = createQueryClientTestHarness();
     render(
       <MemoryRouter
         initialEntries={[
@@ -1630,6 +1638,7 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
       >
         <PluginNavSidebarItems />
       </MemoryRouter>,
+      { wrapper },
     );
 
     expect(
@@ -1650,10 +1659,12 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
         icon: "columns",
       },
     ]);
+    const { wrapper } = createQueryClientTestHarness();
     render(
       <MemoryRouter>
         <PluginNavSidebarItems />
       </MemoryRouter>,
+      { wrapper },
     );
     const rememberedRow = screen.getByRole("button", { name: "Demo board" });
 
@@ -1690,10 +1701,12 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
         icon: "columns",
       },
     ]);
+    const { wrapper } = createQueryClientTestHarness();
     render(
       <MemoryRouter>
         <PluginNavSidebarItems />
       </MemoryRouter>,
+      { wrapper },
     );
     expect(screen.getByRole("button", { name: "Ghost board" })).toBeDefined();
     act(() => markPluginFrontendsSettled());

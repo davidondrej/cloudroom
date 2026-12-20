@@ -1,10 +1,9 @@
 import { createBrowserRoomSdk } from "@cloudroom/sdk/browser";
 import { appSurfaceRequestInit } from "@/lib/app-surface";
 
-type FetchLike = typeof fetch;
-
-export function createPluginsClient(fetchImpl: FetchLike) {
-  const fetchWithAppSurface: FetchLike = (input, init) =>
-    fetchImpl.call(globalThis, input, appSurfaceRequestInit(init));
-  return createBrowserRoomSdk({ fetch: fetchWithAppSurface }).plugins;
+export function createPluginsClient(fetchFn: typeof fetch) {
+  return createBrowserRoomSdk({
+    fetch: (resource, init) =>
+      fetchFn.call(globalThis, resource, appSurfaceRequestInit(init)),
+  }).plugins;
 }

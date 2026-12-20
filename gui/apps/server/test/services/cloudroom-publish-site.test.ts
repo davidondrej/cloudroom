@@ -5,7 +5,8 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { savedSite, saveSite } from "../../src/services/cloudroom/hosting-tab.js";
-import { publishState, startPublish } from "../../src/services/cloudroom/publish-site.js";
+import { publishable, publishState, startPublish } from "../../src/services/cloudroom/publish-site.js";
+import { SandboxAsleep } from "../../src/services/cloudroom/sandboxes.js";
 import { hostingRequest } from "../../src/services/cloudroom/thread-site.js";
 import { seedHostSession, seedProjectWithSource } from "../helpers/seed.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
@@ -62,4 +63,24 @@ it("keeps a site when one of its files is deleted, and forgets it once the site 
   hosting.mockResolvedValueOnce({ deleted: "acme" });
   await hostingRequest(deps, { action: "delete", slug: "acme" });
   expect(savedSite(deps.db, threadId)).toBeNull();
+});
+
+it("finds the first page that can go online, with no build and no wake", async () => {
+  const { deps, service, thread } = await setup(), threadId = thread("look"), api = "http://p8787-1a2b3c4d.localhost/";
+  const wake = vi.spyOn(service, "runOnVm"), look = vi.spyOn(service, "runInCheckout");
+  const ready = { ok: true, root: "/site", folder: "dist", built: true, local: false }, build = { ok: false, code: "needs_build", folder: "/site" }, server = { ok: false, code: "needs_server" };
+  const answers = async (urls: string[], ...found: object[]) => {
+    look.mockClear();
+    for (const answer of found) look.mockResolvedValueOnce(Buffer.from(`${JSON.stringify(answer)}\n`));
+    return publishable(deps, threadId, urls);
+  };
+  // The first is on the user's own computer, so not in this sandbox.
+  expect(await answers(["http://localhost:5173/", api, url], server, ready)).toEqual({ url, needsBuild: false });
+  expect(look.mock.lastCall?.[2]?.toString()).toContain('"build":false');
+  expect(await answers([url, api], build)).toEqual({ url, needsBuild: true });
+  expect(await answers([url, api], server, server)).toBe(false);
+  expect(await answers([url], { ok: false, code: "failed", message: "?" })).toBeNull();
+  look.mockRejectedValueOnce(new SandboxAsleep());
+  expect(await publishable(deps, threadId, [url])).toBeNull();
+  expect(wake).not.toHaveBeenCalled();
 });

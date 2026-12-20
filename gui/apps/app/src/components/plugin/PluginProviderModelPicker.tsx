@@ -1,9 +1,9 @@
 import { useCallback, useMemo } from "react";
+import type { ServiceTier } from "@cloudroom/domain";
 import type {
   ExperimentalProviderModelPickerProps,
   ExperimentalProviderModelPickerValue,
 } from "@cloudroom/plugin-sdk";
-import type { ServiceTier } from "@cloudroom/domain";
 import { ModelReasoningPicker } from "@/components/pickers/ModelReasoningPicker";
 import { resolveModelReasoningLevel } from "@/hooks/thread-creation-options/model-catalog-selection";
 import {
@@ -12,14 +12,44 @@ import {
 } from "@/hooks/useThreadCreationOptions";
 import { resolvePluginExecutionRouting } from "./plugin-execution-routing";
 
-function selectionKey(value: ExperimentalProviderModelPickerValue): string {
+function serializePickerSelection(
+  selection: ExperimentalProviderModelPickerValue,
+): string {
   return [
-    value.providerId,
-    value.model,
-    value.reasoningLevel,
-    value.serviceTier ?? "",
+    selection.providerId,
+    selection.model,
+    selection.reasoningLevel,
+    selection.serviceTier ?? "",
   ].join("\0");
 }
+
+function isModelPresentInCatalog(
+  requestedModel: string,
+  catalogSelectedModel: string,
+): boolean {
+  if (!requestedModel) return true;
+  return (
+    catalogSelectedModel === requestedModel ||
+    catalogSelectedModel.endsWith(`/${requestedModel}`) ||
+    catalogSelectedModel === `${requestedModel}[1m]`
+  );
+}
+
+function resolveTierForModel(args: {
+  supportsServiceTier: boolean;
+  currentTier: ServiceTier | undefined;
+  modelServiceTiers: readonly ServiceTier[] | undefined;
+}): ServiceTier | undefined {
+  if (!args.supportsServiceTier) return undefined;
+  const allowsUltraFast =
+    args.modelServiceTiers?.includes("ultrafast") === true;
+  if (args.currentTier === "ultrafast" && !allowsUltraFast) {
+    return "default";
+  }
+  return args.currentTier;
+}
+
+const NOOP_PROVIDER_CHANGE = (): void => {};
 
 export function PluginProviderModelPicker({
   value,
@@ -32,147 +62,148 @@ export function PluginProviderModelPicker({
   disabled,
   className,
 }: ExperimentalProviderModelPickerProps) {
-  const resolvedRouting = useMemo(
+  const executionRouting = useMemo(
     () => resolvePluginExecutionRouting(routing),
     [routing],
   );
-  const controlledKey = `${resolvedRouting.key}\0${selectionKey(value)}`;
-  const controller = useThreadCreationOptions({
+  const resetKey = `${executionRouting.key}\0${serializePickerSelection(value)}`;
+
+  const state = useThreadCreationOptions({
     cloud,
     scope: "component-local",
     initialProviderId: value.providerId,
     initialModel: value.model,
     initialReasoningLevel: value.reasoningLevel,
     initialServiceTier: value.serviceTier,
-    resetKey: controlledKey,
-    resolveProviderRouting: () => resolvedRouting.query,
+    resetKey,
+    resolveProviderRouting: () => executionRouting.query,
   });
 
-  // Never disguise an unoffered/retired model as the catalog default; keep showing it until the user picks another.
-  const matchedInCatalog =
-    controller.selectedModel === value.model ||
-    controller.selectedModel.endsWith(`/${value.model}`) ||
-    controller.selectedModel === `${value.model}[1m]`;
-  const displayedModel =
-    !value.model || matchedInCatalog ? controller.selectedModel : value.model;
+  // Preserve retired or unoffered models in the label rather than silently displaying the catalog default.
+  const activeModel = isModelPresentInCatalog(value.model, state.selectedModel)
+    ? state.selectedModel
+    : value.model;
 
-  const emit = useCallback(
-    (next: ExperimentalProviderModelPickerValue) => {
+  const commitSelection = useCallback(
+    (candidate: ExperimentalProviderModelPickerValue) => {
       if (disabled) return;
-      if (selectionKey(next) !== selectionKey(value)) {
-        onChange(next);
+      if (
+        serializePickerSelection(candidate) === serializePickerSelection(value)
+      ) {
+        return;
       }
+      onChange(candidate);
     },
     [disabled, onChange, value],
   );
 
-  const handleModelChange = useCallback(
-    (model: string) => {
-      if (disabled || !controller.modelCatalogIsVerified) return;
-      const nextModel = controller.catalogModels.find(
-        (entry) => entry.model === model,
+  const onModelSelect = useCallback(
+    (nextModelId: string) => {
+      if (disabled || !state.modelCatalogIsVerified) return;
+      const catalogEntry = state.catalogModels.find(
+        (candidate) => candidate.model === nextModelId,
       );
-      const reasoningLevel = resolveModelReasoningLevel(
-        nextModel,
-        value.reasoningLevel ?? controller.reasoningLevel,
+      const nextReasoning = resolveModelReasoningLevel(
+        catalogEntry,
+        value.reasoningLevel ?? state.reasoningLevel,
       );
-      const supportsUltraFast =
-        controller.supportsServiceTier &&
-        nextModel?.serviceTiers?.includes("ultrafast") === true;
-      const serviceTier = !controller.supportsServiceTier
-        ? undefined
-        : controller.serviceTier === "ultrafast" && !supportsUltraFast
-          ? "default"
-          : controller.serviceTier;
-      emit({
-        providerId: controller.selectedProviderId,
-        model,
-        reasoningLevel,
-        ...(serviceTier === undefined ? {} : { serviceTier }),
+      const nextTier = resolveTierForModel({
+        supportsServiceTier: state.supportsServiceTier,
+        currentTier: state.serviceTier,
+        modelServiceTiers: catalogEntry?.serviceTiers,
+      });
+      commitSelection({
+        providerId: state.selectedProviderId,
+        model: nextModelId,
+        reasoningLevel: nextReasoning,
+        ...(nextTier !== undefined ? { serviceTier: nextTier } : {}),
       });
     },
-    [controller, disabled, emit, value.reasoningLevel],
+    [commitSelection, disabled, state, value.reasoningLevel],
   );
-  const handleReasoningChange = useCallback(
-    (
-      reasoningLevel: ExperimentalProviderModelPickerValue["reasoningLevel"],
-    ) => {
-      if (disabled || !controller.modelCatalogIsVerified) return;
-      emit({
-        providerId: controller.selectedProviderId,
-        model: displayedModel,
-        reasoningLevel,
-        ...(controller.serviceTier === undefined
-          ? {}
-          : { serviceTier: controller.serviceTier }),
+
+  const onReasoningSelect = useCallback(
+    (nextReasoning: ExperimentalProviderModelPickerValue["reasoningLevel"]) => {
+      if (disabled || !state.modelCatalogIsVerified) return;
+      commitSelection({
+        providerId: state.selectedProviderId,
+        model: activeModel,
+        reasoningLevel: nextReasoning,
+        ...(state.serviceTier !== undefined
+          ? { serviceTier: state.serviceTier }
+          : {}),
       });
     },
-    [controller, disabled, displayedModel, emit],
+    [activeModel, commitSelection, disabled, state],
   );
-  const handleServiceTierChange = useCallback(
-    (serviceTier: ServiceTier) => {
+
+  const onTierSelect = useCallback(
+    (nextTier: ServiceTier) => {
       if (
         disabled ||
-        !controller.modelCatalogIsVerified ||
-        !controller.supportsServiceTier
+        !state.modelCatalogIsVerified ||
+        !state.supportsServiceTier
       ) {
         return;
       }
-      emit({
-        providerId: controller.selectedProviderId,
-        model: displayedModel,
-        reasoningLevel: controller.reasoningLevel,
-        serviceTier,
+      commitSelection({
+        providerId: state.selectedProviderId,
+        model: activeModel,
+        reasoningLevel: state.reasoningLevel,
+        serviceTier: nextTier,
       });
     },
-    [controller, disabled, displayedModel, emit],
+    [activeModel, commitSelection, disabled, state],
   );
-  const handleProviderPreviewResolved = useCallback(
-    (selection: {
+
+  const onProviderPreviewReady = useCallback(
+    (preview: {
       providerId: string;
       model: string;
       reasoningLevel: ExperimentalProviderModelPickerValue["reasoningLevel"];
       supportsServiceTier: boolean;
     }) => {
-      emit({
-        providerId: selection.providerId,
-        model: selection.model,
-        reasoningLevel: selection.reasoningLevel,
-        ...(selection.supportsServiceTier && value.serviceTier !== undefined
+      commitSelection({
+        providerId: preview.providerId,
+        model: preview.model,
+        reasoningLevel: preview.reasoningLevel,
+        ...(preview.supportsServiceTier && value.serviceTier !== undefined
           ? { serviceTier: value.serviceTier }
           : {}),
       });
     },
-    [emit, value.serviceTier],
+    [commitSelection, value.serviceTier],
   );
 
   return (
     <ModelReasoningPicker
-      providerOptions={controller.providerOptions}
-      providerRouting={controller.executionOptionsRouting}
-      selectedProviderId={controller.selectedProviderId}
-      onSelectedProviderChange={allowProviderChange ? () => {} : undefined}
+      providerOptions={state.providerOptions}
+      providerRouting={state.executionOptionsRouting}
+      selectedProviderId={state.selectedProviderId}
+      onSelectedProviderChange={
+        allowProviderChange ? NOOP_PROVIDER_CHANGE : undefined
+      }
       onProviderPreviewResolved={
-        allowProviderChange ? handleProviderPreviewResolved : undefined
+        allowProviderChange ? onProviderPreviewReady : undefined
       }
       requireVerifiedProviderPreview={allowProviderChange}
-      hasMultipleProviders={controller.hasMultipleProviders}
-      modelValue={displayedModel}
-      modelOptions={controller.modelOptions}
-      moreModelOptions={controller.moreModelOptions}
-      modelIsLoading={controller.isLoadingModels}
-      modelLoadFailed={controller.modelLoadFailed}
-      modelLoadError={controller.modelLoadError}
-      onModelChange={handleModelChange}
+      hasMultipleProviders={state.hasMultipleProviders}
+      modelValue={activeModel}
+      modelOptions={state.modelOptions}
+      moreModelOptions={state.moreModelOptions}
+      modelIsLoading={state.isLoadingModels}
+      modelLoadFailed={state.modelLoadFailed}
+      modelLoadError={state.modelLoadError}
+      onModelChange={onModelSelect}
       formatModelLabel={formatModelLabel}
-      reasoningValue={controller.reasoningLevel}
-      reasoningOptions={controller.reasoningOptions}
-      onReasoningChange={handleReasoningChange}
-      serviceTier={controller.serviceTier}
-      onServiceTierChange={handleServiceTierChange}
-      showServiceTiers={controller.supportsServiceTier}
-      showUltraFast={controller.supportsUltraFast}
-      serviceTierSupportByProvider={controller.serviceTierSupportByProvider}
+      reasoningValue={state.reasoningLevel}
+      reasoningOptions={state.reasoningOptions}
+      onReasoningChange={onReasoningSelect}
+      serviceTier={state.serviceTier}
+      onServiceTierChange={onTierSelect}
+      showServiceTiers={state.supportsServiceTier}
+      showUltraFast={state.supportsUltraFast}
+      serviceTierSupportByProvider={state.serviceTierSupportByProvider}
       commandShortcutsEnabled={false}
       extraChoice={allowProviderChange ? extraChoice : undefined}
       align={align}

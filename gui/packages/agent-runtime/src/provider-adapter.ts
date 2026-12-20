@@ -24,17 +24,37 @@ export interface CreateBridgeAdapterOptions {
   bridgeTempDir?: string;
 }
 
-export type ProviderExecutionContext = {
+export type ProviderExecutionContext = RuntimePermissionPolicy & {
+  envVars?: Record<string, string>;
+  instructions?: string;
   model?: string;
-  serviceTier?: ServiceTier;
-  reasoningLevel?: ReasoningLevel;
   promptMode?: PromptMode;
   providerOptions: JsonObject;
-  instructions?: string;
-  envVars?: Record<string, string>;
-} & RuntimePermissionPolicy;
+  reasoningLevel?: ReasoningLevel;
+  serviceTier?: ServiceTier;
+};
 
-export type AdapterCommand =
+interface SessionOpenFields {
+  cwd: string;
+  disallowedTools?: readonly string[];
+  dynamicTools?: DynamicTool[];
+  instructionMode: InstructionMode;
+  options: ProviderExecutionContext;
+  threadId: string;
+}
+
+interface ExistingThreadTarget {
+  providerThreadId: string;
+  threadId: string;
+}
+
+interface TurnSubmissionFields extends ExistingThreadTarget {
+  clientRequestId: ClientTurnRequestId;
+  input: PromptInput[];
+  options: ProviderExecutionContext;
+}
+
+type ProviderQueryCommand =
   | {
       type: "skills/configure";
       skillRoots: readonly AgentRuntimeSkillRoot[];
@@ -42,8 +62,8 @@ export type AdapterCommand =
   | {
       type: "model/list";
       cwd?: string;
-      fresh?: boolean;
       env?: Record<string, string>;
+      fresh?: boolean;
     }
   | { type: "provider/health"; cwd?: string }
   | { type: "provider/usage"; cwd?: string }
@@ -56,94 +76,48 @@ export type AdapterCommand =
       type: "provider/installation/run";
       action: "install" | "update";
       cwd?: string;
-    }
-  | {
+    };
+
+type SessionLifecycleCommand =
+  | (SessionOpenFields & {
       type: "thread/start";
-      threadId: string;
-      cwd: string;
       replacesProviderThreadId?: string;
-      options: ProviderExecutionContext;
-      dynamicTools?: DynamicTool[];
-      disallowedTools?: readonly string[];
-      instructionMode: InstructionMode;
-    }
-  | {
+    })
+  | (SessionOpenFields & {
       type: "thread/resume";
-      threadId: string;
-      cwd: string;
       providerThreadId: string;
-      options: ProviderExecutionContext;
-      dynamicTools?: DynamicTool[];
-      disallowedTools?: readonly string[];
-      instructionMode: InstructionMode;
-    }
-  | {
+    })
+  | (SessionOpenFields & {
       type: "thread/fork";
-      threadId: string;
-      cwd: string;
-      sourceProviderThreadId: string;
-      sourceProviderCheckpointId?: string;
       replacesProviderThreadId?: string;
-      options: ProviderExecutionContext;
-      dynamicTools?: DynamicTool[];
-      disallowedTools?: readonly string[];
-      instructionMode: InstructionMode;
-    }
-  | {
-      type: "turn/start";
-      threadId: string;
-      providerThreadId: string;
-      input: PromptInput[];
-      clientRequestId: ClientTurnRequestId;
-      options: ProviderExecutionContext;
-    }
-  | {
+      sourceProviderCheckpointId?: string;
+      sourceProviderThreadId: string;
+    });
+
+type ThreadControlCommand =
+  | (TurnSubmissionFields & { type: "turn/start" })
+  | (TurnSubmissionFields & {
       type: "turn/steer";
-      threadId: string;
-      providerThreadId: string;
       expectedTurnId: string;
-      input: PromptInput[];
-      clientRequestId: ClientTurnRequestId;
-      options: ProviderExecutionContext;
       interrupt?: boolean;
-    }
-  | {
+    })
+  | (ExistingThreadTarget & {
       type: "thread/stop";
-      threadId: string;
-      providerThreadId: string;
       activeTurnId: string | null;
       keepSession?: boolean;
-    }
-  | {
-      type: "thread/discard";
-      threadId: string;
-      providerThreadId: string;
-    }
-  | {
-      type: "thread/goal/clear";
-      threadId: string;
-      providerThreadId: string;
-    }
-  | {
+    })
+  | (ExistingThreadTarget & { type: "thread/discard" })
+  | (ExistingThreadTarget & { type: "thread/goal/clear" })
+  | (ExistingThreadTarget & {
       type: "thread/goal/set";
-      threadId: string;
-      providerThreadId: string;
-      status?: "active" | "paused";
       objective?: string;
-    }
-  | {
-      type: "thread/name/set";
-      threadId: string;
-      providerThreadId: string;
-      title: string;
-    }
-  | {
-      type: "thread/archive";
-      threadId: string;
-      providerThreadId: string;
-    }
-  | {
-      type: "thread/unarchive";
-      threadId: string;
-      providerThreadId: string;
-    };
+      status?: "active" | "paused";
+    })
+  | (ExistingThreadTarget & { type: "thread/name/set"; title: string })
+  | (ExistingThreadTarget & { type: "thread/archive" })
+  | (ExistingThreadTarget & { type: "thread/unarchive" });
+
+export type AdapterCommand =
+  | ProviderQueryCommand
+  | SessionLifecycleCommand
+  | ThreadControlCommand;

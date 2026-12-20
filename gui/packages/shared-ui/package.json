@@ -64,6 +64,11 @@
       "types": "./src/components/ui/command.tsx",
       "default": "./src/components/ui/command.tsx"
     },
+    "./confirm-dialog": {
+      "source": "./src/components/ui/confirm-dialog.tsx",
+      "types": "./src/components/ui/confirm-dialog.tsx",
+      "default": "./src/components/ui/confirm-dialog.tsx"
+    },
     "./context-menu": {
       "source": "./src/components/ui/context-menu.tsx",
       "types": "./src/components/ui/context-menu.tsx",

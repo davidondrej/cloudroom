@@ -236,7 +236,7 @@ export function ViewingMacCard() {
       </span>
     </>
   );
-  let tone = "ring-primary/35";
+  let tone = "ring-border";
   let actions: ReactNode = switchMenu || (
     <Button
       variant="outline"

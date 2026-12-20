@@ -1,4 +1,8 @@
-import type { ComponentPropsWithoutRef, ReactNode } from "react";
+import {
+  createElement,
+  type ComponentPropsWithoutRef,
+  type ReactNode,
+} from "react";
 import ReactMarkdown, {
   type Components,
   type Options,
@@ -6,115 +10,109 @@ import ReactMarkdown, {
 } from "react-markdown";
 import remarkGfm from "@/components/ui/markdown-gfm";
 
+const HEADING_CLASS =
+  "mb-1.5 mt-5 text-xs font-semibold uppercase tracking-wide text-subtle-foreground first:mt-0";
+
+const STYLED_BLOCK_TAGS = {
+  blockquote: "my-2 border-l-2 border-foreground/20 pl-3",
+  code: "rounded bg-surface-recessed px-1 py-0.5 font-mono text-xs text-foreground",
+  hr: "my-4 border-t border-border",
+  li: "mb-1",
+  ol: "mb-2 list-decimal pl-5",
+  p: "mb-2 last:mb-0",
+  pre: "my-2 overflow-x-auto rounded-md border border-border bg-surface-recessed p-3 font-mono text-xs text-foreground",
+  ul: "mb-2 list-disc pl-5",
+} as const;
+
+const HEADING_TAG_MAP = {
+  h1: "h3",
+  h2: "h3",
+  h3: "h3",
+  h4: "h4",
+  h5: "h4",
+  h6: "h4",
+} as const;
+
 const ALLOWED_ELEMENTS = [
   "a",
-  "blockquote",
   "br",
-  "code",
   "del",
   "em",
-  "h1",
-  "h2",
-  "h3",
-  "h4",
-  "h5",
-  "h6",
-  "hr",
-  "li",
-  "ol",
-  "p",
-  "pre",
   "strong",
-  "ul",
+  ...Object.keys(STYLED_BLOCK_TAGS),
+  ...Object.keys(HEADING_TAG_MAP),
 ];
 
 const REMARK_PLUGINS: Options["remarkPlugins"] = [
   [remarkGfm, { singleTilde: false }],
 ];
 
-function httpsOnly(url: string): string | null {
+function parseHttpsUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
   try {
-    return new URL(url).protocol === "https:" ? url : null;
+    return new URL(raw).protocol === "https:" ? raw : null;
   } catch {
     return null;
   }
 }
 
-const overviewUrlTransform: UrlTransform = (url) => httpsOnly(url) ?? "";
+const httpsOnlyUrlTransform: UrlTransform = (url) => parseHttpsUrl(url) ?? "";
 
-function OverviewLink({ children, href }: ComponentPropsWithoutRef<"a">) {
-  const safeHref = href === undefined ? null : httpsOnly(href);
+function HttpsAnchor({ children, href }: ComponentPropsWithoutRef<"a">) {
+  const safeHref = parseHttpsUrl(href);
   if (safeHref === null) return <span>{children}</span>;
   return (
     <a
-      href={safeHref}
-      target="_blank"
-      rel="noopener noreferrer"
       className="break-words [overflow-wrap:anywhere] underline underline-offset-2 hover:text-foreground"
+      href={safeHref}
+      rel="noopener noreferrer"
+      target="_blank"
     >
       {children}
     </a>
   );
 }
 
-function OverviewHeading({
-  children,
-  minor = false,
-}: {
-  children?: ReactNode;
-  minor?: boolean;
-}) {
-  const Tag = minor ? "h4" : "h3";
-  return (
-    <Tag className="mb-1.5 mt-5 text-xs font-semibold uppercase tracking-wide text-subtle-foreground first:mt-0">
-      {children}
-    </Tag>
-  );
+function buildMarkdownComponents(): Components {
+  const components: Record<
+    string,
+    (props: { children?: ReactNode }) => ReactNode
+  > = {
+    a: HttpsAnchor as (props: { children?: ReactNode }) => ReactNode,
+  };
+
+  for (const [tag, className] of Object.entries(STYLED_BLOCK_TAGS)) {
+    components[tag] =
+      tag === "hr"
+        ? () => createElement("hr", { className })
+        : ({ children }) => createElement(tag, { className }, children);
+  }
+
+  for (const [sourceHeading, targetHeading] of Object.entries(
+    HEADING_TAG_MAP,
+  )) {
+    components[sourceHeading] = ({ children }) =>
+      createElement(targetHeading, { className: HEADING_CLASS }, children);
+  }
+
+  return components as Components;
 }
 
-const OVERVIEW_COMPONENTS: Components = {
-  a: OverviewLink,
-  blockquote: ({ children }) => (
-    <blockquote className="my-2 border-l-2 border-surface-selected-border pl-3">
-      {children}
-    </blockquote>
-  ),
-  code: ({ children }) => (
-    <code className="rounded bg-surface-recessed px-1 py-0.5 font-mono text-xs text-foreground">
-      {children}
-    </code>
-  ),
-  h1: ({ children }) => <OverviewHeading>{children}</OverviewHeading>,
-  h2: ({ children }) => <OverviewHeading>{children}</OverviewHeading>,
-  h3: ({ children }) => <OverviewHeading>{children}</OverviewHeading>,
-  h4: ({ children }) => <OverviewHeading minor>{children}</OverviewHeading>,
-  h5: ({ children }) => <OverviewHeading minor>{children}</OverviewHeading>,
-  h6: ({ children }) => <OverviewHeading minor>{children}</OverviewHeading>,
-  hr: () => <hr className="my-4 border-t border-border" />,
-  li: ({ children }) => <li className="mb-1">{children}</li>,
-  ol: ({ children }) => <ol className="mb-2 list-decimal pl-5">{children}</ol>,
-  p: ({ children }) => <p className="mb-2 last:mb-0">{children}</p>,
-  pre: ({ children }) => (
-    <pre className="my-2 overflow-x-auto rounded-md border border-border bg-surface-recessed p-3 font-mono text-xs text-foreground">
-      {children}
-    </pre>
-  ),
-  ul: ({ children }) => <ul className="mb-2 list-disc pl-5">{children}</ul>,
-};
+const MARKDOWN_COMPONENTS = buildMarkdownComponents();
 
 export function PluginOverviewMarkdown({ markdown }: { markdown: string }) {
   return (
     <div
-      data-plugin-overview=""
       className="max-w-prose break-words text-sm leading-relaxed text-muted-foreground"
+      data-plugin-overview=""
     >
       <ReactMarkdown
         allowedElements={ALLOWED_ELEMENTS}
-        unwrapDisallowed
-        skipHtml
+        components={MARKDOWN_COMPONENTS}
         remarkPlugins={REMARK_PLUGINS}
-        components={OVERVIEW_COMPONENTS}
-        urlTransform={overviewUrlTransform}
+        skipHtml
+        unwrapDisallowed
+        urlTransform={httpsOnlyUrlTransform}
       >
         {markdown}
       </ReactMarkdown>

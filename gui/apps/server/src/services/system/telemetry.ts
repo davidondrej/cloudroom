@@ -273,7 +273,7 @@ export const FEATURE_USAGE_KEYS = [
   "slash_skill", "slash_fast", "slash_reasoning", "slash_model", "slash_location",
   "mention_file", "mention_thread", "mention_plugin", "snippet", "voice", "attachment",
   "cmd_k", "panel_diff", "panel_files", "panel_terminal", "panel_preview",
-  "thread_fork", "thread_rewind", "thread_stop", "permission_switch", "site_publish",
+  "thread_fork", "thread_rewind", "thread_stop", "permission_switch", "site_publish", "site_pill", "site_pill_click",
 ] as const;
 export type FeatureUsageKey = (typeof FEATURE_USAGE_KEYS)[number];
 export const FEATURE_USAGE_EXECUTIONS = ["local", "cloud_sandbox", "cloud_vm", "app"] as const;
@@ -284,7 +284,11 @@ export type UiHealthKey =
   | "minutes" | "freezes" | "freezes_1s" | "freezes_1s_hidden" | "freeze_ms" | "jank_ms"
   | "freeze_script_ms" | "freeze_layout_ms" | "freeze_forced_style_ms"
   | "freeze_cause_thread_open" | "freeze_cause_timeline" | "freeze_cause_sidebar"
-  | "freeze_cause_composer" | "freeze_cause_ws" | "freeze_cause_panel" | "freeze_cause_other"
+  | "freeze_cause_composer" | "freeze_cause_ws" | "freeze_cause_panel"
+  | "freeze_cause_plugin" | "freeze_cause_terminal" | "freeze_cause_diff"
+  | "freeze_cause_settings" | "freeze_cause_compose" | "freeze_cause_query"
+  | "freeze_cause_react" | "freeze_cause_timer" | "freeze_cause_input"
+  | "freeze_cause_layout" | "freeze_cause_other"
   | "page_loads" | "thread_opens" | "thread_open_ms"
   | "max_freeze_ms" | "heap_mb" | "dom_nodes" | "thread_open_max_ms" | "max_freeze_ws_msgs";
 export type UiHealthSample = Partial<Record<UiHealthKey, number>>;

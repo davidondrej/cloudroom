@@ -11,10 +11,10 @@ const buttonVariants = cva(
     variants: {
       variant: {
         default:
-          "border border-ring bg-primary text-primary-foreground hover:bg-primary/90",
+          "border border-primary bg-primary text-primary-foreground hover:bg-primary/90",
         // The main action without lime at rest: lime only on hover.
         contrast:
-          "border border-transparent bg-foreground text-background hover:border-ring hover:bg-primary hover:text-primary-foreground",
+          "border border-transparent bg-foreground text-background hover:border-primary hover:bg-primary hover:text-primary-foreground",
         destructive:
           "bg-destructive text-destructive-foreground hover:bg-destructive/90",
         outline:

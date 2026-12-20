@@ -77,12 +77,18 @@ export function useClaudeSendGate({
     ? cliStatus.data?.["claude-code"]?.installed
     : undefined;
 
+  // Any live auth response from `claude auth status` proves the CLI is installed, beating a stale CLI cache.
+  const cliResponded =
+    authState === "connected" ||
+    authState === "missing" ||
+    authState === "expired" ||
+    authState === "waiting";
   const needsInstall =
     active &&
     isLocal &&
+    !cliResponded &&
     (cliInstalled === false ||
-      (cliInstalled !== true &&
-        (claudeHealth === "not_installed" || authState === "unavailable")));
+      (cliInstalled !== true && claudeHealth === "not_installed"));
 
   // Auth status from `claude auth status --json` wins over stale 60s health cache and preserves API keys.
   const connected = isLocal

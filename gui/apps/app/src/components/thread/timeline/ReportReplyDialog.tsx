@@ -91,7 +91,7 @@ export function ReportReplyDialog({
               </DialogDescription>
             </DialogHeader>
             <pre
-              className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-surface-recessed px-3 py-2 font-sans text-xs text-foreground"
+              className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-xl bg-surface-recessed px-3.5 py-3 font-sans text-xs text-foreground"
               data-testid="report-reply-text"
             >
               {sent}
@@ -107,7 +107,7 @@ export function ReportReplyDialog({
               </p>
             ) : null}
             <DialogFooter>
-              <Button type="button" variant="ghost" onClick={() => close(false)} disabled={status.kind === "sending"}>
+              <Button type="button" variant="secondary" onClick={() => close(false)} disabled={status.kind === "sending"}>
                 Cancel
               </Button>
               <Button type="button" variant="destructive" onClick={send} disabled={status.kind === "sending"}>

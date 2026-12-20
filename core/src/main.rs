@@ -22,6 +22,7 @@ Commands:
   deploy        Deploy a static web app to *.cloudroom.page
   storage       Upload and manage hosted app files
   decide        Ask questions about many files without reading them
+  connectors    Discover and call authenticated Cloudroom Connectors (MCP)
   usage         Show the account's Cloud Credits
   feedback      Send Cloudroom a bug, friction, or idea
 
@@ -210,6 +211,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         Some("deploy") => Some(cloudroom::hosting::cli_deploy(&args[1..]).await),
         Some("storage") => Some(cloudroom::hosting::cli_storage(&args[1..]).await),
         Some("decide") => Some(cloudroom::decide::cli(&args[1..]).await),
+        Some("connectors") => Some(cloudroom::connectors::cli(&args[1..]).await),
         _ => None,
     };
     match ran {

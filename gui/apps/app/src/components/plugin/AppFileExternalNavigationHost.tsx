@@ -10,18 +10,17 @@ import {
 import type { ExperimentalFileOpenOptions } from "@cloudroom/plugin-sdk";
 import { AppNavigationHostProvider } from "@/lib/app-navigation-host";
 
-const MAX_PENDING_EXTERNAL_FILE_INTENTS = 32;
-const LazyAppFileExternalNavigationDispatcher = lazy(() =>
-  import("./AppFileExternalNavigationDispatcher").then(
-    ({ AppFileExternalNavigationDispatcher }) => ({
-      default: AppFileExternalNavigationDispatcher,
-    }),
-  ),
+const PENDING_INTENT_LIMIT = 32;
+
+const DeferredExternalFileDispatcher = lazy(() =>
+  import("./AppFileExternalNavigationDispatcher").then((mod) => ({
+    default: mod.AppFileExternalNavigationDispatcher,
+  })),
 );
 
-interface ExternalFileIntentRequest {
-  id: number;
-  intent: ExperimentalFileOpenOptions;
+interface QueuedExternalFileIntent {
+  readonly ticket: number;
+  readonly intent: ExperimentalFileOpenOptions;
 }
 
 export function AppFileExternalNavigationHost({
@@ -29,46 +28,51 @@ export function AppFileExternalNavigationHost({
 }: {
   children: ReactNode;
 }) {
-  const [queue, setQueue] = useState<ExternalFileIntentRequest[]>([]);
-  const queueRef = useRef(queue);
-  const nextRequestIdRef = useRef(0);
-  const replaceQueue = useCallback((next: ExternalFileIntentRequest[]) => {
-    queueRef.current = next;
-    setQueue(next);
+  const [pending, setPending] = useState<QueuedExternalFileIntent[]>([]);
+  const pendingRef = useRef(pending);
+  const ticketCounterRef = useRef(0);
+
+  const commitQueue = useCallback((updated: QueuedExternalFileIntent[]) => {
+    pendingRef.current = updated;
+    setPending(updated);
   }, []);
+
   const openFileExternally = useCallback(
     (intent: ExperimentalFileOpenOptions): boolean => {
-      if (queueRef.current.length >= MAX_PENDING_EXTERNAL_FILE_INTENTS) {
+      if (pendingRef.current.length >= PENDING_INTENT_LIMIT) {
         return false;
       }
-      const request = { id: nextRequestIdRef.current, intent };
-      nextRequestIdRef.current += 1;
-      replaceQueue([...queueRef.current, request]);
+      const ticket = ticketCounterRef.current;
+      ticketCounterRef.current += 1;
+      commitQueue([...pendingRef.current, { ticket, intent }]);
       return true;
     },
-    [replaceQueue],
+    [commitQueue],
   );
-  const current = queue[0] ?? null;
-  const settleCurrent = useCallback(() => {
-    replaceQueue(queueRef.current.slice(1));
-  }, [replaceQueue]);
+
+  const popHead = useCallback(() => {
+    commitQueue(pendingRef.current.slice(1));
+  }, [commitQueue]);
 
   const capabilities = useMemo(
     () => ({ openFileExternally }),
     [openFileExternally],
   );
+
+  const head = pending[0] ?? null;
+
   return (
     <AppNavigationHostProvider capabilities={capabilities}>
       {children}
-      {current === null ? null : (
+      {head ? (
         <Suspense fallback={null}>
-          <LazyAppFileExternalNavigationDispatcher
-            key={current.id}
-            intent={current.intent}
-            onSettled={settleCurrent}
+          <DeferredExternalFileDispatcher
+            key={head.ticket}
+            intent={head.intent}
+            onSettled={popHead}
           />
         </Suspense>
-      )}
+      ) : null}
     </AppNavigationHostProvider>
   );
 }

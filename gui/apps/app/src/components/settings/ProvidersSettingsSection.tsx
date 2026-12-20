@@ -41,9 +41,9 @@ import {
   DropdownMenuTrigger,
 } from "@cloudroom/shared-ui/dropdown-menu";
 import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "@/components/dialogs/ConfirmDeleteDialog";
+  ConfirmDialog,
+  ConfirmDialogContent,
+} from "@cloudroom/shared-ui/confirm-dialog";
 import { notOffered } from "@/lib/native-app";
 import { getPluginConfigurationRoutePath } from "@/lib/route-paths";
 import { sdk } from "@/lib/sdk";
@@ -830,13 +830,13 @@ function ProviderMenu({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
-      <ConfirmDeleteDialog
+      <ConfirmDialog
         open={confirm !== null}
         onOpenChange={(open) => {
           if (!open && !action.isPending) setConfirm(null);
         }}
       >
-        <ConfirmDeleteDialogContent
+        <ConfirmDialogContent
           title={
             confirm === "remove"
               ? `Remove ${name} from Cloudroom?`
@@ -855,10 +855,9 @@ function ProviderMenu({
                 : "Disconnect"
           }
           pending={action.isPending}
-          onCancel={() => setConfirm(null)}
           onConfirm={() => confirm && run(confirm)}
         />
-      </ConfirmDeleteDialog>
+      </ConfirmDialog>
     </>
   );
 }

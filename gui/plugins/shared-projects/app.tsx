@@ -88,7 +88,7 @@ function ShareProjectPage({ projectId }: { projectId: string }) {
                 )}
                 <div className="flex items-center gap-2">
                   <input type="email" required value={email} onChange={(event) => setEmail(event.target.value)} placeholder="Their email" aria-label="Email to share this project with"
-                    disabled={full} className="min-w-0 flex-1 rounded-md border border-border bg-transparent px-3 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50" />
+                    disabled={full} className="min-w-0 flex-1 rounded-md border border-border bg-transparent px-3 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring disabled:opacity-50" />
                   <button type="submit" className={primary} disabled={busy || full || !email.trim()}>Share</button>
                 </div>
                 <p className="text-xs text-muted-foreground">

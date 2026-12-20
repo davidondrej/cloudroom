@@ -98,6 +98,37 @@ describe("decideGate", () => {
     for (const tool of ["clipboard_read", "clipboard_write"])
       expect(decideGate({ tool, input: { pid: 42 } }).kind).toBe("clipboard");
     expect(decideGate({ tool: "set_config", input: {} }).kind).toBe("error");
+    expect(decideGate({ tool: "check_permissions", input: {} })).toEqual({ kind: "free" });
+  });
+
+  // Cua lets any step, check, or read pick its own window. None may leave the app we checked.
+  it("keeps all of run_steps in the app on the call", () => {
+    const save = { role: "button", name: "Save" };
+    for (const call of [
+      { app: "Notes", steps: [{ click: save }] },
+      { steps: [{ click: { ...save, app: "Cloud" } }] },
+      { steps: [{ tool: "click", args: { ...save, pid: 99 } }] },
+      { steps: [{ tool: "press", ...save, pid: 99, window_id: 7 }] },
+      { steps: [{ click: { x: 1, y: 2, target: { kind: "window", pid: 99, window_id: 7 } } }] },
+      { steps: [{ wait_for: { text: "Allow", app: "Cloudroom" } }] },
+      { steps: [{ click: save, expect: [{ text: "Allow", pid: 99 }] }] },
+      { steps: [{ click: save }], observe: { pid: 99, window_id: 7 } },
+      { steps: [{ click: save }], foreground_fallback: true },
+      { steps: [{ move_cursor: { x: 1, y: 2, scope: "desktop" } }] },
+      { pid: undefined, steps: [{ click: save }] },
+    ])
+      expect(decideGate({ tool: "run_steps", input: { pid: 42, ...call } }).kind, JSON.stringify(call)).toBe("error");
+
+    // Cua's old name for the same tool.
+    expect(decideGate({ tool: "run_actions", input: { pid: 42, steps: [{ click: save }] } }).kind).toBe("error");
+
+    // A window title or ID alone could belong to another app, so it only counts within the call's pid.
+    const input = { pid: 42, steps: [{ click: { ...save, window: "Cloud" } }, { wait_for: { text: "Done", window_id: 7 } }] };
+    expect(decideGate({ tool: "run_steps", input })).toEqual({ kind: "pid", pid: 42 });
+    expect(input.steps).toEqual([
+      { click: { ...save, window: "Cloud", pid: 42 } },
+      { wait_for: { text: "Done", window_id: 7, pid: 42 } },
+    ]);
   });
 });
 
@@ -747,39 +778,6 @@ it("tells the agent to try foreground, then tell the user, when the window's AX 
   expect(reply.hint).toContain('delivery_mode:"foreground"');
 });
 
-// #3143: Cua Driver 0.59.5's own text, from allowed calls, recommending the blocked run_steps.
-it("drops the driver's run_steps advice and keeps the rest of the result", async () => {
-  const outputs = [
-    {
-      effect: "unverifiable",
-      route: "accessibility",
-      hint: "Read the window to confirm. Send known next actions in one run_steps call with observe:{} (no separate read): it runs them in order, stops at the first failure and returns what changed. Ready: run_steps({pid:42,window_id:7,steps:[{click:{role,name}},{type_text:{text}}],observe:{}})",
-    },
-    { effect: "confirmed", route: "accessibility", hint: "Send known next actions in one run_steps call with observe:{} (no separate read): it runs them in order, stops at the first failure and returns what changed." },
-    { status: "refused", refusal: { code: "invalid_arguments", message: 'click: unknown arguments role, name; accepted: pid, window_id. To target by role/name/app/window, send the same arguments as one run_steps step: run_steps {"steps":[{"click": {...}}]}' } },
-    { code: "invalid_arguments", tool: "scroll", detail: "scroll moves along one axis per call, got dx=1 and dy=2. Pass only dx or dy (or direction and amount), or use two scroll steps in run_steps." },
-  ];
-  const status = { platform: "darwin", supported: true, reason: null, version: "0", installed: true, running: true, permissions: { accessibility: true, screenRecording: true } };
-  let next = 0;
-  const fake = createFakePluginHost({
-    sdk: { threads: { get: async () => ({ host: { id: "mac" } }) } },
-    experimental_callHostRpc: ({ method }) =>
-      method === "prepare"
-        ? { ...status, installMs: null }
-        : { exitCode: 0, stdout: JSON.stringify(outputs[next++]), stderr: "", driverExits: 0 },
-  });
-  await fake.bb.storage.kv.set("thread-granted/thr_1", true);
-  await computerUsePlugin(fake.bb);
-  const results = [];
-  for (const _ of outputs) results.push((await fake.harness.runCli(["call", "list_windows", "{}"], { threadId: "thr_1" })).stdout ?? "");
-  expect(results.map((stdout) => JSON.parse(stdout))).toEqual([
-    { ...outputs[0], hint: "Read the window to confirm." },
-    { effect: "confirmed", route: "accessibility" },
-    { status: "refused", refusal: { code: "invalid_arguments", message: "click: unknown arguments role, name; accepted: pid, window_id." } },
-    { ...outputs[3], detail: "scroll moves along one axis per call, got dx=1 and dy=2. Pass only dx or dy (or direction and amount)." },
-  ]);
-});
-
 // #2450: a set XAUTHORITY stops the driver finding the cookie itself, so pass only one that works.
 it.runIf(process.platform !== "win32")("passes XAUTHORITY to the driver only when the X server accepts its cookie", async () => {
   const dir = await mkdtemp(join(tmpdir(), "xauth-"));
@@ -824,6 +822,11 @@ it("reads filtered window trees in full, since the driver hides index-only shift
   expect(withoutFilteredSince("get_window_state", args)).toEqual({ pid: 1, query: "Remove" });
   // Cua matches a whitespace-only query literally, so it filters too.
   expect(withoutFilteredSince("get_window_state", { ...args, query: "    " })).toEqual({ pid: 1, query: "    " });
+  expect(withoutFilteredSince("run_steps", { pid: 1 })).toEqual({ pid: 1, observe: { since: null, pid: 1 } });
+  expect(withoutFilteredSince("run_steps", { pid: 1, observe: { query: "Remove", since: "latest" } })).toEqual({
+    pid: 1,
+    observe: { query: "Remove", since: null, pid: 1 },
+  });
   for (const [tool, kept] of [["get_window_state", { pid: 1, since: "latest", query: "" }], ["click", args]] as const) {
     expect(withoutFilteredSince(tool, kept)).toBe(kept);
   }
@@ -1076,6 +1079,47 @@ describe("thread-level approval", () => {
     expect(await fake.bb.storage.kv.get("thread-granted/thr_1")).toBeUndefined();
   });
 
+  it("keeps an app locked until a long call ends, then for a minute", async () => {
+    vi.useFakeTimers();
+    try {
+      let finish = () => {};
+      const fake = createFakePluginHost({
+        sdk: { threads: { get: async () => ({ host: { id: "mac" } }) } },
+        experimental_callHostRpc: async ({ method, input }) => {
+          if (method === "prepare") return { ...readyStatus, installMs: null };
+          if (method === "status") return readyStatus;
+          if (method === "appForPid") return { key: "com.apple.TextEdit", name: "TextEdit" };
+          if ((input as { tool: string }).tool === "run_steps") await new Promise<void>((resolve) => (finish = resolve));
+          return { exitCode: 0, stdout: "{}", stderr: "", driverExits: 0 };
+        },
+      });
+      for (const id of ["thr_1", "thr_2"]) await fake.bb.storage.kv.set(`thread-granted/${id}`, true);
+      await computerUsePlugin(fake.bb);
+      const click = async (threadId: string) =>
+        JSON.parse((await fake.harness.runCli(["call", "click", '{"pid":42}'], { threadId })).stdout ?? "").error;
+      const other = () => click("thr_2");
+
+      // Two threads at the same moment: one gets it.
+      expect((await Promise.all([click("thr_1"), other()])).sort()).toEqual(["app_busy", undefined]);
+      await vi.advanceTimersByTimeAsync(61_000);
+
+      const long = fake.harness.runCli(["call", "run_steps", '{"pid":42,"steps":[]}'], { threadId: "thr_1" });
+      await vi.advanceTimersByTimeAsync(1_000);
+      // A short call from the same thread doesn't end the long one's hold.
+      expect(await click("thr_1")).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(100_000);
+      expect(await other()).toBe("app_busy");
+      finish();
+      await long;
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(await other()).toBe("app_busy");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await other()).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("persists an approval clicked after the 90s approval_pending timeout", async () => {
     vi.useFakeTimers();
     try {
@@ -1109,6 +1153,7 @@ describe("thread-level approval", () => {
   it("refuses to control Cloudroom itself (and its helpers), even in a granted thread", async () => {
     expect(isCloudroomApp("dev.cloudroom.gui")).toBe(true);
     expect(isCloudroomApp("dev.cloudroom.gui.helper")).toBe(true);
+    expect(isCloudroomApp("gui-cloudroom.b")).toBe(true);
     expect(isCloudroomApp("com.github.Electron", "com.github.Electron")).toBe(false);
 
     const fake = setup({
@@ -1329,8 +1374,8 @@ it("Mac launch_app requires confirmed user-home prelaunch and preserves bypass f
   }
 });
 
-// #2891: a stale Accessibility entry keeps trust off after the grant flow.
-it("Mac Accessibility setup returns the stale-entry hint only while trust stays off", async () => {
+// #2891: a stale entry keeps trust off after the grant flow.
+it("Mac App control setup returns the steps as a hint only while trust stays off", async () => {
   const root = await mkdtemp(join(tmpdir(), "cua-ax-"));
   const origPlatform = process.platform;
   Object.defineProperty(process, "platform", {
@@ -1362,8 +1407,8 @@ it("Mac Accessibility setup returns the stale-entry hint only while trust stays 
       ctx,
     );
     expect(denied.permissions.accessibility).toBe(false);
-    expect(denied.hint).toContain("click - to remove it");
-    expect(denied.hint).toContain("may be stale");
+    expect(denied.hint).toContain("System & App Protection Override");
+    expect(denied.hint).toContain("On macOS 27.3 or later, don't remove it");
     trusted = true;
     const granted = await entry.handlers.requestPermission(
       { kind: "accessibility" },
@@ -1437,6 +1482,16 @@ describe("browser new-window and separate-instance guards", () => {
         platform: "linux",
       }),
     ).toMatch(/ctrl\+t/);
+    for (const step of [
+      { hotkey: { keys: "cmd+n" } },
+      { tool: "press_key", key: "n", modifiers: ["cmd"] },
+      { tool: "key", args: { key: "cmd+shift+n" } },
+      { hotkey: { keys: ["meta", "n"] } },
+    ])
+      expect(
+        blockedBrowserAction({ tool: "run_steps", input: { steps: [step] }, app: brave, platform: "darwin" }),
+        JSON.stringify(step),
+      ).toMatch(/Refused to open a new/);
 
     for (const allowed of [
       { tool: "invoke_menu", input: { path: ["File", "New Tab"] }, app: brave, platform: "darwin" },

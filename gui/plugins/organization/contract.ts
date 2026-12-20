@@ -10,7 +10,10 @@ export const stateSchema = z.object({
     name: z.string(), role: z.enum(["admin", "member"]), repos: z.array(z.string()), instructions: z.string(), repo_rules: z.record(z.string(), z.string()).default({}),
     member_view: z.enum(["none", "shared", "all"]).default("shared"), admins_see_locked: z.boolean().default(true),
   }).nullable(),
-  invites: z.array(z.object({ orgId: z.string(), name: z.string() })),
+  // `admins`: who runs the team, by full email. Its name is anyone's to pick, since anyone can buy a team (security fix,
+  // 2026-12-20). The website sends invites only to apps that ask with `showsAdmins` (server.ts). Older websites send
+  // none, and server.ts never offers an invite without them.
+  invites: z.array(z.object({ orgId: z.string(), name: z.string(), admins: z.array(z.string()).default([]) })),
   mine: z.array(z.object({ thread: z.string(), shared: z.boolean(), locked: z.boolean().default(false) })),
   taken: z.array(z.string()),
   // Threads in a named Cloud environment: never the team's, so no sharing check or lock button (#5059). Older websites send none.

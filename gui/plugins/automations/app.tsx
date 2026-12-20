@@ -69,6 +69,7 @@ import type {
   TemplateProject,
 } from "./templates-view";
 import { Button } from "@cloudroom/shared-ui/button";
+import { useConfirm } from "@cloudroom/shared-ui/confirm-dialog";
 import { DelayedLoading } from "@cloudroom/shared-ui/delayed-loading";
 import {
   Dialog,
@@ -430,58 +431,6 @@ function useMutations() {
     setPriority: (route: DetailRoute, priority: number) =>
       rpc.call("automations_update", { ...route, priority }),
   };
-}
-
-function DeleteAutomationDialog({
-  open,
-  onOpenChange,
-  name,
-  pending,
-  onConfirm,
-  onCancel,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  name: string;
-  pending: boolean;
-  onConfirm: () => void;
-  onCancel: () => void;
-}) {
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
-        {open ? (
-          <>
-            <DialogHeader>
-              <DialogTitle>Delete loop?</DialogTitle>
-              <DialogDescription>
-                &ldquo;{name}&rdquo; and its run history will be permanently
-                removed.
-              </DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={pending}
-                onClick={onCancel}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="button"
-                variant="destructive"
-                disabled={pending}
-                onClick={onConfirm}
-              >
-                Delete
-              </Button>
-            </DialogFooter>
-          </>
-        ) : null}
-      </DialogContent>
-    </Dialog>
-  );
 }
 
 // Templates tab: the repos to pick from, and one Cloud (or Local by default on Free) loop per picked repo.
@@ -850,42 +799,45 @@ function OverviewView({
   );
 
   return (
-    <AutomationOverviewView
-      entries={entries}
-      error={error}
-      onRetry={refetch}
-      onOpenDetail={onOpenDetail}
-      onEnabledChange={changeEnabled}
-      onPriorityChange={changePriority}
-      onFixLoop={fixLoop}
-      fixingKey={fixingKey}
-      onCreateViaChat={createViaChat}
-      activeMode={activeMode}
-      onModeChange={onModeChange}
-      cloud={cloud}
-      review={review}
-      templates={templates}
-      localDialog={
-        openRoute === null
-          ? undefined
-          : {
-              projectId: openRoute.projectId,
-              automationId: openRoute.automationId,
-              render: (priority, onPriorityChange, context) => (
-                <LocalLoopDialog
-                  key={openRoute.automationId}
-                  route={openRoute}
-                  context={context}
-                  priority={priority}
-                  onPriorityChange={onPriorityChange}
-                  onFixLoop={fixLoop}
-                  fixingKey={fixingKey}
-                  onClose={onCloseRoute}
-                />
-              ),
-            }
-      }
-    />
+    <>
+      <AutomationOverviewView
+        entries={entries}
+        error={error}
+        onRetry={refetch}
+        onOpenDetail={onOpenDetail}
+        onEnabledChange={changeEnabled}
+        onPriorityChange={changePriority}
+        onFixLoop={fixLoop}
+        fixingKey={fixingKey}
+        onCreateViaChat={createViaChat}
+        activeMode={activeMode}
+        onModeChange={onModeChange}
+        cloud={cloud}
+        review={review}
+        templates={templates}
+        localDialog={
+          openRoute === null
+            ? undefined
+            : {
+                projectId: openRoute.projectId,
+                automationId: openRoute.automationId,
+                render: (priority, onPriorityChange, context) => (
+                  <LocalLoopDialog
+                    key={openRoute.automationId}
+                    route={openRoute}
+                    context={context}
+                    priority={priority}
+                    onPriorityChange={onPriorityChange}
+                    onFixLoop={fixLoop}
+                    fixingKey={fixingKey}
+                    onClose={onCloseRoute}
+                  />
+                ),
+              }
+        }
+      />
+      {cloud.popup}
+    </>
   );
 }
 
@@ -991,7 +943,7 @@ function LocalLoopDialog({
   const { automation, error, refetch } = useAutomation(route);
   const ownRuns = useRuns(route);
   const mutations = useMutations();
-  const [deleteOpen, setDeleteOpen] = useState(false);
+  const { ask, popup: deleteDialog } = useConfirm();
   const [deleting, setDeleting] = useState(false);
   const readable =
     automation !== null && !("problem" in automation) ? automation : null;
@@ -1101,14 +1053,20 @@ function LocalLoopDialog({
     }
   };
 
-  const confirmDelete = () => {
+  const askToDelete = async () => {
+    if (deleting) return;
+    const yes = await ask({
+      title: "Delete loop?",
+      description: `“${automation?.name ?? "This loop"}” and its run history will be permanently removed.`,
+      confirmLabel: "Delete",
+    });
+    if (!yes) return;
     setDeleting(true);
     mutations
       .delete(route)
       .then(
         () => {
           toast.success("Loop deleted");
-          setDeleteOpen(false);
           onClose();
         },
         (rpcError: unknown) =>
@@ -1117,17 +1075,6 @@ function LocalLoopDialog({
       .finally(() => setDeleting(false));
   };
 
-  const deleteDialog = (
-    <DeleteAutomationDialog
-      open={deleteOpen}
-      onOpenChange={setDeleteOpen}
-      name={automation?.name ?? "this loop"}
-      pending={deleting}
-      onConfirm={confirmDelete}
-      onCancel={() => setDeleteOpen(false)}
-    />
-  );
-
   if (error !== null) {
     return (
       <LoopStatusDialog
@@ -1135,7 +1082,7 @@ function LocalLoopDialog({
         message={error}
         onClose={onClose}
       >
-        <Button type="button" variant="outline" onClick={onClose}>
+        <Button type="button" variant="secondary" onClick={onClose}>
           Close
         </Button>
         <Button type="button" onClick={refetch}>
@@ -1156,7 +1103,7 @@ function LocalLoopDialog({
             type="button"
             variant="destructive"
             disabled={deleting}
-            onClick={() => setDeleteOpen(true)}
+            onClick={() => void askToDelete()}
           >
             Delete loop
           </Button>
@@ -1203,7 +1150,7 @@ function LocalLoopDialog({
               fixing: fixingKey === `local:${readable.id}`,
             }
           : {})}
-        onDelete={() => setDeleteOpen(true)}
+        onDelete={() => void askToDelete()}
         onSave={save}
         onClose={onClose}
         {...(readable.execution.mode === "script"

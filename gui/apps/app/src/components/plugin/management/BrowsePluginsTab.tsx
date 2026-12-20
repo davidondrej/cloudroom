@@ -19,6 +19,7 @@ import {
   ResourceInfiniteScrollSentinel,
   useResourceInfiniteItems,
 } from "@cloudroom/shared-ui/resource-pagination";
+import { SOFT_CONTROL_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import {
@@ -239,6 +240,7 @@ export function BrowsePluginsTab({
       bandClassName={PLUGINS_LIST_BAND_CLASSES}
       toolbar={
         <ResourceToolbar
+          soft
           searchValue={inputQuery}
           searchPlaceholder="Search plugins"
           onSearchChange={onQueryChange}
@@ -407,13 +409,13 @@ function PluginFilterToggle({
       onValueChange={(next) => {
         if (next !== "") onChange(pluginListFilter(next));
       }}
-      className="h-8 gap-0.5 rounded-md border border-input bg-background p-0.5"
+      className={cn("h-8 gap-0.5 p-0.5", SOFT_CONTROL_CLASS)}
     >
       {options.map((option) => (
         <ToggleGroupItem
           key={option.value}
           value={option.value}
-          className="h-6 rounded-sm px-2.5 text-xs font-medium text-muted-foreground shadow-none hover:bg-state-hover hover:text-foreground data-[state=on]:bg-state-active data-[state=on]:text-foreground data-[state=on]:hover:bg-state-active"
+          className="h-7 rounded-md px-2.5 text-xs font-medium text-muted-foreground shadow-none hover:bg-state-hover hover:text-foreground data-[state=on]:bg-foreground/19 data-[state=on]:text-foreground data-[state=on]:hover:bg-foreground/19"
         >
           {option.label}
         </ToggleGroupItem>

@@ -245,7 +245,7 @@ export function cancelPendingThreadTeleport(
 // Why a Cloud agent's own Teleport to Local needs the user's click (approvalReason): a Local thread gets everything on
 // this computer, so only a sandbox with every key in Default moves without one.
 const TELEPORT_LIMITED = {
-  keys: "This sandbox has only the API keys picked for its Cloud loop",
+  keys: "This sandbox has only the API keys picked for it",
   environment: "This thread runs in a named Cloud environment",
   unchecked: "Cloudroom couldn't confirm this sandbox's API keys",
 };

@@ -505,7 +505,7 @@ describe("MachinesSettingsSection", () => {
 
     const input = await screen.findByLabelText("Machine name");
     fireEvent.change(input, { target: { value: "build box" } });
-    fireEvent.click(screen.getByRole("button", { name: "Rename machine" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() => {
       expect(vi.mocked(sdk.hosts.update)).toHaveBeenCalledWith({

@@ -6,78 +6,105 @@ import { QueryClientContext } from "@tanstack/react-query";
 import { useStore } from "jotai";
 import { setPluginEnabled } from "@/hooks/queries/plugin-settings-queries";
 import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
-import { maximizedPaneIdAtom, splitLayoutAtom } from "@/lib/split-layout/atoms";
+import {
+  getPluginPanelRoutePluginId,
+  getRootComposeRoutePath,
+} from "@/lib/route-paths";
 import {
   findPane,
   listPanes,
   removePane,
   replacePaneContent,
+  type SplitLayout,
 } from "@/lib/split-layout";
-import {
-  getPluginPanelRoutePluginId,
-  getRootComposeRoutePath,
-} from "@/lib/route-paths";
+import { maximizedPaneIdAtom, splitLayoutAtom } from "@/lib/split-layout/atoms";
 import { focusedPaneRoute } from "@/views/thread-detail/splitThreadNavigation";
+
+function stripPluginPanesFromLayout(
+  layout: SplitLayout | null,
+  pluginId: string,
+): SplitLayout | null {
+  if (layout === null) return null;
+
+  let updated: SplitLayout | null = layout;
+  for (const pane of listPanes(layout.root)) {
+    if (
+      pane.content.kind !== "plugin-panel" ||
+      pane.content.pluginId !== pluginId ||
+      updated === null
+    ) {
+      continue;
+    }
+    const remainingPanes = listPanes(updated.root);
+    updated =
+      remainingPanes.length === 1
+        ? replacePaneContent(updated, pane.paneId, {
+            kind: "new-thread" as const,
+          })
+        : removePane(updated, pane.paneId);
+  }
+  return updated;
+}
+
+function shouldResetMaximizedPane(
+  maximizedId: string | null,
+  layout: SplitLayout | null,
+): boolean {
+  if (maximizedId === null) return false;
+  if (layout === null) return true;
+  if (listPanes(layout.root).length < 2) return true;
+  return findPane(layout.root, maximizedId) === null;
+}
 
 export function useSetPluginEnabled() {
   const queryClient = useContext(QueryClientContext);
-  const store = useStore();
+  const atomStore = useStore();
   const location = useLocation();
   const navigate = useNavigate();
-  const currentLocation = useRef(location);
+
+  const latestPathnameRef = useRef(location.pathname);
   useLayoutEffect(() => {
-    currentLocation.current = location;
-  }, [location]);
+    latestPathnameRef.current = location.pathname;
+  }, [location.pathname]);
 
   return useCallback(
-    async (pluginId: string, enabled: boolean, onNavigate?: () => void) => {
+    async (
+      pluginId: string,
+      enabled: boolean,
+      onNavigate?: () => void,
+    ): Promise<void> => {
       await setPluginEnabled(fetch, pluginId, enabled);
+
       if (pluginId === DIRECTOR_PLUGIN_ID) {
         void queryClient?.invalidateQueries({
           queryKey: sidebarNavigationQueryKey(),
         });
       }
       if (enabled) return;
-      const current = store.get(splitLayoutAtom);
-      let next = current;
-      if (next !== null) {
-        for (const pane of listPanes(next.root)) {
-          if (
-            pane.content.kind !== "plugin-panel" ||
-            pane.content.pluginId !== pluginId
-          )
-            continue;
-          next =
-            listPanes(next.root).length === 1
-              ? replacePaneContent(next, pane.paneId, { kind: "new-thread" })
-              : removePane(next, pane.paneId);
-        }
-      }
+
+      const previousLayout = atomStore.get(splitLayoutAtom);
+      const nextLayout = stripPluginPanesFromLayout(previousLayout, pluginId);
+      const layoutChanged = nextLayout !== previousLayout;
+      const viewingDisabledPlugin =
+        getPluginPanelRoutePluginId(latestPathnameRef.current) === pluginId;
+
       flushSync(() => {
-        if (next !== current) {
-          store.set(splitLayoutAtom, next);
-          const maximized = store.get(maximizedPaneIdAtom);
-          if (
-            maximized !== null &&
-            (next === null ||
-              listPanes(next.root).length < 2 ||
-              findPane(next.root, maximized) === null)
-          ) {
-            store.set(maximizedPaneIdAtom, null);
+        if (layoutChanged) {
+          atomStore.set(splitLayoutAtom, nextLayout);
+          const maximizedId = atomStore.get(maximizedPaneIdAtom);
+          if (shouldResetMaximizedPane(maximizedId, nextLayout)) {
+            atomStore.set(maximizedPaneIdAtom, null);
           }
         }
-        if (
-          getPluginPanelRoutePluginId(currentLocation.current.pathname) ===
-          pluginId
-        ) {
+        if (viewingDisabledPlugin) {
           onNavigate?.();
-          void navigate(
-            (next && focusedPaneRoute(next)) ?? getRootComposeRoutePath(),
-            { replace: true },
-          );
+          const destination =
+            (nextLayout ? focusedPaneRoute(nextLayout) : null) ??
+            getRootComposeRoutePath();
+          void navigate(destination, { replace: true });
         }
       });
     },
-    [navigate, queryClient, store],
+    [atomStore, navigate, queryClient],
   );
 }

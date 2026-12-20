@@ -1110,7 +1110,7 @@ function PausedLoopCard({
   // The line under the name: a device code to enter, why the last Reconnect failed, or why the loop paused.
   const line = waiting && code ? `Enter code ${code} on OpenAI's page` : error ?? (login ? cloudLoginTitle(login) : paused.reason);
   const button =
-    "relative flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-primary/35 px-2.5 text-xs font-medium text-primary hover:border-primary/70 hover:bg-primary/15 disabled:cursor-default disabled:opacity-60";
+    "relative flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-foreground/15 px-2.5 text-xs font-medium text-primary hover:border-foreground/40 hover:bg-primary/15 disabled:cursor-default disabled:opacity-60";
   const quietButton =
     "relative flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-foreground/15 px-2.5 text-xs font-medium text-muted-foreground hover:border-foreground/30 hover:bg-state-hover hover:text-foreground disabled:cursor-default disabled:opacity-60";
   return (

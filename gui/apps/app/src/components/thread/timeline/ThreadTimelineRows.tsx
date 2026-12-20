@@ -12,6 +12,8 @@ import {
 } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { useComposedRefs } from "@/hooks/useComposedRefs";
+import { PublishPagesContext } from "@/components/ui/markdown-link-routing";
+import { localPages } from "@/lib/loopback-hostname";
 import { useSlowRenderSpan } from "@/lib/perf";
 import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "react-router";
@@ -426,6 +428,7 @@ const LatestActionableAssistantMessageIdContext = createContext<string | null>(
 const LatestActionableUserMessageIdContext = createContext<string | null>(null);
 const LatestConversationRowIdContext = createContext<string | null>(null);
 const StreamingAssistantMessageIdContext = createContext<string | null>(null);
+const LocalPagesContext = createContext<ReturnType<typeof findLocalPages>>(null);
 const EMPTY_ROW_ID_SET: ReadonlySet<string> = new Set<string>();
 const TimelineSearchExpansionContext =
   createContext<ReadonlySet<string>>(EMPTY_ROW_ID_SET);
@@ -859,6 +862,23 @@ function findLastConversationRowId(
   return lastRowId;
 }
 
+/** The newest reply with links to localhost pages. */
+function findLocalPages(
+  rows: readonly ThreadTimelineViewRow[],
+): { rowId: string; threadId: string; pages: string[] } | null {
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index]!;
+    if (row.kind === "turn" && row.children !== null) {
+      const found = findLocalPages(row.children);
+      if (found) return found;
+    } else if (row.kind === "conversation" && row.role === "assistant") {
+      const pages = localPages(row.text);
+      if (pages.length > 0) return { rowId: row.id, threadId: row.threadId, pages };
+    }
+  }
+  return null;
+}
+
 function findLastActionableAssistantMessageId(
   rows: readonly ThreadTimelineViewRow[],
 ): string | null {
@@ -1042,19 +1062,24 @@ function ConversationRow({
     row.role === "user"
       ? latestActionableUserMessageId
       : latestActionableAssistantMessageId;
+  const newest = useContext(LocalPagesContext);
   return (
-    <ConversationRowContent
-      isFinalAssistantMessage={isFinalAssistantMessage}
-      isLatestMessage={row.id === latestConversationRowId}
-      row={row}
-      showAssistantMessageActions={showAssistantMessageActions}
-      mobileActionDisplay={
-        row.id === latestActionableMessageId ? "inline" : "overflow"
-      }
-      streaming={
-        row.role === "assistant" && row.id === streamingAssistantMessageId
-      }
-    />
+    <PublishPagesContext.Provider
+      value={newest?.rowId === row.id ? newest : null}
+    >
+      <ConversationRowContent
+        isFinalAssistantMessage={isFinalAssistantMessage}
+        isLatestMessage={row.id === latestConversationRowId}
+        row={row}
+        showAssistantMessageActions={showAssistantMessageActions}
+        mobileActionDisplay={
+          row.id === latestActionableMessageId ? "inline" : "overflow"
+        }
+        streaming={
+          row.role === "assistant" && row.id === streamingAssistantMessageId
+        }
+      />
+    </PublishPagesContext.Provider>
   );
 }
 
@@ -1321,7 +1346,7 @@ function TimelineUnreadDivider({
       data-testid="thread-unread-divider"
     >
       <span className="shrink-0">New</span>
-      <span className="h-px min-w-0 flex-1 bg-timeline-accent" aria-hidden />
+      <span className="h-px min-w-0 flex-1 bg-border" aria-hidden />
     </div>
   );
 }
@@ -1335,7 +1360,6 @@ function TimelineSystemDetailBlock({
       size="base"
       streaming={streaming}
       contentKey={detail}
-      // Neutral hairline, not --border: the Default theme tints --border lime (olive on dark).
       className="overflow-hidden rounded-lg border border-[color:color-mix(in_oklch,var(--ink)_11%,var(--canvas))] bg-card"
     >
       <pre className="whitespace-pre-wrap break-words px-4 py-3 font-mono text-xs leading-tight text-subtle-foreground opacity-70">
@@ -2634,6 +2658,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
     () => findLastConversationRowId(rows),
     [rows],
   );
+  const newestLocalPages = useMemo(() => findLocalPages(rows), [rows]);
   const latestActionableUserMessageId = useMemo(
     () =>
       findLastActionableUserMessageId(
@@ -2934,6 +2959,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
               <LatestConversationRowIdContext.Provider
                 value={latestConversationRowId}
               >
+              <LocalPagesContext.Provider value={newestLocalPages}>
               <StreamingAssistantMessageIdContext.Provider
                 value={streamingAssistantMessageId}
               >
@@ -3014,6 +3040,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                   ) : null}
                 </TimelineTurnStateContext.Provider>
               </StreamingAssistantMessageIdContext.Provider>
+              </LocalPagesContext.Provider>
               </LatestConversationRowIdContext.Provider>
             </LatestActionableUserMessageIdContext.Provider>
           </LatestActionableAssistantMessageIdContext.Provider>

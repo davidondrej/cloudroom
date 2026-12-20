@@ -264,7 +264,7 @@ const clearRunningFile = () => {
 export function startCrashReports(dataDir: string, version: string, isQuitting: () => boolean): void {
   target = { dataDir, version, isQuitting };
   app.on("child-process-gone", (_event, details) => {
-    if (details.reason !== "clean-exit") {
+    if (details.reason !== "clean-exit" && details.reason !== "killed") {
       saveCrash({ what: (details.name ?? details.type).toLowerCase(), reason: details.reason, exit_code: details.exitCode, ...crashMemoryContext() });
     }
   });

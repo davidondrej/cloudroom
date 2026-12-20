@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { experimental_Icon as Icon, useRoomNavigate, useRpc } from "@cloudroom/plugin-sdk/app";
+import { useConfirm } from "@cloudroom/shared-ui/confirm-dialog";
 import type { OrgChange, orgRpcContract, OrgSettings } from "./contract.js";
 
 type Org = NonNullable<OrgSettings["org"]>;
@@ -48,22 +49,14 @@ export function SettingsTab({ pane }: { pane: "settings" | "environment" }) {
 }
 
 function Leave({ name, busy, leave }: { name: string; busy: boolean; leave: () => void }) {
-  const [asking, setAsking] = useState(false);
-  if (!asking) return (
-    <div className="flex justify-end">
-      <button type="button" className="text-xs text-muted-foreground enabled:hover:text-destructive disabled:opacity-50" disabled={busy} onClick={() => setAsking(true)}>Leave organization</button>
-    </div>
-  );
+  const { ask, popup } = useConfirm();
+  const onClick = async () => {
+    if (await ask({ title: `Leave ${name}?`, description: "You lose access to the team's system prompts and threads.", confirmLabel: "Leave" })) leave();
+  };
   return (
-    <div role="alertdialog" aria-labelledby="leave-title" className="flex items-center justify-between gap-4 rounded-xl border border-border bg-surface-raised px-4 py-3">
-      <div>
-        <p id="leave-title" className="text-sm font-medium text-foreground">Leave {name}?</p>
-        <p className="text-xs text-muted-foreground">You lose access to the team's system prompts and threads.</p>
-      </div>
-      <span className="flex shrink-0 gap-2">
-        <button type="button" autoFocus className={button} onClick={() => setAsking(false)}>Cancel</button>
-        <button type="button" className={primary} disabled={busy} onClick={() => { setAsking(false); leave(); }}>Leave</button>
-      </span>
+    <div className="flex justify-end">
+      <button type="button" className="text-xs text-muted-foreground enabled:hover:text-destructive disabled:opacity-50" disabled={busy} onClick={onClick}>Leave organization</button>
+      {popup}
     </div>
   );
 }
@@ -85,7 +78,18 @@ function Section({ title, count, action, children }: { title: ReactNode; count?:
 function Members({ org, email, busy, change }: { org: Org; email: string; busy: boolean; change: Change }) {
   const [inviting, setInviting] = useState(false);
   const [invite, setInvite] = useState("");
+  const { ask, popup } = useConfirm();
   const admin = org.role === "admin";
+  const setRole = async (email: string, role: "admin" | "member") => {
+    if (await ask(role === "admin"
+      ? { title: `Make ${email} an admin?`, description: "Admins can change everything here: members, repos, permissions, and prompts.", confirmLabel: "Make admin", confirmVariant: "default" }
+      : { title: `Make ${email} a member?`, description: "Members can only read this page, except their own sharing rule.", confirmLabel: "Make member", confirmVariant: "default" }))
+      void change({ action: "role", email, role });
+  };
+  const remove = async (email: string) => {
+    if (await ask({ title: `Remove ${email}?`, description: `They lose access to the team's system prompts and threads.${org.inviteLink ? " They can join again with the invite link until you reset it." : ""}`, confirmLabel: "Remove" }))
+      void change({ action: "remove", email });
+  };
   const send = async (event: FormEvent) => { event.preventDefault(); if (invite.trim() && await change({ action: "invite", email: invite })) { setInvite(""); setInviting(false); } };
   return (
     <Section title="Members" count={org.members.length} action={admin && (
@@ -110,15 +114,16 @@ function Members({ org, email, busy, change }: { org: Org; email: string; busy: 
             <span className="min-w-0 flex-1 truncate text-sm">{member.email}{you && <span className="text-muted-foreground"> (you)</span>}</span>
             {admin && !you && member.joined && !(member.payer && next === "member")
               ? <button type="button" className={`${roleClass} enabled:hover:underline`} disabled={busy} title={`Make ${next}`}
-                onClick={() => confirm(`Make ${member.email} ${next === "admin" ? "an admin" : "a member"}?`) && void change({ action: "role", email: member.email, role: next })}>{role}</button>
+                onClick={() => void setRole(member.email, next)}>{role}</button>
               : <span className={roleClass}>{role}</span>}
             {admin && !you && !member.payer && (
               <button type="button" className="text-muted-foreground enabled:hover:text-destructive" disabled={busy} aria-label={`Remove ${member.email}`}
-                onClick={() => confirm(`Remove ${member.email}?${org.inviteLink ? " They can join again with the invite link until you reset it." : ""}`) && void change({ action: "remove", email: member.email })}><Icon name="Trash2" className="size-3.5" /></button>
+                onClick={() => void remove(member.email)}><Icon name="Trash2" className="size-3.5" /></button>
             )}
           </li>
         );
       })}</ul>
+      {popup}
     </Section>
   );
 }
@@ -127,6 +132,10 @@ function Members({ org, email, busy, change }: { org: Org; email: string; busy: 
 // sign in with, until the seats run out. Reset makes a new link and ends the old one. Matches /org on the website.
 function InviteLink({ link, seats, busy, change }: { link: string; seats: number | null; busy: boolean; change: Change }) {
   const [copied, setCopied] = useState(false);
+  const { ask, popup } = useConfirm();
+  const reset = async () => {
+    if (await ask({ title: "Reset the invite link?", description: "The old link stops working at once.", confirmLabel: "Reset link" })) void change({ action: "link" });
+  };
   const copy = () => void navigator.clipboard.writeText(link).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); }, () => undefined);
   return (
     <div className="space-y-2 border-b border-border p-3">
@@ -134,9 +143,10 @@ function InviteLink({ link, seats, busy, change }: { link: string; seats: number
         <input readOnly value={link} aria-label="Invite link" onFocus={(event) => event.target.select()}
           className="min-w-0 flex-1 rounded-md border border-border bg-transparent px-3 py-1.5 text-xs text-muted-foreground outline-none focus:border-foreground/30" />
         <button type="button" className={primary} onClick={copy}><Icon name={copied ? "Check" : "Copy"} className="size-3.5" />{copied ? "Copied" : "Copy link"}</button>
-        <button type="button" className={button} disabled={busy} onClick={() => confirm("Reset the invite link? The old link stops working.") && void change({ action: "link" })}>Reset</button>
+        <button type="button" className={button} disabled={busy} onClick={() => void reset()}>Reset</button>
       </div>
       <p className="text-xs text-muted-foreground">Anyone with this link can join{seats === null ? "" : `, until all ${seats} seats are taken`}. Paste it in your team chat.</p>
+      {popup}
     </div>
   );
 }
@@ -276,6 +286,10 @@ function Environment({ org, busy, change, github }: { org: Org; busy: boolean; c
 /** Named rows with a two-field add form: API keys and MCP servers. Saving a name again replaces it. */
 function Named({ title, rows, fields, secret = false, note, admin, busy, set }: { title: string; rows: { name: string; detail: string }[]; fields: [string, string]; secret?: boolean; note: string; admin: boolean; busy: boolean; set: (name: string, value?: string) => Promise<boolean> }) {
   const [name, setName] = useState(""), [value, setValue] = useState("");
+  const { ask, popup } = useConfirm();
+  const remove = async (name: string) => {
+    if (await ask({ title: `Remove ${name}?`, description: "Team threads lose it the next time they wake.", confirmLabel: "Remove" })) void set(name);
+  };
   const add = async (event: FormEvent) => { event.preventDefault(); if (await set(name.trim(), value.trim())) { setName(""); setValue(""); } };
   const input = "min-w-0 flex-1 rounded-md border border-border bg-transparent px-3 py-1.5 font-mono text-xs outline-none focus:border-foreground/30";
   return (
@@ -291,10 +305,11 @@ function Named({ title, rows, fields, secret = false, note, admin, busy, set }: 
         <li key={row.name} className="flex items-center gap-3 px-4 py-2.5">
           <code className="min-w-0 flex-1 truncate text-xs text-foreground">{row.name}</code>
           <span className="max-w-[55%] truncate font-mono text-xs text-muted-foreground">{row.detail}</span>
-          {admin && <button type="button" className="text-muted-foreground enabled:hover:text-destructive" disabled={busy} aria-label={`Remove ${row.name}`} onClick={() => confirm(`Remove ${row.name}?`) && void set(row.name)}><Icon name="Trash2" className="size-3.5" /></button>}
+          {admin && <button type="button" className="text-muted-foreground enabled:hover:text-destructive" disabled={busy} aria-label={`Remove ${row.name}`} onClick={() => void remove(row.name)}><Icon name="Trash2" className="size-3.5" /></button>}
         </li>
       ))}</ul>}
       <p className="px-4 py-2.5 text-xs text-muted-foreground">{note}</p>
+      {popup}
     </Section>
   );
 }

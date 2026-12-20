@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { ResourceInstallControl } from "@cloudroom/shared-ui/resource-list";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import {
   BLUE,
@@ -27,7 +28,7 @@ type Glyph =
   | "team"
   | "target"
   | "swap"
-  | "archive"
+  | "crowd"
   | "mask"
   | "globe";
 
@@ -103,11 +104,12 @@ const OURS: {
     glyph: "swap",
     inks: [ORANGE, PINK],
   },
+  // Takes Skill Cleanup's place. David's pick of eight robot swarms (2026-12-20).
   {
-    id: "skill-cleanup",
-    text: "Archives skills you never\u00a0use.",
-    glyph: "archive",
-    inks: [TEAL, BLUE],
+    id: "swarm",
+    text: "Type /swarm, get a\u00a0team of\u00a0agents.",
+    glyph: "crowd",
+    inks: [TEAL, PINK],
   },
   // David's pick of six (2026-12-17): the mask in a camera frame, with a recording light.
   {
@@ -130,6 +132,18 @@ const OURS: {
     inks: [BLUE, TEAL],
   },
 ];
+
+/** Swarm's crowd: about 200 of the app's Bot icon, in rows that get 12% bigger toward the front. It is wider than the
+ *  canvas: beside the card's text its left edge is steep, under it the crowd spreads out. */
+const CROWD = Array.from({ length: 15 }, (_, row) => {
+  const scale = 1.03 * 1.12 ** row;
+  const y = 21.7 * scale - 20.5;
+  const left = y < 45 ? -0.4 * y : 34.5 - 1.45 * y;
+  const xs: number[] = [];
+  for (let x = row % 2 ? -2 : 0; 110 + (x - 2) * scale > left; x -= 4)
+    xs.push(x);
+  return { transform: `translate(110 ${y}) scale(${scale})`, xs };
+});
 
 /** One drawing per plugin on a 100 x 100 canvas, in a single ink. `knockout` is the color of the cloud's face.
  *  A new card needs one more case here, no image file. */
@@ -224,27 +238,30 @@ function Drawing({
           strokeWidth={10}
         />
       );
-    case "archive":
-      // Skill Cleanup's ArchiveRestore icon.
-      return (
-        <>
-          <rect
-            x={10}
-            y={16}
-            width={80}
-            height={20}
-            rx={6}
-            {...line}
-            strokeWidth={9}
-          />
-          <path
-            d="M18 38V76A8 8 0 0 0 26 84H74A8 8 0 0 0 82 76V38"
-            {...line}
-            strokeWidth={9}
-          />
-          <path d="M50 74V52M39 61L50 50L61 61" {...line} strokeWidth={8} />
-        </>
-      );
+    case "crowd":
+      return CROWD.map(({ transform, xs }) => {
+        const heads = xs
+          .map(
+            (x) =>
+              `M${x} 0h.65a1.05 1.05 0 0 1 0 2.1h-1.3a1.05 1.05 0 0 1 0-2.1h.65v-.65`,
+          )
+          .join("");
+        const dots = xs.map((x) => `M${x}-.65h0m-.72 1.7h0m1.44 0h0`).join("");
+        return (
+          <g key={transform} transform={transform} {...line}>
+            {/* Covers the row behind, with a thin gap around each robot. */}
+            <path
+              d={heads}
+              fill={knockout}
+              stroke={knockout}
+              strokeWidth={knockout === ink ? 0.4 : 0.8}
+            />
+            <path d={heads} strokeWidth={0.4} />
+            {/* The eyes and the tip of the antenna. */}
+            <path d={dots} strokeWidth={0.6} />
+          </g>
+        );
+      });
     case "mask":
       // Streamer mode's icon in a camera frame.
       return (
@@ -294,7 +311,8 @@ const HALFTONE_FADE =
   "radial-gradient(circle at 80% 62%, black 0%, black calc(var(--bloom, 44%) * 0.41), transparent var(--bloom, 44%))";
 
 /** Ink bloom on hover (David's pick, 2026-12-04): the halftone spreads out and its dots swell, the drawing springs up
- *  and turns, and the second ink slips a little further off register. */
+ *  and turns, and the second ink slips a little further off register. Swarm's crowd steps closer from its horizon
+ *  instead, clear of the text and the number. */
 const INK_BLOOM_CSS = `@property --bloom {
   syntax: "<percentage>";
   inherits: true;
@@ -312,6 +330,8 @@ const INK_BLOOM_CSS = `@property --bloom {
   [data-plugin-card]:is(:hover, :has(:focus-visible)) [data-print-dots] { --bloom: 70%; --dot: 1.5px; }
   [data-plugin-card]:is(:hover, :has(:focus-visible)) [data-print-art] { transform: scale(1.16) rotate(-7deg); }
   [data-plugin-card]:is(:hover, :has(:focus-visible)) [data-print-plate] { transform: translate(3px, 2px); }
+  [data-plugin-card] [data-print-art=crowd] { transform-origin: 100% 2%; }
+  [data-plugin-card]:is(:hover, :has(:focus-visible)) [data-print-art=crowd] { transform: scale(1.08); }
 }`;
 
 /** The print behind a card's text: halftone dots in the second ink, the drawing in both inks with the second pass a
@@ -325,9 +345,12 @@ function Print({
   inks: [string, string];
   label: ReactNode;
 }) {
+  // Its robots are small: no dots behind them, and the second ink stays close. The white between them never prints.
+  const crowd = glyph === "crowd";
   return (
     <div aria-hidden className="pointer-events-none absolute inset-0">
       <div
+        hidden={crowd}
         data-print-dots
         className="absolute inset-0"
         style={{
@@ -338,17 +361,28 @@ function Print({
         }}
       />
       <svg
-        data-print-art
+        data-print-art={glyph}
         viewBox="0 0 100 100"
-        className="absolute -bottom-3 -right-1 size-[6.4rem]"
+        preserveAspectRatio="xMaxYMax"
+        className={cn(
+          "absolute -bottom-3 -right-1 size-[6.4rem]",
+          crowd && "max-w-[44%] overflow-visible mix-blend-multiply",
+        )}
       >
-        <g transform="translate(6 5)" style={{ mixBlendMode: "multiply" }}>
-          <g data-print-plate>
+        <g
+          transform={crowd ? "translate(1 .8)" : "translate(6 5)"}
+          style={{ mixBlendMode: "multiply" }}
+        >
+          <g data-print-plate={crowd ? undefined : ""}>
             <Drawing glyph={glyph} ink={second} knockout={second} />
           </g>
         </g>
         <g style={{ mixBlendMode: "multiply" }}>
-          <Drawing glyph={glyph} ink={first} knockout={PAPER} />
+          <Drawing
+            glyph={glyph}
+            ink={first}
+            knockout={crowd ? "#fff" : PAPER}
+          />
         </g>
       </svg>
       <span

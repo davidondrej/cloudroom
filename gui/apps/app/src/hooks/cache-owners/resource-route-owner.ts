@@ -1,92 +1,65 @@
 import { useCallback } from "react";
 import { useSetAtom } from "jotai";
 import { useNavigate } from "react-router";
-import type {
-  ChangedMessage,
-  EnvironmentChangedMessage,
-  ProjectChangedMessage,
-  ThreadChangedMessage,
-} from "@cloudroom/domain";
+import type { ChangedMessage } from "@cloudroom/domain";
 import {
   destroyPersistedBrowserViewsForEnvironment,
   destroyPersistedBrowserViewsForThread,
 } from "@/components/right-panel/tabs/browser-visibility";
 import { collapsedProjectIdsAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
-import { getRootComposeRoutePath } from "@/lib/route-paths";
 import { getDesktopBrowserApi } from "@/lib/room-desktop";
+import { getRootComposeRoutePath } from "@/lib/route-paths";
 import { useRouteState } from "../useRouteState";
 
-type DeletedResourceRouteChangeHandler = (message: ChangedMessage) => void;
-
-function isDeletedProjectMessage(
+export function useDeletedResourceRouteOwner(): (
   message: ChangedMessage,
-): message is ProjectChangedMessage & { id: string } {
-  return (
-    message.entity === "project" &&
-    message.id !== undefined &&
-    message.changes.includes("project-deleted")
-  );
-}
-
-function isDeletedThreadMessage(
-  message: ChangedMessage,
-): message is ThreadChangedMessage & { id: string } {
-  return (
-    message.entity === "thread" &&
-    message.id !== undefined &&
-    message.changes.includes("thread-deleted")
-  );
-}
-
-function isDeletedEnvironmentMessage(
-  message: ChangedMessage,
-): message is EnvironmentChangedMessage & { id: string } {
-  return (
-    message.entity === "environment" &&
-    message.id !== undefined &&
-    message.changes.includes("environment-deleted")
-  );
-}
-
-export function useDeletedResourceRouteOwner(): DeletedResourceRouteChangeHandler {
+) => void {
   const navigate = useNavigate();
-  const setCollapsedProjectIdList = useSetAtom(collapsedProjectIdsAtom);
-  const { projectId: routeProjectId, threadId: routeThreadId } =
+  const setCollapsedProjects = useSetAtom(collapsedProjectIdsAtom);
+  const { projectId: activeProjectId, threadId: activeThreadId } =
     useRouteState();
 
   return useCallback(
     (message: ChangedMessage) => {
-      if (isDeletedProjectMessage(message)) {
-        const deletedProjectId = message.id;
-        setCollapsedProjectIdList((current) =>
-          current.filter((projectId) => projectId !== deletedProjectId),
-        );
-        if (routeProjectId === deletedProjectId) {
+      if (
+        message.entity === "project" &&
+        message.id !== undefined &&
+        message.changes.includes("project-deleted")
+      ) {
+        const deletedId = message.id;
+        setCollapsedProjects((ids) => ids.filter((id) => id !== deletedId));
+        if (activeProjectId === deletedId) {
           navigate(getRootComposeRoutePath(), { replace: true });
         }
         return;
       }
 
-      if (!isDeletedThreadMessage(message)) {
-        if (isDeletedEnvironmentMessage(message)) {
-          destroyPersistedBrowserViewsForEnvironment({
-            desktopBrowser: getDesktopBrowserApi(),
-            environmentId: message.id,
-          });
-        }
-        return;
-      }
-      const deletedThreadId = message.id;
-      destroyPersistedBrowserViewsForThread({
-        desktopBrowser: getDesktopBrowserApi(),
-        threadId: deletedThreadId,
-      });
-      if (routeThreadId !== deletedThreadId) {
+      if (
+        message.entity === "environment" &&
+        message.id !== undefined &&
+        message.changes.includes("environment-deleted")
+      ) {
+        destroyPersistedBrowserViewsForEnvironment({
+          desktopBrowser: getDesktopBrowserApi(),
+          environmentId: message.id,
+        });
         return;
       }
 
-      navigate(getRootComposeRoutePath());
+      if (
+        message.entity === "thread" &&
+        message.id !== undefined &&
+        message.changes.includes("thread-deleted")
+      ) {
+        destroyPersistedBrowserViewsForThread({
+          desktopBrowser: getDesktopBrowserApi(),
+          threadId: message.id,
+        });
+        if (activeThreadId === message.id) {
+          navigate(getRootComposeRoutePath());
+        }
+      }
     },
-    [navigate, routeProjectId, routeThreadId, setCollapsedProjectIdList],
+    [activeProjectId, activeThreadId, navigate, setCollapsedProjects],
   );
 }

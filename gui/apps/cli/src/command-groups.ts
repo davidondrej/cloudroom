@@ -55,6 +55,7 @@ export const CORE_COMMAND_GROUPS: readonly CommandGroup[] = [
   lazyGroup("voice", () => import("./commands/voice.js"), (m, p, d) => m.registerVoiceCommands(p, d.getUrl)),
   lazyGroup("setup", () => import("./commands/setup.js"), (m, p, d) => m.registerSetupCommands(p, d.getUrl)),
   lazyGroup("decide", () => import("./commands/decide.js"), (m, p, d) => m.registerDecideCommand(p, d.getUrl)),
+  lazyGroup("connectors", () => import("./commands/connectors.js"), (m, p, d) => m.registerConnectorsCommands(p, d.getUrl)),
   lazyGroup("deploy", () => import("./commands/hosting.js"), (m, p, d) => m.registerDeployCommands(p, d.getUrl)),
   lazyGroup("storage", () => import("./commands/hosting.js"), (m, p, d) => m.registerStorageCommands(p, d.getUrl)),
 ];

@@ -189,7 +189,7 @@ export function SettingsAccountMenu() {
                 </span>
                 {!inNativeApp() && <button
                   type="button"
-                  className="shrink-0 border border-primary/60 px-1.5 leading-5 text-primary-text hover:bg-primary/10"
+                  className="shrink-0 border border-border px-1.5 leading-5 text-primary-text hover:bg-primary/10"
                   onClick={() => openUpgrade("account_menu_buy")}
                 >
                   + buy more

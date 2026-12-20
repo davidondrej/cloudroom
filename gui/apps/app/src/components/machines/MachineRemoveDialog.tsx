@@ -1,12 +1,8 @@
 import type { Host } from "@cloudroom/domain";
-import { Button } from "@cloudroom/shared-ui/button";
 import {
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@cloudroom/shared-ui/dialog";
-import { ConfirmDeleteDialog } from "@/components/dialogs/ConfirmDeleteDialog";
+  ConfirmDialog,
+  ConfirmDialogContent,
+} from "@cloudroom/shared-ui/confirm-dialog";
 import { useForgetHost, useRemoveHost } from "@/hooks/mutations/host-mutations";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
 
@@ -54,7 +50,7 @@ export function MachineRemoveDialog({
   const pending = removeHost.isPending || forgetHost.isPending;
 
   return (
-    <ConfirmDeleteDialog
+    <ConfirmDialog
       modal={false}
       open={target !== null}
       onOpenChange={(open) => {
@@ -65,43 +61,37 @@ export function MachineRemoveDialog({
       }}
     >
       {target === null ? null : (
-        <>
-          <DialogHeader>
-            <DialogTitle>
-              {forget ? "Forget" : "Remove"} {target.name}?
-            </DialogTitle>
-            <DialogDescription>
-              This revokes {target.name}'s access to this server.{" "}
-              {machineRemovalConsequences(target)}
-            </DialogDescription>
-          </DialogHeader>
-          {mutation.isError || target.lifecycle.teardown?.status === "failed" ? (
-            <p className="text-sm text-destructive" role="alert">
-              {getMutationErrorMessage({
-                error: mutation.error,
-                fallbackMessage: target.lifecycle.message ?? `Couldn't ${forget ? "forget" : "remove"} ${target.name}.`,
-              })}
-            </p>
-          ) : null}
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={pending}
-              onClick={() =>
-                mutation.mutate(target.id, {
-                  onSuccess: () => {
-                    onOpenChange(false);
-                    onRemoved?.(target);
-                  },
+        <ConfirmDialogContent
+          title={`${forget ? "Forget" : "Remove"} ${target.name}?`}
+          description={`This revokes ${target.name}'s access to this server. ${machineRemovalConsequences(target)}`}
+          error={
+            mutation.isError || target.lifecycle.teardown?.status === "failed"
+              ? getMutationErrorMessage({
+                  error: mutation.error,
+                  fallbackMessage:
+                    target.lifecycle.message ??
+                    `Couldn't ${forget ? "forget" : "remove"} ${target.name}.`,
                 })
-              }
-            >
-              {pending ? (forgetHost.isPending ? "Forgetting…" : "Removing…") : machineRemoveLabel(target)}
-            </Button>
-          </DialogFooter>
-        </>
+              : null
+          }
+          confirmLabel={
+            pending
+              ? forgetHost.isPending
+                ? "Forgetting…"
+                : "Removing…"
+              : machineRemoveLabel(target)
+          }
+          pending={pending}
+          onConfirm={() =>
+            mutation.mutate(target.id, {
+              onSuccess: () => {
+                onOpenChange(false);
+                onRemoved?.(target);
+              },
+            })
+          }
+        />
       )}
-    </ConfirmDeleteDialog>
+    </ConfirmDialog>
   );
 }

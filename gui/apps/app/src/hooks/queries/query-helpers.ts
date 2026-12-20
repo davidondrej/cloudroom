@@ -3,25 +3,22 @@ import { HttpError } from "@/lib/api";
 import { RoomHttpError } from "@/lib/sdk";
 
 export const PROMPT_HISTORY_STALE_TIME_MS = 10_000;
-const TRANSIENT_READ_RETRY_COUNT = 2;
 export const TRANSIENT_READ_RETRY_DELAY_MS = 250;
+
+const MAX_TRANSIENT_RETRIES = 2;
+const TRANSIENT_MESSAGE_PATTERN = /failed to fetch|load failed|networkerror/i;
 
 export interface QueryOptions {
   enabled?: boolean;
 }
 
-interface RequireEnabledQueryArgArgs<T> {
-  value: T | null | undefined;
-  hookName: string;
+export function requireEnabledQueryArg<T>(params: {
   argName: string;
-}
-
-export function requireEnabledQueryArg<T>({
-  value,
-  hookName,
-  argName,
-}: RequireEnabledQueryArgArgs<T>): T {
-  if (value == null || value === "") {
+  hookName: string;
+  value: T | null | undefined;
+}): T {
+  const { argName, hookName, value } = params;
+  if (value === null || value === undefined || value === "") {
     throw new Error(
       `${hookName}: ${argName} is required when query is enabled`,
     );
@@ -34,48 +31,38 @@ export function requireProjectId(
   hookName: string,
 ): string {
   return requireEnabledQueryArg({
-    value: projectId,
-    hookName,
     argName: "projectId",
+    hookName,
+    value: projectId,
   });
 }
 
 export function requireThreadId(id: string, hookName: string): string {
-  return requireEnabledQueryArg({ value: id, hookName, argName: "thread id" });
-}
-
-function normalizeErrorMessage(message: string): string {
-  return message.replace(/\s+/g, " ").trim().toLowerCase();
+  return requireEnabledQueryArg({
+    argName: "thread id",
+    hookName,
+    value: id,
+  });
 }
 
 export function isTransientReadError(error: unknown): boolean {
-  if (toRecord(error)?.name === "AbortError") {
+  const fields = toRecord(error);
+  if (fields?.name === "AbortError") {
     return true;
   }
   if (error instanceof HttpError || error instanceof RoomHttpError) {
     return false;
   }
-
-  const record = toRecord(error);
-  if (!record || typeof record.message !== "string") {
+  if (typeof fields?.message !== "string") {
     return false;
   }
-
-  const message = normalizeErrorMessage(record.message);
-  return (
-    message.includes("failed to fetch") ||
-    message.includes("load failed") ||
-    message.includes("networkerror")
-  );
+  const collapsed = fields.message.replace(/\s+/g, " ").trim();
+  return TRANSIENT_MESSAGE_PATTERN.test(collapsed);
 }
 
 export function shouldRetryTransientReadQuery(
   failureCount: number,
   error: unknown,
 ): boolean {
-  if (failureCount >= TRANSIENT_READ_RETRY_COUNT) {
-    return false;
-  }
-
-  return isTransientReadError(error);
+  return failureCount < MAX_TRANSIENT_RETRIES && isTransientReadError(error);
 }

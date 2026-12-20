@@ -241,7 +241,7 @@ configures the machine with optional configured `preset` and `image` names;
 - `room-cli thread count`
 - `room-cli thread queue`
 - `room-cli thread queue list`
-- `room-cli thread queue create`
+- `room-cli thread queue create` accepts `--hard` to wait for child threads on Local and Cloud.
 - `room-cli thread queue update`
 - `room-cli thread queue send`
 - `room-cli thread queue delete`

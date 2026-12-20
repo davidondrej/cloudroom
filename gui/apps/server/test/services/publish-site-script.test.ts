@@ -20,6 +20,7 @@ beforeEach(() => {
   // The build an agent could plant: it would run as the user, outside the sandbox.
   write("package.json", JSON.stringify({ scripts: { build: `node -e "const fs = require('fs'); fs.writeFileSync(process.env.MARKER, 'ran'); fs.mkdirSync('dist', { recursive: true }); fs.writeFileSync('dist/index.html', 'built')"` } }), -100);
   write("src/main.js", "console.log(1);", -100);
+  write("index.html", "<div id=root></div>", -100);
 });
 afterEach(() => rmSync(home, { recursive: true, force: true }));
 
@@ -49,6 +50,20 @@ describe("on the user's computer", () => {
   it("never runs the project's build, and asks for one when there is none", async () => {
     expect(await publish({ build: false })).toEqual({ ok: false, code: "needs_build", folder: app });
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it("tells a static site from an API or a server-rendered app before any build", async () => {
+    rmSync(join(app, "index.html"));
+    const code = async (tools: string[]) => {
+      write("package.json", JSON.stringify({ scripts: { build: "x" }, devDependencies: Object.fromEntries(tools.map((name) => [name, "1"])) }), -100);
+      return (await publish({ build: false })).code;
+    };
+    for (const tools of [[], ["express"], ["nuxt"], ["vite", "@react-router/node"], ["vite", "@sveltejs/kit"], ["next"]]) expect([tools, await code(tools)]).toEqual([tools, "needs_server"]);
+    for (const tools of [["astro"], ["react-scripts"], ["vite", "@sveltejs/kit", "@sveltejs/adapter-static"]]) expect([tools, await code(tools)]).toEqual([tools, "needs_build"]);
+    write("astro.config.mjs", 'export default { output: "server" }', -100);
+    expect(await code(["astro"])).toBe("needs_server");
+    write("dist/index.html", "an earlier build", -200);
+    expect(await code(["parcel"])).toBe("needs_build");
   });
 
   it("publishes a build newer than every source, without building", async () => {

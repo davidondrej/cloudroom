@@ -146,7 +146,7 @@ import {
   normalizeExperimentalFileOpenOptions,
   toFilePreviewLineRange,
 } from "@/lib/live-file-navigation";
-import { useNewThreadOpenTiming } from "@/lib/perf";
+import { useNewThreadOpenTiming, useSlowRenderSpan } from "@/lib/perf";
 import {
   rootComposeIntentAtom,
   useRootComposeProjectId,
@@ -527,6 +527,7 @@ function ProjectsLoadError() {
 }
 
 export function RootComposeView() {
+  useSlowRenderSpan("compose");
   const isHidden = useOptionalPaneContext()?.isHidden ?? false;
   useNewThreadOpenTiming(!isHidden);
   const [rootComposeProjectId, setRootComposeProjectId] =

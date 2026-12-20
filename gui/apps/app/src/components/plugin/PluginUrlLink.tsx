@@ -4,29 +4,47 @@ import { RouteAnchor } from "@/components/ui/app-route-anchor";
 import { useAppNavigationHost } from "@/lib/app-navigation-host";
 import { resolveRouteHref } from "@/lib/route-paths";
 
-function shouldHandleUrlClick(
+const SAME_CONTEXT_TARGETS = new Set([
+  "",
+  "_self",
+  "_parent",
+  "_top",
+  "_unfencedtop",
+]);
+
+function isPlainPrimaryAnchorClick(
   event: ReactMouseEvent<HTMLAnchorElement>,
 ): boolean {
-  if (
-    event.defaultPrevented ||
-    event.button !== 0 ||
-    event.altKey ||
-    event.ctrlKey ||
-    event.metaKey ||
-    event.shiftKey ||
-    event.currentTarget.hasAttribute("download") ||
-    event.currentTarget.hasAttribute("target")
-  ) {
+  if (event.defaultPrevented || event.button !== 0) return false;
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
     return false;
   }
-  return true;
+  const anchor = event.currentTarget;
+  return !anchor.hasAttribute("download") && !anchor.hasAttribute("target");
 }
 
-function isCurrentAppRoute(href: string): boolean {
+function pointsToInternalAppRoute(href: string): boolean {
+  if (typeof window === "undefined") return false;
   return (
-    typeof window !== "undefined" &&
     resolveRouteHref({ currentOrigin: window.location.origin, href }) !== null
   );
+}
+
+function hardenRelForTarget(
+  target: string | undefined,
+  rel: string | undefined,
+): string | undefined {
+  if (target === undefined) return rel;
+  if (SAME_CONTEXT_TARGETS.has(target.toLowerCase())) return rel;
+
+  const existingTokens = rel ? rel.split(/\s+/u).filter(Boolean) : [];
+  const lowered = new Set(existingTokens.map((token) => token.toLowerCase()));
+  if (lowered.has("opener")) return rel;
+
+  const next = [...existingTokens];
+  if (!lowered.has("noopener")) next.push("noopener");
+  if (!lowered.has("noreferrer")) next.push("noreferrer");
+  return next.join(" ");
 }
 
 export function PluginUrlLink({
@@ -34,58 +52,42 @@ export function PluginUrlLink({
   onClick,
   rel,
   target,
-  ...anchorProps
+  ...restAnchorProps
 }: UrlLinkProps) {
-  const navigation = useAppNavigationHost();
-  const handleClick = useCallback(
+  const navHost = useAppNavigationHost();
+
+  const handleAnchorClick = useCallback(
     (event: ReactMouseEvent<HTMLAnchorElement>) => {
       onClick?.(event);
-      if (
-        !shouldHandleUrlClick(event) ||
-        isCurrentAppRoute(href) ||
-        !navigation.openUrl({ url: href })
-      ) {
-        return;
+      if (!isPlainPrimaryAnchorClick(event)) return;
+      if (pointsToInternalAppRoute(href)) return;
+      if (navHost.openUrl({ url: href })) {
+        event.preventDefault();
       }
-      event.preventDefault();
     },
-    [href, navigation, onClick],
+    [href, navHost, onClick],
   );
-  const normalizedTarget = target?.toLowerCase();
-  const opensNewBrowsingContext =
-    normalizedTarget !== undefined &&
-    normalizedTarget !== "" &&
-    normalizedTarget !== "_self" &&
-    normalizedTarget !== "_parent" &&
-    normalizedTarget !== "_top" &&
-    normalizedTarget !== "_unfencedtop";
-  const relTokens = rel?.split(/\s+/u).filter(Boolean) ?? [];
-  const normalizedRelTokens = relTokens.map((token) => token.toLowerCase());
-  const resolvedRel =
-    opensNewBrowsingContext && !normalizedRelTokens.includes("opener")
-      ? [
-          ...relTokens,
-          ...(normalizedRelTokens.includes("noopener") ? [] : ["noopener"]),
-          ...(normalizedRelTokens.includes("noreferrer") ? [] : ["noreferrer"]),
-        ].join(" ")
-      : rel;
+
+  const safeRel = hardenRelForTarget(target, rel);
+
   if (target !== undefined) {
     return (
       <a
-        {...anchorProps}
+        {...restAnchorProps}
         href={href}
         target={target}
-        rel={resolvedRel}
-        onClick={handleClick}
+        rel={safeRel}
+        onClick={handleAnchorClick}
       />
     );
   }
+
   return (
     <RouteAnchor
-      {...anchorProps}
+      {...restAnchorProps}
       href={href}
-      rel={resolvedRel}
-      onClick={handleClick}
+      rel={safeRel}
+      onClick={handleAnchorClick}
     />
   );
 }

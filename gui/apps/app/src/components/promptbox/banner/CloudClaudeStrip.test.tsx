@@ -121,6 +121,38 @@ describe("useClaudeSendGate & strips", () => {
     expect(result.current.blocked).toBe(false);
   });
 
+  it("lets a live connected auth beat a stale cliInstalled=false cache from before setup Connect (#1)", () => {
+    state.authState = "connected";
+    state.cliInstalled = false;
+    state.localProviders = [{ providerId: "claude-code", status: "not_installed" }];
+    const { wrapper } = createQueryClientTestHarness();
+    const { result } = renderHook(
+      () => useClaudeSendGate({ active: true, target: "local", hostId: "host_1" }),
+      { wrapper },
+    );
+    expect(result.current).toEqual({
+      blocked: false,
+      checking: false,
+      needsInstall: false,
+      reason: null,
+    });
+  });
+
+  it("never blocks when local auth check fails (unavailable) while CLI install status is still loading (#2)", () => {
+    state.authState = "unavailable";
+    state.cliInstalled = undefined;
+    state.localProviders = [];
+    const { wrapper } = createQueryClientTestHarness();
+    const { result, rerender } = renderHook(
+      () => useClaudeSendGate({ active: true, target: "local", hostId: "host_1" }),
+      { wrapper },
+    );
+    expect(result.current.blocked).toBe(false);
+    state.cliInstalled = true;
+    rerender();
+    expect(result.current.blocked).toBe(false);
+  });
+
   it("shows Install & Connect and Switch to Codex when local Codex is ready, else Cloudroom Agent", () => {
     state.localProviders = [
       { providerId: "codex", status: "ready" },

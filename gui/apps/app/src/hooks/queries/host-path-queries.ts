@@ -10,103 +10,131 @@ import {
   threadFileExistenceQueryKey,
 } from "./query-keys";
 
-type HostPathExistence = Record<string, boolean>;
+type PathExistenceMap = Record<string, boolean>;
+type ResolveExistence = (exists: boolean | null) => void;
+
+const HOST_EXISTENCE_STALE_MS = 10_000;
+const THREAD_FILE_STALE_MS = 60_000;
+const THREAD_FILE_BATCH_DELAY_MS = 50;
+
+function createThreadFileCheckBatcher() {
+  const queuesByThread = new Map<string, Map<string, ResolveExistence[]>>();
+
+  async function flushThread(threadId: string): Promise<void> {
+    const batchMap = queuesByThread.get(threadId);
+    queuesByThread.delete(threadId);
+    if (!batchMap || batchMap.size === 0) return;
+
+    const allPaths = Array.from(batchMap.keys());
+    for (
+      let offset = 0;
+      offset < allPaths.length;
+      offset += PATHS_EXIST_MAX_PATHS
+    ) {
+      const slice = allPaths.slice(offset, offset + PATHS_EXIST_MAX_PATHS);
+      let existence: HostPathsExistResponse["existence"] = {};
+      try {
+        const res = await request<HostPathsExistResponse>(
+          apiClient.threads[":id"]["host-files"].exist.$post({
+            json: { paths: slice },
+            param: { id: threadId },
+          }),
+        );
+        existence = res.existence;
+      } catch {
+        existence = {};
+      }
+      for (const targetPath of slice) {
+        const value = existence[targetPath] ?? null;
+        const waiters = batchMap.get(targetPath);
+        if (!waiters) continue;
+        for (const notify of waiters) {
+          notify(value);
+        }
+      }
+    }
+  }
+
+  return function enqueue(
+    threadId: string,
+    targetPath: string,
+  ): Promise<boolean | null> {
+    return new Promise<boolean | null>((resolve) => {
+      let threadQueue = queuesByThread.get(threadId);
+      if (!threadQueue) {
+        threadQueue = new Map();
+        queuesByThread.set(threadId, threadQueue);
+        setTimeout(() => {
+          void flushThread(threadId);
+        }, THREAD_FILE_BATCH_DELAY_MS);
+      }
+      const existing = threadQueue.get(targetPath);
+      if (existing) {
+        existing.push(resolve);
+      } else {
+        threadQueue.set(targetPath, [resolve]);
+      }
+    });
+  };
+}
+
+const enqueueThreadFileCheck = createThreadFileCheckBatcher();
 
 export function useHostPathExistence(
   hostId: string | null,
   paths: readonly string[],
-): HostPathExistence {
-  const sortedPaths = useMemo(() => {
-    if (paths.length === 0) return [];
-    return [...new Set(paths)].sort();
-  }, [paths]);
-  const enabledHostId =
-    hostId !== null && sortedPaths.length > 0 ? hostId : null;
+): PathExistenceMap {
+  const canonicalPaths = useMemo(
+    () => (paths.length === 0 ? [] : Array.from(new Set(paths)).sort()),
+    [paths],
+  );
+  const targetHostId =
+    hostId !== null && canonicalPaths.length > 0 ? hostId : null;
 
-  const query = useQuery({
-    queryKey: hostPathExistenceQueryKey(hostId, sortedPaths),
-    queryFn: enabledHostId
-      ? async ({ signal }) =>
-          (
-            await sdk.hosts.pathsExist({
-              hostId: enabledHostId,
-              paths: sortedPaths,
+  const { data } = useQuery({
+    queryFn:
+      targetHostId !== null
+        ? async ({ signal }) => {
+            const res = await sdk.hosts.pathsExist({
+              hostId: targetHostId,
+              paths: canonicalPaths,
               signal,
-            })
-          ).existence
-      : skipToken,
-    staleTime: 10_000,
+            });
+            return res.existence;
+          }
+        : skipToken,
+    queryKey: hostPathExistenceQueryKey(hostId, canonicalPaths),
+    staleTime: HOST_EXISTENCE_STALE_MS,
   });
 
-  return query.data ?? {};
+  return data ?? {};
 }
 
 export function isHostPathMissing(
-  existence: HostPathExistence,
+  existence: PathExistenceMap,
   path: string | null | undefined,
 ): boolean {
-  if (path == null) return false;
-  return existence[path] === false;
-}
-
-type ThreadFileCheck = (exists: boolean | null) => void;
-
-const pendingThreadFileChecks = new Map<
-  string,
-  Map<string, ThreadFileCheck[]>
->();
-
-async function checkPendingThreadFiles(threadId: string): Promise<void> {
-  const pending = pendingThreadFileChecks.get(threadId) ?? new Map();
-  pendingThreadFileChecks.delete(threadId);
-  const paths = [...pending.keys()];
-  for (let start = 0; start < paths.length; start += PATHS_EXIST_MAX_PATHS) {
-    const batch = paths.slice(start, start + PATHS_EXIST_MAX_PATHS);
-    const existence = await request<HostPathsExistResponse>(
-      apiClient.threads[":id"]["host-files"].exist.$post({
-        param: { id: threadId },
-        json: { paths: batch },
-      }),
-    ).then(
-      (result) => result.existence,
-      () => ({}) as HostPathsExistResponse["existence"],
-    );
-    for (const path of batch) {
-      for (const resolve of pending.get(path) ?? []) {
-        resolve(existence[path] ?? null);
-      }
-    }
-  }
-}
-
-function checkThreadFile(threadId: string, path: string) {
-  return new Promise<boolean | null>((resolve) => {
-    let pending = pendingThreadFileChecks.get(threadId);
-    if (pending === undefined) {
-      pending = new Map();
-      pendingThreadFileChecks.set(threadId, pending);
-      setTimeout(() => void checkPendingThreadFiles(threadId), 50);
-    }
-    pending.set(path, [...(pending.get(path) ?? []), resolve]);
-  });
+  return path != null && existence[path] === false;
 }
 
 export function useThreadFileExists(
   threadId: string | undefined,
   path: string | null,
 ): boolean | null {
-  const query = useQuery({
-    queryKey: threadFileExistenceQueryKey(threadId ?? null, path),
+  const { data } = useQuery({
     queryFn:
       threadId !== undefined && path !== null
         ? async () => {
-            const exists = await checkThreadFile(threadId, path);
-            if (exists === null) throw new Error("File check unavailable");
+            const exists = await enqueueThreadFileCheck(threadId, path);
+            if (exists === null) {
+              throw new Error("File check unavailable");
+            }
             return exists;
           }
         : skipToken,
+    queryKey: threadFileExistenceQueryKey(threadId ?? null, path),
     retry: false,
-    staleTime: 60_000,
+    staleTime: THREAD_FILE_STALE_MS,
   });
-  return query.data ?? null;
+  return data ?? null;
 }

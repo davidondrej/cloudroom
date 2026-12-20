@@ -18,6 +18,7 @@ export const SETTINGS_NAV_SECTIONS = [
   { icon: "Clock", id: "auto-delete", label: "Auto-delete" },
   { icon: "MessageSquare", id: "thread-access", label: "Thread access" },
   { icon: "Bot", id: "providers", label: "Harness" },
+  { icon: "ElectricPlugs", id: "connectors", label: "Connectors" },
   { icon: "Download", id: "import", label: "Import chats" },
   { icon: "FolderOpen", id: "export", label: "Export chats" },
   { icon: "Palette", id: "appearance", label: "Appearance" },
@@ -115,6 +116,12 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroup[] = [
       section("defaults"),
       section("limits"),
     ],
+  },
+  {
+    icon: "ElectricPlugs",
+    id: "connectors",
+    label: "Connectors",
+    members: [section("connectors")],
   },
   {
     icon: "Edit",

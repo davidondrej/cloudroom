@@ -49,7 +49,7 @@ export const SESSION_TOOLS = new Set([
   "get_desktop_state", "get_guide", "get_recording_state", "get_screen_size", "get_session",
   "get_window_state", "hotkey", "invoke_menu", "kill_app", "launch_app",
   "mouse_button_down", "mouse_button_up", "mouse_drag", "move_cursor",
-  "page", "parallel_mouse_drag", "parse_visual_regions", "press_key", "right_click", "scroll",
+  "page", "parallel_mouse_drag", "parse_visual_regions", "press_key", "right_click", "run_steps", "scroll",
   "set_agent_cursor_badge", "set_agent_cursor_enabled", "set_agent_cursor_motion", "set_agent_cursor_theme",
   "set_value", "set_window_frame", "start_recording", "start_session", "stop_recording",
   "type_text", "verify_state", "zoom",
@@ -58,7 +58,7 @@ export const SESSION_TOOLS = new Set([
 export const PID_REQUIRED_TOOLS = new Set([
   "click", "double_click", "right_click", "drag", "hotkey", "press_key", "scroll", "type_text",
   "set_value", "get_window_state", "invoke_menu", "verify_state", "set_window_frame",
-  "bring_to_front", "kill_app",
+  "bring_to_front", "kill_app", "run_steps",
 ]);
 
 export const BROWSER_TOOLS = new Set([
@@ -71,13 +71,15 @@ export const BROWSER_TOOLS = new Set([
 export const FREE_TOOLS = new Set([
   "list_apps", "list_windows", "get_screen_size", "get_cursor_position",
   "get_agent_cursor_state", "get_session", "get_guide", "end_session",
+  "check_permissions", "health_report", "list_sessions", "get_config", "get_recording_state",
 ]);
 
-// run_script and run_steps can target apps by name inside one call, which would skip the per-app approval.
+// run_script can work out an app while it runs, so we can't check it first. run_steps can't: see steps.ts.
+// run_actions is Cua's old name for run_steps, and would skip its checks.
 // agent_display can list and remove any thread's virtual display, since threads share one driver.
 export const BLOCKED_TOOLS = new Set([
   "set_config", "install_extension", "install_ffmpeg", "check_for_update", "replay_trajectory",
-  "run_script", "run_steps", "agent_display",
+  "run_script", "run_actions", "agent_display",
 ]);
 
 export const LIME_CURSOR_SUFFIX = "-8";
@@ -86,9 +88,12 @@ export const WHOLE_SCREEN = { key: "whole-screen", name: "the whole screen" } as
 export const CLIPBOARD = { key: "clipboard", name: "the clipboard" } as const;
 export const ISOLATED_BROWSER = { key: "isolated-browser", name: "a separate browser instance" } as const;
 
-// Cua 0.59.5 calls a filtered diff "no change" when matching rows only shift index, so agents reuse a
-// stale [N] (#910). Read filtered trees in full until the driver counts index-only shifts.
+// Cua calls a filtered diff "no change" when matching rows only shift index, so agents reuse a stale [N]
+// (#910, still so in 0.76.7). Read filtered trees in full until the driver counts index-only shifts.
+// run_steps always ends with a read, so agents need no separate look. In full too: Cua would diff it against a read
+// made between the steps, which the agent never saw. On the call's pid: Cua would follow a row token to its own app.
 export function withoutFilteredSince(tool: string, args: Record<string, unknown>) {
+  if (tool === "run_steps") return { ...args, observe: { ...(args.observe as object), since: null, pid: args.pid } };
   if (tool !== "get_window_state" || typeof args.query !== "string" || !args.query) return args;
   const { since: _since, ...rest } = args;
   return rest;

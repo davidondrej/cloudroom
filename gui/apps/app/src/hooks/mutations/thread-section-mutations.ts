@@ -1,4 +1,3 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type {
   DeleteThreadSectionRequest,
   UpdateThreadSectionRequest,
@@ -8,41 +7,35 @@ import {
   invalidateProjectListQueries,
   invalidateThreadListQueries,
 } from "../cache-owners/mutation-cache-effects";
+import { useScopedMutation } from "./mutation-helpers";
 
-function invalidateThreadSectionQueries(
-  queryClient: ReturnType<typeof useQueryClient>,
+function useSectionMutation<TData, TVariables>(
+  meta: { errorMessage: string; showErrorToast?: boolean },
+  mutationFn: (payload: TVariables) => Promise<TData>,
 ) {
-  invalidateProjectListQueries({ queryClient });
-  invalidateThreadListQueries({ queryClient });
+  return useScopedMutation<TData, TVariables>({
+    meta,
+    mutationFn: (payload) => mutationFn(payload),
+    onSuccess: (_data, _variables, _context, queryClient) => {
+      invalidateProjectListQueries({ queryClient });
+      invalidateThreadListQueries({ queryClient });
+    },
+  });
 }
 
 export function useUpdateThreadSection() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
+  return useSectionMutation(
+    {
       errorMessage: "Failed to rename section.",
       showErrorToast: false,
     },
-    mutationFn: (request: UpdateThreadSectionRequest) =>
-      sdk.threadSections.update(request),
-    onSuccess: () => {
-      invalidateThreadSectionQueries(queryClient);
-    },
-  });
+    (payload: UpdateThreadSectionRequest) => sdk.threadSections.update(payload),
+  );
 }
 
 export function useDeleteThreadSection() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to remove section.",
-    },
-    mutationFn: (request: DeleteThreadSectionRequest) =>
-      sdk.threadSections.delete(request),
-    onSuccess: () => {
-      invalidateThreadSectionQueries(queryClient);
-    },
-  });
+  return useSectionMutation(
+    { errorMessage: "Failed to remove section." },
+    (payload: DeleteThreadSectionRequest) => sdk.threadSections.delete(payload),
+  );
 }

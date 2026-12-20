@@ -1294,7 +1294,18 @@ it.each<[string, string[]]>([["a Cloud loop's pick", ["SENTRY_TOKEN"]], ["a name
     for (const id of [child.id, fork.id]) {
       expect(JSON.parse(command(harness.db, `first_${id}`)!.input)).toMatchObject({ key_source: run.id, no_env: true });
       // What its first wake sends as `from`, even after an app restart.
-      expect(service.sandboxes.keySource(id)).toBe(run.id);
+      expect(service.sandboxes.keySource(id)).toEqual({ from: run.id });
+    }
+    // One asked for fewer keys keeps that with its first message too, takes no .env files, and is told (#3489).
+    const few = await service.create({ ...start, requestId: "few-keys", originKind: null, cloudSecrets: "SENTRY_TOKEN", cloudAllowMac: true }, true);
+    expect(service.sandboxes.keySource(few.id)).toEqual({ secrets: "SENTRY_TOKEN", allow_mac: true });
+    expect(JSON.parse(command(harness.db, `first_${few.id}`)!.input)).toMatchObject({ no_env: true, system_prompt: expect.stringContaining("## Limited access") });
+    // Only the whole word is every key: the website refuses a list naming it.
+    const odd = await service.create({ ...start, requestId: "odd-keys", originKind: null, cloudSecrets: "all,SENTRY_TOKEN" }, true);
+    expect(service.sandboxes.keySource(odd.id)).toEqual({ secrets: "all,SENTRY_TOKEN" });
+    // A Cloud thread's child and a fork get their source's files from this app, so it can't limit them.
+    for (const asked of [{ originKind: null, parentThreadId: shared.id }, { originKind: "fork" as const, sourceThreadId: run.id }]) {
+      await expect(service.create({ ...start, ...asked, requestId: "limited", cloudSecrets: "none" }, true)).rejects.toThrow("of its own");
     }
     // Only a child or fork the user made in the app marks its first message as theirs, so it may unlock on turn 1 (#5005).
     const userChild = await service.create({ ...start, origin: "app", parentThreadId: shared.id, requestId: "user-child", originKind: null }, true);

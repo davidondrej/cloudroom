@@ -11,7 +11,7 @@
     "name": "Swarm",
     "description": "Type /swarm and a task, and a team of agents does it in parallel. Works with every agent.",
     "branding": {
-      "icon": "GridView"
+      "icon": "Bot"
     },
     "server": "./server.ts",
     "app": "./app.tsx"

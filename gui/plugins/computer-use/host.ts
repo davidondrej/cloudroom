@@ -27,7 +27,7 @@ import {
   type ExperimentalHostWorkerLease,
 } from "@cloudroom/plugin-sdk/host";
 import { z } from "zod";
-import { hostContract, type AppIdentity, type HostStatus } from "./contract.js";
+import { APP_CONTROL_STEPS, hostContract, type AppIdentity, type HostStatus } from "./contract.js";
 import { inspectBrowserControl, openBrowserInspectPage } from "./browser-control.js";
 import { DRIVER, SESSION_TOOLS, assetFor, withoutFilteredSince } from "./driver.js";
 import { createWindowsHostEntry } from "./host-windows.js";
@@ -445,11 +445,17 @@ async function openWithUserHome(
   };
 }
 
-async function readPermissions(): Promise<HostStatus["permissions"]> {
+// Since macOS 27.3, AXIsProcessTrusted() is true once the user allows even one app. With `targetApp`, also ask about
+// all apps ("*"), then that one, where the prompt option lets macOS ask for an app set to Ask First. Older macOS
+// ignores the target key and answers like AXIsProcessTrusted().
+async function readPermissions(targetApp?: string): Promise<HostStatus["permissions"]> {
   if (process.platform !== "darwin") return { accessibility: null, screenRecording: null };
+  const allowed = targetApp
+    ? ` && ($.AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionTargetBundleIdentifier: "*"})) || $.AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionPrompt: true, AXTrustedCheckOptionTargetBundleIdentifier: ${JSON.stringify(targetApp)}})))`
+    : "";
   const result = JSON.parse(
     await osascript(
-      'ObjC.import("ApplicationServices"); ObjC.bindFunction("CGPreflightScreenCaptureAccess", ["bool", []]); JSON.stringify({accessibility: $.AXIsProcessTrusted(), screenRecording: $.CGPreflightScreenCaptureAccess()})',
+      `ObjC.import("ApplicationServices"); ObjC.bindFunction("CGPreflightScreenCaptureAccess", ["bool", []]); JSON.stringify({accessibility: $.AXIsProcessTrusted()${allowed}, screenRecording: $.CGPreflightScreenCaptureAccess()})`,
     ),
   ) as HostStatus["permissions"];
   return result;
@@ -814,14 +820,15 @@ function sheetElements(elements: z.infer<typeof rowSchema>[]) {
   return { rows, depth };
 }
 
-// Update `sheets` from an agent's successful get_window_state of one window.
+// Update `sheets` from an agent's read of one window: get_window_state, or the end read of run_steps.
 export function noteSheetWindow(
   sheets: Map<string, SheetWindow>,
   stdout: string,
 ) {
   if (sheets.size === 0 && !stdout.includes("AXSheet")) return;
   try {
-    const state = windowStateSchema.parse(parseDriverJson(stdout));
+    const read = parseDriverJson(stdout) as { observation?: { state?: unknown } };
+    const state = windowStateSchema.parse(read.observation?.state ?? read);
     if (!state.snapshot_id) return;
     const key = `${state.pid}:${state.window_id}`;
     const prev = sheets.get(key);
@@ -987,14 +994,17 @@ export function createHostEntry() {
     return id;
   }
 
-  async function status(includeBrowser = false): Promise<HostStatus> {
+  async function status(includeBrowser = false, targetApp?: string): Promise<HostStatus> {
     const reason = unsupported();
     // One install snapshot for both fields, so the hint never contradicts `installed`.
     const installed = paths !== null && (await exists(join(dir(), "verified.json")));
-    const [permissions, browserControl, hint] = await Promise.all([
-      readPermissions().catch(() => ({ accessibility: null, screenRecording: null })),
+    const [permissions, browserControl, hint, macosVersion] = await Promise.all([
+      readPermissions(targetApp).catch(() => ({ accessibility: null, screenRecording: null })),
       includeBrowser ? inspectBrowserControl().catch(() => undefined) : Promise.resolve(undefined),
       waylandHint(installed),
+      process.platform === "darwin"
+        ? run("/usr/bin/sw_vers", ["-productVersion"]).then(({ stdout }) => stdout.trim() || null, () => null)
+        : null,
     ]);
     return {
       platform: process.platform,
@@ -1007,6 +1017,7 @@ export function createHostEntry() {
       ...(browserControl ? { browserControl } : {}),
       hint,
       selfBundleId: selfBundleId(),
+      macosVersion,
     };
   }
 
@@ -1112,7 +1123,7 @@ export function createHostEntry() {
     handlers: {
       async status(input, context) {
         paths = context.experimental_paths;
-        return status(input.includeBrowser === true);
+        return status(input.includeBrowser === true, input.targetApp);
       },
       async prepare(_input, context) {
         paths = context.experimental_paths;
@@ -1178,7 +1189,7 @@ export function createHostEntry() {
             }),
           );
         const raw = await runTool(input.tool, args, 120_000);
-        if (input.tool === "get_window_state" && raw.exitCode === 0)
+        if (input.tool === "get_window_state" || input.tool === "run_steps")
           noteSheetWindow(sheets, raw.stdout);
         const fronted = await reconcileBringToFront(
           input.tool,
@@ -1258,15 +1269,17 @@ export function createHostEntry() {
           await osascript('ObjC.import("ApplicationServices"); $.AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionPrompt: true}))');
         else
           await osascript('ObjC.bindFunction("CGRequestScreenCaptureAccess", ["bool", []]); $.CGRequestScreenCaptureAccess()');
+        // From macOS 27.3 the request shows no prompt, but lists Cloudroom under + as recently requested, and
+        // Privacy_Accessibility opens System & App Protection Override.
         const pane = kind === "accessibility" ? "Privacy_Accessibility" : "Privacy_ScreenCapture";
         await run("/usr/bin/open", [`x-apple.systempreferences:com.apple.preference.security?${pane}`]).catch(() => {});
         stopDaemon();
         const next = await status();
-        // #2891: a toggle that looks on can belong to another Cloudroom build, so trust stays false.
         if (next.permissions.accessibility !== false) return next;
         return {
           ...next,
-          hint: "macOS still reports Accessibility off for Cloudroom. Tell the user to turn on Cloudroom in System Settings > Privacy & Security > Accessibility. Then recheck with the same computer-use status command you used for setup. Still off while the toggle is on? The entry may be stale. Tell the user to select Cloudroom, click - to remove it, then click + to add the Cloudroom app they run and turn it on. Recheck again before you retry.",
+          // #2891: a toggle that looks on can belong to another Cloudroom build, so trust stays false.
+          hint: `macOS still doesn't let Cloudroom control apps. Walk the user through this, and recheck with the same computer-use status command you used for setup before you retry.\n${APP_CONTROL_STEPS}`,
         };
       },
       async openBrowserInspect(_input, context) {

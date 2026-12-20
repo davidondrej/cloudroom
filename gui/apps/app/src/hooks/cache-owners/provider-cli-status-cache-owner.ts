@@ -1,15 +1,14 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { hostProviderCliStatusQueryKey } from "../queries/query-keys";
 
-interface InvalidateHostProviderCliStatusArgs {
-  queryClient: QueryClient;
+export function invalidateHostProviderCliStatus({
+  hostId,
+  queryClient,
+}: {
   hostId: string;
-}
-
-export function invalidateHostProviderCliStatus(
-  args: InvalidateHostProviderCliStatusArgs,
-): Promise<void> {
-  return args.queryClient.invalidateQueries({
-    queryKey: hostProviderCliStatusQueryKey(args.hostId),
+  queryClient: QueryClient;
+}): Promise<void> {
+  return queryClient.invalidateQueries({
+    queryKey: hostProviderCliStatusQueryKey(hostId),
   });
 }

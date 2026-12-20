@@ -23,6 +23,7 @@ import {
   promptPayload,
   requireNativeThread,
   trustedWebsite,
+  type CloudMessageRequest,
   type CloudroomAccount,
 } from "./protocol.js";
 import { CloudQueue } from "./queue.js";
@@ -139,7 +140,7 @@ class CloudroomService {
     this.queueEngine = new CloudQueue(this.rt, {
       deliver: (threadId) => this.delivery.deliver(threadId),
       send: (thread, payload, options) => this.messaging.send(thread, payload, options),
-      control: (threadId, action, offline) => this.messaging.control(threadId, action, offline),
+      control: (threadId, action, offline, sendNow) => this.messaging.control(threadId, action, offline, sendNow),
     });
     this.messaging = new CloudMessaging(this.rt, this.auth, this.statusPreviews, this.children, this.lifecycle, this.queueEngine, {
       start: () => this.delivery.start(),
@@ -268,7 +269,7 @@ class CloudroomService {
   messageDelivery(threadId: string, rawId: string) { return this.messaging.messageDelivery(threadId, rawId); }
   send(thread: Thread, payload: SendMessageRequest) { return this.messaging.send(thread, payload); }
   control(threadId: string, action: "stop" | "resume", offline?: boolean) { return this.messaging.control(threadId, action, offline); }
-  queueMessage(thread: Thread, payload: SendMessageRequest) { return this.queueEngine.queueMessage(thread, payload); }
+  queueMessage(thread: Thread, payload: CloudMessageRequest) { return this.queueEngine.queueMessage(thread, payload); }
   queue(threadId: string) { return this.queueEngine.queue(threadId); }
   editQueued(thread: Thread, queuedMessageId: string, payload: { input: PromptInput[]; expectedUpdatedAt: number }) { return this.queueEngine.editQueued(thread, queuedMessageId, payload); }
   cancelQueued(thread: Thread, queuedMessageId: string) { return this.queueEngine.cancelQueued(thread, queuedMessageId); }

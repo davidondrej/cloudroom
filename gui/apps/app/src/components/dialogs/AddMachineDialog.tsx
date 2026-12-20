@@ -8,6 +8,7 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@cloudroom/shared-ui/dialog";
@@ -274,11 +275,11 @@ export function MachineAccessGate({
             Couldn’t check whether machines can reach this server.
           </DialogDescription>
         </DialogHeader>
-        <div className="flex justify-end">
-          <Button variant="outline" size="sm" onClick={state.onRetry}>
+        <DialogFooter>
+          <Button variant="secondary" onClick={state.onRetry}>
             Try again
           </Button>
-        </div>
+        </DialogFooter>
       </>
     );
   }
@@ -291,7 +292,7 @@ export function MachineAccessGate({
           address it should use.
         </DialogDescription>
       </DialogHeader>
-      {children}
+      <div className="[&_a]:rounded-full">{children}</div>
     </>
   );
 }
@@ -394,11 +395,11 @@ export function ManualMachineSetupView({
       </DialogHeader>
       {methodPicker}
       {errorMessage !== null && (
-        <div className="flex justify-end">
-          <Button variant="outline" size="sm" onClick={onRetry}>
+        <DialogFooter>
+          <Button variant="secondary" onClick={onRetry}>
             Try again
           </Button>
-        </div>
+        </DialogFooter>
       )}
       {command !== null && (
         <MachineLaunchCommand

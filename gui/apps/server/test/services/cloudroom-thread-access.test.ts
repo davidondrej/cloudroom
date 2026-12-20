@@ -28,8 +28,8 @@ type Internals = {
   stop(): void;
 };
 
-const LIMITED = /only the API keys picked for its Cloud loop/;
-const NO_MAC = /^Mac access is turned off for this sandbox's Cloud loop, so it can't read, search or message the user's other threads\./;
+const LIMITED = /only the API keys picked for it/;
+const NO_MAC = /^Mac access is turned off for this sandbox, so it can't read, search or message the user's other threads\./;
 const UNCONFIRMED = /couldn't confirm this sandbox's API keys/;
 const GONE = /No Local or Cloud thread of this user has this ID on the computers that answered\. A Local thread on another computer that is off/;
 

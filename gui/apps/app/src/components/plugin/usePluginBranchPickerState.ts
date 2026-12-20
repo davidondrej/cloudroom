@@ -1,57 +1,77 @@
-import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useCallback, useMemo } from "react";
-import { useProjectSourceBranches } from "@/hooks/queries/project-queries";
 import type {
   BranchesState,
   CheckoutState,
   UseBranchesArgs,
   UseCheckoutStateArgs,
 } from "@cloudroom/plugin-sdk";
+import { useProjectSourceBranches } from "@/hooks/queries/project-queries";
+import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
+
+function pickDefaultLocalHostId(
+  projects:
+    | readonly {
+        id: string;
+        sources: readonly {
+          type: string;
+          isDefault?: boolean;
+          hostId: string;
+        }[];
+      }[]
+    | undefined,
+  projectId: string | null,
+): string | null {
+  if (!projects || projectId === null) return null;
+  const project = projects.find((candidate) => candidate.id === projectId);
+  if (!project) return null;
+  const localSources = project.sources.filter(
+    (source) => source.type === "local_path",
+  );
+  const preferred =
+    localSources.find((source) => source.isDefault) ?? localSources[0];
+  return preferred?.hostId ?? null;
+}
 
 export function usePluginBranches({
   hostId,
   projectId,
   query = "",
 }: UseBranchesArgs): BranchesState {
-  const navigation = useSidebarNavigation({
-    enabled: hostId === null && projectId !== null,
-  });
-  const sources = navigation.data?.projects.find(
-    (project) => project.id === projectId,
-  )?.sources;
-  const source =
-    sources?.find(
-      (source) => source.type === "local_path" && source.isDefault,
-    ) ?? sources?.find((source) => source.type === "local_path");
-  const branchHostId = hostId ?? source?.hostId ?? null;
-  const enabled = branchHostId !== null && projectId !== null;
-  const branchesQuery = useProjectSourceBranches(
+  const needsSidebarHostLookup = hostId === null && projectId !== null;
+  const sidebarNav = useSidebarNavigation({ enabled: needsSidebarHostLookup });
+
+  const resolvedHostId =
+    hostId ?? pickDefaultLocalHostId(sidebarNav.data?.projects, projectId);
+  const canQuery = resolvedHostId !== null && projectId !== null;
+
+  const branchQuery = useProjectSourceBranches(
     projectId ?? undefined,
-    branchHostId,
+    resolvedHostId,
     {
-      enabled,
+      enabled: canQuery,
       query,
       selectedBranch: "",
     },
   );
-  const refreshFromRemote = branchesQuery.refreshFromRemote;
-  const refresh = useCallback(async () => {
-    if (!enabled) return;
-    await refreshFromRemote();
-  }, [enabled, refreshFromRemote]);
 
-  return useMemo(
+  const remoteRefresher = branchQuery.refreshFromRemote;
+  const refresh = useCallback(async () => {
+    if (!canQuery) return;
+    await remoteRefresher();
+  }, [canQuery, remoteRefresher]);
+
+  return useMemo<BranchesState>(
     () => ({
-      branches: enabled ? (branchesQuery.data?.branches ?? []) : [],
-      remoteBranches: enabled ? (branchesQuery.data?.remoteBranches ?? []) : [],
-      isLoading: enabled && branchesQuery.isFetching,
+      branches: canQuery ? (branchQuery.data?.branches ?? []) : [],
+      remoteBranches: canQuery ? (branchQuery.data?.remoteBranches ?? []) : [],
+      isLoading: canQuery && branchQuery.isFetching,
       refresh,
     }),
     [
-      branchesQuery.data?.branches,
-      branchesQuery.data?.remoteBranches,
-      branchesQuery.isFetching,
-      enabled,
+      branchQuery.data?.branches,
+      branchQuery.data?.remoteBranches,
+      branchQuery.isFetching,
+      canQuery,
       refresh,
     ],
   );
@@ -61,14 +81,16 @@ export function usePluginDefaultWorktreeBaseBranch({
   hostId,
   projectId,
 }: UseCheckoutStateArgs): string | null {
-  const enabled = hostId !== null && projectId !== null;
-  const query = useProjectSourceBranches(projectId ?? undefined, hostId, {
-    enabled,
+  const branchQuery = useProjectSourceBranches(projectId ?? undefined, hostId, {
+    enabled: hostId !== null && projectId !== null,
     query: "",
     selectedBranch: "",
   });
+
   return (
-    query.data?.defaultWorktreeBaseBranch ?? query.data?.defaultBranch ?? null
+    branchQuery.data?.defaultWorktreeBaseBranch ??
+    branchQuery.data?.defaultBranch ??
+    null
   );
 }
 
@@ -76,26 +98,23 @@ export function usePluginCheckoutState({
   hostId,
   projectId,
 }: UseCheckoutStateArgs): CheckoutState {
-  const enabled = hostId !== null && projectId !== null;
-  const query = useProjectSourceBranches(projectId ?? undefined, hostId, {
-    enabled,
+  const branchQuery = useProjectSourceBranches(projectId ?? undefined, hostId, {
+    enabled: hostId !== null && projectId !== null,
     query: "",
     selectedBranch: "",
   });
-  const checkout = query.data?.checkout;
 
-  return useMemo(
-    () => ({
-      isGit:
-        query.data === undefined
-          ? null
-          : query.data.checkout.kind !== "unknown",
+  const payload = branchQuery.data;
+
+  return useMemo<CheckoutState>(() => {
+    const checkout = payload?.checkout;
+    return {
+      isGit: payload === undefined ? null : checkout?.kind !== "unknown",
       unborn: checkout?.kind === "unborn",
       detached: checkout?.kind === "detached",
-      dirty: query.data?.hasUncommittedChanges ?? false,
+      dirty: payload?.hasUncommittedChanges ?? false,
       currentBranch: checkout?.kind === "branch" ? checkout.branchName : null,
-      operation: query.data?.operation ?? { kind: "none" },
-    }),
-    [checkout, query.data],
-  );
+      operation: payload?.operation ?? { kind: "none" },
+    };
+  }, [payload]);
 }

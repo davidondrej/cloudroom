@@ -97,7 +97,7 @@ fn note_child(m: &Manager, parent: &str, child: &str, state: &str, late: &Value)
 /// Notes a start's outcome for `child` only while the parent knows it as starting, checked and written under one lock:
 /// a late start answer never undoes a reply, stop or archive it heard since (#1058). False when it heard one.
 fn note_start(m: &Manager, parent: &str, child: &str, state: &str) -> bool {
-    note_unless(m, parent, child, state, |s| {
+    note_unless(m, parent, child, state, None, |s| {
         s.child_states.get(child).is_some_and(|s| s != "starting")
     })
 }
@@ -108,6 +108,7 @@ fn note_unless(
     parent: &str,
     child: &str,
     state: &str,
+    notice: Option<&str>,
     kept: impl FnOnce(&super::Session) -> bool,
 ) -> bool {
     let mut local = m.local.lock().unwrap();
@@ -117,7 +118,7 @@ fn note_unless(
     let _ = local.append(
         parent,
         "child_state",
-        json!({"child":child,"state":state}),
+        json!({"child":child,"state":state,"notice":notice}),
         None,
     );
     true
@@ -538,6 +539,9 @@ pub(super) fn session_queue_json(session: &Session) -> Value {
             "text": text,
             "pausedByStop": session.queue_paused,
         });
+        if session.hard_queued(id) {
+            entry["hardQueue"] = json!(true);
+        }
         if let Some(sent) = sent {
             entry["createdAt"] = json!(sent);
         }
@@ -658,7 +662,7 @@ async fn receive(
                     || s.receipts.contains_key(&format!("{request}_steer"))
             };
             if earlier.is_none() {
-                note_unless(&m, &id, &child, known, |s| {
+                note_unless(&m, &id, &child, known, Some(&request), |s| {
                     holds_archive(s, &child, &request, now) || took(s)
                 });
             }
@@ -1187,6 +1191,16 @@ fn next_turn_state(
             return None;
         }
         let state = s.live_turn_state(secrets.has_pending(&s.session_id));
+        // A remote ancestor can only see this sandbox's state. Do not announce idle
+        // between a child's turn and its report, or while shared descendants still work.
+        if matches!(state, "idle" | "error")
+            && s.parent_thread().is_some()
+            && (s.has_work()
+                || owed(s).next().is_some()
+                || super::children::shared_work(local, &s.session_id))
+        {
+            return None;
+        }
         if s.reported_turn_state == Some(state) {
             return None;
         }

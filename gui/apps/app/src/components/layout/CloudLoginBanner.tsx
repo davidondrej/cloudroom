@@ -76,7 +76,7 @@ function IssueLine({ issue, onDismiss }: { issue: { provider: CloudLoginProvider
         size="sm"
         variant="outline"
         disabled={state.waiting}
-        className="border-primary/35 text-primary hover:border-primary/70 hover:bg-primary/15"
+        className="text-primary hover:border-foreground/40 hover:bg-primary/15"
         onClick={() => window.dispatchEvent(new CustomEvent(RECONNECT_EVENT, { detail: issue.provider }))}
       >
         {state.waiting ? <><Icon name="Spinner" className="size-3.5 animate-spin" aria-hidden />Waiting for sign-in</> : "Reconnect"}

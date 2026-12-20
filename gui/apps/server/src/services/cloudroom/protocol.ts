@@ -152,6 +152,7 @@ export const capabilitiesSchema = z.object({
   relay: z.boolean().default(false),
   queue_cancel: z.boolean().default(false),
   queue_reorder: z.boolean().default(false),
+  hard_queue: z.boolean().default(false),
   resume_keep_paused: z.boolean().default(false),
   mac_device: z.boolean().default(false),
   steer: z.boolean().default(false),
@@ -481,7 +482,12 @@ export function validateFollowUpReasoning(harness: string, saved: Binding, reaso
   validateReasoning(harness, coreModel(harness, saved.model, capabilities).model, reasoning, capabilities);
 }
 
-export function followUpPayload(harness: string, saved: Binding, payload: SendMessageRequest, reasoning: string | null, capabilities: Capabilities) {
+export type CloudMessageRequest = SendMessageRequest & { hardQueue?: boolean };
+
+export function followUpPayload(harness: string, saved: Binding, payload: CloudMessageRequest, reasoning: string | null, capabilities: Capabilities) {
+  if (payload.hardQueue && !feature(capabilities, "hard_queue")) {
+    throw new ApiError(409, "cloudroom_unsupported", "This Cloud thread needs a newer Cloud core for Hard Queue. Your prompt was not sent.");
+  }
   const profile = harnessProfile(capabilities, harness);
   if ((payload.mode === "steer" || payload.mode === "steer-if-active") && (!feature(capabilities, "steer") || profile?.steer === false)) {
     throw new ApiError(409, "cloudroom_unsupported", "Cloud steering is not enabled. Use --mode queue.");
@@ -498,8 +504,9 @@ export function sameStoredPrompt(previous: Command, threadId: string, payload: o
   try {
     const stored = JSON.parse(previous.input);
     const storedReasoning = typeof stored.reasoning === "string" ? stored.reasoning : launch;
-    const next = payload as { text?: string; service_tier?: string };
+    const next = payload as { text?: string; service_tier?: string; hard_queue?: boolean };
     return stored.text === next.text
+      && stored.hard_queue === next.hard_queue
       && storedReasoning === requested
       && (stored.service_tier ?? "default") === (next.service_tier ?? "default")
       && (stored.content === undefined || JSON.stringify(stored.content) === JSON.stringify((payload as { content?: unknown }).content ?? null));
@@ -615,9 +622,12 @@ export const continuedFrom = (records: SessionRecord[]) =>
 /** A record Core made within the last 90 s: an agent waits that long for its fork's or child's answer. */
 export const young = (record: SessionRecord) => record.timestamp_ms === undefined || Date.now() - record.timestamp_ms <= AGENT_FORK_WAIT;
 
-/** The sandbox whose API keys a new Cloud child or fork gets, saved with its first message (keyFields). */
+/** The sandbox whose API keys a new Cloud child or fork gets (`from`), or the fewer asked for it, saved with its first
+ *  message (keyFields). */
 export const keySourceOf = (input: string | undefined) =>
-  input ? z.object({ key_source: z.string().optional() }).safeParse(JSON.parse(input)).data?.key_source : undefined;
+  input ? z.object({ key_source: z.string().optional(), secrets: z.string().optional(), allow_mac: z.boolean().optional() })
+    .transform(({ key_source: from, ...asked }) => ({ from, ...asked })).safeParse(JSON.parse(input)).data : undefined;
+export type KeySource = ReturnType<typeof keySourceOf>;
 
 /** Commands that make the agent run. A goal's pause or clear doesn't. */
 export const startsWork = (item: Command) => ["prompt", "steer", "resume", "compact", "rewind"].includes(item.command)

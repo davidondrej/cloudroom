@@ -39,6 +39,7 @@ import {
   type PluginRuntimeStatusPresentation,
 } from "@/components/plugin/management/plugin-status";
 import { PluginAuthorLink } from "@/components/plugin/management/PluginAuthorLink";
+import { cardArt } from "@/components/plugin/management/PluginsFeatured";
 import { pluginImprovedByCloudroom } from "@/components/plugin/management/plugin-marketplace-author";
 import {
   DetailBanner,
@@ -69,10 +70,33 @@ export function pluginRemovalLabel(plugin: PluginListItem): string {
   return pluginIsLocalSource(plugin) ? "Remove from Cloudroom" : "Uninstall";
 }
 
-export function pluginRemovalDescription(plugin: PluginListItem): string {
-  return pluginIsLocalSource(plugin)
-    ? `Remove "${plugin.id}" from Cloudroom and delete its settings, secrets, and schedules? Its source files stay on disk. To move it to another directory, install the new path instead; that keeps its settings.`
-    : `Uninstall "${plugin.id}" and delete its managed files, settings, secrets, and schedules?`;
+export function pluginRemovalPrint(plugin: PluginListItem, removing: boolean) {
+  const local = pluginIsLocalSource(plugin);
+  const bundled = plugin.source.startsWith("builtin:");
+  return {
+    source: bundled ? "by Cloudroom" : plugin.sourceDisplay,
+    action: local
+      ? removing
+        ? "Removing plugin"
+        : "Remove plugin"
+      : removing
+        ? "Uninstalling plugin"
+        : "Uninstall plugin",
+    name: plugin.name ?? plugin.id,
+    what: local
+      ? "Deletes its settings, secrets and schedules. Its folder stays on your disk."
+      : "Deletes its files, settings, secrets and schedules.",
+    facts: local
+      ? [
+          "Moved the folder? Install the new one instead. That keeps its settings.",
+        ]
+      : [],
+    icon: plugin.icon,
+    iconUrl: plugin.compactIconUrl,
+    art: bundled ? cardArt(plugin.id) : null,
+    removes: true,
+    pending: removing ? (local ? "Removing…" : "Uninstalling…") : null,
+  };
 }
 
 function PluginPath({ path }: { path: string }) {

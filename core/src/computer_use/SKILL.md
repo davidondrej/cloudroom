@@ -23,14 +23,42 @@ room-cli computer-use status
 - Start your own app with `launch`, e.g. `room-cli computer-use launch npx electron .`. It sets `DISPLAY=:99` and turns on accessibility for GTK, Qt, and Electron.
 - Screenshots are saved as PNG files; the path is in `screenshot_file_path`. Read them with your image tool.
 
-## The loop: observe, act once, verify
+## The loop: look once, plan, act, read the reply
+
+Every look costs a turn. So does every screenshot you open.
+Look once. Then send all the steps you already know in one call.
 
 1. Find windows: `call list_windows` (each has `pid`, `window_id`, title).
-2. Observe: `call get_window_state '{"pid":PID,"window_id":WID}'`. It returns `elements` with `element_token`s, `tree_markdown`, and a screenshot.
+2. Look: `call get_window_state '{"pid":PID,"window_id":WID}'`. You get a tree, a `snapshot_id`, and a screenshot file.
+   - Row `[N]` is `element_token` `<snapshot_id>:N`.
    - Apps without AT-SPI (plain X11 apps) return only the window. Use the screenshot and pixel `x`,`y`.
-3. Act once. Prefer `element_token`: `click`, `set_value`, `type_text`, `press_key`, `hotkey`, `scroll`. Pixels come from the latest screenshot of that window. Never guess.
-4. Verify with a fresh `get_window_state`. A success reply alone proves nothing. `effect:"unverifiable"` means check the screenshot.
-5. Re-observe after every action. Snapshots go stale.
+3. Act with `run_steps`, even for one step:
+
+   ```bash
+   room-cli computer-use call run_steps '{"pid":PID,"foreground_fallback":true,"steps":[
+     {"click":{"role":"menu item","name":"Preferences"}},
+     {"wait_for":{"window":"Preferences","role":"button"}},
+     {"click":{"role":"checkbox","name":"Line numbers"},"expect":[{"role":"checkbox","name":"Line numbers","selected":true}]},
+     {"click":{"role":"button","name":"Close"}}]}'
+   ```
+
+   - Point at things by `role` and `name`. Copy names exactly from the tree. A guess like `Close` also hits `Close Tab`.
+   - Use `element_token` for a row without a clear name. Send those steps first: any lookup by name makes tokens stale.
+   - Pixels come from the latest screenshot of that window. Never guess.
+   - Fields, sliders, and popups: `{"set_value":{…,"value":"Ada"}}`.
+   - Keys: `{"type_text":{"text":"Ada"}}`, `{"press_key":{"key":"return"}}`, `{"hotkey":{"keys":["ctrl","s"]}}`.
+   - Also `double_click`, `right_click`, `scroll`, and `drag`.
+   - `wait_for` waits before the next step. For a new window, give its title and a `role`, as above. Later steps then stay in it.
+   - `expect` checks a step. Give `text`, or a `role` and `name` with `value`, `selected`, `enabled`, or `gone`.
+   - Add `window_id` to stay in one window. Leave it out when a step opens another.
+   - `foreground_fallback` gets keys and typing through when an app refuses them in the background. Nobody else uses this screen.
+   - Rows with `actions=[]` ignore background clicks. Add `"delivery_mode":"foreground"` inside that action.
+4. Read the reply as it is. It is plain text: each step, then the whole window after the last one, with fresh tokens. That is your next look.
+   - `ok` alone proves nothing. Use `expect`.
+   - `stale or no longer running` means the window closed.
+   - Add `"observe":{"include_screenshot":true}` when the tree and `expect` can't tell you.
+   - Always add it before you submit a form. The tree can mislabel fields.
+5. A step failed? The call stopped there. The reply says whether that step may have acted. Check the window, then send only what's left.
 
 ## 3D and WebGL in a browser
 

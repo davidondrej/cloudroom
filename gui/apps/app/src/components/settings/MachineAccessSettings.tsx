@@ -270,8 +270,8 @@ export function MachineAccessControlsContent({
         </p>
       ) : (
         <div className="@container">
-          <div className="flex flex-col gap-4 @lg:flex-row @lg:items-center @lg:justify-between @lg:gap-3">
-            <div className="min-w-0 space-y-1 @lg:flex-1">
+          <div className="flex flex-col gap-4 @md:flex-row @md:items-center @md:justify-between @md:gap-3">
+            <div className="min-w-0 space-y-1 @md:flex-1">
               <p className="flex items-center gap-2 text-xs font-medium">
                 {ready ? (
                   <span
@@ -297,7 +297,7 @@ export function MachineAccessControlsContent({
               <Button
                 variant={ready ? "outline" : "default"}
                 size="sm"
-                className="w-full @lg:w-auto"
+                className="w-full @md:w-auto"
                 asChild
               >
                 <Link

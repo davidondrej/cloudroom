@@ -71,6 +71,11 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
   Both flags upload absolute paths and `file:` URLs from the CLI machine
   before sending and pass relative server-upload tokens through unchanged.
   Use an absolute path (for example, `--file "$PWD/report.pdf"`) for local files.
+- A Cloud child gets all API keys and `.env` files. If it reads untrusted text,
+  like web pages, limit it with `--machine cloud --secrets`: `DEEPAPI_API_KEY`
+  for web research, or `none`. It takes names from `room-cli cloud env list` and
+  `.env`, separated by commas. The child then can't use this computer, unless
+  you add `--allow-mac`. It keeps the GitHub login.
 - Spawn creates a root thread unless you pass `--parent-thread`.
 - To move a thread to another agent or model in place, use `room-cli thread update
   THREAD --provider PROVIDER --model MODEL` (ADR 0211). The next turn carries the

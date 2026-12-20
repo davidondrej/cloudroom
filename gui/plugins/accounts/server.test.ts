@@ -978,6 +978,8 @@ it("accounts not in use keep their usage bars and reset times across a restart",
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     if (url.endsWith("/api/oauth/profile"))
       return new Response(null, { status: 503 });
+    // A, B and C have no `org`: each start reads their token's organization (#748), which spends no usage.
+    if (url.includes("/v1/models")) return new Response(null);
     const token = new Headers(init.headers).get("authorization")!.slice(7);
     asked.push(token);
     if (token === "d-full") await hold;
@@ -2124,6 +2126,150 @@ it("Claude Add says why it can't confirm the account instead of calling it a mis
       "Both sign-ins must use the same Claude account. Start again.",
     );
     expect((await bb.storage.kv.get("accounts:v1")) ?? []).toEqual([]);
+  } finally {
+    await harness.dispose();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+// Accounts saved before organizations have no `org` (#748). The one labelled a@ (This Mac's account) holds b's token,
+// and b is a confirmed organization: it gets a warning but keeps running. Old cards are never compared with each
+// other's tokens, one with no email is never flagged, and an offline read flags nothing.
+it("Claude warns about an old account on another account's token, and Sign in again with its email fixes it", async () => {
+  const { bb, harness, status, signIn, list } = await fakeClaudeSignIn();
+  const dataDir = path.dirname(status);
+  const tokens: Record<string, string> = {
+    "legacy-old": "org_b",
+    "unnamed-old": "org_b",
+    "twin-old": "org_b",
+    "copy-old": "org_a",
+  };
+  vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+    const token =
+      new Headers(init?.headers)
+        .get("authorization")
+        ?.slice("Bearer ".length) ?? "";
+    if (token === "offline-old") throw new TypeError("fetch failed");
+    return new Response(null, {
+      headers: { "anthropic-organization-id": tokens[token] ?? "org_a" },
+    });
+  });
+  const secrets = path.join(dataDir, "plugins", "accounts", "secrets");
+  await fs.mkdir(secrets, { recursive: true });
+  for (const id of ["legacy", "unnamed", "twin", "copy", "offline"])
+    await fs.writeFile(
+      path.join(secrets, `${id}.json`),
+      JSON.stringify({
+        accessToken: `${id}-old`,
+        refreshToken: "",
+        expiresAt: null,
+      }),
+    );
+  const old = (id: string, email: string | null, createdAt: number) => ({
+    ...account(id),
+    email,
+    org: null,
+    profile: null,
+    createdAt,
+  });
+  await fs.mkdir(path.join(dataDir, "native"), { recursive: true });
+  await fs.writeFile(
+    path.join(dataDir, "native", ".claude.json"),
+    JSON.stringify({
+      oauthAccount: {
+        emailAddress: "a@example.com",
+        organizationUuid: "org_a",
+      },
+    }),
+  );
+  await fs.writeFile(path.join(dataDir, "host-id"), "h\n");
+  await bb.storage.kv.set("accounts:v1", [
+    old("legacy", "a@example.com", 1),
+    old("unnamed", null, 2),
+    old("twin", "b@example.com", 3),
+    old("copy", "a@example.com", 4),
+    old("offline", "c@example.com", 5),
+    { ...account("b"), org: "org_b", profile: "pb", createdAt: 6 },
+  ]);
+  await bb.storage.kv.set("order:v1", {
+    "claude-code": ["legacy", "local", "b"],
+  });
+  await bb.storage.kv.set("mac-login:v1", true);
+  const signedInAs = (email: string, org: string) =>
+    fs.writeFile(status, JSON.stringify({ loggedIn: true, email, orgId: org }));
+  try {
+    await plugin(bb);
+    await vi.waitFor(async () =>
+      expect(await list()).toMatchObject([
+        { id: "local", otherAccount: false },
+        {
+          id: "legacy",
+          inUse: true,
+          error: "This login belongs to another account. Sign in again.",
+          signedOut: false,
+          localSignedOut: false,
+          otherAccount: true,
+        },
+        { id: "unnamed", otherAccount: false },
+        { id: "twin", otherAccount: false },
+        { id: "copy", otherAccount: false },
+        { id: "offline", otherAccount: false },
+        { id: "b", otherAccount: false },
+      ]),
+    );
+    // A warning only: the turn still runs on the card's token, as before.
+    expect(
+      await harness.resolveProviderEnv("claude-code", {
+        threadId: "t",
+        projectId: "p",
+        hostId: "h",
+      }),
+    ).toContainEqual(
+      expect.objectContaining({
+        name: "CLAUDE_CODE_OAUTH_TOKEN",
+        value: "legacy-old",
+      }),
+    );
+    // An account with `org` still refuses another organization; one without can't become an account already added.
+    await signedInAs("b@example.com", "org_a");
+    expect((await signIn("org_a", "b")).message).toContain(
+      "That is a different Claude account.",
+    );
+    await signedInAs("b@example.com", "org_b");
+    expect((await signIn("org_b", "twin")).message).toBe(
+      "b@example.com is already added. Remove this one instead.",
+    );
+    // With no email to match, an old card keeps its token's organization check: a@ can't take b's card.
+    await signedInAs("a@example.com", "org_a");
+    expect((await signIn("org_a", "unnamed")).message).toContain(
+      "That is a different Claude account.",
+    );
+    // Sign in again as a@ fixes it. It becomes This Mac's account, which was in use: the copy keeps the selection.
+    await harness.callRpc("accounts.use", {
+      provider: "claude-code",
+      id: "local",
+    });
+    await harness.callRpc("accounts.move", {
+      provider: "claude-code",
+      id: "legacy",
+      direction: "down",
+    });
+    expect((await signIn("org_a", "legacy")).status).toBe("complete");
+    expect(await list()).toMatchObject([
+      { id: "legacy", inUse: true, signedOut: false, otherAccount: false },
+      { id: "unnamed" },
+      { id: "twin" },
+      { id: "copy" },
+      { id: "offline" },
+      { id: "b" },
+    ]);
+    const saved = (await bb.storage.kv.get("accounts:v1")) as {
+      id: string;
+      org: string | null;
+    }[];
+    expect(saved.find((entry) => entry.id === "legacy")?.org).toBe("org_a");
+    expect(saved.find((entry) => entry.id === "unnamed")?.org).toBeNull();
   } finally {
     await harness.dispose();
     vi.unstubAllGlobals();

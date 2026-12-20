@@ -20,10 +20,7 @@ import { useMutation } from "@tanstack/react-query";
 import { buildPluginEditThreadPrompt } from "@cloudroom/shared-ui/resource-edit-prompt";
 import { OverflowFade } from "@/components/ui/overflow-fade";
 import { useScrollOverflowState } from "@/components/thread/timeline/useScrollOverflowState";
-import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "@/components/dialogs/ConfirmDeleteDialog";
+import { Print, PrintDialog } from "@/components/plugin/PluginPrint";
 import { AddPluginDialog } from "@/components/plugin/management/AddPluginDialog";
 import {
   ResourceListState,
@@ -38,8 +35,7 @@ import {
   PluginDetail,
   PluginDetailBanners,
   pluginIsLocalSource,
-  pluginRemovalDescription,
-  pluginRemovalLabel,
+  pluginRemovalPrint,
 } from "@/components/tools/PluginDetail";
 import { usePluginCatalogSearch } from "@/hooks/queries/plugin-catalog-queries";
 import { OFFICIAL_MARKETPLACE } from "@/components/plugin/management/plugin-browse-discovery";
@@ -308,27 +304,26 @@ export function PluginDetailPaneView({
   const banner =
     plugin === null ? null : <PluginDetailBanners plugin={plugin} />;
   const removeDialog = (
-    <ConfirmDeleteDialog
+    <PrintDialog
       open={activeDeleteTarget !== null}
       onOpenChange={(open) => {
         if (!open) closeDeleteDialog();
       }}
+      testId="remove-plugin-print"
     >
       {activeDeleteTarget ? (
-        <ConfirmDeleteDialogContent
-          title={
-            pluginIsLocalSource(activeDeleteTarget)
-              ? "Remove plugin from Cloudroom?"
-              : "Uninstall plugin?"
-          }
-          description={pluginRemovalDescription(activeDeleteTarget)}
-          confirmLabel={pluginRemovalLabel(activeDeleteTarget)}
-          pending={pluginDelete.isPending}
-          onConfirm={() => pluginDelete.mutate(activeDeleteTarget)}
-          onCancel={closeDeleteDialog}
+        <Print
+          {...pluginRemovalPrint(activeDeleteTarget, pluginDelete.isPending)}
+          approve={{
+            label: pluginIsLocalSource(activeDeleteTarget)
+              ? "Remove"
+              : "Uninstall",
+            onClick: () => pluginDelete.mutate(activeDeleteTarget),
+          }}
+          decline={{ label: "Cancel", onClick: closeDeleteDialog }}
         />
       ) : null}
-    </ConfirmDeleteDialog>
+    </PrintDialog>
   );
   if (inFlow) {
     return (

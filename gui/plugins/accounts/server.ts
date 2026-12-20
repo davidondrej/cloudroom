@@ -89,6 +89,7 @@ const MAC_NEEDS_CLOUD =
   "Approve this Mac's Claude account for Cloud first: click Use on it in Settings → Agents → Accounts.";
 const LOGIN_FAILED =
   "This account's Claude login stopped working. Sign in again.";
+const OTHER_ACCOUNT = "This login belongs to another account. Sign in again.";
 
 const storedSchema = z.object({
   id: z.string(),
@@ -344,6 +345,32 @@ export default async function plugin(room: RoomPluginApi) {
       },
     ]),
   );
+  const sameEmail = (
+    a: string | null | undefined,
+    b: string | null | undefined,
+  ) =>
+    a != null && b != null && a.trim().toLowerCase() === b.trim().toLowerCase();
+  // A Claude account saved before accounts kept their organization has no `org`, and its email label can name another
+  // account than its token (#748). Its token's organization is read once per start, below, and never saved: Sign in
+  // again saves the real one.
+  const tokenOrgs = new Map<string, string>();
+  // A warning only: such a token is on a confirmed organization (an account's full login, or This Mac's) under another
+  // email. A Team seat shares its organization, and a card with no email is unknown, so nothing stops its turns.
+  const otherAccount = (id: string) => {
+    const entry = accounts.find(
+      (account) => account.id === id && account.provider === "claude-code",
+    );
+    const org = entry?.email && !entry.org ? tokenOrgs.get(id) : undefined;
+    return (
+      org !== undefined &&
+      [
+        ...accounts.filter(
+          (account) => account.provider === "claude-code" && account.id !== id,
+        ),
+        ...(mac ? [mac] : []),
+      ].some((card) => card.org === org && !sameEmail(card.email, entry?.email))
+    );
+  };
   // A Local turn on it fails at once: its full login failed or can't be renewed or, with no full login, its key was
   // rejected. A rejected one-year token alone doesn't count: Claude Code renews the full login on the account's next
   // turn. A Local plan-limit card doesn't offer it, and no limited thread is retried on it (#2678).
@@ -1093,6 +1120,28 @@ export default async function plugin(room: RoomPluginApi) {
   scheduleClaudePoll();
   background(refreshAll(false, true));
   background(refreshIdle(true));
+  // Each Claude account saved before organizations with an email, which runs on its token alone, reads that token's
+  // organization once per start, one at a time (#748). A failed read leaves it unread until the next start.
+  background(
+    (async () => {
+      for (const entry of accounts.filter(
+        (account) =>
+          account.provider === "claude-code" &&
+          account.email &&
+          !account.org &&
+          !account.profile,
+      )) {
+        if (disposed) return;
+        const org = await readSecret(entry.id)
+          .then((saved) => tokenOrganization(saved.accessToken))
+          .catch(() => null);
+        if (org && !entry.org && accounts.includes(entry))
+          tokenOrgs.set(entry.id, org);
+      }
+      if (!disposed && [...tokenOrgs.keys()].some((id) => otherAccount(id)))
+        publishChanged();
+    })(),
+  );
   if (current("acp-antigravity") !== LOCAL) background(placeAgy());
   // Plans change on Claude's side, and `claude auth status` keeps the one a login signed in with (#2534). So each full
   // login's plan is read live at start and hourly, with no reply. Accounts saved before plan tiers were read fall back
@@ -1195,6 +1244,7 @@ export default async function plugin(room: RoomPluginApi) {
     return shown(provider).map((id) => {
       const account = accounts.find((entry) => entry.id === id);
       const measured = id === LOCAL && (provider !== "claude-code" || !readMacUsage()) ? undefined : usage.get(id);
+      const other = otherAccount(id);
       return {
         id,
         name: id === LOCAL ? localName(provider, localLogin) : (account?.name ?? null),
@@ -1205,7 +1255,12 @@ export default async function plugin(room: RoomPluginApi) {
             : (account?.plan ?? null),
         inUse: id === using,
         limitedUntil: limitedUntil(provider, id),
-        error: id in loginFailed ? LOGIN_FAILED : (measured?.error ?? null),
+        error:
+          id in loginFailed
+            ? LOGIN_FAILED
+            : other
+              ? OTHER_ACCOUNT
+              : (measured?.error ?? null),
         credits: id === using ? (measured?.credits ?? null) : null,
         // Accounts not in use aren't checked, so a window past its reset shows empty.
         windows: (measured?.windows ?? []).map((window) =>
@@ -1218,6 +1273,7 @@ export default async function plugin(room: RoomPluginApi) {
           provider === "claude-code" && account !== undefined && !account.profile,
         signedOut: id in loginFailed || measured?.signInAgain === true,
         localSignedOut: localSignedOut(id),
+        otherAccount: other,
       };
     });
   };
@@ -1530,9 +1586,6 @@ export default async function plugin(room: RoomPluginApi) {
       throw new Error("This machine's own login can't be changed here.");
     return id;
   };
-  const sameEmail = (a: string | null | undefined, b: string | null | undefined) =>
-    a != null && b != null && a.trim().toLowerCase() === b.trim().toLowerCase();
-
   const claudeMismatch = (expected: string | null, got: string | null) =>
     new Error(
       got && expected && !sameEmail(got, expected)
@@ -1556,6 +1609,23 @@ export default async function plugin(room: RoomPluginApi) {
       throw claudeMismatch(existing.email, signedIn.email);
     if (existing.email && !signedIn.email)
       throw new Error("Couldn't confirm this account. Try again.");
+    // A row with an email but no `org` is matched by that email alone: its old token can be another account's (#748).
+    // It can't become an account already added.
+    if (existing.email && !existing.org) {
+      if (
+        accounts.some(
+          (entry) =>
+            entry.provider === "claude-code" &&
+            entry.id !== existing.id &&
+            entry.org === signedIn.orgId &&
+            sameEmail(entry.email, signedIn.email),
+        )
+      )
+        throw new Error(
+          `${signedIn.email} is already added. Remove this one instead.`,
+        );
+      return;
+    }
     // A revoked legacy token can't name its org; email above still guards against signing into the wrong account.
     const before =
       existing.org ??
@@ -1606,11 +1676,15 @@ export default async function plugin(room: RoomPluginApi) {
     await assertTargetMatch(existing, account, !state.replace);
     const old = existing.profile;
     await writeSecret(existing.id, secret);
+    const macInUse = current("claude-code") === LOCAL;
     existing.email = account.email;
     existing.plan = account.plan ?? existing.plan;
     existing.tier = account.tier ?? existing.tier;
     existing.profile = state.profile;
     existing.org = account.orgId;
+    tokenOrgs.delete(existing.id);
+    // A row with no `org` can turn out to be the Mac's own account, which hides its tile: the copy keeps the selection.
+    if (macInUse && !macShown()) move(existing.id, 0);
     // Discard the old login's pending result so the new login gets its own check.
     pendingReads.delete(limitKey("claude-code", existing.id));
     if (old) void dropProfile(old);
@@ -1763,6 +1837,7 @@ export default async function plugin(room: RoomPluginApi) {
     }
     const removed = accounts.find((account) => account.id === id);
     accounts = accounts.filter((account) => account.id !== id);
+    tokenOrgs.delete(id);
     if (removed?.profile) void dropProfile(removed.profile);
     order[provider] = order[provider].filter((entry) => entry !== id);
     if (removed?.provider === "acp-antigravity") {

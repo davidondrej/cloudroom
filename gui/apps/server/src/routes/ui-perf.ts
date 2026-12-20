@@ -22,6 +22,16 @@ const uiFreezeCauseSchema = z.enum([
   "composer",
   "ws",
   "panel",
+  "plugin",
+  "terminal",
+  "diff",
+  "settings",
+  "compose",
+  "query",
+  "react",
+  "timer",
+  "input",
+  "layout",
   "other",
 ]);
 
@@ -89,9 +99,17 @@ function uiHealthSample(entry: z.infer<typeof uiPerfBatchSchema>["entries"][numb
       };
     case "ui_freeze":
       if (entry.ms < 1_000) return null;
+      if (entry.hidden) return { freezes_1s_hidden: 1 };
+      // Ignore compositor/occlusion stalls where the main thread did little actual JS or layout work.
+      if (
+        entry.scriptMs !== undefined &&
+        entry.layoutMs !== undefined &&
+        entry.scriptMs + entry.layoutMs < 500
+      ) {
+        return null;
+      }
       return {
         freezes_1s: 1,
-        ...(entry.hidden ? { freezes_1s_hidden: 1 } : {}),
         ...(entry.scriptMs !== undefined ? { freeze_script_ms: entry.scriptMs } : {}),
         ...(entry.layoutMs !== undefined ? { freeze_layout_ms: entry.layoutMs } : {}),
         ...(entry.forcedStyleMs !== undefined ? { freeze_forced_style_ms: entry.forcedStyleMs } : {}),

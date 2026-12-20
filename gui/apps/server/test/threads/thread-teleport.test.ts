@@ -103,7 +103,7 @@ describe("thread teleport coordination", () => {
   });
 
   it.each([
-    ["a scoped Cloud loop", "keys", "This sandbox has only the API keys picked for its Cloud loop"],
+    ["a scoped Cloud loop", "keys", "This sandbox has only the API keys picked for it"],
     ["a thread in a named Cloud environment", "environment", "This thread runs in a named Cloud environment"],
   ] as const)("asks for a one-click approval when %s requests Teleport to Local", async (_, limit, why) => {
     await withTestHarness(async (harness) => {

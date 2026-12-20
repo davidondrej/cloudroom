@@ -272,23 +272,25 @@ impl Default for Mac {
 pub(crate) struct VmRun<'a>(&'a Mac);
 impl<'a> VmRun<'a> {
     fn start(mac: &'a Mac) -> Self {
-        mac.vm_running.fetch_add(1, Ordering::Relaxed);
-        mac.vm_last
-            .store(crate::observability::now_ms(), Ordering::Relaxed);
+        mac.inc_vm_run();
         Self(mac)
     }
 }
 impl Drop for VmRun<'_> {
     fn drop(&mut self) {
-        self.0
-            .vm_last
-            .store(crate::observability::now_ms(), Ordering::Relaxed);
-        self.0.vm_running.fetch_sub(1, Ordering::Relaxed);
+        self.0.dec_vm_run();
     }
 }
 impl Mac {
-    pub(crate) fn start_vm_run(&self) -> VmRun<'_> {
-        VmRun::start(self)
+    pub(crate) fn inc_vm_run(&self) {
+        self.vm_running.fetch_add(1, Ordering::Relaxed);
+        self.vm_last
+            .store(crate::observability::now_ms(), Ordering::Relaxed);
+    }
+    pub(crate) fn dec_vm_run(&self) {
+        self.vm_last
+            .store(crate::observability::now_ms(), Ordering::Relaxed);
+        self.vm_running.fetch_sub(1, Ordering::Relaxed);
     }
     /// `/v1/vm/run` commands running now.
     pub(crate) fn vm_running(&self) -> usize {
@@ -1328,7 +1330,7 @@ async fn run_on_mac(
     }
     let denied_at = Instant::now();
     let Some(asked) = pick::ask_mac_access(m, peer, run).await else {
-        return Ok(mac.named(result));
+        return Err(conflict(crate::helper::jobs::KEPT_OFF));
     };
     asked?;
     mac.granted();
@@ -1444,6 +1446,7 @@ fn agent_router() -> Router<Arc<Manager>> {
         .merge(crate::sandbox::agent_routes())
         .merge(crate::hosting::agent_routes())
         .merge(crate::decide::agent_routes())
+        .merge(crate::connectors::agent_routes())
         .layer(DefaultBodyLimit::max(BODY))
 }
 
@@ -2525,7 +2528,7 @@ mod tests {
             calls,
         }
     }
-    const LOOP_OFF: &str = "Mac access is turned off for this Cloud loop.";
+    const LOOP_OFF: &str = crate::helper::jobs::KEPT_OFF;
 
     #[tokio::test]
     async fn an_away_mac_names_a_loop_with_mac_access_off() {

@@ -538,7 +538,7 @@ export class CloudDelivery {
         text: z.string(), reasoning: z.string().optional(), content: z.unknown().optional(),
         attachments: z.array(z.object({ name: z.string(), kind: z.enum(["image", "file"]), localPath: z.string().optional(), path: z.string().optional(), id: z.string().optional() })).optional(),
         service_tier: z.string().optional(), customInstructions: z.string().default(""), workspaceContext: z.string().nullable().optional(), modelPickId: z.string().optional(),
-        sender_thread_id: z.string().optional(), person: z.literal(true).optional(), unattended: z.literal(true).optional(),
+        hard_queue: z.literal(true).optional(), sender_thread_id: z.string().optional(), person: z.literal(true).optional(), unattended: z.literal(true).optional(),
       }).parse(JSON.parse(pending.input));
       requireClaudeSkillSupport(parsed.content, capabilities, harness);
       if (parsed.modelPickId && !["accepted", "completed"].includes(command(this.rt.host.db, parsed.modelPickId)?.state ?? "")) {
@@ -565,7 +565,7 @@ export class CloudDelivery {
       const windowOption = await autoCompactOption(this.rt, threadId, capabilities, harness, saved.model);
       return fork
         ? client.rewind(sessionId, `fork_${threadId}`, fork.before, fork.last_turn_id, { request_id: pending.id, text, ...(parsed.reasoning ? { reasoning: parsed.reasoning } : {}), ...options, ...windowOption }, true, parsed.person, parsed.unattended)
-        : hedge((signal) => client.prompt(sessionId, pending.id, text, parsed.reasoning, { ...options, ...windowOption, ...(parsed.sender_thread_id ? { sender: parsed.sender_thread_id } : {}), person: parsed.person, unattended: parsed.unattended }, signal));
+        : hedge((signal) => client.prompt(sessionId, pending.id, text, parsed.reasoning, { ...options, ...windowOption, ...(parsed.hard_queue ? { hard_queue: true } : {}), ...(parsed.sender_thread_id ? { sender: parsed.sender_thread_id } : {}), person: parsed.person, unattended: parsed.unattended }, signal));
     }
     if (pending.command === "edit") {
       const parsed = z.object({
@@ -626,10 +626,11 @@ export class CloudDelivery {
       return client.rewind(sessionId, pending.id, parsed.before, parsed.last_turn_id, { ...parsed.replacement, ...enriched, content: enriched.content as never, attachments: attachments as never, ...windowOption });
     }
     if (pending.command === "resume") {
-      const keepPaused = JSON.parse(pending.input).keep_paused === true;
+      const resume = JSON.parse(pending.input);
+      const keepPaused = resume.keep_paused === true;
       // Cached capabilities can describe another sandbox or an older Core; never fall back to releasing Stop.
       if (keepPaused && !feature(await this.rt.capabilities(client), "resume_keep_paused")) throw new ApiError(503, "cloudroom_update", "Update the cloud core to restart this stopped agent safely. Your message is saved.");
-      return hedge((signal) => client.resume(sessionId, pending.id, keepPaused, signal));
+      return hedge((signal) => client.resume(sessionId, pending.id, keepPaused, signal, resume.send_now));
     }
     if (pending.command === "stop" || pending.command === "sleep") {
       const { after, guarded } = pending.command === "stop" ? z.object({ after: z.string().optional(), guarded: z.boolean().optional() }).catch({}).parse(JSON.parse(pending.input)) : {};

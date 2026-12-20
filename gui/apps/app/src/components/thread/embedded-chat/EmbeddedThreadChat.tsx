@@ -826,7 +826,9 @@ function EmbeddedThreadChatWithComposer({
       providerId: pendingSwitch?.providerId ?? selectedProviderId,
       environmentId: localEnvironmentId,
       hostId:
-        localEnvironmentId === null ? executionOptionsRouting.hostId : undefined,
+        localEnvironmentId === null
+          ? executionOptionsRouting?.hostId
+          : undefined,
       canSwitchProvider:
         !isCloud && !providerSwitchDisabledReason && !isHarnessSwitchPending,
       offeredProviderIds: providerOptions.map((option) => option.value),

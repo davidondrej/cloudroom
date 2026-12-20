@@ -319,10 +319,7 @@ describe("app theme preview", () => {
     expect(light).toContain("--primary: #457500");
     expect(light).toContain("--primary-foreground: #ffffff");
     expect(light).toContain("--primary-text: #3d5600");
-    for (const token of ["ring", "skill-mention-foreground"]) {
-      expect(light).toContain(`--${token}: var(--primary)`);
-    }
-    expect(light).toContain("--sidebar-ring: var(--ring)");
+    expect(light).toContain("--skill-mention-foreground: var(--primary)");
   });
 
   it("preserves a cached non-default theme at startup", () => {
@@ -332,32 +329,16 @@ describe("app theme preview", () => {
     expect(styleText()).toBe(css);
   });
 
-  it("restores the default accent borders and file labels after previewing another palette", () => {
+  it("draws gray lines by default, and restores the file labels after previewing another palette", () => {
     const defaultCss = resolveAppThemeCss(defaultAppTheme);
     const nordCss = resolveAppThemeCss({ ...defaultAppTheme, themeId: "nord" });
-    for (const token of [
-      "border",
-      "border-hairline",
-      "sidebar-border",
-      "input",
-    ]) {
-      expect(defaultCss).toContain(
-        `--${token}: color-mix(in oklab, var(--primary)`,
-      );
-    }
-    // Dividers between panes are neutral gray.
-    expect(defaultCss).toContain("--border-seam: color-mix(in oklab, var(--ink)");
-    expect(defaultCss).toContain(
-      "--input: color-mix(in oklab, var(--primary) 80%, var(--canvas))",
-    );
+    // Lime is for main buttons and selected items.
+    expect(defaultCss).not.toMatch(/--(?:border[a-z-]*|sidebar-border|input|ring): [^;]*--primary/);
     expect(defaultCss).toContain("--file-accent: var(--timeline-accent)");
     applyAppThemeCss(defaultCss);
 
     previewAppThemeCss(nordCss);
     expect(styleText()).toBe(nordCss);
-    expect(styleText()).not.toContain(
-      "--border: color-mix(in oklab, var(--primary)",
-    );
 
     clearAppThemePreview();
     expect(styleText()).toBe(defaultCss);

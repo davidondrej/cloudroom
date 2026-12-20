@@ -6,10 +6,7 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { Input } from "@cloudroom/shared-ui/input";
 import { SettingsSection } from "@/components/ui/settings-section";
 import { appToast } from "@/components/ui/app-toast";
-import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "@/components/dialogs/ConfirmDeleteDialog";
+import { Print, PrintDialog } from "@/components/plugin/PluginPrint";
 import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
 import { invalidatePluginMarketplaces } from "@/hooks/cache-owners/plugin-cache-owner";
 import {
@@ -181,23 +178,29 @@ export function MarketplacesSettingsSection() {
         ))}
       </ul>
 
-      <ConfirmDeleteDialog
+      <PrintDialog
         open={removing !== null}
         onOpenChange={(open) => {
           if (!open && !remove.isPending) setRemoving(null);
         }}
+        testId="remove-marketplace-print"
       >
-        <ConfirmDeleteDialogContent
-          title={`Remove ${removing?.displayName ?? "marketplace"}?`}
-          description="Its catalog and cached icons are deleted. Plugins installed from it keep running as direct installs and keep checking for updates from their recorded source."
-          confirmLabel={remove.isPending ? "Removing…" : "Remove"}
-          pending={remove.isPending}
-          onConfirm={() => {
-            if (removing !== null) remove.mutate(removing.name);
-          }}
-          onCancel={() => setRemoving(null)}
-        />
-      </ConfirmDeleteDialog>
+        {removing === null ? null : (
+          <Print
+            source={removing.source}
+            action={remove.isPending ? "Removing" : "Remove"}
+            name={removing.displayName}
+            what="Deletes this marketplace's catalog. Plugins you installed from it stay, and still get updates."
+            removes
+            pending={remove.isPending ? "Removing…" : null}
+            approve={{
+              label: "Remove",
+              onClick: () => remove.mutate(removing.name),
+            }}
+            decline={{ label: "Cancel", onClick: () => setRemoving(null) }}
+          />
+        )}
+      </PrintDialog>
     </SettingsSection>
   );
 }

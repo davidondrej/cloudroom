@@ -1,12 +1,14 @@
 import { AgentTip } from "@/components/settings/AgentTip";
 import { AutoDeleteSettingsSection } from "@/components/settings/AutoDeleteSettingsSection";
 import { ThreadAccessSettingsSection } from "@/components/settings/ThreadAccessSettingsSection";
+import { ConnectorsSettingsSection } from "@/components/settings/ConnectorsSettingsSection";
 import { CloudEnvironmentSettingsSection } from "@/components/settings/CloudEnvironmentSettingsSection";
 import { CodexContextWindowSection } from "@/components/settings/CodexContextWindowSection";
 import { DefaultsSettingsSection } from "@/components/settings/DefaultsSettingsSection";
 import { MachineEnvironmentSettings } from "@/components/settings/MachineEnvironmentSettings";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { useSlowRenderSpan } from "@/lib/perf";
 import {
   Link,
   Navigate,
@@ -1112,8 +1114,9 @@ export function PrivacySettingsSection({
               </p>
               <p>
                 <strong className="font-medium text-foreground">Diagnostics.</strong>{" "}
-                Reports include setup details, response times, memory and CPU
-                use, and error and crash logs with sensitive details removed.
+                Reports include setup details, response times, UI freezes,
+                memory and CPU use, and error and crash logs with sensitive
+                details removed.
                 When you sign in, Cloudroom links reports to your account.
               </p>
               <p>
@@ -1127,6 +1130,9 @@ export function PrivacySettingsSection({
                 This switch doesn’t affect data sent for Cloud operations,
                 model billing, computer access, Compute CLI sign-in, shared
                 threads, or the sites and files you publish or upload.
+                Connectors store encrypted credentials on our servers and route
+                Local and Cloud tool calls through cloudroom.dev without logging
+                tool payloads.
                 Short replies that look like refusals, and files checked by
                 room-cli decide, go to AI models that keep nothing. On the
                 logged-in web dashboard, we record which pages, tabs, and
@@ -1220,6 +1226,7 @@ export function SettingsPluginsContent() {
 }
 
 export function SettingsView() {
+  useSlowRenderSpan("settings");
   const navigate = useNavigate();
   const themePreference = useThemePreference();
   const systemConfigQuery = useSystemConfig();
@@ -1348,6 +1355,8 @@ export function SettingsView() {
     );
   } else if (activeSection === "cloud-environment") {
     content = <CloudEnvironmentSettingsSection />;
+  } else if (activeSection === "connectors") {
+    content = <ConnectorsSettingsSection />;
   } else if (activeSection === "auto-delete") {
     content = <AutoDeleteSettingsSection />;
   } else if (activeSection === "thread-access") {

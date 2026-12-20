@@ -10,4 +10,4 @@ One page for everything you host and store on Cloudroom, at the top left of your
 
 Your agents do the publishing. Ask any of them to "publish this site" or "store this file", and it shows up here.
 
-Publishing sites needs a paid plan. Storing files needs a paid plan or $10 of bought credits.
+A site costs 1 credit a day, plus 1 per 20 visits, on every plan. Making it public needs a paid plan. Storing files needs a paid plan or $10 of bought credits.

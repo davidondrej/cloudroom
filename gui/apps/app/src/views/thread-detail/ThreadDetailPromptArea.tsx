@@ -36,6 +36,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { useIsMutating, useMutationState, useQueryClient } from "@tanstack/react-query";
+import { useConfirm } from "@cloudroom/shared-ui/confirm-dialog";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { CloudDiskNotice, CloudRestoreNotice, ContinueFromCopyButton } from "@/components/CloudUsageLimitNotice";
 import { VpsThreadNotice } from "@/components/VpsThreadNotice";
@@ -1488,15 +1489,27 @@ export function ThreadDetailPromptArea({
     ]);
   const handleHardQueue = useCallback(async () => {
     if (localAuthBlockedReason !== null) return;
+    if (isCloud && (!cloudModel || movingToLocal)) return;
+    if (isCloud && !(await checkUncensoredBeforeSubmit())) return;
     const submittedDraft = currentPromptDraft;
     const draftEdits = withDraftEdits(thread.id, currentPromptDraftInput);
-    const request = finalizeLocalFollowUpRequest(
-      buildCreateQueuedFollowUpRequest({
-        threadId: thread.id,
-        input: draftEdits.input,
-        execution: followUpExecutionSelection,
-      }),
-    );
+    // A Cloud thread runs the Cloud model and settings, as its normal send does, not this Mac's.
+    const request = isCloud && cloudModel
+      ? draftEdits.input.length === 0 ? null : {
+          id: thread.id,
+          input: draftEdits.input,
+          model: cloudModel,
+          reasoningLevel: cloudReasoning,
+          permissionMode: "full" as const,
+          serviceTier: cloudFastSupported && serviceTier ? serviceTier : "default" as const,
+        }
+      : finalizeLocalFollowUpRequest(
+          buildCreateQueuedFollowUpRequest({
+            threadId: thread.id,
+            input: draftEdits.input,
+            execution: followUpExecutionSelection,
+          }),
+        );
     if (!request) return;
     const cleared = promptDraft.clearIfCurrentMatches(submittedDraft);
     draftEdits.commit();
@@ -1513,12 +1526,19 @@ export function ThreadDetailPromptArea({
       });
     }
   }, [
+    checkUncensoredBeforeSubmit,
+    cloudFastSupported,
+    cloudModel,
+    cloudReasoning,
     createQueuedMessage,
     currentPromptDraft,
     currentPromptDraftInput,
     finalizeLocalFollowUpRequest,
     followUpExecutionSelection,
+    isCloud,
     localAuthBlockedReason,
+    movingToLocal,
+    serviceTier,
     promptDraft,
     dismissBottomAttachmentFailures,
     thread.id,
@@ -1742,6 +1762,7 @@ export function ThreadDetailPromptArea({
     thread.id,
     promptDraft.clearIfCurrentMatches,
   );
+  const { ask, popup: confirmPopup } = useConfirm();
   const runTeleportCommand = useCallback(
     (draft: PromptDraftState): boolean => {
       if (draft.text.trim() !== "/teleport" || draft.attachments.length > 0) return false;
@@ -1751,13 +1772,17 @@ export function ThreadDetailPromptArea({
       }
       const start = canTeleportLocal ? startTeleportLocal : canTeleport ? startTeleport : null;
       if (!start) return false;
+      const teleport = () => {
+        promptDraft.clearIfCurrentMatches(draft);
+        start();
+      };
       // Same warning as the menu's "(one way)": cancelling keeps the draft and sends nothing (#4395).
-      if (canTeleportLocal && toLocalOneWay && !window.confirm(`Move this thread to Local?\n\n${CURSOR_ONE_WAY}`)) return true;
-      promptDraft.clearIfCurrentMatches(draft);
-      start();
+      if (canTeleportLocal && toLocalOneWay)
+        void ask({ title: "Move this thread to Local?", description: CURSOR_ONE_WAY, confirmLabel: "Teleport", confirmVariant: "default" }).then((yes) => { if (yes) teleport(); });
+      else teleport();
       return true;
     },
-    [canTeleport, canTeleportLocal, isDirectorThread, promptDraft, startTeleport, startTeleportLocal, toLocalOneWay],
+    [ask, canTeleport, canTeleportLocal, isDirectorThread, promptDraft, startTeleport, startTeleportLocal, toLocalOneWay],
   );
   const handleBottomComposerSubmit = useCallback(() => {
     if (runCopyCommand(currentPromptDraft) || runTeleportCommand(currentPromptDraft)) return;
@@ -1824,9 +1849,7 @@ export function ThreadDetailPromptArea({
       mentionRanges: currentPromptDraft.mentions,
       onChangeMessage: handleBottomComposerMessageChange,
       onModifierSubmit: handleBottomComposerModifierSubmit,
-      ...(isCloud
-        ? {}
-        : { onHardQueueSubmit: handleBottomComposerHardQueueSubmit }),
+      onHardQueueSubmit: handleBottomComposerHardQueueSubmit,
       onSubmit: handleBottomComposerSubmit,
       compactPromptPlaceholder,
       promptPlaceholder,
@@ -2838,6 +2861,7 @@ export function ThreadDetailPromptArea({
         onGateChange={setUncensoredGate}
         onConfirmed={() => setUncensoredGate(null)}
       />
+      {confirmPopup}
     </PromptDraftContextsContext.Provider>
   );
 }

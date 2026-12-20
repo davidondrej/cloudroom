@@ -191,9 +191,9 @@ describe("AddPluginDialog", () => {
     const input = screen.getByLabelText("Plugin source") as HTMLInputElement;
 
     expect(input.placeholder).toBe("https://github.com/owner/room-plugin-name");
-    expect(screen.getByText(/GitHub repository URL/)).toBeTruthy();
+    expect(screen.getByText("GitHub, npm or a folder")).toBeTruthy();
     fireEvent.change(input, { target: { value: source } });
-    fireEvent.click(screen.getByRole("button", { name: /install plugin/i }));
+    fireEvent.click(installButton());
 
     await vi.waitFor(() => {
       const post = requests.find(
@@ -205,14 +205,13 @@ describe("AddPluginDialog", () => {
     });
   });
 
-  it("installs a direct local path in one step behind the full-trust warning", async () => {
+  it("installs a local path in one step, after saying it gets full access", async () => {
     const requests = stubFetch();
     renderDialog();
 
-    expect(screen.getByTestId("full-trust-warning")).toBeTruthy();
-    const install = screen.getByRole("button", {
-      name: /install plugin/i,
-    }) as HTMLButtonElement;
+    expect(screen.getByText("Not reviewed.")).toBeTruthy();
+    expect(screen.getByText("Full access to your computer.")).toBeTruthy();
+    const install = installButton();
     expect(install.disabled).toBe(true);
 
     fireEvent.change(screen.getByLabelText("Plugin source"), {
@@ -245,19 +244,15 @@ describe("AddPluginDialog", () => {
     fireEvent.change(screen.getByLabelText("Plugin source"), {
       target: { value: "./plugins/linear" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /install plugin/i }));
+    fireEvent.click(installButton());
 
-    await vi.waitFor(() => {
-      expect(
-        screen.getByRole("button", { name: /installing plugin/i }),
-      ).toBeTruthy();
-    });
-    expect(screen.getByRole("progressbar")).toBeTruthy();
-    expect(screen.queryByTestId("full-trust-warning")).toBeNull();
+    const running = await screen.findByRole("button", { name: "Installing…" });
+    expect((running as HTMLButtonElement).disabled).toBe(true);
+    expect(document.querySelector("[data-press=printing]")).not.toBeNull();
 
     release?.();
     await vi.waitFor(() => {
-      expect(screen.queryByRole("progressbar")).toBeNull();
+      expect(document.querySelector("[data-press=printing]")).toBeNull();
     });
   });
 
@@ -497,7 +492,7 @@ describe("AddPluginDialog", () => {
     fireEvent.change(screen.getByLabelText("Plugin source"), {
       target: { value: "npm:@bb-plugins/linear" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /install plugin/i }));
+    fireEvent.click(installButton());
 
     await vi.waitFor(() => {
       expect(

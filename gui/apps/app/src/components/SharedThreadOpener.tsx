@@ -1,4 +1,5 @@
 import { COMPUTER } from "@cloudroom/domain";
+import { useConfirm } from "@cloudroom/shared-ui/confirm-dialog";
 import { useEffect } from "react";
 import { useNavigate } from "react-router";
 import { appToast } from "@/components/ui/app-toast";
@@ -8,12 +9,18 @@ import { sdk } from "@/lib/sdk";
 
 export function SharedThreadOpener() {
   const navigate = useNavigate();
+  const { ask, popup } = useConfirm();
   useEffect(() => {
     const desktop = getRoomDesktopInfo();
     if (!desktop?.onOpenLink) return;
-    return desktop.onOpenLink((url) => {
+    return desktop.onOpenLink(async (url) => {
       if (!url.startsWith("cloudroom://share/")) return;
-      if (!window.confirm(`Continue a shared thread?\n\nSomeone else wrote it. An agent on this ${COMPUTER} will read their messages. Only continue links from people you trust.`)) return;
+      if (!(await ask({
+        title: "Continue a shared thread?",
+        description: `Someone else wrote it. An agent on this ${COMPUTER} will read their messages. Only continue links from people you trust.`,
+        confirmLabel: "Continue",
+        confirmVariant: "default",
+      }))) return;
       const toast = appToast.loading("Copying the shared thread…");
       void sdk.cloudroom.continueShare(url).then(
         (thread) => {
@@ -26,6 +33,6 @@ export function SharedThreadOpener() {
         },
       );
     });
-  }, [navigate]);
-  return null;
+  }, [ask, navigate]);
+  return popup;
 }

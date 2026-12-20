@@ -1,6 +1,19 @@
 import type { ExperimentalPluginBrowserPage } from "@cloudroom/plugin-sdk";
-import { PluginSlotMount } from "./PluginSlotMount";
 import { usePluginSlots } from "@/lib/plugin-slots";
+import { PluginSlotMount } from "./PluginSlotMount";
+import { createPluginRemountKey } from "./plugin-runtime-helpers";
+
+const NOOP_UNSUBSCRIBE = (): void => {};
+
+const UNSUPPORTED_BROWSER_BRIDGE: ExperimentalPluginBrowserPage = {
+  evaluate: () =>
+    Promise.reject(
+      new Error(
+        "experimental_page.evaluate is not supported in Cloudroom yet.",
+      ),
+    ),
+  onMessage: () => NOOP_UNSUBSCRIBE,
+};
 
 export function PluginBrowserToolbarActions({
   threadId,
@@ -14,42 +27,35 @@ export function PluginBrowserToolbarActions({
   isCompactViewport: boolean;
 }) {
   const { browserToolbarActions } = usePluginSlots();
-
   if (browserToolbarActions.length === 0) return null;
 
-  return browserToolbarActions.map((slot) => {
-    const Component = slot.component;
+  const instanceScope = `${threadId}/${tabId}`;
+
+  return browserToolbarActions.map((actionSlot) => {
+    const ToolbarWidget = actionSlot.component;
     return (
       <PluginSlotMount
-        key={`${slot.pluginId}/${slot.id}/${slot.generation}/${threadId}/${tabId}`}
-        pluginId={slot.pluginId}
+        key={createPluginRemountKey(actionSlot, { suffix: [threadId, tabId] })}
+        pluginId={actionSlot.pluginId}
         slotKind="browserToolbarAction"
-        slotId={slot.id}
-        instanceId={`${threadId}/${tabId}`}
+        slotId={actionSlot.id}
+        instanceId={instanceScope}
         crashFallback={null}
       >
         <span
           role="group"
-          aria-label={slot.title}
+          aria-label={actionSlot.title}
           className="flex shrink-0 items-center"
         >
-          <Component
+          <ToolbarWidget
             threadId={threadId}
             tabId={tabId}
             url={url}
             isCompactViewport={isCompactViewport}
-            experimental_page={UNSUPPORTED_BROWSER_PAGE}
+            experimental_page={UNSUPPORTED_BROWSER_BRIDGE}
           />
         </span>
       </PluginSlotMount>
     );
   });
 }
-
-const UNSUPPORTED_BROWSER_PAGE: ExperimentalPluginBrowserPage = {
-  evaluate: () =>
-    Promise.reject(
-      new Error("experimental_page.evaluate is not supported in Cloudroom yet."),
-    ),
-  onMessage: () => () => {},
-};

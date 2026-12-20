@@ -44,6 +44,9 @@ export const accountViewSchema = z.object({
   signedOut: z.boolean(),
   // A Local turn on it would fail at once: as `signedOut`, minus a rejected one-year token while its full login renews.
   localSignedOut: z.boolean(),
+  // Claude only, a warning that never stops a turn: an account saved before organizations whose token is a confirmed
+  // organization under another email (#748).
+  otherAccount: z.boolean().optional(),
   // Can switch Claude threads on remote paired machines via its saved one-year token.
   remoteReady: z.boolean().optional(),
 });

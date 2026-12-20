@@ -19,6 +19,7 @@ import { hasSupportedFrontmatterDelimiter, parseFrontmatter } from "../skills/in
 import { reportProviderCliInstallResult, runProviderCliInstall } from "../system/provider-installations.js";
 import { macClaudeSignedIn } from "./claude-token.js";
 import { CloudroomConnectionError, CloudroomError, type SessionRecord } from "./client.js";
+import type { KeySource } from "./protocol.js";
 import { macHarnessVersions } from "./harness-versions.js";
 import { cancelMcpSignIns, isRemoteMcp, mcpSignInKey, needsMcpSignIn, type McpSignIn, type RemoteMcpServer } from "./mcp-login.js";
 
@@ -101,7 +102,7 @@ export type SandboxProject = { id: string; repository: string | null; folder: st
 const RECHECK_MS = 60_000;
 /** A website 5xx usually means Cloud is down (status null, so callers answer 503). These routes keep it: the website
  *  answered, say a Snippets storage error, and only a dropped connection is a 503 (#3791). */
-const KEEPS_5XX = new Set(["gitlab", "snippets"]);
+const KEEPS_5XX = new Set(["gitlab", "snippets", "connectors"]);
 const MODE_RECHECK_MS = 5 * 60_000;
 const WARM_RECHECK_MS = 5 * 60_000;
 const CLOUD_LOGINS_RECHECK_MS = 15 * 60_000;
@@ -1419,12 +1420,12 @@ export class SandboxDirectory {
    *  sdk or plugin), and the agent thread whose `room-cli` call started it (`launcher`), which the website saves on
    *  the start's events. */
   private readonly firstWake = new Map<string, FirstWake>();
-  /** The sandbox whose API keys a new child or fork gets (ADR 0342), from its saved first message, so an app restart
-   *  never loses it. Sent with each wake; the website reads it only when it registers the thread. */
-  keySource: (thread: string) => string | undefined = () => undefined;
+  /** The API keys a new child or fork gets (ADR 0342), from its saved first message, so an app restart never loses them.
+   *  Sent with each wake; the website reads it only when it registers the thread. */
+  keySource: (thread: string) => KeySource = () => undefined;
   /** Whether the account has a VPS connected, from its last status check: VPS accounts' prompts explain VPS threads. */
   vpsConnected = false;
-  private readonly wakes = new Map<string, { exit: boolean; signal: AbortSignal; shared?: { controller: AbortController; users: number }; from: string | undefined; done: Promise<View> }>();
+  private readonly wakes = new Map<string, { exit: boolean; signal: AbortSignal; shared?: { controller: AbortController; users: number }; from: KeySource; done: Promise<View> }>();
   private readonly transferWaits = new Set<{ thread: string; sandbox: string; controller: AbortController }>();
   private readonly wakeStarts = new Map<string, number>();
   private readonly wakeHarnesses = new Map<string, Awaited<ReturnType<typeof macHarnessVersions>>>();
@@ -1644,6 +1645,12 @@ export class SandboxDirectory {
   /** Whether the website ranks this account in the bottom 30% by skills run per agent (docs/scopes/skill-suggestions.md). */
   async skillBottom(): Promise<boolean> {
     return z.object({ bottom: z.boolean() }).parse(await this.call({}, "skill-rank")).bottom;
+  }
+
+  /** Live voice (web/lib/live-voice.ts): pays for the talking so far and gets the next connection's token. Null means no live words. */
+  async voiceToken(use: { seconds: number; done: boolean; problem?: string }): Promise<{ token: string | null }> {
+    if (!(await this.account())) return { token: null };
+    return z.object({ token: z.string().nullable() }).parse(await this.call(use, "voice-token"));
   }
 
   /** Whether Jev judges a regex-flagged completed reply to be a safety/policy refusal (ADR 20261216-203801). */
@@ -1924,7 +1931,7 @@ export class SandboxDirectory {
     }
   }
 
-  private async connect(session: AbortSignal, thread: string, project: SandboxProject, wake: boolean, trigger: SandboxWakeTrigger | undefined, fresh: boolean, parent?: string, retry?: { from: string | undefined; claimRetried: boolean }): Promise<SandboxConnection | null> {
+  private async connect(session: AbortSignal, thread: string, project: SandboxProject, wake: boolean, trigger: SandboxWakeTrigger | undefined, fresh: boolean, parent?: string, retry?: { from: KeySource; claimRetried: boolean }): Promise<SandboxConnection | null> {
     const exit = trigger === "teleport_local";
     cancelled(session);
     const preloading = wake ? this.preloads.get(thread) : undefined;
@@ -1978,7 +1985,7 @@ export class SandboxDirectory {
         this.wakeHarnesses.set(thread, harnesses);
         const hints = this.firstWake.get(thread);
         fresh = hints !== undefined;
-        return this.call({ action: "wake", ...place, ...hints, ...(from ? { from } : {}), ...(parent ? { parent } : {}), harnesses, ...(trigger === "restore_retry" ? { trigger } : this.backoff.has(thread) && !exit ? { trigger: "retry" } : trigger ? { trigger } : {}) }, "sandboxes", undefined, undefined, exit ? wakeSignal : undefined);
+        return this.call({ action: "wake", ...place, ...hints, ...from, ...(parent ? { parent } : {}), harnesses, ...(trigger === "restore_retry" ? { trigger } : this.backoff.has(thread) && !exit ? { trigger: "retry" } : trigger ? { trigger } : {}) }, "sandboxes", undefined, undefined, exit ? wakeSignal : undefined);
       }).then(value => {
         cancelled(wakeSignal);
         return this.remember(viewSchema.parse(value));
@@ -2853,6 +2860,13 @@ export class SandboxDirectory {
   /** Organizations live on the website (docs/scopes/organizations.md); the Organization plugin's requests pass through. */
   async org(body: Record<string, unknown>): Promise<unknown> {
     return this.call(body, "org");
+  }
+
+  /** Connectors gateway & OAuth live on the website (docs/scopes/connectors.md). Tokens stay server-side. */
+  async connectors(body: Record<string, unknown>, timeoutMs = 30_000, signal?: AbortSignal): Promise<unknown> {
+    const bound = await this.bind();
+    const signals = [bound.signal, AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])];
+    return this.call(body, "connectors", { ...bound, signal: AbortSignal.any(signals) });
   }
 
   /** Published plugins live on the website (docs/scopes/plugins.md); `room-cli plugin publish` and `unpublish` pass through. */

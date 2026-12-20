@@ -75,7 +75,6 @@ export function LoopRunMarker({
       >
         <div className="mt-2 rounded-xl bg-surface-recessed px-4 py-3 text-sm">
           <MarkdownPreview content={run.body} />
-          {/* Not --border: the Default theme tints it lime. */}
           <div className="mt-3 border-t border-foreground/10 pt-2 text-xs text-muted-foreground/70">
             {run.cloud ? "Cloud" : "Local"} loop ·{" "}
             <span className="font-mono">{run.id}</span> · sent {time}

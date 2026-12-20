@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
 import { HARNESS_SWITCH_CONTINUE_TEXT } from "@cloudroom/domain";
-import type { PluginCliRegistration } from "@cloudroom/plugin-sdk";
+import { PLUGIN_CLI_OUTPUT_MAX_BYTES, type PluginCliRegistration } from "@cloudroom/plugin-sdk";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   claimAutomationScheduledRun,
@@ -3366,7 +3366,7 @@ it("loop list --json pages with --limit and --offset when it is too big for one 
   registerAutomationCli({ bb: { sdk, cli: { register: (r) => void (cli = r) } }, service });
   // Each prompt differs: the same wake asked for twice is kept once (#3497).
   for (let i = 0; i < 240; i++)
-    await cli!.run(["wake", "5m", `${"字".repeat(4500)}${i}`], {
+    await cli!.run(["wake", "5m", `${"字".repeat(PLUGIN_CLI_OUTPUT_MAX_BYTES / 233)}${i}`], {
       threadId: "thr_me",
     });
   const list = async (...extra: string[]) => {

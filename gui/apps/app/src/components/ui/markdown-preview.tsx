@@ -3,7 +3,9 @@ import {
   cloneElement,
   createContext,
   isValidElement,
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useContext,
   useEffect,
@@ -75,6 +77,7 @@ import {
   rewriteLocalhostLinkHref,
   useRewriteLocalhostLinksPreference,
 } from "@/lib/localhost-link-rewrite-preference";
+import { localPages } from "@/lib/loopback-hostname";
 import { resolveRouteHref } from "@/lib/route-paths";
 import { RouteAnchor } from "./app-route-anchor.js";
 import { CopyButton } from "./copy-button.js";
@@ -109,6 +112,7 @@ import {
 import { remarkLineBreaks } from "./markdown-line-breaks.js";
 import {
   MarkdownLocalFileContextMenuContext,
+  PublishPagesContext,
   type MarkdownLinkRouting,
   type MarkdownLocalFileContextMenuItem,
   type MarkdownLocalFileLinkRouting,
@@ -505,7 +509,32 @@ function renderLocalFileContextMenuItem(
   );
 }
 
-function MarkdownAnchor({
+const PublishSite = lazy(() =>
+  import("@/components/right-panel/tabs/PublishSite").then((m) => ({
+    default: m.PublishSite,
+  })),
+);
+
+function MarkdownAnchor({ children, ...props }: TagProps<"a">) {
+  const reply = useContext(PublishPagesContext);
+  const [url] = reply ? localPages(props.href) : [];
+  /** `to`: for the Publish pill, where an address gets as short as it can. */
+  const link = (to?: string) => (
+    <PlainAnchor {...props} href={to ?? props.href}>
+      {to && /^(?:https?:\/\/)?[^\s/]+:\d+\/?$/.test(flattenLinkLabel(children).text)
+        ? new URL(to).host.replace(/^p(\d+)-\w+\.localhost:\d+$/, "localhost:$1")
+        : children}
+    </PlainAnchor>
+  );
+  if (!reply || !url || !reply.pages.includes(url)) return link();
+  return (
+    <Suspense fallback={link()}>
+      <PublishSite {...reply} url={url} link={link} />
+    </Suspense>
+  );
+}
+
+function PlainAnchor({
   children,
   href,
   node: _node,
@@ -1229,7 +1258,7 @@ function MarkdownParagraph({
 const MarkdownBlockquote = ({ children }: TagProps<"blockquote">) => (
   <blockquote
     dir="auto"
-    className="my-2 border-s-2 border-surface-selected-border ps-3 text-muted-foreground"
+    className="my-2 border-s-2 border-foreground/20 ps-3 text-muted-foreground"
   >
     <DirectionBlockContext.Provider value={true}>
       {children}

@@ -57,18 +57,18 @@ describe("UpdatePluginDialog", () => {
       { wrapper },
     );
 
-    expect(screen.getByText("Update Linear to 1.7.0?")).toBeTruthy();
-    expect(screen.getByTestId("rollback-note").textContent).toContain(
-      "if 1.7.0 fails to start, Cloudroom restores 1.6.2",
-    );
+    expect(
+      screen.getByRole("heading", { name: "Update plugin Linear" }),
+    ).toBeTruthy();
+    expect(screen.getByText("If it fails, 1.6.2 comes back.")).toBeTruthy();
     expect(
       screen
-        .getByRole("button", { name: /details — source/i })
+        .getByRole("button", { name: "1.6.2 → 1.7.0. Details" })
         .getAttribute("aria-expanded"),
     ).toBe("false");
   });
 
-  it("renders the incompatible variant pre-expanded with Update disabled", () => {
+  it("says why an incompatible version can't be installed, and offers no update", () => {
     vi.stubGlobal("fetch", vi.fn());
     const { wrapper } = createQueryClientTestHarness();
     render(
@@ -84,19 +84,10 @@ describe("UpdatePluginDialog", () => {
     );
 
     expect(
-      screen.getByText("1.9.0 isn’t compatible with this Cloudroom"),
+      screen.getByText("1.9.0 doesn't run on this Cloudroom. You keep 1.6.2."),
     ).toBeTruthy();
     expect(screen.getByText("needs bb >= 0.15 — you have 0.14.1")).toBeTruthy();
-    expect(
-      screen.getByText(
-        "Keep using 1.6.2 and check again when a compatible plugin version is available.",
-      ),
-    ).toBeTruthy();
-    expect(screen.queryByText(/once this Cloudroom meets/i)).toBeNull();
-    expect(
-      (screen.getByRole("button", { name: "Update" }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(true);
+    expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
   });
 
   it("opens persisted failure details and retries an available update", async () => {
@@ -128,18 +119,16 @@ describe("UpdatePluginDialog", () => {
       { wrapper },
     );
 
-    expect(screen.getByRole("heading", { name: "Update failed" })).toBeTruthy();
-    expect(screen.getByText("Failed on Jul 22, 2026.")).toBeTruthy();
     expect(
-      screen.getByText(
-        "Cloudroom couldn’t activate 1.7.0. It restored 1.6.2 and its data.",
-      ),
+      screen.getByRole("heading", { name: "Update failed Linear" }),
+    ).toBeTruthy();
+    expect(screen.getByText("1.7.0 failed on Jul 22, 2026")).toBeTruthy();
+    expect(
+      screen.getByText("It couldn't start, so 1.6.2 and its data are back."),
     ).toBeTruthy();
     expect(screen.getByText("factory threw during activation")).toBeTruthy();
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Retry update to 1.8.0" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Try 1.8.0" }));
 
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     await vi.waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
@@ -163,11 +152,13 @@ describe("UpdatePluginDialog", () => {
       { wrapper },
     );
 
-    expect(screen.getByText(/Try again when a compatible update/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Retry update/ })).toBeNull();
+    expect(
+      screen.getByText("You can try again when a new version is out."),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Try/ })).toBeNull();
   });
 
-  it("renders a rolled-back outcome pointing at the canonical failure state", async () => {
+  it("shows a rolled-back update as failed, with the version that is back", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
@@ -192,12 +183,12 @@ describe("UpdatePluginDialog", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Update" }));
 
-    expect(await screen.findByText("Update failed")).toBeTruthy();
+    expect(
+      await screen.findByRole("heading", { name: "Update failed Linear" }),
+    ).toBeTruthy();
     expect(screen.getByText("factory threw during activation")).toBeTruthy();
     expect(
-      screen.getByText(
-        "The plugin is marked “Update failed” in the installed list until an update succeeds.",
-      ),
+      screen.getByText("It couldn't start, so 1.6.2 and its data are back."),
     ).toBeTruthy();
   });
 
@@ -258,7 +249,8 @@ describe("UpdatePluginDialog", () => {
           .disabled,
       ).toBe(false);
     });
-    expect(screen.getByText("Update Linear to 1.7.0?")).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Update failed" })).toBeNull();
+    expect(
+      screen.getByRole("heading", { name: "Update plugin Linear" }),
+    ).toBeTruthy();
   });
 });

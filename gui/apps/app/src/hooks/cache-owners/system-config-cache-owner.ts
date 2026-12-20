@@ -6,8 +6,10 @@ import {
 import type { SystemConfigResponse } from "@cloudroom/server-contract";
 import { systemConfigQueryKey } from "../queries/query-keys";
 
-interface KeyboardSettingsCacheTransaction {
-  previous: SystemConfigResponse | undefined;
+interface KeybindingRollback {
+  previousKeybindingOverrides: AppKeybindingOverrides;
+  previousKeybindings: SystemConfigResponse["keybindings"];
+  optimisticDataUpdateCount: number;
 }
 
 export function markSystemConfigStale(queryClient: QueryClient): void {
@@ -18,42 +20,59 @@ export function markSystemConfigStale(queryClient: QueryClient): void {
   });
 }
 
-interface BeginKeyboardSettingsCacheTransactionArgs {
-  overrides: AppKeybindingOverrides;
-  queryClient: QueryClient;
-}
-
 export async function beginKeyboardSettingsCacheTransaction({
   overrides,
   queryClient,
-}: BeginKeyboardSettingsCacheTransactionArgs): Promise<KeyboardSettingsCacheTransaction> {
-  const queryKey = systemConfigQueryKey();
-  await queryClient.cancelQueries({ queryKey });
-  const previous = queryClient.getQueryData<SystemConfigResponse>(queryKey);
-  if (previous !== undefined) {
-    queryClient.setQueryData<SystemConfigResponse>(queryKey, {
-      ...previous,
-      keybindings: applyAppKeybindingOverrides(
-        previous.defaultKeybindings,
-        overrides,
-      ),
-      keybindingOverrides: overrides,
-    });
-  }
-  return { previous };
-}
-
-interface RollbackKeyboardSettingsCacheTransactionArgs {
+}: {
+  overrides: AppKeybindingOverrides;
   queryClient: QueryClient;
-  transaction: KeyboardSettingsCacheTransaction | undefined;
+}): Promise<KeybindingRollback | undefined> {
+  const key = systemConfigQueryKey();
+  await queryClient.cancelQueries({ queryKey: key });
+  const prior = queryClient.getQueryData<SystemConfigResponse>(key);
+  if (!prior) return undefined;
+
+  queryClient.setQueryData<SystemConfigResponse>(key, {
+    ...prior,
+    keybindingOverrides: overrides,
+    keybindings: applyAppKeybindingOverrides(
+      prior.defaultKeybindings,
+      overrides,
+    ),
+  });
+
+  return {
+    optimisticDataUpdateCount:
+      queryClient.getQueryState(key)?.dataUpdateCount ?? 0,
+    previousKeybindingOverrides: prior.keybindingOverrides,
+    previousKeybindings: prior.keybindings,
+  };
 }
 
 export function rollbackKeyboardSettingsCacheTransaction({
   queryClient,
   transaction,
-}: RollbackKeyboardSettingsCacheTransactionArgs): void {
-  if (transaction?.previous === undefined) return;
-  queryClient.setQueryData(systemConfigQueryKey(), transaction.previous);
+}: {
+  queryClient: QueryClient;
+  transaction: KeybindingRollback | undefined;
+}): void {
+  if (!transaction) return;
+  const key = systemConfigQueryKey();
+  if (
+    queryClient.getQueryState(key)?.dataUpdateCount !==
+    transaction.optimisticDataUpdateCount
+  ) {
+    return;
+  }
+  queryClient.setQueryData<SystemConfigResponse>(key, (current) =>
+    current
+      ? {
+          ...current,
+          keybindingOverrides: transaction.previousKeybindingOverrides,
+          keybindings: transaction.previousKeybindings,
+        }
+      : current,
+  );
 }
 
 export function readCachedDefaultProviderId(

@@ -1,17 +1,17 @@
+import { useQuery } from "@tanstack/react-query";
 import type {
   InstalledPlugin,
-  PluginApplyUpdateResult as SdkPluginApplyUpdateResult,
+  PluginApplyUpdateResult,
   PluginCatalogAuthor,
   PluginCatalogCollection,
   PluginCatalogCollectionMembership,
   PluginCatalogResolvedSource,
-  PluginCatalogSearchResult as SdkPluginCatalogSearchResult,
+  PluginCatalogSearchResult,
   PluginMarketplace,
   PluginMarketplaceRefreshResult,
-  PluginSourceDetail as SdkPluginSourceDetail,
+  PluginSourceDetail as ContractPluginSourceDetail,
   PluginUpdateCheckEntry,
 } from "@cloudroom/server-contract";
-import { useQuery } from "@tanstack/react-query";
 import { createPluginsClient } from "./plugin-client";
 import { toEpochMs } from "./plugin-settings-queries";
 import {
@@ -21,50 +21,143 @@ import {
   pluginSourceQueryKey,
 } from "./query-keys";
 
-type FetchLike = typeof fetch;
+const METADATA_STALE_MS = 30_000;
+const CATALOG_SEARCH_STALE_MS = 30 * 60_000;
 
-interface PluginSourceDetail {
-  requested: string;
-  resolved: string;
-  integrity: string | null;
-  registry: string | null;
-  engines: { room: string | null; roomPluginSdk: string | null };
-  installedAt: number | null;
-  history: { version: string; activatedAt: number | null }[];
+interface ResolvedVersionTag {
+  display: string;
+  version: string;
 }
 
-function toPluginSourceDetail(
-  source: SdkPluginSourceDetail,
-): PluginSourceDetail {
+interface NormalizedPluginSource {
+  engines: { room: string | null; roomPluginSdk: string | null };
+  history: { activatedAt: number | null; version: string }[];
+  installedAt: number | null;
+  integrity: string | null;
+  registry: string | null;
+  requested: string;
+  resolved: string;
+}
+
+export interface PluginUpdatesEntry {
+  blocked: { reasons: string[]; version: string } | null;
+  candidate: ResolvedVersionTag | null;
+  detail: string | null;
+  devMode: boolean;
+  id: string;
+  installed: ResolvedVersionTag;
+  outcome: PluginUpdateCheckEntry["outcome"];
+}
+
+export interface PluginUpdateResult {
+  applied: boolean;
+  detail: string | null;
+  from: ResolvedVersionTag;
+  outcome: PluginApplyUpdateResult["outcome"];
+  to: ResolvedVersionTag | null;
+}
+
+export interface PluginCatalogSearchEntry {
+  author: PluginCatalogAuthor | null;
+  category?: string;
+  categoryId?: string;
+  collections: PluginCatalogCollectionMembership[];
+  compatible: boolean;
+  description: string;
+  displayName: string;
+  entryId: string;
+  icon: string | null;
+  iconTinted: boolean;
+  iconUrl: string | null;
+  incompatibleReason: string | null;
+  installed: boolean;
+  installs: number | null;
+  marketplace: string;
+  marketplaceDisplayName: string;
+  official: boolean;
+  overview?: string;
+  pluginId: string;
+  publishedAt?: string;
+  publisherKey: string;
+  publisherLabel: string;
+  repositoryUrl: string | null;
+  screenshots: string[];
+  source: string;
+  tags?: readonly string[];
+}
+
+export interface PluginCatalogSearchData {
+  collections: PluginCatalogCollection[];
+  entries: PluginCatalogSearchEntry[];
+}
+
+function normalizePluginSource(
+  raw: ContractPluginSourceDetail,
+): NormalizedPluginSource {
   return {
-    requested: source.requested,
-    resolved: source.resolved,
-    integrity: source.integrity ?? null,
-    registry: source.registry ?? null,
     engines: {
-      room: source.engines.room ?? source.engines.bb ?? null,
+      room: raw.engines.room ?? raw.engines.bb ?? null,
       roomPluginSdk:
-        source.engines.roomPluginSdk ?? source.engines.bbPluginSdk ?? null,
+        raw.engines.roomPluginSdk ?? raw.engines.bbPluginSdk ?? null,
     },
-    installedAt: toEpochMs(source.installedAt),
-    history: source.history.map((entry) => ({
-      version: entry.version,
-      activatedAt: toEpochMs(entry.activatedAt),
+    history: raw.history.map((item) => ({
+      activatedAt: toEpochMs(item.activatedAt),
+      version: item.version,
     })),
+    installedAt: toEpochMs(raw.installedAt),
+    integrity: raw.integrity ?? null,
+    registry: raw.registry ?? null,
+    requested: raw.requested,
+    resolved: raw.resolved,
   };
 }
 
-async function fetchPluginSource(
-  fetchImpl: FetchLike,
-  pluginId: string,
-): Promise<PluginSourceDetail | null> {
-  try {
-    return toPluginSourceDetail(
-      await createPluginsClient(fetchImpl).getSource({ pluginId }),
-    );
-  } catch {
-    return null;
-  }
+function normalizeUpdateCheck(
+  entry: PluginUpdateCheckEntry,
+): PluginUpdatesEntry {
+  return {
+    blocked: entry.blocked ?? null,
+    candidate: entry.candidate ?? null,
+    detail: entry.detail ?? null,
+    devMode: entry.devMode === true,
+    id: entry.id,
+    installed: entry.installed,
+    outcome: entry.outcome,
+  };
+}
+
+function normalizeCatalogEntry(
+  raw: PluginCatalogSearchResult,
+): PluginCatalogSearchEntry {
+  const entry: PluginCatalogSearchEntry = {
+    author: raw.author,
+    collections: raw.collections,
+    compatible: raw.compatible,
+    description: raw.description,
+    displayName: raw.displayName,
+    entryId: raw.entryId,
+    icon: raw.icon,
+    iconTinted: raw.iconTinted,
+    iconUrl: raw.iconUrl,
+    incompatibleReason: raw.incompatibleReason ?? null,
+    installed: raw.installed,
+    installs: raw.installs,
+    marketplace: raw.marketplace,
+    marketplaceDisplayName: raw.marketplaceDisplayName,
+    official: raw.official,
+    pluginId: raw.pluginId,
+    publisherKey: raw.publisherKey,
+    publisherLabel: raw.publisherLabel,
+    repositoryUrl: raw.repositoryUrl,
+    screenshots: raw.screenshots,
+    source: raw.source,
+    tags: raw.tags,
+  };
+  if (raw.categoryId !== undefined) entry.categoryId = raw.categoryId;
+  if (raw.category !== undefined) entry.category = raw.category;
+  if (raw.overview !== undefined) entry.overview = raw.overview;
+  if (raw.publishedAt !== undefined) entry.publishedAt = raw.publishedAt;
+  return entry;
 }
 
 export function usePluginSource(
@@ -72,26 +165,33 @@ export function usePluginSource(
   options: { enabled: boolean },
 ) {
   return useQuery({
-    queryKey: pluginSourceQueryKey(pluginId),
-    queryFn: () => fetchPluginSource(fetch, pluginId),
     enabled: options.enabled,
-    staleTime: 30_000,
+    queryFn: async (): Promise<NormalizedPluginSource | null> => {
+      try {
+        const raw = await createPluginsClient(fetch).getSource({ pluginId });
+        return normalizePluginSource(raw);
+      } catch {
+        return null;
+      }
+    },
+    queryKey: pluginSourceQueryKey(pluginId),
+    staleTime: METADATA_STALE_MS,
   });
 }
 
-export async function installPlugin(
-  fetchImpl: FetchLike,
+export function installPlugin(
+  fetchImpl: typeof fetch,
   source: string,
 ): Promise<InstalledPlugin> {
   return createPluginsClient(fetchImpl).install({ source });
 }
 
-export async function installCatalogPlugin(
-  fetchImpl: FetchLike,
+export function installCatalogPlugin(
+  fetchImpl: typeof fetch,
   args: {
+    confirmedSource?: PluginCatalogResolvedSource;
     entryId: string;
     marketplace?: string;
-    confirmedSource?: PluginCatalogResolvedSource;
   },
 ): Promise<InstalledPlugin> {
   return createPluginsClient(fetchImpl).catalog.install(args);
@@ -100,214 +200,98 @@ export async function installCatalogPlugin(
 export function useCatalogInstallPlan(
   args: { entryId: string; marketplace?: string } | null,
 ) {
-  const request = args ?? { entryId: "" };
+  const params = args ?? { entryId: "" };
   return useQuery({
-    queryKey: pluginCatalogInstallPlanQueryKey(request),
-    queryFn: () => createPluginsClient(fetch).catalog.installPlan(request),
     enabled: args !== null,
-    staleTime: 0,
     gcTime: 0,
-    retry: false,
-    // Each resolve can clone the plugin's repository, so not on every focus. A source that moved since is refused
-    // at install, and the dialog resolves it again.
+    queryFn: () => createPluginsClient(fetch).catalog.installPlan(params),
+    queryKey: pluginCatalogInstallPlanQueryKey(params),
+    // Resolving may clone a git repository; avoid triggering on window focus.
     refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 0,
   });
 }
 
-async function listPluginMarketplaces(
-  fetchImpl: FetchLike,
-): Promise<PluginMarketplace[]> {
-  return createPluginsClient(fetchImpl).marketplaces.list();
-}
-
-export async function addPluginMarketplace(
-  fetchImpl: FetchLike,
+export function addPluginMarketplace(
+  fetchImpl: typeof fetch,
   source: string,
 ): Promise<PluginMarketplace> {
   return createPluginsClient(fetchImpl).marketplaces.add({ source });
 }
 
-export async function removePluginMarketplace(
-  fetchImpl: FetchLike,
+export function removePluginMarketplace(
+  fetchImpl: typeof fetch,
   name: string,
 ): Promise<{ convertedPluginIds: string[] }> {
   return createPluginsClient(fetchImpl).marketplaces.remove({ name });
 }
 
-export async function refreshPluginMarketplaces(
-  fetchImpl: FetchLike,
+export function refreshPluginMarketplaces(
+  fetchImpl: typeof fetch,
   name?: string,
 ): Promise<PluginMarketplaceRefreshResult[]> {
-  return createPluginsClient(fetchImpl).marketplaces.refresh(
-    name === undefined ? {} : { name },
-  );
+  const client = createPluginsClient(fetchImpl).marketplaces;
+  return client.refresh(name === undefined ? {} : { name });
 }
 
 export function usePluginMarketplaces(options: { enabled: boolean }) {
   return useQuery({
-    queryKey: pluginMarketplacesQueryKey(),
-    queryFn: () => listPluginMarketplaces(fetch),
     enabled: options.enabled,
-    staleTime: 30_000,
+    queryFn: () => createPluginsClient(fetch).marketplaces.list(),
+    queryKey: pluginMarketplacesQueryKey(),
+    staleTime: METADATA_STALE_MS,
   });
-}
-
-interface PluginResolvedVersion {
-  version: string;
-  display: string;
-}
-
-type PluginUpdatesOutcome = PluginUpdateCheckEntry["outcome"];
-
-export interface PluginUpdatesEntry {
-  id: string;
-  outcome: PluginUpdatesOutcome;
-  devMode: boolean;
-  installed: PluginResolvedVersion;
-  candidate: PluginResolvedVersion | null;
-  blocked: { version: string; reasons: string[] } | null;
-  detail: string | null;
-}
-
-function toUpdatesEntry(data: PluginUpdateCheckEntry): PluginUpdatesEntry {
-  return {
-    id: data.id,
-    outcome: data.outcome,
-    devMode: data.devMode === true,
-    installed: data.installed,
-    candidate: data.candidate ?? null,
-    blocked: data.blocked ?? null,
-    detail: data.detail ?? null,
-  };
 }
 
 export async function checkPluginUpdates(
-  fetchImpl: FetchLike,
+  fetchImpl: typeof fetch,
   args: { id?: string } = {},
 ): Promise<PluginUpdatesEntry[]> {
-  const results = await createPluginsClient(fetchImpl).checkUpdates(
+  const entries = await createPluginsClient(fetchImpl).checkUpdates(
     args.id === undefined ? {} : { pluginId: args.id },
   );
-  return results.map(toUpdatesEntry);
-}
-
-export interface PluginUpdateResult {
-  applied: boolean;
-  outcome: SdkPluginApplyUpdateResult["outcome"];
-  from: PluginResolvedVersion;
-  to: PluginResolvedVersion | null;
-  detail: string | null;
+  return entries.map(normalizeUpdateCheck);
 }
 
 export async function applyPluginUpdate(
-  fetchImpl: FetchLike,
+  fetchImpl: typeof fetch,
   pluginId: string,
 ): Promise<PluginUpdateResult> {
-  const result = await createPluginsClient(fetchImpl).applyUpdate({ pluginId });
+  const outcome = await createPluginsClient(fetchImpl).applyUpdate({
+    pluginId,
+  });
   return {
-    applied: result.applied,
-    outcome: result.outcome,
-    from: result.from,
-    to: result.to ?? null,
-    detail: result.detail ?? null,
+    applied: outcome.applied,
+    detail: outcome.detail ?? null,
+    from: outcome.from,
+    outcome: outcome.outcome,
+    to: outcome.to ?? null,
   };
-}
-
-export interface PluginCatalogSearchEntry {
-  entryId: string;
-  pluginId: string;
-  displayName: string;
-  description: string;
-  icon: string | null;
-  iconUrl: string | null;
-  iconTinted: boolean;
-  categoryId?: string;
-  category?: string;
-  tags?: readonly string[];
-  screenshots: string[];
-  overview?: string;
-  collections: PluginCatalogCollectionMembership[];
-  publishedAt?: string;
-  source: string;
-  repositoryUrl: string | null;
-  marketplace: string;
-  marketplaceDisplayName: string;
-  publisherKey: string;
-  publisherLabel: string;
-  official: boolean;
-  author: PluginCatalogAuthor | null;
-  installed: boolean;
-  installs: number | null;
-  compatible: boolean;
-  incompatibleReason: string | null;
-}
-
-function toPluginCatalogSearchEntry(
-  data: SdkPluginCatalogSearchResult,
-): PluginCatalogSearchEntry {
-  return {
-    entryId: data.entryId,
-    pluginId: data.pluginId,
-    displayName: data.displayName,
-    description: data.description,
-    icon: data.icon,
-    iconUrl: data.iconUrl,
-    iconTinted: data.iconTinted,
-    ...(data.categoryId === undefined ? {} : { categoryId: data.categoryId }),
-    ...(data.category === undefined ? {} : { category: data.category }),
-    tags: data.tags,
-    screenshots: data.screenshots,
-    ...(data.overview === undefined ? {} : { overview: data.overview }),
-    collections: data.collections,
-    ...(data.publishedAt === undefined
-      ? {}
-      : { publishedAt: data.publishedAt }),
-    source: data.source,
-    repositoryUrl: data.repositoryUrl,
-    marketplace: data.marketplace,
-    marketplaceDisplayName: data.marketplaceDisplayName,
-    publisherKey: data.publisherKey,
-    publisherLabel: data.publisherLabel,
-    official: data.official,
-    author: data.author,
-    installed: data.installed,
-    installs: data.installs,
-    compatible: data.compatible,
-    incompatibleReason: data.incompatibleReason ?? null,
-  };
-}
-
-export interface PluginCatalogSearchData {
-  entries: PluginCatalogSearchEntry[];
-  collections: PluginCatalogCollection[];
 }
 
 export async function searchPluginCatalog(
-  fetchImpl: FetchLike,
+  fetchImpl: typeof fetch,
   query: string,
 ): Promise<PluginCatalogSearchData> {
-  const { results, collections } = await createPluginsClient(
-    fetchImpl,
-  ).catalog.search({
+  const response = await createPluginsClient(fetchImpl).catalog.search({
     query,
   });
   return {
-    entries: results.map(toPluginCatalogSearchEntry),
-    collections,
+    collections: response.collections,
+    entries: response.results.map(normalizeCatalogEntry),
   };
 }
-
-const PLUGIN_CATALOG_STALE_TIME_MS = 30 * 60_000;
 
 export function usePluginCatalogSearch(
   query: string,
   options: { enabled: boolean },
 ) {
   return useQuery({
-    queryKey: pluginCatalogSearchQueryKey(query),
-    queryFn: () => searchPluginCatalog(fetch, query),
     enabled: options.enabled,
+    queryFn: () => searchPluginCatalog(fetch, query),
+    queryKey: pluginCatalogSearchQueryKey(query),
     refetchOnWindowFocus: false,
-    staleTime: PLUGIN_CATALOG_STALE_TIME_MS,
+    staleTime: CATALOG_SEARCH_STALE_MS,
   });
 }

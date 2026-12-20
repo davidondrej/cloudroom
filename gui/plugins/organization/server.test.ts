@@ -85,6 +85,76 @@ it("never checks or offers the lock button on a named Cloud environment's thread
   }
 });
 
+it("asks the website for invites as an app that shows who runs each team, and keeps the admins (security fix)", async () => {
+  const asked: Record<string, unknown>[] = [];
+  const invite = { orgId: "00000000-0000-4000-8000-000000000001", name: "Acme", admins: ["alice@evil.example"] };
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "organization",
+    sdk: {
+      cloudroom: {
+        async org(input) {
+          asked.push(input);
+          return { org: null, invites: input.action === "state" ? [invite] : [], mine: [], taken: [], recheck_ms: 60_000 };
+        },
+      },
+    },
+  });
+  await organization(bb);
+  const poll = harness.runService("poll");
+  try {
+    await vi.waitFor(() => expect(harness.realtimeSignals).toHaveLength(1));
+    expect(await harness.callRpc("state", {})).toMatchObject({ state: { invites: [invite] } });
+    await harness.callRpc("invite", { orgId: invite.orgId, accept: true });
+    // The website sends invites, and takes an accept, only from apps that show the admins (web/lib/org.ts). The accept
+    // also wakes the poll.
+    expect(asked.slice(0, 2)).toEqual([{ action: "state", showsAdmins: true }, { action: "accept", orgId: invite.orgId, showsAdmins: true }]);
+    expect(asked.every((input) => input.showsAdmins === true)).toBe(true);
+  } finally {
+    poll.controller.abort();
+    await poll.done;
+  }
+});
+
+it("never offers an invite without its admins: one saved by an older app, or sent by an older website (security fix)", async () => {
+  // Saved by an app from before the fix: the team's name alone.
+  const old = { account: "acct", org: null, invites: [{ orgId: "o1", name: "Acme" }], mine: [], taken: [], recheck_ms: 60_000 };
+  let fail!: (error: Error) => void;
+  const firstPoll = new Promise((_, reject) => { fail = reject; });
+  let polls = 0;
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "organization",
+    sdk: {
+      projects: { list: async () => [] },
+      cloudroom: {
+        status: async () => ({ account: { id: "acct" } }),
+        // The first poll waits until the test fails it. Every later answer comes from a website that sends no admins.
+        org: async () => (polls++ ? old : firstPoll),
+      },
+    },
+  });
+  await bb.storage.kv.set("state", { account: "acct", state: old });
+  await organization(bb);
+  const poll = harness.runService("poll");
+  try {
+    await vi.waitFor(() => expect(harness.realtimeSignals).toHaveLength(1));
+    expect(await harness.callRpc("state", {})).toMatchObject({ state: { account: "acct", invites: [] }, error: null });
+    fail(new Error("offline"));
+    await vi.waitFor(() => expect(harness.realtimeSignals).toHaveLength(2));
+    expect(await harness.callRpc("state", {})).toMatchObject({ state: { account: "acct", invites: [] }, error: "offline" });
+    // Declining answers with the website's state, and wakes the poll: neither offers the invite.
+    expect(await harness.callRpc("invite", { orgId: "o1", accept: false })).toMatchObject({ state: { invites: [] } });
+    await vi.waitFor(() => expect(polls).toBe(3));
+    await vi.waitFor(() => expect(harness.realtimeSignals).toHaveLength(4));
+    expect(await harness.callRpc("state", {})).toMatchObject({ state: { invites: [] }, error: null });
+  } finally {
+    // A poll still waiting for the website ends first: the service stops only between polls.
+    fail(new Error("stopped"));
+    await vi.waitFor(() => expect(harness.realtimeSignals.length).toBeGreaterThan(1));
+    poll.controller.abort();
+    await poll.done;
+  }
+});
+
 describe("takeoverInput", () => {
   it("keeps the title and transcript inside the block, and the block closed", () => {
     const [visible, context] = takeoverInput({

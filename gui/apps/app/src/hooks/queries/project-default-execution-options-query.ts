@@ -1,26 +1,22 @@
 import { useQuery } from "@tanstack/react-query";
 import type { ProjectExecutionDefaults } from "@cloudroom/domain";
-import { sdk } from "@/lib/sdk";
 import { useProjectDetailRealtimeSubscription } from "@/hooks/useRealtimeSubscription";
+import { sdk } from "@/lib/sdk";
 import { requireProjectId, type QueryOptions } from "./query-helpers";
 import { projectDefaultExecutionOptionsQueryKey } from "./query-keys";
 
-interface UseProjectDefaultExecutionOptionsArgs {
-  projectId: string | undefined;
-}
+const DEFAULTS_STALE_MS = 10_000;
 
 export function useProjectDefaultExecutionOptions(
-  args: UseProjectDefaultExecutionOptionsArgs,
+  { projectId }: { projectId: string | undefined },
   options?: QueryOptions,
 ) {
-  const { projectId } = args;
-  const enabled = (options?.enabled ?? true) && Boolean(projectId);
-  useProjectDetailRealtimeSubscription(projectId, { enabled });
+  const isEnabled = (options?.enabled ?? true) && Boolean(projectId);
+  useProjectDetailRealtimeSubscription(projectId, { enabled: isEnabled });
 
   return useQuery<ProjectExecutionDefaults | null>({
-    queryKey: projectDefaultExecutionOptionsQueryKey({
-      projectId: projectId ?? "",
-    }),
+    enabled: isEnabled,
+    placeholderData: (prev) => (projectId ? prev : undefined),
     queryFn: ({ signal }) =>
       sdk.projects.defaultExecutionOptions({
         projectId: requireProjectId(
@@ -29,8 +25,9 @@ export function useProjectDefaultExecutionOptions(
         ),
         signal,
       }),
-    enabled,
-    staleTime: 10_000,
-    placeholderData: (previousData) => (projectId ? previousData : undefined),
+    queryKey: projectDefaultExecutionOptionsQueryKey({
+      projectId: projectId ?? "",
+    }),
+    staleTime: DEFAULTS_STALE_MS,
   });
 }

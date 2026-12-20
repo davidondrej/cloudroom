@@ -4,19 +4,19 @@ import { join, win32 } from "node:path";
 import { eq, max } from "drizzle-orm";
 import { cloudroomCommands, type DbQueryConnection } from "@cloudroom/db";
 import { serviceTierSchema, threadQueuedMessageSchema, type PromptInput, type Thread } from "@cloudroom/domain";
-import type { SendMessageRequest, SendMessageResponse } from "@cloudroom/server-contract";
+import type { SendMessageResponse } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import type { CloudroomClient } from "./client.js";
 import { appRequestId } from "./cloud-threads.js";
-import { cloudPromptLimit, commandReasoning, feature, harnessProfile, promptPayload } from "./protocol.js";
+import { cloudPromptLimit, commandReasoning, feature, harnessProfile, promptPayload, type CloudMessageRequest } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
 import { binding, command, commands, effectivePrompt, queuedPrompts, saveCommandState, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
 
 export interface QueueHooks {
   deliver: (threadId: string) => Promise<void>;
-  send: (thread: Thread, payload: SendMessageRequest, options?: { skipPluginMentionResolution?: boolean }) => Promise<SendMessageResponse>;
-  control: (threadId: string, action: "stop" | "resume", offline?: boolean) => Promise<void>;
+  send: (thread: Thread, payload: CloudMessageRequest, options?: { skipPluginMentionResolution?: boolean }) => Promise<SendMessageResponse>;
+  control: (threadId: string, action: "stop" | "resume", offline?: boolean, sendNow?: string) => Promise<void>;
 }
 
 /** Owns the durable Cloud command outbox, attachment uploads, and queued-message CRUD. */
@@ -79,7 +79,7 @@ export class CloudQueue {
     return uploaded;
   }
 
-  async queueMessage(thread: Thread, payload: SendMessageRequest) {
+  async queueMessage(thread: Thread, payload: CloudMessageRequest) {
     if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Messages are disabled until Teleport finishes.");
     const id = await this.rt.requestId(thread.id, payload.requestId);
     await this.hooks.send(thread, { ...payload, requestId: id });
@@ -93,7 +93,7 @@ export class CloudQueue {
   }
 
   private queuedMessage(saved: Binding, c: Command) {
-    const stored = effectivePrompt(this.rt.host.db, saved.threadId, c.id, true) as { text?: string; content?: PromptInput[]; revision?: number; service_tier?: string };
+    const stored = effectivePrompt(this.rt.host.db, saved.threadId, c.id, true) as { text?: string; content?: PromptInput[]; revision?: number; service_tier?: string; hard_queue?: boolean };
     const revision = stored.revision ?? 1;
     const capabilities = sandboxThread(saved.coreUrl) ? this.rt.sandboxCapabilities : this.rt.lastCapabilities;
     return threadQueuedMessageSchema.parse({
@@ -101,6 +101,7 @@ export class CloudQueue {
       content: Array.isArray(stored.content) ? stored.content : [{ type: "text", text: stored.text ?? "", mentions: [] }],
       model: saved.model, reasoningLevel: commandReasoning(c.input) ?? saved.reasoning, permissionMode: "full",
       serviceTier: serviceTierSchema.catch("default").parse(stored.service_tier),
+      ...(stored.hard_queue ? { hardQueue: true } : {}),
       sendAt: null, waitingOn: null, failureReason: null, payload: { kind: "inline" },
       editable: (c.state === "sending" || c.state === "accepted") && capabilities?.queue_edit === true,
       pausedByStop: this.stopHeld(saved), createdAt: c.createdAt, updatedAt: c.createdAt + revision - 1,
@@ -236,7 +237,7 @@ export class CloudQueue {
     if (queue[0]!.id !== queuedMessageId) throw new ApiError(409, "invalid_request", "This Cloud agent sends queued messages in order. Send or delete the earlier messages first.");
     // Over a plan limit this fails as a whole, never cancelling the message to send.
     if (active) await this.hooks.control(thread.id, "stop", false);
-    await this.hooks.control(thread.id, "resume");
+    await this.hooks.control(thread.id, "resume", true, queued.hardQueue ? queuedMessageId : undefined);
     return { ok: true, delivery: "queued", queuedMessage: { ...queued, pausedByStop: false } };
   }
 }

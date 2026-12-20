@@ -44,7 +44,7 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
   const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
   const service = cloudroom(harness.deps);
   const capture = vi.spyOn(harness.deps.telemetry, "capture");
-  const website: { action: string; thread?: string; project?: string; auth?: string; title?: string; project_name?: string; session?: string; harness?: string; model?: string; parent?: string | null }[] = [];
+  const website: { action: string; thread?: string; project?: string; auth?: string; title?: string; project_name?: string; session?: string; harness?: string; model?: string; parent?: string | null; allow_mac?: boolean }[] = [];
   const core: { path: string; auth?: string }[] = [];
   const prompts: string[] = [];
   let state: "new" | "awake" | "asleep" | "archived" = "new";
@@ -74,7 +74,7 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
   const websiteServer = createServer(async (req, res) => {
     const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
     const input = await body(req);
-    website.push({ action: input.action ?? input.name, thread: input.thread, project: input.project, auth: req.headers.authorization, title: input.title, project_name: input.project_name, session: input.session, harness: input.harness, model: input.model, parent: input.parent });
+    website.push({ action: input.action ?? input.name, thread: input.thread, project: input.project, auth: req.headers.authorization, title: input.title, project_name: input.project_name, session: input.session, harness: input.harness, model: input.model, parent: input.parent, allow_mac: input.allow_mac });
     if (req.url === "/api/desktop/logins") return json({ claude: false, codex: false, pi: false, github: false });
     if (input.action === "threads") return json({ error: "Invalid sandbox request." }, 400);
     if (input.action === "awake") return json({ sandboxes: state === "awake" ? [{ thread: sandboxThread, origin: coreUrl, token: "t".repeat(64) }] : [] });
@@ -98,7 +98,7 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
     expect(status).toMatchObject({ ready: true, account });
     expect(JSON.stringify(status)).not.toContain("a".repeat(64));
 
-    const created = await request("/threads", { executionTarget: "cloud", requestId: "sandbox-start", projectId: project.id, providerId: "codex", origin: "app", model: "test-model", reasoningLevel: "medium", environment: { type: "project-default" }, input: [{ type: "text", text: "Work in your own sandbox", mentions: [] }] });
+    const created = await request("/threads", { executionTarget: "cloud", requestId: "sandbox-start", projectId: project.id, providerId: "codex", origin: "app", cloudAllowMac: true, model: "test-model", reasoningLevel: "medium", environment: { type: "project-default" }, input: [{ type: "text", text: "Work in your own sandbox", mentions: [] }] });
     expect(created.status).toBe(201);
     const thread = (await created.json()) as { id: string; cloudDestination?: string };
     const saved = () => harness.deps.db.select().from(cloudroomThreads).get()!;
@@ -112,7 +112,7 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
     expect(website.filter(call => call.action === "label")).toMatchObject([{ thread: thread.id, title: "Work in your own sandbox", project_name: project.name, session: "cr_one", harness: "codex", model: "test-model", parent: null }]);
     expect((await harness.app.request(`/api/v1/threads/${thread.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: "Renamed" }) })).status).toBeLessThan(300);
     await waitFor(() => website.some(call => call.action === "label" && call.title === "Renamed"), "renamed label");
-    expect(website.find(call => call.action === "wake")?.project).toBe(project.id);
+    expect(website.find(call => call.action === "wake")).toMatchObject({ project: project.id, allow_mac: true });
     expect(website.every(call => call.auth === `Basic ${Buffer.from(`${account.id}:${"a".repeat(64)}`).toString("base64")}`)).toBe(true);
     expect(core.find(call => call.path === "/v1/sessions")?.auth).toBe(`Bearer ${"t".repeat(64)}`);
 

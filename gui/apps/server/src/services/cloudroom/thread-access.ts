@@ -47,9 +47,9 @@ export function accessRefusal(level: ThreadAccess, action: ThreadRequest["action
   if (!reach) return "Cloudroom couldn't confirm this sandbox's API keys and Mac access, so it didn't reach the other thread. Try again.";
   const keys = reach.keys !== null, mac = !reach.environment && !reach.allowMac;
   if (!keys && !mac) return null;
-  const why = keys ? `This sandbox has only the API keys picked for its Cloud loop${mac ? " and no Mac access" : ""}` : "Mac access is turned off for this sandbox's Cloud loop";
+  const why = keys ? `This sandbox has only the API keys picked for it${mac ? " and no Mac access" : ""}` : "Mac access is turned off for this sandbox";
   const fix = [keys && "give it all secrets in its Secrets row", mac && "turn on its Mac access in its loop settings"].filter(Boolean).join(" and ");
-  return `${why}, so it can't read, search or message the user's other threads. Do not retry. Its own subagents and \`room-cli thread tell --parent\` still work. If the loop needs other threads, the user can ${fix}. That applies from its next run.`;
+  return `${why}, so it can't read, search or message the user's other threads. Do not retry. Its own subagents and \`room-cli thread tell --parent\` still work. If a loop needs other threads, the user can ${fix}. That applies from its next run. A child thread keeps what it was started with.`;
 }
 
 /** Why a Cloud agent may not reach a thread outside its own Cloud environment past its parent (ADR 20261201-163000).

@@ -55,7 +55,6 @@ export function BackgroundCommandBubble({
       >
         {name}
       </span>
-      {/* Neutral gray, not --border: the Default theme tints --border lime (olive on dark). */}
       <span
         className={cn(
           "mx-1 min-w-6 flex-1",

@@ -84,8 +84,8 @@ export function startPublish(deps: AppDeps, threadId: string, asked: Publish): T
 async function publish(deps: AppDeps, threadId: string, port: number, asked: Publish) {
   const { slug, public: open } = asked;
   const start = (files: { path: string; size: number; contentType: string }[]) =>
-    hostingRequest<{ siteId: string; deployId: string; uploads: Upload[] }>(deps, { action: "deploy-init", slug, files });
-  // Takes the address first, so a taken name, a Free plan, or no credits says so before a build that can take minutes.
+    hostingRequest<{ siteId: string; deployId: string; uploads: Upload[] }>(deps, { action: "deploy-init", slug, files, public: open === true });
+  // Takes the address first, so a taken name, a public site on Free, or no credits says so before a build that can take minutes.
   // The website drops an address that never gets a site after a day.
   await start([{ path: "index.html", size: 0, contentType: "text/html" }]);
   const { root, folder, built, local } = await build(deps, threadId, port);
@@ -112,12 +112,32 @@ function pagePort(url: string, cloud: boolean): number {
   return Number(preview ?? (page.port || (page.protocol === "https:" ? 443 : 80)));
 }
 
-/** Finds the site where the thread's project lives, and builds it only in a Cloud thread's own sandbox. */
-async function build(deps: AppDeps, threadId: string, port: number): Promise<Built> {
+/** The first of a reply's localhost pages that can go online, now or after a build. False: none can. Null: that can't be
+ *  told, as in a sleeping sandbox, which stays asleep. Builds nothing. */
+export async function publishable(deps: AppDeps, threadId: string, urls: string[]): Promise<{ url: string; needsBuild: boolean } | false | null> {
+  const cloud = isCloudThread(requirePublicThread(deps.db, threadId));
+  let unknown = false;
+  for (const url of urls) {
+    try {
+      await build(deps, threadId, pagePort(url, cloud), true);
+      return { url, needsBuild: false };
+    } catch (error) {
+      const code = error instanceof ApiError ? error.body.code : null;
+      if (code === "site_needs_build") return { url, needsBuild: true };
+      if (code !== "site_needs_server" && code !== "site_other_folder") unknown = true;
+    }
+  }
+  return unknown ? null : false;
+}
+
+/** Finds the site where the thread's project lives, and builds it only in a Cloud thread's own sandbox. `look`: finds it, no more. */
+async function build(deps: AppDeps, threadId: string, port: number, look = false): Promise<Built> {
   const thread = requirePublicThread(deps.db, threadId);
   const script = async (input: { folders: string[]; build: boolean; answerFile?: string }) => `const INPUT = ${JSON.stringify({ port, ...input })};\n${await readFile(CLOUDROOM_PUBLISH_SITE_SCRIPT_PATH, "utf8")}`;
   let stdout: string;
-  if (isCloudThread(thread)) {
+  if (look && isCloudThread(thread)) {
+    stdout = (await cloudroom(deps).runInCheckout(threadId, "node --input-type=module -", Buffer.from(await script({ folders: ["."], build: false })))).toString();
+  } else if (isCloudThread(thread)) {
     const folder = savedWorkspacePath(binding(deps.db, threadId)?.lastWorkspace ?? null) ?? savedWorkspacePath(JSON.stringify(await cloudroom(deps).threadWorkspace(threadId)));
     if (!folder) throw otherFolder();
     const answerFile = `/tmp/cloudroom-publish-${randomUUID()}.json`;

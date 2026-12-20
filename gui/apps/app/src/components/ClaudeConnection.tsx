@@ -258,11 +258,16 @@ function useLocalClaudeInstall(
   const installingSince =
     jobKey !== null && runningJobKey === jobKey ? runningJob?.startedAt : undefined;
   const installFailure = jobKey ? failuresByJobKey.get(jobKey) : undefined;
+  const cliResponded =
+    state === "connected" ||
+    state === "missing" ||
+    state === "expired" ||
+    state === "waiting";
   const needsInstall =
     isLocal &&
     hostId !== null &&
-    (status?.installed === false ||
-      (state === "unavailable" && status?.installed !== true));
+    !cliResponded &&
+    status?.installed === false;
   return {
     hostId,
     needsInstall,

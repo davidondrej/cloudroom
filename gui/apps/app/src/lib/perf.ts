@@ -23,6 +23,16 @@ export type UiFreezeCause =
   | "composer"
   | "ws"
   | "panel"
+  | "plugin"
+  | "terminal"
+  | "diff"
+  | "settings"
+  | "compose"
+  | "query"
+  | "react"
+  | "timer"
+  | "input"
+  | "layout"
   | "other";
 
 interface PerfEntry {
@@ -332,7 +342,7 @@ const lastPathPart = (value: string) =>
 
 function overlappingSpans(startTime: number, endTime: number): SlowSpan[] {
   return slowSpans
-    .filter((s) => s.startedAt >= startTime - 5 && s.endedAt <= endTime + 5)
+    .filter((s) => s.endedAt >= startTime - 5 && s.startedAt <= endTime + 5)
     .sort((a, b) => b.ms - a.ms);
 }
 
@@ -343,10 +353,39 @@ function spansDuring(spans: readonly SlowSpan[]): string | null {
   return hits.length > 0 ? `spans: ${hits.join(", ")}` : null;
 }
 
+function causeFromScript(
+  script: Pick<FrameScript, "invoker" | "sourceURL">,
+): UiFreezeCause | null {
+  const url = script.sourceURL.toLowerCase();
+  if (url) {
+    if (url.includes("/plugins/") || /\/plugin[^/]*\.js/.test(url)) return "plugin";
+    if (/ghostty|xterm|terminal/.test(url)) return "terminal";
+    if (/pierre|diff|shiki|code-theme/.test(url)) return "diff";
+    if (/settings|toolsview|skillsview/.test(url)) return "settings";
+    if (/rootcompose/.test(url)) return "compose";
+    if (/sidebar/.test(url)) return "sidebar";
+    if (/splitthread|threaddetail|timeline|markdown/.test(url)) return "timeline";
+  }
+  const invoker = script.invoker.toLowerCase();
+  if (invoker.includes("websocket")) return "ws";
+  if (/fetch|xmlhttprequest|promise/.test(invoker)) return "query";
+  if (invoker.includes("messageport")) return "react";
+  if (/timer|timeout|interval|framerequestcallback/.test(invoker)) return "timer";
+  if (/click|key|input|pointer|wheel|scroll|paste|mouse|focus|blur|change|submit/.test(invoker)) {
+    return "input";
+  }
+  return null;
+}
+
 export function classifyFreezeCause(
   spans: readonly { name: string }[],
   openActive: boolean,
   wsMsgs: number,
+  context?: {
+    scripts?: readonly Pick<FrameScript, "duration" | "invoker" | "sourceURL">[];
+    layoutMs?: number;
+    scriptMs?: number;
+  },
 ): UiFreezeCause {
   if (openActive) return "thread_open";
   const top = spans[0]?.name;
@@ -366,9 +405,29 @@ export function classifyFreezeCause(
   ) {
     return "composer";
   }
+  if (top === "terminal") return "terminal";
+  if (top === "plugin" || top?.startsWith("ws:plugin:")) return "plugin";
+  if (top === "diff") return "diff";
+  if (top === "settings") return "settings";
+  if (top === "compose") return "compose";
   if (top?.startsWith("ws:")) return "ws";
   if (top === "right_panel") return "panel";
+  if (context?.scripts && context.scripts.length > 0) {
+    const heaviest = [...context.scripts]
+      .filter((s) => s.duration > 0)
+      .sort((a, b) => b.duration - a.duration);
+    for (const script of heaviest) {
+      const match = causeFromScript(script);
+      if (match !== null) return match;
+    }
+  }
   if (wsMsgs >= 30) return "ws";
+  if (
+    (context?.layoutMs ?? 0) >= UI_FREEZE_THRESHOLD_MS &&
+    (context?.layoutMs ?? 0) >= (context?.scriptMs ?? 0)
+  ) {
+    return "layout";
+  }
   return "other";
 }
 
@@ -451,6 +510,17 @@ function watchFreezes(): void {
   if (type === null) return;
   new PerformanceObserver((list) => {
     for (const entry of list.getEntries()) {
+      const scriptMs = scriptDurationMsOf(entry);
+      const layoutMs = layoutDurationMsOf(entry);
+      // Occluded or screen-locked windows stall rAF without blocking JS or layout; skip non-blocking compositor waits.
+      if (
+        scriptMs !== undefined &&
+        layoutMs !== undefined &&
+        entry.duration >= UI_FREEZE_THRESHOLD_MS &&
+        scriptMs + layoutMs < UI_FREEZE_THRESHOLD_MS
+      ) {
+        continue;
+      }
       healthJankMs += entry.duration;
       if (entry.duration < UI_FREEZE_THRESHOLD_MS) continue;
       healthFreezeCount += 1;
@@ -466,8 +536,6 @@ function watchFreezes(): void {
       const hidden =
         typeof document !== "undefined" &&
         document.visibilityState !== "visible";
-      const scriptMs = scriptDurationMsOf(entry);
-      const layoutMs = layoutDurationMsOf(entry);
       const forcedStyleMs = forcedStyleMsOf(entry);
       const openActive =
         activeThreadOpenStartedAt !== null &&
@@ -476,6 +544,11 @@ function watchFreezes(): void {
         overlapping,
         openActive,
         snapshot.wsMsgs ?? 0,
+        {
+          scripts: "scripts" in entry ? (entry as LongFrame).scripts : undefined,
+          layoutMs,
+          scriptMs,
+        },
       );
       recordPerf({
         metric: "ui_freeze",

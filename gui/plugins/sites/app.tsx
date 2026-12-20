@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { definePluginApp, experimental_copyToClipboard as copy, useRoomNavigate, useRpc } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@cloudroom/shared-ui/dialog";
+import { ConfirmDialog, ConfirmDialogContent } from "@cloudroom/shared-ui/confirm-dialog";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { ResourceListPanel, ResourceListState, ResourceOverflowMenu, ResourceRow } from "@cloudroom/shared-ui/resource-list";
 import { toast } from "sonner";
@@ -17,8 +17,8 @@ function size(bytes: number): string {
   return `${bytes.toLocaleString(undefined, { maximumFractionDigits: 1 })} ${["B", "KB", "MB", "GB", "TB"][unit]}`;
 }
 const STATUS: Record<Exclude<Site["status"], "active">, string> = {
-  grace: "Pauses soon: out of credits or no paid plan",
-  paused: "Paused: out of credits or no paid plan",
+  grace: "Pauses or turns private soon: it needs credits, and a paid plan to be public",
+  paused: "Paused: out of credits",
   killed: "Turned off by Cloudroom",
 };
 
@@ -125,18 +125,10 @@ function SitesPage() {
               } />
           )} />
       </div>
-      <Dialog open={asking !== null} onOpenChange={(open) => { if (!open) setAsking(null); }}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle className="break-all">{asking?.title}</DialogTitle>
-            <DialogDescription>{asking?.text}</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setAsking(null)}>Cancel</Button>
-            <Button type="button" variant="destructive" onClick={() => { if (asking) act("Deleted", asking.run); setAsking(null); }}>Delete</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ConfirmDialog open={asking !== null} onOpenChange={(open) => { if (!open) setAsking(null); }}>
+        {asking && <ConfirmDialogContent title={asking.title} description={asking.text} confirmLabel="Delete"
+          onConfirm={() => { act("Deleted", asking.run); setAsking(null); }} />}
+      </ConfirmDialog>
     </div>
   );
 }

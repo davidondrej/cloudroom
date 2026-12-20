@@ -118,6 +118,10 @@ export const createThreadRequestSchema = z
     cloudTarget: z.enum(["vps", "cloud"]).optional(),
     /** Cloud only: the picked Cloud environment, or "default" (ADR 20261201-163000). Omitted auto-matches by repo/org. */
     cloudEnvironmentId: z.string().regex(/^(default|cenv_[a-z0-9]{12,32})$/).nullable().optional(),
+    /** Cloud only: the only API keys and `.env` files it gets, like `KEY,.env` or `none` (ADR 20261219-172157). They also
+     *  keep it off this computer, unless `cloudAllowMac`. Omitted means what the thread that starts it has. */
+    cloudSecrets: z.string().max(13_000).optional(),
+    cloudAllowMac: z.literal(true).optional(),
     providerId: z.string().min(1).optional(),
     origin: threadCreateOriginSchema,
     originPluginId: z.string().min(1).optional(),

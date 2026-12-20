@@ -211,8 +211,15 @@ type InitialReadyProviderResolution =
   | { status: "unresolved" }
   | { status: "resolved"; target: "cloud" | "local"; providerId: string | null };
 
+const DEFINITELY_NOT_READY_STATUSES = new Set([
+  "not_installed",
+  "unauthenticated",
+  "expired",
+]);
+
 /** Fallback order when no provider is saved (ADR 20261219-112000):
- *  Claude (if ready) -> Codex (if ready) -> Cloudroom Agent (if visible/available) -> other ready non-uncensored. */
+ *  Claude (if ready) -> Codex (if ready) -> Cloudroom Agent (only when Claude is definitely not ready).
+ *  Unknown or missing Claude status never falls back to Cloudroom Agent. */
 export function selectPreferredReadyProvider({
   providers,
   visibleProvider,
@@ -229,10 +236,15 @@ export function selectPreferredReadyProvider({
   if (ready.some((provider) => provider.providerId === "claude-code")) {
     return "claude-code";
   }
+  const claude = providers.find((provider) => provider.providerId === "claude-code");
+  if (claude !== undefined && !DEFINITELY_NOT_READY_STATUSES.has(claude.status)) {
+    return undefined;
+  }
   if (ready.some((provider) => provider.providerId === "codex")) {
     return "codex";
   }
   if (
+    claude !== undefined &&
     visibleProvider("cloudroom-agent") !== "" &&
     providers.some((provider) => provider.providerId === "cloudroom-agent")
   ) {
@@ -465,13 +477,16 @@ export function useThreadCreationOptions(
     shouldResolveCloudReady && cloudSignedIn,
     true,
   );
+  const cloudClaudeState = cloudClaudeReadyQuery.data?.state;
+  const cloudClaudeDefinitelyNotReady =
+    cloudClaudeState === "missing" || cloudClaudeState === "expired";
   const cloudCodexReadyQuery = useQuery({
     queryKey: ["cloudroom-codex-auth", cloudAccountId],
     enabled:
       shouldResolveCloudReady &&
       cloudSignedIn &&
       cloudClaudeReadyQuery.isSuccess &&
-      cloudClaudeReadyQuery.data?.state !== "connected",
+      cloudClaudeDefinitelyNotReady,
     queryFn: ({ signal }) => sdk.cloudroom.codexAuth(signal),
     retry: false,
   });
@@ -488,10 +503,10 @@ export function useThreadCreationOptions(
     shouldResolveCloudReady &&
     cloudAccountForReady.isSuccess &&
     (!cloudSignedIn ||
-      cloudClaudeReadyQuery.data?.state === "connected" ||
-      (cloudClaudeReadyQuery.isSuccess && cloudCodexReadyQuery.isSuccess));
+      cloudClaudeState === "connected" ||
+      (cloudClaudeDefinitelyNotReady && cloudCodexReadyQuery.isSuccess));
   const cloudQueriedReadyProviderId = cloudReadySettled
-    ? cloudClaudeReadyQuery.data?.state === "connected" &&
+    ? cloudClaudeState === "connected" &&
       visibleProvider("claude-code") !== ""
       ? "claude-code"
       : cloudCodexReadyQuery.data?.state === "connected" &&
@@ -502,9 +517,12 @@ export function useThreadCreationOptions(
   const queriedReadyProviderId = cloudTarget
     ? cloudQueriedReadyProviderId
     : localQueriedReadyProviderId;
+  // Only latch once readiness returned a definite provider choice; never lock onto unknown/empty/disconnected probes.
   const readyQuerySucceeded = cloudTarget
-    ? cloudReadySettled
-    : shouldResolveLocalReady && providerStatesQuery.isSuccess;
+    ? cloudReadySettled && cloudQueriedReadyProviderId !== undefined
+    : shouldResolveLocalReady &&
+      providerStatesQuery.isSuccess &&
+      localQueriedReadyProviderId !== undefined;
   const readyProviderId = hasLatchedReadyProvider
     ? (initialReadyProvider.providerId ?? undefined)
     : queriedReadyProviderId;
@@ -599,20 +617,12 @@ export function useThreadCreationOptions(
     ) {
       return rawSelectedProviderId;
     }
-    if (
-      canResolveReadyProvider &&
-      !hiddenProviderIds.includes("cloudroom-agent") &&
-      !notOffered("cloudroom-agent") &&
-      providers.some((provider) => provider.id === "cloudroom-agent")
-    ) {
-      return "cloudroom-agent";
-    }
     return (
       providers.find((provider) => provider.id !== "uncensored")?.id ??
       providers[0]?.id ??
       ""
     );
-  }, [canResolveReadyProvider, hiddenProviderIds, providers, rawSelectedProviderId]);
+  }, [providers, rawSelectedProviderId]);
 
   // A self-hosted Core runs its configured Pi provider and model, so it comes first. The PC's Pi models stay listed:
   // copying logins (ADR 0130) can make them work there too. Without the PC's levels for it, the Core's Pi levels are
@@ -849,9 +859,8 @@ export function useThreadCreationOptions(
     usesLocalThreadSelections && threadResetKey !== resetKey;
   const effectiveInitialProviderSource: ExecutionInputFieldSource | undefined =
     canResolveReadyProvider &&
-    effectiveProviderId.length > 0 &&
-    ((readyProviderId !== undefined && effectiveProviderId === readyProviderId) ||
-      effectiveProviderId === "cloudroom-agent")
+    readyProviderId !== undefined &&
+    effectiveProviderId === readyProviderId
       ? "client-preference"
       : undefined;
   const executionInputSources = useMemo(

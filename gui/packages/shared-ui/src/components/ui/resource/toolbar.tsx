@@ -1,6 +1,7 @@
 import { Fragment, useState, type ReactNode } from "react";
 import { cn } from "../../../lib/utils";
 import { Button } from "../button";
+import { SOFT_CONTROL_CLASS } from "../chrome-style-tokens";
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
@@ -55,6 +56,7 @@ export function ResourceToolbar({
   leading,
   controls,
   action,
+  soft = false,
 }: {
   searchValue: string;
   searchPlaceholder: string;
@@ -64,6 +66,8 @@ export function ResourceToolbar({
   leading?: ReactNode;
   controls?: ReactNode;
   action?: ReactNode;
+  /** Soft gray blocks instead of outlined boxes. Style the controls and action to match (SOFT_CONTROL_CLASS). */
+  soft?: boolean;
 }) {
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -82,14 +86,29 @@ export function ResourceToolbar({
           onBlur={onSearchBlur}
           placeholder={searchPlaceholder}
           aria-label={searchLabel ?? searchPlaceholder}
-          className="h-8 pl-8"
+          className={cn(
+            "h-8 pl-8",
+            soft && [SOFT_CONTROL_CLASS, "hover:bg-foreground/13"],
+          )}
         />
       </div>
       {controls ? (
-        <div className="flex shrink-0 items-center gap-1.5">{controls}</div>
+        <div
+          className={cn(
+            "flex shrink-0 items-center",
+            soft ? "gap-2" : "gap-1.5",
+          )}
+        >
+          {controls}
+        </div>
       ) : null}
       {action ? (
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        <div
+          className={cn(
+            "ml-auto flex shrink-0 items-center",
+            soft ? "gap-2" : "gap-1.5",
+          )}
+        >
           {action}
         </div>
       ) : null}

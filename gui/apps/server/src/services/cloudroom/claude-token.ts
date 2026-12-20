@@ -23,14 +23,18 @@ const here = windows ? "this PC" : `this ${COMPUTER}`;
 const INSTALL = claudeInstallerCommand();
 let installing: Promise<string> | null = null;
 /** Installs Claude Code with Anthropic's official installer, which needs no terminal and puts it in ~/.local/bin. One install at a time. */
-function installClaude(): Promise<string> {
+function installClaude(deps: AppDeps): Promise<string> {
   const started = Date.now();
   installing ??= new Promise<string>((resolve, reject) => {
     execFile(INSTALL.command, INSTALL.args, { timeout: 10 * 60_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, _stdout, stderr) => {
       const binary = claudeBinary();
       const reason = stderr.trim().split("\n").at(-1) || (error?.killed ? "the download took longer than 10 minutes" : error?.message);
       reportCliInstall("claude", "claude_connect", binary ? "ok" : "failed", Date.now() - started, binary ? null : reason);
-      if (binary) return resolve(binary);
+      if (binary) {
+        const hostId = resolvePrimaryHostId(deps);
+        if (hostId) deps.hub.notifyHost(hostId, ["provider-cli-status-changed"]);
+        return resolve(binary);
+      }
       reject(failed(`Claude Code could not be installed${reason ? `: ${reason}` : ""}. Run \`${INSTALL.display}\` in ${windows ? "PowerShell" : "Terminal"}, then try again.`));
     });
   }).finally(() => { installing = null; });
@@ -302,7 +306,7 @@ export async function connectClaude(id: string, save: (token: string) => Promise
     installWait.seenAt = Date.now();
     return;
   }
-  const install = installClaude();
+  const install = installClaude(deps);
   if (desktopClaude()) {
     void install.catch((error: unknown) => deps.logger.warn({ error }, "Claude Code could not be installed in the background"));
     return startClaudeToken(id, save, deps);

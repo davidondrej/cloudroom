@@ -1,6 +1,8 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@cloudroom/shared-ui/button";
+import { SOFT_CONTROL_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   Tooltip,
   TooltipContent,
@@ -59,10 +61,13 @@ export function PluginSafeModeButton() {
         <TooltipTrigger asChild>
           <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             size="icon"
             data-testid="plugin-safe-mode-on"
-            className="size-8 shrink-0 rounded-md border border-input bg-background p-0 text-muted-foreground"
+            className={cn(
+              "size-8 shrink-0 p-0 text-muted-foreground hover:bg-foreground/17",
+              SOFT_CONTROL_CLASS,
+            )}
             aria-label={label}
             disabled={toggle.isPending}
             onClick={() => toggle.mutate(true)}

@@ -2578,6 +2578,15 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
           return () => {
             openSecondaryPanelDiffFile(action.path);
           };
+        case "open-file": {
+          const path = resolveAbsoluteFilePath({
+            path: action.path,
+            rootPath: action.cwd || timelineWorkspaceRootPath,
+          });
+          return path
+            ? () => void handleOpenTimelineLocalFileLink({ lineRange: null, path })
+            : null;
+        }
         case "open-plugin-side-chat":
           return () => {
             handleOpenTimelinePluginPanel({
@@ -2590,7 +2599,13 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
           return assertNever(action);
       }
     },
-    [openSecondaryPanelDiffFile, handleOpenTimelinePluginPanel, threadId],
+    [
+      handleOpenTimelineLocalFileLink,
+      handleOpenTimelinePluginPanel,
+      openSecondaryPanelDiffFile,
+      threadId,
+      timelineWorkspaceRootPath,
+    ],
   );
   const metadataStorage = useMemo(
     () =>

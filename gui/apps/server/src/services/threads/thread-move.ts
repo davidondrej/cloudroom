@@ -67,7 +67,7 @@ const AGENT_MOVE_REFUSED =
   `The agent asked to move this thread to another project. Cloudroom didn't move it because ${COMPUTER_TITLE} access isn't Full. Move it from the thread menu.`;
 // A move copies the new project's `.env` files from this computer, so only a sandbox with every key in Default may ask.
 const AGENT_MOVE_LIMITED = {
-  keys: "The agent asked to move this thread to another project. Cloudroom didn't move it because this sandbox has only the API keys picked for its Cloud loop. Move it from the thread menu.",
+  keys: "The agent asked to move this thread to another project. Cloudroom didn't move it because this sandbox has only the API keys picked for it. Move it from the thread menu.",
   environment:
     "The agent asked to move this thread to another project. Cloudroom didn't move it because this thread runs in a named Cloud environment, which keeps its API keys apart from this computer's `.env` files. Move it from the thread menu.",
   unchecked:

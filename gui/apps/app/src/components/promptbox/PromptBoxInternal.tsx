@@ -262,10 +262,14 @@ export function PromptBoxInternal({
   const canSubmit = hasInput && !isBlocked;
   const blurAfterSubmit = useRef(false);
   // A submit asked for mid-keystroke waits one render, so it sends the newest draft.
-  const [submitRequested, setSubmitRequested] = useState(false);
+  const [submitRequested, setSubmitRequested] = useState<"submit" | "hardQueue" | null>(null);
   const submitAfterRender = useCallback(() => {
     flushPromptDraftNotifies();
-    setSubmitRequested(true);
+    setSubmitRequested("submit");
+  }, []);
+  const hardQueueAfterRender = useCallback(() => {
+    flushPromptDraftNotifies();
+    setSubmitRequested("hardQueue");
   }, []);
   const submit = () => {
     const blur = blurAfterSubmit.current;
@@ -280,9 +284,13 @@ export function PromptBoxInternal({
   const latestSubmit = useLatest(submit);
   useEffect(() => {
     if (!submitRequested) return;
-    setSubmitRequested(false);
+    setSubmitRequested(null);
+    if (submitRequested === "hardQueue") {
+      if (canSubmit) onHardQueueSubmit?.();
+      return;
+    }
     latestSubmit.current();
-  }, [latestSubmit, submitRequested]);
+  }, [canSubmit, latestSubmit, onHardQueueSubmit, submitRequested]);
 
   const composerScopeKey = composerScopeIdentity(composerView.scope);
   const history = usePromptHistory(historyConfig, (draft) => {
@@ -361,7 +369,7 @@ export function PromptBoxInternal({
       const isInEditor =
         target instanceof Node && doc.ref.current?.view.dom.contains(target);
       if (!isInEditor) return false;
-      if (!typeahead.guardSubmit(submitAfterRender) && canSubmit) onHardQueueSubmit?.();
+      if (!typeahead.guardSubmit(hardQueueAfterRender) && canSubmit) onHardQueueSubmit?.();
       return true;
     },
     0,

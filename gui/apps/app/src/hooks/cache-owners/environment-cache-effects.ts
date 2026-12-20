@@ -1,8 +1,8 @@
-import {
-  getEnvironmentActionInvalidationQueryKeys,
-  getEnvironmentWorkspaceStateInvalidationQueryKeys,
-  removeEnvironmentDiffPatchQueries,
-} from "./query-cache";
+import type { QueryKey } from "@tanstack/react-query";
+import type {
+  EnvironmentArg,
+  OptionalEnvironmentArg,
+} from "../cache-effect-types";
 import {
   environmentDiffFilesQueryKeyPrefix,
   environmentFilePreviewQueryKeyPrefix,
@@ -11,11 +11,23 @@ import {
   environmentWorkStatusQueryKeyPrefix,
   systemExecutionOptionsEnvironmentQueryKeyPrefix,
 } from "../queries/query-keys";
-import type {
-  EnvironmentArg,
-  OptionalEnvironmentArg,
-} from "../cache-effect-types";
-import { invalidateQueryKeys } from "./cache-effect-utils";
+import { invalidateQueryKeys, removeQueryKeys } from "./cache-effect-utils";
+import {
+  getEnvironmentActionInvalidationQueryKeys,
+  getEnvironmentWorkspaceStateInvalidationQueryKeys,
+  removeEnvironmentDiffPatchQueries,
+} from "./query-cache";
+
+function invalidateAndDropDiffPatches(
+  args: EnvironmentArg,
+  buildKeys: (arg: { environmentId: string }) => QueryKey[],
+): void {
+  invalidateQueryKeys({
+    queryClient: args.queryClient,
+    queryKeys: buildKeys({ environmentId: args.environmentId }),
+  });
+  removeEnvironmentDiffPatchQueries(args);
+}
 
 export function removeEnvironmentScopedQueries({
   environmentId,
@@ -24,48 +36,29 @@ export function removeEnvironmentScopedQueries({
   if (!environmentId) {
     return;
   }
-
-  queryClient.removeQueries({
-    queryKey: environmentWorkStatusQueryKeyPrefix(environmentId),
-  });
-  queryClient.removeQueries({
-    queryKey: environmentDiffFilesQueryKeyPrefix(environmentId),
-  });
-  removeEnvironmentDiffPatchQueries({ environmentId, queryClient });
-  queryClient.removeQueries({
-    queryKey: environmentFilePreviewQueryKeyPrefix(environmentId),
-  });
-  queryClient.removeQueries({
-    queryKey: environmentPathsQueryKeyPrefix(environmentId),
-  });
-  queryClient.removeQueries({
-    queryKey: environmentMergeBaseBranchesQueryKeyPrefix(environmentId),
-  });
-  queryClient.removeQueries({
-    queryKey: systemExecutionOptionsEnvironmentQueryKeyPrefix(environmentId),
-  });
-}
-
-export function invalidateEnvironmentActionQueries({
-  environmentId,
-  queryClient,
-}: EnvironmentArg): void {
-  invalidateQueryKeys({
+  removeQueryKeys({
     queryClient,
-    queryKeys: getEnvironmentActionInvalidationQueryKeys({ environmentId }),
+    queryKeys: [
+      environmentWorkStatusQueryKeyPrefix(environmentId),
+      environmentDiffFilesQueryKeyPrefix(environmentId),
+      environmentFilePreviewQueryKeyPrefix(environmentId),
+      environmentPathsQueryKeyPrefix(environmentId),
+      environmentMergeBaseBranchesQueryKeyPrefix(environmentId),
+      systemExecutionOptionsEnvironmentQueryKeyPrefix(environmentId),
+    ],
   });
   removeEnvironmentDiffPatchQueries({ environmentId, queryClient });
 }
 
-export function invalidateEnvironmentWorkspaceStateQueries({
-  environmentId,
-  queryClient,
-}: EnvironmentArg): void {
-  invalidateQueryKeys({
-    queryClient,
-    queryKeys: getEnvironmentWorkspaceStateInvalidationQueryKeys({
-      environmentId,
-    }),
-  });
-  removeEnvironmentDiffPatchQueries({ environmentId, queryClient });
+export function invalidateEnvironmentActionQueries(args: EnvironmentArg): void {
+  invalidateAndDropDiffPatches(args, getEnvironmentActionInvalidationQueryKeys);
+}
+
+export function invalidateEnvironmentWorkspaceStateQueries(
+  args: EnvironmentArg,
+): void {
+  invalidateAndDropDiffPatches(
+    args,
+    getEnvironmentWorkspaceStateInvalidationQueryKeys,
+  );
 }

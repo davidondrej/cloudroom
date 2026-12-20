@@ -153,7 +153,9 @@ describe("MarketplacesSettingsSection", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Remove Acme Plugins" }),
     );
-    expect(screen.getByText(/keep running as direct installs/)).toBeTruthy();
+    expect(
+      screen.getByText(/Plugins you installed from it stay/),
+    ).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
     await vi.waitFor(() => {

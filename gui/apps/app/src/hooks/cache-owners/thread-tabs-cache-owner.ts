@@ -19,7 +19,7 @@ export function setCachedThreadTabs(
   queryClient.setQueryData(threadTabsQueryKey(threadId), response);
 }
 
-/** A save was refused, so the cached list is outdated: it goes, or it would close the tab the user just opened. */
+/** Resets cached tabs after a rejected save so stale cache cannot close newly opened tabs. */
 export function reloadCachedThreadTabs(
   queryClient: QueryClient,
   threadId: string,

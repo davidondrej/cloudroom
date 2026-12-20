@@ -573,7 +573,7 @@ describe("thread move", () => {
           ),
         ).toEqual([
           expect.stringContaining(
-            "only the API keys picked for its Cloud loop",
+            "only the API keys picked for it",
           ),
           expect.stringContaining("runs in a named Cloud environment"),
           expect.stringContaining("couldn't confirm this sandbox's API keys"),

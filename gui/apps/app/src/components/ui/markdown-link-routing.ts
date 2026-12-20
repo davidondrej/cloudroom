@@ -41,6 +41,9 @@ type MarkdownLocalFileContextMenuItemsProvider = (
 export const MarkdownLocalFileContextMenuContext =
   createContext<MarkdownLocalFileContextMenuItemsProvider | null>(null);
 
+/** The localhost pages of the newest reply that has any. The link of the first one we can host puts it online. */
+export const PublishPagesContext = createContext<{ threadId: string; pages: string[] } | null>(null);
+
 export interface MarkdownLocalFileLinkRouting {
   absoluteLinks: MarkdownAbsoluteLocalFileLinkRouting;
   onOpenLink: MarkdownPreviewLocalFileLinkHandler;

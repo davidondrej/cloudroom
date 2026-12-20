@@ -66,6 +66,7 @@ const CLOUD_DESTINATION = {
 } as const;
 
 interface SpawnFlags {
+  allowMac?: boolean;
   baseBranch?: string;
   environment?: string;
   environmentInputs?: string;
@@ -90,6 +91,7 @@ interface SpawnFlags {
   provider?: string;
   reasoningLevel?: string;
   requestId?: string;
+  secrets?: string;
   section?: string;
   sendAt?: string;
   serviceTier?: string;
@@ -568,6 +570,11 @@ export function registerSpawnCommand(
       "--machine-inputs <json>",
       "Persisted non-secret inputs for --new-machine or a composed --environment-provider; store credentials in plugin settings",
     )
+    .option(
+      "--secrets <names>",
+      "With --machine cloud: the only API keys it gets, like KEY,.env or none. It can't use this computer either, unless you add --allow-mac",
+    )
+    .option("--allow-mac", "With --secrets: it can still use this computer")
     .option("--parent-thread <id>", "Parent thread ID for worker thread links")
     .option("--parent-self", "Parent the new thread to ROOM_THREAD_ID")
     .option(
@@ -666,6 +673,11 @@ export function registerSpawnCommand(
         if (isCloud && !opts.provider?.trim()) {
           throw new Error(
             "Select a provider with --provider for Cloud, such as claude-code or codex.",
+          );
+        }
+        if (!isCloud && (opts.secrets !== undefined || opts.allowMac)) {
+          throw new Error(
+            "--secrets and --allow-mac need --machine cloud: a Local thread can read everything on its computer.",
           );
         }
         if (isCloud && !opts.model) {
@@ -868,6 +880,8 @@ export function registerSpawnCommand(
                   ...(opts.baseBranch?.trim()
                     ? { baseBranch: opts.baseBranch.trim() }
                     : {}),
+                  cloudSecrets: opts.secrets,
+                  cloudAllowMac: opts.allowMac || undefined,
                 }
               : {}),
             origin: "cli",

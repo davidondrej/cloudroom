@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useRoomNavigate, useRpc, useSdk } from "@cloudroom/plugin-sdk/app";
 import { toast } from "sonner";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { Button } from "@cloudroom/shared-ui/button";
+import { useConfirm } from "@cloudroom/shared-ui/confirm-dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -91,17 +92,11 @@ type Request =
   | ({ action: "update"; id: string; enabled?: boolean; priority?: number } & CloudAutomationChanges)
   | { action: "run" | "delete" | "hook"; id: string };
 
-/** Asks, then replaces a webhook loop's secret URL and copies the new one. The website keeps only its hash, so this
+/** Replaces a webhook loop's secret URL and copies the new one. The website keeps only its hash, so this
  *  is the only time it shows. */
 export async function replaceWebhookUrl(
   replace: () => Promise<string | undefined>,
 ): Promise<void> {
-  if (
-    !window.confirm(
-      "Make a new webhook URL? The old one stops working at once.",
-    )
-  )
-    return;
   try {
     const url = await replace();
     if (!url) throw new Error("No URL came back.");
@@ -173,10 +168,13 @@ export type CloudAutomationList = {
 export function useCloudAutomations(): CloudAutomationList & {
   actions: CloudAutomationActions;
   reload: () => Promise<void>;
+  /** Asks before a delete or a new webhook URL. */
+  popup: ReactNode;
 } {
   const rpc = useRpc<typeof automationRpcContract>();
   const sdk = useSdk();
   const navigate = useRoomNavigate();
+  const { ask, popup } = useConfirm();
   const [list, setList] = useState<CloudAutomationList>(() => ({
     rows: lastLoaded.rows ?? [],
     status: lastLoaded.rows === null ? "loading" : "loaded",
@@ -238,14 +236,28 @@ export function useCloudAutomations(): CloudAutomationList & {
             navigate.toThread,
           );
         }),
-      onNewUrl: (a) =>
-        void replaceWebhookUrl(
-          async () =>
-            ((await call({ action: "hook", id: a.id })) as { url?: string })
-              .url,
-        ),
-      onDelete: (a) => {
-        if (window.confirm(`Delete "${a.name}"?`))
+      onNewUrl: async (a) => {
+        if (
+          await ask({
+            title: "Make a new webhook URL?",
+            description: "The old one stops working at once.",
+            confirmLabel: "Make new URL",
+          })
+        )
+          void replaceWebhookUrl(
+            async () =>
+              ((await call({ action: "hook", id: a.id })) as { url?: string })
+                .url,
+          );
+      },
+      onDelete: async (a) => {
+        if (
+          await ask({
+            title: "Delete loop?",
+            description: `“${a.name}” will be permanently removed.`,
+            confirmLabel: "Delete",
+          })
+        )
           void act({ action: "delete", id: a.id }, "Deleted");
       },
       onEnabledChange: (a, enabled) =>
@@ -274,9 +286,9 @@ export function useCloudAutomations(): CloudAutomationList & {
         }
       },
     }),
-    [act, call, load, navigate, onUpgrade, sdk],
+    [act, ask, call, load, navigate, onUpgrade, sdk],
   );
-  return { ...list, actions, reload: load };
+  return { ...list, actions, reload: load, popup };
 }
 
 export type LimitSetting = { stop_at_limit: boolean };

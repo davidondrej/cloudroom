@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 213
+
+Computer Use with several steps at once (2026-12-20)
+
+### Changes
+
+- Computer Use can now click, type, and check in one go, so agents finish work in your apps in far fewer turns.
+- When a reply has a localhost link, a Publish button next to it puts the site online, and Free accounts can host private sites too.
+- Hard Queue works in Cloud threads: your message waits until the agent and all its subagents finish.
+- Click a file the agent read to open it in the side panel, and every popup has one new, simpler look.
+- Security fixes.
+
 ## 212
 
 Save files straight to cloud storage (2026-12-19)

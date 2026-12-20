@@ -562,25 +562,44 @@ describe("telemetry service", () => {
             {
               metric: "ui_freeze",
               ms: 1500,
-              hidden: true,
+              hidden: false,
               scriptMs: 300,
               layoutMs: 700,
               forcedStyleMs: 120,
               wsMsgs: 55,
               cause: "timeline",
             },
+            {
+              metric: "ui_freeze",
+              ms: 1500,
+              hidden: true,
+              scriptMs: 10,
+              layoutMs: 0,
+              cause: "other",
+            },
+            {
+              metric: "ui_freeze",
+              ms: 3000,
+              hidden: false,
+              scriptMs: 5,
+              layoutMs: 0,
+              cause: "other",
+            },
           ],
         }),
       });
       expect(freezeRes.status).toBe(204);
-      expect(healthSpy).toHaveBeenCalledWith({
+      expect(healthSpy).toHaveBeenCalledTimes(2);
+      expect(healthSpy).toHaveBeenNthCalledWith(1, {
         freezes_1s: 1,
-        freezes_1s_hidden: 1,
         freeze_script_ms: 300,
         freeze_layout_ms: 700,
         freeze_forced_style_ms: 120,
         max_freeze_ws_msgs: 55,
         freeze_cause_timeline: 1,
+      });
+      expect(healthSpy).toHaveBeenNthCalledWith(2, {
+        freezes_1s_hidden: 1,
       });
     });
   });

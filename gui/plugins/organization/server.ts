@@ -36,6 +36,9 @@ export default async function plugin(room: RoomPluginApi) {
     return repo && state?.org?.repos.includes(repo) ? repo : null;
   };
   const account = async () => (await room.sdk.cloudroom.status().catch(() => null))?.account?.id ?? null;
+  // An invite is offered only with its admins (contract.ts). One without them was saved by an app from before 2026-12-20,
+  // or comes from an older website: it waits for a poll that names them.
+  const named = (next: OrgState): OrgState => ({ ...next, invites: next.invites.filter((invite) => invite.admins.length > 0) });
 
   // Each project's GitHub repo. A project the plugin hasn't seen yet triggers a reload, once.
   let loadingProjects: Promise<void> | null = null;
@@ -50,7 +53,7 @@ export default async function plugin(room: RoomPluginApi) {
     const saved = await room.storage.kv.get<{ account?: string; state: unknown }>(SAVED).catch(() => undefined);
     const parsed = saved?.account && saved.account === await account() ? stateSchema.safeParse(saved.state) : null;
     if (!parsed?.success || state) return;
-    state = parsed.data;
+    state = named(parsed.data);
     await loadProjects();
     publish();
   }
@@ -58,7 +61,8 @@ export default async function plugin(room: RoomPluginApi) {
   async function refresh() {
     const at = changes;
     try {
-      const next = stateSchema.parse(await website({ action: "state" }));
+      // `showsAdmins`: this app shows who runs a team before anyone accepts, so the website sends it invites (contract.ts).
+      const next = named(stateSchema.parse(await website({ action: "state", showsAdmins: true })));
       if (at !== changes) return;
       state = next;
       error = null;
@@ -194,7 +198,7 @@ export default async function plugin(room: RoomPluginApi) {
       return result;
     },
     invite: async ({ orgId, accept }) => {
-      const next = stateSchema.parse(await website({ action: accept ? "accept" : "decline", orgId }));
+      const next = named(stateSchema.parse(await website({ action: accept ? "accept" : "decline", orgId, showsAdmins: true })));
       apply(next);
       wake?.();
       return { state: next, error };

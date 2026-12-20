@@ -73,9 +73,9 @@ import {
   type ThreadSectionRenameDialogTarget,
 } from "@/components/dialogs/ThreadSectionCreateDialog";
 import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "@/components/dialogs/ConfirmDeleteDialog";
+  ConfirmDialog,
+  ConfirmDialogContent,
+} from "@cloudroom/shared-ui/confirm-dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { LIST_HOVER_TRANSITION } from "@cloudroom/shared-ui/motion";
 import { Skeleton } from "@cloudroom/shared-ui/skeleton";
@@ -1821,21 +1821,20 @@ function ProjectListComponent({
     />
   );
   const sectionDeleteDialogContent = (
-    <ConfirmDeleteDialog
+    <ConfirmDialog
       open={sectionDeleteDialog.target !== null}
       onOpenChange={handleSectionDeleteDialogOpenChange}
     >
       {sectionDeleteDialog.target ? (
-        <ConfirmDeleteDialogContent
+        <ConfirmDialogContent
           title="Remove section?"
           description="Threads in this section will move back to Threads."
           confirmLabel="Remove section"
           pending={isDeleteThreadSectionPending}
           onConfirm={handleConfirmRemoveThreadSection}
-          onCancel={sectionDeleteDialog.onClose}
         />
       ) : null}
-    </ConfirmDeleteDialog>
+    </ConfirmDialog>
   );
 
   if (projectsState.status === "loading" || !uiPreferencesReady) {

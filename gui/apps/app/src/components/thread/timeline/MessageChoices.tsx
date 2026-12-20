@@ -132,7 +132,7 @@ export function ChoiceList({
               picked
                 ? "border-primary/50 bg-primary/10 text-foreground"
                 : interactive
-                  ? "cursor-pointer border-foreground/10 bg-surface-recessed text-foreground hover:border-primary/40 hover:bg-foreground/[0.04]"
+                  ? "cursor-pointer border-foreground/10 bg-surface-recessed text-foreground hover:border-foreground/40 hover:bg-foreground/[0.04]"
                   : "cursor-default border-foreground/10 bg-surface-recessed text-foreground",
               muted && "opacity-60",
             )}

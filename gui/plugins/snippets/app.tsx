@@ -718,7 +718,8 @@ function Snippets() {
       role="dialog"
       aria-label="Snippets"
       onKeyDown={(e) => {
-        if (e.key === "Escape") {
+        // The delete popup sits outside this panel: Escape there closes only the popup.
+        if (e.key === "Escape" && e.currentTarget.contains(e.target as Node)) {
           e.stopPropagation();
           close();
         }

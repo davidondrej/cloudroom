@@ -1,8 +1,8 @@
 import { useMemo } from "react";
 import type { DiffProps } from "@cloudroom/plugin-sdk";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { DiffHost } from "@/components/code/DiffHost";
 import { normalizeFilePatch } from "@/components/diff/patch-utils";
-import { cn } from "@cloudroom/shared-ui/lib/utils";
 
 export function PluginDiff({
   patch,
@@ -10,14 +10,15 @@ export function PluginDiff({
   view,
   overflow,
   showLineNumbers,
-  experimental_fullFileContents: fullFileContents,
+  experimental_fullFileContents,
   className,
 }: DiffProps) {
-  const normalized = useMemo(
+  const parsed = useMemo(
     () => normalizeFilePatch({ patch, path }),
     [patch, path],
   );
-  if (normalized === null) {
+
+  if (!parsed) {
     return (
       <pre
         className={cn(
@@ -29,11 +30,12 @@ export function PluginDiff({
       </pre>
     );
   }
+
   return (
     <DiffHost
-      file={normalized.file}
-      patchText={normalized.patch}
-      fullFileContents={fullFileContents ?? null}
+      file={parsed.file}
+      patchText={parsed.patch}
+      fullFileContents={experimental_fullFileContents ?? null}
       view={view}
       overflow={overflow}
       showLineNumbers={showLineNumbers}

@@ -1,17 +1,26 @@
+import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { NavLink } from "react-router";
+import type { JsonValue, PendingInteraction } from "@cloudroom/domain";
+import { Button } from "@cloudroom/shared-ui/button";
 import {
   PendingInteractionShell,
   type PendingInteractionSourceThread,
 } from "@/components/thread/pending-interactions/PendingInteractionShell";
-import { useCallback, useMemo, useState } from "react";
-import { NavLink } from "react-router";
-import { Button } from "@cloudroom/shared-ui/button";
-import type { JsonValue, PendingInteraction } from "@cloudroom/domain";
-import { ACCESS_UNLOCK_PLUGIN_ID, ACCESS_UNLOCK_RENDERER_ID, AccessUnlockCard } from "./AccessUnlockCard";
-import { PluginSlotMount } from "./PluginSlotMount";
-import { drawsOwnPluginInteractionCard, isChatCardPluginInteraction, resolvePendingInteraction } from "@/lib/plugin-slot-resolvers";
-import { usePluginSlots } from "@/lib/plugin-slots";
 import { useStopThread } from "@/hooks/mutations/thread-runtime-mutations";
+import {
+  drawsOwnPluginInteractionCard,
+  isChatCardPluginInteraction,
+  resolvePendingInteraction,
+} from "@/lib/plugin-slot-resolvers";
+import { usePluginSlots } from "@/lib/plugin-slots";
 import { sdk } from "@/lib/sdk";
+import {
+  ACCESS_UNLOCK_PLUGIN_ID,
+  ACCESS_UNLOCK_RENDERER_ID,
+  AccessUnlockCard,
+} from "./AccessUnlockCard";
+import { PluginSlotMount } from "./PluginSlotMount";
+import { formatPluginError } from "./plugin-runtime-helpers";
 
 export interface PluginPendingInteractionRequest {
   pluginId: string;
@@ -30,141 +39,124 @@ interface PluginPendingInteractionComposerProps {
   sourceThread?: PendingInteractionSourceThread;
 }
 
-export function PluginPendingInteractionComposer({
-  interaction,
-  request,
+function usePendingInteractionActions({
   dismissal,
-  sourceThread,
-}: PluginPendingInteractionComposerProps) {
-  const { pendingInteractions } = usePluginSlots();
+  interactionId,
+  threadId,
+}: {
+  dismissal: "cancel" | "stop-turn";
+  interactionId: string;
+  threadId: string;
+}) {
   const stopThread = useStopThread();
-  const [error, setError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const slot = useMemo(
-    () =>
-      resolvePendingInteraction(
-        pendingInteractions,
-        request.pluginId,
-        request.rendererId,
-      ),
-    [request.pluginId, request.rendererId, pendingInteractions],
-  );
-  const submit = useCallback(
-    async (value: JsonValue) => {
-      setSubmitting(true);
-      setError(null);
-      try {
-        await sdk.threads.interactions.respond({
-          interactionId: interaction.id,
-          threadId: interaction.threadId,
-          value,
-        });
-      } catch (cause) {
-        setError(cause instanceof Error ? cause.message : String(cause));
-        throw cause;
-      } finally {
-        setSubmitting(false);
-      }
-    },
-    [interaction.id, interaction.threadId],
-  );
+  const [busy, setBusy] = useState(false);
+  const [errorText, setErrorText] = useState<string | null>(null);
 
-  const cancel = useCallback(async () => {
-    setSubmitting(true);
-    setError(null);
+  const runTracked = useCallback(async (work: () => Promise<unknown>) => {
+    setBusy(true);
+    setErrorText(null);
     try {
-      if (dismissal === "stop-turn") {
-        await stopThread.mutateAsync(interaction.threadId);
-      } else {
-        await sdk.threads.interactions.cancel({
-          interactionId: interaction.id,
-          threadId: interaction.threadId,
-        });
-      }
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-      throw cause;
+      await work();
+    } catch (failure) {
+      setErrorText(formatPluginError(failure));
+      throw failure;
     } finally {
-      setSubmitting(false);
+      setBusy(false);
     }
-  }, [dismissal, interaction.id, interaction.threadId, stopThread]);
-  const dismissLabel = dismissal === "cancel" ? "Cancel" : "Stop turn";
+  }, []);
 
-  const isBuiltInUnlock =
-    request.pluginId === ACCESS_UNLOCK_PLUGIN_ID &&
-    request.rendererId === ACCESS_UNLOCK_RENDERER_ID;
-  const form = isBuiltInUnlock ? (
-    <fieldset disabled={submitting}>
-      <AccessUnlockCard payload={request.data} submit={submit} cancel={cancel} />
-    </fieldset>
-  ) : (
-    slot ? (
-      <PluginSlotMount
-        pluginId={slot.pluginId}
-        slotKind="pendingInteraction"
-        slotId={slot.id}
-        crashFallback={
-          <div className="space-y-3">
-            <p className="text-sm text-muted-foreground">
-              The plugin form crashed. {dismissLabel} to continue.
-            </p>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => void cancel()}
-              disabled={submitting}
-            >
-              {dismissLabel}
-            </Button>
-          </div>
-        }
-      >
-        <fieldset disabled={submitting}>
-          <slot.component
-            interaction={{
-              id: interaction.id,
-              threadId: interaction.threadId,
-              title: request.title,
-              payload: request.data,
-              createdAt: interaction.createdAt,
-              expiresAt: interaction.expiresAt ?? null,
-            }}
-            submit={submit}
-            cancel={cancel}
-          />
-        </fieldset>
-      </PluginSlotMount>
-    ) : (
-      <div className="space-y-3">
-        <p className="text-sm text-muted-foreground">
-          The plugin form is unavailable. {dismissLabel} to continue.
-        </p>
-        <Button
-          type="button"
-          variant="outline"
-          onClick={() => void cancel()}
-          disabled={submitting}
-        >
-          {dismissLabel}
-        </Button>
-      </div>
-    )
+  const submit = useCallback(
+    (value: JsonValue) =>
+      runTracked(() =>
+        sdk.threads.interactions.respond({
+          interactionId,
+          threadId,
+          value,
+        }),
+      ),
+    [interactionId, runTracked, threadId],
   );
 
-  // The plugin draws the whole card. It sits at the end of the chat (ThreadDetailView), so nothing grabs focus.
-  if (isChatCardPluginInteraction(request.pluginId, request.rendererId)) {
+  const cancel = useCallback(
+    () =>
+      runTracked(() =>
+        dismissal === "stop-turn"
+          ? stopThread.mutateAsync(threadId)
+          : sdk.threads.interactions.cancel({ interactionId, threadId }),
+      ),
+    [dismissal, interactionId, runTracked, stopThread, threadId],
+  );
+
+  return { busy, errorText, submit, cancel };
+}
+
+function UnavailableNotice({
+  text,
+  actionLabel,
+  busy,
+  onAction,
+}: {
+  text: string;
+  actionLabel: string;
+  busy: boolean;
+  onAction: () => void;
+}) {
+  return (
+    <div className="space-y-3">
+      <p className="text-sm text-muted-foreground">{text}</p>
+      <Button
+        type="button"
+        variant="outline"
+        disabled={busy}
+        onClick={onAction}
+      >
+        {actionLabel}
+      </Button>
+    </div>
+  );
+}
+
+function InteractionErrorText({ message }: { message: string | null }) {
+  return message ? (
+    <p className="mt-2 text-sm text-destructive">{message}</p>
+  ) : null;
+}
+
+function InteractionPresentationFrame({
+  mode,
+  interactionId,
+  pluginId,
+  title,
+  dismissal,
+  errorText,
+  sourceThread,
+  children,
+}: {
+  mode: "chat-card" | "own-card" | "shell";
+  interactionId: string;
+  pluginId: string;
+  title: string;
+  dismissal: "cancel" | "stop-turn";
+  errorText: string | null;
+  sourceThread?: PendingInteractionSourceThread;
+  children: ReactNode;
+}) {
+  if (mode === "chat-card") {
     return (
-      <section aria-label={request.title}>
-        {form}
-        {error ? <p className="mt-2 text-sm text-destructive">{error}</p> : null}
+      <section aria-label={title}>
+        {children}
+        <InteractionErrorText message={errorText} />
       </section>
     );
   }
 
-  // The plugin draws the whole card here too, but in place of the composer.
-  if (drawsOwnPluginInteractionCard(request.pluginId, request.rendererId)) {
+  if (mode === "own-card") {
     return (
-      <section aria-label={request.title} data-testid="plugin-interaction-own-card" className="mb-2">
+      <section
+        aria-label={title}
+        data-testid="plugin-interaction-own-card"
+        className="mb-2"
+      >
         {sourceThread ? (
           <NavLink
             to={sourceThread.href}
@@ -174,32 +166,141 @@ export function PluginPendingInteractionComposer({
             From {sourceThread.title}
           </NavLink>
         ) : null}
-        {form}
-        {error ? <p className="mt-2 text-sm text-destructive">{error}</p> : null}
+        {children}
+        <InteractionErrorText message={errorText} />
       </section>
     );
   }
 
+  const leadIn =
+    dismissal === "cancel" ? "Requested by " : "The agent asks through ";
+
   return (
     <PendingInteractionShell
-      key={interaction.id}
-      label={request.title}
+      key={interactionId}
+      label={title}
       initiallyExpanded
-      errorMessage={error}
+      errorMessage={errorText}
       sourceThread={sourceThread}
       testId="plugin-interaction-shell"
     >
       {() => (
         <>
           <p className="mb-4 text-xs text-muted-foreground">
-            {dismissal === "cancel"
-              ? "Requested by "
-              : "The agent asks through "}
-            <span className="capitalize">{request.pluginId}</span>
+            {leadIn}
+            <span className="capitalize">{pluginId}</span>
           </p>
-          {form}
+          {children}
         </>
       )}
     </PendingInteractionShell>
+  );
+}
+
+export function PluginPendingInteractionComposer({
+  interaction,
+  request,
+  dismissal,
+  sourceThread,
+}: PluginPendingInteractionComposerProps) {
+  const { pendingInteractions } = usePluginSlots();
+  const { busy, errorText, submit, cancel } = usePendingInteractionActions({
+    dismissal,
+    interactionId: interaction.id,
+    threadId: interaction.threadId,
+  });
+
+  const matchedRenderer = useMemo(
+    () =>
+      resolvePendingInteraction(
+        pendingInteractions,
+        request.pluginId,
+        request.rendererId,
+      ),
+    [pendingInteractions, request.pluginId, request.rendererId],
+  );
+
+  const dismissLabel = dismissal === "cancel" ? "Cancel" : "Stop turn";
+  const onDismissClick = () => {
+    void cancel();
+  };
+
+  const renderFallback = (kind: "crashed" | "unavailable") => (
+    <UnavailableNotice
+      text={
+        kind === "crashed"
+          ? `The plugin form crashed. ${dismissLabel} to continue.`
+          : `The plugin form is unavailable. ${dismissLabel} to continue.`
+      }
+      actionLabel={dismissLabel}
+      busy={busy}
+      onAction={onDismissClick}
+    />
+  );
+
+  let content: ReactNode;
+  if (
+    request.pluginId === ACCESS_UNLOCK_PLUGIN_ID &&
+    request.rendererId === ACCESS_UNLOCK_RENDERER_ID
+  ) {
+    content = (
+      <fieldset disabled={busy}>
+        <AccessUnlockCard
+          payload={request.data}
+          submit={submit}
+          cancel={cancel}
+        />
+      </fieldset>
+    );
+  } else if (matchedRenderer === null) {
+    content = renderFallback("unavailable");
+  } else {
+    const Renderer = matchedRenderer.component;
+    content = (
+      <PluginSlotMount
+        pluginId={matchedRenderer.pluginId}
+        slotKind="pendingInteraction"
+        slotId={matchedRenderer.id}
+        crashFallback={renderFallback("crashed")}
+      >
+        <fieldset disabled={busy}>
+          <Renderer
+            interaction={{
+              createdAt: interaction.createdAt,
+              expiresAt: interaction.expiresAt ?? null,
+              id: interaction.id,
+              payload: request.data,
+              threadId: interaction.threadId,
+              title: request.title,
+            }}
+            submit={submit}
+            cancel={cancel}
+          />
+        </fieldset>
+      </PluginSlotMount>
+    );
+  }
+
+  const frameMode = isChatCardPluginInteraction(
+    request.pluginId,
+    request.rendererId,
+  )
+    ? "chat-card"
+    : drawsOwnPluginInteractionCard(request.pluginId, request.rendererId)
+      ? "own-card"
+      : "shell";
+
+  return (
+    <InteractionPresentationFrame
+      mode={frameMode}
+      interactionId={interaction.id}
+      pluginId={request.pluginId}
+      title={request.title}
+      dismissal={dismissal}
+      errorText={errorText}
+      sourceThread={sourceThread}
+    >
+      {content}
+    </InteractionPresentationFrame>
   );
 }

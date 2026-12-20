@@ -1,7 +1,7 @@
 import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "./ConfirmDeleteDialog";
+  ConfirmDialog,
+  ConfirmDialogContent,
+} from "@cloudroom/shared-ui/confirm-dialog";
 
 export interface ProjectSourceDeleteDialogTarget {
   id: string;
@@ -22,7 +22,7 @@ export function ProjectSourceDeleteDialog({
   onDelete,
 }: ProjectSourceDeleteDialogProps) {
   return (
-    <ConfirmDeleteDialog open={target !== null} onOpenChange={onOpenChange}>
+    <ConfirmDialog open={target !== null} onOpenChange={onOpenChange}>
       {target ? (
         <ProjectSourceDeleteDialogContent
           target={target}
@@ -30,7 +30,7 @@ export function ProjectSourceDeleteDialog({
           onDelete={onDelete}
         />
       ) : null}
-    </ConfirmDeleteDialog>
+    </ConfirmDialog>
   );
 }
 
@@ -46,9 +46,9 @@ export function ProjectSourceDeleteDialogContent({
   onDelete,
 }: ProjectSourceDeleteDialogContentProps) {
   return (
-    <ConfirmDeleteDialogContent
-      title="Remove source?"
-      description={`Remove "${target.label}" from this project? This cannot be undone.`}
+    <ConfirmDialogContent
+      title={`Remove ${target.label}?`}
+      description="This project stops using it. You can't undo this."
       confirmLabel="Remove source"
       pending={pending}
       onConfirm={() => onDelete(target.id)}

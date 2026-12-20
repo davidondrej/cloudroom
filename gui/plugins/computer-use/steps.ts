@@ -1,0 +1,67 @@
+import { z } from "zod";
+
+type Args = Record<string, unknown>;
+
+/** `value` and every object inside it: a run_steps call, its steps, their arguments and checks, and its end read. */
+export const nested = (value: unknown): Args[] =>
+  value && typeof value === "object" ? [value as Args, ...Object.values(value).flatMap(nested)] : [];
+
+/**
+ * Cua lets each step, check and read of a run_steps call pick its own window, and matches apps by part of their name.
+ * That could reach an app we never checked, even Cloudroom, so everything stays on the call's own pid: whatever names
+ * a window gets that pid too, because Cua needs all of them to match. Returns why the call is refused, or null.
+ * Read against batch_tools.rs and batch_tools/locate.rs in Cua 0.76.7. Read them again on each driver update.
+ */
+export function holdToApp(call: Args): string | null {
+  for (const part of nested(call)) {
+    if ("window" in part || "window_id" in part) part.pid ??= call.pid;
+    const outside = part.app || part.target || part.scope === "desktop" || (part.pid ?? call.pid) !== call.pid;
+    if (outside || part.foreground_fallback)
+      return "run_steps works in one app: put its pid on the call itself, and leave out app, target, desktop scope, foreground_fallback and any other pid. Use another call for another app.";
+  }
+  return null;
+}
+
+const replySchema = z.object({
+  total: z.number(),
+  steps: z.array(
+    z.object({ index: z.number(), tool: z.string(), ok: z.boolean(), message: z.string().optional(), phase: z.string().optional() }),
+  ),
+  observation: z.object({ message: z.string().optional(), state: z.record(z.string(), z.unknown()).optional() }).optional(),
+  screenshot_file: z.string().optional(),
+  hint: z.string().optional(),
+});
+
+// By the phase a step stopped in. Any other phase comes before its action.
+const FAILED: Record<string, string> = {
+  action: "FAILED (it may still have acted)",
+  expect: "CHECK FAILED (the step itself ran)",
+};
+
+/**
+ * A run_steps reply as text: each step, then the window after the last one. From JSON, agents cut the window away and
+ * looked again. Core's steps_reply does the same for Cloud: Cua's own --text cuts the window when a step fails.
+ */
+export function stepsReply(stdout: string): string {
+  try {
+    const { total, steps, observation, screenshot_file, hint } = replySchema.parse(JSON.parse(stdout));
+    const window = observation?.state;
+    return `${[
+      ...steps.map(
+        ({ index, tool, ok, phase = "", message = "" }) =>
+          `${index + 1}. ${tool} ${ok ? "ok" : (FAILED[phase] ?? "DID NOT RUN")}: ${message}`,
+      ),
+      steps.length < total && `${total - steps.length} more not run`,
+      window
+        ? `window_id=${window.window_id} pid=${window.pid} title=${JSON.stringify(window.window_title)}. element_token for row [N] = ${window.snapshot_id}:N`
+        : `No window to read: ${observation?.message}`,
+      screenshot_file && `screenshot_file: ${screenshot_file}`,
+      hint && `hint: ${hint}`,
+      window?.tree_markdown ?? window?.tree_diff,
+    ]
+      .filter(Boolean)
+      .join("\n")}\n`;
+  } catch {
+    return stdout;
+  }
+}
