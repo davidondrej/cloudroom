@@ -80,6 +80,9 @@ export function acpProviderDeclaration(
     experimental_bridgeOptions: {
       ...(agent.dialect === undefined ? {} : { acpDialect: agent.dialect }),
       acpProviderId: agent.id,
+      // The bridge runs it with the CLI's full path when that folder is off PATH,
+      // like Grok's %USERPROFILE%\.grok\bin on Windows.
+      ...(offersSignIn(agent) ? { acpLoginCommand: agent.signInCommand } : {}),
       ...(agent.parameterizedModelPicker === true
         ? { parameterizedModelPicker: true }
         : {}),

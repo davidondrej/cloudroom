@@ -168,6 +168,7 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     name: "provider-pi",
     pluginId: "provider-pi",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   // On by default (David, 2026-12-15, ADR 20261215-211500, docs/scopes/cloudroom-agent.md).
   {

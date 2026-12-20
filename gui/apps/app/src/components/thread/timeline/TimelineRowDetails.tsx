@@ -25,6 +25,10 @@ import {
   type TimelineWorkRowFullOutput,
   type TimelineWorkRowFullOutputState,
 } from "./useTimelineWorkRowFullOutput.js";
+import {
+  getImageDimensions,
+  rememberImageDimensions,
+} from "@/lib/attachment-local-previews";
 import { buildThreadHostFileContentUrl } from "@/lib/file-content-urls";
 import type { ThreadTimelineImageViewSrcResolver } from "./types.js";
 
@@ -104,6 +108,8 @@ function ImageWorkRowBody({ resolveImageViewSrc, row }: ImageWorkRowBodyProps) {
     );
   }
 
+  const cachedDims = getImageDimensions(imageSrc);
+
   return (
     <>
       <button
@@ -115,9 +121,18 @@ function ImageWorkRowBody({ resolveImageViewSrc, row }: ImageWorkRowBodyProps) {
         <img
           src={imageSrc}
           alt=""
+          width={cachedDims?.width}
+          height={cachedDims?.height}
           className="block h-auto w-full object-contain"
-          loading="lazy"
+          style={cachedDims ? undefined : { aspectRatio: "auto 4 / 3" }}
+          loading={cachedDims ? undefined : "lazy"}
           decoding="async"
+          onLoad={(event) => {
+            const { naturalWidth, naturalHeight } = event.currentTarget;
+            if (naturalWidth > 0 && naturalHeight > 0) {
+              rememberImageDimensions(imageSrc, naturalWidth, naturalHeight);
+            }
+          }}
           onError={() => setLoadError(true)}
         />
       </button>

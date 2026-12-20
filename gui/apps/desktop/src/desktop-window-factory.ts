@@ -5,17 +5,17 @@ import {
   PRIMARY_WINDOW_STATE_KEY,
   type DisplayWorkArea,
   type PersistedWindowState,
+  type PersistedWindowStateEntry,
   type WindowBounds,
   type WindowStateKey,
 } from "./types.js";
 import {
   getDisplayWorkAreas,
-  persistBrowserWindowStates,
   readPersistedWindowStateEntries,
-  removePersistedWindowState,
   restoreBrowserWindowState,
   restoreWindowState,
-  type PersistBrowserWindowStateSnapshot,
+  snapshotBrowserWindowState,
+  writePersistedWindowStateEntries,
   type StatefulBrowserWindow,
 } from "./window-state.js";
 import type { DesktopContextMenuWebContents } from "./desktop-context-menu.js";
@@ -27,6 +27,7 @@ const MACOS_TRAFFIC_LIGHT_POSITION = {
   x: MACOS_TRAFFIC_LIGHT_DIAGONAL_INSET,
   y: MACOS_TRAFFIC_LIGHT_DIAGONAL_INSET,
 };
+const WINDOW_STATE_PERSIST_DEBOUNCE_MS = 400;
 
 interface DesktopWindowOpenDetails {
   url: string;
@@ -59,7 +60,15 @@ export interface DesktopBrowserWindow extends StatefulBrowserWindow {
   loadURL(url: string): Promise<void>;
   maximize(): void;
   on(
-    eventName: "close" | "closed" | "enter-full-screen" | "leave-full-screen",
+    eventName:
+      | "close"
+      | "closed"
+      | "enter-full-screen"
+      | "leave-full-screen"
+      | "maximize"
+      | "move"
+      | "resize"
+      | "unmaximize",
     listener: () => void,
   ): void;
   once(eventName: "ready-to-show", listener: () => void): void;
@@ -249,11 +258,81 @@ export function createDesktopWindowFactory(
   const pendingRoutes = new Map<WindowStateKey, string>();
   let restoringSavedWindows = false;
   let stateWriteChain: Promise<void> = Promise.resolve();
+  let writeGeneration = 0;
+  let persistTimer: ReturnType<typeof setTimeout> | null = null;
 
   function enqueueStateWrite(task: () => Promise<void>): Promise<void> {
     const next = stateWriteChain.catch(() => undefined).then(task);
     stateWriteChain = next.catch(() => undefined);
     return next;
+  }
+
+  function clearPersistTimer(): void {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+  }
+
+  function snapshotWindow(
+    stateKey: WindowStateKey,
+    browserWindow: DesktopBrowserWindow,
+    persistedKey: WindowStateKey = stateKey,
+  ): PersistedWindowStateEntry | null {
+    if (browserWindow.isDestroyed()) {
+      return null;
+    }
+    const route =
+      routeFromUrl(browserWindow.webContents.getURL()) ??
+      pendingRoutes.get(stateKey) ??
+      null;
+    return snapshotBrowserWindowState({
+      browserWindow,
+      route,
+      stateKey: persistedKey,
+    });
+  }
+
+  function snapshotActiveWindows(): PersistedWindowStateEntry[] {
+    const entries: PersistedWindowStateEntry[] = [];
+    for (const [stateKey, browserWindow] of activeWindows.entries()) {
+      const entry = snapshotWindow(stateKey, browserWindow);
+      if (entry !== null) {
+        entries.push(entry);
+      }
+    }
+    return entries;
+  }
+
+  function persistEntries(entries: PersistedWindowStateEntry[]): Promise<void> {
+    if (entries.length === 0) {
+      return stateWriteChain;
+    }
+    const generation = ++writeGeneration;
+    return enqueueStateWrite(async () => {
+      if (generation !== writeGeneration) {
+        return;
+      }
+      await writePersistedWindowStateEntries({
+        entries,
+        userDataPath: args.userDataPath,
+      });
+    });
+  }
+
+  function schedulePersist(): void {
+    if (restoringSavedWindows || args.isQuitting() || activeWindows.size === 0) {
+      return;
+    }
+    clearPersistTimer();
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      if (restoringSavedWindows || args.isQuitting() || activeWindows.size === 0) {
+        return;
+      }
+      void persistEntries(snapshotActiveWindows()).catch(() => undefined);
+    }, WINDOW_STATE_PERSIST_DEBOUNCE_MS);
+    persistTimer.unref?.();
   }
 
   // The first app page load after a restart reopens the saved route.
@@ -278,17 +357,20 @@ export function createDesktopWindowFactory(
     pendingStateKeys.add(stateKey);
 
     try {
-      const restoredState =
-        createArgs.persistedState !== undefined
-          ? restoreWindowState({
-              displayWorkAreas: args.displayWorkAreas ?? getDisplayWorkAreas(),
-              persistedState: createArgs.persistedState,
-            })
-          : await restoreBrowserWindowState({
-              displayWorkAreas: args.displayWorkAreas,
-              stateKey,
-              userDataPath: args.userDataPath,
-            });
+      let restoredState: PersistedWindowState;
+      if (createArgs.persistedState !== undefined) {
+        restoredState = restoreWindowState({
+          displayWorkAreas: args.displayWorkAreas ?? getDisplayWorkAreas(),
+          persistedState: createArgs.persistedState,
+        });
+      } else {
+        await stateWriteChain;
+        restoredState = await restoreBrowserWindowState({
+          displayWorkAreas: args.displayWorkAreas,
+          stateKey,
+          userDataPath: args.userDataPath,
+        });
+      }
       const browserWindow = args.browserWindowCreator.create(
         createWindowOptions({
           bounds: restoredState.bounds,
@@ -317,18 +399,49 @@ export function createDesktopWindowFactory(
           browserWindow.show();
         }
       });
+      const scheduleIfNormal = () => {
+        if (!browserWindow.isMinimized()) {
+          schedulePersist();
+        }
+      };
+      browserWindow.on("move", scheduleIfNormal);
+      browserWindow.on("resize", scheduleIfNormal);
+      browserWindow.on("maximize", schedulePersist);
+      browserWindow.on("unmaximize", schedulePersist);
+      browserWindow.on("enter-full-screen", schedulePersist);
+      browserWindow.on("leave-full-screen", schedulePersist);
+      browserWindow.on("close", () => {
+        if (args.isQuitting() || restoringSavedWindows) {
+          return;
+        }
+        // Snapshot the last open window before destruction: on Linux/Windows closing it
+        // triggers app.quit() after `closed` (when activeWindows is empty), and on macOS
+        // reopening from the Dock should reuse its geometry.
+        if (
+          activeWindows.size === 1 &&
+          activeWindows.get(stateKey) === browserWindow
+        ) {
+          clearPersistTimer();
+          const entry = snapshotWindow(
+            stateKey,
+            browserWindow,
+            PRIMARY_WINDOW_STATE_KEY,
+          );
+          if (entry !== null) {
+            void persistEntries([entry]).catch(() => undefined);
+          }
+        }
+      });
       browserWindow.on("closed", () => {
         activeWindows.delete(stateKey);
         pendingRoutes.delete(stateKey);
-        if (!args.isQuitting()) {
-          void enqueueStateWrite(() =>
-            args.isQuitting()
-              ? Promise.resolve()
-              : removePersistedWindowState({
-                  stateKey,
-                  userDataPath: args.userDataPath,
-                }),
-          );
+        if (activeWindows.size === 0) {
+          clearPersistTimer();
+          return;
+        }
+        if (!args.isQuitting() && !restoringSavedWindows) {
+          clearPersistTimer();
+          void persistEntries(snapshotActiveWindows()).catch(() => undefined);
         }
       });
       browserWindow.webContents.setWindowOpenHandler((details) => {
@@ -354,6 +467,7 @@ export function createDesktopWindowFactory(
   ): Promise<DesktopBrowserWindow[]> {
     restoringSavedWindows = true;
     try {
+      await stateWriteChain;
       const entries = await readPersistedWindowStateEntries({
         userDataPath: args.userDataPath,
       });
@@ -430,21 +544,12 @@ export function createDesktopWindowFactory(
   }
 
   async function persistOpenWindows(): Promise<void> {
-    const snapshots: PersistBrowserWindowStateSnapshot[] = [];
-    for (const [stateKey, browserWindow] of activeWindows.entries()) {
-      const route =
-        routeFromUrl(browserWindow.webContents.getURL()) ??
-        pendingRoutes.get(stateKey) ??
-        null;
-      snapshots.push({ browserWindow, route, stateKey });
+    clearPersistTimer();
+    if (activeWindows.size === 0) {
+      await stateWriteChain;
+      return;
     }
-
-    await enqueueStateWrite(() =>
-      persistBrowserWindowStates({
-        snapshots,
-        userDataPath: args.userDataPath,
-      }),
-    );
+    await persistEntries(snapshotActiveWindows());
   }
 
   return {

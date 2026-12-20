@@ -44,11 +44,12 @@ export async function collectFiles(root: string, dir: string, out: LocalFile[]):
 
 // Sandboxed agents can write a site's folder and swap a link in at any moment, and its upload runs outside every sandbox
 // (docs/scopes/security.md). So each file is checked on its open handle: no link anywhere in its path (macOS:
-// O_NOFOLLOW_ANY, which Node has no name for; Linux: the kernel's own path for the handle), a regular file (O_NONBLOCK:
-// a FIFO can't hang the open), and one name, as a hard link can be a file the agent may not read (chat-file-copies.ts).
-// Windows has neither check, but no Windows agent sandbox hides a file from reads.
+// O_NOFOLLOW_ANY, which Node has no name for, and never with O_NOFOLLOW, or every open fails; Linux: the kernel's own
+// path for the handle), a regular file (O_NONBLOCK: a FIFO can't hang the open), and one name, as a hard link can be a
+// file the agent may not read (chat-file-copies.ts). Windows has neither check, but no Windows agent sandbox hides a file
+// from reads.
 const SITE_FILE_FLAGS =
-  constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0) | (process.platform === "darwin" ? 0x20000000 : 0);
+  constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (process.platform === "darwin" ? 0x20000000 : (constants.O_NOFOLLOW ?? 0));
 /** What a link, or a file that went away, gives on open: such a file is left out. */
 const LEFT_OUT = new Set(["ELOOP", "EMLINK", "ENOENT", "ENOTDIR"]);
 

@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 214
+
+Plugin search that forgives typos (2026-12-20)
+
+### Changes
+
+- Plugin search understands typos, plurals, and short words, and the Plugins page lists your installed plugins newest first, with Community plugins in their own section.
+- New users can start free with Cloudroom's own built-in agent, right from step 2 of onboarding.
+- Scrolling up in a long chat stays where you put it, and publishing a site or storing a file from your Mac uploads reliably.
+- The Uncensored model list is simpler, and Cloudroom remembers its window size after you close the last window.
+- Security fixes.
+
 ## 213
 
 Computer Use with several steps at once (2026-12-20)

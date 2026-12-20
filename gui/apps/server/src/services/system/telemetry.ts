@@ -38,7 +38,7 @@ export type TelemetryExecution = "local" | "cloud_sandbox" | "cloud_vm";
 export const SETUP_STEPS = ["account", "agent", "github", "project", "first_agent"] as const;
 export const SETUP_ACTIONS = ["viewed", "started", "done", "skipped", "closed", "detected", "waitlist"] as const;
 export const SETUP_AGENTS = ["pi", "opencode", "cursor", "hermes", "grok", "devin", "droid", "kimi", "antigravity", "fx", "openclaw", "agent-zero", "omp", "a0lite"] as const;
-export const SETUP_DETAILS = ["github", "gitlab", "google", "email", "claude", "codex", "both", "none", "existing", "found", "folder", "recent_folder", "bb_import", "chat_import", "auto", "manual", "repos", "mac", "cloud", "local", "blocked", "cancelled", "failed", ...SETUP_AGENTS] as const;
+export const SETUP_DETAILS = ["github", "gitlab", "google", "email", "claude", "codex", "both", "none", "existing", "found", "folder", "recent_folder", "bb_import", "chat_import", "auto", "manual", "repos", "mac", "cloudroom", "cloud", "local", "blocked", "cancelled", "failed", ...SETUP_AGENTS] as const;
 
 export type TelemetryValue = string | number | boolean | null;
 

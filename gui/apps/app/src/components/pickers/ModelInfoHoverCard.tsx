@@ -35,7 +35,7 @@ function formatCents(credits: number): string {
   return Number.isInteger(cents) ? `${cents}` : cents.toFixed(1);
 }
 
-/** Compact single-number typical turn estimate (e.g. "~3 cr", "<1 cr") for model rows and dropdown menus. */
+/** Compact single-number typical turn estimate (e.g. "~3 cr", "<1 cr") for dropdown menus. */
 export function shortTurnCredits(
   creditsPer1M: NonNullable<ModelInfo["creditsPer1M"]>,
 ): string {

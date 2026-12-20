@@ -24,6 +24,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@cloudroom/shared-ui/tooltip";
+import { rankPluginSearch } from "@cloudroom/domain";
 import { CREATE_PLUGIN_PROMPT } from "@cloudroom/client-core";
 import {
   AddPluginDialog,
@@ -220,32 +221,29 @@ export function PluginsOverview({
         openedChangedAt.set(plugin.id, plugin.changedAt);
       }
     }
-    const matching = plugins.filter((plugin) => {
-      if (
-        activeTypeFilters.length > 0 &&
-        !activeTypeFilters.includes(pluginPublisherFilterId(plugin))
-      ) {
-        return false;
-      }
-      if (normalizedInstalledQuery.length === 0) return true;
-      return [
-        plugin.id,
-        plugin.name ?? "",
-        plugin.description ?? "",
-        plugin.version,
-        plugin.sourceDisplay,
-      ]
-        .join(" ")
-        .toLowerCase()
-        .includes(normalizedInstalledQuery);
-    });
+    const typeFiltered = plugins.filter(
+      (plugin) =>
+        activeTypeFilters.length === 0 ||
+        activeTypeFilters.includes(pluginPublisherFilterId(plugin)),
+    );
+    if (normalizedInstalledQuery.length > 0) {
+      return rankPluginSearch(typeFiltered, installedQuery, (plugin) => ({
+        title: plugin.name ?? plugin.id,
+        pluginId: plugin.id,
+        description: plugin.description,
+        tags: [plugin.version, plugin.sourceDisplay],
+        publisherLabel: plugin.publisherLabel,
+        tier: 0,
+      })).map((match) => match.item);
+    }
     return sortInstalledPlugins(
-      matching,
+      typeFiltered,
       installedSort,
       (plugin) => openedChangedAt.get(plugin.id) ?? plugin.changedAt,
     );
   }, [
     activeTypeFilters,
+    installedQuery,
     installedSort,
     normalizedInstalledQuery,
     openedChangedAt,

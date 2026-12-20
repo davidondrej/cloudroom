@@ -98,6 +98,7 @@ import {
   PromptMentionView,
   remarkPromptMentions,
   indexPromptMentions,
+  markdownNormalizationOffsets,
 } from "@/components/ui/markdown-prompt-mentions";
 import { normalizePromptBlockquoteBoundaries } from "@/components/ui/markdown-prompt-blockquote-boundaries";
 import {
@@ -350,7 +351,8 @@ function CompactQueuedMarkdownPreview({
         preview.text,
         preview.mentions,
         body,
-        normalize,
+        () => markdownNormalizationOffsets(preview.text, false, true, false),
+        0,
       ),
     };
   }, [preview.text, preview.mentions]);

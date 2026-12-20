@@ -40,6 +40,21 @@ export interface PluginListGroup {
   rows: PluginListRow[];
 }
 
+export interface PluginInstalledSections {
+  /** Plugins installed by the user or opt-in preinstalled plugins they enabled, newest first. */
+  user: PluginListRow[];
+  /** Bundled preinstalled plugins not installed or enabled by the user. */
+  preinstalled: PluginListRow[];
+}
+
+/** Frozen per-row sorting inputs so toggling a plugin doesn't jump it out from under the cursor. */
+export interface InstalledRowSnapshot {
+  preinstalled: boolean;
+  changedAt: number;
+  enabled: boolean;
+}
+
+const PREINSTALLED_GROUP = { key: "preinstalled", label: "Preinstalled" };
 const UNCATEGORIZED_GROUP = { key: "uncategorized", label: "More plugins" };
 const NOT_IN_CATALOG_GROUP = { key: "not-in-catalog", label: "Your plugins" };
 
@@ -120,13 +135,66 @@ export function isCloudroomRow(row: PluginListRow): boolean {
   );
 }
 
+export function isCommunityRow(row: PluginListRow): boolean {
+  return (
+    (row.entry?.publisherLabel ?? row.plugin?.publisherLabel) ===
+    CLOUDROOM_COMMUNITY_PUBLISHER
+  );
+}
+
+/** A plugin installed directly on this computer (local path, git, npm), not bundled or from a catalog. */
+export function isLocalRow(row: PluginListRow): boolean {
+  return row.entry === null && row.plugin?.provenance === "direct";
+}
+
 export function isAlwaysEnabledRow(row: PluginListRow): boolean {
   return row.plugin?.alwaysEnabled === true;
 }
 
+/** Preinstalled bundled plugin not explicitly enabled by the user.
+ *  Default-on preinstalled plugins stay preinstalled even if turned off;
+ *  opt-in preinstalled plugins (`defaultEnabled: false`) move up once enabled. */
+export function isPreinstalledRow(row: PluginListRow): boolean {
+  const plugin = row.plugin;
+  if (plugin === null || plugin.provenance !== "builtin") return false;
+  return plugin.defaultEnabled || !plugin.enabled;
+}
+
+/** Splits installed plugins into user-added/enabled (newest first) and preinstalled (enabled first, then A–Z). */
+export function installedPluginSections(
+  rows: readonly PluginListRow[],
+  snapshot?: ReadonlyMap<string, InstalledRowSnapshot>,
+): PluginInstalledSections {
+  const user: PluginListRow[] = [];
+  const preinstalled: PluginListRow[] = [];
+  for (const row of rows) {
+    if (!row.installed) continue;
+    const isPreinstalled =
+      snapshot?.get(row.pluginId)?.preinstalled ?? isPreinstalledRow(row);
+    (isPreinstalled ? preinstalled : user).push(row);
+  }
+  const byTitle = (left: PluginListRow, right: PluginListRow) =>
+    left.title.localeCompare(right.title) ||
+    left.pluginId.localeCompare(right.pluginId);
+  const changedAtOf = (row: PluginListRow) =>
+    snapshot?.get(row.pluginId)?.changedAt ?? row.plugin?.changedAt ?? 0;
+  const enabledOf = (row: PluginListRow) =>
+    snapshot?.get(row.pluginId)?.enabled ?? row.plugin?.enabled === true;
+  user.sort(
+    (left, right) =>
+      changedAtOf(right) - changedAtOf(left) || byTitle(left, right),
+  );
+  preinstalled.sort(
+    (left, right) =>
+      Number(enabledOf(right)) - Number(enabledOf(left)) ||
+      byTitle(left, right),
+  );
+  return { user, preinstalled };
+}
+
 export function pluginRowTier(row: PluginListRow): PluginSearchTier {
-  if (isCloudroomRow(row) || row.entry === null) return 0;
-  if (row.entry.publisherLabel === CLOUDROOM_COMMUNITY_PUBLISHER) return 1;
+  if (isCloudroomRow(row) || isLocalRow(row)) return 0;
+  if (isCommunityRow(row)) return 1;
   return 2;
 }
 
@@ -175,15 +243,22 @@ export function searchPluginRows(
   const cloudroom: PluginListRow[] = [];
   const thirdParty: PluginListRow[] = [];
   let hasStrongCloudroomMatch = false;
+  let hasExactThirdPartyTitle = false;
   for (const match of rankPluginSearch(filtered, query, toSearchable)) {
     if (match.tier < 2) {
       cloudroom.push(match.item);
       if (match.strong) hasStrongCloudroomMatch = true;
     } else {
       thirdParty.push(match.item);
+      if (match.exactTitle) hasExactThirdPartyTitle = true;
     }
   }
-  return { cloudroom, thirdParty, hasStrongCloudroomMatch };
+  return {
+    cloudroom,
+    thirdParty,
+    hasStrongCloudroomMatch:
+      hasStrongCloudroomMatch && !hasExactThirdPartyTitle,
+  };
 }
 
 export function slicePluginGroups(
@@ -206,7 +281,11 @@ export function slicePluginGroups(
 }
 
 function rowGroup(row: PluginListRow): Omit<PluginListGroup, "rows"> {
-  if (row.entry === null) return NOT_IN_CATALOG_GROUP;
+  if (row.entry === null) {
+    if (row.plugin?.provenance === "direct") return NOT_IN_CATALOG_GROUP;
+    if (row.plugin?.provenance === "builtin") return PREINSTALLED_GROUP;
+    return UNCATEGORIZED_GROUP;
+  }
   const { categoryId, category } = row.entry;
   if (categoryId === undefined || category === undefined) {
     return UNCATEGORIZED_GROUP;
@@ -223,7 +302,8 @@ const KNOWN_CATEGORY_RANK = new Map<string, number>(
 
 function groupRank(key: string): number {
   if (key === NOT_IN_CATALOG_GROUP.key) return Number.MAX_SAFE_INTEGER;
-  if (key === UNCATEGORIZED_GROUP.key) return Number.MAX_SAFE_INTEGER - 1;
+  if (key === PREINSTALLED_GROUP.key) return Number.MAX_SAFE_INTEGER - 1;
+  if (key === UNCATEGORIZED_GROUP.key) return Number.MAX_SAFE_INTEGER - 2;
   return KNOWN_CATEGORY_RANK.get(key) ?? PLUGIN_CATALOG_CATEGORIES.length;
 }
 

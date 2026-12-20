@@ -472,6 +472,7 @@ function buildInstalledPluginList(ctx: ServiceContext): InstalledPlugin[] {
     const cliRegistration = loadedPlugin?.handle.cli.registration;
     const manifest = loadedPlugin?.manifest ?? slot?.identity?.manifest;
     const brandingSet = store.getEffectiveBrandingAssets(row.id);
+    const bundled = findBundledMatch(ctx.bundledPlugins, row);
     const catalogMetadata = catalogData.metadataByPluginId.get(row.id) ?? {
       screenshots: [],
       collections: [],
@@ -494,8 +495,7 @@ function buildInstalledPluginList(ctx: ServiceContext): InstalledPlugin[] {
         catalogMarketplaceName: row.catalogMarketplaceName,
         npmRegistry: row.sourceNpmRegistry,
         labels: catalogData.publisherLabels,
-        officialBuiltin:
-          findBundledMatch(ctx.bundledPlugins, row)?.official !== false,
+        officialBuiltin: bundled?.official !== false,
       }),
       isOrphanedBuiltin:
         row.sourceKind === "builtin" &&
@@ -506,7 +506,8 @@ function buildInstalledPluginList(ctx: ServiceContext): InstalledPlugin[] {
       updateState: updateStateForRow(row),
       enabled: row.enabled,
       changedAt: row.changedAt ?? row.installedAt,
-      alwaysEnabled: isAlwaysEnabledPlugin(ctx.bundledPlugins, row),
+      alwaysEnabled: bundled?.alwaysEnabled === true,
+      defaultEnabled: bundled?.defaultEnabled === true,
       description: manifest?.description ?? null,
       name: manifest?.name ?? null,
       ...catalogMetadata,

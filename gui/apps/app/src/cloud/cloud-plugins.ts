@@ -33,6 +33,7 @@ function toInstalledPlugin(entry: EdgePluginManifestEntry): Json {
     updateState: {},
     enabled: true,
     alwaysEnabled: ALWAYS_ENABLED_EDGE_PLUGIN_IDS.has(entry.id),
+    defaultEnabled: ALWAYS_ENABLED_EDGE_PLUGIN_IDS.has(entry.id),
     description: entry.description,
     name: entry.name,
     screenshots: [],

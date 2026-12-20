@@ -169,6 +169,8 @@ export const installedPluginSchema = z.object({
   /** When the user last installed, updated, toggled, or reconfigured it. Older servers omit it. */
   changedAt: z.number().optional(),
   alwaysEnabled: z.boolean().default(false),
+  /** True when a preinstalled plugin is enabled out of the box (not opt-in). Older servers omit it. */
+  defaultEnabled: z.boolean().optional(),
   description: z.string().nullable(),
   name: z.string().nullable(),
   categoryId: pluginCatalogCategoryIdSchema.optional(),

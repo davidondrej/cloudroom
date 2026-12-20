@@ -1265,6 +1265,90 @@
   }
 }
 
+/* Onboarding: one click fills the empty Cloudroom slot. Its dashes join into the card's border, and lime rises behind
+ * the mascot. */
+.ob-dashes line {
+  stroke-dasharray: 0.5 0.5;
+  stroke-dashoffset: 0.25;
+}
+
+.ob-slot[data-on] > .ob-dashes line {
+  stroke-dasharray: 1 0;
+  stroke-dashoffset: 0.5;
+}
+
+.ob-slot[data-on] > button {
+  opacity: 0;
+}
+
+.ob-slot > div {
+  border-color: transparent;
+  background: transparent;
+}
+
+@keyframes ob-slot-out {
+  from {
+    opacity: 1;
+  }
+}
+
+@keyframes ob-slot-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+}
+
+@keyframes ob-slot-fill {
+  from {
+    clip-path: inset(100% 0 0);
+  }
+  to {
+    clip-path: inset(0);
+  }
+}
+
+@keyframes ob-slot-lock {
+  0% {
+    stroke: var(--ob-muted);
+  }
+  15%,
+  55% {
+    stroke: var(--ob-ok);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ob-dashes line {
+    transition:
+      stroke 150ms ease,
+      stroke-dasharray 220ms cubic-bezier(0.3, 0, 0.1, 1),
+      stroke-dashoffset 220ms cubic-bezier(0.3, 0, 0.1, 1);
+  }
+
+  .ob-slot[data-on] > .ob-dashes line {
+    animation: ob-slot-lock 1100ms ease;
+  }
+
+  .ob-slot[data-on] > button {
+    animation: ob-slot-out 120ms ease-out;
+  }
+
+  .ob-slot .ob-slot-lime {
+    animation: ob-slot-fill 300ms cubic-bezier(0.4, 0, 0.1, 1) 30ms both;
+  }
+
+  .ob-slot > div > :not(:first-child) {
+    animation: ob-slot-in 220ms ease-out 110ms both;
+  }
+
+  .ob-slot > div > :last-child,
+  .ob-slot > div > :last-child .animate-in {
+    animation-delay: 230ms;
+    animation-fill-mode: both;
+  }
+}
+
 /* Sharp design (Settings > Appearance > Corners): every corner in the app is
  * square, including circles and pills. Unlayered and !important so it beats
  * Tailwind utilities and inline styles. */

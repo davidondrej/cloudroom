@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { definePluginApp, experimental_copyToClipboard as copy, useRoomNavigate, useRpc } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
+import { SOFT_CONTROL_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import { ConfirmDialog, ConfirmDialogContent } from "@cloudroom/shared-ui/confirm-dialog";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
-import { ResourceListPanel, ResourceListState, ResourceOverflowMenu, ResourceRow } from "@cloudroom/shared-ui/resource-list";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { ResourceOverflowMenu, ResourceRow, ResourceStatus } from "@cloudroom/shared-ui/resource-list";
+import { Skeleton } from "@cloudroom/shared-ui/skeleton";
 import { toast } from "sonner";
 import type { Half, rpcContract, Site, View } from "./server.js";
 
@@ -22,9 +25,41 @@ const STATUS: Record<Exclude<Site["status"], "active">, string> = {
   killed: "Turned off by Cloudroom",
 };
 
+// Soft gray cards with no lines around them, and no lime (David, 2026-12-20).
+const SOFT_BUTTON = cn("shrink-0 gap-1.5 hover:bg-foreground/17", SOFT_CONTROL_CLASS);
+/** Room for a Tile. The line below a row starts where its name does. */
+const ROW = "relative grid-cols-[2rem_minmax(0,1fr)_auto] py-2.5 pr-3 pl-3.5 hover:bg-foreground/4 after:absolute after:right-0 after:bottom-0 after:left-14.5 after:h-px after:bg-foreground/7 last:after:hidden [&>span:first-child]:size-8";
+
+const Tile = ({ icon, className = "text-foreground/85" }: { icon: IconName; className?: string }) => (
+  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-foreground/7">
+    <Icon name={icon} className={cn("size-4", className)} aria-hidden />
+  </span>
+);
+
+/** Fixed widths, so both line up from row to row. A narrow pane keeps its room for the name. */
+const Meta = ({ text, bright, at }: { text: string; bright?: boolean; at: string }) => (
+  <span className="mr-2 flex text-xs tabular-nums text-subtle-foreground">
+    <span className={cn("w-18", bright && "text-foreground")}>{text}</span>
+    <span className="w-14 text-right whitespace-nowrap @max-md:hidden">{day(at)}</span>
+  </span>
+);
+
+/** Says why there are no rows. */
+const Note = ({ role, icon, title, text, children }: { role: "status" | "alert"; icon: IconName; title: string; text?: string; children?: ReactNode }) => (
+  <div role={role} className="flex items-center gap-3 py-3 pr-3 pl-3.5">
+    <Tile icon={icon} className="text-subtle-foreground" />
+    <div className="min-w-0 flex-1">
+      <p className="text-sm font-medium text-foreground">{title}</p>
+      {text && <p className="mt-0.5 text-xs text-subtle-foreground">{text}</p>}
+    </div>
+    {children}
+  </div>
+);
+
 /** A title, what it costs, a button that starts a chat, and the rows, or why there are none. */
-function Section<T>({ title, half, add, empty, row, onRetry }: {
+function Section<T>({ title, icon, half, add, empty, row, onRetry }: {
   title: string;
+  icon: IconName;
   half: Half<T> | null;
   add: { label: string; prompt: string };
   empty: string;
@@ -33,24 +68,42 @@ function Section<T>({ title, half, add, empty, row, onRetry }: {
 }) {
   const navigate = useRoomNavigate();
   const [shown, setShown] = useState(PAGE);
+  const items = half?.items ?? [];
   return (
-    <section className="space-y-2.5">
-      <div className="flex min-h-8 items-center gap-2.5">
-        <h2 className="text-sm font-medium text-foreground">{title}</h2>
-        <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{half?.cost}</span>
-        <Button type="button" size="sm" variant="outline" className="h-8 shrink-0 gap-1.5"
+    <section className="@container space-y-3">
+      <div className="flex min-h-8 items-center gap-4">
+        <h2 className="flex shrink-0 items-baseline gap-2 text-base font-semibold text-foreground">
+          {title}
+          {items.length > 0 && <span className="text-xs font-normal tabular-nums text-subtle-foreground">{items.length.toLocaleString()}</span>}
+        </h2>
+        <span className="min-w-0 flex-1 truncate text-right text-xs text-subtle-foreground">{half?.cost?.replace(/\.$/, "")}</span>
+        <Button type="button" size="sm" variant="ghost" className={SOFT_BUTTON}
           onClick={() => navigate.toCompose({ initialPrompt: add.prompt, focusPrompt: true })}>
           <Icon name="Plus" className="size-3.5" aria-hidden />
           {add.label}
         </Button>
       </div>
-      {half === null ? <ResourceListState state="loading" message={`Loading ${title.toLowerCase()}`} loadingRows={2} />
-        : half.error !== null ? <ResourceListState state="error" message={half.error} onRetry={onRetry} />
-        : half.items.length === 0 ? <ResourceListState state="empty" message={empty} />
-        : <ResourceListPanel>{half.items.slice(0, shown).map(row)}</ResourceListPanel>}
-      {half !== null && half.items.length > shown && (
-        <Button type="button" size="sm" variant="ghost" onClick={() => setShown(shown + PAGE)}>
-          Show more ({(half.items.length - shown).toLocaleString()})
+      <div className="overflow-hidden rounded-xl bg-sidebar shadow-message">
+        {half === null ? (
+          <div role="status">
+            <span className="sr-only">Loading {title.toLowerCase()}</span>
+            {[0, 1].map((key) => (
+              <div key={key} className="flex items-center gap-3 py-2.5 pr-3 pl-3.5">
+                <Skeleton className="size-8 rounded-lg bg-foreground/7" />
+                <Skeleton className="h-3.5 w-56 bg-foreground/7" />
+              </div>
+            ))}
+          </div>
+        ) : half.error !== null ? (
+          <Note role="alert" icon="AlertTriangle" title={half.error}>
+            <Button type="button" size="sm" variant="ghost" className={SOFT_BUTTON} onClick={onRetry}>Retry</Button>
+          </Note>
+        ) : items.length === 0 ? <Note role="status" icon={icon} title={`No ${title.toLowerCase()} yet`} text={empty} />
+          : items.slice(0, shown).map(row)}
+      </div>
+      {items.length > shown && (
+        <Button type="button" size="sm" variant="ghost" className={SOFT_BUTTON} onClick={() => setShown(shown + PAGE)}>
+          Show more ({(items.length - shown).toLocaleString()})
         </Button>
       )}
     </section>
@@ -78,22 +131,23 @@ function SitesPage() {
   };
   const withLink = (key: string, use: (url: string) => unknown) =>
     void rpc.call("fileLink", { key }).then(({ url }) => use(url)).catch((error: unknown) => toast.error(say(error)));
-  const icon = (name: IconName) => <Icon name={name} className="size-4 text-muted-foreground" aria-hidden />;
-  const meta = (...parts: string[]) => <span className="mr-1 text-xs text-muted-foreground tabular-nums">{parts.join(" · ")}</span>;
 
   return (
     <div className="h-full min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto w-full max-w-5xl space-y-7 px-4 pt-4 pb-10 md:px-10">
-        <Section title="Sites" half={view?.sites ?? null} onRetry={() => void load()}
+      <div className="mx-auto w-full max-w-5xl space-y-9 px-4 pt-4 pb-10 md:px-10">
+        <Section title="Sites" icon="Globe" half={view?.sites ?? null} onRetry={() => void load()}
           add={{ label: "New site", prompt: "Publish this project as a private site on cloudroom.page." }}
-          empty={"No sites yet. Ask any agent to “publish this site”, and it goes online at your-name.cloudroom.page."}
+          empty={"Ask any agent to “publish this site”, and it goes online at your-name.cloudroom.page."}
           row={(site) => {
             const isPublic = site.visibility === "public";
             return (
-              <ResourceRow key={site.slug} leading={icon(isPublic ? "Globe" : "Lock")} title={`${site.slug}.cloudroom.page`}
-                description={site.status === "active" ? undefined : STATUS[site.status]} openLabel={`Open ${site.slug}`}
-                onOpen={() => navigate.openUrl(site.url)}
-                trailingMeta={meta(isPublic ? "Public" : "Only you", day(site.updatedAt))}
+              <ResourceRow key={site.slug} className={ROW} leading={<Tile icon="Globe" />}
+                title={<>{site.slug}<span className="font-normal text-subtle-foreground">.cloudroom.page</span></>}
+                description={site.status === "active" ? undefined : (
+                  <span className="flex"><ResourceStatus tone={site.status === "killed" ? "error" : "warning"}>{STATUS[site.status]}</ResourceStatus></span>
+                )}
+                openLabel={`Open ${site.slug}`} onOpen={() => navigate.openUrl(site.url)}
+                trailingMeta={<Meta text={isPublic ? "Public" : "Only you"} bright={isPublic} at={site.updatedAt} />}
                 persistentActions={
                   <ResourceOverflowMenu label={`${site.slug} options`} items={[
                     { label: "Open", icon: "ArrowUpRight", onSelect: () => navigate.openUrl(site.url) },
@@ -107,13 +161,13 @@ function SitesPage() {
                 } />
             );
           }} />
-        <Section title="Files" half={view?.files ?? null} onRetry={() => void load()}
+        <Section title="Files" icon="File" half={view?.files ?? null} onRetry={() => void load()}
           add={{ label: "Add file", prompt: "Store this file in my Cloudroom storage: " }}
-          empty={"No files yet. Ask any agent to “store this file”. It stays after the thread is gone, and any thread can use it."}
+          empty={"Ask any agent to “store this file”. It stays after the thread is gone, and any thread can use it."}
           row={(file) => (
-            <ResourceRow key={file.key} leading={icon("File")} title={file.key} openLabel={`Open ${file.key}`}
+            <ResourceRow key={file.key} className={ROW} leading={<Tile icon="File" />} title={file.key} openLabel={`Open ${file.key}`}
               onOpen={() => withLink(file.key, (url) => navigate.openUrl(url))}
-              trailingMeta={meta(size(file.size), day(file.modified_at))}
+              trailingMeta={<Meta text={size(file.size)} at={file.modified_at} />}
               persistentActions={
                 <ResourceOverflowMenu label={`${file.key} options`} items={[
                   { label: "Open", icon: "ArrowUpRight", onSelect: () => withLink(file.key, (url) => navigate.openUrl(url)) },

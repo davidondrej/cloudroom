@@ -39,6 +39,8 @@ export interface PluginListItem {
   version: string;
   enabled: boolean;
   alwaysEnabled: boolean;
+  /** True when a preinstalled plugin is enabled out of the box (not opt-in). */
+  defaultEnabled: boolean;
   status: InstalledPlugin["status"];
   statusDetail: string | null;
   description: string | null;
@@ -99,6 +101,7 @@ export function toPluginListItem(plugin: InstalledPlugin): PluginListItem {
     version: plugin.version,
     enabled: plugin.enabled,
     alwaysEnabled: plugin.alwaysEnabled,
+    defaultEnabled: plugin.defaultEnabled ?? plugin.provenance === "builtin",
     status: plugin.status,
     statusDetail: plugin.statusDetail,
     description: plugin.description,

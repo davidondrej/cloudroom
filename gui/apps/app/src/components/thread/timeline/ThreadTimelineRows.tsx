@@ -2394,21 +2394,60 @@ function TimelineRowItemWrapper({
   );
 }
 
+const MAX_MEASUREMENT_THREADS = 32;
+const timelineMeasurementsByThread = new Map<string, Map<string, number>>();
+
+function getThreadWindowingMeasurements(
+  threadId: string | undefined,
+): Map<string, number> {
+  if (!threadId) return new Map();
+  const existing = timelineMeasurementsByThread.get(threadId);
+  if (existing !== undefined) {
+    timelineMeasurementsByThread.delete(threadId);
+    timelineMeasurementsByThread.set(threadId, existing);
+    return existing;
+  }
+  const next = new Map<string, number>();
+  timelineMeasurementsByThread.set(threadId, next);
+  if (timelineMeasurementsByThread.size > MAX_MEASUREMENT_THREADS) {
+    const oldest = timelineMeasurementsByThread.keys().next().value;
+    if (oldest !== undefined) timelineMeasurementsByThread.delete(oldest);
+  }
+  return next;
+}
+
 function estimateTimelineWindowedRowHeight(
   row: ThreadTimelineViewRow,
   spacing: TimelineRowsListSpacing,
 ): number {
   if (row.kind !== "conversation") {
-    return spacing === "top-level" ? 20 : spacing === "bundle" ? 24 : 28;
+    if (
+      row.kind === "work" &&
+      (row.workKind === "image-view" || row.workKind === "image-generation")
+    ) {
+      return 260;
+    }
+    return spacing === "top-level" ? 28 : spacing === "bundle" ? 24 : 28;
   }
   const charsPerLine =
     spacing === "top-level" ? (row.role === "user" ? 76 : 95) : 64;
-  let lineCount = Math.max(1, Math.ceil(row.text.length / charsPerLine));
-  if (row.role === "user") {
-    lineCount = Math.min(lineCount, 15);
-    return 50 + lineCount * 23;
+  let lineCount = 0;
+  for (const line of row.text.split("\n")) {
+    lineCount += Math.max(1, Math.ceil(line.length / charsPerLine));
   }
-  return 20 + lineCount * 23;
+  if (row.role === "user") {
+    lineCount = Math.min(lineCount, 22);
+    const attachmentHeight =
+      row.attachments &&
+      (row.attachments.imageUrls.length > 0 ||
+        row.attachments.localImagePaths.length > 0)
+        ? 88
+        : 0;
+    return 50 + lineCount * 23 + attachmentHeight;
+  }
+  const imageMatches = row.text.match(/!\[/g);
+  const imageHeight = imageMatches ? imageMatches.length * 240 : 0;
+  return 20 + lineCount * 23 + imageHeight;
 }
 
 function TimelineRowsList({
@@ -2639,7 +2678,9 @@ function ThreadTimelineRowsComponent(props: ThreadTimelineRowsProps) {
 function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
   useSlowRenderSpan("timeline_rows");
   const getViewRows = useTimelineViewRowsCache(props.threadId);
-  const [windowingMeasurements] = useState(() => new Map<string, number>());
+  const [windowingMeasurements] = useState(() =>
+    getThreadWindowingMeasurements(props.threadId),
+  );
   const rows = useMemo(
     () => getViewRows(props.timelineRows),
     [getViewRows, props.timelineRows],

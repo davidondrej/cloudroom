@@ -143,9 +143,14 @@ import {
 } from "./markdown-message-directives.js";
 import { normalizePromptBlockquoteBoundaries } from "./markdown-prompt-blockquote-boundaries.js";
 import {
+  getImageDimensions,
+  rememberImageDimensions,
+} from "@/lib/attachment-local-previews";
+import {
   PromptMentionView,
   remarkPromptMentions,
   indexPromptMentions,
+  markdownNormalizationOffsets,
   type PromptMentionIndex,
   type MarkdownPromptMentions,
   type PromptMentionElementProps,
@@ -1613,28 +1618,43 @@ function MarkdownRenderedImage({
   const openGallery = useContext(InlineImageGalleryContext);
   const { setExpandedImage } = useContext(RuntimeContext);
   const imageUrl = typeof src === "string" ? src : "";
-  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
+  const cachedDims = imageUrl ? getImageDimensions(imageUrl) : null;
+  const [loadedUrl, setLoadedUrl] = useState<string | null>(() =>
+    cachedDims !== null ? imageUrl : null,
+  );
   if (!imageUrl) return null;
 
-  const loading = loadedUrl !== imageUrl;
+  const loading = loadedUrl !== imageUrl && cachedDims === null;
+  const markLoaded = (element: HTMLImageElement | null) => {
+    if (element && element.naturalWidth > 0 && element.naturalHeight > 0) {
+      rememberImageDimensions(
+        imageUrl,
+        element.naturalWidth,
+        element.naturalHeight,
+      );
+    }
+    setLoadedUrl(imageUrl);
+  };
   const img = (
     <img
       {...imageAttributes}
+      width={imageAttributes.width ?? cachedDims?.width}
+      height={imageAttributes.height ?? cachedDims?.height}
       ref={(element) => {
         if (element?.complete && element.naturalWidth > 0) {
-          setLoadedUrl(imageUrl);
+          markLoaded(element);
         }
       }}
-      onLoad={() => setLoadedUrl(imageUrl)}
+      onLoad={(event) => markLoaded(event.currentTarget)}
       onError={() => setLoadedUrl(imageUrl)}
       src={imageUrl}
       alt={typeof alt === "string" ? alt : "Image"}
       className={
         loading
           ? "absolute inset-0 size-full opacity-0"
-          : "my-2 max-h-[max(384px,50vh)] max-w-full cursor-zoom-in object-contain"
+          : "my-2 h-auto w-auto max-h-[max(384px,50vh)] max-w-full cursor-zoom-in object-contain"
       }
-      loading="lazy"
+      loading={cachedDims ? undefined : "lazy"}
       data-markdown-image=""
       data-markdown-image-offset={sourceOffset}
       onClick={(event) => {
@@ -2090,7 +2110,12 @@ function MarkdownPreviewComponent({
           content,
           promptMentions.mentions,
           parsed.body,
-          (prefix) => normalize(prefix).body,
+          () =>
+            markdownNormalizationOffsets(
+              content,
+              normalizeLinks,
+              hasPromptMentions,
+            ),
           parsed.frontmatter === null
             ? 0
             : FRONTMATTER_RE.exec(content)?.[0].length,

@@ -3365,6 +3365,7 @@ async function runDesktopApp(): Promise<void> {
     state: createDesktopShutdownState(),
     async stopOwnedRuntime() {
       quitting = true;
+      await desktopWindowFactory?.persistOpenWindows().catch(() => undefined);
       await stopOwnedRuntime();
     },
   });
@@ -4010,7 +4011,7 @@ async function runDesktopApp(): Promise<void> {
       platform: process.platform,
     }),
     isQuitting() {
-      return quitting;
+      return quitting || isSessionEnding();
     },
     // Only web and mail links. A cloudroom:// link clicked in the app would come straight back to it.
     openExternalUrl(openArgs) {

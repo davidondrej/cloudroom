@@ -378,9 +378,11 @@ function ThreadScrollThumb({
         if (Math.abs(scrollArea.scrollTop - drag.lastScrollTop) > 1) {
           resetDragOrigin();
         }
-        scrollArea.scrollTop =
+        const nextTop =
           drag.originScrollTop +
           (event.clientY - drag.originY) * drag.scrollPerPx;
+        noteScrollWrite(scrollArea, "scrollThumbDrag", nextTop);
+        scrollArea.scrollTop = nextTop;
         drag.lastY = event.clientY;
         drag.lastScrollTop = scrollArea.scrollTop;
       }
@@ -423,7 +425,9 @@ function ThreadScrollThumb({
     // The thumb sits outside the scroll area, so pass wheel scrolls through.
     const handleWheel = (event: WheelEvent) => {
       onWheel(event);
-      scrollArea.scrollTop += event.deltaY;
+      const nextTop = scrollArea.scrollTop + event.deltaY;
+      noteScrollWrite(scrollArea, "scrollThumbWheel", nextTop);
+      scrollArea.scrollTop = nextTop;
     };
 
     const handleScroll = () => {
@@ -539,6 +543,11 @@ export function BottomAnchoredScrollBody({
     trailingTimeout: number | null;
   }>({ lastWriteAt: 0, trailingTimeout: null });
   const lastCapturedAnchorScrollTopRef = useRef<number | null>(null);
+  const lastCapturedAnchorRef = useRef<{
+    rowId: string;
+    offsetWithinRow: number;
+    scrollTop: number;
+  } | null>(null);
   const userDetachedFromBottomRef = useRef(false);
   const maxScrollOffsetRef = useRef(0);
   const resizeObserverHasDeliveredRef = useRef(false);
@@ -815,6 +824,11 @@ export function BottomAnchoredScrollBody({
         atBottom: false,
       });
       lastCapturedAnchorScrollTopRef.current = scrollArea.scrollTop;
+      lastCapturedAnchorRef.current = {
+        rowId: topMostRow.rowId,
+        offsetWithinRow: topMostRow.offsetWithinRow,
+        scrollTop: scrollArea.scrollTop,
+      };
     },
     [
       getScrollAnchorRowsCached,
@@ -1042,9 +1056,22 @@ export function BottomAnchoredScrollBody({
     const cachedMax = resizeObserverHasDeliveredRef.current
       ? maxScrollOffsetRef.current
       : -1;
+    let visDetail = "";
+    const anchor = lastCapturedAnchorRef.current;
+    if (anchor !== null) {
+      const rowEl = findTimelineRowElement(scrollArea, anchor.rowId);
+      if (rowEl !== null) {
+        const currentOffset =
+          scrollArea.getBoundingClientRect().top -
+          rowEl.getBoundingClientRect().top;
+        const visShift = Math.round(currentOffset - anchor.offsetWithinRow);
+        const anchorLag = Math.round(prevTop - anchor.scrollTop);
+        visDetail = ` vis=${visShift >= 0 ? "+" : ""}${visShift}(lag=${anchorLag})`;
+      }
+    }
     recordThreadScrollJump({
       threadId: scrollAnchorThreadId,
-      detail: `${oppositeWheel ? "reverse" : "no_intent"} from=${Math.round(prevTop)} to=${Math.round(currentTop)} d=${delta > 0 ? "+" : ""}${Math.round(delta)} max=${Math.round(liveMax)} cachedMax=${Math.round(cachedMax)} stick=${shouldStickToBottomRef.current ? 1 : 0} intent=${recentIntent ? 1 : 0} writes=${formatRecentScrollWrites(scrollArea, now)}`,
+      detail: `${oppositeWheel ? "reverse" : "no_intent"} from=${Math.round(prevTop)} to=${Math.round(currentTop)} d=${delta > 0 ? "+" : ""}${Math.round(delta)} max=${Math.round(liveMax)} cachedMax=${Math.round(cachedMax)} stick=${shouldStickToBottomRef.current ? 1 : 0} intent=${recentIntent ? 1 : 0}${visDetail} writes=${formatRecentScrollWrites(scrollArea, now)}`,
     });
   }, [hasRecentUserScrollIntent, scrollAnchorThreadId]);
 
@@ -1139,6 +1166,7 @@ export function BottomAnchoredScrollBody({
 
   useLayoutEffect(() => {
     lastCapturedAnchorScrollTopRef.current = null;
+    lastCapturedAnchorRef.current = null;
     if (scrollAnchorThreadId === undefined) return;
     const anchor = store.get(
       threadTimelineScrollAnchorAtomFamily(scrollAnchorThreadId),

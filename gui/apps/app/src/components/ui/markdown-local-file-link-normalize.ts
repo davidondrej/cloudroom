@@ -3,6 +3,7 @@ import {
   parseLocalFileHref,
   type MarkdownAbsoluteLocalFileLinkRouting,
 } from "./markdown-local-file-link.js";
+import type { MarkdownTextEdit } from "./markdown-normalization-edits.js";
 
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
 const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})\s*$/;
@@ -263,7 +264,11 @@ function repairBareDestination(raw: string): string | null {
   return `${payload.leading}<${destination}>${payload.suffix}`;
 }
 
-function repairLine(line: string): string {
+function repairLine(
+  line: string,
+  edits?: MarkdownTextEdit[],
+  lineStart = 0,
+): string {
   if (!line.includes("](")) {
     return line;
   }
@@ -416,6 +421,11 @@ function repairLine(line: string): string {
       }
 
       if (repair !== null) {
+        edits?.push({
+          start: lineStart + destStart,
+          end: lineStart + repair.endIndex,
+          replacement: repair.replacement,
+        });
         out += line.slice(copiedTo, destStart);
         out += repair.replacement;
         copiedTo = repair.endIndex;
@@ -430,7 +440,10 @@ function repairLine(line: string): string {
   return copiedTo === 0 ? line : out + line.slice(copiedTo);
 }
 
-export function normalizeLocalFileMarkdownLinks(content: string): string {
+export function normalizeLocalFileMarkdownLinks(
+  content: string,
+  edits?: MarkdownTextEdit[],
+): string {
   if (!content.includes("](")) {
     return content;
   }
@@ -460,7 +473,7 @@ export function normalizeLocalFileMarkdownLinks(content: string): string {
       if (fenceMarker !== undefined) {
         fence = { char: fenceMarker.charAt(0), length: fenceMarker.length };
       } else if (!INDENTED_CODE_RE.test(line)) {
-        const repaired = repairLine(line);
+        const repaired = repairLine(line, edits, lineStart);
         if (repaired !== line) {
           out += content.slice(copiedTo, lineStart);
           out += repaired;

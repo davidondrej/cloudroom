@@ -336,7 +336,7 @@ export function TimelineWindowedItems({
   return (
     <div
       ref={containerRef}
-      className="relative w-full"
+      className="relative w-full [overflow-anchor:none]"
       data-timeline-virtual-spacer=""
       onClickCapture={retainInteractedItem}
       onFocusCapture={retainInteractedItem}

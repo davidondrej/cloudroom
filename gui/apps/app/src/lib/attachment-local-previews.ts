@@ -163,3 +163,29 @@ async function makeAttachmentThumbnail(
     full.close();
   }
 }
+
+const MAX_IMAGE_DIMENSIONS = 500;
+const imageDimensionsByUrl = new Map<
+  string,
+  { width: number; height: number }
+>();
+
+export function rememberImageDimensions(
+  url: string,
+  width: number,
+  height: number,
+): void {
+  if (!url || width <= 0 || height <= 0) return;
+  imageDimensionsByUrl.delete(url);
+  imageDimensionsByUrl.set(url, { width, height });
+  if (imageDimensionsByUrl.size > MAX_IMAGE_DIMENSIONS) {
+    const oldest = imageDimensionsByUrl.keys().next().value;
+    if (oldest !== undefined) imageDimensionsByUrl.delete(oldest);
+  }
+}
+
+export function getImageDimensions(
+  url: string,
+): { width: number; height: number } | null {
+  return imageDimensionsByUrl.get(url) ?? null;
+}

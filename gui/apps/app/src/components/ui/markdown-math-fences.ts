@@ -4,6 +4,7 @@ import {
   trimMarkdownLineCarriageReturn,
   type MarkdownFence,
 } from "./markdown-prompt-blockquote-boundaries.js";
+import type { MarkdownTextEdit } from "./markdown-normalization-edits.js";
 
 const MATH_OPEN_PREFIX = /^( {0,3})\$\$/u;
 const BARE_INDENT = /^ {0,3}$/u;
@@ -70,10 +71,21 @@ function scanMathClose(
  * Splits glued display-math delimiters (`$$expr` / `expr$$`) onto standalone
  * `$$` lines so `remark-math` parses them as block math instead of prose.
  */
-export function normalizeMathFences(markdown: string): string {
+export function normalizeMathFences(
+  markdown: string,
+  edits?: MarkdownTextEdit[],
+): string {
   if (!markdown.includes("$$")) return markdown;
 
   const lines = markdown.split("\n");
+  const lineStarts: number[] = [];
+  if (edits) {
+    let offset = 0;
+    for (const line of lines) {
+      lineStarts.push(offset);
+      offset += line.length + 1;
+    }
+  }
   const out: string[] = [];
   let fence: MarkdownFence | null = null;
   let noCloseBefore = 0;
@@ -102,6 +114,18 @@ export function normalizeMathFences(markdown: string): string {
 
     const [indent, openTex] = open;
     const delim = `${indent}$$`;
+    edits?.push(
+      {
+        start: lineStarts[i]!,
+        end: lineStarts[i]! + lines[i]!.length,
+        replacement: `${delim}${openTex ? `\n${indent}${openTex}` : ""}`,
+      },
+      {
+        start: lineStarts[found.closeIndex]!,
+        end: lineStarts[found.closeIndex]! + lines[found.closeIndex]!.length,
+        replacement: `${found.closeTex ? `${found.closeTex}\n` : ""}${delim}`,
+      },
+    );
     out.push(delim);
     if (openTex) out.push(`${indent}${openTex}`);
     for (let k = i + 1; k < found.closeIndex; k++) out.push(lines[k]!);

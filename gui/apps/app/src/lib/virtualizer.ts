@@ -260,8 +260,6 @@ class Virtualizer<
   // Earliest index resized since the last rebuild of the measurements.
   private pendingMin: number | null = null;
   private viewportSize: number | null = null;
-  private scrollDirection: "forward" | "backward" | null = null;
-  private scrollAdjustments = 0;
   private iosDeferredAdjustment = 0;
   private iosTouching = false;
   private iosJustTouchEnded = false;
@@ -317,25 +315,7 @@ class Virtualizer<
   private getItemObserver() {
     if (!this.itemObserver && this.targetWindow?.ResizeObserver) {
       this.itemObserver = new this.targetWindow.ResizeObserver((entries) => {
-        for (const entry of entries) {
-          const node = entry.target as TItemElement;
-          const index = this.indexFromElement(node);
-          if (!node.isConnected) {
-            this.getItemObserver()?.unobserve(node);
-            // By node, not index: the index may be stale once items go.
-            for (const [key, cached] of this.elementsCache) {
-              if (cached === node) {
-                this.elementsCache.delete(key);
-                break;
-              }
-            }
-            continue;
-          }
-          this.resizeItem(
-            index,
-            this.options.measureElement(node, entry, this),
-          );
-        }
+        this.resizeEntries(entries);
       });
     }
     return this.itemObserver;
@@ -377,7 +357,7 @@ class Virtualizer<
       this.observeScroll(scrollElement),
       this.observeTouch(scrollElement),
     );
-    this.writeScrollOffset(this.getScrollOffset(), 0, undefined, "virt:attach");
+    this.writeScrollOffset(this.getScrollOffset(), undefined, "virt:attach");
   };
 
   private observeViewport(element: TScrollElement) {
@@ -425,12 +405,6 @@ class Virtualizer<
       offset = this.intendedScrollOffset;
     }
     this.intendedScrollOffset = null;
-    this.scrollAdjustments = 0;
-    this.scrollDirection = isScrolling
-      ? this.getScrollOffset() < offset
-        ? "forward"
-        : "backward"
-      : null;
     this.scrollOffset = offset;
     this.isScrolling = isScrolling;
     this.flushIosDeferredIfReady();
@@ -471,23 +445,6 @@ class Virtualizer<
     };
   }
 
-  private applyScrollAdjustment(delta: number, reason: string) {
-    if (delta === 0) return;
-    if (
-      isIOSWebKit() &&
-      (this.isScrolling || this.iosTouching || this.iosJustTouchEnded)
-    ) {
-      this.iosDeferredAdjustment += delta;
-    } else {
-      this.writeScrollOffset(
-        this.getScrollOffset(),
-        (this.scrollAdjustments += delta),
-        undefined,
-        reason,
-      );
-    }
-  }
-
   private flushIosDeferredIfReady() {
     if (
       this.iosDeferredAdjustment === 0 ||
@@ -503,9 +460,10 @@ class Virtualizer<
     if (offset < 0 || offset > this.getMaxScrollOffset()) return;
     const delta = this.iosDeferredAdjustment;
     this.iosDeferredAdjustment = 0;
+    const nextOffset = Math.max(0, offset + delta);
+    this.scrollOffset = nextOffset;
     this.writeScrollOffset(
-      offset,
-      (this.scrollAdjustments += delta),
+      nextOffset,
       undefined,
       `virt:iosFlush(${delta > 0 ? "+" : ""}${Math.round(delta)})`,
     );
@@ -543,14 +501,14 @@ class Virtualizer<
     ) {
       // Settled within a pixel: land exactly on the target.
       if (this.getScrollOffset() !== targetOffset) {
-        this.writeScrollOffset(targetOffset, 0, "auto", "virt:reconcile");
+        this.writeScrollOffset(targetOffset, "auto", "virt:reconcile");
       }
       this.scrollState = null;
       return;
     }
     if (targetChanged) {
       state.lastTargetOffset = targetOffset;
-      this.writeScrollOffset(targetOffset, 0, "auto", "virt:reconcile");
+      this.writeScrollOffset(targetOffset, "auto", "virt:reconcile");
     }
     this.scheduleScrollReconcile();
   }
@@ -711,8 +669,19 @@ class Virtualizer<
     }
   };
 
-  private resizeItem(index: number, size: number) {
-    if (index < 0 || index >= this.options.count) return;
+  private getLiveScrollOffset() {
+    if (this.intendedScrollOffset !== null || !this.scrollElement) {
+      return this.getScrollOffset();
+    }
+    return this.scrollElement.scrollTop;
+  }
+
+  private recordItemResize(
+    index: number,
+    size: number,
+    scrollTop: number,
+  ): { delta: number; shouldAdjust: boolean } | null {
+    if (index < 0 || index >= this.options.count) return null;
     let key: Key;
     let itemStart: number;
     let cachedSize: number;
@@ -722,29 +691,102 @@ class Virtualizer<
       cachedSize = this.flat[index * 2 + 1];
     } else {
       const item = this.measurementsCache[index];
-      if (!item) return;
+      if (!item) return null;
       ({ key, start: itemStart, size: cachedSize } = item);
     }
-    const delta = size - (this.itemSizeCache.get(key) ?? cachedSize);
-    if (delta === 0) return;
-    // A resize above the viewport would move what the user sees, so the
-    // scroll position follows it: always on an item's first measurement, and
-    // not while scrolling up, where it makes items jump.
-    const shouldAdjustScroll =
-      itemStart < this.getScrollOffset() + this.scrollAdjustments &&
-      (!this.itemSizeCache.has(key) || this.scrollDirection !== "backward");
+    const prevSize = this.itemSizeCache.get(key) ?? cachedSize;
+    const delta = size - prevSize;
+    if (delta === 0) return null;
+    // Only adjust scroll for items strictly above the viewport (old bottom <=
+    // scrollTop). Straddling items can grow below the top edge, so shifting
+    // scrollTop for them shoves on-screen content downward.
+    const shouldAdjust = itemStart + prevSize <= scrollTop;
     if (this.pendingMin === null || index < this.pendingMin) {
       this.pendingMin = index;
     }
     this.itemSizeCache.set(key, size);
     this.itemSizeCacheVersion++;
-    if (shouldAdjustScroll) {
-      this.applyScrollAdjustment(
-        delta,
-        `virt:resize#${index}(${delta > 0 ? "+" : ""}${Math.round(delta)})`,
-      );
+    return { delta, shouldAdjust };
+  }
+
+  private commitResizes(
+    baseOffset: number,
+    totalDelta: number,
+    reason: string,
+  ) {
+    if (totalDelta !== 0) {
+      if (
+        isIOSWebKit() &&
+        (this.isScrolling || this.iosTouching || this.iosJustTouchEnded)
+      ) {
+        this.iosDeferredAdjustment += totalDelta;
+      } else {
+        const nextOffset = Math.max(0, baseOffset + totalDelta);
+        // Update scrollOffset and DOM geometry before writing scrollTop so the
+        // browser never clamps against the old container height.
+        this.scrollOffset = nextOffset;
+        this.notify(false);
+        this.writeScrollOffset(nextOffset, undefined, reason);
+        return;
+      }
     }
     this.notify(false);
+  }
+
+  private resizeEntries(entries: ResizeObserverEntry[]) {
+    const baseOffset = this.getLiveScrollOffset();
+    let changed = false;
+    let totalDelta = 0;
+    let lastAdjustedIndex = -1;
+    let adjustedCount = 0;
+    for (const entry of entries) {
+      const node = entry.target as TItemElement;
+      const index = this.indexFromElement(node);
+      if (!node.isConnected) {
+        this.getItemObserver()?.unobserve(node);
+        // By node, not index: the index may be stale once items go.
+        for (const [key, cached] of this.elementsCache) {
+          if (cached === node) {
+            this.elementsCache.delete(key);
+            break;
+          }
+        }
+        continue;
+      }
+      const result = this.recordItemResize(
+        index,
+        this.options.measureElement(node, entry, this),
+        baseOffset,
+      );
+      if (!result) continue;
+      changed = true;
+      if (result.shouldAdjust) {
+        totalDelta += result.delta;
+        lastAdjustedIndex = index;
+        adjustedCount++;
+      }
+    }
+    if (!changed) return;
+    const tag =
+      adjustedCount === 1
+        ? `#${lastAdjustedIndex}`
+        : `x${adjustedCount}#${lastAdjustedIndex}`;
+    this.commitResizes(
+      baseOffset,
+      totalDelta,
+      `virt:resize${tag}(${totalDelta > 0 ? "+" : ""}${Math.round(totalDelta)})`,
+    );
+  }
+
+  private resizeItem(index: number, size: number) {
+    const baseOffset = this.getLiveScrollOffset();
+    const result = this.recordItemResize(index, size, baseOffset);
+    if (!result) return;
+    this.commitResizes(
+      baseOffset,
+      result.shouldAdjust ? result.delta : 0,
+      `virt:resize#${index}(${result.delta > 0 ? "+" : ""}${Math.round(result.delta)})`,
+    );
   }
 
   private getMaxScrollOffset() {
@@ -798,7 +840,7 @@ class Virtualizer<
       startedAt: this.now(),
       lastTargetOffset: offset,
     };
-    this.writeScrollOffset(offset, 0, "auto", "virt:scrollTo");
+    this.writeScrollOffset(offset, "auto", "virt:scrollTo");
     this.scheduleScrollReconcile();
   };
 
@@ -816,7 +858,7 @@ class Virtualizer<
       startedAt: this.now(),
       lastTargetOffset: offset,
     };
-    this.writeScrollOffset(offset, 0, "auto", "virt:scrollTo");
+    this.writeScrollOffset(offset, "auto", "virt:scrollTo");
     this.scheduleScrollReconcile();
   };
 
@@ -831,13 +873,12 @@ class Virtualizer<
 
   private writeScrollOffset(
     offset: number,
-    adjustments = 0,
     behavior?: ScrollBehavior,
     reason = "virt:write",
   ) {
-    this.intendedScrollOffset = offset + adjustments;
-    noteScrollWrite(this.scrollElement, reason, this.intendedScrollOffset);
-    this.scrollElement?.scrollTo?.({ top: offset + adjustments, behavior });
+    this.intendedScrollOffset = offset;
+    noteScrollWrite(this.scrollElement, reason, offset);
+    this.scrollElement?.scrollTo?.({ top: offset, behavior });
   }
 }
 

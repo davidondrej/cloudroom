@@ -137,19 +137,13 @@ function renderBrowse({
   return { onInstall, onOpenPlugin };
 }
 
-function groupLabels(): string[] {
-  return screen
-    .getAllByRole("heading", { level: 2 })
-    .map((heading) => heading.textContent ?? "");
-}
-
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
 
 describe("BrowsePluginsTab", () => {
-  it("lists Cloudroom plugins first and folds third-party ones, ranked by installs", async () => {
+  it("shows official and community plugins separately and folds third-party plugins by install count", async () => {
     const thirdParty = (
       entry: PluginCatalogSearchEntry,
     ): PluginCatalogSearchEntry => ({
@@ -160,13 +154,23 @@ describe("BrowsePluginsTab", () => {
     renderBrowse({
       data: {
         entries: [
+          {
+            ...thirdParty(MEMORY_ENTRY),
+            entryId: "dispatch",
+            pluginId: "dispatch",
+            displayName: "Dispatch",
+            publisherLabel: "Cloudroom Community",
+          },
           TASKS_ENTRY,
           thirdParty({ ...SECURITY_ENTRY, installed: true }),
           thirdParty(MEMORY_ENTRY),
         ],
         collections: [],
       },
-      plugins: [makeInstalledPlugin({ id: "security", name: "Security" })],
+      plugins: [
+        makeInstalledPlugin({ id: "security", name: "Security" }),
+        makeInstalledPlugin({ id: "my-local", name: "My local plugin" }),
+      ],
     });
 
     const titles = () =>
@@ -174,18 +178,39 @@ describe("BrowsePluginsTab", () => {
         .getAllByRole("button", { name: /^Open .* details$/u })
         .map((button) => button.textContent);
     await screen.findByRole("button", { name: "Open Tasks details" });
-    expect(groupLabels()).toEqual(["Cloudroom plugins 1"]);
-    expect(titles()).toEqual(["Tasks"]);
+    expect(
+      screen
+        .getByRole("button", { name: /^Cloudroom Official, 1 plugin/u })
+        .getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(
+      screen
+        .getByRole("button", { name: /^Your plugins, 1 plugin/u })
+        .getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(titles()).toEqual(["Tasks", "Dispatch", "My local plugin"]);
+    const community = screen.getByRole("button", {
+      name: /^Cloudroom Community, 1 plugin/u,
+    });
+    fireEvent.click(community);
+    expect(titles()).toEqual(["Tasks", "My local plugin"]);
+    fireEvent.click(community);
 
     const fold = screen.getByRole("button", {
-      name: /^Third-party compatible/u,
+      name: /^Third-party compatible, 2 plugins/u,
     });
     expect(fold.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(fold);
     expect(screen.getByTestId("location-search").textContent).toBe(
       "?section=third-party",
     );
-    expect(titles()).toEqual(["Tasks", "Memory", "Security"]);
+    expect(titles()).toEqual([
+      "Tasks",
+      "Dispatch",
+      "My local plugin",
+      "Memory",
+      "Security",
+    ]);
     expect(screen.getByRole("button", { name: "Install Memory" })).toBeTruthy();
     expect(
       screen.getByRole("switch", { name: "Disable Security" }),
@@ -195,22 +220,54 @@ describe("BrowsePluginsTab", () => {
     expect(screen.getByTestId("location-search").textContent).toBe(
       "?section=third-party&category=security",
     );
-    expect(titles()).toEqual(["Tasks", "Security"]);
+    expect(titles()).toEqual([
+      "Tasks",
+      "Dispatch",
+      "My local plugin",
+      "Security",
+    ]);
   });
 
   it("filters by search, Installed, and Updates through the URL", async () => {
     renderBrowse({
       data: {
-        entries: [MEMORY_ENTRY, { ...SECURITY_ENTRY, installed: true }],
+        entries: [
+          MEMORY_ENTRY,
+          { ...SECURITY_ENTRY, installed: true },
+          { ...TASKS_ENTRY, installed: true },
+        ],
         collections: [],
       },
       plugins: [
         makeInstalledPlugin({
           id: "security",
           name: "Security",
+          provenance: "catalog",
+          changedAt: 100,
           updateState: { availableVersion: "2.0.0" },
         }),
-        makeInstalledPlugin({ id: "my-tool", name: "My tool" }),
+        makeInstalledPlugin({
+          id: "tasks",
+          name: "Tasks",
+          provenance: "builtin",
+          enabled: true,
+          defaultEnabled: true,
+          changedAt: 900,
+        }),
+        makeInstalledPlugin({
+          id: "backup-login",
+          name: "Backup Login",
+          provenance: "builtin",
+          enabled: false,
+          defaultEnabled: false,
+          changedAt: 800,
+        }),
+        makeInstalledPlugin({
+          id: "my-tool",
+          name: "My tool",
+          provenance: "direct",
+          changedAt: 500,
+        }),
       ],
     });
 
@@ -222,8 +279,18 @@ describe("BrowsePluginsTab", () => {
       "?view=installed",
     );
     expect(screen.queryByText("Memory")).toBeNull();
-    expect(screen.getByText("My tool")).toBeTruthy();
-    expect(groupLabels()).toContain("Your plugins");
+    expect(
+      screen.getByRole("button", { name: /^Your plugins, 2 plugins/u }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /^Preinstalled, 2 plugins/u }),
+    ).toBeTruthy();
+    // User-added/enabled plugins appear first (most recent to least recent), followed by Preinstalled.
+    expect(
+      screen
+        .getAllByRole("button", { name: /^Open .* details$/u })
+        .map((button) => button.textContent),
+    ).toEqual(["My tool", "Security", "Tasks", "Backup Login"]);
 
     fireEvent.click(screen.getByRole("radio", { name: "Updates 1" }));
     expect(screen.queryByText("My tool")).toBeNull();
@@ -314,7 +381,7 @@ describe("BrowsePluginsTab", () => {
     );
   });
 
-  it("ranks Cloudroom and built-ins at the top during search and folds third-party on strong matches", async () => {
+  it("ranks Cloudroom at the top during search, hides always-on built-ins, and folds third-party on strong matches", async () => {
     const repoSync: PluginCatalogSearchEntry = {
       ...MEMORY_ENTRY,
       entryId: "repo-sync",
@@ -366,16 +433,19 @@ describe("BrowsePluginsTab", () => {
     });
 
     await screen.findByRole("button", { name: "Open RepoSync details" });
+    expect(screen.queryByText("Built into Cloudroom")).toBeNull();
+    expect(screen.queryByText("GPU")).toBeNull();
 
-    // Strong Cloudroom match: RepoSync + built-in GPU on top, third-party folded shut.
+    // Strong Cloudroom match: RepoSync on top, always-on GPU hidden, third-party folded shut.
     const input = screen.getByRole("textbox", { name: "Search plugins" });
     fireEvent.change(input, { target: { value: "repo" } });
     expect(
       screen
         .getAllByRole("button", { name: /^Open .* details$/u })
         .map((button) => button.textContent),
-    ).toEqual(["RepoSync", "GPU"]);
-    expect(screen.getByText("Built in")).toBeTruthy();
+    ).toEqual(["RepoSync"]);
+    expect(screen.queryByText("GPU")).toBeNull();
+    expect(screen.queryByText("Built in")).toBeNull();
     expect(screen.queryByText("Built into Cloudroom")).toBeNull();
     const fold = screen.getByRole("button", {
       name: /^Third-party compatible/u,

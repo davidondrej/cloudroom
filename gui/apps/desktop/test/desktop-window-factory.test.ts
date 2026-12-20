@@ -189,7 +189,15 @@ class FakeDesktopWindow implements DesktopBrowserWindow {
   }
 
   on(
-    eventName: "close" | "closed" | "enter-full-screen" | "leave-full-screen",
+    eventName:
+      | "close"
+      | "closed"
+      | "enter-full-screen"
+      | "leave-full-screen"
+      | "maximize"
+      | "move"
+      | "resize"
+      | "unmaximize",
     listener: () => void,
   ): void {
     if (eventName === "closed") {

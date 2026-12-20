@@ -340,6 +340,8 @@ export interface AcpMaintenanceTarget {
     | ((installedExecutable: string | null) => ProviderInstallationCommand)
     | undefined;
   command: string | null;
+  /** The agent's sign-in, for agents without a maintenance dialect (Grok). */
+  loginCommand?: string;
   /** Older CLIs lack the ACP launch (legacy Kilo 0.x has no `kilo acp`, #1156). */
   minimumVersion?: string;
   /** Version installed by a pinned installer, exposed as latestVersion for auto-update. */
@@ -359,7 +361,8 @@ function versionUnsupported(
 }
 
 function loginCommandFor(target: AcpMaintenanceTarget): string | null {
-  const login = target.maintenance?.loginCommand ?? null;
+  const login =
+    target.maintenance?.loginCommand ?? target.loginCommand ?? null;
   const { command } = target;
   if (login === null || command === null || !path.isAbsolute(command)) {
     return login;
@@ -375,7 +378,8 @@ function loginCommandFor(target: AcpMaintenanceTarget): string | null {
     ? formatCommand(command, [])
     : /^[\w.:\\~-]+$/u.test(command)
       ? command
-      : `& '${command.replaceAll("'", "''")}'`;
+      : // PowerShell also closes '...' on typographic single quotes.
+        `& '${command.replace(/['‘-‛]/gu, "$&$&")}'`;
   return `${shown}${login.slice(name.length)}`;
 }
 

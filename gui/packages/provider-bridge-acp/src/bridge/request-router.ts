@@ -174,6 +174,9 @@ function buildMaintenanceTarget(
             acpInstallerCommand(withKimiMirrorForThisMachine(installer.data))
         : undefined),
     command: launchSpec?.command ?? null,
+    ...(typeof providerOptions?.["acpLoginCommand"] === "string"
+      ? { loginCommand: providerOptions["acpLoginCommand"] }
+      : {}),
     ...(typeof providerOptions?.["acpMinimumVersion"] === "string"
       ? { minimumVersion: providerOptions["acpMinimumVersion"] }
       : {}),

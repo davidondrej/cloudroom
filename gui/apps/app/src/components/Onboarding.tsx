@@ -13,6 +13,7 @@ import { selectCloudForNewThreads } from "@/hooks/useStartingMachine";
 import { onboardingOpenAtom } from "@/lib/popups";
 import { ImportChats } from "@/components/settings/ImportChats";
 import { useOwnCoreConnection } from "@/components/settings/SelfHostedCoreForm";
+import { CLOUDROOM_AGENT_ID } from "@/components/thread/timeline/plan-limit-agents";
 import { RoomLogo } from "@/components/ui/cloudroom-logo";
 import { appToast } from "@/components/ui/app-toast";
 import { useCreateProject } from "@/hooks/mutations/project-mutations";
@@ -37,6 +38,7 @@ import { getRootComposeRoutePath } from "@/lib/route-paths";
 import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
 import { sdk } from "@/lib/sdk";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import cloudUrl from "../../../../assets/room-cloud.png";
 
 const dismissedAtom = atomWithStorage("cloudroom.setup.dismissed", false, booleanLocalStorage, { getOnInit: true });
 // Auto-open sign-in at most once on a fresh desktop install (ADR 20261215-123826, docs/scopes/onboarding.md).
@@ -46,7 +48,7 @@ const autoSignInDoneAtom = atomWithStorage("cloudroom.setup.signInGroup", false,
 const STEPS = ["Sign in", "Connect an agent", "Connect GitHub", "Import your work"];
 const STEP_IDS = ["account", "agent", "github", "project"] as const;
 type SetupStepId = (typeof STEP_IDS)[number];
-type SetupDetail = "gitlab" | "claude" | "codex" | "both" | "none" | "existing" | "found" | "folder" | "recent_folder" | "bb_import" | "chat_import" | "pi" | "opencode" | "cursor" | "hermes" | "grok" | "devin" | "droid" | "kimi" | "antigravity" | "fx" | "openclaw" | "agent-zero" | "omp" | "a0lite" | "auto" | "repos" | "mac";
+type SetupDetail = "gitlab" | "claude" | "codex" | "both" | "none" | "existing" | "found" | "folder" | "recent_folder" | "bb_import" | "chat_import" | "pi" | "opencode" | "cursor" | "hermes" | "grok" | "devin" | "droid" | "kimi" | "antigravity" | "fx" | "openclaw" | "agent-zero" | "omp" | "a0lite" | "cloudroom" | "auto" | "repos" | "mac";
 const agentDetail = (id: string) => id.replace(/^acp-/, "").replace(/-agent$/, "") as SetupDetail;
 function track(step: SetupStepId, action: "viewed" | "started" | "done" | "skipped" | "closed" | "detected", detail: SetupDetail | null = null, agents?: SetupDetail[]) {
   void fetchWithAppSurface("/api/v1/cloudroom/setup-step", {
@@ -57,11 +59,11 @@ const LATER = ["Your Cloudroom account", "Claude Code or Codex", "For private re
 // Follows the app theme, which follows the system by default.
 const PALETTE = {
   light: {
-    "--ob-bg": "#faf7ef", "--ob-rail": "#f2ecde", "--ob-card": "#fffdf7", "--ob-line": "#e2dac6", "--ob-dash": "#c9bfa6",
+    "--ob-bg": "#faf7ef", "--ob-rail": "#f2ecde", "--ob-card": "#fffdf7", "--ob-line": "#e2dac6", "--ob-dash": "#c9bfa6", "--ob-slot": "#a79c84",
     "--ob-ink": "#29251e", "--ob-muted": "#7a7263", "--ob-lime": "#bfff00", "--ob-ok": "#4d6b00", "--ob-green": "#17803f", "--ob-error": "#b42318", "--ob-mark": "#bfff00", "--ob-edge": "#29251e", "--ob-shadow": "#29251e", "--ob-strong": "#29251e", "--ob-btn-shadow": "#29251e",
   },
   dark: {
-    "--ob-bg": "#0f0f0f", "--ob-rail": "#151515", "--ob-card": "#1b1b1b", "--ob-line": "#2b2b2b", "--ob-dash": "#3d3d3d",
+    "--ob-bg": "#0f0f0f", "--ob-rail": "#151515", "--ob-card": "#1b1b1b", "--ob-line": "#2b2b2b", "--ob-dash": "#3d3d3d", "--ob-slot": "#5e5e5e",
     "--ob-ink": "#f1f1f1", "--ob-muted": "#9b9b9b", "--ob-lime": "#bfff00", "--ob-ok": "#bfff00", "--ob-green": "#3ecf6e", "--ob-error": "#ff7a6b", "--ob-mark": "transparent", "--ob-mark-ink": "#bfff00", "--ob-edge": "#000000", "--ob-shadow": "#3a4d00", "--ob-strong": "#5e5e5e", "--ob-btn-shadow": "#464646",
   },
 } as Record<Theme, CSSProperties>;
@@ -92,7 +94,10 @@ export function useSetupProgress() {
   const defaultAgent = useSystemConfig().data?.generalSettings.defaultProviderId ?? null;
   const extra = defaultAgent === "claude-code" || defaultAgent === "codex" ? null : defaultAgent;
   const provider = useSystemProviders().data?.find((entry) => entry.id === extra);
-  const signedIn = useMacAgents(extra !== null).data?.includes(extra ?? "") === true;
+  // Cloudroom is built in: the account is its login, so there is nothing to look for on this computer.
+  const builtIn = extra === CLOUDROOM_AGENT_ID;
+  const onMac = useMacAgents(extra !== null && !builtIn).data?.includes(extra ?? "") === true;
+  const signedIn = builtIn ? Boolean(accountId) && ready : onMac;
   const other = provider && signedIn ? provider.id : null;
   const agents = { claude: claude.data?.state === "connected", codex: codex.data?.state === "connected", other, otherName: other && provider?.displayName };
   const gitlab = useGitlabConnection(Boolean(accountId) && ready);
@@ -599,6 +604,7 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
   const ask = { ...askedAccess, mac: askedAccess.mac && os !== undefined };
   const { macAccess, copyLogins } = choices;
   const showingChoices = Boolean(agents.claude || agents.codex || agents.other);
+  const [choicesFromStart] = useState(showingChoices);
   useEffect(() => {
     if (!showingChoices) return;
     if (ask.mac) onChoiceShown("mac");
@@ -655,6 +661,8 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
     codexWasWaiting.current = codexState === "waiting";
   }, [codexState, codexMessage]);
   const waiting = progress.ownCore ? (ready ? null : "Your Core isn't reachable") : !account.data?.account ? "Log in first" : offline ? "Cloud unreachable" : !ready ? "Starting your cloud…" : null;
+  const cloudroomOn = agents.other === CLOUDROOM_AGENT_ID;
+  const cloudroomOffered = useSystemProviders().data?.some((entry) => entry.id === CLOUDROOM_AGENT_ID && entry.available) === true;
   const connectedLead = agents.claude && agents.codex ? "Agents" : agents.claude ? "Claude Code" : "Codex";
   const action = (connected: boolean, button: ReactNode) => (connected ? <Connected /> : waiting ? <Note>{waiting}</Note> : button);
   return (
@@ -691,14 +699,26 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
             <Outline className={cn(CONNECT, "tabular-nums")} disabled={connectCodex.isPending} onClick={() => { started("codex"); connectCodex.mutate(); }}>{connectCodex.isPending ? "Connecting…" : "Connect"}</Outline>
           ))}
         </Card>
+        {Boolean(account.data?.account) && cloudroomOffered && (cloudroomOn || !(agents.claude || agents.codex)) && (
+          <CloudroomSlot
+            on={cloudroomOn}
+            waiting={waiting}
+            // Only Free accounts get the 1,000, and one that dropped back to Free may have none.
+            freeCredits={(account.data?.plan ?? "free") === "free" && account.data?.planUsage?.creditsLimit !== 0}
+            onClick={() => pick(CLOUDROOM_AGENT_ID)}
+          />
+        )}
       </div>
       <MoreAgents agents={macAgents.data ?? []} picked={agents.other} pick={pick} />
       {offline && <CloudOffline />}
       {/* Hidden until an agent connects, so the choices don't distract from Connect. */}
       {showingChoices && (ask.mac || ask.logins) && (
-        <div className="mt-4 flex gap-6 text-[12.5px] text-(--ob-muted) duration-300 animate-in fade-in-0">
-          {ask.logins && <Choice checked={copyLogins} onChange={(value) => { setChoices({ ...choices, copyLogins: value }); if (account.data?.copyLogins != null && account.data.copyLogins !== value) saveCopyLogins.mutate(value); }} label="Copy logins to the cloud" detail="Agent logins, API keys, and model providers." />}
-          {ask.mac && <Choice checked={macAccess} onChange={(value) => { setChoices({ ...choices, macAccess: value }); if (account.data?.macAccess != null && account.data.macAccess !== value) saveMacAccess.mutate(value); }} label="Let cloud agents use this computer" detail="Far more powerful agents. Turn off anytime." />}
+        // Opens its own height, so connecting an agent never makes the page jump.
+        <div className={cn("mt-4 grid grid-rows-[1fr] transition-[grid-template-rows,margin-top] duration-300 motion-reduce:transition-none", !choicesFromStart && "starting:mt-0 starting:grid-rows-[0fr]")}>
+          <div className="flex min-h-0 gap-6 overflow-y-clip text-[12.5px] text-(--ob-muted) duration-300 animate-in fade-in-0">
+            {ask.logins && <Choice checked={copyLogins} onChange={(value) => { setChoices({ ...choices, copyLogins: value }); if (account.data?.copyLogins != null && account.data.copyLogins !== value) saveCopyLogins.mutate(value); }} label="Copy logins to the cloud" detail="Agent logins, API keys, and model providers." />}
+            {ask.mac && <Choice checked={macAccess} onChange={(value) => { setChoices({ ...choices, macAccess: value }); if (account.data?.macAccess != null && account.data.macAccess !== value) saveMacAccess.mutate(value); }} label="Let cloud agents use this computer" detail="Far more powerful agents. Turn off anytime." />}
+          </div>
         </div>
       )}
       <div className="mt-8 flex items-center gap-5">
@@ -717,6 +737,62 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
         </div>
       )}
     </>
+  );
+}
+
+/** A dashed box. Dashes are counted per side, so its corners always close. */
+function DashedBox({ across, down, className }: { across: number; down: number; className: string }) {
+  return (
+    <svg aria-hidden className={cn("ob-dashes pointer-events-none absolute inset-0 size-full", className)}>
+      <line y1=".5" x2="100%" y2=".5" pathLength={across} />
+      <line y1="100%" x2="100%" y2="100%" transform="translate(0 -.5)" pathLength={across} />
+      <line x1=".5" x2=".5" y2="100%" pathLength={down} />
+      <line x1="100%" x2="100%" y2="100%" transform="translate(-.5)" pathLength={down} />
+    </svg>
+  );
+}
+
+/** For people with no Claude or ChatGPT plan: an empty slot that one click fills with built-in Cloudroom (docs/scopes/onboarding.md). */
+function CloudroomSlot({ on, waiting, freeCredits, onClick }: { on: boolean; waiting: string | null; freeCredits: boolean; onClick: () => void }) {
+  // Coming back to an already connected Cloudroom shows the plain card, with no animation.
+  const [wasEmpty, setWasEmpty] = useState(!on);
+  if (!on && !wasEmpty) setWasEmpty(true);
+  const card = (
+    <Card
+      on
+      isDefault
+      logo={(
+        <span className="relative grid size-11 place-items-center">
+          <span className="ob-slot-lime absolute inset-0 bg-(--ob-lime)" />
+          <img src={cloudUrl} alt="" className="relative size-[41px]" />
+        </span>
+      )}
+      name="Cloudroom"
+      detail={freeCredits ? "1,000 free credits included" : "Uses your Cloud Credits"}
+    >
+      <Connected />
+    </Card>
+  );
+  if (on && !wasEmpty) return card;
+  return (
+    <div data-on={on || undefined} className={cn("ob-slot relative grid min-h-[85px] transition-colors duration-150 *:[grid-area:1/1]", on ? "bg-(--ob-card)" : "has-[button:enabled:hover]:bg-[color-mix(in_oklab,var(--ob-card)_70%,var(--ob-bg))]")}>
+      <button type="button" aria-hidden={on || undefined} disabled={on || waiting !== null} onClick={onClick} className="group peer flex items-center gap-4 px-[23px] py-[18px] text-left outline-none">
+        <span className="relative grid size-11 shrink-0 place-items-center">
+          <DashedBox across={6} down={6} className="stroke-(--ob-slot) group-enabled:group-hover:stroke-(--ob-muted) group-focus-visible:stroke-(--ob-muted)" />
+          <img src={cloudUrl} alt="" className="size-[41px] opacity-40 grayscale transition-[opacity,filter] duration-200 group-enabled:group-hover:opacity-100 group-enabled:group-hover:grayscale-0 group-focus-visible:opacity-100 group-focus-visible:grayscale-0" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <b className="block text-base font-semibold">No Claude or ChatGPT?</b>
+          <span className="text-[13px] text-(--ob-muted)">{freeCredits ? "Cloudroom comes with 1,000 free credits" : "Cloudroom uses your Cloud Credits"}</span>
+        </span>
+        {waiting ? <Note>{waiting}</Note> : (
+          // The padding lines its arrow up with the Connect buttons' arrows.
+          <span className="shrink-0 text-[15px] font-semibold text-(--ob-muted) transition-colors duration-150 group-hover:text-(--ob-ink) group-focus-visible:text-(--ob-ink) after:ml-2.5 after:content-['→'] sm:pr-[26px]">{freeCredits ? "Start free" : "Use Cloudroom"}</span>
+        )}
+      </button>
+      {on && card}
+      <DashedBox across={50} down={7} className={on ? "stroke-(--ob-strong)" : "stroke-(--ob-slot) peer-enabled:peer-hover:stroke-(--ob-muted) peer-focus-visible:stroke-(--ob-ink)"} />
+    </div>
   );
 }
 
