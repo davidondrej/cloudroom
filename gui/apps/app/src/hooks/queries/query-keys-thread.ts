@@ -10,18 +10,7 @@ import {
   DEFAULT_THREAD_STORAGE_FILE_LIST_OPTIONS,
   type ThreadStorageFileListOptions,
 } from "@/lib/thread-storage-files";
-
-type OptionalId = string | null | undefined;
-
-const tagPrefix =
-  <T extends string>(tag: T) =>
-  (): readonly [T] =>
-    [tag] as const;
-
-const tagKey =
-  <T extends string, Id = string>(tag: T) =>
-  (id: Id): readonly [T, Id] =>
-    [tag, id] as const;
+import { tagKey, tagPrefix, type OptionalId } from "./query-key-builders";
 
 export const SIDEBAR_NAVIGATION_QUERY_KEY = "sidebarNavigation";
 export const THREADS_QUERY_KEY = "threads";
@@ -68,9 +57,6 @@ export interface ThreadTimelineTurnSummaryDetailsQueryIdentity {
 export const sidebarNavigationQueryKey = tagPrefix(
   SIDEBAR_NAVIGATION_QUERY_KEY,
 );
-export type SidebarNavigationQueryKey = ReturnType<
-  typeof sidebarNavigationQueryKey
->;
 
 export const threadsQueryKey = tagPrefix(THREADS_QUERY_KEY);
 export const threadListQueryKey = (filters: ThreadListQueryFilters) =>
@@ -99,9 +85,6 @@ export const threadQueryKey = tagKey(THREAD_QUERY_KEY);
 export const allThreadQueryKeyPrefix = tagPrefix(THREAD_QUERY_KEY);
 export const threadTabsQueryKey = tagKey("threadTabs");
 export const threadDetailBootstrapQueryKey = tagKey("threadDetailBootstrap");
-export const allThreadDetailBootstrapQueryKeyPrefix = tagPrefix(
-  "threadDetailBootstrap",
-);
 export const threadReasoningSaveKey = (threadId: string) => [
   "thread-reasoning",
   threadId,
@@ -135,44 +118,24 @@ export const threadStorageFilesQueryKey = (
   threadId: string,
   options: ThreadStorageFileListOptions = DEFAULT_THREAD_STORAGE_FILE_LIST_OPTIONS,
 ) => ["threadStorageFiles", threadId, options] as const;
-export const allThreadStorageFilesQueryKeyPrefix =
-  tagPrefix("threadStorageFiles");
-export const threadStorageFilesForThreadQueryKeyPrefix =
-  tagKey("threadStorageFiles");
 
 export const threadStorageLocationQueryKey = tagKey("threadStorageLocation");
-export const allThreadStorageLocationsQueryKeyPrefix = tagPrefix(
-  "threadStorageLocation",
-);
 
 export const threadStoragePathsQueryKey = (
   threadId: string,
   options: PathListOptions = DEFAULT_FILE_ONLY_PATH_LIST_OPTIONS,
 ) => ["threadStoragePaths", threadId, options] as const;
-export const allThreadStoragePathsQueryKeyPrefix =
-  tagPrefix("threadStoragePaths");
-export const threadStoragePathsForThreadQueryKeyPrefix =
-  tagKey("threadStoragePaths");
 
 export const threadStorageFilePreviewQueryKey = (
   threadId: string,
   path: string | null,
 ) => ["threadStorageFilePreview", threadId, path] as const;
-export const allThreadStorageFilePreviewQueryKeyPrefix = tagPrefix(
-  "threadStorageFilePreview",
-);
-export const threadStorageFilePreviewQueryKeyPrefix = tagKey(
-  "threadStorageFilePreview",
-);
 
 export const threadHostFilePreviewQueryKey = (
   threadId: string,
   environmentId: OptionalId,
   path: string | null,
 ) => ["threadHostFilePreview", threadId, environmentId, path] as const;
-export const allThreadHostFilePreviewQueryKeyPrefix = tagPrefix(
-  "threadHostFilePreview",
-);
 
 export const threadFileExistenceQueryKeyPrefix = tagKey("threadFileExistence");
 export const threadFileExistenceQueryKey = (

@@ -224,40 +224,49 @@ export const fileOpenTargetPreferenceAtom =
     { getOnInit: true },
   );
 
+function resolveStoredOrDefaultAppTarget(
+  capability: WorkspaceOpenTargetCapability,
+  contextKind: WorkspaceOpenTargetContextKind,
+  preferredTargetId: StoredWorkspaceOpenTargetPreference,
+  targets: WorkspaceOpenTarget[],
+): WorkspaceOpenTarget | null {
+  if (preferredTargetId === null) {
+    return null;
+  }
+  const preferredTarget = targets.find(
+    (target) => target.id === preferredTargetId,
+  );
+  if (
+    preferredTarget &&
+    supportsWorkspaceOpenTargetCapability({
+      capability,
+      contextKind,
+      target: preferredTarget,
+    })
+  ) {
+    return preferredTarget;
+  }
+  return preferredTarget
+    ? null
+    : resolveDefaultAppWorkspaceOpenTarget(capability, contextKind, targets);
+}
+
 export function resolvePreferredWorkspaceOpenTarget(
   args: ResolvePreferredWorkspaceOpenTargetArgs,
 ): WorkspaceOpenTarget | null {
   const contextKind = args.contextKind ?? "local";
-  if (args.preferredTargetId !== null) {
-    const preferredTarget = args.targets.find(
-      (target) => target.id === args.preferredTargetId,
-    );
-    if (
-      preferredTarget &&
-      supportsWorkspaceOpenTargetCapability({
-        capability: args.capability,
-        contextKind,
-        target: preferredTarget,
-      })
-    ) {
-      return preferredTarget;
-    }
-    if (!preferredTarget) {
-      const defaultAppTarget = resolveDefaultAppWorkspaceOpenTarget(
-        args.capability,
-        contextKind,
-        args.targets,
-      );
-      if (defaultAppTarget) {
-        return defaultAppTarget;
-      }
-    }
-  }
-
-  return resolveFallbackWorkspaceOpenTarget(
-    args.capability,
-    contextKind,
-    args.targets,
+  return (
+    resolveStoredOrDefaultAppTarget(
+      args.capability,
+      contextKind,
+      args.preferredTargetId,
+      args.targets,
+    ) ??
+    resolveFallbackWorkspaceOpenTarget(
+      args.capability,
+      contextKind,
+      args.targets,
+    )
   );
 }
 
@@ -271,38 +280,20 @@ export function resolvePreferredWorkspaceOpenFileTarget(
   const targets = isNativeViewablePath(args.path)
     ? args.targets
     : args.targets.filter((target) => target.kind !== "default-app");
-  if (args.preferredTargetId !== null) {
-    const preferredTarget = targets.find(
-      (target) => target.id === args.preferredTargetId,
-    );
-    if (
-      preferredTarget &&
-      supportsWorkspaceOpenTargetCapability({
-        capability: "openFile",
-        contextKind,
-        target: preferredTarget,
-      })
-    ) {
-      return preferredTarget;
-    }
-    if (!preferredTarget) {
-      const defaultAppTarget = resolveDefaultAppWorkspaceOpenTarget(
-        "openFile",
-        contextKind,
-        targets,
-      );
-      if (defaultAppTarget) {
-        return defaultAppTarget;
-      }
-    }
-  }
-
-  return resolveRankedWorkspaceOpenFileFallback({
-    contextKind,
-    lineNumber: args.lineNumber ?? null,
-    path: args.path,
-    targets,
-  });
+  return (
+    resolveStoredOrDefaultAppTarget(
+      "openFile",
+      contextKind,
+      args.preferredTargetId,
+      targets,
+    ) ??
+    resolveRankedWorkspaceOpenFileFallback({
+      contextKind,
+      lineNumber: args.lineNumber ?? null,
+      path: args.path,
+      targets,
+    })
+  );
 }
 
 function useOverrideUnknownOpenTargetPreference(
@@ -334,12 +325,11 @@ function useOverrideUnknownOpenTargetPreference(
   }, [preferredTargetId, setPreferredTargetId, targets]);
 }
 
-export function useWorkspaceOpenTargetPreference(
+function useManagedOpenTargetPreference(
+  preferenceAtom: typeof workspaceOpenTargetPreferenceAtom,
   targets?: WorkspaceOpenTarget[],
 ) {
-  const [preferredTargetId, setPreferredTargetId] = useAtom(
-    workspaceOpenTargetPreferenceAtom,
-  );
+  const [preferredTargetId, setPreferredTargetId] = useAtom(preferenceAtom);
   useOverrideUnknownOpenTargetPreference(
     preferredTargetId,
     setPreferredTargetId,
@@ -348,14 +338,15 @@ export function useWorkspaceOpenTargetPreference(
   return [preferredTargetId, setPreferredTargetId] as const;
 }
 
-export function useFileOpenTargetPreference(targets?: WorkspaceOpenTarget[]) {
-  const [preferredTargetId, setPreferredTargetId] = useAtom(
-    fileOpenTargetPreferenceAtom,
-  );
-  useOverrideUnknownOpenTargetPreference(
-    preferredTargetId,
-    setPreferredTargetId,
+export function useWorkspaceOpenTargetPreference(
+  targets?: WorkspaceOpenTarget[],
+) {
+  return useManagedOpenTargetPreference(
+    workspaceOpenTargetPreferenceAtom,
     targets,
   );
-  return [preferredTargetId, setPreferredTargetId] as const;
+}
+
+export function useFileOpenTargetPreference(targets?: WorkspaceOpenTarget[]) {
+  return useManagedOpenTargetPreference(fileOpenTargetPreferenceAtom, targets);
 }

@@ -5,74 +5,112 @@ import {
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import type { ImageContent } from "@earendil-works/pi-ai";
 
-interface ExtractedPiPromptInput {
+export interface ExtractedPiPromptInput {
   text: string;
   images: ImageContent[];
 }
 
-interface SelectedPiSkill {
-  chunkIndex: number;
-  end: number;
-  name: string;
-  start: number;
+interface SkillSpan {
+  readonly segmentIndex: number;
+  readonly start: number;
+  readonly end: number;
+  readonly skillName: string;
+}
+
+type TextPromptInput = Extract<PromptInput, { type: "text" }>;
+
+function collectValidSkillSpans(
+  item: TextPromptInput,
+  segmentIndex: number,
+  out: SkillSpan[],
+): void {
+  for (const mention of item.mentions) {
+    const { resource, start, end } = mention;
+    if (
+      resource.kind !== "command" ||
+      resource.source !== "skill" ||
+      resource.trigger !== "/"
+    ) {
+      continue;
+    }
+    if (start >= end || end > item.text.length) {
+      continue;
+    }
+    if (item.text.slice(start, end) !== `${resource.trigger}${resource.name}`) {
+      continue;
+    }
+    out.push({ segmentIndex, start, end, skillName: resource.name });
+  }
+}
+
+function loadLocalImage(filePath: string): ImageContent | null {
+  try {
+    return {
+      type: "image",
+      data: readFileSync(filePath).toString("base64"),
+      mimeType: mimeTypeFromExtension(filePath),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function formatSingleSkillInvocation(
+  segments: string[],
+  span: SkillSpan,
+): string {
+  const target = segments[span.segmentIndex];
+  if (target === undefined) {
+    return segments.join("\n");
+  }
+  const rewritten = [...segments];
+  rewritten[span.segmentIndex] =
+    target.slice(0, span.start) + target.slice(span.end);
+  const trailing = rewritten.join("\n");
+  if (!trailing) {
+    return `/skill:${span.skillName}`;
+  }
+  const gap = trailing.startsWith(" ") ? "" : " ";
+  return `/skill:${span.skillName}${gap}${trailing}`;
 }
 
 export function extractPiPromptInput(
-  input: PromptInput[],
+  items: PromptInput[],
 ): ExtractedPiPromptInput | null {
-  const chunks: string[] = [];
+  const segments: string[] = [];
   const images: ImageContent[] = [];
-  const skills: SelectedPiSkill[] = [];
-  for (const item of input) {
-    if (item.type === "text") {
-      const chunkIndex = chunks.push(item.text) - 1;
-      for (const mention of item.mentions) {
-        const resource = mention.resource;
-        if (
-          resource.kind === "command" &&
-          resource.source === "skill" &&
-          resource.trigger === "/" &&
-          mention.start < mention.end &&
-          mention.end <= item.text.length &&
-          item.text.slice(mention.start, mention.end) ===
-            `${resource.trigger}${resource.name}`
-        ) {
-          skills.push({
-            chunkIndex,
-            end: mention.end,
-            name: resource.name,
-            start: mention.start,
-          });
-        }
+  const skillSpans: SkillSpan[] = [];
+
+  for (const item of items) {
+    switch (item.type) {
+      case "text": {
+        const index = segments.push(item.text) - 1;
+        collectValidSkillSpans(item, index, skillSpans);
+        break;
       }
-    } else if (item.type === "localImage") {
-      try {
-        const data = readFileSync(item.path).toString("base64");
-        images.push({
-          type: "image",
-          data,
-          mimeType: mimeTypeFromExtension(item.path),
-        });
-      } catch {}
-    } else if (item.type === "localFile") {
-      chunks.push(`[Attached file: ${item.path}]`);
+      case "localImage": {
+        const encoded = loadLocalImage(item.path);
+        if (encoded) images.push(encoded);
+        break;
+      }
+      case "localFile": {
+        segments.push(`[Attached file: ${item.path}]`);
+        break;
+      }
     }
   }
-  const [skill] = skills;
-  if (skills.length === 1 && skill) {
-    const chunk = chunks[skill.chunkIndex];
-    if (chunk !== undefined) {
-      chunks[skill.chunkIndex] =
-        `${chunk.slice(0, skill.start)}${chunk.slice(skill.end)}`;
-      const argumentsText = chunks.join("\n");
-      const separator = argumentsText.startsWith(" ") ? "" : " ";
-      return {
-        text: `/skill:${skill.name}${argumentsText ? `${separator}${argumentsText}` : ""}`,
-        images,
-      };
-    }
+
+  if (skillSpans.length === 1) {
+    const onlySpan = skillSpans[0]!;
+    return {
+      text: formatSingleSkillInvocation(segments, onlySpan),
+      images,
+    };
   }
-  const text = chunks.length > 0 ? chunks.join("\n") : null;
-  if (!text && images.length === 0) return null;
-  return { text: text ?? "", images };
+
+  const joinedText = segments.join("\n");
+  if (joinedText.length === 0 && images.length === 0) {
+    return null;
+  }
+  return { text: joinedText, images };
 }

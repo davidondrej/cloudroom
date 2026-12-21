@@ -1075,6 +1075,7 @@ export function BottomAnchoredScrollBody({
       ? maxScrollOffsetRef.current
       : -1;
     let visDetail = "";
+    let measuredVisShift: number | null = null;
     const anchor = lastCapturedAnchorRef.current;
     if (anchor !== null) {
       const rowEl = findTimelineRowElement(scrollArea, anchor.rowId);
@@ -1082,14 +1083,26 @@ export function BottomAnchoredScrollBody({
         const currentOffset =
           scrollArea.getBoundingClientRect().top -
           rowEl.getBoundingClientRect().top;
-        const visShift = Math.round(currentOffset - anchor.offsetWithinRow);
         const anchorLag = Math.round(prevTop - anchor.scrollTop);
-        visDetail = ` vis=${visShift >= 0 ? "+" : ""}${visShift}(lag=${anchorLag})`;
+        measuredVisShift = Math.round(
+          currentOffset - anchor.offsetWithinRow - (prevTop - anchor.scrollTop),
+        );
+        visDetail = ` vis=${measuredVisShift >= 0 ? "+" : ""}${measuredVisShift}(lag=${anchorLag})`;
       }
     }
+    const jumpPx = oppositeWheel
+      ? measuredVisShift !== null
+        ? Math.abs(measuredVisShift) >= SCROLL_JUMP_LOG_MIN_PX
+          ? Math.abs(measuredVisShift)
+          : undefined
+        : !hasRecentVirtualizerScrollWrite(scrollArea)
+          ? Math.round(Math.abs(delta))
+          : undefined
+      : undefined;
     recordThreadScrollJump({
       threadId: scrollAnchorThreadId,
       detail: `${oppositeWheel ? "reverse" : "no_intent"} from=${Math.round(prevTop)} to=${Math.round(currentTop)} d=${delta > 0 ? "+" : ""}${Math.round(delta)} max=${Math.round(liveMax)} cachedMax=${Math.round(cachedMax)} stick=${shouldStickToBottomRef.current ? 1 : 0} intent=${recentIntent ? 1 : 0}${visDetail} writes=${formatRecentScrollWrites(scrollArea, now)}`,
+      ...(jumpPx !== undefined ? { jumpPx } : {}),
     });
   }, [hasRecentUserScrollIntent, scrollAnchorThreadId]);
 

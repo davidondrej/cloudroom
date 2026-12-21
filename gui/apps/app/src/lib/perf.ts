@@ -57,6 +57,7 @@ interface PerfEntry {
   hidden?: boolean;
   scriptMs?: number;
   layoutMs?: number;
+  jumpPx?: number;
   cause?: UiFreezeCause;
 }
 
@@ -901,11 +902,13 @@ export function formatRecentScrollWrites(
 export function recordThreadScrollJump(args: {
   threadId?: string;
   detail: string;
+  jumpPx?: number;
 }): void {
   recordPerf({
     metric: "thread_scroll_jump",
     ms: 0,
     ...(args.threadId ? { threadId: args.threadId.slice(0, 64) } : {}),
+    ...(args.jumpPx !== undefined ? { jumpPx: Math.round(args.jumpPx) } : {}),
     detail: args.detail.slice(0, DETAIL_MAX_LEN),
   });
 }

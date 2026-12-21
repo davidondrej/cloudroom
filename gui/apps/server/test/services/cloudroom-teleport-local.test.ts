@@ -259,10 +259,50 @@ it.skipIf(process.platform !== "linux")("Teleport to Local stops before switchin
   }
 });
 
+it("Teleport retries only the interrupted read and counts the file once", async () => {
+  const reply = (text: string) => ({ code: 0, stdout: Buffer.from(text).toString("hex"), stderr: "", truncated: false });
+  const dropped = new CloudroomError("Bad gateway", 502);
+  const runOnVm = vi.fn<CloudroomClient["runOnVm"]>()
+    .mockRejectedValueOnce(dropped).mockResolvedValueOnce(reply("3"))
+    .mockRejectedValueOnce(dropped).mockResolvedValueOnce(reply("abc"));
+  const allowed = { ...allowance(1), signal: new AbortController().signal };
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const file = download({ runOnVm } as unknown as CloudroomClient, "a", allowed);
+    await vi.runAllTimersAsync();
+    expect(await file).toEqual(Buffer.from("abc"));
+    expect(allowed.bytes).toBe(1024 * 1024 - 3);
+    const commands = runOnVm.mock.calls.map(([input]) => input.command);
+    expect(commands).toEqual([expect.stringContaining("wc -c"), commands[0], expect.stringContaining("tail -c"), commands[2]]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("cancelling Teleport clears a pending retry without another read", async () => {
+  const reads = new AbortController();
+  const runOnVm = vi.fn().mockRejectedValue(new CloudroomError("Bad gateway", 502));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const file = download({ runOnVm } as unknown as CloudroomClient, "a", { ...allowance(), signal: reads.signal });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(1);
+    reads.abort();
+    await expect(file).rejects.toMatchObject({ name: "AbortError" });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(runOnVm).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("a replaced Core can't make downloads hold more than their sizes, shared allowance, and JSON values", async () => {
   // `wc -c` reports `size`, and each piece holds `piece` bytes.
   const cloud = (size: string, piece: number) => async (command: string) => command.startsWith("[ -f") ? Buffer.from(`${size}\n`) : Buffer.alloc(piece);
   const client = {} as CloudroomClient;
+  await expect(download(client, "a", undefined, cloud("", 0))).rejects.toThrow("no valid size");
+  await expect(download(client, "a", undefined, cloud("0", 0))).resolves.toHaveLength(0);
+  await expect(download(client, "a", undefined, cloud("10", 9))).rejects.toThrow("only part of a");
   await expect(download(client, "a", undefined, cloud("Infinity", 0))).rejects.toThrow("no valid size");
   await expect(download(client, "a", undefined, cloud(String(2 ** 40), 0))).rejects.toThrow("a is over the 1024 MB limit.");
   await expect(download(client, "a", undefined, cloud("10", 11))).rejects.toThrow("more of a than was asked for");

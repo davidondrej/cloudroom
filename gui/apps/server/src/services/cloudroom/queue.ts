@@ -8,7 +8,7 @@ import type { SendMessageResponse } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import type { CloudroomClient } from "./client.js";
 import { appRequestId } from "./cloud-threads.js";
-import { cloudPromptLimit, commandReasoning, feature, harnessProfile, promptPayload, type CloudMessageRequest } from "./protocol.js";
+import { automaticReasoning, cloudPromptLimit, commandReasoning, feature, harnessProfile, promptPayload, type Capabilities, type CloudMessageRequest } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
 import { binding, command, commands, effectivePrompt, queuedPrompts, saveCommandState, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
@@ -28,7 +28,15 @@ export class CloudQueue {
   }
 
   currentReasoning(threadId: string, saved: Binding, preloadedPrompts?: Command[]): string {
-    return this.rt.host.getExecutionOverride(threadId)?.reasoningLevelOverride ?? commandReasoning((preloadedPrompts ?? this.prompts(threadId)).at(-1)?.input ?? "") ?? saved.reasoning;
+    const thread = this.rt.host.getThread(threadId);
+    const effort = thread?.reasoningLevelOverride ?? commandReasoning((preloadedPrompts ?? this.prompts(threadId)).at(-1)?.input ?? "") ?? saved.reasoning;
+    return automaticReasoning(thread?.providerId ?? "", saved.model, effort, sandboxThread(saved.coreUrl) ? this.rt.sandboxCapabilities : this.rt.lastCapabilities);
+  }
+
+  retryReasoning(harness: string, saved: Binding, capabilities: Capabilities): string {
+    // Older Core stores effort picks only in the override. Without a session, replay the original start.
+    const pick = harness === "uncensored" && saved.sessionId ? this.rt.host.getExecutionOverride(saved.threadId)?.reasoningLevelOverride : null;
+    return automaticReasoning(harness, saved.model, pick ?? saved.reasoning, capabilities);
   }
 
   enqueue(threadId: string, id: string, action: Command["command"], input: object, at?: number): void {
@@ -83,23 +91,26 @@ export class CloudQueue {
     if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Messages are disabled until Teleport finishes.");
     const id = await this.rt.requestId(thread.id, payload.requestId);
     await this.hooks.send(thread, { ...payload, requestId: id });
-    return this.queuedMessage(binding(this.rt.host.db, thread.id)!, command(this.rt.host.db, id)!);
+    return this.queuedMessage(binding(this.rt.host.db, thread.id)!, command(this.rt.host.db, id)!, thread.providerId);
   }
 
-  queue(threadId: string) {
+  queue(threadId: string, providerId?: string) {
     const saved = binding(this.rt.host.db, threadId);
     if (!saved) return [];
-    return queuedPrompts(this.rt.host.db, threadId).map((c) => this.queuedMessage(saved, c));
+    const prompts = queuedPrompts(this.rt.host.db, threadId);
+    if (!prompts.length) return [];
+    const provider = providerId ?? (saved.model.startsWith("uncensored/") ? "uncensored" : "");
+    return prompts.map((c) => this.queuedMessage(saved, c, provider));
   }
 
-  private queuedMessage(saved: Binding, c: Command) {
+  private queuedMessage(saved: Binding, c: Command, provider: string) {
     const stored = effectivePrompt(this.rt.host.db, saved.threadId, c.id, true) as { text?: string; content?: PromptInput[]; revision?: number; service_tier?: string; hard_queue?: boolean };
     const revision = stored.revision ?? 1;
     const capabilities = sandboxThread(saved.coreUrl) ? this.rt.sandboxCapabilities : this.rt.lastCapabilities;
     return threadQueuedMessageSchema.parse({
       id: c.id, threadId: saved.threadId, initiator: "user", senderThreadId: null,
       content: Array.isArray(stored.content) ? stored.content : [{ type: "text", text: stored.text ?? "", mentions: [] }],
-      model: saved.model, reasoningLevel: commandReasoning(c.input) ?? saved.reasoning, permissionMode: "full",
+      model: saved.model, reasoningLevel: automaticReasoning(provider, saved.model, commandReasoning(c.input) ?? saved.reasoning, capabilities), permissionMode: "full",
       serviceTier: serviceTierSchema.catch("default").parse(stored.service_tier),
       ...(stored.hard_queue ? { hardQueue: true } : {}),
       sendAt: null, waitingOn: null, failureReason: null, payload: { kind: "inline" },
@@ -133,7 +144,8 @@ export class CloudQueue {
     const expectedRevision = payload.expectedUpdatedAt - current.createdAt + 1;
     const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input);
     const parsed = promptPayload(resolvedInput, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
-    const input = { target_request_id: queuedMessageId, expected_revision: expectedRevision, ...parsed, reasoning: stored.reasoning ?? saved.reasoning, service_tier: stored.service_tier ?? "default" };
+    const reasoning = automaticReasoning(thread.providerId, saved.model, typeof stored.reasoning === "string" ? stored.reasoning : saved.reasoning, capabilities);
+    const input = { target_request_id: queuedMessageId, expected_revision: expectedRevision, ...parsed, reasoning, service_tier: stored.service_tier ?? "default" };
     const id = appRequestId(await this.rt.me(), `qe_${createHash("sha256").update(JSON.stringify([thread.id, input])).digest("hex").slice(0, 60)}`);
     const previous = command(this.rt.host.db, id);
     if (expectedRevision !== revision && !previous) throw new ApiError(409, "invalid_request", "Queued message changed since editing began");
@@ -145,7 +157,7 @@ export class CloudQueue {
     if (outcome !== "accepted" && outcome !== "completed" && !(outcome === "sending" && current.state === "sending")) {
       throw new ApiError(409, "cloudroom_command_failed", "The queue edit was not confirmed. Refresh the queue before retrying.");
     }
-    return this.queuedMessage(binding(this.rt.host.db, thread.id)!, command(this.rt.host.db, queuedMessageId)!);
+    return this.queuedMessage(binding(this.rt.host.db, thread.id)!, command(this.rt.host.db, queuedMessageId)!, thread.providerId);
   }
 
   async cancelQueued(thread: Thread, queuedMessageId: string) {
@@ -197,7 +209,7 @@ export class CloudQueue {
 
   async reorderQueued(thread: Thread, request: { queuedMessageId: string; previousQueuedMessageId: string | null; nextQueuedMessageId: string | null }) {
     const saved = binding(this.rt.host.db, thread.id);
-    const queue = this.queue(thread.id);
+    const queue = this.queue(thread.id, thread.providerId);
     if (!saved || !queue.some((item) => item.id === request.queuedMessageId)) throw new ApiError(404, "invalid_request", "Queued message not found");
     const capabilities = await this.rt.queueCapabilities(saved);
     if (!feature(capabilities, "queue_reorder")) throw new ApiError(409, "cloudroom_unsupported", "Update the cloud core to reorder queued messages.");
@@ -211,12 +223,12 @@ export class CloudQueue {
     await this.hooks.deliver(thread.id);
     const outcome = command(this.rt.host.db, id)?.state;
     if (outcome !== "accepted" && outcome !== "completed") throw new ApiError(409, "cloudroom_command_failed", "The queue reorder was not confirmed. Refresh the queue before retrying.");
-    return this.queue(thread.id);
+    return this.queue(thread.id, thread.providerId);
   }
 
   async sendQueued(thread: Thread, queuedMessageId: string): Promise<SendMessageResponse> {
     const saved = binding(this.rt.host.db, thread.id);
-    const queue = this.queue(thread.id);
+    const queue = this.queue(thread.id, thread.providerId);
     const queued = queue.find((item) => item.id === queuedMessageId);
     if (!saved || !queued) {
       // Core may deliver a queued prompt before its send arrives (#1203). Say so, and never send it again. `running`

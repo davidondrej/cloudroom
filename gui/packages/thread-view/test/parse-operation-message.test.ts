@@ -97,6 +97,15 @@ describe("parseOperationEvent operation titles", () => {
     },
   );
 
+  it("shows an agent's computer switch as a quiet row titled with its text", () => {
+    const { event, meta } = decodeThreadEventRow(
+      factory().systemOperation({ operation: "computer_switched", status: "completed", message: "Switched to Windows PC" }),
+    );
+    expect(parseOperationEvent(event, meta, { threadName: THREAD_NAME })).toMatchObject({
+      row: { title: "Switched to Windows PC", detail: null, status: "completed" },
+    });
+  });
+
   it("hides the Teleport to Local handoff seed but shows a failed one with fixed text (#3565)", () => {
     const parse = (status: "completed" | "failed", message: string) => {
       const { event, meta } = decodeThreadEventRow(

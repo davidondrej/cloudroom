@@ -33,6 +33,7 @@ export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId:
   const issues = Object.values(entry?.connectionIssues ?? {});
   const sandbox = sandboxThread(saved.coreUrl);
   return {
+    cloudEnvironmentId: sandbox ? rt.sandboxes.knownEnvironment(sandbox) : null,
     authRequired: !saved.sessionId && authRequiredMessages.has(saved.error ?? ""),
     starting: !saved.queuePaused && Boolean(initial?.command === "prompt" && ["sending", "accepted"].includes(initial.state)),
     sessionId: saved.sessionId,

@@ -1,4 +1,5 @@
 import { storedFileNote } from "@cloudroom/domain";
+import { registerLocalAttachmentPreview } from "@/lib/attachment-local-previews";
 import { cloudApi, CloudError, type CloudAttachmentRef } from "./cloud-api";
 
 type Json = Record<string, unknown>;
@@ -256,6 +257,7 @@ export class CloudAttachments {
       state.receipt = ref;
       // Alias the sandbox path to the staged blob so chat previews render immediately after send.
       this.staged.set(path, { ...item, path, stagedAt: Date.now() });
+      registerLocalAttachmentPreview(path, item.blob);
       refs.push(ref);
     }
     return refs;

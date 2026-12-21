@@ -158,6 +158,29 @@ function isRunnableFile(candidate: string): boolean {
   }
 }
 
+function windowsSearchExtensions(env: NodeJS.ProcessEnv): string[] {
+  const key = Object.keys(env).find((name) => name.toUpperCase() === "PATHEXT");
+  const raw = (env[key ?? "PATHEXT"] ?? DEFAULT_WINDOWS_PATHEXT)
+    .split(";")
+    .map((extension) => extension.trim())
+    .filter((extension) => extension.length > 0);
+  if (sep !== "/") return raw.map((extension) => extension.toLowerCase());
+  const out: string[] = [];
+  for (const extension of raw) {
+    const lower = extension.toLowerCase();
+    if (!out.includes(lower)) out.push(lower);
+    if (extension !== lower && !out.includes(extension)) out.push(extension);
+  }
+  return out;
+}
+
+function isFullyQualifiedWindowsDir(directory: string): boolean {
+  // A POSIX host only fakes win32 in tests; there an absolute path is fully qualified.
+  return sep === "/"
+    ? isAbsolute(directory)
+    : /^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])/u.test(directory);
+}
+
 /**
  * Finds the file a command name runs, like the shell would. On Windows it
  * applies PATHEXT, so `codex` finds `codex.cmd` and skips npm's extensionless
@@ -167,28 +190,29 @@ export function resolvePortableCommand(
   command: string,
   options: { cwd?: string; env: NodeJS.ProcessEnv },
 ): string | undefined {
+  if (!command) return undefined;
   const env = normalizeWindowsEnv(options.env);
   const windows = process.platform === "win32";
   const extensions = !windows
     ? [""]
     : extname(command)
-      ? ["", ...windowsExecutableExtensions(env)]
-      : windowsExecutableExtensions(env);
+      ? ["", ...windowsSearchExtensions(env)]
+      : windowsSearchExtensions(env);
   const hasDirectory =
     command.includes("/") || (windows && command.includes("\\"));
   const directories = hasDirectory
     ? [""]
     : (env.PATH ?? "")
-        .split(delimiter)
+        .split(windows ? ";" : delimiter)
         .map((directory) => directory.replace(/^"(.*)"$/u, "$1"))
-        .filter((directory) => isAbsolute(directory));
+        .filter((directory) =>
+          windows ? isFullyQualifiedWindowsDir(directory) : isAbsolute(directory),
+        );
   for (const directory of directories) {
     for (const extension of extensions) {
-      const candidate = resolve(
-        options.cwd ?? process.cwd(),
-        directory,
-        `${command}${extension}`,
-      );
+      const candidate = hasDirectory
+        ? resolve(options.cwd ?? process.cwd(), `${command}${extension}`)
+        : join(directory, `${command}${extension}`);
       if (isRunnableFile(candidate)) return candidate;
     }
   }
@@ -200,17 +224,22 @@ const NPM_SHIM_HEAD =
 const NPM_NODE_SHIM_PROG =
   '\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  ';
 
-/** The file a portable spawn of `command` starts on Windows, found the way cross-spawn finds it. */
+/** The file a portable spawn of `command` starts on Windows: PATH only for bare names, never `cwd`. */
 export function resolveWindowsCommandFile(request: {
   command: string;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
 }): string | undefined {
   if (process.platform !== "win32") return undefined;
-  return parseCrossSpawnCommand(request.command, [], {
+  const env = normalizeWindowsEnv(request.env ?? process.env);
+  const inheritedPath =
+    env.PATH === undefined ? normalizeWindowsEnv(process.env).PATH : undefined;
+  const searchEnv =
+    inheritedPath === undefined ? env : { ...env, PATH: inheritedPath };
+  return resolvePortableCommand(request.command, {
     cwd: request.cwd,
-    env: request.env && normalizeWindowsEnv(request.env),
-  }).file;
+    env: searchEnv,
+  });
 }
 
 export function resolveWindowsShim(request: {
@@ -267,11 +296,10 @@ export function bundledWindowsPython(
  * PATH uses the parent's, as Windows does.
  */
 export function nodeOnPath(env: NodeJS.ProcessEnv): string | undefined {
-  return (normalizeWindowsEnv(env).PATH ?? process.env.PATH ?? "")
+  return (normalizeWindowsEnv(env).PATH ?? normalizeWindowsEnv(process.env).PATH ?? "")
     .split(";")
     .map((directory) => directory.replace(/^"(.*)"$/u, "$1"))
-    // A POSIX host only fakes win32 in tests; there an absolute path is fully qualified.
-    .filter((directory) => (sep === "/" ? isAbsolute(directory) : /^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])/u.test(directory)))
+    .filter(isFullyQualifiedWindowsDir)
     .map((directory) => join(directory, "node.exe"))
     .find(isRunnableFile);
 }

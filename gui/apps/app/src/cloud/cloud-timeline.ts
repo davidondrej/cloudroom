@@ -9,6 +9,8 @@ import {
   cloudItemEvent,
   codexItemEvent,
   encodeClientTurnRequestIdNumber,
+  isStoredFile,
+  promptInputSchema,
   takeVisiblePromptHistoryEntries,
   threadEventSchema,
   threadScope,
@@ -61,25 +63,30 @@ function requestNumber(id: string) {
   return encodeClientTurnRequestIdNumber({ value: high * 0x100000000 + hash });
 }
 
-function promptInput(input: Data) {
-  const parts = Array.isArray(input.content) ? input.content.map(object) : [];
-  const content = parts
-    .map((part) =>
-      part.type === "text"
-        ? { ...part, text: text(part.text).replace(HIDDEN, "") }
-        : part,
-    )
-    .filter((part) => part.type !== "text" || text(part.text).trim());
-  if (content.length) return content;
-  const out: Data[] = [];
-  const cleaned = text(input.text).replace(HIDDEN, "");
-  if (cleaned.trim()) {
-    out.push({ type: "text", text: cleaned, mentions: [] });
+const ATTACHMENT_MARKER = "/.cloudroom/attachments/";
+const SAFE_SEGMENT = /^[^/\\]+$/;
+
+function workspaceFromStart(input: Data): string | null {
+  const workspace = text(input.workspace);
+  if (workspace === "root") return "/code";
+  const name = text(input.workspace_name) || workspace;
+  if (!name || name === "." || name === ".." || !SAFE_SEGMENT.test(name)) {
+    return null;
   }
-  const attachments = Array.isArray(input.attachments)
-    ? input.attachments.map(object)
-    : [];
-  for (const att of attachments) {
+  return `/code/${name}`;
+}
+
+function workspaceFromAttachmentPath(path: string): string | null {
+  if (!path.startsWith("/")) return null;
+  const idx = path.indexOf(ATTACHMENT_MARKER);
+  return idx > 0 ? path.slice(0, idx) : null;
+}
+
+function attachmentParts(attachments: unknown): Data[] {
+  if (!Array.isArray(attachments)) return [];
+  const out: Data[] = [];
+  for (const raw of attachments) {
+    const att = object(raw);
     const path = text(att.path);
     if (!path) continue;
     const name = text(att.name);
@@ -89,7 +96,43 @@ function promptInput(input: Data) {
         : { type: "localFile", path, ...(name ? { name } : {}) },
     );
   }
+  return out;
+}
+
+function promptInput(input: Data) {
+  const parts = Array.isArray(input.content) ? input.content.map(object) : [];
+  const content = parts
+    .map((part) =>
+      part.type === "text"
+        ? { ...part, text: text(part.text).replace(HIDDEN, "") }
+        : part,
+    )
+    .filter((part) => part.type !== "text" || text(part.text).trim());
+  const hasLocal = content.some(
+    (part) =>
+      part.type === "localImage" ||
+      (part.type === "localFile" && !isStoredFile(part)),
+  );
+  const attached = hasLocal ? [] : attachmentParts(input.attachments);
+  const cleaned = text(input.text).replace(HIDDEN, "");
+  const out: Data[] = content.length
+    ? [...content]
+    : cleaned.trim()
+      ? [{ type: "text", text: cleaned, mentions: [] }]
+      : [];
+  out.push(...attached);
   return out.length ? out : [{ type: "text", text: cleaned, mentions: [] }];
+}
+
+function parsePromptInput(input: Data): PromptInput[] {
+  const out: PromptInput[] = [];
+  for (const part of promptInput(input)) {
+    const parsed = promptInputSchema.safeParse(part);
+    if (parsed.success) out.push(parsed.data);
+  }
+  return out.length
+    ? out
+    : [{ type: "text", text: promptText(input), mentions: [] }];
 }
 
 export const promptText = (input: Data) =>
@@ -107,9 +150,17 @@ export class CloudThreadEvents {
   state = "idle";
   cursor = 0;
   model = "";
-  readonly waiting = new Map<string, { text: string; at: number }>();
+  workspacePath: string | null = null;
+  private workspaceExact = false;
+  readonly waiting = new Map<
+    string,
+    { text: string; content: PromptInput[]; at: number }
+  >();
   waitingVersion = 0;
-  private remember(requestId: string, item: { text: string; at: number }) {
+  private remember(
+    requestId: string,
+    item: { text: string; content: PromptInput[]; at: number },
+  ) {
     this.waiting.set(requestId, item);
     this.waitingVersion++;
   }
@@ -202,6 +253,11 @@ export class CloudThreadEvents {
       });
       return out;
     }
+    // An agent's `room-cli mac switch`: the row the desktop server shows (ADR 20261221-111250).
+    if (record.kind === "computer_switched") {
+      return [{ type: "system/operation", scope: threadScope(), threadId: this.threadId, operation: record.kind,
+        operationId: `cloud-computer:${record.sequence}`, status: "completed", message: text(object(record.data).text) }];
+    }
     const data = object(record.data);
     const piText = record.kind === "text_delta" && !data.item_id;
     const out: unknown[] =
@@ -218,22 +274,49 @@ export class CloudThreadEvents {
       const model = text(data.model);
       const provider = object(data.input).harness === "pi" && text(data.provider);
       if (model) this.model = provider ? `${provider}/${model}` : model;
+      if (command === "start") {
+        const direct = text(object(data.workspace).path);
+        if (direct.startsWith("/")) {
+          this.workspacePath = direct;
+          this.workspaceExact = true;
+        } else if (!this.workspacePath && data.input) {
+          const ws = workspaceFromStart(object(data.input));
+          if (ws) this.workspacePath = ws;
+        }
+      }
       if (command === "prompt" && data.input && requestId) {
+        const input = object(data.input);
+        if (!this.workspaceExact) {
+          for (const part of promptInput(input)) {
+            if (part.type !== "localImage" && part.type !== "localFile") continue;
+            const ws = workspaceFromAttachmentPath(text(part.path));
+            if (ws) {
+              this.workspacePath = ws;
+              this.workspaceExact = true;
+              break;
+            }
+          }
+        }
         if (!this.prompts.has(requestId))
           this.promptLog.push({
             requestId,
-            text: promptText(object(data.input)),
+            text: promptText(input),
           });
-        this.prompts.set(requestId, object(data.input));
+        this.prompts.set(requestId, input);
       }
       const target = text(object(data.input).target_request_id);
       if (target && !["failed", "unknown"].includes(text(data.state))) {
         if (command === "cancel") this.forget(target);
         const queued = this.waiting.get(target);
-        const edited = promptText(object(data.input));
+        const editedInput = object(data.input);
+        const edited = promptText(editedInput);
         if (command === "edit" && queued && queued.text !== edited) {
-          this.prompts.set(target, object(data.input));
-          this.remember(target, { ...queued, text: edited });
+          this.prompts.set(target, editedInput);
+          this.remember(target, {
+            ...queued,
+            text: edited,
+            content: parsePromptInput(editedInput),
+          });
         }
       }
       const prompt = this.prompts.get(requestId);
@@ -245,6 +328,7 @@ export class CloudThreadEvents {
         )
           this.remember(requestId, {
             text: promptText(prompt),
+            content: parsePromptInput(prompt),
             at: record.timestamp_ms ?? Date.now(),
           });
         else this.forget(requestId);

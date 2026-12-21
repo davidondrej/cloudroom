@@ -55,6 +55,8 @@ export type CloudAutomation = {
   if_changed?: string | true | null;
   /** Opt-in quiet-streak backoff (--backoff, ADR 20261203-111112). */
   backoff?: { max_ms: number; streak: number } | null;
+  /** Keeps at most one pinned thread for this loop (--single-pin). */
+  single_pin?: boolean;
   /** `off`: it waits at its agent's plan limit instead of falling back (docs/scopes/loop-fallback.md). */
   fallback?: { off?: boolean } | null;
 };
@@ -71,6 +73,7 @@ export type CloudAutomationChanges = {
   secrets?: string[];
   allow_mac?: boolean;
   computer?: "this";
+  single_pin?: boolean;
   fallback?: boolean;
   /** With `prompt` (Jev's questions) and `jev_action`, saved together for a Jev loop. */
   script?: string;

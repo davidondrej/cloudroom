@@ -19,6 +19,7 @@ import { HeightTransition } from "@/components/ui/height-transition.js";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Skeleton } from "@cloudroom/shared-ui/skeleton";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
+import { getLocalAttachmentPreviewSrc } from "@/lib/attachment-local-previews";
 import { toUserAttachmentImageSrc } from "@/lib/user-attachment-images";
 import { ThreadTimelineRows } from "./ThreadTimelineRows.js";
 import { useAutoLoadOlderRows } from "./useAutoLoadOlderRows.js";
@@ -197,6 +198,7 @@ export function ThreadTimelineSurface({
   const systemConfigQuery = useSystemConfig();
   const resolveUserAttachmentImageSrc = useCallback(
     (path: string, attachmentProjectId?: string) =>
+      getLocalAttachmentPreviewSrc(path) ??
       toUserAttachmentImageSrc(path, attachmentProjectId, threadId),
     [threadId],
   );

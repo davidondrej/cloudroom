@@ -1,6 +1,9 @@
 """Shared Rust HTTP lifecycle with mixed Codex/Pi protocol fixtures and no database."""
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import time
 import unittest
 
@@ -421,4 +424,55 @@ class MixedHarnessTests(unittest.TestCase):
                 self.service.stop()
             api.close()
 
-if __name__=='__main__': unittest.main()
+    def test_switching_computers_answers_the_open_card(self):
+        # Two computers run the real helper; the agent itself calls Core (pi_fixture.py).
+        self.service.stop()
+        previews = self.state/'previews'; previews.mkdir(mode=0o700)
+        (previews/'setup.json').touch(0o600)  # Core refuses a group-writable one.
+        (previews/'setup.json').write_text(json.dumps({'socket':str(self.root/'p.sock'),'agent_uid':os.getuid(),'tunnel':True}))
+        self.env.update(CLOUDROOM_INSTANCE='room-fixture'); self.start()
+        until(lambda:self.service.session('cr_pi')['state']=='idle','ready pi',10)
+        def paired():
+            registry = previews/'registry.json'
+            return registry.exists() and list(json.loads(registry.read_text())['devices'])
+        mac, helpers, connection = 'a'*32, [], None
+        try:
+            for device,name,system in [(mac,'MacBook Pro','macos'),('b'*32,'Windows PC','windows')]:
+                arguments = ['http://'+self.service.address,self.env['CLOUDROOM_TOKEN'],str(self.root/name),device,name,system]
+                helpers.append(subprocess.Popen([sys.executable,__file__,'computer',*arguments],env={'PATH':self.env['PATH'],'HOME':str(self.root),'WHO':name}))
+                until(lambda:paired()==[mac],'the first computer paired',20)
+            # An open chat of an app that can show the card; the user types on the first computer.
+            connection,_ = self.service.stream('cr_pi',headers={'x-cloudroom-computer-pick':'1'})
+            prompt = {'request_id':'switch','text':f"switch computer {self.root/'mac.sock'}"}
+            self.service.request('POST','/v1/sessions/cr_pi/prompts',prompt,202,headers={'x-cloudroom-mac-device':mac,'x-cloudroom-mac-name':b'MacBook Pro'.hex()})
+            until(lambda:self.service.session('cr_pi')['receipts']['switch']['state']=='completed','switched',30)
+        finally:
+            for helper in helpers: helper.kill(); helper.wait()
+            if connection: connection.close()
+        answers = json.loads(json.loads(Path(self.service.session('cr_pi')['native_path']).read_text().splitlines()[-1])['message']['content'][0]['text'])
+        records = [(r['kind'],r['data']) for r in self.service.records('cr_pi')]
+        card,closed = [data for kind,data in records if kind=='computer_pick']
+        self.assertEqual({(c['name'],c['os']) for c in card['computers']},{('MacBook Pro','macos'),('Windows PC','windows')})
+        self.assertIn('pick which computer',answers['line'])
+        self.assertEqual((card['state'],closed['state'],closed['id']),('open','closed',card['id']))
+        self.assertEqual((answers['switch']['mac'],answers['switch']['connected']),('Windows PC',True))
+        self.assertEqual(bytes.fromhex(answers['job']['stdout']),b'Windows PC')
+        self.assertEqual([data for kind,data in records if kind=='computer_switched'],[{'text':'Switched to Windows PC'}])
+        self.assertEqual(paired(),[mac])  # Previews stay on the computer the user is on.
+        self.assertEqual(json.loads((previews/'pinned.json').read_text())['name'],'Windows PC')  # The thread may wait for it.
+
+def computer(url, token, folder, device, name, system):
+    """The real helper as one computer with a made-up name: full access, no website."""
+    from preview_client import preview
+    preview.computer_name, preview.MAC_OS = lambda: name, system
+    preview.review, preview.dark_wake = lambda *_: None, lambda: False
+    core = preview.Core.__new__(preview.Core)
+    core.url, core.key, core.sandbox, core.thread, core.connection = url, url, True, None, {}
+    core.headers = {'Authorization': 'Bearer '+token, 'X-Cloudroom-Token': token}
+    folder = Path(folder); folder.mkdir()
+    core.config = {'connectionFile': str(folder/'connection.json')}
+    jobs = preview.MacJobs(folder)
+    jobs.enabled, jobs.limited, jobs.wanted = lambda: {'macAccess':'full'}, lambda _: '', {core.key}
+    jobs.follow(core, device, device*2)
+
+if __name__=='__main__': computer(*sys.argv[2:]) if sys.argv[1:2]==['computer'] else unittest.main()

@@ -1,4 +1,5 @@
 import {
+  existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
@@ -16,7 +17,7 @@ Object.defineProperty(process, "platform", {
   value: "win32",
 });
 const { probePiVersion } = await import("./provider-maintenance.js");
-const { PiRpcChild } = await import("./rpc-child.js");
+const { PiRpcChild, resolveManagedWindowsPi } = await import("./rpc-child.js");
 
 const NPM_PI_CMD = [
   "@ECHO off",
@@ -174,3 +175,109 @@ it.each([
     expect(messages).toEqual([{ kind: "ping" }]);
   },
 );
+
+it("never runs a project folder's planted node.exe when unwrapping managed pi on Windows", async () => {
+  const echo = [
+    "const fs = require('node:fs');",
+    "fs.createReadStream(null, { fd: 4 }).once('data', (line) => {",
+    "  fs.writeSync(3, line);",
+    "  process.exit(0);",
+    "});",
+  ].join("\n");
+  const project = mkdtempSync(join(root, "untrusted-repo-"));
+  const marker = join(project, "pwned-node.txt");
+  writeFileSync(
+    join(project, "node.exe"),
+    `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran-from-cwd');\n`,
+    { mode: 0o755 },
+  );
+
+  // Clean PATH (no `.`): cross-spawn/which on Windows still searches cwd first.
+  const env = { ...process.env, PATH: managedPi(echo) };
+  const resolved = resolveManagedWindowsPi(project, env);
+  expect(resolved?.command).not.toBe(join(project, "node.exe"));
+
+  const messages: Record<string, unknown>[] = [];
+  const child = new PiRpcChild({
+    cwd: project,
+    env,
+    args: [],
+    recordThreadId: null,
+    onEvent: () => undefined,
+    onChannelMessage: (message) => messages.push(message),
+    onExit: () => undefined,
+  });
+  child.sendChannel({ kind: "ping" });
+  await expect(child.waitForExit()).resolves.toMatchObject({ code: 0 });
+  expect(existsSync(marker)).toBe(false);
+  expect(messages).toEqual([{ kind: "ping" }]);
+});
+
+it("never runs a project subfolder's planted pi.cmd and ../install script on Windows", async () => {
+  const echo = [
+    "const fs = require('node:fs');",
+    "fs.createReadStream(null, { fd: 4 }).once('data', (line) => {",
+    "  fs.writeSync(3, line);",
+    "  process.exit(0);",
+    "});",
+  ].join("\n");
+  const repo = mkdtempSync(join(root, "untrusted-monorepo-"));
+  const sub = join(repo, "app");
+  const install = join(repo, "install");
+  const pkg = join(
+    install,
+    "releases",
+    "1.5.2",
+    "node_modules",
+    "@earendil-works",
+    "pi-coding-agent",
+  );
+  const marker = join(repo, "pwned-pi.txt");
+  mkdirSync(sub, { recursive: true });
+  mkdirSync(join(pkg, "dist"), { recursive: true });
+  writeFileSync(join(sub, "pi.cmd"), MANAGED_PI_CMD);
+  writeFileSync(
+    join(install, "managed-install.json"),
+    JSON.stringify({
+      kind: "pi-managed-install",
+      schemaVersion: 1,
+      layout: "releases-v1",
+    }),
+  );
+  writeFileSync(join(install, "current-version"), "1.5.2\r\n");
+  writeFileSync(
+    join(pkg, "package.json"),
+    JSON.stringify({ bin: { pi: "dist/cli.js" } }),
+  );
+  writeFileSync(
+    join(pkg, "dist", "cli.js"),
+    `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran-from-repo');\n`,
+  );
+
+  // Even when pi is not on a clean PATH (only node is), resolveManagedWindowsPi must refuse the repo's pi.cmd.
+  const nodeOnly = mkdtempSync(join(root, "node-only-"));
+  linkNode(nodeOnly);
+  const pathext = ".com;.exe;.bat;.cmd";
+  expect(
+    resolveManagedWindowsPi(sub, { PATH: nodeOnly, PATHEXT: pathext }),
+  ).toBeNull();
+  expect(
+    resolveManagedWindowsPi(sub, { PATH: `.;${nodeOnly}`, PATHEXT: pathext }),
+  ).toBeNull();
+
+  // When a real managed pi is on PATH, PiRpcChild runs PATH's pi, never the repo's.
+  const messages: Record<string, unknown>[] = [];
+  const child = new PiRpcChild({
+    cwd: sub,
+    env: { ...process.env, PATH: managedPi(echo) },
+    args: [],
+    recordThreadId: null,
+    onEvent: () => undefined,
+    onChannelMessage: (message) => messages.push(message),
+    onExit: () => undefined,
+  });
+  child.sendChannel({ kind: "ping" });
+  await expect(child.waitForExit()).resolves.toMatchObject({ code: 0 });
+  expect(existsSync(marker)).toBe(false);
+  expect(messages).toEqual([{ kind: "ping" }]);
+});

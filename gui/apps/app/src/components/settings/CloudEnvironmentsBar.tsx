@@ -1,202 +1,145 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import type { CloudEnvironment, CloudEnvironmentChange, CloudEnvironmentSummary, CloudGithubAccountSummary } from "@cloudroom/sdk/browser";
 import { Button } from "@cloudroom/shared-ui/button";
+import { useConfirm } from "@cloudroom/shared-ui/confirm-dialog";
+import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Card } from "./CloudEnvironmentSettingsSection";
 
 const DIM_PLACEHOLDER = "placeholder:text-subtle-foreground/60";
 
-/** Clean pill switcher for Default + named Cloud environments, plus inline create / rename / delete (ADR 20261201-163000). */
+/** The page's title: the environment being edited, with a menu to switch, rename or delete it (ADR 20261201-163000). */
 export function EnvironmentSwitcher({
   selectedEnvId,
   environments,
   busy,
+  outOfSync,
   onSelect,
   onChange,
 }: {
   selectedEnvId: string | null;
   environments: CloudEnvironmentSummary[];
   busy: boolean;
+  outOfSync: boolean;
   onSelect: (envId: string | null) => void;
   onChange: (change: CloudEnvironmentChange) => Promise<CloudEnvironment>;
 }) {
-  const [creating, setCreating] = useState(false);
-  const [newName, setNewName] = useState("");
-  const [renaming, setRenaming] = useState(false);
-  const [renameDraft, setRenameDraft] = useState("");
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [form, setForm] = useState<"create" | "rename" | null>(null);
+  const [draft, setDraft] = useState("");
+  const nameField = useRef<HTMLInputElement>(null);
+  const { ask, popup } = useConfirm();
 
-  const selected = selectedEnvId ? environments.find((env) => env.id === selectedEnvId) ?? null : null;
+  const selected = environments.find((env) => env.id === selectedEnvId) ?? null;
+  const title = selected?.name ?? "Default environment";
+  const about = selected
+    ? "Cloud threads in this environment start with this setup. Agent logins come from Default."
+    : environments.length
+      ? "New cloud threads start with this setup, unless they use another environment."
+      : "Every new cloud thread starts with this setup.";
 
-  const create = async (event: FormEvent) => {
-    event.preventDefault();
-    const trimmed = newName.trim();
-    if (!trimmed || busy) return;
-    try {
-      const result = await onChange({ action: "createEnv", name: trimmed });
-      setNewName("");
-      setCreating(false);
-      onSelect(result.envId ?? null);
-    } catch {
-      // Error surfaces in the parent alert.
-    }
+  const open = (next: "create" | "rename") => {
+    setDraft(next === "rename" ? title : "");
+    setForm(next);
   };
-
-  const rename = async (event: FormEvent) => {
-    event.preventDefault();
-    const trimmed = renameDraft.trim();
-    if (!selected || !trimmed || busy) return;
-    if (trimmed === selected.name) {
-      setRenaming(false);
-      return;
-    }
-    try {
-      await onChange({ action: "updateEnv", envId: selected.id, name: trimmed });
-      setRenaming(false);
-    } catch {
-      // Error surfaces in the parent alert.
-    }
+  const pick = (envId: string | null) => {
+    setForm(null);
+    onSelect(envId);
   };
-
-  const remove = async () => {
-    if (!selected || busy) return;
-    try {
-      await onChange({ action: "deleteEnv", envId: selected.id });
-      setConfirmDelete(false);
-      onSelect(null);
-    } catch {
-      // Error surfaces in the parent alert.
-    }
+  // Errors show as a toast and in the parent's alert, and keep the form open.
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    const name = draft.trim();
+    if (!name || busy) return;
+    if (form === "create") void onChange({ action: "createEnv", name }).then((created) => pick(created.envId ?? null), () => {});
+    else if (!selected || name === selected.name) setForm(null);
+    else void onChange({ action: "updateEnv", envId: selected.id, name }).then(() => setForm(null), () => {});
+  };
+  const remove = async (env: CloudEnvironmentSummary) => {
+    const sure = await ask({ title: `Delete ${env.name}?`, description: "Its saved API keys, setup script, and other settings are gone for good.", confirmLabel: "Delete" });
+    if (sure) void onChange({ action: "deleteEnv", envId: env.id }).then(() => pick(null), () => {});
   };
 
   return (
-    <div className="space-y-2.5">
-      <div className="flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => { setRenaming(false); setConfirmDelete(false); onSelect(null); }}
-          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-            selectedEnvId === null
-              ? "border-primary/40 bg-primary/15 text-primary-text"
-              : "border-border bg-surface-recessed text-muted-foreground hover:text-foreground"
-          }`}
-        >
-          Default
-        </button>
-        {environments.map((env) => {
-          const active = selectedEnvId === env.id;
-          const matches = env.matchOrgs.length + env.matchRepos.length;
-          return (
-            <button
-              key={env.id}
-              type="button"
-              onClick={() => { setRenaming(false); setConfirmDelete(false); onSelect(env.id); }}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-                active
-                  ? "border-primary/40 bg-primary/15 text-primary-text"
-                  : "border-border bg-surface-recessed text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              <span>{env.name}</span>
-              {matches > 0 && <span className="text-2xs opacity-70">{matches}</span>}
-            </button>
-          );
-        })}
-        {!creating && (
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-7 rounded-full px-2.5 text-xs text-subtle-foreground hover:text-foreground"
-            disabled={busy}
-            onClick={() => setCreating(true)}
-          >
+    <div className="space-y-3">
+      <header className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0">
+          <h2 className="flex">
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  aria-label={`${title}, switch environment`}
+                  className="-mx-2 -my-0.5 flex min-w-0 items-center gap-1.5 rounded-md px-2 py-0.5 text-lg font-semibold text-foreground transition-colors hover:bg-state-hover data-[state=open]:bg-state-active"
+                >
+                  <span className="truncate">{title}</span>
+                  <Icon name="ChevronDown" className="size-4 shrink-0 text-muted-foreground" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="start"
+                className="md:w-60"
+                mobileTitle="Switch environment"
+                onCloseAutoFocus={(event) => {
+                  // The closing menu takes the focus, so Rename hands it to the name field.
+                  if (!nameField.current) return;
+                  event.preventDefault();
+                  nameField.current.focus();
+                }}
+              >
+                {[{ id: null, name: "Default" }, ...environments].map((env) => (
+                  <DropdownMenuCheckboxItem key={env.id ?? "default"} checked={env.id === selectedEnvId} onCheckedChange={() => pick(env.id)}>
+                    <span className="truncate">{env.name}</span>
+                  </DropdownMenuCheckboxItem>
+                ))}
+                {selected && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem disabled={busy} onSelect={() => open("rename")}>
+                      Rename
+                    </DropdownMenuItem>
+                    <DropdownMenuItem variant="destructive" disabled={busy} onSelect={() => void remove(selected)}>
+                      Delete
+                    </DropdownMenuItem>
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </h2>
+          {outOfSync ? (
+            <p role="alert" className="mt-1 text-xs text-warning-text">Couldn’t sync with cloudroom.dev. This may be out of date.</p>
+          ) : (
+            <p className="mt-1 text-xs text-subtle-foreground">{about}</p>
+          )}
+        </div>
+        {!form && (
+          <Button size="sm" variant="contrast" className="shrink-0 self-start" disabled={busy} onClick={() => open("create")}>
             <Icon name="Plus" className="size-3.5" />
             New environment
           </Button>
         )}
-      </div>
+      </header>
 
-      {creating && (
-        <form onSubmit={(event) => void create(event)} className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface-recessed px-3 py-2.5">
+      {form && (
+        <form onSubmit={submit} className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface-recessed px-3 py-2.5">
           <Input
+            ref={nameField}
             className={`h-8 min-w-44 flex-1 text-xs ${DIM_PLACEHOLDER}`}
             placeholder="Environment name (e.g. Work, Client A)"
-            aria-label="New environment name"
+            aria-label={form === "create" ? "New environment name" : "Rename environment"}
             autoFocus
-            value={newName}
-            onChange={(event) => setNewName(event.target.value)}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
           />
-          <Button type="submit" size="sm" disabled={busy || !newName.trim()}>
-            {busy ? "Creating…" : "Create"}
+          <Button type="submit" size="sm" disabled={busy || !draft.trim()}>
+            {form === "create" ? (busy ? "Creating…" : "Create") : "Save"}
           </Button>
-          <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => { setCreating(false); setNewName(""); }}>
+          <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setForm(null)}>
             Cancel
           </Button>
         </form>
       )}
-
-      {selected && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-recessed/70 px-3.5 py-2 text-xs">
-          {renaming ? (
-            <form onSubmit={(event) => void rename(event)} className="flex flex-1 flex-wrap items-center gap-2">
-              <Input
-                className="h-7 min-w-40 flex-1 text-xs"
-                aria-label="Rename environment"
-                autoFocus
-                value={renameDraft}
-                onChange={(event) => setRenameDraft(event.target.value)}
-              />
-              <Button type="submit" size="sm" className="h-7" disabled={busy || !renameDraft.trim()}>
-                Save
-              </Button>
-              <Button type="button" size="sm" variant="ghost" className="h-7" disabled={busy} onClick={() => setRenaming(false)}>
-                Cancel
-              </Button>
-            </form>
-          ) : (
-            <>
-              <p className="min-w-0 text-subtle-foreground">
-                Editing <span className="font-medium text-foreground">{selected.name}</span>. Agent logins inherit from Default.
-              </p>
-              <div className="flex shrink-0 items-center gap-1">
-                {!confirmDelete ? (
-                  <>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 text-xs text-subtle-foreground"
-                      disabled={busy}
-                      onClick={() => { setRenameDraft(selected.name); setRenaming(true); }}
-                    >
-                      Rename
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 text-xs text-destructive-text"
-                      disabled={busy}
-                      onClick={() => setConfirmDelete(true)}
-                    >
-                      Delete
-                    </Button>
-                  </>
-                ) : (
-                  <>
-                    <span className="mr-1 text-destructive-text">Delete {selected.name}?</span>
-                    <Button size="sm" variant="destructive" className="h-7 text-xs" disabled={busy} onClick={() => void remove()}>
-                      Confirm
-                    </Button>
-                    <Button size="sm" variant="ghost" className="h-7 text-xs" disabled={busy} onClick={() => setConfirmDelete(false)}>
-                      Cancel
-                    </Button>
-                  </>
-                )}
-              </div>
-            </>
-          )}
-        </div>
-      )}
+      {popup}
     </div>
   );
 }

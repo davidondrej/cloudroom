@@ -14,16 +14,15 @@ import { useUpdateExperiments } from "@/hooks/mutations/settings-mutations";
 import { useCloudroomAccount, useSetCopyLogins } from "@/hooks/queries/cloudroom-queries";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { sdk } from "@/lib/sdk";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast, useClipboardCopy } from "@/lib/clipboard";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import { formatRelativeTime } from "@/lib/relative-time";
-import { MAC_MCP_KEY, useMcpSignIn } from "@/components/CloudMcpSignIn";
+import { useMcpSignIn } from "@/components/CloudMcpSignIn";
 import { useThisComputer } from "@/hooks/useHostDaemon";
 import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
 import { getPluginConfigurationRoutePath } from "@/lib/route-paths";
 import { Link } from "react-router";
 import { AutoMatchCard, EnvironmentSwitcher, GithubAccountsRow } from "./CloudEnvironmentsBar";
-import { AgentTip } from "./AgentTip";
 
 const ENVIRONMENT_KEY = ["cloudroom-environment"];
 const environmentKey = (envId: string | null) => ["cloudroom-environment", envId ?? "default"] as const;
@@ -33,6 +32,7 @@ const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const PREINSTALLED = "Node.js · Git · GitHub CLI · Claude Code · Codex · Pi · Cursor";
 // Dimmer than the default placeholder, so the example never reads as saved text.
 const DIM_PLACEHOLDER = "placeholder:text-subtle-foreground/60";
+const AGENT_PROMPT = "Install Python, ffmpeg and Postgres in every Cloud sandbox";
 const SCRIPT_PLACEHOLDER = "# Runs once in each new cloud sandbox, as the agent. sudo works.\nsudo npm install -g vercel";
 // This page's motion: a soft lime glow on hover, a small press on click, and a check that pops in once picked.
 const GLOW = "enabled:hover:ring-[3px] enabled:hover:ring-primary/10 enabled:hover:shadow-[0_0_16px_color-mix(in_oklab,var(--primary)_22%,transparent)]";
@@ -81,6 +81,8 @@ export function CloudEnvironmentSettingsSection() {
     },
   });
   const data = environment.data;
+  // Default loads first and lists every environment, so the title stays while another one loads or fails.
+  const known = data ?? queryClient.getQueryData<CloudEnvironment>(environmentKey(null));
   const envKey = selectedEnvId ?? "default";
   const scopedChange = (change: CloudEnvironmentChange) => {
     if ("envId" in change || change.action === "createEnv") {
@@ -91,30 +93,14 @@ export function CloudEnvironmentSettingsSection() {
 
   return (
     <div className="space-y-5">
-      <header className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div className="min-w-0">
-          <h2 className="text-base font-semibold text-foreground">Cloud environment</h2>
-          <p className="mt-1 max-w-xl text-xs leading-relaxed text-subtle-foreground">
-            Every new cloud thread starts with these skills, MCP servers, API keys, extra GitHub repos, and this setup. Change them here or on your cloudroom.dev dashboard. Both stay in sync.
-          </p>
-        </div>
-        {data && !environment.isError && (
-          <span className="inline-flex shrink-0 items-center gap-1.5 self-start rounded-full border border-border bg-surface-recessed px-2.5 py-1 text-2xs text-subtle-foreground">
-            <span className="size-1.5 rounded-full bg-success" />
-            Synced with cloudroom.dev
-          </span>
-        )}
-      </header>
-      <AgentTip title="Your agent can set all of this up." prompt="Install Python, ffmpeg and Postgres in every Cloud sandbox" />
-      {data && (
-        <EnvironmentSwitcher
-          selectedEnvId={selectedEnvId}
-          environments={data.environments ?? []}
-          busy={update.isPending}
-          onSelect={setSelectedEnvId}
-          onChange={(change) => update.mutateAsync(change)}
-        />
-      )}
+      <EnvironmentSwitcher
+        selectedEnvId={selectedEnvId}
+        environments={known?.environments ?? []}
+        busy={update.isPending || !known}
+        outOfSync={Boolean(data) && environment.isError}
+        onSelect={setSelectedEnvId}
+        onChange={(change) => update.mutateAsync(change)}
+      />
       {!data ? (
         <div role={environment.isError ? "alert" : "status"} className="rounded-lg bg-surface-recessed px-4 py-6 text-center text-xs text-subtle-foreground">
           {environment.isError ? errorText(environment.error) : "Loading your cloud environment…"}
@@ -158,7 +144,7 @@ export function CloudEnvironmentSettingsSection() {
           <McpCard key={`mcp-${envKey}`} envId={selectedEnvId} inCloud={data.mcp} onSaved={saved} />
           <VariablesCard key={`vars-${envKey}`} envId={selectedEnvId} environment={data} busy={update.isPending} onChange={scopedChange} onImported={saved} />
           <ReposCard key={`repos-${envKey}`} envId={selectedEnvId} githubAccountId={data.githubAccountId ?? null} repos={data.repos} busy={update.isPending} onChange={scopedChange} />
-          <SetupScriptCard key={`setup-${envKey}`} setup={data.setup} keys={data.variables.map((variable) => variable.name)} onSave={(setup) => scopedChange({ action: "setup", setup })} />
+          <SetupScriptCard key={`setup-${envKey}`} envId={selectedEnvId} setup={data.setup} keys={data.variables.map((variable) => variable.name)} onSave={(setup) => scopedChange({ action: "setup", setup })} />
           <CommitEmailCard key={`email-${envKey}`} email={data.commitEmail} onSave={(email) => scopedChange({ action: "commitEmail", email })} />
           <CommitSigningCard key={`sign-${envKey}`} signing={data.commitSigning} onChange={(mode) => scopedChange({ action: "commitSigning", mode })} />
           {!selectedEnvId && <CloudSuggestionsCard />}
@@ -830,9 +816,15 @@ function SkillsCard({
 /** MCP servers from this Mac's Claude Code and Codex. The Cloud environment says which ones are in the cloud. */
 function McpCard({ envId, inCloud, onSaved }: { envId: string | null; inCloud: string[]; onSaved: (data: CloudEnvironment) => void }) {
   const here = useThisComputer();
-  const mac = useQuery({ queryKey: MAC_MCP_KEY, queryFn: ({ signal }) => sdk.cloudroom.macMcpServers(signal), refetchInterval: 15_000, retry: false });
-  const signIn = useMcpSignIn();
-  const change = useMutation({ mutationFn: (change: { names: string[]; cloud: boolean }) => sdk.cloudroom.setCloudMcp(envId ? { ...change, envId } : change), onSuccess: onSaved });
+  const signIn = useMcpSignIn(envId, "settings");
+  const mac = signIn.servers;
+  const change = useMutation({
+    mutationFn: (change: { names: string[]; cloud: boolean }) => sdk.cloudroom.setCloudMcp(envId ? { ...change, envId } : change),
+    onSuccess: (next) => {
+      onSaved(next);
+      void mac.refetch();
+    },
+  });
   const found = mac.data?.servers ?? [];
   // A server removed from this Mac, or now Mac only, stays a button while it is in the cloud, so it can be removed there too.
   const servers = [...found, ...inCloud.filter((name) => !found.some((server) => server.name === name)).map((name) => ({ name, macOnly: false }))]
@@ -845,7 +837,7 @@ function McpCard({ envId, inCloud, onSaved }: { envId: string | null; inCloud: s
     if (names.length) change.mutate({ names, cloud });
   };
   return (
-    <Card icon="Plug02" title="MCP servers" description={`${here === "this PC" ? "Your PC" : `Your ${COMPUTER}`}'s MCP servers from Claude Code and Codex. Click one to add it to every new cloud thread.`}>
+    <Card icon="Plug02" title="MCP servers" description={`${here === "this PC" ? "Your PC" : `Your ${COMPUTER}`}'s MCP servers from Claude Code and Codex. Click one to add it to this Cloud environment.`}>
       {!mac.data ? (
         <p role={mac.isError ? "alert" : "status"} className="border-t border-border px-4 py-3 text-xs text-subtle-foreground">
           {mac.isError ? errorText(mac.error) : `Looking for MCP servers on ${here}…`}
@@ -1052,10 +1044,11 @@ function ReposCard({
 }
 
 /** CLI chips add or remove their Linux install lines, so the script stays the one place they live. */
-function SetupScriptCard({ setup, keys, onSave }: { setup: string; keys: string[]; onSave: (setup: string) => Promise<unknown> }) {
+function SetupScriptCard({ envId, setup, keys, onSave }: { envId: string | null; setup: string; keys: string[]; onSave: (setup: string) => Promise<unknown> }) {
   const [draft, setDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const clis = useQuery({ queryKey: CLIS_KEY, queryFn: ({ signal }) => sdk.cloudroom.macClis(signal), retry: false }).data?.clis ?? [];
+  const { copied, copy } = useClipboardCopy({ text: AGENT_PROMPT });
   const script = draft ?? setup;
   const dirty = draft !== null && draft !== setup;
   const toggle = (install: string) => {
@@ -1102,6 +1095,14 @@ function SetupScriptCard({ setup, keys, onSave }: { setup: string; keys: string[
           value={script}
           onChange={(event) => setDraft(event.target.value)}
         />
+        {/* `room-cli cloud setup set` changes Default only. */}
+        {!envId && (
+          <button type="button" title="Copy" onClick={() => void copy()} className="mt-2 flex max-w-full items-center gap-1.5 px-1 text-xs text-subtle-foreground transition-colors hover:text-foreground">
+            <Icon name="Zap" className="size-3.5 shrink-0" />
+            <span className="truncate">Or ask your agent: “{AGENT_PROMPT}”</span>
+            <Icon name={copied ? "Check" : "Copy"} className="size-3.5 shrink-0" />
+          </button>
+        )}
       </div>
       {unsigned.map((cli) => (
         <p key={cli.name} className="flex items-center gap-2.5 border-t border-border px-4 py-2.5 text-xs text-subtle-foreground">

@@ -42,7 +42,6 @@ export {
   useSystemExecutionOptions,
   useSystemProviderInfo,
   useSystemProviderStates,
-  systemUsageLimitsQueryOptions,
   useSystemProviderUsageLimits,
   useSystemProviders,
   type ProviderUsageQueryState,

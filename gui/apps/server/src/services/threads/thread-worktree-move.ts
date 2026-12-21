@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
-import { cp, lstat, mkdir, realpath, rm } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { lstat, realpath, rm } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { and, asc, desc, eq, gt, sql, type SQL } from "drizzle-orm";
 import { gitSafetyArgs, withConfigHooksOff } from "@cloudroom/host-workspace";
+import { copyWithoutLinks, type CopySkipReason } from "@cloudroom/process-utils";
 import {
   countClaimedQueuedThreadMessages,
   createEventId,
@@ -536,7 +537,9 @@ async function moveToNewWorktree(deps: AppDeps, threadId: string, carry: readonl
   if (!record) throw new ApiError(409, "worktree_plugin_off", "Turn on the Worktree plugin in Settings → Plugins.");
   const head = await (local ? localHead(folder.path) : remoteHead(deps, folder));
   if (!head) throw new ApiError(409, "not_a_git_checkout", `${folder.path} is not a Git checkout with commits.`);
-  const files = local ? await carriedFiles(folder.path, carry) : [];
+  // Resolved once, before Git lists anything: a folder swapped for a link later fails the copy's checks.
+  const source = local && carry.length > 0 ? await realpath(folder.path) : folder.path;
+  const files = local ? await carriedFiles(source, carry) : [];
   // The fork's rule picks the source repo, so a thread in a nested repo gets a worktree of that repo (#971). This
   // process can't read another computer's folders, so there the host picks it, from the thread's folder (#2893).
   const requested = {
@@ -550,7 +553,7 @@ async function moveToNewWorktree(deps: AppDeps, threadId: string, carry: readonl
   const context = await resolveNewWorktreeOperationContext(deps, thread, folder.hostId, inputs, record);
   const created = await createWorktree(deps, record, context);
   // Carried files land before setup, so `.bb-env-setup.sh` sees them, like `.worktreeinclude` files.
-  await carryFiles(folder.path, created.path!, files);
+  await carryFiles(source, created.path!, files);
   if (created.status !== "ready") {
     const attached = await runLiveHostCommand(deps, {
       hostId: folder.hostId,
@@ -719,22 +722,42 @@ async function carriedFiles(folder: string, carry: readonly string[]): Promise<s
   return [...new Set(`${tracked}${untracked}`.split("\0").filter(Boolean))];
 }
 
+const NOT_CARRIED: Record<CopySkipReason, string> = {
+  link: "it is a symlink",
+  link_in_path: "a folder in its path is a symlink, or it changed while it was copied",
+  many_names: "it has more than one name (a hard link). Replace it with a plain copy",
+  not_a_file: "it is not a regular file, folder or symlink",
+  exists: "something else is in its place in the new worktree",
+  outside: "it would land outside the new worktree",
+  missing: "it changed while it was copied",
+};
+
 /** Copies each file to the same place in the new worktree, uncommitted, and deletes the ones deleted here. A folder
- *  inside the repo keeps its place, so `gui/package.json` never lands on the root one. The old folder is untouched. */
-async function carryFiles(from: string, worktree: string, files: readonly string[]): Promise<void> {
+ *  inside the repo keeps its place, so `gui/package.json` never lands on the root one. The old folder is untouched.
+ *  The agent can write that folder, so each file is read once, from a handle no link led to, and only if it has one
+ *  name (docs/scopes/security.md). A symlink is carried as the same symlink. `from` is the folder's real path, resolved
+ *  before its files were listed; the new worktree is a fresh folder no agent writes yet. */
+export async function carryFiles(from: string, worktree: string, files: readonly string[]): Promise<void> {
   if (files.length === 0) return;
   const prefix = (await exec("git", [...gitSafetyArgs(), "-C", from, "rev-parse", "--show-prefix"], { windowsHide: true })).stdout.trim();
   const root = await realpath(worktree);
   for (const file of files) {
-    const source = resolve(from, file);
-    const target = resolve(worktree, prefix, file);
-    const deleted = (await lstat(source).catch(() => null)) === null;
-    if (!deleted) await mkdir(dirname(target), { recursive: true });
-    const parent = await realpath(dirname(target)).catch(() => null);
-    if (parent === null) continue;
-    // A symlinked folder in the new worktree must not lead the copy outside it.
-    if (!inside(root, parent)) throw new Error(`${file} would land outside the new worktree.`);
-    if (deleted) await rm(target, { force: true });
-    else await cp(source, target, { recursive: true, force: true, verbatimSymlinks: true });
+    if ((await lstat(join(from, file)).catch(() => null)) === null) {
+      const target = resolve(root, prefix, file);
+      const parent = await realpath(dirname(target)).catch(() => null);
+      if (parent === null) continue;
+      // A symlinked folder in the new worktree must not lead the delete outside it.
+      if (!inside(root, parent)) throw new Error(`${file} would land outside the new worktree.`);
+      await rm(target, { force: true });
+      continue;
+    }
+    const { skipped } = await copyWithoutLinks({
+      sourceRoot: from,
+      sourcePath: file,
+      targetRoot: root,
+      targetPath: join(prefix, file),
+      mode: "mirror",
+    });
+    if (skipped[0]) throw new Error(`${skipped[0].path} can't be carried: ${NOT_CARRIED[skipped[0].reason]}.`);
   }
 }

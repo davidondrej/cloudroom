@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 216
+
+Agents switch between your computers (2026-12-21)
+
+### Changes
+
+- Name another computer in chat, like "use my Windows PC", and your Cloud thread switches to it without a click, even waiting for it to wake up.
+- Fresh-thread Loops can keep only their latest run pinned, so recurring checks stay tidy in your sidebar.
+- On your phone with your computer off, photos you attach show up right away and chat images load once a thread wakes.
+- Settings → Cloud environment has a simpler top bar with a direct New environment button, and MCP sign-in follows the environment you pick.
+- Security fixes.
+
 ## 215
 
 Cloud threads suggest a GPU (2026-12-20)

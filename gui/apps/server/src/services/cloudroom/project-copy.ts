@@ -18,7 +18,7 @@ import type { ProjectCopyProgress } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { resolvePrimaryHostId } from "../hosts/primary-host.js";
 import { CloudroomError, UPLOAD_PART, type CloudroomClient } from "./client.js";
-import { sandboxThread } from "./sandboxes.js";
+import { sandboxThread, waitWithAbort } from "./sandboxes.js";
 import { redactSecrets } from "./shares.js";
 import { binding, command, projectCopyProgress, saveProjectCopyProgress } from "./store.js";
 
@@ -388,13 +388,16 @@ async function vm(client: CloudroomClient, command: string, bytes?: Buffer<Array
 }
 
 /** Retries dropped connections and busy clouds for about 90 seconds, so a network blip doesn't end the copy. */
-export async function retry<T>(attempt: () => Promise<T>): Promise<T> {
+export async function retry<T>(attempt: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   for (let tries = 1; ; tries++) {
     try {
+      signal?.throwIfAborted();
       return await attempt();
     } catch (error) {
       if (tries === 7 || !(error instanceof CloudroomError && error.retryable)) throw error;
-      await new Promise((resolve) => setTimeout(resolve, Math.min(2_000 * 2 ** (tries - 1), 30_000)));
+      const ms = Math.min(2_000 * 2 ** (tries - 1), 30_000);
+      if (signal) await waitWithAbort(ms, signal);
+      else await new Promise((resolve) => setTimeout(resolve, ms));
     }
   }
 }

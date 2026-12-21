@@ -12,6 +12,7 @@ import { buildProjectAttachmentContentUrl } from "@/lib/file-content-urls";
 import { getLocalAttachmentAspectRatio } from "@/lib/attachment-local-previews";
 import { AttachmentFileIcon } from "@/components/promptbox/AttachmentPreview";
 import { openStoredFile } from "@/lib/stored-uploads";
+import { useCloudImageRetry } from "@/cloud/cloud-image-retry";
 import type {
   ThreadTimelineLocalFileLinkHandler,
   UserAttachmentImageSrcResolver,
@@ -110,6 +111,66 @@ export function buildAttachmentItems({
   };
 }
 
+function ConversationImageTile({
+  align,
+  imageItem,
+  onOpen,
+}: {
+  align: "start" | "end";
+  imageItem: ConversationImageItem;
+  onOpen: () => void;
+}) {
+  const cloudImage = useCloudImageRetry(imageItem.src);
+  const sizeClass = align === "end" ? "h-20 max-w-36" : "h-16 w-24";
+  if (cloudImage.waitingForWake) {
+    return (
+      <span
+        className={cn(
+          "inline-flex flex-col items-center justify-center gap-1 px-2 text-center text-2xs text-muted-foreground",
+          sizeClass,
+          align === "end"
+            ? "rounded-lg border border-border bg-surface-raised"
+            : "rounded-md border border-border bg-surface-recessed",
+        )}
+        style={{
+          aspectRatio: `auto ${imageItem.aspectRatio ?? FALLBACK_IMAGE_ASPECT_RATIO}`,
+        }}
+        title="Image loads when thread wakes"
+        data-attachment-image-asleep=""
+      >
+        <Icon name="Cloud" className="size-3.5 shrink-0" aria-hidden />
+        <span className="leading-tight">Loads on wake</span>
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className={cn(
+        "cursor-zoom-in overflow-hidden",
+        align === "end"
+          ? "rounded-lg bg-surface-raised"
+          : "rounded-md border border-border bg-surface-recessed",
+      )}
+      onClick={onOpen}
+      title={imageItem.alt}
+    >
+      <img
+        src={cloudImage.src}
+        alt={imageItem.alt}
+        className={cn("object-cover", sizeClass)}
+        style={{
+          aspectRatio: `auto ${imageItem.aspectRatio ?? FALLBACK_IMAGE_ASPECT_RATIO}`,
+        }}
+        loading="lazy"
+        decoding="async"
+        onLoad={cloudImage.onLoad}
+        onError={cloudImage.onError}
+      />
+    </button>
+  );
+}
+
 export function ConversationAttachments({
   align = "start",
   filePaths,
@@ -143,32 +204,12 @@ export function ConversationAttachments({
       {imageItems.length > 0 ? (
         <div className={cn("flex flex-wrap gap-2", justifyClassName)}>
           {imageItems.map((imageItem, index) => (
-            <button
-              type="button"
+            <ConversationImageTile
               key={`${imageItem.src}-${index}`}
-              className={cn(
-                "cursor-zoom-in overflow-hidden",
-                align === "end"
-                  ? "rounded-lg bg-surface-raised"
-                  : "rounded-md border border-border bg-surface-recessed",
-              )}
-              onClick={() => setExpandedImageIndex(index)}
-              title={imageItem.alt}
-            >
-              <img
-                src={imageItem.src}
-                alt={imageItem.alt}
-                className={cn(
-                  "object-cover",
-                  align === "end" ? "h-20 max-w-36" : "h-16 w-24",
-                )}
-                style={{
-                  aspectRatio: `auto ${imageItem.aspectRatio ?? FALLBACK_IMAGE_ASPECT_RATIO}`,
-                }}
-                loading="lazy"
-                decoding="async"
-              />
-            </button>
+              align={align}
+              imageItem={imageItem}
+              onOpen={() => setExpandedImageIndex(index)}
+            />
           ))}
         </div>
       ) : null}

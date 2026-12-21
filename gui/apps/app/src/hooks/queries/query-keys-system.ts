@@ -1,18 +1,9 @@
-const tagPrefix =
-  <T extends string>(tag: T) =>
-  (): readonly [T] =>
-    [tag] as const;
-
-const tagKey =
-  <T extends string, Id = string>(tag: T) =>
-  (id: Id): readonly [T, Id] =>
-    [tag, id] as const;
+import { tagKey, tagPrefix } from "./query-key-builders";
 
 export const SYSTEM_EXECUTION_OPTIONS_QUERY_KEY = "systemExecutionOptions";
 export const LOCAL_MODEL_DOWNLOADS_QUERY_KEY = [
   "cloudroom-local-model-downloads",
 ] as const;
-export const SYSTEM_USAGE_ANALYTICS_QUERY_KEY = "systemUsageAnalytics";
 
 export const systemProvidersQueryKey = (
   args: {
@@ -49,7 +40,7 @@ export const systemSkillUsageQueryKey = (
   days: string,
 ): readonly ["systemSkillUsage", string] => ["systemSkillUsage", days];
 export const systemUsageAnalyticsQueryKey = (metric: string, days: string) =>
-  [SYSTEM_USAGE_ANALYTICS_QUERY_KEY, metric, days] as const;
+  ["systemUsageAnalytics", metric, days] as const;
 export const systemWorktreeStorageQueryKey = (includeUsage = false) =>
   ["systemWorktreeStorage", includeUsage] as const;
 export const systemConfigQueryKey = tagPrefix("systemConfig");
@@ -107,17 +98,12 @@ export const oneClickScanStateQueryKey = () =>
 export const humanClickRequestsQueryKey = () => ["human-clicks"] as const;
 
 export const pluginSettingsViewQueryKey = tagKey("plugin-settings-view");
-export const allPluginSettingsViewQueryKeyPrefix = tagPrefix(
-  "plugin-settings-view",
-);
 export const pluginContributionsQueryKey = tagPrefix("plugin-contributions");
 export const allPluginContributionsQueryKeyPrefix = tagPrefix(
   "plugin-contributions",
 );
 export const pluginSdkSettingsQueryKey = tagKey("plugin-settings");
-export const allPluginSettingsQueryKeyPrefix = tagPrefix("plugin-settings");
 export const pluginSourceQueryKey = tagKey("plugin-source");
-export const allPluginSourceQueryKeyPrefix = tagPrefix("plugin-source");
 export const pluginCatalogSearchQueryKey = tagKey("plugin-catalog-search");
 export const allPluginCatalogSearchQueryKeyPrefix = tagPrefix(
   "plugin-catalog-search",

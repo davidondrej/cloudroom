@@ -22,6 +22,7 @@ import {
   reconcileArchivePausedAutomations,
   reconcileRunningAutomationRuns,
   resumeAutomationsForUnarchivedThread,
+  unpinEarlierSinglePinRuns,
 } from "./run.js";
 import { createAutomationScheduler } from "./scheduler.js";
 import { migrateDiskScriptsToDb } from "./script-files.js";
@@ -135,6 +136,7 @@ export default async function plugin(room: RoomPluginApi) {
       threadCreatedAt: thread.createdAt,
       status: "idle",
     });
+    if (settled) await unpinEarlierSinglePinRuns(room, db, thread);
     reviewChanged(thread.id);
     // A Local turn of this agent worked, so its login does: loops waiting for it go on (#609).
     let released: string[] = [];
@@ -159,6 +161,7 @@ export default async function plugin(room: RoomPluginApi) {
       modelUnavailable: isModelUnavailableError(error, errorInfo),
       provider: thread.providerId,
     });
+    if (settled) await unpinEarlierSinglePinRuns(room, db, thread);
     reviewChanged(thread.id);
     if (settled) scheduler.nudge();
   });

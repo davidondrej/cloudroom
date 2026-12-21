@@ -1,4 +1,3 @@
-import { COMPUTER } from "@cloudroom/domain";
 import type {
   TimelineCommandWorkRow,
   TimelineSystemRow,
@@ -969,11 +968,11 @@ export function analyzeComputerUseChapter(
   const latestThoughtLine = extractFirstThoughtLine(latestThought?.detail);
 
   const verb = isPending ? "Using" : "Used";
-  const hostSuffix = onMac ? ` on your ${COMPUTER}` : "";
+  const hostSuffix = onMac ? ` on your computer` : "";
   const subject = resolvedAppName
     ? `${resolvedAppName}${hostSuffix}`
     : onMac
-      ? `your ${COMPUTER}`
+      ? `your computer`
       : "computer";
   const showTitle =
     discoveredWindowTitle !== null &&

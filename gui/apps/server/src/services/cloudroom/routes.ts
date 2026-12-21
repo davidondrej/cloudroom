@@ -909,7 +909,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // `signIn` marks cloud servers that use OAuth: "needed" until the user signs in once for the cloud, then "done".
   app.get("/api/v1/cloudroom/account/mcp", async (context) => {
     const servers = await macMcpServers();
-    const signIns = await cloudroom(deps).sandboxes.mcpSignIns(servers).catch((): Record<string, "needed" | "done"> => ({}));
+    const signIns = await cloudroom(deps).sandboxes.mcpSignIns(servers, context.req.query("envId") || null).catch((): Record<string, "needed" | "done"> => ({}));
     return context.json({ servers: servers.map(({ name, server }) => ({ name, macOnly: !server, ...(signIns[name] ? { signIn: signIns[name] } : {}) })) });
   });
   // The browser sign-in returns to this Mac; the tokens go straight to the website and never reach the app.

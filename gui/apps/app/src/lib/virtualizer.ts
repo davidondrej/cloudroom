@@ -680,6 +680,7 @@ class Virtualizer<
       this.resizeItem(
         index,
         this.options.measureElement(node, undefined, this),
+        node,
       );
     }
   };
@@ -691,11 +692,17 @@ class Virtualizer<
     return this.scrollElement.scrollTop;
   }
 
+  private describeNodeKind(node: Element | undefined): string {
+    const kind = node?.getAttribute("data-timeline-row-kind");
+    if (!kind) return "";
+    return `:${kind}${node?.querySelector("img") ? "+img" : ""}`;
+  }
+
   private recordItemResize(
     index: number,
     size: number,
     scrollTop: number,
-  ): { delta: number; shouldAdjust: boolean } | null {
+  ): { delta: number; shouldAdjust: boolean; straddles: boolean } | null {
     if (index < 0 || index >= this.options.count) return null;
     let key: Key;
     let itemStart: number;
@@ -715,13 +722,15 @@ class Virtualizer<
     // Only adjust scroll for items strictly above the viewport (old bottom <=
     // scrollTop). Straddling items can grow below the top edge, so shifting
     // scrollTop for them shoves on-screen content downward.
-    const shouldAdjust = itemStart + prevSize <= scrollTop;
+    const itemEnd = itemStart + prevSize;
+    const shouldAdjust = itemEnd <= scrollTop;
+    const straddles = itemStart < scrollTop && itemEnd > scrollTop;
     if (this.pendingMin === null || index < this.pendingMin) {
       this.pendingMin = index;
     }
     this.itemSizeCache.set(key, size);
     this.itemSizeCacheVersion++;
-    return { delta, shouldAdjust };
+    return { delta, shouldAdjust, straddles };
   }
 
   private applyScrollOffsetAfterLayout(
@@ -774,6 +783,7 @@ class Virtualizer<
     const baseOffset = this.getLiveScrollOffset();
     let changed = false;
     const adjusted: { index: number; delta: number }[] = [];
+    let lastAdjustedNode: TItemElement | undefined;
     for (const entry of entries) {
       const node = entry.target as TItemElement;
       const index = this.indexFromElement(node);
@@ -797,16 +807,24 @@ class Virtualizer<
       changed = true;
       if (result.shouldAdjust) {
         adjusted.push({ index, delta: result.delta });
+        lastAdjustedNode = node;
+      } else if (result.straddles && Math.abs(result.delta) >= 40) {
+        noteScrollWrite(
+          this.scrollElement,
+          `virt:straddle#${index}${this.describeNodeKind(node)}(${result.delta > 0 ? "+" : ""}${Math.round(result.delta)})`,
+          baseOffset,
+        );
       }
     }
     if (!changed) return;
     let totalDelta = 0;
     for (const entry of adjusted) totalDelta += entry.delta;
     const last = adjusted[adjusted.length - 1];
+    const kind = this.describeNodeKind(lastAdjustedNode);
     const tag =
       adjusted.length === 1
-        ? `#${last!.index}`
-        : `x${adjusted.length}#${last?.index ?? -1}`;
+        ? `#${last!.index}${kind}`
+        : `x${adjusted.length}#${last?.index ?? -1}${kind}`;
     this.commitResizes(
       baseOffset,
       adjusted,
@@ -814,14 +832,15 @@ class Virtualizer<
     );
   }
 
-  private resizeItem(index: number, size: number) {
+  private resizeItem(index: number, size: number, node?: TItemElement) {
     const baseOffset = this.getLiveScrollOffset();
     const result = this.recordItemResize(index, size, baseOffset);
     if (!result) return;
+    const kind = this.describeNodeKind(node);
     this.commitResizes(
       baseOffset,
       result.shouldAdjust ? [{ index, delta: result.delta }] : [],
-      `virt:resize#${index}(${result.delta > 0 ? "+" : ""}${Math.round(result.delta)})`,
+      `virt:resize#${index}${kind}(${result.delta > 0 ? "+" : ""}${Math.round(result.delta)})`,
     );
   }
 

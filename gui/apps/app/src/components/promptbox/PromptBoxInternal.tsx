@@ -522,9 +522,16 @@ export function PromptBoxInternal({
   // A thread shows its unsent voice messages in the chat. A new thread has no chat yet, so they wait in the box.
   const unsentVoiceScope =
     voice?.draftScope?.kind === "thread" ? undefined : voice?.draftScope;
+  const attachmentThreadId =
+    composerView.scope.kind === "side-chat"
+      ? composerView.scope.parentThreadId
+      : "threadId" in composerView.scope
+        ? composerView.scope.threadId
+        : undefined;
   const attachmentPreviewProps = {
     attachments,
     attachmentProjectId,
+    threadId: attachmentThreadId,
     expandedImageIndex,
     onExpandedImageIndexChange: setExpandedImageIndex,
     onRemoveAttachment: attachmentConfig.onRemove,
@@ -536,10 +543,7 @@ export function PromptBoxInternal({
         ref={formRef}
         data-promptbox=""
         data-composer-key={pluginHost?.textEffectKey}
-        data-composer-thread={
-          composerView.scope.kind === "side-chat" ? composerView.scope.parentThreadId
-            : "threadId" in composerView.scope ? composerView.scope.threadId : ""
-        }
+        data-composer-thread={attachmentThreadId ?? ""}
         data-promptbox-compact={isCompact ? "" : undefined}
         data-promptbox-voice-active={isVoiceActive ? "" : undefined}
         onSubmit={(event) => {

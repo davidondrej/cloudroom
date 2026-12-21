@@ -109,8 +109,8 @@ const ghostTextKey: PromptKeyHandler = ({
   return true;
 };
 
-const tabKey: PromptKeyHandler = ({ event, onTabKey }) => {
-  if (!onTabKey || event.key !== "Tab" || hasModifier(event)) return false;
+const tabKey: PromptKeyHandler = ({ event, typeahead, onTabKey }) => {
+  if (!onTabKey || typeahead.isOpen || event.key !== "Tab" || hasModifier(event)) return false;
   event.preventDefault();
   onTabKey();
   return true;

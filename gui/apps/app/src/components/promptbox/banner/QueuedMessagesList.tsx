@@ -66,6 +66,7 @@ import {
   resolveAttachmentPreviewSrc,
   useAttachmentThumbnail,
 } from "@/components/promptbox/AttachmentPreview";
+import { useCloudImageRetry } from "@/cloud/cloud-image-retry";
 import { useBottomAnchoredScroll } from "@/components/ui/bottom-anchored-scroll-body";
 import {
   HoverCard,
@@ -926,8 +927,10 @@ function QueuedMessageImageThumbnail({
   src: string;
   attachmentCount: number;
 }) {
-  const [failed, setFailed] = useState(false);
-  const thumbnail = useAttachmentThumbnail(src);
+  const cloudImage = useCloudImageRetry(src);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const thumbnail = useAttachmentThumbnail(cloudImage.src);
+  const failed = cloudImage.waitingForWake || failedSrc === cloudImage.src;
   return (
     <span
       data-queued-message-image=""
@@ -946,7 +949,11 @@ function QueuedMessageImageThumbnail({
           src={thumbnail?.src}
           alt=""
           draggable={false}
-          onError={() => setFailed(true)}
+          onLoad={cloudImage.onLoad}
+          onError={() => {
+            cloudImage.onError();
+            setFailedSrc(cloudImage.src);
+          }}
           className="block size-6 rounded-[5px] border border-white/15 object-cover"
         />
       )}
@@ -1088,7 +1095,11 @@ const QueuedMessageRow = memo(function QueuedMessageRow({
             ) : null}
             {imagePath === null ? null : (
               <QueuedMessageImageThumbnail
-                src={resolveAttachmentPreviewSrc(imagePath, attachmentProjectId)}
+                src={resolveAttachmentPreviewSrc(
+                  imagePath,
+                  attachmentProjectId,
+                  queuedMessage.threadId,
+                )}
                 attachmentCount={attachmentCount}
               />
             )}

@@ -18,9 +18,11 @@ import {
   decodeAutomationRow,
   finishAutomationScriptTick,
   getAutomation,
+  getAutomationIdForRunThread,
   getAutomationRun,
   getAutomationScriptSource,
   listAutomationRuns,
+  listOtherAutomationRunThreadIds,
   listRunningAutomationRuns,
   listRunningAutomationRunsByThread,
   listArchivePausedThreadIds,
@@ -1627,5 +1629,52 @@ export function disableAutomationsForDeletedThreadEvent(
   });
   for (const automation of disabled) {
     publishAutomationChange(room, automation.projectId, "automations-changed");
+  }
+}
+
+/** Keeps at most one pinned thread for a Local fresh-thread loop configured with `--single-pin`: when a run settles
+ *  pinned, unpins earlier pinned threads from the same loop without touching pins made strictly after `thread.pinnedAt`. */
+export async function unpinEarlierSinglePinRuns(
+  room: Pick<RoomPluginApi, "sdk" | "log">,
+  db: Db,
+  thread: { id: string; pinnedAt: number | null; executionTarget?: string | null },
+): Promise<void> {
+  if (thread.pinnedAt === null || thread.executionTarget === "cloud") return;
+  const automationId = getAutomationIdForRunThread(db, thread.id);
+  if (!automationId) return;
+  const row = getAutomation(db, automationId);
+  if (!row) return;
+  const decoded = decodeAutomationRow(row).automation;
+  if (
+    "problem" in decoded ||
+    decoded.execution.mode !== "agent" ||
+    !decoded.execution.singlePin ||
+    decoded.execution.targetThreadId !== undefined
+  ) {
+    return;
+  }
+  const otherIds = listOtherAutomationRunThreadIds(db, automationId, thread.id);
+  if (otherIds.size === 0) return;
+  try {
+    const threads = await room.sdk.threads.list({ pinned: true });
+    for (const other of threads) {
+      if (
+        other.id === thread.id ||
+        !otherIds.has(other.id) ||
+        other.pinnedAt === null ||
+        other.pinnedAt > thread.pinnedAt
+      ) {
+        continue;
+      }
+      await room.sdk.threads.unpin({ threadId: other.id }).catch((error: unknown) =>
+        room.log.warn(
+          `Failed to unpin earlier loop thread ${other.id}: ${errorMessage(error)}`,
+        ),
+      );
+    }
+  } catch (error) {
+    room.log.warn(
+      `Failed to enforce single-pin for loop ${automationId}: ${errorMessage(error)}`,
+    );
   }
 }

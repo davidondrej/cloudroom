@@ -361,7 +361,8 @@ export function projectRecords(
       if (!parsed.success) throw new CloudroomError(`Invalid cloud event fields: ${parsed.error.issues.map((issue) => issue.path.join(".") || issue.message).join(", ")}`);
       projected.push(parsed.data);
     };
-    if (["storage_warning", "storage_pause", "storage_recovered"].includes(record.kind)) {
+    // An agent's `room-cli mac switch` shows as a plain row: "Switched to Windows PC" (ADR 20261221-111250).
+    if (["storage_warning", "storage_pause", "storage_recovered", "computer_switched"].includes(record.kind)) {
       emit({ type: "system/operation", scope: threadScope(), threadId, operation: record.kind,
         operationId: `cloud-storage:${record.sequence}`, status: "completed", message: z.string().parse(data.text) });
     }

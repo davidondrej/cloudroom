@@ -750,7 +750,8 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
   get(routes.queuedMessages, (context) => {
     const threadId = context.req.param("id");
     const thread = requirePublicThread(deps.db, threadId);
-    if (isCloudThread(thread)) return context.json(cloudroom(deps).queue(threadId));
+    if (isCloudThread(thread))
+      return context.json(cloudroom(deps).queue(threadId, thread.providerId));
     return context.json(
       toListedThreadQueuedMessages(
         deps.db,
@@ -774,7 +775,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
         listCloudThreadPromptHistory(deps, {
           threadId,
           limit,
-          queuedMessages: cloudroom(deps).queue(threadId),
+          queuedMessages: cloudroom(deps).queue(threadId, thread.providerId),
         }),
       );
     }

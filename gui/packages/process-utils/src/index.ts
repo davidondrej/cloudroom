@@ -1,5 +1,6 @@
 export * from "./cli-locations.js";
 export * from "./event-loop-delay.js";
+export * from "./files-without-links.js";
 export * from "./plugin-process-paths.js";
 export * from "./process-info.js";
 export * from "./socket-type-of-service.js";

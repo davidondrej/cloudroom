@@ -38,7 +38,6 @@ import {
 } from "./mutation-cache-effects";
 import {
   applyToCachedThreadListsAndSidebarNavigation,
-  insertOptimisticTimelineRow,
   optimisticallyInsertThread,
   removeOptimisticTimelineRow,
   updateCachedThread,
@@ -49,8 +48,6 @@ import {
   mapThreadListPages,
 } from "./thread-list-cache-data";
 import {
-  applyOptimisticAcceptedTurnThreadState,
-  buildOptimisticUserMessageRow,
   cancelThreadTurnQueries,
   insertOptimisticQueuedMessage,
   prependThreadPromptHistory,
@@ -58,6 +55,7 @@ import {
   removeOptimisticQueuedMessage,
   restoreOptimisticThreadSnapshotIfUnchanged,
   revertOptimisticTurnSubmission,
+  stageOptimisticAcceptedTurn,
 } from "./thread-runtime-cache-shared";
 
 export type SendThreadMessageTransaction =
@@ -294,28 +292,15 @@ export async function beginSendThreadMessageTransaction(args: {
     };
   }
 
-  const createdAt = Date.now();
-  applyOptimisticAcceptedTurnThreadState({
-    createdAt,
-    queryClient,
-    threadId: request.id,
-  });
-  const row = buildOptimisticUserMessageRow({
-    createdAt,
-    input: request.input,
-    mode: request.mode,
-    threadId: request.id,
-    threadStatus: priorThread?.status ?? null,
-  });
-  insertOptimisticTimelineRow(queryClient, request.id, row);
-
   return {
     kind: "accepted-turn",
-    optimisticCreatedAt: createdAt,
-    optimisticRowId: row.id,
-    optimisticThreadDataUpdateCount:
-      queryClient.getQueryState(threadQueryKey(request.id))?.dataUpdateCount ??
-      null,
+    ...stageOptimisticAcceptedTurn({
+      input: request.input,
+      mode: request.mode,
+      queryClient,
+      threadId: request.id,
+      threadStatus: priorThread?.status ?? null,
+    }),
     previousThread: priorThread,
   };
 }
@@ -428,22 +413,14 @@ export function applySendThreadMessageSuccess(args: {
       transaction.optimisticQueuedMessageId,
     );
     if (removedDraft) {
-      applyOptimisticAcceptedTurnThreadState({
+      stageOptimisticAcceptedTurn({
         createdAt,
+        input: request.input,
+        mode: request.mode,
         queryClient,
         threadId: request.id,
+        threadStatus: transaction.previousThreadStatus,
       });
-      insertOptimisticTimelineRow(
-        queryClient,
-        request.id,
-        buildOptimisticUserMessageRow({
-          createdAt,
-          input: request.input,
-          mode: request.mode,
-          threadId: request.id,
-          threadStatus: transaction.previousThreadStatus,
-        }),
-      );
     }
     invalidateThreadQueuedMessageListQuery({
       queryClient,

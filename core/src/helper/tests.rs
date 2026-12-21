@@ -1145,7 +1145,7 @@ async fn a_fake_core_gets_no_more_kept_than_core_sends() {
                     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     seen.lock().unwrap().push((line.clone(), body));
                     if line.starts_with("get /v1/mac/jobs?") {
-                        assert!(!line.contains("&computer="));
+                        assert!(!line.contains("&computer=") && line.contains("&back=true"));
                         assert!(head.contains("x-cloudroom-picker: abc"));
                         // The longest job a real Core sends (up to 0.1.75, with its input inside), then a line longer
                         // than any job.

@@ -8,7 +8,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{Path as RoutePath, State},
+    extract::{ConnectInfo, Path as RoutePath, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::post,
@@ -32,7 +32,7 @@ const PROBE: Duration = Duration::from_millis(if cfg!(test) { 250 } else { 2500 
 /// How long an app has to take the record before the command runs as it would without the card.
 const UNSEEN: Duration = Duration::from_secs(10);
 /// How long the card waits for the user, like Ask first's pop-up.
-const ANSWER: Duration = Duration::from_secs(5 * 60);
+pub(super) const ANSWER: Duration = Duration::from_secs(5 * 60);
 /// A pick without Remember still covers commands that follow within this time, such as a big copy's pieces.
 const ONE_TASK: Duration = Duration::from_secs(60);
 /// How long a command waits for the picked computer to pair and connect.
@@ -55,6 +55,8 @@ struct Pending {
 }
 struct AskPending {
     session: String,
+    /// It asks for access to a computer, not to unlock something else, such as a deploy.
+    mac: bool,
     reply: oneshot::Sender<bool>,
     sent: Option<oneshot::Sender<()>>,
 }
@@ -338,7 +340,7 @@ pub(super) async fn choose(
             }
             Some(representative(m, pick, &online).unwrap_or_else(|| {
                 let id = &pick.device;
-                online.push((id.clone(), mac.name_of(id), mac.os_of(id)));
+                online.push((id.clone(), name(m, id), mac.os_of(id)));
                 id.clone()
             }))
         }
@@ -424,11 +426,7 @@ pub(super) async fn choose(
         id: id.clone(),
     };
     let (kind, command) = summary(run);
-    let computers: Vec<Value> = online
-        .iter()
-        .map(|(d, name, os)| json!({"id":short(d),"name":name,"os":os}))
-        .collect();
-    let open = json!({"id":id,"state":"open","kind":kind,"command":command,"write":run.write,"computers":computers});
+    let open = json!({"id":id,"state":"open","kind":kind,"command":command,"write":run.write,"computers":cards(&online)});
     if m.note(&session, "computer_pick", open).is_err()
         || tokio::time::timeout(UNSEEN, seen).await.is_err()
     {
@@ -437,19 +435,27 @@ pub(super) async fn choose(
         return unasked().await;
     }
     // A remembered computer that comes back before the user answers closes the card and runs it, as helpers that
-    // didn't wake this sandbox find it within a minute or so.
+    // didn't wake this sandbox find it within a minute or so. So does a choice made another way (`mac switch`).
     let back = async {
-        if let Some(pick) = &remembered {
-            return restore(m, pick, true).await.unwrap_or_default();
+        let mut changed = mac.changed.subscribe();
+        loop {
+            if let Some(pick) = remembered.clone().or_else(|| m.previews.remembered()) {
+                return restore(m, &pick, true).await.unwrap_or_default();
+            }
+            let _ = changed.changed().await;
         }
-        std::future::pending().await
     };
     let answer = tokio::select! {
         answer = tokio::time::timeout(ANSWER, answer) => match answer {
             Ok(Ok(answer)) => answer,
+            // Nobody answered: the thread waits for its away computer (`away`), as with no card.
+            _ if away.is_some() => {
+                drop(card);
+                return unasked().await;
+            }
             _ => {
                 return Err(conflict(
-                    "The user didn't pick which computer runs this. Continue cloud work and ask them, or try again later.",
+                    "The user didn't pick which computer runs this. Continue cloud work and ask them, or try again later. If they name one, run `room-cli mac switch NAME`.",
                 ));
             }
         },
@@ -465,6 +471,19 @@ pub(super) async fn choose(
         ));
     };
     Ok(pin(m, &device, answer.remember))
+}
+
+/// The computer that takes this thread's commands, on its own job stream, because the user chose it: the remembered
+/// pick's installation, or its saved device while it is offline. None without one, or while a plain pick of another
+/// computer is pinned for its task. Never another computer: a chosen one that is away means wait, card, or refusal.
+pub(super) fn chosen(m: &Manager) -> Option<String> {
+    let pick = m.previews.remembered()?;
+    let mut live = m.mac.online_devices();
+    group(m, &mut live);
+    let device = representative(m, &pick, &live).unwrap_or_else(|| pick.device.clone());
+    // A plain pick covers only a command under way (`GRACE` included), so `mac status` names the chosen one.
+    let pinned = m.previews.pinned().filter(|_| m.mac.waiting() > 0);
+    pinned.is_none_or(|p| p == device).then_some(device)
 }
 
 /// The computer a command belongs on: the thread's remembered one or, with several around and nobody to ask, the one the
@@ -525,6 +544,11 @@ async fn restore(
         let mut live = m.mac.online_devices();
         group(m, &mut live);
         if let Some(device) = representative(m, pick, &live) {
+            // Its own job stream takes its commands, so the pairing stays. Older helpers have none: it moves.
+            if m.mac.line(Some(&device)).is_some() && m.previews.follow(pick) {
+                m.mac.touch();
+                return Ok(None);
+            }
             if m.previews.pinned().as_ref() == Some(&device) && m.mac.streaming(&device) {
                 return Ok(None);
             }
@@ -545,9 +569,9 @@ async fn restore(
 }
 
 /// The usual refusal for an offline paired Mac, naming this thread's own computer (`home`).
-fn unavailable(m: &Manager, device: &str) -> Failure {
+pub(super) fn unavailable(m: &Manager, device: &str) -> Failure {
     let saved = || Some(m.previews.awaitable()?.1);
-    let name = m.mac.name_of(device).or_else(saved).map_or_else(
+    let name = name(m, device).or_else(saved).map_or_else(
         || " This sandbox uses the computer the user picked for this thread.".to_owned(),
         |name| format!(" This sandbox uses the Mac \"{name}\"."),
     );
@@ -563,15 +587,36 @@ fn unavailable(m: &Manager, device: &str) -> Failure {
     Failure(super::away::code(reason), format!("{why}{name}"))
 }
 
+/// `device`'s name from its helper, else as saved with the user's pick, even if it never connected since a restart.
+pub(super) fn name(m: &Manager, device: &str) -> Option<String> {
+    let label = || {
+        m.previews
+            .remembered()
+            .filter(|p| p.device == device)?
+            .label
+            .clone()
+    };
+    m.mac.name_of(device).or_else(label)
+}
+
 /// Pins the pairing to `device`. Some(wait) when the command should wait that long for it to connect.
 pub(super) fn pin(m: &Manager, device: &str, remember: bool) -> Option<Duration> {
-    let computer = m
-        .mac
-        .devices
-        .lock()
-        .unwrap()
-        .get(device)
-        .and_then(|d| d.computer.clone());
+    let (computer, back) = (m.mac.devices.lock().unwrap().get(device))
+        .map(|d| {
+            (
+                d.computer.clone(),
+                d.stream.as_ref().is_some_and(|s| s.back),
+            )
+        })
+        .unwrap_or_default();
+    // Only an older helper, online without a job stream, needs the pairing (ADR 20261221-111250).
+    let line = m.mac.line(Some(device)).is_some();
+    if remember && (line || !m.mac.online(device)) {
+        m.previews
+            .remember(device, computer, m.mac.name_of(device), back);
+        m.mac.touch();
+        return (!line).then_some(PICKED);
+    }
     let from = m.previews.pin(device, remember, computer);
     wake(m, device, from)
 }
@@ -590,6 +635,110 @@ fn wake(m: &Manager, device: &str, from: Option<String>) -> Option<Duration> {
 /// The card names each computer by the start of its helper device ID, enough to tell one account's computers apart.
 fn short(device: &str) -> String {
     device.chars().take(12).collect()
+}
+
+/// The computers as the card and `mac status` list them.
+fn cards(list: &[Candidate]) -> Vec<Value> {
+    let card = |(d, name, os): &Candidate| json!({"id":short(d),"name":name,"os":os});
+    list.iter().map(card).collect()
+}
+
+/// For `mac status`: every computer online, when one is not `current`, so the agent can name it in `mac switch`.
+pub(super) fn others(m: &Manager, current: Option<&str>) -> Option<Vec<Value>> {
+    let mut live = m.mac.online_devices();
+    group(m, &mut live);
+    let other = |(id, ..): &Candidate| current != Some(id.as_str());
+    live.iter().any(other).then(|| cards(&live))
+}
+
+/// `room-cli mac switch NAME`: the computer the user named runs this thread's commands from now on, and its children's.
+/// No card: the agent passes on the user's choice (David, 2026-12-20). Answers as `mac status` does.
+pub(super) async fn switch(
+    State(m): State<Arc<Manager>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Json(input): Json<Value>,
+) -> Result<Json<Value>> {
+    super::local_auth(&m, peer)?;
+    let session = (peer.1).and_then(|pid| m.harness_session(&crate::secrets::ancestors(pid)));
+    // A loop's script or a detached command could otherwise skip the loop rule below.
+    let session = session.ok_or_else(|| {
+        conflict("Run `room-cli mac switch` from the agent's own shell in a Cloudroom thread.")
+    })?;
+    switch_to(&m, &session, input["to"].as_str().unwrap_or_default()).await?;
+    super::local_status(State(m), ConnectInfo(peer)).await
+}
+
+pub(super) async fn switch_to(m: &Arc<Manager>, session: &str, to: &str) -> Result<()> {
+    // David, 2026-12-17.
+    if m.unattended_loop(session) {
+        return Err(conflict(
+            "An unattended loop run stays on its loop's computer. The user can change it in the loop's settings.",
+        ));
+    }
+    let device = find(m, to).await?;
+    let before = m.previews.remembered().map(|p| p.device.clone());
+    pin(m, &device, true);
+    m.mac.touch();
+    if before.as_deref() != Some(&device) {
+        let name = m.mac.name_of(&device).unwrap_or_else(|| short(&device));
+        let text = json!({"text": format!("Switched to {name}")});
+        let _ = m.note(session, "computer_switched", text);
+    }
+    Ok(())
+}
+
+/// The online computer `to` names, ignoring case: its exact name or short ID, else a unique part of its name or OS.
+/// Helpers open their streams within a minute of Core's start, so until then it keeps looking.
+async fn find(m: &Arc<Manager>, to: &str) -> Result<String> {
+    let to = to.trim().to_lowercase();
+    let until = *m.mac.since.lock().unwrap() + super::ATTACH;
+    loop {
+        let online = probe_online(m, m.mac.online_devices()).await;
+        let low = |text: &Option<String>| text.as_deref().unwrap_or_default().to_lowercase();
+        let exact =
+            |(id, name, _): &&Candidate| !to.is_empty() && (low(name) == to || short(id) == to);
+        let part = |(_, name, os): &&Candidate| low(name).contains(&to) || low(os).contains(&to);
+        let mut found: Vec<_> = online.iter().filter(exact).collect();
+        if found.is_empty() && !to.is_empty() {
+            found = online.iter().filter(part).collect();
+        }
+        if let [(device, ..)] = found[..] {
+            return Ok(device.clone());
+        }
+        if found.len() > 1 || to.is_empty() || std::time::Instant::now() >= until {
+            let why = format!(
+                "No single online computer matches \"{to}\", so nothing changed. Online: {}. Run room-cli mac switch with one of their names or IDs.",
+                json!(cards(&online))
+            );
+            return Err(Failure(StatusCode::CONFLICT, why));
+        }
+        // Not on `changed`: each probe's answer sets it, so that would probe every computer non-stop.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// What `room-cli` says while a card in the chat waits on the user for a command here, instead of waiting silently.
+pub(super) async fn card(
+    State(m): State<Arc<Manager>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+) -> Result<Json<Value>> {
+    super::local_auth(&m, peer)?;
+    let session = (peer.1).and_then(|pid| m.harness_session(&crate::secrets::ancestors(pid)));
+    let line = session.and_then(|session| waiting(&m.mac.pick, &session));
+    Ok(Json(json!({"line": line})))
+}
+
+pub(super) fn waiting(pick: &Picks, session: &str) -> Option<&'static str> {
+    let picks =
+        (pick.pending.lock().unwrap().values()).any(|p| p.sent.is_none() && p.session == session);
+    let asks = (pick.ask_pending.lock().unwrap().values())
+        .any(|p| p.sent.is_none() && p.mac && p.session == session);
+    if picks {
+        return Some(
+            "Waiting for the user to pick which computer runs this, on a card in the chat. If they already named one, run `room-cli mac switch NAME` and this continues there.",
+        );
+    }
+    asks.then_some("Waiting for the user to allow access to their computer, on a card in the chat.")
 }
 
 async fn ask_card(
@@ -623,6 +772,7 @@ async fn ask_card(
         id.clone(),
         AskPending {
             session: session.to_owned(),
+            mac: !open["write"].is_null(),
             reply,
             sent: Some(sent),
         },

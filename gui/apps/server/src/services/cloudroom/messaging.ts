@@ -28,6 +28,7 @@ import type { CloudLifecycle } from "./lifecycle.js";
 import { localProjectNote, workspaceId, workspaceName } from "./project-copy.js";
 import {
   assertCloudPiModel,
+  automaticReasoning,
   cloudOffersTier,
   cloudPromptLimit,
   cloudStep,
@@ -138,9 +139,8 @@ export class CloudMessaging {
     const payload = promptPayload(resolvedInput, request.providerId, capabilities?.attachments === false ? false : profile?.attachments ?? true, cloudPromptLimit(capabilities));
     const model = request.model;
     const piDefault = isPi(request.providerId) && !request.reasoningLevel;
-    // A model whose own row takes no effort, such as Claude's Haiku, starts without one; others keep medium (#1059).
-    const reasoning = request.reasoningLevel ?? (takesNoEffort(capabilities, request.providerId, model) ? "none" : defaultReasoningLevel(undefined));
     if (!model) throw new ApiError(400, "model_required", "Select a Codex model");
+    const reasoning = request.reasoningLevel ?? (takesNoEffort(capabilities, request.providerId, model) ? "none" : automaticReasoning(request.providerId, model, defaultReasoningLevel(undefined), capabilities));
     assertCloudPiModel(request.providerId, model);
     const startRequestId = request.requestId ?? randomUUID();
     const existingThread = (db: DbQueryConnection) => {
@@ -201,7 +201,9 @@ export class CloudMessaging {
           ...(request.serviceTier && request.serviceTier !== "default" ? { service_tier: request.serviceTier } : {}),
           ...(request.baseBranch ? { base_branch: request.baseBranch } : {}),
           ...(codeFrom ? { code_from: codeFrom } : {}), ...keys, ...personal(request),
+          // Keep the default marker for request ID comparisons and pin Uncensored's actual effort for delivery.
           ...(piDefault ? { default_reasoning: true } : {}),
+          ...(piDefault && providerId === "uncensored" ? { reasoning } : {}),
           ...(awaitingCore || this.children.isHeldStart(request.requestId ?? "") ? { awaiting_core: true } : {}),
         })),
         createdAt: Date.now(),
@@ -400,7 +402,7 @@ export class CloudMessaging {
     if (!["sending", "accepted", "running", "delivered", "completed", "interrupted"].includes(stored.state)) {
       throw new ApiError(409, "cloudroom_command_failed", "Check the conversation before sending this message again.");
     }
-    const queued = this.queue.queue(threadId).find((item) => item.id === id);
+    const queued = this.queue.queue(threadId, thread.providerId).find((item) => item.id === id);
     return queued ? { ok: true, delivery: "queued", queuedMessage: queued } : { ok: true, delivery: "sent" };
   }
 
@@ -475,7 +477,7 @@ export class CloudMessaging {
       ...parsed,
       ...(payload.hardQueue ? { hard_queue: true } : {}),
       ...(pendingModel && JSON.parse(pendingModel.input).idleSessionId ? { modelPickId: pendingModel.id } : {}),
-      ...(reasoning !== saved.reasoning || pendingModel ? { reasoning } : {}),
+      ...(reasoning !== saved.reasoning || pendingModel || (thread.providerId === "uncensored" && capabilities.prompt_reasoning && !feature(capabilities, "set_effort")) ? { reasoning } : {}),
       ...(payload.serviceTier && payload.serviceTier !== "default" ? { service_tier: payload.serviceTier } : {}),
       ...(payload.senderThreadId ? { sender_thread_id: payload.senderThreadId } : {}),
     };
@@ -483,7 +485,7 @@ export class CloudMessaging {
       if (!sameStoredPrompt(previous, thread.id, stored, reasoning, saved.reasoning)) throw new ApiError(409, "request_conflict", "Request ID was already used with different content");
     } else {
       // Hard Queue waits behind the rest and never lifts a Stop, so the stopped messages stay stopped.
-      const jumpQueue = saved.queuePaused && !payload.hardQueue && this.queue.queue(thread.id).length > 0 && feature(capabilities, "queue_reorder");
+      const jumpQueue = saved.queuePaused && !payload.hardQueue && this.queue.queue(thread.id, thread.providerId).length > 0 && feature(capabilities, "queue_reorder");
       if (thread.status === "error" && saved.sessionId) this.queue.enqueue(thread.id, randomUUID(), "resume", saved.queuePaused ? { keep_paused: true } : {});
       this.queue.enqueue(thread.id, id, "prompt", stored);
       if (jumpQueue) this.queue.enqueue(thread.id, randomUUID(), "reorder", { order: [id] });
@@ -493,7 +495,7 @@ export class CloudMessaging {
       if (this.rt.host.db.transaction((tx) => projectFollowUp(tx, thread.id, id))) this.rt.notify(thread.id, ["client/turn/requested"]);
     }
     const delivery = this.hooks.deliver(thread.id);
-    const shown = this.queue.queue(thread.id).find((item) => item.id === id);
+    const shown = this.queue.queue(thread.id, thread.providerId).find((item) => item.id === id);
     if (shown || (thread.status !== "error" && (!previous || binding(this.rt.host.db, thread.id)?.turnId === id))) {
       void delivery.catch(() => {});
       return shown ? { ok: true, delivery: "queued", queuedMessage: shown } : { ok: true, delivery: "sent" };
@@ -503,7 +505,7 @@ export class CloudMessaging {
     if (state && ["failed", "unknown", "unknown_after_restart"].includes(state)) {
       throw new ApiError(409, "cloudroom_command_failed", "The core reports failed or uncertain execution. Check the conversation before submitting again.");
     }
-    const queued = this.queue.queue(thread.id).find((item) => item.id === id);
+    const queued = this.queue.queue(thread.id, thread.providerId).find((item) => item.id === id);
     return queued ? { ok: true, delivery: "queued", queuedMessage: queued } : { ok: true, delivery: "sent" };
   }
 
@@ -581,15 +583,19 @@ export class CloudMessaging {
     const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input);
     const parsed = promptPayload(resolvedInput, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
     const tag = await this.rt.me(), rewindId = appRequestId(tag, `rewind_${payload.operationId}`), promptId = appRequestId(tag, `edit_${payload.operationId}`);
-    const replacement = { request_id: promptId, ...parsed, reasoning: payload.reasoningLevel ?? saved.reasoning, service_tier: payload.serviceTier ?? "default" };
     const previous = command(this.rt.host.db, rewindId);
+    const original = previous && JSON.parse(previous.input);
+    const history = previous ? [] : commands(this.rt.host.db, thread.id);
+    const reasoning = payload.reasoningLevel ?? (thread.providerId === "uncensored"
+      ? original?.replacement?.reasoning ?? this.queue.currentReasoning(thread.id, saved, this.queue.prompts(thread.id, history))
+      : saved.reasoning);
+    const replacement = { request_id: promptId, ...parsed, reasoning, service_tier: payload.serviceTier ?? "default" };
     if (previous) {
-      const original = JSON.parse(previous.input);
       if (previous.threadId !== thread.id || original.expected_request_sequence !== payload.expectedRequestSequence || JSON.stringify(original.replacement) !== JSON.stringify(replacement)) {
         throw new ApiError(409, "request_conflict", "This edit operation ID belongs to another edit");
       }
     } else {
-      if (this.queue.queue(thread.id).length) throw new ApiError(409, "invalid_request", "Send or remove queued messages before editing a message");
+      if (queuedPrompts(this.rt.host.db, thread.id, history).length) throw new ApiError(409, "invalid_request", "Send or remove queued messages before editing a message");
       const status = () => this.rt.host.getThread(thread.id)?.status;
       const quiet = () => status() === "idle" || status() === "error";
       if (status() === "active" || status() === "stopping") {
@@ -636,9 +642,11 @@ export class CloudMessaging {
     if (harness === "acp-opencode" && sandbox && opencodeAuthFailure && await copyLogins(this.rt.host.deps) === true && !(await this.auth.devProdSyncBlocked())) {
       await this.rt.sandboxes.copyMacOpencode(threadId).catch((error) => this.rt.host.warn("OpenCode's login could not be copied to the cloud sandbox", error, { threadId }));
     }
-    const check = (caps: Capabilities) => validateReasoning(harness, coreModel(harness, saved.model, caps).model, saved.reasoning, caps);
     const known = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
-    if (known && harnessProfile(known, harness)) { try { check(known); } catch (e) { if (!(e instanceof ApiError)) throw e; check(await this.rt.liveCapabilities(saved)); } } else check(await this.rt.liveCapabilities(saved));
+    let caps = known && harnessProfile(known, harness) ? known : await this.rt.liveCapabilities(saved);
+    const check = () => validateReasoning(harness, coreModel(harness, saved.model, caps).model, this.queue.retryReasoning(harness, saved, caps), caps);
+    try { check(); }
+    catch (e) { if (caps !== known || !(e instanceof ApiError)) throw e; caps = await this.rt.liveCapabilities(saved); check(); }
     if (harness === "codex" && sandbox && authRequiredMessages.has(saved.error ?? "")) {
       await this.rt.sandboxes.refreshCodex(threadId).catch((error) => this.rt.host.warn("Cloud Codex login could not be refreshed before the retry", error, { threadId }));
     }
@@ -646,6 +654,7 @@ export class CloudMessaging {
     const current = binding(this.rt.host.db, threadId);
     const currentInitial = initialPromptCommand(this.rt.host.db, threadId);
     if (!current || !currentInitial || !isFailedStart(this.rt.host.db, threadId, current)) return;
+    const repair = harness === "uncensored" ? { reasoning: this.queue.retryReasoning(harness, current, caps) } : {};
     // The user's Retry re-checks a missing VPS container or archived fork source once, as the Reconnect button does.
     if (sandbox) this.rt.sandboxes.retryNow(sandbox);
     const forkSource = !current.sessionId ? cloudForkOf(currentInitial.input)?.source_thread_id : undefined;
@@ -655,14 +664,14 @@ export class CloudMessaging {
     this.rt.host.db.transaction((tx) => {
       if (!current.sessionId) {
         saveCommandState(tx, threadId, `first_${threadId}`, "sending");
-        saveBinding(tx, threadId, { error: null });
+        saveBinding(tx, threadId, { error: null, ...repair });
       } else {
         const { workspaceContext: _stale, ...rest } = JSON.parse(currentInitial.input) as Record<string, unknown>;
         const now = Date.now();
         saveCommandState(tx, threadId, currentInitial.id, "cancelled");
         tx.insert(cloudroomCommands).values({ id: randomUUID(), threadId, command: "resume", input: "{}", createdAt: now }).run();
-        tx.insert(cloudroomCommands).values({ id: randomUUID(), threadId, command: "prompt", input: JSON.stringify({ ...rest, retry_of_first: true }), createdAt: now + 1 }).run();
-        saveBinding(tx, threadId, { error: null, turnId: null, queuePaused: false });
+        tx.insert(cloudroomCommands).values({ id: randomUUID(), threadId, command: "prompt", input: JSON.stringify({ ...rest, ...repair, retry_of_first: true }), createdAt: now + 1 }).run();
+        saveBinding(tx, threadId, { error: null, turnId: null, queuePaused: false, ...repair });
       }
       saveStatus(tx, threadId, "pending");
       // Only a start with no session yet gets a provisioning block: ensureSession() is what closes it.

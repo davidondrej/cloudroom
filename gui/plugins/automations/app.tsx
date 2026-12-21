@@ -902,6 +902,9 @@ function localLoop(automation: AutomationResponse): LoopDialogLoop {
       : "Local · script",
     secrets: { fixed: `Everything on this ${COMPUTER}` },
     ...(agent ? { usageKey: { automationId: automation.id } } : {}),
+    ...(agent && execution.targetThreadId === undefined
+      ? { singlePin: execution.singlePin === true }
+      : {}),
     ...(agent && execution.ifChanged
       ? { ifChanged: execution.ifChanged.branch ?? true }
       : {}),
@@ -1002,6 +1005,7 @@ function LocalLoopDialog({
     if (readable === null) return false;
     const agent: AgentExecutionUpdate = {};
     if (changes.prompt !== undefined) agent.prompt = changes.prompt;
+    if (changes.singlePin !== undefined) agent.singlePin = changes.singlePin;
     if (changes.fallback !== undefined) agent.fallback = changes.fallback;
     if (changes.agent !== undefined) {
       agent.providerId = changes.agent.providerId;

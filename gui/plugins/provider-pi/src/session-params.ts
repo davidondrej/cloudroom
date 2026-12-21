@@ -5,29 +5,29 @@ import {
   type ReasoningLevel,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 
-type PiReasoningLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max";
+type PiThinkingEffort = "off" | "low" | "medium" | "high" | "xhigh" | "max";
 
-function toPiThinkingLevel(
-  reasoningLevel: ReasoningLevel | undefined,
-): PiReasoningLevel | undefined {
-  switch (reasoningLevel) {
-    case "none":
-      return "off";
-    case "low":
-    case "medium":
-    case "high":
-    case "xhigh":
-    case "max":
-      return reasoningLevel;
-    case "ultracode":
-    case "ultra":
-    case "persistent":
-    case undefined:
-      return undefined;
-  }
+const REASONING_TO_PI_THINKING: Readonly<
+  Record<ReasoningLevel, PiThinkingEffort | undefined>
+> = {
+  none: "off",
+  low: "low",
+  medium: "medium",
+  high: "high",
+  xhigh: "xhigh",
+  max: "max",
+  ultracode: undefined,
+  ultra: undefined,
+  persistent: undefined,
+};
+
+function mapReasoningToPiThinking(
+  level: ReasoningLevel | undefined,
+): PiThinkingEffort | undefined {
+  return level === undefined ? undefined : REASONING_TO_PI_THINKING[level];
 }
 
-interface PiSessionOptions {
+interface SessionOptionInput {
   model?: string | undefined;
   reasoningLevel?: ReasoningLevel | undefined;
   instructions?: string | undefined;
@@ -35,10 +35,10 @@ interface PiSessionOptions {
   providerOptions?: Record<string, unknown>;
 }
 
-interface BuildPiSessionParamsArgs {
+interface SessionParamBuildInput {
   threadId: string;
   cwd: string;
-  options: PiSessionOptions;
+  options: SessionOptionInput;
   instructionMode: InstructionMode;
   dynamicTools?: readonly DynamicTool[] | undefined;
   additionalSkillPaths?: readonly string[] | undefined;
@@ -53,47 +53,58 @@ export interface PiSessionParams {
   dynamicTools?: readonly DynamicTool[];
   model?: string;
   shellEnvOverrides: Record<string, string>;
-  thinkingLevel?: PiReasoningLevel;
+  thinkingLevel?: PiThinkingEffort;
 }
 
 export interface PiTurnOptions {
   model: string | undefined;
-  thinkingLevel: PiReasoningLevel | undefined;
+  thinkingLevel: PiThinkingEffort | undefined;
 }
 
-export function buildPiTurnOptions(options: PiSessionOptions): PiTurnOptions {
+export function buildPiTurnOptions(options: SessionOptionInput): PiTurnOptions {
   return {
-    model: options.model ? options.model : undefined,
-    thinkingLevel: toPiThinkingLevel(options.reasoningLevel),
+    model: options.model || undefined,
+    thinkingLevel: mapReasoningToPiThinking(options.reasoningLevel),
   };
 }
 
 export function buildPiSessionParams(
-  args: BuildPiSessionParamsArgs,
+  input: SessionParamBuildInput,
 ): PiSessionParams {
-  const instructions = args.options.instructions?.trim();
-  const thinkingLevel = toPiThinkingLevel(args.options.reasoningLevel);
-  return {
-    cwd: args.cwd,
-    ...(args.options.providerOptions?.commandGuardEnabled === false
-      ? { commandGuardEnabled: false }
-      : {}),
+  const result: PiSessionParams = {
+    cwd: input.cwd,
     shellEnvOverrides: {
-      ROOM_THREAD_ID: args.threadId,
-      ...buildShellEnvOverrides(args.options.envVars),
+      ROOM_THREAD_ID: input.threadId,
+      ...buildShellEnvOverrides(input.options.envVars),
     },
-    ...(instructions
-      ? args.instructionMode === "replace"
-        ? { baseInstructions: instructions }
-        : { appendSystemPrompt: instructions }
-      : {}),
-    ...(args.options.model ? { model: args.options.model } : {}),
-    ...(thinkingLevel ? { thinkingLevel } : {}),
-    ...(args.dynamicTools && args.dynamicTools.length > 0
-      ? { dynamicTools: args.dynamicTools }
-      : {}),
-    ...(args.additionalSkillPaths && args.additionalSkillPaths.length > 0
-      ? { additionalSkillPaths: [...args.additionalSkillPaths] }
-      : {}),
   };
+
+  if (input.options.providerOptions?.["commandGuardEnabled"] === false) {
+    result.commandGuardEnabled = false;
+  }
+
+  const trimmedInstructions = input.options.instructions?.trim();
+  if (trimmedInstructions) {
+    if (input.instructionMode === "replace") {
+      result.baseInstructions = trimmedInstructions;
+    } else {
+      result.appendSystemPrompt = trimmedInstructions;
+    }
+  }
+
+  const { model, thinkingLevel } = buildPiTurnOptions(input.options);
+  if (model !== undefined) {
+    result.model = model;
+  }
+  if (thinkingLevel !== undefined) {
+    result.thinkingLevel = thinkingLevel;
+  }
+  if (input.dynamicTools && input.dynamicTools.length > 0) {
+    result.dynamicTools = input.dynamicTools;
+  }
+  if (input.additionalSkillPaths && input.additionalSkillPaths.length > 0) {
+    result.additionalSkillPaths = [...input.additionalSkillPaths];
+  }
+
+  return result;
 }

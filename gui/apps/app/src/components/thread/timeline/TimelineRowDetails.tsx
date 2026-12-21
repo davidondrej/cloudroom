@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   assertNever,
   fileNameFromPath,
@@ -30,6 +30,7 @@ import {
   rememberImageDimensions,
 } from "@/lib/attachment-local-previews";
 import { buildThreadHostFileContentUrl } from "@/lib/file-content-urls";
+import { useCloudImageRetry } from "@/cloud/cloud-image-retry";
 import type { ThreadTimelineImageViewSrcResolver } from "./types.js";
 
 interface WorkRowBodyProps {
@@ -84,24 +85,25 @@ function resolveImageViewSource({
 }
 
 function ImageWorkRowBody({ resolveImageViewSrc, row }: ImageWorkRowBodyProps) {
-  const [loadError, setLoadError] = useState(false);
+  const [failedKey, setFailedKey] = useState<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const imageSrc = resolveImageViewSource({ resolveImageViewSrc, row });
+  const cloudImage = useCloudImageRetry(imageSrc ?? "");
+  const activeSrc = imageSrc ? cloudImage.src : null;
+  const imageKey = `${activeSrc ?? ""}|${row.completedAt ?? ""}|${row.status}`;
+  const loadError = failedKey === imageKey;
   const imageName = row.path ? fileNameFromPath(row.path) : "";
   const imageAlt = `${row.workKind === "image-generation" ? "Generated" : "Viewed"} image: ${imageName}`;
 
-  useEffect(() => {
-    setLoadError(false);
-    setLightboxOpen(false);
-  }, [imageSrc, row.completedAt, row.status]);
-
-  if (loadError || !imageSrc) {
+  if (cloudImage.waitingForWake || loadError || !activeSrc || !imageSrc) {
     return (
       <EmptyStatePanel className="rounded-lg">
         <div className="whitespace-pre-wrap break-words">
           {row.workKind === "image-generation" && row.error
             ? row.error
-            : "Image preview unavailable."}
+            : cloudImage.waitingForWake
+              ? "Image loads when this thread wakes."
+              : "Image preview unavailable."}
         </div>
         <div className="mt-1 break-all font-mono text-xs">{row.path}</div>
       </EmptyStatePanel>
@@ -119,7 +121,7 @@ function ImageWorkRowBody({ resolveImageViewSrc, row }: ImageWorkRowBodyProps) {
         aria-label={`Open image preview: ${imageName}`}
       >
         <img
-          src={imageSrc}
+          src={activeSrc}
           alt=""
           width={cachedDims?.width}
           height={cachedDims?.height}
@@ -128,17 +130,21 @@ function ImageWorkRowBody({ resolveImageViewSrc, row }: ImageWorkRowBodyProps) {
           loading={cachedDims ? undefined : "lazy"}
           decoding="async"
           onLoad={(event) => {
+            cloudImage.onLoad();
             const { naturalWidth, naturalHeight } = event.currentTarget;
             if (naturalWidth > 0 && naturalHeight > 0) {
               rememberImageDimensions(imageSrc, naturalWidth, naturalHeight);
             }
           }}
-          onError={() => setLoadError(true)}
+          onError={() => {
+            cloudImage.onError();
+            setFailedKey(imageKey);
+          }}
         />
       </button>
       <ImageLightbox
         imageAlt={imageAlt}
-        imageSrc={lightboxOpen ? imageSrc : null}
+        imageSrc={lightboxOpen ? activeSrc : null}
         onClose={() => setLightboxOpen(false)}
         title={imageAlt}
       />

@@ -18,7 +18,7 @@ import { CloudroomConnectionError, CloudroomError } from "./client.js";
 import { ELSEWHERE, type CloudThreadStates } from "./cloud-threads.js";
 import { isCloudProvider } from "./events.js";
 import { cloudRepository } from "./project-copy.js";
-import { LOOPS_PLUGIN_ID } from "./protocol.js";
+import { automaticReasoning, LOOPS_PLUGIN_ID } from "./protocol.js";
 import { SANDBOX_PREFIX, type SandboxDirectory, type ThreadChange } from "./sandboxes.js";
 import { binding, bindings, commands, coreInUse, saveBinding } from "./store.js";
 
@@ -683,7 +683,7 @@ export class CloudSync {
         ...(row.loop && !isDirector ? { originPluginId: LOOPS_PLUGIN_ID } : {}),
         title: row.title, titleFallback: row.loop ? "Loop run" : null, status: "idle", createdAt: Date.parse(row.created_at), latestAttentionAt: Date.parse(row.updated_at),
       });
-      tx.insert(cloudroomThreads).values({ threadId: row.thread, coreUrl: SANDBOX_PREFIX + row.thread, sessionId: row.session, startRequestId: row.session.replace(/^cr_/, ""), model: row.model!, reasoning: row.reasoning ?? "medium" }).run();
+      tx.insert(cloudroomThreads).values({ threadId: row.thread, coreUrl: SANDBOX_PREFIX + row.thread, sessionId: row.session, startRequestId: row.session.replace(/^cr_/, ""), model: row.model!, reasoning: automaticReasoning(thread.providerId, row.model!, row.reasoning ?? "medium") }).run();
       return thread;
     });
     if (!adopted) return;

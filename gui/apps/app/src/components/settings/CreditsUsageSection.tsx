@@ -27,7 +27,12 @@ type CreditSplit = z.infer<typeof splitSchema>;
 const breakdownSchema = z.object({
   since: z.string(),
   total: z.number(),
-  categories: z.array(z.object({ key: z.string(), name: z.string(), credits: z.number() })),
+  categories: z.array(z.object({
+    key: z.string(),
+    name: z.string(),
+    credits: z.number(),
+    tools: z.array(z.object({ name: z.string(), credits: z.number() })).optional(),
+  })),
   idleBurn: z.number().nullable(),
 });
 type CreditBreakdown = z.infer<typeof breakdownSchema>;
@@ -210,13 +215,20 @@ export function CreditBreakdownList({ breakdown, from }: { breakdown: CreditBrea
           <span />
         </div>
         {breakdown.categories.map((item, index) => (
-          <div key={item.key} role="listitem" className={cn(BREAKDOWN_ROW, "h-8 border-t border-border font-mono text-xs")}>
-            <span className="truncate text-foreground" title={item.name}>{item.name}</span>
-            <span className="h-2.5 bg-surface-recessed">
-              <span className={cn("block h-full", index === 0 ? "bg-primary" : "bg-muted-foreground/60")} style={{ width: `${Math.max(0.4, (item.credits / scale) * 100)}%` }} />
-            </span>
-            <span className="text-right text-foreground tabular-nums">{n(item.credits)}</span>
-            <span className="text-right text-muted-foreground tabular-nums">{percent(item.credits, breakdown.total)}</span>
+          <div key={item.key} role="listitem" className="border-t border-border font-mono text-xs">
+            <div className={cn(BREAKDOWN_ROW, "h-8")}>
+              <span className="truncate text-foreground" title={item.name}>{item.name}</span>
+              <span className="h-2.5 bg-surface-recessed">
+                <span className={cn("block h-full", index === 0 ? "bg-primary" : "bg-muted-foreground/60")} style={{ width: `${Math.max(0.4, (item.credits / scale) * 100)}%` }} />
+              </span>
+              <span className="text-right text-foreground tabular-nums">{n(item.credits)}</span>
+              <span className="text-right text-muted-foreground tabular-nums">{percent(item.credits, breakdown.total)}</span>
+            </div>
+            {item.tools?.length ? (
+              <div className="pb-2 pl-2 text-[11px] text-muted-foreground truncate">
+                {item.tools.map(t => `${t.name} ${n(t.credits)}`).join(" · ")}
+              </div>
+            ) : null}
           </div>
         ))}
         {idle !== null ? (

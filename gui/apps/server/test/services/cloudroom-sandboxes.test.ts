@@ -719,6 +719,8 @@ it("MCP refresh and environment cache never cross Cloudroom accounts (#3886)", a
       res.end("[]");
       return;
     }
+    if (req.url === "/vercel") { res.writeHead(401); res.end(); return; }
+    if (req.url === "/api/desktop/logins") { res.end(JSON.stringify({ value: null })); return; }
     const input = await body(req);
     const isB = req.headers.authorization === authOf(b);
     if (req.url === "/api/desktop/environment") {
@@ -733,7 +735,8 @@ it("MCP refresh and environment cache never cross Cloudroom accounts (#3886)", a
         variables: [],
         setup: "",
         repos: [],
-        mcp: isB ? [] : ["corp-secret"],
+        envId: input.envId ?? null,
+        mcp: isB ? [] : input.envId ? ["vercel"] : ["corp-secret"],
         ...(isB ? {} : { skillsSource: { id: "mac-a", name: "Mac A" } }),
       }));
       return;
@@ -815,6 +818,11 @@ it("MCP refresh and environment cache never cross Cloudroom accounts (#3886)", a
     signedIn = a;
     directory.reset();
     uploadsA.length = 0;
+    // A named environment's sign-in must never replace Default's server list for refresh.
+    const servers = [{ name: "vercel", server: { type: "http" as const, url: url + "/vercel", headers: {} } }];
+    expect(await directory.mcpSignIns(servers)).toEqual({});
+    expect(await directory.mcpSignIns(servers, "cenv_abcdefghijkl")).toEqual({ vercel: "needed" });
+    expect(await directory.mcpSignIns(servers)).toEqual({});
     await directory.refreshMacMcp();
     expect(uploadsA).toHaveLength(1);
     (directory as unknown as { mcpAt: number }).mcpAt = 0;

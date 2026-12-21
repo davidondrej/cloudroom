@@ -53,9 +53,11 @@ export function PullRequestStateIcon({
 export function PullRequestStatusPill({
   pullRequest,
   className,
+  stateIconClassName,
 }: {
   pullRequest: ThreadPullRequest;
   className?: string;
+  stateIconClassName?: string;
 }) {
   const checkStatus = getPullRequestGithubCheckStatus(pullRequest);
   return (
@@ -69,7 +71,10 @@ export function PullRequestStatusPill({
         className,
       )}
     >
-      <PullRequestStateIcon state={pullRequest.state} />
+      <PullRequestStateIcon
+        state={pullRequest.state}
+        className={stateIconClassName}
+      />
       {checkStatus === null ? null : <GithubFaviconIcon status={checkStatus} />}
     </span>
   );

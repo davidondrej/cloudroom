@@ -33,32 +33,43 @@ function unescapePointerSegment(segment: string): string {
   return segment.replaceAll("~1", "/").replaceAll("~0", "~");
 }
 
-function walkChildSchemas(
+function* childSchemas(
   node: Record<string, unknown>,
-  visitor: (child: unknown) => void,
-): void {
+): IterableIterator<unknown> {
   for (const key of SINGLE_CHILD_KEYS) {
     const val = node[key];
     if (Array.isArray(val)) {
-      for (const item of val) visitor(item);
+      for (const item of val) yield item;
     } else if (val !== undefined) {
-      visitor(val);
+      yield val;
     }
   }
   for (const key of ARRAY_CHILD_KEYS) {
     const list = node[key];
     if (!Array.isArray(list)) continue;
-    for (const item of list) visitor(item);
+    for (const item of list) yield item;
   }
   for (const key of MAP_CHILD_KEYS) {
     const map = node[key];
     if (!isRecordObject(map)) continue;
-    for (const item of Object.values(map)) visitor(item);
+    for (const item of Object.values(map)) yield item;
   }
   const deps = node.dependencies;
   if (isRecordObject(deps)) {
     for (const dep of Object.values(deps)) {
-      if (!Array.isArray(dep)) visitor(dep);
+      if (!Array.isArray(dep)) yield dep;
+    }
+  }
+}
+
+function closeSchemaVisits(
+  visits: ReadonlyArray<{ children?: IterableIterator<unknown> }>,
+): void {
+  for (let i = visits.length - 1; i >= 0; i--) {
+    try {
+      visits[i]?.children?.return?.();
+    } catch {
+      // Preserve the validation error that triggered cleanup.
     }
   }
 }
@@ -69,26 +80,44 @@ function collectAnchors(
   const anchors = new Map<string, Record<string, unknown>>();
   const seen = new Set<object>();
 
-  function scan(node: unknown): void {
-    if (!isRecordObject(node) || seen.has(node)) return;
-    seen.add(node);
+  type Visit = { node: unknown; children?: IterableIterator<unknown> };
+  const stack: Visit[] = [{ node: root }];
+  try {
+    while (stack.length > 0) {
+      const frame = stack.at(-1)!;
+      const node = frame.node;
+      if (frame.children === undefined) {
+        if (!isRecordObject(node) || seen.has(node)) {
+          stack.pop();
+          continue;
+        }
+        seen.add(node);
 
-    for (const key of ["$anchor", "$dynamicAnchor"] as const) {
-      const val = node[key];
-      if (typeof val === "string") {
-        anchors.set(val, node);
+        for (const key of ["$anchor", "$dynamicAnchor"] as const) {
+          const val = node[key];
+          if (typeof val === "string") {
+            anchors.set(val, node);
+          }
+        }
+        for (const key of ["$id", "id"] as const) {
+          const val = node[key];
+          if (typeof val === "string" && FRAGMENT_ANCHOR_ID_REGEX.test(val)) {
+            anchors.set(val.slice(1), node);
+          }
+        }
+        frame.children = childSchemas(node);
       }
-    }
-    for (const key of ["$id", "id"] as const) {
-      const val = node[key];
-      if (typeof val === "string" && FRAGMENT_ANCHOR_ID_REGEX.test(val)) {
-        anchors.set(val.slice(1), node);
+      const child = frame.children.next();
+      if (child.done) {
+        stack.pop();
+        continue;
       }
+      stack.push({ node: child.value });
     }
-    walkChildSchemas(node, scan);
+  } catch (error) {
+    closeSchemaVisits(stack);
+    throw error;
   }
-
-  scan(root);
   return anchors;
 }
 
@@ -135,38 +164,73 @@ export function assertNoRecursiveJsonSchemaReferences(
   const completed = new Set<object>();
   const activeStack = new Set<object>();
 
-  function traverse(
-    node: unknown,
-    followed?: { keyword: string; value: string },
-  ): void {
-    if (typeof node === "boolean" || !isRecordObject(node)) return;
-    if (activeStack.has(node)) {
-      const kw = followed?.keyword ?? "$ref";
-      const val = followed?.value ?? "#";
-      throw new Error(
-        `${subject} contains recursive JSON Schema ${kw} ${JSON.stringify(val)}`,
-      );
-    }
-    if (completed.has(node)) return;
-
-    activeStack.add(node);
-    for (const keyword of REFERENCE_KEYS) {
-      const refVal = node[keyword];
-      if (typeof refVal === "string" && refVal.startsWith("#")) {
-        const resolved = resolveLocalRef(
-          schema as Record<string, unknown>,
-          anchors,
-          refVal,
-        );
-        if (resolved !== undefined) {
-          traverse(resolved, { keyword, value: refVal });
+  type Visit = {
+    node: unknown;
+    followed?: { keyword: string; value: string };
+    stage?: "references" | "children";
+    referenceIndex?: number;
+    children?: IterableIterator<unknown>;
+  };
+  const stack: Visit[] = [{ node: schema }];
+  try {
+    while (stack.length > 0) {
+      const frame = stack.at(-1)!;
+      const node = frame.node;
+      if (frame.stage === undefined) {
+        if (typeof node === "boolean" || !isRecordObject(node)) {
+          stack.pop();
+          continue;
         }
+        if (activeStack.has(node)) {
+          const kw = frame.followed?.keyword ?? "$ref";
+          const val = frame.followed?.value ?? "#";
+          throw new Error(
+            `${subject} contains recursive JSON Schema ${kw} ${JSON.stringify(val)}`,
+          );
+        }
+        if (completed.has(node)) {
+          stack.pop();
+          continue;
+        }
+        activeStack.add(node);
+        frame.stage = "references";
+        frame.referenceIndex = 0;
       }
+      if (frame.stage === "references") {
+        const index = frame.referenceIndex!;
+        if (index < REFERENCE_KEYS.length) {
+          frame.referenceIndex = index + 1;
+          const keyword = REFERENCE_KEYS[index]!;
+          const refVal = (node as Record<string, unknown>)[keyword];
+          if (typeof refVal === "string" && refVal.startsWith("#")) {
+            const resolved = resolveLocalRef(
+              schema as Record<string, unknown>,
+              anchors,
+              refVal,
+            );
+            if (resolved !== undefined) {
+              stack.push({
+                node: resolved,
+                followed: { keyword, value: refVal },
+              });
+            }
+          }
+          continue;
+        }
+        frame.stage = "children";
+        frame.children = childSchemas(node as Record<string, unknown>);
+      }
+      const child = frame.children!.next();
+      if (child.done) {
+        stack.pop();
+        activeStack.delete(node as Record<string, unknown>);
+        completed.add(node as Record<string, unknown>);
+        continue;
+      }
+      stack.push({ node: child.value });
     }
-    walkChildSchemas(node, (child) => traverse(child));
-    activeStack.delete(node);
-    completed.add(node);
+  } catch (error) {
+    closeSchemaVisits(stack);
+    throw error;
   }
-
-  traverse(schema);
 }

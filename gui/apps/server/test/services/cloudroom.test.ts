@@ -618,6 +618,8 @@ it("routes Cloud through the core, projects conversations, pauses queues, and re
     for (const kind of ["storage_warning", "storage_pause", "storage_recovered"]) record(kind, { text: `Storage notice: ${kind}` });
     await expect.poll(() => harness.db.select().from(events).all().filter(e => JSON.parse(e.data).operation?.startsWith("storage_")).length).toBe(3);
     expect(harness.db.select().from(events).all().filter(e => JSON.parse(e.data).operation?.startsWith("storage_")).map(e => JSON.parse(e.data).message)).toEqual(["Storage notice: storage_warning", "Storage notice: storage_pause", "Storage notice: storage_recovered"]);
+    record("computer_switched", { text: "Switched to Windows PC" });
+    await expect.poll(() => harness.db.select().from(events).all().map((e) => JSON.parse(e.data)).find((e) => e.operation === "computer_switched")?.message).toBe("Switched to Windows PC");
     const count = harness.db.select().from(events).all().length;
     service.stop();
     service.start();
@@ -1608,13 +1610,17 @@ it("tells Core each effort pick, lists it, and sends it with each message to a C
   const core = createServer(async (req, res) => {
     let text = ""; for await (const chunk of req) text += chunk;
     const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
-    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, prompt_reasoning: true, set_effort: true, harnesses: [{ id: "codex", model: "test-model", reasoning_levels: ["low", "high", "max"] }] });
-    const command = req.url === "/v1/sessions/cr_pick/model" ? "model" : req.url === "/v1/sessions/cr_pick/prompts" ? "prompt" : null;
-    if (!command) return json({});
+    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, prompt_reasoning: true, set_effort: !tooOld, harnesses: [
+      { id: "codex", model: "test-model", reasoning_levels: ["low", "high", "max"] },
+      { id: "pi", model: "test-model", provider_selection: true, reasoning_levels: ["low", "medium", "high", "max"] },
+    ] });
+    const match = req.url?.match(/^\/v1\/sessions\/(cr_pick|cr_retry)\/(model|prompts|resume)$/);
+    if (!match) return json({});
+    const command = match[2] === "prompts" ? "prompt" : match[2];
     const { request_id, model, reasoning } = JSON.parse(text);
     sent.push([command, model, reasoning]);
     if (command === "model" && tooOld) return json({}, 422);
-    json({ session_id: "cr_pick", receipt: { request_id, command, state: "accepted", input: {} }, saving: {} }, 202);
+    json({ session_id: match[1], receipt: { request_id, command, state: "accepted", input: {} }, saving: {} }, 202);
   });
   core.listen(0, "127.0.0.1"); await once(core, "listening");
   const address = core.address();
@@ -1639,6 +1645,18 @@ it("tells Core each effort pick, lists it, and sends it with each message to a C
     expect(await listed()).toBe("max");
     expect((await request(`/${thread.id}/send`, "POST", { mode: "auto", input: [{ type: "text", text: "go", mentions: [] }] })).status).toBe(200);
     await expect.poll(() => sent.at(-1)).toEqual(["prompt", undefined, "max"]);
+    // Older Core knows per-prompt effort only. Retry should honor a pick made after the failure.
+    await service.configure({ url: coreUrl, token: "x".repeat(40), projectId: project.id });
+    const failed = createThread(harness.db, harness.hub, { projectId: project.id, providerId: "uncensored", executionTarget: "cloud", status: "error" });
+    harness.db.insert(cloudroomThreads).values({ threadId: failed.id, coreUrl, sessionId: "cr_retry", startRequestId: "retry", model: "uncensored/kimi-k3-1-pro-abliterated", reasoning: "medium" }).run();
+    const first = { text: "retry me", default_reasoning: true };
+    harness.db.insert(cloudroomCommands).values({ id: `first_${failed.id}`, threadId: failed.id, command: "prompt", input: JSON.stringify(first), state: "failed", createdAt: Date.now() }).run();
+    expect(service.threadStatus(failed.id)?.reasoning).toBe("high");
+    expect((await request(`/${failed.id}`, "PATCH", { reasoningLevel: "low" })).status).toBe(200);
+    const retry = await harness.app.request(`/api/v1/cloudroom/threads/${failed.id}/retry-start`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    expect(retry.status, await retry.clone().text()).toBe(200);
+    expect(sent.at(-1)).toEqual(["prompt", undefined, "low"]);
+    expect(JSON.parse(command(harness.db, `first_${failed.id}`)!.input)).toEqual(first);
   } finally {
     service.stop();
     core.closeAllConnections();

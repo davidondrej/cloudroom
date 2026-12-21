@@ -96,8 +96,10 @@ const BOOLEAN_FLAGS = new Set([
   "no-if-changed",
   "no-pin-model",
   "no-script",
+  "no-single-pin",
   "pin-model",
   "same-thread",
+  "single-pin",
   "undo",
   "webhook",
   "yes",
@@ -234,6 +236,7 @@ function parseLoopControls(args: ParsedArgs): {
   ifChanged?: { branch?: string } | null;
   backoff?: { maxMs: number } | null;
   pinModel?: boolean;
+  singlePin?: boolean;
   /** --fallback on|off: whether this loop falls back at its agent's plan limit (docs/scopes/loop-fallback.md). */
   fallback?: boolean;
 } {
@@ -241,6 +244,9 @@ function parseLoopControls(args: ParsedArgs): {
   // --pin-model keeps the exact model; --no-pin-model follows its family's newest again (ADR 20261214-222358).
   if (boolFlag(args, "pin-model") && boolFlag(args, "no-pin-model")) throw new Error("Use --pin-model or --no-pin-model, not both.");
   const pinModel = boolFlag(args, "pin-model") ? true : boolFlag(args, "no-pin-model") ? false : undefined;
+  // --single-pin keeps at most one pinned thread per fresh-thread loop by unpinning earlier pinned runs.
+  if (boolFlag(args, "single-pin") && boolFlag(args, "no-single-pin")) throw new Error("Use --single-pin or --no-single-pin, not both.");
+  const singlePin = boolFlag(args, "single-pin") ? true : boolFlag(args, "no-single-pin") ? false : undefined;
   const hasIfChanged = args.flags.has("if-changed");
   const hasNoIfChanged = boolFlag(args, "no-if-changed");
   if (hasIfChanged && hasNoIfChanged) {
@@ -285,6 +291,7 @@ function parseLoopControls(args: ParsedArgs): {
     ...(ifChanged !== undefined ? { ifChanged } : {}),
     ...(backoff !== undefined ? { backoff } : {}),
     ...(pinModel !== undefined ? { pinModel } : {}),
+    ...(singlePin !== undefined ? { singlePin } : {}),
     ...(fallback !== undefined ? { fallback } : {}),
   };
 }
@@ -294,13 +301,15 @@ function cloudControls(args: ParsedArgs): {
   backoff?: boolean | null;
   max_interval?: string;
   pin_model?: boolean;
+  single_pin?: boolean;
   fallback?: boolean;
 } {
-  const { ifChanged, backoff, pinModel, fallback } = parseLoopControls(args);
+  const { ifChanged, backoff, pinModel, singlePin, fallback } = parseLoopControls(args);
   const rawMax = optionalFlag(args, "max-interval");
   return {
     ...(fallback !== undefined ? { fallback } : {}),
     ...(pinModel !== undefined ? { pin_model: pinModel } : {}),
+    ...(singlePin !== undefined ? { single_pin: singlePin } : {}),
     ...(ifChanged !== undefined
       ? { if_changed: ifChanged === null ? null : (ifChanged.branch ?? true) }
       : {}),
@@ -1048,6 +1057,7 @@ async function buildExecution(
         environment,
         ...(targetThreadId ? { targetThreadId } : {}),
         ...(controls.pinModel ? { pinModel: true as const } : {}),
+        ...(controls.singlePin ? { singlePin: true as const } : {}),
         ...(controls.fallback === false ? { fallback: false as const } : {}),
         ...(controls.ifChanged ? { ifChanged: controls.ifChanged } : {}),
         ...(controls.backoff ? { backoff: controls.backoff } : {}),
@@ -1071,6 +1081,8 @@ async function buildExecution(
     args.flags.has("max-interval") ||
     args.flags.has("no-backoff") ||
     args.flags.has("pin-model") ||
+    args.flags.has("single-pin") ||
+    args.flags.has("no-single-pin") ||
     args.flags.has("fallback")
   ) {
     throw new Error("Script loops do not accept agent execution flags.");
@@ -1148,6 +1160,8 @@ async function buildAgentExecutionUpdate(
     "no-backoff",
     "pin-model",
     "no-pin-model",
+    "single-pin",
+    "no-single-pin",
     "fallback",
   ] as const;
   if (!agentOptionNames.some((name) => args.flags.has(name))) return undefined;
@@ -1158,6 +1172,7 @@ async function buildAgentExecutionUpdate(
   if (controls.ifChanged !== undefined) update.ifChanged = controls.ifChanged;
   if (controls.backoff !== undefined) update.backoff = controls.backoff;
   if (controls.pinModel !== undefined) update.pinModel = controls.pinModel;
+  if (controls.singlePin !== undefined) update.singlePin = controls.singlePin;
   if (controls.fallback !== undefined) update.fallback = controls.fallback;
   const agents = parseAgents(args);
   if (agents) update.agents = agents;
@@ -1356,6 +1371,7 @@ function printAutomation(
       `  Permission: ${automation.execution.permissionMode}`,
       `  Target:    ${automation.execution.targetThreadId ?? "new thread each run"}`,
     );
+    if (automation.execution.singlePin) lines.push("  Single pin: latest run only (--single-pin)");
     if (automation.execution.fallback === false) lines.push("  At a limit: waits (--fallback off)");
     if (automation.execution.ifChanged) {
       lines.push(
@@ -1506,12 +1522,12 @@ function helpText(): string {
   return `Loop commands (room-cli automation is the same command)
 
 room-cli loop list --project <id> [--active] [--limit <count>] [--offset <n>]   Also lists the Cloud loops whose thread is in that project; --active leaves out paused and finished ones, like done wakes
-room-cli loop create --project <id> --name <name> (--cron <expr> --timezone <tz> | --every <duration> | --at <datetime> | --in <duration> | --webhook) (--prompt <text> (--provider <id> --model <model> [--reasoning <level>] | --agent <provider,model[,level]>...) [--pin-model] [--service-tier default|fast] [--permission-mode accept-edits|auto|full] | --script <inline> | --script-file <path> [--host <name-or-id>]) [--priority 1-4]
+room-cli loop create --project <id> --name <name> (--cron <expr> --timezone <tz> | --every <duration> | --at <datetime> | --in <duration> | --webhook) (--prompt <text> (--provider <id> --model <model> [--reasoning <level>] | --agent <provider,model[,level]>...) [--pin-model] [--single-pin] [--service-tier default|fast] [--permission-mode accept-edits|auto|full] | --script <inline> | --script-file <path> [--host <name-or-id>]) [--priority 1-4]
 room-cli wake <when> "<prompt>"            A timer or reminder: wakes this thread once, in 5m/2h/24h or at a time (same as loop wake)
 room-cli loop create --template <id> --project <id> [--cloud|--local] [any flag above]   Uses a connected agent. Scheduled templates run immediately, then on schedule.
 room-cli loop templates                    Ready-made loops, with their priority, schedule, and agent
 room-cli loop show <loopId> --project <id>
-room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [--prompt <text>] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model|--no-pin-model] [--fallback on|off] [--service-tier default|fast|none] [--permission-mode accept-edits|auto|full] [--target-thread <id> | --environment <id-or-path> | --new-environment worktree] [--script <inline> | --script-file <path>] [--interpreter <name>] [--timeout <duration>] [--env-json <json>] (omitted settings are kept; switching between agent and script replaces them)
+room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [--prompt <text>] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model|--no-pin-model] [--single-pin|--no-single-pin] [--fallback on|off] [--service-tier default|fast|none] [--permission-mode accept-edits|auto|full] [--target-thread <id> | --environment <id-or-path> | --new-environment worktree] [--script <inline> | --script-file <path>] [--interpreter <name>] [--timeout <duration>] [--env-json <json>] (omitted settings are kept; switching between agent and script replaces them)
 room-cli loop pause <loopId> --project <id>
 room-cli loop resume <loopId> --project <id>
 room-cli loop run <loopId> --project <id> [--idempotency-key <key>]
@@ -1538,7 +1554,7 @@ A --webhook loop, Local or Cloud, runs when its secret URL gets a POST: create p
 the requests that arrived as data. Cloud runs start within seconds; this Mac checks for Local ones about once a minute,
 and they wait while it is off. A Local webhook loop made here starts paused: a person turns it on in Loops.
 A URL takes up to 64 KB a request, but a Cloud run reads only up to its first 16 KB, less with a long prompt: send bigger reports as a link or in parts.
-room-cli loop create --cloud --project <id> --name <name> --prompt <text> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--new-thread | --same-thread] [--script <inline> | --script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model] [--priority 1-4] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
+room-cli loop create --cloud --project <id> --name <name> --prompt <text> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--new-thread | --same-thread] [--script <inline> | --script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--single-pin] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model] [--priority 1-4] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
 room-cli loop create --cloud --project <id> --name <name> --cron <expr> --timezone <tz> --script-file <path> --jev <questions.json> (--act-file <path> | --act <inline>) [--secrets ...] [--allow-mac | --no-allow-mac]
 A Jev loop runs no agent (paid plans; a few Cloud Credits per thousand items). Its script prints items, one per line,
 JSON objects best. Jev, a fast decision model, answers the --jev questions for each item: {"id": {"type": "noul" |
@@ -1629,6 +1645,7 @@ function printCloudAutomation(a: CloudAutomation): string {
     ...(a.if_changed ? [`if-changed: ${a.if_changed === true ? "default branch" : a.if_changed}`] : []),
     ...(a.backoff ? [`backoff: up to ${formatDurationShort(a.backoff.max_ms)}${a.backoff.streak ? ` (streak ${a.backoff.streak})` : ""}`] : []),
     ...(a.pin_model ? ["pinned model"] : []),
+    ...(a.single_pin ? ["single pin"] : []),
     ...(a.fallback?.off ? ["fallback off"] : []),
   ];
   const controlLine = controls.length ? `\n  Controls: ${controls.join(" · ")}` : "";

@@ -55,7 +55,7 @@ import { NotificationBuffer } from "../lib/notification-buffer.js";
 import { requireHostDataDir, saveChatFileCopyForThread } from "../threads/thread-storage.js";
 import { cloudroom } from "./commands.js";
 import { CloudroomError, RECORD_VALUES, values, type CloudroomClient } from "./client.js";
-import { clonePlace, projectRepository, remoteKey, SKIPPED } from "./project-copy.js";
+import { clonePlace, projectRepository, remoteKey, retry, SKIPPED } from "./project-copy.js";
 import { sessionNotFound, telemetryErrorCode } from "./protocol.js";
 import { SandboxBusyError, sandboxThread } from "./sandboxes.js";
 import { scrub } from "./setup-telemetry.js";
@@ -85,7 +85,7 @@ const MAX_DOWNLOAD_MB = 1024;
  *  hold the file as one string anyway. */
 const CONVERSATION_VALUES = 64 * RECORD_VALUES;
 /** The bytes left for one operation's downloads, which they share. */
-export type Allowance = { mb: number; bytes: number };
+export type Allowance = { mb: number; bytes: number; signal?: AbortSignal };
 export const allowance = (mb = MAX_DOWNLOAD_MB): Allowance => ({ mb, bytes: mb * 1024 * 1024 });
 const exec = promisify(execFile);
 // User-facing wording: Windows says "PC", as in claude-token.ts.
@@ -240,15 +240,20 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
   if (!vmPath) throw new ApiError(409, "teleport_unavailable", "The cloud conversation file was not found. The thread stays in Cloud.");
   const cloud = await client.sessionWorkspace(saved.sessionId);
   const lineage = harness === "codex" ? await codexLineage(client, vmPath) : [];
-  const allowed = allowance();
+  const reads = new AbortController();
+  const allowed = { ...allowance(), signal: reads.signal };
   const transferId = `teleport_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
   const place = canWorktree ? null : await clonePlace(checkout.path, await projectRepository(deps, thread.projectId, checkout.path));
+  const commits = canWorktree ? null : await localCommits(checkout.path);
   const [session, packedCode, fallbackChanges, parents] = await Promise.all([
     download(client, vmPath, allowed),
     canWorktree ? sourceCode(client, cloud.path, transferId) : Promise.resolve(null),
-    canWorktree ? Promise.resolve(null) : cloudChanges(client, cloud.path, await localCommits(checkout.path), thread.createdAt, allowed, place?.repository),
+    canWorktree ? Promise.resolve(null) : cloudChanges(client, cloud.path, commits, thread.createdAt, allowed, place?.repository),
     downloadEach(client, lineage, allowed),
-  ]);
+  ]).catch((error: unknown) => {
+    reads.abort();
+    throw error;
+  });
   const bundle = packedCode && !isFiles(packedCode.data) ? packedCode : null;
   const nonGitPlace = !bundle && canWorktree ? await clonePlace(checkout.path, await projectRepository(deps, thread.projectId, checkout.path)) : place;
   const changes = bundle ? null : fallbackChanges ?? await cloudChanges(client, cloud.path, await localCommits(checkout.path), thread.createdAt, allowed, nonGitPlace?.repository);
@@ -788,11 +793,17 @@ else: sys.exit("This forked Codex chat has too many parents.")`;
   return parents;
 }
 
-export async function download(client: CloudroomClient, path: string, limit: number | Allowance = MAX_DOWNLOAD_MB, run = (command: string) => vm(client, command)): Promise<Buffer> {
+export async function download(client: CloudroomClient, path: string, limit: number | Allowance = MAX_DOWNLOAD_MB, read?: (command: string) => Promise<Buffer>): Promise<Buffer> {
   const allowed = typeof limit === "number" ? allowance(limit) : limit;
-  const size = Number((await run(`[ -f ${quote(path)} ] && wc -c < ${quote(path)} || echo -1`)).toString().trim());
+  // Only Teleport retries. Keep Core's five-minute read budget and stop when a sibling fails.
+  const signal = allowed.signal;
+  const run = read ?? ((command: string) => signal
+    ? retry(() => vm(client, command, AbortSignal.any([signal, AbortSignal.timeout(5 * 60_000)])), signal)
+    : vm(client, command));
+  const reported = (await run(`[ -f ${quote(path)} ] && wc -c < ${quote(path)} || echo -1`)).toString().trim();
+  const size = Number(reported);
   if (size < 0) throw new ApiError(404, "cloud_file_missing", `${path} is not a file in the cloud.`);
-  if (!Number.isSafeInteger(size)) throw new Error(`The cloud sent no valid size for ${basename(path)}.`);
+  if (!reported || !Number.isSafeInteger(size)) throw new Error(`The cloud sent no valid size for ${basename(path)}.`);
   if (size > allowed.bytes) throw new ApiError(413, "cloud_file_too_large", `${basename(path)} is over the ${allowed.mb} MB limit.`);
   allowed.bytes -= size;
   const parts: Buffer[] = [];
@@ -801,6 +812,7 @@ export async function download(client: CloudroomClient, path: string, limit: num
     const part = await run(`tail -c +${offset + 1} ${quote(path)} | head -c ${wanted}`);
     // `head -c` never sends more, so a download keeps at most its reported size, even of a file still growing.
     if (part.length > wanted) throw new Error(`The cloud sent more of ${basename(path)} than was asked for.`);
+    if (part.length < wanted) throw new Error(`The cloud sent only part of ${basename(path)}.`);
     parts.push(part);
   }
   return Buffer.concat(parts);

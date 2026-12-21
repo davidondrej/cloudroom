@@ -261,7 +261,7 @@ const cloudDiskSchema = z.object({ paused: z.boolean(), reason: z.enum(["disk_ca
 export type CloudDisk = z.infer<typeof cloudDiskSchema>;
 const cloudRestoreSchema = z.object({ state: z.enum(["queued", "running"]), doneMb: z.number(), totalMb: z.number(), pct: z.number(), queuePos: z.number().optional() });
 export type CloudRestore = z.infer<typeof cloudRestoreSchema>;
-const threadStatusSchema = z.object({ authRequired: z.boolean().default(false), starting: z.boolean().default(false), sessionId: z.string().nullable(), paused: z.boolean(), failedStart: z.boolean().default(false), model: z.string(), reasoning: reasoningLevelSchema, serviceTier: serviceTierSchema.default("default"), error: z.string().nullable(), reconnecting: z.boolean().default(false), usageLimit: z.boolean().default(false), launchCap: z.boolean().default(false), disk: cloudDiskSchema.nullable().default(null), awake: z.boolean().default(false), waking: z.boolean().default(false), agentWaking: z.boolean().default(false), vps: z.boolean().default(false), move: z.enum(["moving", "failed"]).nullable().default(null), waiting: z.string().nullable().default(null), restore: cloudRestoreSchema.nullable().default(null), fromCopy: z.boolean().default(false), outOfMemory: z.boolean().default(false), pendingDelivery: z.number() }).nullable();
+const threadStatusSchema = z.object({ cloudEnvironmentId: z.string().nullable().optional(), authRequired: z.boolean().default(false), starting: z.boolean().default(false), sessionId: z.string().nullable(), paused: z.boolean(), failedStart: z.boolean().default(false), model: z.string(), reasoning: reasoningLevelSchema, serviceTier: serviceTierSchema.default("default"), error: z.string().nullable(), reconnecting: z.boolean().default(false), usageLimit: z.boolean().default(false), launchCap: z.boolean().default(false), disk: cloudDiskSchema.nullable().default(null), awake: z.boolean().default(false), waking: z.boolean().default(false), agentWaking: z.boolean().default(false), vps: z.boolean().default(false), move: z.enum(["moving", "failed"]).nullable().default(null), waiting: z.string().nullable().default(null), restore: cloudRestoreSchema.nullable().default(null), fromCopy: z.boolean().default(false), outOfMemory: z.boolean().default(false), pendingDelivery: z.number() }).nullable();
 
 const accountQuery = { queryKey: ["cloudroom-account"], queryFn: async ({ signal }: { signal: AbortSignal }) => {
   const status = await sdk.cloudroom.status(signal);
@@ -295,13 +295,11 @@ export function useStoringAccount() {
     } }).data?.can;
 }
 
-/** Whether an account that can run Uncensored has no Cloud Credits left for it. A Free account that never had extra
- *  credits can't run it at all, so it gets the unlock screen instead. Only reads what the app's other users of the account loaded. */
-export function useUncensoredOutOfCredits(): boolean {
+/** Whether the account has no Cloud Credits left. Only reads what the app's other users of the account loaded. */
+export function useOutOfCredits(): boolean {
   return useQuery({ enabled: false, queryKey: accountQuery.queryKey, queryFn: accountQuery.queryFn,
-    select: ({ plan, planUsage: usage }: CloudroomStatus) =>
-      Boolean(usage && usage.credits !== null && usage.credits >= usage.creditsLimit && !usage.extraCredits
-        && (plan !== "free" || (usage.extraCreditsTotal ?? 0) > 0)) }).data ?? false;
+    select: ({ planUsage: usage }: CloudroomStatus) =>
+      Boolean(usage && usage.credits !== null && usage.credits >= usage.creditsLimit && !usage.extraCredits) }).data ?? false;
 }
 
 export const threadPublishKey = (threadId: string) => ["cloudroom-thread-publish", threadId];
@@ -434,8 +432,6 @@ export function useHostDesktopUpdate(enabled: boolean) {
   };
 }
 
-export type HostDesktopUpdate = NonNullable<ReturnType<typeof useHostDesktopUpdate>>;
-
 const checkedPauseErrors = new Set<string>();
 
 export function useCloudroomThread(threadId: string, enabled: boolean) {
@@ -546,14 +542,6 @@ export function useTeleportDirection(thread: Pick<Thread, "id" | "teleport" | "t
   if (toLocal || thread.teleportLocalStep) return "local";
   if (toCloud || (thread.teleport && !["complete", "cancelled", "error"].includes(thread.teleport.phase))) return "cloud";
   return null;
-}
-
-export function useCopyToMac(threadId: string) {
-  return useMutation({
-    mutationFn: () => sdk.cloudroom.copyToMac(threadId),
-    onSuccess: ({ branch }) => appToast.success(`Copied to this computer as branch ${branch}. The cloud agent keeps working.`),
-    onError: (error) => showMutationErrorToast({ error, fallbackMessage: "Could not copy to this computer" }),
-  });
 }
 
 export function useOpenCloudFile(threadId: string) {

@@ -33,7 +33,7 @@ import {
   slowSandbox,
   STALE_REWAKES,
   staleSandboxAddress,
-  startFailure,
+  startFailure, startReasoning,
   unreachableSandbox,
   unsentWork,
   WEBSITE_CHILD,
@@ -371,7 +371,7 @@ export class CloudDelivery {
                 const latest = command(this.rt.host.db, `first_${threadId}`)!;
                 this.rt.host.db.update(cloudroomCommands).set({ input: JSON.stringify({ ...JSON.parse(latest.input), fork: { ...fork, ...patch } }) }).where(eq(cloudroomCommands.id, latest.id)).run();
               })
-            : hedge((signal) => client.start(saved.startRequestId, CLOUD_HARNESSES[harness], { model, reasoning: !recovering && initial && JSON.parse(initial.input).default_reasoning ? undefined : saved.reasoning, ...options, ...parentThread, ...roomIds(capabilities, threadId, thread?.projectId), ...(provider ? { provider } : {}) }, signal), {
+            : hedge((signal) => client.start(saved.startRequestId, CLOUD_HARNESSES[harness], { model, reasoning: startReasoning(harness, saved, initial, recovering, capabilities), ...options, ...parentThread, ...roomIds(capabilities, threadId, thread?.projectId), ...(provider ? { provider } : {}) }, signal), {
                 onHedge: () => markSlow("retrying connection"),
               }).then((accepted) => {
                 const transfer = `child_${threadId}`;

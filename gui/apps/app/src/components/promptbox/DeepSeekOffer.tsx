@@ -1,7 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
-import type { ProviderUsage } from "@cloudroom/host-daemon-contract";
-import { useQueryClient } from "@tanstack/react-query";
 import { useAtom } from "jotai";
+import { z } from "zod";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   checkUncensoredGate,
@@ -15,7 +14,8 @@ import {
   UNCENSORED_AGENT_ID,
   UNCENSORED_DEFAULT_MODEL,
 } from "@/components/thread/timeline/plan-limit-agents";
-import { systemUsageLimitsQueryOptions } from "@/hooks/queries/system-queries";
+import { useOutOfCredits } from "@/hooks/queries/cloudroom-queries";
+import { sdk } from "@/lib/sdk";
 import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
 
 const SHOW_OVER_PERCENT = 60;
@@ -29,25 +29,42 @@ const OWN_MODELS: Record<string, RegExp> = {
   "acp-cursor": /default|auto|composer|grok/iu,
 };
 
-/** The fullest plan limit that counts for this model, in percent. Null when the harness reports none. */
-function planUsed(
-  limits: ProviderUsage | undefined,
-  providerId: string,
-  model: string,
-): number | null {
-  if (limits?.status !== "ok") return null;
+const savedUsageSchema = z.object({
+  machines: z.array(z.object({
+    id: z.string(),
+    status: z.string(),
+    primary: z.boolean().optional(),
+    providers: z.array(z.object({
+      providerId: z.string(),
+      inUse: z.boolean().optional(),
+      usage: z.object({ windows: z.array(z.object({ label: z.string(), usedPercent: z.number() })).optional() }).nullable(),
+    })),
+  })),
+});
+
+/** The fullest plan limit that counts for this model, in percent. 0 when the harness reports none. Reads the usage
+ *  panel's saved numbers: the panel decides when to ask a provider again, because Claude throttles those checks. */
+async function planUsed(providerId: string, model: string, hostId: string | undefined) {
+  const { machines } = await sdk.plugins.callRpc({
+    pluginId: "provider-usage",
+    method: "getUsage",
+    input: { force: false, machineIds: null, providerId, maxAgeMs: 15 * 60_000 },
+    outputSchema: savedUsageSchema,
+  });
+  const login = machines
+    .find(({ id, status, primary }) => status === "connected" && (hostId === undefined ? primary : id === hostId))
+    ?.providers.find((entry) => entry.providerId === providerId && entry.inUse !== false);
   const isThirdParty = OWN_MODELS[providerId]?.test(model) === false;
-  const used = limits.windows
-    .filter(
-      ({ label, model: only }) =>
-        !/spend/iu.test(label) &&
-        /\b3p\b/iu.test(label) === isThirdParty &&
-        (isThirdParty ||
-          typeof only !== "string" ||
-          model.toLowerCase().includes(only)),
-    )
-    .map((window) => window.usedPercent);
-  return used.length > 0 ? Math.round(Math.max(...used)) : null;
+  const used = (login?.usage?.windows ?? []).filter(({ label }) => {
+    // "Weekly · Fable" only counts for Fable.
+    const only = label.split(" · ")[1]?.toLowerCase();
+    return (
+      !/spend/iu.test(label) &&
+      (only === "3p") === isThirdParty &&
+      (isThirdParty || !only || model.toLowerCase().includes(only))
+    );
+  });
+  return Math.round(Math.max(0, ...used.map((window) => window.usedPercent)));
 }
 
 /** Whether the user typed here. A restored draft doesn't count until they change it. */
@@ -106,38 +123,36 @@ export function useDeepSeekOffer({
     providerId !== "" &&
     providerId !== UNCENSORED_AGENT_ID;
   const typing = useTyping(text);
-  const queryClient = useQueryClient();
+  const outOfCredits = useOutOfCredits();
   const [shownAt, setShownAt] = useAtom(shownAtAtom);
   const [offer, setOffer] = useState<{
-    providerId: string;
-    model: string;
+    key: string;
     used: number;
+    access: UncensoredGateState | "ready";
   } | null>(null);
-  const isShown =
-    canOffer &&
-    typing &&
-    offer?.providerId === providerId &&
-    offer.model === model;
+  const key = `${hostId} ${providerId} ${model}`;
+  const isShown = canOffer && typing && offer?.key === key;
   if (offer !== null && !isShown) setOffer(null);
   const [gate, setGate] = useState<UncensoredGateState | null>(null);
-  const [isSwitching, setIsSwitching] = useState(false);
 
   useEffect(() => {
     if (!canOffer || !typing || Date.now() - shownAt < SHOW_EVERY_MS) return;
-    // Some logins pay for this check with a tiny call, so it waits for the first letter.
-    const usage = queryClient
-      .fetchQuery(systemUsageLimitsQueryOptions({ hostId, providerId }))
-      .catch(() => null);
     let isCurrent = true;
+    const load = async () => {
+      const used = await planUsed(providerId, model, hostId);
+      if (!isCurrent || used <= SHOW_OVER_PERCENT) return;
+      // Asked before the offer shows, so Tab switches at once and a quick Enter can't send to the old model.
+      const access = await checkUncensoredGate();
+      const kind = access === "ready" ? access : access.kind;
+      // Without credits a message would only fail. Without access, the unlock screen comes first.
+      if (!isCurrent || kind === "error" || (outOfCredits && kind !== "ineligible")) return;
+      // So the model button names DeepSeek at once, without a loading flash.
+      loadModels(UNCENSORED_AGENT_ID).catch(() => {});
+      setOffer({ key, used, access });
+      setShownAt(Date.now());
+    };
     const timer = window.setTimeout(() => {
-      void usage.then((limits) => {
-        const used = planUsed(limits?.[providerId], providerId, model);
-        if (!isCurrent || used === null || used <= SHOW_OVER_PERCENT) return;
-        // So the model button names DeepSeek at once, without a loading flash.
-        loadModels(UNCENSORED_AGENT_ID).catch(() => {});
-        setOffer({ providerId, model, used });
-        setShownAt(Date.now());
-      });
+      load().catch(() => {});
     }, TYPING_MS);
     return () => {
       isCurrent = false;
@@ -146,10 +161,11 @@ export function useDeepSeekOffer({
   }, [
     canOffer,
     hostId,
+    key,
     loadModels,
     model,
+    outOfCredits,
     providerId,
-    queryClient,
     setShownAt,
     shownAt,
     typing,
@@ -160,14 +176,6 @@ export function useDeepSeekOffer({
       providerId: UNCENSORED_AGENT_ID,
       model: UNCENSORED_DEFAULT_MODEL,
     });
-  const take = async () => {
-    if (isSwitching) return;
-    setIsSwitching(true);
-    const result = await checkUncensoredGate();
-    setIsSwitching(false);
-    if (result === "ready") pickDeepSeek();
-    else setGate(result);
-  };
 
   const dialog = (
     <UncensoredGateDialog
@@ -194,7 +202,8 @@ export function useDeepSeekOffer({
         </>
       ),
     };
-  const { used } = offer;
+  const { used, access } = offer;
+  const take = () => (access === "ready" ? pickDeepSeek() : setGate(access));
 
   const options = [...execution.model.options, ...execution.model.moreOptions];
   const name = shortModelName(
@@ -223,7 +232,7 @@ export function useDeepSeekOffer({
       aria-keyshortcuts="Tab"
       // Keeps the caret, and a phone's keyboard, where they are.
       onMouseDown={(event) => event.preventDefault()}
-      onClick={() => void take()}
+      onClick={take}
       className={cn(
         "flex shrink-0 items-center gap-1 rounded-md bg-foreground/[0.08] px-2 leading-tight text-foreground transition-colors hover:bg-foreground/[0.15]",
         className,
@@ -235,12 +244,7 @@ export function useDeepSeekOffer({
       {/* An open @ or / menu keeps Tab for itself, so the key dims. */}
       <kbd
         aria-hidden
-        className={cn(
-          "-mr-0.5 ml-1 inline-flex h-4 items-center rounded border px-1 font-sans text-[10px] leading-none transition-[background-color,border-color,color,opacity] duration-100 pointer-coarse:hidden [[data-app-composer]:has([data-promptbox-typeahead-menu])_&]:opacity-25",
-          isSwitching
-            ? "border-foreground/60 bg-foreground/30 text-foreground"
-            : "border-foreground/20 text-muted-foreground",
-        )}
+        className="-mr-0.5 ml-1 inline-flex h-4 items-center rounded border border-foreground/20 px-1 font-sans text-[10px] leading-none text-muted-foreground transition-opacity duration-100 pointer-coarse:hidden [[data-app-composer]:has([data-promptbox-typeahead-menu])_&]:opacity-25"
       >
         Tab
       </kbd>
@@ -249,7 +253,7 @@ export function useDeepSeekOffer({
 
   return {
     isShown,
-    onTabKey: () => void take(),
+    onTabKey: take,
     inRow: (
       <span className="grid h-8 shrink-0 grid-cols-[1fr] items-center pl-5 text-xs leading-tight whitespace-nowrap transition-[grid-template-columns,opacity] duration-500 ease-out motion-reduce:transition-none starting:grid-cols-[0fr] starting:opacity-0 @max-[40rem]/promptbox-shell:hidden">
         <span className="flex min-w-0 items-center gap-2 overflow-hidden">

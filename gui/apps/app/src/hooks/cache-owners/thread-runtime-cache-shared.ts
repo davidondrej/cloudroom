@@ -29,6 +29,7 @@ import {
 import { threadDefaultExecutionOptionsQueryKey } from "../queries/thread-default-execution-options-query";
 import {
   applyToCachedThreadListsAndSidebarNavigation,
+  insertOptimisticTimelineRow,
   removeOptimisticTimelineRow,
   updateCachedThread,
 } from "./query-cache";
@@ -178,6 +179,39 @@ export function applyOptimisticAcceptedTurnThreadState(args: {
       row.id === threadId ? markRuntimeActive(row, createdAt) : row,
     ),
   );
+}
+
+export function stageOptimisticAcceptedTurn({
+  createdAt = Date.now(),
+  input,
+  mode,
+  queryClient,
+  threadId,
+  threadStatus,
+}: {
+  createdAt?: number;
+  input: SendThreadMessageMutationRequest["input"];
+  mode: SendThreadMessageMutationRequest["mode"];
+  queryClient: QueryClient;
+  threadId: string;
+  threadStatus: ThreadWithRuntime["status"] | null;
+}) {
+  applyOptimisticAcceptedTurnThreadState({ createdAt, queryClient, threadId });
+  const row = buildOptimisticUserMessageRow({
+    createdAt,
+    input,
+    mode,
+    threadId,
+    threadStatus,
+  });
+  insertOptimisticTimelineRow(queryClient, threadId, row);
+  return {
+    optimisticCreatedAt: createdAt,
+    optimisticRowId: row.id,
+    optimisticThreadDataUpdateCount:
+      queryClient.getQueryState(threadQueryKey(threadId))?.dataUpdateCount ??
+      null,
+  };
 }
 
 export function restoreOptimisticThreadSnapshotIfUnchanged(args: {

@@ -1481,7 +1481,7 @@ impl Jobs {
             "linux"
         };
         let url = format!(
-            "{}/v1/mac/jobs?device={device}&boot={}&fetch=true&name={}&os={os}&standby=true",
+            "{}/v1/mac/jobs?device={device}&boot={}&fetch=true&name={}&os={os}&standby=true&back=true",
             core.url,
             self.shared.boot,
             quote_url(&self.name)

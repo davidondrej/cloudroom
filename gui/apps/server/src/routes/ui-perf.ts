@@ -75,6 +75,7 @@ const uiPerfBatchSchema = z
             hidden: z.boolean().optional(),
             scriptMs: boundedInt(3_600_000).optional(),
             layoutMs: boundedInt(3_600_000).optional(),
+            jumpPx: boundedInt(1_000_000).optional(),
             cause: uiFreezeCauseSchema.optional(),
           })
           .strict(),
@@ -120,6 +121,10 @@ function uiHealthSample(entry: z.infer<typeof uiPerfBatchSchema>["entries"][numb
       return { page_loads: 1 };
     case "thread_open":
       return { thread_opens: 1, thread_open_ms: entry.ms, thread_open_max_ms: entry.ms };
+    case "thread_scroll_jump":
+      return entry.jumpPx !== undefined && entry.jumpPx >= 40
+        ? { scroll_jumps: 1 }
+        : null;
     default:
       return null;
   }

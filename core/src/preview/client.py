@@ -2520,7 +2520,7 @@ class MacJobs:
             opened = False
             try:
                 request = urllib.request.Request(core.url + '/v1/mac/jobs?device=' + device + '&boot=' + MAC_BOOT + '&fetch=true&name='
-                                                 + urllib.parse.quote(computer_name(), safe='') + '&os=' + MAC_OS + '&standby=true',
+                                                 + urllib.parse.quote(computer_name(), safe='') + '&os=' + MAC_OS + '&standby=true&back=true',
                                                  headers={**core.headers, 'Accept': 'text/event-stream'})
                 if computer:
                     request.add_header('X-Cloudroom-Picker', computer)

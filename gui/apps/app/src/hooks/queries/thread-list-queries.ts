@@ -37,6 +37,7 @@ import {
   threadSearchQueryKey,
   threadsQueryKey,
   type ArchivedThreadsKindFilter,
+  type ThreadListQueryFilters,
 } from "./query-keys";
 import { useSidebarNavigationThreadSelection } from "./sidebar-navigation-query";
 
@@ -150,32 +151,65 @@ function useExcludePendingArchives(
   }, [pendingIds, rows]);
 }
 
-function resolveSidebarBackedListState(args: {
-  derived: ThreadListResponse | undefined;
-  enabled: boolean;
-  fallback: {
-    data: ThreadListResponse | undefined;
-    isError: boolean;
-    isFetching: boolean;
-    isLoading: boolean;
+function archivedKeyFilters(filters: UseArchivedThreadsFilters) {
+  const projectId = filters.projectId;
+  const kind = filters.kind ?? "all";
+  return {
+    kind,
+    projectId,
+    keyFilters: {
+      ...(projectId ? { projectId } : {}),
+      ...(kind !== "all" ? { kind } : {}),
+    },
   };
-  isBootstrapPending: boolean;
-  visible: ThreadListResponse | undefined;
+}
+
+function useSidebarBackedThreadList(args: {
+  enabled: boolean;
+  fallbackKey: ThreadListQueryFilters | null;
+  includeMentionableHidden?: boolean;
+  placeholderData?: (
+    previousData: ThreadListResponse | undefined,
+  ) => ThreadListResponse | undefined;
+  queryFn: (ctx: { signal: AbortSignal }) => Promise<ThreadListResponse>;
+  select: (entries: ThreadListEntry[]) => ThreadListResponse;
 }) {
-  if (args.derived !== undefined) {
+  useThreadListRealtimeSubscription({ enabled: args.enabled });
+  const { data: sidebarRows, isBootstrapPending } =
+    useSidebarNavigationThreadSelection(args.select, {
+      includeMentionableHidden: args.includeMentionableHidden,
+    });
+  const needsFallbackFetch =
+    args.enabled && sidebarRows === undefined && !isBootstrapPending;
+
+  const fallback = useQuery<ThreadListResponse>({
+    enabled: needsFallbackFetch,
+    placeholderData: args.placeholderData,
+    queryFn: args.queryFn,
+    queryKey:
+      needsFallbackFetch && args.fallbackKey
+        ? threadListQueryKey(args.fallbackKey)
+        : disabledThreadListQueryKey(ACTIVE_LIST_FILTER),
+    staleTime: LIST_STALE_MS,
+  });
+
+  const derived = args.enabled ? sidebarRows : undefined;
+  const visible = useExcludePendingArchives(derived ?? fallback.data);
+
+  if (derived !== undefined) {
     return {
-      data: args.visible,
+      data: visible,
       isError: false,
       isFetching: false,
       isLoading: false,
     };
   }
-  const awaitingBootstrap = args.enabled && args.isBootstrapPending;
+  const awaitingBootstrap = args.enabled && isBootstrapPending;
   return {
-    data: args.visible,
-    isError: args.fallback.isError,
-    isFetching: args.fallback.isFetching || awaitingBootstrap,
-    isLoading: args.fallback.isLoading || awaitingBootstrap,
+    data: visible,
+    isError: fallback.isError,
+    isFetching: fallback.isFetching || awaitingBootstrap,
+    isLoading: fallback.isLoading || awaitingBootstrap,
   };
 }
 
@@ -187,16 +221,10 @@ export function useArchivedThreads(
   filters: UseArchivedThreadsFilters,
   options?: ThreadQueryCommonOptions,
 ) {
-  const projectId = filters.projectId;
-  const kind = filters.kind ?? "all";
+  const { keyFilters, kind, projectId } = archivedKeyFilters(filters);
   const isEnabled = options?.enabled ?? true;
   const hasParent = kind === "all" ? undefined : kind === "child";
   useThreadListRealtimeSubscription({ enabled: isEnabled });
-
-  const keyFilters = {
-    ...(projectId ? { projectId } : {}),
-    ...(kind !== "all" ? { kind } : {}),
-  };
 
   return useInfiniteQuery<
     ThreadListResponse,
@@ -231,12 +259,7 @@ export function useArchivedThreadCounts(
   filters: UseArchivedThreadsFilters,
   options?: ThreadQueryCommonOptions,
 ) {
-  const projectId = filters.projectId;
-  const kind = filters.kind ?? "all";
-  const keyFilters = {
-    ...(projectId ? { projectId } : {}),
-    ...(kind !== "all" ? { kind } : {}),
-  };
+  const { keyFilters, kind, projectId } = archivedKeyFilters(filters);
 
   return useQuery<ThreadCountResponse>({
     enabled: options?.enabled ?? true,
@@ -294,9 +317,6 @@ export function useChildThreads({
   enabled: boolean;
   parentThreadId: string | undefined;
 }) {
-  const isEnabled = requestedEnabled && Boolean(parentThreadId);
-  useThreadListRealtimeSubscription({ enabled: isEnabled });
-
   const selectChildren = useCallback(
     (entries: ThreadListEntry[]) =>
       parentThreadId === undefined
@@ -305,13 +325,9 @@ export function useChildThreads({
     [parentThreadId],
   );
 
-  const { data: sidebarRows, isBootstrapPending } =
-    useSidebarNavigationThreadSelection(selectChildren);
-  const needsFallbackFetch =
-    isEnabled && sidebarRows === undefined && !isBootstrapPending;
-
-  const fallback = useQuery<ThreadListResponse>({
-    enabled: needsFallbackFetch,
+  return useSidebarBackedThreadList({
+    enabled: requestedEnabled && Boolean(parentThreadId),
+    fallbackKey: parentThreadId ? { archived: false, parentThreadId } : null,
     queryFn: ({ signal }) =>
       sdk.threads.list({
         archived: false,
@@ -321,22 +337,7 @@ export function useChildThreads({
         ),
         signal,
       }),
-    queryKey:
-      needsFallbackFetch && parentThreadId
-        ? threadListQueryKey({ archived: false, parentThreadId })
-        : disabledThreadListQueryKey(ACTIVE_LIST_FILTER),
-    staleTime: LIST_STALE_MS,
-  });
-
-  const derived = isEnabled ? sidebarRows : undefined;
-  const visible = useExcludePendingArchives(derived ?? fallback.data);
-
-  return resolveSidebarBackedListState({
-    derived,
-    enabled: isEnabled,
-    fallback,
-    isBootstrapPending,
-    visible,
+    select: selectChildren,
   });
 }
 
@@ -426,37 +427,15 @@ export function useThreadMentionCandidates({
   enabled?: boolean;
 }) {
   const queryClient = useQueryClient();
-  const isEnabled = requestedEnabled ?? true;
-  useThreadListRealtimeSubscription({ enabled: isEnabled });
-
-  const { data: sidebarRows, isBootstrapPending } =
-    useSidebarNavigationThreadSelection(pickMentionCandidatesFromSidebar, {
-      includeMentionableHidden: true,
-    });
-  const needsFallbackFetch =
-    isEnabled && sidebarRows === undefined && !isBootstrapPending;
-
-  const fallback = useQuery<ThreadListResponse>({
-    enabled: needsFallbackFetch,
+  return useSidebarBackedThreadList({
+    enabled: requestedEnabled ?? true,
+    fallbackKey: ACTIVE_LIST_FILTER,
+    includeMentionableHidden: true,
     placeholderData: (prev) =>
       prev ?? buildMentionCandidatePlaceholder(queryClient),
     queryFn: ({ signal }) =>
       sdk.threads.list({ ...ACTIVE_LIST_FILTER, signal }),
-    queryKey: needsFallbackFetch
-      ? threadListQueryKey(ACTIVE_LIST_FILTER)
-      : disabledThreadListQueryKey(ACTIVE_LIST_FILTER),
-    staleTime: LIST_STALE_MS,
-  });
-
-  const derived = isEnabled ? sidebarRows : undefined;
-  const visible = useExcludePendingArchives(derived ?? fallback.data);
-
-  return resolveSidebarBackedListState({
-    derived,
-    enabled: isEnabled,
-    fallback,
-    isBootstrapPending,
-    visible,
+    select: pickMentionCandidatesFromSidebar,
   });
 }
 

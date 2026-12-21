@@ -28,10 +28,11 @@ import { noteStillStored } from "@/lib/stored-uploads";
 export function resolveAttachmentPreviewSrc(
   path: string,
   attachmentProjectId: string | undefined,
+  threadId?: string,
 ): string {
   return (
     getLocalAttachmentPreviewSrc(path) ??
-    toUserAttachmentImageSrc(path, attachmentProjectId)
+    toUserAttachmentImageSrc(path, attachmentProjectId, threadId)
   );
 }
 
@@ -266,6 +267,7 @@ interface AttachmentPreviewProps {
   uploadingImageCount?: number;
   compact?: boolean;
   attachmentProjectId?: string;
+  threadId?: string;
   expandedImageIndex: number | null;
   onExpandedImageIndexChange: (index: number | null) => void;
   onRemoveAttachment?: (path: string) => void;
@@ -276,6 +278,7 @@ export function AttachmentPreview({
   uploadingImageCount = 0,
   compact = false,
   attachmentProjectId,
+  threadId,
   expandedImageIndex,
   onExpandedImageIndexChange,
   onRemoveAttachment,
@@ -286,7 +289,11 @@ export function AttachmentPreview({
   );
   const attachmentImageItems = imageAttachments.map((attachment) => ({
     alt: attachment.name,
-    src: resolveAttachmentPreviewSrc(attachment.path, attachmentProjectId),
+    src: resolveAttachmentPreviewSrc(
+      attachment.path,
+      attachmentProjectId,
+      threadId,
+    ),
   }));
   const hasMultipleAttachmentImages = imageAttachments.length > 1;
   const currentAttachmentImage =

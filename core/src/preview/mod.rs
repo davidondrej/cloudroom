@@ -111,8 +111,10 @@ struct Live {
 /// Keep the original installation for sign-out and older helpers. Only a known computer ID matches other installs.
 pub(crate) struct Remembered {
     pub device: String,
-    /// Sent with a loop's computer, so a refusal names it even if it never connected here.
+    /// Only when its app tells the website that it is back, so a thread may wait for it (`awaitable`).
     pub name: Option<String>,
+    /// Its name when the user picked it, for refusals only.
+    pub label: Option<String>,
     computer: Mutex<Option<String>>,
 }
 
@@ -124,6 +126,7 @@ impl Remembered {
         valid_device(device).then(|| Self {
             device: device.to_owned(),
             name: data["name"].as_str().map(str::to_owned),
+            label: data["label"].as_str().map(str::to_owned),
             // Ignore the former hardware-based field. Keep the installation ID for migration.
             computer: Mutex::new(data["picker"].as_str().map(str::to_owned)),
         })
@@ -133,9 +136,13 @@ impl Remembered {
         self.computer.lock().unwrap().clone()
     }
 
+    /// As saved in `pinned.json`, and as a child's start carries its parent's choice (`thread.rs`).
+    pub(crate) fn json(&self) -> Value {
+        json!({"device":self.device, "name":self.name, "label":self.label, "picker":self.computer()})
+    }
+
     fn save(&self, path: &Path) {
-        let data = json!({"device":self.device, "name":self.name, "picker":self.computer()});
-        let _ = atomic(path, &data);
+        let _ = atomic(path, &self.json());
     }
 }
 
@@ -413,6 +420,7 @@ impl Previews {
             let now = Remembered {
                 device: device.to_owned(),
                 name,
+                label: None,
                 computer: Mutex::default(),
             };
             now.save(&self.directory.join("used.json"));
@@ -464,22 +472,45 @@ impl Previews {
     ) -> Option<String> {
         let mut saved = self.saved.lock().unwrap();
         if remember {
-            let mut remembered = self.remembered.lock().unwrap();
-            // An installation that hasn't reconnected since a Core restart keeps its saved computer code.
-            let computer = computer.or_else(|| {
-                (remembered.as_ref())
-                    .filter(|p| p.device == device)
-                    .and_then(|p| p.computer())
-            });
-            let pick = Remembered {
-                device: device.to_owned(),
-                name: None,
-                computer: Mutex::new(computer),
-            };
-            pick.save(&self.directory.join("pinned.json"));
-            *remembered = Some(Arc::new(pick));
+            self.save_pick(device, computer, None, false);
         }
         self.pin_locked(&mut saved, device)
+    }
+    /// A pick with Remember of a computer on its own job stream: commands go there, so the pairing and its previews stay
+    /// with the computer the user is on, and a plain pin ends (ADR 20261221-111250).
+    pub(crate) fn remember(
+        &self,
+        device: &str,
+        computer: Option<String>,
+        label: Option<String>,
+        back: bool,
+    ) {
+        let _saved = self.saved.lock().unwrap();
+        self.save_pick(device, computer, label, back);
+        *self.pinned.lock().unwrap() = None;
+    }
+    /// `remember` for a pick already saved, only while it is still the remembered one.
+    pub(crate) fn follow(&self, pick: &Arc<Remembered>) -> bool {
+        let _saved = self.saved.lock().unwrap();
+        let current = self.remembered().is_some_and(|p| Arc::ptr_eq(&p, pick));
+        if current {
+            *self.pinned.lock().unwrap() = None;
+        }
+        current
+    }
+    fn save_pick(&self, device: &str, computer: Option<String>, label: Option<String>, back: bool) {
+        let mut remembered = self.remembered.lock().unwrap();
+        // An installation that hasn't reconnected since a Core restart keeps its saved computer code and name.
+        let before = remembered.as_ref().filter(|p| p.device == device);
+        let computer = computer.or_else(|| before.and_then(|p| p.computer()));
+        let pick = Remembered {
+            device: device.to_owned(),
+            name: (label.clone().filter(|_| back)).or_else(|| before.and_then(|p| p.name.clone())),
+            label: label.or_else(|| before.and_then(|p| p.label.clone())),
+            computer: Mutex::new(computer),
+        };
+        pick.save(&self.directory.join("pinned.json"));
+        *remembered = Some(Arc::new(pick));
     }
 
     /// Automatic restoration never takes a preview or the app sending prompts. Check under the same

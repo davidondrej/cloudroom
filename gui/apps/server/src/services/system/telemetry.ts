@@ -289,7 +289,7 @@ export type UiHealthKey =
   | "freeze_cause_settings" | "freeze_cause_compose" | "freeze_cause_query"
   | "freeze_cause_react" | "freeze_cause_timer" | "freeze_cause_input"
   | "freeze_cause_layout" | "freeze_cause_other"
-  | "page_loads" | "thread_opens" | "thread_open_ms"
+  | "page_loads" | "thread_opens" | "thread_open_ms" | "scroll_jumps"
   | "max_freeze_ms" | "heap_mb" | "dom_nodes" | "thread_open_max_ms" | "max_freeze_ws_msgs";
 export type UiHealthSample = Partial<Record<UiHealthKey, number>>;
 export type UiHealthEnv = {

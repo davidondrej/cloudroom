@@ -410,6 +410,20 @@ export function coreModel(harness: CloudProvider, model: string, capabilities: C
   return { model: model.slice(separator + 1), ...(profile.provider_selection ? { provider } : {}) };
 }
 
+// Core's Pi harness advertises levels such as medium and xhigh that Uncensored models reject.
+function uncensoredLevels(model: string, available?: string[]): ReasoningLevel[] {
+  const modelId = model.slice(model.indexOf("/") + 1);
+  const allowed: ReasoningLevel[] = modelId === "glm-5-3-flash-uncensored" ? ["low", "high", "max"] : ["none", "low", "high", "max"];
+  return available?.length ? allowed.filter(level => available.includes(level)) : allowed;
+}
+
+/** All current Uncensored models default to High. Only repair inherited values the model cannot take. */
+export function automaticReasoning(harness: string, model: string, reasoning: string, capabilities?: Capabilities | null): string {
+  if (harness !== "uncensored" || uncensoredLevels(model).some(level => level === reasoning)) return reasoning;
+  const levels = uncensoredLevels(model, capabilities ? harnessProfile(capabilities, harness)?.reasoning_levels : undefined);
+  return levels.length ? reconcileReasoningLevel("high", levels) : "high";
+}
+
 export function reasoningLevels(harness: string, model: string, capabilities: Capabilities): string[] | undefined {
   const profile = harnessProfile(capabilities, harness);
   if (harness === "cloudroom-agent") {
@@ -418,16 +432,7 @@ export function reasoningLevels(harness: string, model: string, capabilities: Ca
       ? allowed.filter((level) => profile.reasoning_levels.includes(level))
       : allowed;
   }
-  if (harness === "uncensored") {
-    // Core's `pi` harness advertises all Pi levels (including medium/xhigh), which Uncensored models reject (HTTP 409).
-    const modelId = model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;
-    const allowed = modelId === "glm-5-3-flash-uncensored"
-      ? ["low", "high", "max"]
-      : ["none", "low", "high", "max"];
-    return profile?.reasoning_levels?.length
-      ? allowed.filter((level) => profile.reasoning_levels.includes(level))
-      : allowed;
-  }
+  if (harness === "uncensored") return uncensoredLevels(model, profile?.reasoning_levels);
   const resolved = isAcpProvider(harness) && model === "acp-default" ? "default" : model;
   if (harness === "acp-opencode" && (resolved === "default" || profile?.models === null)) return profile?.reasoning_levels;
   if (!profile?.models) return profile?.reasoning_levels;
@@ -477,7 +482,7 @@ export function cloudOffersTier(profile: ReturnType<typeof harnessProfile>, tier
 }
 
 export function validateFollowUpReasoning(harness: string, saved: Binding, reasoning: string, capabilities: Capabilities): void {
-  if (reasoning === saved.reasoning) return;
+  if (reasoning === saved.reasoning && (harness !== "uncensored" || uncensoredLevels(saved.model).some(level => level === reasoning))) return;
   if (isAcpProvider(harness)) {
     if (!harnessProfile(capabilities, harness)?.prompt_reasoning) {
       throw new ApiError(409, "cloudroom_launch_settings", `${HARNESS_NAMES[harness]} reasoning is fixed for this cloud session. Start a new thread to change it.`);
@@ -529,6 +534,13 @@ export function roomIds(capabilities: Capabilities, threadId: string, projectId:
 
 export function hashedRequestId(id: string): string {
   return encodeClientTurnRequestIdNumber({ value: createHash("sha256").update(id).digest().readUIntBE(0, 6) });
+}
+
+export function startReasoning(harness: string, saved: Binding, initial: Command | null, recovering: boolean, capabilities: Capabilities): string | undefined {
+  if (recovering) return automaticReasoning(harness, saved.model, saved.reasoning, capabilities);
+  if (!initial || !JSON.parse(initial.input).default_reasoning) return saved.reasoning;
+  // Older Pi defaults omitted effort. Replay that exact start even if the binding has since changed.
+  return harness === "uncensored" ? commandReasoning(initial.input) : undefined;
 }
 
 export function commandReasoning(input: string): string | undefined {

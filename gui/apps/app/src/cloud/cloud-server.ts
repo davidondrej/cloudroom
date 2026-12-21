@@ -4,6 +4,7 @@ import {
   DIRECTOR_PLUGIN_ID,
   PERSONAL_PROJECT_ID,
   PROMPT_HISTORY_ENTRY_LIMIT,
+  type PromptInput,
 } from "@cloudroom/domain";
 import { appToast } from "@/components/ui/app-toast";
 import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
@@ -27,6 +28,11 @@ import {
 import { CloudAttachments } from "./cloud-attachments";
 import { CloudAutomations } from "./cloud-automations";
 import { CloudDirector } from "./cloud-director";
+import {
+  currentAwakeSeq,
+  getCloudThreadAwake,
+  setCloudThreadAwake,
+} from "./cloud-image-retry";
 import { CloudInteractions } from "./cloud-interactions";
 import { macOnline, markMacOff, SAVED_API, startupMac } from "./cloud-mode";
 import { CloudPlugins } from "./cloud-plugins";
@@ -49,7 +55,13 @@ type Change =
   | "status-changed"
   | "queue-changed"
   | "interactions-changed";
-type Outgoing = { requestId: string; text: string; at: number; after: number };
+type Outgoing = {
+  requestId: string;
+  text: string;
+  content: PromptInput[];
+  at: number;
+  after: number;
+};
 
 type Json = Record<string, unknown>;
 type CloudQueuedRow = Json & CloudQueuedPrompt;
@@ -428,6 +440,34 @@ async function createSoon(body: CloudCreate): Promise<CloudThreadSummary> {
   }
 }
 
+function queuedPromptContent(
+  text: string,
+  attachments?: readonly CloudAttachmentRef[],
+): PromptInput[] {
+  const content: PromptInput[] = [];
+  if (text.trim()) content.push({ type: "text", text, mentions: [] });
+  for (const att of attachments ?? []) {
+    if (!att.path) continue;
+    content.push(
+      att.kind === "image"
+        ? { type: "localImage", path: att.path }
+        : { type: "localFile", path: att.path, ...(att.name ? { name: att.name } : {}) },
+    );
+  }
+  return content.length ? content : [{ type: "text", text, mentions: [] }];
+}
+
+function projectWorkspacePath(project: CloudProjectSummary): string | null {
+  if (project.folder && !project.folder.includes("/")) {
+    return `/code/${project.folder}`;
+  }
+  if (project.workspace === "root") return "/code";
+  if (project.workspace && !project.workspace.includes("/")) {
+    return `/code/${project.workspace}`;
+  }
+  return null;
+}
+
 class CloudThread {
   readonly events: CloudThreadEvents;
   private ready: Promise<void> | null = null;
@@ -452,6 +492,7 @@ class CloudThread {
       live: boolean,
     ) => void,
     private readonly onAsleep: () => void,
+    private readonly onWorkspace: () => void,
   ) {
     this.events = new CloudThreadEvents(id);
   }
@@ -463,11 +504,13 @@ class CloudThread {
     attachments?: readonly CloudAttachmentRef[],
     serviceTier?: string,
   ) {
+    const content = queuedPromptContent(text, attachments);
     const outgoing: Outgoing | null =
       requestId && this.historyLoaded
         ? {
             requestId,
             text: text.trim(),
+            content,
             at: Date.now(),
             after: this.events.promptLog.length,
           }
@@ -480,6 +523,7 @@ class CloudThread {
       attachments,
       serviceTier,
     );
+    setCloudThreadAwake(this.id, true);
     if (outgoing && !this.logged(outgoing)) this.outbox.push(outgoing);
     if (this.historyLoaded) {
       this.keepFollowing();
@@ -500,7 +544,7 @@ class CloudThread {
       this.outbox.includes(outgoing) ||
       this.events.waiting.has(outgoing.requestId);
     return waiting
-      ? this.row(outgoing.requestId, outgoing.text, outgoing.at)
+      ? this.row(outgoing.requestId, outgoing.content, outgoing.at)
       : null;
   }
 
@@ -510,11 +554,11 @@ class CloudThread {
     );
     return [
       ...[...this.events.waiting].map(([id, item]) =>
-        this.row(id, item.text, item.at),
+        this.row(id, item.content, item.at),
       ),
       ...this.outbox
         .filter((item) => !this.known(item.requestId))
-        .map((item) => this.row(item.requestId, item.text, item.at)),
+        .map((item) => this.row(item.requestId, item.content, item.at)),
     ];
   }
 
@@ -535,13 +579,13 @@ class CloudThread {
     );
   }
 
-  private row(id: string, text: string, at: number): CloudQueuedRow {
+  private row(id: string, content: readonly PromptInput[], at: number): CloudQueuedRow {
     return {
       id,
       initiator: "user",
       senderThreadId: null,
       threadId: this.id,
-      content: [{ type: "text", text, mentions: [] }],
+      content,
       model: this.events.model || "cloud",
       reasoningLevel: "medium",
       permissionMode: "full",
@@ -561,9 +605,13 @@ class CloudThread {
     live = true,
   ) {
     this.onRecords(records, live);
+    const prevWorkspace = this.events.workspacePath;
     const waiting = this.events.waitingVersion;
     const startedBefore = this.started;
     if (this.events.add(records)) this.announce();
+    if (this.events.workspacePath && this.events.workspacePath !== prevWorkspace) {
+      this.onWorkspace();
+    }
     const before = this.outbox.length;
     const log = this.events.promptLog;
     for (let index = this.started; index < log.length; index++) {
@@ -625,6 +673,7 @@ class CloudThread {
   }
 
   private async runLoad(): Promise<void> {
+    const seq = currentAwakeSeq();
     const history = await cloudApi
       .history(this.id, this.events.cursor)
       .catch((failure: unknown) => {
@@ -632,6 +681,7 @@ class CloudThread {
         throw failure;
       });
     this.add(history.records, false);
+    setCloudThreadAwake(this.id, history.awake, seq);
     if (!history.awake) this.onAsleep();
     this.historyLoaded = true;
     this.autoRetries = 0;
@@ -669,9 +719,13 @@ class CloudThread {
       open: () => {
         this.delay = 2000;
       },
-      records: (records) => this.add(records),
+      records: (records) => {
+        if (records.length > 0) setCloudThreadAwake(this.id, true);
+        this.add(records);
+      },
       asleep: () => {
         this.unlisten = null;
+        setCloudThreadAwake(this.id, false);
         this.onAsleep();
         if (Date.now() >= this.wakingUntil) return;
         this.retryLater(this.wakeDelay);
@@ -714,6 +768,7 @@ class CloudServer {
   private readonly readState: ReadState = loadReadState();
   private readonly summaryById = new Map<string, CloudThreadSummary>();
   private readonly projectNameById = new Map<string, string>();
+  private readonly projectWorkspaceById = new Map<string, string>();
   private readonly tabs = new Map<string, Json>();
   private readonly plugins: CloudPlugins;
   private readonly attachments = new CloudAttachments();
@@ -1437,6 +1492,7 @@ class CloudServer {
       );
     }
     this.summaryById.set(thread.thread_id, { ...thread, turn_state: "working" });
+    setCloudThreadAwake(thread.thread_id, thread.state === "awake");
     this.list = null;
     this.markRead(thread.thread_id, Date.now());
     return json(
@@ -1662,6 +1718,10 @@ class CloudServer {
         (changed, changes) => this.emitThreadChanges(changed, changes),
         (records, live) => this.interactions.follow(id, records, live),
         () => this.interactions.clearSecrets(id),
+        () =>
+          void appQueryClient.invalidateQueries({
+            queryKey: ["cloudroom-thread-workspace", id],
+          }),
       );
       this.threads.set(id, thread);
     }
@@ -1725,12 +1785,37 @@ class CloudServer {
     return statusFromSummary(this.summaryFor(id));
   }
 
+  private syncSummaries(items: readonly CloudThreadSummary[], seq: number): void {
+    this.summaryById.clear();
+    this.listedOnce = true;
+    for (const item of items) {
+      this.summaryById.set(item.thread_id, item);
+      setCloudThreadAwake(item.thread_id, item.state === "awake", seq);
+    }
+  }
+
+  private recordProjects(items: readonly CloudProjectSummary[]): void {
+    let addedWorkspace = false;
+    for (const item of items) {
+      this.projectNameById.set(item.project_id, item.name);
+      const workspace = projectWorkspacePath(item);
+      if (workspace && this.projectWorkspaceById.get(item.project_id) !== workspace) {
+        this.projectWorkspaceById.set(item.project_id, workspace);
+        addedWorkspace = true;
+      }
+    }
+    if (addedWorkspace) {
+      void appQueryClient.invalidateQueries({
+        queryKey: ["cloudroom-thread-workspace"],
+      });
+    }
+  }
+
   private cloudThreads(): Promise<CloudThreadSummary[]> {
     if (!this.list || Date.now() - this.list.at > LIST_TTL_MS) {
+      const seq = currentAwakeSeq();
       const value = cloudApi.threads().then((items) => {
-        this.summaryById.clear();
-        this.listedOnce = true;
-        for (const item of items) this.summaryById.set(item.thread_id, item);
+        this.syncSummaries(items, seq);
         return items;
       });
       this.list = { at: Date.now(), value };
@@ -1747,9 +1832,7 @@ class CloudServer {
       Date.now() - this.projectsList.at > PROJECTS_TTL_MS
     ) {
       const value = cloudApi.projects().then((items) => {
-        for (const item of items) {
-          this.projectNameById.set(item.project_id, item.name);
-        }
+        this.recordProjects(items);
         return items;
       });
       this.projectsList = { at: Date.now(), value };
@@ -1768,11 +1851,10 @@ class CloudServer {
     const projectsFresh =
       this.projectsList && now - this.projectsList.at <= PROJECTS_TTL_MS;
     if (!listFresh && !projectsFresh) {
+      const seq = currentAwakeSeq();
       const boot = cloudApi.bootstrap();
       const threadsValue = boot.then(({ threads }) => {
-        this.summaryById.clear();
-        this.listedOnce = true;
-        for (const item of threads) this.summaryById.set(item.thread_id, item);
+        this.syncSummaries(threads, seq);
         return threads;
       });
       this.list = { at: now, value: threadsValue };
@@ -1781,9 +1863,7 @@ class CloudServer {
       });
       const projectsValue = boot.then(async ({ projects }) => {
         const items = projects ?? (await cloudApi.projects());
-        for (const item of items) {
-          this.projectNameById.set(item.project_id, item.name);
-        }
+        this.recordProjects(items);
         return items;
       });
       this.projectsList = { at: now, value: projectsValue };
@@ -2245,7 +2325,9 @@ class CloudServer {
     const saved = await this.saved(`/api/v1/cloudroom/threads/${id}${rest}`);
     if (rest === "") {
       const summary = this.summaryFor(id);
-      const model = this.threads.get(id)?.events.model || summary?.model || "";
+      const thread = this.threads.get(id);
+      const model = thread?.events.model || summary?.model || "";
+      const awake = getCloudThreadAwake(id) ?? summary?.state === "awake";
       return json({
         authRequired: false,
         starting: false,
@@ -2261,9 +2343,24 @@ class CloudServer {
         disk: null,
         pendingDelivery: 0,
         ...saved,
+        awake,
         ...(model ? { model } : {}),
         ...(summary?.reasoning ? { reasoning: summary.reasoning } : {}),
       });
+    }
+    if (rest === "/workspace") {
+      if (typeof saved?.path === "string" && saved.path.startsWith("/")) {
+        return json(saved);
+      }
+      const summary = this.summaryFor(id);
+      const path =
+        this.threads.get(id)?.events.workspacePath ??
+        (summary?.project_id && summary.project_id !== PERSONAL_PROJECT_ID
+          ? (this.projectWorkspaceById.get(summary.project_id) ?? null)
+          : summary
+            ? "/code"
+            : null);
+      return json(path ? { path, branch: null, head: null } : null);
     }
     if (rest === "/share") return json(saved);
     return saved

@@ -233,8 +233,7 @@ export function commands(db: DbQueryConnection, threadId: string, state?: Comman
   return db.select().from(cloudroomCommands).where(and(eq(cloudroomCommands.threadId, threadId), state === undefined ? undefined : eq(cloudroomCommands.state, state))).orderBy(cloudroomCommands.createdAt, cloudroomCommands.id).all();
 }
 
-export function queuedPrompts(db: DbQueryConnection, threadId: string): Command[] {
-  const all = commands(db, threadId);
+export function queuedPrompts(db: DbQueryConnection, threadId: string, all = commands(db, threadId)): Command[] {
   const status = db.select({ status: threads.status }).from(threads).where(eq(threads.id, threadId)).get()?.status;
   const active = status === "active" || status === "pending" || status === "starting";
   const turnId = binding(db, threadId)?.turnId;

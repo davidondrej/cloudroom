@@ -2398,6 +2398,13 @@ function TimelineRowItemWrapper({
     <div
       ref={composedRef}
       data-timeline-row-id={row.id}
+      data-timeline-row-kind={
+        row.kind === "conversation"
+          ? row.role
+          : row.kind === "work"
+            ? row.workKind
+            : row.kind
+      }
       data-timeline-row-seq={row.sourceSeqStart}
       data-timeline-window-key={row.id}
       data-index={windowedState.itemIndex}

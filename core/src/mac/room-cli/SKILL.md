@@ -1,6 +1,6 @@
 ---
 name: room-cli
-description: 'Inspect and control the user’s Cloudroom threads, projects, and settings from a cloud thread. Use for Cloudroom CLI tasks, not official BB.'
+description: 'Control the user’s Cloudroom threads, projects, settings, and connected MCPs from a cloud thread. Use for Cloudroom CLI tasks, not official BB.'
 ---
 
 # Cloudroom from the cloud

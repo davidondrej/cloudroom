@@ -205,7 +205,7 @@ function waitForTransfer<T>(pending: Promise<T>, signal: AbortSignal, onCancel?:
     if (signal.aborted) stop();
   });
 }
-function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+export function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise<void>((resolve, reject) => {
     const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
@@ -2197,6 +2197,11 @@ export class SandboxDirectory {
     const resolvedKeys = keys === undefined ? secrets : keys;
     return found === true && environment !== undefined ? { keys: resolvedKeys, environment, allowMac: environment ? false : (allow_mac ?? resolvedKeys === null), ...(unlockable !== undefined ? { unlockable } : {}) } : undefined;
   }
+  /** Thread status polls locally. Wait for the wake or stream to confirm the environment before showing MCP prompts. */
+  knownEnvironment(thread: string): string | null | undefined {
+    const saved = this.confirmedReach.get(thread);
+    return saved && saved.key === this.liveCoreKey(thread) ? saved.value.environment : undefined;
+  }
   /** Drops cached reach for a sandbox after its permissions changed (locally or from another device). */
   invalidateReach(thread: string): void {
     this.confirmedReach.delete(thread);
@@ -2441,7 +2446,7 @@ export class SandboxDirectory {
     this.session = new AbortController();
     cancelMcpSignIns();
     this.signIns = null;
-    this.mcpNames = null;
+    this.mcpNames.clear();
     this.mcpAt = 0;
     this.mcpDigest = null;
     this.deepapiNext = 0;
@@ -2783,8 +2788,12 @@ export class SandboxDirectory {
     const bound = only ?? await this.bind(session, 401);
     const environment = environmentSchema.parse(await this.call(request, "environment", bound));
     if (!session.aborted && sameAccount(await this.account().catch(() => null), bound.account) && !session.aborted) {
-      const scoped = "envId" in request && Boolean(request.envId);
-      if (!scoped) this.mcpNames = { website: bound.account.website, userId: bound.account.userId, names: environment.mcp };
+      // Create returns the new environment, delete returns Default. Cache the one we received.
+      if (request.action === "deleteEnv") this.mcpNames.delete(request.envId);
+      const envId = environment.envId ?? null;
+      if (envId || !("envId" in request && request.envId) || request.action === "deleteEnv") {
+        this.mcpNames.set(envId, { website: bound.account.website, userId: bound.account.userId, names: environment.mcp });
+      }
       if (environment.skillsSource) this.configOwner = environment.skillsSource;
     }
     return environment;
@@ -3016,11 +3025,12 @@ export class SandboxDirectory {
   }
 
   /** MCP servers in the cloud, as of the last Cloud environment answer. */
-  private mcpNames: { website: string; userId: string; names: string[] } | null = null;
+  private readonly mcpNames = new Map<string | null, AccountKey & { names: string[] }>();
   private mcpAt = 0;
   private mcpDigest: { website: string; userId: string; digest: string } | null = null;
-  private cachedMcpNames(account: SandboxAccount): string[] | null {
-    return this.mcpNames && sameAccount(this.mcpNames, account) ? this.mcpNames.names : null;
+  private cachedMcpNames(account: SandboxAccount, envId: string | null = null): string[] | null {
+    const cached = this.mcpNames.get(envId);
+    return cached && sameAccount(cached, account) ? cached.names : null;
   }
   /** Adds MCP servers from this Mac to the Cloud environment, or removes them. */
   async setMacMcp(names: string[], cloud: boolean, envId?: string | null): Promise<CloudEnvironment> {
@@ -3070,9 +3080,15 @@ export class SandboxDirectory {
     return this.signIns!.value;
   }
   /** For each cloud MCP server that uses OAuth: whether the cloud has signed in to it yet. Others are left out. */
-  async mcpSignIns(servers: MacMcpServer[]): Promise<Record<string, "needed" | "done">> {
+  async mcpSignIns(servers: MacMcpServer[], envId: string | null = null): Promise<Record<string, "needed" | "done">> {
     const only = await this.bind(this.session.signal, 401);
-    const inCloud = this.cachedMcpNames(only.account) ?? (await this.environment({ action: "get" }, only)).mcp;
+    if (!servers.some(({ server }) => isRemoteMcp(server))) return {};
+    let inCloud = this.cachedMcpNames(only.account, envId);
+    if (!inCloud) {
+      const environment = await this.environment({ action: "get", envId }, only);
+      if ((environment.envId ?? null) !== envId) return {};
+      inCloud = environment.mcp;
+    }
     const remote = servers.flatMap(({ name, server }) => inCloud.includes(name) && isRemoteMcp(server) ? [{ name, server }] : []);
     if (!remote.length) return {};
     const saved = Object.values(await this.cloudMcpSignIns(false, only)) as Partial<McpSignIn>[];

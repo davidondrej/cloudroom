@@ -20,7 +20,6 @@ import {
   rollbackDeleteThreadTransaction,
   rollbackReorderPinnedThreadTransaction,
   rollbackThreadListMutationTransaction,
-  rollbackUnarchiveThreadTransaction,
   settleArchiveThreadsTransaction,
   settleDeleteThreadTransaction,
   settleThreadListMembershipMutation,
@@ -30,7 +29,10 @@ import {
   type PinnedThreadOrderTransaction,
   type ThreadListMutationTransaction,
 } from "../cache-owners/thread-state-cache-owner";
-import { useScopedMutation } from "./mutation-helpers";
+import {
+  useScopedMutation,
+  type ScopedMutationConfig,
+} from "./mutation-helpers";
 
 interface ThreadIdInput {
   id: string;
@@ -61,16 +63,47 @@ interface DeleteThreadInput extends ThreadIdInput {
   childThreadsConfirmed: boolean;
 }
 
+function useThreadMembershipMutation<TData, TVariables extends ThreadIdInput>(
+  config: Omit<
+    ScopedMutationConfig<TData, TVariables, ThreadListMutationTransaction>,
+    "onError" | "onSettled"
+  >,
+) {
+  return useScopedMutation<TData, TVariables, ThreadListMutationTransaction>({
+    ...config,
+    onError: (_error, variables, transaction, queryClient) => {
+      rollbackThreadListMutationTransaction({
+        queryClient,
+        threadId: variables.id,
+        transaction,
+      });
+    },
+    onSettled: (_data, _error, variables, _context, queryClient) => {
+      settleThreadListMembershipMutation({
+        queryClient,
+        threadId: variables.id,
+      });
+    },
+  });
+}
+
+const applyUnpinnedThreadSuccess: ScopedMutationConfig<
+  ThreadResponse,
+  ThreadIdInput,
+  ThreadListMutationTransaction
+>["onSuccess"] = (thread, _variables, _context, queryClient) => {
+  applyThreadPinStateResult({ pinSortKey: null, queryClient, thread });
+};
+
 export function usePinThread() {
-  return useScopedMutation<
+  return useThreadMembershipMutation<
     {
       orderedRoots: Awaited<
         ReturnType<typeof sdk.threads.reorderPinned>
       > | null;
       thread: ThreadResponse;
     },
-    PinThreadInput,
-    ThreadListMutationTransaction
+    PinThreadInput
   >({
     meta: { errorMessage: "Failed to pin thread." },
     mutationFn: async ({ id, position }) => {
@@ -81,13 +114,6 @@ export function usePinThread() {
             .catch(() => null)
         : null;
       return { orderedRoots, thread };
-    },
-    onError: (_error, variables, transaction, queryClient) => {
-      rollbackThreadListMutationTransaction({
-        queryClient,
-        threadId: variables.id,
-        transaction,
-      });
     },
     onMutate: async ({ id, onOptimisticApplied, position }, queryClient) => {
       try {
@@ -100,12 +126,6 @@ export function usePinThread() {
       } finally {
         onOptimisticApplied?.();
       }
-    },
-    onSettled: (_data, _error, variables, _context, queryClient) => {
-      settleThreadListMembershipMutation({
-        queryClient,
-        threadId: variables.id,
-      });
     },
     onSuccess: (
       { orderedRoots, thread },
@@ -127,51 +147,21 @@ export function usePinThread() {
 }
 
 export function useUnpinThread() {
-  return useScopedMutation<
-    ThreadResponse,
-    ThreadIdInput,
-    ThreadListMutationTransaction
-  >({
+  return useThreadMembershipMutation<ThreadResponse, ThreadIdInput>({
     meta: { errorMessage: "Failed to unpin thread." },
     mutationFn: ({ id }) => sdk.threads.unpin({ threadId: id }),
-    onError: (_error, variables, transaction, queryClient) => {
-      rollbackThreadListMutationTransaction({
-        queryClient,
-        threadId: variables.id,
-        transaction,
-      });
-    },
     onMutate: ({ id }, queryClient) =>
       beginUnpinThreadTransaction({ queryClient, threadId: id }),
-    onSettled: (_data, _error, variables, _context, queryClient) => {
-      settleThreadListMembershipMutation({
-        queryClient,
-        threadId: variables.id,
-      });
-    },
-    onSuccess: (thread, _variables, _context, queryClient) => {
-      applyThreadPinStateResult({ pinSortKey: null, queryClient, thread });
-    },
+    onSuccess: applyUnpinnedThreadSuccess,
   });
 }
 
 export function useUnpinAndMoveThread() {
-  return useScopedMutation<
-    ThreadResponse,
-    UnpinAndMoveInput,
-    ThreadListMutationTransaction
-  >({
+  return useThreadMembershipMutation<ThreadResponse, UnpinAndMoveInput>({
     meta: { errorMessage: "Failed to unpin and move thread." },
     mutationFn: async ({ id, sectionId }) => {
       await sdk.threads.unpin({ threadId: id });
       return sdk.threads.update({ sectionId, threadId: id });
-    },
-    onError: (_error, variables, transaction, queryClient) => {
-      rollbackThreadListMutationTransaction({
-        queryClient,
-        threadId: variables.id,
-        transaction,
-      });
     },
     onMutate: ({ id, sectionId }, queryClient) =>
       beginUnpinAndMoveThreadTransaction({
@@ -179,15 +169,7 @@ export function useUnpinAndMoveThread() {
         sectionId,
         threadId: id,
       }),
-    onSettled: (_data, _error, variables, _context, queryClient) => {
-      settleThreadListMembershipMutation({
-        queryClient,
-        threadId: variables.id,
-      });
-    },
-    onSuccess: (thread, _variables, _context, queryClient) => {
-      applyThreadPinStateResult({ pinSortKey: null, queryClient, thread });
-    },
+    onSuccess: applyUnpinnedThreadSuccess,
   });
 }
 
@@ -260,29 +242,15 @@ export function useArchiveThreadAndChildren({
 }
 
 export function useUnarchiveThread() {
-  return useScopedMutation<
+  return useThreadMembershipMutation<
     Awaited<ReturnType<typeof sdk.threads.unarchive>>,
-    UnarchiveThreadInput,
-    ThreadListMutationTransaction
+    UnarchiveThreadInput
   >({
     meta: { errorMessage: "Failed to unarchive thread." },
     mutationFn: ({ id, keepParent, withChildren }) =>
       sdk.threads.unarchive({ keepParent, threadId: id, withChildren }),
-    onError: (_error, variables, transaction, queryClient) => {
-      rollbackUnarchiveThreadTransaction({
-        queryClient,
-        threadId: variables.id,
-        transaction,
-      });
-    },
     onMutate: ({ id }, queryClient) =>
       beginUnarchiveThreadTransaction({ queryClient, threadId: id }),
-    onSettled: (_data, _error, variables, _context, queryClient) => {
-      settleThreadListMembershipMutation({
-        queryClient,
-        threadId: variables.id,
-      });
-    },
   });
 }
 

@@ -63,6 +63,7 @@ import {
   DraftEditor,
   useDraftMessage,
 } from "@/components/thread/timeline/DraftEditor";
+import { useCloudImageRetry } from "@/cloud/cloud-image-retry";
 import {
   ChoiceList,
   parseChoices,
@@ -1618,11 +1619,25 @@ function MarkdownRenderedImage({
   const openGallery = useContext(InlineImageGalleryContext);
   const { setExpandedImage } = useContext(RuntimeContext);
   const imageUrl = typeof src === "string" ? src : "";
+  const cloudImage = useCloudImageRetry(imageUrl);
   const cachedDims = imageUrl ? getImageDimensions(imageUrl) : null;
   const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
   if (!imageUrl) return null;
 
-  const decoded = loadedUrl === imageUrl;
+  if (cloudImage.waitingForWake) {
+    return (
+      <span
+        className="my-2 inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-recessed px-2.5 py-1.5 text-xs text-muted-foreground"
+        data-markdown-image-asleep=""
+      >
+        <Icon name="Cloud" className="size-3.5 shrink-0" aria-hidden />
+        <span>Image loads when thread wakes</span>
+      </span>
+    );
+  }
+
+  const activeUrl = cloudImage.src;
+  const decoded = loadedUrl === activeUrl;
   const loading = !decoded && cachedDims === null;
   const reserveCached =
     !decoded &&
@@ -1637,7 +1652,8 @@ function MarkdownRenderedImage({
         element.naturalHeight,
       );
     }
-    setLoadedUrl(imageUrl);
+    cloudImage.onLoad();
+    setLoadedUrl(activeUrl);
   };
   const img = (
     <img
@@ -1658,8 +1674,11 @@ function MarkdownRenderedImage({
         }
       }}
       onLoad={(event) => markLoaded(event.currentTarget)}
-      onError={() => setLoadedUrl(imageUrl)}
-      src={imageUrl}
+      onError={() => {
+        cloudImage.onError();
+        setLoadedUrl(activeUrl);
+      }}
+      src={activeUrl}
       alt={typeof alt === "string" ? alt : "Image"}
       className={
         loading
@@ -1683,7 +1702,7 @@ function MarkdownRenderedImage({
             (item) => item.getAttribute("src") ?? item.src,
           ),
           index: images.indexOf(event.currentTarget),
-          url: event.currentTarget.getAttribute("src") ?? imageUrl,
+          url: event.currentTarget.getAttribute("src") ?? activeUrl,
         });
       }}
     />

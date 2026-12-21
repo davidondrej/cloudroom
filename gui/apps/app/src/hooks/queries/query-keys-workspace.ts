@@ -1,17 +1,6 @@
 import type { EnvironmentFilePreviewSource } from "@cloudroom/client-core";
 import type { WorkspaceDiffTarget } from "@cloudroom/domain";
-
-type OptionalId = string | null | undefined;
-
-const tagPrefix =
-  <T extends string>(tag: T) =>
-  (): readonly [T] =>
-    [tag] as const;
-
-const tagKey =
-  <T extends string, Id = string>(tag: T) =>
-  (id: Id): readonly [T, Id] =>
-    [tag, id] as const;
+import { tagKey, tagPrefix, type OptionalId } from "./query-key-builders";
 
 export const PROJECT_SOURCE_BRANCHES_QUERY_KEY = "projectSourceBranches";
 export const ENVIRONMENT_WORK_STATUS_QUERY_KEY = "environmentWorkStatus";
@@ -142,7 +131,6 @@ export const skillFilesQueryKey = (projectId: string, skillId: string) =>
 export const environmentQueryKey = tagKey<"environment", OptionalId>(
   "environment",
 );
-export const allEnvironmentQueryKeyPrefix = tagPrefix("environment");
 export const environmentPathsQueryKey = (
   environmentId: string | undefined,
   query: string,
@@ -164,12 +152,6 @@ export const environmentWorkStatusQueryKey = (
   mergeBaseBranch: string | null,
 ) =>
   [ENVIRONMENT_WORK_STATUS_QUERY_KEY, environmentId, mergeBaseBranch] as const;
-export type EnvironmentWorkStatusQueryKey = ReturnType<
-  typeof environmentWorkStatusQueryKey
->;
-export const allEnvironmentWorkStatusQueryKeyPrefix = tagPrefix(
-  ENVIRONMENT_WORK_STATUS_QUERY_KEY,
-);
 export const environmentWorkStatusQueryKeyPrefix = tagKey(
   ENVIRONMENT_WORK_STATUS_QUERY_KEY,
 );
@@ -190,9 +172,6 @@ export const environmentMergeBaseBranchesQueryKey = (
     limit,
     selectedBranch,
   ] as const;
-export const allEnvironmentMergeBaseBranchesQueryKeyPrefix = tagPrefix(
-  ENVIRONMENT_MERGE_BASE_BRANCHES_QUERY_KEY,
-);
 export const environmentMergeBaseBranchesQueryKeyPrefix = tagKey(
   ENVIRONMENT_MERGE_BASE_BRANCHES_QUERY_KEY,
 );
@@ -223,9 +202,6 @@ export const environmentDiffFilesQueryKey = (
     targetType,
     targetKey,
   ] as const;
-export const allEnvironmentDiffFilesQueryKeyPrefix = tagPrefix(
-  ENVIRONMENT_DIFF_FILES_QUERY_KEY,
-);
 export const environmentDiffFilesQueryKeyPrefix = tagKey(
   ENVIRONMENT_DIFF_FILES_QUERY_KEY,
 );
@@ -262,9 +238,6 @@ export const environmentFilePreviewQueryKey = (
   path: string | null,
   source: EnvironmentFilePreviewSource | null,
 ) => ["environmentFilePreview", environmentId, path, source] as const;
-export const allEnvironmentFilePreviewQueryKeyPrefix = tagPrefix(
-  "environmentFilePreview",
-);
 export const environmentFilePreviewQueryKeyPrefix = tagKey(
   "environmentFilePreview",
 );

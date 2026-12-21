@@ -794,6 +794,10 @@ async fn own_child(
         if m.unattended_loop(parent) {
             body["unattended"] = json!(true);
         }
+        // Its commands start on the computer this thread chose (ADR 20261221-111250).
+        if let Some(pick) = m.previews.remembered() {
+            body["computer"] = pick.json();
+        }
         if let Some(project) = input.project {
             body["project"] = json!(project);
         }
@@ -3644,7 +3648,7 @@ mod tests {
     }
 
     // A child an unattended loop's agent spawns takes the loop's mark to the website; a person's thread's doesn't (#5005).
-    // Fewer keys asked for a child go there too (#3489).
+    // Fewer keys asked for a child go there too (#3489), and so does the computer this thread chose (#4039).
     #[tokio::test]
     async fn an_unattended_loops_child_start_is_marked() {
         use super::{SpawnBody, own_child};
@@ -3657,6 +3661,10 @@ mod tests {
                 "thr_left"
             } else if body["secrets"] == "A,.env" && body["allow_mac"] == true {
                 "thr_few"
+            } else if body["computer"]
+                == json!({"device":"a".repeat(32),"name":null,"label":null,"picker":null})
+            {
+                "thr_home"
             } else {
                 "thr_kid"
             };
@@ -3680,7 +3688,11 @@ mod tests {
             ("cr_auto_l", "thr_left", json!({"prompt":"go"})),
             ("cr_person", "thr_kid", json!({"prompt":"go"})),
             ("cr_person", "thr_few", few),
+            ("cr_person", "thr_home", json!({"prompt":"go"})),
         ] {
+            if child == "thr_home" {
+                m.previews.pin(&"a".repeat(32), true, None);
+            }
             let input: SpawnBody = serde_json::from_value(input).unwrap();
             let started = own_child(&m, parent, child.into(), None, input).await;
             assert_eq!(started.unwrap().0["id"], child, "{parent}");

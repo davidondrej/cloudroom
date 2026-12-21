@@ -1,16 +1,14 @@
+import { resolve } from "node:path";
 import {
-  experimental_isLocalProviderId as isLocalProviderId,
-  type AvailableModel,
-} from "@cloudroom/plugin-sdk/provider-bridge";
-import { readFileSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import {
-  createPiModelContextWindowResolverFrom,
-  type PiModelContextWindowResolver,
-} from "../delta-translation.js";
-import { buildPiAvailableModels, type PiCatalogModel } from "../model-list.js";
+  formatCatalogSnapshot,
+  resolveModelsJsonPath,
+  statFileStamp,
+  type CatalogScope,
+  type PiCatalogModelList,
+  type PiCatalogSnapshot,
+  type PiRpcModel,
+} from "./catalog-metadata.js";
+import { buildPiLocalProvidersEnv } from "./local-providers.js";
 import {
   PiRpcChild,
   PiRpcChildExitedError,
@@ -19,324 +17,260 @@ import {
   formatPiStartupTimeoutError,
   piReadinessTimeoutMs,
 } from "./rpc-child.js";
-import { buildPiLocalProvidersEnv } from "./local-providers.js";
+import {
+  TRANSIENT_RETRY_LIMIT,
+  isPiLockContention,
+  sleepJitteredRetry,
+} from "./session-bootstrap.js";
 
-const EXTENDED_THINKING_LEVELS = [
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-] as const;
+export {
+  createLiveContextWindowResolver,
+  currentPiModel,
+  getSupportedThinkingLevels,
+  piAgentDir,
+  type PiCatalogModelList,
+  type PiCatalogSnapshot,
+  type PiRpcModel,
+} from "./catalog-metadata.js";
 
-interface PiRpcModel {
-  id: string;
-  name?: string;
-  provider: string;
-  input?: unknown;
-  reasoning?: boolean;
-  contextWindow?: number;
-  thinkingLevelMap?: Record<string, string | null | undefined>;
-  compat?: unknown;
-}
+const MODEL_SCOPE_TIMEOUT_MS = 2_000;
+const DEFAULT_CATALOG_IDLE_MS = 5 * 60_000;
+const MAX_GENERATION_RETRIES = 3;
 
-const DEEPSEEK_1214 = "uncensored/deepseek-v4-1-flash-1214-uncensored";
-/** Retired Uncensored IDs that saved threads and loops still send; web/lib/uncensored.ts maps them too. */
-const RETIRED_MODELS: Readonly<Record<string, string>> = {
-  "uncensored/deepseek-v4-1-flash-1017-uncensored": DEEPSEEK_1214,
-  "uncensored/e2ee-deepseek-v4-1-flash-1017-abliterated": DEEPSEEK_1214,
-  "uncensored/qwen4-35b-a3b-abliterated": DEEPSEEK_1214,
-};
-export const currentPiModel = (model: string): string => RETIRED_MODELS[model] ?? model;
-
-export function getSupportedThinkingLevels(
-  model: Pick<PiRpcModel, "provider" | "reasoning" | "thinkingLevelMap" | "compat">,
-): string[] {
-  if (!model.reasoning) {
-    return ["off"];
-  }
-  const compat =
-    typeof model.compat === "object" && model.compat !== null
-      ? (model.compat as {
-          supportsReasoningEffort?: unknown;
-          thinkingFormat?: unknown;
-          supportsThinkingTokenBudget?: unknown;
-        })
-      : undefined;
-  const thinkingFormat = compat?.thinkingFormat;
-  if (
-    isLocalProviderId(model.provider) &&
-    compat?.supportsReasoningEffort === false &&
-    (!thinkingFormat || thinkingFormat === "openai") &&
-    compat?.supportsThinkingTokenBudget !== true
-  ) {
-    return ["off"];
-  }
-  return EXTENDED_THINKING_LEVELS.filter((level) => {
-    const mapped = model.thinkingLevelMap?.[level];
-    if (mapped === null) {
-      return false;
-    }
-    if (level === "xhigh" || level === "max") {
-      return mapped !== undefined;
-    }
-    return true;
-  });
-}
-
-type PiModelMeta = {
-  parameterCounts?: Readonly<Record<string, string>>;
-  modelInfo?: Readonly<Record<string, NonNullable<AvailableModel["modelInfo"]>>>;
-};
-
-function toCatalogModel(
-  model: PiRpcModel,
-  meta?: PiModelMeta,
-): PiCatalogModel | undefined {
-  if (
-    typeof model.id !== "string" ||
-    model.id.length === 0 ||
-    typeof model.provider !== "string" ||
-    model.provider.length === 0
-  ) {
-    return undefined;
-  }
-  const parameterCount = meta?.parameterCounts?.[model.id];
-  const modelInfo = meta?.modelInfo?.[model.id];
-  return {
-    id: model.id,
-    input: Array.isArray(model.input)
-      ? model.input.filter(
-          (entry): entry is string => typeof entry === "string",
-        )
-      : [],
-    name: typeof model.name === "string" ? model.name : model.id,
-    provider: model.provider,
-    reasoning: model.reasoning === true,
-    supportedThinkingLevels: getSupportedThinkingLevels(model),
-    ...(parameterCount ? { parameterCount } : {}),
-    ...(modelInfo ? { modelInfo } : {}),
-  };
+export interface CatalogFetchOptions {
+  fresh?: boolean;
+  env?: Record<string, string>;
 }
 
 export interface PiCatalog {
-  listModels(): Promise<{
-    models: AvailableModel[];
-    selectedOnlyModels: AvailableModel[];
-  }>;
-  rawModels(): Promise<PiRpcModel[]>;
+  fetchSnapshot(options?: CatalogFetchOptions): Promise<PiCatalogSnapshot>;
+  listModels(options?: CatalogFetchOptions): Promise<PiCatalogModelList>;
+  rawModels(options?: CatalogFetchOptions): Promise<PiRpcModel[]>;
   probe(): Promise<Record<string, unknown>>;
   close(): Promise<void>;
 }
 
-const catalogsByCwd = new Map<string, Promise<PiCatalog>>();
-
-function windowsShellPath(path: string): string {
-  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\")) {
-    return path;
-  }
-  const match = /^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i.exec(path);
-  const drive = match?.[1];
-  return drive === undefined
-    ? path
-    : `${drive.toUpperCase()}:\\${match?.[2]?.replaceAll("/", "\\") ?? ""}`;
+interface CatalogChildSlot {
+  readonly child: PiRpcChild;
+  readonly ready: Promise<Record<string, unknown>>;
+  readonly modelsPath: string;
+  readonly modelsStamp: string | null;
+  readonly localProvidersEnv: string | undefined;
+  readonly envSignature: string;
+  readonly getScope: () => CatalogScope | undefined;
 }
 
-export function piAgentDir(env: NodeJS.ProcessEnv): string {
-  let configured = env.PI_CODING_AGENT_DIR;
-  if (!configured) {
-    return join(homedir(), ".pi", "agent");
-  }
-  if (process.platform === "win32") {
-    configured = windowsShellPath(configured);
-  }
-  if (configured === "~") {
-    return homedir();
-  }
-  if (
-    configured.startsWith("~/") ||
-    (process.platform === "win32" && configured.startsWith("~\\"))
-  ) {
-    return join(homedir(), configured.slice(2));
-  }
-  return configured.startsWith("file://")
-    ? fileURLToPath(configured)
-    : configured;
+function serializeEnvOverrides(
+  overrides: Record<string, string> | undefined,
+): string {
+  if (!overrides) return "";
+  const entries = Object.entries(overrides).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  return entries.length === 0 ? "" : JSON.stringify(entries);
 }
 
-function piModelsFilePath(cwd: string, env: NodeJS.ProcessEnv): string {
-  const modelsPath = join(piAgentDir(env), "models.json");
-  try {
-    return resolve(realpathSync(cwd), modelsPath);
-  } catch {
-    return resolve(cwd, modelsPath);
-  }
-}
-
-/** Optional sibling metadata file (`model-meta.json`) written by wrappers like provider-uncensored. */
-function readModelMeta(modelsPath: string): PiModelMeta | undefined {
-  try {
-    const raw = JSON.parse(readFileSync(join(modelsPath, "..", "model-meta.json"), "utf8")) as {
-      parameterCounts?: unknown;
-      modelInfo?: unknown;
-    };
-    let parameterCounts: Record<string, string> | undefined;
-    if (raw?.parameterCounts && typeof raw.parameterCounts === "object" && !Array.isArray(raw.parameterCounts)) {
-      const counts: Record<string, string> = {};
-      for (const [id, value] of Object.entries(raw.parameterCounts as Record<string, unknown>)) {
-        if (typeof value === "string" && value.trim().length > 0) counts[id] = value.trim();
-      }
-      if (Object.keys(counts).length > 0) parameterCounts = counts;
+function buildCatalogChildEnv(
+  localProvidersEnv: string | undefined,
+  envOverrides: Record<string, string> | undefined,
+): NodeJS.ProcessEnv {
+  const base = buildPiChildEnv(
+    localProvidersEnv ? { ROOM_PI_LOCAL_PROVIDERS: localProvidersEnv } : {},
+  );
+  if (!envOverrides) return base;
+  for (const [key, value] of Object.entries(envOverrides)) {
+    if (value === "") {
+      delete base[key];
+    } else {
+      base[key] = value;
     }
-    let modelInfo: Record<string, NonNullable<AvailableModel["modelInfo"]>> | undefined;
-    if (raw?.modelInfo && typeof raw.modelInfo === "object" && !Array.isArray(raw.modelInfo)) {
-      const map: Record<string, NonNullable<AvailableModel["modelInfo"]>> = {};
-      for (const [id, entry] of Object.entries(raw.modelInfo as Record<string, unknown>)) {
-        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-        const item = entry as Record<string, unknown>;
-        const info: NonNullable<AvailableModel["modelInfo"]> = {};
-        if (typeof item.creator === "string" && item.creator.trim()) info.creator = item.creator.trim();
-        if (typeof item.parameters === "string" && item.parameters.trim()) info.parameters = item.parameters.trim();
-        if (typeof item.contextWindow === "number" && Number.isInteger(item.contextWindow) && item.contextWindow > 0) {
-          info.contextWindow = item.contextWindow;
-        }
-        if (typeof item.vision === "boolean") info.vision = item.vision;
-        if (typeof item.zeroDataRetention === "boolean") info.zeroDataRetention = item.zeroDataRetention;
-        if (item.creditsPer1M && typeof item.creditsPer1M === "object" && !Array.isArray(item.creditsPer1M)) {
-          const c = item.creditsPer1M as Record<string, unknown>;
-          if (typeof c.input === "number" && Number.isFinite(c.input) && c.input >= 0 && typeof c.output === "number" && Number.isFinite(c.output) && c.output >= 0) {
-            info.creditsPer1M = {
-              input: c.input,
-              output: c.output,
-              ...(typeof c.cachedInput === "number" && Number.isFinite(c.cachedInput) && c.cachedInput >= 0
-                ? { cachedInput: c.cachedInput }
-                : {}),
-            };
-          }
-        }
-        if (Object.keys(info).length > 0) map[id] = info;
-      }
-      if (Object.keys(map).length > 0) modelInfo = map;
-    }
-    if (!parameterCounts && !modelInfo) return undefined;
-    return {
-      ...(parameterCounts ? { parameterCounts } : {}),
-      ...(modelInfo ? { modelInfo } : {}),
-    };
-  } catch {
-    return undefined;
   }
+  return base;
 }
 
-function fileStamp(path: string): string | null {
-  try {
-    const stats = statSync(path);
-    return `${stats.size}:${stats.mtimeMs}`;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ENOTDIR" ? "missing" : null;
-  }
-}
-
-async function spawnCatalog(
-  cwd: string,
-  extensionPath: string,
-  touch: () => void,
-): Promise<PiCatalog> {
-  interface CatalogChildGeneration {
-    child: PiRpcChild;
-    ready: Promise<Record<string, unknown>>;
-    modelsPath: string;
-    modelsStamp: string | null;
+class PiCatalogWorker implements PiCatalog {
+  private current: CatalogChildSlot | null = null;
+  private readonly liveChildren = new Set<PiRpcChild>();
+  private readonly stopController = new AbortController();
+  private closingPromise: Promise<void> | null = null;
+  private closed = false;
+  private primedDiscovery: {
     localProvidersEnv: string | undefined;
-    getModelScope():
-      | { scopedModelIds: string[]; defaultModelId?: string }
-      | undefined;
+    envSignature: string;
+  } | null = null;
+
+  constructor(
+    private readonly cwd: string,
+    private readonly extensionPath: string,
+    private readonly markUsed: () => void,
+  ) {}
+
+  async init(envOverrides?: Record<string, string>): Promise<void> {
+    const envSignature = serializeEnvOverrides(envOverrides);
+    const localProvidersEnv = await buildPiLocalProvidersEnv();
+    if (this.closed) throw new Error("Pi model catalog is closed");
+    await this.runWithSlot(
+      { localProvidersEnv, envOverrides, envSignature, fresh: false },
+      (slot) => slot.ready,
+      false,
+    );
+    if (!this.closed) {
+      this.primedDiscovery = { localProvidersEnv, envSignature };
+    }
   }
 
-  let generation: CatalogChildGeneration | null = null;
-  let closed = false;
-  const retire = (active: CatalogChildGeneration): void => {
-    if (generation === active) {
-      generation = null;
-    }
-    active.child.kill();
-  };
-  const spawnGeneration = (
-    localProvidersEnv: string | undefined,
-  ): CatalogChildGeneration => {
-    const env = buildPiChildEnv(
-      localProvidersEnv ? { ROOM_PI_LOCAL_PROVIDERS: localProvidersEnv } : {},
+  probe = async (): Promise<Record<string, unknown>> => {
+    const localProvidersEnv = await buildPiLocalProvidersEnv();
+    const { value } = await this.runWithSlot(
+      { localProvidersEnv, envSignature: "", fresh: false },
+      (slot) => slot.ready,
+      false,
     );
-    const modelsPath = piModelsFilePath(cwd, env);
-    const modelsStamp = fileStamp(modelsPath);
-    let modelScope:
-      | { scopedModelIds: string[]; defaultModelId?: string }
-      | undefined;
-    let settleModelScopeRequest: (() => void) | undefined;
-    const acceptModelScope = (value: Record<string, unknown>): void => {
-      const scopedModelIds = Array.isArray(value.scopedModelIds)
-        ? value.scopedModelIds.filter(
+    return value;
+  };
+
+  fetchSnapshot = async (
+    options?: CatalogFetchOptions,
+  ): Promise<PiCatalogSnapshot> => {
+    if (!this.closed) this.markUsed();
+    const envOverrides = options?.env;
+    const envSignature = serializeEnvOverrides(envOverrides);
+    const fresh = options?.fresh === true;
+
+    let localProvidersEnv: string | undefined;
+    if (
+      !fresh &&
+      this.primedDiscovery !== null &&
+      this.primedDiscovery.envSignature === envSignature &&
+      this.current !== null &&
+      !this.current.child.exited
+    ) {
+      localProvidersEnv = this.primedDiscovery.localProvidersEnv;
+      this.primedDiscovery = null;
+    } else {
+      this.primedDiscovery = null;
+      localProvidersEnv = await buildPiLocalProvidersEnv();
+    }
+
+    const { slot, value: raw } = await this.runWithSlot(
+      { localProvidersEnv, envOverrides, envSignature, fresh },
+      (active) => this.queryAvailableModels(active),
+      true,
+    );
+    return formatCatalogSnapshot(raw, slot.modelsPath, slot.getScope());
+  };
+
+  listModels = async (
+    options?: CatalogFetchOptions,
+  ): Promise<PiCatalogModelList> =>
+    (await this.fetchSnapshot(options)).available;
+
+  rawModels = async (options?: CatalogFetchOptions): Promise<PiRpcModel[]> =>
+    (await this.fetchSnapshot(options)).raw;
+
+  close = async (): Promise<void> => {
+    this.closed = true;
+    this.primedDiscovery = null;
+    this.stopController.abort();
+    if (this.closingPromise) return this.closingPromise;
+    this.current = null;
+    const children = [...this.liveChildren];
+    if (children.length === 0) return;
+    this.closingPromise = Promise.all(
+      children.map((child) => {
+        child.kill();
+        return child.waitForExit();
+      }),
+    ).then(() => undefined);
+    return this.closingPromise;
+  };
+
+  private retireSlot(slot: CatalogChildSlot): void {
+    if (this.current === slot) this.current = null;
+    slot.child.kill();
+  }
+
+  private spawnSlot(
+    localProvidersEnv: string | undefined,
+    envOverrides: Record<string, string> | undefined,
+    envSignature: string,
+  ): CatalogChildSlot {
+    const childEnv = buildCatalogChildEnv(localProvidersEnv, envOverrides);
+    const modelsPath = resolveModelsJsonPath(this.cwd, childEnv);
+    const modelsStamp = statFileStamp(modelsPath);
+
+    let scope: CatalogScope | undefined;
+    let resolveScope: (() => void) | undefined;
+
+    const recordScope = (payload: Record<string, unknown>): void => {
+      const ids = Array.isArray(payload["scopedModelIds"])
+        ? payload["scopedModelIds"].filter(
             (id): id is string => typeof id === "string",
           )
         : [];
-      modelScope = {
-        scopedModelIds,
+      scope = {
+        scopedModelIds: ids,
         defaultModelId:
-          typeof value.defaultModelId === "string"
-            ? value.defaultModelId
+          typeof payload["defaultModelId"] === "string"
+            ? payload["defaultModelId"]
             : undefined,
       };
     };
+
     const child = new PiRpcChild({
-      cwd,
-      env,
-      args: ["--mode", "rpc", "--no-session", "--extension", extensionPath],
-      onEvent: () => {},
+      cwd: this.cwd,
+      env: childEnv,
+      args: [
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--extension",
+        this.extensionPath,
+      ],
+      recordThreadId: null,
+      onEvent: () => undefined,
       onChannelMessage: (message) => {
-        if (message.kind === "model-scope") {
-          acceptModelScope(message);
+        if (message["kind"] === "model-scope") {
+          recordScope(message);
           return;
         }
         if (
-          message.kind === "reply" &&
-          message.id === "catalog-model-scope" &&
-          typeof message.result === "object" &&
-          message.result !== null
+          message["kind"] === "reply" &&
+          message["id"] === "catalog-model-scope" &&
+          typeof message["result"] === "object" &&
+          message["result"] !== null
         ) {
-          acceptModelScope(message.result as Record<string, unknown>);
-          settleModelScopeRequest?.();
-          settleModelScopeRequest = undefined;
+          recordScope(message["result"] as Record<string, unknown>);
+          resolveScope?.();
+          resolveScope = undefined;
         }
       },
       onExit: () => {
-        settleModelScopeRequest?.();
-        settleModelScopeRequest = undefined;
+        this.liveChildren.delete(child);
+        resolveScope?.();
+        resolveScope = undefined;
       },
-      recordThreadId: null,
     });
+    this.liveChildren.add(child);
+
     const ready = (async (): Promise<Record<string, unknown>> => {
-      const readinessBudgetMs = piReadinessTimeoutMs();
-      const data = await child
-        .requestOk({ type: "get_state" }, readinessBudgetMs)
+      const budgetMs = piReadinessTimeoutMs();
+      const stateData = await child
+        .requestOk({ type: "get_state" }, budgetMs)
         .catch((error: unknown) => {
           if (error instanceof PiRpcRequestTimeoutError) {
-            throw formatPiStartupTimeoutError(
-              readinessBudgetMs,
-              child.recentStderr,
-            );
+            throw formatPiStartupTimeoutError(budgetMs, child.recentStderr);
           }
           throw error;
         });
-      if (!child.exited) {
-        await new Promise<void>((resolveScope) => {
-          const timeout = setTimeout(resolveScope, 2_000);
-          timeout.unref?.();
-          settleModelScopeRequest = () => {
-            clearTimeout(timeout);
-            resolveScope();
+
+      if (!child.exited && !this.closed) {
+        await new Promise<void>((done) => {
+          const timer = setTimeout(done, MODEL_SCOPE_TIMEOUT_MS);
+          timer.unref?.();
+          resolveScope = () => {
+            clearTimeout(timer);
+            done();
           };
           child.sendChannel({
             kind: "request",
@@ -345,232 +279,209 @@ async function spawnCatalog(
           });
         });
       }
-      return typeof data === "object" && data !== null
-        ? (data as Record<string, unknown>)
+      return typeof stateData === "object" && stateData !== null
+        ? (stateData as Record<string, unknown>)
         : {};
     })();
-    const spawned: CatalogChildGeneration = {
+
+    const slot: CatalogChildSlot = {
       child,
       ready,
       modelsPath,
       modelsStamp,
       localProvidersEnv,
-      getModelScope: () => modelScope,
+      envSignature,
+      getScope: () => scope,
     };
     ready.catch((error: unknown) => {
       if (!(error instanceof PiRpcChildExitedError)) {
-        retire(spawned);
+        this.retireSlot(slot);
       }
     });
-    return spawned;
-  };
-  const activeGeneration = (
-    localProvidersEnv: string | undefined,
-  ): CatalogChildGeneration => {
-    if (closed) {
-      throw new Error("Pi model catalog is closed");
+    return slot;
+  }
+
+  private ensureActiveSlot(params: {
+    localProvidersEnv: string | undefined;
+    envOverrides: Record<string, string> | undefined;
+    envSignature: string;
+    fresh: boolean;
+  }): CatalogChildSlot {
+    if (this.closed) throw new Error("Pi model catalog is closed");
+    if (this.current !== null && !this.current.child.exited) {
+      const stamp = statFileStamp(this.current.modelsPath);
+      const stale =
+        params.fresh ||
+        (stamp !== null && stamp !== this.current.modelsStamp) ||
+        this.current.localProvidersEnv !== params.localProvidersEnv ||
+        this.current.envSignature !== params.envSignature;
+      if (stale) this.retireSlot(this.current);
     }
-    if (generation !== null && !generation.child.exited) {
-      const stamp = fileStamp(generation.modelsPath);
-      if (
-        (stamp !== null && stamp !== generation.modelsStamp) ||
-        generation.localProvidersEnv !== localProvidersEnv
-      ) {
-        retire(generation);
-      }
+    if (this.current === null || this.current.child.exited) {
+      this.current = this.spawnSlot(
+        params.localProvidersEnv,
+        params.envOverrides,
+        params.envSignature,
+      );
     }
-    if (generation === null || generation.child.exited) {
-      generation = spawnGeneration(localProvidersEnv);
-    }
-    return generation;
-  };
-  const fetchRawFrom = async (
-    active: CatalogChildGeneration,
-  ): Promise<PiRpcModel[]> => {
-    await active.ready;
-    let data: { models?: unknown[] } | undefined;
+    return this.current;
+  }
+
+  private async queryAvailableModels(
+    slot: CatalogChildSlot,
+  ): Promise<PiRpcModel[]> {
+    await slot.ready;
+    let reply: { models?: unknown[] } | undefined;
     try {
-      data = (await active.child.requestOk({
+      reply = (await slot.child.requestOk({
         type: "get_available_models",
       })) as { models?: unknown[] } | undefined;
     } catch (error) {
       if (!(error instanceof PiRpcChildExitedError)) {
-        retire(active);
+        this.retireSlot(slot);
       }
       throw error;
     }
-    if (!closed) {
-      touch();
-    }
-    const models = (data?.models ?? []).filter(
+
+    if (!this.closed) this.markUsed();
+    const models = (reply?.models ?? []).filter(
       (entry): entry is PiRpcModel =>
         typeof entry === "object" && entry !== null,
     );
-    if (models.length === 0 && generation === active) {
-      generation = null;
-      active.child.kill();
+    if (models.length === 0 && this.current === slot) {
+      this.retireSlot(slot);
     }
     return models;
-  };
-  const withGeneration = async <T>(
-    run: (active: CatalogChildGeneration) => Promise<T>,
-    retryOwnExit: boolean,
-  ): Promise<{ active: CatalogChildGeneration; value: T }> => {
-    const localProvidersEnv = await buildPiLocalProvidersEnv();
-    let active = activeGeneration(localProvidersEnv);
-    for (let attempt = 0; ; attempt += 1) {
+  }
+
+  private async runWithSlot<T>(
+    params: {
+      localProvidersEnv: string | undefined;
+      envOverrides?: Record<string, string>;
+      envSignature: string;
+      fresh: boolean;
+    },
+    execute: (slot: CatalogChildSlot) => Promise<T>,
+    allowSingleSelfExitRetry: boolean,
+  ): Promise<{ slot: CatalogChildSlot; value: T }> {
+    let slot = this.ensureActiveSlot({
+      localProvidersEnv: params.localProvidersEnv,
+      envOverrides: params.envOverrides,
+      envSignature: params.envSignature,
+      fresh: params.fresh,
+    });
+    let generationRetries = 0;
+    let lockRetries = 0;
+
+    for (;;) {
       try {
-        return { active, value: await run(active) };
+        return { slot, value: await execute(slot) };
       } catch (error) {
+        if (this.closed) throw new Error("Pi model catalog is closed");
+        const isExit = error instanceof PiRpcChildExitedError;
+        if (!isExit) throw error;
+
         if (
-          !(error instanceof PiRpcChildExitedError) ||
-          attempt === 3 ||
-          (generation === active && !(retryOwnExit && attempt === 0))
+          isPiLockContention(error.message) &&
+          lockRetries < TRANSIENT_RETRY_LIMIT
+        ) {
+          lockRetries += 1;
+          this.retireSlot(slot);
+          await sleepJitteredRetry(this.stopController.signal);
+          slot = this.ensureActiveSlot({
+            localProvidersEnv: params.localProvidersEnv,
+            envOverrides: params.envOverrides,
+            envSignature: params.envSignature,
+            fresh: false,
+          });
+          continue;
+        }
+
+        const canRetryOwn = allowSingleSelfExitRetry && generationRetries === 0;
+        if (
+          generationRetries >= MAX_GENERATION_RETRIES ||
+          (this.current === slot && !canRetryOwn)
         ) {
           throw error;
         }
-        active = activeGeneration(localProvidersEnv);
+        generationRetries += 1;
+        slot = this.ensureActiveSlot({
+          localProvidersEnv: params.localProvidersEnv,
+          envOverrides: params.envOverrides,
+          envSignature: params.envSignature,
+          fresh: false,
+        });
       }
     }
-  };
-  const fetchGeneration = async (): Promise<{
-    active: CatalogChildGeneration;
-    raw: PiRpcModel[];
-  }> => {
-    if (!closed) {
-      touch();
-    }
-    const { active, value } = await withGeneration(fetchRawFrom, true);
-    return { active, raw: value };
-  };
-  const fetchRaw = async (): Promise<PiRpcModel[]> =>
-    (await fetchGeneration()).raw;
-  const probe = async (): Promise<Record<string, unknown>> =>
-    (await withGeneration((active) => active.ready, false)).value;
-  await probe();
-  return {
-    async listModels() {
-      const { active, raw } = await fetchGeneration();
-      const meta = readModelMeta(active.modelsPath);
-      const models: PiCatalogModel[] = [];
-      for (const model of raw) {
-        const catalogModel = toCatalogModel(model, meta);
-        if (catalogModel) {
-          models.push(catalogModel);
-        } else {
-          process.stderr.write(
-            `pi bridge: skipped an incomplete model from provider "${String(model.provider)}"\n`,
-          );
-        }
-      }
-      const modelScope = active.getModelScope();
-      return buildPiAvailableModels({
-        models,
-        scopedModelIds: modelScope?.scopedModelIds,
-        preferredDefaultId: modelScope?.defaultModelId,
-      });
-    },
-    rawModels: fetchRaw,
-    probe,
-    async close() {
-      closed = true;
-      const activeChild = generation?.child;
-      if (activeChild === undefined) return;
-      activeChild.kill();
-      await activeChild.waitForExit();
-    },
-  };
+  }
 }
 
-function catalogIdleMs(): number {
+interface PoolEntry {
+  readonly worker: PiCatalogWorker;
+  readonly promise: Promise<PiCatalog>;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const catalogPool = new Map<string, PoolEntry>();
+
+function readIdleTimeoutMs(): number {
   const configured = Number(process.env.ROOM_PI_CATALOG_IDLE_MS);
   return Number.isFinite(configured) && configured > 0
     ? configured
-    : 5 * 60_000;
+    : DEFAULT_CATALOG_IDLE_MS;
 }
-const catalogIdleTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-function touchCatalog(key: string): void {
-  const existing = catalogIdleTimers.get(key);
-  if (existing) {
-    clearTimeout(existing);
-  }
-  const timer = setTimeout(() => {
-    catalogIdleTimers.delete(key);
-    const catalog = catalogsByCwd.get(key);
-    catalogsByCwd.delete(key);
-    void catalog?.then((entry) => entry.close()).catch(() => undefined);
-  }, catalogIdleMs());
-  timer.unref?.();
-  catalogIdleTimers.set(key, timer);
+function scheduleIdleEviction(key: string): void {
+  const entry = catalogPool.get(key);
+  if (!entry) return;
+  if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
+  entry.idleTimer = setTimeout(() => {
+    if (catalogPool.get(key) !== entry) return;
+    catalogPool.delete(key);
+    void entry.worker.close().catch(() => undefined);
+  }, readIdleTimeoutMs());
+  entry.idleTimer.unref?.();
 }
 
 export function peekPiCatalog(cwd: string): Promise<PiCatalog> | null {
-  return catalogsByCwd.get(resolve(cwd)) ?? null;
+  return catalogPool.get(resolve(cwd))?.promise ?? null;
 }
 
 export function getPiCatalog(
   cwd: string,
   extensionPath: string,
+  envOverrides?: Record<string, string>,
 ): Promise<PiCatalog> {
   const key = resolve(cwd);
-  const existing = catalogsByCwd.get(key);
-  if (existing) {
-    return existing;
-  }
-  const created = spawnCatalog(key, extensionPath, () =>
-    touchCatalog(key),
-  ).catch((error: unknown) => {
-    catalogsByCwd.delete(key);
-    throw error;
-  });
-  catalogsByCwd.set(key, created);
-  return created;
+  const existing = catalogPool.get(key);
+  if (existing) return existing.promise;
+
+  const worker = new PiCatalogWorker(key, extensionPath, () =>
+    scheduleIdleEviction(key),
+  );
+  const promise = worker
+    .init(envOverrides)
+    .then((): PiCatalog => worker)
+    .catch((error: unknown) => {
+      const current = catalogPool.get(key);
+      if (current?.promise === promise) {
+        if (current.idleTimer !== null) clearTimeout(current.idleTimer);
+        catalogPool.delete(key);
+      }
+      throw error;
+    });
+
+  catalogPool.set(key, { worker, promise, idleTimer: null });
+  return promise;
 }
 
 export async function closeAllPiCatalogs(): Promise<void> {
-  for (const [, timer] of catalogIdleTimers) {
-    clearTimeout(timer);
+  const entries = [...catalogPool.values()];
+  catalogPool.clear();
+  for (const entry of entries) {
+    if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
   }
-  catalogIdleTimers.clear();
-  const catalogs = [...catalogsByCwd.values()];
-  catalogsByCwd.clear();
   await Promise.all(
-    catalogs.map((catalog) =>
-      catalog.then((entry) => entry.close()).catch(() => undefined),
-    ),
+    entries.map((entry) => entry.worker.close().catch(() => undefined)),
   );
-}
-
-export function createLiveContextWindowResolver(): {
-  resolve: PiModelContextWindowResolver;
-  learn(models: readonly PiRpcModel[]): void;
-} {
-  const known = new Map<string, PiRpcModel>();
-  let resolver = createPiModelContextWindowResolverFrom([]);
-  return {
-    resolve: (lastAssistant) => resolver(lastAssistant),
-    learn(models) {
-      let changed = false;
-      for (const model of models) {
-        if (typeof model.contextWindow !== "number") {
-          continue;
-        }
-        const key = `${model.provider}\0${model.id}`;
-        if (!known.has(key)) {
-          known.set(key, model);
-          changed = true;
-        }
-      }
-      if (changed) {
-        resolver = createPiModelContextWindowResolverFrom(
-          [...known.values()].map((model) => ({
-            id: model.id,
-            provider: model.provider,
-            contextWindow: model.contextWindow,
-          })),
-        );
-      }
-    },
-  };
 }

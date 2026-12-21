@@ -246,6 +246,7 @@ interface ThreadDetailPromptAreaProps {
   onPullRequestDraft?: () => void;
   onPullRequestMerge?: (method: PullRequestMergeMethod) => void;
   onPullRequestReady?: () => void;
+  onDismissPullRequest?: () => void;
   pullRequestMergeMethod: PullRequestMergeMethod;
   isEnvironmentActionPending: boolean;
   pendingInteractions: readonly PendingInteraction[];
@@ -455,6 +456,7 @@ export function ThreadDetailPromptArea({
   onPullRequestDraft,
   onPullRequestMerge,
   onPullRequestReady,
+  onDismissPullRequest,
   pullRequestMergeMethod,
   isEnvironmentActionPending,
   pendingInteractions,
@@ -1482,6 +1484,7 @@ export function ThreadDetailPromptArea({
       }
       return {
         pullRequest,
+        ...(onDismissPullRequest ? { onDismiss: onDismissPullRequest } : {}),
         actions: {
           isPending: isEnvironmentActionPending,
           onFix: handlePullRequestFix,
@@ -1498,6 +1501,7 @@ export function ThreadDetailPromptArea({
     }, [
       handlePullRequestFix,
       isEnvironmentActionPending,
+      onDismissPullRequest,
       onPullRequestDraft,
       onPullRequestMerge,
       onPullRequestReady,
@@ -2833,6 +2837,10 @@ export function ThreadDetailPromptArea({
     );
   }, [modelOptions, moreModelOptions, cloudOpenCodeModelsRef]);
 
+  const cloudEnvId = cloudState.data?.cloudEnvironmentId;
+  const mcpNotice = isCloud && claudeThread && !shouldHideComposer && cloudEnvId !== undefined
+    ? <CloudMcpSignInNotice key={cloudEnvId} envId={cloudEnvId} />
+    : null;
   const bottomContent = (
     <FollowUpPromptBox
       id={THREAD_DETAIL_COMPOSER_TEXTAREA_ID}
@@ -2841,7 +2849,7 @@ export function ThreadDetailPromptArea({
       threadProviderId={isCloud || (modelCatalogIsVerified && selectedProviderId === thread.providerId) ? thread.providerId : undefined}
       cloudShortcutModels={isCloud ? (shortcutHarness?.idle_set_model ? shortcutHarness.models?.map(({ model }) => model) ?? [] : []) : undefined}
       attachments={bottomAttachmentsConfig}
-      stack={<>{!isCloud && !teleporting && <TeleportCheckCard error={teleport.error} models={[...modelOptions, ...moreModelOptions]} reasoning={reasoningLevel} usedTokens={contextWindowUsage?.usedTokens ?? null} levelsFor={(model) => cloudReasoningLevels(cloudConnection.data, thread.providerId, model)} onTeleport={(choice) => teleport.mutate(choice)} onDismiss={teleport.reset} />}{slotCards}{thread.teleport && !movingToLocal && <TeleportNotice thread={thread} pendingDelivery={cloudState.data?.pendingDelivery} paused={cloudState.data?.paused} sending={sendMessage.isPending} />}{movingToLocal && <TeleportLocalNotice step={thread.teleportLocalStep} />}{thread.projectCopy && <ProjectCopyNotice thread={thread} />}{cloudNotice}{isCloud && claudeThread && !shouldHideComposer && <CloudMcpSignInNotice />}{!isCloud && !shouldHideComposer && sessionMissing && <MissingSessionNotice threadId={thread.id} />}{!shouldHideComposer && <FailedMessageNotice storageKey={promptDraft.storageKey} />}{pendingInteractionNode && !pendingInteractionInChat ? pendingInteractionStack : promptStack}</>}
+      stack={<>{!isCloud && !teleporting && <TeleportCheckCard error={teleport.error} models={[...modelOptions, ...moreModelOptions]} reasoning={reasoningLevel} usedTokens={contextWindowUsage?.usedTokens ?? null} levelsFor={(model) => cloudReasoningLevels(cloudConnection.data, thread.providerId, model)} onTeleport={(choice) => teleport.mutate(choice)} onDismiss={teleport.reset} />}{slotCards}{thread.teleport && !movingToLocal && <TeleportNotice thread={thread} pendingDelivery={cloudState.data?.pendingDelivery} paused={cloudState.data?.paused} sending={sendMessage.isPending} />}{movingToLocal && <TeleportLocalNotice step={thread.teleportLocalStep} />}{thread.projectCopy && <ProjectCopyNotice thread={thread} />}{cloudNotice}{mcpNotice}{!isCloud && !shouldHideComposer && sessionMissing && <MissingSessionNotice threadId={thread.id} />}{!shouldHideComposer && <FailedMessageNotice storageKey={promptDraft.storageKey} />}{pendingInteractionNode && !pendingInteractionInChat ? pendingInteractionStack : promptStack}</>}
       pendingInteraction={pendingInteractionInChat ? undefined : pendingInteractionNode}
       activePromptMode={activePromptMode}
       composer={shouldHideComposer || transferredChild ? null : bottomComposerConfig}

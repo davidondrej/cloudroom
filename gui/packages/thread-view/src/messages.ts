@@ -994,7 +994,9 @@ export function parseOperationEvent(
         : event.operation === THREAD_CONTEXT_CLEAR_OPERATION &&
             event.status === "completed"
           ? "Context cleared"
-          : `${capitalize(event.operation.replace(/_/g, " "))} ${event.status}`;
+          : event.operation === "computer_switched"
+            ? event.message
+            : `${capitalize(event.operation.replace(/_/g, " "))} ${event.status}`;
 
       const branch =
         typeof event.metadata?.branch === "string"

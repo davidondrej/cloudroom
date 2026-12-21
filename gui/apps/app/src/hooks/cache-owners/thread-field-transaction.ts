@@ -1,12 +1,11 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { ThreadListEntry, ThreadWithRuntime } from "@cloudroom/domain";
-import type { SidebarBootstrapResponse } from "@cloudroom/server-contract";
 import {
   sidebarNavigationQueryKey,
   threadQueryKey,
   threadsQueryKey,
 } from "../queries/query-keys";
-import { mapSidebarNavigationThreads } from "./query-cache";
+import { applyToCachedSidebarNavigationThreads } from "./query-cache";
 import {
   getCachedThreadLists,
   mapThreadListPages,
@@ -19,6 +18,7 @@ import {
   restoreListFieldDeltas,
   restoreSidebarFieldDelta,
   type DetailFieldDelta,
+  type FieldDelta,
   type RemovedListRowAnchor,
   type RemovedSidebarRowAnchor,
   type SidebarFieldDelta,
@@ -95,65 +95,49 @@ export async function runFencedThreadFieldTransaction(args: {
     }
   }
 
+  const applyListPatch = (
+    rows: ThreadListEntry[],
+    onDelta: (deltas: FieldDelta[]) => void,
+  ): ThreadListEntry[] => {
+    let changed = false;
+    const nextRows = rows.map((row) => {
+      if (row.id !== threadId) return row;
+      const patch = buildListPatch(row);
+      const deltas = buildFieldDeltas(row, patch);
+      if (deltas.length === 0) return row;
+      onDelta(deltas);
+      changed = true;
+      return { ...row, ...patch };
+    });
+    return changed ? nextRows : rows;
+  };
+
   const listDeltas: ThreadListFieldDelta[] = [];
   for (const { data, queryKey } of getCachedThreadLists(queryClient, {
     queryKey: threadsQueryKey(),
   })) {
     let capturedForQuery = false;
-    const updated = mapThreadListPages(data, (rows) => {
-      let changed = false;
-      const nextRows = rows.map((row) => {
-        if (row.id !== threadId) {
-          return row;
-        }
-        const patch = buildListPatch(row);
-        const deltas = buildFieldDeltas(row, patch);
-        if (deltas.length === 0) {
-          return row;
-        }
+    const updated = mapThreadListPages(data, (rows) =>
+      applyListPatch(rows, (deltas) => {
         if (!capturedForQuery) {
           capturedForQuery = true;
           listDeltas.push({ deltas, queryKey, threadId });
         }
-        changed = true;
-        return { ...row, ...patch };
-      });
-      return changed ? nextRows : rows;
-    });
+      }),
+    );
     if (updated !== data) {
       queryClient.setQueryData(queryKey, updated);
     }
   }
 
   let sidebarDelta: SidebarFieldDelta | null = null;
-  const sidebarKey = sidebarNavigationQueryKey();
-  const existingNav =
-    queryClient.getQueryData<SidebarBootstrapResponse>(sidebarKey);
-  if (existingNav) {
-    const updatedNav = mapSidebarNavigationThreads(existingNav, (rows) => {
-      let changed = false;
-      const nextRows = rows.map((row) => {
-        if (row.id !== threadId) {
-          return row;
-        }
-        const patch = buildListPatch(row);
-        const deltas = buildFieldDeltas(row, patch);
-        if (deltas.length === 0) {
-          return row;
-        }
+  applyToCachedSidebarNavigationThreads({
+    mapper: (rows) =>
+      applyListPatch(rows, (deltas) => {
         sidebarDelta ??= { deltas, threadId };
-        changed = true;
-        return { ...row, ...patch };
-      });
-      return changed ? nextRows : rows;
-    });
-    if (updatedNav !== existingNav) {
-      queryClient.setQueryData<SidebarBootstrapResponse>(
-        sidebarKey,
-        updatedNav,
-      );
-    }
-  }
+      }),
+    queryClient,
+  });
 
   return {
     detailDelta,

@@ -8,11 +8,10 @@ import type {
 } from "@cloudroom/domain";
 import { threadQueryKey, threadsQueryKey } from "../queries/query-keys";
 import {
-  applyToCachedSidebarNavigationThreads,
+  applyToCachedThreadListsAndSidebarNavigation,
   getCachedSidebarNavigationThreads,
 } from "./query-cache";
 import {
-  applyToCachedThreadLists,
   getCachedThreadLists,
   iterateThreadListCacheEntries,
 } from "./thread-list-cache-data";
@@ -48,11 +47,6 @@ export const archiveConfirmationIdsAtom = atom((get) => {
   }
   return ids;
 });
-
-export interface CachedThreadSnapshot {
-  id: string;
-  thread: ThreadWithRuntime | undefined;
-}
 
 /** Prefers the fresher row; breaks timestamp ties toward running state so warnings are never dropped. */
 export function newestThread<
@@ -133,19 +127,6 @@ export function getCachedArchiveTree(
   return { descendants, root: latestById.get(rootThreadId) };
 }
 
-export function getCachedThreadSnapshots({
-  queryClient,
-  threadIds,
-}: {
-  queryClient: QueryClient;
-  threadIds: readonly string[];
-}): CachedThreadSnapshot[] {
-  return threadIds.map((id) => ({
-    id,
-    thread: queryClient.getQueryData<ThreadWithRuntime>(threadQueryKey(id)),
-  }));
-}
-
 export function removeLiveThreadsFromCachedLists({
   matchesThread,
   queryClient,
@@ -159,11 +140,7 @@ export function removeLiveThreadsFromCachedLists({
     );
     return next.length === rows.length ? rows : next;
   };
-  applyToCachedThreadLists(queryClient, {
-    mapper: prune,
-    queryKey: threadsQueryKey(),
-  });
-  applyToCachedSidebarNavigationThreads({ mapper: prune, queryClient });
+  applyToCachedThreadListsAndSidebarNavigation(queryClient, prune);
 }
 
 export function applyArchivedThreadIds({

@@ -10,7 +10,6 @@ import {
   cloudHarness,
   cloudCanRunHarness,
   cloudCatalogKnown,
-  useUncensoredOutOfCredits,
   cloudHarnessNames,
   cloudReasoningLevels,
   cloudOpenCodeCatalog,
@@ -2181,13 +2180,11 @@ export function NewThreadComposer({
   const codexOffered = providerOptions.some((option) => option.value === "codex");
   const cloudroomOffered = providerOptions.some((option) => option.value === "cloudroom-agent");
   const claudeOffered = providerOptions.some((option) => option.value === "claude-code");
-  // Not in plugins' own forms, nor where Uncensored can't run or has no Cloud Credits left to run on.
-  const uncensoredOutOfCredits = useUncensoredOutOfCredits();
+  // Not in plugins' own forms, nor where Uncensored can't run.
   const offerDeepSeek =
     selectionScope === "new-thread" &&
     providerOptions.some((option) => option.value === UNCENSORED_AGENT_ID) &&
-    (!cloudKnown || cloudHarness(cloudConnection.data, UNCENSORED_AGENT_ID) !== undefined) &&
-    !uncensoredOutOfCredits;
+    (!cloudKnown || cloudHarness(cloudConnection.data, UNCENSORED_AGENT_ID) !== undefined);
   const switchToCodex = useCallback(() => {
     if (executionTarget === "cloud") {
       reportCloudChoice("switched_agent", "claude_not_connected");

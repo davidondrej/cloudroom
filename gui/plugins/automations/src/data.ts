@@ -2416,3 +2416,25 @@ export function setReviewed(
     }
   })();
 }
+
+/** Returns the automation ID for a fresh-thread Local run, or null if not spawned by a Local loop. */
+export function getAutomationIdForRunThread(db: Db, threadId: string): string | null {
+  const row = stmt(
+    db,
+    `SELECT automation_id AS automationId FROM automation_thread_marks WHERE thread_id = ?`,
+  ).get(threadId) as { automationId: string } | undefined;
+  return row?.automationId ?? null;
+}
+
+/** Thread IDs spawned by other runs of `automationId`, excluding `keepThreadId`. */
+export function listOtherAutomationRunThreadIds(
+  db: Db,
+  automationId: string,
+  keepThreadId: string,
+): Set<string> {
+  const rows = stmt(
+    db,
+    `SELECT thread_id AS threadId FROM automation_thread_marks WHERE automation_id = ? AND thread_id != ?`,
+  ).all(automationId, keepThreadId) as { threadId: string }[];
+  return new Set(rows.map((row) => row.threadId));
+}

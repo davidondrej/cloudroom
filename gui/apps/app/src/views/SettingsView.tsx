@@ -1115,8 +1115,8 @@ export function PrivacySettingsSection({
               <p>
                 <strong className="font-medium text-foreground">Diagnostics.</strong>{" "}
                 Reports include setup details, response times, UI freezes,
-                memory and CPU use, and error and crash logs with sensitive
-                details removed.
+                unexpected scroll jumps, memory and CPU use, and error and crash
+                logs with sensitive details removed.
                 When you sign in, Cloudroom links reports to your account.
               </p>
               <p>

@@ -88,6 +88,12 @@ describe("Cloud thread items on the phone", () => {
     ]);
   });
 
+  it("shows an agent's computer switch as the desktop does", () => {
+    const feed = new CloudThreadEvents("thr_test");
+    feed.add([{ kind: "computer_switched", data: { text: "Switched to Windows PC" }, sequence: 1, timestamp_ms: 1 }]);
+    expect(feed.events.map(({ event }) => event)).toMatchObject([{ type: "system/operation", operation: "computer_switched", message: "Switched to Windows PC" }]);
+  });
+
   it("builds newest-first prompt history from cloud events and queued prompts", () => {
     const feed = new CloudThreadEvents("thr_test");
     const records: Input[] = [

@@ -1,5 +1,4 @@
 import {
-  COMPUTER,
   formatToolCallCommand,
   isBackgroundAgentTaskType,
   isBackgroundCommandTaskType,
@@ -479,7 +478,7 @@ function mapExecutionTitle(
       seg(cuAction.target, { em: true, truncate: true }),
     ];
     if (cuAction.onMac) {
-      segments.push(seg(`on your ${COMPUTER}`, { accent: "muted" }));
+      segments.push(seg(`on your computer`, { accent: "muted" }));
     }
     return makeTitle(
       segments,
@@ -492,10 +491,10 @@ function mapExecutionTitle(
     const label =
       status === "pending"
         ? onMac
-          ? `Running on your ${COMPUTER}:`
+          ? `Running on your computer:`
           : "Running"
         : onMac
-          ? `Ran on your ${COMPUTER}:`
+          ? `Ran on your computer:`
           : "Ran";
     return makeTitle(
       [
@@ -509,16 +508,16 @@ function mapExecutionTitle(
   const label =
     status === "pending"
       ? onMac
-        ? `Running on your ${COMPUTER}:`
+        ? `Running on your computer:`
         : isCommand
           ? "Running"
           : "Running tool:"
       : isCommand
         ? onMac
-          ? `Ran on your ${COMPUTER}:`
+          ? `Ran on your computer:`
           : "Ran"
         : onMac
-          ? `Ran on your ${COMPUTER}:`
+          ? `Ran on your computer:`
           : "Ran tool";
 
   return makeTitle(

@@ -147,6 +147,9 @@ pub struct Device {
     /// The helper keeps an idle standby stream when unpaired, and answers `ping` / `pair` events.
     #[serde(default)]
     standby: bool,
+    /// The helper tells the website when this computer is back (`tell_back`), so a thread may wait for it.
+    #[serde(default)]
+    back: bool,
 }
 /// What the user's Mac app sees of Mac access (#109). The app reaches this sandbox even when the Mac's helper can't,
 /// so agents learn why the Mac is unavailable. `problem` is the short reason Settings shows, never technical detail.
@@ -180,7 +183,8 @@ struct StreamConn {
     fetch: bool,
     /// True when the helper understands `ping` / `pair` SSE events (`standby=true`).
     ping: bool,
-    /// Only the paired stream may run `job` events; standby streams receive `ping` and `pair` only.
+    back: bool,
+    /// Whether this computer holds the pairing. A standby stream gets a chosen computer's `job` events too.
     paired: bool,
     events: Events,
     /// A job or probe went unanswered: the Mac likely slept while a proxy kept its stream open.
@@ -390,13 +394,14 @@ impl Mac {
         tag(a).is_some() && tag(a) == tag(b)
     }
 
-    /// The single paired helper's active job stream, if any.
-    fn paired_stream(&self) -> Option<(u64, String, Option<String>, bool, Events)> {
-        self.devices.lock().unwrap().iter().find_map(|(device, d)| {
-            d.stream.as_ref().filter(|s| s.paired).map(|s| {
+    /// `device`'s job stream, paired or standby, or the paired one for None. Helpers run jobs from either.
+    fn line(&self, device: Option<&str>) -> Option<(u64, String, Option<String>, bool, Events)> {
+        self.devices.lock().unwrap().iter().find_map(|(id, d)| {
+            let this = |s: &&StreamConn| device.map_or(s.paired, |want| want == id);
+            d.stream.as_ref().filter(this).map(|s| {
                 (
                     s.generation,
-                    device.clone(),
+                    id.clone(),
                     s.boot.clone(),
                     s.fetch,
                     s.events.clone(),
@@ -483,24 +488,25 @@ impl Mac {
                     .is_some_and(|s| s.generation == generation);
                 if !sent || !same || Instant::now() >= deadline {
                     drop(devices);
-                    // Fence by generation: only mark stale or drop if this exact connection is still active.
-                    if let Some(d) = self.devices.lock().unwrap().get_mut(device)
-                        && d.stream
-                            .as_ref()
-                            .is_some_and(|s| s.generation == generation)
-                    {
-                        if d.stream.as_ref().is_some_and(|s| s.paired) {
-                            d.stream.as_mut().unwrap().stale = true;
-                        } else {
-                            d.stream = None;
-                        }
-                    }
+                    self.unanswered(device, generation);
                     return false;
                 }
             }
             tokio::select! {
                 _ = changed.changed() => {},
                 _ = tokio::time::sleep_until(deadline.into()) => {},
+            }
+        }
+    }
+    /// This exact stream left a job or probe unanswered: a paired one goes stale, a standby one is dropped.
+    fn unanswered(&self, device: &str, generation: u64) {
+        if let Some(d) = self.devices.lock().unwrap().get_mut(device)
+            && let Some(s) = d.stream.as_mut().filter(|s| s.generation == generation)
+        {
+            if s.paired {
+                s.stale = true;
+            } else {
+                d.stream = None;
             }
         }
     }
@@ -624,7 +630,7 @@ impl Mac {
         self.devices.lock().unwrap().values().any(|d| {
             d.stream
                 .as_ref()
-                .is_some_and(|s| s.paired && s.generation == generation)
+                .is_some_and(|s| s.generation == generation)
         })
     }
     /// The app runs on Windows, so no helper will ever connect: refuse at once instead of waiting (#1334).
@@ -885,6 +891,7 @@ async fn stream(
         boot: input.boot.clone(),
         fetch: input.fetch,
         ping: input.standby,
+        back: input.back,
         paired,
         events: events.clone(),
         stale: false,
@@ -903,9 +910,7 @@ async fn stream(
             d.stream = Some(conn(true));
         }
     });
-    if attached {
-        m.mac.end_lost(&device, input.boot.as_deref());
-    } else {
+    if !attached {
         // A sandbox keeps its one Mac for good, so a device that left or has Mac access off would lock this Mac out
         // for hours (#608). Free its pairing; the helper pairs again right after this 403.
         let mut moved_from = None;
@@ -931,6 +936,8 @@ async fn stream(
             d.stream = Some(conn(false));
         }
     }
+    // A restarted helper, paired or not, can't report what its old process ran.
+    m.mac.end_lost(&device, input.boot.as_deref());
     m.mac.touch();
     let mac = m.clone();
     tokio::spawn(async move {
@@ -1113,10 +1120,14 @@ pub(super) async fn kept_off_or(
         None => otherwise(),
     }
 }
-/// Why no computer answers, as the agent reads it.
+/// Why no computer answers, as the agent reads it. A chosen computer away gets its own reason, never the paired one's.
 fn unreachable(m: &Manager) -> (&'static str, Failure) {
-    let own = m.previews.awaitable();
-    let own = own.as_ref().map(|(device, _)| device.as_str());
+    let (paired, chosen) = (m.previews.paired_device(), pick::chosen(m));
+    if let Some(device) = chosen.as_ref().filter(|d| paired.as_ref() != Some(*d)) {
+        return ("chosen_away", pick::unavailable(m, device));
+    }
+    let own = chosen.or_else(|| Some(m.previews.awaitable()?.0));
+    let own = own.as_deref();
     let (reason, message) = m.mac.why_unavailable(own);
     (reason, Failure(away::code(reason), naming(m, message)))
 }
@@ -1128,30 +1139,32 @@ fn refused(m: &Manager, started: Instant) -> Failure {
     record_refusal(m, if kept { "holder_silent" } else { reason }, started);
     refusal
 }
-/// The computer name of the Mac this sandbox is paired with, if its helper sent one.
-fn paired_name(m: &Manager) -> Option<String> {
-    m.previews.paired_device().and_then(|d| m.mac.name_of(&d))
+/// The computer that runs this sandbox's commands: the chosen one, else the paired one.
+fn current(m: &Manager) -> Option<String> {
+    pick::chosen(m).or_else(|| m.previews.paired_device())
 }
 /// Names the Mac that runs this sandbox's commands, so agents and users see when the pairing moves (#608).
 fn naming(m: &Manager, message: String) -> String {
-    match paired_name(m) {
+    match current(m).and_then(|d| pick::name(m, &d)) {
         Some(name) => format!("{message} This sandbox uses the Mac \"{name}\"."),
         None => message,
     }
 }
 type Events = mpsc::Sender<std::result::Result<Event, Infallible>>;
-/// The connected helper: generation, device, boot, fetch, and its job stream. A new thread or a dropped helper gets
-/// up to 75 s for it to connect, a computer the user just picked `at_least` that; otherwise None at once.
+/// The connected helper of the chosen computer, else the paired one: generation, device, boot, fetch, and its job
+/// stream. A new thread or a dropped helper gets up to 75 s for it to connect, a computer the user just picked
+/// `at_least` that; otherwise None at once.
 async fn attach(
-    mac: &Mac,
+    m: &Manager,
     at_least: Duration,
 ) -> Option<(u64, String, Option<String>, bool, Events)> {
+    let mac = &m.mac;
     let mut changed = mac.changed.subscribe();
     let fresh = mac.since.lock().unwrap().elapsed() < FRESH;
     let wait = Instant::now() + at_least.max(if fresh { ATTACH } else { Duration::ZERO });
     loop {
-        if let Some(paired) = mac.paired_stream() {
-            return Some(paired);
+        if let Some(line) = mac.line(pick::chosen(m).as_deref()) {
+            return Some(line);
         }
         if Instant::now() >= wait || mac.unsupported() {
             return None;
@@ -1187,7 +1200,7 @@ async fn dispatch_job(
 ) -> Result<(Value, Option<String>)> {
     let mac = &m.mac;
     let mut changed = mac.changed.subscribe();
-    let Some((generation, device, boot, fetch, events)) = attach(mac, picked).await else {
+    let Some((generation, device, boot, fetch, events)) = attach(m, picked).await else {
         return Err(kept_off_or(m, started, || refused(m, started)).await);
     };
     let id = mac.job_id();
@@ -1253,15 +1266,8 @@ async fn dispatch_job(
                 return Ok((result, Some(job.device.clone())));
             }
             if !job.acked && (!connected || Instant::now() >= deadline) {
-                let device = job.device.clone();
+                mac.unanswered(&job.device, generation);
                 jobs.remove(&id);
-                if let Some(s) = (mac.devices.lock().unwrap())
-                    .get_mut(&device)
-                    .and_then(|d| d.stream.as_mut())
-                    .filter(|s| s.paired && s.generation == generation)
-                {
-                    s.stale = true;
-                }
                 Some(connected)
             } else if !connected {
                 // In-flight work keeps running on the Mac; its helper reports the result after reconnecting.
@@ -1398,11 +1404,11 @@ async fn local_status(
         let away = match pick::kept(&m, peer).await {
             Err(away) => away,
             Ok(wait) => {
-                let connected = match attach(mac, wait).await {
+                let connected = match attach(&m, wait).await {
                     Some((_, device, ..)) => mac.probe(&device, ACK).await,
                     None => false,
                 };
-                *name.lock().unwrap() = paired_name(&m);
+                *name.lock().unwrap() = current(&m).and_then(|d| pick::name(&m, &d));
                 if connected {
                     return Ok(());
                 }
@@ -1418,15 +1424,14 @@ async fn local_status(
         Err(Failure(_, reason)) => json!({"connected":false,"reason":reason,"mac":name}),
     };
     // Windows runs commands in Git Bash with all four access levels.
-    if let Some(os) = paired_os(&m) {
+    let current = current(&m);
+    if let Some(os) = current.as_ref().and_then(|d| mac.os_of(d)) {
         status["os"] = json!(os);
     }
+    if let Some(computers) = pick::others(&m, current.as_deref()) {
+        status["computers"] = json!(computers);
+    }
     Ok(Json(status))
-}
-
-/// Which system the paired computer's helper said it runs. None while unknown, or for a computer no longer paired.
-fn paired_os(m: &Manager) -> Option<String> {
-    m.previews.paired_device().and_then(|d| m.mac.os_of(&d))
 }
 
 /// Every route on the agent socket. Two modules using the same method and path panic here, which a test catches.
@@ -1435,6 +1440,8 @@ fn agent_router() -> Router<Arc<Manager>> {
         .route("/jobs", post(local_run))
         .route("/jobs/{id}", get(local_result).delete(local_forget))
         .route("/status", get(local_status))
+        .route("/switch", post(pick::switch))
+        .route("/card", get(pick::card))
         .merge(crate::secrets::agent_routes())
         .merge(crate::session::thread::agent_routes())
         .merge(crate::session::report::agent_routes())
@@ -1723,6 +1730,23 @@ fn unreadable(head: &[u8], body: &[u8]) -> io::Error {
     )
 }
 
+/// Sends a command to `/jobs`. While a card in the chat waits on the user for it, says so once on stderr (#4739). A
+/// card opens within its first 3 minutes or never, so a long command stops asking then.
+pub(crate) async fn send_job(socket: &str, body: Value) -> io::Result<Value> {
+    let mut answer = std::pin::pin!(request(socket, "POST", "/jobs", Some(body)));
+    for _ in 0..36 {
+        if let Ok(value) = tokio::time::timeout(Duration::from_secs(5), &mut answer).await {
+            return value;
+        }
+        let card = request_within(socket, "GET", "/card", None, Some(QUICK)).await;
+        if let Some(line) = card.ok().as_ref().and_then(|c| c["line"].as_str()) {
+            eprintln!("{line}");
+            break;
+        }
+    }
+    answer.await
+}
+
 /// Returns the finished command's stdout, or an error with its output.
 fn finished(value: Value) -> io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
     if value["state"] != "done" {
@@ -1757,6 +1781,7 @@ room-cli mac pull MAC_PATH [VM_PATH]
 room-cli mac push VM_PATH [MAC_PATH]
 room-cli mac result JOB
 room-cli mac status
+room-cli mac switch NAME    the computer the user named runs this thread's commands
 room-cli mac computer-use status | setup --browser | tools [TOOL] | call TOOL ['JSON'] [--purpose WHY]
 Runs on the user's paired Mac as the user, in their home folder by default.
 Flags go before COMMAND: room-cli mac run --cwd DIR 'COMMAND'. Later words,
@@ -1794,8 +1819,7 @@ else under that new name, which must not exist yet.";
             }
             let body =
                 json!({"command":words.join(" "),"stdin":hex(&input),"cwd":cwd,"write":write});
-            let value = request(&socket, "POST", "/jobs", Some(body)).await?;
-            print_result(value).await
+            print_result(send_job(&socket, body).await?).await
         }
         // Before `--help`, which goes to the Mac's own `computer-use`.
         ("computer-use", rest) => computer_use(&socket, rest).await,
@@ -1816,6 +1840,11 @@ else under that new name, which must not exist yet.";
         }
         ("status", []) => {
             println!("{}", request(&socket, "GET", "/status", None).await?);
+            Ok(0)
+        }
+        ("switch", words) if !words.is_empty() => {
+            let body = json!({"to": words.join(" ")});
+            println!("{}", request(&socket, "POST", "/switch", Some(body)).await?);
             Ok(0)
         }
         ("pull", [source, rest @ ..]) if rest.len() <= 1 => {
@@ -1888,7 +1917,7 @@ async fn computer_use(socket: &str, args: &[String]) -> io::Result<i32> {
         "computer_use": true,
         "browser_setup": browser_setup
     });
-    let mut value = request(socket, "POST", "/jobs", Some(body)).await?;
+    let mut value = send_job(socket, body).await?;
     if value["state"] == "done"
         && let Some(stdout) = value["stdout"].as_str().and_then(unhex)
     {
@@ -2124,7 +2153,10 @@ mod tests {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap();
-        let dir = std::env::temp_dir().join(format!("cloudroom-pick-{}", nanos.as_nanos()));
+        // Tests run in parallel, sometimes in the same nanosecond.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("cloudroom-pick-{}-{n}", nanos.as_nanos()));
         std::fs::create_dir(&dir).unwrap();
         std::fs::create_dir(dir.join("previews")).unwrap();
         use std::os::unix::fs::MetadataExt;
@@ -2213,7 +2245,8 @@ mod tests {
         let _ = connect(&a, Some("invalid")).await;
         let _ = connect(&c, Some("invalid")).await;
         assert_eq!(choices().await.len(), 3);
-        std::fs::remove_dir_all(config.state_dir).unwrap();
+        // Core's 1 s diagnostics timer may write meanwhile.
+        let _ = std::fs::remove_dir_all(config.state_dir);
     }
 
     #[tokio::test]
@@ -2329,6 +2362,7 @@ mod tests {
             boot: None,
             fetch: false,
             ping: false,
+            back: false,
             paired: true,
             events,
             stale: false,
@@ -2406,6 +2440,7 @@ mod tests {
             boot: None,
             fetch: false,
             ping: false,
+            back: false,
             paired: true,
             events,
             stale: true,
@@ -2460,6 +2495,198 @@ mod tests {
         assert!(m.previews.pinned().is_none() && m.previews.remembered().is_none());
         assert!(restart().remembered().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A helper on `device` holding its job stream, paired or standby, that answers every probe and finishes every job.
+    fn helper(m: &std::sync::Arc<super::Manager>, device: &str, name: &str, paired: bool) {
+        use super::*;
+        let (events, mut got) = mpsc::channel(8);
+        let os = if paired { "macos" } else { "windows" };
+        m.mac.record_seen(device, None, Some(name), Some(os), true);
+        let generation = m.mac.next.fetch_add(1, Ordering::Relaxed);
+        let (ping, stale, boot, fetch) = (true, false, None, false);
+        let conn = StreamConn {
+            generation,
+            boot,
+            fetch,
+            ping,
+            back: !paired,
+            paired,
+            events,
+            stale,
+        };
+        m.mac
+            .devices
+            .lock()
+            .unwrap()
+            .get_mut(device)
+            .unwrap()
+            .stream = Some(conn);
+        let (m, device) = (m.clone(), device.to_owned());
+        tokio::spawn(async move {
+            while got.recv().await.is_some() {
+                let jobs = m
+                    .mac
+                    .jobs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(id, j)| (id.clone(), j.device == device && j.result.is_none()))
+                    .collect::<Vec<_>>();
+                let mine = jobs.into_iter().filter(|j| j.1).map(|(id, _)| (id, "done"));
+                for (id, state) in [("ping".to_owned(), "pong")].into_iter().chain(mine) {
+                    let input = serde_json::from_value(json!({"device":device,"state":state}));
+                    let _ = report(State(m.clone()), RoutePath(id), Json(input.unwrap())).await;
+                }
+            }
+        });
+    }
+
+    /// The MacBook Pro (`a`) holds the pairing and sends prompts; the Windows PC (`b`) holds a standby stream.
+    fn two_computers(chosen: Option<&str>) -> (std::sync::Arc<super::Manager>, std::path::PathBuf) {
+        use super::*;
+        let config = pick_config();
+        if let Some(device) = chosen {
+            let saved = json!({"device":device,"label":"Windows PC"}).to_string();
+            std::fs::write(config.state_dir.join("previews/pinned.json"), saved).unwrap();
+        }
+        let (m, a) = (Manager::open(config.clone()).unwrap(), "a".repeat(32));
+        *m.mac.since.lock().unwrap() = Instant::now() - FRESH;
+        let key = format!("ssh-ed25519 {}", "A".repeat(68));
+        m.previews
+            .pair(serde_json::from_value(json!({"device":a,"public_key":key})).unwrap())
+            .unwrap();
+        helper(&m, &a, "MacBook Pro", true);
+        helper(&m, &"b".repeat(32), "Windows PC", false);
+        *m.mac.using.lock().unwrap() = Some(a);
+        (m, config.state_dir)
+    }
+
+    /// Where a command runs: the device that finished it. Counted as waiting, as `local_run` does.
+    async fn ran(m: &std::sync::Arc<super::Manager>) -> super::Result<String> {
+        use super::*;
+        let _waiting = Waiting::start(&m.mac);
+        let run: Run = serde_json::from_value(json!({"command":"true"})).unwrap();
+        let wait = pick::choose(m, Peer(None, None), &run).await?;
+        let done = dispatch_job(m, &run, &[], Instant::now(), wait.unwrap_or_default()).await?;
+        Ok(done.1.unwrap())
+    }
+
+    async fn status(m: &std::sync::Arc<super::Manager>) -> serde_json::Value {
+        use super::*;
+        let agent = Peer(m.previews.agent().map(|(_, uid)| uid), None);
+        local_status(State(m.clone()), ConnectInfo(agent))
+            .await
+            .unwrap()
+            .0
+    }
+
+    #[tokio::test]
+    async fn commands_follow_the_chosen_computer_while_the_pairing_stays() {
+        // #3999: the user names a computer, and its own stream takes the commands. The MacBook keeps the pairing.
+        use super::*;
+        let (m, dir) = two_computers(None);
+        let (a, b, c) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+        let switch = |to: &'static str| pick::switch_to(&m, "cr_person", to);
+        // A caller outside a thread's agent, such as a loop's script, could skip the loop rule.
+        let agent = Peer(m.previews.agent().map(|(_, uid)| uid), None);
+        let input = Json(json!({"to":"windows"}));
+        let outside = pick::switch(State(m.clone()), ConnectInfo(agent), input).await;
+        assert!(outside.unwrap_err().1.contains("agent's own shell"));
+        switch("windows").await.unwrap();
+        let (one, two) = tokio::join!(ran(&m), ran(&m));
+        assert!(one.unwrap() == b && two.unwrap() == b && m.previews.paired(&a));
+        // Its helper says when it is back (`back`), so the thread may wait for it. The MacBook's older one doesn't.
+        let waits_for = || m.previews.awaitable();
+        m.previews.remember(&b, None, None, false); // Picked again while away: still waits.
+        assert_eq!(waits_for(), Some((b.clone(), "Windows PC".into())));
+        let status = status(&m).await;
+        assert_eq!(
+            (&status["mac"], &status["os"]),
+            (&json!("Windows PC"), &json!("windows"))
+        );
+        assert_eq!(status["computers"].as_array().map(Vec::len), Some(2));
+        switch("MACBOOK").await.unwrap();
+        assert_eq!(waits_for(), None);
+        assert_eq!(ran(&m).await.unwrap(), a);
+        // Unknown, ambiguous, a name twice, and a blank one (never a nameless computer) change nothing and list what
+        // is online; the ID works.
+        helper(&m, &c, "Windows PC", false);
+        helper(&m, &"d".repeat(32), "", false);
+        for to in ["linux", "o", "windows pc", " "] {
+            let refused = switch(to).await.unwrap_err().1;
+            let c = r#"{"id":"cccccccccccc","name":"Windows PC","os":"windows"}"#;
+            assert!(refused.contains(c), "{refused}");
+        }
+        assert_eq!(ran(&m).await.unwrap(), a);
+        switch("CCCCCCCCCCCC").await.unwrap();
+        switch("CCCCCCCCCCCC").await.unwrap();
+        assert_eq!(ran(&m).await.unwrap(), c);
+        // The chat says so on each change. An unattended loop run stays on its loop's computer (David, 2026-12-17).
+        let notes = m.records("cr_person", 0).await.unwrap();
+        let notes = notes
+            .iter()
+            .filter(|r| r.kind == "computer_switched")
+            .map(|r| &r.data["text"]);
+        assert_eq!(
+            notes.collect::<Vec<_>>(),
+            [
+                "Switched to Windows PC",
+                "Switched to MacBook Pro",
+                "Switched to Windows PC"
+            ]
+        );
+        let start =
+            json!({"request_id":"auto_1_p","command":"start","state":"accepted","input":{}});
+        m.note("cr_auto_s", "receipt", start).unwrap();
+        let refused = pick::switch_to(&m, "cr_auto_s", "macbook")
+            .await
+            .unwrap_err();
+        assert!(refused.1.starts_with("An unattended loop run"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_chosen_computer_keeps_its_commands_after_a_restart_and_while_away() {
+        // An earlier Core saved the Windows PC as the user's choice; the user now types on the MacBook. Nothing to ask
+        // and nothing to wait for: the pairing can't move off the MacBook, and needn't.
+        use super::*;
+        let (a, b) = ("a".repeat(32), "b".repeat(32));
+        let (m, dir) = two_computers(Some(&b));
+        let quick = tokio::time::timeout(Duration::from_millis(500), ran(&m)).await;
+        assert!(quick.unwrap().unwrap() == b && m.previews.paired(&a));
+        // Away, it never runs on the other computer, and the refusal names it, even unseen since the restart.
+        m.mac.devices.lock().unwrap().remove(&b);
+        assert!(ran(&m).await.unwrap_err().1.contains("\"Windows PC\""));
+        let run: Run = serde_json::from_value(json!({"command":"true"})).unwrap();
+        let refused = dispatch_job(&m, &run, &[], Instant::now(), Duration::ZERO).await;
+        assert!(refused.unwrap_err().1.contains("\"Windows PC\""));
+        assert!(!m.mac.jobs.lock().unwrap().values().any(|j| j.device == a));
+        // A plain pick of the MacBook meanwhile covers only its task; then the PC, back, takes over again.
+        pick::pin(&m, &a, false);
+        assert_eq!(ran(&m).await.unwrap(), a);
+        // After it, the chosen one is back in charge, so `mac status` no longer reports the MacBook.
+        *m.mac.ended.lock().unwrap() = Instant::now().checked_sub(GRACE);
+        assert_eq!(pick::chosen(&m), Some(b.clone()));
+        let status = status(&m).await;
+        assert!(
+            status["os"].is_null()
+                && status["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("\"Windows PC\"")
+        );
+        *m.mac.ended.lock().unwrap() = Some(Instant::now());
+        helper(&m, &b, "Windows PC", false);
+        assert_eq!(ran(&m).await.unwrap(), a, "still the same task");
+        *m.mac.ended.lock().unwrap() = Instant::now().checked_sub(GRACE);
+        assert_eq!(ran(&m).await.unwrap(), b);
+        assert!(m.previews.pinned().is_none() && m.previews.paired(&a));
+        // Remember on a computer that is offline waits for it and leaves the pairing and its previews alone.
+        let e = "e".repeat(32);
+        assert!(pick::pin(&m, &e, true).is_some() && m.previews.paired(&a));
+        assert_eq!(m.previews.remembered().unwrap().device, e);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A Core with no Mac connected whose website answers `/mac` (#4152) after `delay` ms with Mac access off for its
@@ -2562,6 +2789,7 @@ mod tests {
             boot: None,
             fetch: false,
             ping: false,
+            back: false,
             paired: true,
             events,
             stale: false,
@@ -2862,8 +3090,9 @@ mod tests {
                     .and_then(|r| r.data["id"].as_str())
                 {
                     m_bg.mac.pick.ask_sent(id);
+                    let line = super::pick::waiting(&m_bg.mac.pick, sid);
                     assert!(m_bg.mac.pick.answer_for_test(sid, id, true));
-                    break;
+                    break line;
                 }
             }
         });
@@ -2887,7 +3116,7 @@ mod tests {
         )
         .await
         .unwrap();
-        responder.await.unwrap();
+        assert_eq!(responder.await.unwrap(), None); // Not a card about a computer.
         assert_eq!(value["ok"], true);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         std::fs::remove_dir_all(config.state_dir).unwrap();

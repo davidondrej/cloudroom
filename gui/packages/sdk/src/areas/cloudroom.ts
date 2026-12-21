@@ -370,6 +370,8 @@ export interface CloudAutomation {
   computer?: { name: string | null; here?: boolean | null };
   /** Keeps its exact model instead of its family's newest (--pin-model, ADR 20261214-222358). */
   pin_model?: boolean;
+  /** Keeps at most one pinned thread for this loop (--single-pin): pinning a run unpins earlier pinned runs. */
+  single_pin?: boolean;
   /** A Jev loop's action script (docs/scopes/loops.md, Jev loops): it runs no agent, its `prompt` holds Jev's questions
    *  as JSON, and its `agent` is the provider `jev`. Missing from ordinary loops and older websites. */
   jev_action?: string | null;
@@ -396,7 +398,7 @@ export interface CloudLoopRun {
   actions: string[] | null;
 }
 /** `harness` is Core's harness name or the app's provider ID; only fresh-thread loops pick an agent. */
-export type CloudAutomationFields = { experimental_template?: true; name?: string; prompt?: string; cron?: string | null; timezone?: string; run_at?: string | null; enabled?: boolean; script?: string | null; new_thread?: boolean; webhook?: true; harness?: string; model?: string; reasoning?: string; agents?: { harness: string; model: string; reasoning?: string }[]; priority?: number; secrets?: string[] | null; allow_mac?: boolean; computer?: "this"; jev_action?: string; environment_id?: string | null; if_changed?: string | boolean | null; backoff?: boolean | number | null; max_interval?: string | number | null; fallback?: boolean };
+export type CloudAutomationFields = { experimental_template?: true; name?: string; prompt?: string; cron?: string | null; timezone?: string; run_at?: string | null; enabled?: boolean; script?: string | null; new_thread?: boolean; webhook?: true; harness?: string; model?: string; reasoning?: string; agents?: { harness: string; model: string; reasoning?: string }[]; priority?: number; secrets?: string[] | null; allow_mac?: boolean; computer?: "this"; jev_action?: string; environment_id?: string | null; if_changed?: string | boolean | null; backoff?: boolean | number | null; max_interval?: string | number | null; pin_model?: boolean; single_pin?: boolean; fallback?: boolean };
 /** Webhook events the website holds for one Local webhook loop on this Mac (ADR 0262). Ack the batch once its run starts. */
 export interface CloudHookBatch {
   local: string;
@@ -654,8 +656,8 @@ export interface CloudroomArea {
   setCloudSkills(change: CloudSkillsChange): Promise<CloudSkills>;
   /** CLIs on this Mac that the setup script can install in every cloud sandbox. */
   macClis(signal?: AbortSignal): Promise<{ clis: MacCli[] }>;
-  /** This Mac's MCP servers. `CloudEnvironment.mcp` says which ones every new cloud thread gets. */
-  macMcpServers(signal?: AbortSignal): Promise<{ servers: MacMcpServer[] }>;
+  /** This computer's MCP servers, with sign-in status for the selected Cloud environment. */
+  macMcpServers(signal?: AbortSignal, envId?: string | null): Promise<{ servers: MacMcpServer[] }>;
   /** Copies MCP servers from this Mac to the Cloud environment, or removes them. */
   setCloudMcp(change: { names: string[]; cloud: boolean; envId?: string | null }): Promise<CloudEnvironment>;
   /** Starts a one-time cloud sign-in to an MCP server; open `url` in the browser. */
@@ -1013,7 +1015,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     cloudSkills: (signal) => transport.readJson(request("/skills", undefined, signal)) as Promise<CloudSkills>,
     setCloudSkills: (change) => transport.readJson(request("/skills", change)) as Promise<CloudSkills>,
     macClis: (signal) => transport.readJson(request("/clis", undefined, signal)) as Promise<{ clis: MacCli[] }>,
-    macMcpServers: (signal) => transport.readJson(request("/mcp", undefined, signal)) as Promise<{ servers: MacMcpServer[] }>,
+    macMcpServers: (signal, envId) => transport.readJson(request(envId ? `/mcp?envId=${encodeURIComponent(envId)}` : "/mcp", undefined, signal)) as Promise<{ servers: MacMcpServer[] }>,
     setCloudMcp: (change) => transport.readJson(request("/mcp", change)) as Promise<CloudEnvironment>,
     startMcpSignIn: (name) => transport.readJson(request("/mcp/sign-in", { name })) as Promise<{ url: string }>,
     runOnVm: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/vm/run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<{ code: number | null; stdout: string; stderr: string; truncated: boolean }>,

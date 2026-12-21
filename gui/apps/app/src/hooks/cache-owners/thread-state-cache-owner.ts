@@ -7,22 +7,18 @@ import type { UpdateThreadRequest } from "@cloudroom/server-contract";
 import {
   threadDefaultExecutionOptionsQueryKey,
   threadQueryKey,
-  threadsQueryKey,
 } from "../queries/query-keys";
 import { invalidateThreadListQueries } from "./mutation-cache-effects";
 import {
   applyToCachedThreadListsAndSidebarNavigation,
   getCachedSidebarNavigationThreads,
+  getCachedThreadListPlaceholder,
 } from "./query-cache";
 import {
   rollbackThreadListMutationTransaction,
   runFencedThreadFieldTransaction,
   type ThreadListMutationTransaction,
 } from "./thread-field-transaction";
-import {
-  getCachedThreadLists,
-  iterateThreadListCacheEntries,
-} from "./thread-list-cache-data";
 
 export {
   rollbackThreadListMutationTransaction,
@@ -70,28 +66,13 @@ function lookupCachedParentSummary(
   queryClient: QueryClient,
   threadId: string,
 ): Pick<ThreadWithRuntime, "parentThreadId" | "sectionId"> | undefined {
-  const detail = queryClient.getQueryData<ThreadWithRuntime>(
-    threadQueryKey(threadId),
+  return (
+    queryClient.getQueryData<ThreadWithRuntime>(threadQueryKey(threadId)) ??
+    getCachedSidebarNavigationThreads(queryClient).find(
+      (entry) => entry.id === threadId,
+    ) ??
+    getCachedThreadListPlaceholder(queryClient, threadId)
   );
-  if (detail) {
-    return detail;
-  }
-  const sidebarEntry = getCachedSidebarNavigationThreads(queryClient).find(
-    (entry) => entry.id === threadId,
-  );
-  if (sidebarEntry) {
-    return sidebarEntry;
-  }
-  for (const { data } of getCachedThreadLists(queryClient, {
-    queryKey: threadsQueryKey(),
-  })) {
-    for (const entry of iterateThreadListCacheEntries(data)) {
-      if (entry.id === threadId) {
-        return entry;
-      }
-    }
-  }
-  return undefined;
 }
 
 export async function applyThreadUpdateResult({

@@ -1,4 +1,5 @@
 import { RoomHttpError } from "@/lib/sdk";
+import { macIsOff } from "@/cloud/cloud-mode";
 import {
   useCallback,
   useEffect,
@@ -164,7 +165,10 @@ import {
   promptInputToDraft,
   type PromptDraftState,
 } from "@cloudroom/client-core";
-import { createLocalStorageEnumStorage } from "@/lib/browser-storage";
+import {
+  createJsonLocalStorage,
+  createLocalStorageEnumStorage,
+} from "@/lib/browser-storage";
 import {
   getProjectComposeRoutePath,
   getRootComposeRoutePath,
@@ -351,6 +355,9 @@ const EMPTY_PROJECT_THREAD_SUBSET_FILTERS =
 const EMPTY_TERMINAL_SESSIONS: readonly TerminalSession[] = [];
 const DEFAULT_PULL_REQUEST_MERGE_METHOD: PullRequestMergeMethod = "merge";
 const PULL_REQUEST_MERGE_METHOD_STORAGE_KEY = "room.pullRequest.mergeMethod";
+const DISMISSED_PULL_REQUEST_BANNERS_STORAGE_KEY =
+  "room.pullRequest.dismissedBanners";
+const MAX_DISMISSED_PULL_REQUEST_BANNERS = 200;
 const REPORT_BUG_PROMPT =
   "Using the 'feedback' tool you have, report the following thing to David, the founder of Cloudroom... ";
 
@@ -360,12 +367,25 @@ function isPullRequestMergeMethod(
   return value === "merge" || value === "squash" || value === "rebase";
 }
 
+function isStringArray(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((entry) => typeof entry === "string")
+  );
+}
+
 const pullRequestMergeMethodAtom = atomWithStorage<PullRequestMergeMethod>(
   PULL_REQUEST_MERGE_METHOD_STORAGE_KEY,
   DEFAULT_PULL_REQUEST_MERGE_METHOD,
   createLocalStorageEnumStorage<PullRequestMergeMethod>(
     isPullRequestMergeMethod,
   ),
+  { getOnInit: true },
+);
+
+const dismissedPullRequestBannersAtom = atomWithStorage<string[]>(
+  DISMISSED_PULL_REQUEST_BANNERS_STORAGE_KEY,
+  [],
+  createJsonLocalStorage<string[]>(isStringArray),
   { getOnInit: true },
 );
 
@@ -989,6 +1009,9 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   const [pullRequestMergeMethod, setPullRequestMergeMethod] = useAtom(
     pullRequestMergeMethodAtom,
   );
+  const [dismissedPullRequestBanners, setDismissedPullRequestBanners] = useAtom(
+    dismissedPullRequestBannersAtom,
+  );
   const markThreadRead = useMarkThreadRead();
   const updateEnvironment = useUpdateEnvironment();
   const updateThread = useUpdateThread({
@@ -1456,7 +1479,9 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   }, [archiveThread, displayedTimelineRows, navigate, setRootComposeProjectId, thread]);
   const cloudWorkspace = useCloudroomThreadWorkspace(
     threadId,
-    isCloudThread && isPaneVisible && Boolean(cloudThreadState.data?.sessionId),
+    isCloudThread &&
+      isPaneVisible &&
+      (Boolean(cloudThreadState.data?.sessionId) || macIsOff()),
   );
   const timelineWorkspaceRootPath =
     environment?.path ?? cloudWorkspace.data?.path ?? undefined;
@@ -2099,6 +2124,28 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   const pullRequest = getEnvironmentPullRequestFromResponse(
     pullRequestQuery.data,
   );
+  const dismissedPullRequestKey =
+    thread && pullRequest ? `${thread.id}:${pullRequest.url}` : null;
+  const visibleBannerPullRequest =
+    pullRequest &&
+    dismissedPullRequestKey !== null &&
+    dismissedPullRequestBanners.includes(dismissedPullRequestKey)
+      ? null
+      : pullRequest;
+  const handleDismissPullRequestBanner = useCallback(() => {
+    if (!dismissedPullRequestKey) {
+      return;
+    }
+    setDismissedPullRequestBanners((current) => {
+      if (current.includes(dismissedPullRequestKey)) {
+        return current;
+      }
+      const next = [...current, dismissedPullRequestKey];
+      return next.length > MAX_DISMISSED_PULL_REQUEST_BANNERS
+        ? next.slice(-MAX_DISMISSED_PULL_REQUEST_BANNERS)
+        : next;
+    });
+  }, [dismissedPullRequestKey, setDismissedPullRequestBanners]);
   const threadEnvironmentId = thread?.environmentId;
   const handlePullRequestReady = useCallback(async () => {
     if (!threadEnvironmentId) {
@@ -3062,6 +3109,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       onPullRequestMerge={handlePullRequestMerge}
       onPullRequestDraft={handlePullRequestDraft}
       onPullRequestReady={handlePullRequestReady}
+      onDismissPullRequest={handleDismissPullRequestBanner}
       pullRequestMergeMethod={pullRequestMergeMethod}
       onChangedFileClick={handleChangedFileClick}
       projectId={projectId}
@@ -3105,7 +3153,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       activeWorkflows={activeWorkflows}
       activeBackgroundCommands={activeBackgroundCommands}
       childPendingInteractions={childPendingInteractions}
-      pullRequest={pullRequest}
+      pullRequest={visibleBannerPullRequest}
       promptSuggestionTurnKey={
         timelineLoading && timelineRows.length === 0
           ? null

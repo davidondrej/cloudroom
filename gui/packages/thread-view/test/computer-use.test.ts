@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { COMPUTER } from "@cloudroom/domain";
 import type {
   TimelineCommandWorkRow,
   TimelineDelegationWorkRow,
@@ -208,7 +207,7 @@ describe("computer-use parsing and chapters", () => {
   });
 
   // `mac` is the old name of `local`.
-  it.each(["local", "mac"])("labels %s computer-use actions and chapters with on your Mac/computer (#4)", (name) => {
+  it.each(["local", "mac"])("labels %s computer-use actions and chapters with on your computer (#4)", (name) => {
     const single = cmdRow(
       `room-cli ${name} computer-use call click '{"pid": 59736}' --purpose "Send"`,
     );
@@ -216,7 +215,7 @@ describe("computer-use parsing and chapters", () => {
       summaryStyle: "bundle",
       workStyle: "default",
     });
-    expect(title.plain).toBe(`Clicked Send on your ${COMPUTER}`);
+    expect(title.plain).toBe(`Clicked Send on your computer`);
 
     const bundled = buildTimelineViewRows([
       cmdRow(`room-cli ${name} computer-use call launch_app '{"bundle_id": "com.brave.Browser"}'`),
@@ -224,7 +223,7 @@ describe("computer-use parsing and chapters", () => {
     ]);
     const chapter = analyzeComputerUseChapter(bundled[0] as TimelineWorkSummaryRow);
     expect(chapter?.onMac).toBe(true);
-    expect(chapter?.headline).toBe(`Used Brave on your ${COMPUTER}`);
+    expect(chapter?.headline).toBe(`Used Brave on your computer`);
   });
 
   it.each(["local", "mac"])("preserves %s remote command detection after timeout prefixes and pipes (#6)", (name) => {

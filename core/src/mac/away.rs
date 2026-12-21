@@ -95,7 +95,8 @@ async fn next(
         }
         *count
     };
-    if tries < TRIES {
+    // A card nobody answered was already up that long: don't show it two more times.
+    if tries < TRIES && started.elapsed() < super::pick::ANSWER {
         let again = format!("That was try {tries} of {TRIES}. If you need it, run this again now.");
         return Some(again);
     }

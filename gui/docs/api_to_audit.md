@@ -2818,6 +2818,13 @@ The unused public process-group kill and platform-check exports were removed.
 Before stabilization, audit command cancellation, inherited environment filtering,
 and portable output handling for host-local plugin commands on every supported OS.
 
+`experimental_copyWithoutLinks` (with `ExperimentalCopySkipReason`,
+`ExperimentalCopyWithoutLinksArgs`, and `ExperimentalCopyWithoutLinksResult`)
+copies a file an agent named from one handle that followed no link and holds the
+file's only name. The worktree plugin uses it for `.worktreeinclude`. Before
+stabilization, audit the macOS target steps that still go by path (no `mkdirat`
+or `renameat` in Node) and Windows, where it falls back to `lstat` checks.
+
 - `PluginEnvironmentProviderCreateContext.experimental_claimPath(path)`: durable,
   asynchronous atomic host/path reservation on the launch row before provider
   mutation; resolves false for competing claims or stale attempts. Claims use

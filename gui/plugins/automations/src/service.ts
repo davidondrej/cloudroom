@@ -162,6 +162,9 @@ function validateLoopControls(
   execution: AutomationExecution,
 ): void {
   if (execution.mode !== "agent") return;
+  if (execution.singlePin && execution.targetThreadId !== undefined) {
+    throw new Error("--single-pin only applies to loops that start a new thread each run.");
+  }
   if (execution.ifChanged && trigger.triggerType !== "schedule") {
     throw new Error("--if-changed only applies to scheduled (--cron) loops.");
   }
@@ -474,6 +477,8 @@ function applyAgentExecutionUpdate(
   }
   if (update.pinModel) next.pinModel = true;
   else if (update.pinModel === false) delete next.pinModel;
+  if (update.singlePin) next.singlePin = true;
+  else if (update.singlePin === false) delete next.singlePin;
   if (update.fallback) delete next.fallback;
   else if (update.fallback === false) next.fallback = false;
   if (update.ifChanged === null) {
@@ -517,6 +522,7 @@ function applyAgentExecutionUpdate(
   if (update.target === undefined) return next;
   delete next.moved;
   if (update.target.type === "target-thread") {
+    if (update.singlePin === undefined) delete next.singlePin;
     return { ...next, targetThreadId: update.target.threadId };
   }
   const { targetThreadId: _targetThreadId, ...withoutTargetThread } = next;

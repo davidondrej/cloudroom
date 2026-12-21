@@ -217,6 +217,7 @@ export type LoopDialogChanges = {
   secrets?: string[];
   allowMac?: boolean;
   computer?: "this";
+  singlePin?: boolean;
   fallback?: boolean;
   /** A Jev loop's questions and scripts, saved together; on an agent's loop, they turn it into a Jev loop. */
   jev?: JevLoopFields;
@@ -252,6 +253,8 @@ export type LoopDialogLoop = {
     | { allowed: boolean; computer?: CloudAutomation["computer"] }
     | { fixed: string };
   usageKey?: { automationId: string } | { cloudId: string };
+  /** Keeps at most one pinned thread for fresh-thread agent loops (--single-pin); omitted when not applicable. */
+  singlePin?: boolean;
   /** Optional git change gate (--if-changed) and backoff (--backoff), shown only when enabled. */
   ifChanged?: string | true | null;
   backoff?: { maxMs: number; streak: number } | null;
@@ -676,6 +679,7 @@ export function LoopDialog({
       ? loop.macAccess.computer
       : undefined;
   const [here, setHere] = useDraft(home?.here, Object.is);
+  const [singlePin, setSinglePin] = useDraft(loop.singlePin ?? false, Object.is);
   const [fallback, setFallback] = useDraft(loop.fallback ?? false, Object.is);
   const fallbackAgents = useFallbackAgents();
   const fallbackAgent =
@@ -1214,6 +1218,31 @@ export function LoopDialog({
                   )}
                 </SettingRow>
               ) : null}
+              {loop.singlePin !== undefined ? (
+                <SettingRow label="Single pin">
+                  <label className="flex h-8 max-w-full cursor-pointer items-center gap-2.5 px-2 text-sm">
+                    <Switch
+                      checked={singlePin}
+                      aria-label="Keep only latest pin"
+                      onCheckedChange={(checked) => {
+                        const previous = singlePin;
+                        setSinglePin(checked);
+                        apply({ singlePin: checked }, () =>
+                          setSinglePin(previous),
+                        );
+                      }}
+                    />
+                    <span
+                      className={cn(
+                        "truncate",
+                        !singlePin && "text-muted-foreground",
+                      )}
+                    >
+                      {singlePin ? "Latest run only" : "Off"}
+                    </span>
+                  </label>
+                </SettingRow>
+              ) : null}
               {loop.ifChanged ? (
                 <SettingRow label="Only if changed">
                   <ReadOnlyValue>
@@ -1435,6 +1464,9 @@ export function CloudLoopDialog({
         : { fixed: "Same as its thread" },
       // A Jev loop uses no agent's weekly limit.
       ...(automation.jev_action ? {} : { usageKey: { cloudId: automation.id } }),
+      ...(automation.new_thread === true && !automation.jev_action
+        ? { singlePin: automation.single_pin === true }
+        : {}),
       ...(automation.if_changed ? { ifChanged: automation.if_changed } : {}),
       ...(automation.backoff
         ? { backoff: { maxMs: automation.backoff.max_ms, streak: automation.backoff.streak } }
@@ -1482,6 +1514,8 @@ export function CloudLoopDialog({
           cloudChanges.allow_mac = changes.allowMac;
         if (changes.computer !== undefined)
           cloudChanges.computer = changes.computer;
+        if (changes.singlePin !== undefined)
+          cloudChanges.single_pin = changes.singlePin;
         if (changes.fallback !== undefined)
           cloudChanges.fallback = changes.fallback;
         if (changes.agents !== undefined)

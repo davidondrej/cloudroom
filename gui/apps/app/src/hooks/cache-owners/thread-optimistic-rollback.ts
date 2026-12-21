@@ -13,6 +13,7 @@ import {
   iterateThreadListCacheEntries,
   type ThreadListCacheData,
 } from "./thread-list-cache-data";
+import { applyToCachedSidebarNavigationThreads } from "./thread-list-row-patches";
 
 export interface FieldDelta {
   key: string;
@@ -108,6 +109,21 @@ export function restoreDetailFieldDelta(
   );
 }
 
+function revertThreadRowsFieldDeltas(
+  rows: ThreadListEntry[],
+  threadId: string,
+  deltas: readonly FieldDelta[],
+): ThreadListEntry[] {
+  let changed = false;
+  const next = rows.map((row) => {
+    if (row.id !== threadId) return row;
+    const reverted = revertMatchingFieldDeltas(row, deltas);
+    if (reverted !== row) changed = true;
+    return reverted;
+  });
+  return changed ? next : rows;
+}
+
 export function restoreListFieldDeltas(
   queryClient: QueryClient,
   listDeltas: readonly ThreadListFieldDelta[],
@@ -116,16 +132,8 @@ export function restoreListFieldDeltas(
     if (item.deltas.length === 0) continue;
     applyToCachedThreadLists(queryClient, {
       exact: true,
-      mapper: (rows) => {
-        let changed = false;
-        const next = rows.map((row) => {
-          if (row.id !== item.threadId) return row;
-          const reverted = revertMatchingFieldDeltas(row, item.deltas);
-          if (reverted !== row) changed = true;
-          return reverted;
-        });
-        return changed ? next : rows;
-      },
+      mapper: (rows) =>
+        revertThreadRowsFieldDeltas(rows, item.threadId, item.deltas),
       queryKey: item.queryKey,
     });
   }
@@ -136,52 +144,10 @@ export function restoreSidebarFieldDelta(
   delta: SidebarFieldDelta | null,
 ): void {
   if (!delta || delta.deltas.length === 0) return;
-  const key = sidebarNavigationQueryKey();
-  const nav = queryClient.getQueryData<SidebarBootstrapResponse>(key);
-  if (!nav) return;
-
-  const patchRows = (rows: ThreadListEntry[]): ThreadListEntry[] => {
-    let changed = false;
-    const next = rows.map((row) => {
-      if (row.id !== delta.threadId) return row;
-      const reverted = revertMatchingFieldDeltas(row, delta.deltas);
-      if (reverted !== row) changed = true;
-      return reverted;
-    });
-    return changed ? next : rows;
-  };
-
-  let anyProjectChanged = false;
-  const projects = nav.projects.map((proj) => {
-    const threads = patchRows(proj.threads);
-    if (threads === proj.threads) return proj;
-    anyProjectChanged = true;
-    return { ...proj, threads };
-  });
-  const personalThreads = patchRows(nav.personalProject.threads);
-  const hiddenThreads =
-    nav.mentionableHiddenThreads === undefined
-      ? undefined
-      : patchRows(nav.mentionableHiddenThreads);
-
-  if (
-    !anyProjectChanged &&
-    personalThreads === nav.personalProject.threads &&
-    hiddenThreads === nav.mentionableHiddenThreads
-  ) {
-    return;
-  }
-
-  queryClient.setQueryData<SidebarBootstrapResponse>(key, {
-    ...nav,
-    personalProject:
-      personalThreads === nav.personalProject.threads
-        ? nav.personalProject
-        : { ...nav.personalProject, threads: personalThreads },
-    projects: anyProjectChanged ? projects : nav.projects,
-    ...(hiddenThreads !== undefined
-      ? { mentionableHiddenThreads: hiddenThreads }
-      : {}),
+  applyToCachedSidebarNavigationThreads({
+    mapper: (rows) =>
+      revertThreadRowsFieldDeltas(rows, delta.threadId, delta.deltas),
+    queryClient,
   });
 }
 
