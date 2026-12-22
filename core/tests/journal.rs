@@ -395,6 +395,34 @@ fn wal_torn_tail_recovers_and_mid_file_corruption_fails_closed() {
 }
 
 #[test]
+fn wal_sequence_overflow_fails_closed() {
+    use flate2::Crc;
+    use std::io::Write;
+
+    let dir = Directory::new();
+    fs::create_dir(&dir.0).unwrap();
+    let wal = dir.0.join(format!("{}.wal", u64::MAX));
+    fs::write(dir.0.join(format!("{}.record", u64::MAX)), b"").unwrap();
+    let mut file = fs::File::create(&wal).unwrap();
+    for seq in [u64::MAX, 0] {
+        let mut prefix = [0u8; 16];
+        prefix[..4].copy_from_slice(b"CRW1");
+        prefix[4..12].copy_from_slice(&seq.to_le_bytes());
+        let mut crc = Crc::new();
+        crc.update(&prefix);
+        file.write_all(&prefix).unwrap();
+        file.write_all(&crc.sum().to_le_bytes()).unwrap();
+        let mut crc = Crc::new();
+        crc.update(&seq.to_le_bytes());
+        crc.update(&0u32.to_le_bytes());
+        file.write_all(&crc.sum().to_le_bytes()).unwrap();
+    }
+    drop(file);
+
+    assert!(Journal::open(&dir.0).is_err());
+}
+
+#[test]
 fn wal_mixed_legacy_compaction_and_sigkill_recovery() {
     const CHILD_WAL_DIR: &str = "CLOUDROOM_JOURNAL_WAL_CHILD";
     if let Some(directory) = std::env::var_os(CHILD_WAL_DIR) {

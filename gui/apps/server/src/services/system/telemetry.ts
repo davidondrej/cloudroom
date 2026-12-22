@@ -236,6 +236,8 @@ export type TelemetryEvent =
   | { name: "prompt_suggestion"; properties: { action: "shown" | "accepted"; provider: string } }
   /** The "save as skill" card on a thread that repeats a job (docs/scopes/skill-suggestions.md). */
   | { name: "skill_suggestion"; properties: { action: "shown" | "accepted" | "dismissed" } }
+  /** "Do this every day at 9:00?" under a finished Cloud thread (docs/scopes/loops.md). */
+  | { name: "loop_offer"; properties: { action: "shown" | "accepted" | "dismissed" } }
   | { name: "cloud_choice"; properties: { action: (typeof CLOUD_CHOICE_ACTIONS)[number]; reason: (typeof CLOUD_CHOICE_REASONS)[number] | null } }
   /** Hourly counts of composer & IDE feature use per execution target; numbers only, never text or names. */
   | { name: "feature_usage"; properties: { execution: FeatureUsageExecution } & Partial<Record<FeatureUsageKey, number>> }
@@ -252,7 +254,7 @@ export type ShareAction = (typeof SHARE_CLICKS)[number] | "created" | "updated" 
 export const WRAPPED_ACTIONS = ["viewed", "opened", "closed", "saved", "copied", "shared"] as const;
 export const CLOUD_CHOICE_ACTIONS = ["picked_local", "cloud_blocked", "forced_local", "switched_agent"] as const;
 export const CLOUD_CHOICE_REASONS = ["signed_out", "agent_unsupported", "agent_not_in_cloud", "claude_not_connected", "queue", "region"] as const;
-export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "renewal_banner", "uncensored_gate", "publish_site", "cloud_disk"] as const;
+export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "renewal_banner", "uncensored_gate", "publish_site", "cloud_disk", "credits_empty"] as const;
 export const UPGRADE_PROMPT_DETAILS = ["ineligible", "confirm", "signed_out", "credits", "plan", "confirmed", "dismissed"] as const;
 export type UpgradePromptDetail = (typeof UPGRADE_PROMPT_DETAILS)[number];
 export const ACTIVATION_STEPS = ["cloud", "skill", "loop", "subagents", "phone"] as const;
@@ -264,8 +266,10 @@ export const POPUP_DETAILS = ["starred", "opened", "already", "migrated"] as con
 export type PopupDetail = (typeof POPUP_DETAILS)[number];
 /** The cards at the top right, as the app's corner module lists them (packages/shared-ui/src/lib/corner.ts).
  *  `build` is the "build next" note on the chat input (docs/scopes/build-next.md): it never shows at the top right,
- *  and only keeps its showings and answers in the same record. Its `variant` is the bet the user ticked. */
-export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "loop", "scan", "partner", "build", "sites"] as const;
+ *  and only keeps its showings and answers in the same record. Its `variant` is the bet the user ticked. `friend` is the
+ *  invite ticket above the sidebar's credits (docs/scopes/invites.md), saved the same way. `page` is the bubble at the
+ *  first page the agent makes (docs/scopes/hosting-offering.md#a-page-the-agent-made). */
+export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "loop", "scan", "partner", "build", "sites", "friend", "page"] as const;
 export type CornerCard = (typeof CORNER_CARDS)[number];
 export const CORNER_ANSWERS = ["opened", "closed"] as const;
 export type CornerAnswer = (typeof CORNER_ANSWERS)[number];
@@ -273,7 +277,7 @@ export const FEATURE_USAGE_KEYS = [
   "slash_skill", "slash_fast", "slash_reasoning", "slash_model", "slash_location",
   "mention_file", "mention_thread", "mention_plugin", "snippet", "voice", "attachment",
   "cmd_k", "panel_diff", "panel_files", "panel_terminal", "panel_preview",
-  "thread_fork", "thread_rewind", "thread_stop", "permission_switch", "site_publish", "site_pill", "site_pill_click",
+  "thread_fork", "thread_rewind", "thread_stop", "permission_switch", "site_publish", "site_pill", "site_pill_click", "page_pill", "page_pill_click",
 ] as const;
 export type FeatureUsageKey = (typeof FEATURE_USAGE_KEYS)[number];
 export const FEATURE_USAGE_EXECUTIONS = ["local", "cloud_sandbox", "cloud_vm", "app"] as const;

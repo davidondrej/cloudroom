@@ -47,6 +47,12 @@ const USAGE_UPDATED_EVENT = "usage-updated";
 // like a login state; every other error reads "Usage unavailable." as before.
 const CLAUDE_SIGN_IN_FOR_USAGE =
   "This Claude login is a long-lived token that can't read usage. Sign in to Claude Code again (claude auth login) to see it.";
+const CLAUDE_UPDATES_AFTER_TURN =
+  "Usage updates after your next Claude turn.";
+const CLAUDE_GUIDANCE_MESSAGES = new Set([
+  CLAUDE_SIGN_IN_FOR_USAGE,
+  CLAUDE_UPDATES_AFTER_TURN,
+]);
 const ACCOUNT_PROVIDERS = [
   "claude-code",
   "codex",
@@ -609,7 +615,7 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
         const before = measurements.get(key)?.value.usage;
         const guidance =
           value.usage.status === "error" &&
-          value.usage.message === CLAUDE_SIGN_IN_FOR_USAGE &&
+          CLAUDE_GUIDANCE_MESSAGES.has(value.usage.message) &&
           !(
             before?.status === "ok" &&
             (before.windows.length > 0 || before.credits)

@@ -50,10 +50,17 @@ fn base(config: &Config, profile: &HarnessConfig) -> io::Result<Command> {
     let mut command = child_command(&profile.binary, config);
     // The image pins the OpenCode version. OpenCode 2's question tool ends the turn over ACP, and
     // Cloudroom asks in plain chat (ADR 0108). OpenCode 1 and 2 both read this config.
-    command.env("OPENCODE_DISABLE_AUTOUPDATE", "1").env(
-        "OPENCODE_CONFIG_CONTENT",
-        r#"{"autoupdate":false,"permission":{"question":"deny"}}"#,
-    );
+    command.env("OPENCODE_DISABLE_AUTOUPDATE", "1");
+    if let Some(inf) = super::cloudroom_inference::read(config) {
+        command
+            .env("OPENCODE_CONFIG_CONTENT", inf.opencode_config())
+            .env(super::cloudroom_inference::ENV_KEY, &inf.token);
+    } else {
+        command.env(
+            "OPENCODE_CONFIG_CONTENT",
+            r#"{"autoupdate":false,"permission":{"question":"deny"}}"#,
+        );
+    }
     Ok(command)
 }
 
@@ -244,8 +251,7 @@ fn parse_models(stdout: &str) -> Vec<Model> {
                 .iter()
                 .map(|level| (*level).to_owned())
                 .collect(),
-            service_tiers: Vec::new(),
-            hidden: false,
+            ..Default::default()
         })
         .collect()
 }

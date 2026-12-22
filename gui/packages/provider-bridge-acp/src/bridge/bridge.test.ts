@@ -1768,12 +1768,13 @@ describe("acp bridge", () => {
     expect(response.error?.data).toEqual({ reason: "cli_outdated" });
   });
 
-  it("fails Antigravity's empty model/list instead of fabricating acp-default", async () => {
-    const response = await waitForResponse(
-      sendModelList({ dialectId: "antigravity" }),
-    );
+  it.each([
+    ["antigravity", "Antigravity returned no models"],
+    ["dsh", "DeepSeek Harness returned no model catalog"],
+  ])("rejects an empty %s model/list instead of fabricating acp-default", async (dialectId, message) => {
+    const response = await waitForResponse(sendModelList({ dialectId }));
     expect(response.result).toBeUndefined();
-    expect(response.error?.message).toContain("Antigravity returned no models");
+    expect(response.error?.message).toContain(message);
   });
 
   it("falls back to the synthetic model when the list command prints no models", async () => {

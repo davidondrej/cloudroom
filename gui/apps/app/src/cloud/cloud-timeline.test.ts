@@ -165,6 +165,25 @@ describe("Cloud thread items on the phone", () => {
     ]);
   });
 
+  it("sends the displayed GPU volume price on phone approval and keeps failed cards open", async () => {
+    const id = "11111111-1111-4111-8111-111111111111", volume = { name: "models", credits_per_gb_month: 80 };
+    const cards = new CloudInteractions(() => {});
+    const gpu = vi.spyOn(cloudApi, "gpu").mockResolvedValueOnce({
+      approval: { id, title: "GPU", payload: { max_credits: 500, volume } },
+    }).mockRejectedValueOnce(new Error("Retry")).mockResolvedValue({});
+    try {
+      cards.follow("thr_cloud", [{ sequence: 1, timestamp_ms: Date.now(), kind: "gpu_request", data: { id } }]);
+      await vi.waitFor(() => expect(cards.hasPending("thr_cloud")).toBe(true));
+      const approve = () => cards.respond("thr_cloud", cards.list("thr_cloud")[0]!.id, { approve: true, volume });
+      await expect(approve()).rejects.toThrow("Retry");
+      await approve();
+      expect(gpu).toHaveBeenLastCalledWith({ decide: { id, approve: true, max_credits: 500, volume } });
+      expect(cards.hasPending("thr_cloud")).toBe(false);
+    } finally {
+      gpu.mockRestore();
+    }
+  });
+
   it("tracks access_unlock_request cards in Mac-off mode and answers through cloudApi", async () => {
     const changes: string[] = [];
     const interactions = new CloudInteractions((id) => changes.push(id));

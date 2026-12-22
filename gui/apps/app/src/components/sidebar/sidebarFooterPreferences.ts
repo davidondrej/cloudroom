@@ -3,79 +3,128 @@ import {
   usePluginSlots,
   type PluginSidebarFooterItemSlot,
 } from "@/lib/plugin-slots";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
 import { arrangeByStoredOrder, reorderStoredOrder } from "@/lib/stored-order";
+import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
+
+export type BuiltinFooterId = "settings" | "report-bug";
+
+export type FooterItem =
+  | {
+      kind: "builtin";
+      id: BuiltinFooterId;
+      key: string;
+      label: string;
+      icon: string;
+    }
+  | {
+      kind: "plugin";
+      slot: PluginSidebarFooterItemSlot;
+      key: string;
+      label: string;
+      icon: string;
+    };
+
+export const SIDEBAR_FOOTER_MORE_ID = "sidebar-footer-more";
 
 export const sidebarFooterOrderAtom = createSyncedPreferenceAtom(
   "sidebar.footerOrder",
 );
+
 export const sidebarFooterHiddenAtom = createSyncedPreferenceAtom(
   "sidebar.hiddenFooterItems",
 );
-export const SIDEBAR_FOOTER_MORE_ID = "sidebar-footer-more";
 
-export type BuiltinFooterId = "settings" | "report-bug";
-export type FooterItem = { key: string; label: string; icon: string } & (
-  | { kind: "builtin"; id: BuiltinFooterId }
-  | { kind: "plugin"; slot: PluginSidebarFooterItemSlot }
-);
-export function footerPreferenceKey(item: {
+const LEADING_BUILTIN_ITEMS: readonly FooterItem[] = [
+  {
+    kind: "builtin",
+    id: "settings",
+    key: "builtin:settings",
+    label: "Settings",
+    icon: "Settings",
+  },
+];
+
+const TRAILING_BUILTIN_ITEMS: readonly FooterItem[] = [
+  {
+    kind: "builtin",
+    id: "report-bug",
+    key: "builtin:report-bug",
+    label: "Report a bug",
+    icon: "Bug",
+  },
+];
+
+export function footerPreferenceKey(descriptor: {
   pluginId: string;
   id: string;
 }): string {
-  return `plugin:${encodeURIComponent(item.pluginId)}/${encodeURIComponent(item.id)}`;
+  const encodedPlugin = encodeURIComponent(descriptor.pluginId);
+  const encodedSlot = encodeURIComponent(descriptor.id);
+  return `plugin:${encodedPlugin}/${encodedSlot}`;
+}
+
+function buildFooterCatalog(
+  pluginSlots: readonly PluginSidebarFooterItemSlot[],
+): FooterItem[] {
+  const pluginEntries: FooterItem[] = pluginSlots.map((slot) => ({
+    kind: "plugin",
+    slot,
+    key: footerPreferenceKey(slot),
+    label: slot.label,
+    icon: slot.icon,
+  }));
+  return [
+    ...LEADING_BUILTIN_ITEMS,
+    ...pluginEntries,
+    ...TRAILING_BUILTIN_ITEMS,
+  ];
+}
+
+function toggleHiddenKey(
+  currentHidden: readonly string[],
+  targetKey: string,
+  shouldShow: boolean,
+): string[] {
+  if (shouldShow) {
+    return currentHidden.filter((entry) => entry !== targetKey);
+  }
+  return currentHidden.includes(targetKey)
+    ? [...currentHidden]
+    : [...currentHidden, targetKey];
 }
 
 export function useSidebarFooterPreferences() {
   const { sidebarFooterItems } = usePluginSlots();
-  const [order, setOrder] = useAtom(sidebarFooterOrderAtom);
-  const [hidden, setHidden] = useAtom(sidebarFooterHiddenAtom);
-  const items: FooterItem[] = [
-    {
-      kind: "builtin",
-      id: "settings",
-      key: "builtin:settings",
-      label: "Settings",
-      icon: "Settings",
-    },
-    ...sidebarFooterItems.map((slot): FooterItem => ({
-      kind: "plugin",
-      key: footerPreferenceKey(slot),
-      label: slot.label,
-      icon: slot.icon,
-      slot,
-    })),
-    {
-      kind: "builtin",
-      id: "report-bug",
-      key: "builtin:report-bug",
-      label: "Report a bug",
-      icon: "Bug",
-    },
-  ];
+  const [storedOrder, persistOrder] = useAtom(sidebarFooterOrderAtom);
+  const [hiddenKeys, persistHidden] = useAtom(sidebarFooterHiddenAtom);
+
+  const catalog = buildFooterCatalog(sidebarFooterItems);
   const { ordered, normalizedOrder } = arrangeByStoredOrder({
-    items,
-    storedOrder: order,
-    getId: (item) => item.key,
+    items: catalog,
+    storedOrder,
+    getId: (entry) => entry.key,
   });
+
+  const setVisible = (key: string, visible: boolean) => {
+    persistHidden((prev) => toggleHiddenKey(prev, key, visible));
+  };
+
+  const move = (activeId: string, overId: string) => {
+    const updatedOrder = reorderStoredOrder({
+      activeId,
+      overId,
+      order: normalizedOrder,
+      visibleIds: ordered.map((entry) => entry.key),
+    });
+    if (updatedOrder) {
+      persistOrder(updatedOrder);
+    }
+  };
+
   return {
     items: ordered,
-    hidden,
-    setVisible(key: string, visible: boolean) {
-      setHidden((previous) =>
-        visible
-          ? previous.filter((id) => id !== key)
-          : [...new Set([...previous, key])],
-      );
-    },
-    move(activeId: string, overId: string) {
-      const next = reorderStoredOrder({
-        activeId,
-        overId,
-        order: normalizedOrder,
-        visibleIds: ordered.map((item) => item.key),
-      });
-      if (next) setOrder(next);
-    },
+    hidden: hiddenKeys,
+    setVisible,
+    move,
   };
 }

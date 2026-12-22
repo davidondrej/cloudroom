@@ -1,4 +1,6 @@
 import type {
+  PinThreadRequest,
+  PinThreadResponse,
   ReorderPinnedThreadRequest,
   ThreadArchiveAllResponse,
   ThreadResponse,
@@ -25,7 +27,6 @@ import {
   settleThreadListMembershipMutation,
   type ArchiveThreadsTransaction,
   type DeleteThreadTransaction,
-  type PinThreadPosition,
   type PinnedThreadOrderTransaction,
   type ThreadListMutationTransaction,
 } from "../cache-owners/thread-state-cache-owner";
@@ -38,9 +39,8 @@ interface ThreadIdInput {
   id: string;
 }
 
-type PinThreadInput = ThreadIdInput & {
+type PinThreadInput = ThreadIdInput & PinThreadRequest & {
   onOptimisticApplied?: () => void;
-  position?: PinThreadPosition;
 };
 
 type ReorderPinnedInput = ThreadIdInput & ReorderPinnedThreadRequest;
@@ -96,30 +96,15 @@ const applyUnpinnedThreadSuccess: ScopedMutationConfig<
 };
 
 export function usePinThread() {
-  return useThreadMembershipMutation<
-    {
-      orderedRoots: Awaited<
-        ReturnType<typeof sdk.threads.reorderPinned>
-      > | null;
-      thread: ThreadResponse;
-    },
-    PinThreadInput
-  >({
+  return useThreadMembershipMutation<PinThreadResponse, PinThreadInput>({
     meta: { errorMessage: "Failed to pin thread." },
-    mutationFn: async ({ id, position }) => {
-      const thread = await sdk.threads.pin({ threadId: id });
-      const orderedRoots = position
-        ? await sdk.threads
-            .reorderPinned({ threadId: id, ...position })
-            .catch(() => null)
-        : null;
-      return { orderedRoots, thread };
-    },
-    onMutate: async ({ id, onOptimisticApplied, position }, queryClient) => {
+    mutationFn: ({ id, detachFromParentId, position }) =>
+      sdk.threads.pin({ threadId: id, detachFromParentId, position }),
+    onMutate: async ({ id, onOptimisticApplied, ...request }, queryClient) => {
       try {
         return await beginPinThreadTransaction({
+          ...request,
           pinnedAt: Date.now(),
-          position,
           queryClient,
           threadId: id,
         });
@@ -127,22 +112,8 @@ export function usePinThread() {
         onOptimisticApplied?.();
       }
     },
-    onSuccess: (
-      { orderedRoots, thread },
-      _variables,
-      _context,
-      queryClient,
-    ) => {
-      const matchingRoot = orderedRoots?.find((root) => root.id === thread.id);
-      applyThreadPinStateResult({
-        pinSortKey: matchingRoot?.pinSortKey ?? null,
-        queryClient,
-        thread,
-      });
-      if (orderedRoots) {
-        applyReorderPinnedThreadResult({ orderedRoots, queryClient });
-      }
-    },
+    onSuccess: ({ pinSortKey, ...thread }, _variables, _context, queryClient) =>
+      applyThreadPinStateResult({ pinSortKey, queryClient, thread }),
   });
 }
 

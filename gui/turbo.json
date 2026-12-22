@@ -54,6 +54,7 @@
         "$TURBO_ROOT$/scripts/build-utils.mjs",
         "$TURBO_ROOT$/scripts/precompress-app-dist.mjs",
         "$TURBO_ROOT$/assets/room-logo.png",
+        "$TURBO_ROOT$/plugins/provider-claude-code/src/model-catalog-data.ts",
         "$TURBO_ROOT$/plugins/provider-*/icons/*.svg",
         "$TURBO_ROOT$/turbo.json"
       ],
@@ -485,6 +486,7 @@
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/plugins/custom-instructions/rules.ts",
         "$TURBO_ROOT$/plugins/director/src/**",
+        "$TURBO_ROOT$/plugins/provider-claude-code/src/model-catalog-data.ts",
         "$TURBO_ROOT$/plugins/secrets/app.tsx",
         "$TURBO_ROOT$/plugins/secrets/src/**"
       ]

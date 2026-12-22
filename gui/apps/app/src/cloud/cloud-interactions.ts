@@ -491,6 +491,7 @@ export class CloudInteractions {
             id: entry.gpuId,
             approve: obj.approve,
             max_credits: entry.maxCredits,
+            ...(obj.approve && obj.volume ? { volume: obj.volume } : {}),
           },
         });
       } else {

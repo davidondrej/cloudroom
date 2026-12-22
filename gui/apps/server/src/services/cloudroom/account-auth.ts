@@ -3,8 +3,10 @@ import { rm } from "node:fs/promises";
 import { z } from "zod";
 import { cloudLoginName, cloudLoginProvider, COMPUTER, COMPUTER_TITLE, type CloudLoginProvider } from "@cloudroom/domain";
 import { findCliExecutable } from "@cloudroom/process-utils";
+import { CLOUDROOM_INFERENCE_PROVIDERS, syncAllLocalCloudroomInferenceConfigs } from "@cloudroom/process-utils/cloudroom-inference";
 import { ApiError } from "../../errors.js";
 import type { LoggedWorkSessionDeps } from "../../types.js";
+import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import { ACCOUNT_CHANGED } from "./claude-token.js";
 import { authRequiredMessages, CloudroomClient, CloudroomConnectionError, CloudroomError, type CodexAuthStatus } from "./client.js";
 import { stopPreviews } from "./previews.js";
@@ -148,7 +150,18 @@ export class CloudAccountAuth {
         signal.throwIfAborted();
       }
       this.hooks.start();
+      this.invalidateInferenceCatalogs();
     });
+  }
+
+  private invalidateInferenceCatalogs(): void {
+    const primaryHostId = readPrimaryHostIdFromDataDir({ dataDir: this.rt.host.config.dataDir });
+    if (!primaryHostId) return;
+    const catalogs = (this.rt.host.deps as { lifecycleDedupers?: { providerModelCatalogs: { markProviderStale(hostId: string, providerId: string): void } } }).lifecycleDedupers?.providerModelCatalogs;
+    if (!catalogs) return;
+    for (const providerId of CLOUDROOM_INFERENCE_PROVIDERS) {
+      catalogs.markProviderStale(primaryHostId, providerId);
+    }
   }
 
   /** Signs out. `refused` is a token the website just refused as signed out (a password reset, say): the app then
@@ -176,6 +189,8 @@ export class CloudAccountAuth {
       this.rt.sandboxes.reset();
       this.rt.codexAccounts.reset();
       await this.rt.sandboxes.removeDeepapiKey().catch((error) => this.rt.host.warn("The DeepAPI key could not be removed from this Mac", error));
+      await syncAllLocalCloudroomInferenceConfigs(null).catch(() => {});
+      this.invalidateInferenceCatalogs();
       await stopSync(this.rt.host.deps);
     });
   }

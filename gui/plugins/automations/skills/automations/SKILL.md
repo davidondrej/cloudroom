@@ -12,7 +12,7 @@ script Run a stored server-side script and capture stdout/stderr/exit.
 
 Use the top-level `room-cli loop` command; `room-cli automation` is the same command. The CLI routes it to this plugin.
 
-A timer or reminder for the current thread needs one line: `room-cli wake <when> "<prompt>"`. It re-prompts this thread once, on its own agent; `<when>` is a delay (`5m`, `2h`, `24h`) or a time, and it fires within about a minute of then. Late? `loop show` says why it waits. It makes a one-time loop, so `list`, `update`, and `delete` work on it; a week after it ran with no error, it leaves the list. A thread a loop started can wake itself too, with up to 5 wakes waiting.
+A timer or reminder is a wake event, not a loop: `room-cli wake <when> "<prompt>"`. It re-prompts this thread once, on its own agent; `<when>` is a delay (`5m`, `2h`, `24h`) or a time, and it fires within about a minute of then. `room-cli wake list` shows the ones still waiting, and why one is late; `room-cli wake cancel <id>` cancels one. A thread a loop started can wake itself too, with up to 5 waiting.
 
 Pass `--project` explicitly for every automation command. Inside a thread, automations are stamped origin `agent` and record the creating thread automatically. Automation-spawned threads cannot create automations.
 
@@ -84,7 +84,7 @@ injected variables, or diagnose retries, timeouts, restarts, and silent runs.
 Managing:
 
 ```bash
-room-cli loop list --project <id> [--active]   # --active: leave out paused and finished loops, like done wakes
+room-cli loop list --project <id> [--active]   # --active: leave out paused and finished loops
 room-cli loop show <loopId> --project <id>
 room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [agent or script execution flags] (omitted settings are kept)
 room-cli loop pause <loopId> --project <id>

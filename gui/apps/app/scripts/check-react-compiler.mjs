@@ -16,6 +16,7 @@ const LOCKED_HOT_FILES = [
   "src/components/thread/timeline/ThreadTimelineRows.tsx",
   "src/components/thread/timeline/useThreadTimelineController.ts",
   "src/components/sidebar/SidebarWindowedItems.tsx",
+  "src/components/sidebar/windowing/use-sidebar-window.ts",
   "src/hooks/useThreadCreationOptions.ts",
 ];
 

@@ -22,9 +22,15 @@ description: Rent a GPU box with `room-cli gpu` for training, large models, CUDA
 6. `room-cli gpu pull ID work/out ./results` copies results back.
 7. `room-cli gpu stop ID` as soon as the GPU work is done. It's charged by the minute until then.
 
+## Persistent storage (private beta)
+
+- On paid plans, add `--volume models` at start to create or reattach a private volume at `/models`. Each attachment needs approval. Storage costs 80 credits per GB per month, even without a GPU. Only one session can attach a volume.
+- Save complete, uniquely named checkpoints. Close the files before stopping. Keep temporary files, caches and credentials outside the mount. For Hugging Face, run `hf upload OWNER/REPO /models/FOLDER` on the GPU with the user's authorization and a scoped token.
+- Without a GPU, run `room-cli gpu volume usage`, `list [NAME]`, `link NAME FILE` (download valid for up to an hour) or `delete NAME` (requires confirmation in Plan & Billing).
+
 ## Limits
 
-- One session per thread. It stops by itself at its hours or spending limit, or when it sits idle: no command running, or the GPU unused. That takes 5 minutes on the Free plan and 15 on paid plans, less while GPUs are scarce. Its files are deleted when it stops, so pull results first.
+- One session per thread. It stops by itself at its hours or spending limit, or when it sits idle: no command running, or the GPU unused. That takes 5 minutes on the Free plan and 15 on paid plans, less while GPUs are scarce. Files outside an attached volume are deleted when it stops, so pull results first.
 - `--count` up to 4 GPUs, `--hours` up to 8, `--on-demand` to avoid spot preemption. The Free plan gets 1 GPU and 1 session, and its 1,000 Cloud Credits cover about 8 minutes of spot H100 or 25 minutes of spot RTX 4090: leave `--hours` out and the session takes what they cover. The box has 4 vCPU and 16 GB RAM per GPU: add `--cpu` or `--memory` when the job needs more, like loading a large model. `--disk` and `--image` change the box too.
 - The box may only reach package registries (PyPI, apt, GitHub) and Hugging Face, not the whole internet. `pip` there needs `--break-system-packages`.
 - `room-cli gpu help` lists every command.

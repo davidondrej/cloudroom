@@ -531,13 +531,16 @@ describe("Cloudroom Connect relay", () => {
     const token = cookie.slice(`${SESSION_COOKIE}=`.length);
     let forwarded: { url: string; method: string; session: string | null; body: string } | null = null;
     let vouched: string | null = null;
+    let country: string | null = null;
     website = (request) => {
       forwarded = { url: request.url, method: request.method, session: request.headers.get(PHONE_SESSION_HEADER), body: "" };
+      country = request.headers.get("x-cloudroom-phone-country");
       vouched = request.headers.get("x-cloudroom-phone-user");
       return MiniflareResponse.json({ threads: [] });
     };
-    const response = await fetchRelay(`https://${handle}.${BASE}/__cloud/threads?x=1`, { headers: { cookie, "x-cloudroom-phone-user": "user-2.1.x" } });
+    const response = await fetchRelay(`https://${handle}.${BASE}/__cloud/threads?x=1`, { headers: { cookie, "x-cloudroom-phone-user": "user-2.1.x", "x-cloudroom-phone-country": "US" }, cf: { country: "IN" } as never });
     expect(response.status).toBe(200);
+    expect(country).toBe("IN");
     // Signed by the relay for the session's account, never the phone's own header.
     const [user, expires, signature] = (vouched ?? "").split(".");
     expect(user).toBe("user-1");

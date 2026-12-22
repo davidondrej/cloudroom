@@ -2155,6 +2155,12 @@ it.each(["codex", "pi"])("edits and cancels queued Cloud %s prompts, then steers
     await expect.poll(() => getThread(harness.db, thread.id)?.status).toBe("idle");
     expect((await request(`/threads/${thread.id}/compact`, {})).status).toBe(200);
     await expect.poll(() => commands.some((item) => (item as { url?: string }).url?.endsWith("/compact"))).toBe(true);
+    // It shows as working until Core ends it, so a message sent meanwhile queues.
+    expect(getThread(harness.db, thread.id)?.status).toBe("active");
+    const compact = commands.find((item) => (item as { url?: string }).url?.endsWith("/compact")) as { request_id: string };
+    record("receipt", { request_id: compact.request_id, command: "compact", state: "completed", input: {} });
+    record("state", { state: "idle" });
+    await expect.poll(() => getThread(harness.db, thread.id)?.status).toBe("idle");
     await service.control(thread.id, "stop");
     await expect.poll(() => service.threadStatus(thread.id)?.paused).toBe(true);
     const requested = harness.db.select().from(events).all().find((event) => event.type === "client/turn/requested");
@@ -2913,6 +2919,22 @@ it("tells a Local parent once when its Cloud child hasn't started after 10 minut
   } finally { service.stop(); core.closeAllConnections(); core.close(); await harness.cleanup(); }
 });
 
+it("lists a shared-sandbox child's Cloud loops and wake events from the sandbox's thread, and says which are the child's", async () => {
+  const harness = await createTestAppHarness(), service = cloudroom(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: seedHostSession(harness.deps).host.id });
+  const [parent, child] = [0, 1].map((n) => {
+    const thread = createThread(harness.db, harness.hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "idle" });
+    return { id: thread.id, sessionId: `cr_${n ? "child_1" : thread.id}` };
+  }) as [{ id: string; sessionId: string }, { id: string; sessionId: string }];
+  harness.db.insert(cloudroomThreads).values([parent, child].map(({ id, sessionId }) => ({ threadId: id, coreUrl: `sandbox:${parent.id}`, sessionId, startRequestId: `start_${id}`, model: "test-model", reasoning: "medium" }))).run();
+  const automations = vi.spyOn(service.sandboxes, "automations").mockResolvedValue({ automations: [{ id: "w1", kind: "wake", thread_id: parent.id, session_id: child.sessionId }] });
+  try {
+    const response = await harness.app.request("/api/v1/cloudroom/account/automations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "list", thread: child.id }) });
+    expect(automations.mock.calls.map(([body]) => body)).toContainEqual({ action: "list", thread: parent.id });
+    expect(await response.json()).toMatchObject({ automations: [{ id: "w1", session_thread_id: child.id }] });
+  } finally { vi.restoreAllMocks(); service.stop(); await harness.cleanup(); }
+});
+
 it("pauses a deleted project's own new-thread Cloud loops and leaves every other loop alone (#1673)", async () => {
   const harness = await createTestAppHarness(), service = cloudroom(harness.deps);
   const { project } = seedProjectWithSource(harness.deps, { hostId: seedHostSession(harness.deps).host.id });
@@ -2989,6 +3011,7 @@ it("emits a classified turn.failed event for live Cloud plan limits after storin
   setPluginThreadEventEmitter({
     emitThreadEvents: () => {},
     emitTerminalInput: () => {},
+    emitProviderRateLimits: () => {},
     emitThreadCreated: () => {},
     emitThreadActive: () => {},
     emitThreadIdle: () => {},

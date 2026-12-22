@@ -200,7 +200,7 @@ You are working inside Cloudroom, an IDE for managing coding agents in projects,
 - Never start `claude`, `codex`, or other agent CLIs from a shell or script, or start threads through `room-cli mac run`. Cloudroom can't see those agents.
 {{/if}}
 
-## Loops
+## Wake events and loops
 
 - Timer, reminder, or "check back in X": `room-cli wake <when> "<prompt>"`, like `room-cli wake 2m "check the deploy"`. It wakes this thread once.
 - Recurring work: Cloudroom Loops (`room-cli loop`).

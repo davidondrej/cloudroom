@@ -45,7 +45,7 @@ export function registerConnectorsCommands(program: Command, getUrl: () => strin
       const reply = await callAccount<{ connectors: ConnectorRow[] }>(getUrl(), "connectors", { action: "list" });
       if (outputJson(opts, reply)) return;
       if (!reply.connectors.length) {
-        console.log("No connectors yet. Add one with `room-cli connectors add <name> <url>` or Settings → Connectors.");
+        console.log("No connectors yet. Run `room-cli connectors add linear` or open Settings → Connectors.");
         return;
       }
       for (const c of reply.connectors) {
@@ -54,19 +54,19 @@ export function registerConnectorsCommands(program: Command, getUrl: () => strin
       }
     }));
 
-  cmd.command("add <name> <url>")
-    .description("Add a remote MCP connector")
-    .option("--transport <type>", "Transport: http or sse", "http")
+  cmd.command("add <name> [url]")
+    .description("Add a catalog or custom remote MCP connector (e.g. `add linear` or `add custom https://...`)")
+    .option("--transport <type>", "Transport: http or sse")
     .option("--auth <kind>", "Auth: auto, oauth, headers, or none", "auto")
     .option("-H, --header <key:value>", "Custom header (repeatable)", (val: string, all: string[] = []) => [...all, val])
     .option("--json", "Output raw JSON")
-    .action(action(async (name: string, url: string, opts: JsonOutputOptions & { transport: string; auth: string; header?: string[] }) => {
+    .action(action(async (name: string, url: string | undefined, opts: JsonOutputOptions & { transport?: string; auth: string; header?: string[] }) => {
       const headers = parseHeaders(opts.header);
       const reply = await callAccount<{ connector: ConnectorRow }>(getUrl(), "connectors", {
         action: "add",
         name,
-        url,
-        transport: opts.transport,
+        ...(url ? { url } : {}),
+        ...(opts.transport ? { transport: opts.transport } : {}),
         authKind: opts.auth,
         ...(headers ? { headers } : {}),
       });

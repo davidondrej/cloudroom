@@ -141,26 +141,31 @@ let app: TestAppHarness;
 afterEach(async () => { vi.restoreAllMocks(); await app?.cleanup(); });
 
 /** A busy Claude Code thread, written from the records its sandbox sends. `asked`: what the website gets to judge. */
-async function slowThread() {
-  app = await createTestAppHarness();
-  const { sandboxes } = cloudroom(app.deps), { project } = seedProjectWithSource(app.deps, { hostId: seedHostSession(app.deps).host.id });
-  const { id: threadId } = createThread(app.db, app.hub, { projectId: project.id, providerId: "claude-code", executionTarget: "cloud", status: "active" });
-  app.db.insert(cloudroomThreads).values({ threadId, coreUrl: `sandbox:${threadId}`, sessionId: "cr_1", startRequestId: "start", nativeId: "claude", model: "claude-opus-5-5", reasoning: "medium" }).run();
+async function slowThread(another?: { projectId?: string }) {
+  if (!another) app = await createTestAppHarness();
+  const { sandboxes } = cloudroom(app.deps), projectId = another?.projectId ?? seedProjectWithSource(app.deps, { hostId: seedHostSession(app.deps).host.id }).project.id;
+  const { id: threadId } = createThread(app.db, app.hub, { projectId, providerId: "claude-code", executionTarget: "cloud", status: "active" });
+  app.db.insert(cloudroomThreads).values({ threadId, coreUrl: `sandbox:${threadId}`, sessionId: threadId, startRequestId: threadId, nativeId: threadId, model: "claude-opus-5-5", reasoning: "medium" }).run();
   vi.spyOn(sandboxes, "currentPlan").mockReturnValue("pro");
   const asked = vi.spyOn(sandboxes, "gpuOffer").mockResolvedValue({ offer: { label: "50x faster on a GPU", title: "Move it", note: "RTX 4090", start: ["start"], say: "Run this on the GPU instead.", tell: "Use {id}" } });
-  let sequence = 0, turn = "";
-  const record = (kind: string, data: object, native?: object) => projectRecords(app.db, threadId, [{ sequence: ++sequence, timestamp_ms: Date.now(), session_id: "cr_1", kind,
+  let sequence = 0, turn = "", clock = Date.now();
+  const record = (kind: string, data: object, native?: object) => projectRecords(app.db, threadId, [{ sequence: ++sequence, timestamp_ms: clock, session_id: threadId, kind,
     data: { harness: "claude-code", request_id: turn, item_id: `${sequence}`, ...data }, ...(native ? { native: JSON.stringify(native) } : {}) } as SessionRecord]);
   return {
-    threadId, sandboxes, asked,
+    threadId, projectId, sandboxes, asked,
     turn() { turn = `turn-${sequence}`; record("receipt", { command: "prompt", state: "accepted", input: { text: "Go" } }); record("state", { state: "starting_turn" }); record("state", { state: "running" }); },
     say: (text: string) => record("item_completed", { item_type: "text", text }),
     /** Starts a command, in the background when it has a name. Returns what the chip asks with. */
     run(command: string, name?: string) {
       record("item_started", { item_type: "tool_use", tool_name: "Bash", input: { command, ...(name ? { description: name, run_in_background: true } : {}) } });
-      if (!name) return { threadId, itemId: `${turn}:${sequence}`, command };
+      if (!name) return { threadId, itemId: `${turn}:${sequence}` };
       record("native_event", { type: "system" }, { type: "system", subtype: "task_started", task_type: "local_bash", task_id: "job", description: name });
-      return { threadId, itemId: "task:job", command: name };
+      return { threadId, itemId: "task:job" };
+    },
+    end({ itemId }: { itemId: string }, minutes: number, status = "completed") {
+      clock += minutes * 60_000;
+      if (itemId === "task:job") record("native_event", { type: "system" }, { type: "system", subtype: "task_notification", task_id: "job", status });
+      else record("item_completed", { item_id: itemId.split(":")[1], item_type: "tool_use", tool_name: "Bash", is_error: status === "failed" });
     },
   };
 }
@@ -178,6 +183,28 @@ it("judges a background job by its real command, not only by the agent's name fo
   turn(); say("On it."); const job = run("whisper talk.mp3", "Write down the interview");
   say("It runs in the background, so I'll write the README."); await gpuOffer(app.deps, job);
   expect(asked.mock.calls).toEqual([[{ thread: threadId, command: "whisper talk.mp3", said: "On it.\nWrite down the interview" }]]);
+});
+
+it("offers a GPU right away when a job that took minutes starts again in another chat", async () => {
+  const last = await slowThread();
+  last.turn(); last.end(last.run(7 as never), 6); /* A tool whose `command` isn't text never stops the chat. */ last.end(last.run("blender -b film.blend -f 1"), 21); last.end(last.run("python whisper_all.py", "Transcribe the calls"), 7); last.end(last.run("whisper talk.mp3"), 9);
+  const { threadId, turn, run, asked } = await slowThread(last);
+  turn(); expect(await gpuOffer(app.deps, { ...run("cd /code && xvfb-run -a blender -b film.blend -P lights.py -f 2"), early: true })).toMatchObject({ label: "50x faster on a GPU" });
+  await gpuOffer(app.deps, { ...run("pip install -q torch && nohup python3 -u whisper_all.py --lang de &"), early: true });
+  expect(asked.mock.calls).toEqual([
+    [{ thread: threadId, command: "cd /code && xvfb-run -a blender -b film.blend -P lights.py -f 2", said: "", earlier: { command: "blender -b film.blend -f 1", ms: 21 * 60_000 }, early: true }],
+    [{ thread: threadId, command: "pip install -q torch && nohup python3 -u whisper_all.py --lang de &", said: "", earlier: { command: "python whisper_all.py", ms: 7 * 60_000 }, early: true }],
+  ]);
+  // An early no, still on its way at 30 seconds, answers every early ask but not the normal one.
+  const job = run("uv run whisper --help"), early = { ...job, early: true }; asked.mockResolvedValueOnce({ offer: null });
+  expect(await Promise.all([early, early, job].map((item) => gpuOffer(app.deps, item)))).toEqual([null, null, expect.objectContaining({ label: "50x faster on a GPU" })]);
+});
+
+it.each([["a quick run", 4], ["a failed run", 21, "failed"], ["another program", 21, "completed", "python train.py"], ["another project", 21, "completed", "blender -b a.blend", {}]] as const)("waits the 30 seconds after %s", async (_case, minutes, status = "completed", command = "blender -b a.blend", other = undefined) => {
+  const last = await slowThread(); last.turn(); last.end(last.run(command), minutes, status);
+  const { threadId, turn, run, asked } = await slowThread(other ?? last); turn(); const job = run("blender -b a.blend");
+  expect(await gpuOffer(app.deps, { ...job, early: true })).toBeNull(); expect(asked).not.toHaveBeenCalled();
+  await gpuOffer(app.deps, job); expect(asked.mock.calls).toEqual([[{ thread: threadId, command: "blender -b a.blend", said: "" }]]);
 });
 
 it.each(["card", "approved budget"])("stops the GPU and says why when the agent can't be reached (%s)", async (approval) => {

@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { AcpDialect } from "../dialect.js";
+import { dshOverlay } from "../dsh.js";
 import type {
   AcpAgentCommandParam,
   AcpSessionParams,
@@ -404,9 +405,11 @@ export function createModelDiscovery(): ModelDiscoveryService {
     let agentExited = false;
     let onListUpdate = (): void => {};
 
+    const launchArgs = [...agent.args];
+    const clearOverlay = dialect?.id === "dsh" ? dshOverlay(launchArgs, undefined, childEnv) : undefined;
     const connection = createAcpAgentConnection({
       command: agent.command,
-      args: agent.args,
+      args: launchArgs,
       cwd: agent.cwd ?? process.cwd(),
       env: childEnv,
       recordThreadId: null,
@@ -603,7 +606,7 @@ export function createModelDiscovery(): ModelDiscoveryService {
             error instanceof Error ? error.message : String(error)
           }\n`,
         );
-        if (dialect?.id === "antigravity") {
+        if (dialect?.id === "antigravity" || dialect?.id === "dsh") {
           throw error;
         }
         return { models: null };
@@ -630,6 +633,7 @@ export function createModelDiscovery(): ModelDiscoveryService {
                   timeoutMs: DISCOVERY_SESSION_DELETE_TIMEOUT_MS,
                 }),
           )
+          .finally(() => clearOverlay?.())
           .catch(() => undefined)
           .finally(() => {
             runningDiscoveries.delete(discovery);

@@ -346,6 +346,10 @@ export interface CloudAutomation {
   updated_at?: string;
   /** The loop's project: its home for a project loop, else its thread's project. Null when the thread is gone. */
   project_id?: string | null;
+  /** A wake event fires once and continues its own thread; every other one is a loop. Missing from older websites. */
+  kind?: "wake" | "loop";
+  /** A wake event that was sent; it turns off once its turn ends. */
+  fired?: boolean;
   /** Each run starts a fresh Cloud thread in its own sandbox (ADR 0239). Missing until the website's 0069 update. */
   new_thread?: boolean;
   /** Runs first in the thread's sandbox: no output skips the run, output goes to the agent (ADR 0246). */
@@ -411,7 +415,8 @@ export type CloudAutomationRequest =
   // A fresh-thread loop is made from its project; a loop that re-prompts a thread, from that thread.
   | ({ action: "create"; thread?: string; project?: string } & CloudAutomationFields)
   | ({ action: "update"; id: string } & CloudAutomationFields)
-  | { action: "run" | "delete" | "hook"; id: string }
+  // `kind` is for a delete: refuse to delete a loop (`room-cli wake cancel`).
+  | { action: "run" | "delete" | "hook"; id: string; kind?: "wake" }
   // A cloud loop's run threads from the last 7 days, for its usage estimate (docs/scopes/loops.md).
   | { action: "runs"; id: string }
   // What a completed run of each template usually uses, across accounts (docs/scopes/loops.md). A template with too few
@@ -567,12 +572,15 @@ export interface CloudroomArea {
   addGithubRepo(input: { repo: string; verify?: boolean }): Promise<{ projectId: string }>;
   /** Another project a new thread's prompt looks like it belongs in, or null. */
   projectSuggestion(input: { prompt: string; projectId: string }, signal?: AbortSignal): Promise<{ projectId: string | null }>;
-  /** What to show next to a command that has run 30 seconds, when a GPU would really speed it up (docs/scopes/gpus.md). */
-  gpuOffer(input: { threadId: string; itemId: string; command: string }, signal?: AbortSignal): Promise<{ offer: { label: string; title: string; note: string } | null }>;
+  /** What to show next to a command that has run 30 seconds, when a GPU would really speed it up. `early`: before that, only for a job that took minutes before (docs/scopes/gpus.md). */
+  gpuOffer(input: { threadId: string; itemId: string; early: boolean }, signal?: AbortSignal): Promise<{ offer: { label: string; title: string; note: string } | null }>;
   /** The click on it: shows the GPU approval card in the thread. */
   acceptGpuOffer(input: { threadId: string; itemId: string }): Promise<{ ok: boolean }>;
+  /** The question under a finished Cloud thread that did a job worth repeating, like "Do this every day at 9:00", or the user's answer to it (docs/scopes/loops.md). */
+  loopOffer(input: { threadId: string; action?: "accepted" | "dismissed" }, signal?: AbortSignal): Promise<{ offer: { say: string } | null }>;
   refusalCheck(input: { userMessage: string; agentReply: string }, signal?: AbortSignal): Promise<{ refused: boolean }>;
   promptSuggestion(input: { threadId: string }, signal?: AbortSignal): Promise<{ suggestion: string | null }>;
+  promptSuggestionModel(signal?: AbortSignal): Promise<{ model: string | null }>;
   promptSuggestionEvent(input: { threadId: string; action: "shown" | "accepted" }): Promise<{ ok: boolean }>;
   /** A skill to save, when this thread just finished a job the user keeps repeating (docs/scopes/skill-suggestions.md). */
   skillSuggestion(input: { threadId: string }, signal?: AbortSignal): Promise<{ suggestion: { name: string; what: string; count: number; prompt: string } | null }>;
@@ -732,14 +740,18 @@ export interface CloudroomArea {
   publishThreadSite(threadId: string, input: { name: string; update: boolean }): Promise<HostedSite>;
   /** What the thread has online, and what its localhost page's publish is doing. Never calls the website. */
   threadPublish(threadId: string, signal?: AbortSignal): Promise<ThreadPublish>;
-  /** The first of the thread's localhost pages (`urls`, up to 5) that can go online, now or after a build. False: none can. Null: that can't be told now. */
-  publishable(threadId: string, urls: string[]): Promise<{ url: string; needsBuild: boolean } | false | null>;
-  /** Builds the thread's localhost page (`url`) and puts it on cloudroom.page as `slug`. `threadPublish` tells how it goes. Without `public`, the address keeps who can open it. */
+  /** The first of the thread's pages (`urls`, up to 10) that can go online, now or after a build: localhost ones, or an HTML file made in this chat as a `file:` address, which gets its own `slug`. False: none can. Null: that can't be told now. */
+  publishable(threadId: string, urls: string[]): Promise<{ url: string; needsBuild: boolean; slug?: string } | false | null>;
+  /** Builds the thread's localhost page (`url`), or takes its HTML file, and puts it on cloudroom.page as `slug`. `threadPublish` tells how it goes. Without `public`, the address keeps who can open it. */
   publishPage(threadId: string, input: { url: string; slug: string; public?: boolean }): Promise<ThreadPublish>;
   /** How saving a thread's file to cloud storage goes, and its size for the price. Never calls the website or wakes a sandbox. */
   threadFileSave(threadId: string, path: string, signal?: AbortSignal): Promise<ThreadFileSave>;
   /** Saves a thread's file to the account's cloud storage. `threadFileSave` tells how it goes. `move` then takes it out of its Cloud sandbox, to free the disk. */
   saveThreadFile(threadId: string, path: string, move?: boolean): Promise<ThreadFileSave>;
+  /** Saves one or more uploaded project attachments to the account's cloud storage. `attachmentSaveState` tells how it goes. */
+  saveAttachments(projectId: string, paths: readonly string[]): Promise<AttachmentBatchSave>;
+  /** Current progress of an attachment batch upload started with `saveAttachments`. */
+  attachmentSaveState(id: string, signal?: AbortSignal): Promise<AttachmentBatchSave>;
   /** The file to offer to move off a Cloud thread's low disk: a big one the agent named in the chat. Null when there is none. */
   movableFile(threadId: string, signal?: AbortSignal): Promise<{ path: string; size: number } | null>;
   /** Puts a file in the account's cloud storage, in parts, for one too big to attach. A message carries it as a `localFile` with the path `cloud-storage:/` and its key. */
@@ -769,6 +781,15 @@ export interface SetupShareLink {
   token: string;
   updatedAt: string;
   expiresAt: string;
+}
+
+export interface ConnectorCatalogItem {
+  slug: string;
+  label: string;
+  description: string;
+  url: string;
+  transport: "http" | "sse";
+  authKind: "oauth" | "headers" | "none";
 }
 
 export interface ConnectorSummary {
@@ -861,8 +882,8 @@ export interface ThreadPublish {
   step: "building" | "uploading" | null;
   /** Why the last publish failed. `output` is the end of a failed build's log, `folder` the app that needs a build. */
   error: { code: string; message: string; output?: string; folder?: string } | null;
-  /** `local`: it calls a server on the user's computer, which its visitors can't reach. */
-  site: Pick<HostedSite, "slug" | "url" | "visibility" | "status"> & { updatedAt: number; local: boolean } | null;
+  /** `local`: it calls a server on the user's computer, which its visitors can't reach. `folder`: where it comes from, the `file:` address of one HTML file. */
+  site: Pick<HostedSite, "slug" | "url" | "visibility" | "status"> & { updatedAt: number; local: boolean; folder?: string | null } | null;
   /** A message was sent since the site's code, so an update may be due. */
   behind: boolean;
   /** What the card's form starts with: what the running or failed publish was asked for, else an address to offer. */
@@ -885,6 +906,17 @@ export interface ThreadFileSave {
 export interface StoredFileStart {
   key: string;
   upload: string | null;
+}
+
+/** Progress of saving uploaded chat attachments to cloud storage. */
+export interface AttachmentBatchSave {
+  id: string;
+  /** 0 to 99 while uploading, null once finished or failed. */
+  percent: number | null;
+  total: number;
+  saved: number;
+  keys: string[];
+  error: string | null;
 }
 
 export interface RoomImportResult {
@@ -958,8 +990,10 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     projectSuggestion: (input, signal) => transport.readJson(request("/project-suggestion", input, signal)) as Promise<{ projectId: string | null }>,
     gpuOffer: (input, signal) => transport.readJson(request("/gpu-offer", input, signal)) as Promise<{ offer: { label: string; title: string; note: string } | null }>,
     acceptGpuOffer: (input) => transport.readJson(request("/gpu-offer/accept", input)) as Promise<{ ok: boolean }>,
+    loopOffer: (input, signal) => transport.readJson(request("/loop-offer", input, signal)) as Promise<{ offer: { say: string } | null }>,
     refusalCheck: (input, signal) => transport.readJson(request("/refusal-check", input, signal)) as Promise<{ refused: boolean }>,
     promptSuggestion: (input, signal) => transport.readJson(request("/prompt-suggestion", input, signal)) as Promise<{ suggestion: string | null }>,
+    promptSuggestionModel: (signal) => transport.readJson(request("/prompt-suggestion/model", undefined, signal)) as Promise<{ model: string | null }>,
     promptSuggestionEvent: (input) => transport.readJson(request("/prompt-suggestion/event", input)) as Promise<{ ok: boolean }>,
     skillSuggestion: (input, signal) => transport.readJson(request("/skill-suggestion", input, signal)) as Promise<{ suggestion: { name: string; what: string; count: number; prompt: string } | null }>,
     skillSuggestionEvent: (input) => transport.readJson(request("/skill-suggestion/event", input)) as Promise<{ ok: boolean }>,
@@ -1081,10 +1115,12 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     threadSite: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/site`, { signal })) as Promise<ThreadSite>,
     publishThreadSite: (threadId, input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/site`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<HostedSite>,
     threadPublish: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/publish`, { signal })) as Promise<ThreadPublish>,
-    publishable: (threadId, urls) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/publishable?${new URLSearchParams(urls.map((url) => ["url", url]))}`)) as Promise<{ url: string; needsBuild: boolean } | false | null>,
+    publishable: (threadId, urls) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/publishable?${new URLSearchParams(urls.map((url) => ["url", url]))}`)) as Promise<{ url: string; needsBuild: boolean; slug?: string } | false | null>,
     publishPage: (threadId, input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/publish`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<ThreadPublish>,
     threadFileSave: (threadId, path, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/save-file?${new URLSearchParams({ path })}`, { signal })) as Promise<ThreadFileSave>,
     saveThreadFile: (threadId, path, move) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/save-file`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path, move }) })) as Promise<ThreadFileSave>,
+    saveAttachments: (projectId, paths) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/save-attachments`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ projectId, paths }) })) as Promise<AttachmentBatchSave>,
+    attachmentSaveState: (id, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/save-attachments/${encodeURIComponent(id)}`, { signal })) as Promise<AttachmentBatchSave>,
     movableFile: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/movable-file`, { signal })) as Promise<{ path: string; size: number } | null>,
     storeFile: async ({ file, onPercent, signal, ...input }) => {
       const call = (path: string, init: RequestInit) => transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/stored-files${path}`, { ...init, signal });

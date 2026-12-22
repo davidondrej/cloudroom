@@ -28,6 +28,8 @@ import type { TimelineTitleActionResolver } from "./TimelineTitleView.js";
 import { TimelineReasoningExpansionProvider } from "./TimelineReasoningExpansion.js";
 import { TimelineWorkingIndicator } from "./TimelineWorkingIndicator.js";
 import { UnsentVoiceMessages } from "./UnsentVoiceMessages.js";
+import { LoopOffer } from "./LoopOffer.js";
+import { WaitingWakes } from "./WaitingWakes.js";
 import type {
   ThreadTimelineForkMessageHandler,
   ThreadTimelineEditMessageHandler,
@@ -286,8 +288,14 @@ export function ThreadTimelineSurface({
         {isThreadTimelinePending ? null : (
           <UnsentVoiceMessages threadId={threadId} />
         )}
+        {!isThreadTimelinePending && ["idle", "error"].includes(threadRuntimeDisplayStatus) ? (
+          <WaitingWakes threadId={threadId} />
+        ) : null}
         {/* Plugins draw one quiet line under the last message here (the Director's "can handle this"). */}
         <div className="contents" data-thread-timeline-end-slot={threadId} />
+        {!isThreadTimelinePending && threadRuntimeDisplayStatus === "idle" ? (
+          <LoopOffer key={threadId} threadId={threadId} />
+        ) : null}
         {hostConnectionNotice ? (
           <TimelineStatusIndicator
             label={hostConnectionNotice.label}

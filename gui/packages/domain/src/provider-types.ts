@@ -23,6 +23,7 @@ export const modelServiceTierSchema = z.object({
 export type ModelServiceTier = z.infer<typeof modelServiceTierSchema>;
 
 export const modelInfoSchema = z.object({
+  requiresSignIn: z.boolean().optional(),
   creator: z.string().min(1).optional(),
   parameters: z.string().min(1).optional(),
   contextWindow: z.number().int().positive().optional(),

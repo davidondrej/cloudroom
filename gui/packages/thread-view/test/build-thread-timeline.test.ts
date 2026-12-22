@@ -2520,6 +2520,80 @@ describe("buildThreadTimelineFromEvents", () => {
         planLimitSwitch: expect.objectContaining({ to: "codex", resend: true }),
       }),
     ]);
+
+    // Never Stop auto-bridge annotates planLimitSwitch, while auto-return renders its own seam row.
+    const neverStopRows = collectSystemRows(
+      buildTimelineRows([
+        systemErrorEvent({
+          message: "Turn failed",
+          detail: "You've hit your 5-hour limit",
+          seq: 1,
+        }),
+        systemOperationEvent({
+          seq: 2,
+          operation: "harness_switch",
+          message: "Switched to Cloudroom Agent.",
+          metadata: {
+            from: "claude-code",
+            to: "cloudroom-agent",
+            resend: true,
+            neverStop: {
+              kind: "bridge",
+              auto: true,
+              fromProvider: "claude-code",
+              fromModel: "claude-opus-5-5",
+              fromReasoning: "high",
+              toProvider: "cloudroom-agent",
+              toModel: "cloudroom/deepseek-v4.1-flash-1214",
+              resetsAtMs: 1_800_000_000_000,
+              limitLabel: "5-hour limit",
+              bridgedAt: 1_799_990_000_000,
+            },
+          },
+        }),
+        systemOperationEvent({
+          seq: 3,
+          operation: "harness_switch",
+          message: "Returned to Claude Code.",
+          metadata: {
+            from: "cloudroom-agent",
+            to: "claude-code",
+            resend: false,
+            neverStop: {
+              kind: "return",
+              auto: true,
+              fromProvider: "cloudroom-agent",
+              fromModel: "cloudroom/deepseek-v4.1-flash-1214",
+              fromReasoning: null,
+              toProvider: "claude-code",
+              toModel: "claude-opus-5-5",
+              resetsAtMs: 1_800_000_000_000,
+              limitLabel: "5-hour limit",
+              bridgedAt: 1_800_000_060_000,
+            },
+          },
+        }),
+      ]),
+    );
+    expect(neverStopRows).toEqual([
+      expect.objectContaining({
+        planLimitSwitch: expect.objectContaining({
+          from: "claude-code",
+          to: "cloudroom-agent",
+          auto: true,
+          model: "cloudroom/deepseek-v4.1-flash-1214",
+          limitLabel: "5-hour limit",
+          resetsAtMs: 1_800_000_000_000,
+        }),
+      }),
+      expect.objectContaining({
+        neverStopReturn: {
+          fromProvider: "cloudroom-agent",
+          toProvider: "claude-code",
+          toModel: "claude-opus-5-5",
+        },
+      }),
+    ]);
     expect(
       quota(
         false,

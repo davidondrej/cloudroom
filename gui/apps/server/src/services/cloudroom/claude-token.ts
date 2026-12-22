@@ -59,11 +59,25 @@ export function desktopClaude(): string | undefined {
 }
 
 /** `claude auth status` on this Mac, or null when Claude Code is missing or the check fails. */
-export function claudeAuthStatus(): Promise<{ loggedIn?: unknown; subscriptionType?: unknown } | null> {
+export function claudeAuthStatus(
+  extraEnv?: Record<string, string>,
+): Promise<{ loggedIn?: unknown; subscriptionType?: unknown; planTier?: unknown } | null> {
   const binary = claudeBinary();
   if (!binary) return Promise.resolve(null);
+  let env: NodeJS.ProcessEnv | undefined;
+  if (extraEnv && Object.keys(extraEnv).length > 0) {
+    env = { ...process.env };
+    for (const [key, value] of Object.entries(extraEnv)) {
+      if (value === "") delete env[key];
+      else env[key] = value;
+    }
+  }
   // Signed out exits 1 with valid JSON.
-  return execPortableFile(binary, ["auth", "status", "--json"], { timeoutMs: 10_000, maxBuffer: 1024 * 1024 })
+  return execPortableFile(binary, ["auth", "status", "--json"], {
+    timeoutMs: 10_000,
+    maxBuffer: 1024 * 1024,
+    ...(env ? { env } : {}),
+  })
     .then(({ stdout }) => stdout, (error: { stdout?: string }) => error.stdout ?? "")
     .then((stdout) => { try { return JSON.parse(stdout) ?? null; } catch { return null; } });
 }

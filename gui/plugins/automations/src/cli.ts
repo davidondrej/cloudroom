@@ -1521,9 +1521,9 @@ function printRunTable(runs: AutomationRunResponse[]): string {
 function helpText(): string {
   return `Loop commands (room-cli automation is the same command)
 
-room-cli loop list --project <id> [--active] [--limit <count>] [--offset <n>]   Also lists the Cloud loops whose thread is in that project; --active leaves out paused and finished ones, like done wakes
+room-cli loop list --project <id> [--active] [--limit <count>] [--offset <n>]   Also lists the Cloud loops whose thread is in that project; --active leaves out paused and finished ones
 room-cli loop create --project <id> --name <name> (--cron <expr> --timezone <tz> | --every <duration> | --at <datetime> | --in <duration> | --webhook) (--prompt <text> (--provider <id> --model <model> [--reasoning <level>] | --agent <provider,model[,level]>...) [--pin-model] [--single-pin] [--service-tier default|fast] [--permission-mode accept-edits|auto|full] | --script <inline> | --script-file <path> [--host <name-or-id>]) [--priority 1-4]
-room-cli wake <when> "<prompt>"            A timer or reminder: wakes this thread once, in 5m/2h/24h or at a time (same as loop wake)
+room-cli wake <when> "<prompt>"            Not a loop: a timer or reminder that wakes this thread once, in 5m/2h/24h or at a time (see room-cli wake --help)
 room-cli loop create --template <id> --project <id> [--cloud|--local] [any flag above]   Uses a connected agent. Scheduled templates run immediately, then on schedule.
 room-cli loop templates                    Ready-made loops, with their priority, schedule, and agent
 room-cli loop show <loopId> --project <id>
@@ -1658,6 +1658,7 @@ const CLOUD_LIST_TIMEOUT_MS = 20_000;
 async function projectCloudAutomations(
   room: Pick<RoomPluginApi, "sdk">,
   projectId: string,
+  wakes: boolean,
   strict = false,
   signal?: AbortSignal,
   active = false,
@@ -1668,7 +1669,7 @@ async function projectCloudAutomations(
   // loop list already answered without Cloud loops, so a late answer starts no thread lookups.
   signal?.throwIfAborted();
   // --active drops paused and finished loops first, so their threads aren't looked up and can't fail a page (#3644).
-  const automations = active ? all.filter((a) => a.enabled) : all;
+  const automations = all.filter((a) => (a.kind === "wake") === wakes && (!active || a.enabled));
   // A project loop's home is its project, the website's isProjectHome: another project's is no thread to look up (#3644).
   const threadIds = [
     ...new Set(
@@ -1702,6 +1703,7 @@ async function runListCommand(
   service: Pick<AutomationService, "list">,
   args: ParsedArgs,
   jsonError: boolean,
+  wakes: boolean,
 ): Promise<PluginCliResult> {
   const projectId = requireFlag(args, "project");
   const active = boolFlag(args, "active");
@@ -1712,7 +1714,7 @@ async function runListCommand(
   }
   const end = offset + parseLimit(args, Infinity);
   const result = service
-    .list({ projectId })
+    .list({ projectId, wakes })
     .filter(
       (loop) =>
         !active ||
@@ -1741,7 +1743,7 @@ async function runListCommand(
       }, CLOUD_LIST_TIMEOUT_MS);
     });
     cloud = await Promise.race([
-      projectCloudAutomations(room, projectId, paged, timeout.signal, active),
+      projectCloudAutomations(room, projectId, wakes, paged, timeout.signal, active),
       late,
     ])
       .then(
@@ -1766,12 +1768,12 @@ async function runListCommand(
     const cloudPage = cloud.automations.slice(Math.max(0, offset - result.length), Math.max(0, stop - result.length));
     const text =
       (local.length === 0 ? "" : printAutomationTable(local)) +
-      (cloudPage.length === 0 ? "" : `Cloud loops\n${cloudPage.map(printCloudAutomation).join("")}`);
+      (cloudPage.length === 0 ? "" : `Cloud ${wakes ? "wake events" : "loops"}\n${cloudPage.map(printCloudAutomation).join("")}`);
     return {
       exitCode: 0,
       stdout:
         optionalJson(args, [...local, ...cloudPage.map((automation) => ({ ...automation, cloud: true }))]) ??
-        (text || (cloud.error ? "No Local loops found\n" : "No loops found\n")),
+        (text || `No ${cloud.error ? "Local " : ""}${wakes ? "wake events waiting" : "loops found"}\n`),
       ...(cloud.error ? { stderr: cloud.error } : {}),
     };
   };
@@ -1793,7 +1795,7 @@ async function runListCommand(
   const big = result[offset] ?? cloud.automations[offset - result.length]!;
   const next =
     fit > 0
-      ? `Page it: room-cli loop list --project ${projectId}${active ? " --active" : ""}${json ? " --json" : ""} --limit ${fit} --offset ${offset}, then go on from --offset ${offset + fit}.`
+      ? `Page it: room-cli ${wakes ? "wake" : "loop"} list --project ${projectId}${active && !wakes ? " --active" : ""}${json ? " --json" : ""} --limit ${fit} --offset ${offset}, then go on from --offset ${offset + fit}.`
       : `Loop ${big.id} alone is too big for one page. Read it with room-cli loop show ${big.id}${offset < result.length ? ` --project ${projectId}` : ""}, then go on from --offset ${offset + 1}.`;
   const error: PluginCliOutputLimitError = {
     code: "plugin_cli_output_too_large",
@@ -1867,7 +1869,7 @@ async function cloudScript(room: Pick<RoomPluginApi, "sdk">, args: ParsedArgs, c
   return file ? { script: file.content } : {};
 }
 
-async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArgs, ctx: PluginCliContext): Promise<PluginCliResult> {
+async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArgs, ctx: PluginCliContext, wakes: boolean): Promise<PluginCliResult> {
   const cloud = room.sdk.cloudroom;
   const id = args.positionals[0];
   const one = async (request: Parameters<Cloud["automations"]>[0], verb: string) => {
@@ -1902,10 +1904,8 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
       action: "list",
       ...(flag(args, "thread") ? { thread: flag(args, "thread")! } : {}),
     });
-    const automations = boolFlag(args, "active")
-      ? all.filter((a) => a.enabled)
-      : all;
-    return { exitCode: 0, stdout: optionalJson(args, automations) ?? (automations.length ? automations.map(printCloudAutomation).join("") : "No cloud loops found\n") };
+    const automations = all.filter((a) => (a.kind === "wake") === wakes && (!boolFlag(args, "active") || a.enabled));
+    return { exitCode: 0, stdout: optionalJson(args, automations) ?? (automations.length ? automations.map(printCloudAutomation).join("") : `No cloud ${wakes ? "wake events waiting" : "loops found"}\n`) };
   }
   if (args.command === "show") {
     if (!id) throw new Error("Missing cloud loop ID.");
@@ -1958,8 +1958,8 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
   if (args.command === "delete") {
     if (!boolFlag(args, "yes")) throw new Error("Deletion requires --yes when run through the plugin CLI.");
     const resolvedId = await resolveId();
-    await cloud.automations({ action: "delete", id: resolvedId });
-    return { exitCode: 0, stdout: optionalJson(args, { ok: true, id: resolvedId }) ?? `Cloud loop ${resolvedId} deleted\n` };
+    await cloud.automations({ action: "delete", id: resolvedId, ...(wakes ? { kind: "wake" } : {}) });
+    return { exitCode: 0, stdout: optionalJson(args, { ok: true, id: resolvedId }) ?? `${resolvedId} deleted\n` };
   }
   if (args.command === "runs") {
     const { history = [] } = await cloud.automations({ action: "history", id: await resolveId(), limit: Math.min(parseLimit(args, 20), 100) });
@@ -2110,15 +2110,24 @@ async function runReportCommand(
 }
 
 const WAKE_USAGE =
-  'room-cli wake <when> "<prompt>"   Wake this thread once with a prompt: a timer or a reminder.\n  <when> is a delay like 5m, 2h, 24h, or a time like 2026-12-01T09:00. It fires within about a minute of then.\n  A wake is a one-time loop: see it with room-cli loop list --project <id>, cancel it with room-cli loop delete <loopId> --project <id> --yes.\n';
+  'room-cli wake <when> "<prompt>"   Wake this thread once with a prompt: a timer or a reminder.\n  <when> is a delay like 5m, 2h, 24h, or a time like 2026-12-01T09:00. It fires within about a minute of then.\nroom-cli wake list          The wake events still waiting in this thread\'s project, or --project <id>\nroom-cli wake cancel <id>   Cancel one\n';
 
 /** `wake 2m "text"` as the `create` it stands for: a one-time re-prompt of the calling thread, on its own agent.
- *  The words after the time are the prompt as typed, so a prompt may hold `--flags`. */
-async function wakeAsCreate(
+ *  The words after the time are the prompt as typed, so a prompt may hold `--flags`. `wake list` and `wake cancel ID`
+ *  stand for `list --active` and `delete ID`, in the calling thread's project. */
+async function wakeAsLoop(
   room: Pick<RoomPluginApi, "sdk">,
   argv: string[],
   ctx: PluginCliContext,
 ): Promise<string[]> {
+  if (argv[0] === "list" || argv[0] === "cancel") {
+    const args = argv.slice(1);
+    if (!args.some((word) => word.startsWith("--project"))) {
+      if (!ctx.threadId) throw new Error("Outside a thread, pass --project <id>.");
+      args.push(`--project=${(await room.sdk.threads.get({ threadId: ctx.threadId })).projectId}`);
+    }
+    return argv[0] === "list" ? ["list", "--active", ...args] : ["delete", "--yes", ...args];
+  }
   const [when, ...words] = argv.filter((word) => word !== "--json");
   const prompt = words.join(" ").trim();
   if (!when || when.startsWith("-") || !prompt) throw new Error(`Usage: ${WAKE_USAGE}`);
@@ -2177,7 +2186,7 @@ export function registerAutomationCli(args: {
       {
         // A plugin has one top-level command, so the CLI sends `room-cli wake` here.
         name: "wake",
-        summary: "Wake this thread once with a prompt: a timer or a reminder",
+        summary: "Wake this thread once with a prompt: a timer or a reminder, not a loop",
         usage: WAKE_USAGE.trimEnd(),
       },
       {
@@ -2258,7 +2267,7 @@ export function registerAutomationCli(args: {
         if (wake && (given.length === 1 || given[1] === "--help" || given[1] === "-h")) {
           return { exitCode: 0, stdout: WAKE_USAGE };
         }
-        const argv = wake ? await wakeAsCreate(bb, given.slice(1), ctx) : given;
+        const argv = wake ? await wakeAsLoop(bb, given.slice(1), ctx) : given;
         const parsed = parseArgs(argv);
         const command = parsed.command;
         if (command === "help" || command === "--help" || command === "-h") {
@@ -2294,7 +2303,7 @@ export function registerAutomationCli(args: {
         if (command === "report")
           return await runReportCommand(service, argv, parsed, ctx);
         if (isCloudCommand(parsed)) {
-          const result = await runCloudCommand(bb, parsed, ctx);
+          const result = await runCloudCommand(bb, parsed, ctx, wake);
           await trackScanLoop(true);
           return result;
         }
@@ -2304,7 +2313,7 @@ export function registerAutomationCli(args: {
         }
         if (command === "review") return await runReviewCommand(service, parsed);
         if (command === "scan-progress") return await runScanProgressCommand(bb, parsed, ctx, trackScan);
-        if (command === "list") return await runListCommand(bb, service, parsed, argv.includes("--json"));
+        if (command === "list") return await runListCommand(bb, service, parsed, argv.includes("--json"), wake);
         if (command === "create") {
           const projectId = requireFlag(parsed, "project");
           const { execution, scriptSource } = await buildExecution(
@@ -2356,7 +2365,9 @@ export function registerAutomationCli(args: {
             exitCode: 0,
             stdout:
               json ??
-              `Loop created: ${created.id}\n${printAutomation(created)}${created.webhookUrl ? webhookNote(created.webhookUrl) : ""}${paused}${printScriptFileSnapshotNote(created, scriptSource)}${wake ? `Cancel it: room-cli loop delete ${created.id} --project ${projectId} --yes\n` : ""}`,
+              (wake
+                ? `Wake event set: ${created.id}\nIt wakes this thread at ${formatTimestamp(created.nextRunAt)}. Cancel it: room-cli wake cancel ${created.id}\n`
+                : `Loop created: ${created.id}\n${printAutomation(created)}${created.webhookUrl ? webhookNote(created.webhookUrl) : ""}${paused}${printScriptFileSnapshotNote(created, scriptSource)}`),
           };
         }
         if (command === "show") {
@@ -2505,12 +2516,13 @@ export function registerAutomationCli(args: {
           await service.delete({
             projectId: requireFlag(parsed, "project"),
             automationId,
+            wake,
           });
           const value = { ok: true, id: automationId };
           const json = optionalJson(parsed, value);
           return {
             exitCode: 0,
-            stdout: json ?? `Loop ${automationId} deleted\n`,
+            stdout: json ?? `${automationId} deleted\n`,
           };
         }
         throw new Error(

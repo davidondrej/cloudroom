@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { basename, dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { getProjectSourceByHost } from "@cloudroom/db";
 import type { HostedSite, ThreadPublish } from "@cloudroom/sdk";
 import { z } from "zod";
@@ -16,25 +18,36 @@ import { savedWorkspacePath } from "./git.js";
 import { lastMessageAt, projectSlug, savedSite, saveSite } from "./hosting-tab.js";
 import { isCloudThread } from "./protocol.js";
 import { binding } from "./store.js";
-import { folderAt, hostingRequest, siteNames, WEB_FILE, type Upload } from "./thread-site.js";
+import { folderAt, hostingRequest, namesFor, siteNames, WEB_FILE, type Upload } from "./thread-site.js";
 
 // The built-in browser's Publish button (docs/scopes/hosting-offering.md#publish-button). It finds the site behind a
 // thread's localhost page where the project lives, with `assets/publish-site.mjs`, then puts it on cloudroom.page as the
 // Share menu does (thread-site.ts). Only a Cloud thread's sandbox builds it: on the user's computer, sandboxed agents can
 // write the project, so none of its code runs there (docs/scopes/security.md). There the agent builds it.
+// An HTML file the agent made goes online the same way, by its `file:` address (#a-page-the-agent-made in that doc).
 
 const BUILD_MS = 10 * 60_000;
 /** Never part of a site, nor a reason to ask about a folder without a build: dotfiles, and what describes the project. */
 const NOT_THE_SITE = /(?:^|\/)(?:\.|(?:readme|license|changelog)[^/]*$|package(?:-lock)?\.json$)/iu;
 
 const answerSchema = z.union([
-  z.object({ ok: z.literal(true), root: z.string(), folder: z.string(), built: z.boolean(), local: z.boolean() }),
+  // `page`: only this HTML file, and the `files` beside it that it uses.
+  z.object({ ok: z.literal(true), root: z.string(), folder: z.string(), built: z.boolean(), local: z.boolean(), page: z.string().optional(), files: z.array(z.string()).default([]) }),
   z.object({ ok: z.literal(false), code: z.string(), output: z.string().optional(), folder: z.string().optional(), message: z.string().optional() }),
 ]);
 type Built = Extract<z.infer<typeof answerSchema>, { ok: true }>;
 /** No `public` keeps what the address has. */
 export const publishSchema = z.object({ url: z.string().url(), slug: z.string().min(1).max(63), public: z.boolean().optional() }).strict();
 type Publish = z.infer<typeof publishSchema>;
+type Thread = ReturnType<typeof requirePublicThread>;
+/** What goes online: the site behind a localhost page's port, or an HTML file, offered if it changed `since` the chat began. */
+type Target = { port: number } | { page: string; since: number };
+
+function targetOf(thread: Thread, url: string): Target {
+  const cloud = isCloudThread(thread);
+  // A sandbox's path is a Linux one on every computer.
+  return url.startsWith("file:") ? { page: fileURLToPath(url, cloud ? { windows: false } : {}), since: thread.createdAt } : { port: pagePort(url, cloud) };
+}
 
 /** Threads publishing now, and why the last try failed. An app restart forgets both. */
 const jobs = new Map<string, { asked: Publish } & ({ step: "building" | "uploading" } | { step: null; error: NonNullable<ThreadPublish["error"]>; failedAt: number; live: boolean })>();
@@ -55,18 +68,28 @@ export function publishState(deps: AppDeps, threadId: string): ThreadPublish {
 }
 
 /** One short word is likely taken, or one of the website's own (`app`, `test`), so it gets a second. */
-function newSlug(deps: AppDeps, thread: ReturnType<typeof requirePublicThread>): string {
+function newSlug(deps: AppDeps, thread: Thread): string {
   const words = siteNames(deps, thread, ".")[0].split("-").slice(0, 4), name = words.join("-");
   return words.length > 1 || name.length >= 10 ? name : name === "site" ? "my-site" : `${name}-site`;
+}
+
+/** An HTML file's address is its own name, or its folder's for an index.html, and a spare. One short word gets the project's
+ *  name too, as in `newSlug`. */
+function pageNames(deps: AppDeps, thread: Thread, page: string): [string, string] {
+  const dir = dirname(page), folder = /^(?:dist|build|out)$/.test(basename(dir)) ? dirname(dir) : dir, id = `${thread.id} ${page}`;
+  const names = namesFor(/^index\.html?$/i.test(basename(page)) ? basename(folder) : basename(page).replace(/\.html?$/i, ""), id), [name] = names;
+  if (name.includes("-") || name.length >= 10) return names;
+  const project = siteNames(deps, thread, ".")[0];
+  return namesFor(name === project ? `${name} site` : `${project} ${name}`, id);
 }
 
 export function startPublish(deps: AppDeps, threadId: string, asked: Publish): ThreadPublish {
   const thread = requirePublicThread(deps.db, threadId), cloud = isCloudThread(thread);
   if (jobs.get(threadId)?.step) throw new ApiError(409, "site_publishing", "This site is already being published.");
-  const port = pagePort(asked.url, cloud), sent = lastMessageAt(deps.db, threadId);
+  const target = targetOf(thread, asked.url), sent = lastMessageAt(deps.db, threadId);
   jobs.set(threadId, { asked, step: "building" });
   deps.telemetry.recordFeatureUsage(cloud ? cloudExecution(deps, threadId) : "local", { site_publish: 1 });
-  void publish(deps, threadId, port, asked).then(({ site, folder, local }) => {
+  void publish(deps, threadId, target, asked).then(({ site, folder, local }) => {
     // A message still being answered may change more code.
     saveSite(deps.db, threadId, site, { folder, local, includes: thread.status === "idle" || thread.status === "error" ? sent : sent - 1 });
     jobs.delete(threadId);
@@ -81,26 +104,37 @@ export function startPublish(deps: AppDeps, threadId: string, asked: Publish): T
 }
 
 /** Builds the page's site and puts it online, or replaces what its address has. */
-async function publish(deps: AppDeps, threadId: string, port: number, asked: Publish) {
-  const { slug, public: open } = asked;
+async function publish(deps: AppDeps, threadId: string, target: Target, asked: Publish) {
+  const thread = requirePublicThread(deps.db, threadId), { public: open } = asked;
+  let { slug } = asked;
   const start = (files: { path: string; size: number; contentType: string }[]) =>
     hostingRequest<{ siteId: string; deployId: string; uploads: Upload[] }>(deps, { action: "deploy-init", slug, files, public: open === true });
   // Takes the address first, so a taken name, a public site on Free, or no credits says so before a build that can take minutes.
   // The website drops an address that never gets a site after a day.
-  await start([{ path: "index.html", size: 0, contentType: "text/html" }]);
-  const { root, folder, built, local } = await build(deps, threadId, port);
+  const home = [{ path: "index.html", size: 0, contentType: "text/html" }];
+  await start(home).catch((error: unknown) => {
+    // Someone else's name, or one the website keeps for itself. An HTML file then takes the spare: names like `landing-page` go fast.
+    const [offered, spare] = "page" in target ? pageNames(deps, thread, target.page) : [];
+    if (!spare || slug !== offered || !(error instanceof ApiError) || (error.status !== 400 && error.status !== 409)) throw error;
+    slug = spare;
+    return start(home);
+  });
+  const { root, folder, built, local, page, files: uses } = await build(deps, threadId, target);
   jobs.set(threadId, { asked, step: "uploading" });
-  const project = folderAt(deps, requirePublicThread(deps.db, threadId), root);
-  const files = (await project.files(folder)).filter((file) => built || !NOT_THE_SITE.test(file.path));
+  const project = folderAt(deps, thread, root);
+  const listed = await project.files(folder, page ? [...new Set([page, ...uses])] : undefined);
+  const files = !page ? listed.filter((file) => built || !NOT_THE_SITE.test(file.path))
+    : listed.flatMap((file) => [...(file.path === page ? [{ ...file, path: "index.html" }] : []), ...(uses.includes(file.path) ? [file] : [])]);
   const other = built ? undefined : files.find((file) => !WEB_FILE.test(file.path));
   if (other) throw new ApiError(409, "site_other_files", `This folder has more than the site, like ${other.path}, so the agent should pick what goes online.`);
   const { siteId, deployId, uploads } = await start(files);
-  await project.upload(folder, uploads).catch((error: unknown) => {
+  await project.upload(folder, page ? uploads.map((upload) => upload.path === "index.html" ? { ...upload, from: page } : upload) : uploads).catch((error: unknown) => {
     deps.logger.warn({ err: error, threadId }, "A site's files did not upload");
     throw new ApiError(502, "site_upload_failed", "The files did not upload. Try again.");
   });
   const { site } = await hostingRequest<{ site: HostedSite }>(deps, { action: "deploy-commit", siteId, deployId, public: open === true, private: open === false });
-  return { site, folder, local };
+  // One HTML file is not the project's site, so the chat remembers it by the file.
+  return { site, folder: "page" in target ? asked.url : folder, local };
 }
 
 const otherFolder = (message = "This page doesn’t run in this thread’s project, so it can’t be published from here.") => new ApiError(409, "site_other_folder", message);
@@ -112,15 +146,17 @@ function pagePort(url: string, cloud: boolean): number {
   return Number(preview ?? (page.port || (page.protocol === "https:" ? 443 : 80)));
 }
 
-/** The first of a reply's localhost pages that can go online, now or after a build. False: none can. Null: that can't be
- *  told, as in a sleeping sandbox, which stays asleep. Builds nothing. */
-export async function publishable(deps: AppDeps, threadId: string, urls: string[]): Promise<{ url: string; needsBuild: boolean } | false | null> {
-  const cloud = isCloudThread(requirePublicThread(deps.db, threadId));
+/** The first of a reply's pages that can go online, now or after a build. False: none can. Null: that can't be told, as in a
+ *  sleeping sandbox, which stays asleep. Builds nothing. `slug`: an HTML file's own address. A chat remembers one site, so
+ *  once its project's is online, no HTML file takes its place. */
+export async function publishable(deps: AppDeps, threadId: string, urls: string[]): Promise<{ url: string; needsBuild: boolean; slug?: string } | false | null> {
+  const thread = requirePublicThread(deps.db, threadId), site = savedSite(deps.db, threadId);
   let unknown = false;
-  for (const url of urls) {
+  for (const url of site && !site.folder?.startsWith("file:") ? urls.filter((one) => !one.startsWith("file:")) : urls) {
     try {
-      await build(deps, threadId, pagePort(url, cloud), true);
-      return { url, needsBuild: false };
+      const target = targetOf(thread, url);
+      await build(deps, threadId, target, true);
+      return { url, needsBuild: false, ...("page" in target ? { slug: pageNames(deps, thread, target.page)[0] } : {}) };
     } catch (error) {
       const code = error instanceof ApiError ? error.body.code : null;
       if (code === "site_needs_build") return { url, needsBuild: true };
@@ -131,9 +167,9 @@ export async function publishable(deps: AppDeps, threadId: string, urls: string[
 }
 
 /** Finds the site where the thread's project lives, and builds it only in a Cloud thread's own sandbox. `look`: finds it, no more. */
-async function build(deps: AppDeps, threadId: string, port: number, look = false): Promise<Built> {
+async function build(deps: AppDeps, threadId: string, target: Target, look = false): Promise<Built> {
   const thread = requirePublicThread(deps.db, threadId);
-  const script = async (input: { folders: string[]; build: boolean; answerFile?: string }) => `const INPUT = ${JSON.stringify({ port, look, ...input })};\n${await readFile(CLOUDROOM_PUBLISH_SITE_SCRIPT_PATH, "utf8")}`;
+  const script = async (input: { folders: string[]; build: boolean; answerFile?: string }) => `const INPUT = ${JSON.stringify({ ...target, cloud: isCloudThread(thread), look, ...input })};\n${await readFile(CLOUDROOM_PUBLISH_SITE_SCRIPT_PATH, "utf8")}`;
   let stdout: string;
   if (look && isCloudThread(thread)) {
     stdout = (await cloudroom(deps).runInCheckout(threadId, "node --input-type=module -", Buffer.from(await script({ folders: ["."], build: false })))).toString();

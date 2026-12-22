@@ -10,7 +10,8 @@
     "./cloud-view": "./cloud-view.tsx",
     "./loop-dialog": "./loop-dialog.tsx",
     "./rpc-types": "./src/rpc-types.ts",
-    "./templates": "./templates.ts"
+    "./templates": "./templates.ts",
+    "./wake-events": "./wake-events.ts"
   },
   "engines": {
     "room": ">=0.0",

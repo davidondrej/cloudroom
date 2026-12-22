@@ -300,6 +300,12 @@ export interface PluginThreadEventPayloads {
   };
   /** Real accepted terminal input; excludes output, keepalives and input contents. */
   "experimental_terminal.input": { terminal: TerminalSession };
+  /** Fired after a provider reports rate-limit windows on a real turn (Local or Cloud). */
+  "experimental_provider.rateLimits": {
+    threadId: string;
+    rateLimits: ProviderRateLimitState;
+    observedAtMs: number;
+  };
   /**
    * Fired once after a machine is removed, whether a user removed it or its
    * machine provider finished tearing it down. `host` is the record as it was

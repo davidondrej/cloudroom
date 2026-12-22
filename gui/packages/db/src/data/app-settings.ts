@@ -32,7 +32,7 @@ function safeJsonDecode(raw: string): unknown {
   }
 }
 
-function readSingleSetting(
+export function readSingleSetting(
   db: DbQueryConnection,
   key: string,
 ): unknown {
@@ -44,7 +44,7 @@ function readSingleSetting(
   return row === undefined ? undefined : safeJsonDecode(row.value);
 }
 
-function upsertSettingValue(
+export function upsertSettingValue(
   db: DbQueryConnection,
   key: string,
   value: unknown,

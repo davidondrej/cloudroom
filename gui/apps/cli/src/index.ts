@@ -120,6 +120,8 @@ async function run(): Promise<void> {
     process.argv.splice(2, 2, helpArg, "--help");
   }
   if (process.argv[2] === "wake") process.argv.splice(2, 1, "loop", "wake");
+  // Cloud Macs are the GPU plugin's too (docs/scopes/cloud-macs.md).
+  if (process.argv[2] === "macos") process.argv.splice(2, 0, "gpu");
 
   const lead = process.argv[2];
   const selected = selectCommandGroups(lead);

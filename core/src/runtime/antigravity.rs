@@ -461,7 +461,7 @@ pub(crate) fn saved_models(config: &Config) -> io::Result<Vec<Model>> {
             .filter_map(|row| {
                 let mut columns = row.split('\t');
                 let model = columns.next()?;
-                let _label = columns.next()?;
+                let label = columns.next()?;
                 let levels = columns
                     .next()?
                     .split(',')
@@ -470,9 +470,9 @@ pub(crate) fn saved_models(config: &Config) -> io::Result<Vec<Model>> {
                     .collect::<Vec<_>>();
                 (!model.is_empty() && !levels.is_empty()).then(|| Model {
                     model: model.to_owned(),
+                    name: Some(label.to_owned()),
                     reasoning_levels: levels,
-                    service_tiers: vec![],
-                    hidden: false,
+                    ..Default::default()
                 })
             })
             .collect();
@@ -522,8 +522,7 @@ pub(crate) async fn models(config: &Config, storage: &Guard) -> io::Result<Vec<M
             result.push(Model {
                 model: family.into(),
                 reasoning_levels: vec![level.into()],
-                service_tiers: vec![],
-                hidden: false,
+                ..Default::default()
             });
         }
     }

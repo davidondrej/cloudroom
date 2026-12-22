@@ -107,6 +107,10 @@ default. Enable them with
 the Chrome extension and a claude.ai login. A change restarts the thread's
 Claude process before its next turn and keeps the conversation.
 
+DeepSeek Harness is `acp-dsh` (`dsh` in Core). Pass the ACP model ID as one argument,
+e.g. `--model '["deepseek-official","deepseek-flash"]'`. The Cloud Credits model
+`'["cloudroom-credits","deepseek-v4.1-flash-1214"]'` bills your Cloudroom balance.
+
 Known ACP agents can appear automatically when their CLI is installed on the
 host. For example, opencode, omp, Grok Build's grok CLI, Hermes' hermes CLI, or
 the openclaw CLI on PATH appears as provider acp-opencode, acp-omp, acp-grok,

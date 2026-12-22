@@ -236,9 +236,12 @@ const ALLOWED = new Map([
     "gui/apps/server/src/request-context.ts",
     new Set(["x-bb-gate-auth", "x-bb-gate-machine-id"]),
   ],
-  ["gui/apps/server/src/routes/plugins.ts", new Set(["x-bb-plugin-token"])],
   [
-    "gui/apps/server/src/routes/projects.ts",
+    "gui/apps/server/src/routes/plugins/wire-auth.ts",
+    new Set(["x-bb-plugin-token"]),
+  ],
+  [
+    "gui/apps/server/src/routes/projects/workspace-routes.ts",
     new Set(["x-bb-content-encoding"]),
   ],
   [

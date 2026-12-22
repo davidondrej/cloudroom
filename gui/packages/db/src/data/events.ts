@@ -140,6 +140,7 @@ export {
   getLastStoredProviderThreadId,
   getLatestCompletedThreadContextClearSequence,
   getLatestStoredRateLimitsEventForProvider,
+  listRecentStoredRateLimitsEventsForProvider,
   getLatestStoredThreadEventOfTypes,
   getLatestThreadInterruptedReason,
   getLatestThreadOutputEventRow,

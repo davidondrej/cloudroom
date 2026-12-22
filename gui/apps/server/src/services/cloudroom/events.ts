@@ -7,22 +7,23 @@ import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransac
 import { markCustomInstructionsLost } from "../threads/custom-instructions.js";
 import { cloudTurnFailure, noteCloudReceiptError } from "../system/auth-failure-telemetry.js";
 import { CORE_PLAN_LIMIT, LIMIT_RESUME } from "../system/plan-limit-telemetry.js";
-import { cloudTurnsElsewhere, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
-import { LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStoredFile, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
+import { cloudTurnsElsewhere, emitPluginProviderRateLimits, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
+import { DSH, LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudClaudeRateLimitsEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStoredFile, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, type ProviderRateLimitState, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import { cloudAccountSwitch } from "./account-switches.js";
 import { CloudroomError, type SessionRecord } from "./client.js";
+import { noteSlowRun } from "./slow-jobs.js";
 import { codexErrorFields, codexErrorFrameFields, mentionsOpenAISide401 } from "./codex-errors.js";
 import { binding, command, coreFailure, isRetryOfFirst, queuedPrompts, saveBinding, saveCommandState, saveStatus, showingEarlier, effectivePrompt, statusOf, unstartedTurn, type Binding, type Command } from "./store.js";
 
 const object = z.record(z.string(), z.unknown());
 const nativeFrame = z.object({ method: z.string(), params: object.optional() });
 // GUI provider ID → cloud core harness ID.
-export const CLOUD_HARNESSES = { codex: "codex", pi: "pi", uncensored: "pi", "cloudroom-agent": "pi", "claude-code": "claude-code", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp", "acp-a0lite": "a0lite" } as const;
+export const CLOUD_HARNESSES = { codex: "codex", pi: "pi", uncensored: "pi", "cloudroom-agent": "pi", "claude-code": "claude-code", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp", [DSH.providerId]: DSH.harness, "acp-a0lite": "a0lite" } as const;
 export type CloudProvider = keyof typeof CLOUD_HARNESSES;
 export const isCloudProvider = (id: string | undefined): id is CloudProvider => id !== undefined && Object.hasOwn(CLOUD_HARNESSES, id);
-export const HARNESS_NAMES: Record<CloudProvider, string> = { codex: "Codex", pi: "Pi", uncensored: "Uncensored", "cloudroom-agent": "Cloudroom", "claude-code": "Claude Code", "acp-cursor": "Cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "Hermes Agent", "acp-devin": "Devin", "acp-droid": "Droid", "acp-kimi": "Kimi Code", "acp-antigravity": "Antigravity", "acp-openclaw": "OpenClaw", "acp-agent-zero": "Agent Zero", "acp-omp": "omp", "acp-a0lite": "A0 Lite" };
+export const HARNESS_NAMES: Record<CloudProvider, string> = { codex: "Codex", pi: "Pi", uncensored: "Uncensored", "cloudroom-agent": "Cloudroom", "claude-code": "Claude Code", "acp-cursor": "Cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "Hermes Agent", "acp-devin": "Devin", "acp-droid": "Droid", "acp-kimi": "Kimi Code", "acp-antigravity": "Antigravity", "acp-openclaw": "OpenClaw", "acp-agent-zero": "Agent Zero", "acp-omp": "omp", [DSH.providerId]: DSH.name, "acp-a0lite": "A0 Lite" };
 /** Uncensored and Cloudroom run on Core's Pi with their own providers, so Pi's rules cover all three. */
 export const isPi = (id: string | null | undefined): id is "pi" | "uncensored" | "cloudroom-agent" => id === "pi" || id === "uncensored" || id === "cloudroom-agent";
 /** The app's agent for one of Core's harnesses. */
@@ -35,7 +36,9 @@ export const normalizeCloudProvider = (
   id: string,
   model?: string | null,
 ): CloudProvider | undefined =>
-  id !== "pi" && isCloudProvider(id) ? id : appProvider(id, model);
+  id === "pi" && model?.startsWith("uncensored/") ? "uncensored"
+  : isCloudProvider(id) ? id
+  : appProvider(id, model);
 export function unsupportedCloudProvider(providerId: string): ApiError {
   const valid = Object.keys(CLOUD_HARNESSES).join(", ");
   return new ApiError(
@@ -216,15 +219,18 @@ export function startStepRunning(db: DbQueryConnection, threadId: string, key: s
   return rows.filter((row) => row.provisioningId === latest).flatMap((row) => row.entries).filter((entry) => entry.key === key).at(-1)?.status === "started";
 }
 
+/** Shows a message or a /compact as running the moment it's sent, so the next message queues behind it. */
 export function projectFollowUp(tx: DbTransaction, threadId: string, id: string): boolean {
   const saved = binding(tx, threadId);
   const request = command(tx, id);
   const status = getThread(tx, threadId)?.status;
   const lazySideChat = Boolean(saved && !saved.sessionId && command(tx, `first_${threadId}`)?.command === "side_chat");
-  if (!saved || (!saved.sessionId && !lazySideChat) || saved.queuePaused || request?.command !== "prompt" || (status !== "idle" && status !== "error") || queuedPrompts(tx, threadId).length) return false;
+  // A failed thread stays failed on a /compact: its next message must still restart the agent.
+  const free = request?.command === "prompt" ? status === "idle" || status === "error" : request?.command === "compact" && status === "idle";
+  if (!request || !free || !saved || (!saved.sessionId && !lazySideChat) || saved.queuePaused || queuedPrompts(tx, threadId).length) return false;
   saveBinding(tx, threadId, { turnId: id, error: null });
   saveStatus(tx, threadId, lazySideChat ? "starting" : "active");
-  appendPrompt(tx, saved, request);
+  if (request.command === "prompt") appendPrompt(tx, saved, request);
   return true;
 }
 
@@ -332,6 +338,7 @@ export function projectRecords(
   let cloudPlanLimit = false;
   let receiptPlanLimit = false;
   let turnedError = false;
+  const latestRateLimits: { current: { rateLimits: ProviderRateLimitState; observedAtMs: number } | null } = { current: null };
   const receiptErrors: Parameters<typeof noteCloudReceiptError>[1][] = [];
   const types = db.transaction((tx) => {
     // The newest streamed piece, not yet written, so the next piece can join it.
@@ -375,6 +382,13 @@ export function projectRecords(
       emit({ type: "provider/modelFallback", scope: threadScope(), threadId, providerThreadId: saved.nativeId, reason: "refusal",
         originalModel: data.original_model, fallbackModel: data.fallback_model, message: String(data.message ?? "") });
     }
+    if (record.kind === "rate_limits" && harness === "claude-code" && saved.nativeId) {
+      const mapped = cloudClaudeRateLimitsEvent(data, { threadId, providerThreadId: saved.nativeId, scope: threadScope() });
+      if (mapped) {
+        emit(mapped.event);
+        latestRateLimits.current = { rateLimits: mapped.rateLimits, observedAtMs: record.timestamp_ms ?? Date.now() };
+      }
+    }
     if (record.kind === "teleport") {
       const imported = z.array(z.object({ request_id: z.string(), input: object, state: z.string() })).parse(data.prompts);
       for (const [index, prompt] of imported.entries()) {
@@ -390,7 +404,13 @@ export function projectRecords(
       if (!previous && ["prompt", "edit", "cancel", "reorder", "steer"].includes(receipt.command) && data.input) {
         tx.insert(cloudroomCommands).values({ id: receipt.request_id, threadId, command: receipt.command as "prompt" | "edit" | "cancel" | "reorder" | "steer", input: JSON.stringify(data.input), state: receipt.state, createdAt: record.timestamp_ms ?? 0 }).run();
       }
-      if (saveCommandState(tx, threadId, receipt.request_id, receipt.state, { step: "core" })) turnedError = true;
+      // Core runs an accepted /compact at once, or holds it until the agent wakes or its turn ends.
+      const accepted = receipt.command === "compact" && receipt.state === "accepted", held = accepted && object.parse(data.input ?? {}).waiting === true;
+      if (saveCommandState(tx, threadId, receipt.request_id, accepted && !held ? "running" : receipt.state, { step: "core" })) turnedError = true;
+      // Codex reports its own compaction; other harnesses only confirm it with this receipt, so its row follows it from
+      // start to end. One held behind a running turn shows once it runs, not in the middle of that turn.
+      const compaction = receipt.command === "compact" && harness !== "codex" && saved.nativeId && (!held || saved.turnId === receipt.request_id)
+        ? { threadId, providerThreadId: saved.nativeId, scope: turnScope(receipt.request_id) } : null;
       if (["failed", "unknown", "unknown_after_restart"].includes(receipt.state)) lostInstructions(tx, threadId, previous);
       if (receipt.command === "start" && receipt.state === "accepted" && object.parse(data.input).workspace && (getThread(tx, threadId)?.status !== "idle" || unstartedTurn(tx, threadId))) saveStatus(tx, threadId, "pending");
       if ((isPi(harness) || isAcpProvider(harness) || harness === "claude-code") && (receipt.command === "auto" || (previous && receipt.command === "prompt")) && FINISHED.includes(receipt.state) && saved.nativeId && turnStarted(tx, threadId, receipt.request_id)) {
@@ -406,22 +426,29 @@ export function projectRecords(
         receiptPlanLimit = true;
       }
       if (["failed", "unknown", "unknown_after_restart"].includes(receipt.state) && error && !projected.some((event) => event.type === "system/error" && event.message === error.message) && !sameError(JSON.parse(lastError()?.data ?? "{}"), error.message)) {
-        emit({ type: "system/error", scope: threadScope(), threadId, ...error });
+        // The compaction's row already says it failed: only a real reason gets a row of its own.
+        if (!compaction || !error.message.startsWith("Context compaction failed")) emit({ type: "system/error", scope: threadScope(), threadId, ...error });
         if (!showingEarlier.has(threadId)) receiptErrors.push({
           requestId: receipt.request_id, command: receipt.command, state: receipt.state, message: error.message,
           turn: cloudTurnFailure(db, threadId, roomRequestId(receipt.request_id), harness),
         });
       }
-      // Codex reports its own compaction; other harnesses only confirm it with this receipt.
-      if (receipt.command === "compact" && receipt.state === "completed" && harness !== "codex" && saved.nativeId) {
-        const base = { threadId, providerThreadId: saved.nativeId, scope: turnScope(receipt.request_id) };
-        emit({ ...base, type: "turn/started" });
-        emit({ ...base, type: "thread/compacted" });
-        emit({ ...base, type: "turn/completed", status: "completed" });
+      if (compaction) {
+        const item = { type: "contextCompaction", id: receipt.request_id };
+        if (!turnStarted(tx, threadId, receipt.request_id)) {
+          emit({ ...compaction, type: "turn/started" });
+          emit({ ...compaction, type: "item/started", item });
+        }
+        if (receipt.state === "completed") {
+          emit({ ...compaction, type: "item/completed", item });
+          emit({ ...compaction, type: "thread/compacted" });
+        }
+        if (FINISHED.includes(receipt.state)) emit({ ...compaction, type: "turn/completed", status: turnStatus(receipt.state) });
       }
       if (receipt.state === "accepted" && (receipt.command === "stop" || (receipt.command === "resume" && !(data.input && object.parse(data.input).keep_paused)))) {
         saveBinding(tx, threadId, { queuePaused: receipt.command === "stop" });
-        if (receipt.command === "stop" && unstartedTurn(tx, threadId)) saveStatus(tx, threadId, "idle");
+        const unstarted = receipt.command === "stop" ? unstartedTurn(tx, threadId) : null;
+        if (unstarted) saveStatus(tx, threadId, "idle", undefined, undefined, unstarted.command === "compact");
       }
       if (receipt.command === "cancel" && ["accepted", "completed"].includes(receipt.state)) {
         const stored = data.input ? object.parse(data.input) : previous ? JSON.parse(previous.input) as { target_request_id?: string } : {};
@@ -750,6 +777,8 @@ export function projectRecords(
     const writes: AppendStoredThreadEventArgs[] = [];
     const useLiveRam = Boolean(liveStreamBuffer && !showingEarlier.has(threadId));
     for (const event of projected) {
+      if ((event.type === "item/completed" || event.type === "item/backgroundTask/completed") && "status" in event.item && event.item.status === "completed")
+        noteSlowRun(tx, { threadId, itemId: event.item.id }, record.timestamp_ms ?? Date.now());
       if (useLiveRam && liveStreamBuffer) {
         const fields = deriveStoredEventItemFields(event);
         const turnId = event.scope.kind === "turn" ? event.scope.turnId : null;
@@ -819,6 +848,9 @@ export function projectRecords(
     }
     return types;
   });
+  if (latestRateLimits.current !== null) {
+    emitPluginProviderRateLimits(threadId, latestRateLimits.current.rateLimits, latestRateLimits.current.observedAtMs);
+  }
   if (cloudPlanLimit && getThread(db, threadId)?.status === "error") {
     emitPluginTurnFailed(threadId);
   }

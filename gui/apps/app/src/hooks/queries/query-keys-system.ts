@@ -64,11 +64,13 @@ export const systemExecutionOptionsQueryKey = ({
   hostId,
   projectId = null,
   providerId,
+  cloud = false,
 }: {
   environmentId: string | null;
   hostId: string | null;
   projectId?: string | null;
   providerId: string | null;
+  cloud?: boolean;
 }) =>
   [
     SYSTEM_EXECUTION_OPTIONS_QUERY_KEY,
@@ -76,6 +78,7 @@ export const systemExecutionOptionsQueryKey = ({
     hostId,
     providerId,
     projectId,
+    ...(cloud ? ["cloud"] : []),
   ] as const;
 export const allSystemExecutionOptionsQueryKeyPrefix = tagPrefix(
   SYSTEM_EXECUTION_OPTIONS_QUERY_KEY,

@@ -24,6 +24,8 @@ import { useHostProviderCliStatus } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
 import { useThisComputer } from "@/hooks/useHostDaemon";
 import { sdk } from "@/lib/sdk";
+import { FallbackAgentActions, useFallbackSwitch } from "./ErrorRecoveryRow";
+import { LogoIcon } from "./PlanLimitRow";
 
 const MISSING_CLI = /Cloudroom could not find the (Claude Code|Codex) CLI/;
 // The host daemon's provider_cli_unsupported_version message.
@@ -181,6 +183,8 @@ export function ProviderCliProblemRow({
         : requiresExplicitClaudeInstall
           ? "prompt"
           : "stuck";
+  const showFallback = failed && (state === "prompt" || state === "stuck");
+  const sw = useFallbackSwitch(threadId, showFallback);
   const title = {
     ready: `${name} is ready`,
     setup:
@@ -192,26 +196,26 @@ export function ProviderCliProblemRow({
     stuck: `${name} couldn't be ${outdated ? "updated" : "installed"} automatically`,
   }[state];
 
+  if (sw.switchingChecklist) {
+    return sw.switchingChecklist(title, className);
+  }
+  const agentLogo = sw.agentOf(provider);
+
   return (
-    <div className={cn("flex flex-col gap-2.5 py-1", className)}>
+    <div className={cn("flex flex-col gap-3 py-1", className)}>
       <p className="flex items-center gap-2.5 text-base font-semibold text-foreground">
-        <Icon
-          name={
-            state === "ready"
-              ? "CircleCheck"
-              : state === "stuck" || state === "prompt"
-                ? "AlertCircle"
-                : "Spinner"
-          }
-          className={cn(
-            "size-[18px] shrink-0",
-            (state === "stuck" || state === "prompt")
-              ? "text-attention"
-              : "text-muted-foreground",
-            (state === "setup" || state === "checking") && "animate-spin",
-          )}
-          aria-hidden
-        />
+        {state === "stuck" || state === "prompt" ? (
+          <LogoIcon logo={agentLogo} className="size-[18px]" />
+        ) : (
+          <Icon
+            name={state === "ready" ? "CircleCheck" : "Spinner"}
+            className={cn(
+              "size-[18px] shrink-0 text-muted-foreground",
+              (state === "setup" || state === "checking") && "animate-spin",
+            )}
+            aria-hidden
+          />
+        )}
         {title}
       </p>
       {state === "setup" && since !== undefined && (
@@ -268,6 +272,7 @@ export function ProviderCliProblemRow({
               <Button
                 type="button"
                 size="sm"
+                disabled={sw.busy}
                 onClick={() => {
                   retryAfterInstall.current = true;
                   if (requiresExplicitClaudeInstall) {
@@ -282,8 +287,15 @@ export function ProviderCliProblemRow({
                   : `${outdated ? "Update" : "Install"} ${name} CLI`}
               </Button>
             )}
+          {showFallback && <FallbackAgentActions sw={sw} />}
           {failed && !(state === "ready" && explicitClaudeInstall && claudeAuth.data?.state !== "connected") && (
-            <Button type="button" size="sm" variant="outline" onClick={() => retryNow()}>
+            <Button
+              type="button"
+              size="sm"
+              variant={showFallback ? "ghost" : "outline"}
+              disabled={sw.busy}
+              onClick={() => retryNow()}
+            >
               <Icon name="RotateCcw" className="size-3.5" aria-hidden />
               Retry
             </Button>

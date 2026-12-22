@@ -44,6 +44,7 @@ export {
   useSystemProviderStates,
   useSystemProviderUsageLimits,
   useSystemProviders,
+  type ExecutionOptionsRouting,
   type ProviderUsageQueryState,
 } from "./system-provider-queries";
 

@@ -9,6 +9,7 @@ import {
 } from "./pending-interactions.js";
 import {
   promptInputSchema,
+  reasoningLevelSchema,
   recordedThreadExecutionOptionsSchema,
 } from "./shared-types.js";
 import { jsonValueSchema } from "./json-value.js";
@@ -255,6 +256,33 @@ export const agentSwitchSchema = z.object({
   to: switchedAgentSchema,
 });
 export type AgentSwitch = z.infer<typeof agentSwitchSchema>;
+/** Active or completed Never Stop bridge metadata stored on `harness_switch` operations. */
+export const neverStopBridgeSchema = z.object({
+  kind: z.enum(["bridge", "return"]),
+  auto: z.boolean(),
+  fromProvider: z.string().min(1),
+  fromModel: z.string().nullable(),
+  fromReasoning: reasoningLevelSchema.nullable(),
+  toProvider: z.string().min(1),
+  toModel: z.string().min(1),
+  resetsAtMs: z.number().nullable(),
+  limitLabel: z.string().nullable(),
+  bridgedAt: z.number(),
+});
+export type NeverStopBridge = z.infer<typeof neverStopBridgeSchema>;
+/** Client hint on `PATCH /threads/:id` for Never Stop opt-in bridges or popover model swaps. */
+export const neverStopSwitchInputSchema = z.union([
+  z.object({
+    kind: z.literal("bridge"),
+    auto: z.boolean().optional(),
+    resetsAtMs: z.number().nullable().optional(),
+    limitLabel: z.string().nullable().optional(),
+  }),
+  z.object({
+    keepBridge: z.literal(true),
+  }),
+]);
+export type NeverStopSwitchInput = z.infer<typeof neverStopSwitchInputSchema>;
 /** The hidden message a switch with resend sends the new agent. Loops read its turn as continuing the one before (#3682). */
 export const HARNESS_SWITCH_CONTINUE_TEXT =
   "[Cloudroom] Continue the conversation: answer the user's last message if it has no reply yet, or finish the task that was in progress.";

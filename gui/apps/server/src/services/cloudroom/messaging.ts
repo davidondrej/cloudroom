@@ -59,7 +59,7 @@ import {
 import { captureModelSwitch } from "./setup-telemetry.js";
 import type { CloudQueue } from "./queue.js";
 import { retryHermes } from "./hermes-retry.js";
-import { clearContext, compact, setGoal, type CloudGoal } from "./session-controls.js";
+import { cancelUnsentCompact, clearContext, compact, setGoal, type CloudGoal } from "./session-controls.js";
 import { requireSignedIn } from "./signed-out.js";
 import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
@@ -515,6 +515,7 @@ export class CloudMessaging {
     const saved = binding(this.rt.host.db, threadId);
     if (!saved) throw new ApiError(409, "cloudroom_missing_binding", "Cloud session is unavailable");
     if (action === "stop" && this.rt.host.getThread(threadId)?.archivedAt) return;
+    if (action === "stop") cancelUnsentCompact(this.rt, threadId);
     const wake = action === "resume" || unsentWork(this.rt.host.db, threadId) || (!saved.queuePaused && queuedPrompts(this.rt.host.db, threadId).length > 0);
     const holds = action === "stop" && offline && Boolean(saved.sessionId);
     // Work saved before this Stop that never reached Core is cancelled, so it can't run once the sandbox is back, and the
@@ -556,8 +557,7 @@ export class CloudMessaging {
     }
     // A Goal Core turns away while its agent starts or wakes goes out first, again and again, holding this Stop back for
     // up to 10 minutes (#2628). Like work a held Stop cancels, an unsent one that would run the agent goes.
-    if (action === "stop") for (const item of commands(this.rt.host.db, threadId))
-      if (item.command === "goal" && item.state === "sending" && startsWork(item)) saveCommandState(this.rt.host.db, threadId, item.id, "cancelled");
+    if (action === "stop") for (const item of commands(this.rt.host.db, threadId, "sending")) if (item.command === "goal" && startsWork(item)) saveCommandState(this.rt.host.db, threadId, item.id, "cancelled");
     const id = randomUUID();
     this.queue.enqueue(threadId, id, action, sendNow ? { send_now: sendNow } : {});
     await this.hooks.deliver(threadId).catch((error: unknown) => {

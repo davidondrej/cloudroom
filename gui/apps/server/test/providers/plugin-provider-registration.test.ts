@@ -374,6 +374,11 @@ describe("buildPluginProviderRegistration", () => {
         icon: undefined,
       },
       {
+        id: "acp-dsh",
+        logoUrl: "/api/v1/system/providers/acp-dsh/logo",
+        icon: undefined,
+      },
+      {
         id: "acp-grok",
         logoUrl: "/api/v1/system/providers/acp-grok/logo",
         icon: undefined,
@@ -447,6 +452,7 @@ describe("buildPluginProviderRegistration", () => {
       "acp-cursor": "collapse",
       "acp-opencode": "collapse",
       "acp-omp": "collapse",
+      "acp-dsh": "collapse",
       "acp-grok": "collapse",
       "acp-fx": "collapse",
       "acp-hermes-agent": "collapse",

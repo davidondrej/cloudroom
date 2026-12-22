@@ -301,6 +301,19 @@ export function parseLocalFileHref({
   return { ...link, path: normalizedPath };
 }
 
+/** The HTML file a link opens, as a `file:` address. Null for a link to one of its lines: that shows code, not the page. */
+export function linkedPage(href: string | undefined): string | null {
+  const link = parseLocalFileHref({ absoluteLinks: { kind: "trusted-host" }, href });
+  return (link?.lineRange === null && /\.html?$/iu.test(link.path) && buildLocalFileAnchorHref(link, href)) || null;
+}
+
+/** The HTML files a reply links to, in order, and none in code. */
+export function linkedPages(text: string): string[] {
+  if (!/\.html?/iu.test(text)) return [];
+  const links = text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/gu, " ").matchAll(/\]\(<?([^<>()\n]+?\.html?)>?(?:[ \t]+"[^"\n]*")?\)/giu);
+  return [...new Set([...links].flatMap(([, href]) => linkedPage(href) ?? []))].slice(0, 5);
+}
+
 function formatLineAnchor(lineRange: FilePreviewLineRange | null): string {
   if (lineRange === null) {
     return "";

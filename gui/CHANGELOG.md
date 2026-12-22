@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 217
+
+Turn a finished job into a Loop (2026-12-22)
+
+### Changes
+
+- On paid plans, when a Cloud thread finishes a job worth repeating, one quiet line offers to run it on a schedule, and the thread sets up the Loop for you.
+- Connect apps like Linear, Notion, and Supabase in one click in Settings → Connectors, and use them from any agent.
+- Turn on Never Stop in Settings → Limits, and a thread that hits its limit carries on with Cloudroom's own agent, then switches back once the limit resets.
+- DeepSeek Harness runs in Local and Cloud threads, and Cloud threads on your phone offer every agent and model that runs in Cloud.
+- Security fixes.
+
 ## 216
 
 Agents switch between your computers (2026-12-21)

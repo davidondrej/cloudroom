@@ -75,9 +75,10 @@ function projectSites(db: Db, thread: { id: string; projectId: string }) {
     .map((row) => ({ own: row.threadId === thread.id, ...JSON.parse(row.value) as { slug: string; folder: string | null } }));
 }
 
-/** The project's address, when its threads put just one online. With more, it's unclear which one a page belongs to. */
+/** The project's address, when its threads put just one online. With more, it's unclear which one a page belongs to. One
+ *  HTML file of theirs (publish-site.ts saves its `file:` address as the folder) is not the project's site. */
 export function projectSlug(db: Db, thread: { id: string; projectId: string }): string | null {
-  const slugs = new Set(projectSites(db, thread).map((site) => site.slug));
+  const slugs = new Set(projectSites(db, thread).filter((site) => !site.folder?.startsWith("file:")).map((site) => site.slug));
   return slugs.size === 1 ? [...slugs][0]! : null;
 }
 

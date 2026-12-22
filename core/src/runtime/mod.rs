@@ -19,6 +19,7 @@ pub(crate) mod claude_auth;
 pub(crate) mod claude_login;
 mod claude_skills;
 pub(crate) mod claude_version;
+pub(crate) mod cloudroom_inference;
 mod codex;
 mod command_guard;
 pub(crate) mod cursor;
@@ -27,6 +28,7 @@ pub(crate) mod cursor_models;
 pub mod cursor_print;
 mod devin;
 mod droid;
+mod dsh;
 mod files;
 mod fx;
 pub(crate) mod hermes;
@@ -79,6 +81,7 @@ pub enum Kind {
     #[serde(rename = "agent-zero")]
     AgentZero,
     Omp,
+    Dsh,
     #[serde(rename = "a0lite")]
     A0Lite,
 }
@@ -116,15 +119,19 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Model {
     pub model: String,
+    /// The agent's own label for it, when it gives one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub reasoning_levels: Vec<String>,
     /// Speeds beside the standard one: `fast`, `ultrafast`. Codex only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub service_tiers: Vec<String>,
-    /// Codex lists it but hides it from pickers (an older or internal model): it runs when asked, never as a newest.
-    #[serde(skip)]
+    /// Kept out of pickers: a model Codex hides (older or internal), or a Claude alias beside the exact model it means.
+    /// It runs when asked, never as a newest.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
 }
 
@@ -249,6 +256,7 @@ pub use agent_zero::REASONING_LEVELS as AGENT_ZERO_REASONING_LEVELS;
 pub use claude::keep_sessions as keep_claude_sessions;
 pub use devin::REASONING_LEVELS as DEVIN_REASONING_LEVELS;
 pub use droid::REASONING_LEVELS as DROID_REASONING_LEVELS;
+pub use dsh::REASONING_LEVELS as DSH_REASONING_LEVELS;
 pub use hermes::REASONING_LEVELS as HERMES_REASONING_LEVELS;
 pub use kimi::REASONING_LEVELS as KIMI_REASONING_LEVELS;
 pub use omp::REASONING_LEVELS as OMP_REASONING_LEVELS;
@@ -852,6 +860,12 @@ impl Handle {
                 None,
                 None,
             ),
+            Kind::Dsh => (
+                dsh::command(config, &profile)?,
+                Box::new(cursor::Protocol::new(&profile, resume.as_ref(), dsh::DSH)),
+                None,
+                None,
+            ),
             Kind::Omp => (
                 omp::command(config, &profile)?,
                 Box::new(cursor::Protocol::new(&profile, resume.as_ref(), omp::OMP)),
@@ -1053,6 +1067,7 @@ impl Handle {
                 | Kind::Antigravity
                 | Kind::OpenClaw
                 | Kind::AgentZero
+                | Kind::Dsh
                 | Kind::Omp
                 | Kind::A0Lite
         ) {
@@ -1079,6 +1094,7 @@ impl Handle {
             Kind::Antigravity => antigravity::start(&startup).await,
             Kind::OpenClaw => openclaw::start(&startup).await,
             Kind::AgentZero => agent_zero::start(&startup).await,
+            Kind::Dsh => dsh::start(&startup).await,
             Kind::Omp => omp::start(&startup).await,
             Kind::A0Lite => a0lite::start(&startup).await,
         }
@@ -1106,6 +1122,9 @@ impl Handle {
         }
         if self.kind == Kind::Antigravity {
             return antigravity::prepare_turn(self).await;
+        }
+        if self.kind == Kind::Dsh {
+            return dsh::prepare_turn(self).await;
         }
         if self.kind == Kind::A0Lite {
             return a0lite::prepare_turn(self).await;
@@ -1139,6 +1158,7 @@ impl Handle {
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
+            | Kind::Dsh
             | Kind::Omp
             | Kind::A0Lite => cursor::send(self, request, input)
                 .await
@@ -1167,6 +1187,7 @@ impl Handle {
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
+            | Kind::Dsh
             | Kind::Omp
             | Kind::A0Lite => cursor::steer(self, request, text).await,
             Kind::Fx => fx::steer(self, request, text).await,
@@ -1186,6 +1207,7 @@ impl Handle {
             | Kind::Droid
             | Kind::Kimi
             | Kind::OpenClaw
+            | Kind::Dsh
             | Kind::AgentZero => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "ACP compaction is not supported",
@@ -1219,6 +1241,7 @@ impl Handle {
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
+            | Kind::Dsh
             | Kind::Omp
             | Kind::A0Lite => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1350,6 +1373,7 @@ impl Handle {
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
+            | Kind::Dsh
             | Kind::Omp
             | Kind::A0Lite => Ok(None),
         }
@@ -1376,6 +1400,7 @@ impl Handle {
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
+            | Kind::Dsh
             | Kind::Omp
             | Kind::A0Lite => cursor::interrupt(self, state).await,
         }
@@ -1395,6 +1420,7 @@ impl Handle {
             | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero
+            | Kind::Dsh
             | Kind::Omp
             | Kind::A0Lite => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -1449,6 +1475,7 @@ pub fn check_resume_history(
         Kind::Kimi => return kimi::validate(profile, saved, identity),
         Kind::OpenClaw => return openclaw::validate(profile, saved, identity),
         Kind::AgentZero => return agent_zero::validate(profile, saved, identity),
+        Kind::Dsh => return dsh::validate(profile, saved, identity),
         Kind::Omp => return omp::validate(profile, saved, identity),
         Kind::A0Lite => return a0lite::validate(profile, saved, identity),
         _ => {}
@@ -1503,6 +1530,7 @@ pub fn recover_records(
         Kind::AgentZero => {
             agent_zero::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid)))
         }
+        Kind::Dsh => dsh::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid))),
         Kind::Omp => omp::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid))),
         Kind::A0Lite => {
             a0lite::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid)))
@@ -1579,6 +1607,7 @@ pub fn checkpoint(
         | Kind::Antigravity
         | Kind::OpenClaw
         | Kind::AgentZero
+        | Kind::Dsh
         | Kind::Omp
         | Kind::A0Lite => Err(io::Error::other("ACP stream has no native records")),
     }
@@ -1775,9 +1804,8 @@ mod tests {
         let list = |ids: &[&str]| -> Vec<super::Model> {
             let model = |id: &&str| super::Model {
                 model: (*id).into(),
-                reasoning_levels: vec![],
-                service_tiers: vec![],
                 hidden: *id == "gpt-6.4-astra",
+                ..Default::default()
             };
             ids.iter().map(model).collect()
         };

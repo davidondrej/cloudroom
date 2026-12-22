@@ -102,6 +102,7 @@ pub(super) async fn models(handle: &Handle) -> io::Result<Vec<super::Model>> {
                 .collect();
             models.push(super::Model {
                 model: model.into(),
+                name: entry["displayName"].as_str().map(str::to_owned),
                 reasoning_levels,
                 service_tiers,
                 hidden: entry["hidden"] == true,

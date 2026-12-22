@@ -181,6 +181,8 @@ import type {
   ProjectWithThreadsResponse,
   PromptHistoryQuery,
   PromptHistoryResponse,
+  PinThreadRequest,
+  PinThreadResponse,
   ReorderPinnedThreadRequest,
   MoveThreadRequest,
   MoveThreadResponse,
@@ -358,6 +360,7 @@ import {
   projectSkillFilesQuerySchema,
   updateSkillRequestSchema,
   promptHistoryQuerySchema,
+  pinThreadRequestSchema,
   reorderPinnedThreadRequestSchema,
   moveThreadRequestSchema,
   moveThreadToWorktreeRequestSchema,
@@ -1442,8 +1445,8 @@ export const publicApiRoutes = {
     pin: defineRoute({
       path: "/threads/:id/pin",
       method: "post",
-      request: noRequest<PathId>(),
-      response: jsonResponse<ThreadResponse>(),
+      request: jsonRequest<PathId, PinThreadRequest>(pinThreadRequestSchema),
+      response: jsonResponse<PinThreadResponse>(),
     }),
     unpin: defineRoute({
       path: "/threads/:id/unpin",

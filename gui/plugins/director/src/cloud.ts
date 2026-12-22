@@ -23,17 +23,8 @@ export const CLOUD_DIRECTOR_PROVIDERS = new Set([
   "pi",
   "uncensored",
   "claude-code",
-  "acp-cursor",
-  "acp-fx",
-  "acp-opencode",
-  "acp-hermes-agent",
-  "acp-devin",
-  "acp-droid",
-  "acp-kimi",
-  "acp-antigravity",
-  "acp-openclaw",
-  "acp-agent-zero",
-  "acp-a0lite",
+  ...["cursor", "fx", "opencode", "hermes-agent", "devin", "droid", "kimi",
+    "antigravity", "openclaw", "agent-zero", "a0lite", "dsh"].map((id) => `acp-${id}`),
 ]);
 
 export interface CloudStatusLike {

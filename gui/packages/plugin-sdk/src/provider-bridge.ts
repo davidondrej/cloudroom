@@ -481,6 +481,7 @@ export type {
 
 export {
   contextSnapshotSchema,
+  normalizeClaudeRateLimitInfo as experimental_normalizeClaudeRateLimitInfo,
   type ContextSnapshot,
   type ContextCategory,
   type ContextEntry,

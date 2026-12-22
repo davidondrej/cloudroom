@@ -1,4 +1,4 @@
-import { isStandaloneBuiltinCompactCommand } from "@cloudroom/domain";
+import { dshModels, isStandaloneBuiltinCompactCommand } from "@cloudroom/domain";
 import type { AvailableModel } from "@cloudroom/domain";
 import { syncHermesLocalProvidersConfig } from "@cloudroom/process-utils/local-models";
 import {
@@ -325,6 +325,11 @@ export function createAcpBridgeRouter(deps: AcpBridgeRouterDeps): {
           })
         : { models: null };
 
+    if (dialectId === "dsh") {
+      if (!discovered.models) throw new Error("DeepSeek Harness returned no model catalog. Check the dsh installation.");
+      replyWithModels(dshModels(discovered.models));
+      return;
+    }
     if (discovered.models) {
       replyWithModels(discovered.models);
       return;

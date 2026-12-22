@@ -1,89 +1,73 @@
-import { getNonDestroyedHost, getSessionById, type DbConnection } from "@cloudroom/db";
+import { getNonDestroyedHost } from "@cloudroom/db";
 import {
   hostDaemonConnectTunnelIdentitySchema,
   type HostDaemonConnectShares,
   type HostDaemonConnectTunnelIdentity,
 } from "@cloudroom/host-daemon-contract";
-import { ApiError } from "../errors.js";
-import type { NotificationHub } from "./hub.js";
+import {
+  createOfflineHostApiError,
+  createUnenrolledHostApiError,
+  evaluateHostShareAccess,
+  parseSortedUniquePorts,
+  unionSortedPorts,
+  type HostConnectCapability,
+  type SharedPortEligibilityDeps,
+} from "./shared-ports/host-eligibility.js";
 
-interface HostSharedPortCoordinatorDeps {
-  db: DbConnection;
-  hub: Pick<
-    NotificationHub,
-    "getEffectiveDaemonLeaseExpiresAt" | "sendDaemonMessage"
-  >;
+interface HostShareState {
+  capability: HostConnectCapability | null;
+  generation: number;
+  inFlightTunnelLookup: Promise<HostDaemonConnectTunnelIdentity> | null;
+  lastBroadcastKey: string;
+  ownerPorts: Map<string, readonly number[]>;
+  tunnelIdentity: HostDaemonConnectTunnelIdentity | null;
 }
 
-interface SharedPortDeclaration {
-  ports: number[];
+const EMPTY_SHARES_KEY = "[]";
+
+function newHostShareState(): HostShareState {
+  return {
+    capability: null,
+    generation: 0,
+    inFlightTunnelLookup: null,
+    lastBroadcastKey: EMPTY_SHARES_KEY,
+    ownerPorts: new Map(),
+    tunnelIdentity: null,
+  };
 }
 
-interface HostConnectCapability {
-  hasMachineCredential: boolean;
-  sessionId: string;
-}
-
-interface HostConnectCapabilityState {
-  capability: HostConnectCapability;
-  leaseExpiresAt: number;
-}
-
-function normalizePorts(ports: readonly number[]): number[] {
-  const normalized = new Set<number>();
-  for (const port of ports) {
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new Error(
-        `shared port ${String(port)} must be an integer between 1 and 65535`,
-      );
-    }
-    normalized.add(port);
+function assertNonEmptyField(value: string, label: "hostId" | "ownerId"): void {
+  if (value.trim().length === 0) {
+    throw new Error(`shared-port declaration ${label} must be non-empty`);
   }
-  return [...normalized].sort((a, b) => a - b);
-}
-
-function fingerprint(shares: HostDaemonConnectShares): string {
-  return JSON.stringify(shares.ports);
 }
 
 export class HostSharedPortCoordinator {
-  private readonly declarationsByHost = new Map<
-    string,
-    Map<string, SharedPortDeclaration>
-  >();
-  private readonly generationByHost = new Map<string, number>();
-  private readonly fingerprintByHost = new Map<string, string>();
-  private readonly tunnelIdentityByHost = new Map<
-    string,
-    HostDaemonConnectTunnelIdentity
-  >();
-  private readonly tunnelIdentityPromiseByHost = new Map<
-    string,
-    Promise<HostDaemonConnectTunnelIdentity>
-  >();
-  private readonly connectCapabilityByHost = new Map<
-    string,
-    HostConnectCapability
-  >();
+  private readonly hostStates = new Map<string, HostShareState>();
 
-  constructor(private readonly deps: HostSharedPortCoordinatorDeps) {}
+  constructor(private readonly deps: SharedPortEligibilityDeps) {}
 
   recordHostConnectCapability(args: {
     hostId: string;
     sessionId: string;
     hasMachineCredential: boolean;
   }): void {
-    this.requireShareCapableHost(args.hostId);
-    this.connectCapabilityByHost.set(args.hostId, {
+    assertNonEmptyField(args.hostId, "hostId");
+    if (!getNonDestroyedHost(this.deps.db, args.hostId)) {
+      throw new Error(
+        `cannot declare shared ports for unknown host ${args.hostId}`,
+      );
+    }
+    this.ensureState(args.hostId).capability = {
       hasMachineCredential: args.hasMachineCredential,
       sessionId: args.sessionId,
-    });
+    };
   }
 
   clearHostConnectCapability(sessionId: string): void {
-    for (const [hostId, capability] of this.connectCapabilityByHost) {
-      if (capability.sessionId === sessionId) {
-        this.connectCapabilityByHost.delete(hostId);
+    for (const state of this.hostStates.values()) {
+      if (state.capability?.sessionId === sessionId) {
+        state.capability = null;
       }
     }
   }
@@ -92,18 +76,31 @@ export class HostSharedPortCoordinator {
     hostId: string,
     ports: readonly number[],
   ): number[] {
-    if (hostId.trim().length === 0) {
-      throw new Error("shared-port declaration hostId must be non-empty");
+    assertNonEmptyField(hostId, "hostId");
+    const normalized = parseSortedUniquePorts(ports);
+    if (normalized.length === 0) {
+      return normalized;
     }
-    const normalized = normalizePorts(ports);
-    if (normalized.length > 0) {
-      const host = this.requireDurablyEnrolledHost(hostId);
-      const state = this.connectCapabilityState(hostId);
-      if (state !== null && !state.capability.hasMachineCredential) {
-        this.throwMissingMachineCredential(host);
-      }
+
+    const access = evaluateHostShareAccess(
+      this.deps,
+      hostId,
+      this.hostStates.get(hostId)?.capability ?? null,
+    );
+    switch (access.status) {
+      case "empty_host_id":
+        throw new Error("shared-port declaration hostId must be non-empty");
+      case "unknown_host":
+        throw new Error(
+          `cannot declare shared ports for unknown host ${hostId}`,
+        );
+      case "unenrolled":
+      case "missing_session_credential":
+        throw createUnenrolledHostApiError(access.host);
+      case "offline":
+      case "ready":
+        return normalized;
     }
-    return normalized;
   }
 
   declareSharedPorts(args: {
@@ -111,252 +108,213 @@ export class HostSharedPortCoordinator {
     hostId: string;
     ports: readonly number[];
   }): void {
-    if (args.ownerId.trim().length === 0) {
-      throw new Error("shared-port declaration ownerId must be non-empty");
+    assertNonEmptyField(args.ownerId, "ownerId");
+    const normalized = this.validateSharedPortDeclaration(
+      args.hostId,
+      args.ports,
+    );
+    const state = this.ensureState(args.hostId);
+    state.ownerPorts.set(args.ownerId, normalized);
+    const pending = this.commitStateChange(args.hostId, state);
+    if (pending) {
+      this.dispatchPendingBroadcasts([pending]);
     }
-    const ports = this.validateSharedPortDeclaration(args.hostId, args.ports);
-    const current = this.declarationsByHost.get(args.hostId);
-    const candidate = new Map(current ?? []);
-    candidate.set(args.ownerId, { ports });
-    this.declarationsByHost.set(args.hostId, candidate);
-    this.publishIfChanged(args.hostId);
   }
 
   replaceDeclarationsForOwner(
     ownerId: string,
-    declarations: readonly {
-      hostId: string;
-      ports: readonly number[];
-    }[],
+    declarations: readonly { hostId: string; ports: readonly number[] }[],
   ): void {
-    if (ownerId.trim().length === 0) {
-      throw new Error("shared-port declaration ownerId must be non-empty");
-    }
+    assertNonEmptyField(ownerId, "ownerId");
 
-    const normalizedByHost = new Map<string, number[]>();
-    for (const declaration of declarations) {
-      const ports = this.validateSharedPortDeclaration(
-        declaration.hostId,
-        declaration.ports,
+    // Phase 1: validate the complete batch before mutating any host state.
+    const validatedBatch = new Map<string, number[]>();
+    for (const entry of declarations) {
+      validatedBatch.set(
+        entry.hostId,
+        this.validateSharedPortDeclaration(entry.hostId, entry.ports),
       );
-      normalizedByHost.set(declaration.hostId, ports);
     }
 
-    const affectedHostIds = new Set(normalizedByHost.keys());
-    for (const [hostId, current] of this.declarationsByHost) {
-      if (current.has(ownerId)) affectedHostIds.add(hostId);
+    const affectedHostIds = new Set<string>(validatedBatch.keys());
+    for (const [hostId, state] of this.hostStates) {
+      if (state.ownerPorts.has(ownerId)) {
+        affectedHostIds.add(hostId);
+      }
     }
 
-    const replacements = new Map<string, Map<string, SharedPortDeclaration>>();
+    // Phase 2: apply every host mutation atomically in memory before broadcasting.
+    const pendingBroadcasts: Array<{
+      generation: number;
+      hostId: string;
+      ports: number[];
+    }> = [];
     for (const hostId of affectedHostIds) {
-      const replacement = new Map(this.declarationsByHost.get(hostId) ?? []);
-      const ports = normalizedByHost.get(hostId);
-      if (ports === undefined) replacement.delete(ownerId);
-      else replacement.set(ownerId, { ports });
-      replacements.set(hostId, replacement);
+      const state = this.ensureState(hostId);
+      const nextPorts = validatedBatch.get(hostId);
+      if (nextPorts === undefined) {
+        state.ownerPorts.delete(ownerId);
+      } else {
+        state.ownerPorts.set(ownerId, nextPorts);
+      }
+      const update = this.commitStateChange(hostId, state);
+      if (update) {
+        pendingBroadcasts.push(update);
+      }
     }
 
-    for (const [hostId, replacement] of replacements) {
-      if (replacement.size === 0) this.declarationsByHost.delete(hostId);
-      else this.declarationsByHost.set(hostId, replacement);
-    }
-    for (const hostId of affectedHostIds) this.publishIfChanged(hostId);
+    // Phase 3: broadcast updates after all state mutations are committed.
+    this.dispatchPendingBroadcasts(pendingBroadcasts);
   }
 
   clearDeclarationsForOwner(ownerId: string): void {
-    for (const [hostId, declarations] of this.declarationsByHost) {
-      if (!declarations.delete(ownerId)) {
+    const pendingBroadcasts: Array<{
+      generation: number;
+      hostId: string;
+      ports: number[];
+    }> = [];
+    for (const [hostId, state] of this.hostStates) {
+      if (!state.ownerPorts.delete(ownerId)) {
         continue;
       }
-      if (declarations.size === 0) {
-        this.declarationsByHost.delete(hostId);
+      const update = this.commitStateChange(hostId, state);
+      if (update) {
+        pendingBroadcasts.push(update);
       }
-      this.publishIfChanged(hostId);
     }
+    this.dispatchPendingBroadcasts(pendingBroadcasts);
   }
 
   recordTunnelIdentity(
     hostId: string,
     identity: HostDaemonConnectTunnelIdentity,
   ): HostDaemonConnectTunnelIdentity {
-    this.requireConnectedEnrolledHost(hostId);
+    this.assertHostOnlineWithCredential(hostId);
     const parsed = hostDaemonConnectTunnelIdentitySchema.parse(identity);
-    this.tunnelIdentityByHost.set(hostId, parsed);
+    this.ensureState(hostId).tunnelIdentity = parsed;
     return parsed;
   }
 
   getTunnelIdentity(hostId: string): HostDaemonConnectTunnelIdentity | null {
-    this.requireConnectedEnrolledHost(hostId);
-    return this.tunnelIdentityByHost.get(hostId) ?? null;
+    this.assertHostOnlineWithCredential(hostId);
+    return this.hostStates.get(hostId)?.tunnelIdentity ?? null;
   }
 
   ensureTunnelIdentity(
     hostId: string,
     ensure: () => Promise<HostDaemonConnectTunnelIdentity>,
   ): Promise<HostDaemonConnectTunnelIdentity> {
-    const current = this.getTunnelIdentity(hostId);
-    if (current !== null) {
-      return Promise.resolve(current);
+    const cached = this.getTunnelIdentity(hostId);
+    if (cached !== null) {
+      return Promise.resolve(cached);
     }
-    const existing = this.tunnelIdentityPromiseByHost.get(hostId);
-    if (existing) {
-      return existing;
+    const state = this.ensureState(hostId);
+    if (state.inFlightTunnelLookup !== null) {
+      return state.inFlightTunnelLookup;
     }
-    let pending: Promise<HostDaemonConnectTunnelIdentity>;
-    pending = ensure()
+
+    let request: Promise<HostDaemonConnectTunnelIdentity>;
+    request = ensure()
       .then((identity) => this.recordTunnelIdentity(hostId, identity))
       .finally(() => {
-        if (this.tunnelIdentityPromiseByHost.get(hostId) === pending) {
-          this.tunnelIdentityPromiseByHost.delete(hostId);
+        if (state.inFlightTunnelLookup === request) {
+          state.inFlightTunnelLookup = null;
         }
       });
-    this.tunnelIdentityPromiseByHost.set(hostId, pending);
-    return pending;
+    state.inFlightTunnelLookup = request;
+    return request;
   }
 
   reconcileSharedPortsForHost(hostId: string): HostDaemonConnectShares {
-    const generation = this.generationByHost.get(hostId) ?? 0;
-    if (!this.canReceiveSharedPorts(hostId)) {
+    const state = this.hostStates.get(hostId);
+    const generation = state?.generation ?? 0;
+    if (!state || !this.canSendShares(hostId, state.capability)) {
       return { generation, ports: [] };
     }
-    return this.resolveDeclarations(
-      this.declarationsByHost.get(hostId) ?? new Map(),
+    return {
       generation,
-    );
+      ports: unionSortedPorts(state.ownerPorts.values()),
+    };
   }
 
   pushCurrentSharedPortsForHost(hostId: string): HostDaemonConnectShares {
-    const shares = this.reconcileSharedPortsForHost(hostId);
+    const snapshot = this.reconcileSharedPortsForHost(hostId);
     this.deps.hub.sendDaemonMessage(hostId, {
       type: "connect-shares.replace",
-      ...shares,
+      ...snapshot,
     });
-    return shares;
+    return snapshot;
   }
 
-  private requireShareCapableHost(hostId: string) {
-    if (hostId.trim().length === 0) {
-      throw new Error("shared-port declaration hostId must be non-empty");
+  private ensureState(hostId: string): HostShareState {
+    let state = this.hostStates.get(hostId);
+    if (!state) {
+      state = newHostShareState();
+      this.hostStates.set(hostId, state);
     }
-    const host = getNonDestroyedHost(this.deps.db, hostId);
-    if (!host) {
-      throw new Error(`cannot declare shared ports for unknown host ${hostId}`);
-    }
-    return host;
+    return state;
   }
 
-  private requireDurablyEnrolledHost(hostId: string) {
-    const host = this.requireShareCapableHost(hostId);
-    if (host.connectMachineId === null) {
-      throw new ApiError(
-        409,
-        "connect_host_unenrolled",
-        `cannot share ports from host "${host.name}" (${host.id}) because it has no Cloudroom Connect machine credential; enroll it via Connect in Settings > Machines`,
-        false,
-      );
+  private assertHostOnlineWithCredential(hostId: string): void {
+    const access = evaluateHostShareAccess(
+      this.deps,
+      hostId,
+      this.hostStates.get(hostId)?.capability ?? null,
+    );
+    switch (access.status) {
+      case "empty_host_id":
+        throw new Error("shared-port declaration hostId must be non-empty");
+      case "unknown_host":
+        throw new Error(
+          `cannot declare shared ports for unknown host ${hostId}`,
+        );
+      case "unenrolled":
+      case "missing_session_credential":
+        throw createUnenrolledHostApiError(access.host);
+      case "offline":
+        throw createOfflineHostApiError(access.host);
+      case "ready":
+        if (!access.leaseActive) {
+          throw createOfflineHostApiError(access.host);
+        }
+        return;
     }
-    return host;
   }
 
-  private connectCapabilityState(
+  private canSendShares(
     hostId: string,
-  ): HostConnectCapabilityState | null {
-    const capability = this.connectCapabilityByHost.get(hostId);
-    const session = capability
-      ? getSessionById(this.deps.db, { sessionId: capability.sessionId })
-      : null;
-    if (
-      capability === undefined ||
-      session?.hostId !== hostId ||
-      session.status !== "active"
-    ) {
+    capability: HostConnectCapability | null,
+  ): boolean {
+    return (
+      evaluateHostShareAccess(this.deps, hostId, capability).status === "ready"
+    );
+  }
+
+  private commitStateChange(
+    hostId: string,
+    state: HostShareState,
+  ): { generation: number; hostId: string; ports: number[] } | null {
+    const ports = unionSortedPorts(state.ownerPorts.values());
+    const key = JSON.stringify(ports);
+    if (key === state.lastBroadcastKey) {
       return null;
     }
-    return {
-      capability,
-      leaseExpiresAt: this.deps.hub.getEffectiveDaemonLeaseExpiresAt(
-        session.id,
-        session.leaseExpiresAt,
-      ),
-    };
+    state.generation += 1;
+    state.lastBroadcastKey = key;
+    return this.canSendShares(hostId, state.capability)
+      ? { generation: state.generation, hostId, ports }
+      : null;
   }
 
-  private canReceiveSharedPorts(hostId: string): boolean {
-    const host = getNonDestroyedHost(this.deps.db, hostId);
-    if (!host || host.connectMachineId === null) return false;
-    return (
-      this.connectCapabilityState(hostId)?.capability.hasMachineCredential ===
-      true
-    );
-  }
-
-  private requireConnectedEnrolledHost(hostId: string) {
-    const host = this.requireDurablyEnrolledHost(hostId);
-    const state = this.connectCapabilityState(hostId);
-    if (state === null || state.leaseExpiresAt <= Date.now()) {
-      throw new ApiError(
-        503,
-        "connect_host_offline",
-        `cannot share ports from host "${host.name}" (${host.id}) because it is not connected right now; bring the host online and try again`,
-        true,
-      );
-    }
-    if (!state.capability.hasMachineCredential) {
-      this.throwMissingMachineCredential(host);
-    }
-    return host;
-  }
-
-  private throwMissingMachineCredential(host: {
-    id: string;
-    name: string;
-  }): never {
-    throw new ApiError(
-      409,
-      "connect_host_unenrolled",
-      `cannot share ports from host "${host.name}" (${host.id}) because it has no Cloudroom Connect machine credential; enroll it via Connect in Settings > Machines`,
-      false,
-    );
-  }
-
-  private publishIfChanged(hostId: string): void {
-    const currentGeneration = this.generationByHost.get(hostId) ?? 0;
-    const nextGeneration = currentGeneration + 1;
-    const shares = this.resolveDeclarations(
-      this.declarationsByHost.get(hostId) ?? new Map(),
-      nextGeneration,
-    );
-    const nextFingerprint = fingerprint(shares);
-    const previousFingerprint =
-      this.fingerprintByHost.get(hostId) ??
-      fingerprint({ generation: currentGeneration, ports: [] });
-    if (nextFingerprint === previousFingerprint) {
-      return;
-    }
-
-    this.fingerprintByHost.set(hostId, nextFingerprint);
-    this.generationByHost.set(hostId, nextGeneration);
-    if (this.canReceiveSharedPorts(hostId)) {
-      this.deps.hub.sendDaemonMessage(hostId, {
+  private dispatchPendingBroadcasts(
+    updates: readonly { generation: number; hostId: string; ports: number[] }[],
+  ): void {
+    for (const update of updates) {
+      this.deps.hub.sendDaemonMessage(update.hostId, {
+        generation: update.generation,
+        ports: update.ports,
         type: "connect-shares.replace",
-        ...shares,
       });
     }
-  }
-
-  private resolveDeclarations(
-    declarations: ReadonlyMap<string, SharedPortDeclaration>,
-    generation: number,
-  ): HostDaemonConnectShares {
-    const ports = new Set<number>();
-    for (const declaration of declarations.values()) {
-      for (const port of declaration.ports) {
-        ports.add(port);
-      }
-    }
-    return {
-      generation,
-      ports: [...ports].sort((a, b) => a - b),
-    };
   }
 }

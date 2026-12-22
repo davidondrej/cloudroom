@@ -12,6 +12,7 @@ import {
   formatGb,
   isApprovalInteractionLifecycle,
   isUserQuestionInteractionLifecycle,
+  neverStopBridgeSchema,
   ownershipChangeOperationMetadataSchema,
   readTerminalOutputLines,
   resolveSystemErrorReconnectProgress,
@@ -970,6 +971,28 @@ export function parseOperationEvent(
             status: "completed",
             completedAt: meta.createdAt,
             agentSwitch,
+          },
+        };
+      }
+      const neverStop = neverStopBridgeSchema.safeParse(
+        event.metadata?.neverStop,
+      ).data;
+      if (neverStop?.kind === "return") {
+        return {
+          kind: "operation",
+          mode: "plain",
+          row: {
+            ...makeBase("never-stop-return"),
+            operationKind: "generic",
+            title: `Limit reset — returned to ${neverStop.toProvider}`,
+            detail: null,
+            status: "completed",
+            completedAt: meta.createdAt,
+            neverStopReturn: {
+              fromProvider: neverStop.fromProvider,
+              toProvider: neverStop.toProvider,
+              toModel: neverStop.toModel,
+            },
           },
         };
       }

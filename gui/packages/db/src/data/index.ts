@@ -3,10 +3,12 @@ export {
   getAppSettings,
   getPluginSafeMode,
   getProjectSummaries,
+  readSingleSetting,
   setAppKeybindingOverrides,
   setAppSettings,
   setPluginSafeMode,
   setProjectSummaries,
+  upsertSettingValue,
   type ProjectSummaries,
 } from "./app-settings.js";
 export {
@@ -66,6 +68,7 @@ export {
   getLatestCompletedThreadContextClearSequence,
   getLatestStoredConversationOutlineSequence,
   getLatestStoredRateLimitsEventForProvider,
+  listRecentStoredRateLimitsEventsForProvider,
   getLatestStoredThreadEventOfTypes,
   getLatestThreadInterruptedReason,
   getLatestThreadOutputEventRow,

@@ -24,6 +24,20 @@ def version(args):
 if os.environ.get("CLOUDROOM_A0LITE"):
     from plugins.a0lite.acp.extensions import acp
 
+    if os.environ.get("CLOUDROOM_INFERENCE_KEY"):
+        llm.PRESETS["cloudroom"] = {
+            "url": os.environ.get("CLOUDROOM_INFERENCE_URL", "https://www.cloudroom.dev/api/inference/v1"),
+            "key": "$CLOUDROOM_INFERENCE_KEY",
+            "title": "Cloudroom",
+            "placement": "first",
+        }
+
+        @after("core.config.load")
+        def default_cloudroom(call):
+            if not call.exception and isinstance(call.result, dict) and not call.result.get("provider"):
+                call.result["provider"] = "cloudroom"
+                call.result.setdefault("model", "cloudroom-agent")
+
     models = []  # `provider/model`, of every provider with a key or chosen once in A0 Lite
     asked = step = None  # the command as the model wrote it, and the tool call that is being told
     route, events = acp.route, llm.events
@@ -47,6 +61,9 @@ if os.environ.get("CLOUDROOM_A0LITE"):
         ready = [p for p in llm.providers().values() if config.resolve(p.key) or p.name in chosen]
         found = await asyncio.gather(*(asyncio.wait_for(llm.models(p), 5) for p in ready), return_exceptions=True)
         models[:] = [f"{p.name}/{id}" for p, ids in zip(ready, found) if isinstance(ids, list) for id in ids]
+        fallback = [m.strip() for m in os.environ.get("CLOUDROOM_INFERENCE_MODELS", "").split(",") if m.strip()]
+        if os.environ.get("CLOUDROOM_INFERENCE_KEY") and fallback and not any(m.startswith("cloudroom/") for m in models):
+            models[:0] = [f"cloudroom/{m}" for m in fallback]
         if not options()["configOptions"][0]["options"]:
             raise PermissionError(SIGNED_OUT)
         return acp.opened(params) | options()

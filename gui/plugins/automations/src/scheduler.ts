@@ -615,7 +615,7 @@ export async function sweepDueAutomations(
 
   for (const automation of due) {
     const nextRunAt = automation.nextRunAt ?? now;
-    // A one-time loop (a wake) has no later slot: it runs at once, never queued behind missed loops (#4321).
+    // A one-time run, such as a wake event, has no later slot: it runs at once, never queued behind missed loops (#4321).
     const overdue =
       automation.triggerType !== "once" &&
       now - nextRunAt > OVERDUE_MS &&

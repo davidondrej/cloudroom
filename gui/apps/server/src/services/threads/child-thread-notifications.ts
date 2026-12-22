@@ -4,6 +4,7 @@ import {
   describeThreadInterruption,
   queuedMessageSystemNoticeSchema,
   THREAD_ACCOUNT_SWITCH_OPERATION,
+  THREAD_HARNESS_SWITCH_OPERATION,
   UNDELIVERED_MESSAGE_WARNING,
   withoutHtmlPages,
   type PromptInput,
@@ -882,7 +883,7 @@ function readRunningChildThreads(
       and(
         eq(events.threadId, threads.id),
         eq(events.type, "system/operation"),
-        sql`json_extract(${events.data}, '$.operation') = ${THREAD_ACCOUNT_SWITCH_OPERATION}`,
+        sql`(json_extract(${events.data}, '$.operation') = ${THREAD_ACCOUNT_SWITCH_OPERATION} OR (json_extract(${events.data}, '$.operation') = ${THREAD_HARNESS_SWITCH_OPERATION} AND json_extract(${events.data}, '$.metadata.neverStop.kind') = 'bridge'))`,
       ),
     )
     .where(

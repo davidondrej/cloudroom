@@ -16,7 +16,7 @@ import { cloudGitResponse } from "./git.js";
 import { cloudroom, importedThreadIds, isCloudThread } from "./commands.js";
 import { hostedSiteSchema, openHostedBrowserTab } from "./hosting-tab.js";
 import { publishable, publishSchema, publishState, startPublish } from "./publish-site.js";
-import { movableFile, savePathSchema, saveState, startSave } from "./save-file.js";
+import { movableFile, saveAttachmentsState, savePathSchema, saveState, startSave, startSaveAttachments } from "./save-file.js";
 import { sendStoredFilePart, startStoredFile } from "./stored-files.js";
 import { cloudroomAccount } from "./account.js";
 import { packPlugin } from "./plugin-publish.js";
@@ -73,7 +73,7 @@ import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
 import { starPrompt, starRepo } from "./star-prompt.js";
-import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, directorTrialOpen, freePlanLoopsReady, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
+import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, directorTrialOpen, freePlanLoopsReady, inviteTicket, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
 import { loopCard } from "./loop-card.js";
 import { activation, noteSkillDone } from "./activation.js";
 import { GHOST_AGENTS, GHOST_ASKS, ghostOffer } from "./ghost-chats.js";
@@ -81,7 +81,8 @@ import { copyMacGithub, disconnectGithub, githubAccount, githubAuth } from "./gi
 import { addGitlabRepo, addGithubRepo, projectBranches, macRepoSuggestions, repoSuggestions } from "./repo-suggestions.js";
 import { projectSuggestion } from "./project-nudge.js";
 import { acceptGpuOffer, gpuOffer } from "./gpu-offer.js";
-import { promptSuggestion, promptSuggestionEvent } from "../threads/prompt-suggestion.js";
+import { answerLoopOffer, loopOffer } from "./loop-offer.js";
+import { promptSuggestion, promptSuggestionDefaultModel, promptSuggestionEvent } from "../threads/prompt-suggestion.js";
 import { skillSuggestion, skillSuggestionEvent } from "../threads/skill-suggestion.js";
 import { startsAgentsByHand } from "../system/agent-starts.js";
 import { readUiPreferences } from "../system/ui-preferences.js";
@@ -192,7 +193,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
   // The built-in browser's Publish button (docs/scopes/hosting-offering.md#publish-button).
   app.get("/api/v1/cloudroom/threads/:id/publish", context => context.json(publishState(deps, context.req.param("id"))));
-  app.get("/api/v1/cloudroom/threads/:id/publishable", async context => context.json(await publishable(deps, context.req.param("id"), z.array(publishSchema.shape.url).min(1).max(5).parse(context.req.queries("url")))));
+  app.get("/api/v1/cloudroom/threads/:id/publishable", async context => context.json(await publishable(deps, context.req.param("id"), z.array(publishSchema.shape.url).min(1).max(10).parse(context.req.queries("url")))));
   app.post("/api/v1/cloudroom/threads/:id/publish", async context => {
     const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
     if (problem) return context.json({ message: "Use the local Cloudroom app or CLI." }, problem.status);
@@ -205,6 +206,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     return context.json(startSave(deps, context.req.param("id"), path, move));
   });
   app.get("/api/v1/cloudroom/threads/:id/movable-file", async context => context.json(await movableFile(deps, context.req.param("id"))));
+  // Auto-saving uploaded chat attachments to Cloud Storage (docs/scopes/storage-offering.md#auto-save-uploads).
+  app.post("/api/v1/cloudroom/save-attachments", async context => context.json(startSaveAttachments(deps, await context.req.json())));
+  app.get("/api/v1/cloudroom/save-attachments/:id", context => context.json(saveAttachmentsState(context.req.param("id"))));
   // A file too big to attach, on its way to cloud storage (docs/scopes/storage-offering.md#too-big-to-attach).
   app.post("/api/v1/cloudroom/stored-files", async context => context.json(await startStoredFile(deps, await context.req.json())));
   app.put("/api/v1/cloudroom/stored-files/:id", async context => {
@@ -414,6 +418,13 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
   // The call ticket at the top right (docs/scopes/calls.md#the-ticket-in-the-app): null when the account is owed none.
   app.get("/api/v1/cloudroom/call-ticket", async (context) => context.json({ ticket: await callTicket(deps) }));
+  // The friend invite ticket above the sidebar's credits (docs/scopes/invites.md): what it pays, then the link to copy.
+  app.get("/api/v1/cloudroom/invite", async (context) => context.json({ ticket: await inviteTicket(deps) }));
+  app.post("/api/v1/cloudroom/invite", async (context) => {
+    z.object({}).strict().parse(await context.req.json());
+    try { return context.json({ url: await cloudroom(deps).sandboxes.inviteLink() }); }
+    catch (error) { referralsRouteError(error); }
+  });
   // The rotating Loops discovery card at the top right (docs/scopes/corner-cards.md).
   app.get("/api/v1/cloudroom/loop-card", async (context) => context.json(await loopCard(deps, plugins)));
   app.get("/api/v1/cloudroom/star-prompt", async (context) => context.json(await starPrompt(deps)));
@@ -639,6 +650,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       for (let parent = root.parentThreadId ? getThread(deps.db, root.parentThreadId) : null; parent && isCloudThread(parent); parent = parent.parentThreadId ? getThread(deps.db, parent.parentThreadId) : null) root = parent;
       const session = binding(deps.db, thread.id)?.sessionId;
       body = { ...input, thread: root.id, ...(session ? { session } : {}) };
+    } else if (input.action === "list" && input.thread) {
+      // A shared-sandbox child's are filed under the sandbox's thread.
+      body = { ...input, thread: sandboxThread(binding(deps.db, input.thread)?.coreUrl ?? "") ?? input.thread };
     }
     const { sandboxes } = cloudroom(deps);
     const home = input.computer || input.action === "list" || input.action === "create" ? await loopHome(deps, sandboxes) : null;
@@ -762,7 +776,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       throw new ApiError(status === 401 || status === 403 ? status : status ? 400 : 503, "cloud_director", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>);
   });
-  // GPUs (docs/scopes/gpus.md): the GPU plugin's `room-cli gpu` steps, passed to the website as this account. Never
+  // GPUs and Macs (docs/scopes/gpus.md): the GPU plugin's `room-cli gpu` and `room-cli macos` steps, passed to the website as this account. Never
   // an approval: this server sends those itself, after a click on the card it shows (services/cloudroom/gpu.ts).
   app.post("/api/v1/cloudroom/account/gpu", async (context) => {
     const body = z.object({ argv: z.array(z.string().max(32_768)).max(200), thread: z.string().max(100).optional() }).strict().parse(await context.req.json());
@@ -773,7 +787,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     }) as Record<string, unknown>;
     if (body.thread && reply.approval) service.gpuApprovals.show(body.thread, reply.approval);
     // A stop cancels a request that may still have its card open: close it now, not at the next minute's re-check.
-    else if (body.thread && body.argv[0] === "stop") void service.gpuApprovals.recheck(body.thread);
+    else if (body.thread && body.argv[body.argv[0] === "macos" ? 1 : 0] === "stop") void service.gpuApprovals.recheck(body.thread);
     return context.json(reply);
   });
   // `room-cli deploy` (docs/scopes/hosting-offering.md) and `room-cli storage` (docs/scopes/storage-offering.md) from Local threads.
@@ -1168,7 +1182,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     return context.json({ projectId });
   });
   app.post("/api/v1/cloudroom/account/gpu-offer", async context => {
-    const input = z.object({ threadId: z.string().min(1).max(200), itemId: z.string().min(1).max(500), command: z.string().max(1_000_000) }).strict().parse(await context.req.json());
+    const input = z.object({ threadId: z.string().min(1).max(200), itemId: z.string().min(1).max(500), early: z.boolean() }).strict().parse(await context.req.json());
     const offer = await gpuOffer(deps, input).catch((error: unknown) => {
       deps.logger.debug({ error }, "GPU offer check failed");
       return null;
@@ -1178,6 +1192,11 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/account/gpu-offer/accept", async context => {
     await acceptGpuOffer(deps, z.object({ threadId: z.string().min(1).max(200), itemId: z.string().min(1).max(500) }).strict().parse(await context.req.json()));
     return context.json({ ok: true });
+  });
+  app.post("/api/v1/cloudroom/account/loop-offer", async context => {
+    const { threadId, action } = z.object({ threadId: z.string().min(1).max(200), action: z.enum(["accepted", "dismissed"]).optional() }).strict().parse(await context.req.json());
+    if (action) await answerLoopOffer(deps, threadId, action);
+    return context.json({ offer: action ? null : await loopOffer(deps, plugins, threadId) });
   });
   app.post("/api/v1/cloudroom/account/refusal-check", async context => {
     const input = z.object({ userMessage: z.string().max(20_000), agentReply: z.string().min(1).max(20_000) }).strict().parse(await context.req.json());
@@ -1189,7 +1208,10 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
   app.post("/api/v1/cloudroom/account/prompt-suggestion", async context => {
     const { threadId } = z.object({ threadId: z.string().min(1).max(200) }).strict().parse(await context.req.json());
-    return context.json({ suggestion: await promptSuggestion(deps, threadId, context.req.raw.signal) });
+    return context.json({ suggestion: await promptSuggestion(deps, threadId, context.req.raw.signal, plugins) });
+  });
+  app.get("/api/v1/cloudroom/account/prompt-suggestion/model", async context => {
+    return context.json({ model: await promptSuggestionDefaultModel(deps, plugins) });
   });
   app.post("/api/v1/cloudroom/account/prompt-suggestion/event", async context => {
     const input = z.object({ threadId: z.string().min(1).max(200), action: z.enum(["shown", "accepted"]) }).strict().parse(await context.req.json());

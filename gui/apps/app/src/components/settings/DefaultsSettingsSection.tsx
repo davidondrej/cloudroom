@@ -58,6 +58,23 @@ export function DefaultsSettingsSection() {
         />
       </SettingsWithControl>
       <SettingsWithControl
+        label="Cloudroom Inference in local open-source harnesses"
+        description="Automatically add Cloudroom models (billed to Cloud Credits) for Local threads on this computer in Pi, opencode, Kilo, Hermes, A0 Lite, omp, and Kimi."
+      >
+        <Switch
+          checked={settings?.cloudroomInferenceEnabled ?? true}
+          disabled={!settings || updateSettings.isPending}
+          onCheckedChange={(enabled) => {
+            if (settings)
+              updateSettings.mutate({
+                ...settings,
+                cloudroomInferenceEnabled: enabled,
+              });
+          }}
+          aria-label="Cloudroom Inference in local open-source harnesses"
+        />
+      </SettingsWithControl>
+      <SettingsWithControl
         label="Show Ultra effort levels"
         description="Adds Claude Ultracode and Codex Ultra to the effort menu. They launch many parallel agents and use a lot of usage."
       >

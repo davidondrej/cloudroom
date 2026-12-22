@@ -1,4 +1,5 @@
-// Finds the site behind a localhost page, for the browser's Publish button (docs/scopes/hosting-offering.md).
+// Finds the site behind a localhost page, for the browser's Publish button (docs/scopes/hosting-offering.md), or checks an
+// HTML file the agent linked to (`INPUT.page`, #a-page-the-agent-made there).
 // publish-site.ts runs it where the project lives: on the user's computer (`host.run_script`) or in a Cloud sandbox
 // (`runOnVm`). Only in a Cloud sandbox (`INPUT.build`) does it run the project's build. On the user's computer it runs
 // no project code: sandboxed agents can write the project, and this runs outside every sandbox (docs/scopes/security.md).
@@ -6,7 +7,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative, sep } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 
 const SKIP = new Set(["node_modules", "coverage"]);
 const NEXT_CONFIGS = ["next.config.js", "next.config.mjs", "next.config.ts", "next.config.cjs"];
@@ -26,6 +27,12 @@ const POWERSHELL = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "Wi
 const SITE_PROGRAM = /^(?!.*[\\/](?:tsx|ts-node|workerd)\b).*(?:node_modules|\bhttp\.server\b|\b(?:serve|http-server|live-server|hugo|jekyll)\b)/s;
 /** A call to a server on this computer, which works here but not for visitors. */
 const LOCAL_SERVER = /https?:\/\/(?:localhost|127\.0\.0\.1):\d+/;
+/** All a page may take online with it (WEB_FILE in thread-site.ts), under names the website takes. */
+const PAGE_FILE = /^[\w./@()+, -]+\.(?:html?|css|m?js|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|mp4|webm|mp3)$/i;
+/** What a page, a style or a script loads by name. */
+const REFS = /\b(?:src|href|poster|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))|\burl\(\s*["']?([^"')]+)|@import\s+["']([^"']+)|\b(?:from|import|fetch|Worker)\s*\(?\s*["']([^"']+)["']/gi;
+/** Blanks that an app or a build fills in. */
+const TEMPLATE = /\{\{|\{%|<%|<\?(?:php|=)|%[A-Z]+_[A-Z_]+%/;
 /** `native` gives a folder's true letter case, which paths from Windows processes often lack. */
 const real = (dir) => realpathSync.native(dir);
 
@@ -181,4 +188,61 @@ async function build() {
   await answer({ ok: true, root, folder: relative(root, dir).replaceAll("\\", "/") || ".", built, local: /\bproxy\s*:/.test(configText(app, VITE_CONFIGS)) || callsLocalServer(dir) });
 }
 
-await build().catch((error) => fail("failed", { message: String(error?.message ?? error) }));
+/** Whether Git has this file as it was before the chat. A Cloud sandbox's clone gives every file a new time, so only Git
+ *  knows there. Never asked on the user's computer: a repository's own config can run commands. */
+function oldInGit(file) {
+  const git = (...args) => spawnSync("git", ["-C", dirname(file), ...args, "--", file], { encoding: "utf8", timeout: 10_000 });
+  const changed = git("status", "--porcelain", "--ignored");
+  return changed.status === 0 && !changed.stdout && !git("log", "-1", "--format=%h", `--since=${new Date(INPUT.since).toISOString()}`).stdout;
+}
+
+/** An HTML file the agent linked to, with the files beside it that it uses. Only one that changed since the chat began and
+ *  works online as it is: not an old file, a template, an app's own index.html, or a page that needs a server. */
+async function page() {
+  const file = INPUT.page, info = statSync(file, { throwIfNoEntry: false }), no = () => fail("needs_server");
+  if (!info?.isFile() || (INPUT.look && (info.mtimeMs < INPUT.since || (INPUT.cloud && oldInGit(file))))) await no();
+  const dir = real(dirname(file)), name = basename(file), home = name === "index.html";
+  const root = INPUT.folders.filter((folder) => existsSync(folder)).map(real).find((folder) => holds(folder, dir));
+  // On the user's computer only the chat's own folders count, as for a localhost page.
+  if ((!root && !INPUT.cloud) || /[\\/](?:node_modules|coverage|playwright-report)[\\/]/.test(file)) await no();
+  const site = { ok: true, root: root ?? dir, folder: root ? relative(root, dir).replaceAll("\\", "/") || "." : dir, built: true, local: false };
+  // A build's home page goes online with its whole folder.
+  if (home && BUILD_FOLDERS.includes(basename(dir))) await answer({ ...site, local: callsLocalServer(dir) });
+  if (home && packageJson(["src", "public"].includes(basename(dir)) ? dirname(dir) : dir)?.scripts?.build) await no();
+  const isFile = (path) => { try { return lstatSync(path).isFile(); } catch { return false; } };
+  const files = new Set(), toRead = [name];
+  for (const from of toRead) {
+    if (!/\.(?:html?|css|m?js|svg)$/i.test(from)) continue;
+    let source = text(join(dir, from));
+    if (/\.html?$/i.test(from)) {
+      // Code that a page only shows loads nothing.
+      source = source.replace(/<(pre|code|textarea)\b[\s\S]*?<\/\1>/gi, "");
+      if (!/<!doctype html|<html[\s>]/i.test(source) || TEMPLATE.test(source.replace(/<script\b[\s\S]*?<\/script>/gi, ""))) await no();
+    }
+    if (LOCAL_SERVER.test(source)) await no();
+    for (const match of source.matchAll(REFS)) {
+      const value = match.slice(1).find((one) => one !== undefined) ?? "";
+      for (const part of /^\s*data:/i.test(value) ? [] : value.split(",")) {
+        let path = part.trim().split(/[\s?#]/)[0];
+        try { path = decodeURI(path); } catch { /* as written */ }
+        if (/^(?:file:|[a-z]:[\\/])/i.test(path)) await no();
+        if (!path || /^(?:[a-z][\w+.-]*:|\/\/)/i.test(path)) continue;
+        const at = [join(dir, path.startsWith("/") ? "" : dirname(from), path), join(dir, path)].find(isFile);
+        if (!at) {
+          // A missing picture is missing here too. A missing script, style or API comes from a build or a server.
+          const code = /\.(?:css|[cm]?[jt]sx?)$/i.test(path) && /^<(?:script|link)\b/i.test(source.slice(source.lastIndexOf("<", match.index), match.index));
+          if (code || /^fetch/i.test(match[0]) || (path.startsWith("/") && isFile(path))) await no();
+          continue;
+        }
+        const rel = relative(dir, at).replaceAll("\\", "/");
+        if (rel === name && home) continue;
+        if (rel.startsWith("..") || rel === "index.html" || !PAGE_FILE.test(rel) || files.size > 100) await no();
+        if (rel !== name && !files.has(rel)) toRead.push(rel);
+        files.add(rel);
+      }
+    }
+  }
+  await answer({ ...site, page: name, files: [...files] });
+}
+
+await (INPUT.page ? page() : build()).catch((error) => fail("failed", { message: String(error?.message ?? error) }));

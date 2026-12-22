@@ -14,11 +14,26 @@ export function reportPromptSuggestion(
     .catch(() => {});
 }
 
+function useDocumentVisible(): boolean {
+  const [visible, setVisible] = useState(
+    () => typeof document === "undefined" || document.visibilityState === "visible",
+  );
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onChange = () => setVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", onChange);
+    return () => document.removeEventListener("visibilitychange", onChange);
+  }, []);
+  return visible;
+}
+
 export function usePromptSuggestion(
   threadId: string,
   active: boolean,
   turnKey: string | number,
 ): string | null {
+  const isVisible = useDocumentVisible();
+  const enabled = active && isVisible;
   const requestKey = `${threadId}:${turnKey}`;
   const [result, setResult] = useState<{
     key: string;
@@ -30,7 +45,7 @@ export function usePromptSuggestion(
     if (openedRef.current?.threadId !== threadId) {
       openedRef.current = { threadId, at: now };
     }
-    if (!active) return;
+    if (!enabled) return;
     const controller = new AbortController();
     const request = () => {
       sdk.cloudroom
@@ -52,6 +67,6 @@ export function usePromptSuggestion(
       if (timer) clearTimeout(timer);
       controller.abort();
     };
-  }, [threadId, active, requestKey]);
-  return active && result?.key === requestKey ? result.text : null;
+  }, [threadId, enabled, requestKey]);
+  return enabled && result?.key === requestKey ? result.text : null;
 }

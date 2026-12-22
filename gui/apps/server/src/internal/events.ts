@@ -36,9 +36,11 @@ import {
   LOCAL_WORKFLOW_TASK_TYPE,
   requireThreadEventScopeTurnId,
   UNDELIVERED_MESSAGE_WARNING,
+  type ProviderRateLimitState,
   type ThreadEventType,
   type ThreadEventTurnStatus,
 } from "@cloudroom/domain";
+import { emitPluginProviderRateLimits } from "../services/plugins/plugin-thread-events.js";
 import type { Hono } from "hono";
 import { ApiError } from "../errors.js";
 import type {
@@ -1524,6 +1526,22 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
         eventInputs,
         insertedInputIndexes: appendResult.insertedInputIndexes,
       });
+      const latestRateLimitsByThread = new Map<
+        string,
+        { rateLimits: ProviderRateLimitState; observedAtMs: number }
+      >();
+      for (const index of appendResult.insertedInputIndexes) {
+        const item = postableEvents[index];
+        if (item?.event.type === "provider/rateLimits/updated") {
+          latestRateLimitsByThread.set(item.threadId, {
+            rateLimits: item.event.rateLimits,
+            observedAtMs: Date.now(),
+          });
+        }
+      }
+      for (const [threadId, entry] of latestRateLimitsByThread) {
+        emitPluginProviderRateLimits(threadId, entry.rateLimits, entry.observedAtMs);
+      }
       // The daemon says a job finished, by completion or progress, so it was
       // never lost, even if the server already marked it stopped (#1026).
       for (const input of eventInputs) {

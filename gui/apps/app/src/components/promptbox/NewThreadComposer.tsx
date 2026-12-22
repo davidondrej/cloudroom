@@ -1097,7 +1097,7 @@ export function NewThreadComposer({
     resolveProviderRouting,
     initialProviderId: seed?.providerId ?? projectDefaults?.providerId,
     preferReadyProviderWhenUnset:
-      preferReadyProviderWhenUnset && projectDefaults === null,
+      preferReadyProviderWhenUnset && (projectDefaults === null || macIsOff()),
     initialModel: seed?.model ?? projectDefaults?.model,
     initialServiceTier: seed?.serviceTier ?? projectDefaults?.serviceTier,
     initialReasoningLevel:
@@ -2501,6 +2501,7 @@ export function NewThreadComposer({
           }}
           execution={{
             providerRouting: executionOptionsRouting,
+            hideLocalOnly: macIsOff(),
             provider: {
               options: providerOptions,
               selectedId: selectedProviderId,

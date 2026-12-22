@@ -1,4 +1,5 @@
 import { reasoningLevelSchema, type AvailableModel, type ReasoningLevel } from "@cloudroom/domain";
+import { formatModelName } from "../../../../plugins/automations/lib/format-schedule";
 import { takeEarlyFetch } from "./cloud-mode";
 import type { CloudRecord } from "./cloud-timeline";
 
@@ -92,7 +93,8 @@ export interface CloudBootstrap {
   next?: string | null;
 }
 
-type CloudModel = { model: string; reasoning_levels: string[] };
+/** `name` and `hidden` (runs when asked, never offered) come from Core 0.1.174 on. */
+export type CloudModel = { model: string; reasoning_levels: string[]; name?: string; hidden?: boolean };
 export interface CloudUncensoredModel {
   id: string;
   name?: string;
@@ -103,21 +105,26 @@ export interface CloudUncensoredCatalog {
   parameterCounts?: Record<string, string>;
   modelInfo?: Record<string, Record<string, unknown>>;
 }
-export type CloudModels = Partial<Record<"codex" | "claude-code" | "antigravity" | "pi", CloudModel[]>> & {
+export type CloudModels = Partial<Record<"codex" | "claude-code" | "antigravity" | "pi" | "cursor" | "opencode" | "hermes", CloudModel[]>> & {
   connected?: string[];
   uncensored?: CloudUncensoredCatalog;
 };
 
+/** The provider stays in front, since several offer the same model: "opencode-go/claude-haiku-5-5" is "opencode-go/Haiku 5.5". */
+const modelLabel = (model: string) =>
+  model === "default" || model === "acp-default" ? "Agent default" : model.replace(/[^/]+$/u, formatModelName);
+
 /** Supplement a saved picker without losing its labels, default or newer local models. */
 export function cloudModelOptions(rows: CloudModel[], preferred: ReasoningLevel = "high", saved: AvailableModel[] = []): AvailableModel[] {
   const models = [...saved];
-  const known = new Set(saved.map(m => m.model));
-  for (const { model, reasoning_levels } of rows) {
+  const known = new Set(saved.map(m => m.model === "acp-default" ? "default" : m.model));
+  for (const { model, reasoning_levels, name } of rows) {
     if (known.has(model)) continue;
+    known.add(model);
     const levels = reasoningLevelSchema.options.filter(level => reasoning_levels.includes(level));
     if (!levels.length) continue;
     models.push({
-      id: model, model, displayName: model, description: "",
+      id: model, model, displayName: name ?? modelLabel(model), description: "",
       supportedReasoningEfforts: levels.map(reasoningEffort => ({ reasoningEffort, description: "" })),
       defaultReasoningEffort: levels.includes(preferred) ? preferred : levels[0]!,
       isDefault: models.length === 0,
@@ -259,8 +266,16 @@ const post = (threadId: string, body: unknown) =>
     body: JSON.stringify(body),
   });
 
+let catalog: { at: number; value: Promise<CloudModels> } | undefined;
+
 export const cloudApi: CloudApi = {
-  models: () => request<CloudModels>("models", { signal: AbortSignal.timeout(5000) }),
+  // Asked at most once a minute. A failed answer isn't kept, so the next caller asks again.
+  models: () => {
+    if (!catalog || Date.now() - catalog.at >= 60_000) {
+      catalog = { at: Date.now(), value: request<CloudModels>("models", { signal: AbortSignal.timeout(5000) }).catch(() => { catalog = undefined; return {}; }) };
+    }
+    return catalog.value;
+  },
   bootstrap: async () => {
     const early = takeEarlyFetch("__roomEarlyCloudBoot");
     if (early) return parseJsonResponse<CloudBootstrap>(await early);

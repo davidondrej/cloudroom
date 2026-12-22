@@ -60,7 +60,6 @@ export function BackgroundCommandBubble({
         <GpuOffer
           threadId={row.threadId}
           itemId={row.itemId}
-          command={rawName}
           startedAt={row.startedAt}
           className="-my-0.5"
         />

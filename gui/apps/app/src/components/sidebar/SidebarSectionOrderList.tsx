@@ -1,39 +1,46 @@
-import { useMemo, type ReactNode } from "react";
-import { reuseSameItems, useStableValue } from "@/hooks/useStableValue";
 import { DndContext } from "@dnd-kit/core";
+import { useMemo, type ReactNode } from "react";
+import type { ReorderDndContextProps } from "@/components/ui/useReorderDnd";
+import { reuseSameItems, useStableValue } from "@/hooks/useStableValue";
 import { SortableContext, verticalListSortingStrategy } from "@/lib/sortable";
 import type { SidebarSectionId } from "./sidebarCollapsedAtoms";
-import type { ReorderDndContextProps } from "@/components/ui/useReorderDnd";
 
-interface SidebarSectionOrderListProps {
+interface SectionOrderListProps {
   children: (sectionId: SidebarSectionId) => ReactNode;
   dndContextProps?: ReorderDndContextProps;
   order: readonly SidebarSectionId[];
   trailing?: ReactNode;
 }
 
-export function SidebarSectionOrderList({
-  children,
-  dndContextProps,
-  order,
-  trailing,
-}: SidebarSectionOrderListProps) {
+export function SidebarSectionOrderList(props: SectionOrderListProps) {
+  const { children, dndContextProps, order, trailing } = props;
   // `order` is rebuilt on every sidebar update; a new `items` array would
   // change dnd-kit's context and redraw every sortable section.
-  const stableOrder = useStableValue(order, reuseSameItems);
-  const items = useMemo(() => [...stableOrder], [stableOrder]);
-  const content = (
-    <SortableContext items={items} strategy={verticalListSortingStrategy}>
-      <div className="space-y-4">{order.map(children)}</div>
+  const memoizedOrder = useStableValue(order, reuseSameItems);
+  const sortableItems = useMemo(() => [...memoizedOrder], [memoizedOrder]);
+
+  const listMarkup = (
+    <SortableContext
+      items={sortableItems}
+      strategy={verticalListSortingStrategy}
+    >
+      <div
+        data-sidebar-dnd-root={dndContextProps ? "" : undefined}
+        className="space-y-4"
+      >
+        {order.map((id) => children(id))}
+      </div>
     </SortableContext>
   );
 
-  return dndContextProps ? (
+  if (!dndContextProps) {
+    return listMarkup;
+  }
+
+  return (
     <DndContext {...dndContextProps}>
-      {content}
+      {listMarkup}
       {trailing}
     </DndContext>
-  ) : (
-    content
   );
 }

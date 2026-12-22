@@ -9,7 +9,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import type { AvailableModel, ReasoningLevel } from "@cloudroom/domain";
+import { DSH, dshModels, type AvailableModel, type ReasoningLevel } from "@cloudroom/domain";
 import type {
   SystemExecutionOptionsModelLoadError,
   SystemExecutionOptionsResponse,
@@ -491,6 +491,23 @@ describe("ModelReasoningPicker", () => {
         screen.getByRole("button", { name: "Provider and model" }),
       );
     };
+
+    it("keeps sign-in and Cloud Credits separate when DeepSeek has no key", async () => {
+      const onSelectModel = vi.fn();
+      renderPicker({
+        pickerProviderOptions: [{ value: DSH.providerId, label: DSH.name, signInCommand: "dsh web" }],
+        selectedProviderId: DSH.providerId, providerRouting: { hostId: "host_dsh" }, modelValue: "", onSelectModel,
+        modelOptions: dshModels([]).map(({ id: value, displayName: label, modelInfo }) =>
+          ({ value, label, ...(modelInfo && { modelInfo }) })),
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Provider and model" }));
+      expect(screen.getByText(/1214 · Cloud Credits/)).toBeTruthy();
+      fireEvent.click(screen.getByText("Sign in to DeepSeek"));
+      await waitFor(() => expect(providerLogin.start).toHaveBeenCalledWith(
+        DSH.providerId, "dsh web", DSH.name, "host_dsh", undefined,
+      ));
+      expect(onSelectModel).not.toHaveBeenCalled();
+    });
 
     it("runs the provider's login on the machine that checks its models", async () => {
       openEmptyPiPicker();

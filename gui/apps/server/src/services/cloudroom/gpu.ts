@@ -36,7 +36,7 @@ export class GpuApprovals {
     const named = z.object({ id: z.string().uuid() }).safeParse(record.data);
     if (named.success) this.ask(threadId, named.data.id, this.website, RENDERER_ID,
       async () => z.object({ approval: approvalSchema.optional() }).parse(await this.website({ card: named.data.id })).approval,
-      (approval, approve) => this.website({ decide: { id: approval.id, approve, max_credits: approval.payload.max_credits } }));
+      (approval, approve, volume) => this.website({ decide: { id: approval.id, approve, max_credits: approval.payload.max_credits, volume } }));
   }
 
   /** Elastic Machines V1 resize card (`sandbox_resize_request` from Core; fetched from website so agent cannot forge it). */
@@ -55,14 +55,14 @@ export class GpuApprovals {
     const parsed = approvalSchema.safeParse(approval);
     if (parsed.success) this.ask(threadId, parsed.data.id, this.website, RENDERER_ID,
       async () => parsed.data,
-      (a: Approval, approve) => {
-        const answer = this.website({ decide: { id: a.id, approve, max_credits: a.payload.max_credits } });
+      (a: Approval, approve, volume) => {
+        const answer = this.website({ decide: { id: a.id, approve, max_credits: a.payload.max_credits, volume } });
         return approve && approved ? approved(answer) : answer;
       });
   }
 
   private ask<T extends { id: string; title: string; payload: Record<string, unknown> }>(
-    threadId: string, id: string, api: Website, rendererId: string, card: () => Promise<T | undefined>, decide: (approval: T, approve: boolean) => Promise<unknown>,
+    threadId: string, id: string, api: Website, rendererId: string, card: () => Promise<T | undefined>, decide: (approval: T, approve: boolean, volume?: unknown) => Promise<unknown>,
   ): void {
     const interactions = this.deps.pendingInteractions;
     if (!interactions || this.open.has(id)) return;
@@ -77,12 +77,13 @@ export class GpuApprovals {
         for (let attempt = 0; attempt < 3 && approval?.id === id; attempt++) {
           const payload = lastError ? { ...approval.payload, error: lastError } : approval.payload;
           const result = await interactions.requestPluginInteraction({ pluginId: GPU_PLUGIN_ID, rendererId, threadId, title: approval.title, payload: payload as never, timeoutMs: CARD_MS, signal: controller.signal });
-          const approve = result.outcome === "submitted"
-            ? z.object({ approve: z.boolean() }).parse(result.value).approve
-            : result.reason === "user" ? false : null;
-          if (approve === null) return;
+          const answer = result.outcome === "submitted"
+            ? z.object({ approve: z.boolean(), volume: z.unknown().optional() }).parse(result.value)
+            : result.reason === "user" ? { approve: false, volume: undefined } : null;
+          if (!answer) return;
+          const { approve, volume } = answer;
           try {
-            await decide(approval, approve);
+            await decide(approval, approve, volume);
             return;
           } catch (error) {
             this.deps.logger?.warn({ threadId, err: error }, "Hardware approval could not be sent");

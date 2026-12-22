@@ -37,7 +37,7 @@ function isPrivateCloudroomPackage(specifier: string): boolean {
 /** Specifiers plugin code (server, host, bridge, app) may import. */
 const PLUGIN_IMPORT_ALLOWLIST: readonly RegExp[] = [
   /^@(?:cloudroom|get-bb)\/plugin-sdk$/u,
-  /^@(?:cloudroom|get-bb)\/plugin-sdk\/(?:host|app|provider-usage|provider-bridge|provider-bridge\/acp)$/u,
+  /^@(?:cloudroom|get-bb)\/plugin-sdk\/(?:host|app|ai-services|provider-usage|provider-bridge|provider-bridge\/acp)$/u,
   /^zod$/u,
   /^node:/u,
   /^\.\.?\//u,

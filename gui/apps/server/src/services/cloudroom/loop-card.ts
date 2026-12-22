@@ -19,14 +19,11 @@ const WINDOW_DAYS = 14;
 const MIN_MANUAL_MESSAGES = 20;
 const MIN_ACTIVE_DAYS = 2;
 const MAX_ACTIVE_LOOPS = 2;
-const CLOUD_CACHE_MS = 15 * 60_000;
 
 type CloudLoop = { enabled?: boolean; cron?: string | null; run_at?: string | null };
 type LocalOverview = {
   automations?: Array<{ automation?: { enabled?: boolean; trigger?: { triggerType?: string } } }>;
 };
-
-let cloudCache: { userId: string; at: number; count: number } | null = null;
 
 const isVariant = (value: string): value is LoopCardVariant =>
   (LOOP_CARD_VARIANTS as readonly string[]).includes(value);
@@ -76,15 +73,18 @@ async function localActiveRecurringLoops(plugins: PluginService): Promise<number
   return list.filter((entry) => entry.automation?.enabled === true && entry.automation.trigger?.triggerType !== "once").length;
 }
 
-/** Active recurring Cloud loops (ignoring one-time wake/CI timers), cached 15 minutes per account. */
-async function cloudActiveRecurringLoops(deps: AppDeps, userId: string, now: number): Promise<number | null> {
-  if (cloudCache?.userId === userId && now - cloudCache.at < CLOUD_CACHE_MS) return cloudCache.count;
-  const listed = await cloudroom(deps).sandboxes.automations({ action: "list" }, { cached: true }).catch(() => null);
+/** Active recurring Cloud loops (ignoring one-time wake/CI timers). `cached`: a list up to 15 minutes old will do. */
+async function cloudActiveRecurringLoops(deps: AppDeps, options?: { cached: boolean }): Promise<number | null> {
+  const listed = await cloudroom(deps).sandboxes.automations({ action: "list" }, options).catch(() => null);
   if (!listed || typeof listed !== "object") return null;
   const rows = ((listed as { automations?: unknown }).automations ?? []) as CloudLoop[];
-  const count = rows.filter((loop) => loop.enabled !== false && !(loop.run_at && !loop.cron)).length;
-  cloudCache = { userId, at: now, count };
-  return count;
+  return rows.filter((loop) => loop.enabled !== false && !(loop.run_at && !loop.cron)).length;
+}
+
+/** Whether the account has fewer than 3 active recurring loops right now, Local and Cloud. */
+export async function hasRoomForLoop(deps: AppDeps, plugins: PluginService): Promise<boolean> {
+  const [local, cloud] = await Promise.all([localActiveRecurringLoops(plugins), cloudActiveRecurringLoops(deps)]);
+  return local !== null && cloud !== null && local + cloud <= MAX_ACTIVE_LOOPS;
 }
 
 export async function loopCard(deps: AppDeps, plugins: PluginService, now = Date.now()): Promise<LoopCardResult> {
@@ -102,7 +102,7 @@ export async function loopCard(deps: AppDeps, plugins: PluginService, now = Date
   const { messages, activeDays } = manualActivity14d(deps, now);
   if (messages < MIN_MANUAL_MESSAGES || activeDays < MIN_ACTIVE_DAYS) return { show: false };
 
-  const cloudLoops = await cloudActiveRecurringLoops(deps, account.userId, now);
+  const cloudLoops = await cloudActiveRecurringLoops(deps, { cached: true });
   if (cloudLoops === null) return { show: false };
   const activeLoops = localLoops + cloudLoops;
   if (activeLoops > MAX_ACTIVE_LOOPS) return { show: false };

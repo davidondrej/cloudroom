@@ -15,7 +15,7 @@ type AgentExecution = Extract<AutomationExecution, { mode: "agent" }>;
 export type FallbackSdk = {
   system?: Pick<RoomPluginApi["sdk"]["system"], "usageLimits" | "providerStates">;
   cloudroom?: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations"> &
-    Partial<Pick<RoomPluginApi["sdk"]["cloudroom"], "snippets" | "refusalCheck">>;
+    Partial<Pick<RoomPluginApi["sdk"]["cloudroom"], "snippets" | "refusalCheck" | "uncensored">>;
   threads: {
     get?(args: { threadId: string }): Promise<unknown>;
     stop?(args: { threadId: string }): Promise<unknown>;
@@ -26,6 +26,7 @@ const PRESET: LoopAgent[] = [
   { providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "high" },
   { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "high" },
   { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "high" },
+  { providerId: "cloudroom-agent", model: "cloudroom/deepseek-v4.1-flash-1214", reasoningLevel: "high" },
 ];
 const SOFT_REFUSAL_AGENTS: Record<"uncensored" | "gemini", LoopAgent> = {
   uncensored: {
@@ -181,11 +182,19 @@ async function canRun(
       signal: AbortSignal.timeout(CAN_RUN_TIMEOUT_MS),
     }),
   );
-  return (
+  const ready =
     states?.providers.some(
       (state) => state.providerId === providerId && state.status === "ready",
-    ) ?? false
-  );
+    ) ?? false;
+  if (!ready) return false;
+  // Local Uncensored registers its Pi bridge before the user upgrades or confirms the 18+ notice, so verify eligibility.
+  if (providerId === "uncensored") {
+    const status = await safely(() =>
+      sdk.cloudroom?.uncensored?.({ action: "status" }),
+    );
+    return Boolean(status?.eligible && status?.accepted);
+  }
+  return true;
 }
 
 // Server caches loop settings per account and invalidates on writes and account switches.
@@ -219,11 +228,20 @@ function fallbackList(sdk: FallbackSdk): Promise<LoopAgent[]> {
   return readLoopSettings(sdk).then((settings) => settings.agents);
 }
 
-/** Opt-in soft-refusal fallback target ('off' by default, ADR 20261217-090337). */
+/** Soft-refusal fallback target ('uncensored' by default once SQL is applied, ADR 20261221-223500). */
 export function refusalFallbackSetting(
   sdk: FallbackSdk,
 ): Promise<LoopRefusalFallback> {
   return readLoopSettings(sdk).then((settings) => settings.refusalFallback);
+}
+
+/** True when the configured soft-refusal fallback target is ready to run in this loop's environment. */
+export function canRunSoftRefusalTarget(
+  sdk: FallbackSdk,
+  target: "uncensored" | "gemini",
+  environment: AgentExecution["environment"],
+): Promise<boolean> {
+  return canRun(sdk, SOFT_REFUSAL_AGENTS[target].providerId, environment);
 }
 
 /** Records a confirmed soft refusal so the loop's next runs switch to the user's chosen target. */
@@ -353,6 +371,7 @@ export async function loopAgent(
       const targetAgent = SOFT_REFUSAL_AGENTS[softHold.target];
       if (
         targetAgent.providerId !== execution.providerId &&
+        !holdOn(automation.id, targetAgent.providerId) &&
         (await canRun(sdk, targetAgent.providerId, execution.environment)) &&
         (await stopped())
       ) {
@@ -447,7 +466,7 @@ export async function moveThread(
   return fallbackNote(automation, own, now);
 }
 
-const NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", "acp-antigravity": "Antigravity", uncensored: "Uncensored" };
+const NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", "acp-antigravity": "Antigravity", uncensored: "Uncensored", "cloudroom-agent": "Cloudroom" };
 
 /** The line a fallback run's prompt starts with, so its agent knows why it runs and says so: a silent switch made runs
  *  that needed the loop's own agent fail with no reason anyone could see (#2153). Empty on the loop's own agent, and for

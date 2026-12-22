@@ -1,15 +1,14 @@
 import { createContext, type ComponentType, type CSSProperties } from "react";
 import { useQueries } from "@tanstack/react-query";
 import { macIsOff } from "@/cloud/cloud-mode";
-import type { ModelInfo } from "@cloudroom/domain";
 import {
+  NEVER_STOP_DEFAULT_MODEL,
   reasoningLevelSchema,
   sameLevelModel,
   type ProviderInfo,
   type ReasoningLevel,
 } from "@cloudroom/domain";
 import type { ThreadTimelineViewRow } from "@cloudroom/thread-view";
-import { shortTurnCredits } from "@/components/pickers/ModelInfoHoverCard";
 import { stripModelBrandPrefix } from "@/components/pickers/model-brand-prefix";
 import { resolveModelCatalogSelection } from "@/hooks/thread-creation-options/model-catalog-selection";
 import {
@@ -18,6 +17,7 @@ import {
 } from "@/hooks/queries/cloudroom-queries";
 import {
   systemExecutionOptionsQueryOptions,
+  useSystemConfig,
   useSystemExecutionOptions,
   useSystemProviderUsageLimits,
 } from "@/hooks/queries/system-queries";
@@ -36,8 +36,10 @@ export interface PlanLimitModel {
   modelLabel: string;
   reasoningLevel: ReasoningLevel;
   reasoningLabel: string;
-  /** Optional muted right-side hint in a model menu (e.g. "Recommended · ~3 cr"). */
+  /** Optional muted right-side hint in a model menu (e.g. "Default", "Recommended"). */
   detail?: string | null;
+  /** Splits fast/low-credit Cloudroom Agent models from optional API-rate frontier models. */
+  tier?: "default" | "frontier";
 }
 
 export interface PlanLimitAgent extends PlanLimitModel {
@@ -90,6 +92,7 @@ const SIGNED_OUT = new Set(["not_installed", "unauthenticated", "expired"]);
 /** Cloudroom's own agent (plugins/provider-cloudroom-agent, docs/scopes/cloudroom-agent.md). It needs no plan of the
  *  user's, so the card offers it with a button of its own, beside the agents they already pay for. */
 export const CLOUDROOM_AGENT_ID = "cloudroom-agent";
+export const CLOUDROOM_DEFAULT_MODEL = NEVER_STOP_DEFAULT_MODEL;
 /** Cloudroom's Uncensored harness (plugins/provider-uncensored, docs/scopes/uncensored.md): shown as its own split
  *  button on refusals and plan limits, defaulting to DeepSeek 1214 and gated through UncensoredGateDialog. */
 export const UNCENSORED_AGENT_ID = "uncensored";
@@ -98,25 +101,74 @@ export const UNCENSORED_DEFAULT_MODEL =
 
 export const GEMINI_AGENT_ID = "acp-antigravity";
 
+/** API-rate frontier models in Cloudroom Agent stay optional under a divider, never default. */
+export function isCloudroomFrontierModel(model: string): boolean {
+  const slug = model.replace(/^cloudroom\//u, "").toLowerCase();
+  return (
+    slug.startsWith("claude-") ||
+    slug.startsWith("gpt-") ||
+    slug.startsWith("gemini-")
+  );
+}
+
+/** Splits Cloudroom Agent models into fast/low-credit (DeepSeek 1214 first) and API-rate frontier models. */
+export function splitCloudroomModels<T extends { model: string }>(
+  models: readonly T[],
+): { fast: T[]; frontier: T[] } {
+  const fast = [
+    ...models.filter((entry) => entry.model === CLOUDROOM_DEFAULT_MODEL),
+    ...models.filter(
+      (entry) =>
+        entry.model !== CLOUDROOM_DEFAULT_MODEL &&
+        entry.model !== "cloudroom/cloudroom-agent" &&
+        !isCloudroomFrontierModel(entry.model),
+    ),
+    ...models.filter((entry) => entry.model === "cloudroom/cloudroom-agent"),
+  ];
+  const frontier = models.filter((entry) =>
+    isCloudroomFrontierModel(entry.model),
+  );
+  return { fast, frontier };
+}
+export function cloudroomModelLabel(
+  model: string,
+  displayName?: string,
+): string {
+  const slug = model.replace(/^cloudroom\//u, "");
+  if (slug === "deepseek-v4.1-flash-1214") return "DeepSeek 1214";
+  if (slug === "cloudroom-agent") return "Auto";
+  if (displayName) {
+    return displayName
+      .replace(/^DeepSeek V4\.1 Flash 1214$/iu, "DeepSeek 1214")
+      .replace(/^Claude\s+/iu, "")
+      .trim();
+  }
+  return slug;
+}
+
 /** Every other signed-in agent this thread can switch to, each on its matching model.
  *  On refusals, Gemini (Antigravity) is preferred second right after Uncensored (ADR 20261216-230236);
  *  otherwise the Claude ↔ Codex pair comes first. */
 export function usePlanLimitAgents(
   threadId: string,
-  options: { refusal?: boolean } = {},
+  options: { refusal?: boolean; enabled?: boolean } = {},
 ) {
-  const thread = useThread(threadId).data;
+  const enabled = options.enabled ?? true;
+  const thread = useThread(threadId, { enabled }).data;
+  const neverStopModel =
+    useSystemConfig({ enabled }).data?.generalSettings?.neverStopModel ??
+    CLOUDROOM_DEFAULT_MODEL;
   const isCloud = thread?.executionTarget === "cloud";
   const providerId = thread?.providerId ?? "";
   const environmentId = thread?.environmentId ?? null;
   const current = useSystemExecutionOptions({
     ...(environmentId ? { environmentId } : {}),
     providerId,
-    enabled: Boolean(thread),
+    enabled: enabled && Boolean(thread),
   });
-  const cloud = useCloudroomThread(threadId, isCloud);
+  const cloud = useCloudroomThread(threadId, enabled && isCloud);
   const local = useThreadDefaultExecutionOptions(threadId, {
-    enabled: !isCloud,
+    enabled: enabled && !isCloud,
   });
   const currentModelLoaded = isCloud ? cloud.isFetched : local.isFetched;
   const currentModel = (isCloud ? cloud.data?.model : local.data?.model) ?? "";
@@ -125,12 +177,14 @@ export function usePlanLimitAgents(
   ).data;
   const providers = current.data?.providers ?? [];
   const self = providers.find((provider) => provider.id === providerId);
-  const others = providers.filter(
-    (provider) =>
-      provider.id !== providerId &&
-      provider.available &&
-      (!isCloud || cloudCanRunHarness(provider.id)),
-  );
+  const others = enabled
+    ? providers.filter(
+        (provider) =>
+          provider.id !== providerId &&
+          provider.available &&
+          (!isCloud || cloudCanRunHarness(provider.id)),
+      )
+    : [];
   const catalogs = useQueries({
     queries: others.map((provider) =>
       systemExecutionOptionsQueryOptions({
@@ -142,7 +196,7 @@ export function usePlanLimitAgents(
   });
   const { usage, isLoading: usageLoading } = useSystemProviderUsageLimits({
     providerIds: [providerId, ...others.map((provider) => provider.id)],
-    enabled: Boolean(thread),
+    enabled: enabled && Boolean(thread),
   });
   const resetOf = (id: string, model: string): string | null => {
     const limits = usage[id];
@@ -211,46 +265,65 @@ export function usePlanLimitAgents(
         if (!pick.selectedModel) return null;
         const label = pick.activeModel?.displayName || pick.selectedModel;
         const isUncensored = provider.id === UNCENSORED_AGENT_ID;
+        const isCloudroom = provider.id === CLOUDROOM_AGENT_ID;
         return {
           model: pick.selectedModel,
           modelLabel: isUncensored
             ? uncensoredModelLabel(pick.selectedModel, label)
-            : stripModelBrandPrefix(label, provider.strings?.brandPrefix),
+            : isCloudroom
+              ? cloudroomModelLabel(pick.selectedModel, label)
+              : stripModelBrandPrefix(label, provider.strings?.brandPrefix),
           reasoningLevel: pick.reasoningLevel,
           reasoningLabel: reasoningLevelLabel(pick.reasoningLevel, provider),
           ...(isUncensored
-            ? {
-                detail: uncensoredModelDetail(
-                  pick.selectedModel,
-                  pick.activeModel?.modelInfo?.creditsPer1M,
-                ),
-              }
-            : {}),
+            ? { detail: uncensoredModelDetail(pick.selectedModel) }
+            : isCloudroom
+              ? {
+                  detail:
+                    pick.selectedModel === CLOUDROOM_DEFAULT_MODEL
+                      ? "Default"
+                      : null,
+                  tier: isCloudroomFrontierModel(pick.selectedModel)
+                    ? ("frontier" as const)
+                    : ("default" as const),
+                }
+              : {}),
         };
       };
-      // Uncensored defaults to DeepSeek 1214 when offered; other agents prefer the same model or Claude ↔ Codex pair.
+      // Cloudroom Agent defaults to Never Stop's chosen model (DeepSeek 1214); Uncensored defaults to DeepSeek 1214;
+      // other agents prefer the same model or Claude ↔ Codex pair.
       const preferredModel =
-        provider.id === UNCENSORED_AGENT_ID
-          ? (models.find((entry) => entry.model === UNCENSORED_DEFAULT_MODEL)
-              ?.model ?? "")
-          : (models.find(
-              (entry) => baseModel(entry.model) === baseModel(currentModel),
-            )?.model ??
-            sameLevelModel(currentModel, providerId, provider.id, models) ??
-            "");
+        provider.id === CLOUDROOM_AGENT_ID
+          ? (models.find((entry) => entry.model === neverStopModel)?.model ??
+            models.find((entry) => entry.model === CLOUDROOM_DEFAULT_MODEL)
+              ?.model ??
+            "")
+          : provider.id === UNCENSORED_AGENT_ID
+            ? (models.find((entry) => entry.model === UNCENSORED_DEFAULT_MODEL)
+                ?.model ?? "")
+            : (models.find(
+                (entry) => baseModel(entry.model) === baseModel(currentModel),
+              )?.model ??
+              sameLevelModel(currentModel, providerId, provider.id, models) ??
+              "");
       const pick = option(preferredModel);
       if (!pick) return [];
       const orderedModels =
-        provider.id === UNCENSORED_AGENT_ID
-          ? [
-              ...models.filter(
-                (entry) => entry.model === UNCENSORED_DEFAULT_MODEL,
-              ),
-              ...models.filter(
-                (entry) => entry.model !== UNCENSORED_DEFAULT_MODEL,
-              ),
-            ]
-          : models;
+        provider.id === CLOUDROOM_AGENT_ID
+          ? (() => {
+              const { fast, frontier } = splitCloudroomModels(models);
+              return [...fast, ...frontier];
+            })()
+          : provider.id === UNCENSORED_AGENT_ID
+            ? [
+                ...models.filter(
+                  (entry) => entry.model === UNCENSORED_DEFAULT_MODEL,
+                ),
+                ...models.filter(
+                  (entry) => entry.model !== UNCENSORED_DEFAULT_MODEL,
+                ),
+              ]
+            : models;
       return [
         {
           providerId: provider.id,
@@ -336,13 +409,6 @@ function uncensoredModelLabel(model: string, displayName: string): string {
   return displayName.replace(/\s+(?:Uncensored|Abliterated)$/iu, "").trim();
 }
 
-function uncensoredModelDetail(
-  model: string,
-  creditsPer1M: ModelInfo["creditsPer1M"] | undefined,
-): string | null {
-  const cost = creditsPer1M ? shortTurnCredits(creditsPer1M) : null;
-  if (model === UNCENSORED_DEFAULT_MODEL) {
-    return cost ? `Recommended · ${cost}` : "Recommended";
-  }
-  return cost;
+function uncensoredModelDetail(model: string): string | null {
+  return model === UNCENSORED_DEFAULT_MODEL ? "Recommended" : null;
 }

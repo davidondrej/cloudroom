@@ -13,6 +13,7 @@ import {
 import type { CSSProperties, ReactNode } from "react";
 import { useComposedRefs } from "@/hooks/useComposedRefs";
 import { PublishPagesContext } from "@/components/ui/markdown-link-routing";
+import { linkedPages } from "@/components/ui/markdown-local-file-link";
 import { useIsCloudThread } from "@/hooks/queries/thread-queries";
 import { localPages } from "@/lib/loopback-hostname";
 import { useSlowRenderSpan } from "@/lib/perf";
@@ -94,6 +95,7 @@ import {
   providerCliProblem,
 } from "./ProviderCliProblemRow.js";
 import {
+  NeverStopReturnRow,
   PlanLimitAccountSwitchedRow,
   PlanLimitPastRow,
   PlanLimitRow,
@@ -128,6 +130,12 @@ import {
   LatestCloudLoginRowIdContext,
   ThreadRunningContext,
 } from "./CloudLoginRow.js";
+import {
+  ErrorRecoveryRow,
+  findLatestErrorRecoveryRowId,
+  LatestErrorRecoveryRowIdContext,
+  matchErrorRecovery,
+} from "./ErrorRecoveryRow.js";
 import {
   AuthFailureRow,
   findLatestAuthFailureRowId,
@@ -430,7 +438,7 @@ const LatestActionableAssistantMessageIdContext = createContext<string | null>(
 const LatestActionableUserMessageIdContext = createContext<string | null>(null);
 const LatestConversationRowIdContext = createContext<string | null>(null);
 const StreamingAssistantMessageIdContext = createContext<string | null>(null);
-const LocalPagesContext = createContext<ReturnType<typeof findLocalPages>>(null);
+const PagesContext = createContext<ReturnType<typeof findPages> | null>(null);
 const EMPTY_ROW_ID_SET: ReadonlySet<string> = new Set<string>();
 const TimelineSearchExpansionContext =
   createContext<ReadonlySet<string>>(EMPTY_ROW_ID_SET);
@@ -864,22 +872,47 @@ function findLastConversationRowId(
   return lastRowId;
 }
 
-/** The newest reply with links to localhost pages. Those of a Cloud thread are its sandbox's preview links. */
-function findLocalPages(
+/** The newest reply in which `find` finds pages. */
+function findReply(
   rows: readonly ThreadTimelineViewRow[],
-  cloud: boolean | undefined,
-): { rowId: string; threadId: string; pages: string[] } | null {
+  find: (text: string) => string[],
+): { row: ThreadTimelineViewRow; links: string[] } | null {
   for (let index = rows.length - 1; index >= 0; index -= 1) {
     const row = rows[index]!;
     if (row.kind === "turn" && row.children !== null) {
-      const found = findLocalPages(row.children, cloud);
+      const found = findReply(row.children, find);
       if (found) return found;
     } else if (row.kind === "conversation" && row.role === "assistant") {
-      const pages = localPages(row.text, cloud);
-      if (pages.length > 0) return { rowId: row.id, threadId: row.threadId, pages };
+      const links = find(row.text);
+      if (links.length > 0) return { row, links };
     }
   }
   return null;
+}
+
+/** What the Publish pill may go on, by reply: the localhost pages of the newest one that links to any (in a Cloud thread,
+ *  its sandbox's preview links), and the HTML files of the newest one that links to those. Newest first. */
+function findPages(
+  rows: readonly ThreadTimelineViewRow[],
+  cloud: boolean | undefined,
+) {
+  const replies = [
+    findReply(rows, (text) => localPages(text, cloud)),
+    findReply(rows, linkedPages),
+  ]
+    .flatMap((reply) => reply ?? [])
+    .sort((a, b) => b.row.sourceSeqStart - a.row.sourceSeqStart);
+  const pages = replies.flatMap((reply) => reply.links);
+  return new Map(
+    replies.map(({ row: { id, threadId } }) => [
+      id,
+      {
+        threadId,
+        pages,
+        links: replies.flatMap((reply) => (reply.row.id === id ? reply.links : [])),
+      },
+    ]),
+  );
 }
 
 function findLastActionableAssistantMessageId(
@@ -1065,11 +1098,9 @@ function ConversationRow({
     row.role === "user"
       ? latestActionableUserMessageId
       : latestActionableAssistantMessageId;
-  const newest = useContext(LocalPagesContext);
+  const pages = useContext(PagesContext);
   return (
-    <PublishPagesContext.Provider
-      value={newest?.rowId === row.id ? newest : null}
-    >
+    <PublishPagesContext.Provider value={pages?.get(row.id) ?? null}>
       <ConversationRowContent
         isFinalAssistantMessage={isFinalAssistantMessage}
         isLatestMessage={row.id === latestConversationRowId}
@@ -1753,6 +1784,7 @@ function TimelineRowView({
   );
   const latestCloudLoginRowId = useContext(LatestCloudLoginRowIdContext);
   const latestAuthFailureRowId = useContext(LatestAuthFailureRowIdContext);
+  const latestErrorRecoveryRowId = useContext(LatestErrorRecoveryRowIdContext);
   const waitingAgentSwitchRowId = useContext(WaitingAgentSwitchRowIdContext);
   // An older failed start stays out of sight while the thread runs or starts again; it comes back as history after.
   const threadRunning = useContext(ThreadRunningContext);
@@ -1767,6 +1799,19 @@ function TimelineRowView({
         threadId={row.threadId}
         agentSwitch={agentSwitch}
         waiting={row.id === waitingAgentSwitchRowId}
+        className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
+      />
+    );
+  }
+  if (
+    row.kind === "system" &&
+    row.systemKind === "operation" &&
+    row.operationKind !== "parent-change" &&
+    row.neverStopReturn
+  ) {
+    return (
+      <NeverStopReturnRow
+        toProvider={row.neverStopReturn.toProvider}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />
     );
@@ -1808,12 +1853,15 @@ function TimelineRowView({
       />
     );
   }
-  if (errorRow && isLocalModelLoadErrorRow(errorRow)) {
+  const localModelRow =
+    errorRow ?? (failedStart(row) && row.kind === "system" ? row : null);
+  if (localModelRow && isLocalModelLoadErrorRow(localModelRow)) {
     return (
       <LocalModelErrorRow
         threadId={row.threadId}
-        title={errorRow.title}
-        detail={errorRow.detail}
+        title={localModelRow.title}
+        detail={localModelRow.detail}
+        errorProvider={errorRow?.errorProvider}
         latest={row.id === latestLocalModelErrorRowId}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />
@@ -1895,6 +1943,17 @@ function TimelineRowView({
       <AuthFailureRow
         row={row}
         latest={row.id === latestAuthFailureRowId}
+        className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
+      />
+    );
+  }
+  const errorRecovery = matchErrorRecovery(row);
+  if (errorRecovery) {
+    return (
+      <ErrorRecoveryRow
+        row={row}
+        match={errorRecovery}
+        latest={row.id === latestErrorRecoveryRowId}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />
     );
@@ -2137,7 +2196,6 @@ function TimelineExpandableRowView({
             <GpuOffer
               threadId={row.threadId}
               itemId={row.callId}
-              command={row.command}
               startedAt={row.startedAt}
               className="ml-0.5"
             />
@@ -2731,7 +2789,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
     [rows],
   );
   const cloud = useIsCloudThread(props.threadId);
-  const newestLocalPages = useMemo(() => findLocalPages(rows, cloud), [rows, cloud]);
+  const pages = useMemo(() => findPages(rows, cloud), [rows, cloud]);
   const latestActionableUserMessageId = useMemo(
     () =>
       findLastActionableUserMessageId(
@@ -2775,6 +2833,10 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
   const newerStart = useMemo(() => hasNewerStart(rows) === true, [rows]);
   const latestAuthFailureRowId = useMemo(
     () => findLatestAuthFailureRowId(rows, scopeActive),
+    [rows, scopeActive],
+  );
+  const latestErrorRecoveryRowId = useMemo(
+    () => findLatestErrorRecoveryRowId(rows, scopeActive),
     [rows, scopeActive],
   );
   const computedAutoExpansionRowIds = useMemo(
@@ -3032,7 +3094,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
               <LatestConversationRowIdContext.Provider
                 value={latestConversationRowId}
               >
-              <LocalPagesContext.Provider value={newestLocalPages}>
+              <PagesContext.Provider value={pages}>
               <StreamingAssistantMessageIdContext.Provider
                 value={streamingAssistantMessageId}
               >
@@ -3053,6 +3115,9 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                         >
                         <LatestAuthFailureRowIdContext.Provider
                           value={latestAuthFailureRowId}
+                        >
+                        <LatestErrorRecoveryRowIdContext.Provider
+                          value={latestErrorRecoveryRowId}
                         >
                         <LatestPlanLimitRowIdContext.Provider
                           value={latestPlanLimitRowId}
@@ -3087,6 +3152,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                         </WaitingAgentSwitchRowIdContext.Provider>
                         </LatestLocalModelErrorRowIdContext.Provider>
                         </LatestPlanLimitRowIdContext.Provider>
+                        </LatestErrorRecoveryRowIdContext.Provider>
                         </LatestAuthFailureRowIdContext.Provider>
                         </LatestCloudLoginRowIdContext.Provider>
                         </NewerStartContext.Provider>
@@ -3113,7 +3179,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                   ) : null}
                 </TimelineTurnStateContext.Provider>
               </StreamingAssistantMessageIdContext.Provider>
-              </LocalPagesContext.Provider>
+              </PagesContext.Provider>
               </LatestConversationRowIdContext.Provider>
             </LatestActionableUserMessageIdContext.Provider>
           </LatestActionableAssistantMessageIdContext.Provider>

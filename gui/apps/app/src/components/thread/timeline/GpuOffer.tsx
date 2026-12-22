@@ -1,5 +1,9 @@
 import { useEffect, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
@@ -13,25 +17,23 @@ import { sdk } from "@/lib/sdk";
 
 /** Quick jobs never show it (David, 2026-12-20). */
 const SLOW_MS = 30_000;
+/** A job that took minutes before is on offer right away (David, 2026-12-21). */
+const REPEAT_MS = 2_000;
 
-function useRunning30s(startedAt: number): boolean {
-  const [slow, setSlow] = useState(() => Date.now() - startedAt >= SLOW_MS);
+function useRanFor(ms: number, startedAt: number): boolean {
+  const [ran, setRan] = useState(() => Date.now() - startedAt >= ms);
   useEffect(() => {
-    if (slow) return;
-    const timer = setTimeout(
-      () => setSlow(true),
-      startedAt + SLOW_MS - Date.now(),
-    );
+    if (ran) return;
+    const timer = setTimeout(() => setRan(true), startedAt + ms - Date.now());
     return () => clearTimeout(timer);
-  }, [slow, startedAt]);
-  return slow;
+  }, [ran, ms, startedAt]);
+  return ran;
 }
 
 interface GpuOfferProps {
   threadId: string;
   /** The command's own ID. */
   itemId: string;
-  command: string;
   startedAt: number;
   className?: string;
 }
@@ -41,18 +43,20 @@ interface GpuOfferProps {
 export function GpuOffer({
   threadId,
   itemId,
-  command,
   startedAt,
   className,
 }: GpuOfferProps) {
-  const slow = useRunning30s(startedAt);
+  const begun = useRanFor(REPEAT_MS, startedAt);
+  const slow = useRanFor(SLOW_MS, startedAt);
   const queryClient = useQueryClient();
-  const queryKey = ["gpu-offer", threadId, itemId];
+  const queryKey = ["gpu-offer", threadId, itemId, slow];
   const { data } = useQuery({
     queryKey,
-    enabled: slow,
+    enabled: begun,
     queryFn: ({ signal }) =>
-      sdk.cloudroom.gpuOffer({ threadId, itemId, command }, signal),
+      sdk.cloudroom.gpuOffer({ threadId, itemId, early: !slow }, signal),
+    // An early chip stays while the 30-second check runs.
+    placeholderData: keepPreviousData,
     staleTime: Number.POSITIVE_INFINITY,
     retry: false,
     refetchOnWindowFocus: false,
@@ -74,7 +78,9 @@ export function GpuOffer({
       void queryClient.invalidateQueries({ queryKey });
     });
   };
-  const [speed, rest = ""] = offer.label.split(/(?= on a GPU)/);
+  const [, before, speed, rest] = /^(.* · )?(.*?)( on a GPU)?$/s.exec(
+    offer.label,
+  )!;
 
   return (
     <Tooltip>
@@ -100,6 +106,8 @@ export function GpuOffer({
         >
           <Icon name="Cpu" className="size-3.5" aria-hidden />
           <span>
+            {/* A phone has no room for "Took 21 min last time" next to the command. */}
+            <span className="max-sm:hidden">{before}</span>
             <span className="font-medium">{speed}</span>
             {rest}
           </span>

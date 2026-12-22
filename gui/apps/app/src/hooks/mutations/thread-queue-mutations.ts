@@ -8,6 +8,7 @@ import type {
   UpdateQueuedMessageRequest,
 } from "@cloudroom/server-contract";
 import { liftActiveProjectAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
+import { noteSentPromptAttachments } from "@/lib/autosave-uploads";
 import type { QueuedMessageReorderRequest } from "@/lib/queued-message-reorder";
 import { RoomHttpError, sdk } from "@/lib/sdk";
 import {
@@ -127,6 +128,13 @@ export function useCreateThreadQueuedMessage() {
         threadId: variables.id,
         transaction,
       });
+      if (!variables.senderThreadId) {
+        noteSentPromptAttachments(
+          queryClient,
+          resolveThreadSidebarProject(queryClient, variables.id),
+          variables.input,
+        );
+      }
     },
   });
 }

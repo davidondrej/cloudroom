@@ -2608,6 +2608,7 @@ export function ThreadDetailPromptArea({
             key={`${thread.id}:${modelFallback.sourceSeq}`}
             fallback={modelFallback}
             threadId={thread.id}
+            queuedMessageCount={Math.max(queuedMessageCount, queuedMessages.length)}
           />
         ) : null}
         {shouldHideComposer ? null : queuedMessagesPending ? (

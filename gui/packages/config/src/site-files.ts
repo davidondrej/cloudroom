@@ -71,12 +71,12 @@ async function openSiteFile(full: string) {
 
 /** A site's files in `folder` of `root`, for an upload. `root` is a folder no agent can swap: a thread's own, or one a
  *  person named, which is followed as named. Below it, only regular files with one name that no link leads to count;
- *  anything else is left out, as links always were. */
-export async function listSiteFiles(root: string, folder = "."): Promise<ListedFile[]> {
+ *  anything else is left out, as links always were. `only`: just these files of the folder. */
+export async function listSiteFiles(root: string, folder = ".", only?: readonly string[]): Promise<ListedFile[]> {
   const base = await realpath(root), dir = join(base, folder), inside = relative(base, dir);
   if (inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) throw new Error(`${folder} is not inside ${root}`);
-  const found: LocalFile[] = [];
-  await collectFiles(dir, dir, found);
+  const found: LocalFile[] = (only ?? []).map((rel) => ({ rel, full: join(dir, rel), size: 0, changedAt: 0, contentType: mimeFor(rel) }));
+  if (!only) await collectFiles(dir, dir, found);
   const files: ListedFile[] = [];
   for (const file of found) {
     const opened = await openSiteFile(file.full).catch((error: unknown) => {

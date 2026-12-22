@@ -1,5 +1,9 @@
 # APIs To Audit
 
+## Live provider rate-limit snapshots (`experimental_provider.rateLimits` & `experimental_normalizeClaudeRateLimitInfo`)
+
+`bb.events.on("experimental_provider.rateLimits", handler)` delivers `{ threadId, rateLimits, observedAtMs }` whenever a Local or Cloud provider turn records a `provider/rateLimits/updated` event. `@cloudroom/plugin-sdk/provider-bridge` also exports `experimental_normalizeClaudeRateLimitInfo` so Local Claude translation and Cloud Core projection share one `rate_limit_info` normalizer. Before stabilizing, decide whether to include provider/account attribution on the payload and whether to keep per-window `usedPercent`/`model` on `ProviderRateLimitWindow`.
+
 ## Mention providers without a trigger
 
 From SDK 0.6.60, `room.ui.registerMentionProvider({ triggers: [] })` registers a provider that is never searched or listed: the host only calls `resolve`. The Swarm plugin holds `/swarm`'s rules this way ([swarm scope](../../docs/scopes/swarm.md)). Before stabilizing, decide whether plugin slash commands get a registration of their own.

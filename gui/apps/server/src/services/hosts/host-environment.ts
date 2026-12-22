@@ -1,4 +1,15 @@
 import { getAppSettings, getHost } from "@cloudroom/db";
+import {
+  buildA0LiteCloudroomEnv,
+  buildOpenCodeCloudroomEnv,
+  buildPiCloudroomProviderEnv,
+  CLOUDROOM_INFERENCE_ENV_KEY,
+  parseCloudroomInferenceGrant,
+  supportsCloudroomInference,
+  syncHermesCloudroomConfig,
+  syncKimiCloudroomConfig,
+  syncOmpCloudroomConfig,
+} from "@cloudroom/process-utils/cloudroom-inference";
 import { resolveUserMachineEnvironment } from "../machines/environment-settings.js";
 import type { AppDeps } from "../../types.js";
 import type { HostDaemonContributedEnvEntry } from "@cloudroom/host-daemon-contract";
@@ -65,10 +76,65 @@ export function cloudClaudeLoginEnvironment(
   return cloudClaudeEnvironment();
 }
 
+/** Built-in Cloudroom Inference for signed-in open-source harnesses on this computer (billed to Cloud Credits). */
+async function cloudroomInferenceEnvironment(
+  deps: CloudHostDeps,
+  context: { hostId: string; providerId: string },
+): Promise<HostDaemonContributedEnvEntry[]> {
+  if (
+    !supportsCloudroomInference(context.providerId) ||
+    readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) !==
+      context.hostId ||
+    !getAppSettings(deps.db).cloudroomInferenceEnabled
+  ) {
+    return [];
+  }
+  const sandboxes = cloudroom(deps).sandboxes;
+  const account = await sandboxes.account().catch(() => null);
+  if (!account) return [];
+  const grant = parseCloudroomInferenceGrant(
+    await sandboxes.inference().catch(() => null),
+  );
+  if (!grant) return [];
+  let vars: Record<string, string>;
+  switch (context.providerId) {
+    case "pi":
+      vars = buildPiCloudroomProviderEnv(grant);
+      break;
+    case "acp-opencode":
+      vars = buildOpenCodeCloudroomEnv(grant, process.env.OPENCODE_CONFIG_CONTENT, "OPENCODE_CONFIG_CONTENT");
+      break;
+    case "acp-kilo":
+      vars = buildOpenCodeCloudroomEnv(grant, process.env.KILO_CONFIG_CONTENT, "KILO_CONFIG_CONTENT");
+      break;
+    case "acp-a0lite":
+      vars = buildA0LiteCloudroomEnv(grant);
+      break;
+    case "acp-hermes-agent":
+      await syncHermesCloudroomConfig(grant).catch(() => false);
+      vars = { [CLOUDROOM_INFERENCE_ENV_KEY]: grant.token };
+      break;
+    case "acp-omp":
+      await syncOmpCloudroomConfig(grant).catch(() => false);
+      vars = { [CLOUDROOM_INFERENCE_ENV_KEY]: grant.token };
+      break;
+    case "acp-kimi":
+      await syncKimiCloudroomConfig(grant).catch(() => false);
+      vars = { [CLOUDROOM_INFERENCE_ENV_KEY]: grant.token };
+      break;
+  }
+  return Object.entries(vars).map(([name, value]) => ({
+    name,
+    value,
+    source: { core: "machine-environment" },
+    reason: "Cloudroom Inference",
+  }));
+}
+
 /**
- * The login Cloudroom hands a provider's CLI: the picked Codex account, a signed-out Mac's cloud Claude login, or the
- * account the user picked (the Accounts plugin), which wins. Threads get it on every turn. Helper calls (naming,
- * purpose) pass no thread.
+ * The login Cloudroom hands a provider's CLI: Cloudroom Inference for open-source harnesses, the picked Codex account,
+ * a signed-out Mac's cloud Claude login, or the account the user picked (the Accounts plugin), which wins. Threads get
+ * it on every turn. Helper calls (naming, purpose) pass no thread.
  */
 export async function providerLoginEnvironment(
   deps: CloudHostDeps,
@@ -81,10 +147,14 @@ export async function providerLoginEnvironment(
   },
 ): Promise<HostDaemonContributedEnvEntry[]> {
   const { providerId, ...pluginContext } = context;
-  return mergeHostAndProviderEnvironment(
+  const builtIn =
     providerId === "codex"
       ? await cloudroom(deps).codexAccounts.environment()
-      : cloudClaudeLoginEnvironment(deps, context),
+      : providerId === "claude-code"
+        ? cloudClaudeLoginEnvironment(deps, context)
+        : await cloudroomInferenceEnvironment(deps, context);
+  return mergeHostAndProviderEnvironment(
+    builtIn,
     await resolvePluginProviderEnv({ providerId, context: pluginContext }),
   );
 }

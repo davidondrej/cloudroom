@@ -21,6 +21,8 @@ import {
   getAutomationIdForRunThread,
   getAutomationRun,
   getAutomationScriptSource,
+  getStartingRun,
+  isWakeEvent,
   listAutomationRuns,
   listOtherAutomationRunThreadIds,
   listRunningAutomationRuns,
@@ -49,6 +51,7 @@ import {
   moveThread,
   noteSoftRefusal,
   passOver,
+  canRunSoftRefusalTarget,
   refusalFallbackSetting,
   type FallbackSdk,
 } from "./fallback.js";
@@ -439,7 +442,7 @@ export function isProjectGoneError(error: unknown): boolean {
   return projectGoneErrorSchema.safeParse(error).success;
 }
 
-/** The header names the loop, so the chat shows it as a quiet "Loop" line (LoopRunMarker.tsx). Keep the prefix:
+/** The header names the loop or wake event, so the chat shows it as one quiet line (LoopRunMarker.tsx). Keep the prefix:
  *  the server finds loop runs by it. */
 function renderAutomationDueMessage(args: {
   automationId: string;
@@ -789,7 +792,11 @@ async function reuseTargetThreadForRun(
   args: AgentRunArgs & { targetThreadId: string; gitSummary?: string | null },
 ): Promise<boolean> {
   // Before the run is linked to the thread, so the thread going idle meanwhile can't finish it unsent.
-  const ask = await reportAsk(room.sdk, args.automation.triggerType === "schedule");
+  const wake = isWakeEvent(args.automation);
+  const ask =
+    wake && !getStartingRun(db, args.targetThreadId)
+      ? ""
+      : await reportAsk(room.sdk, args.automation.triggerType === "schedule");
   let thread: SdkThread;
   try {
     thread = sdkThreadSchema.parse(
@@ -872,7 +879,8 @@ async function reuseTargetThreadForRun(
         type: "text",
         text: renderAutomationDueMessage({
           automationId: args.automation.id,
-          name: args.automation.name,
+          // The app tells a wake event from a loop by this name.
+          name: wake && !args.automation.name.startsWith("Wake: ") ? `Wake: ${args.automation.name}` : args.automation.name,
           prompt: withEvents(withGitChanges(note + args.execution.prompt + ask, args.gitSummary ?? null), args.events),
         }),
         mentions: [],
@@ -1021,6 +1029,9 @@ export async function executeScriptRun(
   }
 }
 
+const CLOUDROOM_LIMIT_ERROR =
+  /out of Cloud Credits|Cloudroom's free usage for today is used up/i;
+
 export async function closeAutomationRunForSettledThread(
   room: AgentRunApi,
   db: Db,
@@ -1061,6 +1072,11 @@ export async function closeAutomationRunForSettledThread(
       const latest = getAutomation(db, run.automationId);
       if (latest) restoreLastSha(db, latest, prevGit);
     }
+    const rateLimited =
+      Boolean(args.rateLimited) ||
+      (args.status === "failed" &&
+        args.provider === "cloudroom-agent" &&
+        CLOUDROOM_LIMIT_ERROR.test(error));
     // A plan limit is the agent's account, not the loop: skip the run, so it never counts toward a pause. So is a
     // failed login of a one-agent repeating loop's own agent, which also holds the loop until it signs in again (#609).
     const closed = stopped
@@ -1079,7 +1095,7 @@ export async function closeAutomationRunForSettledThread(
             threadId: args.threadId,
             now,
           })
-      : args.status === "failed" && args.rateLimited
+      : args.status === "failed" && rateLimited
         ? closeAutomationRun(db, {
             runId: run.id,
             status: "skipped",
@@ -1133,7 +1149,7 @@ export async function closeAutomationRunForSettledThread(
           args.provider,
           args.refused
             ? "refused"
-            : args.rateLimited
+            : rateLimited
               ? "limit"
               : args.modelUnavailable
                 ? "model"
@@ -1170,6 +1186,7 @@ async function checkLocalLoopSoftRefusal(
   const { execution } = decoded.automation;
   if (
     execution.mode !== "agent" ||
+    execution.fallback === false ||
     (execution.agents?.length ?? 0) > 1
   ) {
     return false;
@@ -1212,6 +1229,9 @@ async function checkLocalLoopSoftRefusal(
     }
   }
   if (!isSoftRefusalCandidate(reply, toolCalls)) return false;
+  if (!(await canRunSoftRefusalTarget(room.sdk, target, execution.environment))) {
+    return false;
+  }
   if ((await savedReports(room, [run.id], [])).runs.has(run.id)) return false;
   const verdict = await refusalCheck({
     userMessage: execution.prompt.slice(0, 2_000),

@@ -133,13 +133,13 @@ async function fetchCloud(
         ]
       : [];
   });
-  // A fresh-thread loop's `thread_id` is the thread or project it was made from, not one it wakes. A one-time loop
-  // that ran stays listed, turned off: it wakes nothing. A child's loop wakes the child its session belongs to; a
-  // session not synced here yet marks nothing, not the sandbox's root thread.
+  // A fresh-thread loop's `thread_id` is the thread or project it was made from, not one it wakes. A wake event is no
+  // loop. A child's loop wakes the child its session belongs to; a session not synced here yet marks nothing, not the
+  // sandbox's root thread.
   const woken = all.flatMap((loop) =>
     loop.new_thread ||
     loop.thread_id.startsWith("proj_") ||
-    (!loop.enabled && loop.run_at) ||
+    loop.run_at ||
     (loop.session_id && !loop.session_thread_id)
       ? []
       : [
@@ -168,7 +168,7 @@ export function loopThreads(
           .prepare(
             `WITH open(id) AS (SELECT value FROM json_each(@open))
              SELECT target_thread_id AS threadId, name, 1 AS woken FROM automations
-             WHERE target_thread_id IN open AND NOT (trigger_type = 'once' AND enabled = 0)
+             WHERE target_thread_id IN open AND trigger_type != 'once'
              UNION ALL
              SELECT m.thread_id, a.name, 0 FROM automation_thread_marks m JOIN automations a ON a.id = m.automation_id
              WHERE m.thread_id IN open AND m.created_at >= @since

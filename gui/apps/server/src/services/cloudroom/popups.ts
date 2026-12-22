@@ -41,18 +41,25 @@ const BUDGETED: readonly Popup[] = ["star_card", "cloud_card"];
 // `maxCloses`: stop showing once the user has closed this card that many times (distinct days).
 // `build` is the note on the chat input: once per round, its key (docs/scopes/build-next.md). `sites` is a card there
 // too: it offers the Sites & files plugin once (docs/scopes/hosting-offering.md#sites--files).
-const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; afterOpenDays?: number; afterOpenWaitDays?: number; maxCloses?: number }> = {
+// `friend` is the invite ticket above the sidebar's credits (docs/scopes/invites.md). The website shows it twice at most.
+// `apart`: the Partner card and the invite ticket both ask to bring people, so one waits APART_DAYS after the other. Not
+// longer: the Partner card is back after 14 days, and the ticket would never get a turn.
+// `page` is the bubble at the first page the agent makes, once (docs/scopes/hosting-offering.md#a-page-the-agent-made).
+const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; afterOpenDays?: number; afterOpenWaitDays?: number; maxCloses?: number; apart?: CornerCard }> = {
   invite: {},
   call: { everyDays: 3 },
   checklist: {},
   wrapped: {},
   loop: { everyDays: 10, afterOpenWaitDays: 14, maxCloses: 4 },
   scan: { quiet: true, everyDays: 45 },
-  partner: { everyDays: 14, afterOpenDays: 30 },
+  partner: { everyDays: 14, afterOpenDays: 30, apart: "friend" },
   build: {},
   sites: {},
+  friend: { everyDays: 14, apart: "partner" },
+  page: {},
 };
 const QUIET_DAYS = 3;
+const APART_DAYS = 7;
 const CORNER_KEPT = 12;
 const RECHECK_MS = 10 * 60_000;
 // A `fresh` read skips that memory, at most this often: the app asks once after an Uncensored turn ends.
@@ -118,8 +125,10 @@ export function nextStarAsk(state: PopupState, due: { card: boolean; popup: bool
  *  A showing that is still open may show. An `afterOpenDays` card shows once more that many days after its first
  *  `opened` answer, then stops once that showing is answered. Otherwise a new showing must pass `everyDays` (or once per key). */
 export function cornerMay(log: CornerEntry[], card: CornerCard, key: string, now = Date.now()): boolean {
-  const { quiet, everyDays, afterOpenDays, afterOpenWaitDays, maxCloses } = CORNER_RULES[card];
+  const { quiet, everyDays, afterOpenDays, afterOpenWaitDays, maxCloses, apart } = CORNER_RULES[card];
   if (quiet && log.some((entry) => entry.answeredAt !== null && now - entry.answeredAt < QUIET_DAYS * DAY)) return false;
+  // An open Partner card is on screen until it's answered. An open ticket may be an old one that went away by itself.
+  if (apart && log.some((entry) => entry.card === apart && ((apart === "partner" && entry.answer === null) || now - (entry.answeredAt ?? entry.at) < APART_DAYS * DAY))) return false;
   const mine = log.filter((entry) => entry.card === card), same = mine.filter((entry) => entry.key === key);
   if (same.some((entry) => entry.answer === null)) return true;
   if (maxCloses !== undefined) {
@@ -342,6 +351,24 @@ export async function callTicket(deps: AppDeps): Promise<CallTicket | null> {
   return ticket.value;
 }
 
+export type InviteOffer = { credits: number; friendCredits: number };
+let invite: { key: string; at: number; value: InviteOffer | null } | null = null;
+
+/** The friend invite ticket for this account, or null (docs/scopes/invites.md). The website decides who gets it. It is
+ *  asked at most once a day, and only when the ticket may show, so an account that said "Not now" costs it nothing. */
+export async function inviteTicket(deps: AppDeps): Promise<InviteOffer | null> {
+  const sandboxes = cloudroom(deps).sandboxes, account = await sandboxes.account();
+  const state = account && await popupState(deps);
+  if (!state || !cornerMay(state.corner, "friend", "")) return null;
+  if (invite?.key !== account.userId || Date.now() - invite.at > DAY) {
+    const value = await sandboxes.inviteTicket().catch(() => undefined);
+    // A failed ask is not an answer: the next one tries again.
+    if (value === undefined) return null;
+    invite = { key: account.userId, at: Date.now(), value };
+  }
+  return invite.value;
+}
+
 /** Claims a showing of a card at the top right, or saves the user's answer to it (docs/scopes/corner-cards.md).
  *  False: the card may not show now. The website is asked only when the record read earlier allows it, so a card
  *  that keeps asking costs nothing. A showing that is already open is not saved twice. */
@@ -349,6 +376,8 @@ export async function recordCorner(deps: AppDeps, card: CornerCard, key: string,
   const state = await popupState(deps), now = Date.now();
   if (!state) return false;
   if (event === "shown") {
+    // The website hands out the invite ticket for a day at a time, so it may still be on screen.
+    if (card === "partner" && invite?.value && now - invite.at < 2 * DAY) return false;
     if (!cornerMay(state.corner, card, key, now)) return false;
     if (state.corner.some((entry) => entry.card === card && entry.key === key && entry.answer === null)) return true;
   }

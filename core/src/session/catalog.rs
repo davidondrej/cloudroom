@@ -167,11 +167,32 @@ fn catalog_fingerprint(config: &Config, kind: runtime::Kind) -> u64 {
                 &mut hasher,
                 &config.account_home.join(".config/opencode/opencode.jsonc"),
             );
+            hash_file(&mut hasher, &runtime::cloudroom_inference::key_path(config));
+            hash_file(
+                &mut hasher,
+                &runtime::cloudroom_inference::catalog_path(config),
+            );
         }
         runtime::Kind::Hermes => {
             hash_file(&mut hasher, &profile.home.join("auth.json"));
             hash_file(&mut hasher, &profile.home.join(".env"));
             hash_file(&mut hasher, &profile.home.join("config.yaml"));
+            hash_file(&mut hasher, &runtime::cloudroom_inference::key_path(config));
+            hash_file(
+                &mut hasher,
+                &runtime::cloudroom_inference::catalog_path(config),
+            );
+        }
+        runtime::Kind::Pi
+        | runtime::Kind::Omp
+        | runtime::Kind::OpenClaw
+        | runtime::Kind::A0Lite
+        | runtime::Kind::Kimi => {
+            hash_file(&mut hasher, &runtime::cloudroom_inference::key_path(config));
+            hash_file(
+                &mut hasher,
+                &runtime::cloudroom_inference::catalog_path(config),
+            );
         }
         runtime::Kind::Antigravity => {
             hash_file(&mut hasher, &profile.home.join("cloudroom-api-key"));
@@ -666,6 +687,7 @@ impl Manager {
                 | runtime::Kind::OpenClaw
                 | runtime::Kind::AgentZero
                 | runtime::Kind::Omp
+                | runtime::Kind::Dsh
                 | runtime::Kind::A0Lite => {
                     let capabilities = runtime::cursor::capabilities(*kind);
                     for (key, value) in capabilities.as_object().unwrap() {
@@ -682,12 +704,13 @@ impl Manager {
                         runtime::Kind::AgentZero => runtime::AGENT_ZERO_REASONING_LEVELS,
                         runtime::Kind::Omp => runtime::OMP_REASONING_LEVELS,
                         runtime::Kind::A0Lite => runtime::A0LITE_REASONING_LEVELS,
+                        runtime::Kind::Dsh => runtime::DSH_REASONING_LEVELS,
                         _ => runtime::PI_REASONING_LEVELS,
                     });
                     // Cursor and OpenCode open images from the attached path; fx gets them inline.
                     harness["attachments"] = json!({"images":true,"files":true});
                     harness["provider_selection"] = json!(false);
-                    // fx, Antigravity, Hermes, and A0 Lite switch effort per turn; the others keep the launch level.
+                    // Only the harnesses below can switch effort per turn.
                     if *kind == runtime::Kind::Fx {
                         harness["reasoning_levels"] =
                             json!([runtime::PI_REASONING_LEVELS, &["max"]].concat());
@@ -697,6 +720,7 @@ impl Manager {
                         runtime::Kind::Fx
                             | runtime::Kind::Antigravity
                             | runtime::Kind::Hermes
+                            | runtime::Kind::Dsh
                             | runtime::Kind::A0Lite
                     ) {
                         harness["prompt_reasoning"] = json!(true);
@@ -877,8 +901,7 @@ mod tests {
         vec![runtime::Model {
             model: "test-model".into(),
             reasoning_levels: vec!["high".into()],
-            service_tiers: vec![],
-            hidden: false,
+            ..Default::default()
         }]
     }
 

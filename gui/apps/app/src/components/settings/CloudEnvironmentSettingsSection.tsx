@@ -1,7 +1,7 @@
 import { useGitlabConnection } from "@/hooks/useGitlabConnection";
 import { COMPUTER, COMPUTER_TITLE, defaultExperiments } from "@cloudroom/domain";
 import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { CloudEnvironment, CloudEnvironmentChange, CloudGithubAccountSummary, CloudSkillsChange, CloudSkillsSource } from "@cloudroom/sdk/browser";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Command, CommandInput, CommandItem, CommandList } from "@cloudroom/shared-ui/command";
@@ -21,11 +21,13 @@ import { useMcpSignIn } from "@/components/CloudMcpSignIn";
 import { useThisComputer } from "@/hooks/useHostDaemon";
 import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
 import { getPluginConfigurationRoutePath } from "@/lib/route-paths";
-import { Link } from "react-router";
+import { Link, useLocation } from "react-router";
 import { AutoMatchCard, EnvironmentSwitcher, GithubAccountsRow } from "./CloudEnvironmentsBar";
 
 const ENVIRONMENT_KEY = ["cloudroom-environment"];
 const environmentKey = (envId: string | null) => ["cloudroom-environment", envId ?? "default"] as const;
+const environmentQuery = (envId: string | null) =>
+  queryOptions({ queryKey: environmentKey(envId), queryFn: ({ signal }) => sdk.cloudroom.environment(signal, envId) });
 const SKILLS_KEY = ["cloudroom-cloud-skills"];
 const CLIS_KEY = ["cloudroom-mac-clis"];
 const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -52,13 +54,13 @@ export const errorText = (error: unknown) => (error instanceof Error ? error.mes
 
 export function CloudEnvironmentSettingsSection() {
   const queryClient = useQueryClient();
-  const [selectedEnvId, setSelectedEnvId] = useState<string | null>(null);
-  const environment = useQuery({
-    queryKey: environmentKey(selectedEnvId),
-    queryFn: ({ signal }) => sdk.cloudroom.environment(signal, selectedEnvId),
-    refetchInterval: 15_000,
-    retry: false,
-  });
+  // Default lists every environment, so the title stays while another one loads or fails.
+  const defaults = useQuery({ ...environmentQuery(null), enabled: false }).data;
+  // Undefined until the user picks one. Settings search opens a named one for Auto-match, a card Default doesn't have.
+  const [picked, setSelectedEnvId] = useState<string | null>();
+  const forAutoMatch = useLocation().state?.settingsTarget === "Auto-match projects";
+  const selectedEnvId = (picked === undefined && forAutoMatch ? defaults?.environments?.[0]?.id : picked) ?? null;
+  const environment = useQuery({ ...environmentQuery(selectedEnvId), refetchInterval: 15_000, retry: false });
   const saved = (next: CloudEnvironment) => {
     const targetId = next.envId ?? null;
     queryClient.setQueryData<CloudEnvironment>(environmentKey(targetId), (prev) => {
@@ -81,8 +83,7 @@ export function CloudEnvironmentSettingsSection() {
     },
   });
   const data = environment.data;
-  // Default loads first and lists every environment, so the title stays while another one loads or fails.
-  const known = data ?? queryClient.getQueryData<CloudEnvironment>(environmentKey(null));
+  const known = data ?? defaults;
   const envKey = selectedEnvId ?? "default";
   const scopedChange = (change: CloudEnvironmentChange) => {
     if ("envId" in change || change.action === "createEnv") {
@@ -214,10 +215,11 @@ function GitlabCard() {
   );
 }
 
-export function Card({ icon, title, description, action, children }: { icon: ReactNode; title: string; description?: string; action?: ReactNode; children?: ReactNode }) {
+/** `wideAction`: needs room beside the title, so on a narrow page it goes under it. */
+export function Card({ icon, title, description, action, wideAction, children }: { icon: ReactNode; title: string; description?: string; action?: ReactNode; wideAction?: boolean; children?: ReactNode }) {
   return (
     <section className="group/card overflow-hidden rounded-lg bg-surface-recessed transition-shadow duration-200 hover:ring-1 hover:ring-foreground/10">
-      <div className="flex items-center justify-between gap-3 px-4 py-3">
+      <div className={`flex justify-between gap-3 px-4 py-3 ${wideAction ? "flex-col @2xl/page:flex-row @2xl/page:items-center" : "items-center"}`}>
         <div className="flex min-w-0 items-center gap-3">
           <span className="flex size-8 shrink-0 items-center justify-center rounded-md border border-border bg-surface-recessed text-subtle-foreground transition-colors duration-200 group-hover/card:border-foreground/40 group-hover/card:text-primary-text/70">
             {typeof icon === "string" ? <Icon name={icon} className="size-4" /> : icon}
@@ -347,7 +349,7 @@ function GithubCard({
             <Button size="sm" variant="ghost" className="text-subtle-foreground" disabled={cancel.isPending} onClick={() => cancel.mutate()}>Cancel</Button>
           </div>
         ) : !envId ? (
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-col gap-3 @2xl/page:flex-row @2xl/page:items-center @2xl/page:justify-between">
             {connected ? (
               <div className="flex min-w-0 items-center gap-2.5">
                 {user?.avatarUrl ? <img src={user.avatarUrl} alt="" className="size-7 shrink-0 rounded-full" /> : <Icon name="Github" className="size-5 shrink-0 text-subtle-foreground" />}
@@ -366,7 +368,7 @@ function GithubCard({
               </p>
             )}
             {!status.isPending && !status.isError && (
-              <div className="flex shrink-0 flex-wrap justify-end gap-2">
+              <div className="flex shrink-0 flex-wrap gap-2 @2xl/page:justify-end">
                 {connected && user?.reposUrl && <Button size="sm" variant="outline" onClick={() => openGithub(user.reposUrl)}>Change repos</Button>}
                 {!connected && localGithub ? (
                   <>
@@ -710,9 +712,10 @@ function SkillsCard({
       icon="Brain"
       title="Skills"
       description="Click a skill to add it to or remove it from every new cloud thread."
+      wideAction
       action={
         all.length > 0 && (
-          <div className="relative w-56 shrink-0">
+          <div className="relative w-full shrink-0 @2xl/page:w-56">
             <Icon name="Search" className="absolute inset-y-0 left-2.5 my-auto size-3.5 text-subtle-foreground" />
             <Input
               className={`h-8 pl-8 text-xs ${DIM_PLACEHOLDER}`}

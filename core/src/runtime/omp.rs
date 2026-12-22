@@ -34,6 +34,7 @@ pub(super) fn command(config: &Config, profile: &HarnessConfig) -> io::Result<Co
         ));
     }
     let mut command = child_command(&profile.binary, config);
+    super::cloudroom_inference::apply_env(&mut command, config);
     command
         .env_remove("OMP_PROFILE")
         .env_remove("PI_PROFILE")

@@ -32,6 +32,15 @@ fn valid_id(id: &str) -> bool {
 pub(super) fn command(config: &Config, profile: &HarnessConfig) -> io::Result<Command> {
     // The agent account puts the plugin in place, then becomes A0 Lite.
     let mut command = child_command(Path::new("/bin/sh"), config);
+    if let Some(inf) = super::cloudroom_inference::read(config) {
+        command
+            .env(super::cloudroom_inference::ENV_KEY, &inf.token)
+            .env(super::cloudroom_inference::ENV_URL, &inf.base_url);
+        let csv = inf.model_ids_csv();
+        if !csv.is_empty() {
+            command.env(super::cloudroom_inference::ENV_MODELS, csv);
+        }
+    }
     command
         .env("A0LITE_HOME", &profile.home)
         .env("CLOUDROOM_A0LITE", "1")

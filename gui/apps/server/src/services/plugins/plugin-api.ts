@@ -309,6 +309,7 @@ function createApiCollections(): ApiCollections {
       "experimental_environment.removed": [],
       "experimental_host.deleted": [],
       "experimental_terminal.input": [],
+      "experimental_provider.rateLimits": [],
       "thread.created": [],
       "thread.active": [],
       "thread.idle": [],

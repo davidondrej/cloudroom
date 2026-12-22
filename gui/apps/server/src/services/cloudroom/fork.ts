@@ -28,7 +28,7 @@ import {
 import { workspaceContextFromPath } from "../environments/workspace-command-target.js";
 import { CloudroomError, UPLOAD_PART, type CloudroomClient, type Harness, type TeleportManifest } from "./client.js";
 import { cloudroom } from "./commands.js";
-import { PIECE_TIMEOUT, retry, SKIPPED } from "./project-copy.js";
+import { PACK_TIMEOUT, PIECE_TIMEOUT, retry, SKIPPED } from "./project-copy.js";
 import { staleSandboxAddress } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
@@ -563,7 +563,7 @@ async function idle(client: CloudroomClient, sessionId: string): Promise<void> {
  *  history (a project not on GitHub) goes as its files instead, without dependencies or build output. The source is untouched. */
 export async function sourceCode(from: CloudroomClient, workspace: string, id: string): Promise<Code | null> {
   return packCode({
-    run: async (script, signal = AbortSignal.timeout(PIECE_TIMEOUT)) => (await vm(from, script, signal)).toString(),
+    run: async (script, signal = AbortSignal.timeout(PACK_TIMEOUT)) => (await vm(from, script, signal)).toString(),
     read: (path) => download(from, path, MAX_PACK_MB, (command) => retry(() => vm(from, command, AbortSignal.timeout(PIECE_TIMEOUT)))).catch((error: unknown) => {
       if (!(error instanceof ApiError) || error.body.code !== "cloud_file_too_large") throw error;
       throw new ApiError(413, "cloud_file_too_large", `The code is over ${MAX_PACK_MB} MB, usually from large untracked files. Commit and push the source thread's branch, then fetch it`);

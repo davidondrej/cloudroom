@@ -158,6 +158,7 @@ function createEmptyThreadEventHandlers(): ThreadEventHandlerTable {
     "experimental_thread.events": [],
     "experimental_thread.parentChanged": [],
     "experimental_terminal.input": [],
+    "experimental_provider.rateLimits": [],
     "experimental_host.deleted": [],
     "experimental_environment.removed": [],
     "thread.created": [],

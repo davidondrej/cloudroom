@@ -1,5 +1,9 @@
 import { LOCAL_BASH_TASK_TYPE, backgroundTaskItemStatus } from "./background-task.js";
-import { threadEventSchema } from "./provider-event.js";
+import {
+  type ProviderRateLimitState,
+  type ProviderRateLimitStatus,
+  threadEventSchema,
+} from "./provider-event.js";
 import type { ThreadEventScope } from "./thread-event-scope.js";
 
 // Turns Cloud thread records from Core into the chat's thread events. The desktop server and the phone (with the Mac
@@ -116,4 +120,184 @@ export function codexItemEvent(method: string, params: Data, base: CloudEventBas
   return threadEventSchema.safeParse(event).success
     ? event
     : { ...base, type: method, item: { type: "toolCall", id: itemId(native.id), tool: String(native.type), status, result: native } };
+}
+
+function claudeRateLimitStatus(value: unknown): ProviderRateLimitStatus {
+  switch (value) {
+    case "allowed":
+      return "allowed";
+    case "allowed_warning":
+      return "warning";
+    case "rejected":
+      return "blocked";
+    default:
+      return "unknown";
+  }
+}
+
+function claudeRateLimitLabel(key: string | null): string | null {
+  switch (key) {
+    case "five_hour":
+      return "Five-hour limit";
+    case "seven_day":
+      return "Weekly limit";
+    case "seven_day_opus":
+      return "Weekly Opus limit";
+    case "seven_day_sonnet":
+      return "Weekly Sonnet limit";
+    case "seven_day_overage_included":
+      return "Weekly included overage";
+    case "overage":
+      return "Overage";
+    default:
+      return null;
+  }
+}
+
+function rateLimitEpochMs(value: unknown): number | null {
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  const numeric = typeof value === "number" ? value : Number(value);
+  if (Number.isFinite(numeric) && numeric >= 0) {
+    return Math.round(numeric < 1e12 ? numeric * 1_000 : numeric);
+  }
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function rateLimitPercent(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.round(Math.min(100, Math.max(0, value * 100)) * 10) / 10
+    : undefined;
+}
+
+function scopeModelName(scope: Data, fallbackKey?: string): string | null {
+  const named = text(scope.display_name).trim() || text(scope.model).trim();
+  if (named) return named.toLowerCase();
+  const raw = (text(scope.usage_scope) || fallbackKey || "").toLowerCase();
+  return raw.match(/\b(fable|opus|sonnet|haiku)\b/)?.[1] ?? null;
+}
+
+/** Normalizes a Claude Code `rate_limit_info` payload (from Local stream-json or Cloud Core) into `ProviderRateLimitState`. */
+export function normalizeClaudeRateLimitInfo(raw: unknown): ProviderRateLimitState | null {
+  const info = plain(raw);
+  if (!info || typeof info.status !== "string" || !info.status) return null;
+  const windowStatus = claudeRateLimitStatus(info.status);
+  const overageStatus =
+    info.overageStatus === undefined || info.overageStatus === null
+      ? null
+      : info.overageStatus === "allowed"
+        ? "allowed"
+        : info.overageStatus === "allowed_warning"
+          ? "warning"
+          : info.overageStatus === "rejected"
+            ? "rejected"
+            : "unavailable";
+  const status =
+    windowStatus === "blocked" && overageStatus === "allowed"
+      ? "allowed"
+      : windowStatus === "blocked" && overageStatus === "warning"
+        ? "warning"
+        : windowStatus;
+  const providerKey = typeof info.rateLimitType === "string" && info.rateLimitType ? info.rateLimitType : null;
+  const windows: ProviderRateLimitState["windows"] = [];
+  const seen = new Set<string>();
+  const addWindow = (entry: ProviderRateLimitState["windows"][number]) => {
+    const key = entry.providerKey ?? entry.label ?? "";
+    if (key && seen.has(key)) return;
+    if (key) seen.add(key);
+    windows.push(entry);
+  };
+
+  const unified = plain(info.unifiedWindows);
+  if (unified) {
+    for (const [key, rawWin] of Object.entries(unified)) {
+      const win = plain(rawWin);
+      const label = claudeRateLimitLabel(key);
+      if (!win || !label) continue;
+      const isRep = key === providerKey;
+      const winStatus =
+        isRep && windowStatus === "blocked"
+          ? "blocked"
+          : typeof win.status === "string" && win.status
+            ? claudeRateLimitStatus(win.status)
+            : isRep
+              ? windowStatus
+              : "allowed";
+      const usedPercent = rateLimitPercent(win.utilization ?? (isRep ? info.utilization : undefined));
+      const resetsAtMs =
+        rateLimitEpochMs(win.resetsAt ?? win.resets_at) ??
+        (isRep ? rateLimitEpochMs(info.resetsAt) : null);
+      addWindow({
+        providerKey: key,
+        label,
+        status: winStatus,
+        resetsAtMs,
+        ...(usedPercent !== undefined ? { usedPercent } : {}),
+      });
+    }
+  }
+
+  const scopes = plain(info.usageScopes ?? info.usage_scopes);
+  if (scopes) {
+    const entries: Array<[string | undefined, Data]> = [];
+    const claimed = plain(scopes.claimed);
+    if (claimed) entries.push([undefined, claimed]);
+    const others = plain(scopes.others);
+    if (others) {
+      for (const [key, value] of Object.entries(others)) {
+        const entry = plain(value);
+        if (entry) entries.push([key, entry]);
+      }
+    }
+    for (const [key, entry] of entries) {
+      const model = scopeModelName(entry, key);
+      const usedPercent = rateLimitPercent(entry.utilization);
+      if (!model || usedPercent === undefined) continue;
+      addWindow({
+        providerKey: `seven_day_${model}`,
+        label: `Weekly · ${model.charAt(0).toUpperCase()}${model.slice(1)}`,
+        status: typeof entry.status === "string" && entry.status ? claudeRateLimitStatus(entry.status) : "allowed",
+        resetsAtMs: rateLimitEpochMs(entry.resetsAt ?? entry.resets_at),
+        usedPercent,
+        model,
+      });
+    }
+  }
+
+  if (windows.length === 0 || (providerKey !== null && !seen.has(providerKey))) {
+    const usedPercent = rateLimitPercent(info.utilization);
+    addWindow({
+      providerKey,
+      label: claudeRateLimitLabel(providerKey),
+      status: windowStatus,
+      resetsAtMs: rateLimitEpochMs(info.resetsAt),
+      ...(usedPercent !== undefined ? { usedPercent } : {}),
+    });
+  }
+
+  return {
+    providerId: "claude-code",
+    status,
+    kind:
+      providerKey === "overage"
+        ? "credits"
+        : providerKey === null
+          ? "unknown"
+          : "subscription-window",
+    windows,
+    reachedReason: windowStatus === "blocked" ? (providerKey ?? "rate_limit_rejected") : null,
+    overageStatus,
+    overageReason: typeof info.overageDisabledReason === "string" && info.overageDisabledReason ? info.overageDisabledReason : null,
+    ...(typeof info.isUsingOverage === "boolean" ? { isUsingOverage: info.isUsingOverage } : {}),
+  };
+}
+
+/** A Core `rate_limits` record from Claude Code turned into a `provider/rateLimits/updated` thread event. */
+export function cloudClaudeRateLimitsEvent(data: Data, base: CloudEventBase): { event: Data; rateLimits: ProviderRateLimitState } | null {
+  const rateLimits = normalizeClaudeRateLimitInfo(data.rate_limit_info);
+  if (!rateLimits) return null;
+  return {
+    event: { ...base, type: "provider/rateLimits/updated", rateLimits },
+    rateLimits,
+  };
 }

@@ -132,7 +132,7 @@ import {
   clearThreadProvisionSchedule,
   getThreadProvisionContext,
 } from "./thread-startup-store.js";
-import { MISSING_SESSION_ERROR } from "./thread-transcript.js";
+import { lostSession } from "./thread-transcript.js";
 import { cancelAbandonedProviderCreations } from "./thread-environment-providers.js";
 import {
   emitPluginMessageQueued,
@@ -1210,9 +1210,7 @@ export function settleTurnSubmitCommandResult(
       deps: args.deps,
       report: args.report,
     });
-    // Codex can't resume a session it never saved (#335). When the thread can't continue by itself, the error stays,
-    // with its "Start fresh with the history" action.
-    if (MISSING_SESSION_ERROR.test(args.report.errorMessage)) {
+    if (lostSession(args.command.resumeContext.providerId, args.report.errorMessage)) {
       const { requestId, resumeContext, threadId } = args.command;
       result.postCommitActions.push({
         run: async (deps) => {

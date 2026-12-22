@@ -724,7 +724,7 @@ export class CloudLifecycle {
     if (!listed.success) throw new ApiError(503, "cloudroom_switch", "Couldn't check this thread's loops. Try again in a moment.");
     const own = listed.data.automations.filter((automation) => automation.enabled && automation.session_id === saved.sessionId);
     const resume = own.filter((automation) => automation.id && /^Resume (after (\w+ )?plan limit|when .+ is back) · /.test(automation.name));
-    if (own.length > resume.length) throw new ApiError(409, "cloudroom_switch", "This thread has a Cloud loop. Pause or delete it, then switch.");
+    if (own.length > resume.length) throw new ApiError(409, "cloudroom_switch", "This thread has a Cloud loop or wake event. Pause or cancel it, then switch.");
     return resume.map((automation) => automation.id);
   }
 }

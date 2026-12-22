@@ -1,13 +1,17 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { Arrow } from "@radix-ui/react-popover";
+import { atom, useAtom } from "jotai";
 import type { HostedSite, ThreadPublish } from "@cloudroom/sdk";
 import type { ThreadResponse } from "@cloudroom/server-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import { WHITE_BUTTON_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import { useCornerState } from "@cloudroom/shared-ui/lib/corner";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
-import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import { ToggleGroup, ToggleGroupItem } from "@cloudroom/shared-ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
 import { appToast } from "@/components/ui/app-toast";
@@ -16,11 +20,13 @@ import { threadPublishKey, useCloudroomAccount, useCloudroomSignIn, useThreadPub
 import { useThread } from "@/hooks/queries/thread-queries";
 import { useBrowserDimmingOverlay } from "@/hooks/useBrowserDimmingModal";
 import { askToPublish, HOSTING_PRICE, hostedSitesQuery, refreshSites } from "@/hooks/useThreadSite";
+import { getLocalStorage } from "@/lib/browser-storage";
 import { useClipboardCopy } from "@/lib/clipboard";
 import { recordFeatureUse } from "@/lib/feature-usage";
 import { isCloudPreviewUrl } from "@/lib/loopback-hostname";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
 import { inNativeApp } from "@/lib/native-app";
+import { sendCorner, useCard, useCardBudget } from "@/lib/popups";
 import { formatRelativeTime } from "@/lib/relative-time";
 import { sdk } from "@/lib/sdk";
 import { openUpgrade, splitUpgradeLink, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
@@ -44,6 +50,10 @@ export const WHITE = cn(RING, WHITE_BUTTON_CLASS);
 const BUSY = "border-transparent bg-foreground/15 text-foreground disabled:opacity-100";
 export const LINE = "border-foreground/22";
 
+const NOTE = "rounded-lg border border-menu-border bg-menu-surface text-popover-foreground shadow-menu";
+/** Shown before the click that puts a new page online. */
+const FIRST_NOTE = <>Only you can open it.<br />{HOSTING_PRICE}.</>;
+
 const Dot = ({ on }: { on: boolean }) => <span className={cn("size-2 shrink-0 rounded-full", on ? "bg-foreground dark:bg-white" : "border border-foreground/55")} aria-hidden />;
 const Spin = () => <Icon name="Spinner" className="size-3.5 animate-spin" aria-hidden />;
 
@@ -57,35 +67,45 @@ function WhoToggle({ value, disabled, onChange }: { value: Who; disabled: boolea
   );
 }
 
+/** The chat's state as this page's own. A chat remembers one site, so one from another page isn't this page's, and an HTML
+ *  file has its own address (`name`). Null: the chat has its project's site online, so its HTML files keep a plain link. */
+function stateOf(chat: ThreadPublish, url: string, name?: string): ThreadPublish | null {
+  const from = chat.site?.folder?.startsWith("file:") ? chat.site.folder : null, file = url.startsWith("file:") ? url : null;
+  if (file && chat.site && !from) return null;
+  const site = from === file ? chat.site : null;
+  return { ...chat, site, behind: site !== null && chat.behind, form: name && !chat.step && !chat.error ? { slug: name } : chat.form };
+}
+
 /** The button each chat's site was last changed from, so only its card opens when a publish fails. */
 const startedFrom = new Map<string, "pill" | "browser">();
 
 /**
  * Puts a localhost page online at `<name>.cloudroom.page` (docs/scopes/hosting-offering.md#publish-button): the built-in
  * browser's Publish button or, with `link`, a pill around that link in a reply. `link()` is the reply's own link, and
- * `link(to)` a short one. `pages`: every localhost page of that reply, whose first one we can host gets the pill.
+ * `link(to)` a short one. `pages`: every page the newest replies link to, whose first one we can host gets the pill, and
+ * `links` this reply's own. One can be an HTML file the agent made, as a `file:` address (#a-page-the-agent-made there).
  * `visible`: the page is on screen, so the card may cover it.
  */
-export function PublishSite({ threadId, url, pages = [], visible = true, link }: { threadId: string; url: string; pages?: string[]; visible?: boolean; link?: (to?: string) => ReactNode }) {
+export function PublishSite({ threadId, url, pages = [], links = [], visible = true, link }: { threadId: string; url: string; pages?: string[]; links?: string[]; visible?: boolean; link?: (to?: string) => ReactNode }) {
   const thread = useThread(threadId).data;
   const account = useCloudroomAccount().data;
   // A sandbox's preview link belongs to its Cloud thread, and any other localhost page to a Local one. The native app may show no price.
-  const off = !thread || thread.archivedAt !== null || !account || (account.selfHosted && !account.account) || (link && inNativeApp()) || (thread.executionTarget === "cloud") !== isCloudPreviewUrl(url);
+  const off = !thread || thread.archivedAt !== null || !account || (account.selfHosted && !account.account) || (link && inNativeApp()) || (!url.startsWith("file:") && (thread.executionTarget === "cloud") !== isCloudPreviewUrl(url));
   // Every reply can build or change the site, so its pages are looked at again after each one.
   const found = useQuery({ queryKey: ["cloudroom-publishable", threadId, pages, thread?.latestAttentionAt], enabled: !off && pages.length > 0 && thread.runtime.displayStatus === "idle", staleTime: Infinity, placeholderData: (last) => last, queryFn: () => sdk.cloudroom.publishable(threadId, pages) }).data;
   // Only the page that can go online gets a button. While that isn't known, a page that is alone does: its site may be online.
-  if (off || (link && (found ? found.url !== url : found === false || pages.length > 1))) return link?.();
-  return <PublishButton key={thread.id} thread={thread} url={url} needsBuild={found ? found.needsBuild : undefined} visible={visible} link={link} signedIn={account.account !== null} free={account.plan === "free"} />;
+  if (off || (link && (found ? found.url !== url : found === false || links.length > 1))) return link?.();
+  return <PublishButton key={thread.id} thread={thread} url={url} needsBuild={found ? found.needsBuild : undefined} name={found ? found.slug : undefined} visible={visible} link={link} signedIn={account.account !== null} free={account.plan === "free"} />;
 }
 
-function PublishButton({ thread, url, needsBuild, visible, link, signedIn, free }: { thread: ThreadResponse; url: string; needsBuild?: boolean; visible: boolean; link?: (to?: string) => ReactNode; signedIn: boolean; free: boolean }) {
-  const client = useQueryClient(), from = link ? "pill" : "browser";
+function PublishButton({ thread, url, needsBuild, name, visible, link, signedIn, free }: { thread: ThreadResponse; url: string; needsBuild?: boolean; name?: string; visible: boolean; link?: (to?: string) => ReactNode; signedIn: boolean; free: boolean }) {
+  const client = useQueryClient(), from = link ? "pill" : "browser", file = url.startsWith("file:");
   const [open, setOpen] = useState(false);
   const shown = open && visible;
   useBrowserDimmingOverlay(shown);
 
   const queryKey = threadPublishKey(thread.id);
-  const { data: state, refetch } = useThreadPublish(thread.id);
+  const { data: chat, refetch } = useThreadPublish(thread.id), state = chat && stateOf(chat, url, name);
   const slug = state?.site?.slug;
   // The end of a reply can leave the site behind its code, so it is read again.
   const readAt = useRef(thread.latestAttentionAt);
@@ -114,8 +134,10 @@ function PublishButton({ thread, url, needsBuild, visible, link, signedIn, free 
   });
   const step = state?.step ?? null, failed = state?.error ?? null;
   const main = useRef<HTMLButtonElement>(null);
-  const oneClick = useOneClick({ thread, needsBuild, signedIn, state, publish: change.mutate, openCard: () => setOpen(true) });
-  const [again, setAgain] = useState(false);
+  const oneClick = useOneClick({ thread, file, needsBuild, signedIn, state, publish: change.mutate, openCard: () => setOpen(true) });
+  const [again, setAgain] = useState(false), [chatWindow, setChatWindow] = useState<Element>();
+  const publishing = step !== null || oneClick.busy || (change.isPending && change.variables.action === "publish");
+  const bubble = useFirstPageBubble(`${thread.id} ${url}`, file && oneClick.offered && !publishing && !shown && !again && signedIn && Date.now() - thread.latestAttentionAt < DAY);
   const wasBusy = useRef(false);
   // A publish that fails after its card was closed opens it again.
   useEffect(() => {
@@ -127,8 +149,7 @@ function PublishButton({ thread, url, needsBuild, visible, link, signedIn, free 
   }, [step, failed, client, again, from, thread.id]);
   if (!state || again) return link?.();
   const { site } = state;
-  const publishing = step !== null || oneClick.busy || (change.isPending && change.variables.action === "publish");
-  if (link && !shown && !site && !publishing && !oneClick.offered) return link();
+  if (link && (bubble.waiting || (!shown && !site && !publishing && !oneClick.offered))) return link();
   const update = () => { if (site) change.mutate({ action: "publish", slug: site.slug }); };
   const online = site !== null && site.status !== "paused" && site.status !== "killed";
   const due = site !== null && state.behind && signedIn && thread.runtime.displayStatus === "idle";
@@ -136,6 +157,30 @@ function PublishButton({ thread, url, needsBuild, visible, link, signedIn, free 
   const card = { thread, free, publishing, step, change, state, main, close: () => setOpen(false) };
   // The pill's button opens the card once the site is up to date. Before that it puts it online right away.
   const acts = !shown && !publishing && (!site || due), live = online && !due && !publishing;
+  // A reply that repeats its link gets one pill, on the first.
+  const once = (pill: HTMLElement | null) => {
+    if (pill && pill !== (pill.closest("[data-message-column]")?.querySelector("[data-publish-pill]") ?? pill)) setAgain(true);
+    else if (pill) setChatWindow(pill.closest("[data-thread-window]") ?? undefined);
+  };
+  if (link && bubble.open) {
+    return (
+      <Popover open>
+        <PopoverAnchor asChild><span data-publish-pill="" ref={once} className="dark:[&_a]:text-white">{link()}</span></PopoverAnchor>
+        <PopoverContent side="top" align="start" alignOffset={-14} sideOffset={0} arrowPadding={14} collisionBoundary={chatWindow} collisionPadding={8} hideWhenDetached dismissOnOutsideInteraction={false} aria-label="Put this page online" onOpenAutoFocus={(event) => event.preventDefault()} onCloseAutoFocus={(event) => event.preventDefault()} onEscapeKeyDown={() => bubble.close("closed")} className="flex h-9 w-auto max-w-(--radix-popover-content-available-width) items-center gap-2 rounded-xl border-menu-border bg-menu-surface py-0 pr-1.5 pl-3 text-[13px] whitespace-nowrap shadow-menu">
+          <Arrow asChild><span className="size-2.5 -translate-y-1/2 rotate-45 border-r border-b border-menu-border bg-menu-surface" aria-hidden /></Arrow>
+          <Icon name="Lock" className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+          <span className="min-w-0 truncate text-muted-foreground">Preview it privately at <span className="font-medium text-foreground">{state.form.slug}.cloudroom.page</span></span>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button type="button" onClick={() => { bubble.close("opened"); oneClick.start(); }} className={cn("ml-1.5 flex h-[26px] shrink-0 cursor-pointer select-none items-center rounded-lg px-2.5 text-xs font-medium outline-none focus-visible:ring-2", WHITE)}>Publish</button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" className={NOTE}>{FIRST_NOTE}</TooltipContent>
+          </Tooltip>
+          <button type="button" aria-label="Dismiss" onClick={() => bubble.close("closed")} className={cn("-ml-1 flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground outline-none hover:bg-state-hover hover:text-foreground focus-visible:ring-2", RING)}><Icon name="X" className="size-3.5" aria-hidden /></button>
+        </PopoverContent>
+      </Popover>
+    );
+  }
   return (
     <>
       {!link && site && (due || publishing) ? (
@@ -145,9 +190,8 @@ function PublishButton({ thread, url, needsBuild, visible, link, signedIn, free 
       ) : null}
       <Popover open={shown} onOpenChange={(next) => { setOpen(next); if (!next) change.reset(); }}>
         {link ? (
-          // A reply that repeats its link gets one pill, on the first.
-          <span data-publish-pill="" ref={(pill) => { if (pill && pill !== (pill.closest("[data-message-column]")?.querySelector("[data-publish-pill]") ?? pill)) setAgain(true); }} className="relative -top-px -my-1 inline-flex h-7 max-w-full items-center rounded-full bg-foreground/8 p-[3px] align-middle text-[13px] leading-5 text-foreground">
-            <span className="flex min-w-0 items-center gap-1.5 px-2.5 [&_a]:truncate [&_a]:no-underline"><Icon name={!live ? "Laptop" : site?.visibility === "public" ? "Globe" : "Lock"} className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />{link(live ? site?.url : url)}</span>
+          <span data-publish-pill="" ref={once} className="relative -top-px -my-1 inline-flex h-7 max-w-full items-center rounded-full bg-foreground/8 p-[3px] align-middle text-[13px] leading-5 text-foreground">
+            <span className="flex min-w-0 items-center gap-1.5 px-2.5 [&_a]:truncate [&_a]:no-underline [&_a>svg]:hidden"><Icon name={!live ? (file ? "FileCode" : "Laptop") : site?.visibility === "public" ? "Globe" : "Lock"} className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />{link(live ? site?.url : file ? undefined : url)}</span>
             <Tooltip>
               <TooltipTrigger asChild>
                 <PopoverTrigger asChild>
@@ -157,7 +201,7 @@ function PublishButton({ thread, url, needsBuild, visible, link, signedIn, free 
                 </PopoverTrigger>
               </TooltipTrigger>
               {/* The price shows before the click that starts it. */}
-              {acts ? <TooltipContent side="bottom" className="rounded-lg border border-menu-border bg-menu-surface text-popover-foreground shadow-menu">{site ? "Puts the newest version online." : <>Only you can open it.<br />{HOSTING_PRICE}.</>}</TooltipContent> : null}
+              {acts ? <TooltipContent side="bottom" className={NOTE}>{site ? "Puts the newest version online." : FIRST_NOTE}</TooltipContent> : null}
             </Tooltip>
           </span>
         ) : (
@@ -177,6 +221,30 @@ function PublishButton({ thread, url, needsBuild, visible, link, signedIn, free 
   );
 }
 
+const DAY = 86_400_000, BUBBLE_SHOWN_KEY = "cloudroom.pageBubble.shown";
+/** The page whose bubble shows. Null: none was asked for since the app started. "done": it was answered, or may not show. */
+const bubbleAtom = atom<{ id: string; asking: boolean } | "done" | null>(null);
+
+/** The first page an account's agent makes gets a bubble that points at its link, once; every later one gets the pill
+ *  (David, 2026-12-21). It takes its turn with the cards above the chat input and at the top right, where it could cover one.
+ *  `waiting`: it may still show, so the link stays plain for a moment. */
+function useFirstPageBubble(id: string, wants: boolean) {
+  const [bubble, setBubble] = useAtom(bubbleAtom), { left } = useCardBudget();
+  const small = useIsCompactViewport(), touch = usePointerCoarse(), corner = useCornerState().shown !== null;
+  const may = wants && !small && !touch && !corner && (bubble === null ? getLocalStorage()?.getItem(BUBBLE_SHOWN_KEY) !== "1" && left : bubble !== "done" && bubble.id === id);
+  const first = useCard("page", may);
+  useEffect(() => {
+    if (!first || bubble !== null) return;
+    setBubble({ id, asking: true });
+    void sendCorner("page", "1", "shown").then((ok) => {
+      if (ok) getLocalStorage()?.setItem(BUBBLE_SHOWN_KEY, "1");
+      setBubble(ok ? { id, asking: false } : "done");
+    });
+  }, [first, bubble, id, setBubble]);
+  const asked = bubble !== null && bubble !== "done" && !bubble.asking;
+  return { open: first && asked, waiting: may === null || (first && !asked), close: (answer: "opened" | "closed") => { setBubble("done"); void sendCorner("page", "1", answer); } };
+}
+
 /** A message to the agent, which waits its turn while it works. */
 const message = (id: string, text: string) => ({ id, input: [{ type: "text" as const, text, mentions: [] }], mode: "queue-if-active" as const, requestId: crypto.randomUUID() });
 /** Chats whose pill was counted since the app started. */
@@ -184,7 +252,7 @@ const counted = new Set<string>();
 
 /** The pill's Publish or Update, in one click. A new site goes to a new address and only its user can open it. When that
  *  isn't clear, or a touch screen can't show the price first, it opens the card. `needsBuild`: known once the page can go online. */
-function useOneClick({ thread, needsBuild, signedIn, state, publish, openCard }: { thread: ThreadResponse; needsBuild?: boolean; signedIn: boolean; state?: ThreadPublish; publish: (input: Change) => void; openCard: () => void }) {
+function useOneClick({ thread, file, needsBuild, signedIn, state, publish, openCard }: { thread: ThreadResponse; file: boolean; needsBuild?: boolean; signedIn: boolean; state?: ThreadPublish | null; publish: (input: Change) => void; openCard: () => void }) {
   const client = useQueryClient(), send = useSendThreadMessage(), touch = usePointerCoarse();
   const { id, latestAttentionAt } = thread, idle = thread.runtime.displayStatus === "idle", cloud = thread.executionTarget === "cloud";
   const used = cloud ? "cloud_sandbox" : "local", site = state?.site;
@@ -192,15 +260,15 @@ function useOneClick({ thread, needsBuild, signedIn, state, publish, openCard }:
   useEffect(() => {
     if (!offered || counted.has(id)) return;
     counted.add(id);
-    recordFeatureUse("site_pill", used);
-  }, [offered, id, used]);
+    recordFeatureUse(file ? "page_pill" : "site_pill", used);
+  }, [offered, file, id, used]);
   // The agent is on it until its turn ends, which moves `latestAttentionAt`, or the user stops it.
   const [asked, setAsked] = useState(false);
   useEffect(() => idle ? undefined : () => setAsked(false), [idle, latestAttentionAt]);
   const start = useMutation({
     meta: { errorMessage: "The message could not be sent." },
     mutationFn: async () => {
-      recordFeatureUse("site_pill_click", used);
+      recordFeatureUse(file ? "page_pill_click" : "site_pill_click", used);
       const slug = site?.slug ?? state!.form.slug;
       if (!site) {
         const mine = signedIn && !touch ? await client.fetchQuery({ ...hostedSitesQuery, staleTime: 0 }).catch(() => null) : null;

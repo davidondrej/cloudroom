@@ -44,6 +44,7 @@ const rpcMethods = [
   "templates_usage",
   "account_plan",
   "paused_loops",
+  "wake_events",
   "scans_agent_sessions",
   "scans_card",
   "plan_loops",
@@ -227,10 +228,7 @@ describe("automations server plugin harness", () => {
     const host = await bootAutomationsPlugin();
     const { harness } = host;
 
-    const created = await createAgentAutomation(harness, {
-      name: "RPC agent",
-      targetThreadId: THREAD_ID,
-    });
+    const created = await createAgentAutomation(harness, { name: "RPC agent" });
     const listed = automationListResponseSchema.parse(
       await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
     );

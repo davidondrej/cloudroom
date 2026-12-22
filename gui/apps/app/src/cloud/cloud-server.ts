@@ -4,9 +4,13 @@ import {
   DIRECTOR_PLUGIN_ID,
   PERSONAL_PROJECT_ID,
   PROMPT_HISTORY_ENTRY_LIMIT,
+  type AvailableModel,
   type PromptInput,
+  type ProviderInfo,
 } from "@cloudroom/domain";
+import type { SystemExecutionOptionsResponse } from "@cloudroom/server-contract";
 import { appToast } from "@/components/ui/app-toast";
+import { cloudCanRunHarness } from "@/hooks/queries/cloudroom-queries";
 import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
 import { appQueryClient } from "@/lib/app-query-client";
 import { getAppSurface } from "@/lib/app-surface";
@@ -15,8 +19,6 @@ import { formatRelativeTime } from "@/lib/relative-time";
 import { wsManager } from "@/lib/ws";
 import {
   cloudApi,
-  cloudModelOptions,
-  type CloudModels,
   type CloudUncensoredCatalog,
   CloudError,
   SignedOutError,
@@ -35,6 +37,7 @@ import {
 } from "./cloud-image-retry";
 import { CloudInteractions } from "./cloud-interactions";
 import { macOnline, markMacOff, SAVED_API, startupMac } from "./cloud-mode";
+import { cloudProviders, withCloud } from "./cloud-picker";
 import { CloudPlugins } from "./cloud-plugins";
 import {
   CloudPromptSuggestions,
@@ -78,6 +81,9 @@ type Sidebar = Json & { projects: Project[]; personalProject: Project };
 const PROVIDER_USAGE = "/api/v1/plugins/provider-usage/rpc/getUsage";
 const THREAD = /^\/api\/v1\/threads\/(thr_[a-z0-9]+)(\/.*)?$/;
 const UI_PREFERENCE = /^\/api\/v1\/preferences\/ui\/([^/]+)$/;
+/** The composer's login checks, and the harness each is for. */
+const CLOUD_LOGIN = /^\/api\/v1\/cloudroom\/account\/(claude|codex|cursor)$/;
+const LOGIN_HARNESS: Record<string, string> = { claude: "claude-code", codex: "codex", cursor: "acp-cursor" };
 const PLUGIN_ASSET = /^\/api\/v1\/plugins\/[^/]+\/assets\//;
 const PLUGIN_RPC = /^\/api\/v1\/plugins\/([^/]+)\/rpc\/([^/]+)$/;
 const PROJECT_ATTACHMENT =
@@ -113,35 +119,6 @@ const UNCENSORED_DENIED_TTL_MS = 10 * 60_000;
 const DEFAULT_UNCENSORED_MODEL = "deepseek-v4-1-flash-1214-uncensored";
 const REQUEST_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 const NEEDS_MAC = `This needs your ${COMPUTER} for now. Open Cloudroom on your ${COMPUTER} and try again.`;
-
-const cloudProvider = (id: string, displayName: string) => ({
-  id, pluginId: id, displayName, logoUrl: null,
-  maintenance: { health: false, usage: false, installation: false },
-  capabilities: {
-    supportsThreadArchive: true, supportsThreadRename: true, supportsServiceTier: false,
-    supportsNativeUserQuestion: false, supportsFork: false, supportsSessionRewind: false,
-    permissionModes: ["full"], modelCatalogScope: "host",
-  },
-  composerActions: [], completedTurnDisplay: "collapse", available: true,
-});
-const FALLBACK_CLOUD_PROVIDERS = [
-  cloudProvider("claude-code", "Claude Code"),
-  cloudProvider("codex", "Codex"),
-  cloudProvider("acp-antigravity", "Antigravity"),
-  cloudProvider("uncensored", "Uncensored"),
-];
-
-function cloudProviders(saved: unknown[] | null, catalog: CloudModels) {
-  let list = saved ?? FALLBACK_CLOUD_PROVIDERS;
-  if (catalog.uncensored?.models?.length && !list.some(p => object(p).id === "uncensored")) {
-    const next = [...list];
-    next.splice(Math.min(3, next.length), 0, cloudProvider("uncensored", "Uncensored"));
-    list = next;
-  }
-  return catalog.pi?.length && !list.some(p => object(p).id === "pi")
-    ? [...list, cloudProvider("pi", "Pi")]
-    : list;
-}
 
 const UNCENSORED_LEVEL_ORDER = ["none", "low", "medium", "high", "xhigh", "max"] as const;
 const FALLBACK_UNCENSORED_MODELS: Json[] = [
@@ -200,34 +177,6 @@ function uncensoredModelOptions(catalog: CloudUncensoredCatalog | undefined): Js
     models[0]!.isDefault = true;
   }
   return models;
-}
-
-// Last resort for a phone without a saved Mac catalog or a running sandbox.
-const FALLBACK_CLOUD_MODELS: Record<string, Json[]> = {
-  "claude-code": [
-    ["claude-opus-5-5[1m]", "Opus 5.5 (1M)", "Opus 5.5 with 1M context"],
-    ["claude-opus-5[1m]", "Opus 5 (1M)", "Opus 5 with 1M context"],
-    ["claude-sonnet-5", "Sonnet 5", "Sonnet 5 for everyday coding"],
-  ].map(([model, displayName, description], index) => ({
-    ...offlineModel(model!, index, true), displayName, description,
-  })),
-  codex: [
-    ["gpt-6.1-sol", "GPT-6.1 Sol"],
-    ["gpt-6.2-astra", "GPT-6.2 Astra"],
-    ["gpt-6.1-terra", "GPT-6.1 Terra"],
-  ].map(([model, displayName], index) => ({
-    ...offlineModel(model!, index, false), displayName, description: displayName,
-  })),
-};
-
-function offlineModel(model: string, index: number, claude: boolean) {
-  const levels = ["low", "medium", "high", "xhigh"];
-  if (claude) levels.push("max");
-  return {
-    id: model, model, isDefault: index === 0,
-    defaultReasoningEffort: index === 2 ? "medium" : "high",
-    supportedReasoningEfforts: levels.map(reasoningEffort => ({ reasoningEffort, description: `${reasoningEffort} reasoning effort` })),
-  };
 }
 
 const json = (value: unknown, status = 200) =>
@@ -1012,6 +961,15 @@ class CloudServer {
         return json(await this.cloudroomConnection());
       if (path === "/api/v1/cloudroom/account")
         return json(await this.account());
+      const login = CLOUD_LOGIN.exec(path)?.[1];
+      if (login) {
+        const { connected } = await cloudApi.models();
+        if (!connected) return needsMac();
+        return json({
+          state: connected.includes(LOGIN_HARNESS[login]!) ? "connected" : "missing",
+          email: null, plan: null, message: null, login_id: null, verification_url: null, user_code: null,
+        });
+      }
       if (path === "/api/v1/hosts") return json(await this.hosts(url));
       if (path === "/api/v1/system/version")
         return json(await this.systemVersion());
@@ -1020,13 +978,12 @@ class CloudServer {
       if (path === "/api/v1/system/execution-options")
         return json(await this.systemExecutionOptions(url));
       if (path === "/api/v1/system/providers/state") {
-        const catalog = await this.cloudCatalog();
-        const { connected } = catalog;
+        const { connected } = await cloudApi.models();
         if (!connected) return json(await this.saved(url.pathname + url.search) ?? { providers: [] });
         // Keep picker order. The shared composer chooses the first ready agent when no preference is set.
-        const providers = cloudProviders(await this.savedArray("/api/v1/system/providers"), catalog);
-        return json({ providers: providers.map(object)
-          .filter(({ id }) => typeof id === "string" && connected.includes(id))
+        const providers = cloudProviders(await this.savedArray("/api/v1/system/providers"), connected);
+        return json({ providers: providers
+          .filter(({ id }) => connected.includes(id))
           .map(({ id, displayName }) => ({
             providerId: id, displayName, status: "ready", statusMessage: null,
             accountEmail: null, planLabel: null, installedVersion: null, minimumSupportedVersion: null,
@@ -1403,6 +1360,12 @@ class CloudServer {
       });
     }
     if (
+      path === "/api/v1/cloudroom/account/prompt-suggestion/model" &&
+      request.method === "GET"
+    ) {
+      return json({ model: null });
+    }
+    if (
       path === "/api/v1/cloudroom/account/prompt-suggestion/event" &&
       request.method === "POST"
     ) {
@@ -1551,52 +1514,45 @@ class CloudServer {
     };
   }
 
-  private async savedArray(path: string): Promise<unknown[] | null> {
+  private async savedArray(path: string): Promise<ProviderInfo[]> {
     const response = await this.copy(path, SAVED_TIMEOUT_MS);
     const body: unknown = response?.ok
       ? await response.json().catch(() => null)
       : null;
-    return Array.isArray(body) ? body : null;
+    return Array.isArray(body) ? body : [];
   }
 
-  private async systemProviders(url: URL): Promise<unknown[]> {
+  private async systemProviders(url: URL): Promise<ProviderInfo[]> {
     const exact = await this.savedArray(url.pathname + url.search);
-    if (url.searchParams.get("capability") === "usage") return exact ?? [];
+    if (url.searchParams.get("capability") === "usage") return exact;
     const providerId = url.searchParams.get("providerId");
-    const saved = exact ?? (url.search ? await this.savedArray(url.pathname) : null);
-    const list = cloudProviders(saved, await this.cloudCatalog());
-    return providerId
-      ? list.filter((p) => object(p).id === providerId)
-      : list;
+    const saved = exact.length ? exact : await this.savedArray(url.pathname);
+    const list = cloudProviders(saved, (await cloudApi.models()).connected ?? []);
+    return providerId ? list.filter(({ id }) => id === providerId) : list;
   }
 
-  private catalog?: { at: number; value: Promise<CloudModels> };
-
-  private cloudCatalog(): Promise<CloudModels> {
-    if (!this.catalog || Date.now() - this.catalog.at >= 60_000) {
-      this.catalog = { at: Date.now(), value: cloudApi.models().catch(() => ({})) };
+  private async systemExecutionOptions(url: URL): Promise<unknown> {
+    let provider = url.searchParams.get("providerId");
+    // None picked, or one that only the computer runs: the first that Cloud runs, which the composer then shows.
+    if (!provider || !cloudCanRunHarness(provider)) {
+      provider = (await this.systemProviders(new URL("/api/v1/system/providers", url))).find(({ id }) => cloudCanRunHarness(id) && id !== "uncensored")!.id;
+      url.searchParams.set("providerId", provider);
     }
-    return this.catalog.value;
-  }
-
-  private async systemExecutionOptions(url: URL): Promise<Json> {
-    const providerId = url.searchParams.get("providerId");
     const saved = await this.saved(url.pathname + url.search) ??
-      (providerId && url.searchParams.has("projectId")
-        ? await this.saved(`${url.pathname}?providerId=${encodeURIComponent(providerId)}`)
-        : null);
-    const catalog = await this.cloudCatalog();
-    const providers = cloudProviders(Array.isArray(saved?.providers) ? saved.providers :
-      await this.savedArray("/api/v1/system/providers"), catalog);
-    const defaultProvider = object(providers.find(p => { const id = object(p).id; return id !== "uncensored" && id !== "cloudroom-agent"; })).id;
-    const provider = providerId || (typeof defaultProvider === "string" ? defaultProvider : "claude-code");
-    const harness = provider === "acp-antigravity" ? "antigravity" : provider;
-    const options = { permissionCeiling: "full", selectedOnlyModels: [], modelLoadError: null, ...saved, providers };
-    if (harness === "cloudroom-agent") {
-      const known = Array.isArray(saved?.models) ? saved.models : [];
-      return { ...options, models: known.length ? known : [{ id: "cloudroom/cloudroom-agent", model: "cloudroom/cloudroom-agent", displayName: "Cloudroom", description: "A mix of frontier models", isDefault: true, defaultReasoningEffort: "medium", supportedReasoningEfforts: ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort, description: `${reasoningEffort} reasoning effort` })) }], modelLoadError: null };
+      (url.searchParams.has("projectId") ? await this.saved(`${url.pathname}?providerId=${encodeURIComponent(provider)}`) : null);
+    // A model that runs only on the computer can't run in Cloud.
+    const offered = (models: unknown): AvailableModel[] => Array.isArray(models) ? models.filter(({ localOnly }) => !localOnly) : [];
+    const computer: SystemExecutionOptionsResponse = {
+      permissionCeiling: "full", modelLoadError: null, ...saved,
+      models: offered(saved?.models), selectedOnlyModels: offered(saved?.selectedOnlyModels),
+      providers: Array.isArray(saved?.providers) ? saved.providers : await this.savedArray("/api/v1/system/providers"),
+    };
+    const options = await withCloud(computer, provider);
+    options.providers = options.providers.filter(({ id }) => cloudCanRunHarness(id));
+    if (provider === "cloudroom-agent") {
+      return { ...options, models: computer.models.length ? computer.models : [{ id: "cloudroom/cloudroom-agent", model: "cloudroom/cloudroom-agent", displayName: "Cloudroom", description: "A mix of frontier models", isDefault: true, defaultReasoningEffort: "medium", supportedReasoningEfforts: ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort, description: `${reasoningEffort} reasoning effort` })) }], modelLoadError: null };
     }
-    if (harness === "uncensored") {
+    if (provider === "uncensored") {
       const fromGrant = Array.isArray(this.uncensoredGrant?.value.models)
         ? {
             models: this.uncensoredGrant.value.models as CloudUncensoredCatalog["models"],
@@ -1604,20 +1560,14 @@ class CloudServer {
             modelInfo: this.uncensoredGrant.value.modelInfo as CloudUncensoredCatalog["modelInfo"],
           }
         : undefined;
-      const live = uncensoredModelOptions(catalog.uncensored ?? fromGrant);
-      const known = Array.isArray(saved?.models) ? saved.models : [];
+      const live = uncensoredModelOptions((await cloudApi.models()).uncensored ?? fromGrant);
       return {
         ...options,
-        models: live.length ? live : known.length ? known : FALLBACK_UNCENSORED_MODELS,
+        models: live.length ? live : computer.models.length ? computer.models : FALLBACK_UNCENSORED_MODELS,
         modelLoadError: null,
       };
     }
-    if (harness !== "codex" && harness !== "claude-code" && harness !== "antigravity" && harness !== "pi") return { models: [], ...options };
-    const live = catalog[harness] ?? [];
-    const known = Array.isArray(saved?.models) ? saved.models : [];
-    if (!live.length && known.length) return options;
-    const models = live.length ? cloudModelOptions(live, "high", known) : FALLBACK_CLOUD_MODELS[harness] ?? [];
-    return { ...options, models, modelLoadError: null };
+    return options;
   }
 
   private usage: { value: Json | null; next: number } | null = null;

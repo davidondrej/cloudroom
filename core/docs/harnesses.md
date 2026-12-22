@@ -27,6 +27,10 @@ Memory and CPUs (`agent_env` in `src/runtime/linux.rs`): in a container with no 
 
 Pi runs through `--mode rpc`; it is not embedded or forked. Startup networking/telemetry are disabled through Pi's process flags. Existing Pi settings/resources and explicit project-trust decisions still apply. Prepare trusted packages before service startup. The account directory is separate from Cloudroom's protected state directory. Every configured harness home must share the monitored filesystem with the workspace. Neither API/database tokens nor administrative environment variables are inherited by either harness. Pi credentials are available to that agent account; this is not isolation of inference credentials from its own tools.
 
+## DeepSeek Harness
+
+Core discovers `dsh` with a `.dsh` home and runs `dsh --profile acp`. The ACP model ID is a JSON pair such as `["deepseek-official","deepseek-v4-pro"]`. New sessions default to `deepseek-flash`. Resumed sessions keep their saved model. The official route uses `DEEPSEEK_API_KEY`. Only the Cloud Credits profile references a sandbox inference grant. Resume uses the original session UUID and workspace.
+
 ## Claude Code
 
 `src/runtime/claude.rs` integrates the native CLI through stream JSON, without an SDK bridge. Core discovers `CLOUDROOM_ACCOUNT_HOME/.local/bin/claude`, then `/usr/local/bin/claude`, when the account's `.claude` directory exists. Prepare both before restarting core. No Claude-specific service variables are needed. Core resolves the executable path at startup: restart it safely after upgrading the CLI to use the new binary and model catalog. Opus 5.5 requires Claude Code **2.1.280+**. The default model is `sonnet`; session creation can select another native model. Core also accepts exact models Claude's catalog omits, such as `claude-opus-5-5[1m]`, at any effort the catalog lists; Claude reports an unknown model itself. `CLOUDROOM_HARNESS=claude-code` selects Claude as the default harness.

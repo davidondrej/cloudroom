@@ -2205,6 +2205,68 @@ describe("claude error translation", () => {
       }),
     ]);
   });
+
+  it("extracts unifiedWindows and usageScopes percentages and dedupes unchanged frames within a turn", () => {
+    const harness = createClaudeDeltaHarness();
+    const frame = {
+      jsonrpc: "2.0",
+      method: "sdk/message",
+      params: {
+        threadId: "claude-thread-1",
+        message: {
+          type: "rate_limit_event",
+          rate_limit_info: {
+            status: "allowed",
+            rateLimitType: "five_hour",
+            resetsAt: 1793830800,
+            isUsingOverage: false,
+            unifiedWindows: {
+              five_hour: { utilization: 0.14, resetsAt: 1793830800, status: "allowed" },
+              seven_day: { utilization: 0.72, resetsAt: 1794100000, status: "allowed_warning" },
+            },
+            usageScopes: {
+              claimed: { display_name: "Fable", utilization: 0.95, resets_at: 1794100000, status: "allowed_warning" },
+            },
+          },
+        },
+      },
+    };
+
+    const first = harness.translate(frame);
+    expect(first).toEqual([
+      expect.objectContaining({
+        type: "provider/rateLimits/updated",
+        rateLimits: expect.objectContaining({
+          status: "allowed",
+          isUsingOverage: false,
+          windows: [
+            expect.objectContaining({
+              providerKey: "five_hour",
+              usedPercent: 14,
+              resetsAtMs: 1_793_830_800_000,
+            }),
+            expect.objectContaining({
+              providerKey: "seven_day",
+              status: "warning",
+              usedPercent: 72,
+              resetsAtMs: 1_794_100_000_000,
+            }),
+            expect.objectContaining({
+              providerKey: "seven_day_fable",
+              label: "Weekly · Fable",
+              model: "fable",
+              status: "warning",
+              usedPercent: 95,
+              resetsAtMs: 1_794_100_000_000,
+            }),
+          ],
+        }),
+      }),
+    ]);
+
+    // Identical follow-up frame in the same turn is deduped.
+    expect(harness.translate(frame)).toEqual([]);
+  });
 });
 
 describe("claude network failure classification (delta path)", () => {

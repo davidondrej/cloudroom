@@ -7,6 +7,7 @@ import { SidebarMenuItem } from "@/components/ui/sidebar";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
+import { InviteTicket, useInviteOffer } from "@/components/InviteTicket";
 import { UpgradeTip } from "@/components/UpgradeTip";
 import { inNativeApp, openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
 import { useCreditsCohort, useHiddenUntil, usePopup } from "@/lib/popups";
@@ -162,7 +163,9 @@ export function CreditsBar({ plan, limit, extra, extraTotal, className, planClas
  *  20261118-090000): a new user isn't greeted by a meter. Then the chevron shrinks the card to the one-line meter for
  *  72 hours on this Mac, then it opens again. It also opens once credits run low (80% used, no extra credits): a shrink
  *  from before then doesn't count, but one made while low survives a refill. Extra credits (ADR 0328) count like
- *  Settings. Paid plans see the meter once plan + extra credits left drop under 25% of the plan, so a big pack hides it. */
+ *  Settings. Paid plans see the meter once plan + extra credits left drop under 25% of the plan, so a big pack hides it.
+ *  Happy users also get the friend invite ticket right above it (docs/scopes/invites.md). Free's card is its one-line
+ *  meter meanwhile, so both fit a small window. */
 const SHRUNK_KEY = "cloudroom.planCard.shrunkUntil", SHRUNK_LOW_KEY = "cloudroom.planCard.shrunkLowUntil";
 const SHRINK_MS = 72 * 3_600_000;
 
@@ -173,11 +176,12 @@ export function PlanCard() {
   const free = usage?.plan === "free";
   const hidden = !usage || used === null || Math.max(0, limit - used) + Math.max(0, usage.extraCredits ?? 0) > (free ? 0.2 : 0.25) * limit;
   useUpgradePromptViewed(hidden ? null : "plan_card");
+  const offer = useInviteOffer(!hidden), ticket = offer && <InviteTicket {...offer} />;
   if (!usage || used === null || hidden) return null;
-  if (!free) return <PlanMeter plan={usage.plan} used={used} limit={limit} extra={usage.extraCredits ?? 0} extraTotal={usage.extraCreditsTotal ?? 0} />;
+  if (!free) return <>{ticket}<PlanMeter plan={usage.plan} used={used} limit={limit} extra={usage.extraCredits ?? 0} extraTotal={usage.extraCreditsTotal ?? 0} /></>;
   const extra = Math.max(0, usage.extraCredits ?? 0), extraTotal = usage.extraCreditsTotal ?? 0, planLeft = Math.max(0, limit - used);
   const low = extra === 0 && share(used, limit) >= 0.8, shrunk = low ? lowShrink : calmShrink;
-  if (shrunk.hidden) return <PlanMeter plan="free" used={used} limit={limit} extra={extra} extraTotal={extraTotal} onExpand={shrunk.show} />;
+  if (ticket || shrunk.hidden) return <>{ticket}<PlanMeter plan="free" used={used} limit={limit} extra={extra} extraTotal={extraTotal} onExpand={ticket ? undefined : shrunk.show} /></>;
   return (
     <section aria-label="Free plan" className="rounded-lg border border-border bg-surface-raised-solid p-3">
       <p className="flex items-center justify-between text-xs text-muted-foreground">

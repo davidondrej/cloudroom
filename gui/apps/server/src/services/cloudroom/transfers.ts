@@ -39,6 +39,8 @@ export interface TransferHooks {
 
 /** Coordinates Teleport sandboxes/freezes, project copies, cut-copy recovery, and branch setup. */
 export class CloudTransfers {
+  private readonly releasing = new Map<string, Promise<void>>();
+
   constructor(private readonly rt: CloudRuntime, private readonly hooks: TransferHooks) {}
 
   /** The core a thread's teleport picked, saved as its binding. */
@@ -83,13 +85,39 @@ export class CloudTransfers {
       throw error;
     };
     if (!feature(await this.rt.capabilities(client, null, { models: false, signal: AbortSignal.timeout(12_000) }).catch(failTimeout), "cloud_threads")) return null;
+    // A quick retry must not race the previous move's background release.
+    await this.releasing.get(session);
     const id = randomUUID();
+    let renewing: Promise<void> | undefined;
+    const releaseFreeze = async () => {
+      // A late renewal would take the freeze back for another 5 minutes.
+      if (renewing) await renewing;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await client.freeze(session, id, true);
+        } catch (error) {
+          if (error instanceof CloudroomError && (error.status === 409 || !error.retryable)) return;
+          if (attempt === 2) return this.rt.host.warn("Teleport's freeze could not be released", error, { threadId });
+          await new Promise((resolve) => setTimeout(resolve, attempt ? 1_000 : 250));
+        }
+      }
+    };
+    const releaseInBackground = () => {
+      const pending = releaseFreeze().finally(() => {
+        if (this.releasing.get(session) === pending) this.releasing.delete(session);
+      });
+      this.releasing.set(session, pending);
+    };
     await client.freeze(session, id).catch((error: unknown) => {
-      // Core may have applied it before the reply failed: let go now, or every try is `moving` for 5 minutes (#1554).
-      void client.freeze(session, id, true).catch(() => {});
+      // Core may have applied it before the reply failed (#1554). A conflict means we never held it.
+      if (!(error instanceof CloudroomError && error.status === 409)) releaseInBackground();
       return failTimeout(error);
     });
-    const renew = setInterval(() => void client.freeze(session, id).catch((error: unknown) => this.rt.host.warn("Teleport's freeze could not be renewed", error, { threadId })), 120_000);
+    const renew = setInterval(() => {
+      renewing ??= client.freeze(session, id)
+        .catch((error: unknown) => this.rt.host.warn("Teleport's freeze could not be renewed", error, { threadId }))
+        .finally(() => { renewing = undefined; });
+    }, 120_000);
     renew.unref();
     const check = async () => {
       await client.freeze(session, id).catch(failTimeout);
@@ -105,7 +133,7 @@ export class CloudTransfers {
       check,
       end: (release) => {
         clearInterval(renew);
-        if (release) void client.freeze(session, id, true).catch(() => {});
+        if (release) releaseInBackground();
       },
     };
   }

@@ -19,9 +19,9 @@ use serde_json::{Value, json};
 use std::{io, sync::Arc};
 
 const USAGE: &str = "room-cli loop create --name NAME --prompt TEXT|--prompt-file PATH (--cron 'MIN HOUR DAY MONTH WEEKDAY' [--timezone ZONE] | --at ISO_TIME | --in 30m | --webhook) [--new-thread|--same-thread] [--script TEXT|--script-file PATH] [--if-changed [BRANCH]] [--backoff [--max-interval 24h]] [--single-pin] [--provider P] [--model M] [--pin-model] [--reasoning LEVEL] [--agent P,M[,LEVEL]]... [--priority 1-4] [--secrets KEY,.env|none|all] [--allow-mac|--no-allow-mac] [--parent THREAD|none]
-room-cli wake WHEN \"PROMPT\"   A timer or reminder: wakes this thread once, in 5m/2h/1d or at an ISO time, within about a minute
+room-cli wake WHEN \"PROMPT\"   A timer or reminder: wakes this thread once, in 5m/2h/1d or at an ISO time, within about a minute; `wake list` and `wake cancel ID` manage them
 room-cli wait ci [--pr NUM|URL] [--sha SHA] [--repo OWNER/REPO] [--timeout 2h] [--no-ci-timeout 15m] [\"PROMPT\"]   Wait for GitHub CI while this sandbox sleeps; wakes this thread once CI settles, fails, times out, or never starts
-room-cli loop list [--active] [--project ID]   --active leaves out paused and finished loops, like done wakes; --project keeps one project's loops
+room-cli loop list [--active] [--project ID]   --active leaves out paused and finished loops; --project keeps one project's loops
 room-cli loop update ID [--name NAME] [--priority 1-4] [--prompt TEXT] [--cron EXPR [--timezone ZONE] | --at ISO_TIME | --in 30m] [--script TEXT|--script-file PATH] [--if-changed [BRANCH]|--no-if-changed] [--backoff [--max-interval 24h]|--no-backoff] [--single-pin|--no-single-pin] [--provider P] [--model M] [--pin-model|--no-pin-model] [--reasoning LEVEL] [--agent P,M[,LEVEL]]... [--secrets KEY,.env|none|all] [--allow-mac|--no-allow-mac] [--parent THREAD|none]
 room-cli loop pause|resume|run|delete|hook ID
 room-cli loop report --outcome done|acted|needs-you|failed --confidence high|medium|low --reason TEXT [--action TEXT]... [--next 15m|24h]
@@ -35,6 +35,9 @@ pub struct Body {
     action: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<String>,
+    // `wake cancel` deletes only a wake event, never a loop; the website checks it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -588,7 +591,7 @@ fn delay(value: &str) -> Option<String> {
     (total > 0).then(|| format!("{} {unit}", total / seconds))
 }
 
-const WAKE_USAGE: &str = "room-cli wake WHEN \"PROMPT\"   Wake this thread once with a prompt: a timer or a reminder. WHEN is a delay like 5m, 2h, 1d, 9h45m, or an ISO time. Cloudroom checks once a minute, so it fires within about a minute of then. A wake is a one-time loop: `room-cli loop list` shows it, with the thread_id it wakes, and `room-cli loop delete ID` cancels it.";
+const WAKE_USAGE: &str = "room-cli wake WHEN \"PROMPT\"   Wake this thread once with a prompt: a timer or a reminder. WHEN is a delay like 5m, 2h, 1d, 9h45m, or an ISO time. Cloudroom checks once a minute, so it fires within about a minute of then. `room-cli wake list` shows the wake events still waiting, each with the thread_id it wakes, and `room-cli wake cancel ID` cancels one.";
 const WAIT_USAGE: &str = "room-cli wait ci [--pr NUM|URL] [--sha SHA] [--repo OWNER/REPO] [--timeout 2h] [--no-ci-timeout 15m] [\"PROMPT\"]   Watch GitHub CI from Cloudroom while this sandbox sleeps. Auto-detects repo and HEAD commit from Git when omitted, then wakes this thread once CI passes, fails, times out, moves, or never starts.";
 
 fn git_stdout(args: &[&str]) -> Option<String> {
@@ -674,7 +677,8 @@ fn wait_ci_body(args: &[String]) -> Result<Value, String> {
     Ok(body)
 }
 
-/// `wake 5m TEXT` as the one-time `create` it stands for, so setting a timer is one short line.
+/// `wake 5m TEXT` as the one-time `create` it stands for, so setting a timer is one short line. `wake list` and
+/// `wake cancel ID` stand for `list --active` and `delete ID`; `cli` then keeps only wake events.
 fn wake(args: &[String]) -> Option<Vec<String>> {
     let [when, prompt @ ..] = args else {
         return None;
@@ -685,6 +689,12 @@ fn wake(args: &[String]) -> Option<Vec<String>> {
         .map(String::as_str)
         .filter(|w| *w != "--json")
         .collect();
+    match (when.as_str(), &prompt[..]) {
+        ("list", []) => return Some(["list", "--active"].map(str::to_owned).to_vec()),
+        ("cancel", [id]) => return Some(["delete", id].map(str::to_owned).to_vec()),
+        ("list" | "cancel", _) => return None,
+        _ => {}
+    }
     let prompt = prompt.join(" ");
     if when.starts_with('-') || prompt.trim().is_empty() {
         return None;
@@ -782,7 +792,12 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                 body["actions"] = json!(actions);
             }
         }
-        ["pause" | "resume" | "run" | "delete" | "hook", id] => body["id"] = json!(id),
+        ["pause" | "resume" | "run" | "delete" | "hook", id] => {
+            body["id"] = json!(id);
+            if wake_call {
+                body["kind"] = json!("wake");
+            }
+        }
         ["runs", ..] => match runs(&words) {
             Ok(runs) => body = runs,
             Err(message) => {
@@ -998,7 +1013,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
     if let ["list", rest @ ..] = words.as_slice()
         && let Some((active, project)) = list_filter(rest)
     {
-        keep_listed(&mut answer, active, project);
+        keep_listed(&mut answer, wake_call, active, project);
     }
     println!("{answer}");
     Ok(0)
@@ -1024,13 +1039,14 @@ fn list_filter<'a>(rest: &[&'a str]) -> Option<(bool, Option<&'a str>)> {
     Some((active, project))
 }
 
-/// `list --active` (#3644): only the loops that are on, as the desktop's `loop list --active` keeps them, so finished
-/// wakes drop out. A one-time loop stays on until its run ends. `--project ID` keeps only that project's loops: the
-/// website lists every loop this thread may change, each with its `project_id` (#4234).
-fn keep_listed(answer: &mut Value, active: bool, project: Option<&str>) {
+/// `wake list` keeps only wake events and `loop list` only loops, by the `kind` the website gives each. `--active`
+/// (#3644): only the ones that are on. A one-time one stays on until its run ends. `--project ID` keeps only that
+/// project's: the website lists all that this thread may change, each with its `project_id` (#4234).
+fn keep_listed(answer: &mut Value, wakes: bool, active: bool, project: Option<&str>) {
     if let Some(loops) = answer.get_mut("automations").and_then(Value::as_array_mut) {
         loops.retain(|loop_| {
-            (!active || loop_["enabled"] == true)
+            (loop_["kind"] == "wake") == wakes
+                && (!active || loop_["enabled"] == true)
                 && project.is_none_or(|p| loop_["project_id"].as_str() == Some(p))
         });
     }
@@ -1155,7 +1171,7 @@ mod tests {
         let mut answer = serde_json::json!({"automations": [
             {"id": "done", "enabled": false}, {"id": "live", "enabled": true}, {"id": "odd"}
         ]});
-        super::keep_listed(&mut answer, true, None);
+        super::keep_listed(&mut answer, false, true, None);
         assert_eq!(
             answer,
             serde_json::json!({"automations": [{"id": "live", "enabled": true}]})
@@ -1183,7 +1199,7 @@ mod tests {
         let mut answer = serde_json::json!({"automations": [
             {"id": "a", "project_id": "p1"}, {"id": "b", "project_id": "p2"}, {"id": "c", "project_id": null}
         ]});
-        keep_listed(&mut answer, false, Some("p1"));
+        keep_listed(&mut answer, false, false, Some("p1"));
         assert_eq!(
             answer,
             serde_json::json!({"automations": [{"id": "a", "project_id": "p1"}]})
@@ -1240,6 +1256,35 @@ mod tests {
         assert!(runs(&["runs", id, "--limit", "0"]).is_err());
         assert!(runs(&["runs", id, "--limit"]).is_err());
         assert!(runs(&["runs", "--limit", "5"]).is_err());
+    }
+
+    #[test]
+    fn wake_events_and_loops_have_their_own_lists() {
+        use super::{keep_listed, wake};
+        let own = |words: &[&str]| wake(&words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>());
+        assert_eq!(own(&["list", "--json"]).unwrap(), ["list", "--active"]);
+        assert_eq!(own(&["cancel", "w1"]).unwrap(), ["delete", "w1"]);
+        // It tells the website that it means a wake event, so a loop's ID deletes nothing.
+        let cancel = serde_json::json!({"action": "delete", "id": "w1", "kind": "wake"});
+        let body: super::Body = serde_json::from_value(cancel.clone()).unwrap();
+        assert_eq!(serde_json::to_value(body).unwrap(), cancel);
+        for bad in [&["cancel"][..], &["list", "all"], &["cancel", "w1", "w2"]] {
+            assert_eq!(own(bad), None, "{bad:?}");
+        }
+        // An older website names no kind: all of its rows stay in `loop list`.
+        for (wakes, ids) in [(true, vec!["w1"]), (false, vec!["l1", "old"])] {
+            let mut answer = serde_json::json!({"automations": [
+                {"id": "w1", "kind": "wake"}, {"id": "l1", "kind": "loop"}, {"id": "old"}
+            ]});
+            keep_listed(&mut answer, wakes, false, None);
+            let left = answer["automations"].as_array().unwrap();
+            assert_eq!(
+                left.iter()
+                    .map(|l| l["id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ids
+            );
+        }
     }
 
     #[test]

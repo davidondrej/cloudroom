@@ -1,0 +1,207 @@
+import { lookupMimeType } from "@cloudroom/config/mime-types";
+import {
+  publicApiRoutes,
+  typedRoutes,
+  type PublicApiSchema,
+} from "@cloudroom/server-contract";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { ApiError } from "../../errors.js";
+import {
+  createDaemonFileContentResponse,
+  serveDaemonFileContent,
+  type DaemonFileReadResult,
+} from "../../services/hosts/daemon-file-response.js";
+import { requirePublicThreadEnvironment } from "../../services/lib/entity-lookup.js";
+import type { AppDeps } from "../../types.js";
+
+const HTML_PREVIEW_BYTE_LIMIT = 5 * 1024 * 1024;
+const PREVIEW_LEASE_TTL_MS = 10 * 60 * 1000;
+const HTML_SANDBOX_CSP = "sandbox allow-scripts";
+const HTML_CONTENT_TYPE = "text/html; charset=utf-8";
+
+interface ActivePreviewLease {
+  expiresAtMs: number;
+  hostId: string;
+  rootPath: string;
+}
+
+function usesWindowsFlavor(candidate: string): boolean {
+  return path.win32.isAbsolute(candidate) && !path.posix.isAbsolute(candidate);
+}
+
+function isAbsoluteAnyPlatform(candidate: string): boolean {
+  return path.posix.isAbsolute(candidate) || path.win32.isAbsolute(candidate);
+}
+
+function isHtmlMediaType(mime: string | null | undefined): boolean {
+  return mime?.split(";")[0]?.trim().toLowerCase() === "text/html";
+}
+
+function assertPreviewableHtml(result: DaemonFileReadResult): void {
+  if (!isHtmlMediaType(result.mimeType) || result.contentEncoding !== "utf8") {
+    throw new ApiError(
+      415,
+      "unsupported_media_type",
+      "HTML preview only supports text/html files",
+      false,
+    );
+  }
+  if (result.sizeBytes > HTML_PREVIEW_BYTE_LIMIT) {
+    throw new ApiError(
+      413,
+      "file_too_large",
+      "HTML preview exceeds the 5 MB limit",
+      false,
+    );
+  }
+}
+
+function applyHtmlPreviewSecurityHeaders(headers = new Headers()): Headers {
+  headers.set("cache-control", "no-store");
+  headers.set("content-security-policy", HTML_SANDBOX_CSP);
+  headers.set("content-type", HTML_CONTENT_TYPE);
+  headers.set("x-content-type-options", "nosniff");
+  return headers;
+}
+
+class FilePreviewLeaseStore {
+  private readonly records = new Map<string, ActivePreviewLease>();
+
+  create(args: { hostId: string; rootPath: string; ttlMs?: number }) {
+    const now = Date.now();
+    for (const [leaseId, record] of this.records) {
+      if (record.expiresAtMs <= now) {
+        this.records.delete(leaseId);
+      }
+    }
+    const id = randomUUID();
+    const expiresAtMs = now + (args.ttlMs ?? PREVIEW_LEASE_TTL_MS);
+    const normalizedRoot = usesWindowsFlavor(args.rootPath)
+      ? path.win32.normalize(args.rootPath)
+      : path.posix.normalize(args.rootPath);
+    this.records.set(id, {
+      expiresAtMs,
+      hostId: args.hostId,
+      rootPath: normalizedRoot,
+    });
+    return {
+      baseUrl: `/api/v1/file-previews/${encodeURIComponent(id)}`,
+      expiresAtMs,
+    };
+  }
+
+  requireValid(leaseId: string): ActivePreviewLease {
+    const record = this.records.get(leaseId);
+    if (!record || record.expiresAtMs <= Date.now()) {
+      this.records.delete(leaseId);
+      throw new ApiError(404, "not_found", "File preview expired", false);
+    }
+    return record;
+  }
+}
+
+export function registerFilePreviewRoutes(
+  router: ReturnType<typeof typedRoutes<PublicApiSchema>>,
+  deps: AppDeps,
+  resolveHostId: (requested: string | undefined) => string,
+): void {
+  const leases = new FilePreviewLeaseStore();
+
+  router.get(publicApiRoutes.threads.rawFile, async (context, query) => {
+    const rawPath = query.path;
+    if (rawPath.includes("\0") || !path.isAbsolute(rawPath)) {
+      throw new ApiError(400, "invalid_path", "Invalid file path", false);
+    }
+    const resolvedPath = path.resolve(rawPath);
+    if (!isHtmlMediaType(lookupMimeType(resolvedPath) || null)) {
+      throw new ApiError(
+        415,
+        "unsupported_media_type",
+        "HTML preview only supports text/html files",
+        false,
+      );
+    }
+    const { environment } = requirePublicThreadEnvironment(
+      deps.db,
+      context.req.param("id"),
+    );
+    return serveDaemonFileContent(
+      deps,
+      { hostId: environment.hostId, path: resolvedPath },
+      (result) => {
+        assertPreviewableHtml(result);
+        return createDaemonFileContentResponse(result, {
+          headers: applyHtmlPreviewSecurityHeaders(),
+        });
+      },
+    );
+  });
+
+  router.post(publicApiRoutes.files.createPreview, (context, payload) => {
+    const hostId = resolveHostId(payload.hostId);
+    if (!isAbsoluteAnyPlatform(payload.rootPath)) {
+      throw new ApiError(
+        400,
+        "invalid_path",
+        "rootPath must be absolute",
+        false,
+      );
+    }
+    return context.json(
+      leases.create({
+        hostId,
+        rootPath: payload.rootPath,
+        ttlMs: payload.ttlMs,
+      }),
+    );
+  });
+
+  router.get(publicApiRoutes.filePreviews.content, async (context) => {
+    const lease = leases.requireValid(context.req.param("id"));
+    const relative = context.req.param("filePath").replace(/\\/g, "/");
+    const segments = relative.split("/");
+    if (
+      relative.startsWith("/") ||
+      segments.some((seg) => seg === "" || seg === "." || seg === "..")
+    ) {
+      throw new ApiError(400, "invalid_path", "Invalid preview path", false);
+    }
+
+    const joined = usesWindowsFlavor(lease.rootPath)
+      ? path.win32.join(lease.rootPath, ...segments)
+      : path.posix.join(lease.rootPath, ...segments);
+    const htmlRequested = isHtmlMediaType(lookupMimeType(relative) || null);
+    const ifNoneMatch = context.req.header("if-none-match");
+
+    return serveDaemonFileContent(
+      deps,
+      {
+        hostId: lease.hostId,
+        path: joined,
+        rootPath: lease.rootPath,
+        ...(!htmlRequested ? { ifNoneMatch } : {}),
+      },
+      (result) => {
+        const headers = new Headers({ "x-content-type-options": "nosniff" });
+        const htmlContent = isHtmlMediaType(result.mimeType);
+        if (htmlContent) {
+          assertPreviewableHtml(result);
+          applyHtmlPreviewSecurityHeaders(headers);
+        }
+        return createDaemonFileContentResponse(result, {
+          headers,
+          ifNoneMatch: htmlContent ? undefined : ifNoneMatch,
+        });
+      },
+      htmlRequested
+        ? undefined
+        : {
+            directLocal: {
+              ifRange: context.req.header("if-range"),
+              range: context.req.header("range"),
+            },
+          },
+    );
+  });
+}

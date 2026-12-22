@@ -65,7 +65,7 @@ export function uploadedAttachmentName(path: string): string {
   return path.replace(/-\d{13}-[0-9a-z]{1,6}(?=(\.[^./\\]*)?$)/u, "");
 }
 
-function projectAttachmentDir(dataDir: string, projectId: string): string {
+export function projectAttachmentDir(dataDir: string, projectId: string): string {
   if (typeof projectId !== "string" || !/^[\w-]+$/u.test(projectId)) {
     throw new ApiError(400, "invalid_request", "Invalid attachment project ID");
   }
@@ -93,7 +93,7 @@ async function checkAttachmentPath(dataDir: string, path: string): Promise<strin
   return path;
 }
 
-async function resolveAttachmentPath(
+export async function resolveAttachmentPath(
   dataDir: string,
   projectId: string,
   relativePath: string,

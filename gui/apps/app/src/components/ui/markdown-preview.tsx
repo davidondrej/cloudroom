@@ -122,6 +122,7 @@ import {
 import { normalizeLocalFileMarkdownLinks } from "./markdown-local-file-link-normalize.js";
 import {
   buildLocalFileAnchorHref,
+  linkedPage,
   parseLocalFileHref,
   resolveRelativeLocalFileHref,
   type MarkdownAbsoluteLocalFileLinkRouting,
@@ -523,16 +524,16 @@ const PublishSite = lazy(() =>
 
 function MarkdownAnchor({ children, ...props }: TagProps<"a">) {
   const reply = useContext(PublishPagesContext);
-  const [url] = reply ? localPages(props.href) : [];
+  const url = reply && (localPages(props.href)[0] ?? linkedPage(props.href));
   /** `to`: for the Publish pill, where an address gets as short as it can. */
   const link = (to?: string) => (
     <PlainAnchor {...props} href={to ?? props.href}>
-      {to && /^(?:https?:\/\/)?[^\s/]+:\d+\/?$/.test(flattenLinkLabel(children).text)
+      {to && /^(?:https?:\/\/)?[^\s/]+:\d+\/?$|\.html?$/i.test(flattenLinkLabel(children).text)
         ? new URL(to).host.replace(/^p(\d+)-\w+\.localhost:\d+$/, "localhost:$1")
         : children}
     </PlainAnchor>
   );
-  if (!reply || !url || !reply.pages.includes(url)) return link();
+  if (!reply || !url || !reply.links.includes(url)) return link();
   return (
     <Suspense fallback={link()}>
       <PublishSite {...reply} url={url} link={link} />

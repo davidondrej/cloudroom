@@ -71,7 +71,7 @@ function LoopFallbackSettings() {
           <p className="mt-0.5 text-xs text-muted-foreground">
             {saved?.fallback === false
               ? "Loops wait until their agent's limit resets."
-              : "The first connected, free agent below takes over until the limit resets."}
+              : "The first connected, free agent below takes over on limits, refusals, or retired models. Cloudroom runs last on Cloud Credits only when subscriptions are unavailable."}
           </p>
           {error === null ? null : (
             <p className="mt-1 text-xs text-destructive" role="alert">
@@ -151,9 +151,9 @@ function LoopFallbackSettings() {
             Switch provider on soft refusal
           </h3>
           <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-            Off by default. When a loop&apos;s agent refuses in text (checked
-            with Jev), automatically rerun on Uncensored (DeepSeek 1214) or
-            Gemini.
+            On by default for new eligible accounts. When a loop&apos;s agent
+            refuses in text (checked with Jev), automatically rerun on
+            Uncensored (DeepSeek 1214) or Gemini.
           </p>
         </div>
         <div

@@ -6,6 +6,8 @@ import {
   environmentSchema,
   hostSchema,
   jsonValueSchema,
+  neverStopBridgeSchema,
+  neverStopSwitchInputSchema,
   pluginIdSchema,
   pluginMetadataSchema,
   pendingInteractionResolutionSchema,
@@ -576,6 +578,8 @@ export const threadResponseSchema = threadWithRuntimeSchema.extend({
   // Set only on a new Cloud thread's create (spawn) response: where it runs, a Cloudroom sandbox of its own or a VM such
   // as the user's own Core server, which every Cloud thread shares and which has no virtual desktop (#3106).
   cloudDestination: z.enum(["sandbox", "vm"]).optional(),
+  // Set only on GET /threads/:id while the thread is bridged by Never Stop onto Cloudroom Agent.
+  neverStopBridge: neverStopBridgeSchema.nullable().optional(),
 });
 export type ThreadResponse = z.infer<typeof threadResponseSchema>;
 
@@ -729,6 +733,8 @@ export const updateThreadRequestSchema = z
     visibility: threadVisibilitySchema,
     /** After a harness switch, the new agent continues the conversation right away. */
     resend: z.boolean(),
+    /** Never Stop bridge metadata when opting in from the limit card or swapping models in the bridge popover. */
+    neverStop: neverStopSwitchInputSchema,
   })
   .partial()
   .refine(
@@ -767,6 +773,15 @@ export const reorderPinnedThreadRequestSchema = z.object({
 export type ReorderPinnedThreadRequest = z.infer<
   typeof reorderPinnedThreadRequestSchema
 >;
+
+export const pinThreadRequestSchema = z
+  .object({
+    detachFromParentId: z.string().min(1).optional(),
+    position: reorderPinnedThreadRequestSchema.optional(),
+  })
+  .default({});
+export type PinThreadRequest = z.infer<typeof pinThreadRequestSchema>;
+export type PinThreadResponse = ThreadResponse & { pinSortKey: string | null };
 
 export const moveThreadRequestSchema = z.object({
   projectId: z.string().min(1),

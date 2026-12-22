@@ -104,6 +104,7 @@ function recordTurnFailedAnnouncements(): string[] {
   setPluginThreadEventEmitter({
     emitThreadEvents: () => {},
     emitTerminalInput: () => {},
+    emitProviderRateLimits: () => {},
     emitThreadCreated: () => {},
     emitThreadActive: () => {},
     emitThreadIdle: () => {},

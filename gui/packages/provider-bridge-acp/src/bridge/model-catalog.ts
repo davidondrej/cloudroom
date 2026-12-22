@@ -55,6 +55,7 @@ const EFFORT_RANK: ReadonlyMap<ReasoningLevel, number> = new Map(
 
 const NATIVE_VALUE_TO_LEVEL: ReadonlyMap<string, ReasoningLevel> = new Map([
   ["none", "none"],
+  ["off", "none"],
   ["minimal", "low"],
   ["low", "low"],
   ["medium", "medium"],
@@ -67,7 +68,7 @@ const NATIVE_VALUE_TO_LEVEL: ReadonlyMap<string, ReasoningLevel> = new Map([
 
 const LEVEL_TO_NATIVE_VALUES: ReadonlyMap<ReasoningLevel, readonly string[]> =
   new Map([
-    ["none", ["none"]],
+    ["none", ["none", "off"]],
     ["low", ["low", "minimal"]],
     ["medium", ["medium"]],
     ["high", ["high"]],

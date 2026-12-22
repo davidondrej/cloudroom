@@ -363,6 +363,12 @@ function computeTimelineRowRenderSignature(row: ThreadTimelineViewRow): string {
           row.operationKind === "parent-change"
             ? row.parentChange.nextParentThreadTitle
             : null,
+          row.operationKind !== "parent-change"
+            ? row.neverStopReturn?.toProvider
+            : null,
+          row.operationKind !== "parent-change"
+            ? row.neverStopReturn?.toModel
+            : null,
           row.title,
           row.detail,
         ]);
@@ -381,6 +387,10 @@ function computeTimelineRowRenderSignature(row: ThreadTimelineViewRow): string {
         row.planLimitSwitch?.to,
         row.planLimitSwitch?.resend,
         row.planLimitSwitch?.at,
+        row.planLimitSwitch?.auto,
+        row.planLimitSwitch?.model,
+        row.planLimitSwitch?.resetsAtMs,
+        row.planLimitSwitch?.limitLabel,
         row.planLimitAccountSwitch?.provider,
         row.planLimitAccountSwitch?.from,
         row.planLimitAccountSwitch?.to,

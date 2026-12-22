@@ -45,7 +45,6 @@ export {
   beginUnpinAndMoveThreadTransaction,
   beginUnpinThreadTransaction,
   rollbackReorderPinnedThreadTransaction,
-  type PinThreadPosition,
   type PinnedThreadOrderTransaction,
 } from "./thread-pin-cache-owner";
 

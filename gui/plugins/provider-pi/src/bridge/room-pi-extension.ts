@@ -77,6 +77,35 @@ export function registerLocalProviders(
   }
 }
 
+/** Registers Cloudroom Inference in Pi when Cloudroom passes ROOM_PI_CLOUDROOM_PROVIDER. */
+export function registerCloudroomProvider(
+  pi: { registerProvider?: (name: string, config: Record<string, unknown>) => void },
+  rawCloudroomProvider: string | undefined,
+): void {
+  if (!rawCloudroomProvider || typeof pi.registerProvider !== "function") return;
+  try {
+    const provider = JSON.parse(rawCloudroomProvider);
+    if (
+      provider &&
+      typeof provider === "object" &&
+      typeof provider.id === "string" &&
+      typeof provider.baseUrl === "string" &&
+      typeof provider.apiKey === "string" &&
+      Array.isArray(provider.models) &&
+      provider.models.length > 0
+    ) {
+      pi.registerProvider(provider.id, {
+        baseUrl: provider.baseUrl,
+        apiKey: provider.apiKey,
+        api: typeof provider.api === "string" ? provider.api : "anthropic-messages",
+        models: provider.models,
+      });
+    }
+  } catch {
+    // Malformed Cloudroom provider env: ignore rather than failing Pi startup.
+  }
+}
+
 /** Local GGUF/Ollama Jinja templates disagree on valid reasoning_effort strings (e.g. rejecting "medium").
  *  Omitting reasoning_effort lets each local model use its template's own default without HTTP 400s. */
 export function isLocalPiModel(model: unknown): boolean {
@@ -636,6 +665,7 @@ export const ROOM_PI_EXTENSION_SOURCE = String.raw`
 const inspectCloudroomCommand = (${checkCommand.toString()});
 const fitUncensoredRequest = (${fitUncensoredRequest.toString()});
 const registerLocalProviders = (${registerLocalProviders.toString()});
+const registerCloudroomProvider = (${registerCloudroomProvider.toString()});
 const isLocalPiModel = (${isLocalPiModel.toString()});
 const stripLocalReasoningEffort = (${stripLocalReasoningEffort.toString()});
 const MAX_LOCAL_LENGTH_CONTINUES = ${MAX_LOCAL_LENGTH_CONTINUES};
@@ -812,6 +842,7 @@ function buildParameters(inputSchema) {
 
 export default function bbExtension(pi) {
   registerLocalProviders(pi, process.env.ROOM_PI_LOCAL_PROVIDERS);
+  registerCloudroomProvider(pi, process.env.ROOM_PI_CLOUDROOM_PROVIDER);
   const toolsFile = process.env.PI_BB_TOOLS_FILE;
   const config = toolsFile ? JSON.parse(readFileSync(toolsFile, "utf8")) : { tools: [], commandGuardEnabled: true };
   const tools = config.tools;

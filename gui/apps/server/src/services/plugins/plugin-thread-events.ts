@@ -1,6 +1,7 @@
 import type { ApplyThreadLifecycleEventOutcome } from "@cloudroom/db";
 import type {
   PendingInteraction,
+  ProviderRateLimitState,
   Thread,
   ThreadQueuedMessage,
 } from "@cloudroom/domain";
@@ -18,6 +19,7 @@ const debouncedThreadEventTimers = new Map<
 
 let activeEmitter: PluginThreadEventEmitter | undefined;
 let idleCallback: ((threadId: string) => void) | undefined;
+let turnFailedCallback: ((threadId: string) => void) | undefined;
 
 /** Cloud threads whose running or last turn was sent from another computer (#237). */
 export const cloudTurnsElsewhere = new Set<string>();
@@ -36,6 +38,12 @@ export function setThreadIdleListener(
   next: ((threadId: string) => void) | undefined,
 ): void {
   idleCallback = next;
+}
+
+export function setTurnFailedListener(
+  next: ((threadId: string) => void) | undefined,
+): void {
+  turnFailedCallback = next;
 }
 
 export function emitPluginThreadCreated(thread: Thread): void {
@@ -81,6 +89,11 @@ export function emitPluginMessageCancelled(entry: ThreadQueuedMessage): void {
 }
 
 export function emitPluginTurnFailed(threadId: string): void {
+  try {
+    turnFailedCallback?.(threadId);
+  } catch {
+    // Keep turn.failed delivery isolated from synchronous callback failures.
+  }
   activeEmitter?.emitTurnFailed(threadId);
 }
 
@@ -127,4 +140,12 @@ export function emitPluginThreadEvents(threadId: string): void {
 
 export function emitPluginTerminalInput(terminal: TerminalSession): void {
   activeEmitter?.emitTerminalInput(terminal);
+}
+
+export function emitPluginProviderRateLimits(
+  threadId: string,
+  rateLimits: ProviderRateLimitState,
+  observedAtMs: number,
+): void {
+  activeEmitter?.emitProviderRateLimits(threadId, rateLimits, observedAtMs);
 }

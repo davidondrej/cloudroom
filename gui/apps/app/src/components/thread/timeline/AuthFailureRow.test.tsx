@@ -22,6 +22,10 @@ vi.mock("@/hooks/queries/system-queries", () => ({
   useSystemProviders: () => ({ data: [] }),
   useSystemConfig: () => ({ data: { primaryHostId: "this" }, isPending: false }),
 }));
+vi.mock("./ErrorRecoveryRow", () => ({
+  useFallbackSwitch: () => ({ busy: false, switchingChecklist: null }),
+  FallbackAgentActions: () => null,
+}));
 vi.mock("@/hooks/queries/cloudroom-queries", () => ({
   useCloudroomThread: () => ({ data: undefined }),
   useRetryCloudStart: () => ({ mutate: vi.fn(), isPending: false, error: null }),

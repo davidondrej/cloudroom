@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { definePluginApp, experimental_Icon as Icon, type PluginPendingInteractionProps } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
+import { MAC_STUDIO } from "./mac-studio.js";
 import { APPROVAL_RENDERER_ID, SANDBOX_RESIZE_RENDERER_ID, approvalPayloadSchema, sandboxResizeApprovalPayloadSchema } from "./contract.js";
 
 // Rough cost, two significant digits: 698 → "~700", 20,522 → "~21,000".
@@ -42,6 +43,11 @@ function ChipArt() {
   );
 }
 
+// A Mac Studio, for a cloud Mac. It stays right of the text and shrinks in narrow cards.
+function MacArt() {
+  return <div style={{ position: "absolute", inset: "0 0 0 52%", background: `url(${MAC_STUDIO}) right center / contain no-repeat` }} aria-hidden />;
+}
+
 // Phones get two buttons instead of the card, which filled half their screen (David, 2026-11-13). Same breakpoint as
 // the app's own phone layout (Tailwind's md).
 const PHONE = "(max-width: 767px)";
@@ -64,6 +70,7 @@ function usePhone() {
 function ApprovalCard({ interaction, submit, cancel }: PluginPendingInteractionProps) {
   const parsed = useMemo(() => approvalPayloadSchema.safeParse(interaction.payload), [interaction.payload]);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const phone = usePhone();
   if (!parsed.success)
     return (
@@ -72,13 +79,16 @@ function ApprovalCard({ interaction, submit, cancel }: PluginPendingInteractionP
       </Button>
     );
   const p = parsed.data;
+  const mac = p.gpu === "Mac";
   const name = p.name ?? p.gpu;
   const gpu = (p.count ?? 1) > 1 ? `${p.count}× ${name}` : name;
   const decide = async (approve: boolean) => {
     setBusy(true);
+    setError(null);
     try {
-      await submit({ approve });
-    } catch {
+      await submit({ approve, ...(approve && p.volume ? { volume: p.volume } : {}) });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not send your answer. Try again.");
     } finally {
       setBusy(false);
     }
@@ -86,12 +96,12 @@ function ApprovalCard({ interaction, submit, cancel }: PluginPendingInteractionP
   const escape = (event: { key: string }) => {
     if (event.key === "Escape") void decide(false);
   };
-  if (phone)
+  if (phone && !p.volume && !error)
     return (
       // inline-size containment: the app's slot is a fieldset, which would otherwise widen to fit the whole label.
       <div onKeyDown={escape} style={{ margin: "0 8px", display: "flex", gap: 8, contain: "inline-size" }}>
         <Button type="button" disabled={busy} onClick={() => void decide(true)} style={{ minWidth: 0, flexShrink: 1 }}>
-          <Icon name="Cpu" aria-hidden style={{ width: 16, height: 16, flexShrink: 0 }} />
+          <Icon name={mac ? "AppleLogo" : "Cpu"} aria-hidden style={{ width: 16, height: 16, flexShrink: 0 }} />
           {/* On narrow phones the GPU name shortens first; the cost always shows. */}
           <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Approve {gpu}</span>
           <span style={{ flexShrink: 0, marginLeft: -4 }}>· {compact(p.max_credits)} credits</span>
@@ -106,13 +116,19 @@ function ApprovalCard({ interaction, submit, cancel }: PluginPendingInteractionP
       onKeyDown={escape}
       style={{ position: "relative", overflow: "hidden", borderRadius: 16, border: "1px solid rgba(255,255,255,0.12)", background: "#0b0b0b", minHeight: 168 }}
     >
-      <ChipArt />
+      {/* On a phone, this card shows only for an error or storage, and its text takes the full width. */}
+      {mac && !phone && <MacArt />}
+      {!mac && <ChipArt />}
       <div style={{ position: "absolute", inset: 0, background: "linear-gradient(90deg, #0b0b0b 0%, #0b0b0b 38%, transparent 62%)" }} />
-      <div style={{ position: "relative", padding: "22px 24px", maxWidth: "min(380px, 55%)", display: "flex", flexDirection: "column", gap: 6 }}>
+      <div style={{ position: "relative", padding: "22px 24px", maxWidth: phone ? "100%" : "min(380px, 55%)", display: "flex", flexDirection: "column", gap: 6 }}>
         <p style={{ fontSize: 24, fontWeight: 700, letterSpacing: -0.3, color: "#fafafa" }}>{gpu}</p>
         <p style={{ fontSize: 15, color: "rgba(250,250,250,0.6)" }}>{p.purpose}</p>
         <p style={{ fontSize: 17, fontWeight: 600, color: LIME, whiteSpace: "nowrap" }}>{roughly(p.max_credits)} credits</p>
+        {p.volume && <p style={{ fontSize: 14, color: "#fafafa" }}>
+          + {p.volume.credits_per_gb_month} credits per GB per month for “{p.volume.name}”. Storage keeps billing after the GPU stops until you delete the files.
+        </p>}
         {p.note ? <p style={{ fontSize: 13, lineHeight: 1.5, color: "rgba(250,250,250,0.6)" }}>{p.note}</p> : null}
+        {error && <p role="alert" style={{ color: "#fca5a5" }}>{error}</p>}
         <div style={{ display: "flex", gap: 6, marginTop: 14 }}>
           <Button type="button" disabled={busy} onClick={() => void decide(true)}>
             Approve

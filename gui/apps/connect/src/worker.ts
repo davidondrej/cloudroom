@@ -9,6 +9,7 @@ import {
   LEGACY_TUNNEL_SESSION_HEADER,
   LEGACY_TUNNEL_TARGET_HEADER,
   MACHINE_CREDENTIAL_HEADER,
+  PHONE_COUNTRY_HEADER,
   PHONE_SESSION_HEADER,
   PHONE_USER_HEADER,
   RELAY_SIGNAL_HEADER,
@@ -634,7 +635,7 @@ async function vouch(env: Env, userId: string, token: string, method: string, pa
 }
 
 async function cloud(request: Request, path: string, url: URL, env: Env, token: string, userId: string): Promise<Response> {
-  const headers = new Headers({ [PHONE_SESSION_HEADER]: token });
+  const headers = new Headers({ [PHONE_SESSION_HEADER]: token, [PHONE_COUNTRY_HEADER]: String(request.cf?.country ?? "") });
   const vouched = await vouch(env, userId, token, request.method, `/api/connect/cloud/${path}`);
   if (vouched) headers.set(PHONE_USER_HEADER, vouched);
   for (const name of ["accept", "content-type"]) {

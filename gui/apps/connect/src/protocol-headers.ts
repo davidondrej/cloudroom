@@ -16,5 +16,7 @@ export const TUNNEL_VPS_HEADER = "x-cloudroom-tunnel-vps";
 export const RELAY_SIGNAL_HEADER = "x-cloudroom-relay";
 /** The relay's signed word to the website on whose phone a `/__cloud/*` request is (`vouch` in worker.ts). */
 export const PHONE_USER_HEADER = "x-cloudroom-phone-user";
+/** The phone's country, for the website's geo block: it only sees the relay's own servers. */
+export const PHONE_COUNTRY_HEADER = "x-cloudroom-phone-country";
 /** Returned on 401 when the presented session was explicitly signed out, so Mac-to-Mac viewers stop auto-renewing. */
 export const SESSION_REVOKED_HEADER = "x-cloudroom-session-revoked";

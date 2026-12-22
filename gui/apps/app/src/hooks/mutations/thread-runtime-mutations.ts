@@ -2,6 +2,7 @@ import { useSetAtom } from "jotai";
 import type { AppCreateThreadRequest } from "@cloudroom/client-core";
 import { recoverRemoteCloudSend } from "@/cloud/remote-cloud-send";
 import { liftActiveProjectAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
+import { noteSentPromptAttachments } from "@/lib/autosave-uploads";
 import { retryTransient } from "@/lib/retry-transient";
 import { RoomHttpError, sdk } from "@/lib/sdk";
 import { wsManager } from "@/lib/ws";
@@ -97,6 +98,9 @@ export function useCreateThread() {
         });
       }
       applyCreateThreadResult({ queryClient, request, thread });
+      if (request.input && !request.originKind) {
+        noteSentPromptAttachments(queryClient, thread.projectId, request.input);
+      }
     },
   });
 }
@@ -161,6 +165,13 @@ export function useSendThreadMessage() {
         result,
         transaction,
       });
+      if (!request.senderThreadId) {
+        noteSentPromptAttachments(
+          queryClient,
+          resolveThreadSidebarProject(queryClient, request.id),
+          request.input,
+        );
+      }
     },
   });
 }

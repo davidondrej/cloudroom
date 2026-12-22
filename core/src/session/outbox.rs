@@ -317,7 +317,7 @@ fn open_wal_segment(
         let seq = u64::from_le_bytes(hdr[4..12].try_into().unwrap());
         let len = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
         let crc = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
-        if seq != first + entries.len() as u64 || (len as usize) > MAX_WAL_RECORD {
+        if first.checked_add(entries.len() as u64) != Some(seq) || (len as usize) > MAX_WAL_RECORD {
             return Err(io::Error::other("corrupt journal wal frame metadata"));
         }
         let payload_offset = offset + WAL_HEADER as u64;
@@ -565,7 +565,10 @@ impl Journal {
             let Some(mut seg) = open_wal_segment(path, *first, is_tail, min_keep)? else {
                 continue;
             };
-            let seg_last = seg.first + seg.entries.len() as u64 - 1;
+            let seg_last = seg
+                .first
+                .checked_add(seg.entries.len() as u64 - 1)
+                .ok_or_else(|| io::Error::other("corrupt journal wal frame metadata"))?;
             if seg_last <= compacted {
                 continue;
             }

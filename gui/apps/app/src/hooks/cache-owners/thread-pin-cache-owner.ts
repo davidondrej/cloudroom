@@ -2,6 +2,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { applyNeighborReorder } from "@cloudroom/client-core";
 import type { ThreadListEntry, ThreadWithRuntime } from "@cloudroom/domain";
 import type {
+  PinThreadRequest,
   ReorderPinnedThreadRequest,
   SidebarBootstrapResponse,
 } from "@cloudroom/server-contract";
@@ -34,11 +35,6 @@ import {
   type PinSortKeyDelta,
 } from "./thread-optimistic-rollback";
 
-export interface PinThreadPosition {
-  nextThreadId: string | null;
-  previousThreadId: string | null;
-}
-
 export interface PinnedThreadOrderTransaction {
   listPinDeltas: readonly ListPinOrderDelta[];
   sidebarPinDeltas: readonly PinSortKeyDelta[];
@@ -46,7 +42,7 @@ export interface PinnedThreadOrderTransaction {
 
 function estimateOptimisticPinSortKey(
   queryClient: QueryClient,
-  position: PinThreadPosition | undefined,
+  position: PinThreadRequest["position"],
 ): string | null {
   if (!position) {
     return null;
@@ -95,20 +91,23 @@ function applyPinnedOrderToRows(
 }
 
 export function beginPinThreadTransaction({
+  detachFromParentId,
   pinnedAt,
   position,
   queryClient,
   threadId,
-}: {
+}: PinThreadRequest & {
   pinnedAt: number;
-  position?: PinThreadPosition;
   queryClient: QueryClient;
   threadId: string;
 }): Promise<ThreadListMutationTransaction> {
   const pinSortKey = estimateOptimisticPinSortKey(queryClient, position);
+  const patch = detachFromParentId
+    ? { pinnedAt, parentThreadId: null }
+    : { pinnedAt };
   return runFencedThreadFieldTransaction({
-    buildDetailPatch: () => ({ pinnedAt }),
-    buildListPatch: () => ({ pinSortKey, pinnedAt }),
+    buildDetailPatch: () => patch,
+    buildListPatch: () => ({ ...patch, pinSortKey }),
     queryClient,
     threadId,
   });

@@ -76,7 +76,7 @@ async function claudeSignedIn(deps: LoginDeps): Promise<boolean> {
   );
 }
 
-function signedInHarnesses(
+export function signedInHarnesses(
   deps: LoginDeps,
 ): Promise<{ claude: boolean; codex: boolean }> {
   if (!logins || Date.now() - logins.at > LOGIN_CHECK_MS) {

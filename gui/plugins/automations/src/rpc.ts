@@ -24,7 +24,7 @@ import { z } from "zod";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { AutomationService } from "./service.js";
-import type { Db } from "./data.js";
+import { listWaitingWakes, type Db } from "./data.js";
 import type { TrackScan } from "./rpc-types.js";
 import { cloudLoopUsage, localLoopUsage, templateUsage } from "./usage.js";
 import { enablePlanLoops, planLoops, planLoopsEnableInputSchema, planLoopsEnableOutputSchema, planLoopsEventInputSchema, planLoopsEvent, planLoopsInputSchema, planLoopsSchema, type PlanLoopsDeps } from "./plan-loops.js";
@@ -33,6 +33,7 @@ import { cheapScanPlanSchema, readCheapScanPlan } from "./scan-plan.js";
 import { bundledTemplatesCatalog, type TemplatesCatalogReader } from "./templates-catalog.js";
 import { offeredAgent } from "../templates.js";
 import { readyAgents, UNCENSORED_DEEPSEEK_1214 } from "../lib/template-agents.js";
+import { cloudWakes, wakeText, type CloudWakeRow } from "../wake-events.js";
 import {
   forgetCloud,
   loopThreads,
@@ -226,6 +227,13 @@ export const automationRpcContract = defineRpcContract({
       })
       .strict(),
   },
+  // A thread's wake events still waiting, for the line under its last message (docs/scopes/wake-events.md).
+  wake_events: {
+    input: z.object({ threadId: z.string() }).strict(),
+    output: z.array(
+      z.object({ id: z.string(), projectId: z.string().nullable(), at: z.number().nullable(), text: z.string() }).strict(),
+    ),
+  },
   // Usage estimates (docs/scopes/loops.md): each schedule's rough share of the weekly Claude or Codex limit.
   automations_usage: {
     input: loopUsageInputSchema,
@@ -313,7 +321,7 @@ async function cloudThreadAgent(
 
 async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
   const { automations = [] } = result as {
-    automations?: (Pick<CloudAutomation, "thread_id" | "agent" | "agents"> & {
+    automations?: (Pick<CloudAutomation, "kind" | "thread_id" | "agent" | "agents"> & {
       thread_agent?: CloudAutomation["agent"];
       project_id?: string | null;
     })[];
@@ -322,7 +330,8 @@ async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
     ...(result as object),
     // A fresh-thread loop's own saved agent; otherwise its thread's, which it uses. Its project is its thread's, or the website's once that thread is deleted.
     automations: await Promise.all(
-      automations.map(async (automation) => {
+      // The Loops panel shows only loops.
+      automations.filter((automation) => automation.kind !== "wake").map(async (automation) => {
         const summary = (agent: NonNullable<CloudAutomation["agent"]>) => ({
           providerId: agent.provider,
           model: agent.model,
@@ -456,6 +465,18 @@ export function createRpcHandlers(
       if (input?.iconsOnly) return { threads };
       const loops = [...(db ? pausedLocal(db, now) : []), ...cloud.loops];
       return { loops: loops.sort((a, b) => b.at - a.at), threads };
+    },
+    async wake_events({ threadId }: { threadId: string }) {
+      const local = (db ? listWaitingWakes(db, threadId) : []).map((row) => ({
+        id: row.id,
+        projectId: row.projectId,
+        at: row.nextRunAt,
+        text: wakeText(row.name, (JSON.parse(row.execution) as { prompt: string }).prompt),
+      }));
+      const thread = await sdk?.threads.get({ threadId }).catch(() => null);
+      if (!sdk || !thread || !("executionTarget" in thread) || thread.executionTarget !== "cloud") return local;
+      const { automations = [] } = await sdk.cloudroom.automations({ action: "list", thread: threadId }).catch(() => ({ automations: [] }));
+      return [...local, ...cloudWakes(automations as CloudWakeRow[], threadId)];
     },
     async cloud_template_add(
       input: z.output<typeof cloudTemplateInputSchema>,

@@ -5,9 +5,14 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createHostFilePreviewFixedPanelTab,
+  createNewTabFixedPanelTab,
   createTerminalFixedPanelTab,
   createWorkspaceFilePreviewFixedPanelTab,
 } from "@/components/right-panel/store/tab-model";
+import {
+  NewTabActions,
+  type NewTabActionsProps,
+} from "@/components/right-panel/tabs/new-tab";
 import { buildFileOpenerPanelTab } from "@/components/plugin/file-opener-tabs";
 import { MarkdownPreview } from "@/components/ui/markdown-preview";
 import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing";
@@ -39,7 +44,7 @@ vi.mock("@/components/right-panel/shell/lazy-chunks", () => ({
   LazyFilePreview: () => null,
   LazyHostFilePreviewTabContent: (props: PreviewProbeProps) =>
     PreviewProbe(props),
-  LazyNewTabPage: () => null,
+  LazyNewTabPage: (props: NewTabActionsProps) => <NewTabActions {...props} />,
   LazyProjectFilePreviewTabContent: ({
     activePath,
     environmentId,
@@ -110,6 +115,8 @@ vi.mock("@/hooks/useLocalOpenTargets", () => ({
 
 vi.mock("@/components/commands/AppCommandProvider", () => ({
   useAppCommandHandler: () => undefined,
+  useAppCommandShortcut: () => null,
+  useIsAppCommandModifierHeld: () => false,
 }));
 
 type PanelContentProps = ComponentProps<typeof RootComposePanelTabContent>;
@@ -148,10 +155,34 @@ const baseProps = {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   previewLinkRouting.clear();
 });
 
 describe("RootComposePanelTabContent", () => {
+  it("opens the desktop browser from New tab before a thread exists", () => {
+    vi.stubGlobal("roomDesktop", { browser: {} });
+    const tab = createNewTabFixedPanelTab();
+    const onOpenBrowser = vi.fn();
+    const onActivateTab = vi.fn();
+    render(
+      <RootComposePanelTabContent
+        {...baseProps}
+        activeTabId={tab.id}
+        onActivateTab={onActivateTab}
+        onOpenBrowser={onOpenBrowser}
+        pane={{ isFocused: true, onFocusPane: noop }}
+        rootPanelEnvironmentId={null}
+        rootPanelThreadId={null}
+        tab={tab}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Open browser" }));
+    expect(onActivateTab).toHaveBeenCalledWith(tab.id);
+    expect(onOpenBrowser).toHaveBeenCalledOnce();
+  });
+
   it("renders each visible split pane from its own file tab model", () => {
     const firstTab = createWorkspaceFilePreviewFixedPanelTab({
       environmentId: "env-first",

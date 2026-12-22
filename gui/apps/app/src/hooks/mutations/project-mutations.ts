@@ -6,6 +6,7 @@ import type {
   UploadedPromptAttachment,
 } from "@cloudroom/server-contract";
 import { registerLocalAttachmentPreview } from "@/lib/attachment-local-previews";
+import { recordUploadedAttachmentSize } from "@/lib/autosave-uploads";
 import { sdk } from "@/lib/sdk";
 import {
   invalidateProjectListQueries,
@@ -187,6 +188,7 @@ export function useUploadPromptAttachment() {
         projectId,
       });
       registerLocalAttachmentPreview(uploaded.path, file);
+      recordUploadedAttachmentSize(uploaded.path, file.size);
       return uploaded;
     },
     retry: false,

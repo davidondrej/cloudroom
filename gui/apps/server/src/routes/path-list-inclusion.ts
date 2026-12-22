@@ -1,35 +1,23 @@
 import type { PathListIncludeQueryValue } from "@cloudroom/server-contract";
 import { ApiError } from "../errors.js";
 
-interface PathKindInclusion {
-  includeFiles: boolean;
+export interface PathKindFilter {
   includeDirectories: boolean;
+  includeFiles: boolean;
 }
 
-interface ParsePathKindInclusionArgs {
-  includeFiles: PathListIncludeQueryValue;
+export function parsePathKindInclusion(query: {
   includeDirectories: PathListIncludeQueryValue;
-}
-
-function parsePathIncludeQueryValue(value: PathListIncludeQueryValue): boolean {
-  return value === "true";
-}
-
-export function parsePathKindInclusion(
-  args: ParsePathKindInclusionArgs,
-): PathKindInclusion {
-  const inclusion = {
-    includeFiles: parsePathIncludeQueryValue(args.includeFiles),
-    includeDirectories: parsePathIncludeQueryValue(args.includeDirectories),
-  };
-
-  if (!inclusion.includeFiles && !inclusion.includeDirectories) {
+  includeFiles: PathListIncludeQueryValue;
+}): PathKindFilter {
+  const includeFiles = query.includeFiles === "true";
+  const includeDirectories = query.includeDirectories === "true";
+  if (!includeFiles && !includeDirectories) {
     throw new ApiError(
       400,
       "invalid_request",
       "At least one path kind must be included",
     );
   }
-
-  return inclusion;
+  return { includeDirectories, includeFiles };
 }

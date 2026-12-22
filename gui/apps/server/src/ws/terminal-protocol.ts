@@ -6,114 +6,82 @@ import { ApiError } from "../errors.js";
 import type { AppDeps } from "../types.js";
 import { parseSocketMessage } from "./decode-payload.js";
 
-type TerminalProtocolDeps = Pick<AppDeps, "terminalSessions">;
-
-interface TerminalSocket {
+interface TerminalTransportSocket {
   close(code?: number, reason?: string): void;
   send(data: string): void;
 }
 
-interface TerminalSocketOpenArgs {
-  socket: TerminalSocket;
-  sinceSeq: number;
-  terminalId: string;
-}
+type TerminalHandlerDeps = Pick<AppDeps, "terminalSessions">;
 
-interface TerminalSocketMessageArgs {
-  raw: unknown;
-  socket: TerminalSocket;
-  terminalId: string;
-}
-
-interface TerminalSocketCloseArgs {
-  socket: TerminalSocket;
-  terminalId: string;
-}
-
-interface TerminalSocketErrorArgs {
-  code: string;
-  message: string;
-  socket: TerminalSocket;
-}
-
-function sendTerminalSocketError(args: TerminalSocketErrorArgs): void {
-  const payload = terminalServerMessageSchema.parse({
-    type: "error",
-    code: args.code,
-    message: args.message,
-  });
-  args.socket.send(JSON.stringify(payload));
-}
-
-function closeTerminalSocketWithError(args: TerminalSocketErrorArgs): void {
-  sendTerminalSocketError(args);
-  args.socket.close(1008, args.code);
-}
-
-function closeTerminalSocketForError(
-  socket: TerminalSocket,
+function rejectTerminalSocket(
+  socket: TerminalTransportSocket,
   error: unknown,
 ): void {
-  if (error instanceof ApiError) {
-    closeTerminalSocketWithError({
-      socket,
-      code: error.body.code,
-      message: error.body.message,
-    });
-    return;
-  }
-  closeTerminalSocketWithError({
-    socket,
-    code: "terminal_socket_error",
-    message: error instanceof Error ? error.message : String(error),
+  const descriptor =
+    error instanceof ApiError
+      ? { code: error.body.code, message: error.body.message }
+      : {
+          code: "terminal_socket_error",
+          message: error instanceof Error ? error.message : String(error),
+        };
+  const frame = terminalServerMessageSchema.parse({
+    type: "error",
+    code: descriptor.code,
+    message: descriptor.message,
   });
+  socket.send(JSON.stringify(frame));
+  socket.close(1008, descriptor.code);
 }
 
 export function onTerminalSocketOpen(
-  deps: TerminalProtocolDeps,
-  args: TerminalSocketOpenArgs,
+  deps: TerminalHandlerDeps,
+  args: {
+    socket: TerminalTransportSocket;
+    sinceSeq: number;
+    terminalId: string;
+  },
 ): void {
   try {
-    deps.terminalSessions.attachBrowserTerminal({
-      socket: args.socket,
-      sinceSeq: args.sinceSeq,
-      terminalId: args.terminalId,
-    });
+    deps.terminalSessions.attachBrowserTerminal(args);
   } catch (error) {
-    closeTerminalSocketForError(args.socket, error);
+    rejectTerminalSocket(args.socket, error);
   }
 }
 
 export function onTerminalSocketMessage(
-  deps: TerminalProtocolDeps,
-  args: TerminalSocketMessageArgs,
+  deps: TerminalHandlerDeps,
+  args: {
+    raw: unknown;
+    socket: TerminalTransportSocket;
+    terminalId: string;
+  },
 ): void {
-  const message = parseSocketMessage(
+  const parsed = parseSocketMessage(
     args.socket,
     args.raw,
     terminalClientMessageSchema,
   );
-  if (message === null) {
+  if (parsed === null) {
     return;
   }
 
   try {
     deps.terminalSessions.handleBrowserTerminalMessage({
-      message,
+      message: parsed,
       socket: args.socket,
       terminalId: args.terminalId,
     });
   } catch (error) {
-    closeTerminalSocketForError(args.socket, error);
+    rejectTerminalSocket(args.socket, error);
   }
 }
 
 export function onTerminalSocketClose(
-  deps: TerminalProtocolDeps,
-  args: TerminalSocketCloseArgs,
+  deps: TerminalHandlerDeps,
+  args: {
+    socket: TerminalTransportSocket;
+    terminalId: string;
+  },
 ): void {
-  deps.terminalSessions.detachBrowserTerminal({
-    socket: args.socket,
-    terminalId: args.terminalId,
-  });
+  deps.terminalSessions.detachBrowserTerminal(args);
 }

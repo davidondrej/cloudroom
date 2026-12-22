@@ -19,6 +19,7 @@ Commands:
   preview       Show a web app through the user's browser
   computer-use  Control this sandbox's screen
   gpu           Rent a GPU box
+  macos         Use a Mac for Xcode and the iOS Simulator
   deploy        Deploy a static web app to *.cloudroom.page
   storage       Upload and manage hosted app files
   decide        Ask questions about many files without reading them
@@ -208,6 +209,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         ),
         Some("director") => Some(cloudroom::session::director::cli(&args[1..]).await),
         Some("gpu") => Some(cloudroom::gpu::cli(&args[1..]).await),
+        Some("macos") => Some(cloudroom::gpu::cli(&args).await),
         Some("sandbox") => Some(cloudroom::sandbox::cli(&args[1..]).await),
         Some("deploy") => Some(cloudroom::hosting::cli_deploy(&args[1..]).await),
         Some("storage") => Some(cloudroom::hosting::cli_storage(&args[1..]).await),
@@ -225,6 +227,10 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.first().map(String::as_str) == Some("--gpu-skill") {
         print!("{}", cloudroom::gpu::SKILL);
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--macos-skill") {
+        print!("{}", cloudroom::gpu::MACOS_SKILL);
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("--hosting-skill") {

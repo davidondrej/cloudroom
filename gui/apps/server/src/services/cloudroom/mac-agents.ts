@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { execPortableFile, findCliExecutable, findCliOnPath, hermesHome, spawnPortableProcess } from "@cloudroom/process-utils";
 import { AGY_NO_AUTO_UPDATE } from "@cloudroom/process-utils/antigravity-status";
 import { stripLocalHermesConfigYaml } from "@cloudroom/process-utils/local-models";
+import { stripCloudroomYamlProvider } from "@cloudroom/process-utils/cloudroom-inference";
 import { HERMES_CONFIG_KEY, macA0liteLogin, macAgentZeroLogin, macCursorLogin, macKimiLogin, macOmpLogin, macOpenclawLogin, macOpencodeLogin, macVariables } from "./sandboxes.js";
 
 const read = (path: string) => readFile(path, "utf8").catch(() => "");
@@ -21,7 +22,7 @@ const AGENTS: [id: string, cli: string, signedIn: () => Promise<boolean>][] = [
   ["acp-cursor", "cursor-agent", async () => Boolean(process.env.CURSOR_API_KEY) || (await macCursorLogin()) !== null],
   ["acp-hermes-agent", "hermes", async () => {
     const home = hermesHome();
-    return hasSecret(parse(await read(join(home, "auth.json")))) || setsSecret(await read(join(home, ".env"))) || HERMES_CONFIG_KEY.test(stripLocalHermesConfigYaml(await read(join(home, "config.yaml"))));
+    return hasSecret(parse(await read(join(home, "auth.json")))) || setsSecret(await read(join(home, ".env"))) || HERMES_CONFIG_KEY.test(stripCloudroomYamlProvider(stripLocalHermesConfigYaml(await read(join(home, "config.yaml")))));
   }],
   ["acp-openclaw", "openclaw", async () => (await macOpenclawLogin()) !== null],
   ["acp-grok", "grok", async () => Boolean(process.env.XAI_API_KEY) || hasSecret(parse(await read(join(dir("GROK_HOME", ".grok"), "auth.json"))))],

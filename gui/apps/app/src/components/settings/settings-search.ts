@@ -68,6 +68,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Navigate to threads on creation", "open jump new thread"],
     ["Markdown formatting in prompt box", "rich text composer editor"],
     ["Prompt suggestions", "predict next prompt ghost text tab autocomplete"],
+    ["Prompt suggestion model", "predict next prompt sonnet haiku luna helium antigravity model"],
     ["Skill suggestions", "save as skill card repeat workflow hint nudge"],
     ["Collapse finished turns", "timeline worked for flat expand fold"],
     ["Default thread followup behavior", "queue steer enter follow up message"],
@@ -121,6 +122,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ]),
   ...entries("custom-instructions", undefined, [
     ["Custom instructions", "agents.md prompt rules"],
+    ["Model specific instructions", "agents.md prompt rules harness per model claude codex"],
   ]),
   ...entries("connect", undefined, [["Cloudroom Connect", "phone mobile remote"]]),
   ...entries("browser", undefined, [
@@ -143,7 +145,13 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Directory default", "open folder editor finder"],
     ["File default", "open editor ide"],
   ]),
-  ...entries("files", undefined, [["File openers", "extension open with app"]]),
+  ...entries("files", undefined, [
+    ["File openers", "extension open with app"],
+    ["Cloud storage", "auto save uploads files cloudroom storage credits"],
+  ]),
+  ...entries("files", "Cloud storage", [
+    ["Auto-save uploads", "cloud storage files attachments save credits"],
+  ]),
   ...entries("appearance", "Appearance", [
     ["Sidebar", "thread list"],
     ["Navigation", "sidebar"],
@@ -194,12 +202,14 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Show Ultra effort levels", "ultracode ultra reasoning effort thinking parallel agents codex claude"],
   ]),
   ...entries("connectors", "Connectors", [
-    ["Add MCP connector", "connectors mcp oauth auth gateway integrations apps tools linear notion"],
+    ["Popular connectors", "connectors mcp oauth auth gateway integrations apps tools linear notion stripe supabase vercel sentry posthog cloudflare atlassian neon clickup granola context7 deepwiki"],
+    ["Custom MCP server", "connectors add mcp url api key header sse streamable http"],
     ["Connected", "connectors mcp oauth reconnect refresh remove tools"],
   ]),
   ...entries("cloud-environment", "Cloud environment", [
     ["Auth my agents in the cloud automatically", "copy logins claude codex auth credentials mac"],
     ["GitHub", "account token gh push pr"],
+    ["Auto-match projects", "named environments work client org repo rules automatic"],
     ["API keys", "secrets environment variables env tokens"],
     ["Skills", "cloud skills"],
     ["MCP servers", "mcp tools model context protocol cloud"],
@@ -259,6 +269,9 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ...entries("plugins", undefined, [["Installed plugins", "extensions"]]),
   ...entries("defaults", "Command Guard", [
     ["Command Guard", "safety dangerous commands rm block protect"],
+  ]),
+  ...entries("limits", "Never Stop", [
+    ["Never Stop", "plan limit reset failover fallback model bridge auto-continue cloudroom agent"],
   ]),
   ...entries("limits", "Retry", [
     ["Retry", "provider retry overload rate limit wait reset"],

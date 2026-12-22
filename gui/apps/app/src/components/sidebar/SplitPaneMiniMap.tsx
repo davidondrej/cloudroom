@@ -1,69 +1,64 @@
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import type { MiniMapSlot } from "./paneContentSplitIndicator";
 
-const GLYPH_SIZE = 14;
-const GLYPH_PADDING = 1;
-const INNER = GLYPH_SIZE - 2 * GLYPH_PADDING;
-const OUTLINE_WIDTH = 1;
+const CANVAS_PX = 14;
+const MARGIN_PX = 1;
+const VIEWPORT_SPAN = CANVAS_PX - MARGIN_PX * 2;
+const STROKE_PX = 1;
 
-interface SplitPaneMiniMapProps {
+interface MiniMapProps {
   slots: MiniMapSlot[];
   label: string;
   isWorking?: boolean;
 }
 
-function offset(value: number): number {
-  return GLYPH_PADDING + value * INNER;
+function projectSlotBox(slot: MiniMapSlot) {
+  const inset = slot.isMe ? 0 : STROKE_PX / 2;
+  const x = MARGIN_PX + slot.rect.x * VIEWPORT_SPAN + inset;
+  const y = MARGIN_PX + slot.rect.y * VIEWPORT_SPAN + inset;
+  const width = Math.max(0, slot.rect.w * VIEWPORT_SPAN - inset * 2);
+  const height = Math.max(0, slot.rect.h * VIEWPORT_SPAN - inset * 2);
+  return { x, y, width, height };
 }
 
-function extent(value: number): number {
-  return value * INNER;
+function resolveSlotClass(slot: MiniMapSlot): string {
+  if (!slot.isMe) {
+    return "fill-none stroke-muted-foreground/30";
+  }
+  return slot.isFocused
+    ? "fill-primary/70 stroke-none"
+    : "fill-muted-foreground/45 stroke-none";
 }
 
-function outlineInset(isFilled: boolean): number {
-  return isFilled ? 0 : OUTLINE_WIDTH / 2;
-}
-
-export function SplitPaneMiniMap({
-  slots,
-  label,
-  isWorking = false,
-}: SplitPaneMiniMapProps) {
-  const representsFocusedPane = slots.some(
-    (slot) => slot.isMe && slot.isFocused,
-  );
+export function SplitPaneMiniMap(props: MiniMapProps) {
+  const { slots, label, isWorking = false } = props;
+  const hasFocusedMatch = slots.some((entry) => entry.isMe && entry.isFocused);
 
   return (
     <svg
-      width={GLYPH_SIZE}
-      height={GLYPH_SIZE}
-      viewBox={`0 0 ${GLYPH_SIZE} ${GLYPH_SIZE}`}
-      className={cn(
-        "pointer-events-none !size-3.5 shrink-0",
-        !representsFocusedPane && "opacity-60",
-        isWorking && "animate-shine-icon",
-      )}
+      width={CANVAS_PX}
+      height={CANVAS_PX}
+      viewBox={`0 0 ${CANVAS_PX} ${CANVAS_PX}`}
       shapeRendering="crispEdges"
       role="img"
       aria-label={label}
+      className={cn(
+        "pointer-events-none !size-3.5 shrink-0",
+        !hasFocusedMatch && "opacity-60",
+        isWorking && "animate-shine-icon",
+      )}
     >
       {slots.map((slot) => {
-        const inset = outlineInset(slot.isMe);
+        const box = projectSlotBox(slot);
         return (
           <rect
             key={slot.paneId}
-            x={offset(slot.rect.x) + inset}
-            y={offset(slot.rect.y) + inset}
-            width={Math.max(extent(slot.rect.w) - 2 * inset, 0)}
-            height={Math.max(extent(slot.rect.h) - 2 * inset, 0)}
-            strokeWidth={slot.isMe ? 0 : OUTLINE_WIDTH}
-            className={cn(
-              slot.isMe
-                ? slot.isFocused
-                  ? "fill-primary/70 stroke-none"
-                  : "fill-muted-foreground/45 stroke-none"
-                : "fill-none stroke-muted-foreground/30",
-            )}
+            x={box.x}
+            y={box.y}
+            width={box.width}
+            height={box.height}
+            strokeWidth={slot.isMe ? 0 : STROKE_PX}
+            className={resolveSlotClass(slot)}
           />
         );
       })}

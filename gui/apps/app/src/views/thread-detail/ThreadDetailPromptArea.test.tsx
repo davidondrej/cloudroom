@@ -792,6 +792,7 @@ vi.mock("@/hooks/queries/thread-default-execution-options-query", () => ({
 vi.mock("@/hooks/queries/thread-queries", () => ({
   getLatestPendingInteraction: (interactions: readonly PendingInteraction[]) =>
     interactions.at(-1) ?? null,
+  useThread: () => ({ data: undefined }),
   useThreadPromptHistory: (threadId: string, options: unknown) => {
     mocks.useThreadPromptHistory(threadId, options);
     return { data: [] };
@@ -2216,7 +2217,7 @@ describe("ThreadDetailPromptArea", () => {
     expect(screen.getByTestId("selected-model").textContent).toBe(
       "claude-opus-4-8",
     );
-    expect(screen.getByText("Model fallback")).toBeTruthy();
+    expect(screen.getByText("Downgraded to Opus 4.8")).toBeTruthy();
   });
 
   it("switches the harness in place instead of starting a new thread (ADR 0211)", () => {

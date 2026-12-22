@@ -7,7 +7,7 @@ import type {
   ThreadStatus,
   ThreadVisibility,
 } from "@cloudroom/domain";
-import type { DbConnection, DbQueryConnection } from "../connection.js";
+import type { DbQueryConnection } from "../connection.js";
 import type { DbNotifier } from "../notifier.js";
 import { createThreadId } from "../ids.js";
 import { environments, threads } from "../schema.js";
@@ -157,7 +157,7 @@ export interface UnpinThreadArgs {
 }
 
 export interface ReorderPinnedThreadArgs {
-  db: DbConnection;
+  db: ThreadDb;
   nextThreadId: string | null;
   notifier: DbNotifier;
   previousThreadId: string | null;

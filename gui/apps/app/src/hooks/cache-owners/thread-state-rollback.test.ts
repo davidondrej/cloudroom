@@ -163,23 +163,30 @@ const SEVEN_MUTATION_CASES: readonly RollbackCase[] = [
   },
   {
     assertRestoredX: ({ detail, list, sidebar }) => {
-      expect(detail?.pinnedAt).toBeNull();
-      expect(list?.find((t) => t.id === "thread-x")).toMatchObject({
-        pinSortKey: null,
-        pinnedAt: null,
-      });
-      expect(sidebar?.find((t) => t.id === "thread-x")).toMatchObject({
-        pinSortKey: null,
-        pinnedAt: null,
-      });
+      const restored = { parentThreadId: "thread-y", pinnedAt: null };
+      expect(detail).toMatchObject(restored);
+      for (const rows of [list, sidebar]) {
+        expect(rows?.find((t) => t.id === "thread-x")).toMatchObject({
+          ...restored,
+          pinSortKey: null,
+        });
+      }
     },
     name: "pin",
+    setupX: { parentThreadId: "thread-y" },
     run: async (queryClient) => {
       const tx = await beginPinThreadTransaction({
+        detachFromParentId: "thread-y",
         pinnedAt: 999,
         position: { nextThreadId: null, previousThreadId: null },
         queryClient,
         threadId: "thread-x",
+      });
+      expect(
+        queryClient.getQueryData(threadQueryKey("thread-x")),
+      ).toMatchObject({
+        parentThreadId: null,
+        pinnedAt: 999,
       });
       return () =>
         rollbackThreadListMutationTransaction({

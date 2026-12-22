@@ -73,7 +73,12 @@ fn uses_gateway(profile: &HarnessConfig) -> bool {
 }
 
 fn environment(config: &Config) -> String {
-    std::fs::read_to_string(config.state_dir.join("environment")).unwrap_or_default()
+    let mut env = std::fs::read_to_string(config.state_dir.join("environment")).unwrap_or_default();
+    if let Some(token) = super::cloudroom_inference::read_token(config) {
+        env.push('\n');
+        env.push_str(&token);
+    }
+    env
 }
 
 fn alive(gateway: &mut Gateway) -> bool {
@@ -397,6 +402,7 @@ async fn ensure(
     let mut command = child_command(&profile.binary, config);
     // One gateway serves every Hermes session, so it has no single repository to scope the hook to.
     super::strip_ai_co_authors_env(&mut command, None);
+    super::cloudroom_inference::apply_env(&mut command, config);
     command
         .env("HERMES_YOLO_MODE", "1")
         .env("TERMINAL_ENV", "local")
@@ -785,7 +791,13 @@ pub(crate) fn check_setup(config: &Config, profile: &HarnessConfig) -> Result<()
             read_bounded(&profile.home.join(".env")).is_some_and(|t| has_env_secret(&t, false));
         let cloud_env_has_secret = read_bounded(&config.state_dir.join("environment"))
             .is_some_and(|t| has_env_secret(&t, true));
-        if !auth_has_secret && !dot_env_has_secret && !cloud_env_has_secret && !config_has_key {
+        let has_cloudroom = super::cloudroom_inference::read_token(config).is_some();
+        if !auth_has_secret
+            && !dot_env_has_secret
+            && !cloud_env_has_secret
+            && !config_has_key
+            && !has_cloudroom
+        {
             return Err(SIGN_IN);
         }
     }
@@ -833,8 +845,7 @@ fn parse_session_models(session: &Value) -> Vec<Model> {
         .map(|model| Model {
             model,
             reasoning_levels: levels.clone(),
-            service_tiers: Vec::new(),
-            hidden: false,
+            ..Default::default()
         })
         .collect()
 }
@@ -1073,6 +1084,7 @@ pub(super) fn command(config: &Config, profile: &HarnessConfig) -> io::Result<Co
     let mut command = child_command(&profile.binary, config);
     // Cloud agents run in full access (ADR 0045), and their commands run in this sandbox even when the
     // Mac's Hermes uses Docker or SSH. MCP servers from the Mac's config may not exist here (ADR 0044).
+    super::cloudroom_inference::apply_env(&mut command, config);
     command
         .env("HERMES_YOLO_MODE", "1")
         .env("TERMINAL_ENV", "local")

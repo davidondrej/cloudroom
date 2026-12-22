@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { buildThreadTimelineFromEvents } from "@cloudroom/thread-view";
 import type { ThreadEvent } from "@cloudroom/domain";
 import { afterEach, expect, it, vi } from "vitest";
@@ -29,14 +30,27 @@ const agentStub = (providerId: string, name: string) => ({
 });
 
 vi.mock("./plan-limit-agents", () => ({
+  CLOUDROOM_AGENT_ID: "cloudroom-agent",
+  lastRowBeforeWarnings: (rows: readonly unknown[]) => rows.at(-1),
   usePlanLimitAgents: () => ({
     thread: h.thread,
+    self: { name: "Pi", icon: () => null, tint: undefined },
     cloudroomAgent: agentStub("cloudroom-agent", "Cloudroom Agent"),
+    cloudroomAgentMissing: false,
     uncensoredAgent: agentStub("uncensored", "Uncensored"),
-    primary: null,
+    primary: agentStub("claude-code", "Claude Code"),
     agents: [agentStub("claude-code", "Claude Code")],
     environmentId: null,
   }),
+}));
+vi.mock("@/hooks/queries/cloudroom-queries", () => ({
+  useCloudroomAccount: () => ({ isFetched: true, data: { account: { id: "a" } } }),
+  useCloudroomThread: () => ({ data: undefined }),
+  useRetryCloudStart: () => ({ mutate: vi.fn(), isPending: false, error: null }),
+}));
+vi.mock("@/components/pickers/ModelUnavailable", () => ({
+  useProviderCliFix: () => null,
+  restartProviderModels: vi.fn(),
 }));
 vi.mock("@/hooks/mutations/thread-state-mutations", () => ({
   useUpdateThread: () => ({ mutate: h.updateMutate, isPending: false }),
@@ -49,14 +63,33 @@ vi.mock("./PlanLimitRow", () => ({
   ContinuePicker: ({
     disabled,
     label,
+    primary,
   }: {
     disabled?: boolean;
     label?: string;
+    primary: { name: string };
   }) => (
     <button type="button" disabled={disabled}>
+      {label ?? `Continue with ${primary.name}`}
+    </button>
+  ),
+  SplitButton: ({
+    label,
+    disabled,
+    onClick,
+  }: {
+    label: string;
+    disabled?: boolean;
+    onClick: () => void;
+  }) => (
+    <button type="button" disabled={disabled} onClick={onClick}>
       {label}
     </button>
   ),
+  LogoIcon: () => null,
+  MenuRow: () => null,
+  SwitchChecklist: () => null,
+  useAgentOf: () => () => ({ name: "Pi", icon: () => null, tint: undefined }),
 }));
 
 import {
@@ -187,12 +220,14 @@ it("scopes generic compaction fallbacks to local Pi threads", () => {
     executionTarget: "local",
   };
   render(
-    <LocalModelErrorRow
-      threadId="thr_1"
-      title="Context compaction failed: 400 context size exceeded"
-      detail={null}
-      latest={true}
-    />,
+    <QueryClientProvider client={new QueryClient()}>
+      <LocalModelErrorRow
+        threadId="thr_1"
+        title="Context compaction failed: 400 context size exceeded"
+        detail={null}
+        latest={true}
+      />
+    </QueryClientProvider>,
   );
   expect(screen.queryByRole("button")).toBeNull();
 });
@@ -206,13 +241,16 @@ it("disables all fallback actions during Uncensored gate check and cancels if la
       }),
   );
 
+  const client = new QueryClient();
   const { rerender } = render(
-    <LocalModelErrorRow
-      threadId="thr_1"
-      title="Provider output token limit reached"
-      detail="The local model spent its entire output budget thinking before answering."
-      latest={true}
-    />,
+    <QueryClientProvider client={client}>
+      <LocalModelErrorRow
+        threadId="thr_1"
+        title="Provider output token limit reached"
+        detail="The local model spent its entire output budget thinking before answering."
+        latest={true}
+      />
+    </QueryClientProvider>,
   );
 
   const primaryBtn = screen.getByRole("button", {
@@ -222,7 +260,7 @@ it("disables all fallback actions during Uncensored gate check and cancels if la
     name: "Continue with Uncensored",
   }) as HTMLButtonElement;
   const otherBtn = screen.getByRole("button", {
-    name: "Other agent",
+    name: "Continue with Claude Code",
   }) as HTMLButtonElement;
 
   fireEvent.click(uncensoredBtn);
@@ -231,12 +269,14 @@ it("disables all fallback actions during Uncensored gate check and cancels if la
   expect(otherBtn.disabled).toBe(true);
 
   rerender(
-    <LocalModelErrorRow
-      threadId="thr_1"
-      title="Provider output token limit reached"
-      detail="The local model spent its entire output budget thinking before answering."
-      latest={false}
-    />,
+    <QueryClientProvider client={client}>
+      <LocalModelErrorRow
+        threadId="thr_1"
+        title="Provider output token limit reached"
+        detail="The local model spent its entire output budget thinking before answering."
+        latest={false}
+      />
+    </QueryClientProvider>,
   );
   resolveGate("ready");
   await Promise.resolve();

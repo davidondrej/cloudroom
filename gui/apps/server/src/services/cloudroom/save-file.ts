@@ -6,14 +6,19 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { lookupMimeType } from "@cloudroom/config/mime-types";
 import { openThreadFile, uploadToR2 } from "@cloudroom/config/site-files";
 import { getEnvironment, getProject, getProjectSourceByHost, listStoredEventRows } from "@cloudroom/db";
-import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
+import { PERSONAL_PROJECT_ID, storedFileKey } from "@cloudroom/domain";
 import { isPathWithinDirectory } from "@cloudroom/process-utils";
-import type { ThreadFileSave } from "@cloudroom/sdk";
+import type { AttachmentBatchSave, ThreadFileSave } from "@cloudroom/sdk";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import type { AppDeps } from "../../types.js";
 import { isColocatedPrimaryHost } from "../hosts/local-file-stream.js";
 import { requirePublicThread } from "../lib/entity-lookup.js";
+import {
+  projectAttachmentDir,
+  resolveAttachmentPath,
+  uploadedAttachmentName,
+} from "../projects/attachments.js";
 import { threadOutputText } from "../threads/thread-data.js";
 import { CloudroomError } from "./client.js";
 import { cloudroom } from "./commands.js";
@@ -234,5 +239,115 @@ async function sendFromSandbox(deps: AppDeps, threadId: string, path: string, ur
     throw new Error("The sandbox did not upload the file");
   } finally {
     void run("rm -f $log $log.end").catch(() => {});
+  }
+}
+
+// Auto-saving uploaded chat attachments to Cloud Storage (docs/scopes/storage-offering.md#auto-save-uploads).
+const saveAttachmentsInputSchema = z
+  .object({
+    projectId: z.string().min(1).max(200),
+    paths: z.array(z.string().min(1).max(1024)).min(1).max(50),
+  })
+  .strict();
+
+interface AttachmentBatchRecord {
+  signature: string;
+  state: AttachmentBatchSave;
+}
+
+const attachmentBatches = new Map<string, AttachmentBatchRecord>();
+const attachmentBatchBySignature = new Map<string, string>();
+const ATTACHMENT_BATCH_TTL_MS = 30 * 60_000;
+
+function snapshotBatch(state: AttachmentBatchSave): AttachmentBatchSave {
+  return { ...state, keys: [...state.keys] };
+}
+
+function scheduleBatchForget(id: string, signature: string): void {
+  setTimeout(() => {
+    attachmentBatches.delete(id);
+    if (attachmentBatchBySignature.get(signature) === id) {
+      attachmentBatchBySignature.delete(signature);
+    }
+  }, ATTACHMENT_BATCH_TTL_MS).unref();
+}
+
+export function saveAttachmentsState(id: string): AttachmentBatchSave {
+  const record = attachmentBatches.get(id);
+  if (!record) throw new ApiError(404, "not_found", "Upload status is no longer available.");
+  return snapshotBatch(record.state);
+}
+
+export function startSaveAttachments(deps: AppDeps, input: unknown): AttachmentBatchSave {
+  const { projectId, paths } = saveAttachmentsInputSchema.parse(input);
+  const unique = [...new Set(paths)].filter((each) => storedFileKey(each) === null);
+  const signature = `${projectId}\0${[...unique].sort().join("\0")}`;
+  if (unique.length === 0) {
+    return { id: "none", percent: null, total: 0, saved: 0, keys: [], error: null };
+  }
+  const existingId = attachmentBatchBySignature.get(signature);
+  const existing = existingId ? attachmentBatches.get(existingId) : undefined;
+  if (existing && (existing.state.percent !== null || existing.state.error === null)) {
+    return snapshotBatch(existing.state);
+  }
+  const id = randomUUID();
+  const state: AttachmentBatchSave = {
+    id,
+    percent: 0,
+    total: unique.length,
+    saved: 0,
+    keys: [],
+    error: null,
+  };
+  attachmentBatches.set(id, { signature, state });
+  attachmentBatchBySignature.set(signature, id);
+  void uploadAttachmentBatch(deps, projectId, unique, state)
+    .then(() => {
+      state.percent = null;
+      scheduleBatchForget(id, signature);
+    })
+    .catch((error: unknown) => {
+      const reason = error instanceof ApiError || error instanceof CloudroomError ? error.message : null;
+      if (reason === null) deps.logger.warn({ err: error, projectId }, "Uploaded attachments could not be saved to cloud storage");
+      state.percent = null;
+      state.error = reason ?? "The files did not upload. Try again.";
+      scheduleBatchForget(id, signature);
+    });
+  return snapshotBatch(state);
+}
+
+async function uploadAttachmentBatch(
+  deps: AppDeps,
+  projectId: string,
+  paths: readonly string[],
+  state: AttachmentBatchSave,
+): Promise<void> {
+  const root = projectAttachmentDir(deps.config.dataDir, projectId);
+  const opened: { file: NonNullable<Awaited<ReturnType<typeof openThreadFile>>>; name: string }[] = [];
+  try {
+    for (const rel of paths) {
+      const resolved = await resolveAttachmentPath(deps.config.dataDir, projectId, rel);
+      const file = await openThreadFile(root, resolved);
+      if (!file) throw new ApiError(404, "file_missing", "An attached file is no longer on this computer.");
+      opened.push({ file, name: uploadedAttachmentName(basename(resolved)) });
+    }
+    const totalBytes = Math.max(1, opened.reduce((sum, item) => sum + item.file.size, 0));
+    let completedBytes = 0;
+    for (const { file, name } of opened) {
+      const { key, upload } = await placeInStorage(deps, projectId, name, { size: file.size, changedAt: file.changedAt });
+      if (upload) {
+        await uploadToR2(upload.url, file, upload.contentType, (sent) => {
+          state.percent = Math.min(99, Math.floor(((completedBytes + sent) / totalBytes) * 100));
+        });
+        const stored = await hostingRequest<{ size: number }>(deps, { action: "storage-commit", key }, "storage");
+        if (stored.size !== file.size) throw new Error("The stored file has another size");
+      }
+      completedBytes += file.size;
+      state.saved += 1;
+      state.keys.push(key);
+      state.percent = Math.min(99, Math.floor((completedBytes / totalBytes) * 100));
+    }
+  } finally {
+    await Promise.all(opened.map(({ file }) => file.handle.close().catch(() => {})));
   }
 }

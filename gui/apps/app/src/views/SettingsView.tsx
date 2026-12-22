@@ -4,6 +4,7 @@ import { ThreadAccessSettingsSection } from "@/components/settings/ThreadAccessS
 import { ConnectorsSettingsSection } from "@/components/settings/ConnectorsSettingsSection";
 import { CloudEnvironmentSettingsSection } from "@/components/settings/CloudEnvironmentSettingsSection";
 import { CodexContextWindowSection } from "@/components/settings/CodexContextWindowSection";
+import { NeverStopSettingsSection } from "@/components/settings/NeverStopSettingsSection";
 import { DefaultsSettingsSection } from "@/components/settings/DefaultsSettingsSection";
 import { MachineEnvironmentSettings } from "@/components/settings/MachineEnvironmentSettings";
 import { useMemo, useRef, useState, type ReactNode } from "react";
@@ -98,6 +99,7 @@ import { PluginDetailPaneView } from "@/views/ToolsView";
 import { SETTINGS_PLUGIN_ROUTE_PATH } from "@/lib/route-paths";
 import { PluginSettingsForm } from "@/components/plugin/PluginSettings";
 import { PluginSettingsSections } from "@/components/plugin/PluginSettingsSections";
+import { CloudStorageSettingsSection } from "@/components/settings/CloudStorageSettingsSection";
 import { FileOpenersSettingsSection } from "@/components/settings/FileOpenersSettingsSection";
 import { VoiceInputSettingsSection } from "@/components/settings/VoiceInputSettingsSection";
 import {
@@ -1129,15 +1131,20 @@ export function PrivacySettingsSection({
                 <strong className="font-medium text-foreground">Separate services.</strong>{" "}
                 This switch doesn’t affect data sent for Cloud operations,
                 model billing, computer access, Compute CLI sign-in, shared
-                threads, or the sites and files you publish or upload.
+                threads, or the sites and files you publish or upload. Approved GPU
+                volumes keep files in private cloud storage after a GPU stops.
+                DeepSeek Harness uses your key directly. If you choose Cloud Credits,
+                requests go through Cloudroom and Vercel AI Gateway.
                 Connectors store encrypted credentials on our servers and route
                 Local and Cloud tool calls through cloudroom.dev without logging
                 tool payloads.
-                Short replies that look like refusals, slow Cloud commands that
-                look like GPU work, and files checked by room-cli decide, go to
-                AI models that keep nothing. On the logged-in web dashboard, we
-                record which pages, tabs, and buttons you click and how far you
-                scroll, never typed text, prompts, or credentials.
+                Short replies that look like refusals, slow or repeated Cloud
+                commands that look like GPU work, parts of finished Cloud
+                threads (to suggest loops), and files checked by room-cli
+                decide, go to AI models that keep nothing. On the logged-in web
+                dashboard, we record which pages, tabs, and buttons you click
+                and how far you scroll, never typed text, prompts, or
+                credentials.
               </p>
               <button
                 type="button"
@@ -1324,6 +1331,7 @@ export function SettingsView() {
   } else if (activeSection === "limits") {
     content = (
       <>
+        <NeverStopSettingsSection />
         <SettingsSection
           title="Fallback for loops"
           description="For Local and Cloud loops."
@@ -1437,6 +1445,12 @@ export function SettingsView() {
           targets={workspaceOpenTargets}
         />
         <FileOpenersSettingsSection />
+        <CloudStorageSettingsSection
+          enabled={generalSettings.autoSaveUploadsToCloud}
+          disabled={generalSettingsDisabled}
+          error={updateGeneralSettingsMutation.error?.message ?? null}
+          onChange={setGeneralSetting("autoSaveUploadsToCloud")}
+        />
       </>
     );
   } else if (activeSection === "projects") {

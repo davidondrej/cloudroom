@@ -25,12 +25,14 @@ export const WEB_FILE = /\.(html?|css|m?js|svg|png|jpe?g|gif|webp|avif|ico|woff2
 const isBuild = (folder: string) => BUILDS.includes(basename(folder));
 
 type SiteFile = { path: string; size: number; contentType: string };
-export type Upload = { path: string; uploadUrl: string; contentType: string };
+/** `from`: the file it comes from, when that has another name than on the site. */
+export type Upload = { path: string; uploadUrl: string; contentType: string; from?: string };
 /** A thread's folder, on this computer or in its Cloud sandbox. */
 interface Folder {
   /** The newest page, and whether its source changed after that build. */
   newest(): Promise<{ page: string; builtAt: number; stale: boolean } | null>;
-  files(folder: string): Promise<SiteFile[]>;
+  /** `only`: just these files of the folder. */
+  files(folder: string, only?: string[]): Promise<SiteFile[]>;
   upload(folder: string, uploads: Upload[]): Promise<void>;
 }
 
@@ -50,15 +52,15 @@ function localFolder(root: string, pages: string[]): Folder {
       const stale = isBuild(build) && (await list(dirname(build))).some((file) => file.changedAt > builtAt && !file.rel.startsWith(`${basename(build)}/`) && !file.rel.endsWith(".log"));
       return { page, builtAt, stale };
     },
-    async files(folder) {
-      const files = await listSiteFiles(root, folder);
+    async files(folder, only) {
+      const files = await listSiteFiles(root, folder, only);
       listed.set(folder, new Map(files.map((file) => [file.rel, file])));
       return files.map(({ rel, size, contentType }) => ({ path: rel, size, contentType }));
     },
     async upload(folder, uploads) {
       const files = listed.get(folder);
-      await uploadAll(uploads.map(({ path, uploadUrl, contentType }) => {
-        const file = files?.get(path);
+      await uploadAll(uploads.map(({ path, uploadUrl, contentType, from = path }) => {
+        const file = files?.get(from);
         if (!file) throw new Error(`${path} was not listed, so it was not uploaded`);
         return { uploadUrl, contentType, file };
       }));
@@ -77,8 +79,8 @@ case $name in ${BUILDS.join("|")}) find "$from" \\( ${ignored} -o -path "$from/$
       const [, seconds, page] = /^(\d+) (.+)$/.exec(found) ?? [];
       return page ? { page, builtAt: Number(seconds) * 1000, stale: Boolean(changed) } : null;
     },
-    async files(folder) {
-      const listed = await run(`cd ${quote(folder)} && find . \\( ${ignored} \\) -prune -o -type f ! -name .DS_Store ! -name .env ! -name '.env.*' -printf '%s %P\\0'`);
+    async files(folder, only) {
+      const listed = await run(only ? `cd ${quote(folder)} && stat -L --printf '%s %n\\0' -- ${only.map(quote).join(" ")}` : `cd ${quote(folder)} && find . \\( ${ignored} \\) -prune -o -type f ! -name .DS_Store ! -name .env ! -name '.env.*' -printf '%s %P\\0'`);
       return listed.toString().split("\0").filter(Boolean).map((line) => {
         const path = line.slice(line.indexOf(" ") + 1);
         return { path, size: Number.parseInt(line, 10), contentType: mimeFor(path) };
@@ -86,7 +88,7 @@ case $name in ${BUILDS.join("|")}) find "$from" \\( ${ignored} -o -path "$from/$
     },
     async upload(folder, uploads) {
       const put = `curl -gfsS --retry 2 --retry-all-errors --speed-time 30 --speed-limit 1 -T "$0" -H "content-type: $1" "$2"`;
-      await run(`cd ${quote(folder)} && xargs -0 -n3 -P12 sh -c '${put}'`, Buffer.from(uploads.map(({ path, contentType, uploadUrl }) => `./${path}\0${contentType}\0${uploadUrl}\0`).join("")));
+      await run(`cd ${quote(folder)} && xargs -0 -n3 -P12 sh -c '${put}'`, Buffer.from(uploads.map(({ path, contentType, uploadUrl, from = path }) => `./${from}\0${contentType}\0${uploadUrl}\0`).join("")));
     },
   };
 }
@@ -114,12 +116,17 @@ async function findSite(folder: Folder | null) {
   return { folder: site, builtAt: found.builtAt, ready };
 }
 
-/** What to call a new site: its project (or thread) and package, and a spare when someone has that name. */
+/** A site's name on cloudroom.page, and a spare when someone has that name. */
+export function namesFor(words: string, id: string): [string, string] {
+  const name = words.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40).replace(/^-|-$/g, "") || "site";
+  return [name, `${name}-${createHash("sha256").update(id).digest("hex").slice(0, 4)}`];
+}
+
+/** What to call a new site: its project (or thread) and package, and a spare. */
 export function siteNames(deps: AppDeps, thread: ReturnType<typeof requirePublicThread>, folder: string): [string, string] {
   const personal = thread.projectId === PERSONAL_PROJECT_ID, home = isBuild(folder) ? dirname(folder) : folder;
   const words = [personal ? null : getProject(deps.db, thread.projectId)?.name, home === "." ? null : basename(home)].filter(Boolean).join(" ") || thread.title || thread.titleFallback || "";
-  const name = words.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40).replace(/^-|-$/g, "") || "site";
-  return [name, `${name}-${createHash("sha256").update(`${personal ? thread.id : thread.projectId} ${home}`).digest("hex").slice(0, 4)}`];
+  return namesFor(words, `${personal ? thread.id : thread.projectId} ${home}`);
 }
 
 /** A hosting or storage request to the website as this account. */

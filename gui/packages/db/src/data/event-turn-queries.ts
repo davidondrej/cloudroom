@@ -27,7 +27,7 @@ import {
   systemThreadInterruptedReasonSchema,
 } from "@cloudroom/domain";
 import type { DbConnection, DbQueryConnection } from "../connection.js";
-import { events } from "../schema.js";
+import { environments, events, threads } from "../schema.js";
 import {
   isRootTurnStartedEventData,
   storedEventRowFields,
@@ -216,6 +216,31 @@ export function getLatestStoredRateLimitsEventForProvider(
     ),
     [desc(events.sequence)],
   );
+}
+
+export function listRecentStoredRateLimitsEventsForProvider(
+  db: DbQueryConnection,
+  args: { providerId: string; hostId: string; limit?: number },
+): Array<{ data: string; createdAt: number }> {
+  return db
+    .select({ data: events.data, createdAt: events.createdAt })
+    .from(events)
+    .innerJoin(threads, eq(events.threadId, threads.id))
+    .leftJoin(environments, eq(threads.environmentId, environments.id))
+    .where(
+      allOf(
+        eq(events.type, "provider/rateLimits/updated"),
+        eq(threads.providerId, args.providerId),
+        sql`json_extract(${events.data}, '$.rateLimits.providerId') = ${args.providerId}`,
+        or(
+          eq(threads.executionTarget, "cloud"),
+          eq(environments.hostId, args.hostId),
+        ),
+      ),
+    )
+    .orderBy(desc(events.createdAt), desc(events.sequence))
+    .limit(args.limit ?? 15)
+    .all();
 }
 
 export function getLatestThreadInterruptedReason(

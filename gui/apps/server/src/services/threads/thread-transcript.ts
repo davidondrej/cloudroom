@@ -19,6 +19,7 @@ import {
 } from "@cloudroom/db";
 import { loadMergedJournalEventRows } from "./history-timeline.js";
 import {
+  DSH,
   THREAD_CONTEXT_CLEAR_OPERATION,
   THREAD_EDIT_MESSAGE_OPERATION,
   THREAD_HARNESS_SWITCH_OPERATION,
@@ -338,8 +339,10 @@ export function latestOperationSeed(
     : null;
 }
 
-/** Codex's answer to resuming a session it never saved, or whose file is gone (#335). */
-export const MISSING_SESSION_ERROR = /\bno rollout found for thread id\b/i;
+export function lostSession(provider: string, message: string): boolean {
+  return provider === DSH.providerId ? message.includes(DSH.missingSession)
+    : /\bno rollout found for thread id\b/i.test(message);
+}
 
 /** Antigravity's 24 MiB per-request inline media limit (`mediaresolve`), which permanently poisons that native session. */
 export const ANTIGRAVITY_MEDIA_BUDGET_ERROR = /\brequest inline media budget exceeded\b/i;

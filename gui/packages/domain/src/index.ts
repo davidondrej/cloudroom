@@ -2,6 +2,8 @@ export * from "./context-snapshot.js";
 export * from "./active-thinking.js";
 export * from "./agent-protected-paths.js";
 export * from "./acp-cli.js";
+export * from "./dsh.js";
+export * from "./dsh-profile.js";
 export * from "./model-levels.js";
 export * from "./public-model.js";
 export * from "./native-roots.js";

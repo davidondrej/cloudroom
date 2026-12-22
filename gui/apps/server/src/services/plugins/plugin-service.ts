@@ -822,6 +822,13 @@ function buildThreadEvents(
         terminal,
       }));
     },
+    emitProviderRateLimits(threadId, rateLimits, observedAtMs) {
+      void runtime.emitThreadEvent("experimental_provider.rateLimits", () => ({
+        threadId,
+        rateLimits,
+        observedAtMs,
+      }));
+    },
     emitThreadCreated: emitSimple("thread.created"),
     emitThreadActive: emitSimple("thread.active"),
     emitThreadIdle(thread) {

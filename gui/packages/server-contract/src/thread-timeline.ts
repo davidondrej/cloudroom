@@ -205,6 +205,8 @@ export const timelineNonOperationSystemRowSchema =
     usageCreditsRequired: z.boolean().optional(),
     /** The agent that stopped here, even if a later turn preceded the switch. */
     planLimitProvider: z.string().optional(),
+    /** The agent that produced this error row before a later harness switch. */
+    errorProvider: z.string().optional(),
     /** The provider refused the work (say OpenAI's cybersecurity filter); it gets the same card to continue elsewhere. */
     refusal: z.boolean().optional(),
     /** Google had no capacity for the model (Antigravity's 503 retries); not a stop. */
@@ -216,6 +218,10 @@ export const timelineNonOperationSystemRowSchema =
         to: z.string(),
         resend: z.boolean(),
         at: z.number(),
+        auto: z.boolean().optional(),
+        model: z.string().optional(),
+        resetsAtMs: z.number().nullable().optional(),
+        limitLabel: z.string().nullable().optional(),
       })
       .optional(),
     /** The thread then continued on another account of the same agent: `from` hit the limit, `to` took over. */
@@ -234,6 +240,14 @@ export const timelineGenericOperationSystemRowSchema =
     reasoningId: z.string().optional(),
     /** The Director's model changed here. */
     agentSwitch: agentSwitchSchema.optional(),
+    /** Never Stop returned the thread to its original agent after its plan limit reset. */
+    neverStopReturn: z
+      .object({
+        fromProvider: z.string(),
+        toProvider: z.string(),
+        toModel: z.string().nullable(),
+      })
+      .optional(),
     completedAt: z.number().nullable(),
   });
 

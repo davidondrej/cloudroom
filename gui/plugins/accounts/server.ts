@@ -13,9 +13,11 @@ import {
   claudeUsage,
   type ClaudeUsage,
   localClaudeAccount,
+  mergeClaudeTurnWindows,
   profileAccount,
   profilePlan,
   profileUsage,
+  rateLimitsToClaudeUsage,
   signOut,
   tokenOrganization,
   type MacClaude,
@@ -319,6 +321,8 @@ export default async function plugin(room: RoomPluginApi) {
     login === null ? null : (localNames[`${provider} ${login}`] ?? null);
   const saveLocalNames = () => kv.set("local-names:v1", localNames);
   let inCloud = z.string().nullable().catch(null).parse(await kv.get("cloud:v1"));
+  // Timestamp of the last confirmed Cloud Claude account switch in this run; rejects earlier Cloud frames.
+  let cloudConfirmedAt = 0;
   // The Mac's own Claude login, and the organization of the one-year token Cloud uses for it.
   let mac: MacClaude | null = (await localClaudeAccount()) ?? null;
   const macLogin = () => (mac ? `${mac.email} ${mac.org ?? ""}` : null);
@@ -749,6 +753,7 @@ export default async function plugin(room: RoomPluginApi) {
       // A disconnected Claude skips background saves, so Cloud is still not on this account.
       if (status.state !== "connected")
         return "Claude isn't connected in Cloud.";
+      if (inCloud !== id) cloudConfirmedAt = Date.now();
       inCloud = id;
       // A mark made during the upload (say a new plan) still needs its own upload.
       if (staleMarks === marks) cloudStale = false;
@@ -908,7 +913,7 @@ export default async function plugin(room: RoomPluginApi) {
       },
     );
 
-  type ReadMode = "free" | "reply" | "failure";
+  type ReadMode = "free" | "failure";
   const readAccountUsage = async (
     account: Stored | typeof LOCAL,
     mode: ReadMode | undefined,
@@ -934,7 +939,6 @@ export default async function plugin(room: RoomPluginApi) {
     const profile = account.profile ? profilePath(account.profile) : undefined;
     if (mode === "free" || mode === "failure") return profile ? profileUsage(profile) : null;
     return claudeUsage(
-      await readSecret(account.id),
       profile,
       previous?.windows.length ? previous : undefined,
     );
@@ -1040,8 +1044,8 @@ export default async function plugin(room: RoomPluginApi) {
     pendingReads.set(key, { mark, mode, done });
     return done;
   };
-  // A Claude check is a real 1-token reply that can open a 5-hour window,
-  // so only the account in use is checked in the background. Cursor's usage is a plain read.
+  // Only the Claude account in use is polled on the short timer (full logins via /api/oauth/usage; token-only
+  // accounts update passively from turns). Cursor's usage is a plain read.
   const readMacUsage = () =>
     mac &&
     (limitedUntil("claude-code", LOCAL) ||
@@ -1103,9 +1107,8 @@ export default async function plugin(room: RoomPluginApi) {
     }, randomDelay(CLAUDE_POST_TURN_MIN_MS, CLAUDE_POST_TURN_MAX_MS));
     claudePostTurnTimer.unref();
   };
-  // Claude accounts not in use get a free read at start and every hour, one at a time. An account with no bars saved
-  // yet (added before they were kept, or its first check failed) gets one reply at start, so its row isn't empty.
-  const refreshIdle = async (fill = false) => {
+  // Claude accounts not in use get a free read at start and every hour, one at a time (never a fake reply).
+  const refreshIdle = async () => {
     for (const account of accounts) {
       if (disposed) return;
       // Antigravity's read runs agy for a few seconds, so its other accounts are read hourly too.
@@ -1119,11 +1122,7 @@ export default async function plugin(room: RoomPluginApi) {
       await refreshUsage(
         account,
         true,
-        account.provider === "acp-antigravity"
-          ? undefined
-          : fill && !usage.get(account.id)?.windows.length
-            ? "reply"
-            : "free",
+        account.provider === "acp-antigravity" ? undefined : "free",
       );
     }
   };
@@ -1165,7 +1164,7 @@ export default async function plugin(room: RoomPluginApi) {
   });
   scheduleClaudePoll();
   background(refreshAll(false, true));
-  background(refreshIdle(true));
+  background(refreshIdle());
   // Each Claude account saved before organizations with an email, which runs on its token alone, reads that token's
   // organization once per start, one at a time (#748). A failed read leaves it unread until the next start.
   background(
@@ -2273,6 +2272,7 @@ export default async function plugin(room: RoomPluginApi) {
         if (provider === "claude-code") {
           macCloud = null;
           inCloud = null;
+          cloudConfirmedAt = Date.now();
           cloudStale = false;
           await dropSecret(LOCAL);
           await kv.set("mac-cloud:v1", null);
@@ -2720,9 +2720,19 @@ export default async function plugin(room: RoomPluginApi) {
         thread.executionTarget !== "cloud" &&
         !onOwnLogin(thread)
       ) {
-        // An account with only its one-year token has no login to mark: read it now, so a rejected token shows at once.
+        // A token-only account has no full login to mark: flag it directly so it prompts Sign in again without pinging /v1/messages.
         if (account.profile) await noteLoginFailed(account.id, Date.now());
-        else background(refreshUsage(account, true));
+        else {
+          const previous = usage.get(account.id);
+          usage.set(account.id, {
+            windows: previous?.windows ?? [],
+            credits: previous?.credits ?? null,
+            error: "Claude rejected this login. Sign in again.",
+            signInAgain: true,
+            at: Date.now(),
+          });
+          publishChanged("claude-code");
+        }
       }
       return;
     }
@@ -2769,6 +2779,89 @@ export default async function plugin(room: RoomPluginApi) {
     if (used !== now && limitedUntil(provider.data, now) === null)
       await limited.resume(event.threadId, now);
   });
+
+  // Update Claude usage bars passively from real turns (Local and Cloud) with zero extra API calls.
+  room.events.on(
+    "experimental_provider.rateLimits",
+    async ({ threadId, rateLimits, observedAtMs }) => {
+      if (disposed || rateLimits.providerId !== "claude-code") return;
+      const read = rateLimitsToClaudeUsage(rateLimits);
+      if (!read) return;
+      const thread = await room.sdk.threads.get({ threadId }).catch(() => null);
+      if (disposed || !thread || thread.providerId !== "claude-code" || onOwnLogin(thread))
+        return;
+      const observed = threadAccount.get(threadId);
+      const ran = observed?.key.startsWith("claude-code:") ? observed : undefined;
+      let used: string;
+      let key: string;
+      if (thread.executionTarget === "cloud") {
+        // Ignore stale historic Cloud replays or turns while Cloud is switching accounts.
+        if (
+          cloudStale ||
+          cloudPending !== null ||
+          observedAtMs < cloudConfirmedAt ||
+          Date.now() - observedAtMs > 5 * 60_000
+        )
+          return;
+        const cloudId =
+          inCloud ??
+          (accounts.some((entry) => entry.provider === "claude-code")
+            ? null
+            : LOCAL);
+        if (!cloudId || (ran && ran.id !== cloudId)) return;
+        used = cloudId;
+        key = limitKey("claude-code", cloudId);
+      } else {
+        if (!ran) return;
+        if (ran.id !== LOCAL) {
+          const account = accounts.find(
+            (entry) => entry.provider === "claude-code" && entry.id === ran.id,
+          );
+          if (!account || (account.profile && account.profile !== ran.profile))
+            return;
+        }
+        used = ran.id;
+        key = ran.key;
+      }
+
+      const previous = usage.get(used);
+      const mergedWindows = read.windows.length
+        ? mergeClaudeTurnWindows(previous?.windows ?? [], read.windows, observedAtMs)
+        : (previous?.windows ?? []);
+      const credits = read.credits ?? (rateLimits.status === "blocked" ? previous?.credits ?? null : null);
+      const moved = JSON.stringify(mergedWindows) !== JSON.stringify(previous?.windows);
+      const creditsChanged = !credits !== !previous?.credits;
+      const clearErr = rateLimits.status !== "blocked" && (previous?.error || previous?.signInAgain);
+      if (read.windows.length > 0 || read.credits !== null || clearErr) {
+        usage.set(used, {
+          windows: mergedWindows,
+          credits,
+          error: clearErr ? null : (previous?.error ?? null),
+          signInAgain: clearErr ? false : (previous?.signInAgain ?? false),
+          at: Math.max(previous?.at ?? 0, observedAtMs),
+        });
+      }
+
+      const mark = limits[key];
+      const nextMark =
+        mark === undefined
+          ? undefined
+          : afterUsage(mark, read, rateLimits.status === "blocked");
+      if (nextMark !== mark) {
+        if (nextMark === null) {
+          delete limits[key];
+          limitedAt.delete(key);
+        } else if (nextMark !== undefined) {
+          limits[key] = nextMark;
+        }
+        await kv.set("limits:v1", limits);
+      }
+      if (used !== LOCAL && moved) await saveUsage();
+      if (moved || creditsChanged || clearErr || nextMark !== mark) {
+        publishChanged("claude-code");
+      }
+    },
+  );
 
   // A thread that runs again, or is gone, no longer waits for a switch.
   for (const name of [

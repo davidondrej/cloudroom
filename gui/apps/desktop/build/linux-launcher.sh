@@ -44,15 +44,39 @@ while [ "$status" -gt 128 ]; do
 done
 trap - TERM INT HUP QUIT
 
+is_node_child() {
+  local kv
+  while IFS= read -r -d '' kv || [ -n "$kv" ]; do
+    [ "$kv" = "ELECTRON_RUN_AS_NODE=1" ] && return 0
+  done < "$1/environ" 2>/dev/null
+  return 1
+}
+
+# Kill leftover Chromium helpers so unmounting won't SIGBUS them, but spare
+# ELECTRON_RUN_AS_NODE=1 backend processes so Local agents survive a window crash (#75).
 for ((round = 0; round < 20; round++)); do
   left=()
   for proc in /proc/[0-9]*; do
     exe="$(readlink "$proc/exe" 2>/dev/null)" || continue
-    [[ "$exe" == "$appdir"/* ]] && left+=("${proc#/proc/}")
+    [[ "$exe" == "$appdir"/* ]] || continue
+    is_node_child "$proc" && continue
+    left+=("${proc#/proc/}")
   done
   [ "${#left[@]}" -eq 0 ] && break
   kill -KILL "${left[@]}" 2>/dev/null
   sleep 0.1
+done
+
+# Keep the AppImage mount open while any surviving backend process runs from it.
+trap '' HUP
+while :; do
+  backend=0
+  for proc in /proc/[0-9]*; do
+    exe="$(readlink "$proc/exe" 2>/dev/null)" || continue
+    [[ "$exe" == "$appdir"/* ]] && is_node_child "$proc" && { backend=1; break; }
+  done
+  [ "$backend" -eq 0 ] && break
+  sleep 0.5
 done
 
 exit "$status"

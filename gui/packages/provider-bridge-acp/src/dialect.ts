@@ -21,6 +21,7 @@ import {
   type AcpMaintenanceDialect,
 } from "./bridge/provider-maintenance.js";
 import { OPENCLAW_ACP_DIALECT } from "./openclaw.js";
+import { DSH_DIALECT } from "./dsh.js";
 import { delegationPresentation } from "./presentation.js";
 import {
   commandRawOutputSchema,
@@ -834,6 +835,7 @@ export const HERMES_ACP_DIALECT: AcpDialect = {
 };
 
 const DIALECTS_BY_ID: ReadonlyMap<string, AcpDialect> = new Map([
+  [DSH_DIALECT.id, DSH_DIALECT],
   [CURSOR_ACP_DIALECT.id, CURSOR_ACP_DIALECT],
   [GROK_ACP_DIALECT.id, GROK_ACP_DIALECT],
   [FX_ACP_DIALECT.id, FX_ACP_DIALECT],

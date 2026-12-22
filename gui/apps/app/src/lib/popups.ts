@@ -82,9 +82,11 @@ export function usePopupState() {
 // card shows only while that budget has a card left, and keeps its own limit of one a week (docs/scopes/skill-suggestions.md).
 // So does the Sites & files card, shown once per account (components/thread/SitesCard.tsx).
 // So does the "build next" note: it spends none of the budget, and is asked once per round (docs/scopes/build-next.md).
-const CARDS = ["update", "cloud", "sites", "skill", "build", "star"] as const;
+// `page` is the bubble in the chat at the first page the agent makes. It takes its turn with them, so two offers never
+// show at once (docs/scopes/hosting-offering.md#a-page-the-agent-made).
+const CARDS = ["update", "cloud", "page", "sites", "skill", "build", "star"] as const;
 type Card = (typeof CARDS)[number];
-const cardWantsAtom = atom<Record<Card, number>>({ update: 0, cloud: 0, sites: 0, skill: 0, build: 0, star: 0 });
+const cardWantsAtom = atom<Record<Card, number>>({ update: 0, cloud: 0, page: 0, sites: 0, skill: 0, build: 0, star: 0 });
 const REFUSED_WAIT_MS = 10 * 60_000;
 const cardRefusedAtom = atom(false);
 
@@ -120,7 +122,7 @@ export function useCardBudget() {
 }
 
 /** Claims a showing in the account's card record, or saves the answer. `ok` false: it may not show. Null: it could not be reached. */
-export async function sendCorner(card: "build" | "sites", key: string, event: "shown" | "opened" | "closed", variant?: string): Promise<boolean | null> {
+export async function sendCorner(card: "build" | "sites" | "friend" | "page", key: string, event: "shown" | "opened" | "closed", variant?: string): Promise<boolean | null> {
   const response = await fetchWithAppSurface("/api/v1/cloudroom/corner", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ card, key, event, ...(variant ? { variant } : {}) }),
   }).catch(() => null);

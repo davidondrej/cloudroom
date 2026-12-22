@@ -23,6 +23,7 @@ import {
 } from "@/hooks/queries/cloudroom-queries";
 import { useSystemProviders } from "@/hooks/queries/system-queries";
 import { useThisComputer } from "@/hooks/useHostDaemon";
+import { useThread } from "@/hooks/queries/thread-queries";
 import { ClaudeInlineSignIn, useClaudeConnection } from "@/components/ClaudeConnection";
 import { cancelCloudReconnect, connectCursorKey, reconnectCloud, useCloudReconnect } from "@/lib/cloud-reconnect";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
@@ -31,6 +32,8 @@ import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-ic
 import { sdk } from "@/lib/sdk";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import type { ThreadTimelineViewRow } from "@cloudroom/thread-view";
+import { FallbackAgentActions, useFallbackSwitch } from "./ErrorRecoveryRow";
+import { LogoIcon } from "./PlanLimitRow";
 
 /** The last failed Cloud start that Cloud refused for an agent's login. It replaces the "Provisioning thread failed" log. */
 export const LatestCloudLoginRowIdContext = createContext<string | null>(null);
@@ -114,8 +117,24 @@ export function CloudLoginRow({ row, provider, latest, className }: { row: Threa
     enabled: latest && copyOffCandidate && Boolean(status?.authRequired) && !status?.sessionId,
     retry: false,
   });
+  const thread = useThread(row.threadId).data;
+  const canFallback = latest && Boolean(status?.authRequired) && !status?.sessionId && !enabling && !state.waiting;
+  const sw = useFallbackSwitch(row.threadId, canFallback);
+  if (sw.switchingChecklist) return sw.switchingChecklist(cloudLoginTitle(provider), className);
   if (!latest || !status) return null;
   if (status.sessionId) {
+    if (thread?.providerId && thread.providerId !== provider) {
+      const to = sw.agentOf(thread.providerId);
+      return (
+        <p className={cn("flex flex-wrap items-center gap-2 py-1 text-sm text-muted-foreground", className)}>
+          <LogoIcon logo={sw.agentOf(provider)} className="size-3.5" />
+          {cloudLoginName(provider)} wasn&apos;t connected in Cloud
+          <Icon name="ArrowRight" className="size-3.5" aria-hidden />
+          <LogoIcon logo={to} className="size-3.5" />
+          {to.name} took over
+        </p>
+      );
+    }
     return (
       <p className={cn("flex items-center gap-2 py-1 text-sm text-muted-foreground", className)}>
         <Icon name="Check" className="size-3.5 text-success" aria-hidden />
@@ -171,11 +190,14 @@ export function CloudLoginRow({ row, provider, latest, className }: { row: Threa
       ) : null}
       {provider === "claude-code" && !busy ? (
         <div className="pl-7">
-          <ClaudeInlineSignIn
-            target={{ target: "cloud" }}
-            onContinue={() => retryCloudStart.mutate()}
-            continuing={retryCloudStart.isPending}
-          />
+          <div className="flex flex-wrap items-start gap-2">
+            <ClaudeInlineSignIn
+              target={{ target: "cloud" }}
+              onContinue={() => retryCloudStart.mutate()}
+              continuing={retryCloudStart.isPending}
+            />
+            <FallbackAgentActions sw={sw} disabled={retryCloudStart.isPending} />
+          </div>
           {retryCloudStart.error ? (
             <p role="alert" className="mt-2 text-xs text-destructive">
               {retryCloudStart.error.message}
@@ -191,17 +213,21 @@ export function CloudLoginRow({ row, provider, latest, className }: { row: Threa
             </Button>
           ) : copyOff ? (
             <>
-              <Button type="button" size="sm" variant="default" onClick={() => void handleCopyAndRetry()}>
+              <Button type="button" size="sm" variant="default" disabled={sw.busy} onClick={() => void handleCopyAndRetry()}>
                 Copy {computerTitle} logins &amp; retry
               </Button>
+              <FallbackAgentActions sw={sw} />
               <Button type="button" size="sm" variant="ghost" onClick={() => navigate("/settings/cloud-environment")}>
                 Cloud settings
               </Button>
             </>
           ) : (
-            <Button type="button" size="sm" variant="outline" onClick={() => reconnectCloud(provider, () => navigate(`/settings/providers/${provider}`))}>
-              Reconnect
-            </Button>
+            <>
+              <Button type="button" size="sm" variant="outline" disabled={sw.busy} onClick={() => reconnectCloud(provider, () => navigate(`/settings/providers/${provider}`))}>
+                Reconnect
+              </Button>
+              <FallbackAgentActions sw={sw} />
+            </>
           )}
           {state.waiting && state.code ? <DeviceCode code={state.code} /> : null}
           {state.waiting && state.url ? (
@@ -306,11 +332,15 @@ export function HermesLoginRow({ row, reason, latest, className }: { row: Thread
     healedThreads.add(row.threadId);
     startRetry(false);
   }, [heal, row.threadId, failedAt, startRetry]);
+  const sw = useFallbackSwitch(row.threadId, latest);
   const logo = (size: string) => (
     <span className="inline-flex shrink-0" style={agent ? getProviderIconTintStyle(agent) : undefined}>
       <Logo className={cn(size, "text-muted-foreground")} />
     </span>
   );
+  if (sw.switchingChecklist) {
+    return sw.switchingChecklist(`Hermes isn't signed in${cloud ? " in Cloud" : " for this model"}`, className);
+  }
   if (!latest) {
     return (
       <p className={cn("flex items-center gap-2 py-1 text-sm text-muted-foreground", className)}>
@@ -367,7 +397,8 @@ export function HermesLoginRow({ row, reason, latest, className }: { row: Thread
           {!found && (!provider || provider === "nous") ? (
             <Button type="button" size="sm" variant={cloud ? "outline" : "default"} onClick={() => signIn.mutate(undefined)}>Sign in with Nous Portal</Button>
           ) : null}
-          <Button type="button" size="sm" variant="ghost" onClick={() => retry.mutate(false)}>
+          <FallbackAgentActions sw={sw} />
+          <Button type="button" size="sm" variant="ghost" disabled={sw.busy} onClick={() => retry.mutate(false)}>
             <Icon name="RotateCcw" className="size-3.5" aria-hidden />
             Retry
           </Button>

@@ -522,7 +522,6 @@ async function smokeLinuxAppImageLifecycle() {
   const stderr = [];
   let child = null;
   let guiMount = null;
-  let runtimeMount = null;
   let runtime = null;
 
   try {
@@ -622,7 +621,7 @@ async function smokeLinuxAppImageLifecycle() {
     }
     if (runtimeProcess.processGroupId !== runtime.pid) {
       throw new Error(
-        "The AppImage runtime supervisor is not its group leader",
+        "The owned runtime is not its own process-group leader",
       );
     }
     if (!runtimeProcess.command.includes(runtime.bridgePath)) {
@@ -630,49 +629,87 @@ async function smokeLinuxAppImageLifecycle() {
     }
 
     guiMount = resolveMountFromBridgePath(runtime.bridgePath);
-    runtimeMount = runtimeProcess.environment.APPDIR ?? null;
+    const runtimeMount = runtimeProcess.environment.APPDIR ?? null;
     if (runtimeMount === null || runtimeMount.length === 0) {
       throw new Error("The runtime supervisor did not inherit APPDIR");
     }
-    if (guiMount === runtimeMount) {
-      throw new Error("The GUI and owned runtime unexpectedly share a mount");
+    if (guiMount !== runtimeMount) {
+      throw new Error(
+        `Expected GUI and owned runtime to share one AppImage mount (${guiMount} !== ${runtimeMount})`,
+      );
     }
-    if (!(await isMounted(guiMount)) || !(await isMounted(runtimeMount))) {
-      throw new Error("Expected both AppImage FUSE mounts to be active");
+    if (!runtimeProcess.executablePath.startsWith(`${guiMount}/`)) {
+      throw new Error(
+        `Expected runtime executable inside shared mount ${guiMount}, got ${runtimeProcess.executablePath}`,
+      );
+    }
+    if (!(await isMounted(guiMount))) {
+      throw new Error("Expected the shared AppImage FUSE mount to be active");
     }
 
-    // The GUI is an anchored group of its own. The runtime supervisor starts a
-    // separate session, so killing this exact group models an unclean desktop
-    // crash without touching the owned server/daemon/watcher tree.
-    process.kill(-child.pid, "SIGKILL");
-    await waitForChildExit(child, exitTimeoutMs);
-    await killProcessesExecutingFromMount(guiMount);
-    await unmount(guiMount);
+    // Simulate an unclean Electron window crash while keeping the AppImage
+    // launcher alive: linux-launcher.sh must kill stray Chromium helpers, spare
+    // ELECTRON_RUN_AS_NODE=1 backend processes, and hold the shared mount open.
+    const guiMountProcesses = (
+      await findProcessesExecutingFromMount(guiMount)
+    ).filter((proc) => proc.environment.ELECTRON_RUN_AS_NODE !== "1");
+    if (guiMountProcesses.length === 0) {
+      throw new Error(
+        `Expected Electron GUI processes executing from ${guiMount}`,
+      );
+    }
+    for (const proc of guiMountProcesses) {
+      try {
+        process.kill(proc.pid, "SIGKILL");
+      } catch (error) {
+        if (
+          typeof error !== "object" ||
+          error === null ||
+          !("code" in error) ||
+          error.code !== "ESRCH"
+        ) {
+          throw error;
+        }
+      }
+    }
     await waitFor({
-      describe: `GUI mount ${guiMount} to disappear`,
-      predicate: async () => !(await isMounted(guiMount)),
+      describe: `crashed Electron GUI processes in ${guiMount} to exit`,
+      predicate: async () =>
+        (await findProcessesExecutingFromMount(guiMount)).every(
+          (proc) => proc.environment.ELECTRON_RUN_AS_NODE === "1",
+        ),
       timeoutMs: exitTimeoutMs,
     });
 
     if (!(await processIsLive(runtime.pid))) {
-      throw new Error("The owned runtime exited with the GUI AppImage");
+      throw new Error("The owned runtime exited when the GUI crashed");
     }
-    if (!(await isMounted(runtimeMount))) {
+    if (!(await isMounted(guiMount))) {
       throw new Error(
-        "The owned runtime AppImage mount disappeared with the GUI",
+        "The shared AppImage mount disappeared while the owned runtime was live",
       );
     }
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (!(await serverIsHealthy(runtime.serverUrl))) {
-        throw new Error("bb became unhealthy after the GUI mount teardown");
+        throw new Error("bb became unhealthy after the GUI crashed");
       }
       await sleep(250);
     }
 
+    // Once the surviving backend stops, linux-launcher.sh must exit on its own
+    // and let the AppImage unmount cleanly.
+    await stopRuntime(runtime);
+    runtime = null;
+    await waitForChildExit(child, exitTimeoutMs);
+    await waitFor({
+      describe: `shared AppImage mount ${guiMount} to unmount automatically`,
+      predicate: async () => !(await isMounted(guiMount)),
+      timeoutMs: exitTimeoutMs,
+    });
+
     console.log(
       `AppImage lifecycle smoke passed: ${appImage}\n` +
-        `GUI mount removed: ${guiMount}\n` +
-        `Owned runtime remained healthy on: ${runtimeMount}`,
+        `Shared mount survived GUI crash and unmounted cleanly: ${guiMount}`,
     );
   } finally {
     if (runtime !== null) {
@@ -693,11 +730,9 @@ async function smokeLinuxAppImageLifecycle() {
       await waitForChildExit(child, exitTimeoutMs);
     }
     await killIsolatedProcesses({ dataDir, userDataDir });
-    for (const mount of [guiMount, runtimeMount]) {
-      if (mount !== null) {
-        await killProcessesExecutingFromMount(mount);
-        await unmount(mount);
-      }
+    if (guiMount !== null) {
+      await killProcessesExecutingFromMount(guiMount);
+      await unmount(guiMount);
     }
     await rm(smokeRoot, { force: true, recursive: true });
   }

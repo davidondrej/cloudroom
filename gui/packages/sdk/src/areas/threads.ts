@@ -33,6 +33,8 @@ import {
   type MoveThreadResponse,
   type MoveThreadToWorktreeRequest,
   type MoveThreadToWorktreeResponse,
+  type PinThreadRequest,
+  type PinThreadResponse,
   type PromptHistoryQuery,
   type PromptHistoryResponse,
   type QueuedMessageListQuery,
@@ -541,7 +543,7 @@ export interface ThreadsArea {
   output(args: ThreadOutputArgs): Promise<ThreadOutputResponse>;
   move(args: ThreadMoveArgs): Promise<MoveThreadResponse>;
   worktree(args: ThreadWorktreeArgs): Promise<MoveThreadToWorktreeResponse>;
-  pin(args: ThreadActionArgs): Promise<ThreadMutationResult>;
+  pin(args: ThreadActionArgs & PinThreadRequest): Promise<PinThreadResponse>;
   promptHistory(args: ThreadPromptHistoryArgs): Promise<ThreadPromptHistoryResult>;
   queuedMessages: ThreadQueuedMessagesArea;
   reorderPinned(args: ThreadPinOrderArgs): Promise<ThreadPinOrderResult>;
@@ -885,7 +887,8 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
           json: { carry: carry ?? [], ...(self === undefined ? {} : { self }) },
         }),
       ),
-    pin: async ({ threadId }) => transport.readJson(th()[":id"].pin.$post({ param: { id: threadId } })),
+    pin: async ({ threadId, signal, ...json }) =>
+      transport.readJson(th()[":id"].pin.$post({ param: { id: threadId }, json }, ...withSignal(signal))),
     promptHistory: async ({ threadId, limit, signal }) =>
       transport.readJson(th()[":id"]["prompt-history"].$get({ param: { id: threadId }, query: { limit } }, ...withSignal(signal))),
     reorderPinned: async ({ threadId, previousThreadId, nextThreadId }) =>

@@ -1497,6 +1497,7 @@ impl Manager {
             runtime::Kind::OpenClaw => runtime::OPENCLAW_REASONING_LEVELS.contains(&reasoning),
             runtime::Kind::AgentZero => runtime::AGENT_ZERO_REASONING_LEVELS.contains(&reasoning),
             runtime::Kind::Omp => runtime::OMP_REASONING_LEVELS.contains(&reasoning),
+            runtime::Kind::Dsh => runtime::DSH_REASONING_LEVELS.contains(&reasoning),
             runtime::Kind::A0Lite => runtime::A0LITE_REASONING_LEVELS.contains(&reasoning),
         };
         if !supported {
@@ -4773,6 +4774,9 @@ impl Manager {
                     if let Some(harness) = data["harness"].as_str().filter(|_| !old_login()) {
                         self.clear_plan(harness, false);
                     }
+                    return Ok(());
+                }
+                if kind == "rate_limits" && old_login() {
                     return Ok(());
                 }
                 let current = local.sessions[id].current_request.clone();

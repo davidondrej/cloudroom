@@ -66,6 +66,8 @@ pub const FEATURES: &[&str] = &[
     "system_prompt",
     "computer_use",
     "gpu",
+    // `room-cli macos` and its skill: a cloud Mac through the GPU tool.
+    "macos",
     "hosting",
     "codex_auth",
     "codex_auth_import",
@@ -111,6 +113,8 @@ pub const FEATURES: &[&str] = &[
     "loop_runs",
     // `room-cli loop report --next` and `--if-changed`/`--backoff` (ADR 20261203-111112).
     "loop_pacing",
+    // `room-cli wake list` and `wake cancel ID`: the website then names them, not the loop commands.
+    "wake_events",
     // A start's `follow_model`, and a family name (`astra`) as its model (ADR 20261214-222358).
     "follow_model",
     "mac_device",

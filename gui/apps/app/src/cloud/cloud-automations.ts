@@ -4,6 +4,7 @@ import {
   parseLoopTemplatesCatalog,
   type LoopTemplatesCatalog,
 } from "room-plugin-automations/templates";
+import { cloudWakes, type CloudWakeRow } from "room-plugin-automations/wake-events";
 import { cloudApi, type CloudThreadSummary } from "./cloud-api";
 
 type Json = Record<string, unknown>;
@@ -20,16 +21,9 @@ const CLOUD_PAUSE_RE =
   /^Paused after (\d+) failed runs\.\s*(?:Last error: |The last run failed: )?/u;
 const CLOUD_RUN_TITLES = new Set(["Automation run", "Loop run"]);
 
-interface CloudLoopRow {
-  id: string;
-  thread_id: string;
-  session_id?: string | null;
-  session_thread_id?: string | null;
+interface CloudLoopRow extends CloudWakeRow {
   project_id?: string | null;
-  name: string;
-  enabled: boolean;
   new_thread?: boolean;
-  run_at?: string | null;
   last_run_at?: string | null;
   last_error?: string | null;
   created_at: string;
@@ -230,7 +224,7 @@ export class CloudAutomations {
       : [];
     return {
       ...raw,
-      automations: list.map((loop) => {
+      automations: list.filter((loop) => loop.kind !== "wake").map((loop) => {
         const home = loop.thread_id.startsWith("proj_") ? loop.thread_id : null;
         const summary = home ? undefined : this.deps.getThreadSummary(loop.thread_id);
         const threadAgent = summary
@@ -269,7 +263,7 @@ export class CloudAutomations {
       if (
         loop.new_thread ||
         loop.thread_id.startsWith("proj_") ||
-        (!loop.enabled && loop.run_at) ||
+        loop.run_at ||
         (loop.session_id && !loop.session_thread_id)
       ) {
         continue;
@@ -435,6 +429,11 @@ export class CloudAutomations {
           action: "keys",
         });
         return ok({ names: Array.isArray(result.names) ? result.names : [] });
+      }
+      if (method === "wake_events") {
+        const thread = String(input.threadId);
+        const { automations = [] } = await cloudApi.automations<{ automations?: CloudLoopRow[] }>({ action: "list", thread });
+        return ok(cloudWakes(automations, thread));
       }
       if (method === "paused_loops") {
         return ok(await this.buildPausedLoops(input));

@@ -15,7 +15,7 @@ const PLUGIN_ID = "provider-acp";
 const DECLARED_ICON_NAMES = Object.keys(
   z
     .object({
-      bb: z.object({
+      room: z.object({
         branding: z.object({
           experimental_icons: z.record(z.string(), z.string()),
         }),
@@ -25,7 +25,7 @@ const DECLARED_ICON_NAMES = Object.keys(
       JSON.parse(
         readFileSync(new URL("./package.json", import.meta.url), "utf8"),
       ),
-    ).bb.branding.experimental_icons,
+    ).room.branding.experimental_icons,
 );
 
 function customAgents(...agents: unknown[]): string {
@@ -89,6 +89,22 @@ describe("the ACP plugin's registrations", () => {
 
     expect(registeredIds(host)).toContain("acp-cursor");
     expect(registeredIds(host)).toContain("acp-amp");
+  });
+
+  it("only requests a DeepSeek grant for an explicit Cloud Credits turn", async () => {
+    const host = await loadPlugin({});
+    const grant = vi.fn(async () => ({ token: "fixture", baseUrl: "https://example.invalid" }));
+    host.harness.sdk.stub("cloudroom.inference", grant);
+    const resolve = (model: string, threadId?: string) =>
+      host.harness.behavior.resolveProviderEnv("acp-dsh", { hostId: "local", model, ...(threadId && { threadId }) });
+    const paid = '["cloudroom-credits","deepseek-v4.1-flash-1214"]';
+    expect(await resolve(paid)).toEqual([]);
+    expect(await resolve('["deepseek-official","deepseek-flash"]', "t")).toEqual([]);
+    expect(await resolve(paid, "t")).toContainEqual(expect.objectContaining({ name: "CLOUDROOM_DSH_KEY" }));
+    expect(grant).toHaveBeenCalledTimes(1);
+    grant.mockRejectedValueOnce({ status: 401 }).mockRejectedValueOnce({ status: 503 });
+    await expect(resolve(paid, "t")).rejects.toThrow("Sign in to Cloudroom");
+    await expect(resolve(paid, "t")).rejects.toThrow("temporarily unavailable");
   });
 
   it("replaces a shipped installed-only agent with a configured one", async () => {

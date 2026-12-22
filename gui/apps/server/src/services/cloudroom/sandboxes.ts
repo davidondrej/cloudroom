@@ -9,6 +9,7 @@ import { gzipSync } from "node:zlib";
 import type { HostDaemonContributedEnvEntry } from "@cloudroom/host-daemon-contract";
 import { cursorAuthFile, execPortableFile, findCliExecutable, hermesHome, killPortableProcess, readCursorAuth, spawnPortableProcess, tarCommand, userEnvironmentEntries } from "@cloudroom/process-utils";
 import { stripLocalHermesConfigYaml } from "@cloudroom/process-utils/local-models";
+import { stripCloudroomKimiToml, stripCloudroomYamlProvider } from "@cloudroom/process-utils/cloudroom-inference";
 import { rawThreadIdSchema, reasoningLevelSchema, COMPUTER, type ThreadCreateOrigin } from "@cloudroom/domain";
 import { z } from "zod";
 import { threadCreditMinutesSchema } from "./thread-credits.js";
@@ -766,7 +767,7 @@ async function macHermesLogin(): Promise<string | null> {
   const [auth, env, config] = await Promise.all([
     read("auth.json"),
     read(".env").then(withoutComments),
-    read("config.yaml").then((raw) => withoutComments(stripLocalHermesConfigYaml(raw))),
+    read("config.yaml").then((raw) => withoutComments(stripCloudroomYamlProvider(stripLocalHermesConfigYaml(raw)))),
   ]);
   const login = Object.fromEntries(Object.entries({ auth, env, config }).filter(([, value]) => value.trim()));
   return auth.trim() || env.trim() || HERMES_CONFIG_KEY.test(config) ? JSON.stringify(login) : null;
@@ -781,7 +782,7 @@ export async function macKimiLogin(): Promise<string | null> {
   const names = (await readdir(join(home, "credentials")).catch(() => [] as string[])).sort().filter(name => /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}\.json$/.test(name));
   const tokens = await Promise.all(names.map(async name => [name, await read(join("credentials", name))] as const));
   const credentials = Object.fromEntries(tokens.filter(([, text]) => text.trim()));
-  const config = await read("config.toml");
+  const config = stripCloudroomKimiToml(await read("config.toml"));
   if (!config.trim() || (!Object.keys(credentials).length && !/^\s*api_key\s*=\s*\S/m.test(config))) return null;
   return JSON.stringify({ config, credentials });
 }
@@ -875,8 +876,9 @@ export async function macOmpLogin(): Promise<string | null> {
     throw new Error(`omp auth export failed (${reason})`);
   }
   const auth = (parsed.credentials as unknown[]).length > 0 ? exportRun.stdout : "";
-  if (!auth && !models) return null;
-  return JSON.stringify({ ...(auth ? { auth } : {}), ...(config ? { config } : {}), ...(models ? { models } : {}) });
+  const cleanedModels = stripCloudroomYamlProvider(models).trim();
+  if (!auth && !cleanedModels) return null;
+  return JSON.stringify({ ...(auth ? { auth } : {}), ...(config ? { config } : {}), ...(cleanedModels ? { models: `${cleanedModels}\n` } : {}) });
 }
 
 /** This computer's OpenClaw sign-ins and API keys, and its model settings, or null when OpenClaw has none here.
@@ -1635,6 +1637,17 @@ export class SandboxDirectory {
         createdAt: z.string(),
       })).default([]),
     }).parse(value);
+  }
+
+  /** The friend invite offer (docs/scopes/invites.md): what its ticket shows, or null when it isn't for this account now. */
+  async inviteTicket() {
+    const { ticket } = z.object({ ticket: z.object({ credits: z.number().int().positive(), friend_credits: z.number().int().positive() }).nullable() }).parse(await this.call({ action: "ticket" }, "invites"));
+    return ticket && { credits: ticket.credits, friendCredits: ticket.friend_credits };
+  }
+
+  /** This account's own invite link, made the first time it asks. */
+  async inviteLink() {
+    return z.object({ url: z.string().url() }).parse(await this.call({ action: "link" }, "invites")).url;
   }
 
   /** Settings → Account standing bar & Leaderboard tab. */
@@ -2446,6 +2459,7 @@ export class SandboxDirectory {
     this.session = new AbortController();
     cancelMcpSignIns();
     this.signIns = null;
+    this.agentGrant = null;
     this.mcpNames.clear();
     this.mcpAt = 0;
     this.mcpDigest = null;
@@ -2919,8 +2933,13 @@ export class SandboxDirectory {
   }
 
   /** Whether a slow command in a Cloud thread is a job a GPU really speeds up, and what to offer (gpu-offer.ts). */
-  async gpuOffer(check: { thread: string; command: string; said: string }): Promise<unknown> {
+  async gpuOffer(check: { thread: string; command: string; said: string; earlier?: { command: string; ms: number }; early?: boolean }): Promise<unknown> {
     return this.call(check, "gpu-offer");
+  }
+
+  /** Whether a finished Cloud thread did a job worth repeating on a schedule (loop-offer.ts). */
+  async loopOffer(job: { title: string; messages: string[]; reply: string }): Promise<unknown> {
+    return this.call(job, "loop-offer");
   }
 
   /** Elastic Machines V1 approval cards and decisions (ADR 20261215-164307). */

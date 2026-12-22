@@ -189,6 +189,7 @@ describe("public provider installation routes", () => {
         "pi",
         "acp-hermes-agent",
         "acp-cursor",
+        "acp-dsh",
       ]);
       expect(Object.values(body).map((status) => status.displayName)).toEqual([
         "Claude Code",
@@ -197,6 +198,7 @@ describe("public provider installation routes", () => {
         "Pi",
         "Hermes Agent",
         "Cursor",
+        "DeepSeek Harness",
       ]);
       expect(
         responder.requests
@@ -236,6 +238,7 @@ describe("public provider installation routes", () => {
         "pi",
         "acp-hermes-agent",
         "acp-cursor",
+        "acp-dsh",
       ]);
     });
   });
@@ -279,6 +282,7 @@ describe("public provider installation routes", () => {
         "pi",
         "acp-hermes-agent",
         "acp-cursor",
+        "acp-dsh",
       ]);
       expect(Object.values(body).map((status) => status.displayName)).toEqual([
         "Codex",
@@ -286,6 +290,7 @@ describe("public provider installation routes", () => {
         "Pi",
         "Hermes Agent",
         "Cursor",
+        "DeepSeek Harness",
       ]);
       expect(warn).toHaveBeenCalledWith(
         {

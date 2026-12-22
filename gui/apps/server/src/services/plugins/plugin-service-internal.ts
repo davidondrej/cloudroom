@@ -2,6 +2,7 @@ import type { DbConnection } from "@cloudroom/db";
 import type {
   DynamicTool,
   PendingInteraction,
+  ProviderRateLimitState,
   Thread,
   ThreadQueuedMessage,
 } from "@cloudroom/domain";
@@ -209,6 +210,11 @@ export type PluginMentionResolveResult =
 export interface PluginThreadEventEmitter {
   emitThreadEvents(threadId: string): void;
   emitTerminalInput(terminal: TerminalSession): void;
+  emitProviderRateLimits(
+    threadId: string,
+    rateLimits: ProviderRateLimitState,
+    observedAtMs: number,
+  ): void;
   emitThreadCreated(thread: Thread): void;
   emitThreadActive(thread: Thread): void;
   emitThreadIdle(thread: Thread): void;

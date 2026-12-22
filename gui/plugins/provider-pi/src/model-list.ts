@@ -52,7 +52,6 @@ const PROVIDER_FALLBACK_DEFAULTS: Readonly<Record<string, string>> = {
   mistral: "devstral-medium-latest",
 };
 
-const HIDDEN_ROUTE_PROVIDERS = new Set(["uncensored", "cloudroom"]);
 const DATED_SNAPSHOT_SUFFIX = /-\d{8}$/;
 
 export interface PiCatalogModel {
@@ -135,7 +134,9 @@ function pickDefaultReasoningEffort(
 
 function formatModelDescription(model: PiCatalogModel): string {
   if (model.provider === "cloudroom") {
-    return "A mix of frontier models";
+    return model.id === "cloudroom-agent"
+      ? "A mix of frontier models"
+      : "Cloudroom Inference";
   }
   if (model.provider === "uncensored") {
     if (model.id.startsWith("e2ee-")) {
@@ -176,7 +177,11 @@ function toAvailableModel(model: PiCatalogModel): AvailableModel {
     ),
     isDefault: false,
   };
-  if (!HIDDEN_ROUTE_PROVIDERS.has(model.provider)) {
+  const hideRoute =
+    model.provider === "uncensored" ||
+    (model.provider === "cloudroom" &&
+      process.env.ROOM_PI_DISABLE_LOCAL_MODELS === "1");
+  if (!hideRoute) {
     entry.routeProviderId = model.provider;
   }
   if (isLocalProviderId(model.provider)) {

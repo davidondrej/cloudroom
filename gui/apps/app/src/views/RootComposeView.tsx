@@ -66,6 +66,7 @@ import {
   preloadThreadSecondaryPanel,
 } from "@/components/right-panel/shell/lazy-chunks";
 import type { BrowserAddressFocusRequest } from "@/components/right-panel/tabs/browser-tab";
+import { BrowserTabLifecycleObserver } from "@/components/right-panel/tabs/browser-visibility";
 import { EmptyStatePanel } from "@cloudroom/shared-ui/empty-state";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { PageShell } from "@/components/ui/page-shell.js";
@@ -1478,13 +1479,10 @@ function RootComposeSurface({
   );
   const openBrowserTabAndReveal = useCallback(
     (url?: string) => {
-      if (rootPanelThreadId === null) {
-        return;
-      }
       openBrowserTab(url);
       openCompactDrawer();
     },
-    [openBrowserTab, openCompactDrawer, rootPanelThreadId],
+    [openBrowserTab, openCompactDrawer],
   );
   const handleBrowserAddressFocusRequestConsumed = useCallback(
     (request: BrowserAddressFocusRequest) => {
@@ -1532,9 +1530,11 @@ function RootComposeSurface({
       canShowNativeBrowserView: boolean;
       onNativeFocus: () => void;
     }) => {
-      if (rootPanelThreadId === null) {
-        return null;
-      }
+      // Composer tabs survive environment changes. Keep their native owner and original environment stable.
+      const activeTab = browserTabs.find(
+        (tab) => tab.id === activeBrowserTabId,
+      );
+      if (!activeTab) return null;
       return (
         <LazyBrowserTabDeck
           browserTabs={browserTabs}
@@ -1543,11 +1543,11 @@ function RootComposeSurface({
           onAddressFocusRequestConsumed={
             handleBrowserAddressFocusRequestConsumed
           }
-          environmentId={rootPanelEnvironmentId}
+          environmentId={activeTab.environmentId}
           canShowNativeBrowserView={canShowNativeBrowserView}
           canHandleBrowserCommands={canHandleBrowserCommands}
           onNativeFocus={onNativeFocus}
-          threadId={rootPanelThreadId}
+          threadId={ROOT_COMPOSE_FIXED_PANEL_STATE_ID}
           onUpdate={updateBrowserTab}
         />
       );
@@ -1556,8 +1556,6 @@ function RootComposeSurface({
       browserAddressFocusRequest,
       browserTabs,
       handleBrowserAddressFocusRequestConsumed,
-      rootPanelEnvironmentId,
-      rootPanelThreadId,
       updateBrowserTab,
     ],
   );
@@ -2101,6 +2099,10 @@ function RootComposeSurface({
 
   return (
     <>
+      <BrowserTabLifecycleObserver
+        browserTabs={browserTabs}
+        threadId={ROOT_COMPOSE_FIXED_PANEL_STATE_ID}
+      />
       <RootComposePanelCommandHandlers
         isFocused={isFocusedPane}
         onClose={handleCloseWindowRequest}

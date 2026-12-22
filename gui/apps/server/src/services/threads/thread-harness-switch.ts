@@ -13,6 +13,7 @@ import {
 } from "@cloudroom/db";
 import {
   HARNESS_SWITCH_CONTINUE_TEXT,
+  DSH,
   isStandaloneBuiltinCompactCommand,
   SOFT_REFUSAL_CODE,
   SOFT_REFUSAL_CONTINUE_TEXT,
@@ -20,6 +21,7 @@ import {
   THREAD_MODEL_SELECTION_OPERATION,
   threadScope,
   type AgentSwitch,
+  type NeverStopBridge,
   type PermissionMode,
   type PromptInput,
   type ReasoningLevel,
@@ -59,7 +61,7 @@ import { loadFailedTurn, retryChain, type FailedTurnRecord } from "./turn-failed
 import {
   ANTIGRAVITY_MEDIA_BUDGET_ERROR,
   lastTurnReasoningLevel,
-  MISSING_SESSION_ERROR,
+  lostSession,
   messagesFromRows,
   sessionMayHoldHistory,
   threadMessageRows,
@@ -77,6 +79,12 @@ interface SwitchOptions {
   resend?: boolean;
   /** Set when the thread's chat shows the change. */
   agentSwitch?: AgentSwitch | undefined;
+  /** Set when Never Stop bridges or returns this thread. */
+  neverStop?: NeverStopBridge | undefined;
+  /** Runs inside the context-clear guard before mutating, so stale automatic switches abort cleanly. */
+  beforeSwitch?: ((thread: Thread) => void) | undefined;
+  /** Returns true when a user Stop cancelled an automatic switch mid-flight. */
+  isCancelled?: (() => boolean) | undefined;
 }
 
 /** What `resend` did. `starting`: sent, but the host hasn't confirmed the turn yet. */
@@ -207,6 +215,7 @@ async function switchThenResend(
   const from = await withThreadContextClearGuard(threadId, async () => {
     if (run.late) throw switchTimeout();
     const thread = requireSwitchableThread(deps, threadId);
+    options.beforeSwitch?.(thread);
     softRefusal = hasTrailingSoftRefusal(deps.db, threadId);
     run.cloud = isCloudThread(thread);
     if (run.cloud) {
@@ -278,6 +287,7 @@ async function switchThenResend(
               // A plan-limit card shows the new agent picking up only after a switch that continues right away.
               resend: options.resend === true,
               ...(options.agentSwitch ? { agentSwitch: options.agentSwitch } : {}),
+              ...(options.neverStop ? { neverStop: options.neverStop } : {}),
             },
           },
         });
@@ -334,6 +344,9 @@ async function switchThenResend(
     const override = resolveOverride(lastTurnReasoningLevel(history));
     const record = await prepare(true, history, permissionMode);
     if (run.late) throw switchTimeout();
+    if (options.isCancelled?.()) {
+      throw new ApiError(409, "never_stop_stale", "Harness switch cancelled.");
+    }
     deps.db.transaction((tx) => {
       updateThread(tx, deps.hub, threadId, { providerId: target.providerId });
       setThreadExecutionOverride(tx, { threadId, ...override });
@@ -348,9 +361,16 @@ async function switchThenResend(
     projectId: from.projectId,
   });
   if (!options.resend) return null;
+  if (options.isCancelled?.()) return { delivery: "failed", error: "cancelled" };
   if (restarted) return { delivery: "starting" };
   run.step = "resend";
-  return resendAfterSwitch(deps, threadId, replyBy, () => run.late, softRefusal);
+  return resendAfterSwitch(
+    deps,
+    threadId,
+    replyBy,
+    () => run.late || options.isCancelled?.() === true,
+    softRefusal,
+  );
 }
 
 /** An agent that can't build its launch options (say Cloudroom Agent, signed out) says why before the current one stops. */
@@ -436,11 +456,9 @@ async function resendAfterSwitch(
 }
 
 /**
- * Codex saves a session only once a turn starts, so it can't resume one whose first turn never started: "no rollout
- * found" (#335). The thread then moves to a fresh session that gets the conversation so far, as a switch does, and
- * its failed turn runs again there. `automatic` does this only when nothing is lost; a session that may hold history
- * the transcript lacks waits for the user's "Start fresh with the history". Nothing is written until the failed turn
- * is the latest, failed for this reason on `session`, and its retry is reserved.
+ * Retry a refused resume with the transcript. A missing Codex rollout may still hold native history (#335),
+ * so wait for user confirmation in that case. dsh explicitly rejects a missing session or a changed directory.
+ * Only retry the latest failed turn once its reservation and native session have been checked.
  */
 export async function continueInFreshSession(
   deps: LoggedPendingInteractionWorkSessionDeps,
@@ -460,6 +478,8 @@ export async function continueInFreshSession(
   }
   const refuse = (message: string) =>
     new ApiError(409, "no_failed_turn", message);
+  const dsh = thread.providerId === DSH.providerId;
+  if (!dsh && thread.providerId !== "codex") throw refuse("This provider cannot restart a lost session.");
   // A newer send or recovery may move on while the history file is written; it wins.
   const unchanged = (failed: FailedTurnRecord) => {
     const current = getThread(deps.db, threadId);
@@ -471,7 +491,7 @@ export async function continueInFreshSession(
     if (
       session === null ||
       current?.status !== "error" ||
-      current.providerId !== "codex" ||
+      current.providerId !== thread.providerId ||
       current.archivedAt !== null ||
       current.deletedAt !== null ||
       teleportBlocked(deps.db, threadId) ||
@@ -486,7 +506,7 @@ export async function continueInFreshSession(
     const reason = rejection
       ? (JSON.parse(rejection.data) as { message?: unknown }).message
       : null;
-    if (typeof reason !== "string" || !MISSING_SESSION_ERROR.test(reason)) {
+    if (typeof reason !== "string" || !lostSession(current.providerId, reason)) {
       throw refuse("This thread's last failure wasn't a lost session.");
     }
     return current;
@@ -501,6 +521,7 @@ export async function continueInFreshSession(
           const before = unchanged(failed);
           if (
             automatic &&
+            !dsh &&
             session !== null &&
             sessionMayHoldHistory(deps.db, before, session)
           ) {
@@ -523,7 +544,7 @@ export async function continueInFreshSession(
               operation: THREAD_HARNESS_SWITCH_OPERATION,
               operationId: createEventId(),
               status: "completed",
-              message: `Continued in a new ${current.providerId} session.`,
+              message: `Continued in a new ${dsh ? DSH.name : current.providerId} session.`,
               metadata: {
                 from: current.providerId,
                 to: current.providerId,

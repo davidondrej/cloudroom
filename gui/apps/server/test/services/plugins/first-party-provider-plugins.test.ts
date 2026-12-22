@@ -40,21 +40,8 @@ const FIRST_PARTY_PROVIDER_DECLARATIONS = [
     displayName: "Antigravity",
     supportsThreadArchive: false,
     supportsThreadRename: false,
-    fork: "tip",
-    supportsManualCompaction: false,
-    supportsUsage: true,
-    visibility: "always",
-    hasLogo: true,
-  },
-  {
-    builtinName: "provider-acp",
-    pluginId: "provider-acp",
-    providerId: "acp-cursor",
-    displayName: "Cursor",
-    supportsThreadArchive: false,
-    supportsThreadRename: false,
     fork: "none",
-    supportsManualCompaction: false,
+    supportsManualCompaction: true,
     supportsUsage: true,
     visibility: "always",
     hasLogo: true,
@@ -69,6 +56,32 @@ const FIRST_PARTY_PROVIDER_DECLARATIONS = [
     fork: "checkpoint",
     supportsManualCompaction: true,
     supportsUsage: false,
+    visibility: "always",
+    hasLogo: true,
+  },
+  {
+    builtinName: "provider-acp",
+    pluginId: "provider-acp",
+    providerId: "acp-hermes-agent",
+    displayName: "Hermes Agent",
+    supportsThreadArchive: false,
+    supportsThreadRename: false,
+    fork: "tip",
+    supportsManualCompaction: false,
+    supportsUsage: false,
+    visibility: "always",
+    hasLogo: true,
+  },
+  {
+    builtinName: "provider-acp",
+    pluginId: "provider-acp",
+    providerId: "acp-cursor",
+    displayName: "Cursor",
+    supportsThreadArchive: false,
+    supportsThreadRename: false,
+    fork: "none",
+    supportsManualCompaction: false,
+    supportsUsage: true,
     visibility: "always",
     hasLogo: true,
   },
@@ -101,6 +114,19 @@ const FIRST_PARTY_PROVIDER_DECLARATIONS = [
   {
     builtinName: "provider-acp",
     pluginId: "provider-acp",
+    providerId: "acp-dsh",
+    displayName: "DeepSeek Harness",
+    supportsThreadArchive: false,
+    supportsThreadRename: false,
+    fork: "none",
+    supportsManualCompaction: false,
+    supportsUsage: false,
+    visibility: "always",
+    hasLogo: true,
+  },
+  {
+    builtinName: "provider-acp",
+    pluginId: "provider-acp",
     providerId: "acp-grok",
     displayName: "Grok Build",
     supportsThreadArchive: false,
@@ -119,19 +145,6 @@ const FIRST_PARTY_PROVIDER_DECLARATIONS = [
     supportsThreadArchive: false,
     supportsThreadRename: false,
     fork: "none",
-    supportsManualCompaction: false,
-    supportsUsage: false,
-    visibility: "installed",
-    hasLogo: true,
-  },
-  {
-    builtinName: "provider-acp",
-    pluginId: "provider-acp",
-    providerId: "acp-hermes-agent",
-    displayName: "Hermes Agent",
-    supportsThreadArchive: false,
-    supportsThreadRename: false,
-    fork: "tip",
     supportsManualCompaction: false,
     supportsUsage: false,
     visibility: "installed",
@@ -463,12 +476,12 @@ describe("first-party provider plugins", () => {
         expect(claude?.fallbackModels.map((model) => model.id)).toContain(
           "claude-opus-5[1m]",
         );
-        expect(claude?.envPassthrough).toEqual(["ROOM_CLAUDE_CODE_EXECUTABLE"]);
+        expect(claude?.envPassthrough).toEqual(["ROOM_CLAUDE_CODE_EXECUTABLE", "BB_CLAUDE_CODE_EXECUTABLE"]);
         expect(
           harness.deps.providerRegistry
             .get("codex")
             ?.info.serviceTiers?.map((tier) => tier.id),
-        ).toEqual(["default", "fast"]);
+        ).toEqual(["default", "fast", "ultrafast"]);
       },
     );
   }, 60_000);

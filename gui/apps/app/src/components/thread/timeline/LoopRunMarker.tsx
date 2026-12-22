@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { isWakeName, wakeText } from "room-plugin-automations/wake-events";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { ExpandablePanel } from "@/components/ui/disclosure.js";
 import { MarkdownPreview } from "@/components/ui/markdown-preview.js";
@@ -9,29 +10,23 @@ import { timelineRowHeaderClassName } from "./TimelineRowHeader.js";
 const HEADER =
   /^\[(?:room-cli automation due:([^\s\]"]+)(?: "(.+?)")?|Cloudroom automation "(.+?)" due: ?([^\s\]]+))\]\s*/;
 
-/** `room-cli wake` names a loop after its prompt's first characters, cut mid-sentence. This is that whole sentence. */
-function wakeName(name: string, prompt: string) {
-  const start = name.slice("Wake: ".length);
-  const at = prompt.indexOf(start.replace(/…$/, ""));
-  return (at < 0 ? start : prompt.slice(at)).split(/[.!?](?=\s|$)|\n/, 1)[0]!;
-}
-
-/** The loop that sent this message, or null when a person wrote it. */
+/** The loop or wake event that sent this message, or null when a person wrote it. */
 export function loopRun(text: string) {
   const match = HEADER.exec(text);
   if (match === null) return null;
   const body = text.slice(match[0].length).trim();
-  // Core's own loops end in the computer and session they are for.
-  const name = (match[2] ?? match[3] ?? body.split("\n", 1)[0]!.slice(0, 80)).replace(/( · [0-9a-f]{12})? · cr_\w+$/, "");
+  const name = match[2] ?? match[3] ?? body.split("\n", 1)[0]!.slice(0, 80);
+  const wake = isWakeName(name);
   return {
     id: match[1] ?? match[4]!,
     cloud: match[1] === undefined,
-    name: name.startsWith("Wake: ") ? wakeName(name, body) : name,
+    wake,
+    name: wake ? wakeText(name, body) : name,
     body,
   };
 }
 
-/** A loop's prompt as one quiet gray line, so it doesn't look like the user wrote it. Click shows what it sent. */
+/** A loop's or wake event's prompt as one quiet gray line, so it doesn't look like the user wrote it. Click shows it. */
 export function LoopRunMarker({
   run,
   createdAt,
@@ -60,14 +55,14 @@ export function LoopRunMarker({
         summaryContent={
           <span
             className="flex items-center gap-2"
-            title={open ? "Hide what the loop sent" : "Show what the loop sent"}
+            title={open ? "Hide what it sent" : "Show what it sent"}
           >
             <Icon
-              name="Repeat"
+              name={run.wake ? "Clock" : "Repeat"}
               className="size-3.5 shrink-0 opacity-80"
               aria-hidden="true"
             />
-            <span className="shrink-0 text-foreground">Loop</span>
+            <span className="shrink-0 text-foreground">{run.wake ? "Wake event" : "Loop"}</span>
             <span className="min-w-0 max-w-md truncate">{run.name}</span>
             <span className="shrink-0 tabular-nums opacity-55">{time}</span>
           </span>
@@ -76,7 +71,7 @@ export function LoopRunMarker({
         <div className="mt-2 rounded-xl bg-surface-recessed px-4 py-3 text-sm">
           <MarkdownPreview content={run.body} />
           <div className="mt-3 border-t border-foreground/10 pt-2 text-xs text-muted-foreground/70">
-            {run.cloud ? "Cloud" : "Local"} loop ·{" "}
+            {run.cloud ? "Cloud" : "Local"} {run.wake ? "wake event" : "loop"} ·{" "}
             <span className="font-mono">{run.id}</span> · sent {time}
           </div>
         </div>

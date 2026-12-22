@@ -1,7 +1,11 @@
+import { DSH } from "@cloudroom/domain";
 import { useQuery } from "@tanstack/react-query";
 import { cloudModelOptions } from "@/cloud/cloud-api";
+import { macIsOff } from "@/cloud/cloud-mode";
+import { isPhoneApp } from "@/cloud/phone-relay";
 import { useClaudeConnection } from "@/components/ClaudeConnection";
 import {
+  cloudCanRunHarness,
   cloudHarness,
   useCloudroomAccount,
   useCloudroomConnection,
@@ -63,6 +67,7 @@ import {
   useSystemProviderStates,
   useSystemConfig,
   usePickerExecutionOptions,
+  type ExecutionOptionsRouting,
 } from "./queries/system-queries";
 import {
   usePromptBoxEnvironmentPreference,
@@ -127,7 +132,7 @@ type ProviderModelReasoningSelectionSetter = (
 ) => void;
 
 interface UseThreadCreationOptionsResult<TExecutionInputSources> {
-  executionOptionsRouting: SystemExecutionOptionsQuery;
+  executionOptionsRouting: ExecutionOptionsRouting;
   selectedProviderId: string;
   setSelectedProviderId: StringSelectionSetter;
   setProviderModelReasoning: ProviderModelReasoningSelectionSetter;
@@ -406,7 +411,7 @@ export function useThreadCreationOptions(
     ? (systemConfig.data?.generalSettings.hiddenProviderIds ?? NO_HIDDEN_PROVIDER_IDS)
     : NO_HIDDEN_PROVIDER_IDS;
   const visibleProvider = (id: string | null | undefined) =>
-    id && !notOffered(id) && !hiddenProviderIds.includes(id) ? id : "";
+    id && !notOffered(id) && !hiddenProviderIds.includes(id) && (!macIsOff() || cloudCanRunHarness(id)) ? id : "";
   const savedDefaultProviderId = usesStoredCreateSelections
     ? visibleProvider(systemConfig.data?.generalSettings.defaultProviderId)
     : "";
@@ -429,7 +434,7 @@ export function useThreadCreationOptions(
   );
   const executionOptionsQueryEnabled = enabled;
   const cloudTarget = options?.cloud === true;
-  const executionOptionsRouting = resolveProviderRouting
+  const computerRouting = resolveProviderRouting
     ? resolveProviderRouting(
         rawEnvironmentSelectionValue,
         selectedProviderIdBeforeReadyFallback,
@@ -443,6 +448,10 @@ export function useThreadCreationOptions(
           : { modelCatalogScope: knownModelCatalogScope }),
         scope,
       });
+  const phoneCloud = cloudTarget && isPhoneApp();
+  const executionOptionsRouting: ExecutionOptionsRouting = phoneCloud
+    ? { ...computerRouting, cloud: true }
+    : computerRouting;
   const providerStatesRouting = executionOptionsRouting.environmentId
     ? { environmentId: executionOptionsRouting.environmentId }
     : executionOptionsRouting.hostId
@@ -567,7 +576,12 @@ export function useThreadCreationOptions(
     providerId: agySelected ? undefined : executionOptionsProviderId,
   });
   const hostsQuery = useHosts({ enabled: executionOptionsQueryEnabled });
-  const providers = executionOptionsQuery.data?.providers ?? EMPTY_PROVIDERS;
+  const listedProviders = executionOptionsQuery.data?.providers ?? EMPTY_PROVIDERS;
+  // A computer leaves out the harnesses the user removed; Cloud doesn't know them.
+  const providers = useMemo(() => {
+    const removed = phoneCloud ? systemConfig.data?.generalSettings.hiddenProviderIds : undefined;
+    return removed?.length ? listedProviders.filter(({ id }) => id === rawSelectedProviderId || !removed.includes(id)) : listedProviders;
+  }, [listedProviders, phoneCloud, rawSelectedProviderId, systemConfig.data]);
   // Managed sandboxes bundle Hermes. Keep the local catalog when installed, including local-only models.
   const hermesSelected = cloudCatalogProviderId === "acp-hermes-agent";
   const hermesProfile = cloudHarness(cloudStatus.data, "acp-hermes-agent");
@@ -588,12 +602,13 @@ export function useThreadCreationOptions(
       ? antigravityCloudState(cloudStatus, agyAuth)
       : null;
   const cloudModels = useMemo(() => {
+    if (cloudTarget && rawSelectedProviderId === DSH.providerId) return DSH.cloudModels;
     if (!agySelected) return hermesSelected ? hermesModels : undefined;
     if (selfHostedModels) return cloudModelOptions(selfHostedModels);
     const saved = antigravityCloudModels(agyAuth.data?.catalog ?? "");
     // Core asks the signed-in CLI for models released since this login's last refresh.
     return agyAuth.data?.connected ? cloudModelOptions(cloudProfile?.models ?? [], "high", saved) : saved;
-  }, [agySelected, agyAuth.data, cloudProfile, hermesModels, hermesSelected, selfHostedModels]);
+  }, [agySelected, agyAuth.data, cloudProfile, hermesModels, hermesSelected, selfHostedModels, rawSelectedProviderId, cloudTarget]);
   const isLoadingModels = cloudModels
     ? agySelected && (agyAuth.isLoading || agyCloudState === "checking")
     : (cloudCatalogProviderId === "pi" && cloudStatus.isPending) ||
@@ -723,6 +738,7 @@ export function useThreadCreationOptions(
             ? {}
             : { signInHint: p.strings.signInHint }),
           ...(cloudAgy && agyCloudSignedOut ? { cloudSignIn: true } : {}),
+          ...(p.id === DSH.providerId && cloudTarget ? { cloudFallbackModels: DSH.cloudModels } : {}),
           ...(p.id === "acp-hermes-agent" && hermesModels
             ? { cloudFallbackModels: hermesModels }
             : {}),

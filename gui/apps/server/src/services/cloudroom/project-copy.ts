@@ -36,7 +36,7 @@ export type ProjectCopyJob = { threadId: string; workspace: string; key: string;
 const exec = promisify(execFile);
 // A stalled piece counts as dropped, so the retry sends it again.
 export const PIECE_TIMEOUT = 120_000;
-const PACK_TIMEOUT = 5 * 60_000;
+export const PACK_TIMEOUT = 5 * 60_000;
 const CLONE_TIMEOUT = 15 * 60_000;
 const MAX_FILE = 50 * 1024 * 1024;
 const MAX_TOTAL = 1024 * 1024 * 1024;

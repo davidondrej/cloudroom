@@ -403,13 +403,46 @@ export const claudeResultMessageSchema = z
   .passthrough();
 export type ClaudeResultMessage = z.infer<typeof claudeResultMessageSchema>;
 
+const claudeUnifiedWindowSchema = z
+  .object({
+    status: z.string().min(1).optional(),
+    utilization: z.number().optional(),
+    resetsAt: z.union([z.number(), z.string()]).nullish(),
+    resets_at: z.union([z.number(), z.string()]).nullish(),
+  })
+  .passthrough();
+
+const claudeUsageScopeWindowSchema = z
+  .object({
+    usage_scope: z.string().optional(),
+    display_name: z.string().optional(),
+    model: z.string().optional(),
+    status: z.string().min(1).optional(),
+    utilization: z.number().optional(),
+    resetsAt: z.union([z.number(), z.string()]).nullish(),
+    resets_at: z.union([z.number(), z.string()]).nullish(),
+  })
+  .passthrough();
+
+const claudeUsageScopesSchema = z
+  .object({
+    claimed: claudeUsageScopeWindowSchema.nullish(),
+    others: z.record(z.string(), claudeUsageScopeWindowSchema).nullish(),
+  })
+  .passthrough();
+
 const claudeRateLimitInfoSchema = z
   .object({
     status: z.string().min(1),
-    resetsAt: z.number().optional(),
+    resetsAt: z.union([z.number(), z.string()]).nullish(),
     rateLimitType: z.string().min(1).optional(),
+    utilization: z.number().optional(),
     overageStatus: z.string().min(1).optional(),
     overageDisabledReason: z.string().min(1).optional(),
+    isUsingOverage: z.boolean().optional(),
+    unifiedWindows: z.record(z.string(), claudeUnifiedWindowSchema).optional(),
+    usageScopes: claudeUsageScopesSchema.optional(),
+    usage_scopes: claudeUsageScopesSchema.optional(),
   })
   .passthrough();
 

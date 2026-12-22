@@ -2,7 +2,7 @@ import { useCallback, useRef, useState } from "react";
 import { atom, useSetAtom } from "jotai";
 import { experimental_streamedQuery, useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { z } from "zod";
-import { COMPUTER_TITLE, deriveProjectNameFromPath, isKnownModel, reasoningLevelSchema, serviceTierSchema, type ReasoningLevel, type Thread } from "@cloudroom/domain";
+import { COMPUTER_TITLE, DSH, deriveProjectNameFromPath, isKnownModel, reasoningLevelSchema, serviceTierSchema, type ReasoningLevel, type Thread } from "@cloudroom/domain";
 import type { CloudEnvironmentSummary, CloudroomStatus, MacAccessLevel, NativeSession, NativeSessionBatch, RepoSuggestion, SessionImportResult } from "@cloudroom/sdk/browser";
 import type { ProjectSelectorSuggestions } from "@/components/pickers/ProjectSelector";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
@@ -68,10 +68,13 @@ export const cloudroomStatusSchema = z.object({
 });
 
 // Uncensored and Cloudroom run on Core's Pi (ADR 20261206-131201, docs/scopes/cloudroom-agent.md).
-const CORE_HARNESS_IDS: Record<string, string> = { uncensored: "pi", "cloudroom-agent": "pi", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp", "acp-a0lite": "a0lite" };
+const CORE_HARNESS_IDS: Record<string, string> = { uncensored: "pi", "cloudroom-agent": "pi", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp", [DSH.providerId]: DSH.harness, "acp-a0lite": "a0lite" };
+
+/** Core's name for one of the app's harnesses. */
+export const coreHarnessId = (harness: string) => CORE_HARNESS_IDS[harness] ?? harness;
 
 export function cloudHarness(status: z.infer<typeof cloudroomStatusSchema> | undefined, harness: string | undefined) {
-  const id = harness === undefined ? undefined : (CORE_HARNESS_IDS[harness] ?? harness);
+  const id = harness === undefined ? undefined : coreHarnessId(harness);
   return status?.harnesses?.find((item) => item.id === id);
 }
 
@@ -90,9 +93,9 @@ export function canCloudChangeModelInSession(
   return providerId === "claude-code" || providerId === "acp-hermes-agent";
 }
 
-const CLOUD_HARNESS_IDS = new Set(["claude-code", "codex", "pi", "cursor", "fx", "opencode", "hermes", "devin", "droid", "kimi", "antigravity", "openclaw", "agent-zero", "omp", "a0lite"]);
+const CLOUD_HARNESS_IDS = new Set(["claude-code", "codex", "pi", "cursor", "fx", "opencode", "hermes", "devin", "droid", "kimi", "antigravity", "openclaw", "agent-zero", "omp", DSH.harness, "a0lite"]);
 export function cloudCanRunHarness(harness: string): boolean {
-  return CLOUD_HARNESS_IDS.has(CORE_HARNESS_IDS[harness] ?? harness);
+  return CLOUD_HARNESS_IDS.has(coreHarnessId(harness));
 }
 
 /** Whether Cloud has told us what it offers. Unknown (a new account before its first sandbox) must not block sends. */
@@ -100,7 +103,8 @@ export function cloudCatalogKnown(status: z.infer<typeof cloudroomStatusSchema> 
   return status?.ready === true && status.harnesses !== null;
 }
 
-const HARNESS_NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "Pi", cursor: "Cursor", fx: "fx", opencode: "opencode", hermes: "Hermes Agent", devin: "Devin", droid: "Droid", kimi: "Kimi Code", antigravity: "Antigravity", openclaw: "OpenClaw", "agent-zero": "Agent Zero", omp: "omp", a0lite: "A0 Lite" };
+const HARNESS_NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "Pi", cursor: "Cursor", fx: "fx", opencode: "opencode", hermes: "Hermes Agent", devin: "Devin", droid: "Droid", kimi: "Kimi Code", antigravity: "Antigravity", openclaw: "OpenClaw", "agent-zero": "Agent Zero", omp: "omp", [DSH.harness]: DSH.name, a0lite: "A0 Lite" };
+export const cloudHarnessName = (harness: string) => HARNESS_NAMES[coreHarnessId(harness)] ?? harness;
 export function cloudHarnessOption(coreId: string) {
   const label = HARNESS_NAMES[coreId];
   if (!label) return null;
@@ -121,10 +125,13 @@ export function cloudUltraFastSupported(status: z.infer<typeof cloudroomStatusSc
 }
 
 // ACP harnesses whose Core runtime switches effort per turn even before `/api/v1/cloudroom` loads.
-const CLOUD_PROMPT_REASONING_ACP = new Set(["acp-fx", "acp-antigravity", "acp-hermes-agent", "acp-a0lite"]);
+const CLOUD_PROMPT_REASONING_ACP = new Set(["acp-fx", "acp-antigravity", "acp-hermes-agent", DSH.providerId, "acp-a0lite"]);
 
 export function cloudReasoningLevels(status: z.infer<typeof cloudroomStatusSchema> | undefined, harness: string | undefined, model: string | undefined): string[] {
   const profile = cloudHarness(status, harness);
+  if (harness === DSH.providerId) {
+    return DSH.cloudModels.find((item) => item.model === model)?.supportedReasoningEfforts.map((item) => item.reasoningEffort) ?? [];
+  }
   if (harness === "cloudroom-agent") {
     const allowed = ["low", "medium", "high"];
     return profile?.reasoning_levels?.length

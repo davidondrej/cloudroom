@@ -1,9 +1,9 @@
-import { useEffect } from "react";
-import { useAtom } from "jotai";
-import { atomWithStorage } from "jotai/utils";
-import { Link } from "react-router";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { useAtom } from "jotai";
+import { atomWithStorage } from "jotai/utils";
+import { useEffect } from "react";
+import { Link } from "react-router";
 import { getToolsOwnedCollectionRoutePath } from "@/components/tools/tools-navigation";
 import { SidebarMenuButton, SidebarMenuItem } from "@/components/ui/sidebar.js";
 import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
@@ -13,59 +13,69 @@ import {
 } from "@/hooks/usePluginAttention";
 import { createJsonLocalStorage } from "@/lib/browser-storage";
 
-const acknowledgedAttentionKeyAtom = atomWithStorage<string | null>(
+const dismissedPluginAttentionAtom = atomWithStorage<string | null>(
   "room.sidebar.pluginAttentionAcknowledged",
   null,
   createJsonLocalStorage<string | null>(),
   { getOnInit: true },
 );
 
-export function SidebarPluginAttentionGlyph({
-  className,
-  onNavigate,
-}: {
+function buildAttentionFingerprint(
+  flagged: ReturnType<typeof pluginsNeedingAttention>,
+): string | null {
+  if (flagged.length === 0) {
+    return null;
+  }
+  const canonical = flagged
+    .map((entry) => [entry.id, entry.status, entry.statusDetail] as const)
+    .sort((left, right) => left[0].localeCompare(right[0]));
+  return JSON.stringify(canonical);
+}
+
+export function SidebarPluginAttentionGlyph(props: {
   className: string;
   onNavigate?: () => void;
 }) {
-  const plugins = pluginsNeedingAttention(
-    usePluginList({ enabled: true }).data?.plugins ?? [],
+  const { data } = usePluginList({ enabled: true });
+  const flaggedPlugins = pluginsNeedingAttention(data?.plugins ?? []);
+  const [dismissedFingerprint, setDismissedFingerprint] = useAtom(
+    dismissedPluginAttentionAtom,
   );
-  const [acknowledgedKey, setAcknowledgedKey] = useAtom(
-    acknowledgedAttentionKeyAtom,
-  );
-  const key =
-    plugins.length === 0
-      ? null
-      : JSON.stringify(
-          [...plugins]
-            .sort((a, b) => a.id.localeCompare(b.id))
-            .map((p) => [p.id, p.status, p.statusDetail]),
-        );
+  const fingerprint = buildAttentionFingerprint(flaggedPlugins);
 
   useEffect(() => {
-    if (key === null && acknowledgedKey !== null) setAcknowledgedKey(null);
-  }, [key, acknowledgedKey, setAcknowledgedKey]);
+    if (fingerprint === null && dismissedFingerprint !== null) {
+      setDismissedFingerprint(null);
+    }
+  }, [dismissedFingerprint, fingerprint, setDismissedFingerprint]);
 
-  if (key === null || key === acknowledgedKey) return null;
-  const label = pluginAttentionLabel(plugins);
+  if (fingerprint === null || fingerprint === dismissedFingerprint) {
+    return null;
+  }
+
+  const summary = pluginAttentionLabel(flaggedPlugins);
+
   return (
     <SidebarMenuItem className="min-w-0">
       <SidebarMenuButton
         asChild
-        aria-label={label}
-        tooltip={{ children: label, hidden: false, side: "top" }}
-        className={cn(className, "text-warning-text hover:text-warning-text")}
+        aria-label={summary}
+        tooltip={{ children: summary, hidden: false, side: "top" }}
+        className={cn(
+          props.className,
+          "text-warning-text hover:text-warning-text",
+        )}
       >
         <Link
           to={getToolsOwnedCollectionRoutePath("plugins")}
-          onClick={() => {
-            setAcknowledgedKey(key);
-            onNavigate?.();
-          }}
           data-testid="sidebar-plugin-attention-glyph"
+          onClick={() => {
+            setDismissedFingerprint(fingerprint);
+            props.onNavigate?.();
+          }}
         >
           <Icon name="AlertTriangle" />
-          <span className="sr-only">{label}</span>
+          <span className="sr-only">{summary}</span>
         </Link>
       </SidebarMenuButton>
     </SidebarMenuItem>

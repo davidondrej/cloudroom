@@ -217,6 +217,31 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     nativeRootsResolver: resolveOmpNativeRoots,
   },
   {
+    id: "acp-dsh",
+    displayName: "DeepSeek Harness",
+    icon: declaredIcon("dsh"),
+    installUrl: "https://github.com/deepseek-ai/deepseek-harness",
+    installer: { npmPackage: "@deepseek-ai/dsh" },
+    signInCommand: "dsh web",
+    dialect: "dsh",
+    supportsServiceTier: false,
+    reasoningLevels: ["none", "low", "medium", "high", "xhigh", "max"],
+    launch: {
+      displayName: "DeepSeek Harness",
+      command: "dsh",
+      args: ["--profile", "acp"],
+      env: { DSH_TELEMETRY_DISABLED: "1" },
+      nativeSkillRoots: {
+        user: plainRoots([".dsh/skills", ".agents/skills"]),
+        project: ancestorRoots([".dsh/skills", ".agents/skills"]),
+      },
+      permissionEnv: {
+        full: { DSH_PERMISSION_MODE: "danger-full-access" },
+        workspaceWrite: { DSH_PERMISSION_MODE: "workspace-write" },
+      },
+    },
+  },
+  {
     id: "acp-grok",
     displayName: "Grok Build",
     icon: declaredIcon("grok"),

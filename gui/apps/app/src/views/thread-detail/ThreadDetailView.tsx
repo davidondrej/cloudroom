@@ -190,6 +190,7 @@ import {
   THREAD_INFO_FIXED_TAB_REFERENCE,
 } from "@/components/right-panel/tabs/thread-info";
 import { ThreadDetailHeader } from "./ThreadDetailHeader";
+import { NeverStopHeaderPill } from "@/components/thread/NeverStopHeaderPill";
 import { SubagentBar } from "./SubagentBar";
 import { showSubagentBarAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
 import {
@@ -3070,6 +3071,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       }
       shareButton={
         <>
+          <NeverStopHeaderPill thread={thread} />
           {renderSecondaryPanelAsDrawer ? null : (
             <Button
               type="button"

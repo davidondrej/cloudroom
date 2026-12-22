@@ -625,6 +625,7 @@ describe("resolveSystemExecutionOptions", () => {
         "pi",
         "acp-hermes-agent",
         "acp-cursor",
+        "acp-dsh",
       ]);
       expect(response.modelLoadError).toEqual({
         providerId: "codex",
@@ -1333,7 +1334,7 @@ describe("resolveSystemExecutionOptions", () => {
         registry.markRegistrationsSettled();
 
         expect((await providersPromise).map((provider) => provider.id)).toEqual(
-          ["claude-code", "codex", "acp-antigravity", "pi", "acp-hermes-agent", "acp-cursor"],
+          ["claude-code", "codex", "acp-antigravity", "pi", "acp-hermes-agent", "acp-cursor", "acp-dsh"],
         );
       },
     );

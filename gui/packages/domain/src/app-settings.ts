@@ -5,6 +5,7 @@ import { isValidGitBranchName } from "./git-checkout.js";
 export const MANAGED_BRANCH_PREFIX_MAX_LENGTH = 64;
 
 export const DEFAULT_MANAGED_BRANCH_PREFIX = "room/";
+export const NEVER_STOP_DEFAULT_MODEL = "cloudroom/deepseek-v4.1-flash-1214";
 
 export const CODEX_CONTEXT_WINDOW_MIN = 100_000;
 export const CODEX_CONTEXT_WINDOW_MAX = 872_000;
@@ -45,8 +46,17 @@ export const appSettingsSchema = z
     macCommandReviewEnabled: z.boolean().default(true),
     agentQuestionsEnabled: z.boolean().default(true),
     stripAiCoAuthorsEnabled: z.boolean().default(true),
+    /** Automatically saves user-attached chat files to Cloud Storage on send. */
+    autoSaveUploadsToCloud: z.boolean().default(false),
+    cloudroomInferenceEnabled: z.boolean().default(true),
     /** Raw Codex CLI `model_context_window` override (100k–872k), or null for Codex's default. */
     codexContextWindow: codexContextWindowSchema.default(null),
+    /** Automatically bridge threads to Cloudroom Agent when a subscription plan limit hits. */
+    neverStopEnabled: z.boolean().default(false),
+    /** Cloudroom Agent model used by Never Stop auto-failover. */
+    neverStopModel: z.string().min(1).default(NEVER_STOP_DEFAULT_MODEL),
+    /** Switch bridged threads back to their original agent once the plan limit resets. */
+    neverStopAutoReturn: z.boolean().default(true),
     providerAutoUpdate: z.array(z.string().min(1)).default([]),
     hiddenProviderIds: z.array(z.string().min(1)).default([]),
     /** Harness order dragged in Settings → Harness. Empty: the default first, then the most used. */
@@ -84,7 +94,12 @@ export const defaultAppSettings: AppSettings = {
   macCommandReviewEnabled: true,
   agentQuestionsEnabled: true,
   stripAiCoAuthorsEnabled: true,
+  autoSaveUploadsToCloud: false,
+  cloudroomInferenceEnabled: true,
   codexContextWindow: null,
+  neverStopEnabled: false,
+  neverStopModel: NEVER_STOP_DEFAULT_MODEL,
+  neverStopAutoReturn: true,
   providerAutoUpdate: [],
   hiddenProviderIds: [],
   customProviderOrder: [],
@@ -103,7 +118,12 @@ export const appSettingsUpdateSchema = z.union([
     macCommandReviewEnabled: z.boolean().optional(),
     agentQuestionsEnabled: z.boolean().optional(),
     stripAiCoAuthorsEnabled: z.boolean().optional(),
+    autoSaveUploadsToCloud: z.boolean().optional(),
+    cloudroomInferenceEnabled: z.boolean().optional(),
     codexContextWindow: codexContextWindowSchema.optional(),
+    neverStopEnabled: z.boolean().optional(),
+    neverStopModel: z.string().min(1).optional(),
+    neverStopAutoReturn: z.boolean().optional(),
     providerAutoUpdate: z.array(z.string().min(1)).optional(),
     hiddenProviderIds: z.array(z.string().min(1)).optional(),
     customProviderOrder: z.array(z.string().min(1)).optional(),
@@ -124,7 +144,12 @@ export const appSettingsUpdateSchema = z.union([
     macCommandReviewEnabled: z.boolean().optional(),
     agentQuestionsEnabled: z.boolean().optional(),
     stripAiCoAuthorsEnabled: z.boolean().optional(),
+    autoSaveUploadsToCloud: z.boolean().optional(),
+    cloudroomInferenceEnabled: z.boolean().optional(),
     codexContextWindow: codexContextWindowSchema.optional(),
+    neverStopEnabled: z.boolean().optional(),
+    neverStopModel: z.string().min(1).optional(),
+    neverStopAutoReturn: z.boolean().optional(),
     providerAutoUpdate: z.array(z.string().min(1)).optional(),
     hiddenProviderIds: z.array(z.string().min(1)).optional(),
     customProviderOrder: z.array(z.string().min(1)).optional(),

@@ -432,8 +432,10 @@ pub(super) fn model_catalog(value: &Value) -> io::Result<Vec<super::Model>> {
                 models.push(super::Model {
                     model: name.into(),
                     reasoning_levels: levels.clone(),
-                    service_tiers: Vec::new(),
-                    hidden: false,
+                    hidden: entry["resolvedModel"]
+                        .as_str()
+                        .is_some_and(|exact| exact != name),
+                    ..Default::default()
                 });
             }
         }
@@ -819,6 +821,8 @@ pub(super) struct Protocol {
     // change (2.1.304), so each turn hears that word again (`recheck`).
     overage: Option<Option<u64>>,
     recheck: bool,
+    // Last emitted rate-limit snapshot in this turn, so multi-tool turns don't repeat identical records.
+    last_rate_limits: Option<Value>,
     // Whether this process reported its plan fine since its last credits signal.
     plan_ok_sent: bool,
     message_id: String,
@@ -861,6 +865,7 @@ impl Protocol {
             credits: None,
             overage: None,
             recheck: false,
+            last_rate_limits: None,
             plan_ok_sent: false,
             message_id: String::new(),
             blocks: HashMap::new(),
@@ -1011,6 +1016,7 @@ impl Adapter for Protocol {
                 self.active = Some((wire.clone(), request.into()));
                 // Each turn hears about credits again, so a guarded turn is stopped even if an earlier one saw them.
                 self.recheck = true;
+                self.last_rate_limits = None;
                 self.interrupting = false;
                 self.blocks.clear();
                 self.streamed.clear();
@@ -1592,6 +1598,17 @@ impl Adapter for Protocol {
                 events.push(super::plan_ok("claude-code"));
             }
         }
+        if kind == "rate_limit_event"
+            && let Some(snapshot) = rate_limit_snapshot(info)
+            && self.last_rate_limits.as_ref() != Some(&snapshot)
+        {
+            self.last_rate_limits = Some(snapshot.clone());
+            events.push(Event::Record {
+                kind: "rate_limits",
+                data: json!({"harness": "claude-code", "rate_limit_info": snapshot}),
+                native: None,
+            });
+        }
         if kind == "result" {
             self.close_open_blocks(&mut events);
             // Clear any armed limit on every result so interrupted or unmatched turns never leak into the next turn.
@@ -1600,6 +1617,7 @@ impl Adapter for Protocol {
             let rejected = std::mem::take(&mut self.login_rejected);
             // The next turn, prompted or Claude's own, hears about credits again.
             self.recheck = true;
+            self.last_rate_limits = None;
             let ids: HashSet<&str> = value["user_message_uuids"]
                 .as_array()
                 .into_iter()
@@ -1787,6 +1805,37 @@ impl Adapter for Protocol {
         // Claude preserves the last failed turn's exit code after an acknowledged shutdown.
         code == Some(0) || (self.close_confirmed && self.last_result_failed && code == Some(1))
     }
+}
+
+fn rate_limit_snapshot(info: &Value) -> Option<Value> {
+    let obj = info.as_object()?;
+    let has_usage = obj.get("unifiedWindows").is_some_and(Value::is_object)
+        || obj.get("usageScopes").is_some_and(Value::is_object)
+        || obj.get("usage_scopes").is_some_and(Value::is_object)
+        || obj.get("utilization").is_some_and(Value::is_number);
+    if !has_usage {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    for key in [
+        "status",
+        "rateLimitType",
+        "resetsAt",
+        "utilization",
+        "overageStatus",
+        "overageDisabledReason",
+        "isUsingOverage",
+        "unifiedWindows",
+        "usageScopes",
+        "usage_scopes",
+    ] {
+        if let Some(value) = obj.get(key)
+            && !value.is_null()
+        {
+            out.insert(key.into(), value.clone());
+        }
+    }
+    Some(Value::Object(out))
 }
 
 /// Read `resetsAt` and account-wide scope from a `rate_limit_info` payload, returning `None` when overage covers it.
@@ -2447,6 +2496,92 @@ mod tests {
         assert_eq!(
             state.last_usage["contextUsage"]["contextWindow"],
             json!(1_000_000)
+        );
+    }
+
+    #[test]
+    fn rate_limit_event_emits_deduped_usage_snapshot_per_turn() {
+        let profile = HarnessConfig {
+            binary: "claude".into(),
+            home: "/nonexistent".into(),
+            model: "sonnet".into(),
+            provider: None,
+        };
+        let mut claude = Protocol::new(&profile, "s".into(), None, None).unwrap();
+        let mut state = Progress::default();
+        // Sparse frame without utilization produces no rate_limits record.
+        let sparse = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": { "status": "allowed", "rateLimitType": "five_hour" }
+        });
+        let events = claude
+            .receive(&sparse, sparse.to_string(), &mut state)
+            .unwrap();
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            Event::Record {
+                kind: "rate_limits",
+                ..
+            }
+        )));
+
+        // Frame with unifiedWindows emits once, then dedupes within the same turn.
+        let rich = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "rateLimitType": "five_hour",
+                "isUsingOverage": false,
+                "unifiedWindows": {
+                    "five_hour": { "utilization": 0.18, "resetsAt": 1_800_000_000u64, "status": "allowed" },
+                    "seven_day": { "utilization": 0.52, "resetsAt": 1_800_500_000u64, "status": "allowed" }
+                }
+            }
+        });
+        let first = claude.receive(&rich, rich.to_string(), &mut state).unwrap();
+        assert_eq!(
+            first
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Event::Record {
+                        kind: "rate_limits",
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+        let second = claude.receive(&rich, rich.to_string(), &mut state).unwrap();
+        assert_eq!(
+            second
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Event::Record {
+                        kind: "rate_limits",
+                        ..
+                    }
+                ))
+                .count(),
+            0
+        );
+        // After a result ends the turn, the next turn emits again.
+        let done = json!({"type":"result","session_id":"s","subtype":"success","is_error":false});
+        claude.receive(&done, done.to_string(), &mut state).unwrap();
+        let next_turn = claude.receive(&rich, rich.to_string(), &mut state).unwrap();
+        assert_eq!(
+            next_turn
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Event::Record {
+                        kind: "rate_limits",
+                        ..
+                    }
+                ))
+                .count(),
+            1
         );
     }
 }

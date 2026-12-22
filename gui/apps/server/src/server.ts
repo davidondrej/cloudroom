@@ -41,7 +41,9 @@ import { setPluginAgentContributions } from "./services/plugins/plugin-agent-con
 import {
   setPluginThreadEventEmitter,
   setThreadIdleListener,
+  setTurnFailedListener,
 } from "./services/plugins/plugin-thread-events.js";
+import { handleNeverStopTurnFailed } from "./services/threads/never-stop.js";
 import { scheduleAutoUpdateShare } from "./services/cloudroom/shares.js";
 import { setPluginHookProvider } from "./services/plugins/plugin-hook-registry.js";
 import {
@@ -735,6 +737,7 @@ export function createApp(
   });
   setPluginThreadEventEmitter(pluginService.events);
   setThreadIdleListener((threadId) => scheduleAutoUpdateShare(deps, threadId));
+  setTurnFailedListener((threadId) => handleNeverStopTurnFailed(deps, threadId));
   // Bridge the dispatch pipeline to this service's hooks. Until this runs
   // there are no hooks, which is exactly the zero-overhead path.
   setPluginHookProvider(pluginService.hooks);

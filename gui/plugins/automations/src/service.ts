@@ -14,11 +14,13 @@ import {
   getAutomationRun,
   getAutomationScriptSource,
   getSentRun,
+  getStartingRun,
   getThreadReportRun,
   isAutomationSpawnedThread,
   linkRunThread,
   listAllAutomations,
   listAutomationRuns,
+  isWakeEvent,
   listAutomationsForProject,
   listWebhookAttempts,
   markRunReport,
@@ -103,7 +105,8 @@ type ServiceApi = Pick<RoomPluginApi, "realtime" | "log"> & {
 
 export interface AutomationService {
   overview(): Promise<AutomationsOverviewResponse>;
-  list(input: { projectId: string }): AutomationReadResult[];
+  /** `wakes`: only wake events, or only loops. Without it, both. */
+  list(input: { projectId: string; wakes?: boolean }): AutomationReadResult[];
   get(input: {
     projectId: string;
     automationId: string;
@@ -114,9 +117,11 @@ export interface AutomationService {
     models?: OfferedModelsRead | null,
   ): Promise<AutomationResponse>;
   update(input: UpdateAutomationInput): Promise<AutomationResponse>;
+  /** `wake`: only if it is a wake event (`room-cli wake cancel`). */
   delete(input: {
     projectId: string;
     automationId: string;
+    wake?: boolean;
   }): Promise<{ ok: true }>;
   pause(input: { projectId: string; automationId: string }): AutomationResponse;
   resume(input: {
@@ -250,7 +255,7 @@ function assertNotRecursiveCreation(
   if (!wake) throw new Error("Loop-spawned threads cannot create loops");
   if (countWaitingWakes(db, threadId) >= MAX_WAITING_WAKES) {
     throw new Error(
-      `This thread already has ${MAX_WAITING_WAKES} wakes waiting. Wait for one to fire, or delete one with room-cli loop delete.`,
+      `This thread already has ${MAX_WAITING_WAKES} wake events waiting. Wait for one to fire, or cancel one with room-cli wake cancel.`,
     );
   }
 }
@@ -701,6 +706,7 @@ export function createAutomationService(args: {
       };
       const automations: AutomationsOverviewResponse["automations"] = [];
       for (const row of listAllAutomations(db)) {
+        if (isWakeEvent(row)) continue;
         const projectName = projects.get(row.projectId);
         if (projects.size > 0 && projectName === undefined) continue;
         const automation = toStoredAutomationReadResult(bb, db, row);
@@ -722,9 +728,9 @@ export function createAutomationService(args: {
     },
 
     list(input) {
-      return listAutomationsForProject(db, input.projectId).map((row) =>
-        toStoredAutomationReadResult(bb, db, row),
-      );
+      return listAutomationsForProject(db, input.projectId)
+        .filter((row) => input.wakes === undefined || isWakeEvent(row) === input.wakes)
+        .map((row) => toStoredAutomationReadResult(bb, db, row));
     },
 
     async get(input) {
@@ -1082,6 +1088,10 @@ export function createAutomationService(args: {
 
     async delete(input) {
       const automation = requireProjectAutomation(db, input);
+      if (input.wake && !isWakeEvent(automation))
+        throw new Error(
+          `${automation.id} is a loop, not a wake event. Nothing was deleted. To delete it, run room-cli loop delete ${automation.id} --project ${automation.projectId} --yes.`,
+        );
       deleteAutomation(db, input);
       // Its URL and waiting events go too; the website expires them in 7 days if this fails.
       if (automation.triggerType === "webhook") {
@@ -1258,14 +1268,17 @@ export function createAutomationService(args: {
     },
 
     async report(input) {
-      const run =
+      const turn =
         getThreadReportRun(db, input.threadId) ??
         getSentRun(
           db,
           input.threadId,
           await currentTurnSentIds(bb, input.threadId),
         );
-      const automation = run ? getAutomation(db, run.automationId) : null;
+      const due = turn ? getAutomation(db, turn.automationId) : null;
+      const wake = due !== null && isWakeEvent(due);
+      let run = wake ? getStartingRun(db, input.threadId) : turn;
+      let automation = wake ? run && getAutomation(db, run.automationId) : due;
       if (!run || !automation) {
         // A Cloud loop run's thread that Teleport to Local moved here (#3566): the website, which knows the move,
         // saves its report and applies --next as from its Cloud agent. Any other thread still has nothing to report.
@@ -1310,10 +1323,14 @@ export function createAutomationService(args: {
             threads: [],
           }),
         );
-        if (saved.reports.some((row) => row.thread_id === input.threadId))
+        const before = saved.reports.find((row) => row.thread_id === input.threadId);
+        if (before && !wake)
           throw new Error(
             "This loop run already reported from this thread and has finished, so its report stays.",
           );
+        // A wake event's "done" never hides its loop's "needs you": it stays on the wake event's own run.
+        if (before?.outcome === "needs_you" && ["done", "acted"].includes(input.outcome))
+          [run, automation] = [turn!, due!];
       }
       if (input.nextMs !== undefined) {
         if (automation.triggerType !== "schedule") {

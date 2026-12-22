@@ -1,17 +1,18 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ThreadListEntry } from "@cloudroom/domain";
 import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Provider, createStore } from "jotai";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeThreadListEntry } from "@cloudroom/test-helpers/domain-fixtures";
 import {
   harnessIconModeAtom,
   type HarnessIconMode,
 } from "@/components/settings/HarnessIconsSetting";
+import { RouteNavigationProvider } from "@/components/ui/app-route-anchor";
 import {
   resetComputerUseActiveForTest,
   setComputerUseActiveForTest,
@@ -35,6 +36,20 @@ vi.mock("@/components/thread/ThreadActionsProvider", () => ({
     toggleRead: vi.fn(),
   }),
 }));
+
+// Every row calls this hook once per draw, so the calls count redraws.
+const rowDraws = vi.hoisted(() => vi.fn<(threadId: string) => void>());
+vi.mock("@/hooks/queries/thread-queries", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/hooks/queries/thread-queries")>();
+  return {
+    ...actual,
+    usePrefetchThreadOnHover: (threadId: string) => {
+      rowDraws(threadId);
+      return actual.usePrefetchThreadOnHover(threadId);
+    },
+  };
+});
 
 afterEach(() => {
   cleanup();
@@ -239,5 +254,51 @@ describe("ThreadRow parent mark", () => {
     const { row } = renderRow();
 
     expect(row.querySelector("[data-parent-thread-id]")).toBeNull();
+  });
+});
+
+describe("ThreadRow when you switch threads", () => {
+  it("redraws only the thread you left and the thread you opened", () => {
+    const threads = ["thr_a", "thr_b", "thr_c", "thr_d"].map((id) =>
+      makeThread({ id, title: id, titleFallback: id }),
+    );
+    const options = { kind: "default", depth: 0, isCompact: false } as const;
+    function Rows() {
+      const activeId = useLocation().pathname.split("/").at(-1);
+      return threads.map((thread) => (
+        <ThreadRow
+          key={thread.id}
+          thread={thread}
+          projectId="proj_1"
+          crossProjectId={null}
+          isActive={thread.id === activeId}
+          hasComposerDraft={false}
+          options={options}
+        />
+      ));
+    }
+    render(
+      <TooltipProvider>
+        <QueryClientProvider client={new QueryClient()}>
+          <MemoryRouter initialEntries={["/projects/proj_1/threads/thr_a"]}>
+            <RouteNavigationProvider>
+              <Rows />
+            </RouteNavigationProvider>
+          </MemoryRouter>
+        </QueryClientProvider>
+      </TooltipProvider>,
+    );
+
+    rowDraws.mockClear();
+    fireEvent.click(screen.getByRole("link", { name: "Open thr_b" }));
+
+    expect(
+      screen
+        .getByRole("link", { name: "Open thr_b" })
+        .getAttribute("aria-current"),
+    ).toBe("page");
+    expect(new Set(rowDraws.mock.calls.flat())).toEqual(
+      new Set(["thr_a", "thr_b"]),
+    );
   });
 });

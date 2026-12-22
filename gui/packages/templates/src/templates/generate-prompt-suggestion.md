@@ -3,7 +3,7 @@ kind: prompt
 title: Prompt Suggestion Generator
 summary: Prompt that predicts the user's next message after an agent reply.
 intent: Save the user typing by offering the message they were about to send, as faint text they accept with Tab.
-editingNotes: Callers use JSON-schema structured output and drop questions, praise, and agent voice. An empty suggestion shows nothing; prefer it over a weak guess.
+editingNotes: Callers use JSON-schema structured output and drop praise and agent voice (including agent offers like "Want me to…?"). An empty suggestion shows nothing; prefer it over a weak guess.
 variables:
   instructions: The user's prompt from Settings → Prompts → Feature prompts. The default is DEFAULT_PROMPT_SUGGESTION_PROMPT in ui-preferences.ts.
   userMessage: The user's latest message, length-clamped.

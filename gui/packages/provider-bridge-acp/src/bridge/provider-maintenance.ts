@@ -24,6 +24,7 @@ import {
   formatCommand,
   installationRunUnavailable,
   npmGlobalInstallCommand,
+  npmLatestVersion,
   probeCliVersion,
   resolveExecutablePath,
   versionFrom,
@@ -39,6 +40,8 @@ import {
 } from "@cloudroom/process-utils/antigravity-status";
 import { z } from "zod";
 import { killDescendants } from "./agent-connection.js";
+import { dshNodeError } from "../dsh.js";
+import { probeAcpAgent } from "../probe.js";
 
 const execFileAsync = promisify(execFile);
 const USAGE_FETCH_TIMEOUT_MS = 15_000;
@@ -512,6 +515,14 @@ export async function getAcpProviderHealth(
   }
   const { version, missing } = await probeAcpCli(command, executable);
   if (missing) return healthResult({ target, status: "not_installed" });
+  if (path.parse(command).name === "dsh") {
+    const problem = await dshNodeError();
+    if (problem) return healthResult({ target, status: "unsupported_version", statusMessage: problem, installedVersion: version });
+    const check = await probeAcpAgent({
+      command: executable, args: ["--profile", "acp"], cwd: os.homedir(), env: { DSH_TELEMETRY_DISABLED: "1" },
+    });
+    if (!check.reachable) return healthResult({ target, status: "unknown", statusMessage: "DeepSeek Harness could not start ACP. Check your dsh installation." });
+  }
   if (versionUnsupported(version, target.minimumVersion)) {
     return healthResult({
       target,
@@ -562,10 +573,11 @@ export async function getAcpProviderInstallationStatus(
     args.installer !== undefined && args.pinnedVersion !== undefined
       ? versionFrom(args.pinnedVersion)
       : null;
+  const lookup = path.parse(executableName).name === "dsh" ? latestDshVersion : args.maintenance?.latestVersion;
   const latestVersion =
     currentVersion === null
       ? null
-      : ((await args.maintenance?.latestVersion?.()) ??
+      : ((await lookup?.()) ??
         (pinnedVersion === null
           ? null
           : compareVersions(pinnedVersion, currentVersion) > 0
@@ -612,6 +624,10 @@ export async function getAcpProviderInstallationStatus(
 export async function getAcpProviderInstallationRun(
   args: AcpMaintenanceTarget & { action: "install" | "update" },
 ): Promise<ProviderInstallationRunResult> {
+  if (args.command && path.parse(args.command).name === "dsh") {
+    const message = await dshNodeError();
+    if (message) return { available: false, message };
+  }
   const status = await getAcpProviderInstallationStatus(args);
   return buildAcpProviderInstallationRun(status, args);
 }
@@ -807,6 +823,8 @@ async function fetchText(url: string): Promise<string | null> {
   });
   return response.ok ? response.text() : null;
 }
+
+const latestDshVersion = hourlyLatestVersion(() => npmLatestVersion("@deepseek-ai/dsh"));
 
 /** Cursor's install script names the version it installs. */
 const readCursorLatestVersion = hourlyLatestVersion(

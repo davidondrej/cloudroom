@@ -21,12 +21,16 @@ Examples:
 - The agent asks whether to continue: "yes" or "go ahead"
 - Task done, next step obvious: "commit and push"
 
-Never repeat the user's latest message. Never suggest praise, questions, the agent's voice ("Let me...", "I'll..."), new ideas, or more than one sentence.
-Return an empty string after an error or when the next step isn't obvious.
+Never repeat the user's latest message. Never suggest praise, the agent's voice ("Let me...", "I'll..."), new ideas, or more than one sentence.
+Return an empty string when the next step isn't obvious.
 Copy the user's length, tone, capitalization, and wording.`;
 
 export const THREAD_PURPOSE_CLAUDE_MODEL = "claude-code/claude-haiku-5-5";
 export const THREAD_PURPOSE_CODEX_MODEL = "codex/gpt-6-luna";
+export const PROMPT_SUGGESTION_CLAUDE_ULTRA_MODEL =
+  "claude-code/claude-sonnet-5-6";
+export const PROMPT_SUGGESTION_ANTIGRAVITY_MODEL =
+  "acp-antigravity/gemini-helium-low";
 
 const sidebarOrganizationModeSchema = z.enum([
   "project",
@@ -97,6 +101,7 @@ export const UI_PREFERENCE_KEYS = [
   "threadPurpose.model",
   "threadPurpose.reasoningEffort",
   "promptSuggestions.enabled",
+  "promptSuggestions.model",
   "promptSuggestions.prompt",
   "skillSuggestions.enabled",
   "projectNudge.enabled",
@@ -275,7 +280,12 @@ export const uiPreferenceDefinitions = {
   "promptSuggestions.enabled": defineUiPreference(
     z.boolean(),
     true,
-    "After each reply, show the user's likely next prompt as faint text in the open thread's empty composer; Tab inserts it. Uses Haiku 5.5 on Claude Code, else GPT-6 Luna on Codex, at low effort.",
+    "After each reply, show the user's likely next prompt as faint text in the open thread's empty composer; Tab inserts it. Uses Sonnet 5.6 on Claude Ultra ($200), Haiku 5.5 on other Claude plans, GPT-6 Luna on Codex, or Gemini Helium on Antigravity, at low effort.",
+  ),
+  "promptSuggestions.model": defineUiPreference(
+    uiPreferenceStringSchema.nullable(),
+    null,
+    "Model that predicts the user's next prompt, as provider/model; null is Automatic (Sonnet 5.6 on Claude Ultra, Haiku 5.5 on other Claude plans, GPT-6 Luna on Codex, or Gemini Helium on Antigravity).",
   ),
   "promptSuggestions.prompt": defineUiPreference(
     z.string().trim().min(1).max(THREAD_NAMING_RULES_MAX_LENGTH),

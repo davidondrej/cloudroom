@@ -43,7 +43,7 @@ const PORTABLE_UI_PREFS: readonly UiPreferenceKey[] = [
   "sidebar.footerOrder", "sidebar.hiddenFooterItems", "sidebar.pluginPanelOrder", "sidebar.visiblePluginPanels",
   "sidebar.navigationProvider", "sidebar.threadListProvider", "threadNaming.model", "threadNaming.rules",
   "threadNaming.renameSensitivity", "threadPurpose.enabled", "threadPurpose.showInSidebar", "threadPurpose.model",
-  "threadPurpose.reasoningEffort", "promptSuggestions.enabled", "promptSuggestions.prompt", "skillSuggestions.enabled",
+  "threadPurpose.reasoningEffort", "promptSuggestions.enabled", "promptSuggestions.model", "promptSuggestions.prompt", "skillSuggestions.enabled",
   "projectNudge.enabled", "projectNudge.confidence", "search.smart", "appearance.showSubagentBar",
   "defaults.startingMachine", "defaults.showUltraEfforts",
 ];

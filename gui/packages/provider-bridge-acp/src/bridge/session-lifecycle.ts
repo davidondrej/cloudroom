@@ -1,3 +1,4 @@
+import { DSH } from "@cloudroom/domain";
 import { BRIDGE_NOTIFICATION_METHODS } from "@cloudroom/provider-bridge-protocol";
 import { withoutBridgeRuntimeEnv } from "@cloudroom/provider-bridge-protocol/bridge-kit";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,6 +12,7 @@ import {
 import { createAcpContextEstimate } from "../context-estimate.js";
 import { createAcpDeltaTranslator } from "../delta-translation.js";
 import { acpJoinsSteering, resolveAcpDialect } from "../dialect.js";
+import { prepareDsh } from "../dsh.js";
 import type { AcpSessionParams } from "../session-params.js";
 import {
   acpConfigStateResultSchema,
@@ -527,6 +529,7 @@ async function openOrRestoreProviderSession(args: {
   const connection = session.connection;
   const recovery = request.kind === "resume" ? request.recovery : undefined;
 
+  const requireRestore = request.kind === "resume" && params.providerId === DSH.providerId;
   let sessionId: string | undefined;
   let loadedConfigOptions: readonly AcpConfigOption[] | undefined;
   let loadedModels: AcpSessionModels | undefined;
@@ -630,6 +633,14 @@ async function openOrRestoreProviderSession(args: {
       loadedModels = state?.models;
       sessionId = request.resumeProviderThreadId;
     } catch (error) {
+      if (requireRestore) {
+        // Only a definitive refusal before any prompt was sent can restart with the transcript.
+        if (error instanceof AcpAgentResponseError && error.code === -32602 &&
+            /session (?:cwd does not match|is not resumable):/.test(error.message)) {
+          throw new Error(DSH.missingSession, { cause: error });
+        }
+        throw error;
+      }
       if (session.beforeTurnResume) {
         throwIfAgentUnreachable(dialect, error);
       }
@@ -644,7 +655,7 @@ async function openOrRestoreProviderSession(args: {
     }
   }
 
-  if (sessionId === undefined && recovery?.reloadOnly) {
+  if (sessionId === undefined && (requireRestore || recovery?.reloadOnly)) {
     throw new Error(`ACP agent "${agentLabel}" could not reload the session`);
   }
 
@@ -834,6 +845,7 @@ export async function startAgentSession(
     }
   };
   claim.abort.signal.addEventListener("abort", onKillAbort, { once: true });
+  let clearDshOverlay: (() => void) | undefined;
 
   try {
     await claim.waitForPrevious();
@@ -850,6 +862,11 @@ export async function startAgentSession(
       ...params.envVars,
       ...permissionEnvForMode(params.permissionEnv, params.permissionMode),
     };
+    if (params.providerId === DSH.providerId) {
+      const selection = params.modelSelection;
+      const model = selection && "modelId" in selection ? selection.modelId : undefined;
+      clearDshOverlay = prepareDsh(childEnv, launch.args, model, request.kind === "resume");
+    }
     await dialect.prepareLaunch?.(params.agent.command, childEnv);
     checkStillCurrent();
 
@@ -896,7 +913,9 @@ export async function startAgentSession(
     liveSession.supportsImageInput =
       initializeResult.agentCapabilities?.promptCapabilities?.image ?? false;
     liveSession.supportsLoadSession =
-      initializeResult.agentCapabilities?.loadSession ?? false;
+      initializeResult.agentCapabilities?.loadSession === true ||
+      (dialect.resumeSession === true &&
+        initializeResult.agentCapabilities?.sessionCapabilities?.["resume"] != null);
     const supportsFork =
       initializeResult.agentCapabilities?.sessionCapabilities?.fork != null;
     if (request.kind === "fork" && !supportsFork) {
@@ -985,6 +1004,7 @@ export async function startAgentSession(
       : new Error(rewritten);
   } finally {
     claim.abort.signal.removeEventListener("abort", onKillAbort);
+    clearDshOverlay?.();
   }
 }
 

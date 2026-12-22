@@ -992,13 +992,7 @@ it("accounts not in use keep their usage bars and reset times across a restart",
           resets_at: new Date(reset * 1_000).toISOString(),
         },
       });
-    return new Response("{}", {
-      headers: {
-        "anthropic-ratelimit-unified-7d-utilization":
-          token === "a" ? "0.2" : "0.75",
-        "anthropic-ratelimit-unified-7d-reset": String(reset),
-      },
-    });
+    throw new Error(`Unexpected Anthropic request: ${url}`);
   });
   const rows = async (host: typeof harness) =>
     Object.fromEntries(
@@ -1022,16 +1016,16 @@ it("accounts not in use keep their usage bars and reset times across a restart",
       .windows.map((window) => window.checkedAt);
   try {
     await plugin(bb);
-    // B had nothing saved, so one reply fills its row. C's saved bar and D's full login need none.
+    // Only D (full login) calls /api/oauth/usage; token-only accounts (A, B, C) never ping /v1/messages.
     await vi.waitFor(async () =>
       expect(await rows(harness)).toMatchObject({
-        a: weekly(20),
-        b: weekly(75),
+        a: [],
+        b: [],
         c: weekly(0, null),
         d: fullWeekly(40),
       }),
     );
-    expect(asked.sort()).toEqual(["a", "b", "d-full"]);
+    expect(asked).toEqual(["d-full"]);
 
     // A restart while D's read is still waiting: the old run's read ends quietly, the new run's lands.
     asked.length = 0;
@@ -1053,9 +1047,10 @@ it("accounts not in use keep their usage bars and reset times across a restart",
     hold = null;
     online = false;
     next = await next.harness.lifecycle.reload(plugin);
-    await vi.waitFor(() => expect(asked.sort()).toEqual(["a", "d-full"]));
+    await vi.waitFor(() => expect(asked).toEqual(["d-full"]));
     expect(await rows(next.harness)).toMatchObject({
-      b: weekly(75),
+      a: [],
+      b: [],
       c: weekly(0, null),
       d: fullWeekly(55),
     });
@@ -1080,11 +1075,11 @@ it("accounts not in use keep their usage bars and reset times across a restart",
     // Removing an account drops its saved bars.
     await next.harness.callRpc("accounts.remove", {
       provider: "claude-code",
-      id: "b",
+      id: "c",
     });
     expect(
       Object.keys((await next.bb.storage.kv.get("usage:v1")) ?? {}).sort(),
-    ).toEqual(["a", "c", "d"]);
+    ).toEqual(["d"]);
   } finally {
     vi.unstubAllGlobals();
   }
@@ -1355,23 +1350,39 @@ it.each([
     ]);
     // B is in use first, so its own read runs at start.
     await bb.storage.kv.set("order:v1", { "claude-code": ["b", "a"] });
-    vi.stubGlobal("fetch", async (url: string, init: RequestInit) =>
-      url.endsWith("/v1/messages") &&
-      new Headers(init.headers).get("authorization") === "Bearer b" &&
-      b.startsWith("rejected")
-        ? new Response(null, { status: 401 })
-        : new Response("{}", {
-            headers: { "anthropic-ratelimit-unified-7d-utilization": "0.1" },
-          }),
-    );
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith("/v1/messages"))
+        throw new Error("Never call /v1/messages for usage");
+      return new Response(null, { status: 503 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
     try {
       await plugin(bb);
+      // For a token-only account, rejection comes from a real unauthorized turn instead of a fake /v1/messages ping.
+      if (b === "rejected") {
+        await harness.resolveProviderEnv("claude-code", {
+          threadId: "t-auth",
+          projectId: "p",
+          hostId: "h",
+        });
+        await harness.emitThreadEvent(
+          "turn.failed",
+          makeTurnFailedEvent({
+            threadId: "t-auth",
+            errorInfo: {
+              category: "unauthorized",
+              providerCode: null,
+              httpStatusCode: 401,
+            },
+          }),
+        );
+      }
       await vi.waitFor(async () => {
         const rows = (await harness.callRpc("accounts.list", {
           provider: "claude-code",
         })) as { id: string; signedOut: boolean; localSignedOut: boolean }[];
         expect(rows.find((row) => row.id === "b")).toMatchObject({
-          signedOut: b !== "fine",
+          signedOut: b !== "fine" && b !== "rejected, full login renews",
           localSignedOut: retries === 0,
         });
       });
@@ -2592,3 +2603,113 @@ exit 1
     }
   },
 );
+
+it("updates Claude usage bars from real turns without calling /v1/messages, preserves Fable, and isolates mid-turn switches", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-live-rl-"));
+  dirs.push(dataDir);
+  await fs.writeFile(path.join(dataDir, "host-id"), "h\n");
+  const threadsById = new Map([
+    ["t-local", makeThreadResponse({ id: "t-local", providerId: "claude-code", executionTarget: "local" })],
+    ["t-cloud", makeThreadResponse({ id: "t-cloud", providerId: "claude-code", executionTarget: "cloud" })],
+  ]);
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "accounts",
+    dataDir,
+    sdk: {
+      threads: {
+        get: async ({ threadId }) => threadsById.get(threadId)!,
+      },
+      cloudroom: {
+        claudeAuth: async () => ({ state: "connected" }),
+      },
+    },
+  });
+  const home = path.join(dataDir, "plugins", "accounts");
+  await fs.mkdir(path.join(home, "secrets"), { recursive: true });
+  for (const id of ["a", "b"]) {
+    await fs.writeFile(
+      path.join(home, "secrets", `${id}.json`),
+      JSON.stringify({ accessToken: id, refreshToken: "", expiresAt: null }),
+    );
+  }
+  const future = Date.now() + 86_400_000;
+  await bb.storage.kv.set("accounts:v1", [account("a"), account("b")]);
+  await bb.storage.kv.set("order:v1", { "claude-code": ["a", "b"] });
+  await bb.storage.kv.set("cloud:v1", "a");
+  await bb.storage.kv.set("usage:v1", {
+    a: [{ label: "Weekly · Fable", usedPercent: 90, resetsAt: future, model: "fable", checkedAt: Date.now() - 10_000 }],
+  });
+  const fetchMock = vi.fn(async (url: string) => {
+    if (url.endsWith("/v1/messages"))
+      throw new Error("Must never send fake /v1/messages pings");
+    return new Response(null, { status: 503 });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    await plugin(bb);
+    // Start a Local turn on account A, then switch to B before the turn's rate_limit_event arrives.
+    await harness.resolveProviderEnv("claude-code", {
+      threadId: "t-local",
+      projectId: "p",
+      hostId: "h",
+    });
+    await harness.callRpc("accounts.use", {
+      provider: "claude-code",
+      id: "b",
+      cloud: true,
+    });
+    const observed = Date.now();
+    await harness.emitThreadEvent("experimental_provider.rateLimits", {
+      threadId: "t-local",
+      observedAtMs: observed,
+      rateLimits: {
+        providerId: "claude-code",
+        status: "allowed",
+        kind: "subscription-window",
+        reachedReason: null,
+        overageStatus: null,
+        overageReason: null,
+        windows: [
+          { providerKey: "five_hour", label: "Five-hour limit", status: "allowed", resetsAtMs: future, usedPercent: 22 },
+          { providerKey: "seven_day", label: "Weekly limit", status: "allowed", resetsAtMs: future, usedPercent: 64 },
+        ],
+      },
+    });
+    // Also emit a live Cloud turn on B (now active in Cloud).
+    await harness.emitThreadEvent("experimental_provider.rateLimits", {
+      threadId: "t-cloud",
+      observedAtMs: observed + 50,
+      rateLimits: {
+        providerId: "claude-code",
+        status: "allowed",
+        kind: "subscription-window",
+        reachedReason: null,
+        overageStatus: null,
+        overageReason: null,
+        windows: [
+          { providerKey: "five_hour", label: "Five-hour limit", status: "allowed", resetsAtMs: future, usedPercent: 5 },
+        ],
+      },
+    });
+    const list = (await harness.callRpc("accounts.list", {
+      provider: "claude-code",
+    })) as { id: string; windows: { label: string; usedPercent: number }[] }[];
+    const aRow = list.find((r) => r.id === "a")!;
+    const bRow = list.find((r) => r.id === "b")!;
+    // A kept its existing Fable bar and received its finishing turn's 5h/7d; B received only its Cloud turn.
+    expect(aRow.windows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ label: "Weekly · Fable", usedPercent: 90 }),
+        expect.objectContaining({ label: "Five-hour limit", usedPercent: 22 }),
+        expect.objectContaining({ label: "Weekly limit", usedPercent: 64 }),
+      ]),
+    );
+    expect(bRow.windows).toEqual([
+      expect.objectContaining({ label: "Five-hour limit", usedPercent: 5 }),
+    ]);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/v1/messages"))).toBe(false);
+  } finally {
+    await harness.dispose();
+    vi.unstubAllGlobals();
+  }
+});

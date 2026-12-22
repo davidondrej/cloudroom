@@ -38,6 +38,7 @@ import {
   stripLeadingHistorySeeds,
 } from "./deferred-first-turn-context.js";
 import { attemptDispatch } from "./dispatch-attempt.js";
+import { isNeverStopInFlight } from "./never-stop.js";
 import { threadOutputText } from "./thread-data.js";
 import { appendThreadEvent, switchedProviderSince } from "./thread-events.js";
 import { toThreadQueuedMessage } from "./thread-queued-messages.js";
@@ -423,6 +424,13 @@ export async function retryFailedTurn(
   args: RetryFailedTurnArgs,
 ): Promise<RetryTurnResponse> {
   const { request, thread } = args;
+  if (request.reason === "Rate limited" && isNeverStopInFlight(thread.id)) {
+    throw new ApiError(
+      409,
+      "never_stop_bridging",
+      `Never Stop is bridging thread ${thread.id} onto Cloudroom Agent.`,
+    );
+  }
   const failed = requireFailedTurn(deps, {
     thread,
     turnRequestId: request.turnRequestId,

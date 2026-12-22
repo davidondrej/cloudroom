@@ -3,6 +3,7 @@ import {
   THREAD_HARNESS_SWITCH_OPERATION,
   isBackgroundAgentTaskType,
   isLegacyDelegationToolCall,
+  neverStopBridgeSchema,
   requireThreadEventScopeTurnId,
   type AgentSwitch,
   type CompletedTurnDisplay,
@@ -840,6 +841,7 @@ function markPlanLimitSwitches(
   walk(rows);
 
   const limitProviders = new Map<string, string>();
+  const errorProviders = new Map<string, string>();
   const marks = new Map<
     string,
     NonNullable<TimelineNonOperationSystemRow["planLimitSwitch"]>
@@ -879,11 +881,16 @@ function markPlanLimitSwitches(
     }
 
     if (from === to) continue;
+    const neverStop = neverStopBridgeSchema.safeParse(
+      event.metadata?.neverStop,
+    ).data;
+    if (neverStop?.kind === "return") continue;
     let before: TimelineRow | undefined;
     for (const r of flat) {
       if (r.sourceSeqEnd >= meta.seq) continue;
-      // The first switch after a limit identifies its agent. Only the last stopped turn gets the takeover note.
+      // The first switch after an error identifies its agent. Only the last stopped turn gets the takeover note.
       if (isPlanLimitRow(r) && !limitProviders.has(r.id)) limitProviders.set(r.id, from);
+      if (r.kind === "system" && r.systemKind === "error" && !errorProviders.has(r.id)) errorProviders.set(r.id, from);
       if (r.kind === "system" && r.systemKind === "operation" && r.operationKind === "warning") continue;
       if (agentSwitchOf(r)) continue;
       if (
@@ -916,11 +923,19 @@ function markPlanLimitSwitches(
         to,
         resend: resend === true,
         at: meta.createdAt,
+        ...(neverStop?.kind === "bridge"
+          ? {
+              auto: neverStop.auto,
+              model: neverStop.toModel,
+              resetsAtMs: neverStop.resetsAtMs,
+              limitLabel: neverStop.limitLabel,
+            }
+          : {}),
       });
     }
   }
 
-  if (limitProviders.size === 0 && accountMarks.size === 0) return rows;
+  if (limitProviders.size === 0 && errorProviders.size === 0 && accountMarks.size === 0) return rows;
 
   const applyMarks = (list: TimelineRow[]): TimelineRow[] =>
     list.map((r) => {
@@ -931,9 +946,12 @@ function markPlanLimitSwitches(
       const harness = marks.get(r.id);
       const account = accountMarks.get(r.id);
       const provider = limitProviders.get(r.id);
-      if (!harness && !account) return provider ? { ...r, planLimitProvider: provider } : r;
+      const errProvider = errorProviders.get(r.id);
+      if (!harness && !account && !provider && !errProvider) return r;
       return {
         ...r,
+        ...(provider ? { planLimitProvider: provider } : {}),
+        ...(errProvider ? { errorProvider: errProvider } : {}),
         ...(harness ? { planLimitSwitch: harness } : {}),
         ...(account ? { planLimitAccountSwitch: account } : {}),
       };

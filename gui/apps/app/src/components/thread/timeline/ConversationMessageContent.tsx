@@ -45,6 +45,7 @@ import {
   buildAttachmentItems,
   type ConversationAttachmentItems,
 } from "./ConversationAttachments.js";
+import { AutoSaveUploadsCard } from "./AutoSaveUploadsCard.js";
 import {
   GeneratedConversationMessage,
   PluginSenderMessage,
@@ -695,6 +696,12 @@ function UserConversationMessage({
             onEdit={onEdit}
             pluginActions={pluginActions}
           />
+          {addToChatAttachments.length > 0 ? (
+            <AutoSaveUploadsCard
+              projectId={projectId}
+              paths={addToChatAttachments.map((item) => item.path)}
+            />
+          ) : null}
         </div>
       </div>
     </div>

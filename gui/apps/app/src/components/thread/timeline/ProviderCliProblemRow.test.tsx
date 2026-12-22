@@ -49,6 +49,14 @@ vi.mock("@/hooks/queries/host-queries", () => ({
 vi.mock("@/hooks/queries/system-queries", () => ({
   useHostProviderCliStatus: () => state.cli,
 }));
+vi.mock("./ErrorRecoveryRow", () => ({
+  useFallbackSwitch: () => ({
+    busy: false,
+    switchingChecklist: null,
+    agentOf: () => ({ name: "Claude Code", icon: () => null, tint: undefined }),
+  }),
+  FallbackAgentActions: () => null,
+}));
 vi.mock("@/hooks/useHostDaemon", () => ({ useThisComputer: () => "this Mac" }));
 vi.mock("@/hooks/cache-owners/provider-cli-status-cache-owner", () => ({
   invalidateHostProviderCliStatus: mocks.invalidate,

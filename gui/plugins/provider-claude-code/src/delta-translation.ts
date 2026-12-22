@@ -3,7 +3,6 @@ import {
   type DeltaNoTurnFallback,
   type JsonRpcMessage,
   type ProviderRateLimitState,
-  type ProviderRateLimitStatus,
   type ProviderRuntimeEvent,
   type ThreadDelta,
   type ThreadEventPlanStep,
@@ -20,6 +19,7 @@ import {
   type ClientTurnRequestId,
   type ProviderRawEvent,
   experimental_COMPACTION_PRESENTATION as COMPACTION_PRESENTATION,
+  experimental_normalizeClaudeRateLimitInfo as normalizeClaudeRateLimitInfo,
   experimental_planStepsPresentation as planStepsPresentation,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import {
@@ -273,95 +273,30 @@ function buildClaudeRateLimitEventDetail(
   return details.join("; ");
 }
 
-function normalizeClaudeRateLimitStatus(
-  status: string,
-): ProviderRateLimitStatus {
-  switch (status) {
-    case "allowed":
-      return "allowed";
-    case "allowed_warning":
-      return "warning";
-    case "rejected":
-      return "blocked";
-    default:
-      return "unknown";
-  }
-}
-
-function claudeRateLimitLabel(providerKey: string | undefined): string | null {
-  switch (providerKey) {
-    case "five_hour":
-      return "Five-hour limit";
-    case "seven_day":
-      return "Weekly limit";
-    case "seven_day_opus":
-      return "Weekly Opus limit";
-    case "seven_day_sonnet":
-      return "Weekly Sonnet limit";
-    case "seven_day_overage_included":
-      return "Weekly included overage";
-    case "overage":
-      return "Overage";
-    default:
-      return null;
-  }
-}
-
-function normalizeClaudeOverageStatus(
-  status: string | undefined,
-): ProviderRateLimitState["overageStatus"] {
-  switch (status) {
-    case undefined:
-      return null;
-    case "allowed":
-      return "allowed";
-    case "allowed_warning":
-      return "warning";
-    case "rejected":
-      return "rejected";
-    default:
-      return "unavailable";
-  }
-}
-
 function normalizeClaudeRateLimits(
   message: ClaudeRateLimitEvent,
 ): ProviderRateLimitState {
-  const info = message.rate_limit_info;
-  const windowStatus = normalizeClaudeRateLimitStatus(info.status);
-  const overageStatus = normalizeClaudeOverageStatus(info.overageStatus);
-  const status =
-    windowStatus === "blocked" && overageStatus === "allowed"
-      ? "allowed"
-      : windowStatus === "blocked" && overageStatus === "warning"
-        ? "warning"
-        : windowStatus;
-  const providerKey = info.rateLimitType ?? null;
+  return (
+    normalizeClaudeRateLimitInfo(message.rate_limit_info) ?? {
+      providerId: "claude-code",
+      status: "unknown",
+      kind: "unknown",
+      windows: [],
+      reachedReason: null,
+      overageStatus: null,
+      overageReason: null,
+    }
+  );
+}
 
-  return {
-    providerId: "claude-code",
-    status,
-    kind:
-      providerKey === "overage"
-        ? "credits"
-        : providerKey === null
-          ? "unknown"
-          : "subscription-window",
-    windows: [
-      {
-        providerKey,
-        label: claudeRateLimitLabel(info.rateLimitType),
-        status: windowStatus,
-        resetsAtMs: info.resetsAt === undefined ? null : info.resetsAt * 1_000,
-      },
-    ],
-    reachedReason:
-      windowStatus === "blocked"
-        ? (info.rateLimitType ?? "rate_limit_rejected")
-        : null,
-    overageStatus,
-    overageReason: info.overageDisabledReason ?? null,
-  };
+function rateLimitSignature(rateLimits: ProviderRateLimitState): string {
+  const windows = rateLimits.windows
+    .map(
+      (w) =>
+        `${w.providerKey ?? ""}:${w.status}:${w.resetsAtMs ?? ""}:${w.usedPercent === undefined ? "" : Math.round(w.usedPercent)}`,
+    )
+    .join("|");
+  return `${rateLimits.status}:${rateLimits.overageStatus ?? ""}:${rateLimits.isUsingOverage ?? ""}:${windows}`;
 }
 
 function isHardClaudeRateLimitRejection(
@@ -415,6 +350,7 @@ interface ClaudeThreadDialectState {
   lastModelFallback:
     | (ClaudeModelFallbackTransition & { segment: number })
     | undefined;
+  lastRateLimitsSignature: string | undefined;
   armedHardRateLimitRejection: { detail: string; segment: number } | undefined;
   assistantError: { code: ClaudeAssistantMessageError; creditError?: string } | undefined;
   selectedModel: string | null;
@@ -442,6 +378,7 @@ function createThreadState(): ClaudeThreadDialectState {
     latestRequestContextTokens: undefined,
     latestProviderCheckpointId: undefined,
     lastModelFallback: undefined,
+    lastRateLimitsSignature: undefined,
     armedHardRateLimitRejection: undefined,
     assistantError: undefined,
     selectedModel: null,
@@ -493,6 +430,7 @@ export function createClaudeDeltaTranslator(
     state.suppressUnacceptedTurnStart = false;
     state.followUpQueued = false;
     state.awaitingProviderOutput = false;
+    state.lastRateLimitsSignature = undefined;
     state.mirror.turnOpen = true;
     state.mirror.segment += 1;
     state.mirror.pendingInputs = 0;
@@ -1295,6 +1233,7 @@ export function createClaudeDeltaTranslator(
     }
     const message = parsedMessage.data;
     const rateLimits = normalizeClaudeRateLimits(message);
+    const signature = rateLimitSignature(rateLimits);
     if (!isHardClaudeRateLimitRejection(message)) {
       if (
         rateLimits.status === "allowed" &&
@@ -1303,8 +1242,13 @@ export function createClaudeDeltaTranslator(
       ) {
         state.armedHardRateLimitRejection = undefined;
       }
+      if (state.lastRateLimitsSignature === signature) {
+        return [];
+      }
+      state.lastRateLimitsSignature = signature;
       return [{ kind: "provider.rateLimits", rateLimits }];
     }
+    state.lastRateLimitsSignature = signature;
     if (isTurnStartSuppressed(state)) {
       return [{ kind: "provider.rateLimits", rateLimits }];
     }

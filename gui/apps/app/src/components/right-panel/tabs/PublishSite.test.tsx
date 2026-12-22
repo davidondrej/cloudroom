@@ -76,7 +76,7 @@ function renderReply(needsBuild?: boolean | null, sites: unknown[] = [], state: 
   publishable.mockResolvedValue(needsBuild === null ? null : needsBuild !== undefined && { url: "http://localhost:5173", needsBuild });
   publishPage.mockResolvedValue({ ...idle, step: "building" });
   hosting.mockResolvedValue({ sites });
-  render(<TooltipProvider><PublishPagesContext value={{ threadId: "thr_1", pages: localPages(content) }}><div data-message-column=""><MarkdownPreview content={content} /></div></PublishPagesContext></TooltipProvider>, { wrapper: createQueryClientTestHarness().wrapper });
+  render(<TooltipProvider><PublishPagesContext value={{ threadId: "thr_1", pages: localPages(content), links: localPages(content) }}><div data-message-column=""><MarkdownPreview content={content} /></div></PublishPagesContext></TooltipProvider>, { wrapper: createQueryClientTestHarness().wrapper });
   return () => screen.findByRole("button", { name: "Publish" });
 }
 

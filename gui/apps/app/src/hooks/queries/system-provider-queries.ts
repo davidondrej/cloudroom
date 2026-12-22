@@ -29,6 +29,7 @@ import {
   useHostListRealtimeSubscription,
   useSystemRealtimeSubscription,
 } from "@/hooks/useRealtimeSubscription";
+import { macIsOff } from "@/cloud/cloud-mode";
 import {
   modelCatalogCacheKey,
   noteModelNames,
@@ -79,7 +80,10 @@ type SystemProvidersHookArgs = QueryOptions &
   ProviderRoutingInput &
   Pick<SystemProvidersQuery, "capability">;
 
-interface ExecutionOptionsHookArgs extends SystemExecutionOptionsQuery {
+/** `cloud`: a Cloud thread on the phone, which offers what Cloud runs, whichever computer is on. */
+export type ExecutionOptionsRouting = SystemExecutionOptionsQuery & { cloud?: boolean };
+
+interface ExecutionOptionsHookArgs extends ExecutionOptionsRouting {
   enabled?: boolean;
 }
 
@@ -89,6 +93,7 @@ interface ExecutionOptionsFactoryArgs {
   projectId?: string | null;
   providerId: string | null;
   providersCacheKey?: string;
+  cloud?: boolean;
 }
 
 export interface ProviderUsageQueryState {
@@ -213,12 +218,13 @@ export function useKnownProviderModelCatalogScope(
  */
 export function providerModelsRoute(
   queryClient: QueryClient,
-  routing: SystemExecutionOptionsQuery,
+  routing: ExecutionOptionsRouting,
   providerId: string | null,
 ): {
   environmentId: string | null;
   hostId: string | null;
   projectId: string | null;
+  cloud?: boolean;
 } {
   const environmentId = routing.environmentId ?? null;
   const hostId = routing.hostId ?? null;
@@ -235,7 +241,7 @@ export function providerModelsRoute(
     }
   }
 
-  return { environmentId, hostId, projectId };
+  return { environmentId, hostId, projectId, ...(routing.cloud ? { cloud: true } : {}) };
 }
 
 export function useSystemProviders(args: SystemProvidersHookArgs = {}) {
@@ -308,10 +314,11 @@ export function systemExecutionOptionsQueryOptions({
   projectId = null,
   providerId,
   providersCacheKey,
+  cloud = false,
 }: ExecutionOptionsFactoryArgs) {
   return queryOptions<SystemExecutionOptionsResponse>({
     queryFn: async ({ signal }) => {
-      const data = await sdk.system.executionOptions({
+      const answer = await sdk.system.executionOptions({
         environmentId: environmentId ?? undefined,
         hostId: hostId ?? undefined,
         projectId: projectId ?? undefined,
@@ -319,8 +326,12 @@ export function systemExecutionOptionsQueryOptions({
         signal,
       });
       if (providersCacheKey) {
-        writeCachedProviderList(providersCacheKey, data.providers);
+        writeCachedProviderList(providersCacheKey, answer.providers);
       }
+      // With the computer off, its stand-in already did this.
+      const data = cloud && !macIsOff()
+        ? await (await import("@/cloud/cloud-picker")).withCloud(answer, providerId)
+        : answer;
       noteModelNames([...data.models, ...data.selectedOnlyModels]);
       return data;
     },
@@ -329,6 +340,7 @@ export function systemExecutionOptionsQueryOptions({
       hostId,
       projectId,
       providerId,
+      cloud,
     }),
     retry: (attempt, error) =>
       attempt < PROVIDER_TIMINGS.executionOptionsRetryCount &&
@@ -351,7 +363,7 @@ export function prefetchSystemExecutionOptions(
   queryClient: QueryClient,
   args: {
     providerIds: readonly string[];
-    routing: SystemExecutionOptionsQuery;
+    routing: ExecutionOptionsRouting;
   },
 ): void {
   for (const providerId of args.providerIds) {
@@ -407,14 +419,15 @@ function useTrackedExecutionOptions(args: ExecutionOptionsHookArgs) {
       : undefined;
 
   useEffect(() => {
-    if (freshData?.modelLoadError !== null) {
+    // Cloud's list isn't the computer's, which Local threads start from.
+    if (freshData?.modelLoadError !== null || args.cloud) {
       return;
     }
     writeCachedModelCatalog(catalogKey, {
       models: freshData.models,
       selectedOnlyModels: freshData.selectedOnlyModels,
     });
-  }, [catalogKey, freshData]);
+  }, [args.cloud, catalogKey, freshData]);
 
   return { catalogKey, providerId, providersKey, query };
 }

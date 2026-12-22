@@ -297,16 +297,19 @@ export function isFailedStart(db: DbQueryConnection, threadId: string, saved = b
   try { return !JSON.parse(first?.input ?? "{}").fork; } catch { return true; }
 }
 
+/** The message or /compact the thread shows as running, while its agent hasn't started it. */
 export function unstartedTurn(db: DbQueryConnection, threadId: string): Command | null {
   const turn = command(db, binding(db, threadId)?.turnId ?? initialPromptCommand(db, threadId)?.id ?? `first_${threadId}`);
-  return turn?.command === "prompt" && (turn.state === "sending" || turn.state === "accepted") ? turn : null;
+  return (turn?.command === "prompt" || turn?.command === "compact") && (turn.state === "sending" || turn.state === "accepted") ? turn : null;
 }
 
 /** `refusal`: why Cloud refused a failed prompt, and at which step, for its `turn_failed` event. */
 export function saveCommandState(db: DbQueryConnection, threadId: string, id: string, state: string, refusal?: Omit<CloudFailure, "category">): boolean {
-  const unstarted = unstartedTurn(db, threadId)?.id === id;
+  const unstarted = unstartedTurn(db, threadId);
   db.update(cloudroomCommands).set({ state }).where(and(eq(cloudroomCommands.id, id), eq(cloudroomCommands.threadId, threadId))).run();
-  if (unstarted && !["sending", "accepted", "running", "delivered"].includes(state)) {
+  if (unstarted?.id === id && !["sending", "accepted", "running", "delivered"].includes(state)) {
+    // A compaction that never ran changed nothing. As news, it would make the Director's auto-compact try again and again.
+    if (unstarted.command === "compact") { saveStatus(db, threadId, "idle", undefined, undefined, true); return false; }
     const next = ["failed", "unknown", "unknown_after_restart"].includes(state) ? "error" : "idle";
     return saveStatus(db, threadId, next, { category: `prompt-${state.replaceAll("_", "-")}`, ...refusal }) && next === "error";
   }
@@ -340,15 +343,15 @@ const CORE_HISTORY_LOST = "saved conversation could not be reopened";
 
 /** A status change is new activity only as on Local: a turn ended, or anything failed (a start that never ran needs the user too).
  *  A wake (starting, then idle) or a stop moves nothing in the sidebar and shows no unread dot. `at`: Core's time for the
- *  change, which may be long before the app saw it (the Mac slept). */
-export function saveStatus(db: DbQueryConnection, threadId: string, status: typeof threads.$inferSelect["status"], cloud?: CloudFailure, at?: number): boolean {
+ *  change, which may be long before the app saw it (the Mac slept). `quiet`: never new activity. */
+export function saveStatus(db: DbQueryConnection, threadId: string, status: typeof threads.$inferSelect["status"], cloud?: CloudFailure, at?: number, quiet = false): boolean {
   const before = db.select({ status: threads.status }).from(threads).where(eq(threads.id, threadId)).get();
   if (!before || before.status === status) return false;
   // A Core restart that finds an idle thread's saved conversation gone (#3399): the error shows once it's opened, but it's no news.
   // Only when every prompt completed or was cancelled (a restart never cancels): one that waits, failed or was cut off fails with it, so that is news.
   const lostIdle = before.status === "idle" && cloud?.message?.includes(CORE_HISTORY_LOST) === true
     && commands(db, threadId).every((item) => item.command !== "prompt" || item.state === "completed" || item.state === "cancelled");
-  const now = Date.now(), attention = (status === "error" && !lostIdle) || statusTransitionNeedsAttention({ currentStatus: before.status, newStatus: status });
+  const now = Date.now(), attention = !quiet && ((status === "error" && !lostIdle) || statusTransitionNeedsAttention({ currentStatus: before.status, newStatus: status }));
   const thread = db.update(threads).set({ status, updatedAt: now, ...(attention ? { latestAttentionAt: now } : {}) })
     .where(and(eq(threads.id, threadId), eq(threads.status, before.status))).returning().get();
   if (!thread || showingEarlier.has(thread.id)) return false;

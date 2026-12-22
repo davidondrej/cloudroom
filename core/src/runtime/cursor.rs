@@ -114,7 +114,11 @@ pub(super) async fn open(handle: &Handle, name: &str) -> io::Result<(String, Val
     let mut params = json!({"cwd":handle.repository,"mcpServers":[]});
     let method = if let Some(saved) = &handle.resume {
         params["sessionId"] = json!(saved.id);
-        "session/load"
+        if handle.kind == Kind::Dsh {
+            "session/resume"
+        } else {
+            "session/load"
+        }
     } else {
         "session/new"
     };
@@ -131,7 +135,12 @@ pub(super) async fn initialize(handle: &Handle, name: &str) -> io::Result<Value>
         "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}),
         )
         .await?;
-    if init["protocolVersion"] != 1 || init["agentCapabilities"]["loadSession"] != true {
+    let can_restore = if handle.kind == Kind::Dsh {
+        init["agentCapabilities"]["sessionCapabilities"]["resume"].is_object()
+    } else {
+        init["agentCapabilities"]["loadSession"] == true
+    };
+    if init["protocolVersion"] != 1 || !can_restore {
         return Err(io::Error::other(format!(
             "{name} ACP session loading is unavailable"
         )));
@@ -215,7 +224,7 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
     }
     let inline = if matches!(
         handle.kind,
-        Kind::Antigravity | Kind::Hermes | Kind::Omp | Kind::A0Lite
+        Kind::Antigravity | Kind::Hermes | Kind::Omp | Kind::A0Lite | Kind::Dsh
     ) {
         images(handle, input).await?
     } else {
@@ -1281,6 +1290,14 @@ impl Adapter for Protocol {
                     }
                     match (stop, value["error"]["message"].as_str()) {
                         (Some(stop), _) => format!("{} stopped the turn: {stop}", self.flavor.name),
+                        (None, Some(message))
+                            if self.flavor.harness == "dsh"
+                                && message.contains(
+                                    "no API key for provider route \"deepseek-official\"",
+                                ) =>
+                        {
+                            super::dsh::KEY_HINT.to_owned()
+                        }
                         (None, Some(message))
                             if self.flavor.harness == "cursor" && cursor_plan_limit(message) =>
                         {

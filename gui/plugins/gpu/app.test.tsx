@@ -7,7 +7,7 @@ const app = await loadPluginApp(() => import("./app"));
 
 afterEach(cleanup);
 
-function render() {
+function render(volume?: { name: string; credits_per_gb_month: number }) {
   const submit = vi.fn(async () => undefined);
   const slot = renderSlot(app.pendingInteractions[0]!, {
     interaction: {
@@ -26,6 +26,7 @@ function render() {
         credits_per_hour: 10_261,
         max_credits: 20_522,
         credits_left: 131_400,
+        ...(volume && { volume }),
       },
       createdAt: 0,
       expiresAt: null,
@@ -48,6 +49,18 @@ it.each([
   const { slot, submit } = render();
   fireEvent.click(slot.getByRole("button", { name }));
   expect(submit).toHaveBeenCalledExactlyOnceWith(value);
+});
+
+it("shows a failed storage approval and lets the user retry with the displayed price", async () => {
+  const volume = { name: "models", credits_per_gb_month: 80 };
+  const { slot, submit } = render(volume);
+  submit.mockRejectedValueOnce(new Error("Price changed"));
+  const approve = slot.getByRole("button", { name: "Approve" });
+  fireEvent.click(approve);
+  expect((await slot.findByRole("alert")).textContent).toContain("Price changed");
+  fireEvent.click(approve);
+  expect(submit).toHaveBeenLastCalledWith({ approve: true, volume });
+  expect(slot.queryByRole("alert")).toBeNull();
 });
 
 it("denies on Escape", () => {

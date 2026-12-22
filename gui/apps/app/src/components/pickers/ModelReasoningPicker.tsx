@@ -11,11 +11,8 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
-import type {
-  SystemExecutionOptionsModelLoadError,
-  SystemExecutionOptionsQuery,
-} from "@cloudroom/server-contract";
-import type { ModelInfo, ReasoningLevel, ServiceTier } from "@cloudroom/domain";
+import type { SystemExecutionOptionsModelLoadError } from "@cloudroom/server-contract";
+import { DSH, type ModelInfo, type ReasoningLevel, type ServiceTier } from "@cloudroom/domain";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAtomValue } from "jotai";
 import { useInRouterContext, useNavigate } from "react-router";
@@ -62,6 +59,7 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   prefetchSystemExecutionOptions,
   usePickerExecutionOptions,
+  type ExecutionOptionsRouting,
 } from "@/hooks/queries/system-queries";
 import {
   resolveModelCatalogSelection,
@@ -249,7 +247,7 @@ export function buildModelNavRows({
 }
 
 // Observe the picker's own query. Saved models can be browsed offline but don't prove readiness.
-function usePiStatus(routing: SystemExecutionOptionsQuery | undefined, hideLocalOnly: boolean) {
+function usePiStatus(routing: ExecutionOptionsRouting | undefined, hideLocalOnly: boolean) {
   const { data, isVerified } = usePickerExecutionOptions({ ...routing, providerId: "pi", enabled: false });
   if (!isVerified || !data) return null;
   const error = data.modelLoadError;
@@ -261,7 +259,7 @@ function usePiStatus(routing: SystemExecutionOptionsQuery | undefined, hideLocal
 }
 
 interface ModelReasoningPickerProps {
-  providerRouting?: SystemExecutionOptionsQuery;
+  providerRouting?: ExecutionOptionsRouting;
   providerOptions: readonly ProviderPickerOption[];
   selectedProviderId: string;
   onSelectedProviderChange?: (value: string) => void;
@@ -483,13 +481,13 @@ export function ModelReasoningPicker({
     startLogin.current = providerLogin.start;
   });
   useEffect(() => () => signInLookup.current?.abort(), []);
-  const signIn = (providerId: string, fallback: string, label: string) => {
+  const signIn = useCallback((providerId: string, fallback: string, label: string) => {
     setOpen(false);
     loginProviderId.current = providerId;
     signInLookup.current?.abort();
     signInLookup.current = null;
     const hostId = loginHostId;
-    if (hostId === null) return providerLogin.start(providerId, fallback, label);
+    if (hostId === null) return startLogin.current(providerId, fallback, label);
     const lookup = new AbortController();
     signInLookup.current = lookup;
     void sdk.system
@@ -507,10 +505,11 @@ export function ModelReasoningPicker({
           startLogin.current(providerId, state?.loginCommand ?? fallback, label, hostId, state?.loginOptions);
         }
       });
-  };
+  }, [loginHostId, setOpen]);
   const prefetchRoutingEnvironmentId = providerRouting?.environmentId;
   const prefetchRoutingHostId = providerRouting?.hostId;
   const prefetchRoutingProjectId = providerRouting?.projectId;
+  const prefetchRoutingCloud = providerRouting?.cloud;
   const siblingIdsKey = providerOptions
     .map((option) => option.value)
     .filter((id) => id !== selectedProviderId)
@@ -524,12 +523,14 @@ export function ModelReasoningPicker({
         environmentId: prefetchRoutingEnvironmentId,
         hostId: prefetchRoutingHostId,
         projectId: prefetchRoutingProjectId,
+        cloud: prefetchRoutingCloud,
       },
       providerIds: siblingIdsKey.split("\0"),
     });
   }, [
     canSwitchProviders,
     open,
+    prefetchRoutingCloud,
     prefetchRoutingEnvironmentId,
     prefetchRoutingHostId,
     prefetchRoutingProjectId,
@@ -602,7 +603,8 @@ export function ModelReasoningPicker({
   });
   const activeProvider = providerOptions.find((p) => p.value === activeProviderId);
   const previewError = previewQuery.data?.modelLoadError;
-  const cloudModels = !isPreviewing || (previewError?.providerId === activeProviderId && previewError.code === "missing_executable")
+  const cloudModels = !isPreviewing || activeProviderId === DSH.providerId ||
+    (previewError?.providerId === activeProviderId && previewError.code === "missing_executable")
     ? activeProvider?.cloudFallbackModels
     : undefined;
   const previewCatalogIsVerified =
@@ -877,6 +879,11 @@ export function ModelReasoningPicker({
       ) {
         return;
       }
+      if (activeProvider?.signInCommand &&
+          activeModelOptions.some((option) => option.value === model && option.modelInfo?.requiresSignIn)) {
+        signIn(activeProviderId, activeProvider.signInCommand, activeProviderLabel);
+        return;
+      }
       const selection: ModelReasoningPickerSelection & { close: boolean } = {
         providerId: activeProviderId,
         model,
@@ -916,7 +923,11 @@ export function ModelReasoningPicker({
     },
     [
       activeModelSwitchDisabledReason,
+      activeModelOptions,
+      activeProvider?.signInCommand,
       activeProviderId,
+      activeProviderLabel,
+      signIn,
       commitModelSelect,
       isPreviewing,
       lockModelSelection,
