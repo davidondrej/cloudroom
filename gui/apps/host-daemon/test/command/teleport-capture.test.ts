@@ -194,6 +194,37 @@ it.skipIf(process.platform === "win32")("reads no mentioned file whose folder be
   expect(Buffer.from((await read("swapped", index)).data, "base64").toString()).toBe("draft");
 });
 
+it.skipIf(process.platform === "win32")("reads no mentioned file that became a link after capture", async () => {
+  await mkdir(join(root, "private"));
+  await writeFile(join(root, "private", "cloudroom.json"), "desktop-session-token");
+  await writeFile(join(state.workspace, "plan.md"), "plan");
+  await mention("Saved plan.md");
+  const captured = await capture("relinked");
+  const index = captured.files.findIndex((file) => file.path === "plan.md");
+  expect(index).toBeGreaterThan(-1);
+  // The file itself, not a folder on the way, is swapped for a link before the upload reads it.
+  await rename(join(state.workspace, "plan.md"), join(root, "old-plan.md"));
+  await symlink(join(root, "private", "cloudroom.json"), join(state.workspace, "plan.md"));
+  await expect(read("relinked", index)).rejects.toThrow("Unsupported transfer file: plan.md");
+  // Swapped back, the real file still uploads.
+  await rm(join(state.workspace, "plan.md"));
+  await rename(join(root, "old-plan.md"), join(state.workspace, "plan.md"));
+  expect(Buffer.from((await read("relinked", index)).data, "base64").toString()).toBe("plan");
+});
+
+// macOS only: O_NOFOLLOW_ANY refuses the linked folder on the open itself, before any later path check.
+it.runIf(process.platform === "darwin")("refuses on open a mentioned file whose folder became a link to nowhere", async () => {
+  await mkdir(join(state.workspace, "notes"));
+  await writeFile(join(state.workspace, "notes", "draft.md"), "draft");
+  await mention("Saved notes/draft.md");
+  const captured = await capture("dangling");
+  const index = captured.files.findIndex((file) => file.path === "notes/draft.md");
+  expect(index).toBeGreaterThan(-1);
+  await rename(join(state.workspace, "notes"), join(root, "old-notes"));
+  await symlink(join(root, "missing"), join(state.workspace, "notes"));
+  await expect(read("dangling", index)).rejects.toThrow("Unsupported transfer file: notes/draft.md");
+});
+
 it.skipIf(process.platform === "win32")("copies no mentioned file with a second name, which could be a file the agent can't read", async () => {
   await mkdir(join(root, "private"));
   await writeFile(join(root, "private", "cloudroom.json"), "desktop-session-token");
