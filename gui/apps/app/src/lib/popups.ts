@@ -4,14 +4,14 @@ import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-quer
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { getLocalStorage } from "@/lib/browser-storage";
 
-const ORDER = ["credits", "room_cli", "star", "install"] as const;
+const ORDER = ["credits", "half_off", "room_cli", "star", "install"] as const;
 export type Popup = (typeof ORDER)[number];
 type Detail = "starred" | "opened" | "already" | "migrated";
 export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day: number; zeroOnly?: boolean };
 /** The account's first hard Uncensored strike that it has not confirmed yet (docs/scopes/uncensored.md). */
 export type Strike = { at: number; label: string; detail: string; step?: string };
 export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
-type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null; byHand?: boolean };
+type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null; byHand?: boolean; halfOff?: boolean };
 type Unsaved = { popup: Popup | "star_card"; detail?: Detail };
 const PATH = "/api/v1/cloudroom/popups";
 const PLAN_LOOPS_PATH = "/api/v1/cloudroom/plan-loops";

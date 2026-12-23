@@ -15,6 +15,7 @@ import {
 } from "./layout/DesktopUpdateBanner";
 import { LowDiskBanner } from "./layout/LowDiskBanner";
 import { RenewalBanner } from "./layout/RenewalBanner";
+import { HalfOffPopup } from "./HalfOffPopup";
 import { InstallAppSheet } from "./InstallAppSheet";
 import { LoopCard } from "./LoopCard";
 import { MoveToApplicationsPrompt } from "./MoveToApplicationsPrompt";
@@ -71,6 +72,7 @@ export function AppOverlays() {
           </OptionalLazy>
           <MoveToApplicationsPrompt />
           <PlanLoops />
+          <HalfOffPopup />
           <RoomCliPopup />
           <StarPrompt />
           <SharedThreadOpener />

@@ -142,6 +142,22 @@ type Usage = {
 };
 
 export default async function plugin(room: RoomPluginApi) {
+  room.cli.register({
+    name: "deepapi-consent",
+    summary: "Show a pending Cloud Credits choice in the calling thread.",
+    commands: [],
+    async run([id], ctx) {
+      if (!id || !ctx.threadId) return { exitCode: 1 };
+      if (id === "supported") return { exitCode: 0 };
+      const unattended = await room.sdk.plugins.callRpc({
+        pluginId: "automations", method: "running_in_thread", input: { threadId: ctx.threadId },
+        outputSchema: z.boolean(), signal: ctx.signal,
+      }).catch(() => false);
+      if (unattended) return { exitCode: 1 };
+      const answer = await room.sdk.cloudroom.requestDeepapiConsent(ctx.threadId, id, ctx.signal);
+      return { exitCode: answer.approved ? 0 : 1 };
+    },
+  });
   const kv = room.storage.kv;
   const telemetry = accountTelemetry(room);
   // The usage box hears only its own plugin's signals: tell it too, or it shows the old account until its next poll

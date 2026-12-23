@@ -21,9 +21,6 @@ Original }`. `experimental_fullFileContents` is either
   Every value is already resolved. Render `Original` (Cloudroom's
   renderer, bound to this call) to delegate without re-entering resolution —
   behind a plugin setting, by language, over a size threshold:
-  A bundle compiled against an SDK before 0.4.16 may still read
-  `experimental_Original`: every host passes the same component under that
-  name for one release (it warns once; removed in bb 0.42).
 
   ```tsx
   app.slots.experimental_diffRenderer({
@@ -55,7 +52,7 @@ openWorkspaceFile }` — register a leaf
   surface has no workspace viewer, and it returns whether the host accepted
   the path. To open one of the same plugin's registered `threadPanelAction`
   components, call
-  `useBbNavigate().openThreadPanel({ actionId, title?, params? })`.
+  `useRoomNavigate().openThreadPanel({ actionId, title?, params? })`.
   `params` is typed as `JsonValue`; use normal plugin navigation as the
   fallback when it returns false.
   **Host behavior / fallbacks:** only assistant and
@@ -66,7 +63,7 @@ openWorkspaceFile }` — register a leaf
   conflicting, or crashing directives fall back to rendering the original
   `source` (the component ErrorBoundary still isolates a throw). Treat
   attributes as attacker-controlled even though the model emitted them;
-  load workspace data through `bb.sdk.files` with root/host confinement
+  load workspace data through `room.sdk.files` with root/host confinement
   rather than trusting paths. Reference implementation:
   `plugins/inline-vis` (the sidebar's path-shaped, sandboxed worktree
   iframe preview, including relative assets and normal web loading).
@@ -82,7 +79,7 @@ openWorkspaceFile }` — register a leaf
   `openPanel({ actionId, title?, params? })` opens one of the same plugin's
   registered `threadPanelAction` components in the current thread's side
   panel — same semantics and boolean return as
-  `useBbNavigate().openThreadPanel`. Errors from `run` (sync or
+  `useRoomNavigate().openThreadPanel`. Errors from `run` (sync or
   async) are contained and
   logged, never breaking the timeline.
 - `app.commands.register` → a row in Cloudroom's quick palette (Mod+Shift+P), listed
@@ -100,7 +97,7 @@ openWorkspaceFile }` — register a leaf
   `app.slots.commandPaletteAction` is a deprecated alias accepting the same
   fields. Both entry points share one ID namespace; registering the same ID
   through either path twice rejects plugin setup.
-  Require `engines.bbPluginSdk: ">=0.4.91"` for `commands.register`, or
+  Require `engines.roomPluginSdk: ">=0.4.91"` for `commands.register`, or
   `">=0.4.92"` when using keyboard bindings.
   `defaultShortcut: { key: "i", mod: true, shift: true }` supplies an initial
   binding. `mod` means Command on macOS and Control elsewhere; omitted `meta`,
@@ -117,7 +114,7 @@ openWorkspaceFile }` — register a leaf
 - `experimental_timelineRenderer` → the expanded body of the timeline rows a
   provider plugin owns. Registration: `{ kind, component }`, where `kind` is
   one of the plugin's own extension item kinds (`"<pluginId>/<name>"`, as
-  declared in `bb.providers.register({ extensionKinds })`) or
+  declared in `room.providers.register({ extensionKinds })`) or
   `"tool"` for the generic tool items of the providers this plugin
   registered. Core kinds (messages, commands, file changes, reads, searches,
   delegations, plan steps) always use Cloudroom's renderers and are customized only
@@ -131,7 +128,7 @@ providerId }`) and `Original`, the host's declarative base for the body —
   render `<Original />` to keep it beside your own content. The row header
   (label, glyph, tint, headline) stays host-rendered; a glyph of the form
   `"<pluginId>/<name>"` draws the plugin's declared icon
-  (`bb.branding.experimental_icons`) as a tinted mask, or the per-kind
+  (`room.branding.experimental_icons`) as a tinted mask, or the per-kind
   glyph when the name is no longer declared. With no renderer registered,
   the declarative base renders, so a row never goes blank; a crash in the
   component is contained to that row.

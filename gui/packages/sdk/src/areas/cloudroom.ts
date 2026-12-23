@@ -16,7 +16,7 @@ export interface CloudroomStorage {
 export type MacAccessLevel = "off" | "read-only" | "ask" | "full";
 
 /** `undelivered`: messages an idle thread is still sending, while its sandbox wakes; its queue doesn't list them (#4202). */
-export type CloudroomThreadStatus = { model: string; reasoning: string; error?: string | null; reconnecting?: boolean; waiting?: string | null; undelivered?: number };
+export type CloudroomThreadStatus = { model: string; reasoning: string; error?: string | null; reconnecting?: boolean; reconnectReason?: string; waiting?: string | null; undelivered?: number };
 /** A thread's Cloud Credits from the last 7 days, split by what used them (docs/scopes/thread-purpose.md). `credits` is
  *  null when they can't be known yet; `pending`: billed, but the split isn't ready; `partial`: the thread is older than 7 days. */
 export type CloudroomThreadCredits = { credits: number | null; pending: boolean; awakeMinutes: number; partial: boolean; rows: { name: string; credits: number; ms: number | null; rest?: true }[] };
@@ -604,6 +604,7 @@ export interface CloudroomArea {
   /** Signs Hermes in on this computer: the provider's sign-in in the browser, or a pasted API key. Resolves once saved. */
   hermesSignIn(provider: string, apiKey?: string): Promise<void>;
   /** Whether DeepAPI is paid from the account's Cloud Credits (Settings → General → DeepAPI). */
+  requestDeepapiConsent(thread: string, id: string, signal?: AbortSignal): Promise<{ approved: boolean }>;
   setDeepapi(enabled: boolean): Promise<void>;
   environment(signal?: AbortSignal, envId?: string | null): Promise<CloudEnvironment>;
   updateEnvironment(change: CloudEnvironmentChange): Promise<CloudEnvironment>;
@@ -1016,6 +1017,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     setCopyLogins: (enabled) => transport.readVoid(request("/copy-logins", { enabled })),
     hermesSignIn: (provider, apiKey) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/mac/hermes-login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider, apiKey }) })),
     copyLoginsNow: () => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/mac/logins`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
+    requestDeepapiConsent: (thread, id, signal) => transport.readJson(request("/deepapi-consent", { thread, id }, signal)) as Promise<{ approved: boolean }>,
     setDeepapi: (enabled) => transport.readVoid(request("/deepapi", { enabled })),
     environment: (signal, envId) => transport.readJson(request(envId ? `/environment?envId=${encodeURIComponent(envId)}` : "/environment", undefined, signal)) as Promise<CloudEnvironment>,
     updateEnvironment: (change) => transport.readJson(request("/environment", change)) as Promise<CloudEnvironment>,

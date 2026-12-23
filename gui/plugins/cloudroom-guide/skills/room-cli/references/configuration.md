@@ -3,12 +3,12 @@
 ## Environment Setup And Teardown Scripts
 
 - To make a repo work with cloudroom worktrees, run `room-cli guide environments`. It
-  documents the repo-level `.bb-env-setup.sh` and `.bb-env-teardown.sh` hooks,
+  documents the repo-level `.room-env-setup.sh` and `.room-env-teardown.sh` hooks,
   and the `.worktreeinclude` file.
 - A new worktree checks out tracked files only. Commit a `.worktreeinclude`
   file at the repo root to list untracked files, such as `.env`, that cloudroom must
   copy from the source checkout. It uses gitignore pattern syntax. cloudroom copies
-  the matches before it runs `.bb-env-setup.sh`.
+  the matches before it runs `.room-env-setup.sh`.
 - Hooks run as committed on the environment's base branch, read from Git at its
   first setup. cloudroom never runs the copy in the folder, so editing or
   adding a hook in a worktree changes nothing until it is committed to the base
@@ -86,7 +86,7 @@
   source from a display name.
 - `room-cli skill install-cli-skills` copies Cloudroom's built-in CLI skills into a machine's
   global agent skill roots (`~/.agents/skills` and `~/.claude/skills`) so agents
-  outside cloudroom can drive bb. It targets every connected machine unless you pass
+  outside cloudroom can drive it. It targets every connected machine unless you pass
   the repeatable `--machine <id-or-name>`, and reports each machine's outcome.
   Settings → Skills has the same action; it confirms first, and asks which
   machines only when more than one is enrolled.
@@ -114,7 +114,7 @@ Preparation writes the checkout's build outputs; use a separate staging checkout
 to warm Turbo while a live instance serves its existing files, then prepare the
 stable serving checkout before launch. See `docs/debugging-and-qa.md` and
 `room-cli guide environments`. These source-maintenance commands are separate from
-installed `room-cli` commands and `.bb-env-setup.sh`.
+installed `room-cli` commands and `.room-env-setup.sh`.
 
 ## Machine access and isolated data
 

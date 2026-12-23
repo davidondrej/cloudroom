@@ -13,7 +13,7 @@ import { stripCloudroomKimiToml, stripCloudroomYamlProvider } from "@cloudroom/p
 import { rawThreadIdSchema, reasoningLevelSchema, COMPUTER, type ThreadCreateOrigin } from "@cloudroom/domain";
 import { z } from "zod";
 import { threadCreditMinutesSchema } from "./thread-credits.js";
-import type { WorkSessionDeps } from "../../types.js";
+import type { ServerLogger, WorkSessionDeps } from "../../types.js";
 import { readPrimaryHostIdFromDataDir, requirePrimaryHostId } from "../hosts/primary-host.js";
 import { resolveBuiltinSkillsRootPath, resolveSharedBuiltinSkillsRootPath } from "../skills/builtin-skills-copy.js";
 import { hasSupportedFrontmatterDelimiter, parseFrontmatter } from "../skills/injected-skills.js";
@@ -28,6 +28,14 @@ export const SANDBOX_PREFIX = "sandbox:";
 export const sandboxThread = (coreUrl: string) => coreUrl.startsWith(SANDBOX_PREFIX) ? coreUrl.slice(SANDBOX_PREFIX.length) : null;
 export class SandboxAsleep extends Error {}
 
+/** Only a failed fetch or an interrupted reply. Busy servers and local retry waits also use
+ *  CloudroomConnectionError, but neither proves that the connection failed. */
+class SandboxTransportError extends CloudroomConnectionError {
+  constructor(message: string, cause: unknown, readonly phase: "request" | "response", readonly timedOut: boolean) {
+    super(message, cause);
+  }
+}
+
 /** Only an initial claim failure guarantees the wake never started work. */
 export class SandboxBusyError extends CloudroomConnectionError {
   constructor(message: string, readonly beforeClaim: boolean) { super(message); }
@@ -38,6 +46,19 @@ export class SandboxWakeBackoff extends CloudroomConnectionError {
   constructor(retry: string, readonly lastFailure?: string) {
     super(`The cloud sandbox could not start. ${retry}`);
   }
+}
+
+/** Show only stable, public text. A cached wait keeps the previous notice. A new refusal
+ *  (for example a credit limit) replaces it with the normal step and its own status card. */
+export function wakeNotice(error: unknown): string | undefined {
+  if (error instanceof SandboxWakeBackoff) return undefined;
+  if (cloudPausedError(error)) return "Cloud is paused. Retrying automatically.";
+  if (error instanceof SandboxTransportError) return error.timedOut
+    ? "Cloudroom took too long to respond. Retrying automatically."
+    : "Could not connect to Cloudroom. Retrying automatically.";
+  if (error instanceof SandboxBusyError) return "The sandbox is busy. Retrying automatically.";
+  if (error instanceof CloudroomError && error.status === null && !error.code) return "Cloudroom is unavailable. Retrying automatically.";
+  return "";
 }
 
 const reachSchema = z.object({ keys: z.array(z.string()).nullable(), environment: z.string().nullable(), allow_mac: z.boolean() });
@@ -278,6 +299,13 @@ export async function macGithubLogin(): Promise<{ found: boolean; user: string |
 }
 /** A fingerprint of this Mac's Codex login file, or null without one: it changes whenever Codex renews or signs in. */
 export const macCodexDigest = () => readFile(codexAuthPath()).then(file => createHash("sha256").update(file).digest("hex"), () => null);
+/** Codex rewrites the file when it renews the same account. Only the account ID identifies its model list. */
+export async function macCodexCatalogLogin() {
+  const path = codexAuthPath();
+  const { mtimeMs } = await stat(path);
+  const auth = JSON.parse(await readFile(path, "utf8")) as { tokens?: { account_id?: string } };
+  return { mtimeMs, accountId: auth.tokens?.account_id };
+}
 /** What `codex logout` does, for a Mac without the Codex CLI. */
 export const removeMacCodexLogin = () => rm(codexAuthPath(), { force: true });
 
@@ -498,17 +526,36 @@ function codexTokenExpiry(text: string): number | null {
     return typeof exp === "number" ? exp * 1000 : null;
   } catch { return null; }
 }
-/** True only when this Mac's Codex login is dead: its access token is past expiry and Codex itself could not renew it.
- *  A valid token, an offline Mac, or any other failure counts as signed in, so working logins behave as before. */
-export async function macCodexLoginExpired(): Promise<boolean> {
-  const expiry = codexTokenExpiry(await readFile(codexAuthPath(), "utf8").catch(() => ""));
-  if (expiry === null || Date.now() < expiry) return false;
+const isCodexAuthError = (message: unknown): boolean => {
+  if (typeof message !== "string" || !message) return false;
+  const err = message.toLowerCase();
+  return ["401", "403", "unauthorized", "not logged in", "not authenticated", "refresh token", "authentication token", "invalid_token", "revoked", "expired", "token"].some(s => err.includes(s));
+};
+
+/** True only when this Mac's Codex login is dead: its access token is past expiry (or `verifyLive` was requested after
+ *  a Cloud refusal) and Codex itself could not verify or renew it. An offline Mac or missing CLI counts as signed in, so
+ *  working logins behave as before. */
+export async function macCodexLoginExpired(verifyLive = false): Promise<boolean> {
+  const raw = await readFile(codexAuthPath(), "utf8").catch(() => "");
+  const expiry = codexTokenExpiry(raw);
+  if (verifyLive) {
+    try {
+      const parsed = JSON.parse(raw) as { OPENAI_API_KEY?: unknown; tokens?: { access_token?: unknown; refresh_token?: unknown } };
+      const hasKey = typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.length > 0;
+      const hasTokens = typeof parsed.tokens?.access_token === "string" && parsed.tokens.access_token.length > 0;
+      if (!hasKey && !hasTokens) return true;
+      if (hasKey && !hasTokens) return false;
+    } catch { return true; }
+  } else if (expiry === null || Date.now() < expiry) {
+    return false;
+  }
   // No Codex found counts as signed in, like a failed start: never a bare `codex` PATH lookup (#96).
   const codex = findCliExecutable("codex");
   if (!codex) return false;
   return new Promise(resolve => {
     const child = spawnPortableProcess({ command: codex, args: ["app-server"], stdio: ["pipe", "pipe", "ignore"], timeout: 20_000, windowsHide: true });
-    const end = (expired: boolean) => { resolve(expired); killPortableProcess(child, "SIGTERM"); };
+    let settled = false;
+    const end = (expired: boolean) => { if (settled) return; settled = true; resolve(expired); killPortableProcess(child, "SIGTERM"); };
     const send = (message: object) => child.stdin?.write(`${JSON.stringify(message)}\n`);
     child.stdin?.on("error", () => end(false));
     child.on("error", () => end(false));
@@ -517,14 +564,26 @@ export async function macCodexLoginExpired(): Promise<boolean> {
     child.stdout?.on("data", (chunk: Buffer) => {
       buffer += chunk.toString();
       for (let at; (at = buffer.indexOf("\n")) >= 0; buffer = buffer.slice(at + 1)) {
-        let message: { id?: unknown; result?: { account?: unknown; requiresOpenaiAuth?: unknown } };
+        let message: { id?: unknown; error?: { message?: unknown }; result?: { account?: { type?: unknown } | null; requiresOpenaiAuth?: unknown; rateLimits?: unknown } };
         try { message = JSON.parse(buffer.slice(0, at)); } catch { continue; }
         if (message.id === 1) {
           send({ method: "initialized" });
           // Codex renews the token itself and saves it; a rejected renewal reports no account.
           send({ id: 2, method: "account/read", params: { refreshToken: true } });
         }
-        if (message.id === 2) end(message.result?.account === null && message.result.requiresOpenaiAuth === true);
+        if (message.id === 2) {
+          if (message.error) { end(isCodexAuthError(message.error.message)); continue; }
+          if (message.result?.account === null && message.result.requiresOpenaiAuth === true) { end(true); continue; }
+          if (verifyLive && message.result?.account?.type === "chatgpt") {
+            send({ id: 3, method: "account/rateLimits/read", params: {} });
+            continue;
+          }
+          end(false);
+        }
+        if (message.id === 3) {
+          if (message.error) { end(isCodexAuthError(message.error.message)); continue; }
+          end(!message.result?.rateLimits);
+        }
       }
     });
     send({ id: 1, method: "initialize", params: { clientInfo: { name: "cloudroom", version: "1" } } });
@@ -1450,8 +1509,11 @@ export class SandboxDirectory {
   private readonly wakeStarts = new Map<string, number>();
   private readonly wakeHarnesses = new Map<string, Awaited<ReturnType<typeof macHarnessVersions>>>();
   // After a failed wake, wait before asking again. Network and server errors retry every 2 s three times first;
-  // then 5 s, doubling to 5 minutes. Delivery retries every tick otherwise.
-  private readonly backoff = new Map<string, { until: number; delay: number; tries: number; refusal: CloudroomError | null; lastFailure?: string }>();
+  // then 5 s, doubling to 5 minutes (1 minute for a new start losing its connection).
+  private readonly backoff = new Map<string, {
+    until: number; delay: number; tries: number; refusal: CloudroomError | null; lastFailure?: string;
+    notice?: string; connectionFailedAt?: number; scheduledRetryAt?: number;
+  }>();
   private readonly restoreProgress = new Map<string, CloudRestoreProgress>();
   private readonly restoreRetries = new Map<string, { timer?: ReturnType<typeof setTimeout>; until: number }>();
   private timers = new AbortController();
@@ -1473,6 +1535,7 @@ export class SandboxDirectory {
     private readonly woke: (thread: string) => void = () => {},
     private readonly copiedFile = "",
     private readonly computer: () => Promise<SkillsSource | null> = async () => null,
+    private readonly logger?: ServerLogger,
   ) {}
 
   /** This computer's stable identity for single-owner Cloud skills sync, or null when unavailable. */
@@ -1533,7 +1596,7 @@ export class SandboxDirectory {
       });
     } catch (error) {
       cancelled(cancel);
-      throw new CloudroomConnectionError(`Cloudroom could not reach the website to manage this thread's sandbox: ${error instanceof Error ? error.message : String(error)}`);
+      throw new SandboxTransportError(`Cloudroom could not reach the website to manage this thread's sandbox: ${error instanceof Error ? error.message : String(error)}`, error, "request", timeout.aborted);
     }
     let value: { error?: unknown; code?: unknown; restore?: unknown; transferMessage?: unknown };
     try {
@@ -1542,7 +1605,7 @@ export class SandboxDirectory {
       cancelled(cancel);
       // A 200 body cut off mid-stream or timed out is a network failure, not an empty JSON object (#2059, #4153).
       if (response.ok && (timeout.aborted || !(error instanceof SyntaxError))) {
-        throw new CloudroomConnectionError(`Cloudroom lost the website's response while reading it: ${error instanceof Error ? error.message : String(error)}`);
+        throw new SandboxTransportError(`Cloudroom lost the website's response while reading it: ${error instanceof Error ? error.message : String(error)}`, error, "response", timeout.aborted);
       }
       value = {};
     }
@@ -1870,6 +1933,17 @@ export class SandboxDirectory {
         for (const [thread, seq] of this.forgotten) if (seq <= checkedSeq) this.forgotten.delete(thread);
         if (this.refused && (this.awake.has(this.refused.thread) || (this.refused.code === CONCURRENT_LIMIT && this.awake.size < before))) this.refused = null;
         if (this.awake.size < before) for (const [thread, waiting] of this.backoff) if (waiting.refusal?.code === CONCURRENT_LIMIT) this.backoff.delete(thread);
+        // The first valid list after a connection outage can bring one pending new start forward.
+        // Leave the retry marker and count intact. Only the normal delivery queue can send it.
+        if (this.awakeIssue instanceof SandboxTransportError) {
+          for (const [thread, waiting] of this.backoff) {
+            if (waiting.connectionFailedAt === undefined || waiting.connectionFailedAt >= startedAt || waiting.until <= now) continue;
+            if (!this.firstWake.has(thread) || this.wakes.has(thread) || this.restoreRetries.has(thread) || this.restoreProgress.has(thread)) continue;
+            waiting.scheduledRetryAt = waiting.until;
+            waiting.until = now;
+            break;
+          }
+        }
         this.awakeChecks++;
         const remoteAwake = seeded && listed.sandboxes.some(({ thread }) => !prev.has(thread) && now - (this.wakeStarts.get(thread) ?? 0) >= 120_000);
         if (listed.runs.length) this.onRuns(listed.runs);
@@ -2039,7 +2113,11 @@ export class SandboxDirectory {
         if (error instanceof CloudroomError && error.code === AGENT_LIMIT) this.capped.add(thread);
         if (startRefused(error)) this.refused = { thread, code: error.code, message: error.message, at: Date.now() };
         const previous = this.backoff.get(thread);
-        const tries = (previous?.tries ?? 0) + 1;
+        // A lost reply can leave the original wake holding the lock. A refused early
+        // claim did no work, so it must not push the scheduled retry further away.
+        const keep = error instanceof SandboxBusyError && error.beforeClaim && !exit && previous === waiting &&
+          previous?.scheduledRetryAt !== undefined && startedAt < previous.scheduledRetryAt ? previous : undefined;
+        const tries = keep?.tries ?? (previous?.tries ?? 0) + 1;
         // A 4xx answer (say, usage limit) won't fix itself in 2 s, so it backs off at once.
         const quick = tries <= 3 && error instanceof CloudroomError && error.status === null;
         // A thread moving to Cloud continues there in about a minute: keep checking.
@@ -2051,7 +2129,11 @@ export class SandboxDirectory {
         const fastRestoring = restoring && (tries === 1 || Date.now() - startedAt >= 5_000);
         // A server back from a restart takes it within a minute, not up to 5.
         const wait = error instanceof CloudroomError && WAIT_CODES.has(error.code ?? "");
-        const delay = quick ? 2_000 : fastRestoring ? 2_500 : moving ? 5_000 : Math.min(Math.max(previous?.delay ?? 0, 2_500) * 2, restoring ? 15_000 : wait ? 60_000 : 300_000);
+        // Idle accounts can go ten minutes between checks. Bound the wait even if none saw the outage.
+        const transport = error instanceof SandboxTransportError ? error : undefined;
+        const newStart = transport && fresh && !exit && !this.restoreRetries.has(thread) && !this.restoreProgress.has(thread);
+        const maxDelay = restoring ? 15_000 : wait || newStart ? 60_000 : 300_000;
+        const delay = keep?.delay ?? (quick ? 2_000 : fastRestoring ? 2_500 : moving ? 5_000 : Math.min(Math.max(previous?.delay ?? 0, 2_500) * 2, maxDelay));
         // Out of Cloud Credits or missing VPS container with no backup: wait indefinitely instead of retrying every 5 minutes.
         const held = error instanceof CloudroomError && (error.code === USAGE_LIMIT || error.code === VPS_MISSING);
         // Free's monthly thread cap lifts only at its reset, an upgrade, or bought credits (liftFreeCap): wait for those,
@@ -2059,7 +2141,18 @@ export class SandboxDirectory {
         const capped = error instanceof CloudroomError && error.code === AGENT_LIMIT ? this.freeCapResetAt() : null;
         const refusal = error instanceof CloudroomError && (error.status !== null || wait || error.code === VPS_MISSING) ? error : null;
         const lastFailure = !refusal && error instanceof CloudroomError ? error.message.slice(0, 500) : undefined;
-        this.backoff.set(thread, { until: held ? Infinity : capped ?? Date.now() + delay, delay, tries, refusal, lastFailure });
+        const now = Date.now(), until = held ? Infinity : capped ?? keep?.scheduledRetryAt ?? now + delay;
+        // Only an uninterrupted series of connection failures qualifies for an early retry.
+        const connectionFailedAt = newStart && (!previous || previous.connectionFailedAt !== undefined) ? now : undefined;
+        this.backoff.set(thread, { until, delay, tries, refusal, lastFailure, connectionFailedAt, notice: wakeNotice(error) || undefined });
+        // One local record per failed attempt, never per delivery tick. Keep raw replies and URLs out.
+        if (fresh || transport) this.logger?.warn({
+          threadId: thread, attempt: tries, durationMs: now - startedAt, retryInMs: held ? null : Math.max(0, until - now),
+          phase: transport?.phase ?? "wake", networkCode: transport?.networkCode,
+          reason: transport?.timedOut ? "timeout" : transport ? "connection" : error instanceof SandboxBusyError ? "busy"
+            : error instanceof CloudroomError ? error.status === null ? "unavailable" : "refused" : "unexpected",
+          status: error instanceof CloudroomError ? error.status : null,
+        }, "Cloud sandbox wake failed");
         throw error;
       }).finally(() => {
         if (this.wakes.get(thread)?.done === pending) this.wakes.delete(thread);
@@ -2635,6 +2728,7 @@ export class SandboxDirectory {
       this.clearRestoreRetry(thread);
     }
   }
+  reconnectReason(thread: string): string | undefined { return this.backoff.get(thread)?.notice; }
   /** The website's words for a wake that waits on its server ("The server running this thread is restarting…") or that
    *  it refused (credits, a plan cap, the queue, the region), until a wake gets through or the sandbox is seen awake. */
   waitNotice(thread: string): string | null {
@@ -2927,6 +3021,16 @@ export class SandboxDirectory {
     return this.call(body, "director", { ...bound, signal: AbortSignal.any([bound.signal, AbortSignal.timeout(8_000)]) });
   }
 
+  /** Both the claim and decision belong to the same signed-in account. */
+  async consentSession(id: string) {
+    const only = await this.bind();
+    const deadline = Date.now() + 60_000;
+    return {
+      signal: only.signal,
+      send: (approve?: boolean) => this.call({ action: "deepapi-consent", id, approve }, "logins", only, deadline),
+    };
+  }
+
   /** GPU sessions live on the website (docs/scopes/gpus.md): `room-cli gpu` steps, and the cards and answers of GpuApprovals. */
   async gpu(body: Record<string, unknown>): Promise<unknown> {
     return this.call(body, "gpu");
@@ -3208,16 +3312,18 @@ export class SandboxDirectory {
   }
 
   /** Sends this Mac's Codex login again, even unchanged: Cloud's copy may have died while this one still works.
-   *  Answers the digest it sent, or null when there was nothing to send (no login, or Disconnect stopped it). */
-  resendMacCodexLogin(): Promise<string | null> {
+   *  Answers the digest it sent, or null when there was nothing to send (no login, account switched, or Disconnect stopped it). */
+  resendMacCodexLogin(expectedUserId?: string): Promise<string | null> {
     const signal = this.session.signal;
     return this.withLogins(async () => {
       if ((await this.skipLogins()).has("codex")) return null;
+      const only = await this.bind(signal);
+      if (expectedUserId && only.account.userId !== expectedUserId) return null;
       const value = await readFile(codexAuthPath(), "utf8").catch(() => null);
       try { if (!value || !JSON.parse(value)) return null; } catch { return null; }
       const digest = createHash("sha256").update(value).digest("hex");
       this.uploaded.delete("codex");
-      await this.putLogin("codex", value, await this.bind(signal));
+      await this.putLogin("codex", value, only, true);
       return digest;
     });
   }
@@ -3339,7 +3445,8 @@ export class SandboxDirectory {
     }
     // The key goes into shell files, so only the letters of a DeepAPI key are accepted.
     const answer = z.object({ key: z.string().regex(/^[\w-]+$/).nullable(), enabled: z.boolean().optional() })
-      .parse(await this.call({ action: "deepapi", ...(enabled === undefined ? {} : { enabled }) }, "logins", only));
+      .parse(await this.call({ action: "deepapi", ...(enabled === undefined ? {} : { enabled }) }, "logins", only,
+        undefined, undefined, this.deepapi?.enabled ? undefined : { "X-Cloudroom-DeepAPI": "4" }));
     this.deepapi = answer.enabled === undefined || theirs ? null : { enabled: answer.enabled };
     this.deepapiKey = answer.key;
     this.deepapiNext = Date.now() + DEEPAPI_RECHECK_MS;

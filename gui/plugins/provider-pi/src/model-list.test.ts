@@ -1,8 +1,31 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { formatCatalogSnapshot } from "./bridge/catalog-metadata.js";
 import { createPiModelContextWindowResolverFrom } from "./delta-translation.js";
 import { buildPiAvailableModels } from "./model-list.js";
 
 describe("pi model list", () => {
+  it("marks custom Pi models local-only according to their effective endpoint", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-catalog-"));
+    try {
+      const file = join(dir, "models.json");
+      writeFileSync(file, JSON.stringify({ providers: {
+        custom: { baseUrl: "http://gpu.local", models: [{ id: "remote", baseUrl: "https://api.example.org" }] },
+      } }));
+      const { available } = formatCatalogSnapshot([
+        { provider: "custom", id: "local" },
+        { provider: "custom", id: "remote" },
+        { provider: "other", id: "rpc", baseUrl: "http://localhost:9000" },
+      ], file, undefined);
+      expect(available.models.filter((m) => m.localOnly).map((m) => m.id).sort()).toEqual(["custom/local", "other/rpc"]);
+      expect(available.models.find((m) => m.id === "custom/remote")).toBeDefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("exposes off as none without changing models that lack off", () => {
     const { models } = buildPiAvailableModels({
       models: [

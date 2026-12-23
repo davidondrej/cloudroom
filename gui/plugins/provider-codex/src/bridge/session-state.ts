@@ -52,6 +52,8 @@ export interface CodexBridgeSession {
   pendingPreIdentityDeltas: ThreadDelta[];
   rebuildBeforeNextTurnReason: string | null;
   codeModeHostRestarted: boolean;
+  /** Why this Codex can't run any command, when a restart won't help. */
+  missingHelperError: string | null;
   collaboration: CodexCollaborationState;
   readonly mcpFailures: Map<string, string>;
   mcpRetryPending: boolean;
@@ -96,6 +98,7 @@ export function createSession(args: CreateSessionArgs): CodexBridgeSession {
     pendingPreIdentityDeltas: [],
     rebuildBeforeNextTurnReason: null,
     codeModeHostRestarted: false,
+    missingHelperError: null,
     collaboration: {
       planSupported: false,
       mode: null,

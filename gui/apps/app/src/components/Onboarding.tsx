@@ -628,11 +628,10 @@ function AgentStep({ progress, onDone, onPickExtra, stamped, left, choices, setC
     ]);
   const connectCodex = useMutation({
     mutationFn: async () => {
-      // Codex sandbox sign-in needs copyLogins, never macAccess before that box is even shown.
-      if (ask.logins && account.data?.copyLogins !== copyLogins) await saveCopyLogins.mutateAsync(copyLogins);
       const result = await sdk.cloudroom.codexLogin(crypto.randomUUID());
-      // A VM signs in with a device code; a sandbox signs in on this Mac, where Codex opens the browser itself.
+      // A VM signs in with a device code; website-managed OAuth returns an authorize URL to open here.
       if (result.state === "waiting" && result.user_code) openCodexConnection();
+      else if (result.state === "waiting" && result.verification_url && result.login_id === "oauth") openUrlInExternalBrowser(result.verification_url);
       else if (result.state !== "connected" && result.state !== "waiting") throw new Error(result.message ?? "Codex could not connect. Try again.");
       client.setQueryData(["cloudroom-codex-auth", account.data?.account?.id], result);
     },

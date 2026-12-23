@@ -1,17 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  changedMessageLenientSchema,
-  changedMessageSchema,
-  ENVIRONMENT_CHANGE_KINDS,
-  HOST_CHANGE_KINDS,
-  PROJECT_CHANGE_KINDS,
-  SYSTEM_CHANGE_KINDS,
-  THREAD_CHANGE_KINDS,
-  threadChangeMetadataSchema,
-  type ChangedMessage,
-  type ThreadChangeMetadata,
-} from "../src/change-kinds.js";
-import { threadEventTypeValues } from "../src/provider-event.js";
+import { changedMessageLenientSchema, changedMessageSchema, ENVIRONMENT_CHANGE_KINDS, HOST_CHANGE_KINDS, PROJECT_CHANGE_KINDS, SYSTEM_CHANGE_KINDS, THREAD_CHANGE_KINDS, threadChangeMetadataSchema, type ChangedMessage, type ThreadChangeMetadata } from "../src/live-changes.js";
+import { threadEventTypeValues } from "../src/events.js";
 
 type StrictChangedOption = (typeof changedMessageSchema.options)[number];
 type LenientChangedOption =

@@ -1,11 +1,15 @@
 import {
+  bridgeRequestEnvelopeSchema,
   dynamicToolSchema,
   initializeParamsSchema,
-  modelListParamsSchema,
   instructionModeValues,
+  modelListParamsSchema,
   permissionEscalationValues,
+  providerInstallationRunParamsSchema,
+  providerMaintenanceParamsSchema,
   reasoningLevelSchema,
   runtimePermissionScopeValues,
+  skillsConfigureParamsSchema,
   threadDiscardParamsSchema as canonicalThreadDiscardParamsSchema,
   threadForkParamsSchema as canonicalThreadForkParamsSchema,
   threadResumeParamsSchema as canonicalThreadResumeParamsSchema,
@@ -13,86 +17,77 @@ import {
   threadStopParamsSchema as canonicalThreadStopParamsSchema,
   turnStartParamsSchema as canonicalTurnStartParamsSchema,
   turnSteerParamsSchema as canonicalTurnSteerParamsSchema,
-  skillsConfigureParamsSchema,
-  bridgeRequestEnvelopeSchema,
-  providerMaintenanceParamsSchema,
-  providerInstallationRunParamsSchema,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
 import { claudePermissionModeSchema } from "../interactive-contract.js";
 
-const bridgeInstructionModeSchema = z.enum(instructionModeValues);
-const bridgePermissionEscalationSchema = z
+const instructionModeSchema = z.enum(instructionModeValues);
+const permissionEscalationSchema = z
   .enum(permissionEscalationValues)
   .nullable();
-const bridgePermissionScopeSchema = z.enum(runtimePermissionScopeValues);
-const bridgeAdditionalWorkspaceWriteRootsSchema = z
-  .array(z.string())
-  .optional();
+const permissionScopeSchema = z.enum(runtimePermissionScopeValues);
+const writeRootsSchema = z.array(z.string()).optional();
 
-const bridgeClaudeLocalPluginSchema = z.object({
-  type: z.literal("local"),
+const localPluginEntrySchema = z.object({
   path: z.string(),
   project: z.literal(true).optional(),
+  type: z.literal("local"),
 });
-const bridgeClaudePluginsSchema = z
-  .array(bridgeClaudeLocalPluginSchema)
-  .optional();
 
 export const claudeThreadStartParamsSchema = z.object({
-  commandGuardEnabled: z.boolean().optional(),
-  stripAiCoAuthorsEnabled: z.boolean().optional(),
-  threadId: z.string(),
-  cwd: z.string(),
-  baseInstructions: z.string(),
-  additionalWorkspaceWriteRoots: bridgeAdditionalWorkspaceWriteRootsSchema,
-  plugins: bridgeClaudePluginsSchema,
-  permissionMode: claudePermissionModeSchema,
+  additionalWorkspaceWriteRoots: writeRootsSchema,
   approvedPlanPermissionMode: claudePermissionModeSchema,
-  permissionScope: bridgePermissionScopeSchema,
-  permissionEscalation: bridgePermissionEscalationSchema,
-  config: z.record(z.string(), z.unknown()).optional(),
-  model: z.string().optional(),
-  reasoningLevel: reasoningLevelSchema.optional(),
-  workflowsEnabled: z.boolean(),
+  baseInstructions: z.string(),
   chromeEnabled: z.boolean(),
   claudeAiConnectorsEnabled: z.boolean().optional(),
-  memoryEnabled: z.boolean().optional(),
-  providerSubagentsEnabled: z.boolean().optional(),
-  instructionMode: bridgeInstructionModeSchema,
-  dynamicTools: z.array(dynamicToolSchema).optional(),
+  commandGuardEnabled: z.boolean().optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
+  cwd: z.string(),
   disallowedTools: z.array(z.string()).optional(),
+  dynamicTools: z.array(dynamicToolSchema).optional(),
+  instructionMode: instructionModeSchema,
+  memoryEnabled: z.boolean().optional(),
+  model: z.string().optional(),
+  permissionEscalation: permissionEscalationSchema,
+  permissionMode: claudePermissionModeSchema,
+  permissionScope: permissionScopeSchema,
+  plugins: z.array(localPluginEntrySchema).optional(),
+  providerSubagentsEnabled: z.boolean().optional(),
+  reasoningLevel: reasoningLevelSchema.optional(),
+  stripAiCoAuthorsEnabled: z.boolean().optional(),
+  threadId: z.string(),
+  workflowsEnabled: z.boolean(),
 });
 
 export const claudeThreadResumeParamsSchema =
   claudeThreadStartParamsSchema.extend({
-    providerThreadId: z.string().nullable(),
     baseInstructions: z.string().optional(),
+    providerThreadId: z.string().nullable(),
   });
 
 export const claudeThreadForkParamsSchema =
   claudeThreadStartParamsSchema.extend({
-    sourceProviderThreadId: z.string(),
-    sourceProviderCheckpointId: z.string().min(1).optional(),
     baseInstructions: z.string().optional(),
+    sourceProviderCheckpointId: z.string().min(1).optional(),
+    sourceProviderThreadId: z.string(),
   });
 
 export const claudeTurnStartParamsSchema = z.object({
-  threadId: z.string(),
-  providerThreadId: z.string().nullable(),
-  input: canonicalTurnStartParamsSchema.shape.input,
-  model: z.string().optional(),
-  reasoningLevel: reasoningLevelSchema.optional(),
-  workflowsEnabled: z.boolean().optional(),
+  additionalWorkspaceWriteRoots: writeRootsSchema,
   chromeEnabled: z.boolean().optional(),
-  memoryEnabled: z.boolean().optional(),
-  providerSubagentsEnabled: z.boolean().optional(),
-  config: z.record(z.string(), z.unknown()).optional(),
-  permissionEscalation: bridgePermissionEscalationSchema,
-  permissionMode: claudePermissionModeSchema.optional(),
-  permissionScope: bridgePermissionScopeSchema.optional(),
-  additionalWorkspaceWriteRoots: bridgeAdditionalWorkspaceWriteRootsSchema,
   claudeCodePermissionMode: z.literal("plan").optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
+  input: canonicalTurnStartParamsSchema.shape.input,
+  memoryEnabled: z.boolean().optional(),
+  model: z.string().optional(),
+  permissionEscalation: permissionEscalationSchema,
+  permissionMode: claudePermissionModeSchema.optional(),
+  permissionScope: permissionScopeSchema.optional(),
+  providerSubagentsEnabled: z.boolean().optional(),
+  providerThreadId: z.string().nullable(),
+  reasoningLevel: reasoningLevelSchema.optional(),
+  threadId: z.string(),
+  workflowsEnabled: z.boolean().optional(),
 });
 
 export const claudeTurnSteerParamsSchema = claudeTurnStartParamsSchema
@@ -102,90 +97,43 @@ export const claudeTurnSteerParamsSchema = claudeTurnStartParamsSchema
     interrupt: z.boolean().optional(),
   });
 
-const claudeCodeCommandSchema = z.discriminatedUnion("method", [
-  z.object({
-    method: z.literal("initialize"),
-    params: initializeParamsSchema,
-  }),
-  z.object({
-    method: z.literal("model/list"),
-    params: modelListParamsSchema,
-  }),
-  z.object({
-    method: z.literal("provider/health"),
-    params: providerMaintenanceParamsSchema,
-  }),
-  z.object({
-    method: z.literal("provider/usage"),
-    params: providerMaintenanceParamsSchema,
-  }),
-  z.object({
-    method: z.literal("provider/installation/status"),
-    params: providerMaintenanceParamsSchema,
-  }),
-  z.object({
-    method: z.literal("provider/installation/run"),
-    params: providerInstallationRunParamsSchema,
-  }),
-  z.object({
-    method: z.literal("thread/start"),
-    params: canonicalThreadStartParamsSchema,
-  }),
-  z.object({
-    method: z.literal("thread/resume"),
-    params: canonicalThreadResumeParamsSchema,
-  }),
-  z.object({
-    method: z.literal("thread/fork"),
-    params: canonicalThreadForkParamsSchema,
-  }),
-  z.object({
-    method: z.literal("turn/start"),
-    params: canonicalTurnStartParamsSchema,
-  }),
-  z.object({
-    method: z.literal("turn/steer"),
-    params: canonicalTurnSteerParamsSchema,
-  }),
-  z.object({
-    method: z.literal("thread/stop"),
-    params: canonicalThreadStopParamsSchema,
-  }),
-  z.object({
-    method: z.literal("thread/discard"),
-    params: canonicalThreadDiscardParamsSchema,
-  }),
-  z.object({
-    method: z.literal("skills/configure"),
-    params: skillsConfigureParamsSchema,
-  }),
-]);
+const METHOD_SCHEMAS = {
+  initialize: initializeParamsSchema,
+  "model/list": modelListParamsSchema,
+  "provider/health": providerMaintenanceParamsSchema,
+  "provider/installation/run": providerInstallationRunParamsSchema,
+  "provider/installation/status": providerMaintenanceParamsSchema,
+  "provider/usage": providerMaintenanceParamsSchema,
+  "skills/configure": skillsConfigureParamsSchema,
+  "thread/discard": canonicalThreadDiscardParamsSchema,
+  "thread/fork": canonicalThreadForkParamsSchema,
+  "thread/resume": canonicalThreadResumeParamsSchema,
+  "thread/start": canonicalThreadStartParamsSchema,
+  "thread/stop": canonicalThreadStopParamsSchema,
+  "turn/start": canonicalTurnStartParamsSchema,
+  "turn/steer": canonicalTurnSteerParamsSchema,
+} as const;
 
-type ClaudeCodeCommand = z.infer<typeof claudeCodeCommandSchema>;
+type MethodMap = typeof METHOD_SCHEMAS;
+type KnownMethod = keyof MethodMap;
 
-export type ClaudeCodeJsonRpcRequest = ClaudeCodeCommand & {
+type CommandUnion = {
+  [K in KnownMethod]: { method: K; params: z.infer<MethodMap[K]> };
+}[KnownMethod];
+
+export type ClaudeCodeJsonRpcRequest = CommandUnion & {
   jsonrpc: "2.0";
   id: string | number;
 };
 
 export type ThreadStartParams = z.infer<typeof claudeThreadStartParamsSchema>;
-
 export type ThreadResumeParams = z.infer<typeof claudeThreadResumeParamsSchema>;
-
 export type ThreadForkParams = z.infer<typeof claudeThreadForkParamsSchema>;
-
 export type TurnStartParams = z.infer<typeof claudeTurnStartParamsSchema>;
-
 export type TurnSteerParams = z.infer<typeof claudeTurnSteerParamsSchema>;
-
 export type ThreadStopParams = z.infer<typeof canonicalThreadStopParamsSchema>;
 
-const claudeCodeCommandMethods = new Set<string>(
-  claudeCodeCommandSchema.options.map((option) => option.shape.method.value),
-);
-
-type ClaudeCodeJsonRpcRequestDecodeResult =
-  | { kind: "request"; request: ClaudeCodeJsonRpcRequest }
+type DecodeOutcome =
   | { kind: "not_a_request" }
   | { kind: "unknown_method"; id: string | number; method: string }
   | {
@@ -193,43 +141,48 @@ type ClaudeCodeJsonRpcRequestDecodeResult =
       id: string | number;
       method: string;
       issues: string;
-    };
+    }
+  | { kind: "request"; request: ClaudeCodeJsonRpcRequest };
 
-function formatZodIssues(error: z.ZodError): string {
-  return error.issues
+function isKnownMethod(method: string): method is KnownMethod {
+  return Object.hasOwn(METHOD_SCHEMAS, method);
+}
+
+function summarizeIssues(err: z.ZodError): string {
+  return err.issues
     .map((issue) => {
-      const path = issue.path.join(".");
-      return path ? `${path}: ${issue.message}` : issue.message;
+      const loc = ["params", ...issue.path].join(".");
+      return `${loc}: ${issue.message}`;
     })
     .join("; ");
 }
 
-export function decodeClaudeCodeJsonRpcRequest(
-  raw: unknown,
-): ClaudeCodeJsonRpcRequestDecodeResult {
+export function decodeClaudeCodeJsonRpcRequest(raw: unknown): DecodeOutcome {
   const envelope = bridgeRequestEnvelopeSchema.safeParse(raw);
   if (!envelope.success) return { kind: "not_a_request" };
 
-  const { id, method } = envelope.data;
-  if (!claudeCodeCommandMethods.has(method)) {
-    return { kind: "unknown_method", id, method };
+  const { id, method, params } = envelope.data;
+  if (!isKnownMethod(method)) {
+    return { id, kind: "unknown_method", method };
   }
 
-  const command = claudeCodeCommandSchema.safeParse({
-    method,
-    params: envelope.data.params ?? {},
-  });
-  if (!command.success) {
+  const parsed = METHOD_SCHEMAS[method].safeParse(params ?? {});
+  if (!parsed.success) {
     return {
-      kind: "invalid_params",
       id,
+      issues: summarizeIssues(parsed.error),
+      kind: "invalid_params",
       method,
-      issues: formatZodIssues(command.error),
     };
   }
 
   return {
     kind: "request",
-    request: { ...command.data, jsonrpc: "2.0", id },
+    request: {
+      id,
+      jsonrpc: "2.0",
+      method,
+      params: parsed.data,
+    } as ClaudeCodeJsonRpcRequest,
   };
 }

@@ -26,6 +26,7 @@ import { saveCloudImages } from "./teleport-local.js";
 import type { CloudTransfers } from "./transfers.js";
 
 export interface StreamHooks {
+  deepapiConsent: (thread: string, id: string, signal: AbortSignal) => Promise<boolean>;
   currentUserArchive: (saved: Binding, client: CloudroomClient, sessionId: string, signal: AbortSignal) => Promise<Thread | null>;
 }
 
@@ -505,6 +506,14 @@ export class CloudStream {
     }
     if (move && move.success) this.rt.host.hooks.moveRequest?.(saved.threadId, move.data.project);
     if (teleportLocal) this.rt.host.hooks.teleportLocalRequest?.(saved.threadId, { expired: teleportLocalExpired });
+    if (record.kind === "deepapi_request" && fresh && acts(record) && this.rt.isHome(saved.threadId)) {
+      const request = z.object({ id: z.string(), card: z.string().uuid() }).safeParse(record.data);
+      if (request.success && /^consent_[0-9a-f]{24}$/.test(request.data.id)) {
+        const { id, card } = request.data;
+        void this.hooks.deepapiConsent(saved.threadId, card, signal).catch(() => false)
+          .then(output => client.answerChild(record.session_id, id, { output })).catch(() => {});
+      }
+    }
     if (record.kind === "secret_request") this.rt.secrets.follow(client, saved.threadId, record);
     if (record.kind === "computer_pick") this.rt.computerPicks.follow(client, saved.threadId, record);
     if (record.kind === "mac_access_request") this.rt.computerPicks.followMacAccess(client, saved.threadId, record);

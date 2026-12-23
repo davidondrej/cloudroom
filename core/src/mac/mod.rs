@@ -1234,11 +1234,11 @@ async fn dispatch_job(
         data["stdin"] = json!(run.stdin);
     }
     let data = data.to_string();
-    if events
-        .send(Ok(Event::default().event("job").data(data)))
-        .await
-        .is_err()
-    {
+    // A helper that stopped reading fills its stream: past the pickup window the job is never sent, so it never runs,
+    // and it ends below as unanswered instead of waiting for the dead connection to drop (#382).
+    let job = Ok(Event::default().event("job").data(data));
+    let sent = events.send_timeout(job, ACK).await;
+    if let Err(mpsc::error::SendTimeoutError::Closed(_)) = sent {
         mac.jobs.lock().unwrap().remove(&id);
         return Err(refused(m, started));
     }
@@ -1252,7 +1252,11 @@ async fn dispatch_job(
     } else {
         run.stdin.len() / SLOW_LINK
     };
-    let deadline = Instant::now() + ACK + Duration::from_secs(slow as u64);
+    let deadline = if sent.is_ok() {
+        Instant::now() + ACK + Duration::from_secs(slow as u64)
+    } else {
+        Instant::now()
+    };
     loop {
         let connected = mac.connected(generation);
         let gave_up = {
@@ -2387,6 +2391,45 @@ mod tests {
         let wait = super::pick::kept(&m, agent).await.unwrap();
         assert_eq!(wait, super::pick::PICKED);
         assert!(!m.previews.paired(&other));
+        std::fs::remove_dir_all(config.state_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_stopped_reading_refuses_the_job_instead_of_hanging() {
+        // #382: a helper that stopped draining its job stream filled it, and every `mac run` hung with no output.
+        use super::*;
+        let config = pick_config();
+        let m = Manager::open(config.clone()).unwrap();
+        let (a, key) = ("a".repeat(32), format!("ssh-ed25519 {}", "A".repeat(68)));
+        m.previews
+            .pair(serde_json::from_value(json!({"device":a,"public_key":key})).unwrap())
+            .unwrap();
+        m.mac.record_seen(&a, None, None, None, false);
+        let (events, mut jobs) = mpsc::channel(1);
+        events.try_send(Ok(Event::default().event("ping"))).unwrap();
+        let stream = StreamConn {
+            generation: 0,
+            boot: None,
+            fetch: false,
+            ping: false,
+            back: false,
+            paired: true,
+            events,
+            stale: false,
+        };
+        m.mac.devices.lock().unwrap().get_mut(&a).unwrap().stream = Some(stream);
+        let run: Run = serde_json::from_value(json!({"command":"true"})).unwrap();
+        let job = dispatch_job(&m, &run, &[], Instant::now(), Duration::ZERO);
+        let refused = tokio::time::timeout(Duration::from_secs(30), job)
+            .await
+            .expect("hung");
+        assert!(refused.unwrap_err().1.contains(NOT_RESPONDING));
+        // The job never reached the helper, so it can't run later.
+        assert!(
+            jobs.try_recv().is_ok()
+                && jobs.try_recv().is_err()
+                && m.mac.jobs.lock().unwrap().is_empty()
+        );
         std::fs::remove_dir_all(config.state_dir).unwrap();
     }
 

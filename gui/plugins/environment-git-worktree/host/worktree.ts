@@ -532,18 +532,27 @@ export async function fetchRemoteBaseBranch(args: {
               skipped = true;
               return;
             }
-            await runGit(["fetch", "--quiet", remoteBase.remote, refspec], {
-              cwd: args.sourcePath,
-              ...gitProcessOptions,
-              configArgs: credentialArgs,
-              env: {
-                ...args.env,
-                ...(args.noPrompt ? NO_PROMPT : {}),
-                GIT_TERMINAL_PROMPT: "0",
-                LC_ALL: "C",
+            await runGit(
+              [
+                "fetch",
+                "--quiet",
+                "--no-recurse-submodules",
+                remoteBase.remote,
+                refspec,
+              ],
+              {
+                cwd: args.sourcePath,
+                ...gitProcessOptions,
+                configArgs: credentialArgs,
+                env: {
+                  ...args.env,
+                  ...(args.noPrompt ? NO_PROMPT : {}),
+                  GIT_TERMINAL_PROMPT: "0",
+                  LC_ALL: "C",
+                },
+                timeoutMs: REMOTE_BASE_FETCH_TIMEOUT_MS,
               },
-              timeoutMs: REMOTE_BASE_FETCH_TIMEOUT_MS,
-            });
+            );
           },
           args.signal !== undefined ? { signal: args.signal } : {},
         );

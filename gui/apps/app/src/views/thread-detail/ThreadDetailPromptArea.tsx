@@ -877,9 +877,7 @@ export function ThreadDetailPromptArea({
     overriddenFallbackIdentity !== fallbackIdentity;
   const effectiveSelectedModel =
     pendingSwitch?.model ??
-    (isFallbackModelActive
-      ? modelFallback.fallbackModel
-      : (activeModel?.model ?? selectedModel));
+    (isFallbackModelActive ? modelFallback.fallbackModel : selectedModel);
   const followUpReasoningLevel = isCloud
     ? cloudReasoning
     : pendingSwitch?.reasoningLevel ?? resolveModelReasoningLevel(
@@ -899,19 +897,9 @@ export function ThreadDetailPromptArea({
       saveReasoning.mutate({
         id: thread.id,
         reasoningLevel: level,
-        ...(effectiveSelectedModel !== defaultExecutionOptions?.model
-          ? { model: effectiveSelectedModel }
-          : {}),
       });
     },
-    [
-      setCloudReasoning,
-      saveReasoning,
-      thread.id,
-      isCloud,
-      effectiveSelectedModel,
-      defaultExecutionOptions?.model,
-    ],
+    [setCloudReasoning, saveReasoning, thread.id, isCloud],
   );
   const handleModelChange = useCallback(
     (model: string) => {
@@ -2779,7 +2767,7 @@ export function ThreadDetailPromptArea({
   const cloudReconnectingPill = cloudReconnecting ? (
     <CloudReconnectingPill
       cloudOffline={cloudOffline}
-      waitingText={cloudWaitingLink?.text ?? null}
+      waitingText={cloudWaitingLink?.text ?? cloudState.data?.reconnectReason ?? null}
       showRetry={!cloudWaiting}
       hasUpgradeLink={Boolean(cloudWaitingLink?.hasLink)}
       showContinueFromCopy={Boolean(cloudWaiting && cloudState.data?.fromCopy)}

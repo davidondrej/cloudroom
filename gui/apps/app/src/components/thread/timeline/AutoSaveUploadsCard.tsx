@@ -20,33 +20,6 @@ const BENEFITS = [
   "Private to you. 60 credits per GB a month",
 ] as const;
 
-function ProgressRing({ percent }: { percent: number }) {
-  return (
-    <svg
-      viewBox="0 0 16 16"
-      fill="none"
-      strokeWidth="2.2"
-      className="size-3.5 shrink-0 -rotate-90 text-foreground"
-      aria-hidden
-    >
-      <circle cx="8" cy="8" r="5.5" className="stroke-foreground/20" />
-      <circle
-        cx="8"
-        cy="8"
-        r="5.5"
-        pathLength="100"
-        stroke="currentColor"
-        strokeLinecap="round"
-        strokeDasharray={`${percent} 100`}
-      />
-    </svg>
-  );
-}
-
-/**
- * Post-send auto-save card and status right under a user's sent attachments
- * (docs/scopes/storage-offering.md#auto-save-uploads). Neutral grays & white only.
- */
 export function AutoSaveUploadsCard({
   projectId,
   paths,
@@ -58,7 +31,7 @@ export function AutoSaveUploadsCard({
   const systemConfigQuery = useSystemConfig({ enabled: state?.kind === "offer" });
   const updateGeneralSettings = useUpdateGeneralSettings();
 
-  if (!state) return null;
+  if (!state || state.kind === "saving" || state.kind === "saved") return null;
 
   if (state.kind === "offer") {
     const currentSettings = systemConfigQuery.data?.generalSettings;
@@ -69,9 +42,7 @@ export function AutoSaveUploadsCard({
         autoSaveUploadsToCloud: true,
       });
       clearAutoSaveOffers();
-      void runAttachmentCloudSave(state.signature, state.projectId, state.paths, {
-        turnedOnHere: true,
-      });
+      void runAttachmentCloudSave(state.signature, state.projectId, state.paths);
     };
 
     return (
@@ -124,34 +95,6 @@ export function AutoSaveUploadsCard({
     );
   }
 
-  if (state.kind === "saving") {
-    return (
-      <div
-        data-autosave-uploads-status="saving"
-        className="mt-1 inline-flex items-center gap-1.5 text-xs text-muted-foreground tabular-nums"
-      >
-        <ProgressRing percent={state.percent} />
-        <span>Saving to cloud storage… {state.percent}%</span>
-      </div>
-    );
-  }
-
-  if (state.kind === "saved") {
-    return (
-      <div
-        data-autosave-uploads-status="saved"
-        className="mt-1 inline-flex items-center gap-1.5 text-xs text-muted-foreground"
-      >
-        <Icon name="Check" className="size-3.5 text-foreground" aria-hidden />
-        <span>
-          {state.turnedOnHere
-            ? "Saved to cloud storage · Auto-save on"
-            : "Saved to cloud storage"}
-        </span>
-      </div>
-    );
-  }
-
   const { text, url } = splitBillingLink(state.error);
   return (
     <div
@@ -173,9 +116,7 @@ export function AutoSaveUploadsCard({
         type="button"
         className="cursor-pointer text-foreground underline underline-offset-2"
         onClick={() =>
-          void runAttachmentCloudSave(state.signature, state.projectId, state.paths, {
-            turnedOnHere: state.turnedOnHere,
-          })
+          void runAttachmentCloudSave(state.signature, state.projectId, state.paths)
         }
       >
         Try again

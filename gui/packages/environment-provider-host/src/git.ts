@@ -64,6 +64,13 @@ export function gitSafetyArgs(hooks = false): string[] {
     // A checkout's `log.showSignature` would run its `gpg.program` on every `git log`.
     "-c",
     "log.showSignature=false",
+    // Child Git processes would read the submodule's own config outside repoConfigSafety.
+    "-c",
+    "fetch.recurseSubmodules=false",
+    "-c",
+    "diff.submodule=short",
+    "-c",
+    "status.submoduleSummary=false",
     ...(hooks
       ? []
       : [

@@ -44,6 +44,10 @@ function expectCachedEqualsCold(
   return cached;
 }
 
+function isParentedBoundaryQuery(sql: string): boolean {
+  return sql.includes("GROUP BY parent_tool_call_id");
+}
+
 function captureStatementSql(db: TestThread["db"], run: () => void): string[] {
   const captured: string[] = [];
   const raw = db.$client;
@@ -441,9 +445,7 @@ describe("timeline grouping context cache", () => {
       const turn6Sql = captureStatementSql(testThread.db, () => {
         afterTurn6 = expectCachedEqualsCold(testThread, turn6Seq);
       });
-      expect(turn6Sql.some((sql) => sql.includes("WITH child_ends"))).toBe(
-        false,
-      );
+      expect(turn6Sql.some(isParentedBoundaryQuery)).toBe(false);
 
       // >1024 deltas past the reuse span still avoid the parented CTE and keep the context.
       const deltaSeq = appendRows(
@@ -455,9 +457,7 @@ describe("timeline grouping context cache", () => {
         afterDeltas = expectCachedEqualsCold(testThread, deltaSeq);
       });
       expect(afterDeltas).toBe(afterTurn6);
-      expect(deltaSql.some((sql) => sql.includes("WITH child_ends"))).toBe(
-        false,
-      );
+      expect(deltaSql.some(isParentedBoundaryQuery)).toBe(false);
 
       // A late root turn/started for a turn with an earlier delegating item still recomputes the parented boundary.
       const preLateSeq = appendRows(testThread, [
@@ -481,7 +481,7 @@ describe("timeline grouping context cache", () => {
       const isParentedProbe = (sql: string) =>
         sql.toLowerCase().includes("parent_tool_call_id") &&
         sql.toLowerCase().includes("is not null") &&
-        !sql.includes("WITH child_ends") &&
+        !isParentedBoundaryQuery(sql) &&
         !sql.includes('"type" in');
 
       const warmSeq = appendRows(testThread, [
@@ -503,9 +503,7 @@ describe("timeline grouping context cache", () => {
       });
       expect(afterChild.orderingBoundarySequence).toBe(warmSeq);
       expect(childSql.some(isParentedProbe)).toBe(false);
-      expect(childSql.some((sql) => sql.includes("WITH child_ends"))).toBe(
-        true,
-      );
+      expect(childSql.some(isParentedBoundaryQuery)).toBe(true);
 
       // Explicit parentToolCallId in deltaRows skips the probe even past the 1024-row reuse span.
       const nestedLargeSeq = appendRows(testThread, [
@@ -521,9 +519,7 @@ describe("timeline grouping context cache", () => {
         expectCachedEqualsCold(testThread, nestedLargeSeq);
       });
       expect(nestedLargeSql.some(isParentedProbe)).toBe(false);
-      expect(
-        nestedLargeSql.some((sql) => sql.includes("WITH child_ends")),
-      ).toBe(true);
+      expect(nestedLargeSql.some(isParentedBoundaryQuery)).toBe(true);
 
       // Unprobed large empty deltas keep the probe so a hidden parented item is still caught.
       const largeRootOnlySeq = appendRows(
@@ -541,9 +537,7 @@ describe("timeline grouping context cache", () => {
           ),
         ),
       ).toBe(true);
-      expect(
-        largeRootOnlySql.some((sql) => sql.includes("WITH child_ends")),
-      ).toBe(false);
+      expect(largeRootOnlySql.some(isParentedBoundaryQuery)).toBe(false);
 
       // Moderate spans (64 < span <= 1024) probe via events_thread_sequence_idx instead of scanning all historical parented rows.
       const moderateSeq = appendRows(testThread, [

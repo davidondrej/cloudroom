@@ -1777,10 +1777,37 @@ describe("events", () => {
   it.each<{
     name: string;
     overrides?: Record<number, Partial<InsertEventInput>>;
+    extra?: Omit<InsertEventInput, "threadId">[];
     range?: { maxSeq?: number; sequenceStart?: number };
     expected: number | null;
   }>([
     { name: "a user request inside a tool call span", expected: 3 },
+    {
+      // A shorter span that ends first must not hide the longer one still open (#2742).
+      name: "a user request after a nested span ends",
+      overrides: { 3: { sequence: 7 }, 4: { sequence: 9 } },
+      extra: [
+        {
+          sequence: 4,
+          type: "item/started",
+          scope: turnScope("turn-a"),
+          itemId: "call-b",
+          itemKind: "toolCall",
+          parentToolCallId: null,
+          data: "{}",
+        },
+        {
+          sequence: 5,
+          type: "item/started",
+          scope: turnScope("nested-b"),
+          itemId: "child-b",
+          itemKind: "agentMessage",
+          parentToolCallId: "call-b",
+          data: "{}",
+        },
+      ],
+      expected: 7,
+    },
     {
       name: "a delegation span",
       overrides: { 2: { itemKind: "delegation" } },
@@ -1823,7 +1850,7 @@ describe("events", () => {
     },
   ])(
     "finds the parented timeline boundary for $name",
-    ({ overrides = {}, range, expected }) => {
+    ({ overrides = {}, extra = [], range, expected }) => {
       const { db, thread } = setup();
       const rows: InsertEventInput[] = [
         {
@@ -1865,11 +1892,10 @@ describe("events", () => {
           data: "{}",
         },
       ];
-      insertEvents(
-        db,
-        noopNotifier,
-        rows.map((row) => ({ ...row, ...overrides[row.sequence] })),
-      );
+      insertEvents(db, noopNotifier, [
+        ...rows.map((row) => ({ ...row, ...overrides[row.sequence] })),
+        ...extra.map((row) => ({ ...row, threadId: thread.id })),
+      ]);
 
       expect(
         getFirstParentedTimelineBoundarySequence(db, {
@@ -5405,6 +5431,20 @@ describe("events", () => {
         itemKind: "backgroundTask",
         parentToolCallId: null,
         data: taskData("task:wf-done", "completed"),
+      },
+      {
+        // Only background-task rows decide a task's state, not other items with its id.
+        threadId: thread.id,
+        environmentId: environment.id,
+        sequence: 6,
+        scope: turnScope("turn-1"),
+        type: "item/started",
+        itemId: "task:wf-open",
+        itemKind: "toolCall",
+        parentToolCallId: null,
+        data: JSON.stringify({
+          item: { id: "task:wf-open", type: "toolCall" },
+        }),
       },
     ]);
 

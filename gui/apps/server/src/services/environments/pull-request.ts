@@ -11,199 +11,208 @@ import type {
   ThreadPullRequestReviewState,
 } from "@cloudroom/domain";
 
-function isSameOrLaterCheck(
-  candidate: GitHostPullRequestCheck,
-  current: GitHostPullRequestCheck,
-): boolean {
-  if (candidate.startedAt === null) {
-    return current.startedAt === null;
-  }
-  if (current.startedAt === null) {
-    return true;
-  }
-  return Date.parse(candidate.startedAt) >= Date.parse(current.startedAt);
-}
+type OutcomeKind = "failed" | "passed" | "pending" | "unknown";
 
-function assembleThreadPullRequestChecks(
-  rawChecks: readonly GitHostPullRequestCheck[],
-): ThreadPullRequestChecks {
-  const latestChecksByName = new Map<string, GitHostPullRequestCheck>();
-  for (const check of rawChecks) {
-    const current = latestChecksByName.get(check.name);
-    if (!current || isSameOrLaterCheck(check, current)) {
-      latestChecksByName.set(check.name, check);
+const CHECK_OUTCOME_MAP: Readonly<Record<string, OutcomeKind>> = {
+  action_required: "failed",
+  cancelled: "failed",
+  failure: "failed",
+  neutral: "passed",
+  skipped: "passed",
+  stale: "failed",
+  startup_failure: "failed",
+  success: "passed",
+  timed_out: "failed",
+};
+
+const BLOCKING_MERGE_STATES: ReadonlySet<string> = new Set([
+  "BEHIND",
+  "BLOCKED",
+  "HAS_HOOKS",
+]);
+
+function firstMatch<T>(
+  table: ReadonlyArray<readonly [boolean, T]>,
+  fallback: T,
+): T {
+  for (const [condition, value] of table) {
+    if (condition) {
+      return value;
     }
   }
-  const checks = [...latestChecksByName.values()];
+  return fallback;
+}
 
-  let passedCount = 0;
-  let failedCount = 0;
-  let pendingCount = 0;
-  let unknownCount = 0;
+function classifyCheck(item: GitHostPullRequestCheck): OutcomeKind {
+  if (item.status === "queued" || item.status === "in_progress") {
+    return "pending";
+  }
+  return item.conclusion !== null &&
+    Object.hasOwn(CHECK_OUTCOME_MAP, item.conclusion)
+    ? CHECK_OUTCOME_MAP[item.conclusion]!
+    : "unknown";
+}
 
-  for (const check of checks) {
-    if (check.status === "queued" || check.status === "in_progress") {
-      pendingCount += 1;
+function keepMostRecentPerCheckName(
+  list: readonly GitHostPullRequestCheck[],
+): GitHostPullRequestCheck[] {
+  const latestByName = new Map<string, GitHostPullRequestCheck>();
+  for (const check of list) {
+    const existing = latestByName.get(check.name);
+    if (existing === undefined) {
+      latestByName.set(check.name, check);
       continue;
     }
-    switch (check.conclusion) {
-      case "success":
-      case "skipped":
-      case "neutral":
-        passedCount += 1;
-        break;
-      case "failure":
-      case "cancelled":
-      case "timed_out":
-      case "action_required":
-      case "startup_failure":
-      case "stale":
-        failedCount += 1;
-        break;
-      case "unknown":
-      case null:
-        unknownCount += 1;
-        break;
+    const existingTs =
+      existing.startedAt === null ? null : Date.parse(existing.startedAt);
+    const incomingTs =
+      check.startedAt === null ? null : Date.parse(check.startedAt);
+    const replace =
+      incomingTs === null
+        ? existingTs === null
+        : existingTs === null || incomingTs >= existingTs;
+    if (replace) {
+      latestByName.set(check.name, check);
     }
   }
+  return Array.from(latestByName.values());
+}
 
-  let state: ThreadPullRequestChecksState;
-  if (checks.length === 0) {
-    state = "no_checks";
-  } else if (failedCount > 0) {
-    state = "failing";
-  } else if (pendingCount > 0) {
-    state = "pending";
-  } else if (unknownCount > 0) {
-    state = "unknown";
-  } else {
-    state = "passing";
+function summarizeChecks(
+  rawChecks: readonly GitHostPullRequestCheck[],
+): ThreadPullRequestChecks {
+  const unique = keepMostRecentPerCheckName(rawChecks);
+  const counts: Record<OutcomeKind, number> = {
+    failed: 0,
+    passed: 0,
+    pending: 0,
+    unknown: 0,
+  };
+  for (const item of unique) {
+    counts[classifyCheck(item)] += 1;
   }
 
+  const checkState: ThreadPullRequestChecksState = firstMatch(
+    [
+      [unique.length === 0, "no_checks"],
+      [counts.failed > 0, "failing"],
+      [counts.pending > 0, "pending"],
+      [counts.unknown > 0, "unknown"],
+    ],
+    "passing",
+  );
+
   return {
-    state,
-    totalCount: checks.length,
-    passedCount,
-    failedCount,
-    pendingCount,
+    failedCount: counts.failed,
+    passedCount: counts.passed,
+    pendingCount: counts.pending,
+    state: checkState,
+    totalCount: unique.length,
   };
 }
 
-function assembleThreadPullRequestReview(
-  raw: GitHostPullRequest,
-): ThreadPullRequestReview {
-  let state: ThreadPullRequestReviewState;
-  switch (raw.reviewDecision) {
-    case "APPROVED":
-      state = "approved";
-      break;
-    case "CHANGES_REQUESTED":
-      state = "changes_requested";
-      break;
-    case "REVIEW_REQUIRED":
-      state =
-        raw.reviewRequestCount > 0 ? "review_requested" : "review_required";
-      break;
-    case null:
-      state = raw.reviewRequestCount > 0 ? "review_requested" : "none";
-      break;
-  }
-
-  return {
-    state,
-    reviewRequestCount: raw.reviewRequestCount,
-  };
+function summarizeReview(pr: GitHostPullRequest): ThreadPullRequestReview {
+  const requested = pr.reviewRequestCount > 0;
+  const reviewState: ThreadPullRequestReviewState = firstMatch(
+    [
+      [pr.reviewDecision === "APPROVED", "approved"],
+      [pr.reviewDecision === "CHANGES_REQUESTED", "changes_requested"],
+      [
+        pr.reviewDecision === "REVIEW_REQUIRED",
+        requested ? "review_requested" : "review_required",
+      ],
+      [requested, "review_requested"],
+    ],
+    "none",
+  );
+  return { reviewRequestCount: pr.reviewRequestCount, state: reviewState };
 }
 
-function assembleThreadPullRequestMergeability(
-  raw: GitHostPullRequest,
+function summarizeMergeability(
+  pr: GitHostPullRequest,
 ): ThreadPullRequestMergeability {
-  let state: ThreadPullRequestMergeabilityState;
-  if (raw.state === "OPEN" && raw.isDraft) {
-    state = "draft";
-  } else if (
-    raw.mergeable === "CONFLICTING" ||
-    raw.mergeStateStatus === "DIRTY"
-  ) {
-    state = "conflicts";
-  } else if (
-    raw.mergeStateStatus === "BLOCKED" ||
-    raw.mergeStateStatus === "BEHIND" ||
-    raw.mergeStateStatus === "HAS_HOOKS"
-  ) {
-    state = "blocked";
-  } else if (
-    raw.mergeable === "MERGEABLE" ||
-    raw.mergeStateStatus === "CLEAN"
-  ) {
-    state = "mergeable";
-  } else {
-    state = "unknown";
-  }
-
+  const mergeState: ThreadPullRequestMergeabilityState = firstMatch(
+    [
+      [pr.state === "OPEN" && pr.isDraft, "draft"],
+      [
+        pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY",
+        "conflicts",
+      ],
+      [
+        pr.mergeStateStatus !== null &&
+          BLOCKING_MERGE_STATES.has(pr.mergeStateStatus),
+        "blocked",
+      ],
+      [
+        pr.mergeable === "MERGEABLE" || pr.mergeStateStatus === "CLEAN",
+        "mergeable",
+      ],
+    ],
+    "unknown",
+  );
   return {
-    state,
-    mergeStateStatus: raw.mergeStateStatus,
-    mergeable: raw.mergeable,
+    mergeStateStatus: pr.mergeStateStatus,
+    mergeable: pr.mergeable,
+    state: mergeState,
   };
 }
 
-function assemblePullRequestAttention(
-  state: ThreadPullRequest["state"],
+function deriveAttention(
+  prState: ThreadPullRequest["state"],
   checks: ThreadPullRequestChecks,
   review: ThreadPullRequestReview,
   mergeability: ThreadPullRequestMergeability,
 ): ThreadPullRequestAttentionState {
-  if (state === "merged") return "merged";
-  if (state === "closed") return "closed";
-  if (mergeability.state === "conflicts") return "conflicts";
-  if (checks.state === "failing") return "checks_failed";
-  if (review.state === "changes_requested") return "changes_requested";
-  if (mergeability.state === "blocked") return "blocked";
-  if (state === "draft") return "draft";
-  if (
-    review.state === "review_requested" ||
-    review.state === "review_required"
-  ) {
-    return "review_requested";
-  }
-  if (checks.state === "pending") return "checks_pending";
-  if (mergeability.state === "mergeable" && checks.state === "passing") {
-    return "ready_to_merge";
-  }
-  return "none";
+  return firstMatch(
+    [
+      [prState === "merged", "merged"],
+      [prState === "closed", "closed"],
+      [mergeability.state === "conflicts", "conflicts"],
+      [checks.state === "failing", "checks_failed"],
+      [review.state === "changes_requested", "changes_requested"],
+      [mergeability.state === "blocked", "blocked"],
+      [prState === "draft", "draft"],
+      [
+        review.state === "review_requested" ||
+          review.state === "review_required",
+        "review_requested",
+      ],
+      [checks.state === "pending", "checks_pending"],
+      [
+        mergeability.state === "mergeable" && checks.state === "passing",
+        "ready_to_merge",
+      ],
+    ],
+    "none",
+  );
 }
 
 export function assembleThreadPullRequest(
-  raw: GitHostPullRequest,
+  pr: GitHostPullRequest,
 ): ThreadPullRequest {
-  const state =
-    raw.state === "MERGED"
-      ? "merged"
-      : raw.state === "CLOSED"
-        ? "closed"
-        : raw.isDraft
-          ? "draft"
-          : "open";
-  const checks = assembleThreadPullRequestChecks(raw.checks);
-  const review = assembleThreadPullRequestReview(raw);
-  const mergeability = assembleThreadPullRequestMergeability(raw);
+  const prState: ThreadPullRequest["state"] = firstMatch(
+    [
+      [pr.state === "MERGED", "merged"],
+      [pr.state === "CLOSED", "closed"],
+      [pr.isDraft, "draft"],
+    ],
+    "open",
+  );
+  const checks = summarizeChecks(pr.checks);
+  const review = summarizeReview(pr);
+  const mergeability = summarizeMergeability(pr);
+
   return {
-    number: raw.number,
-    title: raw.title,
-    url: raw.url,
-    state,
-    baseRefName: raw.baseRefName,
-    headRefName: raw.headRefName,
-    updatedAt: raw.updatedAt,
+    attention: deriveAttention(prState, checks, review, mergeability),
+    baseRefName: pr.baseRefName,
     checks,
-    review,
+    headRefName: pr.headRefName,
     mergeability,
-    attention: assemblePullRequestAttention(
-      state,
-      checks,
-      review,
-      mergeability,
-    ),
+    number: pr.number,
+    review,
+    state: prState,
+    title: pr.title,
+    updatedAt: pr.updatedAt,
+    url: pr.url,
   };
 }

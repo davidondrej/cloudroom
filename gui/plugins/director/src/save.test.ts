@@ -163,7 +163,7 @@ describe("director save RPC", () => {
     expect(graduated.config).toMatchObject({ ping: true, mode: "autonomous", autonomous: true });
   });
 
-  it("never uploads or locks the unresolved Claude default before an agent is resolved", async () => {
+  it.each(["none", "acp-hermes", "pi"])("keeps the Director unresolved with no eligible agent (%s)", async (providerId) => {
     const pushed: Record<string, unknown>[] = [];
     const { bb, harness } = createFakePluginHost({
       pluginId: "director",
@@ -178,9 +178,12 @@ describe("director save RPC", () => {
         } as never,
         projects: { list: async () => [] as never },
         system: {
-          providerStates: async () => ({ providers: [] }) as never,
+          providerStates: async () => ({ providers: providerId === "none" ? [] : [{ providerId, status: "ready" }] }) as never,
           config: async () => ({ generalSettings: { hiddenProviderIds: [] } }) as never,
-          executionOptions: async () => ({ models: [], providers: [] }) as never,
+          executionOptions: async () => ({ models: [{
+            id: "custom/opus-5.5", model: "custom/opus-5.5", displayName: "Opus", defaultReasoningEffort: "high",
+            supportedReasoningEfforts: [], localOnly: providerId === "pi",
+          }], providers: [] }) as never,
         } as never,
         threads: { get: async () => null as never, list: async () => [] as never } as never,
       },

@@ -208,6 +208,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| std::io::Error::other(e.to_string())),
         ),
         Some("director") => Some(cloudroom::session::director::cli(&args[1..]).await),
+        Some("deepapi-consent") => Some(cloudroom::session::thread::consent_cli(&args[1..]).await),
         Some("gpu") => Some(cloudroom::gpu::cli(&args[1..]).await),
         Some("macos") => Some(cloudroom::gpu::cli(&args).await),
         Some("sandbox") => Some(cloudroom::sandbox::cli(&args[1..]).await),

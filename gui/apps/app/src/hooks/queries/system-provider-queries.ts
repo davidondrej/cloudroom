@@ -29,6 +29,9 @@ import {
   useHostListRealtimeSubscription,
   useSystemRealtimeSubscription,
 } from "@/hooks/useRealtimeSubscription";
+import { cloudModelOptions, visibleCloudModels } from "@/cloud/cloud-api";
+import { isPhoneApp } from "@/cloud/phone-relay";
+import { cloudHarness, cloudroomConnectionQuery } from "./cloudroom-queries";
 import { macIsOff } from "@/cloud/cloud-mode";
 import {
   modelCatalogCacheKey,
@@ -80,7 +83,7 @@ type SystemProvidersHookArgs = QueryOptions &
   ProviderRoutingInput &
   Pick<SystemProvidersQuery, "capability">;
 
-/** `cloud`: a Cloud thread on the phone, which offers what Cloud runs, whichever computer is on. */
+/** `cloud`: include the models Cloud can run. */
 export type ExecutionOptionsRouting = SystemExecutionOptionsQuery & { cloud?: boolean };
 
 interface ExecutionOptionsHookArgs extends ExecutionOptionsRouting {
@@ -329,7 +332,7 @@ export function systemExecutionOptionsQueryOptions({
         writeCachedProviderList(providersCacheKey, answer.providers);
       }
       // With the computer off, its stand-in already did this.
-      const data = cloud && !macIsOff()
+      const data = cloud && isPhoneApp() && !macIsOff()
         ? await (await import("@/cloud/cloud-picker")).withCloud(answer, providerId)
         : answer;
       noteModelNames([...data.models, ...data.selectedOnlyModels]);
@@ -455,12 +458,30 @@ export function usePickerExecutionOptions(args: ExecutionOptionsHookArgs) {
     [catalogKey, isOfflineError, providerId, providersKey],
   );
 
+  // Desktop already has Core's list in the connection query. Keep Cloud additions out of Local's cache.
+  const desktopCloud = args.cloud && !isPhoneApp() && providerId &&
+    !["uncensored", "cloudroom-agent", "pi"].includes(providerId);
+  const { data: profile } = useQuery({
+    ...cloudroomConnectionQuery,
+    enabled: Boolean(desktopCloud && args.enabled !== false),
+    staleTime: 10_000,
+    select: (status) => desktopCloud ? cloudHarness(status, providerId) : undefined,
+  });
+  const computer = query.data ?? fallback;
+  const data = useMemo(() => {
+    if (!computer || !profile?.models?.length) return computer;
+    const rows = visibleCloudModels(profile.id, profile.models);
+    if (!rows.length) return computer;
+    const models = cloudModelOptions(rows, "high", computer.models.filter((m) => !m.localOnly));
+    return { ...computer, models, modelLoadError: null };
+  }, [computer, profile]);
+
   const hasPlaceholderModels =
     Boolean(query.data?.models.length) ||
     Boolean(query.data?.selectedOnlyModels.length);
 
   return {
-    data: query.data ?? fallback,
+    data,
     isError: query.isError,
     isLoading:
       query.isLoading || (query.isPlaceholderData && !hasPlaceholderModels),

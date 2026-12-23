@@ -31,10 +31,12 @@ const MISSING_CLI = /Cloudroom could not find the (Claude Code|Codex) CLI/;
 // The host daemon's provider_cli_unsupported_version message.
 // It may name the version and the file, and the path can hold spaces.
 const OUTDATED_CLI = /Provider "([^"]+)"[^\n]* is too old for this operation/;
+// The Codex bridge's own message: this Codex has no helper program, and an update brings it.
+const INCOMPLETE_CODEX = /Codex can't run commands on this machine[^\n]* Update Codex, then retry/;
 const PROVIDERS = { "Claude Code": "claude-code", Codex: "codex" } as const;
 
 export interface ProviderCliProblem {
-  kind: "missing" | "outdated";
+  kind: "missing" | "outdated" | "incomplete";
   name: string;
   provider: string;
   installUrl?: string;
@@ -49,6 +51,7 @@ export function providerCliProblem(detail: string | null): ProviderCliProblem | 
     const installUrl = detail?.match(/https:\/\/[^\s)]+/)?.[0];
     return { kind: "missing", name: missing, provider: PROVIDERS[missing], installUrl };
   }
+  if (detail && INCOMPLETE_CODEX.test(detail)) return { kind: "incomplete", name: "Codex", provider: "codex" };
   const outdated = detail?.match(OUTDATED_CLI)?.[1];
   if (!outdated) return null;
   const name = Object.entries(PROVIDERS).find(([, id]) => id === outdated)?.[0] ?? outdated;
@@ -108,8 +111,11 @@ export function ProviderCliProblemRow({
   const trusted = refreshed || !mustRefresh;
   const status = trusted ? cliStatus.data?.[provider] : undefined;
   const name = status?.displayName ?? fallbackName;
-  const outdated = kind === "outdated";
-  const ok = status?.installed === true && (!outdated || !status.versionUnsupported);
+  const outdated = kind !== "missing";
+  const ok =
+    status?.installed === true &&
+    !(kind === "outdated" && status.versionUnsupported) &&
+    !(kind === "incomplete" && status.needsUpdate);
   const issue = status ? buildProviderCliIssue({ provider, status }) : null;
   const { busyJobKeys, queuedJobKeys, runningJob, runningJobKey, startInstall } =
     useProviderCliInstallRunner();

@@ -337,7 +337,7 @@ export function resolveFileOpenerReplacement(args: {
  *  paid GPU sessions (docs/scopes/gpus.md), browser control setup (docs/scopes/computer-use.md), and which computer runs
  *  a Cloud agent's Mac command (docs/scopes/local-access.md). The chat box stays where it is. */
 const CHAT_CARD_PLUGINS = new Set(["gpu"]);
-const CHAT_CARD_RENDERERS = new Set(["computer-use:computer-use-browser-setup", "connect:computer-pick", "connect:mac-access", "connect:access-unlock"]);
+const CHAT_CARD_RENDERERS = new Set(["accounts:deepapi-consent", "computer-use:computer-use-browser-setup", "connect:computer-pick", "connect:mac-access", "connect:access-unlock"]);
 /** Renderers that draw their whole card in place of the composer, without the shared header row:
  *  the Computer Use approval (docs/scopes/computer-use.md). */
 const OWN_CARD_RENDERERS = new Set(["computer-use:computer-use-approval"]);

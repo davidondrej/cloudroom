@@ -449,7 +449,7 @@ export function useThreadCreationOptions(
         scope,
       });
   const phoneCloud = cloudTarget && isPhoneApp();
-  const executionOptionsRouting: ExecutionOptionsRouting = phoneCloud
+  const executionOptionsRouting: ExecutionOptionsRouting = cloudTarget
     ? { ...computerRouting, cloud: true }
     : computerRouting;
   const providerStatesRouting = executionOptionsRouting.environmentId
@@ -824,17 +824,16 @@ export function useThreadCreationOptions(
     moreModelOptions,
     reasoningLevel,
     reasoningOptions,
-    isUnavailableModelRecovery,
   } = useMemo(
     () =>
       resolveModelCatalogSelection({
         models: cloudModels ?? hostModels ?? [],
         selectedOnlyModels:
           cloudModels ? [] : executionOptionsQuery.data?.selectedOnlyModels ?? [],
-        selectedModel: cloudModels?.length === 0 ? "" : rawSelectedModel,
+        selectedModel: rawSelectedModel,
         preferredReasoningLevel,
         provider: selectedProviderInfo,
-        catalogIsVerified: modelCatalogIsVerified,
+        includeUnlisted: modelCatalogIsVerified,
         formatModelLabel,
       }),
     [
@@ -889,7 +888,6 @@ export function useThreadCreationOptions(
           reasoningLevel,
           permissionMode,
         },
-        forceExplicitModel: isUnavailableModelRecovery,
         initialProviderSource: effectiveInitialProviderSource,
         scope,
         storedValues: {
@@ -906,7 +904,6 @@ export function useThreadCreationOptions(
     [
       effectiveProviderId,
       effectiveInitialProviderSource,
-      isUnavailableModelRecovery,
       permissionMode,
       reasoningLevel,
       scope,

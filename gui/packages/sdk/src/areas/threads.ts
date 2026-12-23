@@ -307,6 +307,7 @@ export interface ThreadRetryArgs {
   sendAt?: number;
   reason?: string;
   accountSwitch?: RetryTurnRequest["accountSwitch"];
+  confirmedModel?: string;
   freshSession?: true;
 }
 export interface ThreadActionArgs {
@@ -926,7 +927,7 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
           },
         }),
       ),
-    retry: async ({ threadId, turnRequestId, sendAt, reason, accountSwitch, freshSession }) =>
+    retry: async ({ threadId, turnRequestId, sendAt, reason, accountSwitch, confirmedModel, freshSession }) =>
       transport.readJson(
         th()[":id"].retry.$post({
           param: { id: threadId },
@@ -935,6 +936,7 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
             sendAt: sendAt ?? null,
             reason: reason ?? DEFAULT_TURN_RETRY_REASON,
             ...(accountSwitch ? { accountSwitch } : {}),
+            ...(confirmedModel ? { confirmedModel } : {}),
             ...(freshSession ? { freshSession: true } : {}),
           },
         }),

@@ -38,28 +38,14 @@ export interface SentAttachmentPart {
 
 export type SentAttachmentSaveState =
   | { kind: "offer"; signature: string; projectId: string; paths: string[] }
-  | {
-      kind: "saving";
-      signature: string;
-      projectId: string;
-      paths: string[];
-      percent: number;
-      turnedOnHere: boolean;
-    }
-  | {
-      kind: "saved";
-      signature: string;
-      projectId: string;
-      paths: string[];
-      turnedOnHere: boolean;
-    }
+  | { kind: "saving" }
+  | { kind: "saved" }
   | {
       kind: "error";
       signature: string;
       projectId: string;
       paths: string[];
       error: string;
-      turnedOnHere: boolean;
     };
 
 const uploadedSizes = new Map<string, number>();
@@ -185,35 +171,19 @@ export async function runAttachmentCloudSave(
   signature: string,
   projectId: string,
   paths: readonly string[],
-  options: { turnedOnHere: boolean },
 ): Promise<void> {
   const gen = (generations.get(signature) ?? 0) + 1;
   generations.set(signature, gen);
   const list = [...new Set(paths.filter(isProjectUploadedAttachmentPath))];
   if (list.length === 0) return;
 
-  setEntry(signature, {
-    kind: "saving",
-    signature,
-    projectId,
-    paths: list,
-    percent: 0,
-    turnedOnHere: options.turnedOnHere,
-  });
+  setEntry(signature, { kind: "saving" });
 
   try {
     let state = await sdk.cloudroom.saveAttachments(projectId, list);
     if (generations.get(signature) !== gen) return;
 
     while (state.percent !== null) {
-      setEntry(signature, {
-        kind: "saving",
-        signature,
-        projectId,
-        paths: list,
-        percent: state.percent,
-        turnedOnHere: options.turnedOnHere,
-      });
       await new Promise((resolve) => setTimeout(resolve, POLL_MS));
       if (generations.get(signature) !== gen) return;
       state = await sdk.cloudroom.attachmentSaveState(state.id);
@@ -227,18 +197,11 @@ export async function runAttachmentCloudSave(
         projectId,
         paths: list,
         error: state.error,
-        turnedOnHere: options.turnedOnHere,
       });
       return;
     }
 
-    setEntry(signature, {
-      kind: "saved",
-      signature,
-      projectId,
-      paths: list,
-      turnedOnHere: options.turnedOnHere,
-    });
+    setEntry(signature, { kind: "saved" });
   } catch (error) {
     if (generations.get(signature) !== gen) return;
     setEntry(signature, {
@@ -250,7 +213,6 @@ export async function runAttachmentCloudSave(
         error,
         fallbackMessage: "The files did not upload. Try again.",
       }),
-      turnedOnHere: options.turnedOnHere,
     });
   }
 }
@@ -296,7 +258,7 @@ export function noteSentPromptAttachments(
   if (autoSaveOn) {
     const existing = entries.get(signature);
     if (existing?.kind === "saving" || existing?.kind === "saved") return;
-    void runAttachmentCloudSave(signature, projectId, paths, { turnedOnHere: false });
+    void runAttachmentCloudSave(signature, projectId, paths);
     return;
   }
 

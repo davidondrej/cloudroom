@@ -31,6 +31,7 @@ import { CloudRuntime } from "./runtime.js";
 import { sandboxThread, type SandboxTrigger, type SandboxWakeTrigger } from "./sandboxes.js";
 import { CloudStatusPreviews } from "./status-previews.js";
 import { binding, type Binding } from "./store.js";
+import { createDeepapiConsent } from "./deepapi-consent.js";
 import { CloudStream } from "./stream.js";
 import { CloudTransfers } from "./transfers.js";
 
@@ -74,6 +75,7 @@ class CloudroomService {
   private readonly lifecycle: CloudLifecycle;
   private readonly queueEngine: CloudQueue;
   private readonly messaging: CloudMessaging;
+  readonly deepapiConsent: ReturnType<typeof createDeepapiConsent>;
   private readonly stream: CloudStream;
   private readonly delivery: CloudDelivery;
 
@@ -148,7 +150,9 @@ class CloudroomService {
       deliverWhenAwake: (threadId) => this.delivery.deliverWhenAwake(threadId),
       asleep: (threadId) => this.stream.asleep(threadId),
     });
+    this.deepapiConsent = createDeepapiConsent(this.rt);
     this.stream = new CloudStream(this.rt, this.transfers, this.children, {
+      deepapiConsent: this.deepapiConsent,
       currentUserArchive: (saved, client, sessionId, signal) => this.lifecycle.currentUserArchive(saved, client, sessionId, signal),
     });
     this.delivery = new CloudDelivery(this.rt, this.auth, this.statusPreviews, this.transfers, this.children, this.lifecycle, this.queueEngine, this.messaging, this.stream);

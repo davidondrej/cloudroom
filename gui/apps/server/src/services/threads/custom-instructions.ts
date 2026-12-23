@@ -18,10 +18,12 @@ import { listPluginInstructionContributions } from "../plugins/plugin-agent-cont
 import { appendTargetedSystemPromptRules } from "./targeted-system-prompts.js";
 
 export const CUSTOM_INSTRUCTIONS_PLUGIN_ID = "custom-instructions";
+const ORGANIZATION_PLUGIN_ID = "organization";
+export const ORGANIZATION_PLUGIN_INSTRUCTIONS_HEADER = `The following instructions come from the Cloudroom plugin "${ORGANIZATION_PLUGIN_ID}":\n`;
 export const PLUGIN_INSTRUCTION_MAX_CHARS = 4096;
 /** The Organization plugin carries the team rules and one repo's rules, up to 4,000 characters each (ADR 0277). */
 const ORG_INSTRUCTION_MAX_CHARS = 8_600;
-export const pluginInstructionMaxChars = (pluginId: string) => (pluginId === "organization" ? ORG_INSTRUCTION_MAX_CHARS : PLUGIN_INSTRUCTION_MAX_CHARS);
+export const pluginInstructionMaxChars = (pluginId: string) => (pluginId === ORGANIZATION_PLUGIN_ID ? ORG_INSTRUCTION_MAX_CHARS : PLUGIN_INSTRUCTION_MAX_CHARS);
 
 type Context = import("@cloudroom/plugin-sdk").PluginInstructionContext;
 
@@ -76,10 +78,15 @@ export function pluginInstructionMetadata(
 
 /** Plugins whose instructions also reach Cloud threads, in their system prompt. Local threads get every plugin's
  *  (thread-runtime-config.ts); others, like Connect's remote-viewing hint, only fit Local threads. */
-const CLOUD_INSTRUCTION_PLUGINS = new Set(["organization", DIRECTOR_PLUGIN_ID]);
-export function cloudPluginInstructions(db: DbQueryConnection, context: Context): string | undefined {
-  const contributions = listPluginInstructionContributions()
-    .filter(({ pluginId }) => CLOUD_INSTRUCTION_PLUGINS.has(pluginId));
+export function cloudPluginInstructions(
+  db: DbQueryConnection,
+  context: Context,
+  { organization }: { organization: "include" | "exclude" | "only" },
+): string | undefined {
+  const contributions = listPluginInstructionContributions().filter(({ pluginId }) => {
+    if (pluginId === ORGANIZATION_PLUGIN_ID) return organization !== "exclude";
+    return organization !== "only" && pluginId === DIRECTOR_PLUGIN_ID;
+  });
   const metadataByPlugin = pluginInstructionMetadata(db, context.threadId, contributions.map(({ pluginId }) => pluginId));
   const sections = contributions.flatMap(({ pluginId, provider }) => {
     let text: string | null = null;

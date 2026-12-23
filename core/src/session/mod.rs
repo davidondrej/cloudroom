@@ -584,6 +584,32 @@ impl Session {
             .is_some_and(|p| p.input["hard_queue"] == true)
     }
 
+    fn bypasses_hard_queue(&self, request: &str) -> bool {
+        request.starts_with("notice_")
+            || self.receipts.get(request).is_some_and(|r| {
+                r.input["sent"].is_u64()
+                    || r.input["sender_thread_id"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                    || r.input["relay_from"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                    || r.input["sender"].as_str().is_some_and(|s| !s.is_empty())
+            })
+    }
+
+    fn next_queued(&self, cleared: Option<&str>) -> Option<String> {
+        let head = self.queue.first()?;
+        if !self.hard_queued(head) {
+            return Some(head.clone());
+        }
+        self.queue
+            .iter()
+            .find(|r| !self.hard_queued(r) && self.bypasses_hard_queue(r))
+            .or_else(|| (cleared == Some(head.as_str())).then_some(head))
+            .cloned()
+    }
+
     fn interrupt_pending(&self) -> bool {
         self.receipts.values().any(|receipt| {
             matches!(receipt.command.as_str(), "interrupt" | "stop")
@@ -1163,8 +1189,9 @@ impl Manager {
 
     /// The user archives or restores session `id` in an app (#237): a thread sharing another's sandbox, which has no
     /// website row, or a thread its agent archived while a child kept the sandbox, restored before the website heard.
-    pub fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
-        if !self.local.lock().unwrap().sessions.contains_key(id) {
+    pub fn set_archived(self: &Arc<Self>, id: &str, archived: bool) -> Result<()> {
+        let mut local = self.local.lock().unwrap();
+        if !local.sessions.contains_key(id) {
             return Err(Error::NotFound);
         }
         // A restore gets its own record kind: apps before #237 archive the thread on any `archive` record.
@@ -1173,7 +1200,11 @@ impl Manager {
         } else {
             ("unarchive", json!({"user":true}))
         };
-        Ok(self.note(id, kind, data)?)
+        local.append(id, kind, data, None)?;
+        if !archived {
+            self.advance(&mut local, id, false);
+        }
+        Ok(())
     }
 
     /// Names this Core's start for the website: every wake starts Core with a new token (#237, web `coreThread`).
@@ -3230,9 +3261,21 @@ impl Manager {
                         let _ = local.finish_receipt(id, target, "cancelled");
                     }
                     local.finish_receipt(id, &request, "completed")?;
-                    Next::None
+                    if local.sessions[id].state == SessionState::Idle {
+                        Next::Resume
+                    } else {
+                        Next::None
+                    }
                 }
-                "edit" | "reorder" | "attach" | "model" => {
+                "reorder" => {
+                    local.finish_receipt(id, &request, "completed")?;
+                    if local.sessions[id].state == SessionState::Idle {
+                        Next::Resume
+                    } else {
+                        Next::None
+                    }
+                }
+                "edit" | "attach" | "model" => {
                     local.finish_receipt(id, &request, "completed")?;
                     Next::None
                 }
@@ -4067,12 +4110,9 @@ impl Manager {
             }
             return;
         }
-        // Child reports and ordinary messages must be able to pass a held Hard Queue prompt, also one
-        // released just now: a report that landed while the release was checked goes first.
-        let next = (session.queue.iter())
-            .find(|r| !session.hard_queued(r))
-            .or_else(|| session.queue.iter().find(|r| cleared == Some(r.as_str())))
-            .cloned();
+        // Child reports and tells can pass a held Hard Queue prompt, also one released just now,
+        // so an arriving report still goes first; later user messages wait behind the Hard Queue head.
+        let next = session.next_queued(cleared);
         // A queued `plan_only` loop run is checked again right before it starts (ADR 0292).
         if let Some(next) = next.as_ref()
             && session
@@ -6329,6 +6369,432 @@ for line in sys.stdin:
                 "missing Reply {i} in hydrated history"
             );
         }
+
+        manager.shutdown().await;
+        drop(manager);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_queue_fifo_barrier_blocks_user_messages_and_allows_reports_and_tells() {
+        let mut session = Session::default();
+        let add = |s: &mut Session, id: &str, input: Value| {
+            let receipt = Receipt {
+                request_id: id.into(),
+                command: "prompt".into(),
+                input: input.clone(),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            prompt::apply(&mut s.prompts, &receipt);
+            s.receipts.insert(id.into(), receipt);
+            s.queue.push(id.into());
+        };
+        add(&mut session, "p1", json!({"text": "/gpt-review"}));
+        add(
+            &mut session,
+            "p2_hard",
+            json!({"text": "which do you agree with", "hard_queue": true}),
+        );
+        add(&mut session, "p3", json!({"text": "fix them"}));
+        add(&mut session, "p4", json!({"text": "open PR"}));
+        add(&mut session, "p5", json!({"text": "/self-archive"}));
+
+        // 1. Leading normal message dispatches first.
+        assert_eq!(session.next_queued(None).as_deref(), Some("p1"));
+        session.queue.retain(|id| id != "p1");
+
+        // 2. Once the Hard Queue prompt is at the head, normal messages behind it wait in FIFO order.
+        assert_eq!(session.next_queued(None), None);
+
+        // 3. A child report (`notice_*`) bypasses the held Hard Queue head, even alongside `cleared`.
+        add(
+            &mut session,
+            "notice_kid_r1",
+            json!({"text": "child finished"}),
+        );
+        assert_eq!(session.next_queued(None).as_deref(), Some("notice_kid_r1"));
+        assert_eq!(
+            session.next_queued(Some("p2_hard")).as_deref(),
+            Some("notice_kid_r1")
+        );
+        session.queue.retain(|id| id != "notice_kid_r1");
+
+        // 4. Desktop tell (`sent` u64 via x-cloudroom-sender) and relayed tells bypass, unless hard-queued.
+        add(
+            &mut session,
+            "tell_desktop",
+            json!({"text": "desktop tell", "sent": 1_700_000_000_000u64}),
+        );
+        assert_eq!(session.next_queued(None).as_deref(), Some("tell_desktop"));
+        session.queue.retain(|id| id != "tell_desktop");
+
+        add(
+            &mut session,
+            "tell_hard",
+            json!({"text": "hard tell", "sender_thread_id": "thr_kid", "hard_queue": true}),
+        );
+        assert_eq!(session.next_queued(None), None);
+        session.queue.retain(|id| id != "tell_hard");
+
+        for (id, field) in [
+            (
+                "tell_sender_thread",
+                json!({"text": "hi", "sender_thread_id": "thr_kid"}),
+            ),
+            (
+                "tell_relay_from",
+                json!({"text": "hi", "relay_from": "thr_kid"}),
+            ),
+            ("tell_sender", json!({"text": "hi", "sender": "thr_kid"})),
+        ] {
+            add(&mut session, id, field);
+            assert_eq!(session.next_queued(None).as_deref(), Some(id));
+            session.queue.retain(|q| q != id);
+        }
+
+        // 5. Once children settle (`cleared == Some("p2_hard")`), the Hard Queue head runs, then p3..p5.
+        assert_eq!(
+            session.next_queued(Some("p2_hard")).as_deref(),
+            Some("p2_hard")
+        );
+        session.queue.retain(|id| id != "p2_hard");
+        assert_eq!(session.next_queued(None).as_deref(), Some("p3"));
+        session.queue.retain(|id| id != "p3");
+        assert_eq!(session.next_queued(None).as_deref(), Some("p4"));
+        session.queue.retain(|id| id != "p4");
+        assert_eq!(session.next_queued(None).as_deref(), Some("p5"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hard_queue_cancel_reorder_clear_send_now_stop_pause_and_unarchive_kick() {
+        let dir = std::env::temp_dir().join(format!(
+            "cloudroom-hard-queue-e2e-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("state");
+        let repo_dir = dir.join("repo");
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let agy_home = home_dir.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(agy_home.join("conversations")).unwrap();
+
+        let log_file = dir.join("acp-log.jsonl");
+        let fake_acp = dir.join("fake-acp.py");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+log_path = Path({log_path:?})
+conv_dir = Path({conv_dir:?})
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        sid = "00000000-0000-4000-8000-000000000001"
+        (conv_dir / f"{{sid}}.db").write_bytes(b"sqlite")
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid, "configOptions": []}}}})
+    elif method == "session/prompt":
+        prompt = msg["params"]["prompt"]
+        text = "\n".join(p.get("text", "") for p in prompt if p.get("type") == "text")
+        with log_path.open("a") as f:
+            f.write(json.dumps({{"text": text}}) + "\n")
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": msg["params"]["sessionId"], "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "ok"}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            log_path = log_file.to_string_lossy(),
+            conv_dir = agy_home.join("conversations").to_string_lossy(),
+        );
+        std::fs::write(&fake_acp, script).unwrap();
+        std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut harnesses = std::collections::BTreeMap::new();
+        harnesses.insert(
+            runtime::Kind::Antigravity,
+            crate::config::HarnessConfig {
+                binary: fake_acp.clone(),
+                home: agy_home,
+                model: "default".into(),
+                provider: None,
+            },
+        );
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir,
+            repository: repo_dir,
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: home_dir,
+            default_harness: runtime::Kind::Antigravity,
+            harnesses,
+            storage: None,
+            rpc_timeout: Duration::from_secs(10),
+            diagnostic_upload: Duration::from_secs(60),
+            previous_exit_wait: Duration::ZERO,
+        };
+        let manager = Manager::open(config).unwrap();
+        let (sid_owned, _) = manager
+            .start(
+                "start_1".into(),
+                Some(runtime::Kind::Antigravity),
+                None,
+                None,
+                (None, None),
+                StartOptions::default(),
+            )
+            .await
+            .unwrap();
+        let sid = sid_owned.as_str();
+
+        async fn wait_for(
+            mgr: &Arc<Manager>,
+            sid: &str,
+            label: &str,
+            pred: impl Fn(&Local) -> bool,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if pred(&mgr.local.lock().unwrap()) {
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let local = mgr.local.lock().unwrap();
+                    let s = local.sessions.get(sid);
+                    panic!(
+                        "timed out waiting for {label}: state={:?} ready={:?} queue={:?} paused={:?} archived={:?} checking={:?} err={:?}",
+                        s.map(|s| &s.state),
+                        s.map(|s| s.ready),
+                        s.map(|s| &s.queue),
+                        s.map(|s| s.queue_paused),
+                        s.map(|s| s.archived),
+                        s.map(|s| s.checking_children),
+                        s.and_then(|s| s.startup_error.as_deref()),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let sent_texts = || -> Vec<String> {
+            std::fs::read_to_string(&log_file)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter_map(|v| {
+                    v["text"]
+                        .as_str()
+                        .map(|t| t.rsplit("\n\n").next().unwrap_or(t).to_owned())
+                })
+                .collect()
+        };
+
+        wait_for(&manager, sid, "initial_idle", |local| {
+            local
+                .sessions
+                .get(sid)
+                .is_some_and(|s| s.ready && s.state == SessionState::Idle)
+        })
+        .await;
+
+        // Keep a running shared child so Hard Queue prompts stay held until cleared/cancelled/reordered.
+        {
+            let mut local = manager.local.lock().unwrap();
+            let kid_start = json!({"request_id":"ks","command":"start","state":"completed","input":{"parent_session":sid}});
+            local.append("s_kid", "receipt", kid_start, None).unwrap();
+            local
+                .append("s_kid", "state", json!({"state":"running"}), None)
+                .unwrap();
+        }
+
+        // 1. Delete Hard Queue head -> immediately advances the normal message behind it.
+        manager
+            .command(
+                sid,
+                "h1".into(),
+                "prompt",
+                json!({"text":"hard 1","hard_queue":true}),
+            )
+            .unwrap();
+        manager
+            .command(sid, "n1".into(), "prompt", json!({"text":"normal 1"}))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(sent_texts().is_empty(), "normal 1 must wait behind hard 1");
+
+        manager
+            .command(
+                sid,
+                "c1".into(),
+                "cancel",
+                json!({"target_request_id":"h1"}),
+            )
+            .unwrap();
+        wait_for(&manager, sid, "after_cancel_h1", |local| {
+            local.sessions[sid].state == SessionState::Idle && local.sessions[sid].queue.is_empty()
+        })
+        .await;
+        assert_eq!(sent_texts(), vec!["normal 1"]);
+
+        // 2. Reorder normal above Hard Queue head -> immediately advances normal, leaving hard held.
+        manager
+            .command(
+                sid,
+                "h2".into(),
+                "prompt",
+                json!({"text":"hard 2","hard_queue":true}),
+            )
+            .unwrap();
+        manager
+            .command(sid, "n2".into(), "prompt", json!({"text":"normal 2"}))
+            .unwrap();
+        manager
+            .command(sid, "ro1".into(), "reorder", json!({"order":["n2","h2"]}))
+            .unwrap();
+        wait_for(&manager, sid, "after_reorder_n2", |local| {
+            local.sessions[sid].state == SessionState::Idle && local.sessions[sid].queue == ["h2"]
+        })
+        .await;
+        assert_eq!(sent_texts(), vec!["normal 1", "normal 2"]);
+
+        // 3. clear_session_queue cancels in reverse so trailing messages never dispatch when head cancels.
+        manager
+            .command(sid, "n3".into(), "prompt", json!({"text":"normal 3"}))
+            .unwrap();
+        manager
+            .command(sid, "n4".into(), "prompt", json!({"text":"normal 4"}))
+            .unwrap();
+        let cleared = relay::clear_session_queue(&manager, sid, "qclr").unwrap();
+        assert_eq!(cleared["deleted"], json!(["h2", "n3", "n4"]));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(sent_texts(), vec!["normal 1", "normal 2"]);
+
+        // 4. Send now (`resume` with `send_now`) bypasses Hard Queue and runs head + trailing.
+        manager
+            .command(
+                sid,
+                "h3".into(),
+                "prompt",
+                json!({"text":"hard 3","hard_queue":true}),
+            )
+            .unwrap();
+        manager
+            .command(sid, "n5".into(), "prompt", json!({"text":"normal 5"}))
+            .unwrap();
+        manager
+            .command(sid, "sn1".into(), "resume", json!({"send_now":"h3"}))
+            .unwrap();
+        wait_for(&manager, sid, "after_send_now_h3", |local| {
+            local.sessions[sid].state == SessionState::Idle && local.sessions[sid].queue.is_empty()
+        })
+        .await;
+        assert_eq!(
+            sent_texts(),
+            vec!["normal 1", "normal 2", "hard 3", "normal 5"]
+        );
+
+        // 5. Manual Stop pause (`queue_paused`) is preserved across cancel and set_archived(false).
+        manager
+            .command(sid, "st1".into(), "stop", json!({}))
+            .unwrap();
+        manager
+            .command(
+                sid,
+                "h4".into(),
+                "prompt",
+                json!({"text":"hard 4","hard_queue":true}),
+            )
+            .unwrap();
+        manager
+            .command(sid, "n6".into(), "prompt", json!({"text":"normal 6"}))
+            .unwrap();
+        manager
+            .command(
+                sid,
+                "c2".into(),
+                "cancel",
+                json!({"target_request_id":"h4"}),
+            )
+            .unwrap();
+        manager.set_archived(sid, true).unwrap();
+        manager.set_archived(sid, false).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            sent_texts(),
+            vec!["normal 1", "normal 2", "hard 3", "normal 5"]
+        );
+        assert!(manager.local.lock().unwrap().sessions[sid].queue_paused);
+        manager
+            .command(
+                sid,
+                "c3".into(),
+                "cancel",
+                json!({"target_request_id":"n6"}),
+            )
+            .unwrap();
+        manager
+            .command(sid, "res1".into(), "resume", json!({}))
+            .unwrap();
+
+        // 6. Unarchiving a thread with a held Hard Queue prompt kicks wait_for_children and releases once child finishes.
+        manager
+            .command(
+                sid,
+                "h5".into(),
+                "prompt",
+                json!({"text":"hard 5","hard_queue":true}),
+            )
+            .unwrap();
+        manager.set_archived(sid, true).unwrap();
+        // Child finishes while parent is archived.
+        {
+            let mut local = manager.local.lock().unwrap();
+            local
+                .append("s_kid", "state", json!({"state":"idle"}), None)
+                .unwrap();
+            local
+                .append(
+                    "s_kid",
+                    "archive",
+                    json!({"archived":true,"user":true}),
+                    None,
+                )
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            sent_texts(),
+            vec!["normal 1", "normal 2", "hard 3", "normal 5"],
+            "archived session stays idle until restored"
+        );
+        manager.set_archived(sid, false).unwrap();
+        wait_for(&manager, sid, "after_unarchive_h5", |local| {
+            local.sessions[sid].state == SessionState::Idle && local.sessions[sid].queue.is_empty()
+        })
+        .await;
+        assert_eq!(
+            sent_texts(),
+            vec!["normal 1", "normal 2", "hard 3", "normal 5", "hard 5"]
+        );
 
         manager.shutdown().await;
         drop(manager);

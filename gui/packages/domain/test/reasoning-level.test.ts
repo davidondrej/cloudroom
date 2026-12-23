@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { reconcileReasoningLevel } from "../src/reasoning-level.js";
+import { reconcileReasoningLevel } from "../src/reasoning.js";
 
 describe("reconcileReasoningLevel", () => {
   it("reconciles ultracode down to xhigh on a model without ultracode", () => {

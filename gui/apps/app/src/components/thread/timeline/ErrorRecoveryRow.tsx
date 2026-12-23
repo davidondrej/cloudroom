@@ -23,6 +23,8 @@ import {
   useCloudroomThread,
   useRetryCloudStart,
 } from "@/hooks/queries/cloudroom-queries";
+import { useAppCommandRunner } from "@/components/commands/AppCommandProvider";
+import { formatModelId } from "@/cloud/cloud-api";
 import { getSettingsRoutePath } from "@/lib/route-paths";
 import { sdk } from "@/lib/sdk";
 import {
@@ -63,6 +65,7 @@ export type ErrorRecoveryKind =
   | "opencode-error"
   | "provider-auth"
   | "pi-auth"
+  | "model-unavailable"
   | "host-disconnected";
 
 export interface ErrorRecoveryMatch {
@@ -95,6 +98,8 @@ const PROVIDER_AUTH_GENERIC_RE =
   /Authentication required: provider authentication required/iu;
 const PI_AUTH_RE =
   /No API key found for ([a-z0-9_-]+)|Pi did not start with model .*Check that the provider is authenticated|log into a provider via OAuth or API key/iu;
+const MODEL_UNAVAILABLE_RE =
+  /issue with the selected model|no longer offers the selected model|doesn't know the selected model|model "[^"]+" (?:rejected:|is not offered)|refused model |\bmodel_not_found\b/iu;
 const HOST_DISCONNECTED_RE =
   /Thread interrupted because the (?:host daemon disconnected|connection to the host was lost)/iu;
 
@@ -205,11 +210,12 @@ export function matchErrorRecovery(
       cloudroomPrimary: true,
     };
   }
-  if (HOST_DISCONNECTED_RE.test(text)) {
+  const unavailable = row.title === "Model unavailable" || MODEL_UNAVAILABLE_RE.test(text);
+  if (unavailable || HOST_DISCONNECTED_RE.test(text)) {
     return {
-      kind: "host-disconnected",
-      title: "Thread interrupted",
-      subtitle: "Host disconnected",
+      kind: unavailable ? "model-unavailable" : "host-disconnected",
+      title: unavailable ? "Model unavailable" : "Thread interrupted",
+      ...(unavailable ? { detailLabel: "Provider message" } : { subtitle: "Host disconnected" }),
       retryable: true,
       hideCloudroom: true,
       hideUncensored: true,
@@ -614,6 +620,8 @@ export function ErrorRecoveryRow({
   className?: string;
 }) {
   const sw = useFallbackSwitch(row.threadId, latest);
+  const commands = useAppCommandRunner();
+  const unavailable = match.kind === "model-unavailable";
   const navigate = useNavigate();
   const [showDetail, setShowDetail] = useState(false);
   const nativeApp = inNativeApp();
@@ -632,7 +640,11 @@ export function ErrorRecoveryRow({
             mode: "auto",
             input: [{ type: "text", text: "Continue where you left off.", mentions: [] }],
           })
-        : sdk.threads.retry({ threadId: row.threadId, reason: "Retried failed turn" }),
+        : sdk.threads.retry({
+            threadId: row.threadId,
+            reason: "Retried failed turn",
+            ...(unavailable && sw.model ? { confirmedModel: sw.model } : {}),
+          }),
     meta: { showErrorToast: false },
   });
   const useCloudRetry = sw.isCloud && Boolean(cloudState?.failedStart);
@@ -655,11 +667,13 @@ export function ErrorRecoveryRow({
   const agent = providerId ? sw.agentOf(providerId) : null;
   const detail = row.kind === "system" ? (row.detail ?? row.title) : null;
   const title =
-    match.kind === "uncensored-paywall" && nativeApp
-      ? "Uncensored requires an eligible plan or credits"
-      : match.kind === "provider-auth"
-        ? `${agent?.name ?? "Agent"} needs a working API key`
-        : match.title;
+    unavailable && latest && sw.model
+      ? `${formatModelId(sw.model)} is unavailable`
+      : match.kind === "uncensored-paywall" && nativeApp
+        ? "Uncensored requires an eligible plan or credits"
+        : match.kind === "provider-auth"
+          ? `${agent?.name ?? "Agent"} needs a working API key`
+          : match.title;
   const detailLabel =
     match.kind === "provider-auth" && agent
       ? `${agent.name}'s message`
@@ -736,6 +750,21 @@ export function ErrorRecoveryRow({
         ) : null}
       </p>
       <div className="flex flex-wrap items-center gap-2 pl-7">
+        {unavailable && (
+          <>
+            <Button type="button" size="sm" disabled={retrying}
+              onClick={(event) => {
+                const pane = event.currentTarget.closest("[data-thread-view], [data-thread-window]");
+                commands.dispatch("modelPicker.toggle", pane?.querySelector("[data-follow-up-composer-anchor]") ?? null);
+              }}>
+              Choose another model
+            </Button>
+            <Button type="button" size="sm" variant="outline" disabled={retrying}
+              onClick={() => void navigate(getSettingsRoutePath("providers"))}>
+              Switch account
+            </Button>
+          </>
+        )}
         {showBillingCta ? (
           <Button
             type="button"

@@ -57,9 +57,7 @@ import {
   SandboxDirectory,
   SandboxWakeBackoff,
   sandboxThread,
-  type AutomationRun,
-  type SandboxProject,
-  type SandboxWakeTrigger,
+  type AutomationRun, type SandboxProject, type SandboxWakeTrigger,
 } from "./sandboxes.js";
 import { CloudSecrets } from "./secrets.js";
 import { binding, command, coreInUse, hasPendingForkFrom, saveBinding, saveSlowStartTold, type Binding } from "./store.js";
@@ -185,7 +183,7 @@ export class CloudRuntime implements SyncHost {
   constructor(readonly host: CloudHostBridge) {
     // One computer answers a form left open until it times out: the turn's owner, or home (#237).
     this.secrets = new CloudSecrets(host.deps, (threadId) => this.ownsTurn(threadId, binding(host.db, threadId)?.turnId ?? ""));
-    this.threadStates = new CloudThreadStates(join(host.config.dataDir, "cloudroom-thread-state.json"));
+    this.threadStates = new CloudThreadStates(join(host.config.dataDir, "cloudroom-thread-state.json"), host.logger);
     this.sync = new CloudSync(host.deps, this);
     this.sandboxes = new SandboxDirectory(
       async () => sandboxAccountOf(await this.savedConnection()),
@@ -199,6 +197,7 @@ export class CloudRuntime implements SyncHost {
         const raw = (hostId && getHost(host.db, hostId)?.name) || hostname().replace(/\.local$/i, "") || "This computer";
         return { id: await this.me(), name: raw.trim().slice(0, 120) || "This computer" };
       },
+      host.logger,
     );
     // A website that lists threads brings runs through the one adoption path (cloud-sync.ts); an older one, as before.
     // The minute's awake answer repeats the last week's runs, so only a run new here, once per app run, asks for a list.
@@ -236,10 +235,9 @@ export class CloudRuntime implements SyncHost {
     this.gpuApprovals = new GpuApprovals(host.deps, (body) => this.sandboxes.gpu(body), (body) => this.sandboxes.sandboxResize(body));
     this.computerPicks = new ComputerPicks(host.deps, (threadId) => host.getThread(threadId)?.providerId, this.sandboxes);
     this.codexAccounts = new CodexAccounts(
-      (body, account) => this.sandboxes.codexAccounts(body, account),
-      () => this.sandboxes.account(),
+      (body, account) => this.sandboxes.codexAccounts(body, account), () => this.sandboxes.account(),
       join(host.config.dataDir, "cloudroom-codex-accounts.json"),
-      () => this.hooks.restartAwake?.("codex"),
+      () => this.hooks.restartAwake?.("codex"), (work) => this.sandboxes.withLogins(work),
     );
     // Renames, generated titles, agent renames, and new parents (a promoted subagent loses its parent's access) all
     // reach the website. Read after the change's transaction ends. A change that came from Core or the website goes nowhere.

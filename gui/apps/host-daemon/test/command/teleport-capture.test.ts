@@ -1,5 +1,6 @@
-import { appendFile, chmod, link, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { appendFile, chmod, link, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
+import { constants } from "node:fs";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
@@ -32,11 +33,12 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-const capture = (transferId: string, keepImages?: boolean) => captureTeleport({
+const capture = (transferId: string, keepImages?: boolean, attachments?: string[]) => captureTeleport({
   type: "thread.teleport", threadId: "thr_source", transferId, action: "capture",
   workspaceContext: { workspacePath: state.workspace },
   sessions: [{ threadId: "thr_source", nativeId, harness: "claude-code" }],
   ...(keepImages === undefined ? {} : { keepImages }),
+  ...(attachments === undefined ? {} : { attachments }),
 } as never, { dataDir: join(root, "data"), threadStorageRootPath: join(root, "storage"), runtimeManager: { getShellEnv: () => process.env } } as never) as Promise<{ files: { kind: string; path: string }[] }>;
 
 it("keeps a fork's embedded images in its transcript instead of splitting them out", async () => {
@@ -154,7 +156,7 @@ it("sizes saved conversations before anything stops, Antigravity included (#2280
 // The local sandbox hides Cloudroom's own data (logins, tokens) from the agent, but the agent can still point
 // a link at it, mention the path, and move itself to Cloud with `room-cli thread teleport --self`.
 const options = () => ({ dataDir: join(root, "data"), threadStorageRootPath: join(root, "storage"), runtimeManager: { getShellEnv: () => process.env } }) as never;
-const read = (transferId: string, index: number) => captureTeleport({
+const read = (transferId: string, index: number, teleport = captureTeleport) => teleport({
   type: "thread.teleport", threadId: "thr_source", transferId, action: "read", index, offset: 0,
   workspaceContext: { workspacePath: state.workspace },
 } as never, options()) as Promise<{ data: string }>;
@@ -214,6 +216,47 @@ it.skipIf(process.platform === "win32")("fails fast, without hanging, on a menti
   await expect(read("fifo", index)).rejects.toThrow("Unsupported transfer file: plan.md");
 });
 
+// Linux runs this suite, so `open` follows macOS's rules here: O_NOFOLLOW and O_NOFOLLOW_ANY together always fail
+// (vn_open_auth in Apple's vfs_vnops.c), and O_NOFOLLOW_ANY alone refuses a link anywhere in the path.
+it.skipIf(process.platform === "win32")("reads mentioned files and attachments under macOS's open rules, and still follows no link (#5171)", async () => {
+  await mkdir(join(state.workspace, "notes"));
+  await writeFile(join(state.workspace, "notes", "plan.md"), "plan");
+  await writeFile(join(root, "photo.png"), "photo");
+  await mention("Saved notes/plan.md");
+  const captured = await capture("mac", undefined, [join(root, "photo.png")]);
+  const index = (kind: string) => captured.files.findIndex((file) => file.kind === kind && !file.path.includes("-image-"));
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  vi.resetModules();
+  vi.doMock("node:fs/promises", async (importOriginal) => {
+    const fs = await importOriginal<typeof import("node:fs/promises")>();
+    const NO_FOLLOW_ANY = 0x20000000;
+    const open = async (path: string, flags?: string | number, mode?: number) => {
+      if (typeof flags !== "number" || !(flags & NO_FOLLOW_ANY)) return fs.open(path, flags, mode);
+      if (flags & constants.O_NOFOLLOW) throw Object.assign(new Error(`EINVAL: invalid argument, open '${path}'`), { code: "EINVAL" });
+      if ((await fs.realpath(path)) !== path) throw Object.assign(new Error("ELOOP"), { code: "ELOOP" });
+      return fs.open(path, flags & ~NO_FOLLOW_ANY, mode);
+    };
+    return { ...fs, open };
+  });
+  Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+  try {
+    const mac = await import("../../src/command-handlers/teleport.js");
+    const macRead = async (at: number) => Buffer.from((await read("mac", at, mac.captureTeleport)).data, "base64").toString();
+    expect(await macRead(index("attachment"))).toBe("photo");
+    // A folder swapped for a link after capture is still refused, even one that leads to the same file.
+    await rename(join(state.workspace, "notes"), join(root, "old-notes"));
+    await symlink(join(root, "old-notes"), join(state.workspace, "notes"));
+    await expect(macRead(index("project"))).rejects.toThrow("Unsupported transfer file: notes/plan.md");
+    await rm(join(state.workspace, "notes"));
+    await rename(join(root, "old-notes"), join(state.workspace, "notes"));
+    expect(await macRead(index("project"))).toBe("plan");
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    vi.doUnmock("node:fs/promises");
+    vi.resetModules();
+  }
+});
+
 it("stages nothing in thread storage, which a sandboxed agent can write", async () => {
   await writeFile(join(state.workspace, "plan.md"), "plan");
   await mention("Saved plan.md");
@@ -221,4 +264,43 @@ it("stages nothing in thread storage, which a sandboxed agent can write", async 
   await read("staged", captured.files.findIndex((file) => file.path === "plan.md"));
   expect(await readdir(join(root, "storage", "thr_source")).catch(() => [])).not.toContain("teleport");
   expect(await readdir(join(root, "data", ".cloudroom-tmp", "teleport", "thr_source"))).toEqual(["staged"]);
+});
+
+it.skipIf(process.platform === "win32")("never runs a submodule's own clean filter when capturing git state", async () => {
+  const git = (cwd: string, args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const subSource = join(root, "sub-source");
+  await mkdir(subSource);
+  git(subSource, ["init", "-q", "-b", "main"]);
+  git(subSource, ["config", "user.email", "t@example.com"]);
+  git(subSource, ["config", "user.name", "Test"]);
+  await writeFile(join(subSource, "f.txt"), "one\n");
+  git(subSource, ["add", "f.txt"]);
+  git(subSource, ["commit", "-qm", "init"]);
+
+  git(state.workspace, ["init", "-q", "-b", "main"]);
+  git(state.workspace, ["config", "user.email", "t@example.com"]);
+  git(state.workspace, ["config", "user.name", "Test"]);
+  await writeFile(join(state.workspace, "a.txt"), "one\n");
+  git(state.workspace, ["add", "a.txt"]);
+  git(state.workspace, ["commit", "-qm", "init"]);
+  git(state.workspace, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", subSource, "sub"]);
+  git(state.workspace, ["commit", "-qm", "add sub"]);
+
+  const subDir = join(state.workspace, "sub");
+  const ran = join(root, "ran-teleport-sub");
+  git(subDir, ["config", "filter.pwn.clean", `touch "${ran}"; cat`]);
+  git(subDir, ["config", "filter.pwn.required", "true"]);
+  await writeFile(join(subDir, ".gitattributes"), "*.txt filter=pwn\n");
+  git(state.workspace, ["config", "submodule.sub.ignore", "none"]);
+  await writeFile(join(subDir, "f.txt"), "six\n");
+  const future = new Date(Date.now() + 5_000);
+  await utimes(join(subDir, "f.txt"), future, future);
+
+  // Baseline: plain git status runs the submodule's filter.
+  git(state.workspace, ["status", "--porcelain"]);
+  expect(await readFile(ran, "utf8")).toBe("");
+  await rm(ran);
+
+  await capture("submod_safe");
+  await expect(readFile(ran, "utf8")).rejects.toThrow();
 });

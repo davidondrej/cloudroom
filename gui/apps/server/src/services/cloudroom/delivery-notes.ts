@@ -1,9 +1,41 @@
+import { LIMITED_NOTE, PERSONAL_PROJECT_ID, type Thread } from "@cloudroom/domain";
+import { localProjectNote } from "./project-copy.js";
 import { resolveClaudeAutoCompactWindowForCloud } from "./host-bridge.js";
 import { cloudPromptLimit, feature, type Capabilities } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
 
-// Agent-only notes appended after a Cloud prompt: Cloud Credits use and the Burn Guard. Split out of delivery.ts.
+/** Wake confirms the destination sandbox. Only a confirmed Default environment can receive team rules (#5280). */
+export async function sessionSystemPrompt(
+  rt: CloudRuntime,
+  thread: Thread,
+  sandbox: string | null,
+  snapshot: string | undefined,
+  initial: Record<string, unknown> | null,
+  recovering: boolean,
+): Promise<string | undefined> {
+  const rebuild = async () => {
+    const project = rt.host.getProject(thread.projectId);
+    const limited = typeof initial?.secrets === "string" && initial.secrets !== "all";
+    const note = [
+      project && project.id !== PERSONAL_PROJECT_ID ? await localProjectNote(rt.host.deps, project.id) : undefined,
+      limited && LIMITED_NOTE,
+    ].filter(Boolean).join("\n\n") || undefined;
+    return rt.host.snapshotSystemPrompt(rt.host.db, thread, rt.sandboxes.vpsConnected, note, !sandbox).system_prompt;
+  };
+  const base = recovering && !snapshot ? await rebuild() : snapshot;
+  if (!sandbox) return base;
+
+  // Older snapshots can already contain team rules, even if the plugin has since been disabled.
+  const legacy = initial?.org_prompt_deferred !== true && rt.host.hasOrganizationInstructions(snapshot);
+  const rules = legacy ? undefined : rt.host.organizationInstructions(thread.id, thread.projectId);
+  if (!legacy && !rules) return base;
+
+  // sandboxReach reuses the wake response and only asks the website on a cache miss.
+  const reach = await rt.sandboxes.sandboxReach(sandbox).catch(() => undefined);
+  if (reach?.environment !== null) return legacy ? rebuild() : base;
+  return rules ? [base, rules].filter(Boolean).join("\n\n") : base;
+}
 
 /** A note for a sandbox agent's next prompt once the account has used 80 %, then 95 %, of its Cloud Credits, plan
  *  and packs together (#610). Reads only the usage the app already caches, never asking the website. It sits in the

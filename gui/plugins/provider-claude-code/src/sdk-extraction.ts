@@ -1,13 +1,19 @@
+import type { SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
-  type ThreadEventContextWindowUsage,
-  type ThreadEventTokenUsageBreakdown,
-  toPositiveNumber,
   extractResultText,
   normalizeProviderCommandOutput,
   textBlockSchema,
   toNonNegativeNumber,
+  type ThreadEventContextWindowUsage,
+  type ThreadEventTokenUsageBreakdown,
 } from "@cloudroom/plugin-sdk/provider-bridge";
-import type { SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
+import {
+  inferClaudeContextWindowFromUsage,
+  modelMatchesSelection,
+  pickModelContextWindow,
+  resolveClaudeModelContextWindowHint,
+  resolveLargeClaudeContextWindow,
+} from "./context-window-math.js";
 import {
   claudeAssistantUsageMessageSchema,
   claudeModelUsageSchema,
@@ -26,140 +32,85 @@ import {
   type ClaudeUserMessage,
 } from "./schemas.js";
 
-interface ClaudeContextWindowUsageArgs {
-  fallbackModelContextWindow: number | null;
-  latestRequestContextTokens: number | undefined;
-  message: ClaudeResultMessage | SDKResultMessage;
-  selectedModel?: string | null | undefined;
-}
+export {
+  inferClaudeContextWindowFromUsage,
+  modelMatchesSelection,
+  resolveClaudeModelContextWindowHint,
+  resolveLargeClaudeContextWindow,
+};
 
-interface ClaudeToolUseBlockData {
-  id: string;
-  input: unknown;
-  name: string;
-}
-
-interface ClaudeReasoningBlockData {
-  contentIndex: number;
-  text: string;
-}
-
-interface ClaudeStreamDelta {
-  contentIndex: number;
-  delta: string;
-}
-
-interface ClaudeToolResultBlockData {
-  content: unknown;
-  isError: boolean;
-  toolName?: string;
-  toolUseId: string;
-  toolUseResult: ClaudeToolUseResult | null;
-}
-
-interface ParseClaudeMessageContentArgs {
-  message: unknown;
-}
-
-interface ClaudeProcessOutputStreams {
-  stderr: string;
-  stdout: string;
-}
-
-interface ClaudeCommandExecutionOutputArgs {
-  content: unknown;
-  toolUseResult: ClaudeToolUseResult | null;
-}
-
-const CLAUDE_EMPTY_BASH_OUTPUT_PLACEHOLDERS = [
-  "(Bash completed with no output)",
-] as const;
-const DEFAULT_CLAUDE_CONTEXT_WINDOW = 200_000;
-const LARGE_CLAUDE_CONTEXT_WINDOW = 1_000_000;
-const LARGE_CLAUDE_CONTEXT_MODELS = new Set([
-  "best",
-  "claude-fable-5",
-  "claude-fable-5-1",
-  "claude-fable-5-2",
-  "claude-haiku-5-5",
-  "claude-mythos-5",
-  "claude-mythos-5-1",
-  "claude-mythos-5-2",
-  "claude-opus-4-7",
-  "claude-opus-4-8",
-  "claude-opus-5",
-  "claude-opus-5-5",
-  "claude-sonnet-5-5",
-  "fable",
-]);
+const BASH_EMPTY_MARKERS = ["(Bash completed with no output)"] as const;
 
 export function getNestedParentToolUseId(message: unknown): string | undefined {
-  if (typeof message !== "object" || message === null) {
-    return undefined;
-  }
-  if (!("parent_tool_use_id" in message)) {
-    return undefined;
-  }
-  return typeof message.parent_tool_use_id === "string"
-    ? message.parent_tool_use_id
-    : undefined;
+  if (typeof message !== "object" || message === null) return undefined;
+  const candidate = (message as { parent_tool_use_id?: unknown })
+    .parent_tool_use_id;
+  return typeof candidate === "string" ? candidate : undefined;
 }
 
-function parseMessageContent(
-  message: ParseClaudeMessageContentArgs,
-): ClaudeMessageContentBlock[] {
-  const parsed = messageContentSchema.safeParse(message.message);
+function contentBlocksOf(container: {
+  message: unknown;
+}): ClaudeMessageContentBlock[] {
+  const parsed = messageContentSchema.safeParse(container.message);
   return parsed.success ? (parsed.data.content ?? []) : [];
 }
 
 export function extractAssistantText(
   message: ClaudeAssistantMessage,
 ): string | undefined {
-  const chunks: string[] = [];
-  for (const block of parseMessageContent(message)) {
-    const text = textBlockSchema.safeParse(block);
-    if (text.success) chunks.push(text.data.text);
+  const parts: string[] = [];
+  for (const block of contentBlocksOf(message)) {
+    const parsed = textBlockSchema.safeParse(block);
+    if (parsed.success) parts.push(parsed.data.text);
   }
-  const joined = chunks.join("\n").trim();
-  return joined.length > 0 ? joined : undefined;
+  const combined = parts.join("\n").trim();
+  return combined.length > 0 ? combined : undefined;
 }
 
 export function extractToolUses(
   message: ClaudeAssistantMessage,
-): ClaudeToolUseBlockData[] {
-  const uses: ClaudeToolUseBlockData[] = [];
-  for (const block of parseMessageContent(message)) {
-    const tool = toolUseBlockSchema.safeParse(block);
-    if (tool.success)
-      uses.push({
-        id: tool.data.id,
-        name: tool.data.name,
-        input: tool.data.input,
+): Array<{ id: string; input: unknown; name: string }> {
+  const calls: Array<{ id: string; input: unknown; name: string }> = [];
+  for (const block of contentBlocksOf(message)) {
+    const parsed = toolUseBlockSchema.safeParse(block);
+    if (parsed.success) {
+      calls.push({
+        id: parsed.data.id,
+        input: parsed.data.input,
+        name: parsed.data.name,
       });
+    }
   }
-  return uses;
+  return calls;
+}
+
+export function extractThinkingBlocks(
+  message: ClaudeAssistantMessage,
+): Array<{ contentIndex: number; text: string }> {
+  const blocks: Array<{ contentIndex: number; text: string }> = [];
+  const items = contentBlocksOf(message);
+  for (let contentIndex = 0; contentIndex < items.length; contentIndex += 1) {
+    const parsed = thinkingBlockSchema.safeParse(items[contentIndex]);
+    if (parsed.success && parsed.data.thinking.length > 0) {
+      blocks.push({ contentIndex, text: parsed.data.thinking });
+    }
+  }
+  return blocks;
 }
 
 export function extractStreamTextDelta(
   message: ClaudeStreamEventMessage,
-): ClaudeStreamDelta | undefined {
+): { contentIndex: number; delta: string } | undefined {
   const parsed = streamEventSchema.safeParse(message.event);
   if (!parsed.success) return undefined;
-
-  if (parsed.data.type === "content_block_delta") {
-    if (parsed.data.delta.type !== "text_delta") {
-      return undefined;
-    }
-    return parsed.data.delta.text.length > 0
-      ? { contentIndex: parsed.data.index, delta: parsed.data.delta.text }
-      : undefined;
-  }
-  if (parsed.data.content_block.type !== "text") {
-    return undefined;
-  }
-  return parsed.data.content_block.text.length > 0
-    ? { contentIndex: parsed.data.index, delta: parsed.data.content_block.text }
-    : undefined;
+  const ev = parsed.data;
+  const text =
+    ev.type === "content_block_delta" && ev.delta.type === "text_delta"
+      ? ev.delta.text
+      : ev.type === "content_block_start" && ev.content_block.type === "text"
+        ? ev.content_block.text
+        : "";
+  return text.length > 0 ? { contentIndex: ev.index, delta: text } : undefined;
 }
 
 export function extractStreamThinkingStart(
@@ -167,339 +118,173 @@ export function extractStreamThinkingStart(
 ): { contentIndex: number } | undefined {
   const parsed = streamEventSchema.safeParse(message.event);
   if (
-    !parsed.success ||
-    parsed.data.type !== "content_block_start" ||
-    parsed.data.content_block.type !== "thinking"
+    parsed.success &&
+    parsed.data.type === "content_block_start" &&
+    parsed.data.content_block.type === "thinking"
   ) {
-    return undefined;
+    return { contentIndex: parsed.data.index };
   }
-  return { contentIndex: parsed.data.index };
+  return undefined;
 }
 
 export function extractStreamThinkingDelta(
   message: ClaudeStreamEventMessage,
-): ClaudeStreamDelta | undefined {
+): { contentIndex: number; delta: string } | undefined {
   const parsed = streamEventSchema.safeParse(message.event);
   if (!parsed.success) return undefined;
-
-  if (parsed.data.type === "content_block_delta") {
-    if (parsed.data.delta.type !== "thinking_delta") {
-      return undefined;
-    }
-    return parsed.data.delta.thinking.length > 0
-      ? { contentIndex: parsed.data.index, delta: parsed.data.delta.thinking }
-      : undefined;
-  }
-  if (parsed.data.content_block.type !== "thinking") {
-    return undefined;
-  }
-  return parsed.data.content_block.thinking.length > 0
-    ? {
-        contentIndex: parsed.data.index,
-        delta: parsed.data.content_block.thinking,
-      }
+  const ev = parsed.data;
+  const chunk =
+    ev.type === "content_block_delta" && ev.delta.type === "thinking_delta"
+      ? ev.delta.thinking
+      : ev.type === "content_block_start" &&
+          ev.content_block.type === "thinking"
+        ? ev.content_block.thinking
+        : "";
+  return chunk.length > 0
+    ? { contentIndex: ev.index, delta: chunk }
     : undefined;
 }
 
-export function extractThinkingBlocks(
-  message: ClaudeAssistantMessage,
-): ClaudeReasoningBlockData[] {
-  const thinkingBlocks: ClaudeReasoningBlockData[] = [];
-  const content = parseMessageContent(message);
-  for (const [contentIndex, block] of content.entries()) {
-    const thinkingBlock = thinkingBlockSchema.safeParse(block);
-    if (!thinkingBlock.success || thinkingBlock.data.thinking.length === 0) {
-      continue;
-    }
-    thinkingBlocks.push({
-      contentIndex,
-      text: thinkingBlock.data.thinking,
+export function extractToolResults(message: ClaudeUserMessage): Array<{
+  content: unknown;
+  isError: boolean;
+  toolName?: string;
+  toolUseId: string;
+  toolUseResult: ClaudeToolUseResult | null;
+}> {
+  const out: Array<{
+    content: unknown;
+    isError: boolean;
+    toolName?: string;
+    toolUseId: string;
+    toolUseResult: ClaudeToolUseResult | null;
+  }> = [];
+  for (const block of contentBlocksOf(message)) {
+    const parsed = toolResultBlockSchema.safeParse(block);
+    if (!parsed.success) continue;
+    out.push({
+      content: parsed.data.content,
+      isError: parsed.data.is_error ?? false,
+      toolName: parsed.data.tool_name,
+      toolUseId: parsed.data.tool_use_id,
+      toolUseResult: parsed.data.tool_use_result ?? null,
     });
   }
-  return thinkingBlocks;
+  return out;
 }
 
-export function extractToolResults(
-  message: ClaudeUserMessage,
-): ClaudeToolResultBlockData[] {
-  const results: ClaudeToolResultBlockData[] = [];
-  for (const block of parseMessageContent(message)) {
-    const result = toolResultBlockSchema.safeParse(block);
-    if (result.success) {
-      results.push({
-        toolUseId: result.data.tool_use_id,
-        toolName: result.data.tool_name,
-        content: result.data.content,
-        isError: result.data.is_error ?? false,
-        toolUseResult: result.data.tool_use_result ?? null,
-      });
-    }
-  }
-  return results;
+function joinStdoutStderr(stdout: string, stderr: string): string | undefined {
+  if (!stdout) return stderr || undefined;
+  if (!stderr) return stdout;
+  return stdout.endsWith("\n") ? `${stdout}${stderr}` : `${stdout}\n${stderr}`;
 }
 
-function combineClaudeProcessOutput(
-  streams: ClaudeProcessOutputStreams,
-): string | undefined {
-  if (streams.stdout.length === 0) {
-    return streams.stderr.length > 0 ? streams.stderr : undefined;
-  }
-  if (streams.stderr.length === 0) {
-    return streams.stdout;
-  }
-  return streams.stdout.endsWith("\n")
-    ? `${streams.stdout}${streams.stderr}`
-    : `${streams.stdout}\n${streams.stderr}`;
-}
-
-export function extractClaudeCommandExecutionOutput(
-  args: ClaudeCommandExecutionOutputArgs,
-): string | undefined {
-  const normalizedContentOutput = normalizeProviderCommandOutput({
+export function extractClaudeCommandExecutionOutput(args: {
+  content: unknown;
+  toolUseResult: ClaudeToolUseResult | null;
+}): string | undefined {
+  const fallback = normalizeProviderCommandOutput({
+    emptyPlaceholders: BASH_EMPTY_MARKERS,
     text: extractResultText(args.content),
-    emptyPlaceholders: CLAUDE_EMPTY_BASH_OUTPUT_PLACEHOLDERS,
   });
-  if (args.toolUseResult !== null) {
-    if (typeof args.toolUseResult === "string") {
-      return (
-        normalizeProviderCommandOutput({
-          text: args.toolUseResult,
-          emptyPlaceholders: CLAUDE_EMPTY_BASH_OUTPUT_PLACEHOLDERS,
-        }) ?? normalizedContentOutput
-      );
-    }
+  const structured = args.toolUseResult;
+  if (structured === null) return fallback;
+  if (typeof structured === "string") {
     return (
-      combineClaudeProcessOutput({
-        stdout: args.toolUseResult.stdout ?? "",
-        stderr: args.toolUseResult.stderr ?? "",
-      }) ?? normalizedContentOutput
+      normalizeProviderCommandOutput({
+        emptyPlaceholders: BASH_EMPTY_MARKERS,
+        text: structured,
+      }) ?? fallback
     );
   }
-  return normalizedContentOutput;
-}
-
-interface ClaudeResultTokenUsage {
-  last: ThreadEventTokenUsageBreakdown;
-  modelContextWindow: number | null;
-}
-
-export function extractClaudeResultTokenUsage(
-  message: ClaudeResultMessage | SDKResultMessage,
-): ClaudeResultTokenUsage | undefined {
-  const parsed = sdkUsageSchema.safeParse(message.usage);
-  const last = parsed.success ? toTokenUsageBreakdown(parsed.data) : undefined;
-  const parsedModelUsage = claudeModelUsageSchema.safeParse(message.modelUsage);
-  const modelContextWindow = parsedModelUsage.success
-    ? extractModelContextWindow(parsedModelUsage.data)
-    : null;
-
-  if (!last && modelContextWindow === null) {
-    return undefined;
-  }
-
-  return {
-    last: last ?? {
-      totalTokens: 0,
-      inputTokens: 0,
-      cachedInputTokens: 0,
-      outputTokens: 0,
-      reasoningOutputTokens: 0,
-    },
-    modelContextWindow,
-  };
-}
-
-export function inferClaudeContextWindowFromUsage(
-  modelContextWindow: number | null,
-  usedTokens: number | null,
-): number | null {
-  if (usedTokens === null) {
-    return modelContextWindow;
-  }
-  if (
-    modelContextWindow === null
-      ? usedTokens > DEFAULT_CLAUDE_CONTEXT_WINDOW
-      : usedTokens > modelContextWindow &&
-        modelContextWindow < LARGE_CLAUDE_CONTEXT_WINDOW
-  ) {
-    return LARGE_CLAUDE_CONTEXT_WINDOW;
-  }
-  return modelContextWindow;
-}
-
-export function extractClaudeContextWindowUsage(
-  args: ClaudeContextWindowUsageArgs,
-): ThreadEventContextWindowUsage | undefined {
-  const parsedModelUsage = claudeModelUsageSchema.safeParse(
-    args.message.modelUsage,
+  return (
+    joinStdoutStderr(structured.stdout ?? "", structured.stderr ?? "") ??
+    fallback
   );
-  const extractedModelContextWindow = parsedModelUsage.success
-    ? extractModelContextWindow(parsedModelUsage.data, args.selectedModel)
-    : null;
-  const usedTokens = args.latestRequestContextTokens ?? null;
-  const resolvedWindow =
-    extractedModelContextWindow !== null &&
-    args.fallbackModelContextWindow !== null
-      ? Math.max(extractedModelContextWindow, args.fallbackModelContextWindow)
-      : (extractedModelContextWindow ?? args.fallbackModelContextWindow);
-  const modelContextWindow = inferClaudeContextWindowFromUsage(
-    resolvedWindow,
-    usedTokens,
-  );
-
-  if (usedTokens === null && modelContextWindow === null) {
-    return undefined;
-  }
-
-  return {
-    usedTokens,
-    modelContextWindow,
-    estimated: true,
-  };
 }
 
-export function extractClaudeRequestContextTokens(
-  message: ClaudeAssistantMessage,
-): number | null {
-  const parsedMessage = claudeAssistantUsageMessageSchema.safeParse(
-    message.message,
-  );
-  if (!parsedMessage.success || !parsedMessage.data.usage) {
-    return null;
-  }
-
-  return toClaudeCurrentContextTokens(parsedMessage.data.usage);
-}
-
-function toTokenUsageBreakdown(
+function buildUsageBreakdown(
   usage: ClaudeSdkUsage,
 ): ThreadEventTokenUsageBreakdown {
   const inputTokens = toNonNegativeNumber(usage.input_tokens);
   const outputTokens = toNonNegativeNumber(usage.output_tokens);
-  const cacheReadTokens = toNonNegativeNumber(usage.cache_read_input_tokens);
-  const cacheCreationTokens = toNonNegativeNumber(
-    usage.cache_creation_input_tokens,
-  );
-  const cachedInputTokens = cacheReadTokens + cacheCreationTokens;
+  const cacheRead = toNonNegativeNumber(usage.cache_read_input_tokens);
+  const cacheWrite = toNonNegativeNumber(usage.cache_creation_input_tokens);
+  const cachedInputTokens = cacheRead + cacheWrite;
 
   return {
     totalTokens: inputTokens + outputTokens + cachedInputTokens,
     inputTokens,
     cachedInputTokens,
-    ...(usage.cache_read_input_tokens === undefined
-      ? {}
-      : { cacheReadInputTokens: usage.cache_read_input_tokens }),
-    ...(usage.cache_creation_input_tokens === undefined
-      ? {}
-      : { cacheWriteInputTokens: usage.cache_creation_input_tokens }),
+    ...(usage.cache_read_input_tokens !== undefined
+      ? { cacheReadInputTokens: usage.cache_read_input_tokens }
+      : {}),
+    ...(usage.cache_creation_input_tokens !== undefined
+      ? { cacheWriteInputTokens: usage.cache_creation_input_tokens }
+      : {}),
     outputTokens,
     reasoningOutputTokens: 0,
   };
 }
 
-function toClaudeCurrentContextTokens(usage: ClaudeSdkUsage): number | null {
-  return (
-    toNonNegativeNumber(usage.input_tokens) +
-    toNonNegativeNumber(usage.cache_read_input_tokens) +
-    toNonNegativeNumber(usage.cache_creation_input_tokens)
+export function extractClaudeResultTokenUsage(
+  message: ClaudeResultMessage | SDKResultMessage,
+):
+  | { last: ThreadEventTokenUsageBreakdown; modelContextWindow: number | null }
+  | undefined {
+  const usageParsed = sdkUsageSchema.safeParse(message.usage);
+  const last = usageParsed.success
+    ? buildUsageBreakdown(usageParsed.data)
+    : undefined;
+  const modelUsageParsed = claudeModelUsageSchema.safeParse(message.modelUsage);
+  const modelContextWindow = modelUsageParsed.success
+    ? pickModelContextWindow(modelUsageParsed.data)
+    : null;
+  if (!last && modelContextWindow === null) return undefined;
+  return {
+    last: last ?? {
+      cachedInputTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      totalTokens: 0,
+    },
+    modelContextWindow,
+  };
+}
+
+export function extractClaudeContextWindowUsage(args: {
+  fallbackModelContextWindow: number | null;
+  latestRequestContextTokens: number | undefined;
+  message: ClaudeResultMessage | SDKResultMessage;
+  selectedModel?: string | null | undefined;
+}): ThreadEventContextWindowUsage | undefined {
+  const parsed = claudeModelUsageSchema.safeParse(args.message.modelUsage);
+  const reportedWindow = parsed.success
+    ? pickModelContextWindow(parsed.data, args.selectedModel)
+    : null;
+  const usedTokens = args.latestRequestContextTokens ?? null;
+  const candidate =
+    reportedWindow !== null && args.fallbackModelContextWindow !== null
+      ? Math.max(reportedWindow, args.fallbackModelContextWindow)
+      : (reportedWindow ?? args.fallbackModelContextWindow);
+  const modelContextWindow = inferClaudeContextWindowFromUsage(
+    candidate,
+    usedTokens,
   );
+  if (usedTokens === null && modelContextWindow === null) return undefined;
+  return { estimated: true, modelContextWindow, usedTokens };
 }
 
-function stripClaudeModelSuffixes(model: string): string {
-  return model.replace(/\[1m\]$/u, "").replace(/-\d{8}$/u, "");
-}
-
-export function modelMatchesSelection(
-  reportedModel: string,
-  selectedModel: string,
-): boolean {
-  const reported = stripClaudeModelSuffixes(reportedModel);
-  const selected = stripClaudeModelSuffixes(selectedModel);
-  if (reported === selected) return true;
-  if (
-    selected === "opus" ||
-    selected === "sonnet" ||
-    selected === "haiku" ||
-    selected === "fable"
-  ) {
-    return reported.startsWith(`claude-${selected}-`);
-  }
-  return false;
-}
-
-function resolveReportedWindow(
-  model: string,
-  reportedContextWindow: number,
-): number {
-  const modelContextWindow = resolveClaudeModelContextWindowHint(model);
-  return modelContextWindow === null
-    ? reportedContextWindow
-    : Math.max(reportedContextWindow, modelContextWindow);
-}
-
-function extractModelContextWindow(
-  modelUsage: Record<string, { contextWindow: number }> | undefined,
-  selectedModel?: string | null,
+export function extractClaudeRequestContextTokens(
+  message: ClaudeAssistantMessage,
 ): number | null {
-  if (!modelUsage) return null;
-
-  const entries = Object.entries(modelUsage).flatMap(([model, usage]) => {
-    const reported = toPositiveNumber(usage.contextWindow);
-    return reported === undefined ? [] : [[model, reported] as const];
-  });
-  if (entries.length === 0) return null;
-
-  // Prefer the thread's selected model so a 1M subagent in modelUsage never inflates a 200k thread.
-  if (
-    selectedModel &&
-    selectedModel !== "default" &&
-    selectedModel !== "best"
-  ) {
-    const matched = entries.filter(([model]) =>
-      modelMatchesSelection(model, selectedModel),
-    );
-    if (matched.length > 0) {
-      let best: number | null = null;
-      for (const [model, reported] of matched) {
-        const window = resolveReportedWindow(model, reported);
-        if (best === null || window > best) best = window;
-      }
-      return best;
-    }
-  }
-
-  let largestContextWindow: number | null = null;
-  for (const [model, reported] of entries) {
-    const contextWindow = resolveReportedWindow(model, reported);
-    if (largestContextWindow === null || contextWindow > largestContextWindow) {
-      largestContextWindow = contextWindow;
-    }
-  }
-
-  return largestContextWindow;
-}
-
-export function resolveLargeClaudeContextWindow(model: string): number | null {
-  const normalized = model.replace(/-\d{8}$/u, "");
-  if (
-    model.endsWith("[1m]") ||
-    LARGE_CLAUDE_CONTEXT_MODELS.has(model) ||
-    LARGE_CLAUDE_CONTEXT_MODELS.has(normalized)
-  ) {
-    return LARGE_CLAUDE_CONTEXT_WINDOW;
-  }
-  return null;
-}
-
-export function resolveClaudeModelContextWindowHint(
-  selectedModel: string,
-): number | null {
-  const largeWindow = resolveLargeClaudeContextWindow(selectedModel);
-  if (largeWindow !== null) {
-    return largeWindow;
-  }
-  if (selectedModel === "default") {
-    return null;
-  }
-  return DEFAULT_CLAUDE_CONTEXT_WINDOW;
+  const parsed = claudeAssistantUsageMessageSchema.safeParse(message.message);
+  if (!parsed.success || !parsed.data.usage) return null;
+  const u = parsed.data.usage;
+  return (
+    toNonNegativeNumber(u.input_tokens) +
+    toNonNegativeNumber(u.cache_read_input_tokens) +
+    toNonNegativeNumber(u.cache_creation_input_tokens)
+  );
 }

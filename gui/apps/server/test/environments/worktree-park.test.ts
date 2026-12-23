@@ -13,6 +13,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  cloudroomCommands,
+  cloudroomThreads,
   environments,
   type EnvironmentRow,
   getEnvironment,
@@ -29,17 +31,23 @@ import {
 } from "@cloudroom/domain";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
+import type { CloudroomClient } from "../../src/services/cloudroom/client.js";
+import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { saveTeleportProgress } from "../../src/services/cloudroom/store.js";
+import { teleports } from "../../src/services/cloudroom/teleport.js";
 import {
   parkEmptiedWorktree,
   parkQuietWorktree,
+  refreshProviderRetirement,
   requestEnvironmentRemoval,
   restoreParkedWorktree,
-  shortenWorktreeRetirement,
+  startTeleportedWorktreeWait,
   sweepProviderEnvironment,
   sweepProviderLifecycles,
   worktreeRebuiltNote,
   worktreeRebuiltNoteSent,
 } from "../../src/services/environments/environment-engine.js";
+import { runLowDiskWorktreeCleanup } from "../../src/services/environments/low-disk-cleanup.js";
 import { saveWorktreeWork } from "../../src/services/environments/worktree-work.js";
 import { finalizeStoppedThread } from "../../src/services/threads/thread-lifecycle.js";
 import { setPluginEnvironmentProviderBridge } from "../../src/services/plugins/plugin-environment-provider-registry.js";
@@ -48,6 +56,7 @@ import { runQueuedMessageDispatch } from "../../src/services/threads/queued-mess
 import {
   listQueuedThreadCommands,
   registerTestHostRpcCapture,
+  waitForQueuedCommand,
 } from "../helpers/commands.js";
 import { textInput } from "../helpers/prompt-input.js";
 import {
@@ -382,7 +391,7 @@ it("keeps a rebuild's error and a removal's message apart", () =>
     ).rejects.toThrow("disk is full");
     expect((await lifecycle()).restoreError).toContain("disk is full");
     // A new removal time keeps it, and never shows it as why a folder is kept (#3991).
-    shortenWorktreeRetirement(h.deps, environment.id);
+    startTeleportedWorktreeWait(h.deps, environment.id);
     expect((await lifecycle()).keepReason).toBeUndefined();
     expect(getEnvironment(h.db, environment.id)?.teardownMessage).toContain(
       "disk is full",
@@ -1037,4 +1046,51 @@ it("fails a queued first turn of a new thread that reuses a worktree that lost i
     });
     expect(listQueuedThreadCommands(h, "thread.start", created.id)).toEqual([]);
     expect(existsSync(join(tree, "draft.txt"))).toBe(true);
+  }));
+
+// Only the low-disk cleanup reads this.
+vi.mock("../../src/services/environments/worktree-storage.js", async (original) => ({
+  ...(await original<object>()),
+  localFreeBytes: () => 10e9,
+}));
+
+it("keeps a teleported worktree for 2 days, whatever cleans up meanwhile (#4923)", () =>
+  withWorktree(async ({ h, tree, host, environment, thread }) => {
+    const id = "transfer", threadId = thread.id, model = "gpt-5", reasoning = "high";
+    const status = { request_id: id, session_id: `cr_teleport_${id}`, files: [{ offset: 0, complete: false }] };
+    vi.spyOn(cloudroom(h.deps), "followTeleport").mockReturnValue();
+    vi.spyOn(cloudroom(h.deps), "teleportClient").mockResolvedValue({
+      capabilities: async () => ({ teleport: true }),
+      workspace: async () => ({ path: "/project" }),
+      runOnVm: async () => ({ code: 4 }),
+      prepareTeleport: async () => status,
+      activateTeleport: async () => status,
+    } as unknown as CloudroomClient);
+    const input = JSON.stringify({
+      id, threadId, model, reasoning, hostId: host.id, environmentId: environment.id, workspacePath: tree,
+      sessions: [{ threadId }], queued: [], queuedIds: [], stopped: true,
+      manifest: { workspace: "project", files: [{ path: "draft.txt", size: 5, kind: "project" }] },
+    });
+    h.db.insert(cloudroomThreads).values({ threadId, coreUrl: "", startRequestId: id, model, reasoning }).run();
+    h.db.insert(cloudroomCommands).values({ id, threadId, command: "teleport", input, state: "transferring", createdAt: 0 }).run();
+    saveTeleportProgress(h.db, threadId, { id, owner: threadId, phase: "uploading", completed: 0, total: 1 });
+    const expectKept = async () => {
+      // Directly, like a cleanup queued before the takeover: the bulk sweep skips a worktree that waits.
+      await sweepProviderEnvironment(h.deps, environment.id);
+      expect(existsSync(tree)).toBe(true);
+    };
+
+    // Cloud took the thread over, and asks for a file that is still only here.
+    teleports(h.deps).recover();
+    await waitForQueuedCommand(h, ({ command }) => command.type === "thread.teleport");
+    await expectKept();
+    runLowDiskWorktreeCleanup(h.deps, Date.now());
+    await expectKept();
+    // Another thread of the folder was deleted.
+    refreshProviderRetirement(h.deps, environment.id);
+    await expectKept();
+    // Stop.
+    teleports(h.deps).abandon(threadId);
+    await expectKept();
+    expect(getEnvironment(h.db, environment.id)?.retireAt).toBeGreaterThan(Date.now() + 47 * 60 * 60_000);
   }));

@@ -5,7 +5,6 @@ import { cloudLoginName, cloudLoginProvider, COMPUTER, COMPUTER_TITLE, type Clou
 import { findCliExecutable } from "@cloudroom/process-utils";
 import { CLOUDROOM_INFERENCE_PROVIDERS, syncAllLocalCloudroomInferenceConfigs } from "@cloudroom/process-utils/cloudroom-inference";
 import { ApiError } from "../../errors.js";
-import type { LoggedWorkSessionDeps } from "../../types.js";
 import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import { ACCOUNT_CHANGED } from "./claude-token.js";
 import { authRequiredMessages, CloudroomClient, CloudroomConnectionError, CloudroomError, type CodexAuthStatus } from "./client.js";
@@ -32,7 +31,6 @@ import {
   macCursorLogin,
   revokeDesktopToken,
   sandboxThread,
-  startMacCodexLogin,
 } from "./sandboxes.js";
 import { cliPlace, reportAgentConnect } from "./setup-telemetry.js";
 import { markEndedByWebsite } from "./signed-out.js";
@@ -65,6 +63,7 @@ export class CloudAccountAuth {
 
   resetOnStop(): void {
     this.claudeConnected = null;
+    this.rt.codexAccounts.cancelBrowserSignIn();
     if (this.skillSyncTimer) {
       clearTimeout(this.skillSyncTimer);
       this.skillSyncTimer = null;
@@ -326,9 +325,12 @@ export class CloudAccountAuth {
     const digest = await macCodexDigest();
     if (!digest || digest === this.codexTried) return false;
     if (!await this.rt.newThreadsInSandboxes() || await copyLogins(this.rt.host.deps) !== true) return false;
+    const account = await this.rt.sandboxes.account();
+    if (!account) return false;
     this.codexTried = digest;
-    if (await macCodexLoginExpired()) return false;
-    const sent = await this.rt.sandboxes.resendMacCodexLogin();
+    if (await macCodexLoginExpired(true)) return false;
+    if ((await this.rt.sandboxes.account())?.userId !== account.userId) return false;
+    const sent = await this.rt.sandboxes.resendMacCodexLogin(account.userId);
     if (sent) this.codexTried = sent;
     return Boolean(sent);
   }
@@ -524,19 +526,61 @@ export class CloudAccountAuth {
     const sandbox = await this.sandboxLogin("codex");
     if (sandbox) {
       let copied = false;
-      if (action === "cancel") cancelMacCodexLogin();
+      if (action === "cancel") {
+        this.rt.codexAccounts.cancelBrowserSignIn();
+        cancelMacCodexLogin();
+      }
       if (action === "login") {
         await markLogin(this.rt.host.deps, "codex", null);
-        const account = sandbox.state === "connected" ? await this.rt.codexAccounts.selected() : null;
-        if (account) throw new ApiError(409, "codex_account_rejected", `Cloud uses your Codex account ${account}. Sign in to it again with Add in Settings → Agents → Codex, or pick This ${COMPUTER_TITLE} there.`);
-        if (await copyLogins(this.rt.host.deps) !== true) {
-          reportAgentConnect("codex", "failed", { code: "copy_logins_off" });
-          throw new ApiError(409, "codex_auth_unsupported", `Cloud sandboxes use this ${COMPUTER}'s Codex login. Turn on "Auth my agents in the cloud automatically" in Settings → Cloud environment, then try again.`);
+        // When Cloud has no Codex login yet and this computer already has a live-verified Codex login with
+        // login copying enabled, reuse it with zero clicks. Otherwise run website-managed browser PKCE OAuth:
+        // no local CLI install, no copy_logins_off dead-end, and central website token renewal (ADR 0195).
+        const canCopyLocal = sandbox.state === "missing"
+          && await copyLogins(this.rt.host.deps) === true
+          && !await this.rt.codexAccounts.selected();
+        if (canCopyLocal && await this.resendMacCodex()) copied = true;
+        else await this.rt.codexAccounts.startBrowserSignIn();
+      }
+      const oauth = this.rt.codexAccounts.browserSignIn();
+      if (oauth && !copied) {
+        if (!oauth.done) {
+          return {
+            ...sandbox,
+            state: "waiting" as const,
+            login_id: "oauth",
+            verification_url: oauth.url,
+            user_code: null,
+            message: "Finish signing in to ChatGPT in your browser.",
+          };
         }
-        // Cloud lacks the login or refused it: resend this Mac's working one (once per login). Otherwise sign in on this
-        // Mac first, then the next status check copies the new login.
-        if (await this.resendMacCodex()) copied = true;
-        else startMacCodexLogin(this.rt.host.deps as LoggedWorkSessionDeps).cloud = true;
+        if (oauth.error) {
+          if (!oauth.reported) {
+            oauth.reported = true;
+            reportAgentConnect("codex", "failed", {
+              code: oauth.errorCode ?? "login_failed",
+              message: oauth.error,
+              ms: Date.now() - oauth.startedAt,
+              cliPlace: "oauth",
+            });
+          }
+          return { ...sandbox, state: "error" as const, message: oauth.error };
+        }
+        if (oauth.cloudSynced) {
+          const status = (await this.sandboxLogin("codex")) ?? sandbox;
+          if (!oauth.reported) {
+            oauth.reported = true;
+            reportAgentConnect("codex", "ok", { ms: Date.now() - oauth.startedAt, cliPlace: "oauth" });
+            this.codexFixed();
+            const localHostId = this.rt.host.config?.dataDir
+              ? readPrimaryHostIdFromDataDir({ dataDir: this.rt.host.config.dataDir })
+              : null;
+            if (localHostId) {
+              this.rt.host.deps.lifecycleDedupers?.providerModelCatalogs.markProviderStale(localHostId, "codex");
+              this.rt.host.deps.hub?.notifyHost(localHostId, ["provider-model-catalog-changed"]);
+            }
+          }
+          return { ...status, state: "connected" as const };
+        }
       }
       const run = macCodexLogin();
       let reread = false;

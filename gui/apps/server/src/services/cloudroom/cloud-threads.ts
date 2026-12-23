@@ -3,7 +3,8 @@
 // the request IDs it sends, so a turn's prompt names the computer that sent it.
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { copyFile, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { readOrCreateSecretFile } from "@cloudroom/secret-storage";
@@ -33,7 +34,8 @@ export async function readInstallTag(dataDir: string, machine: () => Promise<str
   const path = join(dataDir, "cloudroom-install-tag.json");
   const [install, computer, saved] = await Promise.all([
     readOrCreateSecretFile({ bytes: 16, dataDir, encoding: "hex", fileName: "telemetry-id" }).catch(() => dataDir), machine().catch(() => ""),
-    readFile(path, "utf8").then((text) => z.object({ machine: z.string(), tag: z.string().regex(/^[a-f0-9]{12}$/) }).parse(JSON.parse(text)), () => null),
+    // Missing, unreadable or damaged: made again from the same two IDs.
+    readFile(path, "utf8").then((text) => z.object({ machine: z.string(), tag: z.string().regex(/^[a-f0-9]{12}$/) }).parse(JSON.parse(text))).catch(() => null),
   ]);
   // Saved even when the OS couldn't say, so the next run keeps it; the first run that can say fills the ID in.
   if (saved && (!computer || !saved.machine || saved.machine === computer)) {
@@ -94,9 +96,17 @@ export class CloudThreadStates {
   /** The saved states were read, or none were ever saved. Until then (or on any other read error) a caller can't know a
    *  thread never had a session (#3783). */
   loaded = false;
-  constructor(private readonly path: string) {
-    this.ready = readFile(path, "utf8").then((text) => {
-      for (const [id, state] of Object.entries(z.record(z.string(), z.unknown()).parse(JSON.parse(text)))) {
+  constructor(private readonly path: string, logger?: { warn(fields: object, message: string): void }) {
+    this.ready = readFile(path, "utf8").then(async (text) => {
+      let saved: Record<string, unknown>;
+      try { saved = z.record(z.string(), z.unknown()).parse(JSON.parse(text)); } catch (error) {
+        // Damaged (NUL bytes after a power loss, #3734, #5169): the first damaged copy stays beside it, never replaced,
+        // and this run starts empty but not `loaded`, as after a read error.
+        await copyFile(path, `${path}.corrupt`, constants.COPYFILE_EXCL).catch(() => {});
+        logger?.warn({ error: error instanceof Error ? error.name : typeof error }, "Cloud thread state unreadable: starting empty"); // Never the message: it can quote the file.
+        return;
+      }
+      for (const [id, state] of Object.entries(saved)) {
         const parsed = stateSchema.safeParse(state);
         if (parsed.success && !this.states.has(id)) this.states.set(id, parsed.data);
       }

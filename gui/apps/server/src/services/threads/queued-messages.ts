@@ -81,6 +81,7 @@ import {
   isQueuedMessageNotDeliveredError,
   QUEUED_MESSAGE_CLAIM_LOST_CODE,
   settleQueueRowDispatched,
+  waitsBehindHardQueue,
   waitsForScheduledStart,
 } from "./queue-waits.js";
 import {
@@ -165,6 +166,8 @@ export function createAutomaticQueuedMessageEligibility(
   };
   let hardQueueHeld: boolean | undefined;
   let workflowHeld: boolean | undefined;
+  const checkHardQueueHeld = () =>
+    (hardQueueHeld ??= isHardQueueHeld(deps.db, args.thread));
   return (row, queue) => {
     if (row.failureReason !== null) return false;
     // A claim by ID lists no queue: its dispatch checks this instead.
@@ -174,10 +177,15 @@ export function createAutomaticQueuedMessageEligibility(
     ) {
       return false;
     }
+    if (
+      queue !== undefined &&
+      waitsBehindHardQueue(row, queue, checkHardQueueHeld)
+    ) {
+      return false;
+    }
     const failedAndReleasable = isFailedAndReleasable(row);
-    if (row.hardQueue) {
-      hardQueueHeld ??= isHardQueueHeld(deps.db, args.thread);
-      if (hardQueueHeld) return false;
+    if (row.hardQueue && checkHardQueueHeld()) {
+      return false;
     }
     const waitingOn = parseStoredQueuedThreadMessageWaitingOn(row);
     // A host-offline notice still goes, so delivery's workflow hold turns it

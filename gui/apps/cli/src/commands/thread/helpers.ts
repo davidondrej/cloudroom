@@ -215,6 +215,7 @@ export async function fetchLocalExecution(
 export interface CloudIssue {
   error: string | null;
   reconnecting: boolean;
+  reconnectReason?: string;
   waiting?: string;
   undelivered?: number;
 }
@@ -224,6 +225,7 @@ export function cloudIssue(
   status: {
     error?: string | null;
     reconnecting?: boolean;
+    reconnectReason?: string;
     waiting?: string | null;
     undelivered?: number;
   } | null,
@@ -235,6 +237,7 @@ export function cloudIssue(
     error: status.error ?? null,
     reconnecting: status.reconnecting === true,
     ...(status.waiting ? { waiting: status.waiting } : {}),
+    ...(status.reconnecting && status.reconnectReason ? { reconnectReason: status.reconnectReason } : {}),
     ...(status.undelivered ? { undelivered: status.undelivered } : {}),
   };
 }
@@ -244,6 +247,7 @@ export function cloudIssueText(issue: CloudIssue | null): string | null {
   const note =
     issue.error ||
     issue.waiting ||
+    issue.reconnectReason ||
     (issue.reconnecting ? "Cloudroom can't reach this thread's cloud right now and retries by itself" : null);
   // The thread shows idle and its queue empty while its sandbox wakes to take these, so say so even mid-restore (#4202).
   const saved = issue.undelivered

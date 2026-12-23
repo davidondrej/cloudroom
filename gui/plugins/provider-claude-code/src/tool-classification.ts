@@ -1,8 +1,4 @@
 import {
-  type DeltaItemShape,
-  type DeltaPresentation,
-  type ThreadEventPlanStep,
-  bashArgsSchema,
   experimental_fileReadPresentation as fileReadPresentation,
   experimental_searchPresentation as searchPresentation,
   experimental_toolPresentation as toolPresentation,
@@ -10,8 +6,10 @@ import {
   experimental_webSearchPresentation as webSearchPresentation,
   toOptionalRecord,
   toOptionalString,
+  type DeltaItemShape,
+  type DeltaPresentation,
+  type ThreadEventPlanStep,
 } from "@cloudroom/plugin-sdk/provider-bridge";
-import { z } from "zod";
 import {
   builtinToolPresentation,
   commandPresentation,
@@ -24,8 +22,27 @@ import {
   claudeFileEditArgsSchema,
   claudeWebFetchArgsSchema,
   claudeWebSearchArgsSchema,
-  type ClaudeFileEditArgs,
 } from "./schemas.js";
+import {
+  decodeAgentToolInput,
+  decodeMultiEditInput,
+  decodeNotebookEditInput,
+  decodeReadTarget,
+  decodeSearchInput,
+  getClaudeFileEditPath,
+  parseClaudeBashCommand,
+  parseClaudeMcpToolName,
+  stripClaudeAgentOutputMetadata,
+  todoWritePlanSteps,
+} from "./tool-arg-parsers.js";
+
+export {
+  getClaudeFileEditPath,
+  parseClaudeBashCommand,
+  parseClaudeMcpToolName,
+  stripClaudeAgentOutputMetadata,
+  todoWritePlanSteps,
+};
 
 export interface ClaudeClassifiedTool {
   shape: DeltaItemShape;
@@ -39,481 +56,305 @@ export interface ClaudeInjectedTool {
 }
 
 export const ROOM_BRIDGE_MCP_SERVER_NAME = "room-bridge";
+const LEGACY_BRIDGE_MCP_SERVER = "bb-bridge";
+const ROOM_SERVER_ALIAS = "room";
 
-const LEGACY_BRIDGE_MCP_SERVER_NAME = "bb-bridge";
-
-const ROOM_TOOL_SERVER = "room";
-
-const claudeBackgroundFlagSchema = z
-  .object({ run_in_background: z.boolean().optional() })
-  .passthrough();
-
-const claudeSandboxOverrideFlagSchema = z
-  .object({ dangerouslyDisableSandbox: z.boolean().optional() })
-  .passthrough();
-
-const claudeReadArgsSchema = z
-  .object({ file_path: z.string().optional(), path: z.string().optional() })
-  .passthrough();
-
-const claudeSearchArgsSchema = z
-  .object({ pattern: z.string().optional(), path: z.string().optional() })
-  .passthrough();
-
-const claudeMultiEditArgsSchema = z
-  .object({
-    file_path: z.string(),
-    edits: z.array(
-      z
-        .object({ old_string: z.string(), new_string: z.string() })
-        .passthrough(),
-    ),
-  })
-  .passthrough();
-
-const claudeNotebookEditArgsSchema = z
-  .object({
-    notebook_path: z.string(),
-    new_source: z.string().optional(),
-  })
-  .passthrough();
-
-const claudeAgentArgsSchema = z
-  .object({
-    description: z.string().optional(),
-    prompt: z.string().optional(),
-    subagent_type: z.string().optional(),
-    model: z.string().optional(),
-    run_in_background: z.boolean().optional(),
-  })
-  .passthrough();
-
-const claudeTodoWriteArgsSchema = z
-  .object({
-    todos: z.array(
-      z
-        .object({
-          content: z.string(),
-          status: z.string(),
-          activeForm: z.string().optional(),
-        })
-        .passthrough(),
-    ),
-  })
-  .passthrough();
-
-interface ClaudeBashCommand {
-  command: string;
-  cwd: string | null;
-  background: boolean;
-  sandboxOverridden: boolean;
-}
-
-export function parseClaudeBashCommand(
-  input: unknown,
-): ClaudeBashCommand | null {
-  const parsed = bashArgsSchema.safeParse(input);
-  if (!parsed.success) {
-    return null;
-  }
-  const command = toOptionalString(parsed.data.command);
-  if (!command) {
-    return null;
-  }
-  const background = claudeBackgroundFlagSchema.safeParse(input);
-  const sandboxOverride = claudeSandboxOverrideFlagSchema.safeParse(input);
+function asGenericTool(toolName: string, input: unknown): ClaudeClassifiedTool {
+  const args = toOptionalRecord(input);
   return {
-    command,
-    cwd: toOptionalString(parsed.data.cwd) ?? null,
-    background:
-      background.success && background.data.run_in_background === true,
-    sandboxOverridden:
-      sandboxOverride.success &&
-      sandboxOverride.data.dangerouslyDisableSandbox === true,
+    presentation: builtinToolPresentation(toolName, input),
+    shape: { type: "tool", tool: toolName, ...(args ? { args } : {}) },
   };
 }
 
-export function getClaudeFileEditPath(args: ClaudeFileEditArgs): string | null {
-  return args.file_path ?? args.path ?? null;
-}
-
-function genericTool(toolName: string, args: unknown): ClaudeClassifiedTool {
-  const toolArguments = toOptionalRecord(args);
-  return {
-    shape: {
-      type: "tool",
-      tool: toolName,
-      ...(toolArguments ? { args: toolArguments } : {}),
-    },
-    presentation: builtinToolPresentation(toolName, args),
-  };
-}
-
-const MCP_TOOL_NAME_PATTERN = /^mcp__(.+?)__(.+)$/;
-
-export function parseClaudeMcpToolName(
-  toolName: string,
-): { server: string; tool: string } | null {
-  const match = MCP_TOOL_NAME_PATTERN.exec(toolName);
-  if (!match?.[1] || !match[2]) {
-    return null;
-  }
-  return { server: match[1], tool: match[2] };
-}
-
-function mcpTool(
-  toolName: string,
-  server: string,
-  tool: string,
-  args: unknown,
-): ClaudeClassifiedTool {
-  const toolArguments = toOptionalRecord(args);
-  return {
-    shape: {
-      type: "tool",
-      tool,
-      server,
-      ...(toolArguments ? { args: toolArguments } : {}),
-    },
-    presentation: mcpToolPresentation({ server, tool }),
-  };
-}
-
-const PLAN_STEP_STATUSES: Readonly<
-  Record<string, NonNullable<ThreadEventPlanStep["status"]>>
-> = {
-  pending: "pending",
-  in_progress: "active",
-  completed: "completed",
-};
-
-export function todoWritePlanSteps(
-  args: unknown,
-): ThreadEventPlanStep[] | null {
-  const parsed = claudeTodoWriteArgsSchema.safeParse(args);
-  if (!parsed.success) {
-    return null;
-  }
-  const steps: ThreadEventPlanStep[] = [];
-  for (const todo of parsed.data.todos) {
-    const status = PLAN_STEP_STATUSES[todo.status];
-    if (status === undefined) continue;
-    const text =
-      status === "active" && todo.activeForm !== undefined
-        ? todo.activeForm.trim()
-        : todo.content.trim();
-    if (text.length === 0) continue;
-    steps.push({ step: text, status });
-  }
-  return steps;
-}
-
-function classifyFileChange(
+function classifySingleFileEdit(
   toolName: string,
   verb: ClaudeFileChangeVerb,
-  args: unknown,
+  input: unknown,
 ): ClaudeClassifiedTool {
-  const parsed = claudeFileEditArgsSchema.safeParse(args);
-  if (!parsed.success) {
-    return genericTool(toolName, args);
-  }
-  const path = getClaudeFileEditPath(parsed.data);
-  if (!path) {
+  const parsed = claudeFileEditArgsSchema.safeParse(input);
+  if (!parsed.success) return asGenericTool(toolName, input);
+  const target = getClaudeFileEditPath(parsed.data);
+  if (!target) {
     return {
-      shape: { type: "tool", tool: toolName, args: parsed.data },
-      presentation: fileChangePresentation({ verb, path: null }),
+      presentation: fileChangePresentation({ path: null, verb }),
+      shape: { args: parsed.data, tool: toolName, type: "tool" },
     };
   }
-  const newText = parsed.data.new_string ?? parsed.data.content;
+  const replacement = parsed.data.new_string ?? parsed.data.content;
   return {
+    presentation: fileChangePresentation({ path: target, verb }),
     shape: {
-      type: "fileChange",
       changes: [
         {
-          path,
+          path: target,
           kind: parsed.data.old_string === undefined ? "add" : "update",
-          ...(parsed.data.old_string === undefined
-            ? {}
-            : { oldText: parsed.data.old_string }),
-          ...(newText === undefined ? {} : { newText }),
+          ...(parsed.data.old_string !== undefined
+            ? { oldText: parsed.data.old_string }
+            : {}),
+          ...(replacement !== undefined ? { newText: replacement } : {}),
         },
       ],
-    },
-    presentation: fileChangePresentation({ verb, path }),
-  };
-}
-
-function classifyMultiEdit(
-  toolName: string,
-  args: unknown,
-): ClaudeClassifiedTool {
-  const parsed = claudeMultiEditArgsSchema.safeParse(args);
-  if (!parsed.success) {
-    return classifyFileChange(toolName, "edit", args);
-  }
-  return {
-    shape: {
       type: "fileChange",
-      changes: parsed.data.edits.map((edit) => ({
-        path: parsed.data.file_path,
-        kind: "update" as const,
-        oldText: edit.old_string,
-        newText: edit.new_string,
-      })),
     },
-    presentation: fileChangePresentation({
-      verb: "edit",
-      path: parsed.data.file_path,
-    }),
   };
 }
 
-function classifyNotebookEdit(
-  toolName: string,
-  args: unknown,
-): ClaudeClassifiedTool {
-  const parsed = claudeNotebookEditArgsSchema.safeParse(args);
-  if (!parsed.success) {
-    return genericTool(toolName, args);
-  }
-  return {
-    shape: {
-      type: "fileChange",
-      changes: [
-        {
-          path: parsed.data.notebook_path,
-          kind: "update",
-          ...(parsed.data.new_source === undefined
-            ? {}
-            : { newText: parsed.data.new_source }),
-        },
-      ],
-    },
-    presentation: fileChangePresentation({
-      verb: "notebook",
-      path: parsed.data.notebook_path,
-    }),
-  };
-}
-
-function classifyDelegation(
-  toolName: string,
-  toolUseId: string,
-  args: unknown,
-): ClaudeClassifiedTool {
-  const parsed = claudeAgentArgsSchema.safeParse(args);
-  if (!parsed.success) {
-    return genericTool(toolName, args);
-  }
-  const description =
-    toOptionalString(parsed.data.description) ??
-    toOptionalString(parsed.data.prompt)?.split("\n", 1)[0]?.trim() ??
-    toOptionalString(parsed.data.subagent_type) ??
-    toolName;
-  const background = parsed.data.run_in_background === true;
-  return {
-    shape: {
-      type: "delegation",
-      childRef: toolUseId,
-      label: description,
-      background,
-    },
-    presentation: delegationPresentation({
-      description,
-      subagentType: toOptionalString(parsed.data.subagent_type) ?? null,
-      model: toOptionalString(parsed.data.model) ?? null,
-      background,
-    }),
-  };
-}
-
-function roomTool(
-  tool: string,
-  args: unknown,
-  injected: ClaudeInjectedTool | undefined,
-): ClaudeClassifiedTool {
-  const toolArguments = toOptionalRecord(args);
-  return {
-    shape: {
-      type: "tool",
-      tool,
-      server: ROOM_TOOL_SERVER,
-      ...(toolArguments ? { args: toolArguments } : {}),
-    },
-    presentation: injected?.presentation ?? toolPresentation(tool),
-  };
-}
-
-export function classifyClaudeToolUse(args: {
+type ToolClassifyContext = {
+  input: unknown;
+  sandboxEnabled: boolean;
   toolName: string;
   toolUseId: string;
-  input: unknown;
-  injectedTools: ReadonlyMap<string, ClaudeInjectedTool>;
-  sandboxEnabled: boolean;
-}): ClaudeClassifiedTool {
-  const { toolName, toolUseId, input, sandboxEnabled } = args;
-  switch (toolName) {
-    case "Bash": {
-      const command = parseClaudeBashCommand(input);
-      return command
-        ? {
-            shape: {
-              type: "command",
-              command: command.command,
-              cwd: command.cwd ?? "",
-            },
-            presentation: commandPresentation({
-              ...command,
-              sandboxEscaped: sandboxEnabled && command.sandboxOverridden,
-            }),
-          }
-        : genericTool(toolName, input);
-    }
-    case "Read": {
-      const parsed = claudeReadArgsSchema.safeParse(input);
-      const path = parsed.success
-        ? (toOptionalString(parsed.data.file_path) ??
-          toOptionalString(parsed.data.path))
-        : undefined;
-      return path
-        ? {
-            shape: { type: "fileRead", path },
-            presentation: fileReadPresentation(path),
-          }
-        : genericTool(toolName, input);
-    }
-    case "Grep":
-    case "Glob": {
-      const parsed = claudeSearchArgsSchema.safeParse(input);
-      const query = parsed.success
-        ? toOptionalString(parsed.data.pattern)
-        : undefined;
-      if (!query) {
-        return genericTool(toolName, input);
-      }
-      const mode = toolName === "Grep" ? "content" : "path";
-      const path = parsed.success
-        ? toOptionalString(parsed.data.path)
-        : undefined;
+};
+
+type ToolClassifier = (ctx: ToolClassifyContext) => ClaudeClassifiedTool;
+
+function classifySearchTool(
+  ctx: ToolClassifyContext,
+  mode: "content" | "path",
+): ClaudeClassifiedTool {
+  const decoded = decodeSearchInput(ctx.input);
+  if (!decoded) return asGenericTool(ctx.toolName, ctx.input);
+  return {
+    presentation: searchPresentation({ mode, query: decoded.pattern }),
+    shape: {
+      mode,
+      query: decoded.pattern,
+      type: "search",
+      ...(decoded.path ? { path: decoded.path } : {}),
+    },
+  };
+}
+
+function classifyAgentTool(ctx: ToolClassifyContext): ClaudeClassifiedTool {
+  const decoded = decodeAgentToolInput(ctx.input);
+  if (!decoded) return asGenericTool(ctx.toolName, ctx.input);
+  const firstPromptLine = decoded.prompt?.split("\n", 1)[0]?.trim();
+  const description =
+    decoded.description ??
+    firstPromptLine ??
+    decoded.subagentType ??
+    ctx.toolName;
+  return {
+    presentation: delegationPresentation({
+      background: decoded.background,
+      description,
+      model: decoded.model ?? null,
+      subagentType: decoded.subagentType ?? null,
+    }),
+    shape: {
+      background: decoded.background,
+      childRef: ctx.toolUseId,
+      label: description,
+      type: "delegation",
+    },
+  };
+}
+
+const CLASSIFIERS = new Map<string, ToolClassifier>([
+  ["Agent", classifyAgentTool],
+  [
+    "Bash",
+    ({ input, sandboxEnabled, toolName }) => {
+      const parsed = parseClaudeBashCommand(input);
+      if (!parsed) return asGenericTool(toolName, input);
       return {
+        presentation: commandPresentation({
+          background: parsed.background,
+          command: parsed.command,
+          sandboxEscaped: sandboxEnabled && parsed.sandboxOverridden,
+        }),
         shape: {
-          type: "search",
-          mode,
-          query,
-          ...(path ? { path } : {}),
+          command: parsed.command,
+          cwd: parsed.cwd ?? "",
+          type: "command",
         },
-        presentation: searchPresentation({ mode, query }),
       };
-    }
-    case "Edit":
-      return classifyFileChange(toolName, "edit", input);
-    case "Write":
-      return classifyFileChange(toolName, "write", input);
-    case "MultiEdit":
-      return classifyMultiEdit(toolName, input);
-    case "NotebookEdit":
-      return classifyNotebookEdit(toolName, input);
-    case "WebSearch": {
-      const parsed = claudeWebSearchArgsSchema.safeParse(input);
-      const query = parsed.success
-        ? toOptionalString(parsed.data.query)
-        : undefined;
-      return query
-        ? {
-            shape: { type: "webSearch", queries: [query] },
-            presentation: webSearchPresentation(query),
-          }
-        : genericTool(toolName, input);
-    }
-    case "WebFetch": {
+    },
+  ],
+  [
+    "Edit",
+    ({ input, toolName }) => classifySingleFileEdit(toolName, "edit", input),
+  ],
+  ["Glob", (ctx) => classifySearchTool(ctx, "path")],
+  ["Grep", (ctx) => classifySearchTool(ctx, "content")],
+  [
+    "MultiEdit",
+    ({ input, toolName }) => {
+      const decoded = decodeMultiEditInput(input);
+      if (!decoded) return classifySingleFileEdit(toolName, "edit", input);
+      return {
+        presentation: fileChangePresentation({
+          path: decoded.file_path,
+          verb: "edit",
+        }),
+        shape: {
+          changes: decoded.edits.map((edit) => ({
+            path: decoded.file_path,
+            kind: "update" as const,
+            oldText: edit.old_string,
+            newText: edit.new_string,
+          })),
+          type: "fileChange",
+        },
+      };
+    },
+  ],
+  [
+    "NotebookEdit",
+    ({ input, toolName }) => {
+      const decoded = decodeNotebookEditInput(input);
+      if (!decoded) return asGenericTool(toolName, input);
+      return {
+        presentation: fileChangePresentation({
+          path: decoded.notebook_path,
+          verb: "notebook",
+        }),
+        shape: {
+          changes: [
+            {
+              path: decoded.notebook_path,
+              kind: "update",
+              ...(decoded.new_source !== undefined
+                ? { newText: decoded.new_source }
+                : {}),
+            },
+          ],
+          type: "fileChange",
+        },
+      };
+    },
+  ],
+  [
+    "Read",
+    ({ input, toolName }) => {
+      const filePath = decodeReadTarget(input);
+      if (!filePath) return asGenericTool(toolName, input);
+      return {
+        presentation: fileReadPresentation(filePath),
+        shape: { path: filePath, type: "fileRead" },
+      };
+    },
+  ],
+  ["Task", classifyAgentTool],
+  [
+    "TodoWrite",
+    ({ input, toolName }) => {
+      const base = asGenericTool(toolName, input);
+      const planSteps = todoWritePlanSteps(input);
+      return planSteps === null ? base : { ...base, planSteps };
+    },
+  ],
+  [
+    "WebFetch",
+    ({ input, toolName }) => {
       const parsed = claudeWebFetchArgsSchema.safeParse(input);
       const url = parsed.success
         ? toOptionalString(parsed.data.url)
         : undefined;
-      return url
-        ? {
-            shape: {
-              type: "webFetch",
-              url,
-              prompt: parsed.success
-                ? (toOptionalString(parsed.data.prompt) ?? null)
-                : null,
-              pattern: null,
-            },
-            presentation: webFetchPresentation(url),
-          }
-        : genericTool(toolName, input);
-    }
-    case "Agent":
-    case "Task":
-      return classifyDelegation(toolName, toolUseId, input);
-    case "TodoWrite": {
-      const classified = genericTool(toolName, input);
-      const planSteps = todoWritePlanSteps(input);
-      return planSteps === null ? classified : { ...classified, planSteps };
-    }
-    default: {
-      const mcp = parseClaudeMcpToolName(toolName);
-      if (mcp === null) {
-        return genericTool(toolName, input);
-      }
-      if (
-        mcp.server === ROOM_BRIDGE_MCP_SERVER_NAME ||
-        mcp.server === LEGACY_BRIDGE_MCP_SERVER_NAME
-      ) {
-        return roomTool(mcp.tool, input, args.injectedTools.get(mcp.tool));
-      }
-      return mcpTool(toolName, mcp.server, mcp.tool, input);
-    }
+      if (!url) return asGenericTool(toolName, input);
+      return {
+        presentation: webFetchPresentation(url),
+        shape: {
+          pattern: null,
+          prompt: parsed.success
+            ? (toOptionalString(parsed.data.prompt) ?? null)
+            : null,
+          type: "webFetch",
+          url,
+        },
+      };
+    },
+  ],
+  [
+    "WebSearch",
+    ({ input, toolName }) => {
+      const parsed = claudeWebSearchArgsSchema.safeParse(input);
+      const query = parsed.success
+        ? toOptionalString(parsed.data.query)
+        : undefined;
+      if (!query) return asGenericTool(toolName, input);
+      return {
+        presentation: webSearchPresentation(query),
+        shape: { queries: [query], type: "webSearch" },
+      };
+    },
+  ],
+  [
+    "Write",
+    ({ input, toolName }) => classifySingleFileEdit(toolName, "write", input),
+  ],
+]);
+
+export function classifyClaudeToolUse(args: {
+  injectedTools: ReadonlyMap<string, ClaudeInjectedTool>;
+  input: unknown;
+  sandboxEnabled: boolean;
+  toolName: string;
+  toolUseId: string;
+}): ClaudeClassifiedTool {
+  const builtin = CLASSIFIERS.get(args.toolName);
+  if (builtin) return builtin(args);
+
+  const mcp = parseClaudeMcpToolName(args.toolName);
+  if (!mcp) return asGenericTool(args.toolName, args.input);
+
+  const toolArgs = toOptionalRecord(args.input);
+  const isBridgeMcp =
+    mcp.server === ROOM_BRIDGE_MCP_SERVER_NAME ||
+    mcp.server === LEGACY_BRIDGE_MCP_SERVER;
+  if (isBridgeMcp) {
+    const injected = args.injectedTools.get(mcp.tool);
+    return {
+      presentation: injected?.presentation ?? toolPresentation(mcp.tool),
+      shape: {
+        server: ROOM_SERVER_ALIAS,
+        tool: mcp.tool,
+        type: "tool",
+        ...(toolArgs ? { args: toolArgs } : {}),
+      },
+    };
   }
+  return {
+    presentation: mcpToolPresentation({ server: mcp.server, tool: mcp.tool }),
+    shape: {
+      server: mcp.server,
+      tool: mcp.tool,
+      type: "tool",
+      ...(toolArgs ? { args: toolArgs } : {}),
+    },
+  };
 }
+
+const FALLBACK_FILE_VERBS = new Map<string, ClaudeFileChangeVerb>([
+  ["Edit", "edit"],
+  ["MultiEdit", "edit"],
+  ["NotebookEdit", "notebook"],
+  ["Write", "write"],
+]);
 
 export function classifyClaudeToolResultFallback(
   toolName: string | undefined,
   sessionCwd: string | undefined,
 ): ClaudeClassifiedTool {
   if (toolName === "Bash") {
-    if (sessionCwd === undefined || sessionCwd.length === 0) {
-      return genericTool(toolName, {});
-    }
+    if (!sessionCwd) return asGenericTool(toolName, {});
     return {
-      shape: { type: "command", command: "", cwd: sessionCwd },
       presentation: commandPresentation({
-        command: "",
         background: false,
+        command: "",
         sandboxEscaped: false,
       }),
+      shape: { command: "", cwd: sessionCwd, type: "command" },
     };
   }
-  if (
-    toolName === "Edit" ||
-    toolName === "Write" ||
-    toolName === "MultiEdit" ||
-    toolName === "NotebookEdit"
-  ) {
+  const verb =
+    toolName !== undefined ? FALLBACK_FILE_VERBS.get(toolName) : undefined;
+  if (verb !== undefined) {
     return {
-      shape: { type: "fileChange", changes: [] },
-      presentation: fileChangePresentation({
-        verb:
-          toolName === "Write"
-            ? "write"
-            : toolName === "NotebookEdit"
-              ? "notebook"
-              : "edit",
-        path: null,
-      }),
+      presentation: fileChangePresentation({ path: null, verb }),
+      shape: { changes: [], type: "fileChange" },
     };
   }
-  return genericTool(toolName ?? "unknown", undefined);
-}
-
-export function stripClaudeAgentOutputMetadata(output: string): string {
-  return output
-    .split("\n")
-    .map((line) => line.trimEnd())
-    .filter(
-      (line) => !line.startsWith("agentId:") && !line.startsWith("<usage>"),
-    )
-    .join("\n")
-    .trim();
+  return asGenericTool(toolName ?? "unknown", undefined);
 }

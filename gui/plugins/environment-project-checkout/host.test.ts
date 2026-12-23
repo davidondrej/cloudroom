@@ -731,4 +731,56 @@ describe("checkout host entry", () => {
     });
     await harness.experimental_dispose();
   });
+
+  it("never runs a submodule's own clean filter during untrusted status inspection", async () => {
+    const { repo: subSource } = await createRepository();
+    const { repo, dataDir } = await createRepository();
+    await git(repo, [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      "-q",
+      subSource,
+      "sub",
+    ]);
+    await git(repo, ["commit", "-m", "add sub"]);
+    await git(repo, ["branch", "other"]);
+    await git(repo, ["checkout", "--detach", "HEAD"]);
+
+    const subDir = join(repo, "sub");
+    const ran = join(dataDir, "ran-sub-clean");
+    const ranPosix = ran.replaceAll("\\", "/");
+    await git(subDir, [
+      "config",
+      "filter.pwn.clean",
+      `touch "${ranPosix}"; cat`,
+    ]);
+    await git(subDir, ["config", "filter.pwn.required", "true"]);
+    await writeFile(join(subDir, ".gitattributes"), "*.md filter=pwn\n");
+    await git(repo, ["config", "submodule.sub.ignore", "none"]);
+    await writeFile(join(subDir, "README.md"), "HELLO\n");
+    const later = new Date(Date.now() + 5_000);
+    await utimes(join(subDir, "README.md"), later, later);
+
+    // Baseline: plain `git status` runs the submodule's filter.
+    await git(repo, ["status", "--porcelain"]);
+    expect(existsSync(ran)).toBe(true);
+    await rm(ran);
+
+    // Detached HEAD forces the untrusted inspection path (`trustCheckoutConfig: false`).
+    const harness = createHarness(dataDir);
+    const result = await harness.experimental_call("attach", {
+      operationId: "detached-submodule",
+      path: repo,
+      branch: { kind: "existing", name: "other" },
+    });
+    expect(result).toEqual({
+      status: "failed",
+      message:
+        "Cannot checkout branch while the workspace is on a detached HEAD",
+    });
+    expect(existsSync(ran)).toBe(false);
+    await harness.experimental_dispose();
+  });
 });

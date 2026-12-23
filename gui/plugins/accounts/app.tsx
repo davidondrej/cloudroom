@@ -1,3 +1,4 @@
+import { DeepapiChoice } from "./src/deepapi-choice.js";
 import { computerName } from "@cloudroom/domain/computer-name";
 import {
   useCallback,
@@ -1435,6 +1436,7 @@ function AccountsPage() {
 }
 
 export default definePluginApp((app) => {
+  app.slots.pendingInteraction({ id: "deepapi-consent", component: DeepapiChoice });
   // Settings → Agents → Accounts, the one place for every agent's accounts.
   app.slots.settingsSection({
     id: "accounts",

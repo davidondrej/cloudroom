@@ -16,6 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { chmod, mkdir, readFile, readdir, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { BlockList, isIP } from "node:net";
 import { homedir, networkInterfaces, totalmem } from "node:os";
 import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
@@ -317,22 +318,108 @@ export function isLocalProviderId(providerId: string | null | undefined): boolea
   return LOCAL_PROVIDER_IDS.has(head);
 }
 
+const LOCAL_NETWORKS = [
+  ["0.0.0.0", 32],
+  ["127.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["172.16.0.0", 12],
+  ["192.168.0.0", 16],
+  ["169.254.0.0", 16],
+  ["::", 128],
+  ["::1", 128],
+  ["fc00::", 7],
+  ["fe80::", 10],
+] as const;
+
+const LOCAL_BLOCK_LIST = new BlockList();
+for (const [address, prefix] of LOCAL_NETWORKS) {
+  LOCAL_BLOCK_LIST.addSubnet(
+    address,
+    prefix,
+    address.includes(":") ? "ipv6" : "ipv4",
+  );
+}
+
 export function isLocalBaseUrl(url: string | null | undefined): boolean {
   if (!url) return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.startsWith("{") || trimmed.startsWith("$")) return false;
   try {
-    const parsed = new URL(url.includes("://") ? url : `http://${url}`);
-    const host = parsed.hostname.toLowerCase();
-    return (
+    const parsed = new URL(trimmed.includes("://") ? trimmed : `http://${trimmed}`);
+    const host = parsed.hostname.replace(/^\[|\]$|\.$/gu, "").toLowerCase();
+    if (
       host === "localhost" ||
-      host === "0.0.0.0" ||
-      host === "::1" ||
-      host === "[::1]" ||
-      host.startsWith("127.") ||
-      host.endsWith(".localhost")
-    );
+      host === "host.docker.internal" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local")
+    ) {
+      return true;
+    }
+    const family = isIP(host);
+    if (family === 4) return LOCAL_BLOCK_LIST.check(host, "ipv4");
+    // BlockList also matches IPv4-mapped IPv6 addresses against IPv4 subnets.
+    return family === 6 && LOCAL_BLOCK_LIST.check(host, "ipv6");
   } catch {
     return false;
   }
+}
+
+function extractBaseUrl(rec: Record<string, unknown>): string | undefined {
+  if (typeof rec["baseUrl"] === "string") return rec["baseUrl"];
+  if (typeof rec["baseURL"] === "string") return rec["baseURL"];
+  return undefined;
+}
+
+/** Reads Pi's `models.json` and checks whether `(provider, modelId)` targets localhost or a private LAN, honoring per-model `baseUrl` overrides. */
+export function createPiLocalModelChecker(
+  modelsJsonPath: string,
+): (provider: string, modelId: string, modelBaseUrl?: string) => boolean {
+  const providerUrls = new Map<string, string | undefined>();
+  const modelUrls = new Map<string, string>();
+  try {
+    const stats = statSync(modelsJsonPath);
+    if (stats.isFile() && stats.size <= 4 * 1024 * 1024) {
+      const raw = JSON.parse(readFileSync(modelsJsonPath, "utf8")) as {
+        providers?: unknown;
+      };
+      const providers = raw?.providers;
+      if (providers && typeof providers === "object" && !Array.isArray(providers)) {
+        for (const [name, entry] of Object.entries(providers as Record<string, unknown>)) {
+          if (name === "uncensored" || name === "cloudroom") continue;
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+          const rec = entry as Record<string, unknown>;
+          providerUrls.set(name, extractBaseUrl(rec));
+          const models = rec["models"];
+          if (Array.isArray(models)) {
+            for (const item of models) {
+              if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+              const m = item as Record<string, unknown>;
+              const url = extractBaseUrl(m);
+              if (typeof m["id"] === "string" && url !== undefined) {
+                modelUrls.set(`${name}\0${m["id"]}`, url);
+              }
+            }
+          } else if (models && typeof models === "object") {
+            for (const [id, item] of Object.entries(models as Record<string, unknown>)) {
+              if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+              const url = extractBaseUrl(item as Record<string, unknown>);
+              if (url !== undefined) modelUrls.set(`${name}\0${id}`, url);
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Missing or unreadable models.json: no custom local models detected.
+  }
+  return (provider: string, modelId: string, modelBaseUrl?: string): boolean => {
+    if (provider === "uncensored" || provider === "cloudroom") return false;
+    const effectiveUrl =
+      modelBaseUrl ??
+      modelUrls.get(`${provider}\0${modelId}`) ??
+      providerUrls.get(provider);
+    return isLocalBaseUrl(effectiveUrl);
+  };
 }
 
 function isEmbeddingModelName(id: string): boolean {

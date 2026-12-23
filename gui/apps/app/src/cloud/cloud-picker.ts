@@ -4,7 +4,7 @@ import { cloudHarness, cloudHarnessName, cloudroomConnectionQuery, coreHarnessId
 import { antigravityCloudModels } from "@/lib/antigravity-cloud";
 import { appQueryClient } from "@/lib/app-query-client";
 import { CLAUDE_CODE_ACTIVE_CATALOG_DATA } from "../../../../plugins/provider-claude-code/src/model-catalog-data";
-import { cloudApi, cloudModelOptions, type CloudModel } from "./cloud-api";
+import { cloudApi, cloudModelOptions, visibleCloudModels, type CloudModel } from "./cloud-api";
 
 const cloudProvider = (id: string, displayName = cloudHarnessName(id)): ProviderInfo => ({
   id, pluginId: id, displayName, logoUrl: null,
@@ -39,13 +39,6 @@ const BUILT_IN_MODELS: Record<string, CloudModel[]> = {
   antigravity: [],
   pi: [],
 };
-/** Claude's moving names, beside the exact models they mean (ADR 0249), and Codex's internal models. Neither Cores
- *  before 0.1.174 nor the computer's saved copy mark them `hidden`. */
-const UNLISTED: Record<string, RegExp> = {
-  "claude-code": /^(default|best|opus|fable|sonnet|haiku)(\[1m\])?$/u,
-  codex: /^(gpt-reserve|codex-auto-review)$/u,
-};
-
 /** What a Cloud thread can pick: the computer's own answer (live, or the phone's saved copy) plus what Cloud adds. */
 export async function withCloud(computer: SystemExecutionOptionsResponse, providerId: string | null): Promise<SystemExecutionOptionsResponse> {
   const catalog = await cloudApi.models();
@@ -58,7 +51,7 @@ export async function withCloud(computer: SystemExecutionOptionsResponse, provid
   // With nothing awake in Cloud, its list as the computer last saw it.
   const rows: CloudModel[] = catalog[core as "codex"] ??
     cloudHarness(await appQueryClient.ensureQueryData(cloudroomConnectionQuery).catch(() => undefined), core)?.models ?? [];
-  const live = rows.filter(({ model, hidden }) => !hidden && !UNLISTED[core]?.test(model));
+  const live = visibleCloudModels(core, rows);
   const known = computer.models.length || core !== "antigravity"
     ? computer.models
     : antigravityCloudModels(String((await cloudApi.antigravity({ action: "status" }).catch(() => null))?.catalog ?? ""));

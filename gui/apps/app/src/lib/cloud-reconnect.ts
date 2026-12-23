@@ -96,10 +96,10 @@ async function reconnect(provider: keyof typeof SIGN_IN): Promise<void> {
   try {
     let status = await signIn.start();
     if (generations.get(provider) !== gen) return;
-    // A device code (a cloud VM): open the page and copy the code. Without one, the CLI on this Mac opened the browser.
-    if (status.state === "waiting" && status.verification_url && status.user_code) {
+    // A device code (a cloud VM) or website-managed browser OAuth (`login_id === "oauth"`): open the page here.
+    if (status.state === "waiting" && status.verification_url && (status.user_code || status.login_id === "oauth")) {
       openUrlInExternalBrowser(status.verification_url);
-      void navigator.clipboard?.writeText(status.user_code).catch(() => {});
+      if (status.user_code) void navigator.clipboard?.writeText(status.user_code).catch(() => {});
     }
     for (const until = Date.now() + GIVE_UP_MS; status.state === "waiting" && Date.now() < until;) {
       set(provider, { waiting: true, loginId: status.login_id, url: status.verification_url, code: status.user_code, error: null });

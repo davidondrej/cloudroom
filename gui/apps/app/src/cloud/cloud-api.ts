@@ -110,8 +110,18 @@ export type CloudModels = Partial<Record<"codex" | "claude-code" | "antigravity"
   uncensored?: CloudUncensoredCatalog;
 };
 
+/** Claude's moving names, beside the exact models they mean (ADR 0249), and Codex's internal models. Neither Cores
+ *  before 0.1.174 nor the computer's saved copy mark them `hidden`. */
+const UNLISTED: Record<string, RegExp> = {
+  "claude-code": /^(default|best|opus|fable|sonnet|haiku)(\[1m\])?$/u,
+  codex: /^(gpt-reserve|codex-auto-review)$/u,
+};
+
+export const visibleCloudModels = (core: string, rows: CloudModel[]) =>
+  rows.filter(({ model, hidden }) => !hidden && !UNLISTED[core]?.test(model));
+
 /** The provider stays in front, since several offer the same model: "opencode-go/claude-haiku-5-5" is "opencode-go/Haiku 5.5". */
-const modelLabel = (model: string) =>
+export const formatModelId = (model: string) =>
   model === "default" || model === "acp-default" ? "Agent default" : model.replace(/[^/]+$/u, formatModelName);
 
 /** Supplement a saved picker without losing its labels, default or newer local models. */
@@ -124,7 +134,7 @@ export function cloudModelOptions(rows: CloudModel[], preferred: ReasoningLevel 
     const levels = reasoningLevelSchema.options.filter(level => reasoning_levels.includes(level));
     if (!levels.length) continue;
     models.push({
-      id: model, model, displayName: name ?? modelLabel(model), description: "",
+      id: model, model, displayName: name ?? formatModelId(model), description: "",
       supportedReasoningEfforts: levels.map(reasoningEffort => ({ reasoningEffort, description: "" })),
       defaultReasoningEffort: levels.includes(preferred) ? preferred : levels[0]!,
       isDefault: models.length === 0,

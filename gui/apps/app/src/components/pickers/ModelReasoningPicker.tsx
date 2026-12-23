@@ -16,6 +16,7 @@ import { DSH, type ModelInfo, type ReasoningLevel, type ServiceTier } from "@clo
 import { useQueryClient } from "@tanstack/react-query";
 import { useAtomValue } from "jotai";
 import { useInRouterContext, useNavigate } from "react-router";
+import { formatModelId } from "@/cloud/cloud-api";
 import { getSettingsRoutePath } from "@/lib/route-paths";
 import {
   stripModelBrandPrefix,
@@ -439,7 +440,7 @@ export function ModelReasoningPicker({
   const selectedModelOption =
     selectedOptions.find((m) => m.value === modelValue) ??
     modelOptions.find((m) => m.value === modelValue);
-  const selectedModelLabel = selectedModelOption?.label ?? modelValue ?? "";
+  const selectedModelLabel = selectedModelOption?.label ?? (modelValue ? formatModelId(modelValue) : "");
   const hasSelectedModel = selectedModelLabel.trim().length > 0;
   const selectedProviderLabel = selectedProvider?.label ?? selectedProviderId;
   const selectedModelLoadErrorMatches =
@@ -636,7 +637,6 @@ export function ModelReasoningPicker({
             selectedModel: "",
             preferredReasoningLevel: reasoningValue,
             provider: previewProvider,
-            catalogIsVerified: previewCatalogIsVerified,
             formatModelLabel: formatModelLabel ?? preserveModelLabel,
           })
         : null,
@@ -645,7 +645,6 @@ export function ModelReasoningPicker({
       cloudModels,
       hideLocalOnly,
       isPreviewing,
-      previewCatalogIsVerified,
       previewProvider,
       previewQuery.data?.models,
       previewQuery.data?.selectedOnlyModels,

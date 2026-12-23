@@ -454,6 +454,12 @@ export function buildErrorRow(
       ((!providerErrorInfo || providerErrorInfo.category === "unknown") &&
         PROVIDER_PLAN_LIMIT_RE.test(combinedText)));
   const refusal = !isReconnect && providerErrorInfo?.category === "policy";
+  const code = event.type === "provider/error" ? providerErrorInfo?.providerCode : event.code;
+  if (!isReconnect && !planLimit && !refusal && !creditsTitle &&
+      (code === "model_not_found" || code === "modelNotFound" || code === "model_rejected" || code === "invalid_model")) {
+    title = "Model unavailable";
+    detail = rawDetail ?? rawMessage;
+  }
 
   return {
     id: messageId(event.threadId, "error", `${meta.seq}`),
@@ -1017,7 +1023,7 @@ export function parseOperationEvent(
         : event.operation === THREAD_CONTEXT_CLEAR_OPERATION &&
             event.status === "completed"
           ? "Context cleared"
-          : event.operation === "computer_switched"
+          : event.operation === "computer_switched" || event.operation === "deepapi_choice"
             ? event.message
             : `${capitalize(event.operation.replace(/_/g, " "))} ${event.status}`;
 

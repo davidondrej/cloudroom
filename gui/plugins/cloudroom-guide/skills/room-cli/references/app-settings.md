@@ -110,14 +110,14 @@ This blocks common catastrophic shell commands; it is not a sandbox.
 
 ## New branch prefix
 
-- `managedBranchPrefix` defaults to `bb/`. Set it with
+- `managedBranchPrefix` defaults to `room/`. Set it with
   `room-cli settings general managedBranchPrefix <prefix>`.
 - cloudroom puts the prefix in front of every branch name it creates for a managed
   worktree or a new checkout branch, so the default gives
-  `bb/fix-login-flow-thr_ab12cd34ef`.
+  `room/fix-login-flow-34ef`.
 - A prefix does not need a trailing slash. `sawyer/wt-` gives
-  `sawyer/wt-fix-login-flow-thr_ab12cd34ef`, and an empty prefix gives
-  `fix-login-flow-thr_ab12cd34ef`.
+  `sawyer/wt-fix-login-flow-34ef`, and an empty prefix gives
+  `fix-login-flow-34ef`.
 - cloudroom rejects a prefix that cannot start a valid git branch name, such as one
   with a space or a leading `-`. The maximum length is 64 characters.
 - The new prefix applies to branches cloudroom creates after the change. It does not
@@ -192,7 +192,7 @@ This blocks common catastrophic shell commands; it is not a sandbox.
 Machine access: `room-cli settings general machineServerUrl https://cloudroom.example.com`
 sets the server URL reachable by machines. Set `null` to use ROOM_EXTERNAL_URL.
 `room-cli settings general defaultMachineAccess direct` selects direct access;
-`connect` selects bb Cloud; `null` selects the first registered access provider,
+`connect` selects Cloudroom Connect; `null` selects the first registered access provider,
 or direct when none is registered. An unpaired provider remains selected and
 reports setup required. `room-cli settings show --json` includes serverAccess with the
 effective direct URL, its source and provider availability. Availability is refreshed

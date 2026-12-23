@@ -27,10 +27,7 @@ import { cloudForkOf, releaseForkThread } from "./fork.js";
 import type { CloudLifecycle } from "./lifecycle.js";
 import { localProjectNote, workspaceId, workspaceName } from "./project-copy.js";
 import {
-  assertCloudPiModel,
-  automaticReasoning,
-  cloudOffersTier,
-  cloudPromptLimit,
+  assertCloudPiModel, assertCodexModel, automaticReasoning, cloudOffersTier, cloudPromptLimit,
   cloudStep,
   commandReasoning,
   connectionFailure,
@@ -166,6 +163,7 @@ export class CloudMessaging {
       const refusal = await this.rt.sandboxes.startRefusal(request.cloudTarget);
       if (refusal) throw new ApiError(429, "cloud_start_refused", refusal);
     }
+    assertCodexModel(request.providerId, model, capabilities);
     const remoteModel = capabilities ? coreModel(request.providerId, model, capabilities) : null;
     // A sleeping sandbox's saved catalog may predate a login or OpenCode config edit; its Core checks the model at start.
     // Core skips its model probes on a full disk, so with no disk reading (a slow /health) a missing catalog is Core's call too (#4021).
@@ -197,7 +195,7 @@ export class CloudMessaging {
           ...(this.rt.host.getAppSettings().codexContextWindow !== null
             ? { codex_context_window: this.rt.host.getAppSettings().codexContextWindow! }
             : {}),
-          system_prompt: this.rt.host.buildSystemPrompt(made.id, made.projectId, this.rt.sandboxes.vpsConnected, projectNote, !sandbox, tx),
+          ...this.rt.host.snapshotSystemPrompt(tx, made, this.rt.sandboxes.vpsConnected, projectNote, !sandbox),
           ...(request.serviceTier && request.serviceTier !== "default" ? { service_tier: request.serviceTier } : {}),
           ...(request.baseBranch ? { base_branch: request.baseBranch } : {}),
           ...(codeFrom ? { code_from: codeFrom } : {}), ...keys, ...personal(request),

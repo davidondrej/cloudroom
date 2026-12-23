@@ -14,7 +14,11 @@ export const PI_BUNDLED_CLI_ENV = "ROOM_BUNDLED_PI_CLI";
 const DEFAULT_STARTUP_BUDGET_MS = 100_000;
 
 const ANSI_SGR_PATTERN = /\u001b\[[\d;]*m/gu;
-const WINDOWS_MANAGED_LAUNCH_LINE = '"%node%" "%~dp0pi-launcher.js" %*';
+// The second form is what older managed installs were reported to write.
+const WINDOWS_MANAGED_LAUNCH_LINES = [
+  '"%node%" "%~dp0pi-launcher.js" %*',
+  'node "%~dp0pi-launcher.js" %*',
+];
 const WINDOWS_MANAGED_NODE_CHECK =
   'IF EXIST "%LOCALAPPDATA%\\pi-node\\current\\node.exe" SET "node=%LOCALAPPDATA%\\pi-node\\current\\node.exe"';
 const SAFE_RELEASE_VERSION = /^[0-9A-Za-z._+-]+$/u;
@@ -162,7 +166,8 @@ export function resolveManagedWindowsPi(
     }
 
     const shimText = readUtf8NoBom(cmdShim);
-    if (!shimText.split(/\r?\n/u).includes(WINDOWS_MANAGED_LAUNCH_LINE)) {
+    const shimLines = shimText.split(/\r?\n/u);
+    if (!WINDOWS_MANAGED_LAUNCH_LINES.some((line) => shimLines.includes(line))) {
       return null;
     }
 

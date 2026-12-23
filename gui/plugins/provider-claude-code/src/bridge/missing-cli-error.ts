@@ -1,25 +1,36 @@
-const MISSING_NATIVE_CLI_PATTERN = /Native CLI binary for .+ not found/;
-const MISSING_CLAUDE_CLI_GUIDANCE =
-  "Cloudroom could not find the Claude Code CLI on this machine. Install Claude Code (https://claude.com/claude-code), or set ROOM_CLAUDE_CODE_EXECUTABLE to the full path of the claude binary, then restart Cloudroom.";
-// npm 12 skips Claude Code's postinstall unless allowed, leaving the package's
-// own placeholder as `claude`, which macOS won't run (#1074).
-const PLACEHOLDER_PATTERN = /\bspawn ENOEXEC\b/;
-const PLACEHOLDER_GUIDANCE =
-  "Claude Code can't start: `claude` is still Claude Code's placeholder, because npm skipped its setup script, and Cloudroom could not finish it. Run `npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@latest` (with sudo if your npm installs need it), then send your message again.";
+const CLI_GUIDANCE_RULES: ReadonlyArray<{
+  code: "cli_missing" | "cli_placeholder";
+  guidance: string;
+  pattern: RegExp;
+}> = [
+  {
+    code: "cli_missing",
+    guidance:
+      "Cloudroom could not find the Claude Code CLI on this machine. Install Claude Code (https://claude.com/claude-code), or set ROOM_CLAUDE_CODE_EXECUTABLE to the full path of the claude binary, then restart Cloudroom.",
+    pattern: /Native CLI binary for .+ not found/,
+  },
+  {
+    // npm 12 can skip postinstall leaving Claude's placeholder binary (#1074).
+    code: "cli_placeholder",
+    guidance:
+      "Claude Code can't start: `claude` is still Claude Code's placeholder, because npm skipped its setup script, and Cloudroom could not finish it. Run `npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@latest` (with sudo if your npm installs need it), then send your message again.",
+    pattern: /\bspawn ENOEXEC\b/,
+  },
+];
 
-/** What to do when Claude Code is missing or only its placeholder, else null. */
+function matchCliRule(message: string) {
+  return CLI_GUIDANCE_RULES.find((rule) => rule.pattern.test(message)) ?? null;
+}
+
 export function claudeCliGuidance(message: string): string | null {
-  if (MISSING_NATIVE_CLI_PATTERN.test(message)) {
-    return MISSING_CLAUDE_CLI_GUIDANCE;
-  }
-  return PLACEHOLDER_PATTERN.test(message) ? PLACEHOLDER_GUIDANCE : null;
+  return matchCliRule(message)?.guidance ?? null;
 }
 
 export function translateMissingClaudeCliError(error: unknown): unknown {
-  const guidance =
-    error instanceof Error ? claudeCliGuidance(error.message) : null;
-  if (guidance === null) return error;
-  // The code reaches telemetry as the failure's category (cli-missing, cli-placeholder).
-  const code = guidance === MISSING_CLAUDE_CLI_GUIDANCE ? "cli_missing" : "cli_placeholder";
-  return Object.assign(new Error(guidance, { cause: error }), { code });
+  if (!(error instanceof Error)) return error;
+  const matched = matchCliRule(error.message);
+  if (!matched) return error;
+  return Object.assign(new Error(matched.guidance, { cause: error }), {
+    code: matched.code,
+  });
 }

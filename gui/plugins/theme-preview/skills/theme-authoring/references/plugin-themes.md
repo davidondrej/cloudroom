@@ -4,7 +4,7 @@ Plugins can ship themes via `package.json`:
 
 ```json
 {
-  "bb": {
+  "room": {
     "themes": [
       { "id": "ocean", "name": "Ocean", "css": "./themes/ocean.css" }
     ]

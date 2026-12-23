@@ -5,10 +5,8 @@ main{width:100%;max-width:440px;padding:36px;border:1px solid #303030;background
 .brand{color:inherit;text-decoration:none;font-size:24px;font-weight:700;letter-spacing:-1px}.brand span{color:var(--accent)}
 h1{margin:32px 0 12px;font-size:26px;font-weight:500;letter-spacing:-.5px;line-height:1.2}
 p{margin:0 0 20px;color:#b5b5b5;font-size:15px}
-form{display:flex;flex-direction:column;gap:12px}
-input{width:100%;height:56px;padding:0 16px;color:#fafafa;background:#1e1e1e;border:1px solid var(--accent);font:inherit;font-size:20px;letter-spacing:3px;text-transform:uppercase}
 button,.button{display:flex;align-items:center;justify-content:center;min-height:48px;padding:0 20px;border:0;background:var(--accent);color:#0a0a0a;font:700 15px Arial,Helvetica,sans-serif;text-decoration:none;cursor:pointer}
-.error{color:#ff8a80}.note{font-size:13px;color:#8a8a8a;margin:20px 0 0}
+.note{font-size:13px;color:#8a8a8a;margin:20px 0 0}
 `;
 
 function escapeHtml(value: string): string {
@@ -37,12 +35,11 @@ function page(body: string, status: number, refreshSeconds?: number): Response {
   );
 }
 
-export function codePage(action: string, error?: string, status = error ? 400 : 401): Response {
+export function phoneSignInPage(websiteUrl: string, status: number): Response {
   return page(
     `<h1>Open Cloudroom on your phone</h1>
-     <p>Enter the code from the Cloudroom desktop app: Settings → Cloudroom Connect.</p>
-     ${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
-     <form method="get" action="${escapeHtml(action)}"><input name="code" aria-label="Code" placeholder="ABCD-EFGH" oninput="var c=this.value.toUpperCase().replace(/[^A-Z0-9]/g,'');if(c!==this.value)this.value=c" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required><button type="submit">Open Cloudroom</button></form>`,
+     <p>Use the same Cloudroom account as on your computer.</p>
+     <a class="button" href="${escapeHtml(new URL("/m", websiteUrl).href)}">Sign in</a>`,
     status,
   );
 }

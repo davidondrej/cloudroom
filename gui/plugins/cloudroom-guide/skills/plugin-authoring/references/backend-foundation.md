@@ -3,12 +3,12 @@
 ## The backend factory
 
 ```ts
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 
-export default async function plugin(bb: BbPluginApi) {
+export default async function plugin(room: RoomPluginApi) {
   // Register surfaces here. Load-safe: settings, storage, http, rpc,
   // realtime, background, cli, agents, ui, events, status, onDispose.
-  // bb.sdk works here in the real server, but prefer it in handlers/services
+  // room.sdk works here in the real server, but prefer it in handlers/services
   // (bind-gated — see below).
 }
 ```
@@ -16,7 +16,7 @@ export default async function plugin(bb: BbPluginApi) {
 The factory runs at load/reload/enable (time-boxed 30s). A throwing initial
 factory puts the plugin in `error` status with the message as the detail; a
 throwing reload candidate leaves the prior registration set running and
-reports the reload failure in its detail. `bb.pluginId` is the plugin's own id.
+reports the reload failure in its detail. `room.pluginId` is the plugin's own id.
 
 The complete top-level factory API is `pluginId`, `log`, `settings`, `storage`,
 `http`, `rpc`, `realtime`, `background`, `cli`, `agents`, `providers`, `ui`,
@@ -27,12 +27,12 @@ The complete top-level factory API is `pluginId`, `log`, `settings`, `storage`,
 Keyed registrations must be unique within one factory execution: duplicate
 settings, routes, rpc methods, services, schedules, CLI registrations, tools,
 instruction providers or mention providers are rejected.
-Listeners are different: `bb.events.on`, settings `onChange`, `onDispose`, and
+Listeners are different: `room.events.on`, settings `onChange`, `onDispose`, and
 `onInstall` are additive, so registering multiple listeners is supported.
 
-### bb.onInstall
+### room.onInstall
 
-`bb.onInstall(handler)` runs once, right after the user installs the plugin
+`room.onInstall(handler)` runs once, right after the user installs the plugin
 and its server entry has loaded. It does not run on update, reload, enable,
 or server restart, nor for bundled plugins; reinstalling after removal runs
 it again. Use it for one-time setup the user expects from installing. A
@@ -40,22 +40,22 @@ handler that throws is logged and the install still succeeds; the install
 waits at most 30 seconds for handlers. In tests, `harness.lifecycle.install()`
 runs them.
 
-### bb.log
+### room.log
 
-`bb.log.debug|info|warn|error(message: string)` — goes to the server log
+`room.log.debug|info|warn|error(message: string)` — goes to the server log
 (prefixed `[plugin:<id>]`) and to the per-plugin JSONL file behind
 `room-cli plugin logs <id> [-n N] [-f]`.
 
-### bb.settings
+### room.settings
 
-`bb.settings.define(descriptors)` declares settings descriptors (rendered
+`room.settings.define(descriptors)` declares settings descriptors (rendered
 in Settings → Plugins and editable via `room-cli plugin config <id> set <key>
 <value>`). Five descriptor types:
 
 ```ts
 import { z } from "zod";
 
-const settings = bb.settings.define({
+const settings = room.settings.define({
   apiKey: { type: "string", label: "API key", secret: true }, // 0600 file, never in db or frontend
   teamKey: { type: "string", label: "Team", default: "" },
   // Multi-line editor (JSON, lists); the value is still a string the plugin
@@ -117,43 +117,43 @@ to the browser. `experimental_set` accepts only the fields defined by that
 handle, accepts `null` to unset one, fires `onChange`, and returns the handle's
 effective values.
 
-### bb.storage
+### room.storage
 
-- `bb.storage.kv` — namespaced JSON key-value rows in cloudroom.db:
+- `room.storage.kv` — namespaced JSON key-value rows in cloudroom.db:
   `get<T>(key)`, `set(key, value)`, `delete(key)`, `list(prefix?)`. Values
   are capped at **256KB each** — kv is for cursors, links, and small state;
   caches and datasets go in the plugin database.
-- `bb.storage.database()` — the plugin's own better-sqlite3 database at
+- `room.storage.database()` — the plugin's own better-sqlite3 database at
   `<dataDir>/plugins/<id>/data.db` (WAL, busy_timeout 5000). Handles are
   host-tracked and closed on reload; a closed handle throws.
-- `bb.storage.migrate(db, statements)` — statement index = migration id;
+- `room.storage.migrate(db, statements)` — statement index = migration id;
   unapplied statements run in one transaction. **Append-only**: never
   reorder or edit shipped statements, only push new ones.
 
 ```ts
-const db = bb.storage.database();
-bb.storage.migrate(db, [
+const db = room.storage.database();
+room.storage.migrate(db, [
   `CREATE TABLE IF NOT EXISTS issues (id TEXT PRIMARY KEY, title TEXT NOT NULL)`,
 ]);
 ```
 
-### bb.server
+### room.server
 
-Read-only facts about the running server. `bb.server.loopbackBaseUrl` is the
+Read-only facts about the running server. `room.server.loopbackBaseUrl` is the
 server's own loopback base URL (e.g. `http://127.0.0.1:38886`), which serves
 the SPA + `/api` + `/ws` — for plugins that proxy or relay traffic back to
 the server itself (the builtin connect plugin's tunnel is the canonical
-user). **Bind-gated** like `bb.sdk`: reading it before the server is
+user). **Bind-gated** like `room.sdk`: reading it before the server is
 listening throws, so prefer reading it from handlers, services, and timers.
-`bb.server.experimental_appUrl` gives the operator-configured public app URL,
+`room.server.experimental_appUrl` gives the operator-configured public app URL,
 or `null` when `ROOM_APP_URL` is empty. It is not bind-gated.
-`bb.server.experimental_dataDir` gives the exact server data directory for a
-migration from BB-managed files. Do not write plugin state there. Use
-`bb.storage` for plugin-owned state.
+`room.server.experimental_dataDir` gives the exact server data directory for a
+migration from Cloudroom-managed files. Do not write plugin state there. Use
+`room.storage` for plugin-owned state.
 
-### bb.hosts
+### room.hosts
 
-For a plugin with a singular `bb.host` entry, define one runtime contract
+For a plugin with a singular `room.host` entry, define one runtime contract
 shared by the server and host modules:
 
 ```ts
@@ -161,7 +161,7 @@ shared by the server and host modules:
 import {
   defineRpcContract,
   type ExperimentalHostSignals,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom-dev/plugin-sdk";
 import { z } from "zod";
 
 export const hostContract = defineRpcContract({
@@ -182,7 +182,7 @@ The host entry default-exports its implementation:
 
 ```ts
 // host.ts
-import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
+import { experimental_defineHostEntry } from "@cloudroom-dev/plugin-sdk/host";
 import { hostContract, hostSignals } from "./contract.js";
 
 export default experimental_defineHostEntry({
@@ -206,14 +206,14 @@ Do not construct the entry object without this helper.
 
 A host entry that deletes a directory it owns should first call
 `experimental_killProcessesWithCwdUnder({ directory })` from
-`@get-bb/plugin-sdk/host`, which SIGTERMs every process whose working
+`@cloudroom-dev/plugin-sdk/host`, which SIGTERMs every process whose working
 directory is at or under it and SIGKILLs what survives the grace. Removing a
 workspace out from under a running process otherwise leaves it alive.
 
 The server factory calls only its own host entry:
 
 ```ts
-const host = bb.hosts.experimental_client({
+const host = room.hosts.experimental_client({
   contract: hostContract,
   experimental_signals: hostSignals,
 });
@@ -257,7 +257,7 @@ Host signals are schema-validated, private to the plugin that owns the host
 entry, and ephemeral. Use them as invalidations or progress notifications, not
 as durable state; the server callback receives the authenticated `hostId`.
 V1 calls still target only an explicit enrolled host. If a method operates on
-an environment or directory, resolve it with `bb.sdk` and put the needed id or
+an environment or directory, resolve it with `room.sdk` and put the needed id or
 absolute path in that method's typed input. Core does not infer an environment,
 cwd, or lock for host RPC.
 
@@ -271,7 +271,7 @@ do not emit it. The event is ephemeral, so long-lived plugins must also
 reconcile when their target host reconnects. On reconnect, the daemon keeps
 workers whose generation is still active and disposes generations disabled or
 replaced while it was offline. There is no global worker-count limit. Host code
-receives the normalized user `PATH` without daemon-owned `BB_*` variables.
+receives the normalized user `PATH` without daemon-owned `ROOM_*` variables.
 
 Host limits protect the daemon:
 
@@ -288,10 +288,10 @@ Host limits protect the daemon:
 
 These single-worker, idle-eviction, retention, and call-timeout rules describe
 the host RPC consumer only. Another daemon subsystem may attach the same
-`bb.host` artifact through a different bootstrap and own a separate process
+`room.host` artifact through a different bootstrap and own a separate process
 lifecycle.
 
-Host production code may import public `@get-bb/plugin-sdk` entrypoints, Node
+Host production code may import public `@cloudroom-dev/plugin-sdk` entrypoints, Node
 APIs, and ordinary third-party dependencies. It must not import private
 monorepo packages such as `@cloudroom/domain`, `@cloudroom/host-workspace`, or any other
 `@cloudroom/*` package; the host artifact build rejects those imports anywhere in its
@@ -299,30 +299,30 @@ dependency graph, including type-only imports and relative paths that resolve
 into a private package. Keep shared contract types plugin-local and validate
 them at the RPC boundary.
 
-Where `@get-bb/plugin-sdk` goes in `package.json` depends on what the host
+Where `@cloudroom-dev/plugin-sdk` goes in `package.json` depends on what the host
 entry imports. A host entry that uses only the root helpers
 (`experimental_defineHostEntry`, `defineRpcContract`,
 `PLUGIN_CLI_OUTPUT_MAX_BYTES`) keeps the SDK in exact `devDependencies`: the
 host builder stubs those helpers and bundles them into the self-contained
 artifact, including for managed Git installs, which run
 `npm install --omit=dev`. A host entry that imports
-`@get-bb/plugin-sdk/provider-bridge` or a
-published `@get-bb/plugin-sdk/host` contract such as
+`@cloudroom-dev/plugin-sdk/provider-bridge` or a
+published `@cloudroom-dev/plugin-sdk/host` contract such as
 `experimental_nativeRootsHostContract` is bundled from the plugin's own SDK
 install, so that plugin lists the SDK under `dependencies` (see
-"bb.providers.register — agent providers" below; every provider plugin in
+"room.providers.register — agent providers" below; every provider plugin in
 cloudroom does this). Either way the daemon never resolves the SDK or private Cloudroom
 packages from the plugin at runtime.
 
 Pure JavaScript dependencies are bundled. For external tools, use
-`child_process` to probe or invoke tools on `PATH`. bb V1 provides no
+`child_process` to probe or invoke tools on `PATH`. Cloudroom provides no
 privileged package installer; a plugin that invokes a system installer owns
 user consent, elevation, platform-specific behavior, and recovery.
 
-The rest of `bb.hosts` controls shared loopback port exposure.
+The rest of `room.hosts` controls shared loopback port exposure.
 
 Control-plane declarations for host-local daemon behavior. Use
-`bb.hosts.declareSharedPorts(hostId, ports)` to replace this plugin's
+`room.hosts.declareSharedPorts(hostId, ports)` to replace this plugin's
 desired loopback port set for one host. `ports` contains integers from 1–65535;
 the server deduplicates and sorts them, owns the generation, and delivers the
 resulting set to the daemon. If an enrolled host is offline, the declaration
@@ -331,7 +331,7 @@ session reconnects. The call fails with an actionable error if the host has no
 cloudroom connect machine enrollment or its connected daemon reports that the local
 machine credential is missing.
 
-Call `await bb.hosts.ensureSharedPortTunnel(hostId)` to lazily assign and read
+Call `await room.hosts.ensureSharedPortTunnel(hostId)` to lazily assign and read
 the host's `{ label, baseDomain }` for constructing public URLs. The enrolled
 daemon derives both from its trusted gate; plugins cannot choose a domain or
 send tunnel identity toward a credential-bearing daemon connection.
@@ -342,7 +342,7 @@ socket primitives. Add streaming only for a use case that cannot use bounded
 calls, pagination, and lossy invalidation signals.
 
 ```ts
-const tunnel = await bb.hosts.ensureSharedPortTunnel(hostId);
-bb.hosts.declareSharedPorts(hostId, [3000, 4173]);
+const tunnel = await room.hosts.ensureSharedPortTunnel(hostId);
+room.hosts.declareSharedPorts(hostId, [3000, 4173]);
 const url = `https://${tunnel.label}--3000.${tunnel.baseDomain}`;
 ```

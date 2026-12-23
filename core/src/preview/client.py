@@ -1425,13 +1425,13 @@ MAC_LEVELS = ('off', 'read-only', 'ask', 'full')
 # (/tmp/cloudroom.*, a pull's /tmp/cloudroom-copy-*), so they can't take over other programs' temp files or sockets, like
 # tmux's (#1933). Apple's bash 3.2 ignores TMPDIR for here-documents, so it may also create and remove its own
 # /tmp/sh-thd-N, but never write into one that exists. They can listen on Unix sockets only in their own temp folder.
-# No signals to other processes, and no tools that drive apps or system settings. Beyond those named tools, they cannot
+# No signals to other processes, and no tools that drive apps, system settings or the Keychain. Beyond those, they cannot
 # run programs from the temp folders, open apps or URLs through Launch Services, send Apple Events, create launchd
 # jobs, or write preferences through cfprefsd.
 # Nothing they start outlives them (end). macOS also refuses setuid tools like ps and top here; pgrep and lsof still work.
 # They also cannot reach this Mac's own servers and sockets (the app's local API, ssh-agent, Docker; DNS still works) or
 # read Cloudroom's folders beyond its tools (hidden_folders), so they cannot act through the app, its tokens or its
-# browser's logins (ADR 0260). The internet works.
+# browser's logins (ADR 0260), nor the user's own keys (USER_KEYS). The internet works.
 READ_ONLY = ('(version 1)(allow default)(deny file-write*)'
              '(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\\.") (regex #"^/private/tmp/cloudroom-copy-")'
              ' (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))'
@@ -1445,7 +1445,8 @@ READ_ONLY = ('(version 1)(allow default)(deny file-write*)'
              '(allow file-write-data (literal "/private/tmp"))'
              '(deny signal (target others))'
              '(deny process-exec (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/shortcuts")'
-             ' (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults"))'
+             ' (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults")'
+             ' (literal "/usr/bin/security"))'
              '(deny process-exec (subpath "/private/tmp") (subpath "/private/var/folders"))'
              # System services act outside this sandbox, so block the routes rather than only the tools that use them.
              '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents")'
@@ -1468,6 +1469,9 @@ READ_ONLY_OLD_KEYS = '(regex #"/bb-app\\.[^/]+/access\\.curl$")'
 # other Macs, and a copy of the relay key. Names from the app's DESKTOP_RELEASE_INFO (desktop-update-provider.ts), and
 # main.ts for an unpackaged Cloudroom Dev, whose usual profile is in its data folder anyway (run-electron-dev.mjs).
 DESKTOP_APPS = ('Cloudroom', 'Cloudroom Nightly', 'Cloudroom Dev')
+# The user's own SSH, cloud, GitHub and Docker logins (ADR 20261223-132238). Not on Windows yet.
+USER_KEYS = () if WINDOWS else ('.ssh', '.aws', '.azure', '.gnupg', '.kube', '.netrc', '.git-credentials',
+                                '.config/gh', '.config/gcloud', '.docker/config.json')
 
 
 def desktop_profiles():
@@ -1507,9 +1511,9 @@ def hidden_folders(data):
     """Cloudroom's folders with keys, in two lists. First its data folders (this app's and any other copy's, like a dev
     build's), whose tools stay readable (READ_ONLY_TOOLS). Then those nothing reopens: each machine install here for
     another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, the desktop app's
-    profile on each release channel (DESKTOP_APPS), and the `cloudroom` CLI's config folder with its Compute API key
-    (cli_folder). An install or a profile can be a link. Older installs could use another folder; their LaunchAgent names
-    it."""
+    profile on each release channel (DESKTOP_APPS), the `cloudroom` CLI's config folder with its Compute API key
+    (cli_folder), and the user's own USER_KEYS. Any of them can be a link. Older installs could use another folder; their
+    LaunchAgent names it."""
     home = Path.home()
     roots = [home / '.cloudroom-machines', home / '.bb-machines']
     machines = list(roots)
@@ -1527,7 +1531,7 @@ def hidden_folders(data):
                         if folder.is_absolute():
                             machines.append(folder)
     return (real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev']),
-            real_paths([*machines, *desktop_profiles(), cli_folder()]))
+            real_paths([*machines, *desktop_profiles(), cli_folder(), *(home / name for name in USER_KEYS)]))
 
 
 def read_only(data, temp, *marks):
@@ -1541,11 +1545,11 @@ def read_only(data, temp, *marks):
               **{f'MACHINE_{n}': path for n, path in enumerate(machines)}}
     subpaths = lambda name, paths: ''.join(f' (subpath (param "{name}_{n}"))' for n in range(len(paths)))
     names = ''.join(f' (global-name "{mark}")' for mark in marks)  # Labels and hex only, so nothing to escape.
-    # Machine installs, desktop profiles and the CLI's config folder come last, after the tools and temp-folder exceptions,
-    # so neither can reopen them.
+    # The second list comes last, after the tools and temp-folder exceptions, so neither can reopen it. Only contents are
+    # hidden (file-read-data): without metadata, a plain `ls -la ~` fails.
     profile = (READ_ONLY + (f'(deny mach-lookup{names})' if names else '') +
-               f'(deny file-read*{subpaths("FOLDER", folders)}){READ_ONLY_TOOLS}'
-               f'(deny file-read* file-write*{subpaths("MACHINE", machines)} {READ_ONLY_OLD_KEYS})')
+               f'(deny file-read-data{subpaths("FOLDER", folders)}){READ_ONLY_TOOLS}'
+               f'(deny file-read-data file-write*{subpaths("MACHINE", machines)} {READ_ONLY_OLD_KEYS})')
     return ['/usr/bin/sandbox-exec', *(arg for key, path in params.items() for arg in ('-D', f'{key}={path}')), '-p', profile]
 
 
@@ -2773,9 +2777,9 @@ class MacJobs:
             # Blocked local connections or writes fail as EPERM / Permission denied / Access is denied.
             ro_signs = (b'not permitted', b'eperm', b"couldn't connect", b'permission denied', b'access is denied') if WINDOWS else (b'not permitted', b'eperm', b"couldn't connect")
             if sandboxed and result['code'] and any(sign in output['stderr'].lower() for sign in ro_signs) and b'deadlock avoided' not in output['stderr'].lower():
-                output['stderr'] += PUSH_HINT if job.get('copy') else (b"\nCloudroom: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read Cloudroom's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
+                output['stderr'] += PUSH_HINT if job.get('copy') else (b"\nCloudroom: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read SSH and cloud keys, the Keychain or Cloudroom's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
                                      if mac_level(self.enabled() or {}) == 'read-only' else
-                                     b"\nCloudroom: this ran read-only, without this Mac's local servers, sockets, or Cloudroom's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, "
+                                     b"\nCloudroom: this ran read-only, without this Mac's local servers, sockets, SSH and cloud keys, Keychain, or Cloudroom's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, "
                                      b'rerun with `room-cli mac run --write ...`; the user approves it first.\n')
             # Reading an iCloud file that "Optimize Mac Storage" moved off the Mac downloads it, which the sandbox blocks (#144).
             if sandboxed and result['code'] and b'deadlock avoided' in output['stderr'].lower():

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { threadEventTokenUsageBreakdownSchema } from "../src/provider-event.js";
+import { threadEventTokenUsageBreakdownSchema } from "../src/events.js";
 
 const legacy = {
   totalTokens: 130,

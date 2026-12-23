@@ -1,4 +1,4 @@
-import type { HostPlatform } from "./host.js";
+import type { HostPlatform } from "./workspaces.js";
 
 // What UI text calls the user's own computer: "Mac" on macOS, "computer" on Linux (ADR 0180).
 // Node also reports "MacIntel" on macOS, so the server and the desktop app use it too.

@@ -110,7 +110,7 @@ export function CloudLoginRow({ row, provider, latest, className }: { row: Threa
   const agent = useSystemProviders().data?.find((entry) => entry.id === provider) ?? null;
   const Logo = getProviderIconInfo("agent", provider, agent).icon;
   const claudeAuth = useClaudeConnection({ target: "cloud" }, latest && provider === "claude-code" && !status?.sessionId);
-  const copyOffCandidate = provider === "codex" && Boolean(account?.account) && account?.copyLogins !== true;
+  const copyOffCandidate = provider === "codex" && Boolean(account?.account) && Boolean(account?.localLogins?.codex) && account?.copyLogins !== true;
   const codexAccounts = useQuery({
     queryKey: ["cloudroom-codex-accounts"],
     queryFn: ({ signal }) => sdk.cloudroom.codexAccounts({ action: "list" }, signal),

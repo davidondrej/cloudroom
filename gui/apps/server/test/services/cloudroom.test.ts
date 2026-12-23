@@ -1078,6 +1078,24 @@ it("keeps an install's tag when the OS can't name the computer, and gives a copi
   expect([await readInstallTag(fresh, async () => "machine-3"), await readInstallTag(fresh, async () => "machine-3"), await readInstallTag(fresh, async () => "")]).toEqual([unknown, unknown, unknown]);
 });
 
+it("starts with a damaged thread state or install tag file instead of crashing, and keeps the first copy of the state (#5169)", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "cloudroom-damaged-")), path = join(dataDir, "cloudroom-thread-state.json"), warn = vi.fn();
+  const tag = await readInstallTag(dataDir, async () => "machine-1");
+  await writeFile(join(dataDir, "cloudroom-install-tag.json"), "\0\0\0");
+  expect(await readInstallTag(dataDir, async () => "machine-1")).toBe(tag);
+  await writeFile(path, "{\"thr_a\":{\"sess");
+  const states = new CloudThreadStates(path, { warn });
+  await states.ready;
+  // Nothing is known about the saved threads, so nothing counts as never started (#3783); the damaged file stays beside.
+  expect({ loaded: states.loaded, warned: warn.mock.calls.length }).toEqual({ loaded: false, warned: 1 });
+  states.set("thr_b", { session: "s", actFrom: 0, home: null, from: null });
+  await vi.waitFor(async () => expect(Object.keys(JSON.parse(await readFile(path, "utf8")))).toEqual(["thr_b"]));
+  // A later damage keeps the first copy.
+  await writeFile(path, "later");
+  await new CloudThreadStates(path).ready;
+  expect(await readFile(`${path}.corrupt`, "utf8")).toBe("{\"thr_a\":{\"sess");
+});
+
 it("adopts another computer's Cloud thread into the project with its repo, and follows its archive without sending it back (#237)", async () => {
   const harness = await createTestAppHarness();
   const service = cloudroom(harness.deps);

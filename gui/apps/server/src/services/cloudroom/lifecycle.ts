@@ -11,7 +11,7 @@ import type { CloudChildren } from "./children.js";
 import { appendStartProgress, CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, normalizeCloudProvider, projectInitialPrompt, unsupportedCloudProvider, type CloudProvider } from "./events.js";
 import { cloudForkOf, cloudForkPoint, FORK_HARNESSES, localForkPoint, releaseForkThread } from "./fork.js";
 import { copyKey, localProjectNote, planProjectCopy, reportProjectCopy, workspaceId, workspaceName } from "./project-copy.js";
-import { assertThreadOwner, cloudPromptLimit, cloudStep, coreModel, drainCloudSession, feature, folderWorkspace, harnessProfile, loadSwitchCapabilities, promptPayload, publicError, reasoningLevels, roomIds, ROOT_WORKSPACE, startFailure, takesNoEffort, resolveSwitchTarget, waitQuietSession, WEBSITE_CHILD, WORKING, type Capabilities } from "./protocol.js";
+import { assertCloudSwitchModel, assertThreadOwner, cloudPromptLimit, cloudStep, coreModel, drainCloudSession, feature, folderWorkspace, harnessProfile, loadSwitchCapabilities, promptPayload, publicError, reasoningLevels, roomIds, ROOT_WORKSPACE, startFailure, takesNoEffort, resolveSwitchTarget, waitQuietSession, WEBSITE_CHILD, WORKING, type Capabilities } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread } from "./sandboxes.js";
 import { binding, command, commands, coreInUse, projectCopyProgress, saveBinding, saveCommandState, personal, saveStatus, teleportBlocked, type Binding, type Command } from "./store.js";
@@ -362,7 +362,7 @@ export class CloudLifecycle {
           command_guard_enabled: this.rt.host.getAppSettings().commandGuardEnabled,
           strip_ai_co_authors: this.rt.host.getAppSettings().stripAiCoAuthorsEnabled,
           ...(this.rt.host.getAppSettings().codexContextWindow !== null ? { codex_context_window: this.rt.host.getAppSettings().codexContextWindow! } : {}),
-          system_prompt: this.rt.host.buildSystemPrompt(created.id, created.projectId, this.rt.sandboxes.vpsConnected, projectNote, false, tx),
+          ...this.rt.host.snapshotSystemPrompt(tx, created, this.rt.sandboxes.vpsConnected, projectNote),
           ...(request.serviceTier && request.serviceTier !== "default" ? { service_tier: request.serviceTier } : {}),
           ...(this.children.isHeldStart(startRequestId) ? { awaiting_core: true } : {}),
         })),
@@ -524,7 +524,7 @@ export class CloudLifecycle {
     try {
       await this.rt.requireOwnThread(saved);
       if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Wait for Teleport to finish, then switch.");
-      if (!isCloudProvider(target.providerId)) throw unsupportedCloudProvider(target.providerId);
+      assertCloudSwitchModel(target.providerId, target.model);
       if (target.providerId === "claude-code" && thread.providerId !== "claude-code") await this.hooks.requireCloudClaude?.();
       const sandbox = sandboxThread(saved.coreUrl);
       const known = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
@@ -604,7 +604,7 @@ export class CloudLifecycle {
       if (!saved?.sessionId) throw new ApiError(409, "cloudroom_not_started", "Wait for the cloud agent to start, then switch.");
       await this.rt.requireOwnThread(saved);
       if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Wait for Teleport to finish, then switch.");
-      if (!isCloudProvider(target.providerId)) throw unsupportedCloudProvider(target.providerId);
+      assertCloudSwitchModel(target.providerId, target.model);
       if (target.providerId === "claude-code" && thread.providerId !== "claude-code") await this.hooks.requireCloudClaude?.();
       const oldSession = saved.sessionId, sandbox = sandboxThread(saved.coreUrl), sharedSandbox = Boolean(sandbox && sandbox !== thread.id);
       if (this.rt.host.findRunningChild(thread.id)) throw new ApiError(409, "thread_busy", "Wait until this thread's child agents finish, then switch.");

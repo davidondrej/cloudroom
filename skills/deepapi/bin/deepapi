@@ -23,7 +23,12 @@ set -u
 # json_string relies on the classic behavior. No-op on older bash.
 shopt -u patsub_replacement 2>/dev/null || true
 
-CLI_VERSION=3
+CLI_VERSION=4
+# Check the host once per command, before parallel searches fork.
+inline_consent=0
+if [ -n "${ROOM_THREAD_ID:-}${ROOM_PROJECT_ID:-}" ] && room-cli deepapi-consent supported >/dev/null 2>&1; then
+  inline_consent=1
+fi
 if [ -z "${DEEPAPI_API_KEY:-}" ] && [ -f "$HOME/.deepapi/env" ]; then
   . "$HOME/.deepapi/env"
 fi
@@ -136,7 +141,26 @@ request() {
     [ -n "$body" ] || body="{}"
     args+=(-H "Idempotency-Key: cli-$(new_key)")
   fi
-  curl_with_key "$body" "${args[@]}" "$@"
+  if [ "$method" != POST ] || [ "$inline_consent" != 1 ]; then
+    curl_with_key "$body" "${args[@]}" "$@"
+    return
+  fi
+  args+=(-H "X-Cloudroom-Consent: inline")
+  # Only an actual challenge can open the card. Retry once with the same idempotency key.
+  (
+    local headers result card
+    headers=$(mktemp "${TMPDIR:-/tmp}/deepapi.XXXXXX") || exit 1
+    trap 'rm -f "$headers"' EXIT
+    result=$(curl_with_key "$body" "${args[@]}" "$@" --dump-header "$headers") || exit 1
+    card=$(awk 'tolower($1)=="x-cloudroom-consent:" {sub(/\r$/, "", $2); print $2}' "$headers")
+    if [[ "$card" =~ ^[0-9a-f-]{36}$ ]] && grep -q '^HTTP/[^ ]* 403' "$headers" &&
+       room-cli deepapi-consent "$card" >/dev/null 2>&1; then
+      curl_with_key "$body" "${args[@]}" "$@"
+    else
+      [ "$accept" != application/json ] || cat "$headers"
+      printf '%s' "$result"
+    fi
+  )
 }
 
 # Value of key=value in a [deepapi] header line, or nothing.

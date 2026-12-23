@@ -3,7 +3,7 @@
 Hooks:
 
 - `useSdk()` → the public API client bound to your plugin: the same areas
-  the CLI and the backend `bb.sdk` expose (`threads`, `threadSections`,
+  the CLI and the backend `room.sdk` expose (`threads`, `threadSections`,
   `projects`, `environments`, `hosts`, `files`, …), running with the
   signed-in user's session. The first choice for reading and mutating app
   state from a frontend, for example `sdk.threads.spawn(request)`. `spawn` and
@@ -14,15 +14,15 @@ Hooks:
 - `useRpc<typeof rpcContract>()` → `{ call(method, input?) }` — exact method,
   input, and result inference from a type-only backend contract import.
 - `useRealtime(channel, handler)` — fires for this plugin's
-  `bb.realtime.publish(channel, …)` signals while mounted.
+  `room.realtime.publish(channel, …)` signals while mounted.
 - `useRealtimeConnectionState()` — returns `"connecting"`, `"connected"`, or
   `"reconnecting"` for the same shared socket used by `useRealtime`. Reconcile
   durable server state on subsequent transitions to `connected` (not the first
   connection) because plugin signals are ephemeral and are not replayed.
 - `useSettings()` → `{ values, isLoading }` — effective non-secret values
   (secret settings are excluded; read them server-side only).
-- `useBbContext()` → `{ projectId, threadId }` from the current route.
-- `useBbNavigate()` → `{ toThread(id), toProject(id), toPluginPanel(path,
+- `useRoomContext()` → `{ projectId, threadId }` from the current route.
+- `useRoomNavigate()` → `{ toThread(id), toProject(id), toPluginPanel(path,
 { subPath?, replace? }?), toCompose({ initialPrompt?, focusPrompt? }?),
 openThreadPanel({ actionId, title?, params? }), openUrl(url),
 experimental_openFilePreview(options), experimental_openFileExternally(options) }`.
@@ -36,34 +36,27 @@ experimental_openFilePreview(options), experimental_openFileExternally(options) 
   `ExperimentalFileOpenOptions` live-file target.
   `experimental_openAddProject()` opens the sidebar's New project flow and
   returns false when no machine can add a project.
-- `useComposer()` → programmatic access to the chat composer draft (the
-  same one the built-in "Add to chat" affordances write to):
-  `text` is the current plain text; `setText(next)` replaces it;
-  `updateText(current => next)` receives the latest committed text; and
-  `clear()` clears the text. These edits preserve attachments. Inline
-  mentions outside the changed range are preserved and rebased, while a
-  mention overlapped by replaced text is removed because its inline text no
-  longer represents that pill. Text edits do not focus the composer;
-  `addQuote(text)` appends the text as a `> ` blockquote block and focuses
-  the composer — the "reference this selection in chat" primitive;
-  `setTextEffect({ className })` paints the whole editable draft with a class
-  from the plugin stylesheet (`null` clears it); `setInputLock(locked)` makes
-  the editor read-only and busy and auto-releases when the customization
-  unmounts or changes scope;
-  `insertMention({ provider, id, label })` inserts an @-mention pill bound
-  to one of YOUR `bb.ui.registerMentionProvider` providers, resolved to
-  fresh context at send time; `focus()` focuses the caret. The `scope` is
-  `thread`, `queued-message`, `side-chat`, or `new-thread`, with the identifiers
-  for that surface. `experimental_submit({ sendAt })` submits through the
-  composer's own pipeline at a future time. `experimental_submit({
-experimental_data })` submits now and carries plugin-owned JSON to dispatch
-  hooks on the initial attempt; cloudroom automatically namespaces it with the
-  calling plugin's id but does not persist it.
-- `useComposerView()` → reactive `{ scope, layout, draft, run }` for the
-  composer instance that mounted an action or banner. `layout` is
-  `"expanded" | "compact" | "zen"`; `draft` is
-  `{ text, isEmpty, attachmentCount }`; `run` is
-  `{ isRunning, isSubmitting }`.
+- `useComposer()` → the composer this surface belongs to, or the current route's
+  draft elsewhere. The handle is stable, so keep it in effects and callbacks.
+  Its fields re-render your component: `text`, `draft` (text, mentions, and
+  attachments), `selection`, `isEmpty`, `attachmentCount`, `isRunning`,
+  `isSubmitting`, `isSubmittingBlocked`, `submittingBlockedReason`, `layout`,
+  and `scope`, which names the kind of composer and its identifiers.
+  - `replace(next)` or `replace((current) => next)` sets text and mentions in
+    one change. Omit `attachments` to keep them. Mention ranges must fit the
+    new text.
+  - `insert(parts, { at?, block? })` adds text or mentions at the cursor, or at
+    the `"end"`, which also works off screen. A `{ provider, id, label }` part is
+    a pill from one of YOUR `room.ui.registerMentionProvider` providers, resolved
+    to fresh context at send time.
+  - `submit(options)` sends the draft as Enter would, with the user's picker
+    values. `sendAt` queues it for later. `experimental_data` hands plugin-owned
+    JSON to dispatch hooks on the first attempt; Cloudroom does not persist it.
+  - `setSelection(values)` sets the pickers and resolves with what the composer
+    accepted. `onSubmitted(listener)` returns its cleanup.
+  - `focus()` moves the caret to the end. `setTextEffect({ className })` paints the
+    draft and `setInputLock(true)` makes it read-only. Both clear when the slot
+    unmounts or its scope changes.
 - `experimental_useThreadVoice({ threadId })` → `{ canStart, state, words,
 waveform, unsent, sentAt, start, send, cancel }` — record a voice message for
   a thread outside its message box. Draw your own buttons: `start()`, then
@@ -71,8 +64,8 @@ waveform, unsent, sentAt, start, send, cancel }` — record a voice message for
 "sending"`. `words` is `{ settled, changing }` while live words are on, else
   null, so don't rely on it. Give `waveform` a parent with a size. When `unsent`
   is `"failed"`, open the thread: it shows the message with Try again.
-- `experimental_useCodeTheme()` → `{ mode, name, theme }` — the code theme bb
-  is currently rendering with. `mode` is `"light" | "dark"`, `name` is the
+- `experimental_useCodeTheme()` → `{ mode, name, theme }` — the code theme
+  Cloudroom is currently rendering with. `mode` is `"light" | "dark"`, `name` is the
   registered theme name for that mode, and `theme` is the resolved **VS Code
   theme document** behind it: `{ name, type, fg, bg, colors, tokenColors }`,
   the same document Cloudroom's own highlighter paints from. Reach for it ONLY when
@@ -89,7 +82,7 @@ waveform, unsent, sentAt, start, send, cancel }` — record a voice message for
 
 ```tsx
 const composer = useComposer();
-composer.updateText((current) => `${current}\n\nPlease summarize this.`);
+composer.insert("Please summarize this.", { at: "end", block: true });
 ```
 
 Composer customizations:
@@ -97,20 +90,17 @@ Composer customizations:
 - Register with `app.composer.customize({ id, scopes?, actions?, plusMenu?,
 banners?, richText? })`. Omitted `scopes` means all thread, queued-message,
   side-chat, and new-thread composers.
-- `actions` and `banners` are plugin React components. Calls to
-  `useComposer()` and `useComposerView()` inside them are bound to the composer
-  that mounted the component. Actions render before native voice/submit and
-  are unavailable in compact layout; banners render above the composer.
+- `actions` and `banners` are plugin React components. `useComposer()` inside
+  them is bound to the composer that mounted the component. Actions render
+  before native voice/submit and are unavailable in compact layout; banners
+  render above the composer.
   A banner's `chrome` is `"card"` by default or `"bare"`.
 - `plusMenu` rows are host-rendered so keyboard navigation, focus restoration,
   and mobile layout remain correct. Each `ComposerPlusMenuItem` supplies
   `id`, `label`, optional `icon`, `description`, and `disabled`, plus
-  `run({ composer, view })`. `disabled` accepts a boolean or a function of the
-  current `ComposerView`.
+  `run({ composer })`. `disabled` accepts a boolean or a function of the composer.
 - `richText.effects` rules return plain-text `{ from, to }` ranges and a class
   name from plugin CSS. Decorations are paint-only and never mutate the draft.
-  `richText.onDraftChange(draft, view)` observes the debounced
-  `ComposerStructuredDraft`, including mention ranges.
 - Use a vendored Cloudroom prompt icon-button recipe for native-matching action chrome
   and provide an accessible label. Each component/callback is isolated so one
   failing customization does not degrade the native composer. Complete
@@ -181,12 +171,8 @@ diff viewers, and the new-thread composer.
   gone — write your own (each is a few lines; see
   `plugins/github/components/` for reference implementations).
 
-Compatibility aliases remain for one release and warn once. Use `UrlLink`
-instead of `experimental_UrlLink`. Use `BbNavigate.openUrl` instead of
-`experimental_openUrl`. Use `Original` instead of `experimental_Original` in
-thread-list, file-opener, source-renderer, and diff-renderer props. Timeline
-renderers never had the `experimental_Original` alias. Cloudroom removes these aliases
-in bb 0.42.
+Old names still work but warn once. Use `UrlLink`, `openUrl`, and `Original`
+without their `experimental_` prefix.
 
 One deviation from stock shadcn: `Dialog` renders as a bottom drawer on
 compact viewports (the host's responsive behavior) — same API.

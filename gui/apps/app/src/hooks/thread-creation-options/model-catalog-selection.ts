@@ -1,9 +1,11 @@
 import {
   defaultReasoningLevel,
+  reasoningLevelSchema,
   reconcileReasoningLevel,
   type AvailableModel,
   type ReasoningLevel,
 } from "@cloudroom/domain";
+import { formatModelId } from "@/cloud/cloud-api";
 import type { ModelPickerOption } from "@/components/pickers/model-picker-option";
 import type { PickerOption } from "@/components/pickers/OptionPicker";
 import {
@@ -17,7 +19,7 @@ interface ResolveModelCatalogSelectionArgs {
   selectedModel: string;
   preferredReasoningLevel?: ReasoningLevel;
   provider: ReasoningLabelSource | undefined;
-  catalogIsVerified: boolean;
+  includeUnlisted?: boolean;
   formatModelLabel: (displayName: string) => string;
 }
 
@@ -28,7 +30,6 @@ interface ResolvedModelCatalogSelection {
   moreModelOptions: ModelPickerOption[];
   reasoningLevel: ReasoningLevel;
   reasoningOptions: PickerOption<ReasoningLevel>[];
-  isUnavailableModelRecovery: boolean;
 }
 
 export function resolveModelReasoningLevel(
@@ -52,7 +53,9 @@ function toModelPickerOption(
 ): ModelPickerOption {
   return {
     value: model.model,
-    label: formatModelLabel(model.displayName || model.model),
+    label: model.displayName && model.displayName !== model.model
+      ? formatModelLabel(model.displayName)
+      : formatModelId(model.model),
     ...(model.routeProviderId
       ? { routeProviderId: model.routeProviderId }
       : {}),
@@ -68,71 +71,29 @@ export function resolveModelCatalogSelection({
   selectedModel: rawSelectedModel,
   preferredReasoningLevel,
   provider,
-  catalogIsVerified,
+  includeUnlisted,
   formatModelLabel,
 }: ResolveModelCatalogSelectionArgs): ResolvedModelCatalogSelection {
-  const fullCatalog = [...models, ...selectedOnlyModels];
-  const selectedModelSelection = (() => {
-    if (!rawSelectedModel) return rawSelectedModel;
-    if (fullCatalog.some((model) => model.model === rawSelectedModel)) {
-      return rawSelectedModel;
-    }
-    // The same model by another ID: with its provider's prefix, or at 1M context, the only size Claude Code lists
-    // Opus in (claude-opus-5-5 became the default, Opus 5).
-    const same = fullCatalog.filter(
-      ({ model }) =>
-        model.endsWith(`/${rawSelectedModel}`) ||
-        model === `${rawSelectedModel}[1m]`,
-    );
-    return same.length === 1 ? same[0].model : rawSelectedModel;
-  })();
-
-  const availableModels = [...models];
-  if (
-    selectedModelSelection &&
-    !availableModels.some((model) => model.model === selectedModelSelection)
-  ) {
-    const selectedOnlyModel = selectedOnlyModels.find(
-      (model) => model.model === selectedModelSelection,
-    );
-    if (selectedOnlyModel) {
-      availableModels.unshift(selectedOnlyModel);
-    }
+  // The catalog describes options. Only a thread with no choice inherits its default.
+  const activeModel = rawSelectedModel
+    ? models.find((m) => m.model === rawSelectedModel) ??
+      selectedOnlyModels.find((m) => m.model === rawSelectedModel)
+    : models.find((m) => m.isDefault) ?? models[0];
+  const selectedModel = rawSelectedModel || activeModel?.model || "";
+  const modelOptions = models.map((m) => toModelPickerOption(m, formatModelLabel));
+  if (activeModel && !models.includes(activeModel)) {
+    modelOptions.unshift(toModelPickerOption(activeModel, formatModelLabel));
+  } else if (includeUnlisted && selectedModel && !activeModel) {
+    modelOptions.unshift({ value: selectedModel, label: formatModelId(selectedModel) });
   }
 
-  const selectedModel = (() => {
-    if (!catalogIsVerified && selectedModelSelection) {
-      return selectedModelSelection;
-    }
-    if (availableModels.length === 0) {
-      return selectedModelSelection;
-    }
-    if (
-      availableModels.some((model) => model.model === selectedModelSelection)
-    ) {
-      return selectedModelSelection;
-    }
-    return (
-      availableModels.find((model) => model.isDefault)?.model ??
-      availableModels[0].model
-    );
-  })();
-
-  const activeModel =
-    availableModels.find((model) => model.model === selectedModel) ??
-    availableModels.find((model) => model.isDefault) ??
-    availableModels[0];
-
-  const reasoningOptions: PickerOption<ReasoningLevel>[] = [];
-  const seenReasoningLevels = new Set<ReasoningLevel>();
-  for (const effort of activeModel?.supportedReasoningEfforts ?? []) {
-    if (seenReasoningLevels.has(effort.reasoningEffort)) continue;
-    seenReasoningLevels.add(effort.reasoningEffort);
-    reasoningOptions.push({
-      value: effort.reasoningEffort,
-      label: reasoningLevelLabel(effort.reasoningEffort, provider),
-    });
-  }
+  const levels = activeModel?.supportedReasoningEfforts.map((e) => e.reasoningEffort) ??
+    (selectedModel ? reasoningLevelSchema.options.filter((level) =>
+      provider?.reasoningLevels?.some(({ id }) => id === level)) : []);
+  const reasoningOptions = [...new Set(levels)].map((value) => ({
+    value,
+    label: reasoningLevelLabel(value, provider),
+  }));
 
   const preferredLevel =
     preferredReasoningLevel ?? defaultReasoningLevel(activeModel);
@@ -144,20 +105,11 @@ export function resolveModelCatalogSelection({
   return {
     selectedModel,
     activeModel,
-    modelOptions: availableModels.map((model) =>
-      toModelPickerOption(model, formatModelLabel),
-    ),
+    modelOptions,
     moreModelOptions: selectedOnlyModels
-      .filter(
-        (model) =>
-          !availableModels.some((active) => active.model === model.model),
-      )
+      .filter((model) => !modelOptions.some((option) => option.value === model.model))
       .map((model) => toModelPickerOption(model, formatModelLabel)),
     reasoningLevel,
     reasoningOptions,
-    isUnavailableModelRecovery:
-      catalogIsVerified &&
-      rawSelectedModel.length > 0 &&
-      selectedModel !== rawSelectedModel,
   };
 }

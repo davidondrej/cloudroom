@@ -57,6 +57,8 @@ const MANAGED_PI_CMD = [
   "EXIT /B %ERRORLEVEL%",
   "",
 ].join("\r\n");
+// Older managed pi.cmd launch line, as quoted in a user report.
+const OLDER_MANAGED_PI_CMD = MANAGED_PI_CMD.replace('"%node%"', "node");
 const MANAGED_PI_LAUNCHER = `
 const fs = require("node:fs");
 const path = require("node:path");
@@ -90,7 +92,7 @@ function linkNode(dir: string): void {
   }
 }
 
-function managedPi(script: string): string {
+function managedPi(script: string, cmd = MANAGED_PI_CMD): string {
   const agent = mkdtempSync(join(root, "pi-agent-"));
   const install = join(agent, "install");
   const pkg = join(
@@ -104,7 +106,7 @@ function managedPi(script: string): string {
   mkdirSync(join(agent, "bin"));
   mkdirSync(join(agent, "node"));
   mkdirSync(join(pkg, "dist"), { recursive: true });
-  writeFileSync(join(agent, "bin", "pi.cmd"), MANAGED_PI_CMD);
+  writeFileSync(join(agent, "bin", "pi.cmd"), cmd);
   writeFileSync(join(agent, "bin", "pi-launcher.js"), MANAGED_PI_LAUNCHER);
   writeFileSync(
     join(install, "managed-install.json"),
@@ -150,6 +152,10 @@ it("probes the version of an npm-installed pi on Windows", async () => {
 it.each([
   ["an npm-installed", npmPrefix],
   ["a pi.dev-installed", managedPi],
+  [
+    "an older pi.dev-installed",
+    (script: string) => managedPi(script, OLDER_MANAGED_PI_CMD),
+  ],
 ])(
   "keeps both channel pipes when the rpc child is %s pi on Windows",
   async (_, install) => {

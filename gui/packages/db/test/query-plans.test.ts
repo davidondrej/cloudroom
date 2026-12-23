@@ -31,6 +31,8 @@ import {
   listOpenTurnInputAcceptedRowsByThreadIds,
   listLatestThreadStateEventRowsByThreadIds,
   listLatestOpenBackgroundTaskStateRowsForThread,
+  listOpenBackgroundTaskItemRowsForHost,
+  listOpenBackgroundTaskItemRowsForThread,
   listStoredConversationOutlineEventRows,
   listStoredEventRows,
   listStoredEventRowsByParentToolCallIds,
@@ -933,6 +935,35 @@ describe("slow query index plans", () => {
 
     db.$client.close();
   });
+
+  it.each(["thread", "host"] as const)(
+    "seeks each open %s background task's done and latest rows by kind",
+    (scope) => {
+      const { db, host, thread } = setup();
+      const captured = captureStatements(db, () => {
+        if (scope === "thread") {
+          listOpenBackgroundTaskItemRowsForThread(db, { threadId: thread.id });
+        } else {
+          listOpenBackgroundTaskItemRowsForHost(db, { hostId: host.id });
+        }
+      });
+      const query = captured.find((entry) =>
+        entry.sql.includes("done_bg_task"),
+      );
+      if (!query) {
+        throw new Error("Expected the open background-task SQL");
+      }
+      const details = queryPlanDetails({ db, ...query });
+      // Without the kind, each subquery walked the whole thread per row (#2742).
+      for (const table of ["done_bg_task", "cur"]) {
+        expect(details).toContain(
+          `SEARCH ${table} USING COVERING INDEX events_background_task_thread_type_item_sequence_idx (thread_id=? AND type=? AND item_id=?)`,
+        );
+      }
+
+      db.$client.close();
+    },
+  );
 
   it("uses the closed-session prune index for emitted delete SQL", () => {
     const { db, host, logger } = setup();

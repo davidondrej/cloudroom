@@ -1,23 +1,14 @@
 import { createHash } from "node:crypto";
-import { win32 } from "node:path";
+import { homedir } from "node:os";
+import { join, win32 } from "node:path";
 import { z } from "zod";
 import type { DbQueryConnection } from "@cloudroom/db";
-import {
-  cliSelectsModel,
-  encodeClientTurnRequestIdNumber,
-  isStoredFile,
-  promptInputSchema,
-  reasoningLevelSchema,
-  reconcileReasoningLevel,
-  type PromptInput,
-  type ReasoningLevel,
-  type Thread,
-} from "@cloudroom/domain";
-import { isLocalProviderId } from "@cloudroom/process-utils/local-models";
+import { cliSelectsModel, encodeClientTurnRequestIdNumber, isStoredFile, promptInputSchema, reasoningLevelSchema, reconcileReasoningLevel, type PromptInput, type ReasoningLevel, type Thread } from "@cloudroom/domain";
+import { createPiLocalModelChecker, isLocalProviderId } from "@cloudroom/process-utils/local-models";
 import { isCloudroomCommand, type SendMessageRequest } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import { CloudroomConnectionError, CloudroomError, type CloudroomClient, type SessionRecord } from "./client.js";
-import { CLOUD_HARNESSES, HARNESS_NAMES, isAcpProvider, isCloudProvider, isPi, type CloudProvider, type StartStep } from "./events.js";
+import { CLOUD_HARNESSES, HARNESS_NAMES, isAcpProvider, isCloudProvider, isPi, unsupportedCloudProvider, type CloudProvider, type StartStep } from "./events.js";
 import { cloudPausedError, type SandboxAccount } from "./sandboxes.js";
 import { hedge } from "./hedge.js";
 import { binding, commands, isDead, statusOf, type Binding, type Command } from "./store.js";
@@ -188,6 +179,8 @@ export const capabilitiesSchema = z.object({
     reasoning_levels: z.array(z.string()).default(["none", "minimal", "low", "medium", "high", "xhigh"]),
     models: z.array(z.object({
       model: z.string(),
+      name: z.string().optional(),
+      hidden: z.boolean().optional(),
       reasoning_levels: z.array(z.string()),
       service_tiers: z.array(z.string()).optional(),
     })).nullable().optional(),
@@ -389,10 +382,19 @@ export function promptPayload(input: PromptInput[], harness: string, attachments
   return { text, content, attachments };
 }
 
+export function assertCloudSwitchModel(harness: string, model: string): asserts harness is CloudProvider {
+  if (!isCloudProvider(harness)) throw unsupportedCloudProvider(harness);
+  assertCloudPiModel(harness, model);
+}
+
 export function assertCloudPiModel(harness: CloudProvider, model: string): void {
   if (!isPi(harness)) return;
   const slash = model.indexOf("/");
-  if (slash > 0 && isLocalProviderId(model.slice(0, slash))) {
+  if (slash <= 0) return;
+  const provider = model.slice(0, slash);
+  const modelId = model.slice(slash + 1);
+  const piHome = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+  if (isLocalProviderId(provider) || createPiLocalModelChecker(join(piHome, "models.json"))(provider, modelId)) {
     throw new ApiError(400, "cloudroom_model", "Local models run on your computer only. Start a Local thread or teleport this thread to Local.");
   }
 }
@@ -447,7 +449,16 @@ export function takesNoEffort(capabilities: Capabilities | null, harness: string
   return row?.reasoning_levels.join() === "none";
 }
 
+const NON_CODEX_MODEL = /^(?:claude-|gemini|deepseek|kimi|grok)|[/:]/i;
+/** Rejects obvious non-Codex / placeholder model IDs even when Core's model catalog is absent. */
+export function assertCodexModel(harness: string, model: string, capabilities?: Capabilities | null): void {
+  if (harness !== "codex" || (model !== "MODEL" && !NON_CODEX_MODEL.test(model))) return;
+  const offers = capabilities ? harnessProfile(capabilities, harness)?.models?.slice(0, 4).map((item) => item.model).join(", ") : undefined;
+  throw new ApiError(400, "invalid_model", `${model} is not a Codex model on Cloud.${offers ? ` Codex offers ${offers}.` : ""}`);
+}
+
 export function validateReasoning(harness: string, model: string, reasoning: string, capabilities: Capabilities): void {
+  assertCodexModel(harness, model, capabilities);
   if (cliSelectsModel(harness)) return;
   const profile = harnessProfile(capabilities, harness);
   if (profile?.models === null && harness !== "acp-opencode") throw new ApiError(503, "model_catalog_unavailable", "Cloud model discovery is unavailable. Try again when the cloud harness is ready.");

@@ -19,8 +19,9 @@ import {
   reportQueuedCommandSuccess,
   waitForQueuedCommand,
 } from "../helpers/commands.js";
-import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
-import { seedEnvironment, seedHostSession, seedProjectWithSource, seedThread, seedThreadRuntimeState } from "../helpers/seed.js";
+import { DIRECTOR_PLUGIN_ID, PERSONAL_PROJECT_ID, turnScope } from "@cloudroom/domain";
+import { seedEnvironment, seedEvent, seedHostSession, seedProjectWithSource, seedThread, seedThreadRuntimeState, seedTurnStarted } from "../helpers/seed.js";
+import { setPluginAgentContributions } from "../../src/services/plugins/plugin-agent-contributions.js";
 import { cloudroomCommands, cloudroomThreads, createThread, getThread, setProjectGitRemoteUrlIfMissing, threads } from "@cloudroom/db";
 import { eq } from "drizzle-orm";
 
@@ -515,8 +516,16 @@ it("moving back to the VM: new threads start on the VM while sandbox threads sta
     await service.cursorAuth("key", undefined, "key_cursor");
     expect(savedLogins).toContain("cursor");
     await vi.waitFor(async () => expect((await service.status()).harnesses?.map(h => h.id)).toEqual(["codex"]));
-    // Setup closed early leaves login copying unset: Connect Codex names the real Settings section (#2085).
-    await expect(service.codexAuth("login")).rejects.toThrow('"Auth my agents in the cloud automatically" in Settings → Cloud environment');
+    // Setup closed early leaves login copying unset: Connect Codex starts website-managed browser PKCE OAuth directly
+    // instead of refusing with copy_logins_off or installing the local Codex CLI.
+    const startedOauth = await service.codexAuth("login");
+    expect(startedOauth).toMatchObject({
+      state: "waiting",
+      login_id: "oauth",
+      user_code: null,
+      verification_url: expect.stringMatching(/^https:\/\/auth\.openai\.com\/oauth\/authorize\?/),
+    });
+    expect(await service.codexAuth("cancel")).toMatchObject({ state: "missing" });
     // A sign-in finished on this Mac alone stays here while login copying is unset; a status check never uploads it (#3061).
     const fakeCodex = await mkdtemp(join(tmpdir(), "codex-local-only-"));
     try {
@@ -2626,6 +2635,44 @@ it("a spawn that lands on the account's own idle VPS skips a cached Cloud credit
   } finally { directory.reset(); vi.unstubAllEnvs(); website.closeAllConnections(); website.close(); await rm(dir, { recursive: true, force: true }); }
 }, 20_000);
 
+it("caps new starts at a minute offline and keeps the deadline when an early retry finds a busy lock", async () => {
+  const versions = vi.spyOn(await import("../../src/services/cloudroom/harness-versions.js"), "macHarnessVersions").mockResolvedValue({});
+  let now = Date.now(), online = false;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  const directory = new SandboxDirectory(async () => ({ website: "https://example.test", userId: "u", token: "test" }));
+  const thread = "thr_offline", project = { id: "p", repository: null, folder: "/tmp" };
+  const wake = () => directory.connection(thread, project, true);
+  const retries: string[] = [];
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    if (!online) throw new TypeError("offline");
+    const request = JSON.parse(String(init.body));
+    if (request.action === "awake") return Response.json({ sandboxes: [] });
+    retries.push(request.trigger);
+    if (retries.length === 1) return Response.json({ code: "sandbox_claim_busy", error: "busy" }, { status: 409 });
+    return Response.json({ thread, state: "awake", generation: 1, issue: null, origin: "http://127.0.0.1:1", token: "t".repeat(64) });
+  });
+  try {
+    directory.firstWakeHints(thread, { harness: "codex" });
+    for (const seconds of [2, 2, 2, 5, 10, 20, 40]) {
+      await expect(wake()).rejects.toThrow("offline");
+      now += seconds * 1000;
+    }
+    await expect(wake()).rejects.toThrow("offline");
+    await expect(wake()).rejects.toThrow("Retrying in 60 seconds");
+    expect(directory.reconnectReason(thread)).toBe("Could not connect to Cloudroom. Retrying automatically.");
+    await directory.discover();
+    now += 10_000;
+    online = true;
+    await directory.discover();
+    await expect(wake()).rejects.toThrow("busy");
+    await expect(wake()).rejects.toThrow("Retrying in 50 seconds");
+    now += 50_000;
+    await expect(wake()).resolves.toMatchObject({ url: "http://127.0.0.1:1" });
+    expect(retries).toEqual(["retry", "retry"]);
+    expect(directory.reconnectReason(thread)).toBeUndefined();
+  } finally { clock.mockRestore(); versions.mockRestore(); vi.unstubAllGlobals(); }
+});
+
 it("local wake caps 10-minute idle backoff to 60 s and noteRemoteAwake survives in-flight polls and failed preloads", async () => {
   let awakeCalls = 0, holdAwake = false, awakeList: unknown[] = [];
   const gate = { release: () => {}, entered: () => {} };
@@ -2688,3 +2735,286 @@ it("local wake caps 10-minute idle backoff to 60 s and noteRemoteAwake survives 
     expect(awakeCalls).toBe(4);
   } finally { nowSpy.mockRestore(); directory.reset(); vi.unstubAllEnvs(); website.closeAllConnections(); website.close(); await rm(dir, { recursive: true, force: true }); }
 }, 20_000);
+
+it("gates Organization system prompts on confirmed Default sandbox reach for new, forked, and recovered threads (#5280)", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  setProjectGitRemoteUrlIfMissing(harness.db, harness.deps.hub, project.id, "https://github.com/acme/widgets.git");
+  const service = cloudroom(harness.deps);
+
+  const ORG_RULE = "ORG_SECRET_TEAM_RULE_5280";
+  const DIRECTOR_RULE = "DIRECTOR_RULE_5280";
+  const orgExcluded = new Set<string>();
+  setPluginAgentContributions({
+    listInstructionContributions: () => [
+      {
+        pluginId: "organization",
+        provider: ({ threadId }: { threadId: string }) =>
+          orgExcluded.has(threadId) ? null : `Your team's organization, Acme, has these rules for acme/widgets:\n${ORG_RULE}`,
+      },
+      { pluginId: DIRECTOR_PLUGIN_ID, provider: () => DIRECTOR_RULE },
+    ],
+  } as never);
+
+  type ReachMode =
+    | { wakeReach: { keys: string[] | null; environment: string | null; allow_mac: boolean } }
+    | { wakeReach: undefined; secrets: Record<string, unknown> };
+  const modes = new Map<string, ReachMode>();
+  let nextMode: ReachMode = { wakeReach: { keys: null, environment: "cenv_isolated000001", allow_mac: false } };
+  const secretCalls: string[] = [];
+  const starts: { thread_id?: string; system_prompt?: string }[] = [];
+  const teleports: { thread_id?: string; system_prompt?: string }[] = [];
+  const liveSessions = new Set<string>(["cr_source_named"]);
+  let coreUrl = "";
+
+  const coreServer = createServer(async (req, res) => {
+    const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
+    if (req.url === "/v1/health") return json({});
+    if (req.url === "/v1/ready") return json({ ready: true });
+    if (req.url === "/v1/capabilities") {
+      return json({
+        version: 1, repository: "/code", stop: true, resume: true, launch_settings: true,
+        workspaces: true, direct_workspaces: true, root_workspace: true, command_guard: true,
+        system_prompt: true, room_ids: true, fork: true, harnesses: [{ id: "claude-code", model: "test-model" }],
+      });
+    }
+    if (req.url === "/v1/sessions" && req.method === "GET") {
+      return json({ total: liveSessions.size, sessions: [...liveSessions].map((session_id) => ({ session_id, harness: "claude-code", state: "idle", last_sequence: 0 })) });
+    }
+    const sessionGet = req.url?.match(/^\/v1\/sessions\/([^/]+)$/);
+    if (req.method === "GET" && sessionGet) {
+      return json({ session_id: sessionGet[1], harness: "claude-code", state: "idle", current_request: null, last_sequence: 0, receipts: {} });
+    }
+    const wsGet = req.url?.match(/^\/v1\/sessions\/([^/]+)\/workspace$/);
+    if (req.method === "GET" && wsGet) {
+      if (wsGet[1] === "cr_source_named") return json({ path: "/code/source", branch: "main", head: null });
+      return json({}, 404);
+    }
+    if (req.url?.includes("/stream?")) {
+      const sid = req.url.match(/^\/v1\/sessions\/([^/]+)\/stream/)?.[1];
+      if (!sid || !liveSessions.has(sid)) return json({ error: "session not found" }, 404);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.end(`id: 1\nevent: record\ndata: ${JSON.stringify({ sequence: 1, session_id: sid, kind: "state", data: { state: "idle" } })}\n\n`);
+      return;
+    }
+    if (req.url === "/v1/vm/run" && req.method === "POST") {
+      const input = await body(req) as { command?: string };
+      const cmd = input.command ?? "";
+      const nativeLine = Buffer.from(JSON.stringify({ type: "assistant", uuid: "a1", message: { role: "assistant", content: "ok" } }) + "\n");
+      if (cmd.includes(".claude/projects") && cmd.startsWith("find ")) {
+        return json({ code: 0, stdout: Buffer.from("/home/user/.claude/projects/p/native-src.jsonl\n").toString("hex"), stderr: "", truncated: false });
+      }
+      if (cmd.includes("wc -c") && cmd.includes("native-src.jsonl")) {
+        return json({ code: 0, stdout: Buffer.from(`${nativeLine.length}\n`).toString("hex"), stderr: "", truncated: false });
+      }
+      if (cmd.includes("tail -c") && cmd.includes("native-src.jsonl")) {
+        return json({ code: 0, stdout: nativeLine.toString("hex"), stderr: "", truncated: false });
+      }
+      return json({ code: 0, stdout: "", stderr: "", truncated: false });
+    }
+    if (req.url === "/v1/teleports" && req.method === "POST") {
+      const input = await body(req) as { request_id: string; thread_id?: string; system_prompt?: string };
+      teleports.push({ thread_id: input.thread_id, system_prompt: input.system_prompt });
+      return json({ id: input.request_id, state: "uploading" }, 202);
+    }
+    if (req.url?.match(/^\/v1\/teleports\/[^/]+\/files\//) && req.method === "POST") {
+      for await (const _chunk of req) { /* drain */ }
+      return json({ state: "uploading" }, 200);
+    }
+    const activateMatch = req.url?.match(/^\/v1\/teleports\/([^/]+)\/activate$/);
+    if (activateMatch && req.method === "POST") {
+      await body(req);
+      const session_id = `cr_${activateMatch[1]}`;
+      liveSessions.add(session_id);
+      return json({ id: activateMatch[1], state: "activated", session_id }, 200);
+    }
+    const input = await body(req) as { request_id?: string; thread_id?: string; system_prompt?: string };
+    if (req.url === "/v1/sessions" && req.method === "POST") {
+      const session_id = `cr_${input.request_id}`;
+      liveSessions.add(session_id);
+      starts.push({ thread_id: input.thread_id, system_prompt: input.system_prompt });
+      return json({ session_id, receipt: { request_id: input.request_id, command: "start", input, state: "accepted" }, saving: {} }, 202);
+    }
+    const promptMatch = req.url?.match(/^\/v1\/sessions\/([^/]+)\/(prompts|rewind)$/);
+    if (promptMatch) {
+      const sid = promptMatch[1]!;
+      if (!liveSessions.has(sid)) return json({ error: "session not found" }, 404);
+      return json({ session_id: sid, receipt: { request_id: input.request_id, command: promptMatch[2] === "rewind" ? "rewind" : "prompt", input, state: "accepted" }, saving: {} }, 202);
+    }
+    return json({ error: "session not found" }, 404);
+  });
+
+  const websiteServer = createServer(async (req, res) => {
+    const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
+    const input = await body(req) as { action?: string; thread?: string };
+    if (req.url === "/api/desktop/logins") return json({ claude: false, codex: false, pi: false, github: false });
+    if (input.action === "threads") return json({ error: "Invalid sandbox request." }, 400);
+    if (input.action === "label") return json({ saved: true });
+    if (input.action === "awake") return json({ sandboxes: [] });
+    if (input.action === "secrets") {
+      const id = input.thread ?? "";
+      secretCalls.push(id);
+      const mode = modes.get(id) ?? nextMode;
+      if ("secrets" in mode) return json(mode.secrets);
+      const { environment, keys, allow_mac } = mode.wakeReach;
+      return json({ secrets: environment ? [] : keys, keys, allow_mac, found: true, environment });
+    }
+    if (input.action === "wake") {
+      const id = input.thread ?? "";
+      const mode = modes.get(id) ?? nextMode;
+      if (!modes.has(id)) modes.set(id, mode);
+      return json({
+        thread: id, state: "awake", generation: 1, issue: null, origin: coreUrl, token: "t".repeat(64),
+        ...(mode.wakeReach ? { reach: mode.wakeReach } : {}),
+      });
+    }
+    return json({ ok: true });
+  });
+
+  coreUrl = await listen(coreServer);
+  const websiteUrl = await listen(websiteServer);
+  const post = (path: string, value: unknown) => harness.app.request(`/api/v1${path}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value),
+  });
+  const baseRequest = {
+    executionTarget: "cloud" as const, projectId: project.id, providerId: "claude-code", origin: "app" as const,
+    model: "test-model", reasoningLevel: "medium" as const, environment: { type: "project-default" as const },
+    input: [{ type: "text" as const, text: "hello", mentions: [] }],
+  };
+
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "org@example.com" }, undefined, websiteUrl, "a".repeat(64));
+
+    // 1. New Cloud thread auto-matched to a Named Cloud Environment on wake (no cloudEnvironmentId passed, brand-new thread not in org excluded).
+    nextMode = { wakeReach: { keys: null, environment: "cenv_isolated000001", allow_mac: false } };
+    const namedRes = await post("/threads", { ...baseRequest, requestId: "new-named" });
+    expect(namedRes.status, await namedRes.clone().text()).toBe(201);
+    const namedThread = await namedRes.json() as { id: string };
+    await waitFor(() => starts.some((s) => s.thread_id === namedThread.id), "named start", 15_000);
+    expect(JSON.parse(command(harness.db, `first_${namedThread.id}`)!.input).system_prompt ?? "").not.toContain(ORG_RULE);
+    const namedStart = starts.find((s) => s.thread_id === namedThread.id)!;
+    expect(namedStart.system_prompt).not.toContain(ORG_RULE);
+    expect(namedStart.system_prompt).toContain(DIRECTOR_RULE);
+
+    // 2. New Cloud thread confirmed in Default environment receives Organization rules without extra secrets calls.
+    nextMode = { wakeReach: { keys: null, environment: null, allow_mac: true } };
+    const defaultRes = await post("/threads", { ...baseRequest, requestId: "new-default" });
+    expect(defaultRes.status).toBe(201);
+    const defaultThread = await defaultRes.json() as { id: string };
+    await waitFor(() => starts.some((s) => s.thread_id === defaultThread.id), "default start");
+    const defaultStart = starts.find((s) => s.thread_id === defaultThread.id)!;
+    expect(defaultStart.system_prompt).toContain(ORG_RULE);
+    expect(defaultStart.system_prompt).toContain(DIRECTOR_RULE);
+    expect(secretCalls).toEqual([]);
+
+    // 3. Fail-closed when environment cannot be confirmed (wake omits reach and secrets omits environment).
+    nextMode = { wakeReach: undefined, secrets: { secrets: null, found: true } };
+    const unconfirmedRes = await post("/threads", { ...baseRequest, requestId: "new-unconfirmed" });
+    expect(unconfirmedRes.status).toBe(201);
+    const unconfirmedThread = await unconfirmedRes.json() as { id: string };
+    await waitFor(() => starts.some((s) => s.thread_id === unconfirmedThread.id), "unconfirmed start");
+    const unconfirmedStart = starts.find((s) => s.thread_id === unconfirmedThread.id)!;
+    expect(unconfirmedStart.system_prompt).not.toContain(ORG_RULE);
+    expect(unconfirmedStart.system_prompt).toContain(DIRECTOR_RULE);
+    expect(secretCalls).toContain(unconfirmedThread.id);
+
+    // A missing sandbox row is not confirmation, even when the response defaults environment to null.
+    nextMode = { wakeReach: undefined, secrets: { secrets: null, found: false, environment: null } };
+    const missingRes = await post("/threads", { ...baseRequest, requestId: "missing-sandbox" });
+    expect(missingRes.status).toBe(201);
+    const missing = await missingRes.json() as { id: string };
+    await waitFor(() => starts.some((s) => s.thread_id === missing.id), "missing sandbox start");
+    const missingStart = starts.find((s) => s.thread_id === missing.id)!;
+    expect(missingStart.system_prompt).not.toContain(ORG_RULE);
+    expect(missingStart.system_prompt).toContain(DIRECTOR_RULE);
+
+    // 4. Fallback via action: "secrets" when wake omits reach: confirmed Default gets org rules; confirmed Named does not.
+    nextMode = { wakeReach: undefined, secrets: { secrets: null, keys: null, allow_mac: true, found: true, environment: null } };
+    const fallbackDefaultRes = await post("/threads", { ...baseRequest, requestId: "fallback-default" });
+    expect(fallbackDefaultRes.status).toBe(201);
+    const fallbackDefault = await fallbackDefaultRes.json() as { id: string };
+    await waitFor(() => starts.some((s) => s.thread_id === fallbackDefault.id), "fallback default start");
+    expect(starts.find((s) => s.thread_id === fallbackDefault.id)!.system_prompt).toContain(ORG_RULE);
+
+    nextMode = { wakeReach: undefined, secrets: { secrets: [], keys: null, allow_mac: false, found: true, environment: "cenv_isolated000001" } };
+    const fallbackNamedRes = await post("/threads", { ...baseRequest, requestId: "fallback-named", cloudEnvironmentId: "cenv_isolated000001" });
+    expect(fallbackNamedRes.status).toBe(201);
+    const fallbackNamed = await fallbackNamedRes.json() as { id: string };
+    await waitFor(() => starts.some((s) => s.thread_id === fallbackNamed.id), "fallback named start");
+    expect(starts.find((s) => s.thread_id === fallbackNamed.id)!.system_prompt).not.toContain(ORG_RULE);
+    expect(starts.find((s) => s.thread_id === fallbackNamed.id)!.system_prompt).toContain(DIRECTOR_RULE);
+
+    // 5. Forking an already-excluded Named Cloud Environment thread must not inject Organization rules into the new fork.
+    const source = createThread(harness.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "claude-code", status: "idle" });
+    orgExcluded.add(source.id);
+    modes.set(source.id, { wakeReach: { keys: null, environment: "cenv_isolated000001", allow_mac: false } });
+    harness.db.insert(cloudroomThreads).values({
+      threadId: source.id, coreUrl: `sandbox:${source.id}`, sessionId: "cr_source_named", nativeId: "native-src",
+      startRequestId: "src_req", model: "test-model", reasoning: "medium",
+    }).run();
+    seedTurnStarted(harness.deps, { threadId: source.id, turnId: "turn-1", sequence: 1 });
+    seedEvent(harness.deps, {
+      threadId: source.id, environmentId: null, providerThreadId: "native-src", sequence: 2,
+      type: "turn/completed", scope: turnScope("turn-1"), data: { providerThreadId: "native-src", status: "completed" },
+    });
+    nextMode = { wakeReach: { keys: null, environment: "cenv_isolated000001", allow_mac: false } };
+    const forkRes = await post("/threads", { ...baseRequest, requestId: "fork-named", originKind: "fork", sourceThreadId: source.id });
+    expect(forkRes.status, await forkRes.clone().text()).toBe(201);
+    const forkThread = await forkRes.json() as { id: string };
+    await waitFor(() => teleports.some((t) => t.thread_id === forkThread.id), "fork teleport prepared");
+    expect(JSON.parse(command(harness.db, `first_${forkThread.id}`)!.input).system_prompt ?? "").not.toContain(ORG_RULE);
+    const forkManifest = teleports.find((t) => t.thread_id === forkThread.id)!;
+    expect(forkManifest.system_prompt).not.toContain(ORG_RULE);
+    expect(forkManifest.system_prompt).toContain(DIRECTOR_RULE);
+
+    // 5b. Forking into a confirmed Default environment still receives Organization rules.
+    nextMode = { wakeReach: { keys: null, environment: null, allow_mac: true } };
+    const defaultForkRes = await post("/threads", { ...baseRequest, requestId: "fork-default", originKind: "fork", sourceThreadId: source.id });
+    expect(defaultForkRes.status, await defaultForkRes.clone().text()).toBe(201);
+    const defaultFork = await defaultForkRes.json() as { id: string };
+    await waitFor(() => teleports.some((t) => t.thread_id === defaultFork.id), "default fork teleport prepared");
+    expect(teleports.find((t) => t.thread_id === defaultFork.id)!.system_prompt).toContain(ORG_RULE);
+
+    // 6. Session recovery on an adopted Named Cloud Environment thread (no first_<id>, not in org excluded) omits org rules.
+    const adopted = createThread(harness.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "claude-code", status: "idle" });
+    modes.set(adopted.id, { wakeReach: { keys: null, environment: "cenv_isolated000001", allow_mac: false } });
+    harness.db.insert(cloudroomThreads).values({
+      threadId: adopted.id, coreUrl: `sandbox:${adopted.id}`, startRequestId: "old_adopted", sessionId: "cr_pruned_named",
+      model: "test-model", reasoning: "medium", cursor: 5,
+    }).run();
+    const recoverRes = await post(`/threads/${adopted.id}/send`, { requestId: "recover-named", mode: "auto", input: [{ type: "text", text: "resume", mentions: [] }] });
+    expect(recoverRes.status).toBe(200);
+    await waitFor(() => starts.some((s) => s.thread_id === adopted.id), "recovered named start");
+    expect(starts.find((s) => s.thread_id === adopted.id)!.system_prompt).not.toContain(ORG_RULE);
+    expect(starts.find((s) => s.thread_id === adopted.id)!.system_prompt).toContain(DIRECTOR_RULE);
+
+    // 7. Legacy pre-fix first_<id> row with baked Organization rules is rebuilt without them on a Named Cloud Environment.
+    const legacy = createThread(harness.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "claude-code", status: "idle" });
+    modes.set(legacy.id, { wakeReach: { keys: null, environment: "cenv_isolated000001", allow_mac: false } });
+    harness.db.insert(cloudroomThreads).values({
+      threadId: legacy.id, coreUrl: `sandbox:${legacy.id}`, startRequestId: "old_legacy", sessionId: "cr_pruned_legacy",
+      model: "test-model", reasoning: "medium", cursor: 5,
+    }).run();
+    harness.db.insert(cloudroomCommands).values({
+      id: `first_${legacy.id}`, threadId: legacy.id, command: "prompt", state: "completed", createdAt: Date.now(),
+      input: JSON.stringify({
+        text: "first", secrets: "SENTRY_TOKEN",
+        system_prompt: `Base\n\nThe following instructions come from the Cloudroom plugin "organization":\n${ORG_RULE}\n\n## Limited access`,
+      }),
+    }).run();
+    const legacyRes = await post(`/threads/${legacy.id}/send`, { requestId: "recover-legacy", mode: "auto", input: [{ type: "text", text: "resume", mentions: [] }] });
+    expect(legacyRes.status).toBe(200);
+    await waitFor(() => starts.some((s) => s.thread_id === legacy.id), "recovered legacy start");
+    const legacyStart = starts.find((s) => s.thread_id === legacy.id)!;
+    expect(legacyStart.system_prompt).not.toContain(ORG_RULE);
+    expect(legacyStart.system_prompt).toContain(DIRECTOR_RULE);
+    expect(legacyStart.system_prompt).toContain("## Limited access");
+  } finally {
+    setPluginAgentContributions(undefined);
+    service.stop();
+    coreServer.closeAllConnections(); coreServer.close();
+    websiteServer.closeAllConnections(); websiteServer.close();
+    await harness.cleanup();
+  }
+}, 30_000);

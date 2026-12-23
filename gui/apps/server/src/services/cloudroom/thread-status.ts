@@ -44,6 +44,8 @@ export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId:
     serviceTier,
     error: saved.error ?? issues.find((issue) => !issue.reconnecting)?.message ?? null,
     reconnecting: issues.some((issue) => issue.reconnecting),
+    reconnectReason: sandbox && !saved.sessionId && entry?.connectionIssues?.delivery?.reconnecting
+      ? rt.sandboxes.reconnectReason(sandbox) : undefined,
     usageLimit: Boolean(sandbox) && (rt.sandboxes.usageLimited() || rt.sandboxes.agentLimited(sandbox ?? "")),
     launchCap: !rt.sandboxes.usageLimited() && rt.sandboxes.agentLimited(sandbox ?? ""),
     disk: entry?.disk ?? null,

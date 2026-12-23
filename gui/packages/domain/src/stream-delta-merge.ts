@@ -1,4 +1,4 @@
-import type { ThreadEvent } from "./provider-event.js";
+import type { ThreadEvent } from "./events.js";
 
 /** A piece of streamed text or output. Each adds its `delta` to what its item already has. */
 export type StreamDeltaEvent = Extract<ThreadEvent, { delta: string }>;

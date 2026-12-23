@@ -1,5 +1,5 @@
-import type { AvailableModel } from "./provider-types.js";
-import type { ReasoningLevel } from "./shared-types.js";
+import type { AvailableModel } from "./providers.js";
+import type { ReasoningLevel } from "./prompts.js";
 
 /** Claude and Codex models of about the same level, newest per level (docs/scopes/loop-fallback.md). */
 export const MODEL_LEVELS: readonly {

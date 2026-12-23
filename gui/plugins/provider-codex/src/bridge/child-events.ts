@@ -4,6 +4,7 @@ import {
   BRIDGE_JSON_RPC_ERRORS,
   BRIDGE_NOTIFICATION_METHODS,
   experimental_describeProcessLimitHits as describeProcessLimitHits,
+  experimental_findCliExecutable as findCliExecutable,
   experimental_readProcessLimitCounters as readProcessLimitCounters,
   isRecord,
   type DecodedInteractiveRequest,
@@ -33,6 +34,7 @@ import {
   CODE_MODE_RESTART_REASON,
 } from "./error-classification.js";
 import { handleMcpStartupStatus } from "./mcp-reporting.js";
+import { codexLacksHelper } from "./provider-maintenance.js";
 import {
   announceSessionIdentity,
   getLiveSession,
@@ -104,27 +106,64 @@ function maybeEmitAccountRecoveryHint(
   });
 }
 
-function maybeAnnotateCodeModeWarning(
+function handleCodeModeWarning(
   session: CodexBridgeSession,
   method: string,
   params: unknown,
 ): unknown {
   if (
     method !== "warning" ||
-    session.codeModeHostRestarted ||
     !isRecord(params) ||
-    typeof params.message !== "string" ||
-    !CODE_MODE_HOST_MISSING_RE.test(params.message)
+    typeof params.message !== "string"
   ) {
     return params;
   }
+  const missing = CODE_MODE_HOST_MISSING_RE.exec(params.message)?.[1];
+  if (missing === undefined) return params;
 
   // Missing code-mode host persists for the lifetime of this app-server (#4331).
   session.rebuildBeforeNextTurnReason = CODE_MODE_RESTART_REASON;
+
+  // A restart only helps when the Codex it would start has the helper.
+  const codex = findCliExecutable("codex");
+  const incomplete = codex !== null && codexLacksHelper(codex);
+  if (incomplete || session.codeModeHostRestarted) {
+    // The app's ProviderCliProblemRow matches the "Update" text, updates Codex, and retries.
+    session.missingHelperError = `Codex can't run commands on this machine: its helper program is missing (${missing}). ${incomplete ? "Update" : "Reinstall"} Codex, then retry.`;
+    return params;
+  }
   return {
     ...params,
     message: `Codex can't find its code-mode host, usually because Codex was updated while this thread ran, so tools fail in this turn. Cloudroom starts a fresh Codex for the next message. ${params.message}`,
   };
+}
+
+/** Codex reports such a turn as completed, though none of its commands could run. */
+function failTurnWithoutHelper(
+  session: CodexBridgeSession,
+  deltas: readonly ThreadDelta[],
+): ThreadDelta[] {
+  const message = session.missingHelperError;
+  return deltas.flatMap((delta): ThreadDelta[] =>
+    message === null ||
+    delta.kind !== "turn.boundary" ||
+    delta.status !== "completed"
+      ? [delta]
+      : [
+          {
+            kind: "provider.error",
+            message,
+            willRetry: false,
+            errorInfo: {
+              category: "unknown",
+              providerCode: "codex_helper_missing",
+              httpStatusCode: null,
+            },
+            providerTurnId: delta.providerTurnId,
+          },
+          { ...delta, status: "failed", error: { message } },
+        ],
+  );
 }
 
 export function onChildNotification(
@@ -138,7 +177,7 @@ export function onChildNotification(
   if (!session) return;
 
   const execDeltas = trackBackgroundExecs(state, session, method, rawParams);
-  const params = maybeAnnotateCodeModeWarning(session, method, rawParams);
+  const params = handleCodeModeWarning(session, method, rawParams);
 
   if (method === "thread/started") {
     const parsed = threadStartedPayloadSchema.safeParse(params);
@@ -177,7 +216,10 @@ export function onChildNotification(
     buildRuntimeEvent(method, params),
   );
   // Prepend background-exec opens before turn.boundary so new items attach to the open turn.
-  sendThreadDeltas(state, session, [...execDeltas, ...translated]);
+  sendThreadDeltas(state, session, [
+    ...execDeltas,
+    ...failTurnWithoutHelper(session, translated),
+  ]);
 
   for (const delta of translated) {
     if (delta.kind === "provider.error" && delta.willRetry !== true) {

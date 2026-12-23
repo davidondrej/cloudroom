@@ -468,13 +468,24 @@ export function getFirstParentedTimelineBoundarySequence(
             AND root_start.sequence <= ${args.maxSeq}
         )
       GROUP BY parent.item_id, parent.turn_id
+    ), points AS (
+      SELECT start_seq AS sequence, end_seq FROM parent_spans
+      UNION ALL
+      SELECT ${events.sequence}, NULL
+      FROM events INDEXED BY events_thread_type_sequence_idx
+      WHERE ${events.type} = 'client/turn/requested'
+        AND ${anchorEventPredicate(args.threadId)}
+        AND json_extract(${events.data}, '$.initiator') = 'user'
+        AND ${events.sequence} > (SELECT min(start_seq) FROM parent_spans)
+        AND ${events.sequence} < (SELECT max(end_seq) FROM parent_spans)
+    ), open_points AS (
+      -- A request is inside a span when a span that started before it ends after it. One pass,
+      -- not a scan of every request inside every span: settled tasks span to the thread's end (#2742).
+      SELECT sequence, end_seq, max(end_seq) OVER (ORDER BY sequence) AS open_until FROM points
     )
-    SELECT min(${events.sequence}) AS sequence
-    FROM events
-    JOIN parent_spans ON ${events.sequence} > parent_spans.start_seq AND ${events.sequence} < parent_spans.end_seq
-    WHERE ${events.type} = 'client/turn/requested'
-      AND ${anchorEventPredicate(args.threadId)}
-      AND json_extract(${events.data}, '$.initiator') = 'user'
+    SELECT min(sequence) AS sequence
+    FROM open_points
+    WHERE end_seq IS NULL AND open_until > sequence
   `);
   return row?.sequence ?? null;
 }

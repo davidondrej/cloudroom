@@ -440,6 +440,9 @@ function registerQueueSubcommands(
           messageId: string,
           opts: { json?: boolean },
         ) => {
+          if (!threadId.trim() || !messageId.trim()) {
+            throw new Error("Provide both a thread ID and a queued message ID.");
+          }
           const res = await createCliRoomSdk(
             getUrl(),
           ).threads.queuedMessages.delete({
@@ -458,15 +461,16 @@ function registerQueueSubcommands(
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(async (threadId: string, opts: { json?: boolean }) => {
+        if (!threadId.trim()) throw new Error("Provide a thread ID.");
         const sdk = createCliRoomSdk(getUrl());
         const rows = await sdk.threads.queuedMessages.list({ threadId });
-        const deleted: string[] = [];
-        for (const row of rows) {
-          await sdk.threads.queuedMessages.delete({
-            threadId,
-            queuedMessageId: row.id,
-          });
-          deleted.push(row.id);
+        const deleted = rows.map((row) => row.id);
+        if (deleted.some((id) => !id?.trim())) {
+          throw new Error("A queued message is missing its ID. Refresh the queue and try again.");
+        }
+        // Cancelling a held Hard Queue head can immediately start its successor.
+        for (const queuedMessageId of [...deleted].reverse()) {
+          await sdk.threads.queuedMessages.delete({ threadId, queuedMessageId });
         }
         if (outputJson(opts, { threadId, deleted, count: deleted.length }))
           return;

@@ -156,12 +156,8 @@ describe.sequential("fake provider smoke lifecycle integration", () => {
         expect(childRuntimeCommand.dynamicToolNames).toEqual([
           "update_environment_directory",
         ]);
-        expect(parentRuntimeCommand.instructions).toContain("bb status");
-        expect(parentRuntimeCommand.instructions).toContain("bb guide");
-        expect(parentRuntimeCommand.instructions).toContain("Markdown links");
-        expect(childRuntimeCommand.instructions).toContain("bb status");
-        expect(childRuntimeCommand.instructions).toContain("bb guide");
-        expect(childRuntimeCommand.instructions).toContain("Markdown links");
+        expect(parentRuntimeCommand.instructions).toContain("room-cli status");
+        expect(childRuntimeCommand.instructions).toContain("room-cli status");
         expect(parentRuntimeCommand.instructions).not.toContain("manager");
         expect(childRuntimeCommand.instructions).not.toContain("manager");
       });

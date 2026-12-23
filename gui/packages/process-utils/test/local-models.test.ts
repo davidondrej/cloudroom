@@ -12,6 +12,7 @@ import {
   fetchStarterLocalModels,
   LocalModelLoadError,
   findDetectedStarterModel,
+  isLocalBaseUrl,
   isLocalProviderId,
   isValidStarterLocalModel,
   listOllamaManifestModels,
@@ -991,6 +992,15 @@ describe("local-models", () => {
       "lmstudio:google/gemma-3-12b": "Gemma 3 12B",
       "vllm:Gemma 3 12B": "Gemma 3 12B",
     });
+  });
+
+  it("recognizes LAN endpoints without treating numeric hostname prefixes as IP addresses", () => {
+    for (const host of ["gpu.local", "host.docker.internal", "10.1.2.3", "172.31.0.1", "[::ffff:127.0.0.1]", "[fd00::1]"]) {
+      expect(isLocalBaseUrl(`http://${host}/v1`), host).toBe(true);
+    }
+    for (const host of ["10.api.example.org", "127.api.example.org", "172.32.0.1"]) {
+      expect(isLocalBaseUrl(`https://${host}/v1`), host).toBe(false);
+    }
   });
 
   it("identifies local provider IDs accurately", () => {

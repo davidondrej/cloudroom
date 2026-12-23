@@ -12,6 +12,7 @@ import {
 import type { HostDaemonOnlineRpcRequestMessage } from "@cloudroom/host-daemon-contract";
 import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { describe, expect, it, vi } from "vitest";
+import * as hostEnvironment from "../../src/services/hosts/host-environment.js";
 import {
   resolveSystemExecutionOptions,
   resolveSystemProviderModels,
@@ -601,6 +602,53 @@ describe("provider model catalog store", () => {
     });
   });
 
+  it("keeps the saved list across token renewals, but isolates a different account", async ({ onTestFinished }) => {
+    const login = vi.spyOn(hostEnvironment, "providerLoginEnv");
+    onTestFinished(() => login.mockRestore());
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-renew" });
+      const select = (account: string, token: string) => login.mockResolvedValue({
+        CLOUDROOM_CODEX_ACCOUNT_ID: account,
+        CLOUDROOM_CODEX_ACCESS_TOKEN: token,
+      });
+      select("one", "first");
+      await host.read("codex");
+      host.setAnswer(() => errorAnswer("command_timeout"));
+      select("one", "renewed");
+      expect(modelIds(await host.read("codex"))).toEqual(["codex-model"]);
+      await vi.waitFor(() => expect(host.listRequests()).toHaveLength(2));
+      host.clock.now += SECOND;
+      installCatalogStore(harness, { clock: host.clock });
+      select("one", "renewed-again");
+      expect(modelIds(await host.read("codex"))).toEqual(["codex-model"]);
+      select("two", "another");
+      expect(modelIds(await host.read("codex"))).toEqual([]);
+    });
+  });
+
+  it("only refreshes Claude's picker after a turn started on the new login", async ({ onTestFinished }) => {
+    const login = vi.spyOn(hostEnvironment, "providerLoginEnv");
+    onTestFinished(() => login.mockRestore());
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-claude-switch" });
+      const models = async () => modelIds(await host.read("claude-code"));
+      const opus = "claude-opus-5-6";
+      login.mockResolvedValue({ CLAUDE_CONFIG_DIR: "one" });
+      host.setAnswer(() => catalogAnswer(modelList(opus)));
+      await models();
+      host.clock.now += SECOND;
+      login.mockResolvedValue({ CLAUDE_CONFIG_DIR: "two" });
+      host.setAnswer(() => catalogAnswer(modelList("claude-opus-5-5")));
+      expect(await models()).toContain(opus);
+      host.store.afterClaudeTurn(harness.deps, host.hostId, BASE_NOW);
+      expect(await models()).toContain(opus);
+      expect(host.listRequests()).toHaveLength(2);
+      host.setAnswer(() => catalogAnswer(modelList(opus, "claude-sonnet-5-6")));
+      host.store.afterClaudeTurn(harness.deps, host.hostId, ++host.clock.now);
+      await vi.waitFor(async () => expect(await models()).toContain("claude-sonnet-5-6"));
+    });
+  });
+
   it("persists one row per workspace path for workspace-scoped providers and one host row otherwise", async () => {
     await withTestHarness(async (harness) => {
       const host = setupCatalogHost(harness, { id: "host-catalog-workspace" });
@@ -708,6 +756,9 @@ describe("provider model catalog store", () => {
           model: "gpt-sol",
         });
       expect(await defaults()).toEqual(["gpt-sol"]);
+      // Observe the refusal separately from the initial listing's coalesced notification.
+      await vi.waitFor(() => expect(pushes).toEqual([host.hostId]));
+      pushes.length = 0;
 
       // Refused seconds after the listing: no new listing, but the next model is the default and the picker hears.
       await refuse();
@@ -1106,15 +1157,20 @@ describe("provider model catalog store", () => {
       // Past the 30 s failure backoff, a background refresh recovers with the real list.
       host.clock.now += 31 * SECOND;
       host.setAnswer(() => catalogAnswer(modelList("gemini-4-hydrogen")));
-      expect(modelIds(await host.read("acp-cursor"))).toEqual([
-        "gemini-4-neon",
-        "gemini-4-carbon",
-      ]);
-      await vi.waitFor(async () => {
-        expect(modelIds(await host.read("acp-cursor"))).toEqual([
-          "gemini-4-hydrogen",
-        ]);
-      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        await host.read("acp-cursor");
+        await vi.advanceTimersByTimeAsync(0);
+        const interim = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"];
+        expect(modelIds(await host.read("acp-cursor"))).toEqual(interim);
+        await vi.advanceTimersByTimeAsync(5 * SECOND);
+        expect(modelIds(await host.read("acp-cursor"))).toEqual(interim);
+        await vi.advanceTimersByTimeAsync(MINUTE);
+        expect(host.listRequests().slice(-2).map((cmd) => cmd.fresh)).toEqual([true, true]);
+        expect(modelIds(await host.read("acp-cursor"))).toEqual(["gemini-4-hydrogen"]);
+      } finally {
+        vi.useRealTimers();
+      }
 
       // After auth_required, a restart returning acp-default keeps both auth_required and the real SQLite row.
       host.setAnswer(() => errorAnswer("auth_required"));

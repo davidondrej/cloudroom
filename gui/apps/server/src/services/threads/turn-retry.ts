@@ -447,7 +447,10 @@ export async function retryFailedTurn(
       `Thread ${thread.id} was stopped after turn ${failed.request.requestId} failed.`,
     );
   }
-  refuseRejectedModelReplay(deps, { thread, failed });
+  // Automatic retries must still stop on an unknown model (#3048).
+  if (!request.confirmedModel || request.confirmedModel !== failed.request.execution.model) {
+    refuseRejectedModelReplay(deps, { thread, failed });
+  }
   const chain = retryChain(failed.request);
   const originalRequestId = chain.originalRequestId;
   const inFlightKey = `${thread.id}:${originalRequestId}`;

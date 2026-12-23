@@ -68,12 +68,12 @@ type Capture = { nativeId: string; files: Source[]; omitted: string[] };
 // A mentioned file is read on a handle that no link anywhere in its path led to
 // (macOS: O_NOFOLLOW_ANY, which Node has no name for; Linux: the kernel's own
 // path for the handle), and O_NONBLOCK keeps a FIFO from hanging the open, as
-// in site-files.ts.
+// in site-files.ts. macOS rejects O_NOFOLLOW together with O_NOFOLLOW_ANY
+// (EINVAL), and O_NOFOLLOW_ANY already covers the last part.
 const TRANSFER_READ_FLAGS =
   constants.O_RDONLY |
-  (constants.O_NOFOLLOW ?? 0) |
   (constants.O_NONBLOCK ?? 0) |
-  (process.platform === "darwin" ? 0x20000000 : 0);
+  (process.platform === "darwin" ? 0x20000000 : (constants.O_NOFOLLOW ?? 0));
 const signature = (s: Awaited<ReturnType<typeof stat>>) =>
   `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
 
@@ -719,7 +719,13 @@ async function runCapture(
   if (git) {
     const gitState = join(root, "git-state.txt");
     const status = await runGit(
-      ["status", "--short", "--branch", "--untracked-files=no"],
+      [
+        "status",
+        "--short",
+        "--branch",
+        "--untracked-files=no",
+        "--ignore-submodules=dirty",
+      ],
       gitOptions,
     );
     const head = await runGit(["log", "-1", "--format=HEAD %H %s"], {

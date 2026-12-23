@@ -469,6 +469,7 @@ export {
 export type { ClaudeTaskToolOutput } from "./claude-task-tools.js";
 
 export {
+  createPiLocalModelChecker as experimental_createPiLocalModelChecker,
   detectLocalInference as experimental_detectLocalInference,
   isLocalProviderId as experimental_isLocalProviderId,
   syncHermesLocalProvidersConfig as experimental_syncHermesLocalProvidersConfig,

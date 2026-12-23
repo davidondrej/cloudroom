@@ -20,6 +20,7 @@ import { describe, expect, it, vi } from "vitest";
 import { queueChildThreadTurnNotificationBestEffort } from "../../../src/services/threads/child-thread-notifications.js";
 import { applyLoggedThreadLifecycleEvent } from "../../../src/services/threads/lifecycle-outcome.js";
 import { requestQueuedMessageDispatch } from "../../../src/services/threads/queued-message-dispatch.js";
+import { isHardQueueHeld } from "../../../src/services/threads/thread-parent.js";
 import { sendThreadMessage } from "../../../src/services/threads/thread-send.js";
 import { acceptThreadSendRequest } from "../../../src/services/threads/thread-send-request.js";
 import { parseStoredQueuedThreadMessageWaitingOn } from "../../../src/services/threads/thread-queued-messages.js";
@@ -293,30 +294,45 @@ describe("child outcome reconciliation", () => {
           });
         run("run.started", child.id);
         run("run.failed", child.id);
-        if (mode === "queued") run("run.started", parent.id);
+        // An active parent can take a steer. A pending approval guarantees the
+        // report actually queues before we stall its delivery.
+        const approval = mode === "queued"
+          ? vi.spyOn(harness.deps.pendingInteractions, "hasPendingThreadInteraction")
+              .mockImplementation((id) => id === parent.id)
+          : null;
         await queueChildThreadTurnNotificationBestEffort(harness.deps, {
           childThread: child,
           parentThreadId: parent.id,
           turnStatus: "failed",
         });
-        const gates: (() => void)[] = [];
+        let signalPreparing!: () => void;
+        let release!: () => void;
+        const preparing = new Promise<void>((resolve) => { signalPreparing = resolve; });
+        const gate = new Promise<void>((resolve) => { release = resolve; });
         const stall = () =>
-          vi
-            .spyOn(harness.deps.providerRegistry, "whenRegistrationsSettled")
-            .mockImplementationOnce(
-              () => new Promise<void>((resolve) => gates.push(resolve)),
-            );
-        if (mode === "slow") stall();
-        await sleep(2_100);
-        if (mode !== "slow") run("run.succeeded", parent.id);
-        if (mode === "queued") {
+          vi.spyOn(harness.deps.providerRegistry, "whenRegistrationsSettled")
+            .mockImplementationOnce(() => {
+              signalPreparing();
+              return gate;
+            });
+        if (approval) {
+          await vi.waitFor(
+            () => expect(listQueuedThreadMessages(harness.db, parent.id)).toHaveLength(1),
+            { timeout: 5_000 },
+          );
+          approval.mockRestore();
           stall();
           requestQueuedMessageDispatch(harness.deps, {
-            kind: "thread-ready",
+            kind: "interaction-settled",
             threadId: parent.id,
           });
-          await sleep(300);
+        } else if (mode === "slow") {
+          stall();
+        } else {
+          await sleep(2_100);
+          run("run.succeeded", parent.id);
         }
+        if (mode !== "sent") await preparing;
         await retryFailedTurn(harness.deps, {
           thread: getThread(harness.db, child.id)!,
           request: {
@@ -327,7 +343,7 @@ describe("child outcome reconciliation", () => {
           },
         });
         await sleep(2_100);
-        gates.forEach((open) => open());
+        release();
         await sleep(500);
 
         expect([
@@ -428,6 +444,28 @@ describe("child outcome reconciliation", () => {
     },
     20_000,
   );
+
+  it("releases Hard Queue when a child with a held background report is archived", async () => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedFamily(harness, "held-archive");
+      const { child, parent } = fixture;
+      await familyPoster(harness, fixture, "held-archive")(
+        child.id,
+        "child-1",
+        { type: "turn/started" },
+        { type: "item/started", item: backgroundTask("local_bash", false) },
+        { type: "turn/completed", status: "completed" },
+      );
+      expect(getThread(harness.db, child.id)?.status).toBe("idle");
+      await vi.waitFor(() => expect(isHardQueueHeld(harness.db, parent)).toBe(true));
+      const response = await harness.app.request(
+        `/api/v1/threads/${child.id}/archive-all`,
+        { method: "POST" },
+      );
+      expect(response.status).toBe(200);
+      expect(isHardQueueHeld(harness.db, parent)).toBe(false);
+    });
+  });
 
   it("holds a waiting child's report until its background work ends, then sends it if no turn started (#862, F#6639)", async () => {
     await withTestHarness(async (harness) => {

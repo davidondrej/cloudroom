@@ -288,7 +288,6 @@ describe("room-cli thread wait command output", () => {
                 type: "turn/completed",
                 threadId: "thread-t0",
                 providerThreadId: "provider-thread-t0",
-                turnId: "turn-1",
                 scope: domain.turnScope("turn-1"),
                 status: "completed",
               },

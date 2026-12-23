@@ -41,8 +41,9 @@ export const NO_ACTIVE_TURN_RE = /\bno active turn to steer\b/i;
 export const NON_STEERABLE_TURN_RE =
   /\bcannot steer a (?:compact|review) turn\b|activeTurnNotSteerable/i;
 export const ACTIVE_WRITER_RE = /\balready has an active writer\b/i;
+// Only "will fail closed" kills commands: after "Falling back to direct tools" they still work.
 export const CODE_MODE_HOST_MISSING_RE =
-  /\bfailed to spawn code-mode host .+: host executable was not found\b/i;
+  /\bfailed to spawn code-mode host (.+): host executable was not found\b.*\bfail closed\b/is;
 
 export const RENAME_RETRY_DELAYS_MS = [50, 200] as const;
 export const ACTIVE_WRITER_RETRY_DELAYS_MS = [

@@ -1,15 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   ENVIRONMENT_LIFECYCLE,
-  evaluateEnvironmentLifecycleEvent,
   type EnvironmentLifecycleEvent,
   type EnvironmentLifecycleEventType,
   type EnvironmentLifecycleRowState,
-} from "../src/environment-lifecycle.js";
-import {
-  environmentStatusValues,
   type EnvironmentStatus,
-} from "../src/environment.js";
+  environmentStatusValues,
+  evaluateEnvironmentLifecycleEvent,
+} from "../src/workspaces.js";
 
 const allEventTypes: readonly EnvironmentLifecycleEventType[] = [
   "provision.requested",

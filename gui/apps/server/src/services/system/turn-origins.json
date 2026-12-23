@@ -9,7 +9,7 @@
     "provider": ["402", "429", "500", "502", "503", "504", "529"]
   },
   "provider_code": {
-    "setup": ["authentication_failed", "unauthorized", "oauth_org_not_allowed"],
+    "setup": ["authentication_failed", "unauthorized", "oauth_org_not_allowed", "codex_helper_missing"],
     "provider": ["rate_limit", "usageLimitExceeded", "usage_limit_reached", "rateLimitExceeded", "cloud_plan_limit", "billing_error", "modelNotFound", "model_not_found", "internalServerError", "serverOverloaded", "contextWindowExceeded", "sessionBudgetExceeded", "flexUnavailable", "policyCapacityUnavailable", "cyberPolicy", "misalignmentPolicyViolation"],
     "unknown": ["badRequest", "threadRollbackFailed", "sandboxError", "tooManyDenials", "httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected", "responseTooManyFailedAttempts", "activeTurnNotSteerable"]
   },

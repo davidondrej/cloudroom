@@ -582,7 +582,7 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
         .process
         .call(
             "prompt",
-            json!({"content":[{"type":"text","text":text}]}),
+            json!({"model":handle.live_model(),"content":[{"type":"text","text":text}]}),
             Some(request),
         )
         .await?;
@@ -1004,6 +1004,12 @@ impl Adapter for Protocol {
             method,
             "prompt" | "steer" | "bootstrap" | "notice" | "compact"
         ) {
+            // Usage and compaction must follow the model accepted by set_model.
+            if method == "prompt"
+                && let Some(model) = params["model"].as_str()
+            {
+                model.clone_into(&mut self.profile.model);
+            }
             let wire = format!("{}{:012x}", &self.input_namespace[..24], id);
             self.users.insert(
                 wire.clone(),
@@ -1935,9 +1941,8 @@ fn large_context_hint(model: &str) -> Option<u64> {
     }
     match strip_model_suffixes(model) {
         "best" | "fable" | "claude-fable-5" | "claude-fable-5-1" | "claude-fable-5-2"
-        | "claude-mythos-5" | "claude-mythos-5-1" | "claude-opus-5-5" | "claude-sonnet-5-5" => {
-            Some(LARGE_CONTEXT_WINDOW)
-        }
+        | "claude-mythos-5" | "claude-mythos-5-1" | "claude-opus-5-5" | "claude-opus-5-6"
+        | "claude-sonnet-5-5" | "claude-sonnet-5-6" => Some(LARGE_CONTEXT_WINDOW),
         _ => None,
     }
 }
@@ -2419,6 +2424,39 @@ mod tests {
                 found,
                 Some((running, ids.into_iter().map(String::from).collect())),
                 "{tasks}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_window_follows_the_prompt_model() {
+        let profile = HarnessConfig {
+            binary: "claude".into(),
+            home: "/nonexistent".into(),
+            model: "claude-opus-5-6".into(),
+            provider: None,
+        };
+        let mut claude = Protocol::new(&profile, "s".into(), None, None).unwrap();
+        for (id, model, expected) in [
+            (1, "claude-opus-5-6", 1_000_000),
+            (2, "claude-haiku-4-5", 200_000),
+            (3, "claude-sonnet-5-6", 1_000_000),
+        ] {
+            let mut state = Progress::default();
+            let params = json!({"model":model,"text":"hi"});
+            let prompt = claude.encode(id, "prompt", params, Some("r"), &mut state);
+            let result = json!({
+                "type":"result", "subtype":"success", "is_error":false,
+                "user_message_uuid":prompt["uuid"],
+                "modelUsage":{(model):{"contextWindow":200_000}}
+            });
+            claude
+                .receive(&result, result.to_string(), &mut state)
+                .unwrap();
+            assert_eq!(
+                state.last_usage["contextUsage"]["contextWindow"],
+                json!(expected),
+                "{model}"
             );
         }
     }

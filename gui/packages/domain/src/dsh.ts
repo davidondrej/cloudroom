@@ -1,6 +1,6 @@
 import { DSH_CREDITS_MODEL } from "./dsh-profile.js";
-import type { AvailableModel } from "./provider-types.js";
-import { reasoningEffortsForLevels } from "./reasoning-efforts.js";
+import type { AvailableModel } from "./providers.js";
+import { reasoningEffortsForLevels } from "./reasoning.js";
 
 function official(model: string, displayName: string, isDefault = false): AvailableModel {
   const id = JSON.stringify(["deepseek-official", model]);

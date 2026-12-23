@@ -594,6 +594,22 @@ impl Adapter for Protocol {
     }
     fn receive(&mut self, v: &Value, raw: String, s: &mut Progress) -> io::Result<Vec<Event>> {
         let t = v["type"].as_str().unwrap_or("");
+        // pi-context.ts left images out of a request over the size limit (#5166). Fixed text: never the frame's own.
+        if t == "cloudroom_images_omitted" {
+            let Some(count) = v["count"].as_u64().filter(|n| *n > 0) else {
+                return Ok(vec![]);
+            };
+            let images = if count == 1 {
+                "1 image was"
+            } else {
+                &format!("{count} images were")
+            };
+            return Ok(vec![Event::Record {
+                kind: "prompt_warning",
+                data: json!({"harness":"pi","request_id":s.request,"message":format!("{images} left out of the model request to fit its size limit. Your chat still has them; send fewer or smaller images if the model needs them.")}),
+                native: None,
+            }]);
+        }
         if t == "cloudroom_child_request" {
             let field = |name: &str| {
                 v[name]
@@ -1157,6 +1173,44 @@ mod tests {
             Protocol::new(&profile, Path::new("/tmp/sessions/s.jsonl"), None, None).unwrap();
         p.expected = Some("sess-1".into());
         p
+    }
+
+    #[test]
+    fn omitted_images_show_a_fixed_warning() {
+        let mut p = protocol();
+        let mut state = Progress {
+            request: Some("req-1".into()),
+            ..Progress::default()
+        };
+        let frame = json!({"type":"cloudroom_images_omitted","count":2,"message":"<b>spoof</b>"});
+        match p
+            .receive(&frame, frame.to_string(), &mut state)
+            .unwrap()
+            .as_slice()
+        {
+            [
+                Event::Record {
+                    kind: "prompt_warning",
+                    data,
+                    native: None,
+                },
+            ] => {
+                assert_eq!(data["request_id"], "req-1");
+                assert!(
+                    data["message"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("2 images were left out")
+                );
+            }
+            _ => panic!("expected one prompt_warning"),
+        }
+        let bad = json!({"type":"cloudroom_images_omitted","count":"2"});
+        assert!(
+            p.receive(&bad, bad.to_string(), &mut state)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

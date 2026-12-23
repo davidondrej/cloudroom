@@ -15,7 +15,14 @@
 # Exit 0 when every item succeeded, 1 otherwise, 2 on usage errors.
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
-$CliVersion = 3
+$CliVersion = 4
+$InlineConsent = $false
+if ($env:ROOM_THREAD_ID -or $env:ROOM_PROJECT_ID) {
+  try {
+    & room-cli deepapi-consent supported *> $null
+    $InlineConsent = $LASTEXITCODE -eq 0
+  } catch {}
+}
 $PollLimitSecs = 600
 $script:WantJson = $false
 
@@ -56,13 +63,22 @@ function Assert-Path([string]$Path) {
   }
 }
 
-function Invoke-Raw([string]$Method, [string]$Path, [string]$Body, [string]$Accept) {
+function Request-Consent($Status, $Card) {
+  if ($Status -ne 403 -or !$InlineConsent -or "$Card" -notmatch '^[0-9a-f-]{36}$') { return $false }
+  try {
+    & room-cli deepapi-consent "$Card" *> $null
+    return $LASTEXITCODE -eq 0
+  } catch { return $false }
+}
+
+function Invoke-Raw([string]$Method, [string]$Path, [string]$Body, [string]$Accept, [string]$RetryKey = "") {
   Assert-Path $Path
   $Headers = @{
     Authorization = "Bearer $($env:DEEPAPI_API_KEY)"
     Accept = $Accept
     "X-DeepAPI-Client" = "cli/$CliVersion"
   }
+  if ($InlineConsent) { $Headers["X-Cloudroom-Consent"] = "inline" }
   if ($SkillVersion) { $Headers["X-DeepAPI-Skill-Version"] = $SkillVersion }
   $Params = @{
     Uri = "$BaseUrl$Path"
@@ -72,7 +88,7 @@ function Invoke-Raw([string]$Method, [string]$Path, [string]$Body, [string]$Acce
     UseBasicParsing = $true
   }
   if ($Method -ne "GET" -and $Method -ne "DELETE") {
-    $Headers["Idempotency-Key"] = "cli-$([guid]::NewGuid())"
+    $Headers["Idempotency-Key"] = if ($RetryKey) { $RetryKey } else { "cli-$([guid]::NewGuid())" }
     $Params["ContentType"] = "application/json"
     $Params["Body"] = if ([string]::IsNullOrEmpty($Body)) { "{}" } else { $Body }
   } elseif (-not [string]::IsNullOrEmpty($Body)) {
@@ -83,11 +99,18 @@ function Invoke-Raw([string]$Method, [string]$Path, [string]$Body, [string]$Acce
   if ($PSVersionTable.PSVersion.Major -ge 7) { $Params["SkipHttpErrorCheck"] = $true }
   try {
     $Res = Invoke-WebRequest @Params
+    if (!$RetryKey -and $Method -eq "POST" -and (Request-Consent $Res.StatusCode $Res.Headers["X-Cloudroom-Consent"])) {
+      return Invoke-Raw $Method $Path $Body $Accept $Headers["Idempotency-Key"]
+    }
     return @{ Status = [int]$Res.StatusCode; Content = [string]$Res.Content; Ok = $true }
   } catch {
     $Resp = $_.Exception.Response
     if ($null -ne $Resp) {
       $Code = [int]$Resp.StatusCode
+      if (!$RetryKey -and $Method -eq "POST" -and (Request-Consent $Code $Resp.Headers["X-Cloudroom-Consent"])) {
+        $Resp.Close()
+        return Invoke-Raw $Method $Path $Body $Accept $Headers["Idempotency-Key"]
+      }
       $Reader = New-Object System.IO.StreamReader($Resp.GetResponseStream())
       $Text = $Reader.ReadToEnd()
       $Reader.Dispose()

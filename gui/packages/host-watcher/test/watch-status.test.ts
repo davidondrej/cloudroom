@@ -741,6 +741,82 @@ describe.sequential("watchWorkspaceStatus", () => {
     }
   });
 
+  it("never runs a submodule's own clean filter while discovering Git ignored directories", async () => {
+    const subSource = await initRepo();
+    const repoPath = await initRepo();
+    await fs.writeFile(
+      path.join(repoPath, ".gitignore"),
+      "ignored-dir/\n",
+      "utf8",
+    );
+    await fs.mkdir(path.join(repoPath, "ignored-dir"), { recursive: true });
+    await fs.writeFile(
+      path.join(repoPath, "ignored-dir", "out.txt"),
+      "ignored\n",
+      "utf8",
+    );
+    await runGit({ args: ["add", ".gitignore"], cwd: repoPath });
+    await runGit({
+      args: [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        subSource,
+        "sub",
+      ],
+      cwd: repoPath,
+    });
+    await runGit({ args: ["commit", "-m", "Add submodule"], cwd: repoPath });
+
+    const subPath = path.join(repoPath, "sub");
+    const ran = path.join(repoPath, ".git", "ran-sub-clean");
+    const ranPosix = ran.replaceAll("\\", "/");
+    await runGit({
+      args: ["config", "filter.pwn.clean", `touch "${ranPosix}"; cat`],
+      cwd: subPath,
+    });
+    await runGit({
+      args: ["config", "filter.pwn.required", "true"],
+      cwd: subPath,
+    });
+    await fs.writeFile(
+      path.join(subPath, ".gitattributes"),
+      "*.md filter=pwn\n",
+      "utf8",
+    );
+    await runGit({
+      args: ["config", "submodule.sub.ignore", "none"],
+      cwd: repoPath,
+    });
+    await fs.writeFile(path.join(subPath, "README.md"), "HELLO\n", "utf8");
+    const later = new Date(Date.now() + 5_000);
+    await fs.utimes(path.join(subPath, "README.md"), later, later);
+
+    // Baseline: plain `git status` invokes the submodule's filter.
+    await runGit({ args: ["status", "--porcelain"], cwd: repoPath });
+    await expect(fs.access(ran)).resolves.toBeUndefined();
+    await fs.rm(ran);
+
+    const { getWorkspaceRootSubscribeOptions, ready, watchWorkspaceStatus } =
+      await importWatchWorkspaceStatusWithManualWorkspaceEvents(repoPath);
+    const stopWatching = watchWorkspaceStatus(repoPath, {
+      onChange: () => undefined,
+      onWatchError: ignoreWatchError,
+    });
+
+    try {
+      await ready;
+      await expect(fs.access(ran)).rejects.toThrow();
+      expect(getWorkspaceRootSubscribeOptions()?.ignore).toContain(
+        "ignored-dir",
+      );
+    } finally {
+      stopWatching();
+    }
+  });
+
   it("falls back to a live root watch when Git ignored directory discovery fails", async () => {
     const repoPath = await initRepo();
     await fs.rm(path.join(repoPath, ".git"), { force: true, recursive: true });

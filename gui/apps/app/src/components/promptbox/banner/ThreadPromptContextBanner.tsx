@@ -420,7 +420,7 @@ function PullRequestBannerLink({
         className="h-4"
         stateIconClassName={
           onDismiss
-            ? "transition-opacity duration-150 motion-reduce:transition-none group-hover/pr:opacity-0 group-has-[button:focus-visible]/pr:opacity-0"
+            ? "transition-opacity duration-150 motion-reduce:transition-none group-hover/pr:opacity-0 pr-close-focus-visible:opacity-0"
             : undefined
         }
       />

@@ -25,7 +25,7 @@ export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day:
 /** The account's first hard Uncensored strike that it has not confirmed yet: the banner's text (docs/scopes/uncensored.md). */
 export type Strike = { at: number; label: string; detail: string; step?: string };
 export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
-export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[]; planLoops: PlanLoopsOffer | null; strike: Strike | null; softStrike: Strike | null; localHandoff: LocalHandoff | null; directorTrial?: boolean };
+export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[]; planLoops: PlanLoopsOffer | null; strike: Strike | null; softStrike: Strike | null; localHandoff: LocalHandoff | null; directorTrial?: boolean; halfOff?: boolean };
 const DAY = 86_400_000;
 // One weekly budget for the cards above the chat input, per account (ADR 20261111-222457). The database enforces it too.
 const CARD_BUDGET = 3;
@@ -73,7 +73,7 @@ const cornerSchema = z.array(z.object({ card: z.string(), key: z.string(), at: z
 const planLoopsSchema = z.object({ mode: z.enum(["new-paid", "existing-paid", "free"]), day: z.number().int().min(1), zeroOnly: z.boolean().optional() }).nullable().catch(null);
 const strikeSchema = z.object({ at: z.string(), label: z.string().max(80), detail: z.string().max(300), step: z.string().max(20).optional() }).nullable().catch(null);
 const localHandoffSchema = z.object({ at: z.string(), threadId: z.string().max(80).nullable(), kind: z.enum(["uncensored", "firewall"]), reason: z.string().max(60) }).nullable().catch(null);
-const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema, plan_loops: planLoopsSchema, strike: strikeSchema, soft_strike: strikeSchema, local_handoff: localHandoffSchema, director_trial: z.boolean().catch(false).default(false) });
+const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema, plan_loops: planLoopsSchema, strike: strikeSchema, soft_strike: strikeSchema, local_handoff: localHandoffSchema, director_trial: z.boolean().catch(false).default(false), half_off: z.boolean().catch(false).default(false) });
 const savedSchema = z.object({ closed: z.record(z.string(), z.string()).catch({}), shown_at: z.string().nullable().catch(null), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema })
   .catch({ closed: {}, shown_at: null, star_asks: [], cards: [], corner: [] });
 const localFile = (deps: AppDeps) => join(deps.config.dataDir, "cloudroom-popups.json");
@@ -95,10 +95,11 @@ const toState = (value: z.infer<typeof stateSchema>): PopupState => ({
   softStrike: value.soft_strike ? { ...value.soft_strike, at: Date.parse(value.soft_strike.at) } : null,
   localHandoff: value.local_handoff ? { ...value.local_handoff, at: Date.parse(value.local_handoff.at) } : null,
   directorTrial: value.director_trial,
+  halfOff: value.half_off,
 });
 const readLocal = async (deps: AppDeps) => savedSchema.parse(await readFile(localFile(deps), "utf8").then(JSON.parse, () => ({})));
 const localState = (saved: z.infer<typeof savedSchema>) =>
-  toState({ closed: Object.keys(saved.closed), shown_at: saved.shown_at, credits: false, checklist_hides: 0, star_asks: saved.star_asks, cards: saved.cards, corner: saved.corner, plan_loops: null, strike: null, soft_strike: null, local_handoff: null, director_trial: false });
+  toState({ closed: Object.keys(saved.closed), shown_at: saved.shown_at, credits: false, checklist_hides: 0, star_asks: saved.star_asks, cards: saved.cards, corner: saved.corner, plan_loops: null, strike: null, soft_strike: null, local_handoff: null, director_trial: false, half_off: false });
 const starSurface = (popup: Popup): StarSurface | null => popup === "star" ? "popup" : popup === "star_card" ? "card" : null;
 
 export const starDone = (state: PopupState) => state.starAsks.some((ask) => FINAL.has(ask.answer));
@@ -220,7 +221,7 @@ export function directorTrialOpen(deps: AppDeps): boolean {
 
 async function load(deps: AppDeps, signedIn: boolean): Promise<PopupState | null> {
   if (signedIn) {
-    const headers: Record<string, string> = { "x-cloudroom-plan-loops": "2" };
+    const headers: Record<string, string> = { "x-cloudroom-plan-loops": "2", "x-cloudroom-half-off": "1" };
     if (directorTrialOpen(deps)) headers["x-cloudroom-director-trial"] = "1";
     const parsed = stateSchema.safeParse(await cloudroom(deps).sandboxes.popups({}, headers).catch(() => null));
     return parsed.success ? toState(parsed.data) : null;

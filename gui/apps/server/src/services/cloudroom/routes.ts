@@ -963,7 +963,11 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     if (input.enabled) cloudroom(deps).resetSignInCopy();
     return context.json({ ok: true });
   });
-  // Settings → General → DeepAPI: whether DeepAPI is paid from the account's Cloud Credits (ADR 20261115-235507).
+  app.post("/api/v1/cloudroom/account/deepapi-consent", async (context) => {
+    const { thread, id } = z.object({ thread: z.string().min(1).max(100), id: z.string().uuid() }).strict().parse(await context.req.json());
+    const approved = await cloudroom(deps).deepapiConsent(thread, id, context.req.raw.signal).catch(() => false);
+    return context.json({ approved });
+  });
   app.post("/api/v1/cloudroom/account/deepapi", async (context) => {
     const input = z.object({ enabled: z.boolean() }).strict().parse(await context.req.json());
     await cloudroom(deps).sandboxes.copyDeepapiKey(input.enabled);

@@ -1,7 +1,4 @@
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import {
   deleteStoredProviderModelCatalogsForHost,
   getHost,
@@ -21,6 +18,7 @@ import type { SystemExecutionOptionsModelLoadErrorCode } from "@cloudroom/server
 import { z } from "zod";
 import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";
+import { macCodexCatalogLogin } from "../cloudroom/sandboxes.js";
 import { scrub } from "../cloudroom/setup-telemetry.js";
 import type { WorkSessionDeps } from "../../types.js";
 import {
@@ -41,6 +39,8 @@ import {
 
 export const PROVIDER_MODEL_CATALOG_PUSH_COALESCE_MS = 250;
 export const PROVIDER_MODEL_CATALOG_MEMORY_ENTRY_LIMIT = 256;
+// Re-read after the CLI has loaded the account and again past its one-minute model cache.
+const RECHECK_MS = [5_000, 60_000];
 const FRESH_MS = 10 * 60_000;
 // Pi lists this computer's local servers (Ollama, llama.cpp...), which can switch models at any time (#3978).
 const LOCAL_SERVERS_FRESH_MS = 5_000;
@@ -122,6 +122,7 @@ export interface ProviderModelCatalogStore {
       model: string;
     },
   ): AvailableModel | undefined;
+  afterClaudeTurn(deps: WorkSessionDeps, hostId: string, startedAt: number): void;
   markProviderStale(hostId: string, providerId: string): void;
   markAllStale(): void;
   forgetHost(deps: WorkSessionDeps, hostId: string): void;
@@ -153,6 +154,7 @@ interface CatalogRefresh {
   markedStale: boolean;
   restart: boolean;
   fresh: boolean;
+  attempt: number;
   /** An empty listing keeps the models already listed: a busy local server can answer too late to be listed (#3978). */
   keepNonEmpty: boolean;
   /** Resolves to the machine's state when it was offline or suspended: told to those waiting, never cached (#3519). */
@@ -166,6 +168,13 @@ interface CatalogEntry {
   refresh: CatalogRefresh | null;
   /** `CatalogLogin.id` it was last read with. */
   login?: string;
+  revision?: string;
+  loginRead?: number;
+  /** Inactive logins, bounded by the Accounts plugin’s 30 additional accounts. */
+  previous?: Map<string, CatalogGood>;
+  recheck?: ReturnType<typeof setTimeout>;
+  switched?: boolean;
+  claudeLoginSince?: number;
   /** Machine-originated lookup with `env: {}`: stays in memory only, never writes SQLite or notifies the owner picker. */
   readonly machineOnly?: true;
   /**
@@ -226,47 +235,22 @@ function errorResult(
   };
 }
 
-function localCodexAuthMtimeMs(
-  deps: Pick<WorkSessionDeps, "config">,
-  hostId: string,
-  providerId: string,
-): number | null {
-  if (
-    providerId !== "codex" ||
-    readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) !== hostId
-  ) {
-    return null;
-  }
-  try {
-    return statSync(
-      join(
-        process.env.CODEX_HOME?.trim() || join(homedir(), ".codex"),
-        "auth.json",
-      ),
-    ).mtimeMs;
-  } catch {
-    return null;
-  }
-}
-
 interface CatalogLogin {
   env: Record<string, string>;
-  /** Changes when the login does: Codex signs in to a file, other agents get theirs as `env`. */
+  /** Only the account key is persisted. A credential renewal just requests a fresh listing. */
   id: string;
+  revision: string;
 }
 
-function catalogLoginId(
-  codexAuthMtimeMs: number | null,
-  env: Record<string, string>,
-): string {
-  return createHash("sha256")
-    .update(JSON.stringify([codexAuthMtimeMs, env]))
-    .digest("hex");
+function loginDigest(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+const emptyLoginId = loginDigest([null, {}]);
 const EMPTY_CATALOG_LOGIN: CatalogLogin = {
   env: {},
-  id: catalogLoginId(null, {}),
+  id: emptyLoginId,
+  revision: emptyLoginId,
 };
 
 /** The login this provider's threads run on, so its list offers what they can use. */
@@ -276,11 +260,19 @@ async function catalogLogin(
   providerId: string,
 ): Promise<CatalogLogin> {
   // A login that can't be prepared fails the turn with its reason; here the machine's own answers.
-  const env = await providerLoginEnv(deps, { hostId, providerId }).catch(
-    () => ({}),
-  );
-  const id = catalogLoginId(localCodexAuthMtimeMs(deps, hostId, providerId), env);
-  return { env, id };
+  let inferenceAccount: string | undefined;
+  const env: Record<string, string> = await providerLoginEnv(deps, { hostId, providerId }, (id) => {
+    inferenceAccount = id;
+  }).catch(() => ({}));
+  const local = providerId === "codex" && !env.CLOUDROOM_CODEX_ACCESS_TOKEN &&
+    readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) === hostId
+    ? await macCodexCatalogLogin().catch(() => null) : null;
+  const revision = loginDigest([local?.mtimeMs ?? null, env]);
+  // With only an opaque key there is no evidence that two logins belong to the same account.
+  const account = env.CLOUDROOM_CODEX_ACCOUNT_ID || env.CLAUDE_CONFIG_DIR ||
+    env.CLOUDROOM_ANTIGRAVITY_ACCOUNT || local?.accountId || inferenceAccount;
+  const id = account ? loginDigest([providerId, account]) : revision;
+  return { env, id, revision };
 }
 
 function catalogFingerprint(
@@ -422,6 +414,23 @@ function withoutRefusedDefault(
   );
 }
 
+// Claude accepts exact versions it omits until the first turn. Offer only public version IDs
+// while the new profile warms, never another login's default, private models or aliases.
+function pickerModels(entry: CatalogEntry, current: AvailableModel[]): AvailableModel[] {
+  if (entry.claudeLoginSince === undefined || !entry.previous?.size || !current.length) return current;
+  const models = [...current];
+  const known = new Set(current.map((m) => m.model));
+  for (const prior of entry.previous.values()) {
+    for (const m of prior.models) {
+      if (m.private || known.has(m.model)) continue;
+      if (!/^claude-(opus|sonnet|haiku|fable)-\d+(-\d+)?(\[1m\])?$/u.test(m.model)) continue;
+      known.add(m.model);
+      models.push({ ...m, isDefault: false });
+    }
+  }
+  return models;
+}
+
 function evaluate(
   entry: CatalogEntry,
   fingerprint: string,
@@ -472,7 +481,10 @@ function evaluate(
       kind: "serve",
       result: {
         kind: "catalog",
-        models: withoutRefusedDefault(servable.models, entry.refused),
+        models: withoutRefusedDefault(
+          access.kind === "picker" ? pickerModels(entry, servable.models) : servable.models,
+          entry.refused,
+        ),
         selectedOnlyModels: servable.selectedOnlyModels,
       },
       backgroundRefresh:
@@ -509,6 +521,8 @@ function evaluate(
 }
 
 function markStale(entry: CatalogEntry): void {
+  clearTimeout(entry.recheck);
+  entry.recheck = undefined;
   entry.failure = null;
   entry.refused.clear();
   if (entry.good !== null) {
@@ -528,6 +542,7 @@ export function createProviderModelCatalogStore(options: {
   const machineEntries = new Map<string, CatalogEntry>();
   const pendingPushByHost = new Map<string, ReturnType<typeof setTimeout>>();
   const startedAt = options.now();
+  let loginRead = 0;
 
   function loadStoredGood(
     deps: Pick<WorkSessionDeps, "db">,
@@ -563,18 +578,39 @@ export function createProviderModelCatalogStore(options: {
     );
   }
 
-  /** The entry for `key`. Read with another login than last time, its list is due again. */
+  // Login preparation can finish out of order. An older reader cannot switch the picker back.
   function loadEntryForLogin(
-    deps: Pick<WorkSessionDeps, "db">,
+    deps: WorkSessionDeps,
     key: ProviderModelCatalogRowKey,
     login: CatalogLogin,
-  ): CatalogEntry {
+    read: number,
+  ): CatalogEntry | null {
     const entry = loadEntry(deps, key);
+    if ((entry.loginRead ?? 0) > read &&
+      (entry.login !== login.id || entry.revision !== login.revision)) return null;
+    entry.loginRead = Math.max(read, entry.loginRead ?? 0);
+    // Older builds stored the credential digest instead of the account key.
+    if (!entry.revision && entry.login === login.revision) entry.login = login.id;
     if (entry.login !== undefined && entry.login !== login.id) {
+      const previous = (entry.previous ??= new Map<string, CatalogGood>());
+      if (entry.login && entry.good) previous.set(entry.login, entry.good);
+      entry.good = previous.get(login.id) ?? null;
+      previous.delete(login.id);
+      if (previous.size > 30) previous.delete(previous.keys().next().value!);
       markStale(entry);
       entry.refresh = null;
+      entry.switched = true;
+      schedulePush(deps, key.hostId);
+    } else if (entry.revision && entry.revision !== login.revision) {
+      if (entry.good) entry.good.fetchedAt = 0;
+      entry.failure = null;
+      entry.refresh = null;
+    }
+    if (key.providerId === "claude-code" && entry.login !== login.id) {
+      entry.claudeLoginSince = options.now();
     }
     entry.login = login.id;
+    entry.revision = login.revision;
     return entry;
   }
 
@@ -591,20 +627,29 @@ export function createProviderModelCatalogStore(options: {
       store.set(mapKey, existing);
       return existing;
     }
+    const good = machineOnly ? null : loadStoredGood(deps, key);
     const entry: CatalogEntry = {
       key,
-      good: machineOnly ? null : loadStoredGood(deps, key),
+      good,
       failure: null,
       refresh: null,
       ...(machineOnly ? { machineOnly: true as const } : {}),
       refused: new Set(),
     };
+    if (good) {
+      // An untagged pre-upgrade row remains a fallback until the first successful listing.
+      const [fingerprint, login] = good.fingerprint.split(":");
+      good.fingerprint = fingerprint!;
+      entry.login = login;
+    }
     store.set(mapKey, entry);
     for (const [victimKey, victim] of store) {
       if (store.size <= options.memoryEntryLimit) {
         break;
       }
       if (victim !== entry && victim.refresh === null) {
+        clearTimeout(victim.recheck);
+        victim.recheck = undefined;
         store.delete(victimKey);
       }
     }
@@ -684,6 +729,7 @@ export function createProviderModelCatalogStore(options: {
     deps: WorkSessionDeps,
     key: ProviderModelCatalogRowKey,
     good: CatalogGood,
+    login: string,
   ): void {
     try {
       const host = getHost(deps.db, key.hostId);
@@ -697,7 +743,7 @@ export function createProviderModelCatalogStore(options: {
       replaceStoredProviderModelCatalog(deps.db, {
         row: {
           ...key,
-          fingerprint: good.fingerprint,
+          fingerprint: `${good.fingerprint}:${login}`,
           modelsJson: good.modelsJson,
           selectedOnlyModelsJson: good.selectedOnlyModelsJson,
           fetchedAt: good.fetchedAt,
@@ -717,6 +763,35 @@ export function createProviderModelCatalogStore(options: {
         "Failed to persist provider model catalog",
       );
     }
+  }
+
+  function scheduleRecheck(
+    deps: WorkSessionDeps,
+    entry: CatalogEntry,
+    refresh: CatalogRefresh,
+  ) {
+    const delay = RECHECK_MS[refresh.attempt];
+    if (delay === undefined || entry.machineOnly || refresh.markedStale) return;
+    const { hostId, providerId } = entry.key;
+    const check = async () => {
+      if (entry.recheck !== timer || entry.refresh) return;
+      const login = await catalogLogin(deps, hostId, providerId);
+      if (
+        entry.recheck !== timer || entry.refresh || entry.login !== login.id ||
+        deps.hub.getDaemonSessionIdForHost(hostId) !== refresh.sessionId
+      ) return;
+      const launch = resolveBridgeLaunchForProviderId(deps, providerId);
+      if (!launch || catalogFingerprint(providerId, launch) !== refresh.fingerprint) return;
+      await startRefresh(deps, entry, refresh.fingerprint, launch, login, {
+        fresh: true,
+        attempt: refresh.attempt + 1,
+      });
+    };
+    const timer = setTimeout(() => {
+      void check().catch(() => deps.logger.warn({ hostId, providerId }, "Model recheck failed"));
+    }, delay);
+    timer.unref?.();
+    entry.recheck = timer;
   }
 
   function settle(
@@ -747,6 +822,9 @@ export function createProviderModelCatalogStore(options: {
       return entry.refresh?.promise ?? null;
     }
     entry.refresh = null;
+    const warming = entry.switched || refresh.attempt > 0;
+    entry.switched = false;
+    if (warming) scheduleRecheck(deps, entry, refresh);
     if (
       settlement.ok &&
       refresh.keepNonEmpty &&
@@ -790,8 +868,25 @@ export function createProviderModelCatalogStore(options: {
     let fields: Record<string, unknown>;
     if (settlement.ok) {
       // A signed-out list lacks the plan's models: it never replaces one, and is due again within a minute.
-      const { models, selectedOnlyModels } =
-        (settlement.signedOut && existingGood) || settlement;
+      const listed = settlement.signedOut && existingGood ? existingGood : settlement;
+      const { selectedOnlyModels } = listed;
+      let { models } = listed;
+      // Pi rechecks its local servers separately. Honor direct refusals and manual rescans.
+      if (
+        existingGood && providerId !== "pi" && !entry.machineOnly && !refresh.restart &&
+        (!refresh.fresh || warming) && refresh.attempt < RECHECK_MS.length
+      ) {
+        const ids = new Set(models.map((m) => m.model));
+        const old = existingGood.models;
+        const lost = old.filter((m) => !ids.has(m.model) && !entry.refused.has(m.model));
+        if (lost.length && (models.length < old.length || lost.length < old.length)) {
+          if (!warming) scheduleRecheck(deps, entry, refresh);
+          // Keep the previous default during verification. Publish additions immediately.
+          const known = new Set(old.map((m) => m.model));
+          const added = models.filter((m) => !known.has(m.model));
+          models = [...old, ...added.map((m) => ({ ...m, isDefault: false }))];
+        }
+      }
       const fetchedAt = settlement.signedOut
         ? now - FRESH_MS + EMPTY_FRESH_MS
         : now;
@@ -808,7 +903,7 @@ export function createProviderModelCatalogStore(options: {
         if (lacksRequiredModel(entry.good, model)) entry.refused.delete(model);
       }
       if (!entry.machineOnly) {
-        persistGood(deps, entry.key, entry.good);
+        persistGood(deps, entry.key, entry.good, entry.login!);
       }
       fields = {
         outcome: settlement.signedOut ? "signed_out" : "success",
@@ -873,10 +968,14 @@ export function createProviderModelCatalogStore(options: {
     fingerprint: string,
     bridgeLaunch: HostDaemonBridgeLaunch,
     login: CatalogLogin,
-    { restart = false, fresh = false, keepNonEmpty = false } = {},
+    { restart = false, fresh = false, keepNonEmpty = false, attempt = 0 } = {},
   ): Promise<HostUnavailable | null> {
     const { hostId, providerId, scopeKey } = entry.key;
+    clearTimeout(entry.recheck);
+    entry.recheck = undefined;
+    fresh ||= Boolean(entry.switched);
     const refresh: CatalogRefresh = {
+      attempt,
       fingerprint,
       sessionId: deps.hub.getDaemonSessionIdForHost(hostId),
       startedAt: options.now(),
@@ -948,12 +1047,14 @@ export function createProviderModelCatalogStore(options: {
           return reused;
         }
       }
+      const read = ++loginRead;
       const login = omitLogin
         ? EMPTY_CATALOG_LOGIN
         : await catalogLogin(deps, args.hostId, args.provider.id);
       const entry = omitLogin
         ? loadEntry(deps, key, { machineOnly: true })
-        : loadEntryForLogin(deps, key, login);
+        : loadEntryForLogin(deps, key, login, read);
+      if (!entry) return errorResult(null);
       if (args.access.kind === "restart") {
         const previousGood = entry.good;
         const hostUnavailable = await (entry.refresh?.restart &&
@@ -1039,6 +1140,7 @@ export function createProviderModelCatalogStore(options: {
         return;
       }
       const fingerprint = catalogFingerprint(args.provider.id, bridgeLaunch);
+      const read = ++loginRead;
       const login = await catalogLogin(deps, args.hostId, args.provider.id);
       // Another machine gets a login only once the user opens its picker or runs a thread there.
       if (
@@ -1052,7 +1154,9 @@ export function createProviderModelCatalogStore(options: {
         deps,
         { hostId: args.hostId, providerId: args.provider.id, scopeKey: "" },
         login,
+        read,
       );
+      if (!entry) return;
       if (entry.refresh?.fingerprint === fingerprint) {
         return;
       }
@@ -1076,12 +1180,15 @@ export function createProviderModelCatalogStore(options: {
         return;
       }
       const fingerprint = catalogFingerprint(args.provider.id, bridgeLaunch);
+      const read = ++loginRead;
       const login = await catalogLogin(deps, args.hostId, args.provider.id);
       const entry = loadEntryForLogin(
         deps,
         catalogKey({ ...args, cwd: args.cwd ?? null }),
         login,
+        read,
       );
+      if (!entry) return;
       const { model, fresh = false } = args;
       // One listing at a time; its result stays fresh. A fresh one only joins another fresh one.
       const running =
@@ -1111,6 +1218,7 @@ export function createProviderModelCatalogStore(options: {
             fresh,
           }));
       }
+      if (entry.login !== login.id) return;
       const listed = currentState(entry, fingerprint).good;
       if (model === null || listed === null) return;
       if (!lacksRequiredModel(listed, model)) {
@@ -1140,6 +1248,20 @@ export function createProviderModelCatalogStore(options: {
       return findInGood(loadEntry(deps, catalogKey(args)).good, args.model);
     },
 
+    afterClaudeTurn(deps, hostId, startedAt) {
+      // A listing alone can keep returning the profile's old data until Claude finishes a turn.
+      const entry = entries.get(JSON.stringify([hostId, "claude-code", ""]));
+      if (entry?.claudeLoginSince === undefined || startedAt <= entry.claudeLoginSince) return;
+      entry.claudeLoginSince = undefined;
+      if (entry.previous?.size) schedulePush(deps, hostId);
+      const provider = deps.providerRegistry.get("claude-code")?.info;
+      if (!provider) return;
+      if (entry.good) entry.good.fetchedAt = 0;
+      entry.refresh = null;
+      void this.read(deps, { hostId, provider, cwd: null, access: { kind: "picker" } })
+        .catch(() => deps.logger.warn({ hostId }, "Claude model refresh after turn failed"));
+    },
+
     markProviderStale(hostId, providerId) {
       markProviderEntriesStale(hostId, providerId, null);
     },
@@ -1157,6 +1279,8 @@ export function createProviderModelCatalogStore(options: {
       for (const store of [entries, machineEntries]) {
         for (const [mapKey, entry] of store) {
           if (entry.key.hostId === hostId) {
+            clearTimeout(entry.recheck);
+            entry.recheck = undefined;
             entry.refresh = null;
             store.delete(mapKey);
           }

@@ -13,10 +13,9 @@
     `room-cli marketplace list`. Its plugins appear in the first Browse shelf, Cloudroom
     Official, and in their category shelves. It can be neither added nor
     removed.
-  - The store lists the **BB Marketplace** catalog: a manifest
+  - The store lists the **BB Community** catalog: a manifest
     the server re-reads at startup and every two hours from
-    `https://getbb.app/marketplace/v2/marketplace.json`. A 404 response causes
-    one fallback request to `https://getbb.app/marketplace/v1/marketplace.json`
+    `https://marketplace.cloudroom.run/v2/marketplace.json`
     (override with `ROOM_MARKETPLACE_URL`, which the server reads only at
     startup). Its entries install from their listed
     git or npm source through the normal install pipeline. A refresh only
@@ -92,7 +91,7 @@
     refused — use `room-cli plugin update`. Installing a local path for an id that
     is already installed from another local path moves the plugin to the new
     directory and keeps its settings, secrets, and schedules. Plugins that
-    declare a frontend (`bb.app`) are built at install time for path sources
+    declare a frontend (`room.app`) are built at install time for path sources
     and git sources without a prebuilt app when their imported dependencies
     are already available;
     git/npm packages can also ship a metadata-validated prebuilt `dist/`, and
@@ -101,18 +100,18 @@
     their manifests.
     npm and Node do not need to be on PATH; Git sources still require `git`.
     Managed git/npm installs refuse `engines.room` /
-    `engines.bbPluginSdk` mismatches, manifest vs. artifact identity mismatches,
+    `engines.roomPluginSdk` mismatches, manifest vs. artifact identity mismatches,
     and reserved ID mismatches.
     A `git:`/`path:` repository can hold several plugins. Install one with
     `--subdirectory <relative-path>`, or with `--plugin <name>` to resolve an
-    entry of the repository's `.bb/plugins.json` collection manifest (the two
+    entry of the repository's `.cloudroom/plugins.json` collection manifest (the two
     flags are mutually exclusive, and neither applies to `npm:` sources).
     Installs from one repository and commit share a single checkout.
     A repository that has a collection manifest and is not a plugin itself
     refuses an unselected install and lists its entry names.
   - `room-cli plugin outdated` — check installed plugins for compatible updates
     (table; `--json` for raw results). Shows latest compatible candidate and
-    any blocked incompatible newer release. Only `engines.bbPluginSdk` decides
+    any blocked incompatible newer release. Only `engines.roomPluginSdk` decides
     compatibility; `engines.bb` is ignored.
   - `room-cli plugin update <id>` / `room-cli plugin update --all` — apply compatible
     updates for tracking sources, including newer tags that satisfy a Git
@@ -146,16 +145,16 @@
     types. Reload the plugin after configuring (`room-cli plugin reload <id>`).
   - `room-cli plugin token <id>` — print a short-lived bearer token for that plugin.
   - List, reload, enable, disable, config, and remove support `--json`.
-  - `room-cli plugin logs <id> [-n N] [-f]` — the plugin's `bb.log` output and its handler failures (the same failure at most once a minute; `plugin status` keeps the full count).
+  - `room-cli plugin logs <id> [-n N] [-f]` — the plugin's `room.log` output and its handler failures (the same failure at most once a minute; `plugin status` keeps the full count).
   - `room-cli plugin run <id> [args...]` — explicit form; collisions log an activation
     warning and are annotated by `room-cli plugin list`.
   - `room-cli plugin new <name>` — scaffold a todo-list plugin (`server.ts`,
     `app.tsx` with a sidebar page, a `room-cli <name>` CLI command, a skill, and
     vendored UI components) and install its npm dependencies (scaffold sets
-    `engines.bbPluginSdk` to `>=0.4.3`). The
-    scaffold depends on `@get-bb/plugin-sdk`, pinned to this Cloudroom's exact SDK
+    `engines.roomPluginSdk` to this Cloudroom's SDK version). The
+    scaffold depends on `@cloudroom-dev/plugin-sdk`, pinned to this Cloudroom's exact SDK
     version in `devDependencies`, so the API declarations arrive with
-    `npm install` at `node_modules/@get-bb/plugin-sdk/bundled-types/*.d.ts`
+    `npm install` at `node_modules/@cloudroom-dev/plugin-sdk/bundled-types/*.d.ts`
     (no vendored `types/`). If that version is not on npm yet, it warns and
     still scaffolds. The
     install is best-effort and verified: if npm is missing or leaves a package
@@ -163,13 +162,13 @@
     rather than reporting success; `room-cli plugin build [path]` —
     compile the plugin into `dist/`: the backend bundle (`server.js` +
     `server.meta.json` stamped with SDK/identity metadata; preferred by
-    git/npm installs over source), when `bb.app` is declared, `app.js` +
-    `app.css` + `app.meta.json`, and, when `bb.host` is declared, the
+    git/npm installs over source), when `room.app` is declared, `app.js` +
+    `app.css` + `app.meta.json`, and, when `room.host` is declared, the
     self-contained host artifact `host.js` + `host.js.map` +
     `host.meta.json` (its digest; host daemons download and verify the bundle
     by that digest, and run it as a host RPC worker, a provider bridge, or
     both). None of it needs the server.
-  - `room-cli plugin types [path]` — sync the plugin's `@get-bb/plugin-sdk` surface
+  - `room-cli plugin types [path]` — sync the plugin's `@cloudroom-dev/plugin-sdk` surface
     to the running Cloudroom (default: cwd). For a plugin that depends on the npm
     package it rewrites the exact `devDependencies` pin to this Cloudroom's SDK
     version and brings the type-only devDependencies of the packages cloudroom shims
@@ -183,45 +182,30 @@
     mismatch (for CI). `room-cli plugin build` and `room-cli plugin dev` refresh vendored
     declarations automatically and leave npm-package plugins alone. Needs no
     server.
-  - `room-cli plugin migrate [path] [--yes]` — convert a plugin that still vendors
-    `types/` to the `@get-bb/plugin-sdk` npm package (default: cwd): add the
-    exact `devDependencies` pin, raise `engines.bbPluginSdk` when this Cloudroom's SDK
-    is newer than the declared floor, move an SDK entry declared in
-    `dependencies` into `devDependencies`, drop the `@get-bb/plugin-sdk` (and
-    pre-rename `@bb/plugin-sdk`) entries from `compilerOptions.paths` (other
-    paths like `@/*` are untouched), and delete `types/bb-plugin-sdk*.d.ts`
-    plus `types/` if that empties it — a `types/` still holding your own
-    declarations is kept, along with the `include` entries that compile it. It
-    also rewrites quoted `@bb/plugin-sdk` import/export specifiers (and their
-    subpaths) in the plugin's own `.ts`/`.tsx` sources to `@get-bb/plugin-sdk`,
-    skipping `node_modules/`, `dist/`, and `types/`; the path map was what made
-    the old name resolve, so the imports move with it. A
-    half-migrated plugin that has no vendored artifacts left but never gained
-    the pin is completed the same way. It
-    prints the exact plan and asks before touching anything; `--yes` is
-    required when stdin is not a terminal, where it otherwise prints the plan
-    and exits non-zero having changed nothing. Run `npm install` afterwards.
-    The vendored layout keeps working, so nothing migrates unless you ask.
-    Re-running on a migrated plugin is a no-op. Needs no server.
+  - `room-cli plugin migrate [path] [--yes]` — move a plugin that still vendors
+    `types/` to the `@cloudroom-dev/plugin-sdk` npm package (default: cwd),
+    imports and `tsconfig.json` included. It prints the exact plan and asks before
+    touching anything; `--yes` is required when stdin is not a terminal. Run
+    `npm install` afterwards. The vendored layout keeps working, so nothing
+    migrates unless you ask. Needs no server.
   - `room-cli plugin dev [path]` — watch loop for an installed plugin (default:
-    cwd): on every change it rebuilds the frontend bundle (when `bb.app` is
+    cwd): on every change it rebuilds the frontend bundle (when `room.app` is
     declared; unminified, unlike `room-cli plugin build`) and reloads the plugin;
     open app pages pick the new UI up live.
     Build/reload failures print and keep watching; Ctrl+C stops.
   - Frontend entries default-export `definePluginApp` from
-    `@get-bb/plugin-sdk/app` and register UI slots (homepageSection,
+    `@cloudroom-dev/plugin-sdk/app` and register UI slots (homepageSection,
     settingsSection, navPanel, threadPanelAction, fileOpener) with hooks
     (useRpc, useRealtime, useRealtimeConnectionState,
-    useSettings, useBbContext,
-    useBbNavigate, useComposer for scoped text editing / quote / mention /
-    focus access); components are vendored shadcn source the
+    useSettings, useRoomContext,
+    useRoomNavigate, useComposer for the draft, mentions, pickers, and submit); components are vendored shadcn source the
     plugin owns. Installed
     plugins and their settings also appear under Settings → Plugins.
 - **Writing a plugin?** Use the `plugin-authoring` skill — the complete
-  authoring reference for the backend `BbPluginApi` (settings, storage, sdk,
+  authoring reference for the backend `RoomPluginApi` (settings, storage, sdk,
   http/rpc/realtime, background services and schedules, CLI commands, agent
   tools and context, host-rendered UI, lifecycle) and the frontend
-  `@get-bb/plugin-sdk/app` contract (slots, hooks, UI kit), with working patterns
+  `@cloudroom-dev/plugin-sdk/app` contract (slots, hooks, UI kit), with working patterns
   and gotchas. `room-cli guide plugins` has the short walkthrough.
 
 ## Inspect plugin RPC

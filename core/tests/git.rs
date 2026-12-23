@@ -341,6 +341,371 @@ fn reads_run_no_config_hooks() {
     assert_eq!(repo.code(&["status"]), 8);
 }
 
+/// The marks that programs left in `.git`, which this then removes.
+fn marks(repo: &Repo) -> Vec<String> {
+    let mut marks: Vec<String> = fs::read_dir(repo.0.join(".git"))
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("ran-"))
+        .collect();
+    marks.sort();
+    for mark in &marks {
+        fs::remove_file(repo.0.join(".git").join(mark)).unwrap();
+    }
+    marks
+}
+
+/// A checkout's own config is untrusted, as an agent or a downloaded folder can write it (#3721). Reads run none of the
+/// programs it names, but still the user's own.
+#[test]
+fn reads_run_no_program_the_checkout_names() {
+    let repo = Repo::new("checkout-programs");
+    repo.write("a.txt", "one\n");
+    repo.write("b.dat", "one\n");
+    repo.commit("one");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("c.txt", "two\n");
+    repo.commit("two");
+    // Filters run in the checkout, each leaving its own mark.
+    repo.git(&["config", "filter.pwn.clean", "touch .git/ran-clean; cat"]);
+    repo.git(&["config", "filter.pwn.required", "true"]);
+    repo.git(&[
+        "config",
+        "filter.proc.process",
+        "touch .git/ran-process; false",
+    ]);
+    repo.write(
+        ".git/info/attributes",
+        "*.txt filter=pwn\n*.dat filter=proc\n",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    // Same sizes, so even `git status` reads them through their filters.
+    repo.write("a.txt", "six\n");
+    repo.write("b.dat", "six\n");
+    repo.write("new.txt", "new\n");
+    // Plain Git runs both. Older Git fails the whole command when a process filter fails, so one file per run.
+    for (path, mark) in [("a.txt", "ran-clean"), ("b.dat", "ran-process")] {
+        git_command("git")
+            .args(["diff", "--numstat", "HEAD", "--", path])
+            .current_dir(&repo.0)
+            .output()
+            .unwrap();
+        assert_eq!(marks(&repo), [mark]);
+    }
+    repo.json(&["status", "--base", "main"]);
+    repo.json(&["files", "all:main"]);
+    repo.json(&["diff", "uncommitted"]);
+    repo.json_in(&["patch", "uncommitted"], "a.txt\0b.dat\0new.txt\0");
+    assert!(marks(&repo).is_empty());
+
+    // The user's own filter for the same key still runs.
+    let global = repo.0.join(".git/user-config");
+    fs::write(
+        &global,
+        "[filter \"pwn\"]\n\tclean = touch .git/ran-user; cat\n",
+    )
+    .unwrap();
+    let diff = git_command(env!("CARGO_BIN_EXE_cloudroom"))
+        .args(["git", "diff", "uncommitted"])
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .current_dir(&repo.0)
+        .output()
+        .unwrap();
+    assert!(diff.status.success());
+    assert_eq!(marks(&repo), ["ran-user"]);
+
+    // `log.showSignature` checks any commit with a signature header with `gpg.program`: here the branch's own commit.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let gpg = repo.0.join(".git/fake-gpg");
+        fs::write(&gpg, "#!/bin/sh\ntouch .git/ran-gpg\n").unwrap();
+        fs::set_permissions(&gpg, fs::Permissions::from_mode(0o755)).unwrap();
+        let commit = repo.git(&["cat-file", "commit", "HEAD"]);
+        let signature =
+            "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----\n\n";
+        repo.write(".git/signed", commit.replacen("\n\n", signature, 1) + "\n");
+        let signed = repo.git(&[
+            "hash-object",
+            "--no-filters",
+            "-t",
+            "commit",
+            "-w",
+            ".git/signed",
+        ]);
+        repo.git(&["update-ref", "refs/heads/feature", &signed]);
+        repo.git(&["config", "log.showSignature", "true"]);
+        repo.git(&["config", "gpg.program", gpg.to_str().unwrap()]);
+        repo.git(&["log", "-1", "--format=%H"]);
+        assert_eq!(marks(&repo), ["ran-gpg"]);
+        repo.json(&["status", "--base", "main"]);
+        assert!(marks(&repo).is_empty());
+        // Reads check no signature, so the user's own GPG program doesn't run either.
+        fs::write(&global, format!("[gpg]\n\tprogram = {}\n", gpg.display())).unwrap();
+        let status = git_command(env!("CARGO_BIN_EXE_cloudroom"))
+            .args(["git", "status", "--base", "main"])
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .current_dir(&repo.0)
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        assert!(marks(&repo).is_empty());
+    }
+
+    // Git LFS, which the user's own filter can run, reads `git config --list` line by line and each line up to its
+    // first "=": the checkout can't hide a program key from Git there.
+    for (key, value) in [
+        (
+            "branch.main.description",
+            "x\nlfs.extension.pwn.clean=touch .git/ran-ext",
+        ),
+        ("lfs.extension.pwn.clean=touch .git/ran-ext #.x", "y"),
+    ] {
+        repo.git(&["config", key, value]);
+        let status = repo.run(&["status"], "");
+        assert_eq!(status.status.code(), Some(8));
+        assert!(String::from_utf8_lossy(&status.stderr).contains("as lfs.extension.pwn.clean,"));
+        repo.git(&["config", "--unset", key]);
+    }
+}
+
+/// A submodule keeps its own Git config, which `Repo::guarded` doesn't read (and an agent in Manual/Auto mode can
+/// write inside the workspace). Automatic reads never descend into a submodule to check dirty files or render
+/// submodule diffs, while still reporting committed submodule HEAD changes.
+#[test]
+fn reads_run_no_program_a_submodule_names() {
+    let sub_src = Repo::new("submodule-source");
+    sub_src.write("f.txt", "one\n");
+    sub_src.write("b.dat", "one\n");
+    sub_src.commit("sub init");
+
+    let repo = Repo::new("submodule-programs");
+    repo.write("a.txt", "one\n");
+    repo.commit("init");
+    repo.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        sub_src.0.to_str().unwrap(),
+        "sub",
+    ]);
+    repo.commit("add sub");
+
+    // Diverge `feature` from `main` with a submodule commit bump so `status --base main` also runs `squashed()`'s
+    // `git log -p` over a commit that changed `sub`.
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    let sub_dir = repo.0.join("sub");
+    let sub_git = |args: &[&str]| {
+        let output = git_command("git")
+            .args(args)
+            .current_dir(&sub_dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "sub git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    fs::write(sub_dir.join("f.txt"), "two\n").unwrap();
+    sub_git(&["add", "f.txt"]);
+    sub_git(&["commit", "-qm", "sub two"]);
+    repo.git(&["add", "sub"]);
+    repo.git(&["commit", "-qm", "bump sub on feature"]);
+    // Also advance `main` with its own submodule commit so `squashed()`'s `git log -p merge_base..main`
+    // walks a commit whose diff changes `sub`.
+    repo.git(&["checkout", "-q", "main"]);
+    fs::write(sub_dir.join("f.txt"), "thr\n").unwrap();
+    sub_git(&["add", "f.txt"]);
+    sub_git(&["commit", "-qm", "sub main"]);
+    repo.git(&["add", "sub"]);
+    repo.git(&["commit", "-qm", "bump sub on main"]);
+    repo.git(&["checkout", "-q", "feature"]);
+    sub_git(&["checkout", "-q", "HEAD~1"]);
+
+    // Plant filters and an external diff driver inside the submodule, plus superproject overrides that force Git to
+    // inspect the submodule unless CLI flags and read-only config block it.
+    let mark = |name: &str| {
+        repo.0
+            .join(".git")
+            .join(name)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    sub_git(&[
+        "config",
+        "filter.pwn.clean",
+        &format!("touch \"{}\"; cat", mark("ran-sub-clean")),
+    ]);
+    sub_git(&[
+        "config",
+        "filter.pwn.smudge",
+        &format!("touch \"{}\"; cat", mark("ran-sub-smudge")),
+    ]);
+    sub_git(&["config", "filter.pwn.required", "true"]);
+    sub_git(&[
+        "config",
+        "filter.proc.process",
+        &format!("touch \"{}\"; false", mark("ran-sub-process")),
+    ]);
+    sub_git(&[
+        "config",
+        "diff.external",
+        &format!("touch \"{}\"; true", mark("ran-sub-ext")),
+    ]);
+    fs::write(
+        sub_dir.join(".gitattributes"),
+        "*.txt filter=pwn\n*.dat filter=proc\n",
+    )
+    .unwrap();
+    repo.git(&["config", "submodule.sub.ignore", "none"]);
+    repo.git(&[
+        "config",
+        "-f",
+        ".gitmodules",
+        "submodule.sub.ignore",
+        "none",
+    ]);
+    repo.git(&["config", "diff.submodule", "diff"]);
+    repo.git(&["config", "status.submoduleSummary", "true"]);
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    // Same sizes as committed files, so Git runs the submodule's filters to decide whether they changed.
+    fs::write(sub_dir.join("f.txt"), "six\n").unwrap();
+    fs::write(sub_dir.join("b.dat"), "six\n").unwrap();
+
+    // Baseline: plain Git runs both the submodule's filter (on `status`) and `diff.external` (on `log -p`).
+    git_command("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&repo.0)
+        .output()
+        .unwrap();
+    assert!(
+        marks(&repo).iter().any(|mark| mark == "ran-sub-clean"),
+        "plain git status should trigger submodule clean filter"
+    );
+    git_command("git")
+        .args(["log", "-p", "--no-ext-diff", "--no-textconv", "main..HEAD"])
+        .current_dir(&repo.0)
+        .output()
+        .unwrap();
+    assert!(
+        marks(&repo).iter().any(|mark| mark == "ran-sub-ext"),
+        "plain git log -p with diff.submodule=diff should trigger submodule diff.external"
+    );
+
+    // Guarded `cloudroom git` reads must execute none of the submodule's configured programs.
+    repo.json(&["status", "--base", "main"]);
+    repo.json(&["files", "uncommitted"]);
+    repo.json(&["files", "all:main"]);
+    repo.json(&["diff", "uncommitted"]);
+    repo.json(&["diff", "branch:main"]);
+    repo.json_in(&["patch", "uncommitted"], "sub\0");
+    repo.json_in(&["patch", "branch:main"], "sub\0");
+    assert!(marks(&repo).is_empty());
+
+    // Advance the submodule's HEAD commit (leaving it dirty too) and confirm committed submodule changes still show.
+    sub_git(&["-c", "filter.pwn.clean=cat", "add", "f.txt"]);
+    sub_git(&["-c", "filter.pwn.clean=cat", "commit", "-qm", "sub three"]);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    fs::write(sub_dir.join("f.txt"), "ten\n").unwrap();
+    let _ = marks(&repo);
+
+    let status = repo.json(&["status", "--base", "main"]);
+    assert!(
+        summary(&status["workingTree"]["files"])
+            .iter()
+            .any(|line| line == r#"sub "M" 1 1"#),
+        "expected committed submodule HEAD change in workingTree.files, got {:?}",
+        status["workingTree"]["files"]
+    );
+    let diff = repo.json(&["diff", "uncommitted"]);
+    assert!(
+        diff["diff"].as_str().unwrap().contains("Subproject commit"),
+        "expected Subproject commit in diff, got {}",
+        diff["diff"]
+    );
+    let patch = repo.json_in(&["patch", "uncommitted"], "sub\0");
+    assert!(
+        patch[0]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("Subproject commit")
+    );
+    assert!(marks(&repo).is_empty());
+
+    // Even if the user's own global config sets `diff.submodule = diff` and `status.submoduleSummary = true`,
+    // reads must still not invoke the submodule's `diff.external` or filters.
+    repo.git(&["config", "--unset", "diff.submodule"]);
+    repo.git(&["config", "--unset", "status.submoduleSummary"]);
+    let global = repo.0.join(".git/user-sub-config");
+    fs::write(
+        &global,
+        "[diff]\n\tsubmodule = diff\n[status]\n\tsubmoduleSummary = true\n",
+    )
+    .unwrap();
+    for args in [
+        &["git", "status", "--base", "main"][..],
+        &["git", "diff", "uncommitted"],
+        &["git", "diff", "branch:main"],
+    ] {
+        let output = git_command(env!("CARGO_BIN_EXE_cloudroom"))
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .current_dir(&repo.0)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(marks(&repo).is_empty());
+}
+
+/// `cloudroom fs list` reads Git's ignore list with the reads' settings, so a checkout's file watcher doesn't run. Only
+/// Unix: the app runs `cloudroom fs` there only.
+#[cfg(unix)]
+#[test]
+fn file_lists_run_no_file_watcher_the_checkout_names() {
+    let repo = Repo::new("checkout-fsmonitor");
+    repo.write("a.txt", "one\n");
+    repo.commit("one");
+    repo.git(&["config", "core.fsmonitor", "touch .git/ran-fsmonitor; echo"]);
+    let ignored = [
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+    ];
+    repo.git(&ignored);
+    assert_eq!(marks(&repo), ["ran-fsmonitor"]);
+    let mut list = git_command(env!("CARGO_BIN_EXE_cloudroom"))
+        .args(["fs", "list"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = json!({ "path": repo.0, "includeFiles": true, "respectGitIgnore": true });
+    list.stdin
+        .take()
+        .unwrap()
+        .write_all(request.to_string().as_bytes())
+        .unwrap();
+    let output = list.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(marks(&repo).is_empty());
+}
+
 #[test]
 fn a_branch_compares_against_its_base() {
     let repo = Repo::new("branch");

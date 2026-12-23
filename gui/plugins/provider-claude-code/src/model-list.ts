@@ -1,3 +1,4 @@
+import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import {
   HIGH_REASONING_EFFORT,
   LOW_REASONING_EFFORT,
@@ -8,7 +9,6 @@ import {
   type AvailableModel,
   type ModelReasoningEffort,
 } from "@cloudroom/plugin-sdk/provider-bridge";
-import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import {
   CLAUDE_CODE_ACTIVE_CATALOG,
   CLAUDE_XHIGH_CAPABLE_REASONING_EFFORTS,
@@ -18,286 +18,277 @@ import {
 } from "./model-catalog.js";
 import { claudeModelLabel } from "./model-catalog-data.js";
 
-const SONNET_REASONING_EFFORTS: readonly ModelReasoningEffort[] = [
-  LOW_REASONING_EFFORT,
-  MEDIUM_REASONING_EFFORT,
-  HIGH_REASONING_EFFORT,
-  MAX_REASONING_EFFORT,
+type EffortProfile = "xhigh" | "sonnet" | "haiku";
+
+const EFFORT_PROFILES: Readonly<
+  Record<EffortProfile, readonly ModelReasoningEffort[]>
+> = {
+  haiku: [LOW_REASONING_EFFORT],
+  sonnet: [
+    LOW_REASONING_EFFORT,
+    MEDIUM_REASONING_EFFORT,
+    HIGH_REASONING_EFFORT,
+    MAX_REASONING_EFFORT,
+  ],
+  xhigh: CLAUDE_XHIGH_CAPABLE_REASONING_EFFORTS,
+};
+
+const DISCOVERED_EFFORT_EXPANSION: Readonly<
+  Record<string, readonly ModelReasoningEffort[]>
+> = {
+  high: [HIGH_REASONING_EFFORT],
+  low: [LOW_REASONING_EFFORT],
+  max: [MAX_REASONING_EFFORT],
+  medium: [MEDIUM_REASONING_EFFORT],
+  xhigh: [XHIGH_REASONING_EFFORT, ULTRACODE_REASONING_EFFORT],
+};
+
+type SelectedOnlySpec = readonly [
+  model: string,
+  displayName: string,
+  profile: EffortProfile,
+  defaultEffort: AvailableModel["defaultReasoningEffort"],
+  description: string,
 ];
 
-const HAIKU_REASONING_EFFORTS: readonly ModelReasoningEffort[] = [
-  LOW_REASONING_EFFORT,
+const SELECTED_ONLY_SPECS: readonly SelectedOnlySpec[] = [
+  [
+    "claude-sonnet-4-6[1m]",
+    "Sonnet 4.6 (1M)",
+    "sonnet",
+    "medium",
+    "Sonnet 4.6 with 1M context for long coding sessions",
+  ],
+  [
+    "claude-sonnet-4-6",
+    "Sonnet 4.6",
+    "sonnet",
+    "medium",
+    "Sonnet 4.6 for everyday coding tasks",
+  ],
+  [
+    "claude-haiku-4-5",
+    "Haiku 4.5",
+    "haiku",
+    "low",
+    "Haiku 4.5 for quick answers",
+  ],
+  [
+    "claude-opus-4-8",
+    "Opus 4.8 (Legacy)",
+    "xhigh",
+    "high",
+    "Legacy Opus 4.8 model retained for existing non-1M selections",
+  ],
+  [
+    "claude-opus-4-7",
+    "Opus 4.7 (Legacy)",
+    "xhigh",
+    "medium",
+    "Legacy Opus 4.7 model retained for existing non-1M selections",
+  ],
+  [
+    "claude-opus-4-6[1m]",
+    "Opus 4.6 (1M, Legacy)",
+    "sonnet",
+    "medium",
+    "Legacy Opus 4.6 1M model retained for existing selections",
+  ],
+  [
+    "claude-opus-4-6",
+    "Opus 4.6 (Legacy)",
+    "sonnet",
+    "medium",
+    "Legacy Opus 4.6 model retained for existing selections",
+  ],
+  [
+    "best",
+    "Best Alias",
+    "xhigh",
+    "high",
+    "Moving best alias retained for existing selections; resolves to the current Fable model where available",
+  ],
+  [
+    "fable",
+    "Fable Alias",
+    "xhigh",
+    "high",
+    "Moving Fable alias retained for existing selections; resolves to the current Claude Fable model",
+  ],
+  [
+    "opus[1m]",
+    "Opus Alias (1M, Current)",
+    "xhigh",
+    "high",
+    "Moving Opus 1M alias accepted by Claude Code; resolves to the current Opus 1M model",
+  ],
+  [
+    "opus",
+    "Opus Alias (Current)",
+    "xhigh",
+    "high",
+    "Moving Opus alias accepted by Claude Code; resolves to the current Opus model",
+  ],
+  [
+    "sonnet[1m]",
+    "Sonnet Alias (1M, Legacy)",
+    "sonnet",
+    "medium",
+    "Legacy moving Sonnet 1M alias retained for existing selections",
+  ],
+  [
+    "sonnet",
+    "Sonnet Alias (Legacy)",
+    "sonnet",
+    "medium",
+    "Legacy moving Sonnet alias retained for existing selections",
+  ],
+  [
+    "haiku",
+    "Haiku Alias (Legacy)",
+    "haiku",
+    "low",
+    "Legacy moving Haiku alias retained for existing selections",
+  ],
 ];
 
-const CLAUDE_OPUS_4_8_MODEL = "claude-opus-4-8";
-const CLAUDE_OPUS_4_7_MODEL = "claude-opus-4-7";
-const CLAUDE_OPUS_4_6_MODEL = "claude-opus-4-6";
-const CLAUDE_SONNET_4_6_MODEL = "claude-sonnet-4-6";
-const CLAUDE_HAIKU_4_5_MODEL = "claude-haiku-4-5";
+const SELECTED_ONLY_CATALOG: readonly ClaudeCodeCatalogEntry[] =
+  SELECTED_ONLY_SPECS.map(
+    ([model, displayName, profile, defaultReasoningEffort, description]) => ({
+      defaultReasoningEffort,
+      description,
+      displayName,
+      id: model,
+      model,
+      supportedReasoningEfforts: EFFORT_PROFILES[profile],
+    }),
+  );
 
-function withOneMillionContext(model: string): string {
-  return `${model}[1m]`;
-}
-
-const CLAUDE_CODE_SELECTED_ONLY_CATALOG: readonly ClaudeCodeCatalogEntry[] = [
-  {
-    id: withOneMillionContext(CLAUDE_SONNET_4_6_MODEL),
-    model: withOneMillionContext(CLAUDE_SONNET_4_6_MODEL),
-    displayName: "Sonnet 4.6 (1M)",
-    description: "Sonnet 4.6 with 1M context for long coding sessions",
-    supportedReasoningEfforts: SONNET_REASONING_EFFORTS,
-    defaultReasoningEffort: "medium",
-  },
-  {
-    id: CLAUDE_SONNET_4_6_MODEL,
-    model: CLAUDE_SONNET_4_6_MODEL,
-    displayName: "Sonnet 4.6",
-    description: "Sonnet 4.6 for everyday coding tasks",
-    supportedReasoningEfforts: SONNET_REASONING_EFFORTS,
-    defaultReasoningEffort: "medium",
-  },
-  {
-    id: CLAUDE_HAIKU_4_5_MODEL,
-    model: CLAUDE_HAIKU_4_5_MODEL,
-    displayName: "Haiku 4.5",
-    description: "Haiku 4.5 for quick answers",
-    supportedReasoningEfforts: HAIKU_REASONING_EFFORTS,
-    defaultReasoningEffort: "low",
-  },
-  {
-    id: CLAUDE_OPUS_4_8_MODEL,
-    model: CLAUDE_OPUS_4_8_MODEL,
-    displayName: "Opus 4.8 (Legacy)",
-    description:
-      "Legacy Opus 4.8 model retained for existing non-1M selections",
-    supportedReasoningEfforts: CLAUDE_XHIGH_CAPABLE_REASONING_EFFORTS,
-    defaultReasoningEffort: "high",
-  },
-  {
-    id: CLAUDE_OPUS_4_7_MODEL,
-    model: CLAUDE_OPUS_4_7_MODEL,
-    displayName: "Opus 4.7 (Legacy)",
-    description:
-      "Legacy Opus 4.7 model retained for existing non-1M selections",
-    supportedReasoningEfforts: CLAUDE_XHIGH_CAPABLE_REASONING_EFFORTS,
-    defaultReasoningEffort: "medium",
-  },
-  {
-    id: withOneMillionContext(CLAUDE_OPUS_4_6_MODEL),
-    model: withOneMillionContext(CLAUDE_OPUS_4_6_MODEL),
-    displayName: "Opus 4.6 (1M, Legacy)",
-    description: "Legacy Opus 4.6 1M model retained for existing selections",
-    supportedReasoningEfforts: SONNET_REASONING_EFFORTS,
-    defaultReasoningEffort: "medium",
-  },
-  {
-    id: CLAUDE_OPUS_4_6_MODEL,
-    model: CLAUDE_OPUS_4_6_MODEL,
-    displayName: "Opus 4.6 (Legacy)",
-    description: "Legacy Opus 4.6 model retained for existing selections",
-    supportedReasoningEfforts: SONNET_REASONING_EFFORTS,
-    defaultReasoningEffort: "medium",
-  },
-  {
-    id: "best",
-    model: "best",
-    displayName: "Best Alias",
-    description:
-      "Moving best alias retained for existing selections; resolves to the current Fable model where available",
-    supportedReasoningEfforts: CLAUDE_XHIGH_CAPABLE_REASONING_EFFORTS,
-    defaultReasoningEffort: "high",
-  },
-  {
-    id: "fable",
-    model: "fable",
-    displayName: "Fable Alias",
-    description:
-      "Moving Fable alias retained for existing selections; resolves to the current Claude Fable model",
-    supportedReasoningEfforts: CLAUDE_XHIGH_CAPABLE_REASONING_EFFORTS,
-    defaultReasoningEffort: "high",
-  },
-  {
-    id: "opus[1m]",
-    model: "opus[1m]",
-    displayName: "Opus Alias (1M, Current)",
-    description:
-      "Moving Opus 1M alias accepted by Claude Code; resolves to the current Opus 1M model",
-    supportedReasoningEfforts: CLAUDE_XHIGH_CAPABLE_REASONING_EFFORTS,
-    defaultReasoningEffort: "high",
-  },
-  {
-    id: "opus",
-    model: "opus",
-    displayName: "Opus Alias (Current)",
-    description:
-      "Moving Opus alias accepted by Claude Code; resolves to the current Opus model",
-    supportedReasoningEfforts: CLAUDE_XHIGH_CAPABLE_REASONING_EFFORTS,
-    defaultReasoningEffort: "high",
-  },
-  {
-    id: "sonnet[1m]",
-    model: "sonnet[1m]",
-    displayName: "Sonnet Alias (1M, Legacy)",
-    description:
-      "Legacy moving Sonnet 1M alias retained for existing selections",
-    supportedReasoningEfforts: SONNET_REASONING_EFFORTS,
-    defaultReasoningEffort: "medium",
-  },
-  {
-    id: "sonnet",
-    model: "sonnet",
-    displayName: "Sonnet Alias (Legacy)",
-    description: "Legacy moving Sonnet alias retained for existing selections",
-    supportedReasoningEfforts: SONNET_REASONING_EFFORTS,
-    defaultReasoningEffort: "medium",
-  },
-  {
-    id: "haiku",
-    model: "haiku",
-    displayName: "Haiku Alias (Legacy)",
-    description: "Legacy moving Haiku alias retained for existing selections",
-    supportedReasoningEfforts: HAIKU_REASONING_EFFORTS,
-    defaultReasoningEffort: "low",
-  },
-];
-
-function buildCatalogModel(entry: ClaudeCodeCatalogEntry): AvailableModel {
+function materializeCatalogEntry(
+  entry: ClaudeCodeCatalogEntry,
+  displayNameOverride?: string,
+): AvailableModel {
   return {
-    id: entry.id,
-    model: entry.model,
-    displayName: entry.displayName,
+    defaultReasoningEffort: entry.defaultReasoningEffort,
     description: entry.description,
+    displayName: displayNameOverride ?? entry.displayName,
+    id: entry.id,
+    isDefault: false,
+    model: entry.model,
     supportedReasoningEfforts: cloneReasoningEfforts(
       entry.supportedReasoningEfforts,
     ),
-    defaultReasoningEffort: entry.defaultReasoningEffort,
-    isDefault: false,
   };
 }
 
-function buildDiscoveredModel(modelInfo: ModelInfo): AvailableModel {
-  const supportedReasoningEfforts = cloneReasoningEfforts(
-    modelInfo.supportedEffortLevels?.length
-      ? modelInfo.supportedEffortLevels.flatMap((level) => {
-          switch (level) {
-            case "low":
-              return [LOW_REASONING_EFFORT];
-            case "medium":
-              return [MEDIUM_REASONING_EFFORT];
-            case "high":
-              return [HIGH_REASONING_EFFORT];
-            case "xhigh":
-              return [XHIGH_REASONING_EFFORT, ULTRACODE_REASONING_EFFORT];
-            case "max":
-              return [MAX_REASONING_EFFORT];
-          }
-        })
-      : [LOW_REASONING_EFFORT],
-  );
-  const supportedLevels = supportedReasoningEfforts.map(
-    (effort) => effort.reasoningEffort,
-  );
-  const defaultReasoningEffort = supportedLevels.includes("high")
+function resolveDisplayLabel(info: ModelInfo): string {
+  const parsed = claudeModelLabel(info.resolvedModel ?? info.value);
+  if (parsed !== null) return parsed;
+  const heading = info.description.split(" · ")[0] ?? "";
+  const prefix = `${info.displayName} `;
+  if (
+    heading.startsWith(prefix) &&
+    /^\d+(\.\d+)*$/u.test(heading.slice(prefix.length))
+  ) {
+    return heading;
+  }
+  return info.displayName;
+}
+
+function materializeDiscoveredEntry(info: ModelInfo): AvailableModel {
+  const expanded =
+    info.supportedEffortLevels && info.supportedEffortLevels.length > 0
+      ? info.supportedEffortLevels.flatMap(
+          (level) => DISCOVERED_EFFORT_EXPANSION[level] ?? [],
+        )
+      : [LOW_REASONING_EFFORT];
+  const efforts = cloneReasoningEfforts(expanded);
+  const available = new Set(efforts.map((effort) => effort.reasoningEffort));
+  const defaultReasoningEffort = available.has("high")
     ? "high"
-    : supportedLevels.includes("medium")
+    : available.has("medium")
       ? "medium"
-      : (supportedLevels[0] ?? "low");
-  const model = modelInfo.resolvedModel ?? modelInfo.value;
+      : (efforts[0]?.reasoningEffort ?? "low");
+  const modelId = info.resolvedModel ?? info.value;
+
   return {
-    id: model,
-    model,
-    displayName: versionedDisplayName(modelInfo),
-    description: modelInfo.description,
-    supportedReasoningEfforts,
     defaultReasoningEffort,
+    description: info.description,
+    displayName: resolveDisplayLabel(info),
+    id: modelId,
     isDefault: false,
+    model: modelId,
+    supportedReasoningEfforts: efforts,
   };
 }
 
-function versionedDisplayName(modelInfo: ModelInfo): string {
-  const fromId = claudeModelLabel(modelInfo.resolvedModel ?? modelInfo.value);
-  if (fromId) return fromId;
-  const lead = modelInfo.description.split(" · ")[0] ?? "";
-  const version = lead.slice(modelInfo.displayName.length + 1);
-  return lead.startsWith(`${modelInfo.displayName} `) &&
-    /^\d+(\.\d+)*$/u.test(version)
-    ? lead
-    : modelInfo.displayName;
+function chooseDefaultModelId(
+  models: readonly AvailableModel[],
+  discovered: readonly ModelInfo[],
+): string | undefined {
+  const present = new Set(models.map((item) => item.model));
+  const cliDefault = discovered.find(
+    (entry) => entry.value === "default",
+  )?.resolvedModel;
+  if (cliDefault && present.has(cliDefault)) return cliDefault;
+  if (present.has(DEFAULT_CLAUDE_CODE_MODEL)) return DEFAULT_CLAUDE_CODE_MODEL;
+  return models[0]?.model;
 }
 
-function modelIsDiscovered(
-  model: string,
-  discoveredModels: readonly ModelInfo[],
-): boolean {
-  return discoveredModels.some(
-    (discovered) =>
-      discovered.value === model || discovered.resolvedModel === model,
-  );
-}
-
-function resolveDiscoveredDefaultModel(
-  discoveredModels: readonly ModelInfo[],
-): string | null {
-  const defaultModel = discoveredModels.find(
-    (model) => model.value === "default",
-  );
-  return defaultModel?.resolvedModel ?? null;
-}
-
-function markDefaultModel(
-  models: AvailableModel[],
-  discoveredModels: readonly ModelInfo[],
-): AvailableModel[] {
-  const discoveredDefault = resolveDiscoveredDefaultModel(discoveredModels);
-  const defaultModel =
-    discoveredDefault &&
-    models.some((model) => model.model === discoveredDefault)
-      ? discoveredDefault
-      : models.some((model) => model.model === DEFAULT_CLAUDE_CODE_MODEL)
-        ? DEFAULT_CLAUDE_CODE_MODEL
-        : models[0]?.model;
-  return models.map((model) =>
-    model.model === defaultModel ? { ...model, isDefault: true } : model,
-  );
-}
-
-interface ListClaudeCodeModelsResult {
+interface ClaudeCodeModelsOutput {
   models: AvailableModel[];
   selectedOnlyModels: AvailableModel[];
 }
 
 export function buildClaudeCodeModels(
   discoveredModels: readonly ModelInfo[],
-): ListClaudeCodeModelsResult {
-  const models = CLAUDE_CODE_ACTIVE_CATALOG.map(buildCatalogModel);
-  for (const discovered of [
-    ...discoveredModels.filter((model) => model.value !== "default"),
-    ...discoveredModels.filter((model) => model.value === "default"),
-  ]) {
-    const resolvedModel = discovered.resolvedModel ?? discovered.value;
-    if (models.some((model) => model.model === resolvedModel)) {
+): ClaudeCodeModelsOutput {
+  const activeModels = CLAUDE_CODE_ACTIVE_CATALOG.map((entry) =>
+    materializeCatalogEntry(entry),
+  );
+  const includedIds = new Set(activeModels.map((item) => item.model));
+
+  const orderedDiscovered = [
+    ...discoveredModels.filter((item) => item.value !== "default"),
+    ...discoveredModels.filter((item) => item.value === "default"),
+  ];
+  for (const item of orderedDiscovered) {
+    const resolvedId = item.resolvedModel ?? item.value;
+    if (includedIds.has(resolvedId)) continue;
+    includedIds.add(resolvedId);
+    activeModels.push(materializeDiscoveredEntry(item));
+  }
+
+  const discoveredIds = new Set<string>();
+  const resolvedByAlias = new Map<string, string>();
+  for (const item of discoveredModels) {
+    discoveredIds.add(item.value);
+    if (item.resolvedModel) {
+      discoveredIds.add(item.resolvedModel);
+      resolvedByAlias.set(item.value, item.resolvedModel);
+    }
+  }
+
+  const selectedOnlyModels: AvailableModel[] = [];
+  for (const entry of SELECTED_ONLY_CATALOG) {
+    if (!discoveredIds.has(entry.model) || includedIds.has(entry.model)) {
       continue;
     }
-    models.push(buildDiscoveredModel(discovered));
-  }
-  const selectedOnlyModels = CLAUDE_CODE_SELECTED_ONLY_CATALOG.filter(
-    (entry) =>
-      modelIsDiscovered(entry.model, discoveredModels) &&
-      !models.some((model) => model.model === entry.model),
-  ).map((entry) => {
-    const resolved = discoveredModels.find(
-      (discovered) => discovered.value === entry.model,
-    )?.resolvedModel;
-    const aliasName =
-      resolved && !entry.model.startsWith("claude-")
-        ? claudeModelLabel(resolved, "alias")
+    const resolvedTarget = resolvedByAlias.get(entry.model);
+    const aliasLabel =
+      resolvedTarget && !entry.model.startsWith("claude-")
+        ? claudeModelLabel(resolvedTarget, "alias")
         : null;
-    return buildCatalogModel(
-      aliasName ? { ...entry, displayName: aliasName } : entry,
+    selectedOnlyModels.push(
+      materializeCatalogEntry(entry, aliasLabel ?? undefined),
     );
-  });
+  }
+
+  const defaultId = chooseDefaultModelId(activeModels, discoveredModels);
   return {
-    models: markDefaultModel(models, discoveredModels),
+    models: activeModels.map((item) =>
+      item.model === defaultId ? { ...item, isDefault: true } : item,
+    ),
     selectedOnlyModels,
   };
 }
@@ -307,31 +298,33 @@ export interface ClaudeEffortSettings {
   modelSettings?: Record<string, { effortLevel?: unknown } | null | undefined>;
 }
 
-/** The user's own Claude Code effort (`modelSettings[<model>]` first, then
- *  `effortLevel`) becomes a model's default when the model supports it, so a
- *  new thread nobody picked a level for matches the terminal (#656). Aliases
- *  such as `opus` are looked up under the model they resolve to. */
+// Match the user's Claude Code effort setting (`modelSettings[<model>]`, else
+// `effortLevel`) as default when supported by that model (#656).
 export function applyClaudeEffortSettings(
-  catalog: ListClaudeCodeModelsResult,
+  catalog: ClaudeCodeModelsOutput,
   settings: ClaudeEffortSettings,
   discoveredModels: readonly ModelInfo[] = [],
-): ListClaudeCodeModelsResult {
-  const apply = (model: AvailableModel): AvailableModel => {
-    const resolved =
-      discoveredModels.find((discovered) => discovered.value === model.model)
-        ?.resolvedModel ?? model.model;
-    const key = resolved.replace(/\[1m\]$/u, "");
-    const level =
-      settings.modelSettings?.[key]?.effortLevel ?? settings.effortLevel;
-    const match = model.supportedReasoningEfforts.find(
-      (effort) => effort.reasoningEffort === level,
+): ClaudeCodeModelsOutput {
+  const resolvedByValue = new Map<string, string>();
+  for (const item of discoveredModels) {
+    if (item.resolvedModel) resolvedByValue.set(item.value, item.resolvedModel);
+  }
+
+  const withUserDefault = (entry: AvailableModel): AvailableModel => {
+    const target = resolvedByValue.get(entry.model) ?? entry.model;
+    const baseKey = target.replace(/\[1m\]$/u, "");
+    const configured =
+      settings.modelSettings?.[baseKey]?.effortLevel ?? settings.effortLevel;
+    const supported = entry.supportedReasoningEfforts.find(
+      (item) => item.reasoningEffort === configured,
     );
-    return match
-      ? { ...model, defaultReasoningEffort: match.reasoningEffort }
-      : model;
+    return supported
+      ? { ...entry, defaultReasoningEffort: supported.reasoningEffort }
+      : entry;
   };
+
   return {
-    models: catalog.models.map(apply),
-    selectedOnlyModels: catalog.selectedOnlyModels.map(apply),
+    models: catalog.models.map(withUserDefault),
+    selectedOnlyModels: catalog.selectedOnlyModels.map(withUserDefault),
   };
 }

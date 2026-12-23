@@ -575,7 +575,7 @@ pub(super) fn clear_session_queue(
             .collect()
     };
     let mut deleted = Vec::new();
-    for (index, target) in pending.into_iter().enumerate() {
+    for (index, target) in pending.into_iter().rev().enumerate() {
         let req_id = format!("{request_prefix}_{index}");
         match m.command(
             session_id,
@@ -590,6 +590,7 @@ pub(super) fn clear_session_queue(
             Err(error) => return Err(session_failure(error)),
         }
     }
+    deleted.reverse();
     Ok(json!({ "deleted": deleted, "count": deleted.len() }))
 }
 
@@ -1166,7 +1167,18 @@ fn next_thread_report(local: &Local) -> Option<(String, Value)> {
                 .values()
                 .any(|o| o.session_id != s.session_id && visible(o))
         };
-        (!waiting && s.parent_session.is_none() && !(archive && (s.busy() || others())))
+        let active = s.current_request.is_some()
+            || matches!(
+                s.state,
+                SessionState::Pending
+                    | SessionState::WaitingForFiles
+                    | SessionState::Starting
+                    | SessionState::Resuming
+                    | SessionState::StartingTurn
+                    | SessionState::Running
+                    | SessionState::Interrupting
+            );
+        (!waiting && s.parent_session.is_none() && !(archive && (active || others())))
             .then(|| (s.session_id.clone(), report.clone()))
     })
 }
@@ -2742,5 +2754,44 @@ mod tests {
         assert!(is_protected_prompt(&session, "first"));
         assert!(is_protected_prompt(&session, "handoff"));
         assert!(!is_queued_follow_up(&session, "running"));
+    }
+
+    #[test]
+    fn self_archive_reports_with_held_hard_queue_prompt_once_turn_ends() {
+        let dir =
+            std::env::temp_dir().join(format!("cloudroom-self-archive-hq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
+        local.append("main", "receipt", start, None).unwrap();
+        let hard = json!({"request_id":"h1","command":"prompt","state":"accepted","input":{"text":"later","hard_queue":true}});
+        local.append("main", "receipt", hard, None).unwrap();
+        local
+            .append(
+                "main",
+                "state",
+                json!({"state":"running","request_id":"p1"}),
+                None,
+            )
+            .unwrap();
+        local
+            .append(
+                "main",
+                "archive",
+                json!({"archived":true,"self":true,"wake":"w1"}),
+                None,
+            )
+            .unwrap();
+        // While the turn itself is still active, self-archive waits for the turn to end.
+        assert!(next_thread_report(&local).is_none());
+        // Once the turn ends and the session is idle, a held Hard Queue prompt must not block reporting self-archive.
+        local
+            .append("main", "state", json!({"state":"idle"}), None)
+            .unwrap();
+        let (sid, report) = next_thread_report(&local).expect("archive report due");
+        assert_eq!(sid, "main");
+        assert_eq!(report["kind"], "archived");
+        assert_eq!(report["wake"], "w1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

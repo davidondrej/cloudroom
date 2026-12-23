@@ -123,6 +123,7 @@ import {
 } from "../lib/lifecycle-api-errors.js";
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import {
+  discardHeldChildThreadReport,
   queueChildThreadTurnNotificationBestEffort,
   releaseHeldChildThreadReport,
 } from "./child-thread-notifications.js";
@@ -1408,7 +1409,10 @@ export function requestThreadStorageDeletion(
 
 export function deleteThreadOnMac(deps: AppDeps, thread: Thread): void {
   const deleted = markThreadDeleted(deps.db, deps.hub, { threadId: thread.id });
-  if (deleted) emitPluginThreadDeleted(deleted);
+  if (deleted) {
+    discardHeldChildThreadReport(deps, thread.id);
+    emitPluginThreadDeleted(deleted);
+  }
   void stopSharingDeleted(deps);
   cancelAbandonedProviderCreations(deps, thread.id);
   deps.terminalSessions.closeDeletedThreadTerminals({ threadId: thread.id });

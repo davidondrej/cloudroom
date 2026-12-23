@@ -9,35 +9,15 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
-    "./permission-modes": {
-      "source": "./src/permission-modes.ts",
-      "types": "./src/permission-modes.ts",
-      "default": "./src/permission-modes.ts"
+    "./cloud-login": {
+      "source": "./src/cloud-login.ts",
+      "types": "./src/cloud-login.ts",
+      "default": "./src/cloud-login.ts"
     },
-    "./model-levels": {
-      "source": "./src/model-levels.ts",
-      "types": "./src/model-levels.ts",
-      "default": "./src/model-levels.ts"
-    },
-    "./thread-status": {
-      "source": "./src/thread-status.ts",
-      "types": "./src/thread-status.ts",
-      "default": "./src/thread-status.ts"
-    },
-    "./thread-origin-kind": {
-      "source": "./src/thread-origin-kind.ts",
-      "types": "./src/thread-origin-kind.ts",
-      "default": "./src/thread-origin-kind.ts"
-    },
-    "./thread-visibility": {
-      "source": "./src/thread-visibility.ts",
-      "types": "./src/thread-visibility.ts",
-      "default": "./src/thread-visibility.ts"
-    },
-    "./utf16": {
-      "source": "./src/utf16.ts",
-      "types": "./src/utf16.ts",
-      "default": "./src/utf16.ts"
+    "./completed-turn-display": {
+      "source": "./src/thread-basics.ts",
+      "types": "./src/thread-basics.ts",
+      "default": "./src/thread-basics.ts"
     },
     "./computer-name": {
       "source": "./src/computer-name.ts",
@@ -54,45 +34,40 @@
       "types": "./src/install-progress.ts",
       "default": "./src/install-progress.ts"
     },
-    "./cloud-login": {
-      "source": "./src/cloud-login.ts",
-      "types": "./src/cloud-login.ts",
-      "default": "./src/cloud-login.ts"
+    "./model-levels": {
+      "source": "./src/model-levels.ts",
+      "types": "./src/model-levels.ts",
+      "default": "./src/model-levels.ts"
     },
-    "./provider-model-catalog": {
-      "source": "./src/provider-model-catalog.ts",
-      "types": "./src/provider-model-catalog.ts",
-      "default": "./src/provider-model-catalog.ts"
-    },
-    "./update-state": {
-      "source": "./src/update-state.ts",
-      "types": "./src/update-state.ts",
-      "default": "./src/update-state.ts"
+    "./permission-modes": {
+      "source": "./src/permission-modes.ts",
+      "types": "./src/permission-modes.ts",
+      "default": "./src/permission-modes.ts"
     },
     "./plugin-cli": {
-      "source": "./src/plugin-cli.ts",
-      "types": "./src/plugin-cli.ts",
-      "default": "./src/plugin-cli.ts"
+      "source": "./src/plugin-basics.ts",
+      "types": "./src/plugin-basics.ts",
+      "default": "./src/plugin-basics.ts"
     },
     "./plugin-icon": {
-      "source": "./src/plugin-icon.ts",
-      "types": "./src/plugin-icon.ts",
-      "default": "./src/plugin-icon.ts"
-    },
-    "./provider-fork": {
-      "source": "./src/provider-fork.ts",
-      "types": "./src/provider-fork.ts",
-      "default": "./src/provider-fork.ts"
-    },
-    "./completed-turn-display": {
-      "source": "./src/completed-turn-display.ts",
-      "types": "./src/completed-turn-display.ts",
-      "default": "./src/completed-turn-display.ts"
+      "source": "./src/plugin-basics.ts",
+      "types": "./src/plugin-basics.ts",
+      "default": "./src/plugin-basics.ts"
     },
     "./plugin-interaction-limits": {
-      "source": "./src/plugin-interaction-limits.ts",
-      "types": "./src/plugin-interaction-limits.ts",
-      "default": "./src/plugin-interaction-limits.ts"
+      "source": "./src/plugin-basics.ts",
+      "types": "./src/plugin-basics.ts",
+      "default": "./src/plugin-basics.ts"
+    },
+    "./provider-fork": {
+      "source": "./src/providers.ts",
+      "types": "./src/providers.ts",
+      "default": "./src/providers.ts"
+    },
+    "./provider-model-catalog": {
+      "source": "./src/provider-basics.ts",
+      "types": "./src/provider-basics.ts",
+      "default": "./src/provider-basics.ts"
     },
     "./reconnecting-websocket": {
       "source": "./src/reconnecting-websocket.ts",
@@ -103,6 +78,36 @@
       "source": "./src/semver.ts",
       "types": "./src/semver.ts",
       "default": "./src/semver.ts"
+    },
+    "./shapes": {
+      "source": "./src/shapes.ts",
+      "types": "./src/shapes.ts",
+      "default": "./src/shapes.ts"
+    },
+    "./thread-origin-kind": {
+      "source": "./src/thread-basics.ts",
+      "types": "./src/thread-basics.ts",
+      "default": "./src/thread-basics.ts"
+    },
+    "./thread-status": {
+      "source": "./src/thread-basics.ts",
+      "types": "./src/thread-basics.ts",
+      "default": "./src/thread-basics.ts"
+    },
+    "./thread-visibility": {
+      "source": "./src/thread-basics.ts",
+      "types": "./src/thread-basics.ts",
+      "default": "./src/thread-basics.ts"
+    },
+    "./update-state": {
+      "source": "./src/provider-basics.ts",
+      "types": "./src/provider-basics.ts",
+      "default": "./src/provider-basics.ts"
+    },
+    "./utf16": {
+      "source": "./src/strings.ts",
+      "types": "./src/strings.ts",
+      "default": "./src/strings.ts"
     }
   },
   "types": "./src/index.ts",
@@ -112,6 +117,7 @@
     "test": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
+    "@shikijs/themes": "3.23.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {

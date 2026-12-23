@@ -1084,7 +1084,7 @@ export function PrivacySettingsSection({
             label="Share usage data and setup errors"
             description={
               telemetryAllowed
-                ? "Send usage counts, performance data, and error reports without your prompts or code."
+                ? "Send usage counts, performance data, and error reports without your prompts or code. DeepAPI approval support and spending choices sync separately."
                 : "An environment variable disables sharing on this server. No usage data or setup errors are sent."
             }
           >

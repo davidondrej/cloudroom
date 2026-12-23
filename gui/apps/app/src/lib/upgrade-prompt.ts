@@ -6,7 +6,7 @@ import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 export type UpgradePrompt = "limit_notice" | "queue" | "queue_badge" | "capacity_card" | "capacity_badge" | "limit_link" | "plan_card" | "free_tip" | "auto_delete" | "try_cloud" | "new_thread_cloud" | "limit_notice_pack" | "mac_battery" | "mac_cpu" | "mac_memory" | "mac_heat" | "mac_disk" | "mac_network" | "moment_slept" | "moment_quit" | "moment_crowded" | "one_click_scan" | "account_menu" | "account_menu_buy" | "settings_account" | "analytics_credits" | "renewal_banner" | "uncensored_gate" | "publish_site" | "cloud_disk" | "credits_empty";
 export type UpgradePromptDetail = "ineligible" | "confirm" | "signed_out" | "credits" | "plan" | "confirmed" | "dismissed";
 
-export type CloudChoiceReason = "signed_out" | "agent_unsupported" | "agent_not_in_cloud" | "claude_not_connected" | "queue" | "region";
+export type CloudChoiceReason = "signed_out" | "agent_unsupported" | "agent_not_in_cloud" | "claude_not_connected" | "codex_not_connected" | "queue" | "region";
 export type CloudChoiceAction = "picked_local" | "cloud_blocked" | "forced_local" | "switched_agent";
 
 // Inside the native app, limits read neutral and nothing opens billing (App Review 3.1.3(f)).

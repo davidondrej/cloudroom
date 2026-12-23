@@ -15,7 +15,7 @@ import { hedge } from "./hedge.js";
 import type { CloudLifecycle } from "./lifecycle.js";
 import type { CloudMessaging } from "./messaging.js";
 import { helperDevice } from "./previews.js";
-import { copyKey, localFilesNote, localProjectNote, localProjectPath, planNewProjectCopy, reportProjectCopy, workspaceId, workspaceName, writeFilesState } from "./project-copy.js";
+import { copyKey, localFilesNote, localProjectPath, planNewProjectCopy, reportProjectCopy, workspaceId, workspaceName, writeFilesState } from "./project-copy.js";
 import { syncLoopEnv } from "./project-loops.js";
 import { syncAllProjectsToCloud, syncProjectWithEnvToCloud } from "./project-sync.js";
 import {
@@ -25,12 +25,8 @@ import {
   harnessProfile, isCloudThread,
   modelPickSchema,
   publicError, refusal, refused,
-  requireClaudeSkillSupport,
-  roomIds,
-  ROOT_WORKSPACE,
-  sandboxTransition,
-  sessionNotFound,
-  slowSandbox,
+  requireClaudeSkillSupport, roomIds, ROOT_WORKSPACE,
+  sandboxTransition, sessionNotFound, slowSandbox,
   STALE_REWAKES,
   staleSandboxAddress,
   startFailure, startReasoning,
@@ -41,12 +37,12 @@ import {
 } from "./protocol.js";
 import type { CloudQueue } from "./queue.js";
 import type { CloudRuntime } from "./runtime.js";
-import { BUDGET_LIMIT, CLOUD_REGION, SANDBOX_PREFIX, SandboxAsleep, SIGNED_OUT, VPS_MISSING, sandboxThread, startRefused } from "./sandboxes.js";
+import { BUDGET_LIMIT, CLOUD_REGION, SANDBOX_PREFIX, SandboxAsleep, SIGNED_OUT, VPS_MISSING, sandboxThread, startRefused, wakeNotice } from "./sandboxes.js";
 import { forgetSentMessage } from "./host-bridge.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
 import { baseBranch, binding, bindings, command, commands, isRetryOfFirst, openBinding, projectCopyProgress, saveBinding, saveCommandState, saveSlowStartTold, slowStartTold, TIMED_OUT, unsentDeletes, type Binding, type Command } from "./store.js";
 import { needsDelivery, pickDeliveries } from "./delivery-pick.js";
-import { autoCompactOption, promptContext } from "./delivery-notes.js";
+import { autoCompactOption, promptContext, sessionSystemPrompt } from "./delivery-notes.js";
 import type { CloudStream } from "./stream.js";
 import { importCodexLogin, setupSync } from "./sync.js";
 import type { CloudTransfers } from "./transfers.js";
@@ -306,7 +302,9 @@ export class CloudDelivery {
     let target: string | null;
     try {
       const { model, provider } = coreModel(harness, saved.model, capabilities);
-      const options = initial ? z.object({ workspace: z.string().optional(), workspace_name: z.string().optional(), provider: z.string().optional(), command_guard_enabled: z.boolean().optional(), strip_ai_co_authors: z.boolean().optional(), codex_context_window: z.number().int().min(100_000).max(872_000).optional(), system_prompt: z.string().optional() }).parse(JSON.parse(initial.input)) : {};
+      const rawInitial = initial ? JSON.parse(initial.input) as Record<string, unknown> : null;
+      const options = rawInitial ? z.object({ workspace: z.string().optional(), workspace_name: z.string().optional(), provider: z.string().optional(), command_guard_enabled: z.boolean().optional(), strip_ai_co_authors: z.boolean().optional(), codex_context_window: z.number().int().min(100_000).max(872_000).optional(), system_prompt: z.string().optional() }).parse(rawInitial) : {};
+      const sideChat = !recovering && initial?.command === "side_chat" ? z.object({ side_chat: z.string() }).parse(rawInitial).side_chat : null;
       if (recovering && thread) {
         const project = this.rt.host.getProject(thread.projectId);
         if (!options.workspace && project) Object.assign(options, project.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) });
@@ -314,10 +312,9 @@ export class CloudDelivery {
         options.command_guard_enabled ??= settings.commandGuardEnabled;
         options.strip_ai_co_authors ??= settings.stripAiCoAuthorsEnabled;
         options.codex_context_window ??= settings.codexContextWindow ?? undefined;
-        if (!options.system_prompt) {
-          const projectNote = project && project.id !== PERSONAL_PROJECT_ID ? await localProjectNote(this.rt.host.deps, project.id) : undefined;
-          options.system_prompt = this.rt.host.buildSystemPrompt(threadId, thread.projectId, this.rt.sandboxes.vpsConnected, projectNote);
-        }
+      }
+      if (capabilities.system_prompt && thread && !sideChat) {
+        options.system_prompt = await sessionSystemPrompt(this.rt, thread, sandbox, options.system_prompt, rawInitial, recovering);
       }
       if (!capabilities.command_guard) delete options.command_guard_enabled;
       if (!capabilities.strip_ai_co_authors) delete options.strip_ai_co_authors;
@@ -328,7 +325,6 @@ export class CloudDelivery {
       if (harness === "codex" && capabilities.codex_auth_import && !sandbox) await importCodexLogin(this.rt.host.deps);
       if (harness === "pi") await this.auth.copyPiSetup(client, Boolean(sandbox));
       const fork = recovering ? null : cloudForkOf(initial?.input);
-      const sideChat = !recovering && initial?.command === "side_chat" ? z.object({ side_chat: z.string() }).parse(JSON.parse(initial.input)).side_chat : null;
       const codeFrom = recovering ? undefined : codeFromOf(initial?.input);
       // A recovered session copies no code but keeps its parent: the app leaves a relayed child's turn reports to Core
       // (children.ts `noticeCloudParent`), so a new session that named none would report to nobody.
@@ -716,11 +712,15 @@ export class CloudDelivery {
     // The cause stays until the start succeeds or fails for good, whatever fails in between (#865).
     if (!unstarted || permanent || (stuck && startingAntigravity)) entry.startIssue = undefined;
     else if ((ctx.step === "capabilities" || ctx.step === "start") && (connectionFailure(error) || listingModels)) entry.startIssue = message;
-    if (entry.startIssue && isCloudProvider(live?.providerId)) {
-      const cloud = cloudStep(Boolean(sandbox)), agent = startStepRunning(this.rt.host.db, threadId, "agent");
-      if (agent || startStepRunning(this.rt.host.db, threadId, "cloud")) this.messaging.progress(threadId, [agent
-        ? { key: "agent", text: `Starting ${HARNESS_NAMES[live.providerId]} (${entry.startIssue})`, status: "started" }
-        : { ...cloud, text: `${cloud.text} (${entry.startIssue})` }]);
+    // A wake notice belongs only to the cloud step. Never carry it into the agent's slow-start timer.
+    const wake = unstarted && !permanent && sandbox && ctx.step === "wake" ? wakeNotice(error) : undefined;
+    if ((wake !== undefined || entry.startIssue) && isCloudProvider(live?.providerId)) {
+      if (entry.startIssue && startStepRunning(this.rt.host.db, threadId, "agent")) {
+        this.messaging.progress(threadId, [{ key: "agent", text: `Starting ${HARNESS_NAMES[live.providerId]} (${entry.startIssue})`, status: "started" }]);
+      } else if (startStepRunning(this.rt.host.db, threadId, "cloud")) {
+        const cloud = cloudStep(Boolean(sandbox)), issue = wake ?? entry.startIssue;
+        this.messaging.progress(threadId, [issue ? { ...cloud, text: `${cloud.text} (${issue})` } : cloud]);
+      }
     }
     if (stuck && startingAntigravity) {
       this.messaging.failStart(threadId, "Antigravity could not start. Your prompt is saved. Retry when ready.", error, ctx.step);

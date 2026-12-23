@@ -311,11 +311,15 @@ export function useStartFirstAgent() {
           !cloud.selfHosted
             ? await antigravityLogin({ action: "status" }).catch(() => null)
             : null;
+        const codexCloudStatus =
+          providerId === "codex" && cloud?.ready === true
+            ? await sdk.cloudroom.codexAuth().catch(() => null)
+            : null;
         const cloudAuthOk =
           providerId === "claude-code"
             ? agents.claude
             : providerId === "codex"
-              ? agents.codex
+              ? agents.codex && codexCloudStatus?.state === "connected"
               : providerId === "acp-antigravity"
                 ? cloud?.selfHosted === true || agyStatus?.connected === true
                 : true;

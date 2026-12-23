@@ -1,5 +1,5 @@
 import { serveWithCache } from "./cache.js";
-import { OFFLINE_HEADER, codePage, messagePage, offlinePage, reconnectingPage } from "./pages.js";
+import { OFFLINE_HEADER, messagePage, offlinePage, phoneSignInPage, reconnectingPage } from "./pages.js";
 import {
   GATE_AUTH_HEADER,
   GATE_MACHINE_ID_HEADER,
@@ -30,12 +30,10 @@ import {
   beginRevokeAllSessions,
   beginRevokeSession,
   sessionByToken,
-  codeHandle,
   completeRevokeSessions,
   createAppCode,
   createMacSession,
   createMachine,
-  createPhoneCode,
   createPhoneSession,
   createShareCode,
   deleteAccountServers,
@@ -44,7 +42,6 @@ import {
   deleteServerByCredential,
   deviceLabelFromUserAgent,
   endSession,
-  formatCode,
   hasPhone,
   dropAppCode,
   redeemAppCode,
@@ -53,10 +50,9 @@ import {
   machineByCredential,
   markSessionSeenByHash,
   newHandle,
-  normalizeCode,
   phoneUser,
   pickServer,
-  redeemCode,
+  redeemShareCode,
   registerServer,
   registerVps,
   retireAccountMacs,
@@ -79,7 +75,6 @@ import { RelayTimeout, timedDb, withTimeout } from "./timeout.js";
 
 export { TunnelDO };
 
-const WRONG_CODE = "That code is wrong or expired. Get a new one in the Cloudroom desktop app.";
 const PORT = /^[1-9][0-9]{0,4}$/;
 const CLOUD_PATH = /^\/__cloud\/([a-z0-9_/-]{1,200})$/;
 const TOKEN = /^[a-f0-9]{64}$/;
@@ -986,30 +981,13 @@ async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext)
       await retireServer(env.DB, server.id);
       return json({ ok: true });
     }
-    if (url.pathname === "/api/phone-code") {
-      const created = await createPhoneCode(env.DB, server);
-      if (!created) return json({ error: "Unknown Mac." }, 401);
-      const { code, expiresAt } = created;
-      const formatted = formatCode(code);
-      return json({
-        code: formatted,
-        expiresAt,
-        url: `https://${env.BASE_DOMAIN}/pair?code=${formatted}`,
-      });
-    }
     if (url.pathname === "/api/phone-sessions/revoke") {
       return signOutPhones(env, server.userId);
     }
   }
-  if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/pair")) {
-    const raw = url.searchParams.get("code");
-    if (raw === null && url.pathname === "/") return redirect(`${new URL(env.WEBSITE_URL).origin}/m`);
-    if (raw === null) return codePage("/pair", undefined, 200);
-    const code = normalizeCode(raw);
-    const handle = code === null ? null : await codeHandle(env.DB, code);
-    if (code === null || handle === null) return codePage("/pair", WRONG_CODE);
-    return redirect(`https://${handle}.${env.BASE_DOMAIN}/__pair?code=${code}`);
-  }
+  if (request.method === "GET" && url.pathname === "/") return redirect(new URL("/m", env.WEBSITE_URL).href);
+  // Old QR links and the release health check still open /pair.
+  if (request.method === "GET" && url.pathname === "/pair") return phoneSignInPage(env.WEBSITE_URL, 200);
   return text("Not found\n", 404);
 }
 
@@ -1136,17 +1114,9 @@ async function visitor(
   }
 
   if (url.pathname === "/__pair") {
-    const code = normalizeCode(url.searchParams.get("code") ?? "");
-    const label = target === null ? deviceLabelFromUserAgent(request.headers.get("user-agent"), "Phone") : null;
-    const token = code === null ? null : await redeemCode(env.DB, code, server, target, label);
-    if (token === null) {
-      return target === null
-        ? codePage("/__pair", WRONG_CODE)
-        : messagePage("Link expired", "Open the link again.", 400);
-    }
-    if (target === null && label !== null) {
-      notifySessionConnected(env, ctx, server.handle, { label, kind: "phone", at: Date.now() });
-    }
+    if (target === null) return phoneSignInPage(env.WEBSITE_URL, 410);
+    const token = await redeemShareCode(env.DB, url.searchParams.get("code") ?? "", server, target);
+    if (token === null) return messagePage("Link expired", "Open the link again.", 400);
     return redirect(returnUrl(serverOrigin(server, target, env), url.searchParams.get("return")), sessionCookie(token));
   }
 
@@ -1214,7 +1184,7 @@ async function visitor(
       return sessionRevoked ? withRevokedSession(denied) : denied;
     }
     if (target === null) {
-      const denied = codePage("/__pair");
+      const denied = phoneSignInPage(env.WEBSITE_URL, 401);
       return sessionRevoked ? withRevokedSession(denied) : denied;
     }
     const hop = redirect(shareHop(server, target, url.pathname + url.search, env));

@@ -1,5 +1,6 @@
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { realpath } from "node:fs/promises";
-import { sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import {
   experimental_commandOutput as commandOutput,
   experimental_compareVersions as compareVersions,
@@ -64,6 +65,28 @@ export function codexBrokenInstallHint(output: string): string | null {
   const command =
     embedded || npmGlobalInstallCommand(CODEX_PACKAGE_NAME).displayCommand;
   return `Reinstall Codex: ${command}`;
+}
+
+/**
+ * Codex runs commands through a helper program next to it, which a bare `codex` download lacks. Launchers (npm, mise,
+ * a user's script) are small or not named codex, and keep the real one elsewhere, so they never count.
+ */
+export function codexLacksHelper(executable: string): boolean {
+  try {
+    const real = realpathSync(executable);
+    if (!/^codex/iu.test(basename(real)) || statSync(real).size < 20_000_000)
+      return false;
+    const helper = `codex-code-mode-host${process.platform === "win32" ? ".exe" : ""}`;
+    const dir = dirname(real);
+    return ![
+      dirname(executable),
+      dir,
+      join(dir, "codex-resources"),
+      join(dir, "..", "codex-resources"),
+    ].some((folder) => existsSync(join(folder, helper)));
+  } catch {
+    return false;
+  }
 }
 
 function officialFallbackInstaller(): ProviderInstallationCommand {
@@ -208,9 +231,10 @@ export async function getCodexProviderInstallationStatus(
   const currentVersion = versionFrom(versionText);
   const needsUpdate =
     installed &&
-    currentVersion !== null &&
-    latestVersion !== null &&
-    compareVersions(latestVersion, currentVersion) > 0;
+    ((currentVersion !== null &&
+      latestVersion !== null &&
+      compareVersions(latestVersion, currentVersion) > 0) ||
+      codexLacksHelper(executablePath));
   const versionUnsupported =
     installed &&
     (currentVersion === null
@@ -274,7 +298,11 @@ function buildInstallationRun(
   return {
     available: true,
     command,
-    verification: installationVerification(status, action),
+    // A Codex that only lacks its helper may already be the newest version.
+    verification:
+      status.executablePath !== null && codexLacksHelper(status.executablePath)
+        ? { kind: "installed" }
+        : installationVerification(status, action),
     fallback: officialFallbackInstaller(),
   };
 }

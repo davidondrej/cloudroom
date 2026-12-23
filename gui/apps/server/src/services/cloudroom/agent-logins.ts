@@ -105,6 +105,7 @@ export function disconnectAgent(deps: AppDeps, plugins: PluginService, providerI
       await sandboxes.withLogins(async () => {
         const before = (await loginMarkers(deps))[agent.login] ?? null;
         await markLogin(deps, agent.login, "blocked");
+        if (agent.login === "codex") cloudroom(deps).codexAccounts.cancelBrowserSignIn();
         if (await sandboxes.account()) {
           await sandboxes.removeLogin(agent.login).catch(async (error: unknown) => {
             await markLogin(deps, agent.login, before);

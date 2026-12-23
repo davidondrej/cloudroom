@@ -1,158 +1,75 @@
 import { performance } from "node:perf_hooks";
-import {
-  type HostDaemonCommand,
-  type HostDaemonCommandResult,
-  type HostDaemonSettledCommandType,
+import type {
+  HostDaemonCommand,
+  HostDaemonCommandResult,
+  HostDaemonSettledCommandType,
 } from "@cloudroom/host-daemon-contract";
-import type { LoggedWorkSessionDeps } from "../../types.js";
-import { ApiError } from "../../errors.js";
 import { roundDurationMs } from "@cloudroom/process-utils";
+import { ApiError } from "../../errors.js";
+import type { LoggedWorkSessionDeps } from "../../types.js";
 import { callHostOnlineRpcForWork } from "./online-rpc.js";
 
-interface RunLiveCommandAndWaitArgs<
-  TType extends HostDaemonSettledCommandType,
-> {
-  command: Extract<HostDaemonCommand, { type: TType }>;
-  hostId: string;
-  timeoutMs: number;
-}
+const SLOW_WAIT_MS = 1_000;
 
-type SlowCommandWaitOutcome =
-  | "success"
-  | "timeout"
-  | "provider_error"
-  | "result_type_mismatch"
-  | "api_error"
-  | "unknown_error";
+type SettledCmd = HostDaemonSettledCommandType;
 
-interface LogSlowCommandWaitArgs {
-  commandType: HostDaemonSettledCommandType;
-  completed: boolean;
-  durationMs: number;
-  errorCode?: string;
-  errorName?: string;
-  hostId: string;
-  outcome: SlowCommandWaitOutcome;
-  status?: number;
-}
+const API_ERROR_OUTCOMES: Readonly<Record<string, string>> = {
+  command_result_type_mismatch: "result_type_mismatch",
+  command_timeout: "timeout",
+};
 
-interface SlowCommandWaitFailureLogFields {
-  errorCode?: string;
-  errorName?: string;
-  outcome: Exclude<SlowCommandWaitOutcome, "success">;
-  status?: number;
-}
-
-const SLOW_HOST_COMMAND_WAIT_LOG_THRESHOLD_MS = 1_000;
-
-function logSlowCommandWait(
-  deps: LoggedWorkSessionDeps,
-  args: LogSlowCommandWaitArgs,
-): void {
-  if (args.durationMs < SLOW_HOST_COMMAND_WAIT_LOG_THRESHOLD_MS) {
-    return;
-  }
-  deps.logger.debug(
-    {
-      commandType: args.commandType,
-      completed: args.completed,
-      durationMs: roundDurationMs(args.durationMs),
-      ...(args.errorCode ? { errorCode: args.errorCode } : {}),
-      ...(args.errorName ? { errorName: args.errorName } : {}),
-      hostId: args.hostId,
-      outcome: args.outcome,
-      ...(args.status !== undefined ? { status: args.status } : {}),
-    },
-    "Slow live host command wait",
-  );
-}
-
-function classifySlowCommandWaitFailure(
-  error: unknown,
-): SlowCommandWaitFailureLogFields {
-  if (error instanceof ApiError) {
-    const errorCode = error.body.code;
-    if (errorCode === "command_timeout") {
-      return {
-        errorCode,
-        outcome: "timeout",
-        status: error.status,
-      };
-    }
-    if (errorCode === "command_result_type_mismatch") {
-      return {
-        errorCode,
-        outcome: "result_type_mismatch",
-        status: error.status,
-      };
-    }
-    if (error.status === 502) {
-      return {
-        errorCode,
-        outcome: "provider_error",
-        status: error.status,
-      };
-    }
+function classifyWaitError(caught: unknown): Record<string, unknown> {
+  if (caught instanceof ApiError) {
+    const outcome = Object.hasOwn(API_ERROR_OUTCOMES, caught.body.code)
+      ? API_ERROR_OUTCOMES[caught.body.code]!
+      : caught.status === 502
+        ? "provider_error"
+        : "api_error";
     return {
-      errorCode,
-      outcome: "api_error",
-      status: error.status,
+      completed: false,
+      errorCode: caught.body.code,
+      outcome,
+      status: caught.status,
     };
   }
-
-  if (error instanceof Error) {
-    return {
-      errorName: error.name,
-      outcome: "unknown_error",
-    };
-  }
-
   return {
+    completed: false,
     outcome: "unknown_error",
+    ...(caught instanceof Error ? { errorName: caught.name } : {}),
   };
 }
 
-export function runLiveCommandAndWait<
-  TType extends HostDaemonSettledCommandType,
->(
-  deps: LoggedWorkSessionDeps,
-  args: RunLiveCommandAndWaitArgs<TType>,
-): Promise<HostDaemonCommandResult<TType>>;
-export async function runLiveCommandAndWait(
-  deps: LoggedWorkSessionDeps,
-  args: RunLiveCommandAndWaitArgs<HostDaemonSettledCommandType>,
-): Promise<HostDaemonCommandResult> {
-  const startedAt = performance.now();
-  let logOutcome: SlowCommandWaitOutcome = "success";
-  let completed = true;
-  let failureLogFields: SlowCommandWaitFailureLogFields | null = null;
+export async function runLiveCommandAndWait<K extends SettledCmd>(
+  sessionDeps: LoggedWorkSessionDeps,
+  req: {
+    command: Extract<HostDaemonCommand, { type: K }>;
+    hostId: string;
+    timeoutMs: number;
+  },
+): Promise<HostDaemonCommandResult<K>> {
+  const started = performance.now();
+  const logIfSlow = (fields: Record<string, unknown>) => {
+    const duration = performance.now() - started;
+    if (duration < SLOW_WAIT_MS) {
+      return;
+    }
+    sessionDeps.logger.debug(
+      {
+        commandType: req.command.type,
+        durationMs: roundDurationMs(duration),
+        hostId: req.hostId,
+        ...fields,
+      },
+      "Slow live host command wait",
+    );
+  };
+
   try {
-    return await callHostOnlineRpcForWork(deps, {
-      command: args.command,
-      hostId: args.hostId,
-      timeoutMs: args.timeoutMs,
-    });
-  } catch (error) {
-    completed = false;
-    failureLogFields = classifySlowCommandWaitFailure(error);
-    logOutcome = failureLogFields.outcome;
-    throw error;
-  } finally {
-    logSlowCommandWait(deps, {
-      commandType: args.command.type,
-      completed,
-      durationMs: performance.now() - startedAt,
-      ...(failureLogFields?.errorCode
-        ? { errorCode: failureLogFields.errorCode }
-        : {}),
-      ...(failureLogFields?.errorName
-        ? { errorName: failureLogFields.errorName }
-        : {}),
-      hostId: args.hostId,
-      outcome: logOutcome,
-      ...(failureLogFields?.status !== undefined
-        ? { status: failureLogFields.status }
-        : {}),
-    });
+    const reply = await callHostOnlineRpcForWork(sessionDeps, req);
+    logIfSlow({ completed: true, outcome: "success" });
+    return reply;
+  } catch (caught) {
+    logIfSlow(classifyWaitError(caught));
+    throw caught;
   }
 }

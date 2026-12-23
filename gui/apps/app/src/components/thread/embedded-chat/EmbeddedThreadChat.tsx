@@ -507,7 +507,7 @@ function EmbeddedThreadChatWithComposer({
       ? cloudHarness(cloudConnection.data, threadProviderId)
       : undefined;
   const selectedExecutionModel =
-    pendingSwitch?.model ?? pendingModel ?? activeModel?.model ?? selectedModel;
+    pendingSwitch?.model ?? pendingModel ?? selectedModel;
   const followUpReasoningLevel = isCloud
     ? cloudReasoning
     : pendingSwitch?.reasoningLevel ??
@@ -527,20 +527,9 @@ function EmbeddedThreadChatWithComposer({
       saveReasoning.mutate({
         id: threadId,
         reasoningLevel: level,
-        ...(selectedExecutionModel !== defaultExecutionOptions?.model
-          ? { model: selectedExecutionModel }
-          : {}),
       });
     },
-    [
-      defaultExecutionOptions?.model,
-      isCloud,
-      saveReasoning,
-      selectedExecutionModel,
-      setCloudReasoning,
-      setReasoningLevel,
-      threadId,
-    ],
+    [isCloud, saveReasoning, setCloudReasoning, setReasoningLevel, threadId],
   );
   // Picking another harness or a Cloud model switches the side chat in place (ADR 0211).
   const handleSelectModel = useCallback(

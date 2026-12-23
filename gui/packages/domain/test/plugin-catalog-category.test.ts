@@ -1,13 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  PLUGIN_CATALOG_CATEGORIES,
-  pluginCatalogCategory,
-  pluginCatalogCategoryIdSchema,
-  pluginMarketplaceCategorySchema,
-  pluginMarketplaceCollectionIdSchema,
-  pluginMarketplaceCollectionPluginIdSchema,
-  pluginMarketplaceCollectionSchema,
-} from "../src/plugin-catalog-category.js";
+import { PLUGIN_CATALOG_CATEGORIES, pluginCatalogCategory, pluginCatalogCategoryIdSchema, pluginMarketplaceCategorySchema, pluginMarketplaceCollectionIdSchema, pluginMarketplaceCollectionPluginIdSchema, pluginMarketplaceCollectionSchema } from "../src/plugin-store.js";
 
 describe("plugin catalog categories", () => {
   it("keeps the agreed built-in category list", () => {

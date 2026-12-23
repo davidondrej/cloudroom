@@ -106,6 +106,8 @@ function queryOpenBackgroundTasks(
                 eq(done.threadId, events.threadId),
                 eq(done.itemId, events.itemId),
                 eq(done.type, "item/backgroundTask/completed"),
+                // The kind lets both lookups use the partial background-task index (#2742).
+                eq(done.itemKind, "backgroundTask"),
               ),
             ),
         ),
@@ -113,6 +115,7 @@ function queryOpenBackgroundTasks(
           SELECT MAX(cur.sequence)
           FROM events cur
           WHERE cur.thread_id = ${events.threadId}
+            AND cur.item_kind = 'backgroundTask'
             AND cur.item_id = ${events.itemId}
             AND cur.type IN ('item/started', 'item/backgroundTask/progress')
         )`,

@@ -65,6 +65,37 @@ export function waitsForScheduledStart(
   );
 }
 
+/**
+ * Later user messages wait in FIFO order behind any earlier non-failed held
+ * Hard Queue row. System notices, messages from other threads, and retries
+ * bypass the barrier so child reports and tells can still reach the parent.
+ */
+export function waitsBehindHardQueue(
+  row: {
+    id: string | null;
+    payloadKind: QueuedThreadMessageRow["payloadKind"];
+    senderThreadId: string | null;
+    systemNotice: string | null;
+  },
+  queue: readonly QueuedThreadMessageRow[],
+  isHeld: () => boolean,
+): boolean {
+  if (
+    row.systemNotice !== null ||
+    row.senderThreadId !== null ||
+    row.payloadKind === "retry"
+  ) {
+    return false;
+  }
+  for (const queued of queue) {
+    if (row.id !== null && queued.id === row.id) return false;
+    if (queued.hardQueue && queued.failureReason === null) {
+      return isHeld();
+    }
+  }
+  return false;
+}
+
 export const QUEUED_MESSAGE_CLAIM_LOST_CODE = "queued_message_claim_lost";
 export const QUEUED_MESSAGE_AUTO_SEND_PAUSED_CODE =
   "queued_message_auto_send_paused";

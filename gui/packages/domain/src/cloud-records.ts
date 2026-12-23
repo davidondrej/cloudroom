@@ -1,10 +1,10 @@
-import { LOCAL_BASH_TASK_TYPE, backgroundTaskItemStatus } from "./background-task.js";
+import { LOCAL_BASH_TASK_TYPE, backgroundTaskItemStatus } from "./event-items.js";
 import {
   type ProviderRateLimitState,
   type ProviderRateLimitStatus,
   threadEventSchema,
-} from "./provider-event.js";
-import type { ThreadEventScope } from "./thread-event-scope.js";
+  type ThreadEventScope,
+} from "./events.js";
 
 // Turns Cloud thread records from Core into the chat's thread events. The desktop server and the phone (with the Mac
 // off) both use these, so a record shows the same everywhere. Callers own turns, storage, and validation.

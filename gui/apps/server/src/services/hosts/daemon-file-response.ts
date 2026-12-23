@@ -3,221 +3,187 @@ import type {
   HostDaemonOnlineRpcResultByType,
   HostReadFileIfNoneMatch,
 } from "@cloudroom/host-daemon-contract";
-import { ApiError } from "../../errors.js";
 import { COMMAND_TIMEOUT_MS } from "../../constants.js";
+import { ApiError } from "../../errors.js";
 import type { LoggedWorkSessionDeps } from "../../types.js";
-import { callHostRetryableOnlineRpc } from "./online-rpc.js";
 import {
   tryServeColocatedLocalFile,
   type LocalFileStreamOptions,
 } from "./local-file-stream.js";
+import { callHostRetryableOnlineRpc } from "./online-rpc.js";
 
-const OCTET_STREAM_MIME_TYPE = "application/octet-stream";
-const REVALIDATE_CACHE_CONTROL = "private, no-cache";
-const UNTRUSTED_FILE_CSP = "sandbox allow-scripts";
-
-type HostReadFileResult = HostDaemonOnlineRpcResultByType["host.read_file"];
+type FileReadPayload = HostDaemonOnlineRpcResultByType["host.read_file"];
 export type DaemonFileReadResult =
-  | HostReadFileResult
+  | FileReadPayload
   | HostDaemonOnlineRpcResultByType["host.read_file_relative"];
 
-interface CreateDaemonFileContentResponseOptions {
-  headers?: HeadersInit;
-  ifNoneMatch?: string | undefined;
+const DAEMON_ERR_STATUS_MAP: Readonly<Record<string, 400 | 403 | 404 | 413>> = {
+  ENOENT: 404,
+  file_too_large: 413,
+  invalid_path: 400,
+  permission_denied: 403,
+};
+
+const SHA256_ETAG_PATTERN = /^"([a-f0-9]{64})"$/u;
+
+function normalizeTag(rawTag: string): string {
+  const trimmed = rawTag.trim();
+  return trimmed.startsWith("W/") ? trimmed.slice(2) : trimmed;
+}
+
+function parseIfNoneMatch(headerVal: string): {
+  tags: string[];
+  wildcard: boolean;
+} {
+  const cleaned = headerVal.trim();
+  if (cleaned === "*") {
+    return { tags: [], wildcard: true };
+  }
+  return {
+    tags: cleaned.split(",").map(normalizeTag),
+    wildcard: false,
+  };
+}
+
+function buildDaemonIfNoneMatch(
+  headerVal: string | undefined,
+): HostReadFileIfNoneMatch | undefined {
+  if (headerVal === undefined) {
+    return undefined;
+  }
+  const parsed = parseIfNoneMatch(headerVal);
+  if (parsed.wildcard) {
+    return { kind: "any" };
+  }
+  const digests: string[] = [];
+  for (const tag of parsed.tags) {
+    const match = SHA256_ETAG_PATTERN.exec(tag);
+    if (match?.[1]) {
+      digests.push(match[1]);
+    }
+  }
+  return digests.length > 0 ? { kind: "sha256", values: digests } : undefined;
+}
+
+export function requestMatchesEntityTag(
+  headerVal: string | undefined,
+  etag: string,
+): boolean {
+  if (headerVal === undefined) {
+    return false;
+  }
+  const parsed = parseIfNoneMatch(headerVal);
+  return parsed.wildcard || parsed.tags.includes(normalizeTag(etag));
+}
+
+export function requireDaemonFileContentResult(
+  payload: FileReadPayload,
+): Exclude<FileReadPayload, { notModified: true }> {
+  if ("notModified" in payload) {
+    throw new Error("Unconditional daemon file read returned not modified");
+  }
+  return payload;
+}
+
+// Repo, agent, and attachment files are untrusted: never let them run as the app's origin.
+// PDFs stay unsandboxed so built-in PDF viewers keep working; nosniff stops them posing as HTML.
+export function setUntrustedFileHeaders(hdrs: Headers): Headers {
+  const mediaType = (hdrs.get("content-type") ?? "")
+    .split(";", 1)[0]
+    ?.trim()
+    .toLowerCase();
+  if (mediaType !== "application/pdf" && !hdrs.has("content-security-policy")) {
+    hdrs.set("content-security-policy", "sandbox allow-scripts");
+  }
+  hdrs.set("x-content-type-options", "nosniff");
+  return hdrs;
+}
+
+export function createDaemonFileContentResponse(
+  payload: DaemonFileReadResult,
+  opts: { headers?: HeadersInit; ifNoneMatch?: string | undefined } = {},
+): Response {
+  const tag = `"${payload.sha256}"`;
+  const hdrs = new Headers(opts.headers);
+  if (!hdrs.has("content-type")) {
+    hdrs.set("content-type", payload.mimeType ?? "application/octet-stream");
+  }
+  if (!hdrs.has("cache-control")) {
+    hdrs.set("cache-control", "private, no-cache");
+  }
+  hdrs.set("etag", tag);
+  if (payload.modifiedAtMs !== undefined) {
+    hdrs.set("last-modified", new Date(payload.modifiedAtMs).toUTCString());
+  }
+  setUntrustedFileHeaders(hdrs);
+
+  const unchanged =
+    "notModified" in payload || requestMatchesEntityTag(opts.ifNoneMatch, tag);
+  if (unchanged) {
+    return new Response(null, { headers: hdrs, status: 304 });
+  }
+
+  const encoding = payload.contentEncoding === "utf8" ? "utf8" : "base64";
+  const bodyBytes = Uint8Array.from(Buffer.from(payload.content, encoding));
+  hdrs.set("content-length", String(bodyBytes.byteLength));
+  return new Response(bodyBytes.buffer, { headers: hdrs, status: 200 });
+}
+
+export function remapDaemonFileRouteError(caught: unknown): never {
+  if (
+    caught instanceof ApiError &&
+    Object.hasOwn(DAEMON_ERR_STATUS_MAP, caught.body.code)
+  ) {
+    const httpStatus = DAEMON_ERR_STATUS_MAP[caught.body.code]!;
+    throw new ApiError(
+      httpStatus,
+      caught.body.code,
+      caught.body.message,
+      caught.body.retryable,
+    );
+  }
+  throw caught;
 }
 
 export async function serveDaemonFileContent(
-  deps: LoggedWorkSessionDeps,
-  target: {
+  sessionDeps: LoggedWorkSessionDeps,
+  req: {
     hostId: string;
     ifNoneMatch?: string | undefined;
     path: string;
     rootPath?: string;
   },
-  createResponse: (result: DaemonFileReadResult) => Response,
-  options?: {
-    directLocal?: LocalFileStreamOptions;
-  },
+  toResponse: (payload: DaemonFileReadResult) => Response,
+  opts?: { directLocal?: LocalFileStreamOptions },
 ): Promise<Response> {
-  if (options?.directLocal !== undefined) {
-    const localResponse = await tryServeColocatedLocalFile(
-      deps,
-      target,
-      options.directLocal,
+  if (opts?.directLocal) {
+    const direct = await tryServeColocatedLocalFile(
+      sessionDeps,
+      req,
+      opts.directLocal,
       { requestMatchesEntityTag, setUntrustedFileHeaders },
     );
-    if (localResponse !== null) {
-      return localResponse;
+    if (direct !== null) {
+      return direct;
     }
   }
-  const { hostId, ifNoneMatch, ...file } = target;
-  const daemonIfNoneMatch = parseDaemonIfNoneMatch(ifNoneMatch);
+
+  const ifNoneMatch = buildDaemonIfNoneMatch(req.ifNoneMatch);
+  const rpcCommand = {
+    path: req.path,
+    type: "host.read_file" as const,
+    ...(req.rootPath !== undefined ? { rootPath: req.rootPath } : {}),
+    ...(ifNoneMatch !== undefined ? { ifNoneMatch } : {}),
+  };
+
   try {
-    const result = await callHostRetryableOnlineRpc(deps, {
-      hostId,
+    const result = await callHostRetryableOnlineRpc(sessionDeps, {
+      command: rpcCommand,
+      hostId: req.hostId,
       timeoutMs: COMMAND_TIMEOUT_MS,
-      command: {
-        type: "host.read_file",
-        ...file,
-        ...(daemonIfNoneMatch !== undefined
-          ? { ifNoneMatch: daemonIfNoneMatch }
-          : {}),
-      },
     });
-    return createResponse(result);
-  } catch (error) {
-    return remapDaemonFileRouteError(error);
+    return toResponse(result);
+  } catch (caught) {
+    remapDaemonFileRouteError(caught);
   }
-}
-
-function parseDaemonIfNoneMatch(
-  ifNoneMatch: string | undefined,
-): HostReadFileIfNoneMatch | undefined {
-  if (ifNoneMatch === undefined) {
-    return undefined;
-  }
-  if (ifNoneMatch.trim() === "*") {
-    return { kind: "any" };
-  }
-  const values = ifNoneMatch
-    .split(",")
-    .map((tag) => tag.trim().replace(/^W\//u, ""))
-    .map((tag) => /^"([a-f0-9]{64})"$/u.exec(tag)?.[1])
-    .filter((value): value is string => value !== undefined);
-  return values.length > 0 ? { kind: "sha256", values } : undefined;
-}
-
-function daemonFileEntityTag(result: DaemonFileReadResult): string {
-  return `"${result.sha256}"`;
-}
-
-export function requestMatchesEntityTag(
-  ifNoneMatch: string | undefined,
-  entityTag: string,
-): boolean {
-  if (ifNoneMatch === undefined) {
-    return false;
-  }
-  const trimmed = ifNoneMatch.trim();
-  if (trimmed === "*") {
-    return true;
-  }
-  const opaque = (tag: string): string => tag.trim().replace(/^W\//u, "");
-  return trimmed.split(",").map(opaque).includes(opaque(entityTag));
-}
-
-export function requireDaemonFileContentResult(
-  result: HostReadFileResult,
-): Exclude<HostReadFileResult, { notModified: true }> {
-  if ("notModified" in result) {
-    throw new Error("Unconditional daemon file read returned not modified");
-  }
-  return result;
-}
-
-// Repo, agent, and attachment files are untrusted: never let them run as the app's origin.
-// PDFs stay unsandboxed so built-in PDF viewers keep working; nosniff stops them posing as HTML.
-export function setUntrustedFileHeaders(headers: Headers): Headers {
-  const mimeType = headers
-    .get("content-type")
-    ?.split(";")[0]
-    ?.trim()
-    .toLowerCase();
-  if (
-    !headers.has("content-security-policy") &&
-    mimeType !== "application/pdf"
-  ) {
-    headers.set("content-security-policy", UNTRUSTED_FILE_CSP);
-  }
-  headers.set("x-content-type-options", "nosniff");
-  return headers;
-}
-
-function buildFileContentHeaders(
-  result: DaemonFileReadResult,
-  options: CreateDaemonFileContentResponseOptions,
-): Headers {
-  const headers = new Headers(options.headers);
-  if (!headers.has("content-type")) {
-    headers.set("content-type", result.mimeType ?? OCTET_STREAM_MIME_TYPE);
-  }
-  if (!headers.has("cache-control")) {
-    headers.set("cache-control", REVALIDATE_CACHE_CONTROL);
-  }
-  headers.set("etag", daemonFileEntityTag(result));
-  if (result.modifiedAtMs !== undefined) {
-    headers.set("last-modified", new Date(result.modifiedAtMs).toUTCString());
-  }
-  return setUntrustedFileHeaders(headers);
-}
-
-function decodeDaemonFileContent(result: DaemonFileReadResult): ArrayBuffer {
-  if ("notModified" in result) {
-    throw new Error("Cannot decode a not-modified daemon file result");
-  }
-  const bytes =
-    result.contentEncoding === "utf8"
-      ? Buffer.from(result.content, "utf8")
-      : Buffer.from(result.content, "base64");
-  const view = Uint8Array.from(bytes);
-  return view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength);
-}
-
-export function createDaemonFileContentResponse(
-  result: DaemonFileReadResult,
-  options: CreateDaemonFileContentResponseOptions = {},
-): Response {
-  const headers = buildFileContentHeaders(result, options);
-  if (
-    "notModified" in result ||
-    requestMatchesEntityTag(options.ifNoneMatch, daemonFileEntityTag(result))
-  ) {
-    return new Response(null, { status: 304, headers });
-  }
-  const content = decodeDaemonFileContent(result);
-  headers.set("content-length", String(content.byteLength));
-  return new Response(content, {
-    status: 200,
-    headers,
-  });
-}
-
-export function remapDaemonFileRouteError(error: unknown): never {
-  if (!(error instanceof ApiError)) {
-    throw error;
-  }
-
-  if (error.body.code === "ENOENT") {
-    throw new ApiError(
-      404,
-      error.body.code,
-      error.body.message,
-      error.body.retryable,
-    );
-  }
-  if (error.body.code === "invalid_path") {
-    throw new ApiError(
-      400,
-      error.body.code,
-      error.body.message,
-      error.body.retryable,
-    );
-  }
-  if (error.body.code === "permission_denied") {
-    throw new ApiError(
-      403,
-      error.body.code,
-      error.body.message,
-      error.body.retryable,
-    );
-  }
-  if (error.body.code === "file_too_large") {
-    throw new ApiError(
-      413,
-      error.body.code,
-      error.body.message,
-      error.body.retryable,
-    );
-  }
-  throw error;
 }

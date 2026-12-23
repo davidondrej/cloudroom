@@ -45,6 +45,7 @@ const rpcMethods = [
   "account_plan",
   "paused_loops",
   "wake_events",
+  "running_in_thread",
   "scans_agent_sessions",
   "scans_card",
   "plan_loops",

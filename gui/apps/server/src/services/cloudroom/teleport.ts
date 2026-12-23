@@ -41,7 +41,7 @@ import { runLiveHostCommand } from "../hosts/live-command.js";
 import { workspaceContextFromPath } from "../environments/workspace-command-target.js";
 import {
   restoreParkedWorktree,
-  shortenWorktreeRetirement,
+  startTeleportedWorktreeWait,
 } from "../environments/environment-engine.js";
 import {
   getLastExecutionOptions,
@@ -390,6 +390,8 @@ class Teleport {
     const environment = thread?.environmentId
       ? getEnvironment(this.deps.db, thread.environmentId)
       : null;
+    if (thread?.executionTarget === "cloud" && !thread.archivedAt && !thread.deletedAt)
+      throw new ApiError(409, "teleport_unavailable", "This thread is already in Cloud.");
     if (
       !thread ||
       thread.executionTarget === "cloud" ||
@@ -1518,7 +1520,7 @@ class Teleport {
       if (!wasComplete) this.report(state.threadId, "ok", { id });
       // A project copy an app restart cut off waited for the move to finish (#1970).
       cloudroom(this.deps).resumeCopy(state.threadId, client);
-      shortenWorktreeRetirement(this.deps, state.environmentId);
+      startTeleportedWorktreeWait(this.deps, state.environmentId);
       for (const source of state.sessions.slice(1))
         saveTeleportProgress(this.deps.db, source.threadId, {
           id,
@@ -1566,6 +1568,8 @@ class Teleport {
         })
         .where(eq(threads.id, state.threadId))
         .run();
+      // Cleanup can't take the worktree while files still upload, or as soon as the thread is stopped (#4923).
+      startTeleportedWorktreeWait({ db: tx, hub }, state.environmentId);
       for (const [index, queued] of state.queued.entries()) {
         const input = typeof queued === "string" ? { text: queued } : queued;
         tx.insert(cloudroomCommands)

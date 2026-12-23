@@ -259,7 +259,6 @@ export function usePlanLimitAgents(
           selectedModel,
           preferredReasoningLevel: currentReasoning,
           provider,
-          catalogIsVerified: true,
           formatModelLabel: (name) => name,
         });
         if (!pick.selectedModel) return null;

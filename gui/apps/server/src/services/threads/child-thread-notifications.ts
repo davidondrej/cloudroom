@@ -65,6 +65,7 @@ import { defuseInstructions } from "./custom-instructions.js";
 import { getLastThreadOutput, getTurnErrorText } from "./thread-data.js";
 import {
   releaseMovedOnChildNotices,
+  requestQueuedMessageDispatch,
   waitForHeldMessageDrain,
 } from "./queued-message-dispatch.js";
 import { waitForHeldTurnFailures } from "../plugins/plugin-thread-events.js";
@@ -207,6 +208,39 @@ const toldChildThreadFailures = new Map<string, number>();
 const TOLD_CHILD_THREAD_FAILURES_LIMIT = 1_000;
 /** Queued child reports being delivered, as "child:sequence" (#2255). */
 const deliveringChildReports = new Set<string>();
+/** In-flight child report flushes and deliveries per parent thread, so Hard Queue waits until they land. */
+const deliveringChildReportsByParent = new Map<string, number>();
+
+function trackParentChildReportDelivery(parentThreadId: string): () => void {
+  deliveringChildReportsByParent.set(
+    parentThreadId,
+    (deliveringChildReportsByParent.get(parentThreadId) ?? 0) + 1,
+  );
+  return () => {
+    const next = (deliveringChildReportsByParent.get(parentThreadId) ?? 1) - 1;
+    if (next <= 0) {
+      deliveringChildReportsByParent.delete(parentThreadId);
+    } else {
+      deliveringChildReportsByParent.set(parentThreadId, next);
+    }
+  };
+}
+
+/** Reports in the batch window or already being delivered. */
+export function hasPendingChildThreadNotifications(
+  parentThreadId: string,
+): boolean {
+  return (
+    childThreadTurnNotificationBatches.has(parentThreadId) ||
+    deliveringChildReportsByParent.has(parentThreadId)
+  );
+}
+
+/** Only a live child still assigned to this parent can hold its queue. */
+export function hasHeldChildThreadReport(childId: string, parentId: string): boolean {
+  return heldChildThreadTurnItems.get(childId)?.parentThreadId === parentId;
+}
+
 /** Follows the child's subject: "It" or its ID (#2255). */
 const formatChildThreadContinued = (failure: "this" | "its") =>
   `has since continued on another account, so ${failure} failure is not final. Don't start a replacement; it will report again when it finishes.`;
@@ -618,8 +652,10 @@ async function flushChildThreadTurnNotificationBatch(
   if (!batch) {
     return;
   }
+  const finishDelivery = trackParentChildReportDelivery(parentThreadId);
   childThreadTurnNotificationBatches.delete(parentThreadId);
   let retained = false;
+  let deliveredAny = false;
   try {
     // Progress messages a settled interaction just released go first (#851).
     await waitForHeldMessageDrain(parentThreadId);
@@ -760,6 +796,7 @@ async function flushChildThreadTurnNotificationBatch(
     for (const item of sent) {
       rememberChildReport(deps.db, childTurnReport(parentThreadId, item));
     }
+    deliveredAny = sent.length > 0;
   } catch (error) {
     // A full disk rolled the send and its queue fallback back, and a retried
     // notice is never written stale or queued, so nothing reached the parent:
@@ -785,10 +822,21 @@ async function flushChildThreadTurnNotificationBatch(
         "Failed to queue batched parent turn notifications",
       );
   } finally {
+    finishDelivery();
     for (const item of retained ? [] : batch.items) {
       if (latestChildThreadTurnItems.get(item.childThread.id) === item) {
         latestChildThreadTurnItems.delete(item.childThread.id);
       }
+    }
+    if (
+      !retained &&
+      !deliveredAny &&
+      !hasPendingChildThreadNotifications(parentThreadId)
+    ) {
+      requestQueuedMessageDispatch(deps, {
+        kind: "thread-ready",
+        threadId: parentThreadId,
+      });
     }
   }
 }
@@ -1558,24 +1606,26 @@ export function releaseHeldChildThreadReport(
   clearTimeout(held.timer);
   held.timer = setTimeout(() => {
     try {
+      if (heldChildThreadTurnItems.get(childThreadId) !== held) return;
       const child = getThread(deps.db, childThreadId);
       if (
-        heldChildThreadTurnItems.get(childThreadId) !== held ||
-        child?.status !== "idle"
-      )
+        !child ||
+        child.archivedAt !== null ||
+        child.deletedAt !== null ||
+        child.parentThreadId !== held.parentThreadId ||
+        !isParentNotifiableChildThread(child)
+      ) {
+        discardHeldChildThreadReport(deps, childThreadId);
         return;
+      }
+      if (child.status !== "idle") return;
       const counts = getChildThreadRunningTaskCounts(deps, held.item);
       if (counts.activeWorkflowCount + counts.activeBackgroundCommandCount > 0)
         return;
       heldChildThreadTurnItems.delete(childThreadId);
       const { parentThreadId } = held;
       const item = { ...held.item, ...counts };
-      // Archived, removed, moved, or hidden since, or now a repeat: not news.
       if (
-        child.archivedAt !== null ||
-        child.deletedAt !== null ||
-        child.parentThreadId !== parentThreadId ||
-        !isParentNotifiableChildThread(child) ||
         isQuietChildThread(deps, { ...item, parentThreadId }) ||
         isRepeatedChildReport(deps.db, childTurnReport(parentThreadId, item))
       )
@@ -1588,6 +1638,19 @@ export function releaseHeldChildThreadReport(
       );
     }
   }, HELD_CHILD_THREAD_REPORT_RELEASE_MS).unref();
+}
+
+export function discardHeldChildThreadReport(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  childThreadId: string,
+): void {
+  const held = heldChildThreadTurnItems.get(childThreadId);
+  if (!held) return;
+  dropHeldChildThreadReport(childThreadId);
+  requestQueuedMessageDispatch(deps, {
+    kind: "thread-ready",
+    threadId: held.parentThreadId,
+  });
 }
 
 function dropHeldChildThreadReport(childThreadId: string): void {
@@ -1820,6 +1883,7 @@ export async function deliverQueuedParentNotice(
     ([id, sequence]) => `${id}:${sequence}`,
   );
   keys.forEach((key) => deliveringChildReports.add(key));
+  const finishDelivery = trackParentChildReportDelivery(args.parentThread.id);
   try {
     let advise = true;
     let { parentThread } = args;
@@ -1869,6 +1933,7 @@ export async function deliverQueuedParentNotice(
       }
     }
   } finally {
+    finishDelivery();
     keys.forEach((key) => deliveringChildReports.delete(key));
   }
 }

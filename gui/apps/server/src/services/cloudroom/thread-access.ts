@@ -189,14 +189,17 @@ export async function handleThreadQueueRequest(
       return { id: target.id, deleted: request.messageId };
     }
     const deleted: string[] = [];
-    for (const row of cloudQueue.queue(target.id)) {
+    const rows = cloudQueue.queue(target.id);
+    if (rows.some(row => !row.id?.trim())) throw new ApiError(400, "invalid_request", "A queued message is missing its ID. Refresh the queue and try again.");
+    // Cancelling a held Hard Queue head can immediately start its successor.
+    for (const row of [...rows].reverse()) {
       try { await cloudQueue.cancelQueued(target, row.id); deleted.push(row.id); }
       catch (error) {
         if (error instanceof ApiError && (error.status === 404 || error.body.code === "queued_message_started")) continue;
         throw error;
       }
     }
-    return { id: target.id, deleted, count: deleted.length };
+    return { id: target.id, deleted: deleted.reverse(), count: deleted.length };
   }
   if (request.action === "queue_delete") {
     host.deleteQueuedLocal(target.id, request.messageId);

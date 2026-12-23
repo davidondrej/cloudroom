@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  experimental_createPiLocalModelChecker as createPiLocalModelChecker,
   experimental_isLocalProviderId as isLocalProviderId,
   type AvailableModel,
 } from "@cloudroom/plugin-sdk/provider-bridge";
@@ -38,6 +39,7 @@ export interface PiRpcModel {
   id: string;
   name?: string;
   provider: string;
+  baseUrl?: string;
   input?: unknown;
   reasoning?: boolean;
   contextWindow?: number;
@@ -271,6 +273,7 @@ export function formatCatalogSnapshot(
   scope: CatalogScope | undefined,
 ): PiCatalogSnapshot {
   const meta = loadSidecarModelMeta(modelsPath);
+  const isLocalModel = createPiLocalModelChecker(modelsPath);
   const catalogModels: PiCatalogModel[] = [];
 
   for (const model of raw) {
@@ -287,6 +290,7 @@ export function formatCatalogSnapshot(
     }
     const parameterCount = meta?.parameterCounts?.[model.id];
     const modelInfo = meta?.modelInfo?.[model.id];
+    const localOnly = isLocalModel(model.provider, model.id, model.baseUrl);
     catalogModels.push({
       id: model.id,
       name: typeof model.name === "string" ? model.name : model.id,
@@ -296,6 +300,7 @@ export function formatCatalogSnapshot(
         : [],
       reasoning: model.reasoning === true,
       supportedThinkingLevels: getSupportedThinkingLevels(model),
+      ...(localOnly ? { localOnly: true } : {}),
       ...(parameterCount ? { parameterCount } : {}),
       ...(modelInfo ? { modelInfo } : {}),
     });

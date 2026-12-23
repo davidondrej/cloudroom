@@ -24,7 +24,7 @@ import { z } from "zod";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { AutomationService } from "./service.js";
-import { listWaitingWakes, type Db } from "./data.js";
+import { listRunningAutomationRunsByThread, listWaitingWakes, type Db } from "./data.js";
 import type { TrackScan } from "./rpc-types.js";
 import { cloudLoopUsage, localLoopUsage, templateUsage } from "./usage.js";
 import { enablePlanLoops, planLoops, planLoopsEnableInputSchema, planLoopsEnableOutputSchema, planLoopsEventInputSchema, planLoopsEvent, planLoopsInputSchema, planLoopsSchema, type PlanLoopsDeps } from "./plan-loops.js";
@@ -140,6 +140,7 @@ const scanStartInputSchema = z.object({ kind: scanKindSchema, source: scanSource
 const scanStateSchema = z.object({ thread: z.string().nullable(), running: z.boolean(), used: z.boolean() }).strict();
 
 export const automationRpcContract = defineRpcContract({
+  running_in_thread: { input: z.object({ threadId: z.string() }), output: z.boolean() },
   automations_overview: {
     input: z.null(),
     output: automationsOverviewResponseSchema,
@@ -412,6 +413,9 @@ export function createRpcHandlers(
   catalog: TemplatesCatalogReader = bundledTemplatesCatalog,
 ) {
   return {
+    async running_in_thread({ threadId }: { threadId: string }) {
+      return !!db && listRunningAutomationRunsByThread(db, threadId).length > 0;
+    },
     async plan_loops(input: z.output<typeof planLoopsInputSchema>) {
       return plan ? planLoops(plan, input) : null;
     },

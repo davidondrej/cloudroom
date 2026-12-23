@@ -70,7 +70,7 @@ const MODEL_UNAVAILABLE_CODES = new Set([
   "model_rejected",
 ]);
 const MODEL_UNAVAILABLE_TEXT =
-  /issue with the selected model|no longer offers the selected model|doesn't know the selected model|refused model |\b(?:model_not_found|modelNotFound|invalid_model|model_rejected)\b|\bthe model ["'`]?[\w./:@-]+["'`]? (?:does not exist|is not (?:available|offered))|\bmodel ["'`][\w./:@-]+["'`] (?:does not exist|(?:was )?not found|is not (?:available|offered))|\bmodels\/[\w./:@-]+ (?:is )?not found/i;
+  /issue with the selected model|no longer offers the selected model|doesn't know the selected model|refused model |model is not supported when using Codex with a ChatGPT account|login can't use this model|\b(?:model_not_found|modelNotFound|invalid_model|model_rejected)\b|\bthe model ["'`]?[\w./:@-]+["'`]? (?:does not exist|is not (?:available|offered))|\bmodel ["'`][\w./:@-]+["'`] (?:does not exist|(?:was )?not found|is not (?:available|offered))|\bmodels\/[\w./:@-]+ (?:is )?not found/i;
 
 /** True when a provider or host rejected the selected model as retired, unknown, or inaccessible. */
 export function isModelUnavailableError(

@@ -2028,6 +2028,7 @@ describe("host-daemon command schemas", () => {
       bridgeLaunch: ACP_BRIDGE_LAUNCH,
       providerId: "acp-local",
       cwd: "/tmp/workspace",
+      env: {},
     };
     const providerListModelsRoundTrip = JSON.parse(
       JSON.stringify(providerListModelsCommand),
@@ -2155,6 +2156,7 @@ describe("host-daemon command schemas", () => {
       providerId: "echo-agent",
       bridgeLaunch,
       cwd: "/tmp/workspace",
+      env: {},
     };
     expect(
       hostDaemonOnlineRpcCommandSchema.parse(
@@ -3529,6 +3531,7 @@ describe("host-daemon session schemas", () => {
         type: "provider.list_models",
         providerId: "codex",
         bridgeLaunch: BRIDGE_LAUNCH,
+        env: {},
       },
     });
 

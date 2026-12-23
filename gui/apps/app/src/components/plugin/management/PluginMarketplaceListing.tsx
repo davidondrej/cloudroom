@@ -136,7 +136,7 @@ function buildDetailFacts(
 ): { label: string; content: ReactNode }[] {
   const facts: { label: string; content: ReactNode }[] = [];
 
-  if (entry.publishedAt !== undefined) {
+  if (entry.publishedAt && !Number.isNaN(Date.parse(entry.publishedAt))) {
     facts.push({
       content: (
         <time dateTime={entry.publishedAt}>

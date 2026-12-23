@@ -80,7 +80,6 @@ interface EffectiveCreateExecutionValues {
 
 interface BuildExecutionInputSourcesArgs {
   effectiveValues: EffectiveCreateExecutionValues;
-  forceExplicitModel?: boolean;
   initialProviderSource?: ExecutionInputFieldSource;
   scope: ThreadCreationOptionsScope;
   storedValues: StoredCreateExecutionValues;
@@ -221,7 +220,6 @@ export function updateThreadPromptSelections({
 
 export function buildExecutionInputSources({
   effectiveValues,
-  forceExplicitModel = false,
   initialProviderSource,
   scope,
   storedValues,
@@ -256,10 +254,7 @@ export function buildExecutionInputSources({
       hasValue(storedValues.selectedModel) &&
       storedValues.selectedModel === effectiveValues.selectedModel,
     hasValue: hasValue(effectiveValues.selectedModel),
-    touched:
-      forceExplicitModel ||
-      forcesExplicitExecutionFields ||
-      touchedFields.has("selectedModel"),
+    touched: touchedFields.has("selectedModel"),
   });
   const serviceTierSource = resolveCreateExecutionInputSource({
     hasStoredValue:

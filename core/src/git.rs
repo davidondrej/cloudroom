@@ -3,15 +3,17 @@
 //! the app's own shapes (`WorkspaceStatus` and the diff types in `@cloudroom/domain`).
 //!
 //! Reads never change the repository: no hooks (Git 2.54+ config hooks off by name), no textconv or external diff, no
-//! optional locks, and no lazy fetches in partial clones, so only objects already here are read. Untracked files are
-//! diffed through a throwaway copy of the index, marked intent-to-add, with its own object folder. Untracked files over
-//! 1 MiB, or past 8 MiB in all, are listed but never read. Only `commit` writes, with the user's own Git settings and
-//! hooks.
+//! optional locks, and no lazy fetches in partial clones, so only objects already here are read. They run no program
+//! the checkout's own config names (filters, GPG and the rest: `Repo::guarded`), as the app's other automatic Git calls
+//! (#3721). Untracked files are diffed through a throwaway copy of the index, marked intent-to-add, with its own object
+//! folder. Untracked files over 1 MiB, or past 8 MiB in all, are listed but never read. Only `commit` writes, with the
+//! user's own Git settings and hooks.
 //!
 //! Plain `std` and `serde_json`, so it also builds for Windows.
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    ffi::OsString,
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -63,17 +65,21 @@ const COMMITS: &str = "500";
 /// Base-branch commits searched for a squash merge of this branch.
 const SQUASH_SCAN: &str = "1000";
 
-/// Read-only settings for every read, whatever the repository or user configures.
+/// Read-only settings for every read, whatever the repository or user configures. `log.showSignature` would run
+/// `gpg.program` on each signed commit a `git log` lists; `diff.submodule=diff` and `status.submoduleSummary` would
+/// spawn a child Git inside a submodule whose own config `Repo::guarded` doesn't read. Git for Windows drops the
+/// variables `core.unsetEnvVars` names, and these settings with them, before it starts another Git.
 const READ_ONLY: &str = "-c hook.post-index-change.enabled=false -c color.ui=never \
-    -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.relative=false -c core.splitIndex=false \
-    -c core.untrackedCache=false -c core.fsmonitor=false -c diff.autoRefreshIndex=false";
+    -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.relative=false -c diff.submodule=short \
+    -c status.submoduleSummary=false -c core.splitIndex=false -c core.untrackedCache=false -c core.fsmonitor=false \
+    -c diff.autoRefreshIndex=false -c log.showSignature=false -c core.unsetEnvVars=PERL5LIB";
 /// No hooks. Git LFS on Windows reads `/dev/null` as a folder in the checkout and writes its hooks there (#4283).
 const NO_HOOKS: &str = if cfg!(windows) {
     "core.hooksPath=NUL"
 } else {
     "core.hooksPath=/dev/null"
 };
-pub(crate) const READ_ENV: &[(&str, &str)] = &[
+const READ_ENV: &[(&str, &str)] = &[
     ("GIT_OPTIONAL_LOCKS", "0"),
     ("GIT_LITERAL_PATHSPECS", "1"),
     ("GIT_TERMINAL_PROMPT", "0"),
@@ -148,11 +154,11 @@ fn run(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let repo = Repo::open()?;
-    // The Commit button runs the user's own hooks, as their own `git commit` would.
+    // The Commit button runs the user's own hooks and the checkout's programs, as their own `git commit` would.
     let repo = if command == "commit" {
         repo
     } else {
-        repo.without_config_hooks()?
+        repo.guarded()?
     };
     let output = match command {
         "status" => status(
@@ -314,7 +320,12 @@ struct Range {
 
 impl Range {
     fn diff<'a>(&'a self, options: &[&'a str]) -> Vec<&'a str> {
-        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
+        let mut args = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=dirty",
+        ];
         args.extend(options);
         args.push(&self.old);
         args.extend(self.new.as_deref());
@@ -347,8 +358,11 @@ impl Drop for Scratch {
 struct Repo {
     top: PathBuf,
     scratch: Option<Arc<Scratch>>,
-    /// Settings that keep each config hook (Git 2.54+) off by name, which `NO_HOOKS` doesn't reach.
-    hooks_off: Arc<Vec<String>>,
+    /// `GIT_CONFIG_PARAMETERS` with settings that turn off what config names and `READ_ONLY` can't: each config hook
+    /// (Git 2.54+) by name, and each program the checkout's own config sets (`guarded`). Off the command line, which
+    /// other accounts on this computer can see: they hold the user's own values, and a credential helper can hold a
+    /// token.
+    guard: Option<Arc<OsString>>,
 }
 
 pub(crate) fn git_command() -> Command {
@@ -358,6 +372,117 @@ pub(crate) fn git_command() -> Command {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
     command
+}
+
+/// Git in `dir` with the read-only settings: no hook (but config hooks with other names), file watcher, signature
+/// check, optional lock, transport or prompt. It still runs the filters and other programs a checkout's own config
+/// names, so a command that can run those needs `Repo::guarded`'s settings too.
+pub(crate) fn read_only_git(dir: &Path) -> Command {
+    let mut command = git_command();
+    command
+        .args(["-c", NO_HOOKS])
+        .args(READ_ONLY.split_whitespace())
+        .envs(READ_ENV.iter().copied())
+        .current_dir(dir);
+    command
+}
+
+/// Keys whose value Git or Git LFS runs as a program. The same keys as `PROGRAM_KEY` in
+/// gui/packages/environment-provider-host/src/git.ts (#3721): keep both alike. A subsection may be empty.
+fn program_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    let Some((section, rest)) = key.split_once('.') else {
+        return false;
+    };
+    let (subsection, variable) = match rest.rsplit_once('.') {
+        Some((subsection, variable)) => (Some(subsection), variable),
+        None => (None, rest),
+    };
+    match (section, subsection, variable) {
+        ("alias", ..) => !rest.is_empty(),
+        ("filter", Some(_), "clean" | "smudge" | "process")
+        | ("diff", None, "external")
+        | ("diff", Some(_), "textconv" | "command")
+        | ("merge", Some(_), "driver")
+        | ("remote", Some(_), "uploadpack" | "receivepack" | "vcs")
+        | ("credential", _, "helper")
+        | (
+            "core",
+            None,
+            "sshcommand"
+            | "askpass"
+            | "editor"
+            | "alternaterefscommand"
+            | "gitproxy"
+            | "unsetenvvars",
+        )
+        | ("sequence", None, "editor")
+        | ("gpg", _, "program")
+        | ("gpg", Some("ssh"), "defaultkeycommand")
+        | ("gc", None, "recentobjectshook") => true,
+        ("lfs", Some(subsection), "clean" | "smudge") => subsection.starts_with("extension."),
+        ("lfs", Some(subsection), "path") => subsection.starts_with("customtransfer."),
+        _ => false,
+    }
+}
+
+/// What Git runs for a turned-off key when it is unset; an empty value would run nothing and fail.
+fn unset_program(key: &str) -> &'static str {
+    match key {
+        "core.sshcommand" => "ssh",
+        "gpg.program" | "gpg.openpgp.program" => "gpg",
+        "gpg.x509.program" => "gpgsm",
+        "gpg.ssh.program" => "ssh-keygen",
+        // Git for Windows' default.
+        "core.unsetenvvars" => "PERL5LIB",
+        _ => "",
+    }
+}
+
+/// What `git lfs install --local` writes: it runs only the Git LFS the user installed.
+fn installed_lfs(key: &str, value: &[u8]) -> bool {
+    key.starts_with("filter.lfs.")
+        && [
+            "git-lfs clean -- %f",
+            "git-lfs smudge -- %f",
+            "git-lfs smudge --skip -- %f",
+            "git-lfs filter-process",
+            "git-lfs filter-process --skip",
+        ]
+        .iter()
+        .any(|command| command.as_bytes() == value)
+}
+
+/// A program key that a tool reading `git config --list` line by line, each line up to its first "=", finds in this
+/// entry and Git doesn't: before an "=" in the key, or on a later line of the value. Git LFS reads its config so.
+fn hidden_program(key: &str, value: &[u8]) -> Option<String> {
+    let value = String::from_utf8_lossy(value);
+    let lines = value.split(['\n', '\r']).skip(1);
+    key.split_once('=')
+        .map(|(key, _)| key)
+        .into_iter()
+        .chain(lines.filter_map(|line| Some(line.split_once('=')?.0)))
+        .map(str::trim)
+        .find(|key| program_key(key))
+        .map(str::to_owned)
+}
+
+/// Git uses the first value of these keys (or runs them all), so no later value overrides the checkout's: settings
+/// that turn off what would run them. Reads start no transport anyway (`GIT_ALLOW_PROTOCOL`).
+fn first_wins(key: &str) -> Option<&'static [&'static str]> {
+    let key = key.to_ascii_lowercase();
+    if key == "gc.recentobjectshook" {
+        Some(&["gc.auto=0", "maintenance.auto=false"])
+    } else if key == "core.gitproxy" {
+        Some(&["protocol.git.allow=never"])
+    } else if key.starts_with("remote.")
+        && (key.ends_with(".uploadpack") || key.ends_with(".receivepack"))
+    {
+        // An upload or receive pack runs on this computer only for a remote that is a local path.
+        Some(&["protocol.file.allow=never"])
+    } else {
+        None
+    }
 }
 
 impl Repo {
@@ -379,21 +504,23 @@ impl Repo {
         Ok(Self {
             top: PathBuf::from(top),
             scratch: None,
-            hooks_off: Arc::default(),
+            guard: None,
         })
     }
 
-    /// Every config hook off by name, whoever set it. `hook.<event>.enabled=false` (`READ_ONLY`) misses a hook with
-    /// another name on Git 2.54, and from Git 2.55 a hook named after the event makes it turn off only that one.
-    fn without_config_hooks(mut self) -> Result<Self> {
+    /// The rules of `repoConfigSafety()` in gui/packages/environment-provider-host/src/git.ts (#3721). Only the user's
+    /// global and system config, and Cloudroom's own environment, may choose a program: the checkout's own config (its
+    /// `.git/config`, worktree config and what they include) is untrusted, as an agent or a downloaded folder can write
+    /// it. So each program key the checkout sets is off (or back to what Git runs when it is unset), then gets the
+    /// user's own values again; a turned-off filter isn't required. No setting can unset a key, and Git skips a filter's
+    /// `clean` and `smudge` once it has a `process`: so the checkout's `process` for a filter the user's own config
+    /// gives only those turns the user's filter off too. The checkout can't hide a program key where Git LFS, which the
+    /// user's own filter can run, finds one (`hidden_program`). Every config hook is off by name, whoever set it:
+    /// `hook.<event>.enabled=false` (`READ_ONLY`) misses a hook with another name on Git 2.54, and from Git 2.55 a hook
+    /// named after the event makes it turn off only that one. `git config` runs nothing.
+    fn guarded(mut self) -> Result<Self> {
         let output = git_command()
-            .args([
-                "config",
-                "--null",
-                "--name-only",
-                "--get-regexp",
-                r"^(hook\.|core\.unsetenvvars$)",
-            ])
+            .args(["config", "--list", "--show-scope", "--includes", "--null"])
             .envs(READ_ENV.iter().copied())
             // `git config` alone reads GIT_CONFIG's file in place of the repository's.
             .env_remove("GIT_CONFIG")
@@ -401,61 +528,124 @@ impl Repo {
             .stdin(Stdio::null())
             .output()
             .map_err(|error| not_started(error, &self.top))?;
-        // 1: no hook is set.
-        if output.status.code() == Some(1) {
-            return Ok(self);
-        }
         if !output.status.success() {
-            return fail(FAILED, text(&output.stderr));
+            return fail(
+                FAILED,
+                // Git before 2.26 can't tell the checkout's config from the user's.
+                if output.status.code() == Some(129) {
+                    "Cloudroom's Git panel needs Git 2.26 or later. Update Git, then try again."
+                        .to_owned()
+                } else {
+                    text(&output.stderr)
+                },
+            );
         }
-        let mut settings = Vec::new();
-        for key in output.stdout.split(|byte| *byte == 0) {
-            // Git for Windows drops the variables it names, and these settings with them, before it starts another Git.
-            if key == b"core.unsetenvvars" {
-                settings.push("core.unsetEnvVars=PERL5LIB".to_owned());
-                continue;
+        // Each program key set anywhere: whether the checkout's value turns it off, and the values to set again.
+        let mut programs: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
+        let mut singles = Vec::new();
+        let mut fields = output.stdout.split(|byte| *byte == 0);
+        while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+            let (key, value) = entry
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or((entry, &[][..]), |end| (&entry[..end], &entry[end + 1..]));
+            let name = lossy(key);
+            // A setting names a key up to its first "=", and only as text.
+            let nameable = !name.contains('=') && std::str::from_utf8(key).is_ok();
+            let trusted = matches!(scope, b"system" | b"global" | b"command");
+            if !trusted && let Some(hidden) = hidden_program(&name, value) {
+                return fail(
+                    FAILED,
+                    format!(
+                        "This repository's Git config sets {name}, which Git LFS reads as {hidden}, a program \
+                         Cloudroom can't turn off, so Cloudroom reads nothing here. Remove it from the repository's \
+                         config."
+                    ),
+                );
             }
-            // `hook.jobs` has no name. `-c` names a key up to its first "=", and only as text.
-            let name = std::str::from_utf8(key).map(|key| {
-                key.strip_prefix("hook.")
-                    .and_then(|rest| rest.rsplit_once('.'))
-                    .map(|(name, _)| name)
-            });
-            match name {
-                Ok(None) => {}
-                Ok(Some(name)) if !name.contains('=') => {
-                    settings.push(format!("hook.{name}.enabled=false"));
-                }
-                _ => {
+            if let Some(rest) = name.strip_prefix("hook.") {
+                // `hook.jobs` has no name.
+                let Some((hook, _)) = rest.rsplit_once('.') else {
+                    continue;
+                };
+                if !nameable {
                     return fail(
                         FAILED,
                         format!(
-                            "Git config sets {}, a hook Cloudroom can't turn off, so Cloudroom reads nothing here. \
-                             Rename the hook or remove it.",
-                            lossy(key)
+                            "Git config sets {name}, a hook Cloudroom can't turn off, so Cloudroom reads nothing \
+                             here. Rename the hook or remove it."
                         ),
                     );
                 }
+                singles.push(format!("hook.{hook}.enabled=false"));
+                continue;
+            }
+            if !program_key(&name) {
+                continue;
+            }
+            // Every credential helper key feeds one list, and an empty one empties it.
+            let group = if name.starts_with("credential.") {
+                "credential.helper"
+            } else {
+                &name
+            };
+            let (off, again) = programs.entry(group.to_owned()).or_default();
+            if trusted || installed_lfs(&name, value) {
+                // Set again only as it was: a key no setting can name would set another key.
+                if let (true, Ok(value)) = (nameable, std::str::from_utf8(value)) {
+                    again.push(format!("{name}={value}"));
+                }
+            } else if let Some(settings) = first_wins(&name) {
+                singles.extend(settings.iter().map(|setting| setting.to_string()));
+            } else if nameable {
+                *off = true;
+            } else {
+                return fail(
+                    FAILED,
+                    format!(
+                        "This repository's Git config sets {name}, a program Cloudroom can't turn off, so Cloudroom \
+                         reads nothing here. Remove it from the repository's config."
+                    ),
+                );
             }
         }
-        settings.sort();
-        settings.dedup();
-        self.hooks_off = Arc::new(settings);
+        let mut settings = Vec::new();
+        for (key, (off, again)) in programs {
+            if !off {
+                continue;
+            }
+            // A required filter that runs nothing fails every read.
+            if let Some((filter, _)) = key
+                .strip_prefix("filter.")
+                .and_then(|rest| rest.rsplit_once('.'))
+            {
+                singles.push(format!("filter.{filter}.required=false"));
+            }
+            settings.push(format!("{key}={}", unset_program(&key)));
+            settings.extend(again);
+        }
+        singles.sort();
+        singles.dedup();
+        settings.extend(singles);
+        if !settings.is_empty() {
+            // After the caller's own, quoted as Git reads them.
+            let mut parameters = std::env::var_os("GIT_CONFIG_PARAMETERS").unwrap_or_default();
+            for setting in settings {
+                if !parameters.is_empty() {
+                    parameters.push(" ");
+                }
+                parameters.push(format!("'{}'", setting.replace('\'', r"'\''")));
+            }
+            self.guard = Some(Arc::new(parameters));
+        }
         Ok(self)
     }
 
     fn git(&self) -> Command {
-        let mut command = git_command();
-        command
-            .args(["-c", NO_HOOKS])
-            .args(READ_ONLY.split_whitespace())
-            .args(
-                self.hooks_off
-                    .iter()
-                    .flat_map(|setting| ["-c", setting.as_str()]),
-            )
-            .envs(READ_ENV.iter().copied())
-            .current_dir(&self.top);
+        let mut command = read_only_git(&self.top);
+        if let Some(parameters) = &self.guard {
+            command.env("GIT_CONFIG_PARAMETERS", parameters.as_os_str());
+        }
         if let Some(scratch) = &self.scratch {
             command
                 .env("GIT_INDEX_FILE", scratch.dir.join("index"))
@@ -982,14 +1172,16 @@ fn working_tree(
     max_bytes: u64,
 ) -> Result<(Vec<Entry>, Vec<Counts>, bool)> {
     // Pairing renames reads the old file, which a blobless clone may lack: then list the files without renames.
+    // `--ignore-submodules=dirty` keeps Git from spawning a child Git inside a submodule whose own config isn't guarded.
     let list = [
         "status",
         "--porcelain=v1",
         "-z",
         "--untracked-files=all",
+        "--ignore-submodules=dirty",
         "--no-renames",
     ];
-    let entries = porcelain(&repo.out(&list[..4]).or_else(|_| repo.out(&list))?);
+    let entries = porcelain(&repo.out(&list[..5]).or_else(|_| repo.out(&list))?);
     let mut budget = max_bytes;
     let mut counted = Vec::new();
     for entry in entries.iter().filter(|entry| entry.code == "??") {
@@ -1015,6 +1207,7 @@ fn working_tree(
             "diff",
             "--no-ext-diff",
             "--no-textconv",
+            "--ignore-submodules=dirty",
             renames,
             "--numstat",
             "-z",
@@ -1151,6 +1344,7 @@ fn merge_base_status(repo: &Repo, branch: &str, head: Option<&str>) -> Result<Va
             "diff",
             "--no-ext-diff",
             "--no-textconv",
+            "--ignore-submodules=dirty",
             renames,
             output,
             "-z",
@@ -1205,9 +1399,14 @@ fn merge_base_status(repo: &Repo, branch: &str, head: Option<&str>) -> Result<Va
 
 /// Whether the base branch already holds this branch's whole change as one commit: a squash merge.
 fn squashed(repo: &Repo, merge_base: &str, base: &str) -> bool {
-    let Some(ours) =
-        repo.patch_ids(&["diff", "--no-ext-diff", "--no-textconv", merge_base, "HEAD"])
-    else {
+    let Some(ours) = repo.patch_ids(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=dirty",
+        merge_base,
+        "HEAD",
+    ]) else {
         return false;
     };
     let Some(ours) = ours.first() else {
@@ -1219,6 +1418,7 @@ fn squashed(repo: &Repo, merge_base: &str, base: &str) -> bool {
         "-p",
         "--no-ext-diff",
         "--no-textconv",
+        "--ignore-submodules=dirty",
         "-n",
         SQUASH_SCAN,
         "--format=commit %H",
@@ -1671,4 +1871,61 @@ fn in_parallel<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync) -> V
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    /// Keys `PROGRAM_KEY` in gui/packages/environment-provider-host/src/git.ts matches, and some it doesn't.
+    #[test]
+    fn program_keys_match_the_app() {
+        for key in [
+            "alias.st",
+            "filter.lfs.process",
+            "filter..clean",
+            "filter.a.b.smudge",
+            "diff.external",
+            "diff.x.textconv",
+            "diff..command",
+            "merge.x.driver",
+            "remote.origin.uploadpack",
+            "remote.origin.receivepack",
+            "remote.origin.vcs",
+            "credential.helper",
+            "credential.https://example.com.helper",
+            "core.sshCommand",
+            "core.askPass",
+            "core.editor",
+            "core.alternateRefsCommand",
+            "core.gitProxy",
+            "core.unsetEnvVars",
+            "sequence.editor",
+            "gpg.program",
+            "gpg.x509.program",
+            "gpg.SSH.defaultKeyCommand",
+            "gc.recentObjectsHook",
+            "lfs.extension.x.clean",
+            "lfs.extension..smudge",
+            "lfs.customtransfer.x.path",
+        ] {
+            assert!(super::program_key(key), "{key}");
+        }
+        for key in [
+            "filter.clean",
+            "filter.x.required",
+            "diff.textconv",
+            "diff.x.external",
+            "merge.driver",
+            "core.x.editor",
+            "gpg.format",
+            "gpg.x.ssh.defaultKeyCommand",
+            "lfs.extension.clean",
+            "lfs.customtransfer.x.concurrent",
+            "remote.origin.url",
+            "credential.username",
+            "log.showSignature",
+            "hook.x.command",
+        ] {
+            assert!(!super::program_key(key), "{key}");
+        }
+    }
 }

@@ -61,6 +61,7 @@ export interface PiCatalogModel {
   provider: string;
   reasoning: boolean;
   supportedThinkingLevels: readonly string[];
+  localOnly?: boolean;
   parameterCount?: string;
   modelInfo?: AvailableModel["modelInfo"];
 }
@@ -146,7 +147,7 @@ function formatModelDescription(model: PiCatalogModel): string {
       ? "Uncensored coding & reasoning (vision)"
       : "Uncensored coding & reasoning";
   }
-  if (isLocalProviderId(model.provider)) {
+  if (model.localOnly || isLocalProviderId(model.provider)) {
     const engineLabel = LOCAL_ENGINE_LABELS[model.provider] ?? model.provider;
     return `Local model via ${engineLabel}`;
   }
@@ -184,7 +185,7 @@ function toAvailableModel(model: PiCatalogModel): AvailableModel {
   if (!hideRoute) {
     entry.routeProviderId = model.provider;
   }
-  if (isLocalProviderId(model.provider)) {
+  if (model.localOnly || isLocalProviderId(model.provider)) {
     entry.localOnly = true;
   }
   if (model.parameterCount) {

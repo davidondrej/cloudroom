@@ -1116,7 +1116,7 @@ describe("useThreadCreationOptions", () => {
     });
   });
 
-  it("marks a definitive missing component-local model fallback as explicit", async () => {
+  it("keeps the thread model even when the list drops it and effort changes", async () => {
     const { wrapper } = createQueryClientTestHarness();
     const { result } = renderHook(
       () =>
@@ -1132,12 +1132,16 @@ describe("useThreadCreationOptions", () => {
     );
 
     await waitFor(() => {
-      expect(result.current.selectedModel).toBe("global-model");
-      expect(result.current.executionInputSources.model).toBe("explicit");
+      expect(result.current.modelCatalogIsVerified).toBe(true);
+      expect(result.current.selectedModel).toBe("claude-mythos-5");
+      expect(result.current.activeModel).toBeUndefined();
+      expect(result.current.executionInputSources.model).toBeUndefined();
     });
+    act(() => result.current.setReasoningLevel("medium"));
+    expect(result.current.executionInputSources.model).toBeUndefined();
   });
 
-  it("overrides a stale project model default when creating a new thread", async () => {
+  it("keeps an unlisted project default when creating a new thread", async () => {
     const { wrapper } = createQueryClientTestHarness();
     const { result } = renderHook(
       () =>
@@ -1153,8 +1157,9 @@ describe("useThreadCreationOptions", () => {
     );
 
     await waitFor(() => {
-      expect(result.current.selectedModel).toBe("global-model");
-      expect(result.current.executionInputSources.model).toBe("explicit");
+      expect(result.current.modelCatalogIsVerified).toBe(true);
+      expect(result.current.selectedModel).toBe("removed-project-default");
+      expect(result.current.executionInputSources.model).toBeUndefined();
     });
   });
 
@@ -1184,7 +1189,7 @@ describe("useThreadCreationOptions", () => {
     });
   });
 
-  it("keeps a stored model through a cold-cache probe and recovers only once it lands", async () => {
+  it("keeps an exact context variant through a cold-cache probe", async () => {
     let resolveOptions: (
       value: SystemExecutionOptionsResponse,
     ) => void = () => {};
@@ -1193,14 +1198,21 @@ describe("useThreadCreationOptions", () => {
         resolveOptions = resolve;
       }),
     );
-    const { wrapper } = createQueryClientTestHarness();
+    const { wrapper, queryClient } = createQueryClientTestHarness();
+    queryClient.setQueryData(["cloudroom-connection"], {
+      harnesses: [{
+        id: "claude-code",
+        models: ["opus", "claude-opus-5-6"].map((model) => ({ model, reasoning_levels: ["high"] })),
+      }],
+    });
     const { result } = renderHook(
       () =>
         useThreadCreationOptions({
           scope: "component-local",
+          cloud: true,
           resetKey: "thr_claude_preload",
           initialProviderId: "claude-code",
-          initialModel: "claude-mythos-5",
+          initialModel: "claude-opus-5-6[1m]",
           initialReasoningLevel: "high",
           initialPermissionMode: "full",
         }),
@@ -1208,7 +1220,7 @@ describe("useThreadCreationOptions", () => {
     );
 
     expect(result.current.modelOptions).toEqual([]);
-    expect(result.current.selectedModel).toBe("claude-mythos-5");
+    expect(result.current.selectedModel).toBe("claude-opus-5-6[1m]");
     expect(result.current.executionInputSources.model).toBeUndefined();
 
     act(() => {
@@ -1216,8 +1228,11 @@ describe("useThreadCreationOptions", () => {
     });
 
     await waitFor(() => {
-      expect(result.current.selectedModel).toBe("claude-opus-4-8[1m]");
-      expect(result.current.executionInputSources.model).toBe("explicit");
+      expect(result.current.modelOptions.map((m) => m.label)).toEqual([
+        "Opus 5.6 (1M)", "Opus 4.8 (1M)", "Sonnet 5", "Opus 5.6",
+      ]);
+      expect(result.current.selectedModel).toBe("claude-opus-5-6[1m]");
+      expect(result.current.executionInputSources.model).toBeUndefined();
     });
   });
 

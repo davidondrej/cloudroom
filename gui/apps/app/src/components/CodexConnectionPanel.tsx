@@ -100,8 +100,8 @@ function ConnectionPanel({ provider }: { provider: "codex" | "cursor" }) {
       setSignedIn(kind !== "cancel");
       queryClient.setQueryData(queryKey, result);
       if (result.state !== "waiting") requestId.current = null;
-      // Without a device code, Codex is signing in on this Mac and has opened the browser itself.
-      if (!cursor && kind === "login" && result.verification_url && result.user_code) openUrlInExternalBrowser(result.verification_url);
+      // Device code (VM) or website-managed PKCE OAuth (`login_id === "oauth"`): open the sign-in URL in the browser.
+      if (!cursor && kind === "login" && result.verification_url && (result.user_code || result.login_id === "oauth")) openUrlInExternalBrowser(result.verification_url);
     },
     onSettled: () => queryClient.invalidateQueries({ queryKey }),
   });
@@ -122,7 +122,7 @@ function ConnectionPanel({ provider }: { provider: "codex" | "cursor" }) {
   }, [autoContinue, signedIn, state, action]);
   const rejected = !cursor && Boolean(threadId) && !signedIn && state === "connected";
   const close = () => { setApiKey(""); setAutoContinue(false); setOpen(false); };
-  if (!accountId || !account.data?.ready) return null;
+  if ((!accountId && !account.data?.selfHosted) || !account.data?.ready) return null;
   return <PersistentResponsiveDrawerShell
     open={open} onOpenChange={value => { if (!value) close(); }} labelledBy={titleId} describedBy={descriptionId}
     backdropClassName="bg-black/25 backdrop-blur-xs"

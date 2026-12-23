@@ -302,7 +302,7 @@ describe("PluginProviderModelPicker", () => {
     );
 
     const trigger = screen.getByRole("button", { name: "Provider and model" });
-    expect(trigger.textContent).toContain("gpt-removed");
+    expect(trigger.textContent).toContain("GPT-Removed");
     expect(onChange).not.toHaveBeenCalled();
 
     rerender(

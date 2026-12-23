@@ -812,6 +812,7 @@ export async function readWorkspaceGitState(
         "status",
         "--porcelain=v1",
         "--untracked-files=no",
+        "--ignore-submodules=dirty",
       ],
       { cwd, ...options },
     ),
@@ -837,6 +838,15 @@ const {
 } = createGitBranchQueries({ runGit, ensureGitRepo });
 
 export { readDefaultBranch, readDefaultBranchRefs, hasRef };
+
+// Keep branch refreshes in this repo even if .gitmodules requests recursive fetches.
+const FETCH_BRANCHES = [
+  "fetch",
+  "--all",
+  "--prune",
+  "--quiet",
+  "--no-recurse-submodules",
+];
 
 async function fetchRemoteBranchesNonInteractively(
   cwd: string,
@@ -868,14 +878,7 @@ async function fetchRemoteBranchesNonInteractively(
     ...options,
   });
   if (credentialArgs === null) return { status: "failed" };
-  const args = [
-    ...gitSafetyArgs(),
-    ...credentialArgs,
-    "fetch",
-    "--all",
-    "--prune",
-    "--quiet",
-  ];
+  const args = [...gitSafetyArgs(), ...credentialArgs, ...FETCH_BRANCHES];
   return new Promise((resolve) => {
     const child = spawn("git", args, {
       cwd,
@@ -927,7 +930,7 @@ export async function fetchRemoteBranches(
   }
 
   try {
-    const result = await runGit(["fetch", "--all", "--prune", "--quiet"], {
+    const result = await runGit(FETCH_BRANCHES, {
       cwd,
       ...options,
       allowFailure: true,
@@ -1128,6 +1131,7 @@ export async function hasUncommittedChanges(
       "status",
       "--porcelain=v1",
       "--untracked-files=all",
+      "--ignore-submodules=dirty",
     ],
     { cwd, ...options },
   );

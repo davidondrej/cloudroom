@@ -109,8 +109,6 @@ export function ScopedInstructionRules() {
     selectedOnlyModels: local.data?.selectedOnlyModels ?? [],
     selectedModel: draft?.model ?? "",
     provider: providers.data?.find((p) => p.id === pickerProvider),
-    catalogIsVerified:
-      local.isSuccess && !local.isPlaceholderData && !local.data.modelLoadError,
     formatModelLabel,
   });
   function scopeOptions(

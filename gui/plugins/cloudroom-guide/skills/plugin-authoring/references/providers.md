@@ -1,6 +1,6 @@
 # Agent provider API
 
-### bb.providers.register — agent providers
+### room.providers.register — agent providers
 
 A plugin can contribute a full agent provider: a picker entry whose threads
 run on a **provider bridge** the plugin ships. The working reference is
@@ -8,10 +8,10 @@ run on a **provider bridge** the plugin ships. The working reference is
 package.
 
 ```ts
-bb.providers.register({
+room.providers.register({
   id: "echo-agent", // stable public id; thread rows persist it
   displayName: "Echo Agent", // 1-80 chars, shown in the picker
-  icon: "./icons/echo.svg", // optional; the bb.branding.icon forms plus a declared icon
+  icon: "./icons/echo.svg", // optional; the room.branding.icon forms plus a declared icon
   family: "echo", // optional grouping key for related providers
   // Copy core surfaces render (usage banners, pickers, the guide).
   strings: {
@@ -57,12 +57,12 @@ bb.providers.register({
   // project configuration can change the answer.
   models: { fallback: [], scope: "workspace" },
   // Daemon env vars the bridge may read. Provider processes are spawned with
-  // inherited BB_* variables stripped; exactly these are forwarded.
+  // inherited ROOM_* variables stripped; exactly these are forwarded.
   env: { passthrough: ["ROOM_ECHO_AGENT_EXECUTABLE"] },
   // Called by the server on EVERY session and turn command. The returned
   // JSON reaches the bridge as `options.providerOptions`; core never reads
   // it. This is where the provider's own knobs travel — read them from the
-  // plugin's own `bb.settings.define` values in `ctx.settings` (secrets are
+  // plugin's own `room.settings.define` values in `ctx.settings` (secrets are
   // omitted). `ctx.promptMode` is "plan" when the prompt entered plan mode.
   deriveProviderOptions(ctx) {
     return {
@@ -73,18 +73,18 @@ bb.providers.register({
 });
 ```
 
-**The icon.** `icon` takes the two shapes of `bb.branding.icon` — a named
+**The icon.** `icon` takes the two shapes of `room.branding.icon` — a named
 host glyph (`"Zap"`) or a plugin-relative SVG path (`"./icons/echo.svg"`) —
-plus one `bb.branding.icon` itself refuses: one of the plugin's declared
+plus one `room.branding.icon` itself refuses: one of the plugin's declared
 icons by its namespaced glyph (`"<pluginId>/<name>"`, an entry of
-`bb.branding.experimental_icons`; the plugin id must be this plugin's and
+`room.branding.experimental_icons`; the plugin id must be this plugin's and
 the name declared, else the plugin fails to load). A path-shaped SVG is
 served as declared behind `nosniff` and a `default-src 'none'` CSP; it is
 not in the manifest, so `room-cli plugin build` cannot check it — keep it free of
 the script vectors the build refuses in a logo. A path or a declared
 icon is served to clients as a `logoUrl` and drawn as a `currentColor`
 mask, so a monochrome mark follows the cloudroom theme (and the declared
-`strings.iconTint`) with no frontend bundle — this is how every provider bb
+`strings.iconTint`) with no frontend bundle — this is how every provider Cloudroom
 ships gets its brand mark; core vendors none. A full-colour logo renders as a silhouette. A glyph name carries no
 bytes, so there is no `logoUrl` and clients draw the glyph from the shared
 icon set. A plugin that wants custom inline React for its mark can still
@@ -93,7 +93,7 @@ an `app.tsx`. Example:
 
 ```tsx
 // app.tsx
-import { definePluginApp } from "@get-bb/plugin-sdk/app";
+import { definePluginApp } from "@cloudroom-dev/plugin-sdk/app";
 
 function EchoIcon({ className }: { className?: string }) {
   return (
@@ -154,13 +154,13 @@ health; bridge failures hide only that provider.
 Its plain JSON result has the same 64 KiB limit. The runtime merges the result
 over `experimental_bridgeOptions`; a derived key replaces its static key.
 
-### `bb.providers.experimental_contributeEnv` — per-command provider environment
+### `room.providers.experimental_contributeEnv` — per-command provider environment
 
 A plugin can contribute environment variables to any provider, including one
 registered by another plugin. Register one resolver per provider id:
 
 ```ts
-bb.providers.experimental_contributeEnv("claude-code", async (context) => [
+room.providers.experimental_contributeEnv("claude-code", async (context) => [
   {
     name: "ANTHROPIC_BASE_URL",
     value: { serverPath: `/plugins/my-proxy/${context.hostId}` },
@@ -188,7 +188,7 @@ timeline events, provider output, and diagnostics.
 
 When the contributed environment supplies credentials that replace a local
 login, pair the resolver with
-`bb.providers.experimental_contributeEnvHealth(providerId, resolve)`. Its
+`room.providers.experimental_contributeEnvHealth(providerId, resolve)`. Its
 host-scoped `ExperimentalPluginProviderEnvHealthContext` contains `hostId`.
 Return an `ExperimentalPluginProviderEnvHealth` `{ label, statusMessage }` only
 while the proxy is usable, or `null` otherwise. Cloudroom uses it only when the
@@ -211,13 +211,13 @@ paths with a `user` or `project` origin. Run
 not reject the complete answer. The contract limits each returned side and
 applies the correct skill or command shape.
 
-**The bridge.** A provider bridge ships inside the plugin's `bb.host`
+**The bridge.** A provider bridge ships inside the plugin's `room.host`
 artifact — the same artifact a host RPC entry ships in, and a plugin may have
 both. Export it by name:
 
 ```ts
-// host.ts (bb.host)
-import { experimental_defineProviderBridge } from "@get-bb/plugin-sdk/provider-bridge";
+// host.ts (room.host)
+import { experimental_defineProviderBridge } from "@cloudroom-dev/plugin-sdk/provider-bridge";
 
 export const experimental_providerBridge = experimental_defineProviderBridge({
   handleLine(line) {
@@ -238,14 +238,14 @@ export out of the artifact. Importing the module must start nothing, which is
 also what lets your conformance test drive `handleLine` in-process.
 
 Everything a bridge compiles against is published at
-`@get-bb/plugin-sdk/provider-bridge` — protocol schemas including the
-`thread/delta` grammar, and the bridge kit — so move `@get-bb/plugin-sdk` from
+`@cloudroom-dev/plugin-sdk/provider-bridge` — protocol schemas including the
+`thread/delta` grammar, and the bridge kit — so move `@cloudroom-dev/plugin-sdk` from
 `devDependencies` to `dependencies` (never list it in both: npm lets the
 `devDependencies` entry win): the host builder bundles that
 subpath from the plugin's own SDK install, and managed Git installs run
 `npm install --omit=dev`, so a devDependency SDK is absent when the
 artifact is built. This is the exception to the devDependency rule under
-"bb.hosts"; the echo example's `package.json` shows the shape. A `bb.host`
+"room.hosts"; the echo example's `package.json` shows the shape. A `room.host`
 artifact cannot import Cloudroom's private `@cloudroom/*` workspace packages; an installed
 plugin could not resolve them.
 
@@ -278,19 +278,18 @@ The runtime can send these requests: `initialize`, `model/list`,
 
 The bridge package also exports helpers for JSON-RPC transport, child process
 and environment setup, installation and version checks, tool presentation,
-bounded output, and recording. Read `provider-bridge-api-index.md` for every
-symbol, then read the installed declaration for its exact signature.
+bounded output, and recording. Read the installed declarations for their
+names and exact signatures.
 
-For an ACP agent, use `@get-bb/plugin-sdk/provider-bridge/acp`. Re-export
+For an ACP agent, use `@cloudroom-dev/plugin-sdk/provider-bridge/acp`. Re-export
 `experimental_acpProviderBridge` as `experimental_providerBridge`. Supply a
 validated `acpLaunchSpec` and an ACP dialect in the static bridge options. The
 public ACP entrypoint includes the bridge, launch schema, agent probe, model
 catalog, tool, and dialect contracts. It supports the `generic`, `cursor`, and
-`grok` dialects. Read `provider-bridge-api-index.md` for the complete export
-list.
+`grok` dialects.
 
 **Conformance.** Ship a test that drives the published kit,
-`@get-bb/plugin-sdk/provider-bridge/testing`, against your bridge
+`@cloudroom-dev/plugin-sdk/provider-bridge/testing`, against your bridge
 in-process: export the bridge surface, wire `experimental_runBridgeConformance`
 with your provider id and a transport whose `send` calls it and whose
 `takeMessages` drains captured stdout

@@ -94,6 +94,21 @@ vi.mock("@/lib/sdk", () => ({ sdk: { threads: { retry: mocks.retry } } }));
 const OUTDATED =
   'Provider "claude-code" 2.1.90 at ~/Library/Application Support/claude is too old for this operation. Update it to 2.1.280 or newer.';
 
+const INCOMPLETE =
+  "Codex can't run commands on this machine: its helper program is missing (C:\\Users\\me\\codex-code-mode-host.exe). Update Codex, then retry.";
+
+function codexStatus(needsUpdate: boolean) {
+  return {
+    codex: {
+      ...claudeStatus(false)["claude-code"],
+      displayName: "Codex",
+      executableName: "codex",
+      needsUpdate,
+      installAction: needsUpdate ? { kind: "update", label: "Update", command: "codex update" } : null,
+    },
+  };
+}
+
 function claudeStatus(versionUnsupported: boolean, canUpdate = true) {
   return {
     "claude-code": {
@@ -168,6 +183,15 @@ describe("providerCliProblem", () => {
     ).toEqual({ kind: "outdated", name: "pi", provider: "pi" });
   });
 
+  it("detects a Codex without its helper only when an update brings it", () => {
+    expect(providerCliProblem(INCOMPLETE)).toEqual({
+      kind: "incomplete",
+      name: "Codex",
+      provider: "codex",
+    });
+    expect(providerCliProblem(INCOMPLETE.replace("Update", "Reinstall"))).toBeNull();
+  });
+
   it("ignores other errors", () => {
     expect(providerCliProblem("Input exceeds the maximum length.")).toBeNull();
     expect(providerCliProblem(null)).toBeNull();
@@ -209,6 +233,21 @@ describe("ProviderCliProblemRow for a too-old CLI", () => {
     state.cli = { isLoading: false, data: claudeStatus(false) };
     view.rerender(row());
     expect(screen.getByText("Claude Code is ready")).toBeTruthy();
+    await waitFor(() => expect(mocks.retry).toHaveBeenCalledTimes(1));
+  });
+
+  it("updates a Codex without its helper, then retries the failed thread", async () => {
+    state.cli = { isLoading: false, data: codexStatus(true) };
+    const incomplete = () => (
+      <ProviderCliProblemRow threadId="thr_1" problem={providerCliProblem(INCOMPLETE)!} detail={INCOMPLETE} />
+    );
+    const view = render(incomplete(), { wrapper: Wrapper });
+    await act(async () => {});
+    expect(mocks.autoStart).toHaveBeenCalledTimes(1);
+    expect(mocks.retry).not.toHaveBeenCalled();
+    state.cli = { isLoading: false, data: codexStatus(false) };
+    view.rerender(incomplete());
+    expect(screen.getByText("Codex is ready")).toBeTruthy();
     await waitFor(() => expect(mocks.retry).toHaveBeenCalledTimes(1));
   });
 

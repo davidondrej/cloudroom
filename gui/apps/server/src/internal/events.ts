@@ -443,6 +443,7 @@ function addParentTurnNotificationFollowUp(
 
 async function applyEventEffects(
   deps: LoggedPendingInteractionWorkSessionDeps,
+  hostId: string,
   events: HostDaemonEventEnvelope[],
 ): Promise<EventEffectFollowUp[]> {
   const followUps: EventEffectFollowUp[] = [];
@@ -456,10 +457,10 @@ async function applyEventEffects(
           scope: event.scope,
         });
         if (
-          interruptionBeforeTurnStarted(deps, {
+          readTurnStart(deps, {
             threadId: entry.threadId,
             turnId,
-          })
+          })?.interruption
         ) {
           continue;
         }
@@ -494,13 +495,14 @@ async function applyEventEffects(
           type: event.type,
           scope: event.scope,
         });
-        const interruption =
+        const start =
           event.status === "interrupted"
             ? null
-            : interruptionBeforeTurnStarted(deps, {
+            : readTurnStart(deps, {
                 threadId: entry.threadId,
                 turnId,
               });
+        const interruption = start?.interruption;
         if (
           interruption &&
           (event.status !== "completed" || !interruption.hostLossOnly)
@@ -514,6 +516,9 @@ async function applyEventEffects(
         );
         if (turnCompleted.isRootTurnCompletion) {
           clearTurnEndDeadline(entry.threadId);
+          if (start && event.status === "completed" && turnCompleted.thread?.providerId === "claude-code") {
+            deps.lifecycleDedupers.providerModelCatalogs.afterClaudeTurn(deps, hostId, start.startedAt);
+          }
         }
         // `room-cli thread compact`'s follow-up says how the compaction went, and runs next even after a failure.
         const followUp =
@@ -833,12 +838,12 @@ function hasThreadCommandFailureSystemErrorForTurn(
   );
 }
 
-function interruptionBeforeTurnStarted(
+function readTurnStart(
   deps: Pick<AppDeps, "db">,
   args: TurnKeyArgs,
-): { hostLossOnly: boolean; requestSequence: number } | null {
+) {
   const turnStarted = deps.db
-    .select({ sequence: storedEvents.sequence })
+    .select({ sequence: storedEvents.sequence, startedAt: storedEvents.createdAt })
     .from(storedEvents)
     .where(
       and(
@@ -883,15 +888,11 @@ function interruptionBeforeTurnStarted(
       ),
     )
     .get();
-  if (
-    interruption?.first == null ||
-    interruption.first >= turnStarted.sequence
-  ) {
-    return null;
-  }
   return {
-    hostLossOnly: interruption.hostLossOnly === 1,
-    requestSequence: lowerSequence,
+    startedAt: turnStarted.startedAt,
+    interruption: interruption?.first != null && interruption.first < turnStarted.sequence
+      ? { hostLossOnly: interruption.hostLossOnly === 1, requestSequence: lowerSequence }
+      : null,
   };
 }
 
@@ -1568,6 +1569,7 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
 
       const followUps = await applyEventEffects(
         deps,
+        session.hostId,
         resolveEventsToApply({
           db: deps.db,
           events: postableEvents,

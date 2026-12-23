@@ -22,7 +22,7 @@ import {
   type DbQueryConnection,
   type DbTransaction,
 } from "@cloudroom/db";
-import { THREAD_CONTEXT_CLEAR_OPERATION, THREAD_HARNESS_SWITCH_OPERATION, type EnvironmentChangeKind, type PromptInput, type ReasoningLevel, type Thread, type ThreadChangeKind, type ThreadEventTurnStatus, type ThreadEventType } from "@cloudroom/domain";
+import { threadScope, THREAD_CONTEXT_CLEAR_OPERATION, THREAD_HARNESS_SWITCH_OPERATION, type EnvironmentChangeKind, type PromptInput, type ReasoningLevel, type Thread, type ThreadChangeKind, type ThreadEventTurnStatus, type ThreadEventType } from "@cloudroom/domain";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import { failureIssue } from "./thread-access.js";
@@ -37,6 +37,7 @@ import {
   cloudroomSystemPrompt,
   dueCustomInstructions,
   markCustomInstructionsLost,
+  ORGANIZATION_PLUGIN_INSTRUCTIONS_HEADER,
   prepareCloudInstructionInput,
   resolveCustomInstructions,
 } from "../threads/custom-instructions.js";
@@ -46,7 +47,7 @@ import { getLastThreadOutput, getTurnOutputs } from "../threads/thread-data.js";
 import { threadBusyMessage } from "../threads/thread-context-mutation-guard.js";
 import { failureHold, loadFailedTurn } from "../threads/turn-failed.js";
 import { isRepeatedChildReport, rememberChildReport, type ChildTurnReport } from "../threads/child-thread-notifications.js";
-import { appendClientTurnEvent, getLastExecutionOptions } from "../threads/thread-events.js";
+import { appendClientTurnEvent, appendThreadEvent, getLastExecutionOptions } from "../threads/thread-events.js";
 import { copyForkSourceHistory } from "../threads/thread-fork-history.js";
 import { inferThreadMetadata, queueThreadTitle } from "../threads/thread-metadata-inference.js";
 import { assertValidParentThread, isParentNotifiableChildThread } from "../threads/thread-parent.js";
@@ -116,6 +117,15 @@ export class CloudHostBridge {
   /** Background sandbox work never blocks the user, but its failures must reach the log. */
   warn(message: string, error: unknown, fields: Record<string, unknown> = {}): void {
     this.deps.logger?.warn({ ...fields, error: error instanceof Error ? error.message : String(error) }, message);
+  }
+
+  recordDeepapiChoice(threadId: string, operationId: string, message: string) {
+    const thread = this.getThread(threadId);
+    if (!thread || thread.deletedAt !== null) return;
+    appendThreadEvent(this.deps, {
+      type: "system/operation", scope: threadScope(), threadId, environmentId: thread.environmentId,
+      data: { operation: "deepapi_choice", operationId, status: "completed", message },
+    });
   }
 
   getThread(threadId: string, db: DbQueryConnection = this.deps.db) { return getThread(db, threadId); }
@@ -465,12 +475,28 @@ export class CloudHostBridge {
     else cloudTurnsElsewhere.delete(threadId);
   }
 
-  buildSystemPrompt(threadId: string, projectId: string, vps: boolean, projectNote?: string, ownCore = false, db: DbQueryConnection = this.deps.db): string | undefined {
-    return [
-      cloudroomSystemPrompt(this.deps.db, "cloud", { vps, ownCore, uncensored: getThread(db, threadId)?.providerId === "uncensored" }),
-      cloudPluginInstructions(db, { threadId, projectId }),
+  snapshotSystemPrompt(
+    db: DbQueryConnection,
+    thread: Pick<Thread, "id" | "projectId" | "providerId">,
+    vps: boolean,
+    projectNote: string | undefined,
+    ownCore = false,
+  ) {
+    const context = { threadId: thread.id, projectId: thread.projectId };
+    const system_prompt = [
+      cloudroomSystemPrompt(this.deps.db, "cloud", { vps, ownCore, uncensored: thread.providerId === "uncensored" }),
+      cloudPluginInstructions(db, context, { organization: ownCore ? "include" : "exclude" }),
       projectNote,
     ].filter(Boolean).join("\n\n") || undefined;
+    return { system_prompt, ...(!ownCore && { org_prompt_deferred: true }) };
+  }
+
+  organizationInstructions(threadId: string, projectId: string): string | undefined {
+    return cloudPluginInstructions(this.deps.db, { threadId, projectId }, { organization: "only" });
+  }
+
+  hasOrganizationInstructions(systemPrompt: string | undefined): boolean {
+    return Boolean(systemPrompt?.includes(ORGANIZATION_PLUGIN_INSTRUCTIONS_HEADER));
   }
 
   resolvePluginMentions(input: PromptInput[]): Promise<PromptInput[]> { return withPluginContext(input); }

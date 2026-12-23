@@ -306,6 +306,7 @@ pub(crate) fn agent_routes() -> Router<Arc<Manager>> {
         .route("/children", get(list).post(spawn))
         .route("/working", get(working))
         .route("/fork", post(fork))
+        .route("/deepapi-consent", post(deepapi_consent))
         .route("/children/{id}", get(output))
         .route("/threads", get(search))
         .route("/children/{id}/messages", post(tell))
@@ -1041,6 +1042,49 @@ async fn ask_app(
             }
         }
     }
+}
+
+// The app retrieves the actual terms and saves the decision with the website. The
+// command only gets permission to retry. DeepAPI still verifies that retry itself.
+async fn deepapi_consent(
+    State(m): State<Arc<Manager>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Json(card): Json<String>,
+) -> Result<Json<bool>, Failure> {
+    let session = caller(&m, peer, "deepapi-consent")?;
+    if !m.interactive_human_turn(&session) || card.len() != 36 {
+        return Ok(Json(false));
+    }
+    // Parallel searches share the card, but each CLI process needs its own reply slot.
+    let id = format!("consent_{}", request_key(None)?);
+    let request = json!({"id": id, "card": card});
+    let answer = ask_app(
+        &m,
+        &session,
+        "deepapi_request",
+        request,
+        Duration::from_secs(60),
+    )
+    .await?;
+    Ok(Json(
+        matches!(answer, Asked::Started(value) if value == "true"),
+    ))
+}
+
+pub async fn consent_cli(args: &[String]) -> io::Result<i32> {
+    let [id] = args else { return Ok(2) };
+    if id == "supported" {
+        return Ok(0);
+    }
+    let reply = crate::mac::request_within(
+        crate::mac::SOCKET,
+        "POST",
+        "/deepapi-consent",
+        Some(json!(id)),
+        Some(Duration::from_secs(60)),
+    )
+    .await?;
+    Ok(if reply == true { 0 } else { 1 })
 }
 
 /// `thread fork`: the app forks the calling thread at its last finished turn into a new Cloud thread, optionally into

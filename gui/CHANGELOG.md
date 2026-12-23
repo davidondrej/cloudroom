@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 218
+
+Huge chats open in an instant (2026-12-23)
+
+### Changes
+
+- Chats with thousands of background tasks open right away, and auto-saved files no longer show a progress line under your messages.
+- Connect Codex to Cloud right in your browser, with no Codex install on your computer.
+- Opus 5.6 and Sonnet 5.6 get their full 1M context window in Claude Code, and the model you pick stays picked.
+- Agent swarms start their agents first, so the work begins sooner.
+- Moving a thread from your Mac to Cloud brings its attachments along, and its old folder stays on your Mac for 2 days.
+- Security fixes.
+
 ## 217
 
 Turn a finished job into a Loop (2026-12-22)
