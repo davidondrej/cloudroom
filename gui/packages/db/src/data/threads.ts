@@ -1,6 +1,7 @@
 import { eq, isNotNull, isNull } from "drizzle-orm";
 import type {
   JsonObject,
+  ServiceTier,
   ThreadChangeKind,
   ThreadOriginKind,
   ThreadPurpose,
@@ -42,6 +43,7 @@ export {
   countThreads,
   getThread,
   getThreadExecutionOverride,
+  getThreadSpeed,
   getThreadStartupContext,
   listActiveHostThreads,
   listActiveVisiblePinnedThreadRoots,
@@ -90,6 +92,7 @@ export {
   deleteThreadSearchSegment,
   hydrateThreadSearchFromExternalMatches,
   registerThreadSearchObserver,
+  searchThreadsInBackground,
   searchThreadsWithPendingInteractionState,
   upsertThreadSearchSegments,
 } from "./thread-search.js";
@@ -143,6 +146,7 @@ export interface CreateThreadInput {
   originPluginId?: string | null;
   pluginMetadata?: { pluginId: string; metadata: JsonObject } | null;
   visibility?: ThreadVisibility;
+  serviceTierOverride?: ServiceTier;
   createdAt?: number;
   latestAttentionAt?: number;
 }
@@ -347,6 +351,7 @@ export function createThread(
         originKind,
         originPluginId: input.originPluginId ?? null,
         visibility: input.visibility ?? "visible",
+        serviceTierOverride: input.serviceTierOverride,
         lastReadAt: now,
         latestAttentionAt: input.latestAttentionAt ?? now,
         createdAt: input.createdAt ?? now,

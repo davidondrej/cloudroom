@@ -19,7 +19,7 @@ import { clip, purposeModels } from "./thread-purpose.js";
 const DAY = 86_400_000;
 const WINDOW_DAYS = 14;
 const RANK_EVERY_MS = 7 * DAY, RANK_RETRY_MS = 60 * 60_000, CARD_EVERY_MS = 7 * DAY;
-const MAX_ANSWERED = 300, MAX_CACHED_THREADS = 200;
+const MAX_ANSWERED = 300, MAX_CACHED_THREADS = 200, MAX_COMPARED = 1000;
 const NAME = /^[a-z0-9]+(-[a-z0-9]+){0,2}$/u;
 const FILE = "cloudroom-skill-suggestions.json";
 const HAND_STARTED = /^(phone_|[0-9a-f]{8}-[0-9a-f]{4}-)/u;
@@ -67,17 +67,19 @@ async function inBottom(deps: AppDeps, state: State, now: number): Promise<boole
   return bottom;
 }
 
-/** Top-level threads a person started in the app since `since` and never ran a skill in, newest first. Loop runs, forks and threads agents or scripts started are left out. */
-export function startedThreads(db: DbConnection, since: number): StartedThread[] {
+/** Top-level threads a person started in the app since `since` and never ran a skill in, newest first. Loop runs, forks and threads agents or scripts started are left out.
+ *  Reads only `threadId`, or the newest MAX_COMPARED: a script started 25,000 in 8 days, and reading them all blocked the server for 20 s (F#10648). */
+export function startedThreads(db: DbConnection, since: number, threadId?: string): StartedThread[] {
   const rows = db.all<{ id: string; title: string | null; data: string | null; skill: number; cloudStart: string | null }>(sql`
     SELECT t.id AS id, coalesce(t.title, t.title_fallback) AS title,
       (SELECT c.start_request_id FROM cloudroom_threads AS c WHERE c.thread_id = t.id) AS cloudStart,
       (SELECT e.data FROM events AS e WHERE e.thread_id = t.id AND e.type = 'client/turn/requested' ORDER BY e.sequence LIMIT 1) AS data,
       EXISTS (SELECT 1 FROM events AS e, json_each(e.data, '$.input') AS item, json_each(item.value, '$.mentions') AS mention
         WHERE e.thread_id = t.id AND e.type = 'client/turn/requested' AND json_extract(mention.value, '$.resource.source') = 'skill') AS skill
-    FROM threads AS t
-    WHERE t.created_at >= ${since} AND t.parent_thread_id IS NULL AND t.deleted_at IS NULL AND t.visibility = 'visible'
-      AND t.origin_kind IS NULL AND t.origin_plugin_id IS NULL
+    FROM (SELECT * FROM threads
+      WHERE created_at >= ${since} AND parent_thread_id IS NULL AND deleted_at IS NULL AND visibility = 'visible'
+        AND origin_kind IS NULL AND origin_plugin_id IS NULL ${threadId ? sql`AND id = ${threadId}` : sql``}
+      ORDER BY created_at DESC LIMIT ${MAX_COMPARED}) AS t
     ORDER BY t.created_at DESC
   `);
   return rows.flatMap((row) => {
@@ -116,11 +118,10 @@ async function suggest(deps: AppDeps, threadId: string, seq: number, now = Date.
   if (state.kept?.threadId === threadId) return state.kept.suggestion;
   // At most one card a week and one model call a day.
   if (now - state.shownAt < CARD_EVERY_MS || now - state.checkedAt < DAY || !(await inBottom(deps, state, now))) return null;
-  const answered = new Set(state.answered);
-  const started = startedThreads(deps.db, now - WINDOW_DAYS * DAY).filter((thread) => !answered.has(thread.id));
-  const mine = started.find((thread) => thread.id === threadId);
-  if (!mine) return null;
-  const alike = similarThreads(mine, started.filter((thread) => thread !== mine));
+  const since = now - WINDOW_DAYS * DAY, answered = new Set(state.answered);
+  const [mine] = startedThreads(deps.db, since, threadId);
+  if (!mine || answered.has(threadId)) return null;
+  const alike = similarThreads(mine, startedThreads(deps.db, since).filter((thread) => thread.id !== threadId && !answered.has(thread.id)));
   if (alike.length < 2) return null;
   const models = await purposeModels(deps, null);
   if (!models) return null;

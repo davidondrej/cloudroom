@@ -313,7 +313,7 @@ export class CloudChildren {
     const start = Object.values(session.receipts).find((receipt) => receipt.command === "start");
     const input = z.object({
       parent_session: z.string().refine((id) => parentSessions.includes(id)),
-      reasoning: z.string().nullable().optional(), title: z.string().optional(), prompt: z.string().optional(),
+      reasoning: z.string().nullable().optional(), title: z.string().optional(), prompt: z.string().optional(), service_tier: serviceTierSchema.optional(),
     }).parse(start?.input);
     // Core keeps Pi's provider apart from its model; the app saves them as `provider/model`.
     const model = start?.model ? (session.harness === "pi" && start.provider ? `${start.provider}/${start.model}` : start.model) : parent.model;
@@ -333,6 +333,7 @@ export class CloudChildren {
         threadId: thread.id, coreUrl: parent.coreUrl, sessionId: childId, startRequestId: start.request_id,
         model, reasoning: input.reasoning ?? parent.reasoning,
       }).run();
+      this.rt.host.setExecutionOverride({ threadId: thread.id, serviceTierOverride: input.service_tier }, tx);
       for (const receipt of Object.values(session.receipts).filter((receipt) => receipt.command === "prompt")) {
         tx.insert(cloudroomCommands).values({ id: receipt.request_id, threadId: thread.id, command: "prompt", input: JSON.stringify(receipt.input), state: "accepted", createdAt: Date.now() }).run();
       }

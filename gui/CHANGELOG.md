@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 220
+
+New threads appear right after Send (2026-12-24)
+
+### Changes
+
+- On desktop, a new thread opens as soon as you press Send, with your message already in it.
+- The speed you pick, like Fast, now belongs to the thread, so every later turn uses it.
+- Local models can do more: Ollama models without tool support can chat, and long chats on small models get shortened instead of stopping.
+- Search runs in the background, so a slow search never holds up the rest of the app.
+- Security fixes.
+
 ## 219
 
 Secure input for your API keys (2026-12-24)

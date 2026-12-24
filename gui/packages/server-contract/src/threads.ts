@@ -561,6 +561,7 @@ export const updateThreadRequestSchema = z
     /** Model shortcut: the named harness must still own this stopped session. */
     idleSessionOnly: onlyTrue,
     reasoningLevel: reasoningLevelSchema.nullable().optional(),
+    serviceTier: serviceTierSchema.optional(),
     visibility: threadVisibilitySchema.optional(),
     /** After a harness switch, the new agent continues right away. */
     resend: flag.optional(),

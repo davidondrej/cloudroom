@@ -367,7 +367,13 @@ export function handleProviderWarning(
   delta: Extract<ThreadDelta, { kind: "provider.warning" }>,
   events: EventSink,
 ): void {
-  const turnId = delta.vouchedTurn === true ? state.currentTurnId : undefined;
+  // An unknown provider turn stays thread-level: the timeline rejects rows for a turn that never started.
+  const turnId =
+    delta.providerTurnId !== undefined
+      ? state.bbTurnIdByProviderTurnId.get(delta.providerTurnId)
+      : delta.vouchedTurn === true
+        ? state.currentTurnId
+        : undefined;
   events.push(
     buildOptionalTurnEvent(turnId, {
       type: "provider/warning",

@@ -812,11 +812,11 @@ export class CloudroomClient {
   }
 
   /** The user's model pick (`set_model`), or an effort alone (`set_effort`): the session runs it from its next turn. */
-  setModel(sessionId: string, id: string, model: string | undefined, reasoning?: string, idleOnly = false) {
+  setModel(sessionId: string, id: string, model: string | undefined, reasoning?: string, idleOnly = false, speed?: string) {
     return this.#command(
       `${sessionPath(sessionId)}/model`,
       "model",
-      { request_id: id, ...(model ? { model } : {}), ...(reasoning ? { reasoning } : {}), ...(idleOnly ? { idle_only: true } : {}) },
+      { request_id: id, ...(model ? { model } : {}), ...(reasoning ? { reasoning } : {}), ...(idleOnly ? { idle_only: true } : {}), ...(speed ? { service_tier: speed } : {}) },
       sessionId,
     );
   }

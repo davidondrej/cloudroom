@@ -23,6 +23,7 @@ import type { AppDeps } from "../../types.js";
 import { assertThreadSectionExists } from "./query-helpers.js";
 import {
   applyThreadExecutionPatch,
+  applyThreadSpeed,
   applyThreadMetadataUpdate,
   hasThreadExecutionPatchFields,
 } from "./update-execution.js";
@@ -88,6 +89,9 @@ export function registerThreadMutationRoutes(
     const resendOutcome = hasThreadExecutionPatchFields(payload)
       ? await applyThreadExecutionPatch(deps, thread, payload)
       : null;
+    if (payload.serviceTier) {
+      await applyThreadSpeed(deps, thread.id, payload.serviceTier);
+    }
     const updated = await applyThreadMetadataUpdate(deps, thread, payload);
 
     if (resendOutcome?.delivery === "failed") {

@@ -324,6 +324,7 @@ export function createThreadRecord(
       originPluginId: args.request.originPluginId ?? null,
       pluginMetadata: args.request.pluginMetadata,
       visibility: args.request.visibility,
+      serviceTierOverride: args.request.serviceTier,
       createdAt: args.createdAt,
       latestAttentionAt: args.latestAttentionAt,
       // Every thread starts `pending`, with no exception to parameterise.

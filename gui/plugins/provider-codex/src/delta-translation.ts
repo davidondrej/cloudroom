@@ -10,6 +10,7 @@ import {
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import {
   buildCodexProviderErrorDelta,
+  blockedHookTurn,
   buildHookFailureWarning,
   checkAndRecordTerminalErrorDuplicate,
   clearErrorTrackingForThread,
@@ -529,7 +530,12 @@ export function translateCodexEventToDeltas(
     const blocked = commandGuardBlockReason(envelope.data.params);
     if (blocked) {
       return [
-        { kind: "provider.warning", category: "general", summary: blocked },
+        {
+          kind: "provider.warning",
+          category: "general",
+          summary: blocked,
+          ...blockedHookTurn(envelope.data.params),
+        },
       ];
     }
     const hookWarn = buildHookFailureWarning(envelope.data.params);

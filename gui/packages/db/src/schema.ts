@@ -568,6 +568,7 @@ export const threads = sqliteTable(
     reasoningLevelOverride: text(
       "reasoning_level_override",
     ).$type<ReasoningLevel>(),
+    serviceTierOverride: text("service_tier_override").$type<ServiceTier>(),
     title: text("title"),
     titleFallback: text("title_fallback"),
     purpose: text("purpose", { mode: "json" }).$type<ThreadPurpose>(),

@@ -1232,6 +1232,7 @@ export function foldEvents(
           seen.row.title = `${op.row.title} ×${seen.count}`;
         }
       } else {
+        if (effectiveParent) state.parentByRow.set(op.row, effectiveParent);
         state.rows.push(op.row);
       }
       continue;

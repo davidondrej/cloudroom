@@ -319,7 +319,9 @@ async function switchThenResend(
       thread.id,
       { providerId: target.providerId },
     );
-    requireReady(deps, thread, target, permissionMode);
+    await requireReady(deps, thread, target, permissionMode);
+    if (run.late) throw switchTimeout();
+    if (options.isCancelled?.()) throw new ApiError(409, "never_stop_stale", "Harness switch cancelled.");
     const environment = thread.environmentId
       ? getEnvironment(deps.db, thread.environmentId)
       : null;
@@ -349,7 +351,7 @@ async function switchThenResend(
     }
     deps.db.transaction((tx) => {
       updateThread(tx, deps.hub, threadId, { providerId: target.providerId });
-      setThreadExecutionOverride(tx, { threadId, ...override });
+      setThreadExecutionOverride(tx, { threadId, ...override, serviceTierOverride: "default" });
       record(tx);
     });
     run.switched = true;
@@ -374,13 +376,14 @@ async function switchThenResend(
 }
 
 /** An agent that can't build its launch options (say Cloudroom Agent, signed out) says why before the current one stops. */
-function requireReady(
+async function requireReady(
   deps: LoggedPendingInteractionWorkSessionDeps,
   thread: Thread,
   target: HarnessSwitch,
   permissionMode: PermissionMode,
-): void {
+): Promise<void> {
   try {
+    if (target.providerId === "uncensored") await cloudroom(deps).sandboxes.uncensoredForTurn();
     deps.providerRegistry.get(target.providerId)?.deriveProviderOptions({
       threadId: thread.id,
       projectId: thread.projectId,

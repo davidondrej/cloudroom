@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
-import { cloudroomCommands, cloudroomThreads, type DbTransaction } from "@cloudroom/db";
-import { cliSelectsModel, defaultReasoningLevel, PERSONAL_PROJECT_ID, reasoningLevelSchema, reconcileReasoningLevel, type ReasoningLevel, type Thread } from "@cloudroom/domain";
+import { cloudroomCommands, cloudroomThreads, getThreadSpeed, type DbTransaction } from "@cloudroom/db";
+import { cliSelectsModel, defaultReasoningLevel, PERSONAL_PROJECT_ID, reasoningLevelSchema, reconcileReasoningLevel, type ReasoningLevel, type ServiceTier, type Thread } from "@cloudroom/domain";
 import type { CreateThreadRequest, ForkThreadRequest } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import { CloudroomClient, CloudroomConnectionError, CloudroomError } from "./client.js";
@@ -14,6 +14,7 @@ import { copyKey, localProjectNote, planProjectCopy, reportProjectCopy, workspac
 import { assertCloudSwitchModel, assertThreadOwner, cloudPromptLimit, cloudStep, coreModel, drainCloudSession, feature, folderWorkspace, harnessProfile, loadSwitchCapabilities, promptPayload, publicError, reasoningLevels, roomIds, ROOT_WORKSPACE, startFailure, takesNoEffort, resolveSwitchTarget, waitQuietSession, WEBSITE_CHILD, WORKING, type Capabilities } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread } from "./sandboxes.js";
+import { keyFields, requireNoSessionDependents } from "./session-controls.js";
 import { binding, command, commands, coreInUse, projectCopyProgress, saveBinding, saveCommandState, personal, saveStatus, teleportBlocked, type Binding, type Command } from "./store.js";
 import { importCodexLogin } from "./sync.js";
 import type { CloudTransfers } from "./transfers.js";
@@ -25,7 +26,7 @@ export interface LifecycleHooks {
   readHistory: (threadId: string, again?: boolean) => Promise<void>;
   enqueue: (threadId: string, id: string, action: Command["command"], input: object, at?: number) => void;
   currentReasoning: (threadId: string, saved: Binding) => string;
-  keyFields: (source: string | undefined) => Promise<{ key_source?: string; no_env?: true }>;
+  saveSpeed: (thread: Thread, speed: ServiceTier, tx: DbTransaction) => void;
   copyPiSetup: (client: CloudroomClient, sandbox: boolean) => Promise<void>;
   requireCloudClaude?: () => Promise<void>;
 }
@@ -339,7 +340,7 @@ export class CloudLifecycle {
     if (!(await this.rt.newThreadsInSandboxes())) throw new ApiError(409, "cloudroom_unsupported", "Cloud forks need cloud sandboxes.");
     const capabilities = await this.rt.savedCapabilities();
     if (capabilities && !capabilities.fork) throw new ApiError(409, "cloudroom_update", "Update the cloud core to fork Cloud threads.");
-    const keys = await this.hooks.keyFields(source.id);
+    const keys = await keyFields(this.rt, source.id);
     const fork = saved ? await cloudForkPoint(this.rt.host.deps, source, request.sourceSeqEnd) : localForkPoint(this.rt.host.deps, source, request.sourceSeqEnd);
     const project = this.rt.host.getProject(source.projectId);
     if (!project) throw new ApiError(404, "project_not_found", "Project not found");
@@ -347,6 +348,7 @@ export class CloudLifecycle {
     const resolvedInput = await this.rt.host.resolvePluginMentions(request.input);
     const payload = promptPayload(resolvedInput, source.providerId, capabilities?.attachments === false ? false : profile?.attachments ?? true, cloudPromptLimit(capabilities));
     const reasoning = request.reasoningLevel ?? (saved ? this.hooks.currentReasoning(source.id, saved) : last?.reasoningLevel ?? "none");
+    const speed = request.serviceTier ?? getThreadSpeed(this.rt.host.db, source.id) ?? "default";
     const workspace = project.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) };
     const projectNote = project.id === PERSONAL_PROJECT_ID ? undefined : await localProjectNote(this.rt.host.deps, project.id);
     const thread = this.rt.host.db.transaction((tx) => {
@@ -363,11 +365,12 @@ export class CloudLifecycle {
           strip_ai_co_authors: this.rt.host.getAppSettings().stripAiCoAuthorsEnabled,
           ...(this.rt.host.getAppSettings().codexContextWindow !== null ? { codex_context_window: this.rt.host.getAppSettings().codexContextWindow! } : {}),
           ...this.rt.host.snapshotSystemPrompt(tx, created, this.rt.sandboxes.vpsConnected, projectNote),
-          ...(request.serviceTier && request.serviceTier !== "default" ? { service_tier: request.serviceTier } : {}),
+          ...(speed !== "default" ? { service_tier: speed } : {}),
           ...(this.children.isHeldStart(startRequestId) ? { awaiting_core: true } : {}),
         })),
         createdAt: Date.now(),
       }).run();
+      this.hooks.saveSpeed(created, speed, tx);
       this.rt.host.queueTitle(tx, created.id, request.input);
       if (!request.title && this.rt.host.shouldGenerateTitle(request.input)) {
         tx.insert(cloudroomCommands).values({ id: `title_${created.id}`, threadId: created.id, command: "title", input: JSON.stringify({ input: request.input }), createdAt: Date.now() }).run();
@@ -511,6 +514,7 @@ export class CloudLifecycle {
       saveBinding(tx, thread.id, { ...started, model: target.model, cursor: 0, nativeId: null, turnId: null, error: null });
       if (thread.status === "error") saveStatus(tx, thread.id, "idle");
       this.rt.host.setExecutionOverride({ threadId: thread.id, modelOverride: null, reasoningLevelOverride: reasoningLevelSchema.safeParse(started.reasoning).data ?? null }, tx);
+      if (target.providerId !== thread.providerId) this.hooks.saveSpeed(thread, "default", tx);
     }, onStep);
     return false;
   }
@@ -549,6 +553,7 @@ export class CloudLifecycle {
         // A failed first prompt starts again on the new agent, like a retry (messaging.ts `retryStart`).
         if (initial.state === "failed" && initial.command === "prompt") { saveCommandState(tx, thread.id, initial.id, "sending"); saveStatus(tx, thread.id, "pending"); appendStartProgress(tx, thread.id, [cloudStep(Boolean(sandboxThread(saved.coreUrl)))], "active", true); }
         this.rt.host.setExecutionOverride({ threadId: thread.id, modelOverride: null, reasoningLevelOverride: reasoningLevelSchema.safeParse(reasoning).data ?? null }, tx);
+        if (target.providerId !== thread.providerId) this.hooks.saveSpeed(thread, "default", tx);
       });
       if (initial.state === "failed" && initial.command === "prompt") { this.rt.resetStartClocks(thread.id); this.rt.notify(thread.id, ["system/thread-provisioning"]); this.hooks.start(); }
       else this.rt.notify(thread.id);
@@ -610,7 +615,7 @@ export class CloudLifecycle {
       if (target.providerId === "claude-code" && thread.providerId !== "claude-code") await this.hooks.requireCloudClaude?.();
       const oldSession = saved.sessionId, sandbox = sandboxThread(saved.coreUrl), sharedSandbox = Boolean(sandbox && sandbox !== thread.id);
       if (this.rt.host.findRunningChild(thread.id)) throw new ApiError(409, "thread_busy", "Wait until this thread's child agents finish, then switch.");
-      const dependentsPromise = sharedSandbox ? (onStep?.("dependents"), this.requireNoSessionDependents(saved, sandbox)) : null;
+      const dependentsPromise = sharedSandbox ? (onStep?.("dependents"), requireNoSessionDependents(this.rt, saved, sandbox)) : null;
       const clientPromise = !sharedSandbox || this.rt.sandboxes.isAwake(sandbox!) ? this.rt.client(saved) : null;
       void clientPromise?.catch(() => {});
       let resumeLoops = dependentsPromise ? await dependentsPromise : [];
@@ -637,7 +642,7 @@ export class CloudLifecycle {
       if (target.providerId === "codex" && capabilities.codex_auth_import && !sandbox) await importCodexLogin(this.rt.host.deps);
       if (target.providerId === "pi") await this.hooks.copyPiSetup(client, Boolean(sandbox));
       continues.value = !sharedSandbox && feature(capabilities, "cloud_threads");
-      if (!continues.value && !sharedSandbox) { onStep?.("dependents"); resumeLoops = await this.requireNoSessionDependents(saved, sandbox); }
+      if (!continues.value && !sharedSandbox) { onStep?.("dependents"); resumeLoops = await requireNoSessionDependents(this.rt, saved, sandbox); }
       const record = await prepare(!continues.value);
       // A child the website started stays one, so its Core alone reports its turns, as before the switch (#1579).
       const startRequestId = `${saved.startRequestId?.startsWith(WEBSITE_CHILD) ? WEBSITE_CHILD : ""}${randomUUID()}`;
@@ -712,22 +717,6 @@ export class CloudLifecycle {
     this.rt.notify(thread.id);
     void this.hooks.deliver(thread.id).catch(() => {});
     return false;
-  }
-
-  /**
-   * Running child agents and Cloud automations stay tied to the old session, which a switch closes.
-   * Core's own "Resume after … plan limit" and "Resume when … is back" loops don't block; their ids come back to delete after the switch.
-   */
-  private async requireNoSessionDependents(saved: Binding, sandbox: string | null): Promise<string[]> {
-    if (!sandbox) return [];
-    const listed = z.object({
-      automations: z.array(z.object({ id: z.string().catch(""), name: z.string().catch(""), session_id: z.string().nullable(), enabled: z.boolean() }).passthrough()),
-    }).safeParse(await this.rt.sandboxes.automations({ action: "list", thread: sandbox }).catch(() => null));
-    if (!listed.success) throw new ApiError(503, "cloudroom_switch", "Couldn't check this thread's loops. Try again in a moment.");
-    const own = listed.data.automations.filter((automation) => automation.enabled && automation.session_id === saved.sessionId);
-    const resume = own.filter((automation) => automation.id && /^Resume (after (\w+ )?plan limit|when .+ is back) · /.test(automation.name));
-    if (own.length > resume.length) throw new ApiError(409, "cloudroom_switch", "This thread has a Cloud loop or wake event. Pause or cancel it, then switch.");
-    return resume.map((automation) => automation.id);
   }
 }
 

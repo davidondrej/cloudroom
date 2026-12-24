@@ -16,6 +16,7 @@ import {
 } from "drizzle-orm";
 import type {
   ReasoningLevel,
+  ServiceTier,
   ThreadOriginKind,
   ThreadStatus,
 } from "@cloudroom/domain";
@@ -193,6 +194,7 @@ export interface SetThreadExecutionOverrideInput {
   threadId: string;
   modelOverride?: string | null;
   reasoningLevelOverride?: ReasoningLevel | null;
+  serviceTierOverride?: ServiceTier;
 }
 
 export interface SetThreadStartupContextInput {
@@ -685,6 +687,12 @@ export function getThreadExecutionOverride(
   );
 }
 
+/** The speed picked for a thread. Null: never picked, so its last turn's applies. */
+export function getThreadSpeed(db: ThreadDb, id: string): ServiceTier | null {
+  const columns = { speed: threads.serviceTierOverride };
+  return db.select(columns).from(threads).where(eq(threads.id, id)).get()?.speed ?? null;
+}
+
 export function setThreadExecutionOverride(
   db: ThreadDb,
   input: SetThreadExecutionOverrideInput,
@@ -694,6 +702,9 @@ export function setThreadExecutionOverride(
     ...("modelOverride" in input ? { modelOverride: input.modelOverride } : {}),
     ...("reasoningLevelOverride" in input
       ? { reasoningLevelOverride: input.reasoningLevelOverride }
+      : {}),
+    ...(input.serviceTierOverride
+      ? { serviceTierOverride: input.serviceTierOverride }
       : {}),
   };
   return updateOneRow(db, threads, eq(threads.id, input.threadId), patch);

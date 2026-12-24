@@ -1618,6 +1618,58 @@ it("skips live capabilities on cached Cloud model picks and rolls back via ?mode
   }
 });
 
+it("keeps Fast on the thread for every turn, and only the user changes it", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  const sent: unknown[] = [];
+  let tooOld = false;
+  const core = createServer(async (req, res) => {
+    let text = ""; for await (const chunk of req) text += chunk;
+    const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model", service_tier: true }] });
+    const command = req.url === "/v1/sessions/cr_speed/prompts" ? "prompt" : req.url === "/v1/sessions/cr_speed/model" ? "model" : null;
+    if (!command) return json({});
+    const body = JSON.parse(text);
+    sent.push([command, body.text, body.service_tier]);
+    if (command === "model" && tooOld) return json({}, 422);
+    json({ session_id: "cr_speed", receipt: { request_id: body.request_id, command, state: "accepted", input: {} }, saving: {} }, 202);
+  });
+  core.listen(0, "127.0.0.1"); await once(core, "listening");
+  const address = core.address();
+  if (!address || typeof address === "string") throw new Error("fixture did not listen");
+  try {
+    const coreUrl = `http://127.0.0.1:${address.port}`;
+    await service.configure({ url: coreUrl, token: "x".repeat(40), projectId: project.id });
+    const seed = (providerId: string) => createThread(harness.db, harness.hub, { projectId: project.id, providerId, executionTarget: "cloud", status: "idle" });
+    const thread = seed("codex"), agent = seed("codex"), claude = seed("claude-code");
+    harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl, sessionId: "cr_speed", startRequestId: "speed", model: "test-model", reasoning: "low" }).run();
+    const request = (id: string, method: string, body: object, path = "") => harness.app.request(`/api/v1/threads/${id}${path}`, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const say = async (text: string, more: object = {}) => expect((await request(thread.id, "POST", { mode: "auto", input: [{ type: "text", text, mentions: [] }], ...more }, "/send")).status).toBe(200);
+    const speed = () => service.threadStatus(thread.id)?.serviceTier;
+    expect((await request(claude.id, "PATCH", { serviceTier: "fast" })).status).toBe(400);
+    expect((await request(thread.id, "PATCH", { serviceTier: "fast" })).status).toBe(200);
+    await expect.poll(() => sent).toEqual([["model", undefined, "fast"]]);
+    // Core has it, so messages leave it out and queued ones follow a later pick. Another agent's own speed is for its message.
+    await say("yours", { serviceTier: "fast" });
+    await say("agent", { senderThreadId: agent.id });
+    await say("slow agent", { senderThreadId: agent.id, serviceTier: "default" });
+    await expect.poll(() => sent.slice(1)).toEqual([["prompt", "yours", undefined], ["prompt", "agent", undefined], ["prompt", "slow agent", "default"]]);
+    expect(speed()).toBe("fast");
+    // Picked on another device.
+    projectRecords(harness.db, thread.id, [{ sequence: 1, timestamp_ms: Date.now(), session_id: "cr_speed", kind: "receipt", data: { request_id: "phone", command: "model", state: "accepted", input: { service_tier: "default" } } }]);
+    expect(speed()).toBe("default");
+    // An older Core refuses the pick, so each message carries it, another agent's too.
+    tooOld = true;
+    expect((await request(thread.id, "PATCH", { serviceTier: "fast" })).status).toBe(200);
+    await say("old core", { senderThreadId: agent.id });
+    await expect.poll(() => sent.at(-1)).toEqual(["prompt", "old core", "fast"]);
+  } finally {
+    service.stop(); core.closeAllConnections(); core.close(); await harness.cleanup();
+  }
+});
+
 it("tells Core each effort pick, lists it, and sends it with each message to a Core too old for that", async () => {
   const harness = await createTestAppHarness();
   const { host } = seedHostSession(harness.deps);

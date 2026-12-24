@@ -373,6 +373,14 @@ export function maybeWindowsSandboxWarning(
   ];
 }
 
+// The agent got the reason and moved on, so a block belongs in its work log, not under its answer.
+export function blockedHookTurn(params: Record<string, unknown> | undefined): {
+  providerTurnId?: string;
+} {
+  const turnId = params && getStringProperty(params, "turnId");
+  return turnId ? { providerTurnId: turnId } : {};
+}
+
 export function buildHookFailureWarning(
   params: Record<string, unknown> | undefined,
 ): ThreadDelta | null {
@@ -416,6 +424,7 @@ export function buildHookFailureWarning(
   return {
     kind: "provider.warning",
     category: "general",
+    ...(status === "blocked" ? blockedHookTurn(params) : {}),
     summary:
       presentationTitle(
         `${hookLabel} ${status}${reason ? `: ${reason}` : ""}`,

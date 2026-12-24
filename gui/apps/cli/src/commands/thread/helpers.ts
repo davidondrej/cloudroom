@@ -187,7 +187,7 @@ export function parsePermissionMode(raw?: string): PermissionMode | undefined {
   );
 }
 
-// Cloud status has no permission mode or service tier, so only Local threads carry them.
+// Cloud status has no permission mode, so only Local threads carry it.
 export type ExecutionSummary = {
   model: string;
   reasoningLevel: string;

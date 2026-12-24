@@ -88,6 +88,7 @@ export class CloudDelivery {
     if (this.timer) return;
     this.rt.stopped = false;
     this.rt.sandboxes.startTimers();
+    if (this.rt.host.deps.providerRegistry.get("uncensored")) void this.rt.sandboxes.uncensored().catch(() => {});
     void macHarnessVersions(); // Warm, so the first Cloud wake does not wait on 5 CLIs.
     this.stopWatching = this.rt.host.onThreadWatched((threadId) => this.onThreadWatched(threadId));
     void this.rt.me().catch(() => {});
@@ -558,7 +559,7 @@ export class CloudDelivery {
       }
       const text = context ? `${enriched.text}\n\n${context}` : enriched.text;
       const content = context && Array.isArray(enriched.content) ? [...enriched.content, { type: "text", text: `\n${context}` }] : enriched.content;
-      const options = { ...(capabilities.structured_prompt && content !== undefined ? { content: content as never } : {}), ...(attachments.length ? { attachments: attachments as never } : {}), ...(parsed.service_tier ? { service_tier: parsed.service_tier } : {}) };
+      const options = { ...(capabilities.structured_prompt && content !== undefined ? { content: content as never } : {}), ...(attachments.length ? { attachments: attachments as never } : {}), service_tier: parsed.service_tier ?? this.queue.unsharedSpeed(threadId) };
       const windowOption = await autoCompactOption(this.rt, threadId, capabilities, harness, saved.model);
       return fork
         ? client.rewind(sessionId, `fork_${threadId}`, fork.before, fork.last_turn_id, { request_id: pending.id, text, ...(parsed.reasoning ? { reasoning: parsed.reasoning } : {}), ...options, ...windowOption }, true, parsed.person, parsed.unattended)
@@ -586,7 +587,8 @@ export class CloudDelivery {
       }
       const key = `${saved.coreUrl} ${harness}`;
       try {
-        const result = await client.setModel(sessionId, pending.id, parsed.model, parsed.reasoning, Boolean(parsed.idleSessionId));
+        if (parsed.service_tier) this.rt.host.db.update(cloudroomCommands).set({ input: JSON.stringify({ ...parsed, session: sessionId }) }).where(eq(cloudroomCommands.id, pending.id)).run();
+        const result = await client.setModel(sessionId, pending.id, parsed.model, parsed.reasoning, Boolean(parsed.idleSessionId), parsed.service_tier);
         this.rt.modelSwitchers.add(key);
         return result;
       } catch (error) {

@@ -56,7 +56,7 @@ import {
 import { captureModelSwitch } from "./setup-telemetry.js";
 import type { CloudQueue } from "./queue.js";
 import { retryHermes } from "./hermes-retry.js";
-import { cancelUnsentCompact, clearContext, compact, setGoal, type CloudGoal } from "./session-controls.js";
+import { cancelUnsentCompact, clearContext, compact, keyFields, setGoal, type CloudGoal } from "./session-controls.js";
 import { requireSignedIn } from "./signed-out.js";
 import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
@@ -84,16 +84,6 @@ export class CloudMessaging {
     private readonly hooks: MessagingHooks,
   ) {}
 
-  /** A new Cloud child or fork gets only the API keys of the sandbox its source runs in (ADR 0342), so a run with
-   *  some keys never hands out more: a --shared-sandbox source runs in its parent's. Without `.env` in that list, it
-   *  gets no `.env` files from this Mac either. Decided once, before it starts, and saved with its first message. */
-  async keyFields(source: string | undefined): Promise<{ key_source?: string; no_env?: true }> {
-    const sandbox = source ? sandboxThread(binding(this.rt.host.db, source)?.coreUrl ?? "") : null;
-    if (!sandbox) return {};
-    const keys = await this.rt.sandboxes.loopSecrets(sandbox);
-    return { key_source: sandbox, ...(keys && !keys.includes(".env") ? { no_env: true as const } : {}) };
-  }
-
   threadStatus(threadId: string) { return cloudThreadStatus(this.rt, this.queue, threadId); }
 
   async create(request: CreateThreadRequest, awaitingCore = false, fork?: { sourceThreadId: string; endSequence: number }): Promise<Thread> {
@@ -112,7 +102,7 @@ export class CloudMessaging {
     const sandbox = await this.rt.newThreadsInSandboxes();
     const connection = sandbox ? null : await this.rt.connection();
     const envFiles = request.cloudSecrets?.split(",").some((name) => name.trim() === ".env");
-    const keys = { ...await this.keyFields(codeFrom), ...(limited ? { secrets: request.cloudSecrets, ...(envFiles ? {} : { no_env: true }) } : {}), allow_mac: request.cloudAllowMac };
+    const keys = { ...await keyFields(this.rt, codeFrom), ...(limited ? { secrets: request.cloudSecrets, ...(envFiles ? {} : { no_env: true }) } : {}), allow_mac: request.cloudAllowMac };
     const project = this.rt.host.getProject(request.projectId);
     if (!project) throw new ApiError(404, "project_not_found", "Project not found");
     if (!isCloudProvider(request.providerId) || (!fork && (request.originKind || request.sourceThreadId)) || request.sendAt || request.pluginSubmission || (request.environment.type !== "project-default" && !codeFrom)) {
@@ -206,6 +196,7 @@ export class CloudMessaging {
         })),
         createdAt: Date.now(),
       }).run();
+      this.queue.saveSpeed(made, request.serviceTier ?? "default", tx);
       if (!fork) {
         projectInitialPrompt(tx, made.id);
         appendStartProgress(tx, made.id, [cloudStep(Boolean(sandbox))], "active", true);
@@ -270,7 +261,7 @@ export class CloudMessaging {
    *  unsent one, and keeps its model and what the thread ran before both. */
   private pick(thread: Thread, reasoning: ReasoningLevel, model?: string, idleSessionId?: string): string {
     const { db } = this.rt.host, saved = binding(db, thread.id)!, id = randomUUID();
-    const waiting = commands(db, thread.id, "sending").filter((item) => item.command === "model");
+    const waiting = commands(db, thread.id, "sending").filter((item) => item.command === "model" && !JSON.parse(item.input).service_tier);
     const unsent = waiting[0] && modelPickSchema.parse(JSON.parse(waiting[0].input));
     const before = unsent?.before ?? { model: saved.model, reasoning: saved.reasoning, override: this.rt.host.getExecutionOverride(thread.id)?.reasoningLevelOverride ?? null };
     db.transaction((tx) => {
@@ -367,6 +358,8 @@ export class CloudMessaging {
    *  effort alone (422) gets it with each message instead, so that pick stays. */
   keepModel(threadId: string, pick: Command, error?: unknown): void {
     const { before, idleSessionId, model } = modelPickSchema.parse(JSON.parse(pick.input));
+    // A speed Core didn't take goes with each message instead.
+    if (!before) return void saveCommandState(this.rt.host.db, threadId, pick.id, "failed");
     const tooOld = !model && error instanceof CloudroomError && error.status === 422;
     if (command(this.rt.host.db, pick.id)?.state !== "sending") return;
     this.rt.host.db.transaction((tx) => {
@@ -469,6 +462,8 @@ export class CloudMessaging {
       return { ok: true, delivery: "sent" };
     }
     if (!previous) this.pickEffort(thread, saved, reasoning, capabilities);
+    // Your speed is the thread's, so it stays off the message. Another agent's is only for its own message.
+    if (!previous && !payload.senderThreadId && payload.serviceTier) this.queue.saveSpeed(thread, payload.serviceTier);
     const pendingModel = this.rt.host.db.select({ id: cloudroomCommands.id, input: cloudroomCommands.input }).from(cloudroomCommands)
       .where(and(eq(cloudroomCommands.threadId, thread.id), eq(cloudroomCommands.command, "model"), eq(cloudroomCommands.state, "sending"))).get();
     const stored = {
@@ -476,7 +471,7 @@ export class CloudMessaging {
       ...(payload.hardQueue ? { hard_queue: true } : {}),
       ...(pendingModel && JSON.parse(pendingModel.input).idleSessionId ? { modelPickId: pendingModel.id } : {}),
       ...(reasoning !== saved.reasoning || pendingModel || (thread.providerId === "uncensored" && capabilities.prompt_reasoning && !feature(capabilities, "set_effort")) ? { reasoning } : {}),
-      ...(payload.serviceTier && payload.serviceTier !== "default" ? { service_tier: payload.serviceTier } : {}),
+      ...(payload.senderThreadId && payload.serviceTier ? { service_tier: payload.serviceTier } : {}),
       ...(payload.senderThreadId ? { sender_thread_id: payload.senderThreadId } : {}),
     };
     if (previous) {

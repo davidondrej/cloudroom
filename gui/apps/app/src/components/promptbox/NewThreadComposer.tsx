@@ -26,6 +26,7 @@ import { fetchWithAppSurface } from "@/lib/shell/surface";
 import { dropFailedUploads } from "@/lib/stored-uploads";
 import { withLocalStorage } from "@/lib/settings/storage";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
+import { FailedMessageNotice } from "./banner/FailedMessageNotice";
 import { ProviderRequirementBanner } from "./banner/ProviderRequirementBanner";
 import { UNCENSORED_AGENT_ID } from "@/components/thread/timeline/plan-limit-agents";
 import {
@@ -44,12 +45,13 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
-import { useNavigate } from "react-router";
+import { useLocation, useNavigate } from "react-router";
 import {
   findLocalPathProjectSourceForHost,
   PERSONAL_PROJECT_ID,
@@ -130,6 +132,7 @@ import { useComposerTextEffects } from "@/lib/composer/registry";
 import {
   getMutationErrorMessage,
   getUploadErrorMessage,
+  isDefiniteRejection,
 } from "@/lib/display/errors";
 import { promptHistoryEntriesToDrafts } from "@/lib/composer/inputs";
 import { usePromptHistoryEnabled } from "@/hooks/usePromptHistoryEnabled";
@@ -227,7 +230,7 @@ export interface NewThreadComposerState {
   pluginComposerHost: PluginComposerHost;
   textEffects: NewThreadPromptBoxProps["textEffects"];
   isSubmitting: boolean;
-  seedEnvironmentSelectionValue: (value: string) => void;
+  seedEnvironmentSelectionValue: (value: string | null) => void;
   setEnvironmentSelectionValue: (
     value: string,
     providerHostId?: string | null,
@@ -622,6 +625,7 @@ export function NewThreadComposer({
 }: NewThreadComposerProps) {
   const isPaneVisible = !(useOptionalPaneContext()?.isHidden ?? false);
   const navigate = useNavigate();
+  const { key: visit } = useLocation();
   const cloudConnection = useCloudroomConnection(isPaneVisible);
   const cloudLocked = useCloudLocked();
   const [storedExecutionTarget, setExecutionTarget] = useState<
@@ -1338,9 +1342,9 @@ export function NewThreadComposer({
     ],
   );
   const seedEnvironmentSelectionValue = useCallback(
-    (value: string) => {
+    (value: string | null) => {
       setUserPickedEnvironment(null);
-      setCreationEnvironmentSelectionValue(value);
+      if (value !== null) setCreationEnvironmentSelectionValue(value);
     },
     [setCreationEnvironmentSelectionValue, setUserPickedEnvironment],
   );
@@ -1714,6 +1718,16 @@ export function NewThreadComposer({
   const isUploadingRef = useRef(false);
   const isCopyingAttachmentsRef = useRef(false);
   const isSubmittingRef = useRef(false);
+  // The prompt being sent. Leaving its page empties the box, so what is typed next never joins it, and sets this to null.
+  const sendingDraftRef = useRef<PromptDraftState | null>(null);
+  const clearSentDraft = promptDraft.clearIfCurrentMatches;
+  useLayoutEffect(
+    () => () => {
+      const sending = isSubmittingRef.current && sendingDraftRef.current;
+      if (sending && clearSentDraft(sending)) sendingDraftRef.current = null;
+    },
+    [clearSentDraft, visit],
+  );
   const uploadPromptAttachment = useUploadPromptAttachment();
   const uploadTargetKey = `${projectId}\0${promptDraft.storageKey}`;
   const currentUploadTargetRef = useRef(uploadTargetKey);
@@ -2071,11 +2085,11 @@ export function NewThreadComposer({
           : { sendAt: submitOptions.sendAt }),
         ...(pluginSubmission === undefined ? {} : { pluginSubmission }),
       };
-      if (executionTarget === "cloud")
-        request.requestId = await cloudroomRequestId(
-          promptDraft.storageKey,
-          request,
-        );
+      const cloudRequest =
+        executionTarget === "cloud"
+          ? await cloudroomRequestId(promptDraft.storageKey, request)
+          : undefined;
+      if (cloudRequest) request.requestId = cloudRequest.requestId;
       const submittedPickRevision = pickRevisionRef.current;
       const shouldPersistLocalProviderEnv =
         pickedEnvironment?.target === "local" &&
@@ -2087,16 +2101,17 @@ export function NewThreadComposer({
           if (!(await checkUncensoredBeforeSubmit())) {
             return;
           }
+          sendingDraftRef.current = submittedDraft;
           await onSubmit(request);
           promptDraft.clearIfCurrentMatches(submittedDraft);
           dropFailedUploads(promptDraft.storageKey);
           if (executionTarget === "cloud")
             clearCloudroomRequestId(promptDraft.storageKey);
-          clearReuseEnvironment();
           if (selectionScope === "new-thread") {
             saveNewThreadMachine(projectId, seededMachine, storedExecutionTarget, executionTarget, pickedLocal);
           }
           if (pickRevisionRef.current === submittedPickRevision) {
+            clearReuseEnvironment();
             setUserPickedEnvironment(null);
             if (selectionScope === "new-thread") {
               if (shouldPersistLocalProviderEnv) {
@@ -2108,6 +2123,15 @@ export function NewThreadComposer({
             }
           }
         } catch (submitError) {
+          if (sendingDraftRef.current === null) {
+            // Back into an empty box; over a newer prompt it waits in the notice above.
+            promptDraft.restoreIfEmpty(submittedDraft);
+            promptDraft.restoreFailedSend(submittedDraft, {
+              cleared: true,
+              refused: isDefiniteRejection(submitError),
+              request: cloudRequest?.entry,
+            });
+          }
           setComposerError(
             getMutationErrorMessage({
               error: submitError,
@@ -2242,6 +2266,7 @@ export function NewThreadComposer({
       const disabledReason = options.blockedReason ?? submitDisabledReason;
       return (
         <PromptDraftContextsContext.Provider value={currentDraft.contexts}>
+        <FailedMessageNotice storageKey={promptDraft.storageKey} />
         <NewThreadPromptBox
           id={options.id}
           focusRequest={promptBoxFocusRequest}

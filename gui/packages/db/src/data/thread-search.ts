@@ -1,7 +1,8 @@
-import { and, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import type { ThreadSearchSourceKind } from "@cloudroom/domain";
 import { threadSearchSourceKindSchema } from "@cloudroom/domain";
 import type { DbConnection } from "../connection.js";
+import { readInBackground } from "../search/background-read.js";
 import { environments, threads } from "../schema.js";
 import { createConnectionObserverRegistry } from "./observer-registry.js";
 import { getCachedStatement } from "./statement-cache.js";
@@ -460,8 +461,7 @@ function formatSearchMatch(
   };
 }
 
-function queryRankedFtsRows(
-  db: DbConnection,
+function rankedFtsQuery(
   args: {
     limitPerGroup: number;
     tokenQueries: readonly FtsTokenQuery[];
@@ -471,7 +471,7 @@ function queryRankedFtsRows(
     excludeCloud?: boolean;
     excludeOriginPluginId?: string;
   },
-): RawSearchMatchRow[] {
+): SQL {
   const tokenSelects = args.tokenQueries.map(
     (entry, idx) => sql`
       SELECT rowid AS segmentRowid, rank AS segmentRank, ${idx} AS tokenIndex
@@ -503,7 +503,7 @@ function queryRankedFtsRows(
       ? sql``
       : sql`AND (t.origin_plugin_id IS NULL OR t.origin_plugin_id != ${args.excludeOriginPluginId})`;
 
-  return db.all<RawSearchMatchRow>(sql`
+  return sql`
     WITH matched_segments AS MATERIALIZED (
       ${sql.join(tokenSelects, sql` UNION ALL `)}
     ),
@@ -596,7 +596,7 @@ function queryRankedFtsRows(
     WHERE isTitle = 1
       OR segmentOrder <= ${MESSAGE_MATCHES_PER_THREAD}
     ORDER BY archived ASC, threadOrder ASC, isTitle DESC, segmentOrder ASC
-  `);
+  `;
 }
 
 function hydrateMatchGroup(
@@ -761,44 +761,54 @@ export function hydrateThreadSearchFromExternalMatches(
   };
 }
 
-export function searchThreadsWithPendingInteractionState(
-  db: DbConnection,
-  args: SearchThreadsWithPendingInteractionStateArgs,
-): ThreadSearchResults {
+function planThreadSearch(args: SearchThreadsWithPendingInteractionStateArgs) {
   const tokens = tokenizeQuery(args.query);
   const tokenQueries = buildUniqueFtsTokenQueries(tokens);
-  if (tokenQueries.length === 0) {
-    return {
-      active: { total: 0, results: [] },
-      archived: { total: 0, results: [] },
-    };
-  }
-
   const limitPerGroup = Math.min(
     Math.max(args.limitPerGroup, 1),
     THREAD_SEARCH_LIMIT_PER_GROUP_MAX,
   );
-
-  const matchedRows = queryRankedFtsRows(db, {
-    limitPerGroup,
-    tokenQueries,
-    projectId: args.projectId,
-    hasParent: args.hasParent,
-    hostId: args.hostId,
-    excludeCloud: args.excludeCloud,
-    excludeOriginPluginId: args.excludeOriginPluginId,
-  });
-
   return {
-    active: hydrateMatchGroup(
-      db,
-      matchedRows.filter((row) => row.archived === 0),
-      tokens,
-    ),
-    archived: hydrateMatchGroup(
-      db,
-      matchedRows.filter((row) => row.archived === 1),
-      tokens,
-    ),
+    query:
+      tokenQueries.length === 0
+        ? null
+        : rankedFtsQuery({ ...args, limitPerGroup, tokenQueries }),
+    tokens,
   };
+}
+
+function groupSearchRows(
+  db: DbConnection,
+  rows: readonly RawSearchMatchRow[],
+  tokens: readonly string[],
+): ThreadSearchResults {
+  const group = (archived: number) =>
+    hydrateMatchGroup(
+      db,
+      rows.filter((row) => row.archived === archived),
+      tokens,
+    );
+  return { active: group(0), archived: group(1) };
+}
+
+export function searchThreadsWithPendingInteractionState(
+  db: DbConnection,
+  args: SearchThreadsWithPendingInteractionStateArgs,
+): ThreadSearchResults {
+  const { query, tokens } = planThreadSearch(args);
+  return groupSearchRows(db, query ? db.all(query) : [], tokens);
+}
+
+/** The same search on a background thread, so a slow one never freezes the server. */
+export async function searchThreadsInBackground(
+  db: DbConnection,
+  args: SearchThreadsWithPendingInteractionStateArgs,
+  signal?: AbortSignal,
+): Promise<ThreadSearchResults> {
+  const { query, tokens } = planThreadSearch(args);
+  return groupSearchRows(
+    db,
+    query ? await readInBackground(db, query, signal) : [],
+    tokens,
+  );
 }

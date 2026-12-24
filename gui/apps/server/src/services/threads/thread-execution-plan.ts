@@ -594,6 +594,7 @@ export async function resolveExistingThreadExecutionPlan(
     supportsServiceTier
       ? [
           input.serviceTier?.value,
+          thread.serviceTierOverride ?? undefined,
           lastExecution?.serviceTier,
           projectExecution?.serviceTier,
         ]

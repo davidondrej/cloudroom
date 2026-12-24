@@ -105,9 +105,12 @@ def codex():
                     send({"id": message["id"], "error": {"code": -32600, "message": f"no rollout found for thread id {native}"}})
                     continue
                 result = {"thread": {"id": native, "path": str(path)}, "model": params["model"]}
+            elif method == "thread/settings/update":
+                with path.open("a") as file: file.write(json.dumps({"fixture": "settings", "speed": params["serviceTier"]}) + "\n")
+                send({"id": message["id"], "result": {}})
             elif method == "turn/start":
                 with path.open("a") as file:
-                    file.write(json.dumps({"fixture": "turn", "reasoning": params.get("effort"), "text": params["input"][0]["text"]}) + "\n")
+                    file.write(json.dumps({"fixture": "turn", "reasoning": params.get("effort"), "speed": params.get("serviceTierForTurn"), "text": params["input"][0]["text"]}) + "\n")
                 with Path(native + ".requests").open("a") as audit:
                     audit.write(params["clientUserMessageId"] + "\n")
                 text = params["input"][0]["text"]
@@ -1894,6 +1897,18 @@ for line in sys.stdin:
         turns = [json.loads(line) for line in Path(self.status()["native_path"]).read_text().splitlines()]
         self.assertEqual([turn["reasoning"] for turn in turns if turn.get("fixture") == "turn"], ["max", "max"])
         self.assertEqual(self.status()["receipts"]["effort"]["input"], {"model":"fixture", "reasoning":"max"})
+
+    def test_a_speed_pick_runs_every_later_turn_and_reaches_codex(self):
+        self.seed(); self.start(); self.ready()
+        self.service.request("POST", "/v1/sessions/cr_seed/model", {"request_id":"speed", "service_tier":"fast"}, 202)
+        for turn, own in (("auto_wake", {}), ("relay_agent", {"service_tier":"default"}), ("notice_child", {})):
+            self.service.request("POST", "/v1/sessions/cr_seed/prompts", {"request_id":turn, "text":turn, **own}, 202)
+            self.wait(lambda:self.status()["receipts"][turn]["state"] == "completed", turn)
+            self.service.stop(); self.start(); self.ready()
+        lines = [json.loads(line) for line in Path(self.status()["native_path"]).read_text().splitlines()]
+        self.assertEqual([line["speed"] for line in lines if line.get("fixture") == "turn"], ["priority", "default", "priority"])
+        # Codex's own thread has it too, for the goal turns it starts itself.
+        self.assertEqual({line["speed"] for line in lines if line.get("fixture") == "settings"}, {"priority"})
 
     def test_rewind_blocks_dispatch_and_replays_replacement_once(self):
         self.seed(); self.start(); self.ready()

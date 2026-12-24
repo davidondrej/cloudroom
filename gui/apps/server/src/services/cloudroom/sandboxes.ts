@@ -7,6 +7,7 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import type { HostDaemonContributedEnvEntry } from "@cloudroom/host-daemon-contract";
+import type { CloudroomUncensoredStatus as UncensoredStatus } from "@cloudroom/sdk";
 import { cursorAuthFile, execPortableFile, findCliExecutable, hermesHome, killPortableProcess, readCursorAuth, spawnPortableProcess, tarCommand, userEnvironmentEntries } from "@cloudroom/process-utils";
 import { stripLocalHermesConfigYaml } from "@cloudroom/process-utils/local-models";
 import { stripCloudroomKimiToml, stripCloudroomYamlProvider } from "@cloudroom/process-utils/cloudroom-inference";
@@ -1491,6 +1492,21 @@ export function revokeDesktopToken(account: SandboxAccount): void {
 
 const AGENT_GRANT_RENEW_MS = 86_400_000, AGENT_GRANT_RETRY_MS = 5_000, AGENT_GRANT_RETRY_MAX_MS = 300_000;
 const UNCENSORED_DENIED_MS = 600_000;
+const uncensoredGrantSchema = z.object({
+  token: z.string().min(1), expiresAt: z.number(), baseUrl: z.string().min(1),
+  models: z.array(z.object({ id: z.string().min(1) }).catchall(z.json())).min(1),
+  parameterCounts: z.record(z.string(), z.string()).catch({}),
+  modelInfo: z.record(z.string(), z.json()).catch({}),
+});
+type UncensoredCache = {
+  key: string;
+  until: number;
+  delay: number;
+  value?: UncensoredStatus;
+  grant?: z.infer<typeof uncensoredGrantSchema>;
+  pending?: Promise<UncensoredStatus>;
+  error?: unknown;
+};
 
 /** Each cloud thread's own sandbox, managed by the website (docs/scopes/sandboxes.md). Lookups never wake it. */
 export class SandboxDirectory {
@@ -2553,6 +2569,7 @@ export class SandboxDirectory {
     cancelMcpSignIns();
     this.signIns = null;
     this.agentGrant = null;
+    this.uncensoredGrant = null;
     this.mcpNames.clear();
     this.mcpAt = 0;
     this.mcpDigest = null;
@@ -3097,38 +3114,72 @@ export class SandboxDirectory {
     }
   }
 
-  private uncensoredGrant: { key: string; value: unknown; until: number; delay: number; error: unknown } | null = null;
-  /** Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time acceptance, and scoped token. Cached in
-   *  memory for 24h per sign-in so background polling stays off the database; `accept` and `refresh` bypass the cache.
-   *  An answer without a token (not eligible yet, notice not accepted) is kept 10 minutes, so bought credits unlock it soon (#4164). */
-  async uncensored(action: "status" | "accept" | "refresh" = "status"): Promise<unknown> {
+  private uncensoredGrant: UncensoredCache | null = null;
+
+  /** Cache per sign-in for a day, or 10 minutes while waiting for eligibility or confirmation (#4164). */
+  async uncensored(action: "status" | "accept" | "refresh" = "status"): Promise<UncensoredStatus> {
+    const signal = this.session.signal;
     const account = await this.account();
+    cancelled(signal);
     if (!account) {
       this.uncensoredGrant = null;
       throw new CloudroomError("Sign in to Cloudroom to use Uncensored.", 401);
     }
     const key = `${account.website} ${account.userId} ${account.token}`, now = Date.now();
     const saved = this.uncensoredGrant?.key === key ? this.uncensoredGrant : null;
-    if (action === "status" && saved && now < saved.until) {
-      if (saved.value) return saved.value;
-      throw saved.error;
+    if (action === "status" && saved) {
+      if (saved.pending) return saved.pending;
+      if (now < saved.until) {
+        if (saved.value) return saved.value;
+        throw saved.error;
+      }
     }
-    try {
-      const body = action === "accept" ? { action: "accept" } : {};
-      const value = await this.call(body, "uncensored", { account, signal: this.session.signal });
-      const ttl = typeof (value as { token?: unknown } | null)?.token === "string" ? AGENT_GRANT_RENEW_MS : UNCENSORED_DENIED_MS;
-      this.uncensoredGrant = { key, value, until: now + ttl, delay: 0, error: null };
-      return value;
-    } catch (error) {
-      if (action !== "status") throw error;
-      const refused = error instanceof CloudroomError && (error.status === 401 || error.status === 403);
-      const old = saved?.value as { expiresAt?: number } | null | undefined;
-      const value = !refused && old?.expiresAt && old.expiresAt > now ? old : null;
-      const delay = Math.min(saved?.delay ? saved.delay * 2 : AGENT_GRANT_RETRY_MS, AGENT_GRANT_RETRY_MAX_MS);
-      this.uncensoredGrant = { key, value, until: now + delay, delay, error };
-      if (value) return value;
-      throw error;
-    }
+
+    // Share a cold read across sends. A refresh or confirmation supersedes it.
+    const entry: UncensoredCache = { key, until: 0, delay: 0 };
+    this.uncensoredGrant = entry;
+    entry.pending = (async () => {
+      try {
+        const body = action === "accept" ? { action } : {};
+        const value = await this.call(body, "uncensored", { account, signal }) as UncensoredStatus;
+        cancelled(signal);
+        entry.value = value;
+        entry.until = value?.token && value.expiresAt ? Math.min(value.expiresAt, now + AGENT_GRANT_RENEW_MS) : now + UNCENSORED_DENIED_MS;
+        return value;
+      } catch (error) {
+        cancelled(signal);
+        const refused = error instanceof CloudroomError && (error.status === 401 || error.status === 403);
+        if (!refused && saved?.value?.expiresAt && saved.value.expiresAt > Date.now()) entry.value = saved.value;
+        entry.delay = Math.min(saved?.delay ? saved.delay * 2 : AGENT_GRANT_RETRY_MS, AGENT_GRANT_RETRY_MAX_MS);
+        entry.until = Math.min(entry.value?.expiresAt ?? Infinity, Date.now() + entry.delay);
+        entry.error = error;
+        if (action === "status" && entry.value) return entry.value;
+        throw error;
+      } finally {
+        delete entry.pending;
+      }
+    })();
+    return entry.pending;
+  }
+
+  async uncensoredForTurn() {
+    const status = await this.uncensored();
+    const entry = this.uncensoredGrant;
+    if (!entry || entry.value !== status) throw new CloudroomError(ACCOUNT_CHANGED);
+    if (status?.eligible !== true) throw new CloudroomError("Uncensored requires a paid Cloudroom plan or at least $10 in bought Cloud Credits.", 403);
+    if (status.accepted !== true) throw new CloudroomError("Confirm the one-time Uncensored notice in the harness picker before sending a message.", 403);
+    const grant = entry.grant ?? uncensoredGrantSchema.safeParse(status).data;
+    if (!grant || grant.expiresAt <= Date.now()) throw new CloudroomError("Uncensored sent no valid token. Sign in again and retry.");
+    entry.grant = grant;
+    return grant;
+  }
+
+  /** Check object identity before serialization. A sign-in change during a host wait replaces the cache. */
+  assertUncensoredGrant(grant: unknown): void {
+    const current = this.uncensoredGrant?.grant;
+    if (current && current === grant && current.expiresAt > Date.now()) return;
+    void this.uncensored().catch(() => {});
+    throw new CloudroomError(ACCOUNT_CHANGED);
   }
 
   private member: { userId: string; value: boolean; at: number } | null = null;

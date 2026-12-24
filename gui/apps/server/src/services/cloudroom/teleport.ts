@@ -1,5 +1,5 @@
 import { readRegularFile } from "@cloudroom/config/chat-file-copies";
-import { COMPUTER, DIRECTOR_PLUGIN_ID, DIRECTOR_TELEPORT_MESSAGE, isStoredFile, maskStoredShellEnvValues } from "@cloudroom/domain";
+import { COMPUTER, DIRECTOR_PLUGIN_ID, DIRECTOR_TELEPORT_MESSAGE, isStoredFile, maskStoredShellEnvValues, serviceTierSchema } from "@cloudroom/domain";
 import { randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { BlockList } from "node:net";
@@ -26,6 +26,7 @@ import {
   getEnvironment,
   getProject,
   getThread,
+  getThreadSpeed,
   listNonDeletedChildThreads,
   listQueuedThreadMessages,
   queuedThreadMessages,
@@ -530,7 +531,7 @@ class Teleport {
     const execution = {
       model: choice?.model ?? last.model,
       reasoning: choice?.reasoning ?? last.reasoningLevel ?? "none",
-      serviceTier: last.serviceTier ?? "default",
+      serviceTier: getThreadSpeed(this.deps.db, threadId) ?? last.serviceTier ?? "default",
     };
     const queuedRows = sessions.flatMap((source) =>
       listQueuedThreadMessages(this.deps.db, source.threadId),
@@ -1560,6 +1561,7 @@ class Teleport {
           })
           .run();
       else saveBinding(tx, state.threadId, { sessionId: remote.session_id });
+      cloudroom(this.deps).saveSpeed(getThread(tx, state.threadId)!, serviceTierSchema.parse(state.serviceTier), tx);
       tx.update(threads)
         .set({
           executionTarget: "cloud",

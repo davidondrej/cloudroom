@@ -808,6 +808,13 @@ impl Local {
                         session.reasoning = Some(level.to_owned());
                     }
                 }
+                // A speed pick, or the speed an agent started this child with.
+                if matches!(receipt.command.as_str(), "start" | "model")
+                    && !session.receipts.contains_key(&receipt.request_id)
+                    && let Some(tier) = prompt::service_tier(&receipt.input)
+                {
+                    session.service_tier = Some(tier);
+                }
                 if receipt.command == "reorder"
                     && receipt.state == "accepted"
                     && !session.receipts.contains_key(&receipt.request_id)
@@ -1103,6 +1110,7 @@ impl Local {
             "continuing" => session.continuing = record.data["session"].as_str().map(str::to_owned),
             "continued" => {
                 session.continued = Some(record.data.clone());
+                session.service_tier = prompt::service_tier(&record.data);
                 session.tokens_restored = true;
                 session.last_usage = None;
                 if session.last_app_prompt.is_none() && !record.data["last_app_prompt"].is_null() {

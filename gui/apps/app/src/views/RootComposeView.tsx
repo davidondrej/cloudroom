@@ -156,9 +156,8 @@ import {
   RootComposeSecondaryContent,
 } from "./RootComposeSecondaryContent";
 import { prefetchThreadTimeline } from "@/hooks/queries/thread-queries";
-import { useCommittedRef } from "@/hooks/useLatestRef";
 import { RootComposeMobileRecents } from "./RootComposeMobileRecents";
-import type { StartingThreadMessage } from "./StartingThread";
+import type { StartingThread, StartingThreadMessage } from "./StartingThread";
 import {
   shouldLoadThreadStorageFileList,
   useThreadStorageViewer,
@@ -198,9 +197,6 @@ import type { RootComposeTerminalTarget } from "./RootComposePanelTabContent";
 
 const ROOT_COMPOSE_FIXED_PANEL_STATE_ID = "root-compose";
 
-const LazyStartingThread = lazy(() =>
-  import("./StartingThread").then((m) => ({ default: m.StartingThread })),
-);
 const LazyRootComposePanelTabContent = lazy(() =>
   import("./RootComposePanelTabContent").then((m) => ({
     default: m.RootComposePanelTabContent,
@@ -209,7 +205,7 @@ const LazyRootComposePanelTabContent = lazy(() =>
 
 const ROOT_COMPOSE_SIDEBAR_ACTION_ALIGNED_TOP_PADDING_CLASS = "pt-14";
 // How long a new thread waits for its messages before it opens without them.
-const STARTING_THREAD_MESSAGES_WAIT_MS = 1500;
+const STARTING_THREAD_MESSAGES_WAIT_MS = 5000;
 
 const EMPTY_TERMINAL_SESSIONS: readonly TerminalSession[] = [];
 
@@ -528,7 +524,8 @@ function ProjectsLoadError() {
 
 export function RootComposeView() {
   useSlowRenderSpan("compose");
-  const isHidden = useOptionalPaneContext()?.isHidden ?? false;
+  const { isHidden = false, isSplitPane = false } =
+    useOptionalPaneContext() ?? {};
   useNewThreadOpenTiming(!isHidden);
   const [rootComposeProjectId, setRootComposeProjectId] =
     useRootComposeProjectId();
@@ -549,13 +546,24 @@ export function RootComposeView() {
   );
   const [navigateToThreadAfterCreate] =
     useNavigateToThreadAfterCreatePreference();
-  const isCompactViewport = useIsCompactViewport();
+  // Loaded before Send: React holds back a screen that loads late for 300 ms.
+  const [StartingScreen, setStartingScreen] = useState<
+    typeof StartingThread | null
+  >(null);
+  useEffect(() => {
+    import("./StartingThread").then(
+      (m) => setStartingScreen(() => m.StartingThread),
+      () => {},
+    );
+  }, []);
   // The starting screen belongs to the visit that sent the message. Going
   // anywhere else, even "New thread" at this same address, puts it away.
   const [startingThread, setStartingThread] = useState<
     (StartingThreadMessage & { visit: string }) | null
   >(null);
-  const latestVisit = useCommittedRef(location.key);
+  if (startingThread && (isHidden || startingThread.visit !== location.key)) {
+    setStartingThread(null);
+  }
   const [forkSeed, setForkSeed] = useState<ForkThreadCreateSeed | null>(() =>
     isHidden ? null : readForkThreadCreateSeedFromLocationState(location.state),
   );
@@ -624,15 +632,19 @@ export function RootComposeView() {
               reasoningLevel: request.reasoningLevel,
               serviceTier: request.serviceTier,
             });
-      // A phone shows the message in a thread at once, instead of a spinner on Send.
-      // Forks, scheduled sends, and plugin sends open on something else, so they wait as before.
+      // The message shows in a thread at once, instead of a spinner on Send. Split panes wait as before, and so do
+      // forks, scheduled sends, and plugin sends, which open on something else.
       const showsStartingThread =
         shouldNavigateToCreatedThread &&
-        isCompactViewport &&
+        !isSplitPane &&
         forkSeed === null &&
         sendAt === undefined &&
         request.pluginSubmission === undefined;
       const visit = location.key;
+      // Read from the browser: this screen may be hidden or gone by the time it asks.
+      const leftStartingThread = () =>
+        showsStartingThread &&
+        (window.history.state?.key ?? "default") !== visit;
       if (showsStartingThread) {
         setStartingThread({
           input: request.input,
@@ -658,21 +670,23 @@ export function RootComposeView() {
         }
         await pinIfRequested(thread.id, pinNewThread, thread.pinnedAt !== null);
         setLastCreatedThreadId(thread.id);
+        // The thread opens with its messages loaded, so the message never blinks out. Leaving ends the wait, because
+        // it holds back the next Send.
+        if (showsStartingThread) {
+          let loaded = false;
+          void prefetchThreadTimeline(queryClient, thread.id).then(() => {
+            loaded = true;
+          });
+          const end = Date.now() + STARTING_THREAD_MESSAGES_WAIT_MS;
+          while (!loaded && !leftStartingThread() && Date.now() < end) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+        }
+        // Whoever left the starting screen stays where they went, with what they began there; the thread is in Recent.
+        if (leftStartingThread()) return;
         setForkSeed(null);
         setRootComposeSectionId(null);
-        // Whoever left the starting screen stays where they went; the thread is in Recent.
-        const leftStartingThread =
-          showsStartingThread && latestVisit.current !== visit;
-        if (shouldNavigateToCreatedThread && !leftStartingThread) {
-          // The thread opens with its messages loaded, so the message never blinks out.
-          if (showsStartingThread) {
-            await Promise.race([
-              prefetchThreadTimeline(queryClient, thread.id),
-              new Promise((resolve) =>
-                setTimeout(resolve, STARTING_THREAD_MESSAGES_WAIT_MS),
-              ),
-            ]);
-          }
+        if (shouldNavigateToCreatedThread) {
           navigate(
             getThreadRoutePath({
               projectId: thread.projectId,
@@ -691,9 +705,8 @@ export function RootComposeView() {
     [
       createThread,
       forkSeed,
-      isCompactViewport,
+      isSplitPane,
       jotaiStore,
-      latestVisit,
       location.key,
       queryClient,
       navigate,
@@ -739,14 +752,12 @@ export function RootComposeView() {
       onSubmit={handleSubmit}
     >
       {(composer) =>
-        startingThread?.visit === location.key ? (
-          <Suspense fallback={null}>
-            <LazyStartingThread
-              input={startingThread.input}
-              projectId={startingThread.projectId}
-              sentAt={startingThread.sentAt}
-            />
-          </Suspense>
+        StartingScreen && startingThread ? (
+          <StartingScreen
+            input={startingThread.input}
+            projectId={startingThread.projectId}
+            sentAt={startingThread.sentAt}
+          />
         ) : (
           <RootComposeSurface
             composer={composer}
@@ -933,6 +944,8 @@ function RootComposeSurface({
       setRootComposeSectionId(null);
     }
     setStartOn(nextStartOn);
+    // Counts as a pick, so an older send that finishes later leaves it alone.
+    if (nextStartOn ?? nextForkSeed) seedEnvironmentSelectionValue(null);
     if (reuseEnvironmentId !== null) {
       seedEnvironmentSelectionValue(encodeReuseValue(reuseEnvironmentId));
     }

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { fableCreditsTitle } from "@cloudroom/thread-view";
 import { commandGuardBlockReason } from "@cloudroom/plugin-sdk/internal/command-guard";
-import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, deleteThreadSearchSegment, deriveStoredEventItemFields, events, isLiveStreamEventType, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, runAfterTransactionCommit, threads, threadConversationOutlines, getThread, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs, type LiveStreamBuffer } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, deleteThreadSearchSegment, deriveStoredEventItemFields, events, isLiveStreamEventType, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, runAfterTransactionCommit, threads, threadConversationOutlines, getThread, getThreadSpeed, setThreadExecutionOverride, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs, type LiveStreamBuffer } from "@cloudroom/db";
 import { and, desc, eq, gt } from "drizzle-orm";
 import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransaction, materializeBufferedLiveDeltasInTransaction } from "../threads/thread-events.js";
 import { markCustomInstructionsLost } from "../threads/custom-instructions.js";
@@ -15,7 +15,7 @@ import { cloudAccountSwitch } from "./account-switches.js";
 import { CloudroomError, type SessionRecord } from "./client.js";
 import { noteSlowRun } from "./slow-jobs.js";
 import { codexErrorFields, codexErrorFrameFields, mentionsOpenAISide401 } from "./codex-errors.js";
-import { binding, command, coreFailure, isRetryOfFirst, queuedPrompts, saveBinding, saveCommandState, saveStatus, showingEarlier, effectivePrompt, statusOf, unstartedTurn, type Binding, type Command } from "./store.js";
+import { binding, command, commands, coreFailure, isRetryOfFirst, queuedPrompts, saveBinding, saveCommandState, saveStatus, showingEarlier, effectivePrompt, statusOf, unstartedTurn, type Binding, type Command } from "./store.js";
 
 const object = z.record(z.string(), z.unknown());
 const nativeFrame = z.object({ method: z.string(), params: object.optional() });
@@ -160,7 +160,7 @@ function promptRequestedEvent(db: DbQueryConnection, saved: Binding, request: Co
     input: hidden ? input.map((block: Record<string, unknown>) => ({ ...block, visibility: "agent-only" })) : input,
     target: steeredTurnId ? { kind: "steer", expectedTurnId: steeredTurnId } : { kind: initial ? "thread-start" : "new-turn" },
     request: { method: initial ? "thread/start" : "turn/start", params: {} },
-    execution: { source: "client/turn/requested", model: saved.model, reasoningLevel: messageReasoning(JSON.stringify(stored), saved.reasoning), permissionMode: "full", serviceTier: serviceTierSchema.catch("default").parse(stored.service_tier) },
+    execution: { source: "client/turn/requested", model: saved.model, reasoningLevel: messageReasoning(JSON.stringify(stored), saved.reasoning), permissionMode: "full", serviceTier: serviceTierSchema.catch("default").parse(stored.service_tier ?? getThreadSpeed(db, saved.threadId)) },
   });
 }
 
@@ -403,6 +403,12 @@ export function projectRecords(
       const previous = command(tx, receipt.request_id);
       if (!previous && ["prompt", "edit", "cancel", "reorder", "steer"].includes(receipt.command) && data.input) {
         tx.insert(cloudroomCommands).values({ id: receipt.request_id, threadId, command: receipt.command as "prompt" | "edit" | "cancel" | "reorder" | "steer", input: JSON.stringify(data.input), state: receipt.state, createdAt: record.timestamp_ms ?? 0 }).run();
+      }
+      // A speed picked on another device or by the website. One picked here since then wins.
+      const speed = !previous && receipt.command === "model" && !showingEarlier.has(threadId) && serviceTierSchema.safeParse(object.parse(data.input ?? {}).service_tier).data;
+      if (speed) {
+        tx.insert(cloudroomCommands).values({ id: receipt.request_id, threadId, command: "model", input: JSON.stringify({ service_tier: speed, session: record.session_id }), state: receipt.state, createdAt: record.timestamp_ms ?? 0 }).run();
+        if (!commands(tx, threadId, "sending").some((item) => item.command === "model" && JSON.parse(item.input).service_tier)) setThreadExecutionOverride(tx, { threadId, serviceTierOverride: speed });
       }
       // Core runs an accepted /compact at once, or holds it until the agent wakes or its turn ends.
       const accepted = receipt.command === "compact" && receipt.state === "accepted", held = accepted && object.parse(data.input ?? {}).waiting === true;

@@ -762,6 +762,7 @@ vi.mock("@/hooks/mutations/thread-runtime-mutations", () => ({
 
 vi.mock("@/hooks/mutations/thread-state-mutations", () => ({
   useSaveThreadModel: () => ({ save: mocks.saveThreadModel, pendingModel: null }),
+  useThreadSpeed: (_id: string, saved: unknown) => [saved, vi.fn()],
   useUpdateThread: () => ({ mutate: mocks.updateThreadMutate }),
   useUnarchiveThread: () => ({
     isPending: false,

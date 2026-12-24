@@ -793,8 +793,8 @@ export function createCloudroomRequestId(
   return resolveCloudroomRequestId(key, input, true);
 }
 
-export async function cloudroomRequestId(key: string, input: unknown): Promise<string> {
-  return (await resolveCloudroomRequestId(key, input, false)).requestId;
+export function cloudroomRequestId(key: string, input: unknown) {
+  return resolveCloudroomRequestId(key, input, false);
 }
 
 export function clearCloudroomRequestId(key: string, expectedId?: string): void {

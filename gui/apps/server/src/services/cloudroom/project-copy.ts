@@ -212,7 +212,7 @@ export async function planProjectCopyOrThrow(deps: Deps, client: CloudroomClient
   const clone = (empty || resumed) && Boolean(repository);
   // A home folder is never uploaded whole, since it holds other projects and logins (#1120).
   const copyAll = empty && !repository && !teleport && path !== null && !envRefusal(path, repository) && await smallProject(path);
-  // A Cloud loop's run that didn't pick `.env` files passes none to its children and forks (keyFields in commands.ts).
+  // A Cloud loop's run that didn't pick `.env` files passes none to its children and forks (keyFields in session-controls.ts).
   const noEnv = z.object({ no_env: z.boolean().optional() }).safeParse(JSON.parse(command(deps.db, `first_${threadId}`)?.input ?? "{}")).data?.no_env === true;
   // Only a clone holds the whole repo, so only a clone's folder takes the Mac folder's place in it (#626).
   const prefix = (clone || existing?.holds === "git") && project.id !== PERSONAL_PROJECT_ID ? (await clonePlace(path, repository))?.prefix : "";

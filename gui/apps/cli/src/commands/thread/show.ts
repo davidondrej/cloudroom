@@ -112,7 +112,7 @@ async function loadExecutionInfo(
     if (thread.executionTarget === "cloud") {
       const st = await sdk.cloudroom.threadStatus(thread.id, signal);
       return {
-        execution: st ? { model: st.model, reasoningLevel: st.reasoning } : null,
+        execution: st ? { model: st.model, reasoningLevel: st.reasoning, serviceTier: st.serviceTier } : null,
         cloud: cloudIssue(st),
       };
     }
@@ -287,7 +287,7 @@ function renderThreadHeader(
   console.log(`  Project: ${thread.projectId}`);
   if (execution) {
     console.log(
-      `  Model: ${execution.model} (effort: ${execution.reasoningLevel})`,
+      `  Model: ${execution.model} (effort: ${execution.reasoningLevel}, speed: ${execution.serviceTier ?? "default"})`,
     );
     if (execution.permissionMode) {
       console.log(`  Permission mode: ${execution.permissionMode}`);

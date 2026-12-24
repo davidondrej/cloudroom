@@ -1,4 +1,4 @@
-import { getEnvironment, getThread } from "@cloudroom/db";
+import { getEnvironment, getThread, getThreadSpeed } from "@cloudroom/db";
 import type { EnvironmentRow } from "@cloudroom/db";
 import { CLOUD_NATIVE_FORK_PROVIDERS, PERSONAL_PROJECT_ID, type PromptInput, type Thread } from "@cloudroom/domain";
 import type { CreateThreadEnvironmentArgs, ForkThreadRequest } from "@cloudroom/server-contract";
@@ -186,7 +186,9 @@ export async function createThreadForkFromRequest(
   const reasoningLevel =
     (request.fresh ? request.reasoningLevel : undefined) ??
     (sameProvider ? sourceExecution?.reasoningLevel : undefined);
-  const serviceTier = sameProvider ? sourceExecution?.serviceTier : undefined;
+  const serviceTier = sameProvider
+    ? (getThreadSpeed(deps.db, sourceThread.id) ?? sourceExecution?.serviceTier)
+    : undefined;
   const visibleInput = request.input ?? [];
   const agentContextSeed = request.agentContextSeed ?? [];
   const input: PromptInput[] = [...agentContextSeed, ...visibleInput];

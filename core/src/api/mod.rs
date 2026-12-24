@@ -1624,10 +1624,11 @@ struct Model {
     idle_only: bool,
     model: Option<String>,
     reasoning: Option<String>,
+    service_tier: Option<String>,
 }
 
-/// The user's model pick (`set_model`), or an effort alone (`set_effort`): the session runs it from its next turn,
-/// whoever sends it.
+/// The user's model pick (`set_model`), or an effort or speed alone (`set_effort`, `service_tier`): the session runs it
+/// from its next turn, whoever sends it.
 async fn model(
     State(manager): State<Arc<Manager>>,
     Path(id): Path<String>,
@@ -1639,7 +1640,10 @@ async fn model(
     }) {
         return Err(session::Error::Conflict("invalid reasoning effort"));
     }
-    let reasoning = if manager.known_request(&id, &body.request_id) {
+    manager.check_prompt_service_tier(&id, body.service_tier.as_deref())?;
+    let speed_only =
+        body.service_tier.is_some() && body.model.is_none() && body.reasoning.is_none();
+    let reasoning = if speed_only || manager.known_request(&id, &body.request_id) {
         body.reasoning
     } else {
         Some(
@@ -1654,6 +1658,9 @@ async fn model(
         None => manager.session(&id).await?.model,
     };
     let mut input = json!({"model":model,"reasoning":reasoning});
+    if let Some(tier) = body.service_tier {
+        input["service_tier"] = json!(tier);
+    }
     if body.idle_only {
         input["idle_only"] = json!(true);
     }

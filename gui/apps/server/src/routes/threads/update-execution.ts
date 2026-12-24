@@ -1,6 +1,7 @@
 import {
   createEventId,
   getThread,
+  setThreadExecutionOverride,
   updateThread,
   type UpdateThreadInput,
 } from "@cloudroom/db";
@@ -9,6 +10,7 @@ import {
   THREAD_MODEL_SELECTION_OPERATION,
   threadScope,
   type AgentSwitch,
+  type ServiceTier,
   type Thread,
 } from "@cloudroom/domain";
 import type { UpdateThreadRequest as ThreadUpdatePayload } from "@cloudroom/server-contract";
@@ -240,6 +242,24 @@ export async function applyThreadExecutionPatch(
   }
 
   return null;
+}
+
+/** Fast belongs to the thread, like effort: every later turn runs at it. */
+export async function applyThreadSpeed(
+  deps: AppDeps,
+  threadId: string,
+  speed: ServiceTier,
+): Promise<void> {
+  const thread = requirePublicThread(deps.db, threadId);
+  const provider = deps.providerRegistry.get(thread.providerId)?.info;
+  if (speed !== "default" && !provider?.capabilities.supportsServiceTier) {
+    throw new ApiError(400, "invalid_request", "This agent has no Fast mode.");
+  }
+  if (isCloudThread(thread)) await cloudroom(deps).updateSpeed(thread, speed);
+  else setThreadExecutionOverride(deps.db, { threadId, serviceTierOverride: speed });
+  deps.hub.notifyThread(threadId, ["execution-options-changed"], {
+    projectId: thread.projectId,
+  });
 }
 
 export async function applyThreadMetadataUpdate(

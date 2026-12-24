@@ -204,6 +204,7 @@ export interface CloudApi {
     threadId: string,
     input: { model?: string; reasoning?: string },
   ): Promise<void>;
+  setSpeed(threadId: string, speed: "fast" | "default"): Promise<void>;
   create(body: CloudCreate): Promise<CloudThreadSummary>;
   warm(): Promise<void>;
   listen(
@@ -405,6 +406,8 @@ export const cloudApi: CloudApi = {
     void (await post(threadId, { action: "delete" })),
   setModel: async (threadId, input) =>
     void (await post(threadId, { action: "set_model", ...input })),
+  setSpeed: async (threadId, speed) =>
+    void (await post(threadId, { action: "set_speed", service_tier: speed })),
   create: async (body) =>
     (
       await request<{ thread: CloudThreadSummary }>("threads", {

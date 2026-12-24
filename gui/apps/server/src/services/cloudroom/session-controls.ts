@@ -1,14 +1,17 @@
 import { randomUUID } from "node:crypto";
+import { z } from "zod";
 import type { Thread } from "@cloudroom/domain";
 import { ApiError } from "../../errors.js";
 import { projectFollowUp } from "./events.js";
 import { feature, harnessProfile } from "./protocol.js";
 import type { CloudQueue } from "./queue.js";
 import type { CloudRuntime } from "./runtime.js";
+import { sandboxThread } from "./sandboxes.js";
 import { requireSignedIn } from "./signed-out.js";
-import { binding, command, commands, saveCommandState, teleportBlocked } from "./store.js";
+import { binding, command, commands, saveCommandState, teleportBlocked, type Binding } from "./store.js";
 
-/** Cloud session controls that queue one Core command: compact, clear context, and Goal. Split out of messaging.ts. */
+/** Cloud session controls that queue one Core command: compact, clear context, and Goal. Split out of messaging.ts,
+ *  with a few checks the other modules share. */
 type Deliver = (threadId: string) => Promise<void>;
 export type CloudGoal = { status?: "active" | "paused"; objective?: string; clear?: boolean };
 
@@ -85,4 +88,30 @@ export async function setGoal(rt: CloudRuntime, queue: CloudQueue, deliverWhenAw
   }
   queue.enqueue(thread.id, randomUUID(), "goal", goal);
   await deliverWhenAwake(thread.id);
+}
+
+/**
+ * Running child agents and Cloud automations stay tied to the old session, which a switch closes.
+ * Core's own "Resume after … plan limit" and "Resume when … is back" loops don't block; their ids come back to delete after the switch.
+ */
+export async function requireNoSessionDependents(rt: CloudRuntime, saved: Binding, sandbox: string | null): Promise<string[]> {
+  if (!sandbox) return [];
+  const listed = z.object({
+    automations: z.array(z.object({ id: z.string().catch(""), name: z.string().catch(""), session_id: z.string().nullable(), enabled: z.boolean() }).passthrough()),
+  }).safeParse(await rt.sandboxes.automations({ action: "list", thread: sandbox }).catch(() => null));
+  if (!listed.success) throw new ApiError(503, "cloudroom_switch", "Couldn't check this thread's loops. Try again in a moment.");
+  const own = listed.data.automations.filter((automation) => automation.enabled && automation.session_id === saved.sessionId);
+  const resume = own.filter((automation) => automation.id && /^Resume (after (\w+ )?plan limit|when .+ is back) · /.test(automation.name));
+  if (own.length > resume.length) throw new ApiError(409, "cloudroom_switch", "This thread has a Cloud loop or wake event. Pause or cancel it, then switch.");
+  return resume.map((automation) => automation.id);
+}
+
+/** A new Cloud child or fork gets only the API keys of the sandbox its source runs in (ADR 0342), so a run with
+ *  some keys never hands out more: a --shared-sandbox source runs in its parent's. Without `.env` in that list, it
+ *  gets no `.env` files from this Mac either. Decided once, before it starts, and saved with its first message. */
+export async function keyFields(rt: CloudRuntime, source: string | undefined): Promise<{ key_source?: string; no_env?: true }> {
+  const sandbox = source ? sandboxThread(binding(rt.host.db, source)?.coreUrl ?? "") : null;
+  if (!sandbox) return {};
+  const keys = await rt.sandboxes.loopSecrets(sandbox);
+  return { key_source: sandbox, ...(keys && !keys.includes(".env") ? { no_env: true as const } : {}) };
 }

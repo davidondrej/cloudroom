@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join, win32 } from "node:path";
 import { z } from "zod";
 import type { DbQueryConnection } from "@cloudroom/db";
-import { cliSelectsModel, encodeClientTurnRequestIdNumber, isStoredFile, promptInputSchema, reasoningLevelSchema, reconcileReasoningLevel, type PromptInput, type ReasoningLevel, type Thread } from "@cloudroom/domain";
+import { cliSelectsModel, encodeClientTurnRequestIdNumber, isStoredFile, promptInputSchema, reasoningLevelSchema, reconcileReasoningLevel, serviceTierSchema, type PromptInput, type ReasoningLevel, type Thread } from "@cloudroom/domain";
 import { createPiLocalModelChecker, isLocalProviderId } from "@cloudroom/process-utils/local-models";
 import { isCloudroomCommand, type SendMessageRequest } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
@@ -202,12 +202,15 @@ export const capabilitiesSchema = z.object({
 });
 export type Capabilities = z.infer<typeof capabilitiesSchema>;
 
-/** A queued model or effort pick, with what the thread ran before it for when Core doesn't take it. */
+/** A queued model or effort pick, with what the thread ran before it for when Core doesn't take it. Or a speed pick, with
+ *  the session it went to. */
 export const modelPickSchema = z.object({
   idleSessionId: z.string().optional(),
   model: z.string().optional(),
-  reasoning: z.string(),
-  before: z.object({ model: z.string(), reasoning: z.string(), override: reasoningLevelSchema.nullable() }),
+  reasoning: z.string().optional(),
+  before: z.object({ model: z.string(), reasoning: z.string(), override: reasoningLevelSchema.nullable() }).optional(),
+  service_tier: serviceTierSchema.optional(),
+  session: z.string().optional(),
 });
 
 const storageBytes = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable().default(null);

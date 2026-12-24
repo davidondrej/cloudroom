@@ -150,6 +150,8 @@ export class CloudThreadEvents {
   state = "idle";
   cursor = 0;
   model = "";
+  /** The thread's speed, as last picked. */
+  speed = "";
   workspacePath: string | null = null;
   private workspaceExact = false;
   readonly waiting = new Map<
@@ -274,6 +276,7 @@ export class CloudThreadEvents {
       const model = text(data.model);
       const provider = object(data.input).harness === "pi" && text(data.provider);
       if (model) this.model = provider ? `${provider}/${model}` : model;
+      if (command === "model") this.speed = text(object(data.input).service_tier) || this.speed;
       if (command === "start") {
         const direct = text(object(data.workspace).path);
         if (direct.startsWith("/")) {

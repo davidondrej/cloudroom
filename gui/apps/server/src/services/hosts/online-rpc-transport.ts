@@ -7,7 +7,7 @@ import type {
 import { ApiError } from "../../errors.js";
 import type { WorkSessionDeps } from "../../types.js";
 import { HostOnlineRpcCancelledError } from "../../ws/hub.js";
-import { localBurnCoach } from "../cloudroom/commands.js";
+import { cloudroom, localBurnCoach } from "../cloudroom/commands.js";
 import { inactiveHostUnavailableDetails } from "../lib/lifecycle-api-errors.js";
 import {
   takesInstructions,
@@ -181,7 +181,7 @@ function prepareBurnCoachDispatch(
 }
 
 export function dispatchHostOnlineRpc(
-  deps: Pick<WorkSessionDeps, "db" | "hub">,
+  deps: WorkSessionDeps,
   args: RpcDispatchArgs,
   requestId: string = randomUUID(),
 ): Promise<HostDaemonOnlineRpcResponseMessage> {
@@ -193,15 +193,21 @@ export function dispatchHostOnlineRpc(
     if (args.signal?.aborted) {
       return Promise.reject(new HostOnlineRpcCancelledError());
     }
-    const prepared = prepareBurnCoachDispatch(deps, args);
+    const { command, onSent } = prepareBurnCoachDispatch(deps, args);
+    if (
+      (command.type === "thread.start" || command.type === "turn.submit") &&
+      command.bridgeLaunch.pluginId === "provider-uncensored"
+    ) {
+      cloudroom(deps).sandboxes.assertUncensoredGrant(command.options.providerOptions.uncensored);
+    }
     return deps.hub.requestHostOnlineRpc({
       hostId: args.hostId,
       message: {
         type: "host-rpc.request",
         requestId,
-        command: prepared.command,
+        command,
       },
-      ...(prepared.onSent ? { onSent: prepared.onSent } : {}),
+      ...(onSent ? { onSent } : {}),
       ...(args.signal ? { signal: args.signal } : {}),
       timeoutMs: args.timeoutMs,
     });

@@ -88,6 +88,7 @@ import {
 import {
   useMarkThreadRead,
   useSaveThreadModel,
+  useThreadSpeed,
   useUpdateThread,
 } from "@/hooks/mutations/thread-state-mutations";
 import {
@@ -446,8 +447,7 @@ function EmbeddedThreadChatWithComposer({
     selectedProviderComposerActions,
     selectedModel,
     setSelectedModel,
-    serviceTier: selectedServiceTier,
-    setServiceTier,
+    serviceTier: savedServiceTier,
     reasoningLevel,
     setReasoningLevel,
     permissionMode,
@@ -468,6 +468,7 @@ function EmbeddedThreadChatWithComposer({
     isLoadingModels,
   } = threadCreationOptions;
   const { save: saveModel, pendingModel } = useSaveThreadModel(threadId, setSelectedModel);
+  const [selectedServiceTier, setServiceTier] = useThreadSpeed(threadId, savedServiceTier);
   const activeCloudProviderId = pendingSwitch?.providerId ?? threadProviderId;
   const cloudProviderOptions = useMemo(
     () => providerOptions.filter((option) => cloudCanRunHarness(option.value)),

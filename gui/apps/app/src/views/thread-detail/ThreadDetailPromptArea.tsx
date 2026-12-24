@@ -152,6 +152,7 @@ import { useFreshThread } from "@/hooks/useFreshThread";
 import {
   useUnarchiveThread,
   useSaveThreadModel,
+  useThreadSpeed,
   useUpdateThread,
 } from "@/hooks/mutations/thread-state-mutations";
 import {
@@ -811,8 +812,7 @@ export function ThreadDetailPromptArea({
     selectedProviderComposerActions,
     selectedModel,
     setSelectedModel,
-    serviceTier: selectedServiceTier,
-    setServiceTier,
+    serviceTier: savedServiceTier,
     reasoningLevel,
     permissionMode,
     setPermissionMode,
@@ -846,6 +846,7 @@ export function ThreadDetailPromptArea({
     initialPermissionMode: defaultExecutionOptions?.permissionMode,
     initialEnvironmentSelectionValue: thread.environmentId ?? undefined,
   });
+  const [selectedServiceTier, setServiceTier] = useThreadSpeed(thread.id, savedServiceTier);
   const activeModelName = activeModel?.model;
   const cloudStateModel = cloudState.data?.model;
   const cloudFollowUpReasoningOptions = useMemo(

@@ -1,12 +1,14 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type AssistantMessage, isRetryableAssistantError } from "@earendil-works/pi-ai";
 import {
   formatSkillsForPrompt,
   ModelRuntime,
+  SettingsManager,
   type Skill,
 } from "@earendil-works/pi-coding-agent";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import { getSupportedThinkingLevels } from "./catalog.js";
 import {
   fitLocalMaxTokens,
@@ -96,22 +98,10 @@ it("auto-continues local output-limit cutoffs only when visible progress was mad
       false,
     ),
   ).toBe(false);
-  // Thinking-only loop (0 visible text): do not retry blindly.
-  expect(
-    shouldContinueLocalLength(
-      [
-        {
-          role: "assistant",
-          stopReason: "length",
-          usage: { output: 4096 },
-          content: [{ type: "thinking", thinking: "looping forever..." }],
-        },
-      ],
-      local,
-      0,
-      false,
-    ),
-  ).toBe(false);
+  // Thinking-only loop (0 visible text): one try without thinking.
+  const thoughtOnly = [{ ...partial[0], content: [{ type: "thinking", thinking: "looping forever..." }] }];
+  expect(shouldContinueLocalLength(thoughtOnly, local, 0, false)).toBe("answer");
+  expect(shouldContinueLocalLength(thoughtOnly, local, 1, false)).toBe(false);
 });
 
 const localModel = (id: string, reasoning: boolean) => ({
@@ -582,95 +572,158 @@ it("serializes fitLocalSystemPrompt into ROOM_PI_EXTENSION_SOURCE without bundle
   expect(opts.skills.map((s) => s.name)).toEqual(["g0"]);
 });
 
-it("keeps consecutiveLengthContinues capped across skipped length stops and resets on clean stop", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "room-pi-ext-cap-"));
-  try {
-    const extPath = join(dir, "ext.mjs");
-    const patched = ROOM_PI_EXTENSION_SOURCE.replace(
-      'import { Type } from "@sinclair/typebox";',
-      "const Type = {};",
-    )
-      .replace(
-        "new Socket({ fd: BRIDGE_TO_CHILD_FD, readable: true, writable: false })",
-        "{ on: () => undefined, unref: () => undefined }",
-      )
-      .replaceAll(
-        "writeLine(CHILD_TO_BRIDGE_FD, {",
-        "globalThis.__leafReports.push({",
-      );
-    writeFileSync(extPath, patched, "utf8");
-    const reports: Array<Record<string, unknown>> = [];
-    (globalThis as Record<string, unknown>).__leafReports = reports;
-
-    const handlers = new Map<string, (...args: unknown[]) => unknown>();
-    const sent: unknown[] = [];
-    const { default: register } = await import(`${extPath}?t=${Date.now()}`);
-    register({
-      registerProvider: () => undefined,
-      registerTool: () => undefined,
-      on: (name: string, fn: (...args: unknown[]) => unknown) => {
-        handlers.set(name, fn);
-      },
-      sendMessage: async (msg: unknown) => {
-        sent.push(msg);
-      },
-    });
-    const onAgentEnd = handlers.get("agent_end")!;
-    const ctx = {
-      model: { provider: "ollama", maxTokens: 16384 },
-      hasPendingMessages: () => false,
-      sessionManager: { getLeafId: () => "leaf" },
-    };
-    const fullLength = {
-      messages: [
-        {
-          role: "assistant",
-          stopReason: "length",
-          usage: { output: 16384 },
-          content: [{ type: "text", text: "partial" }],
-        },
-      ],
-    };
-    const clampedLength = {
-      messages: [
-        {
-          role: "assistant",
-          stopReason: "length",
-          usage: { output: 200 },
-          content: [{ type: "text", text: "overflowed" }],
-        },
-      ],
-    };
-    const cleanStop = {
-      messages: [
-        {
-          role: "assistant",
-          stopReason: "stop",
-          usage: { output: 50 },
-          content: [{ type: "text", text: "done" }],
-        },
-      ],
-    };
-
-    await onAgentEnd(fullLength, ctx);
-    await onAgentEnd(fullLength, ctx);
-    // Skipped context-clamped length stop must NOT reset the counter mid-turn.
-    await onAgentEnd(clampedLength, ctx);
-    await onAgentEnd(fullLength, ctx);
-    expect(sent).toHaveLength(2);
-    expect(reports.map((r) => r.continuing ?? false)).toEqual([
-      true,
-      true,
-      false,
-      false,
-    ]);
-
-    // A clean stop resets the cap for a subsequent turn.
-    await onAgentEnd(cleanStop, ctx);
-    await onAgentEnd(fullLength, ctx);
-    expect(sent).toHaveLength(3);
-  } finally {
+/** Runs the extension with a stub Pi: its hooks, the messages it sends, and its reports to the bridge. */
+async function loadExtension() {
+  const dir = mkdtempSync(join(tmpdir(), "room-pi-ext-"));
+  const reports: Array<Record<string, unknown>> = [];
+  (globalThis as Record<string, unknown>).__leafReports = reports;
+  const { getCompactionSettings } = SettingsManager.prototype;
+  onTestFinished(() => {
+    SettingsManager.prototype.getCompactionSettings = getCompactionSettings;
     delete (globalThis as Record<string, unknown>).__leafReports;
     rmSync(dir, { recursive: true, force: true });
-  }
+  });
+  const extPath = join(dir, "ext.mjs");
+  writeFileSync(
+    extPath,
+    ROOM_PI_EXTENSION_SOURCE.replace(
+      "new Socket({ fd: BRIDGE_TO_CHILD_FD, readable: true, writable: false })",
+      "{ on: () => undefined, unref: () => undefined }",
+    ).replaceAll("writeLine(CHILD_TO_BRIDGE_FD, {", "globalThis.__leafReports.push({"),
+  );
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const sent: unknown[] = [];
+  const { default: register } = await import(extPath);
+  register({
+    registerProvider: () => undefined,
+    registerTool: () => undefined,
+    on: (name: string, fn: (...args: unknown[]) => unknown) => handlers.set(name, fn),
+    sendMessage: async (message: unknown) => sent.push(message),
+  });
+  return { handlers, sent, reports };
+}
+
+it("keeps consecutiveLengthContinues capped across skipped length stops and resets on clean stop", async () => {
+  const { handlers, sent, reports } = await loadExtension();
+  const onAgentEnd = handlers.get("agent_end")!;
+  const ctx = {
+    model: { provider: "ollama", maxTokens: 16384 },
+    hasPendingMessages: () => false,
+    sessionManager: { getLeafId: () => "leaf" },
+  };
+  const fullLength = {
+    messages: [
+      {
+        role: "assistant",
+        stopReason: "length",
+        usage: { output: 16384 },
+        content: [{ type: "text", text: "partial" }],
+      },
+    ],
+  };
+  const clampedLength = {
+    messages: [
+      {
+        role: "assistant",
+        stopReason: "length",
+        usage: { output: 200 },
+        content: [{ type: "text", text: "overflowed" }],
+      },
+    ],
+  };
+  const cleanStop = {
+    messages: [
+      {
+        role: "assistant",
+        stopReason: "stop",
+        usage: { output: 50 },
+        content: [{ type: "text", text: "done" }],
+      },
+    ],
+  };
+
+  await onAgentEnd(fullLength, ctx);
+  await onAgentEnd(fullLength, ctx);
+  // Skipped context-clamped length stop must NOT reset the counter mid-turn.
+  await onAgentEnd(clampedLength, ctx);
+  await onAgentEnd(fullLength, ctx);
+  expect(sent).toHaveLength(2);
+  expect(reports.map((r) => r.continuing ?? false)).toEqual([
+    true,
+    true,
+    false,
+    false,
+  ]);
+
+  // A clean stop resets the cap for a subsequent turn.
+  await onAgentEnd(cleanStop, ctx);
+  await onAgentEnd(fullLength, ctx);
+  expect(sent).toHaveLength(3);
+});
+
+it("shortens a local chat to fit the model (#4322)", async () => {
+  const { handlers } = await loadExtension();
+  const sizes = async (contextWindow: number | undefined, compaction = {}) => {
+    await handlers.get("agent_end")!({}, { model: { provider: "llamacpp", contextWindow }, sessionManager: { getLeafId: () => null } });
+    const { reserveTokens, keepRecentTokens } = SettingsManager.inMemory({ compaction }).getCompactionSettings();
+    return [reserveTokens, keepRecentTokens];
+  };
+  expect(await sizes(16_384)).toEqual([4_096, 2_048]);
+  expect(await sizes(16_384, { reserveTokens: 1, keepRecentTokens: 2 })).toEqual([1, 2]);
+  expect(await sizes(65_536)).toEqual([16_384, 20_000]);
+  expect(await sizes(undefined)).toEqual([16_384, 20_000]);
+});
+
+it.each([
+  ["a failed reply", "error", false],
+  ["a stopped reply", "aborted", false],
+  ["a cut-off reply Pi will retry", "length", true],
+])("never summarizes a message that only got %s", async (_name, stopReason, willRetry) => {
+  const { handlers } = await loadExtension();
+  const entry = (id: string, role: string, stopReason?: string) => ({ type: "message", id, message: { role, stopReason } });
+  const before = [entry("task", "user"), entry("call", "assistant", "toolUse"), entry("result", "toolResult")];
+  const paste = entry("paste", "user");
+  const cut = (older: typeof before) => {
+    const branchEntries = [...older, paste, entry("reply", "assistant", stopReason)];
+    const preparation = { firstKeptEntryId: "reply", messagesToSummarize: older.map(({ message }) => message), turnPrefixMessages: [paste.message], isSplitTurn: true };
+    const result = handlers.get("session_before_compact")!({ preparation, branchEntries, willRetry }, { model: { provider: "ollama" } });
+    return { preparation, result };
+  };
+  const { preparation } = cut(before);
+  expect(preparation).toEqual({ firstKeptEntryId: "paste", messagesToSummarize: before.map(({ message }) => message), turnPrefixMessages: [], isSplitTurn: false });
+  // Nothing older to shorten: show the "too big" error instead.
+  expect(cut([]).result).toEqual({ cancel: true });
+});
+
+it("retries once after a broken tool call, and without thinking after a reply that only thought", async () => {
+  const { handlers } = await loadExtension();
+  const ctx = { model: { provider: "ollama" }, sessionManager: { getLeafId: () => null } };
+  const retried = () => {
+    const broken = { role: "assistant", stopReason: "error", errorMessage: "500: error parsing tool call" };
+    const { message } = handlers.get("message_end")!({ message: broken }, ctx) as { message: AssistantMessage };
+    return isRetryableAssistantError(message);
+  };
+  expect([retried(), retried()]).toEqual([true, false]);
+  handlers.get("message_end")!({ message: { role: "assistant", stopReason: "toolUse" } }, ctx);
+  expect([retried(), retried()]).toEqual([true, false]);
+  handlers.get("input")!();
+  expect(retried()).toBe(true);
+
+  const nextRequestAfter = async (reply: object) => {
+    await handlers.get("agent_end")!({ messages: [{ role: "assistant", ...reply }] }, ctx);
+    const payload = {};
+    handlers.get("before_provider_request")!({ payload }, ctx);
+    return payload;
+  };
+  expect(await nextRequestAfter({ stopReason: "length", content: [{ type: "thinking" }] })).toEqual({ reasoning_effort: "none" });
+  expect(await nextRequestAfter({ stopReason: "stop" })).toEqual({});
+});
+
+it("sends a chat-only model no tools and tells it so", async () => {
+  const { handlers } = await loadExtension();
+  const ctx = { model: { provider: "ollama", tools: false } };
+  const payload = { tools: [{}], tool_choice: "auto" };
+  handlers.get("before_provider_request")!({ payload }, ctx);
+  expect(payload).toEqual({});
+  expect(handlers.get("before_agent_start")!({}, ctx)).toEqual({ systemPrompt: expect.stringContaining("no tools") });
 });

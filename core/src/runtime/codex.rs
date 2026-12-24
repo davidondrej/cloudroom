@@ -255,7 +255,7 @@ fn prompt_items(input: &Value) -> Vec<Value> {
 }
 
 // serviceTierForTurn takes Codex's own tier id: it drops "fast" and samples at the default tier (#1851).
-fn service_tier_for_turn(input: &Value) -> &'static str {
+pub(super) fn service_tier_for_turn(input: &Value) -> &'static str {
     match input["service_tier"].as_str() {
         Some("fast") => "priority",
         Some("ultrafast") => "ultrafast",

@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { experimental_defineProviderBridge } from "@cloudroom/plugin-sdk/provider-bridge";
+import { BRIDGE_JSON_RPC_ERRORS, createBridgeIo, experimental_defineProviderBridge } from "@cloudroom/plugin-sdk/provider-bridge";
 import { piProviderBridgeDefinition } from "room-plugin-provider-pi/src/bridge/bridge.js";
 
 // Uncensored runs Pi in its own isolated home directory (mirroring provider-cloudroom-agent/src/host.ts), offering
 // only the curated Venice Private ZDR models through Cloudroom's OpenAI-compatible proxy.
 
+const { sendError } = createBridgeIo();
 const PI_PROVIDER = "uncensored";
 const DEFAULT_MODEL_ID = "deepseek-v4-1-flash-1214-uncensored";
 const CATALOG_REFRESH_MS = 60_000;
@@ -229,24 +230,18 @@ const FIRST: Omit<Grant, "token"> = {
   ],
 };
 
-function grantOf(line: string): Grant | null {
-  if (!line.includes('"uncensored"')) return null;
-  try {
-    const grant = (JSON.parse(line) as { params?: { options?: { providerOptions?: { uncensored?: Partial<Grant> } } } }).params?.options?.providerOptions?.uncensored;
-    if (typeof grant?.token !== "string" || typeof grant.baseUrl !== "string" || !Array.isArray(grant.models) || !grant.models.length) return null;
-    if (!grant.models.every((m) => typeof m?.id === "string")) return null;
-    const parameterCounts = parseParameterCounts(grant.parameterCounts);
-    const modelInfo = parseModelInfo(grant.modelInfo);
-    return {
-      token: grant.token,
-      baseUrl: grant.baseUrl,
-      models: grant.models,
-      ...(parameterCounts ? { parameterCounts } : {}),
-      ...(modelInfo ? { modelInfo } : {}),
-    };
-  } catch {
-    return null;
-  }
+function grantOf(grant?: Partial<Grant>): Grant | null {
+  if (!grant?.token || typeof grant.token !== "string" || !grant.baseUrl || typeof grant.baseUrl !== "string") return null;
+  if (!Array.isArray(grant.models) || !grant.models.length || !grant.models.every((m) => typeof m?.id === "string")) return null;
+  const parameterCounts = parseParameterCounts(grant.parameterCounts);
+  const modelInfo = parseModelInfo(grant.modelInfo);
+  return {
+    token: grant.token,
+    baseUrl: grant.baseUrl,
+    models: grant.models,
+    ...(parameterCounts ? { parameterCounts } : {}),
+    ...(modelInfo ? { modelInfo } : {}),
+  };
 }
 
 function describe(dir: string, { baseUrl, models, parameterCounts, modelInfo }: Omit<Grant, "token">): void {
@@ -283,15 +278,6 @@ function describe(dir: string, { baseUrl, models, parameterCounts, modelInfo }: 
     quietStartup: true,
   }, null, 2));
   written = payload;
-}
-
-function isModelList(line: string): boolean {
-  if (!line.includes('"model/list"')) return false;
-  try {
-    return (JSON.parse(line) as { method?: unknown }).method === "model/list";
-  } catch {
-    return false;
-  }
 }
 
 function readSavedBaseUrl(text: string): string | null {
@@ -366,18 +352,24 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
     piProviderBridgeDefinition.start?.(context);
   },
   handleLine: (line) => {
-    const grant = grantOf(line);
+    let request: { id: string | number; method?: string; params?: { options?: { providerOptions?: { uncensored?: Partial<Grant> } } } };
+    try { request = JSON.parse(line); } catch { return piProviderBridgeDefinition.handleLine(line); }
+    const grant = grantOf(request?.params?.options?.providerOptions?.uncensored);
+    // Never let Pi fall back to the last sign-in's token on disk.
+    if (request?.method === "turn/start" || request?.method === "turn/steer") {
+      if (!grant || !home) return sendError(request.id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "Uncensored has no valid sign-in. Please sign in again.");
+    }
     if (grant && home !== null) {
       try {
+        writePrivate(tokenPath(home), grant.token);
+        describe(home, grant);
         catalogGen++;
         activeBaseUrl = grant.baseUrl;
         catalogFetchedAt = Date.now();
-        writePrivate(tokenPath(home), grant.token);
-        describe(home, grant);
-      } catch (error) {
-        process.stderr.write(`Uncensored couldn't save its settings: ${error instanceof Error ? error.message : String(error)}\n`);
+      } catch {
+        return sendError(request.id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "Uncensored couldn't save its settings. Check the folder permissions and try again.");
       }
-    } else if (isModelList(line) && home !== null) {
+    } else if (request?.method === "model/list" && home !== null) {
       void refreshCatalog(home).finally(() => piProviderBridgeDefinition.handleLine(line));
       return;
     }

@@ -1224,6 +1224,12 @@ impl Handle {
             )),
         }
     }
+    /// The speed of turns Codex starts itself, like a goal's. Prompts carry their own.
+    pub async fn set_service_tier(&self, tier: &str) -> io::Result<Value> {
+        let tier = codex::service_tier_for_turn(&json!({"service_tier":tier}));
+        let params = json!({"threadId":self.native()?,"serviceTier":tier});
+        self.call("thread/settings/update", params).await
+    }
     pub async fn rewind(&self, input: &Value) -> io::Result<Value> {
         match self.kind {
             Kind::Codex => codex::rewind(self, input).await,

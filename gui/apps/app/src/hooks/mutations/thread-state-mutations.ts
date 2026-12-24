@@ -1,6 +1,6 @@
 import { useCallback } from "react";
 import type { QueryClient } from "@tanstack/react-query";
-import type { Thread } from "@cloudroom/domain";
+import type { ServiceTier, Thread } from "@cloudroom/domain";
 import type {
   ThreadResponse,
   UpdateThreadRequest,
@@ -227,12 +227,28 @@ export function useUpdateThread(options?: ThreadUpdateHookOptions) {
         ? applyThreadReasoningResult({ queryClient, request, thread })
         : applyThreadUpdateResult({
             executionOptionsChanged:
-              "model" in request || "reasoningLevel" in request,
+              "model" in request ||
+              "reasoningLevel" in request ||
+              "serviceTier" in request,
             queryClient,
             thread,
           }),
     ...(threadId ? { scope: { id: `thread-update:${threadId}` } } : {}),
   });
+}
+
+/** Fast belongs to the thread, like effort: a pick shows at once, and sends wait until it is saved. */
+export function useThreadSpeed(threadId: string, saved: ServiceTier | undefined) {
+  const { isPending, mutate, variables } = useUpdateThread({
+    errorMessage: "Failed to save the thread's speed.",
+    threadId,
+  });
+  const pick = useCallback(
+    (serviceTier: ServiceTier = "default") => mutate({ id: threadId, serviceTier }),
+    [mutate, threadId],
+  );
+  const picking = isPending && variables.id === threadId;
+  return [picking ? variables.serviceTier : saved, pick] as const;
 }
 
 export function useMoveThreadToSection() {

@@ -260,6 +260,9 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continued: Option<Value>,
     pub reasoning: Option<String>,
+    /// The speed the user picked: turns that name none run at it, whoever starts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     pub workspace: Option<crate::workspace::Workspace>,
     #[serde(skip)]
     last_activity: Option<u64>,
@@ -379,6 +382,14 @@ pub struct Session {
 }
 
 impl Session {
+    /// Codex starts goal turns itself, so its own thread keeps the speed too. An older Codex refuses, and only they miss it.
+    fn share_speed(&self) {
+        if let (runtime::Kind::Codex, Some(handle), Some(tier)) =
+            (self.harness, self.handle.clone(), self.service_tier.clone())
+        {
+            tokio::spawn(async move { handle.set_service_tier(&tier).await });
+        }
+    }
     pub(super) fn live_turn_state(&self, secrets_waiting: bool) -> &'static str {
         if secrets_waiting || self.storage_paused {
             return "waiting";
@@ -1870,7 +1881,7 @@ impl Manager {
             let old = (
                 s.harness,
                 s.model.clone(),
-                s.reasoning.clone(),
+                (s.reasoning.clone(), s.service_tier.clone()),
                 s.workspace.clone(),
                 s.last_app_prompt.clone(),
                 (
@@ -1885,7 +1896,7 @@ impl Manager {
         let (
             old_harness,
             old_model,
-            old_reasoning,
+            (old_reasoning, old_tier),
             old_workspace,
             last_app_prompt,
             (had_user_prompt, unattended),
@@ -1961,6 +1972,9 @@ impl Manager {
         let mut continued = json!({"from":from,"history":path,"last_app_prompt":last_app_prompt,"had_user_prompt":had_user_prompt});
         if unattended {
             continued["unattended"] = json!(true);
+        }
+        if harness == old_harness {
+            continued["service_tier"] = json!(old_tier);
         }
         self.note(&id, "continued", continued)?;
         if let (Some(path), Some((_, tail))) = (&path, &history) {
@@ -2665,6 +2679,7 @@ impl Manager {
                 return Err(io::Error::other("harness exited during initialization"));
             }
             local.sessions.get_mut(&id).unwrap().ready = true;
+            local.sessions[&id].share_speed();
             local.sessions.get_mut(&id).unwrap().awaken();
             local.append(&id, "state", json!({"state":SessionState::Idle}), None)?;
             local
@@ -3280,6 +3295,9 @@ impl Manager {
                 }
                 "edit" | "attach" | "model" => {
                     local.finish_receipt(id, &request, "completed")?;
+                    if command == "model" {
+                        local.sessions[id].share_speed();
+                    }
                     Next::None
                 }
                 "resume" if retry_lost => {
@@ -3531,6 +3549,10 @@ impl Manager {
                 session.turn_reasoning = Some((request.clone(), reasoning.clone()));
                 // Every turn runs the session's model, whoever sent it: Claude and Hermes switch first (`set_model`).
                 let mut input = input;
+                if let (true, Some(tier)) = (input["service_tier"].is_null(), &session.service_tier)
+                {
+                    input["service_tier"] = json!(tier);
+                }
                 if let (runtime::Kind::Claude | runtime::Kind::Hermes, Some(model)) =
                     (session.harness, &session.model)
                 {
@@ -4653,6 +4675,7 @@ impl Manager {
                 return Err(io::Error::other("resumed harness exited"));
             }
             local.sessions.get_mut(&id).unwrap().ready = true;
+            local.sessions[&id].share_speed();
             prompt::set_ended_tasks(&self.config.state_dir, &id, None);
             local.sessions.get_mut(&id).unwrap().awaken();
             local.append(

@@ -361,6 +361,7 @@ export const threadDeltaSchema = z.discriminatedUnion("kind", [
     details: z.string().optional(),
     category: threadEventWarningCategorySchema.optional(),
     vouchedTurn: z.boolean().optional(),
+    providerTurnId: keySegmentSchema.optional(),
   }),
   z.object({
     kind: z.literal("unhandled"),

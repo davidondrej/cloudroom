@@ -541,6 +541,7 @@ export class CloudSync {
       const nextProvider = row.harness;
       this.deps.db.transaction((tx) => {
         updateThread(tx, buffer, thread.id, { providerId: nextProvider });
+        setThreadExecutionOverride(tx, { threadId: thread.id, serviceTierOverride: "default" });
         // A thread with no history here yet loads every session when opened (stream.ts `earlierSessions`); a row now
         // would skip that load. With no token events here, there is nothing for the switch to split anyway.
         if (!tx.select({ id: events.id }).from(events).where(eq(events.threadId, thread.id)).limit(1).get()) return;

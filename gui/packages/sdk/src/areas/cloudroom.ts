@@ -1,5 +1,5 @@
 import type { CreateSdkAreaArgs } from "./common.js";
-import type { TeleportProgress, ThreadListEntry } from "@cloudroom/domain";
+import type { ServiceTier, TeleportProgress, ThreadListEntry } from "@cloudroom/domain";
 
 export interface CloudroomStorage {
   enabled: boolean;
@@ -16,7 +16,7 @@ export interface CloudroomStorage {
 export type MacAccessLevel = "off" | "read-only" | "ask" | "full";
 
 /** `undelivered`: messages an idle thread is still sending, while its sandbox wakes; its queue doesn't list them (#4202). */
-export type CloudroomThreadStatus = { model: string; reasoning: string; error?: string | null; reconnecting?: boolean; reconnectReason?: string; waiting?: string | null; undelivered?: number };
+export type CloudroomThreadStatus = { model: string; reasoning: string; serviceTier?: ServiceTier; error?: string | null; reconnecting?: boolean; reconnectReason?: string; waiting?: string | null; undelivered?: number };
 /** A thread's Cloud Credits from the last 7 days, split by what used them (docs/scopes/thread-purpose.md). `credits` is
  *  null when they can't be known yet; `pending`: billed, but the split isn't ready; `partial`: the thread is older than 7 days. */
 export type CloudroomThreadCredits = { credits: number | null; pending: boolean; awakeMinutes: number; partial: boolean; rows: { name: string; credits: number; ms: number | null; rest?: true }[] };

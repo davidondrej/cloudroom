@@ -1198,7 +1198,12 @@ class CloudServer {
         typeof body.reasoningLevel === "string" && body.reasoningLevel.trim()
           ? body.reasoningLevel.trim()
           : undefined;
-      if (!title && !model && !reasoning) return needsMac();
+      const speed =
+        body.serviceTier === "fast" || body.serviceTier === "default"
+          ? body.serviceTier
+          : undefined;
+      if (!title && !model && !reasoning && !speed) return needsMac();
+      if (speed) await cloudApi.setSpeed(thread[1], speed);
       if (title) {
         await cloudApi.rename(thread[1], title);
         const summary = this.summaryFor(thread[1]);
@@ -2296,6 +2301,7 @@ class CloudServer {
         awake,
         ...(model ? { model } : {}),
         ...(summary?.reasoning ? { reasoning: summary.reasoning } : {}),
+        ...(thread?.events.speed ? { serviceTier: thread.events.speed } : {}),
       });
     }
     if (rest === "/workspace") {

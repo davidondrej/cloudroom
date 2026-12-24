@@ -7,7 +7,7 @@ import {
   listLatestEventTimesByThreadIds,
   listThreadMentionRowsByIds,
   listThreadsWithPendingInteractionState,
-  searchThreadsWithPendingInteractionState,
+  searchThreadsInBackground,
 } from "@cloudroom/db";
 import { DIRECTOR_PLUGIN_ID } from "@cloudroom/domain";
 import {
@@ -259,11 +259,11 @@ export function registerThreadQueryRoutes(
             rows: indexed,
             ...scope,
           })
-        : searchThreadsWithPendingInteractionState(deps.db, {
-            limitPerGroup,
-            query: trimmed,
-            ...scope,
-          });
+        : await searchThreadsInBackground(
+            deps.db,
+            { limitPerGroup, query: trimmed, ...scope },
+            context.req.raw.signal,
+          );
 
     return context.json(
       formatThreadSearchResponse(

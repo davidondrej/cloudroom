@@ -2,7 +2,7 @@
 //   host-bridge.ts -> protocol.ts -> runtime.ts ->
 //   {account-auth, status-previews, transfers, children, lifecycle, queue, messaging, stream, delivery}.ts
 import type { DbConnection, DbTransaction } from "@cloudroom/db";
-import type { PromptInput, ReasoningLevel, Thread } from "@cloudroom/domain";
+import type { PromptInput, ReasoningLevel, ServiceTier, Thread } from "@cloudroom/domain";
 import type { CreateThreadRequest, EditMessageRequest, ForkThreadRequest, SendMessageRequest } from "@cloudroom/server-contract";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
@@ -127,7 +127,7 @@ class CloudroomService {
       readHistory: (threadId, again) => this.stream.readHistory(threadId, again),
       enqueue: (threadId, id, action, input, at) => this.queueEngine.enqueue(threadId, id, action, input, at),
       currentReasoning: (threadId, saved) => this.queueEngine.currentReasoning(threadId, saved),
-      keyFields: (source) => this.messaging.keyFields(source),
+      saveSpeed: (thread, speed, tx) => this.queueEngine.saveSpeed(thread, speed, tx),
       copyPiSetup: (client, sandbox) => this.auth.copyPiSetup(client, sandbox),
       requireCloudClaude: async () => {
         const state = await Promise.race([
@@ -271,6 +271,8 @@ class CloudroomService {
   macLimit(threadId: string) { return this.rt.macLimit(threadId); }
   threadStatus(threadId: string) { return this.messaging.threadStatus(threadId); }
   updateReasoningOverride(thread: Thread, reasoningLevel: ReasoningLevel | null) { return this.messaging.updateReasoningOverride(thread, reasoningLevel); }
+  updateSpeed(thread: Thread, speed: ServiceTier) { return this.queueEngine.updateSpeed(thread, speed); }
+  saveSpeed(thread: Thread, speed: ServiceTier, tx?: DbTransaction) { this.queueEngine.saveSpeed(thread, speed, tx); }
   changeModel(thread: Thread, model: string, reasoningLevel: ReasoningLevel | null, checkIdleSession?: () => void) { return this.messaging.changeModel(thread, model, reasoningLevel, checkIdleSession); }
   messageDelivery(threadId: string, rawId: string) { return this.messaging.messageDelivery(threadId, rawId); }
   send(thread: Thread, payload: SendMessageRequest) { return this.messaging.send(thread, payload); }

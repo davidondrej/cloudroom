@@ -1,3 +1,4 @@
+import { getThreadSpeed } from "@cloudroom/db";
 import { serviceTierSchema } from "@cloudroom/domain";
 import { authRequiredMessages } from "./client.js";
 import type { CloudQueue } from "./queue.js";
@@ -27,7 +28,7 @@ export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId:
   const latestPrompt = prompts.at(-1);
   const reasoning = queue.currentReasoning(threadId, saved, prompts);
   const input = latestPrompt ? effectivePrompt(rt.host.db, threadId, latestPrompt.id, false, allCommands) : transfer ? JSON.parse(transfer.input).manifest ?? {} : {};
-  const serviceTier = serviceTierSchema.catch("default").parse(input.service_tier);
+  const serviceTier = serviceTierSchema.catch("default").parse(getThreadSpeed(rt.host.db, threadId) ?? input.service_tier);
   const initial = initialPromptCommand(rt.host.db, threadId, allCommands);
   const entry = rt.peek(threadId);
   const issues = Object.values(entry?.connectionIssues ?? {});

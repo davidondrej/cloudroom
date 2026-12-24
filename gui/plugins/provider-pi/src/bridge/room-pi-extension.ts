@@ -200,13 +200,13 @@ export const LOCAL_LENGTH_CONTINUE_PROMPT =
   "Your previous response hit the output token limit. Continue right where you stopped, keep each step short, and split large file writes into smaller tool calls.";
 
 /** Auto-continue a genuine local output-limit cutoff when the model made visible progress.
- *  Skips context-clamped stops (Pi compacts those itself) and 0-text thinking loops. */
+ *  Skips context-clamped stops (Pi compacts those itself). "answer": it only thought, so it gets one try without thinking. */
 export function shouldContinueLocalLength(
   messages: unknown,
   model: unknown,
   continuesSoFar: number,
   hasPendingMessages: boolean,
-): boolean {
+): boolean | "answer" {
   if (continuesSoFar >= MAX_LOCAL_LENGTH_CONTINUES || hasPendingMessages) {
     return false;
   }
@@ -244,7 +244,7 @@ export function shouldContinueLocalLength(
         block.text.trim().length > 0) ||
       block.type === "toolCall"
     );
-  });
+  }) || (continuesSoFar === 0 && "answer");
 }
 
 /** Small-context local models (e.g. 32k llama.cpp/Ollama) can overflow on turn 1 when a user has
@@ -688,7 +688,7 @@ import { readFileSync, renameSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 const CHILD_TO_BRIDGE_FD = 3;
@@ -862,8 +862,12 @@ export default function bbExtension(pi) {
   const argumentsByIndex = new Map();
   const incompleteCalls = new Set();
   let consecutiveLengthContinues = 0;
+  let thinkingOff = false;
+  let brokenToolCalls = 0;
   pi.on("input", () => {
     consecutiveLengthContinues = 0;
+    thinkingOff = false;
+    brokenToolCalls = 0;
   });
   pi.on("message_start", ({ message }) => {
     if (message.role === "assistant") {
@@ -899,6 +903,7 @@ export default function bbExtension(pi) {
   // Pi decides whether to retry from the final error text. Classify permanent
   // local failures before the generic HTTP 500 retry policy sees them.
   pi.on("message_end", ({ message }, ctx) => {
+    if (message.role === "assistant" && message.stopReason !== "error") brokenToolCalls = 0;
     if (message.role !== "assistant" || message.stopReason !== "error" || !isLocalPiModel(ctx.model)) return;
     const error = message.errorMessage ?? "";
     let errorMessage;
@@ -907,7 +912,10 @@ export default function bbExtension(pi) {
       // Preserve Pi's overflow marker so it can still compact and retry once.
       errorMessage = "The input (" + overflow[1] + " tokens) exceeds the available context size (" + overflow[2] + " tokens). Shorten the message or remove large attachments.";
     } else if (/invalid tool call arguments|error parsing tool call|failed to parse tool call/i.test(error)) {
-      errorMessage = "The local model returned invalid tool call arguments. Try a smaller operation or a different model.";
+      // The call never ran, so Pi asks the model again, once. Pi retries on the words "ended without".
+      errorMessage = brokenToolCalls++
+        ? "The local model returned invalid tool call arguments. Try a smaller operation or a different model."
+        : "The tool call ended without valid arguments. Trying again…";
     } else if (/out of (?:device )?memory|outofdevicememory|cannot allocate memory|bad allocation|requires more system memory|insufficient memory/i.test(error)) {
       errorMessage = "The local model ran out of memory. Close other models or choose a smaller model.";
     } else if (/model name=.* failed to load|(?:failed|unable) to load (?:the )?model/i.test(error)) {
@@ -921,6 +929,7 @@ export default function bbExtension(pi) {
   });
   pi.on("before_agent_start", (event, ctx) => {
     if (isLocalPiModel(ctx?.model)) {
+      if (ctx.model.tools === false) return { systemPrompt: "You are a helpful assistant. You have no tools here: you can't read files or run commands." };
       return fitLocalSystemPrompt(event?.systemPromptOptions, ctx.model, event);
     }
   });
@@ -929,11 +938,55 @@ export default function bbExtension(pi) {
     if (isLocalPiModel(ctx?.model)) {
       stripLocalReasoningEffort(event.payload, ctx.model);
       fitLocalMaxTokens(event.payload, ctx.model);
+      if (ctx.model.tools === false) {
+        delete event.payload.tools;
+        delete event.payload.tool_choice;
+      }
+      if (thinkingOff) Object.assign(event.payload, ["ollama", "lmstudio", "lm-studio"].includes(ctx.model.provider) ? { reasoning_effort: "none" } : { chat_template_kwargs: { enable_thinking: false } });
+      // Strict chat templates (Gemma 3) refuse two user messages in a row. Pi sends those after a failed reply or a shortened chat.
+      event.payload.messages = event.payload.messages?.reduce((all, message) => {
+        if (message.role !== "user" || all.at(-1)?.role !== "user") return [...all, message];
+        const parts = [all.pop(), message].flatMap(({ content }) => (typeof content === "string" ? { type: "text", text: content } : content));
+        const text = parts.flatMap((part) => part.text ?? []).join("\n\n");
+        return [...all, { role: "user", content: [...parts.filter((part) => part.type !== "text"), { type: "text", text }] }];
+      }, []);
     }
   });
   const pendingToolCalls = new Map();
   let nextId = 0;
   let sessionContext = null;
+
+  // Pi shortens a chat to its last 20,000 tokens and keeps 16,384 free. A small local model holds less, so a full chat
+  // never recovered (#4322). Under 64k both sizes follow the model, unless the user set them. Pi reads the sizes only
+  // from settings files, so wrap its reader, never an older wrapper: that one holds a closed session.
+  const settings = SettingsManager.prototype;
+  const readSizes = settings.getCompactionSettings.roomOriginal ?? settings.getCompactionSettings;
+  settings.getCompactionSettings = function (active) {
+    const sizes = readSizes.call(this, active);
+    const model = active ?? sessionContext?.model;
+    if (!isLocalPiModel(model) || !(model.contextWindow < 65536)) return sizes;
+    const set = this.settings?.compaction;
+    const own = { ...set, ...set?.modelOverrides?.[model.provider + "/" + model.id] };
+    return {
+      ...sizes,
+      reserveTokens: own.reserveTokens ?? model.contextWindow / 4,
+      keepRecentTokens: own.keepRecentTokens ?? model.contextWindow / 8,
+    };
+  };
+  settings.getCompactionSettings.roomOriginal = readSizes;
+
+  // Pi may cut right after messages the model never answered, such as a big paste, and summarize them unread. Cut before
+  // them, or not at all. A failed or stopped reply is no answer, nor is a cut-off one Pi is about to retry.
+  pi.on("session_before_compact", ({ preparation, branchEntries, willRetry }, ctx) => {
+    const messages = branchEntries.filter(({ type, message }) => type === "message" && !["error", "aborted"].includes(message.stopReason));
+    if (willRetry && messages.at(-1)?.message.role === "assistant") messages.pop();
+    const first = messages[messages.findLastIndex(({ message }) => message.role !== "user") + 1];
+    const summarized = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
+    const at = summarized.indexOf(first?.message);
+    if (at < 0 || !isLocalPiModel(ctx.model)) return;
+    if (at === 0) return { cancel: true };
+    Object.assign(preparation, { firstKeptEntryId: first.id, messagesToSummarize: summarized.slice(0, at), turnPrefixMessages: [], isSplitTurn: false });
+  });
 
   const onBridgeLine = (line) => {
     const trimmed = line.trim();
@@ -1123,15 +1176,14 @@ export default function bbExtension(pi) {
   pi.on("agent_end", async (event, ctx) => {
     sessionContext = ctx ?? sessionContext;
     let continuing = false;
-    if (
-      typeof pi.sendMessage === "function" &&
-      shouldContinueLocalLength(
-        event?.messages,
-        ctx?.model,
-        consecutiveLengthContinues,
-        ctx?.hasPendingMessages?.() === true,
-      )
-    ) {
+    const next = shouldContinueLocalLength(
+      event?.messages,
+      ctx?.model,
+      consecutiveLengthContinues,
+      ctx?.hasPendingMessages?.() === true,
+    );
+    thinkingOff = next === "answer";
+    if (typeof pi.sendMessage === "function" && next) {
       try {
         await pi.sendMessage(
           {

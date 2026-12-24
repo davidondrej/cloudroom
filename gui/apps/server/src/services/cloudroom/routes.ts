@@ -837,17 +837,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const result = await cloudroom(deps).sandboxes.uncensored(action === "poll" ? "status" : action).catch((error: unknown) => {
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 401 || status === 403 ? status : 503, "cloud_uncensored", error instanceof Error ? error.message : String(error));
-    }) as Record<string, unknown>;
-    // The plugin's own poll must return before its refresh handler can finish.
-    if (action !== "poll" && (action !== "status" || typeof result?.token === "string")) {
-      const plugin = plugins.list().find((entry) => entry.source === "builtin:provider-uncensored");
-      const handler = plugin ? plugins.getRpcHandler(plugin.id, "refresh") : null;
-      if (plugin && handler?.outcome === "found") {
-        try {
-          await plugins.invokeRpcHandler(plugin.id, "refresh", handler.value, action !== "status", { kind: "client" });
-        } catch { /* best-effort: background poll still catches up */ }
-      }
-    }
+    });
     if (getGateAuthKind(context) !== null) {
       const { token: _token, expiresAt: _expiresAt, baseUrl: _baseUrl, ...safe } = result;
       return context.json(safe);
@@ -1383,7 +1373,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       const body = await context.req.json<unknown>();
       // A model or harness change switches the thread in place (ADR 0211); a new parent is saved to the website first.
       // Visibility, like the section, is sidebar state on this computer only (#2210).
-      if (body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).every((key) => ["title", "reasoningLevel", "model", "providerId", "parentThreadId", "sectionId", "visibility", "resend", "idleSessionOnly"].includes(key))) {
+      if (body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).every((key) => ["title", "reasoningLevel", "serviceTier", "model", "providerId", "parentThreadId", "sectionId", "visibility", "resend", "idleSessionOnly"].includes(key))) {
         const parentId = (body as { parentThreadId?: unknown }).parentThreadId;
         // Clearing a shared child's parent again still reaches Core, which may keep an archived parent's link (#4451).
         const shared = sandboxThread(binding(deps.db, thread.id)?.coreUrl ?? "");
