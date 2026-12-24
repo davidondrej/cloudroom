@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   diffRendererProviderAtom,
   sourceCodeRendererProviderAtom,
@@ -14,7 +14,7 @@ import {
 import {
   AUTOMATIC_REPLACEMENT_PROVIDER,
   BUILT_IN_REPLACEMENT_PROVIDER,
-} from "@/lib/plugin-replacement-preference";
+} from "@/lib/plugins/resolvers";
 import { CodeRendererSettings } from "./CodeRendererSettings";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 

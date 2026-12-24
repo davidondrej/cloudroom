@@ -17,7 +17,7 @@ import {
 import { createPortal } from "react-dom";
 import { SidebarMenuSkeleton } from "@/components/ui/sidebar.js";
 import { SortableContext, verticalListSortingStrategy } from "@/lib/sortable";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import { sidebarCollapsedThreadSectionsAtom } from "../sidebarCollapsedAtoms";
 import { getSidebarItemKey } from "../sidebarDropPreviewPlacement";
 import { getSidebarThreadRowPaddingLeft } from "../sidebarRowClasses";

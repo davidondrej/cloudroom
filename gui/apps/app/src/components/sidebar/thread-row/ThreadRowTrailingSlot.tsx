@@ -15,7 +15,7 @@ import {
   SIDEBAR_HOVER_ACTIONS_FADE_CLASS,
   SIDEBAR_HOVER_ACTIONS_MOBILE_ALWAYS_VALUE,
 } from "@/components/ui/sidebar-hover-actions.js";
-import type { usePluginThreadRowStatus } from "@/lib/plugin-thread-row-status";
+import type { usePluginThreadRowStatus } from "@/lib/plugins/row-status";
 import type { MiniMapSlot } from "../paneContentSplitIndicator";
 import {
   SIDEBAR_CONTROL_BUTTON_CLASS,

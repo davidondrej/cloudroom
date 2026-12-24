@@ -32,7 +32,7 @@ import {
 } from "@/components/tools/skill-taxonomy";
 import type { ProviderInfo } from "@cloudroom/domain";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
-import { getProviderIconInfo } from "@/lib/provider-icon";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing";
 
 type ResourceProviderFilter = "room" | SkillProvider;

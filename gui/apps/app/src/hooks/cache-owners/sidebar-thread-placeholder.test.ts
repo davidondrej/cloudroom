@@ -14,7 +14,7 @@ const readCachedSidebarBootstrap = vi.fn<() => SidebarBootstrapResponse | null>(
   () => null,
 );
 
-vi.mock("@/lib/sidebar-bootstrap-cache", () => ({
+vi.mock("@/lib/settings/sidebar-cache", () => ({
   readCachedSidebarBootstrap: () => readCachedSidebarBootstrap(),
 }));
 

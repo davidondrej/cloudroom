@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  findPaneByContent,
-  listPanes,
-  splitPane,
-} from "@/lib/split-layout";
-import type { SplitLayout } from "@/lib/split-layout";
+import { findPaneByContent, listPanes, splitPane } from "@/lib/split/layout";
+import type { SplitLayout } from "@/lib/split/layout";
 import {
   applyThreadPaneActionToLayout,
   createSinglePaneLayout,

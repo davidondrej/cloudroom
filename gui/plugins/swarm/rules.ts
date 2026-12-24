@@ -14,6 +14,7 @@ Your part:
 Start all agents at once, each with:
 - \`room-cli thread spawn --parent-self --project "$ROOM_PROJECT_ID" --provider P --model M --reasoning-level medium --title NAME --prompt TEXT\`
 - The command is complete: skip \`--help\` and lists.
+- Uncensored has no \`medium\`: use \`high\`.
 - NAME: two words at most.
 - P: your harness, like \`claude-code\`, \`codex\` or \`pi\`.
 - On the user's computer most others start with \`acp-\`, like \`acp-cursor\`.
@@ -40,7 +41,8 @@ Where they work:
   - No two on one file.
 - Cloud, editing: tell it to commit, push, and name its branch.
 - Cloud, no edits or no Git remote: add \`--shared-sandbox\`.
-  - Refused with no remote? Do the job yourself.
+  - Cursor and fx can't share: leave it out.
+  - Cursor or fx with no remote: do the job yourself.
 - Cloud, web research: add \`--secrets\` with only the keys it needs, like \`DEEPAPI_API_KEY\`.
   - Never \`--shared-sandbox\`. Never without \`--secrets\`.
 

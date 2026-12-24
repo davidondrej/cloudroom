@@ -14,7 +14,7 @@ import {
   getPluginSlotSnapshot,
   subscribePluginSlots,
   type PluginSlotSnapshot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 
 type ProviderIconSlot = PluginSlotSnapshot["providerIcons"][number];
 import { createPluginRemountKey } from "./plugin-runtime-helpers";

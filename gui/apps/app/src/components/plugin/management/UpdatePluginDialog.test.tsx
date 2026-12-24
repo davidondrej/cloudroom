@@ -12,7 +12,7 @@ import {
 import {
   getNotifications,
   resetNotificationStore,
-} from "@/lib/notifications/notification-store";
+} from "@/lib/shell/notifications";
 import { UpdatePluginDialog } from "./UpdatePluginDialog";
 import { makePluginListItem } from "@/test/fixtures/plugins";
 

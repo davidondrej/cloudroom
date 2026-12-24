@@ -1,4 +1,4 @@
-import { arrangeByStoredOrder } from "@/lib/stored-order";
+import { arrangeByStoredOrder } from "@/lib/settings/user-order";
 
 interface NavPanelRef {
   pluginId: string;

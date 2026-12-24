@@ -29,11 +29,13 @@ import {
   REGISTRY_SKILL_CATEGORIES,
   sortRegistrySkills,
   type RegistryBrowseSort,
-  type RegistrySkill,
   type RegistrySkillCategory,
-  type RegistrySkillDetail,
   type RegistrySkillTag,
-} from "@/lib/skills-registry";
+} from "@/lib/display/skills";
+import {
+  type RegistrySkill,
+  type RegistrySkillDetail,
+} from "@cloudroom/server-contract";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
 import { SkillDetailView } from "@/components/tools/SkillDetailView";

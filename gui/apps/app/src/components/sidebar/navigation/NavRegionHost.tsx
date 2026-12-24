@@ -18,9 +18,9 @@ import { PluginReplacementSlot } from "@/components/plugin/PluginReplacementSlot
 import { appToast } from "@/components/ui/app-toast";
 import { useSidebar } from "@/components/ui/sidebar";
 import { useCommittedRef } from "@/hooks/useLatestRef";
-import { usePluginSlots, type PluginNavPanelSlot } from "@/lib/plugin-slots";
-import { getPluginPanelRoutePath } from "@/lib/route-paths";
-import type { PaneContent } from "@/lib/split-layout";
+import { usePluginSlots, type PluginNavPanelSlot } from "@/lib/plugins/slots";
+import { getPluginPanelRoutePath } from "@cloudroom/client-core";
+import type { PaneContent } from "@/lib/split/layout";
 import { useSidebarNavigationReplacement } from "../sidebarNavigationProvider";
 import { usePaneContentSplitActions } from "../usePaneContentSplitDrag";
 import {

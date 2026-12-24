@@ -7,10 +7,10 @@ import { COLORS, REST, RangeToggle, Stat, sum } from "@/components/settings/Usag
 import { WavePlot } from "@/components/settings/WavePlot";
 import { SettingsSection } from "@/components/ui/settings-section.js";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { createLastKnownCache } from "@/lib/last-known-cache";
-import { getThreadRoutePath } from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { createLastKnownCache } from "@/lib/settings/caches";
+import { getThreadRoutePath } from "@cloudroom/client-core";
+import { sdk } from "@/lib/net/sdk";
 import { inNativeApp, openUpgrade } from "@/lib/upgrade-prompt";
 
 

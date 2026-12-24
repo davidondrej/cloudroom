@@ -34,13 +34,13 @@ import {
   classifyInteractionRequest,
   type InteractionRequestView,
 } from "./interaction-request";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { getMutationErrorMessage } from "@/lib/display/errors";
 import {
   presentationIconName,
   presentationTintStyle,
 } from "@/components/thread/timeline/presentation-display";
 import { PluginCompactIconMask } from "@/components/plugin/PluginIcon";
-import { usePluginIconUrl } from "@/lib/plugin-logos";
+import { usePluginIconUrl } from "@/lib/plugins/branding";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 
 interface ThreadPendingInteractionBannerProps {

@@ -90,7 +90,7 @@ export function parseVscodeThemeJson(
   }
 }
 
-export function stampRegisteredThemeName(
+function stampRegisteredThemeName(
   name: string,
   theme: JsonObject,
 ): JsonObject {

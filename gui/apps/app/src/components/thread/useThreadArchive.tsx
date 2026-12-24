@@ -13,9 +13,9 @@ import {
 } from "@/hooks/cache-owners/thread-archive-cache";
 import { useArchiveThreadAndChildren } from "@/hooks/mutations/thread-state-mutations";
 import { threadQueryKey } from "@/hooks/queries/query-keys";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { showMutationErrorToast } from "@/lib/mutation-errors";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { showMutationErrorToast } from "@/lib/display/errors";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import { ArchivedThreadToastDescription } from "./ArchivedThreadToastDescription";
 
 /** The Cloud threads in this family that are working. A failed check names none: Archive never asks because of one. */

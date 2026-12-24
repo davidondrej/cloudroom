@@ -6,12 +6,12 @@ import {
   type SecondaryFileFixedPanelTab,
 } from "@/components/right-panel/store/tab-model";
 import type { OpenSecondaryPanelTabRequest } from "@/components/right-panel/store/use-panel-tabs";
-import type { FileOpenerPreferenceMap } from "@/lib/file-opener-preference";
+import type { FileOpenerPreferenceMap } from "@/lib/plugins/resolvers";
 import {
   resolveFileOpenerReplacement,
   type FileOpenerOverride,
-} from "@/lib/plugin-slot-resolvers";
-import type { PluginFileOpenerSlot } from "@/lib/plugin-slots";
+} from "@/lib/plugins/resolvers";
+import type { PluginFileOpenerSlot } from "@/lib/plugins/slots";
 
 const OPENER_ACTION_PREFIX = "file-opener:";
 const ORIGINAL_TAB_ID_SUFFIX = ":file-opener-original";

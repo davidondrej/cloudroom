@@ -1,9 +1,9 @@
 import { useRouteState } from "@/hooks/useRouteState";
-import { getPluginHomepageSectionAnchor } from "@/lib/plugin-homepage-section";
 import {
+  getPluginHomepageSectionAnchor,
   usePluginSlots,
   type PluginHomepageSectionSlot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { PluginSlotMount } from "./PluginSlotMount";
 import { createPluginRemountKey } from "./plugin-runtime-helpers";
 

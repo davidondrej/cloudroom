@@ -6,8 +6,8 @@ import {
 } from "@cloudroom/domain";
 import { atom } from "jotai";
 import type { ReactNode } from "react";
-import { createBooleanPreferenceAtom } from "@/lib/browser-storage";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
+import { createBooleanPreferenceAtom } from "@/lib/settings/storage";
+import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
 
 export type {
   CollapsibleSidebarSectionId,

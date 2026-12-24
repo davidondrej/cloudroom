@@ -2,7 +2,7 @@ import { memo } from "react";
 import {
   usePluginSlots,
   type ExperimentalAppOverlaySlot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { PluginSlotMount } from "./PluginSlotMount";
 import { createPluginRemountKey } from "./plugin-runtime-helpers";
 

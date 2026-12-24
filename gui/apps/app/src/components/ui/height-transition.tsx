@@ -6,12 +6,12 @@ import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse"
 import {
   isDocumentVisible,
   subscribeToDocumentVisibility,
-} from "@/lib/document-visibility";
-import { supportsScrollAnchoring } from "@/lib/scroll-anchoring-support";
+} from "@/lib/shell/visibility";
+import { supportsScrollAnchoring } from "@/lib/shell/dom";
 import {
   observedBorderBoxBlockSize,
   observeSharedResize,
-} from "@/lib/shared-resize-observer";
+} from "@/lib/shell/resize-observer";
 import { layoutAnimationInFlightCountAtom } from "./layoutAnimationAtoms.js";
 
 const EASE_MS = 180;

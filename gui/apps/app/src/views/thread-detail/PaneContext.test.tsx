@@ -3,7 +3,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getThreadRoutePath } from "@/lib/route-paths";
+import { getThreadRoutePath } from "@cloudroom/client-core";
 import { DefaultPaneContextProvider, usePaneContext } from "./PaneContext";
 
 const mocks = vi.hoisted(() => ({

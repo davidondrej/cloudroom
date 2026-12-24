@@ -292,7 +292,7 @@ it.each([
     );
     expect(summaries("provider.error")).toEqual(
       Array(lone ? 2 : 1).fill(
-        `Codex can't run commands on this machine: its helper program is missing (/opt/homebrew/Caskroom/codex/0.177.1/bin/codex-code-mode-host). ${fix}`,
+        `Codex can't run commands on this machine: its helper program is missing. ${fix}`,
       ),
     );
   },

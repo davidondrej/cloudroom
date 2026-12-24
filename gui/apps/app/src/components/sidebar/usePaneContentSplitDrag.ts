@@ -10,13 +10,13 @@ import {
   getPluginPanelRoutePath,
   getRootComposeRoutePath,
   getThreadRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import {
   beginSplitDrag,
   decideThreadDrop,
   shouldEngageSidebarSplitDrag,
   type SplitDragFallbackTarget,
-} from "@/lib/split-drag";
+} from "@/lib/split/drag";
 import {
   countPanes,
   findPaneByContent,
@@ -27,9 +27,9 @@ import {
   splitPane,
   type PaneContent,
   type SplitLayout,
-} from "@/lib/split-layout";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import { openPaneContentInSplit } from "@/lib/split-layout/openPaneContentInSplit";
+} from "@/lib/split/layout";
+import { splitLayoutAtom } from "@/lib/split/state";
+import { openPaneContentInSplit } from "@/lib/split/open";
 
 const SIDEBAR_CONTAINER_SELECTOR = '[data-sidebar="sidebar"]';
 const PRIMARY_MAIN_SELECTOR = "main";

@@ -9,7 +9,7 @@ import {
   ThreadStorageFilePreviewTabContent,
   WorkspaceFilePreviewTabContent,
 } from "@/components/right-panel/shell/file-preview-tabs";
-import { RoomHttpError } from "@/lib/sdk";
+import { RoomHttpError } from "@/lib/net/sdk";
 import type { FilePreview } from "@cloudroom/client-core";
 
 function markdownPreview(path: string, url = `/content/${path}`): FilePreview {

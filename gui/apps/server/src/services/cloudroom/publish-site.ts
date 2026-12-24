@@ -29,6 +29,8 @@ import { folderAt, hostingRequest, namesFor, siteNames, WEB_FILE, type Upload } 
 const BUILD_MS = 10 * 60_000;
 /** Never part of a site, nor a reason to ask about a folder without a build: dotfiles, and what describes the project. */
 const NOT_THE_SITE = /(?:^|\/)(?:\.|(?:readme|license|changelog)[^/]*$|package(?:-lock)?\.json$)/iu;
+/** What the website takes in one go (web/lib/hosted-sites.ts). */
+const MAX_FILES = 2_000, MAX_BYTES = 100 * 1024 * 1024, SITE_PATH = /^(?!.*\.\.)[\w./@()+, -]{1,255}$/;
 
 const answerSchema = z.union([
   // `page`: only this HTML file, and the `files` beside it that it uses.
@@ -119,12 +121,9 @@ async function publish(deps: AppDeps, threadId: string, target: Target, asked: P
     slug = spare;
     return start(home);
   });
-  const { root, folder, built, local, page, files: uses } = await build(deps, threadId, target);
+  const found = await build(deps, threadId, target), { root, folder, built, local, page } = found;
   jobs.set(threadId, { asked, step: "uploading" });
-  const project = folderAt(deps, thread, root);
-  const listed = await project.files(folder, page ? [...new Set([page, ...uses])] : undefined);
-  const files = !page ? listed.filter((file) => built || !NOT_THE_SITE.test(file.path))
-    : listed.flatMap((file) => [...(file.path === page ? [{ ...file, path: "index.html" }] : []), ...(uses.includes(file.path) ? [file] : [])]);
+  const project = folderAt(deps, thread, root), files = await filesOf(project, found);
   const other = built ? undefined : files.find((file) => !WEB_FILE.test(file.path));
   if (other) throw new ApiError(409, "site_other_files", `This folder has more than the site, like ${other.path}, so the agent should pick what goes online.`);
   const { siteId, deployId, uploads } = await start(files);
@@ -135,6 +134,21 @@ async function publish(deps: AppDeps, threadId: string, target: Target, asked: P
   const { site } = await hostingRequest<{ site: HostedSite }>(deps, { action: "deploy-commit", siteId, deployId, public: open === true, private: open === false });
   // One HTML file is not the project's site, so the chat remembers it by the file.
   return { site, folder: "page" in target ? asked.url : folder, local };
+}
+
+/** The files that go online: a folder's, or one HTML file as the `index.html` with the files it uses. */
+async function filesOf(project: ReturnType<typeof folderAt>, { folder, built, page, files: uses }: Built) {
+  const listed = await project.files(folder, page ? [...new Set([page, ...uses])] : undefined);
+  return !page ? listed.filter((file) => built || !NOT_THE_SITE.test(file.path))
+    : listed.flatMap((file) => [...(file.path === page ? [{ ...file, path: "index.html" }] : []), ...(uses.includes(file.path) ? [file] : [])]);
+}
+
+/** Whether the website takes an HTML file's site, so none is offered that it then refuses. On the user's computer the
+ *  listing leaves links out, so a page or a picture that is one would be missing online. */
+async function fits(deps: AppDeps, thread: Thread, found: Built): Promise<boolean> {
+  const files = await filesOf(folderAt(deps, thread, found.root), found);
+  return (found.page ? files.length === found.files.length + 1 : files.some((file) => file.path === "index.html"))
+    && files.length <= MAX_FILES && files.every((file) => SITE_PATH.test(file.path)) && files.reduce((sum, file) => sum + file.size, 0) <= MAX_BYTES;
 }
 
 const otherFolder = (message = "This page doesn’t run in this thread’s project, so it can’t be published from here.") => new ApiError(409, "site_other_folder", message);
@@ -155,7 +169,8 @@ export async function publishable(deps: AppDeps, threadId: string, urls: string[
   for (const url of site && !site.folder?.startsWith("file:") ? urls.filter((one) => !one.startsWith("file:")) : urls) {
     try {
       const target = targetOf(thread, url);
-      await build(deps, threadId, target, true);
+      const found = await build(deps, threadId, target, true);
+      if ("page" in target && !(await fits(deps, thread, found))) continue;
       return { url, needsBuild: false, ...("page" in target ? { slug: pageNames(deps, thread, target.page)[0] } : {}) };
     } catch (error) {
       const code = error instanceof ApiError ? error.body.code : null;

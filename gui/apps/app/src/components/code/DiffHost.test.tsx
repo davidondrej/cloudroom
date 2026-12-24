@@ -8,19 +8,19 @@ import type {
   PluginDiffRendererProps,
 } from "@cloudroom/plugin-sdk";
 import { defaultResolvedCodeTheme } from "@cloudroom/domain";
-import { applyResolvedCodeTheme } from "@/lib/code-theme";
+import { applyResolvedCodeTheme } from "@/lib/theme/code-theme";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { resetAllCrashedPluginSlotsForTest } from "@/components/plugin/PluginSlotMount";
-import { resetDeprecatedAliasWarningsForTests } from "@/lib/plugin-sdk-deprecated-aliases";
+import { resetDeprecatedAliasWarningsForTests } from "@/lib/plugins/old-names";
 import { parseGitDiffFiles } from "@/components/diff/patch-utils";
 import { PluginDiff } from "@/components/plugin/PluginDiff";
 import {
   BUILT_IN_REPLACEMENT_PROVIDER,
   replacementProviderKey,
-} from "@/lib/plugin-replacement-preference";
+} from "@/lib/plugins/resolvers";
 import { diffRendererProviderAtom } from "./codeRendererProvider";
 import { DiffHost } from "./DiffHost";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";

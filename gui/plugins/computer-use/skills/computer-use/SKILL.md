@@ -77,7 +77,9 @@ Look once. Then send all the steps you already know in one call.
 
    - Point at things by `role` and `name`. Copy names exactly from the tree. A guess like `Close` also hits `Close Tab`.
    - Use `element_token` for a row without a clear name. Send those steps first: any lookup by name makes tokens stale.
-   - Pixels (`x`, `y`) only for canvas, video, custom UI, or a refused token (see Errors). Take them from the latest screenshot of that window. Never guess.
+   - Pixels (`x`, `y`) only for canvas, video, custom UI, or a refused token (see Errors). Never guess them.
+     - On a Mac, the tree of such a window ends with the words on screen and their `@(x,y)`. Click those. Don't open the screenshot to find words.
+     - For the rest, take them from the latest screenshot of that window.
    - Fields, sliders, and popups: `{"set_value":{…,"value":"Ada"}}`.
    - Keys: `{"type_text":{"text":"Ada"}}`, `{"press_key":{"key":"return"}}`, `{"hotkey":{"keys":["cmd","s"]}}`.
    - Also `double_click`, `right_click`, `scroll`, and `drag`.

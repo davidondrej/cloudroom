@@ -9,7 +9,7 @@ import {
   getPromptDraftAccessor,
   type PromptDraftScope,
 } from "@/hooks/usePromptDraftStorage";
-import { transcribeVoiceInput } from "@/lib/api";
+import { transcribeVoiceInput } from "@/lib/net/voice";
 import { retryTransient } from "@/lib/retry-transient";
 import {
   deleteVoiceRecording,

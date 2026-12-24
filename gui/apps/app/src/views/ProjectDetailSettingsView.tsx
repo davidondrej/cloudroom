@@ -57,12 +57,12 @@ import {
   useLocalPathPicker,
   type LocalPathSubmitParams,
 } from "@/hooks/useLocalPathPicker";
-import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
-import { formatRelativeTime } from "@/lib/relative-time";
+import { PERMISSION_MODE_OPTIONS } from "@/lib/composer/labels";
+import { formatRelativeTime } from "@/lib/threads/time";
 import {
   getSettingsMachineRoutePath,
   getSettingsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 
 const EMPTY_SOURCES: readonly LocalPathProjectSource[] = [];
 

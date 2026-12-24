@@ -20,7 +20,7 @@ import {
   useProviderCliInstallRunner,
 } from "@/components/provider-cli/provider-cli-install";
 import { providerCliJobKey } from "@/components/provider-cli/provider-cli-install-store";
-import { getSettingsRoutePath } from "@/lib/route-paths";
+import { getSettingsRoutePath } from "@cloudroom/client-core";
 import {
   formatReadableList,
   isBrokenCliInstall,

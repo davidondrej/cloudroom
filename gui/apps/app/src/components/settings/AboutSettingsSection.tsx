@@ -17,9 +17,9 @@ import {
   DESKTOP_DOWNLOAD_URL,
   useDesktopUpdateInfo,
 } from "@/hooks/useDesktopUpdateInfo";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import { appUpdateFixPrompt } from "@/lib/fix-prompts";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import {
   checkErrorDescription,
   getAppUpdateCheckSnapshot,

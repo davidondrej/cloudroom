@@ -8,6 +8,8 @@ The desktop app and open browser tabs show notifications over Cloudroom’s live
 
 Click a notification to open its thread. Events for one thread within 2 seconds become one notification; a question wins over an error, and an error wins over a finished turn. Read, archived, deleted, and hidden threads stay quiet, and so do chats that settle without a new turn. Several tabs or windows show each notification once. In the desktop app on Linux and macOS, reloading or closing a window clears the notifications it showed.
 
+**When you've been away:** on paid plans, if you typed nothing for a whole weekday and the desktop app is open, one notification names the thread that waits for you and your likely next step. Click it to open the thread with the step typed in, then press Enter to send it. At most once a week, in the daytime, never on weekends. Some accounts don't get it yet. **Desktop notifications** turns it off.
+
 ## Settings
 
 - `webEnabled` / **Web notifications**: notify browsers with permission. Default: true.

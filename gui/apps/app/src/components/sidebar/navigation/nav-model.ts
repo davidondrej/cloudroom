@@ -3,13 +3,13 @@ import type {
   ExperimentalSidebarNavigationItem,
   ExperimentalSidebarNavigationShortcut,
 } from "@cloudroom/plugin-sdk";
-import type { PluginNavPanelSlot } from "@/lib/plugin-slots";
+import type { PluginNavPanelSlot } from "@/lib/plugins/slots";
 import {
   getPluginPanelRoutePath,
   getPluginsRoutePath,
   getSkillsRoutePath,
-  isToolsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
+import { isToolsRoutePath } from "@/lib/links/routes";
 
 export const NEW_THREAD_NAVIGATION_ITEM_ID = "new-thread";
 export const SEARCH_THREADS_NAVIGATION_ITEM_ID = "search-threads";

@@ -10,7 +10,7 @@ import type {
 import {
   applyQueuedMessageReorder,
   type QueuedMessageReorderRequest,
-} from "@/lib/queued-message-reorder";
+} from "@/lib/composer/queue";
 import {
   threadQueryKey,
   threadQueuedMessagesQueryKey,

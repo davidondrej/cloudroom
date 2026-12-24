@@ -11,7 +11,7 @@ import type { PickerOption } from "@/components/pickers/OptionPicker";
 import {
   reasoningLevelLabel,
   type ReasoningLabelSource,
-} from "@/lib/reasoning-labels";
+} from "@/lib/composer/labels";
 
 interface ResolveModelCatalogSelectionArgs {
   models: readonly AvailableModel[];

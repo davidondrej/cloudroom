@@ -12,6 +12,8 @@ import {
 import {
   PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
   type AppCreateThreadRequest,
+  getRootComposeRoutePath,
+  getThreadRoutePath,
 } from "@cloudroom/client-core";
 import type { SidebarBootstrapResponse } from "@cloudroom/server-contract";
 import { useCreateThread } from "@/hooks/mutations/thread-runtime-mutations";
@@ -29,10 +31,9 @@ import {
 } from "@/hooks/queries/system-queries";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 import { antigravityCloudModels, antigravityLogin } from "@/lib/antigravity-cloud";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { rootComposeProjectIdAtom } from "@/lib/root-compose-selection";
-import { getRootComposeRoutePath, getThreadRoutePath } from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { rootComposeProjectIdAtom } from "@/lib/composer/new-thread";
+import { sdk } from "@/lib/net/sdk";
 
 // The first agent (docs/scopes/onboarding.md#the-first-agent): when first-run setup ends, new desktop installs get a
 // short count-off (a ring around the send button) and an auto-sent first prompt on their connected harness, or on

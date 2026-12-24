@@ -2,7 +2,7 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
 import { Pill } from "@cloudroom/shared-ui/pill";
 import { useRouteAnchorDelegate } from "@/components/ui/app-route-anchor";
 import { useSlowRenderSpan } from "@/lib/perf";
-import { usePluginCss } from "@/lib/plugin-css";
+import { usePluginCss } from "@/lib/plugins/styles";
 import {
   PluginContext,
   PluginSlotOwnershipContext,

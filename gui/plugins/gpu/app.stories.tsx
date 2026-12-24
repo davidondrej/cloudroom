@@ -1,8 +1,11 @@
 import { useEffect } from "react";
 import { installTestPluginRuntime } from "@cloudroom/plugin-sdk/testing/app";
-import { collectPluginAppRegistrations } from "@/lib/plugin-app-definition";
+import { collectPluginAppRegistrations } from "@cloudroom/plugin-sdk/internal/plugin-app-collector";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
-import { removePluginSlotRegistrations, setPluginSlotRegistrations } from "@/lib/plugin-slots";
+import {
+  removePluginSlotRegistrations,
+  setPluginSlotRegistrations,
+} from "@/lib/plugins/slots";
 import { PluginPendingInteractionComposer } from "@/components/plugin/PluginPendingInteractionComposer";
 
 installTestPluginRuntime();

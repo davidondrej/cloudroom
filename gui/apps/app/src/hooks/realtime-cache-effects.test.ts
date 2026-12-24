@@ -9,7 +9,7 @@ import {
 } from "@cloudroom/domain";
 import type { QueryClient } from "@tanstack/react-query";
 import { makeEnvironment } from "@cloudroom/test-helpers/domain-fixtures";
-import { createAppQueryClient } from "@/lib/query-client";
+import { createAppQueryClient } from "@/lib/net/query";
 import {
   archivedThreadsListQueryKey,
   environmentDiffFilesQueryKey,

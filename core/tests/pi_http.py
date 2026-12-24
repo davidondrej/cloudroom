@@ -424,32 +424,41 @@ class MixedHarnessTests(unittest.TestCase):
                 self.service.stop()
             api.close()
 
-    def test_switching_computers_answers_the_open_card(self):
-        # Two computers run the real helper; the agent itself calls Core (pi_fixture.py).
+    def previews(self):
+        """A hosted sandbox's Core with previews set up. Returns the devices paired with it."""
         self.service.stop()
         previews = self.state/'previews'; previews.mkdir(mode=0o700)
         (previews/'setup.json').touch(0o600)  # Core refuses a group-writable one.
         (previews/'setup.json').write_text(json.dumps({'socket':str(self.root/'p.sock'),'agent_uid':os.getuid(),'tunnel':True}))
         self.env.update(CLOUDROOM_INSTANCE='room-fixture'); self.start()
         until(lambda:self.service.session('cr_pi')['state']=='idle','ready pi',10)
-        def paired():
-            registry = previews/'registry.json'
-            return registry.exists() and list(json.loads(registry.read_text())['devices'])
+        registry = previews/'registry.json'
+        return lambda: registry.exists() and list(json.loads(registry.read_text())['devices'])
+
+    def computer(self, device, name, system):
+        arguments = ['http://'+self.service.address,self.env['CLOUDROOM_TOKEN'],str(self.root/name),device,name,system]
+        return subprocess.Popen([sys.executable,__file__,'computer',*arguments],env={'PATH':self.env['PATH'],'HOME':str(self.root),'WHO':name})
+
+    def ran(self, key):
+        until(lambda:self.service.session('cr_pi')['receipts'][key]['state']=='completed','ran '+key,30)
+        return json.loads(json.loads(Path(self.service.session('cr_pi')['native_path']).read_text().splitlines()[-1])['message']['content'][0]['text'])
+
+    def test_switching_computers_answers_the_open_card(self):
+        # Two computers run the real helper; the agent itself calls Core (pi_fixture.py).
+        paired = self.previews()
         mac, helpers, connection = 'a'*32, [], None
         try:
             for device,name,system in [(mac,'MacBook Pro','macos'),('b'*32,'Windows PC','windows')]:
-                arguments = ['http://'+self.service.address,self.env['CLOUDROOM_TOKEN'],str(self.root/name),device,name,system]
-                helpers.append(subprocess.Popen([sys.executable,__file__,'computer',*arguments],env={'PATH':self.env['PATH'],'HOME':str(self.root),'WHO':name}))
+                helpers.append(self.computer(device,name,system))
                 until(lambda:paired()==[mac],'the first computer paired',20)
             # An open chat of an app that can show the card; the user types on the first computer.
             connection,_ = self.service.stream('cr_pi',headers={'x-cloudroom-computer-pick':'1'})
             prompt = {'request_id':'switch','text':f"switch computer {self.root/'mac.sock'}"}
             self.service.request('POST','/v1/sessions/cr_pi/prompts',prompt,202,headers={'x-cloudroom-mac-device':mac,'x-cloudroom-mac-name':b'MacBook Pro'.hex()})
-            until(lambda:self.service.session('cr_pi')['receipts']['switch']['state']=='completed','switched',30)
+            answers = self.ran('switch')
         finally:
             for helper in helpers: helper.kill(); helper.wait()
             if connection: connection.close()
-        answers = json.loads(json.loads(Path(self.service.session('cr_pi')['native_path']).read_text().splitlines()[-1])['message']['content'][0]['text'])
         records = [(r['kind'],r['data']) for r in self.service.records('cr_pi')]
         card,closed = [data for kind,data in records if kind=='computer_pick']
         self.assertEqual({(c['name'],c['os']) for c in card['computers']},{('MacBook Pro','macos'),('Windows PC','windows')})
@@ -459,7 +468,44 @@ class MixedHarnessTests(unittest.TestCase):
         self.assertEqual(bytes.fromhex(answers['job']['stdout']),b'Windows PC')
         self.assertEqual([data for kind,data in records if kind=='computer_switched'],[{'text':'Switched to Windows PC'}])
         self.assertEqual(paired(),[mac])  # Previews stay on the computer the user is on.
-        self.assertEqual(json.loads((previews/'pinned.json').read_text())['name'],'Windows PC')  # The thread may wait for it.
+        self.assertEqual(json.loads((self.state/'previews'/'pinned.json').read_text())['name'],'Windows PC')  # The thread may wait for it.
+
+    def test_a_fresh_core_waits_for_the_users_computer(self):
+        # #3578: the Windows PC's helper found the new sandbox first; the user types on the MacBook, whose helper is late.
+        paired = self.previews()
+        mac, pc, connection = 'a'*32, 'b'*32, None
+        # Both found it at once: the MacBook's was turned away before the PC paired, so it never connected.
+        self.service.request('GET',f'/v1/mac/jobs?device={mac}&os=macos&standby=true',None,403)
+        helpers = [self.computer(pc,'Windows PC','windows')]
+        def run(key, access, problem=None, verb='run'):
+            self.service.request('POST','/v1/mac/helper',{'access':access,'problem':problem,'device':mac},202)
+            prompt = {'request_id':key,'text':f"{verb} computer {self.root/'mac.sock'}"}
+            self.service.request('POST','/v1/sessions/cr_pi/prompts',prompt,202,headers={'x-cloudroom-mac-device':mac})
+            return lambda: bytes.fromhex(self.ran(key)['stdout'])
+        try:
+            until(lambda:paired()==[pc],'the Windows PC paired',20)
+            connection,_ = self.service.stream('cr_pi',headers={'x-cloudroom-computer-pick':'1'})
+            # Mac access off, or on but unable to connect, on the MacBook: nothing to wait for.
+            for key,access,problem in [('off','off',None),('problem','full','proxy refused')]:
+                began = time.monotonic(); self.assertEqual(run(key,access,problem)(),b'Windows PC')
+                self.assertLess(time.monotonic()-began,10)
+            ran = run('on','full'); time.sleep(1)
+            helpers.append(self.computer(mac,'MacBook Pro','macos'))
+            opened = lambda: next((r['data'] for r in self.service.records('cr_pi') if r['kind']=='computer_pick' and r['data']['state']=='open'),None)
+            card = until(opened,'the card',30)
+            self.assertEqual({c['name'] for c in card['computers']},{'MacBook Pro','Windows PC'})
+            self.service.request('POST',f"/v1/sessions/cr_pi/computer/{card['id']}",{'computer':mac[:12],'remember':True},202)
+            self.assertEqual(ran(),b'MacBook Pro')
+            # A woken sandbox (same address), the MacBook away and nothing remembered: a switch while it waits ends it.
+            helpers[1].kill(); helpers[1].wait(); connection.close()
+            self.env['CLOUDROOM_LISTEN'] = self.service.address; self.service.stop()
+            (self.state/'previews'/'pinned.json').unlink(); self.start()
+            until(lambda:self.service.session('cr_pi')['state']=='idle','ready pi',10)
+            connection,_ = self.service.stream('cr_pi',headers={'x-cloudroom-computer-pick':'1'})
+            self.assertEqual(run('moved','full',verb='moved')(),b'Windows PC')
+        finally:
+            for helper in helpers: helper.kill(); helper.wait()
+            if connection: connection.close()
 
 def computer(url, token, folder, device, name, system):
     """The real helper as one computer with a made-up name: full access, no website."""

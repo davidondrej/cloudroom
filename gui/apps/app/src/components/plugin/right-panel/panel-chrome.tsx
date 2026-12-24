@@ -20,7 +20,7 @@ import type {
 } from "@/components/right-panel/store/tab-model";
 import type { SecondaryPanelTabReorderHandler } from "@/components/right-panel/store/tab-ops";
 import type { UpdateBrowserTabArgs } from "@/components/right-panel/store/use-panel-tabs";
-import type { PluginNavPanelSlot } from "@/lib/plugin-slots";
+import type { PluginNavPanelSlot } from "@/lib/plugins/slots";
 import { compactDrawerOpenAtomFamily } from "./state";
 import { buildPluginFixedViewTabs } from "./use-plugin-fixed-tabs";
 

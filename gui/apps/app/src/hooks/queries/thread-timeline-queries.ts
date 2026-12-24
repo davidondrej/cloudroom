@@ -22,10 +22,12 @@ import {
 import { COMPACT_VIEWPORT_QUERY } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { getMediaQuerySnapshot } from "@cloudroom/shared-ui/hooks/use-media-query";
 import { useThreadDetailRealtimeSubscription } from "@/hooks/useRealtimeSubscription";
-import * as api from "@/lib/api";
-import type { PathListOptions } from "@/lib/path-list-options";
-import { sdk } from "@/lib/sdk";
-import type { ThreadStorageFileListOptions } from "@/lib/thread-storage-files";
+import * as api from "@/lib/net/http";
+import type {
+  PathListOptions,
+  ThreadStorageFileListOptions,
+} from "@/lib/threads/threads";
+import { sdk } from "@/lib/net/sdk";
 import {
   RECENT_THREAD_GC_TIME,
   useRememberRecentThread,

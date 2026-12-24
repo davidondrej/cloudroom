@@ -29,17 +29,17 @@ import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing.
 import { OpenInEditorButton } from "@/components/ui/open-in-editor-button.js";
 import { TruncateStart } from "@/components/ui/truncate-start.js";
 import { useFileManagerName } from "@/hooks/useHostDaemon";
-import { HttpError } from "@/lib/api";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { HttpError } from "@/lib/net/http";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import {
   DEFAULT_CODE_OVERFLOW_MODE,
   type CodeOverflowMode,
   type CodeOverflowModeChangeHandler,
-} from "@/lib/code-overflow-mode";
-import { getFilePreviewLeaseBaseUrl } from "@/lib/file-content-urls";
-import { isLocalOnlyUrl } from "@/lib/loopback-hostname";
+} from "@/lib/diffs/worker-gate";
+import { getFilePreviewLeaseBaseUrl } from "@/lib/links/content-urls";
+import { isLocalOnlyUrl } from "@/lib/links/addresses";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import {
   CsvFilePreview,
   DownloadFallbackButton,

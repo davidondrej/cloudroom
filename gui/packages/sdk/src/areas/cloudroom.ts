@@ -628,6 +628,9 @@ export interface CloudroomArea {
    *  the user turned them on. `phones` says whether the account has any; `forget` drops them
    *  all (Sign out all phones). */
   phonePush(input: { request_id: string; thread: string; kind: "finished" | "error" | "question"; title?: string; text?: string } | { action: "forget" | "phones" }): Promise<unknown>;
+  /** The one notification a paying customer gets after a quiet weekday, with their next step, or null
+   *  (docs/scopes/emails.md#quiet-customers). `opened` saves its click. */
+  quietNudge(input?: { opened?: true }): Promise<{ nudge: { title: string; body: string; threadId: string; say: string | null } | null }>;
   /** The Director's lessons, settings, and Cloud state (docs/scopes/director.md): passes one request to the website's `/api/desktop/director`, signed in as this account. */
   director(input: { action: "read" | "teach" | "sync" | "claim_ping" | "save_scan" | "match" } & Record<string, unknown>): Promise<unknown>;
   /** GPUs (docs/scopes/gpus.md): one `room-cli gpu` step for `/api/desktop/gpu`, signed in as this account. */
@@ -639,7 +642,7 @@ export interface CloudroomArea {
   /** Cloudroom Agent (docs/scopes/cloudroom-agent.md): a token from `/api/desktop/inference` that can only buy inference. */
   inference(): Promise<unknown>;
   /** Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time confirmation, and scoped token from `/api/desktop/uncensored`. */
-  uncensored(input?: { action?: "status" | "accept" | "refresh" }): Promise<CloudroomUncensoredStatus>;
+  uncensored(input?: { action?: "status" | "accept" | "refresh" | "poll" }): Promise<CloudroomUncensoredStatus>;
   /** Local inference engines, installed models, starter catalog, and the download queue. */
   localModels(signal?: AbortSignal): Promise<LocalModelsSnapshot>;
   /** The download queue alone, without probing engines. For showing progress outside the picker. */
@@ -1035,6 +1038,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     hosting: (input) => transport.readJson(request("/hosting", input)),
     storage: (input) => transport.readJson(request("/storage", input)),
     phonePush: (input) => transport.readJson(request("/push", input)),
+    quietNudge: (input = {}) => transport.readJson(request("/quiet-nudge", input)) as Promise<{ nudge: { title: string; body: string; threadId: string; say: string | null } | null }>,
     inference: () => transport.readJson(request("/inference", {})),
     uncensored: (input = {}) => transport.readJson(request("/uncensored", input)) as Promise<CloudroomUncensoredStatus>,
     localModels: (signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models`, { signal })) as Promise<LocalModelsSnapshot>,

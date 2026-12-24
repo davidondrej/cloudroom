@@ -1,7 +1,7 @@
 import { CliSkillsSettingsSectionContent } from "@/components/settings/CliSkillsSettingsSection";
 import { useEffect, useRef, useState } from "react";
 import { Route, Routes, useNavigate } from "react-router";
-import type { OpenLinksInAppBrowser } from "@/lib/in-app-browser-link-preference";
+import type { OpenLinksInAppBrowser } from "@/lib/links/link-target";
 import {
   defaultAppTheme,
   type AppTheme,
@@ -25,11 +25,11 @@ import {
 import { SettingsStoryFixtures } from "../../.ladle/settings-story-fixtures";
 import type { ThemePreference } from "@/hooks/useTheme";
 import type { AudioInputDeviceOption } from "@/hooks/useAudioInputDevices";
-import type { PreferredAudioInputDeviceId } from "@/lib/audio-input-device-preference";
+import type { PreferredAudioInputDeviceId } from "@/lib/settings/preferences";
 import {
   SETTINGS_MACHINE_ROUTE_PATH,
   SETTINGS_PROJECT_ROUTE_PATH,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import {
   AppearanceSettingsSection,
   PrivacySettingsSection,

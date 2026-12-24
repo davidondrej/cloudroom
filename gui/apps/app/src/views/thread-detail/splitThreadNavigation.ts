@@ -1,4 +1,4 @@
-import type { ThreadRoutePathArgs } from "@/lib/route-paths";
+import type { ThreadRoutePathArgs } from "@cloudroom/client-core";
 import type { ThreadPaneAction } from "@cloudroom/server-contract";
 import {
   countPanes,
@@ -7,8 +7,8 @@ import {
   findPaneByThread,
   replacePaneContent,
   setFocus,
-} from "@/lib/split-layout";
-import type { PaneContent, SplitLayout } from "@/lib/split-layout";
+} from "@/lib/split/layout";
+import type { PaneContent, SplitLayout } from "@/lib/split/layout";
 import { matchPath } from "react-router";
 import {
   APP_ROOT_ROUTE_PATH,
@@ -16,7 +16,7 @@ import {
   getRootComposeRoutePath,
   getThreadRoutePath,
   PLUGIN_PANEL_ROUTE_PATH,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 
 const FIRST_PANE_ID = "pane-1";
 const SPLITTABLE_THREAD_ROUTE_PATH = "/projects/:projectId/threads/:threadId";

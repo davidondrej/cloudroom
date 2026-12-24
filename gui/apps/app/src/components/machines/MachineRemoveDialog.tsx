@@ -4,7 +4,7 @@ import {
   ConfirmDialogContent,
 } from "@cloudroom/shared-ui/confirm-dialog";
 import { useForgetHost, useRemoveHost } from "@/hooks/mutations/host-mutations";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { getMutationErrorMessage } from "@/lib/display/errors";
 
 // An offline machine stuck in cleanup can only be forgotten (#1937).
 export function canForgetMachine(host: Host): boolean {

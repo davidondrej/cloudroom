@@ -3,9 +3,9 @@ import { PluginReplacementSlot } from "@/components/plugin/PluginReplacementSlot
 import { appToast } from "@/components/ui/app-toast";
 import { useSidebar } from "@/components/ui/sidebar.js";
 import { useRouteState } from "@/hooks/useRouteState";
-import { deprecatedOriginalAlias } from "@/lib/plugin-sdk-deprecated-aliases";
-import type { ResolvedReplacement } from "@/lib/plugin-slot-resolvers";
-import type { PluginThreadListSlot } from "@/lib/plugin-slots";
+import { deprecatedOriginalAlias } from "@/lib/plugins/old-names";
+import type { ResolvedReplacement } from "@/lib/plugins/resolvers";
+import type { PluginThreadListSlot } from "@/lib/plugins/slots";
 
 export interface PluginThreadListProps {
   replacement: ResolvedReplacement<PluginThreadListSlot>;

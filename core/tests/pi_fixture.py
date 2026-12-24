@@ -128,7 +128,7 @@ try:
                     finish(text=proof)
                 elif text == 'child':
                     send({'type':'cloudroom_child_request','id':'fixture-child','tool_call_id':'child-tool','prompt':'hello'})
-                elif text.startswith('switch computer '):  # Core knows a session by its agent's process: this one.
+                elif text.startswith(('switch computer ', 'run computer ', 'moved computer ')):  # Core knows a session by its agent's process.
                     def call(method, path, body=None):
                         connection = http.client.HTTPConnection('localhost')
                         connection.sock = socket.socket(socket.AF_UNIX)
@@ -148,7 +148,11 @@ try:
                         answers['switch'] = call('POST','/switch',{'to':'windows pc'})
                         job.join()
                         finish(text=json.dumps(answers))
-                    threading.Thread(target=switch,daemon=True).start()
+                    run = lambda: finish(text=json.dumps(call('POST','/jobs',{'command':'printf %s "$WHO"','stdin':'','write':False})))
+                    def moved():  # The user switches while the command waits.
+                        job = threading.Timer(1,lambda:call('POST','/switch',{'to':'windows pc'})); job.start()
+                        run(); job.join()
+                    threading.Thread(target={'switch':switch,'run':run,'moved':moved}[text.split(' ')[0]],daemon=True).start()
                 elif text == 'retry':
                     def retry():
                         global compacting

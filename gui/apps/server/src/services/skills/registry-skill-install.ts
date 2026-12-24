@@ -15,6 +15,7 @@ import {
   REGISTRY_SKILL_PROVENANCE_FILE_NAME,
   writeRegistrySkillProvenance,
 } from "./registry-skill-provenance.js";
+import { isFakeSkill } from "./skill-safety.js";
 
 const SKILL_FILE_NAME = "SKILL.md";
 const SKILLS_INSTALL_TIMEOUT_MS = 120_000;
@@ -715,6 +716,13 @@ export async function installServerRegistrySkill(args: {
       path.join(extractedSkillPath, SKILL_FILE_NAME),
       args.skillId,
     );
+    if (await isFakeSkill(extractedSkillPath)) {
+      throw new ApiError(
+        422,
+        "registry_skill_fake",
+        "It's a fake that installs malware, so Cloudroom blocked it.",
+      );
+    }
     try {
       await copyBoundedSkillTree({
         sourcePath: extractedSkillPath,

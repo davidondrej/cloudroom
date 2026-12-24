@@ -10,7 +10,7 @@ import {
   type AppKeybindings,
 } from "@cloudroom/domain";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeSystemConfig } from "@/test/fixtures/system-config";
 import {
@@ -25,7 +25,7 @@ import {
   useUpdateKeyboardSettings,
 } from "./settings-mutations";
 
-vi.mock("@/lib/sdk", () => {
+vi.mock("@/lib/net/sdk", () => {
   return {
     sdk: {
       system: {

@@ -7,8 +7,8 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
 import { usePromptDraftHasInput } from "@/hooks/usePromptDraftStorage";
 import { useOnboardingOpen, usePopup, usePopupState } from "@/lib/popups";
-import { getRootComposeRoutePath } from "@/lib/route-paths";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { getRootComposeRoutePath } from "@cloudroom/client-core";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 /** The year-end half-price offer (ADR 20261222-084239). The website decides who gets it, and its page takes over from
  *  here. It opens only over an empty new-thread screen, so it never covers someone's work. */
@@ -47,9 +47,11 @@ export function HalfOffDialog({ open, onClose, onUpgrade }: { open: boolean; onC
 const ROWS = [0, 1, 2, 3, 2, 3, 4, 5, 3, 4, 5, 6, 7];
 const LIGHTS: Record<string, string> = Object.fromEntries([["#ff5a4a", "6,1 10,-3 11,4 14,2 16,-6 16,3 12,-1"], ["#ffc23d", "7,-2 11,0 14,-5 15,5"], ["#7fa2ff", "9,2 13,-3 16,-1 8,0"]]
   .flatMap(([color = "", at = ""]) => at.split(" ").map((key) => [key, color])));
-const PITCH = 21, SIZE = 16, COLS = 21, MIDDLE = 11, LEFT = 366, GROUND = 19, STAR_AT = 2.45;
+const PITCH = 21, SIZE = 16, COLS = 21, MIDDLE = 11, LEFT = 366, GROUND = 19, STAR_AT = 2.45, PULSE = 1.55;
+/** Seconds until the tree stands and its star has pulsed twice. Then drawing stops: v218 redrew all night when left open. */
+const END = STAR_AT + 2 * PULSE;
 
-/** Activity squares fall like snow and stack into a Christmas tree. */
+/** Activity squares fall like snow and stack into a Christmas tree, then hold still. */
 function Tree() {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
@@ -68,7 +70,7 @@ function Tree() {
     const flakes = Array.from({ length: 34 }, (_, i) => ({ x: i % COLS, y: Math.random() * GROUND, speed: 5 + 5 * Math.random(), alpha: 0.16 + 0.34 * Math.random() }));
     let frame = 0;
     const paint = () => {
-      const t = still ? 99 : (performance.now() - start) / 1000;
+      const t = still ? END : Math.min(END, (performance.now() - start) / 1000), moving = t < END;
       g.clearRect(-LEFT, 0, 800, 460);
       for (let y = 0; y < 22; y++) for (let x = 0; x < COLS; x++) square(x, y, y < GROUND ? "#F5F0E1" : "#f2f6fa", y < GROUND ? 0.075 : snow[x] ?? 1);
       for (const { x, y, speed, alpha } of flakes) { const row = Math.floor((y + t * speed) % GROUND); square(x, row, "#fff", alpha); if (row) square(x, row - 1, "#fff", alpha * 0.35); }
@@ -81,13 +83,13 @@ function Tree() {
         if (left > -0.32) square(x, y, "#fff", 0.85 * (1 + left / 0.32));
       }
       if (t > STAR_AT) {
-        const ping = ((t - STAR_AT) % 1.55) / 1.55, ring = SIZE * (1 + 2.1 * (1 - (1 - ping) ** 3)), at = (n: number) => n * PITCH + (SIZE - ring) / 2;
+        const ping = ((t - STAR_AT) % PULSE) / PULSE, ring = SIZE * (1 + 2.1 * (1 - (1 - ping) ** 3)), at = (n: number) => n * PITCH + (SIZE - ring) / 2;
         for (const [x, y] of [[1, 3], [-1, 3], [0, 2]] as const) square(MIDDLE + x, y, "#fff6cf", 0.5);
         square(MIDDLE, 3, "#fffbe6", 1, 26, 18);
         g.shadowBlur = 0; g.globalAlpha = 0.7 * (1 - ping) ** 1.6; g.strokeStyle = "#fff3b0"; g.lineWidth = 1.6;
-        if (!still) { g.beginPath(); g.roundRect(at(MIDDLE), at(3), ring, ring, 6); g.stroke(); }
+        if (moving) { g.beginPath(); g.roundRect(at(MIDDLE), at(3), ring, ring, 6); g.stroke(); }
       }
-      if (!still) frame = requestAnimationFrame(paint);
+      if (moving) frame = requestAnimationFrame(paint);
     };
     paint();
     return () => cancelAnimationFrame(frame);

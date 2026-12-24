@@ -26,11 +26,11 @@ import { useThreadStorageFiles } from "@/hooks/queries/thread-queries";
 import {
   describeLifecycleError,
   formatLifecycleErrorDescription,
-} from "@/lib/lifecycle-errors";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { createRetryingModuleLoader } from "@/lib/plugin-frontend-lazy";
-import { sdk } from "@/lib/sdk";
-import { DEFAULT_THREAD_STORAGE_FILE_LIST_OPTIONS } from "@/lib/thread-storage-files";
+  getMutationErrorMessage,
+} from "@/lib/display/errors";
+import { createRetryingModuleLoader } from "@/lib/plugins/boot";
+import { sdk } from "@/lib/net/sdk";
+import { DEFAULT_THREAD_STORAGE_FILE_LIST_OPTIONS } from "@/lib/threads/threads";
 import type { ThreadStorageTreeModel } from "./ThreadStorageFileTree";
 
 const EMPTY_FILES: readonly WorkspaceFile[] = [];

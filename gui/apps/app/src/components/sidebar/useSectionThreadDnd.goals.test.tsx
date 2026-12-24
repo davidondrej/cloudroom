@@ -30,7 +30,7 @@ import { createStore, Provider as JotaiProvider } from "jotai";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { ThreadActionsProvider } from "@/components/thread/ThreadActionsProvider";
 import { ChronologicalSectionThreadSections } from "./ProjectRow";
 import { getSelectedThreadSidebarExpansion } from "./ProjectList";
@@ -61,7 +61,7 @@ function createDeferred<T = unknown>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     threads: {
       move: vi.fn(() => new Promise(() => {})),

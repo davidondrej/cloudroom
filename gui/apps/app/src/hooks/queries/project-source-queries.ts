@@ -17,9 +17,9 @@ import {
   readCachedCommandCatalog,
   writeCachedCommandCatalog,
 } from "@/lib/command-catalog-cache";
-import { buildProjectFileContentUrl } from "@/lib/file-content-urls";
-import { readProjectBranchOptions } from "@/lib/project-branch-options";
-import { sdk } from "@/lib/sdk";
+import { buildProjectFileContentUrl } from "@/lib/links/content-urls";
+import { readProjectBranchOptions } from "@/lib/threads/branches";
+import { sdk } from "@/lib/net/sdk";
 import { decodePayloadBytes } from "./preview-payload";
 import {
   requireEnabledQueryArg,

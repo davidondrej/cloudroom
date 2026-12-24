@@ -4,7 +4,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
-import type { ResolvedReplacement } from "@/lib/plugin-slot-resolvers";
+import type { ResolvedReplacement } from "@/lib/plugins/resolvers";
 import { PluginSlotMount } from "./PluginSlotMount";
 import {
   createPluginRemountKey,

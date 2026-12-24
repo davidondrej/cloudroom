@@ -26,7 +26,7 @@ import {
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { makeTerminalSession as terminalSession } from "@/test/fixtures/terminal-sessions";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 
@@ -40,9 +40,9 @@ vi.mock("@/hooks/queries/thread-tabs-query", () => ({
   useThreadTabs: syncMocks.useThreadTabs,
 }));
 
-vi.mock("@/lib/thread-tabs-sync", async (importOriginal) => {
+vi.mock("@/lib/shell/thread-tabs", async (importOriginal) => {
   const actual =
-    await importOriginal<typeof import("@/lib/thread-tabs-sync")>();
+    await importOriginal<typeof import("@/lib/shell/thread-tabs")>();
   return {
     ...actual,
     hasPendingThreadTabsWrite: () => false,

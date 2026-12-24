@@ -78,7 +78,11 @@ function focusWindowsBridge(): void {
   }
 }
 
-export function createClientDelivery(navigate: (threadId: string) => void) {
+/** `onQuiet` also runs after a click on a quiet customer's notification. */
+export function createClientDelivery(
+  navigate: (threadId: string) => void,
+  onQuiet?: (threadId: string, say: string | null) => void,
+) {
   const active = new Map<string, Notification>();
   const memorySeen = new Set<string>();
   let disposed = false;
@@ -122,7 +126,10 @@ export function createClientDelivery(navigate: (threadId: string) => void) {
       if (disposed) return;
       window.focus();
       focusWindowsBridge();
-      if (message.threadId !== null) navigate(message.threadId);
+      if (message.threadId !== null) {
+        navigate(message.threadId);
+        if (message.quiet) onQuiet?.(message.threadId, message.quiet.say);
+      }
       notification.close();
       forget();
     };

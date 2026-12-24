@@ -1,9 +1,12 @@
 import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { clearPendingBillingReturn, hasPendingBillingReturn } from "@/lib/url-open-routing";
+import {
+  clearPendingBillingReturn,
+  hasPendingBillingReturn,
+} from "@/lib/links/open-url";
 import { CodexConnectionPanel, CursorConnectionPanel } from "./CodexConnectionPanel";
 
 export function CloudroomAccountPanels() {

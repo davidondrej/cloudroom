@@ -62,7 +62,7 @@ export function formatCreditBurnSubtitle(
     const noun = burn.subagents === 1 ? "subagent" : "subagents";
     return `${burn.subagents} ${noun} using lots of credits`;
   }
-  return `Using a lot of credits · ${burn.credits.toLocaleString("en-US")}/hr`;
+  return `${burn.credits.toLocaleString("en-US")} credits/hr`;
 }
 
 export function buildThreadRowIndicatorState(args: {
@@ -231,10 +231,7 @@ export function composeThreadRowClasses(args: {
     reorderPlacement && REORDER_BAR_CLASSES[reorderPlacement],
     waiting?.rowClass,
     burnLine &&
-      cn(
-        "h-auto flex-wrap gap-y-0 pt-0.5 pb-1.5 max-md:pointer-coarse:h-auto shadow-[inset_0_-2px_0_var(--destructive)]",
-        !isActive && "bg-sidebar-accent/60",
-      ),
+      "room-credit-burn h-auto flex-wrap gap-y-0 max-md:pointer-coarse:h-auto",
     // Opaque, so a pinned row never shows rows scrolling under it.
     needsYou &&
       "bg-[color-mix(in_oklab,var(--attention)_10%,var(--sidebar))] hover:bg-[color-mix(in_oklab,var(--attention)_15%,var(--sidebar))]",

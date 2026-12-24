@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { AppShortcutPresentation } from "@/lib/app-keybindings";
+import type { AppShortcutPresentation } from "@/lib/settings/shortcuts";
 
 export const THREAD_SHORTCUT_TARGET_SELECTOR =
   "[data-sidebar-thread-shortcut-target]";

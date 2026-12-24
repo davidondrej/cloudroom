@@ -21,7 +21,7 @@ import {
   ThreadLocationIcon,
 } from "@/components/promptbox/mentions/PromptMentionIcon";
 import { ThreadStatusGlyph } from "@/components/sidebar/ThreadRow";
-import { formatRelativeTime } from "@/lib/relative-time";
+import { formatRelativeTime } from "@/lib/threads/time";
 import { PluginIcon } from "@/components/plugin/PluginIcon";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { TruncateStart } from "@/components/ui/truncate-start.js";

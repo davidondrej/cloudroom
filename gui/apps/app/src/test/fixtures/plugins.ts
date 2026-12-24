@@ -1,6 +1,6 @@
 import type { InstalledPlugin } from "@cloudroom/server-contract";
 import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
-import type { PluginRegistrationSet } from "@/lib/plugin-slots";
+import type { PluginRegistrationSet } from "@/lib/plugins/slots";
 
 type PluginListItemOverrides = Omit<
   Partial<PluginListItem>,

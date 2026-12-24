@@ -11,8 +11,8 @@ import { MachineStatusDot } from "@/components/machines/MachineStatusDot";
 import { SETTINGS_CARD_CLASS, SETTINGS_CARD_ROW_CLASS } from "@/components/ui/settings-section";
 import { OsTile, PlaceChip, osFromName, shortOsName } from "@/components/machines/OsTile";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { sdk } from "@/lib/sdk";
+import { getMutationErrorMessage } from "@/lib/display/errors";
+import { sdk } from "@/lib/net/sdk";
 
 const KEY = ["cloudroom-vps"];
 const GB = 1024 ** 3;

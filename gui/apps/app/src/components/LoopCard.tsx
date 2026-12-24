@@ -10,9 +10,12 @@ import { useCreateThread } from "@/hooks/mutations/thread-runtime-mutations";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
-import { fetchWithAppSurface, getAppSurface } from "@/lib/app-surface";
-import { useProviders } from "@/lib/plugin-sdk-hooks";
-import { getRootComposeRoutePath, getThreadRoutePath } from "@/lib/route-paths";
+import { fetchWithAppSurface, getAppSurface } from "@/lib/shell/surface";
+import { useProviders } from "@/lib/plugins/sdk-hooks";
+import {
+  getRootComposeRoutePath,
+  getThreadRoutePath,
+} from "@cloudroom/client-core";
 
 // Rotating top-right Loops discovery card (docs/scopes/corner-cards.md):
 // Shown to active signed-in users (20+ manual messages & 2+ active days in last 14 days) with <3 active recurring

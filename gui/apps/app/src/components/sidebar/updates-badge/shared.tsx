@@ -4,7 +4,7 @@ import { isLastInputKeyboard } from "@cloudroom/shared-ui/overlay-trigger";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import type { ProviderCliIssue } from "@/components/provider-cli/provider-cli-install";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
-import { getProviderIconInfo } from "@/lib/provider-icon";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 
 export const UPDATE_BADGE_CHIP_CLASS = cn(
   "flex h-6 shrink-0 items-center gap-1.5 rounded-full border border-sidebar-border px-2",

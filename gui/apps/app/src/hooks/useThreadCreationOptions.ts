@@ -10,7 +10,7 @@ import {
   useCloudroomAccount,
   useCloudroomConnection,
 } from "@/hooks/queries/cloudroom-queries";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import {
   antigravityCloudModels,
   antigravityCloudState,
@@ -53,10 +53,12 @@ import {
   parseEnvironmentValue,
 } from "@/components/pickers/environment-picker-value";
 import { notOffered } from "@/lib/native-app";
-import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
-import { useRootComposeReuseEnvironment } from "@/lib/root-compose-selection";
-import { getProviderIconInfo } from "@/lib/provider-icon";
-import { fastServiceTierLabel } from "@/lib/reasoning-labels";
+import {
+  PERMISSION_MODE_OPTIONS,
+  fastServiceTierLabel,
+} from "@/lib/composer/labels";
+import { useRootComposeReuseEnvironment } from "@/lib/composer/new-thread";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 import {
   permissionModeRank,
   providerModelCatalogDependsOnWorkspace,

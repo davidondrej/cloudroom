@@ -1437,6 +1437,20 @@
     background: var(--muted-foreground);
   }
 
+  /* A sidebar row that burns credits fast: whichever loader it shows is red. */
+  .room-credit-burn {
+    --room-working: var(--destructive);
+  }
+
+  .room-credit-burn .subagent-grid.is-waiting {
+    opacity: 1;
+  }
+
+  .room-credit-burn .subagent-grid.is-waiting i::before,
+  .room-credit-burn .subagent-grid.is-waiting i::after {
+    background: var(--destructive);
+  }
+
   /*
    * Hidden hosts keep shimmering rows mounted: the closed sidebar drawer's
    * inert panel, a collapsed `aria-hidden` banner body, a retained overlay.

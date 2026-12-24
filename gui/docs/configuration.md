@@ -666,6 +666,8 @@ every window, device, and the CLI read the same value. Each key has a typed
 schema, a default, and a revision that increments on every write. Writes name
 the revision they expect and receive `409 ui_preference_conflict` when another
 client wrote first, so a stale window cannot silently clobber a newer value.
+A change whose save fails stays on screen. The app sends it again with the next
+change or when new values arrive, unless another client has saved that key since.
 
 | Key                               | Value                                               |
 | --------------------------------- | --------------------------------------------------- |

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { atom, useAtom, useAtomValue, useSetAtom } from "jotai";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { getLocalStorage } from "@/lib/browser-storage";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { getLocalStorage } from "@/lib/settings/storage";
 
 const ORDER = ["credits", "half_off", "room_cli", "star", "install"] as const;
 export type Popup = (typeof ORDER)[number];
@@ -24,7 +24,7 @@ const DAY = 86_400_000;
 const UNSAVED_KEY = "cloudroom.popups.unsaved";
 const LEGACY_KEYS: Partial<Record<Popup, string>> = { credits: "cloudroom.creditsExplainerSeen", install: "cloudroom.installApp.dismissed" };
 const statusAtom = atom<Partial<Record<Popup, boolean | null>>>({});
-const openAtom = atom<Popup | "claiming" | "plan" | "computer-access" | "strike" | null>(null);
+const openAtom = atom<Popup | "claiming" | "plan" | "computer-access" | "strike" | "malware" | null>(null);
 export const onboardingOpenAtom = atom(false);
 /** True while setup is open, so a pop-up waits for it to close. */
 export const useOnboardingOpen = () => useAtomValue(onboardingOpenAtom);
@@ -235,7 +235,7 @@ export function usePopup(id: Popup, eligible: boolean | null) {
 
 /** A pop-up with its own rules (the one after buying a plan) takes the one pop-up slot while it wants to show, so
  *  no other pop-up opens over it. False while another one is open: it waits its turn. */
-export function usePopupSlot(id: "plan" | "computer-access" | "strike", wants: boolean): boolean {
+export function usePopupSlot(id: "plan" | "computer-access" | "strike" | "malware", wants: boolean): boolean {
   const [open, setOpen] = useAtom(openAtom);
   useEffect(() => {
     if (wants && open === null) setOpen(id);

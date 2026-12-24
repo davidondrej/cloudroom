@@ -13,7 +13,7 @@ import {
   hostProviderCliStatusQueryKey,
   threadQueryKey,
 } from "@/hooks/queries/query-keys";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { makeThreadResponse } from "@/test/fixtures/thread-responses";
 import { systemRow } from "@/test/fixtures/thread-timeline-rows";
 import { StoryCard, StoryRow } from "../../../../../.ladle/story-card";

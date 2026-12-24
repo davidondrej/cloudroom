@@ -30,10 +30,13 @@ import type {
   UpdateInventory,
   UpdateInventoryMachine,
 } from "@/hooks/useUpdateInventory";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import type { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { getSettingsRoutePath, SETTINGS_ROUTE_PATH } from "@/lib/route-paths";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import {
+  getSettingsRoutePath,
+  SETTINGS_ROUTE_PATH,
+} from "@cloudroom/client-core";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import {
   formatShortVersion,
   restoreFocusOnlyForKeyboard,

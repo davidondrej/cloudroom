@@ -19,7 +19,7 @@ import type {
   ThreadTimelineActivePromptMode,
 } from "@cloudroom/domain";
 import type { ComposerView, PluginComposerScope } from "@cloudroom/plugin-sdk";
-import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
+import type { ComposerTextEffectSource } from "@/lib/composer/registry";
 import { modifierSubmitShortcutLabel } from "./modifier-submit-shortcut";
 import { isKeyboardFocusTarget } from "@/components/layout/useMobileVisualViewportHeight";
 import { ComposerBannersSlot } from "@/components/plugin/PluginComposerBanners";

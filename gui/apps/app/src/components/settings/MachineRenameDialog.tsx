@@ -4,7 +4,7 @@ import {
   RenameDialogContent,
 } from "@/components/dialogs/RenameDialog";
 import { useRenameHost } from "@/hooks/mutations/host-mutations";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { getMutationErrorMessage } from "@/lib/display/errors";
 
 const HOST_NAME_MAX_LENGTH = 100;
 

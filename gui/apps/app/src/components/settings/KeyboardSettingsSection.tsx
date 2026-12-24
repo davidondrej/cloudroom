@@ -14,6 +14,7 @@ import {
   type AppKeybindingOverrides,
   type AppShortcut,
   type KeyboardCommandId,
+  areAppShortcutsEqual,
 } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
@@ -33,14 +34,11 @@ import {
 } from "@/hooks/mutations/settings-mutations";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { usePluginCommandBindings } from "@/hooks/usePluginCommandBindings";
-import { APP_COMMAND_GROUPS } from "@/lib/app-command-metadata";
+import { APP_COMMAND_GROUPS } from "@/lib/shell/commands";
 import {
   browserPlatform,
   formatAppShortcut,
   presentAppShortcut,
-} from "@/lib/app-keybindings";
-import {
-  areAppShortcutsEqual,
   appShortcutFromInput,
   canAssignAppShortcut,
   getCommandShortcut,
@@ -48,7 +46,7 @@ import {
   isAppCommandAvailableForClient,
   resetCommandShortcutOverride,
   setCommandShortcutOverride,
-} from "@/lib/keyboard-shortcut-settings";
+} from "@/lib/settings/shortcuts";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
 
 const EMPTY_OVERRIDES: AppKeybindingOverrides = [];

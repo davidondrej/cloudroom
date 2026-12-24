@@ -4,7 +4,7 @@ import type {
   PromptHistoryResponse,
 } from "@cloudroom/server-contract";
 import { useProjectDetailRealtimeSubscription } from "@/hooks/useRealtimeSubscription";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import {
   PROMPT_HISTORY_STALE_TIME_MS,
   requireProjectId,

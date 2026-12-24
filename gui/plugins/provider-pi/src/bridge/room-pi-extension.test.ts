@@ -169,14 +169,23 @@ it("attaches local compat flags per model so Pi keeps them through registerProvi
   expect(runtime.getModel("ollama", "llama3.2:3b")?.compat).toEqual(
     defaultCompat,
   );
-  expect(runtime.getModel("ollama", "qwen4-35b-a3b-uncensored")).toMatchObject({
-    thinkingLevelMap: { off: "none" },
+  const ollama = runtime.getModel("ollama", "qwen4-35b-a3b-uncensored");
+  expect(ollama).toMatchObject({
+    thinkingLevelMap: { off: "none", medium: false },
     compat: {
       ...defaultCompat,
       supportsReasoningEffort: true,
-      thinkingFormat: "ant-ling",
+      thinkingFormat: "baseten",
     },
   });
+  // false must not hide levels the way null does, or Pi would clamp Medium to another effort.
+  expect(getSupportedThinkingLevels(ollama!)).toEqual([
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+  ]);
 });
 
 it("sends Ollama reasoning_effort none only for None, even on compaction's unhooked request (#4111)", async () => {
@@ -185,7 +194,7 @@ it("sends Ollama reasoning_effort none only for None, even on compaction's unhoo
   const payload = async (
     provider: string,
     id: string,
-    reasoning?: "medium",
+    reasoning?: "medium" | "high",
   ) => {
     let sent: Record<string, unknown> = {};
     await runtime
@@ -207,8 +216,12 @@ it("sends Ollama reasoning_effort none only for None, even on compaction's unhoo
   expect(await payload("ollama", "qwen4-35b-a3b-uncensored")).toMatchObject({
     reasoning_effort: "none",
   });
+  // Pi 1.x reads "ant-ling" as "deepseek" and sent "medium" here, failing compaction with HTTP 500 (#5151).
   expect(
     await payload("ollama", "qwen4-35b-a3b-uncensored", "medium"),
+  ).not.toHaveProperty("reasoning_effort");
+  expect(
+    await payload("ollama", "qwen4-35b-a3b-uncensored", "high"),
   ).not.toHaveProperty("reasoning_effort");
   expect(await payload("ollama", "llama3.2:3b")).not.toHaveProperty(
     "reasoning_effort",

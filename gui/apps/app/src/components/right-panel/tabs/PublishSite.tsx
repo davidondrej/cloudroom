@@ -20,17 +20,17 @@ import { threadPublishKey, useCloudroomAccount, useCloudroomSignIn, useThreadPub
 import { useThread } from "@/hooks/queries/thread-queries";
 import { useBrowserDimmingOverlay } from "@/hooks/useBrowserDimmingModal";
 import { askToPublish, HOSTING_PRICE, hostedSitesQuery, refreshSites } from "@/hooks/useThreadSite";
-import { getLocalStorage } from "@/lib/browser-storage";
-import { useClipboardCopy } from "@/lib/clipboard";
+import { getLocalStorage } from "@/lib/settings/storage";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
 import { recordFeatureUse } from "@/lib/feature-usage";
-import { isCloudPreviewUrl } from "@/lib/loopback-hostname";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { isCloudPreviewUrl } from "@/lib/links/addresses";
+import { getMutationErrorMessage } from "@/lib/display/errors";
 import { inNativeApp } from "@/lib/native-app";
 import { sendCorner, useCard, useCardBudget } from "@/lib/popups";
-import { formatRelativeTime } from "@/lib/relative-time";
-import { sdk } from "@/lib/sdk";
+import { formatRelativeTime } from "@/lib/threads/time";
+import { sdk } from "@/lib/net/sdk";
 import { openUpgrade, splitUpgradeLink, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 /** The website's own rule (web/lib/hosting-auth.ts). */
 const SLUG = /^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/;

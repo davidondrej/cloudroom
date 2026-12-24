@@ -47,8 +47,8 @@ vi.mock("@/hooks/queries/system-queries", async (importOriginal) => {
   };
 });
 
-vi.mock("@/lib/sdk", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/sdk")>();
+vi.mock("@/lib/net/sdk", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/net/sdk")>();
   return {
     ...actual,
     sdk: {

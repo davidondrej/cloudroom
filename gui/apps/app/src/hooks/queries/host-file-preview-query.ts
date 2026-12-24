@@ -5,8 +5,8 @@ import {
   type FilePreview,
 } from "@cloudroom/client-core";
 import { appToast } from "@/components/ui/app-toast";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import {
   buildPreviewWithDataUrlFallback,
   isInlineMediaKind,

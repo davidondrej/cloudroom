@@ -3202,7 +3202,7 @@ export class SandboxDirectory {
     }
     return this.signIns!.value;
   }
-  /** For each cloud MCP server that uses OAuth: whether the cloud has signed in to it yet. Others are left out. */
+  /** Cloud OAuth servers with a saved sign-in or a known need to sign in. */
   async mcpSignIns(servers: MacMcpServer[], envId: string | null = null): Promise<Record<string, "needed" | "done">> {
     const only = await this.bind(this.session.signal, 401);
     if (!servers.some(({ server }) => isRemoteMcp(server))) return {};
@@ -3215,9 +3215,15 @@ export class SandboxDirectory {
     const remote = servers.flatMap(({ name, server }) => inCloud.includes(name) && isRemoteMcp(server) ? [{ name, server }] : []);
     if (!remote.length) return {};
     const saved = Object.values(await this.cloudMcpSignIns(false, only)) as Partial<McpSignIn>[];
-    const states = await Promise.all(remote.map(async ({ name, server }) =>
-      saved.some(signIn => signIn?.serverName === name && (signIn.accessToken || signIn.refreshToken)) ? "done" as const
-        : await needsMcpSignIn(server) ? "needed" as const : null));
+    const states = await Promise.all(remote.map(async ({ name, server }) => {
+      // Servers with their own key can still have an old OAuth record under the same name.
+      if (Object.keys(server.headers).length) return null;
+      const records = saved.filter(signIn => signIn?.serverName === name);
+      if (!records.length) return await needsMcpSignIn(server) ? "needed" as const : null;
+      const usable = records.some(({ accessToken, refreshToken, expiresAt }) =>
+        refreshToken || (accessToken && (expiresAt == null || expiresAt > Date.now())));
+      return usable ? "done" as const : "needed" as const;
+    }));
     return Object.fromEntries(remote.flatMap(({ name }, i) => states[i] ? [[name, states[i]]] : []));
   }
   /** Adds a new MCP sign-in to the account's others, replacing that server's old one. Awake sandboxes get it at once. */

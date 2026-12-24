@@ -19,8 +19,8 @@ import {
 import {
   createTabScopedStorage,
   withLocalStorage,
-} from "@/lib/browser-storage";
-import { getProjectScopedStorageKey } from "@/lib/project-scoped-storage";
+  getProjectScopedStorageKey,
+} from "@/lib/settings/storage";
 
 const MODEL_STORAGE_KEY = "room.promptbox.model";
 const SERVICE_TIER_STORAGE_KEY = "room.promptbox.service-tier";

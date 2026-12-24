@@ -26,7 +26,7 @@ import {
   type PluginSettingFieldDescriptor,
 } from "@/hooks/queries/plugin-settings-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { getMutationErrorMessage } from "@/lib/display/errors";
 
 const MIN_TEXTAREA_ROWS = 6;
 const MAX_TEXTAREA_ROWS = 24;

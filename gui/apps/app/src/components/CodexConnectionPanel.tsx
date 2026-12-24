@@ -5,8 +5,8 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { PersistentResponsiveDrawerShell, POPUP_SURFACE_CLASS } from "@cloudroom/shared-ui/responsive-overlay";
 import { useInstallPercent } from "@/components/ClaudeConnection";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { sdk } from "@/lib/sdk";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { sdk } from "@/lib/net/sdk";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import {
   CLOUD_LOGIN_FIXED_EVENT,
   openChildSignIn,
@@ -14,7 +14,7 @@ import {
   openCursorConnection,
   openTeleportLogin,
 } from "@/lib/cloud-reconnect";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 export {
   openChildSignIn,

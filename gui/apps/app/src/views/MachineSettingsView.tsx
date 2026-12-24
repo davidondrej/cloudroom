@@ -70,16 +70,16 @@ import {
   hostCanRetryUpdate,
   hostRepairCommand,
   hostUpdateIsStalled,
-} from "@/lib/host-update-status";
-import { showMutationErrorToast } from "@/lib/mutation-errors";
-import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
-import { formatRelativeTime } from "@/lib/relative-time";
+} from "@/lib/display/machines";
+import { showMutationErrorToast } from "@/lib/display/errors";
+import { PERMISSION_MODE_OPTIONS } from "@/lib/composer/labels";
+import { formatRelativeTime } from "@/lib/threads/time";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
-import { getProviderIconInfo } from "@/lib/provider-icon";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 import {
   getSettingsProjectRoutePath,
   getSettingsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 
 const PERMISSION_LIMIT_DESCRIPTION =
   "The most a Local thread on this machine may run with. Threads that ask for more resolve down to it, and a provider that supports nothing this low can't run here.";

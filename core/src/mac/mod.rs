@@ -199,6 +199,8 @@ struct DeviceState {
     answered: Option<Instant>,
     /// True once this device opened a paired stream since Core started (`may_move`).
     ever_paired: bool,
+    /// True once this device held a stream, paired or standby, since Core started: a refused one never did (#3578).
+    streamed: bool,
     /// True when this helper uses standby SSE: only an open non-stale stream counts as online (no 90 s ghost window).
     standby: bool,
     stream: Option<StreamConn>,
@@ -367,6 +369,7 @@ impl Mac {
                 seen: now,
                 answered: None,
                 ever_paired: false,
+                streamed: false,
                 standby,
                 stream: None,
             });
@@ -644,6 +647,20 @@ impl Mac {
         scope.grants += 1;
         scope.saved = None;
     }
+    /// Whether a try that began at `began` began on a fresh sandbox, whose helpers may still be finding it.
+    fn fresh_at(&self, began: Instant) -> bool {
+        began.saturating_duration_since(*self.since.lock().unwrap()) < FRESH
+    }
+    /// When a try that began at `began` stops waiting for a helper: on a fresh sandbox 75 s after it began, one deadline
+    /// for all of its waits (#3578), and for a computer the user just picked `at_least` from now.
+    fn until(&self, began: Instant, at_least: Duration) -> Instant {
+        let fresh = if self.fresh_at(began) {
+            began + ATTACH
+        } else {
+            began
+        };
+        fresh.max(Instant::now() + at_least)
+    }
     fn kept_out(&self) -> bool {
         (self.kept_out.lock().unwrap()).is_some_and(|at| at.elapsed() < REPORTED)
     }
@@ -906,7 +923,7 @@ async fn stream(
             }
         }
         if let Some(d) = devices.get_mut(&device) {
-            d.ever_paired = true;
+            (d.ever_paired, d.streamed) = (true, true);
             d.stream = Some(conn(true));
         }
     });
@@ -933,7 +950,7 @@ async fn stream(
             ));
         }
         if let Some(d) = m.mac.devices.lock().unwrap().get_mut(&device) {
-            d.stream = Some(conn(false));
+            (d.stream, d.streamed) = (Some(conn(false)), true);
         }
     }
     // A restarted helper, paired or not, can't report what its old process ran.
@@ -1152,16 +1169,10 @@ fn naming(m: &Manager, message: String) -> String {
 }
 type Events = mpsc::Sender<std::result::Result<Event, Infallible>>;
 /// The connected helper of the chosen computer, else the paired one: generation, device, boot, fetch, and its job
-/// stream. A new thread or a dropped helper gets up to 75 s for it to connect, a computer the user just picked
-/// `at_least` that; otherwise None at once.
-async fn attach(
-    m: &Manager,
-    at_least: Duration,
-) -> Option<(u64, String, Option<String>, bool, Events)> {
+/// stream. Waits until `wait` (`Mac::until`) for it to connect; otherwise None at once.
+async fn attach(m: &Manager, wait: Instant) -> Option<(u64, String, Option<String>, bool, Events)> {
     let mac = &m.mac;
     let mut changed = mac.changed.subscribe();
-    let fresh = mac.since.lock().unwrap().elapsed() < FRESH;
-    let wait = Instant::now() + at_least.max(if fresh { ATTACH } else { Duration::ZERO });
     loop {
         if let Some(line) = mac.line(pick::chosen(m).as_deref()) {
             return Some(line);
@@ -1196,11 +1207,11 @@ async fn dispatch_job(
     run: &Run,
     stdin: &[u8],
     started: Instant,
-    picked: Duration,
+    until: Instant,
 ) -> Result<(Value, Option<String>)> {
     let mac = &m.mac;
     let mut changed = mac.changed.subscribe();
-    let Some((generation, device, boot, fetch, events)) = attach(m, picked).await else {
+    let Some((generation, device, boot, fetch, events)) = attach(m, until).await else {
         return Err(kept_off_or(m, started, || refused(m, started)).await);
     };
     let id = mac.job_id();
@@ -1333,8 +1344,9 @@ async fn run_on_mac(
 ) -> Result<Json<Value>> {
     let mac = &m.mac;
     // Two or more computers could run it: the user picks one in the chat (#232).
-    let picked = pick::choose(m, peer, run).await?.unwrap_or_default();
-    let result = dispatch_job(m, run, stdin, started, picked).await?;
+    let began = Instant::now();
+    let picked = pick::choose(m, peer, run, began).await?.unwrap_or_default();
+    let result = dispatch_job(m, run, stdin, started, mac.until(began, picked)).await?;
     if !is_loop_no_mac(&result.0) {
         return Ok(mac.named(result));
     }
@@ -1344,13 +1356,14 @@ async fn run_on_mac(
     };
     asked?;
     mac.granted();
-    let retry = dispatch_job(m, run, stdin, Instant::now(), Duration::ZERO).await?;
+    let soon = || mac.until(Instant::now(), Duration::ZERO);
+    let retry = dispatch_job(m, run, stdin, Instant::now(), soon()).await?;
     // If approved from another Mac or phone within the paired helper's 2 s NO_MAC cooldown, wait it out once.
     if is_loop_no_mac(&retry.0)
         && let Some(wait) = Duration::from_millis(2200).checked_sub(denied_at.elapsed())
     {
         tokio::time::sleep(wait).await;
-        let last = dispatch_job(m, run, stdin, Instant::now(), Duration::ZERO).await?;
+        let last = dispatch_job(m, run, stdin, Instant::now(), soon()).await?;
         return Ok(mac.named(last));
     }
     Ok(mac.named(retry))
@@ -1408,7 +1421,7 @@ async fn local_status(
         let away = match pick::kept(&m, peer).await {
             Err(away) => away,
             Ok(wait) => {
-                let connected = match attach(&m, wait).await {
+                let connected = match attach(&m, mac.until(Instant::now(), wait)).await {
                     Some((_, device, ..)) => mac.probe(&device, ACK).await,
                     None => false,
                 };
@@ -2226,7 +2239,8 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].0, b);
         let run = serde_json::from_value(serde_json::json!({"command":"true"})).unwrap();
-        let choose = || super::pick::choose(&m, super::Peer(None, None), &run);
+        let choose =
+            || super::pick::choose(&m, super::Peer(None, None), &run, std::time::Instant::now());
         #[cfg(target_os = "linux")]
         {
             let app = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -2276,7 +2290,7 @@ mod tests {
         let run = serde_json::from_value(serde_json::json!({"command":"true"})).unwrap();
         let picked = tokio::time::timeout(
             std::time::Duration::from_millis(500),
-            super::pick::choose(&m, super::Peer(None, None), &run),
+            super::pick::choose(&m, super::Peer(None, None), &run, std::time::Instant::now()),
         );
         assert!(picked.await.expect("restores without waiting").is_ok());
         assert_eq!(m.previews.pinned(), Some(a));
@@ -2307,7 +2321,8 @@ mod tests {
         }
         let m = super::Manager::open(config.clone()).unwrap();
         let run = serde_json::from_value(serde_json::json!({"command":"true"})).unwrap();
-        let choose = || super::pick::choose(&m, super::Peer(None, None), &run);
+        let choose =
+            || super::pick::choose(&m, super::Peer(None, None), &run, std::time::Instant::now());
         m.mac.record_seen(&b, Some(tag.clone()), None, None, false);
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_millis(500), choose())
@@ -2419,7 +2434,13 @@ mod tests {
         };
         m.mac.devices.lock().unwrap().get_mut(&a).unwrap().stream = Some(stream);
         let run: Run = serde_json::from_value(json!({"command":"true"})).unwrap();
-        let job = dispatch_job(&m, &run, &[], Instant::now(), Duration::ZERO);
+        let job = dispatch_job(
+            &m,
+            &run,
+            &[],
+            Instant::now(),
+            m.mac.until(Instant::now(), Duration::ZERO),
+        );
         let refused = tokio::time::timeout(Duration::from_secs(30), job)
             .await
             .expect("hung");
@@ -2447,7 +2468,8 @@ mod tests {
         let restart = || crate::preview::Previews::open(&config).unwrap();
         let run: super::Run =
             serde_json::from_value(serde_json::json!({"command":"true"})).unwrap();
-        let choose = || super::pick::choose(&m, super::Peer(None, None), &run);
+        let choose =
+            || super::pick::choose(&m, super::Peer(None, None), &run, std::time::Instant::now());
         let (picked, remembered) = (Some(super::pick::PICKED), Some(a.clone()));
         pair(&a).unwrap();
         // A plain pick is never saved, and ends when its computer is gone with at most one other online, as before.
@@ -2565,6 +2587,13 @@ mod tests {
             .get_mut(device)
             .unwrap()
             .stream = Some(conn);
+        m.mac
+            .devices
+            .lock()
+            .unwrap()
+            .get_mut(device)
+            .unwrap()
+            .streamed = true;
         let (m, device) = (m.clone(), device.to_owned());
         tokio::spawn(async move {
             while got.recv().await.is_some() {
@@ -2610,8 +2639,10 @@ mod tests {
         use super::*;
         let _waiting = Waiting::start(&m.mac);
         let run: Run = serde_json::from_value(json!({"command":"true"})).unwrap();
-        let wait = pick::choose(m, Peer(None, None), &run).await?;
-        let done = dispatch_job(m, &run, &[], Instant::now(), wait.unwrap_or_default()).await?;
+        let began = Instant::now();
+        let wait = pick::choose(m, Peer(None, None), &run, began).await?;
+        let until = m.mac.until(began, wait.unwrap_or_default());
+        let done = dispatch_job(m, &run, &[], Instant::now(), until).await?;
         Ok(done.1.unwrap())
     }
 
@@ -2622,6 +2653,70 @@ mod tests {
             .await
             .unwrap()
             .0
+    }
+
+    #[tokio::test]
+    async fn a_fresh_core_waits_for_the_computer_the_user_writes_from() {
+        // #3578: the user types on the MacBook, but the Windows PC's minute check finds the new sandbox and pairs first.
+        use super::*;
+        let (a, b) = ("a".repeat(32), "b".repeat(32));
+        let key = format!("ssh-ed25519 {}", "A".repeat(68));
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-cloudroom-mac-device", a.parse().unwrap());
+        let run: Run = serde_json::from_value(json!({"command":"true"})).unwrap();
+        let fresh = |config| {
+            let m = Manager::open(config).unwrap();
+            m.mac.note_using(&headers, &m.previews);
+            m
+        };
+        let pc = |m: &Arc<Manager>| {
+            let device = serde_json::from_value(json!({"device":b,"public_key":key}));
+            m.previews.pair(device.unwrap()).unwrap();
+            helper(m, &b, "Windows PC", true);
+            m.mac.touch();
+        };
+        let dirs = [pick_config(), pick_config(), pick_config()];
+        let m = fresh(dirs[0].clone());
+        // Both found it at once: the MacBook's helper was turned away before the PC paired, so it never connected.
+        m.mac
+            .record_seen(&a, None, Some("MacBook Pro"), Some("macos"), true);
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            pc(&m);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            helper(&m, &a, "MacBook Pro", false);
+            m.mac.touch();
+        };
+        let choose = pick::choose(&m, Peer(None, None), &run, Instant::now());
+        assert_eq!(tokio::join!(choose, late).0.unwrap(), Some(pick::PICKED));
+        assert!(m.previews.pinned() == Some(a.clone()) && !m.previews.paired(&b));
+        // The PC came after 1.5 s and nobody can ask: `home` waits for the MacBook within the same deadline (`BACK`).
+        let m = fresh(dirs[1].clone());
+        let began = Instant::now();
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            pc(&m);
+        };
+        let refused = tokio::join!(pick::choose(&m, Peer(None, None), &run, began), late).0;
+        assert!(refused.unwrap_err().1.starts_with("Mac unavailable"));
+        assert!(began.elapsed() < Duration::from_millis(2900));
+        // The MacBook's app says it can't connect: as before, the command runs on the PC once it pairs.
+        let m = fresh(dirs[2].clone());
+        let report = json!({"access":"full","problem":"proxy refused","device":a});
+        let report = (serde_json::from_value(report).unwrap(), Instant::now());
+        m.mac
+            .reports
+            .lock()
+            .unwrap()
+            .insert(Some(a.clone()), report);
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            pc(&m);
+        };
+        assert_eq!(tokio::join!(ran(&m), late).0.unwrap(), b);
+        for dir in dirs {
+            let _ = std::fs::remove_dir_all(dir.state_dir);
+        }
     }
 
     #[tokio::test]
@@ -2702,7 +2797,14 @@ mod tests {
         m.mac.devices.lock().unwrap().remove(&b);
         assert!(ran(&m).await.unwrap_err().1.contains("\"Windows PC\""));
         let run: Run = serde_json::from_value(json!({"command":"true"})).unwrap();
-        let refused = dispatch_job(&m, &run, &[], Instant::now(), Duration::ZERO).await;
+        let refused = dispatch_job(
+            &m,
+            &run,
+            &[],
+            Instant::now(),
+            m.mac.until(Instant::now(), Duration::ZERO),
+        )
+        .await;
         assert!(refused.unwrap_err().1.contains("\"Windows PC\""));
         assert!(!m.mac.jobs.lock().unwrap().values().any(|j| j.device == a));
         // A plain pick of the MacBook meanwhile covers only its task; then the PC, back, takes over again.
@@ -2811,7 +2913,14 @@ mod tests {
         };
         assert!(reason().await.starts_with(LOOP_OFF));
         let run: Run = serde_json::from_value(json!({"command":"true"})).unwrap();
-        let refused = dispatch_job(&m, &run, &[], Instant::now(), Duration::ZERO).await;
+        let refused = dispatch_job(
+            &m,
+            &run,
+            &[],
+            Instant::now(),
+            m.mac.until(Instant::now(), Duration::ZERO),
+        )
+        .await;
         assert!(refused.unwrap_err().1.starts_with(LOOP_OFF));
         // With Mac access on, an away Mac is still the reason, as before.
         on.store(true, Ordering::Relaxed);
@@ -2838,7 +2947,14 @@ mod tests {
             stale: false,
         });
         let run: Run = serde_json::from_value(json!({"command":"true"})).unwrap();
-        let refused = dispatch_job(&m, &run, &[], Instant::now(), Duration::ZERO).await;
+        let refused = dispatch_job(
+            &m,
+            &run,
+            &[],
+            Instant::now(),
+            m.mac.until(Instant::now(), Duration::ZERO),
+        )
+        .await;
         assert!(jobs.try_recv().is_ok() && m.mac.jobs.lock().unwrap().is_empty());
         assert!(refused.unwrap_err().1.starts_with(LOOP_OFF));
         // A remembered computer that stays away, with no card to ask.
@@ -2847,7 +2963,9 @@ mod tests {
         let device = serde_json::from_value(json!({"device":a,"public_key":key})).unwrap();
         m.previews.pair(device).unwrap();
         m.previews.pin(&a, true, None);
-        let refused = pick::choose(&m, Peer(None, None), &run).await.unwrap_err();
+        let refused = pick::choose(&m, Peer(None, None), &run, Instant::now())
+            .await
+            .unwrap_err();
         assert!(refused.1.starts_with(LOOP_OFF), "{}", refused.1);
     }
 

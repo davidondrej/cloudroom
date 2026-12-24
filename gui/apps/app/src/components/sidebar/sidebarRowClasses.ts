@@ -45,7 +45,9 @@ const ROW_SURFACES = Object.freeze({
 
 const STATUS_TOKENS = Object.freeze({
   unreadDot: `rounded-full bg-foreground ${COARSE_POINTER_DOT_SIZE_CLASS}`,
-  workingColor: "text-muted-foreground/50",
+  // Red on a row that burns credits fast (.room-credit-burn in theme.css).
+  workingColor:
+    "text-[color:var(--room-working,color-mix(in_oklab,var(--muted-foreground)_50%,transparent))]",
   successColor: "text-success-foreground",
   successDot:
     "size-[5px] rounded-full bg-muted-foreground/60 max-md:pointer-coarse:size-1.5",

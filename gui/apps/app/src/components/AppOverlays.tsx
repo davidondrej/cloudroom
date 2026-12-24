@@ -18,6 +18,7 @@ import { RenewalBanner } from "./layout/RenewalBanner";
 import { HalfOffPopup } from "./HalfOffPopup";
 import { InstallAppSheet } from "./InstallAppSheet";
 import { LoopCard } from "./LoopCard";
+import { MalwareWarning } from "./MalwareWarning";
 import { MoveToApplicationsPrompt } from "./MoveToApplicationsPrompt";
 import { PartnerCard } from "./PartnerCard";
 import { PlanLoops } from "./PlanLoops";
@@ -80,6 +81,7 @@ export function AppOverlays() {
       ) : null}
       <CreditsExplainer />
       <StrikeWarning />
+      <MalwareWarning />
       <Wrapped />
       <LoopCard />
       <PartnerCard />

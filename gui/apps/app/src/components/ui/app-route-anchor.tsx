@@ -22,14 +22,11 @@ import {
 } from "react-router";
 import { useStore } from "jotai";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import {
-  APP_ROOT_ROUTE_PATH,
-  isRoutePath,
-  resolveRouteHref,
-} from "@/lib/route-paths";
+import { APP_ROOT_ROUTE_PATH } from "@cloudroom/client-core";
+import { isRoutePath, resolveRouteHref } from "@/lib/links/routes";
 import { markNewThreadNavigation, markThreadNavigation } from "@/lib/perf";
 import { getDesktopBrowserApi } from "@/lib/room-desktop";
-import { openPaneContentInSplit } from "@/lib/split-layout/openPaneContentInSplit";
+import { openPaneContentInSplit } from "@/lib/split/open";
 import { paneContentForPathname } from "@/views/thread-detail/splitThreadNavigation";
 
 type RouteNavigate = (

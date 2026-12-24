@@ -19,7 +19,6 @@ import {
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { LIST_PRESS_FEEDBACK } from "@cloudroom/shared-ui/motion";
 import { OverflowFade } from "@/components/ui/overflow-fade";
-import { getThreadRoutePath, isProjectlessProjectId } from "@/lib/route-paths";
 import {
   getThreadListIndicatorLabel,
   hasThreadListWorkingActivity,
@@ -29,19 +28,21 @@ import {
   type CollapsedChildActivity,
   type ProjectThreadItem,
   type ThreadListIndicatorState,
+  getThreadRoutePath,
+  isProjectlessProjectId,
 } from "@cloudroom/client-core";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
-import { formatRelativeTime } from "@/lib/relative-time";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
+import { formatRelativeTime } from "@/lib/threads/time";
 import {
   findEnvironmentDisplayProvider,
   getEnvironmentDisplayIconName,
-} from "@/lib/environment-workspace-display";
+} from "@/lib/display/workspaces";
 import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provider-queries";
 import {
   resolveEnvironmentDisplayName,
   type EnvironmentDisplayProviderLookup,
 } from "@cloudroom/core-ui";
-import { getProviderIconInfo } from "@/lib/provider-icon";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { usePromptDraftInputThreadIds } from "@/hooks/usePromptDraftStorage";

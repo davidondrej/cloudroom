@@ -13,15 +13,15 @@ import { appToast } from "@/components/ui/app-toast";
 import { invalidatePluginList } from "@/hooks/cache-owners/plugin-cache-owner";
 import type { InstalledPlugin } from "@cloudroom/server-contract";
 import { useLoadedPlugins } from "@/hooks/queries/plugin-settings-queries";
-import { appQueryClient } from "@/lib/app-query-client";
-import { usePluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
+import { appQueryClient } from "@/lib/net/app-query";
+import { usePluginNavPanelChrome } from "@/lib/plugins/nav-panels";
 import {
   AUTOMATIONS_PLUGIN_ID,
   getPluginPanelRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import { SITES_ROW, SITES_ROW_KEY, useSitesOffer } from "@/lib/sites-offer";
 import { SortableContext, verticalListSortingStrategy } from "@/lib/sortable";
-import { haveSameOrder, reorderStoredOrder } from "@/lib/stored-order";
+import { haveSameOrder, reorderStoredOrder } from "@/lib/settings/user-order";
 import {
   pluginNavPanelOrderAtom,
   pluginNavVisiblePanelKeysAtom,

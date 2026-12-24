@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { and, asc, desc, eq, gt, sql, type SQL } from "drizzle-orm";
-import { gitSafetyArgs, withConfigHooksOff } from "@cloudroom/host-workspace";
+import { GIT_NO_FETCH_ENV, gitSafetyArgs, repoConfigSafety } from "@cloudroom/host-workspace";
 import { copyWithoutLinks, type CopySkipReason } from "@cloudroom/process-utils";
 import {
   countClaimedQueuedThreadMessages,
@@ -711,12 +711,12 @@ function carriedPath(root: string, path: string): string {
 async function carriedFiles(folder: string, carry: readonly string[]): Promise<string[]> {
   if (carry.length === 0) return [];
   const paths = ["--", ...carry.map((path) => carriedPath(folder, path))];
-  // `git diff` can rewrite the index, which runs the folder's config hooks unless they are off by name.
-  const env = await withConfigHooksOff(folder);
+  // `git diff` can rewrite the index or run checkout filters/fetches; guard checkout config and skip submodule Git calls.
+  const { env } = await repoConfigSafety(folder, { env: { ...process.env, ...GIT_NO_FETCH_ENV } });
   const git = async (args: string[]) =>
     (await exec("git", [...gitSafetyArgs(), "--literal-pathspecs", "-C", folder, ...args], { env, maxBuffer: 64 * 1024 * 1024, windowsHide: true })).stdout;
   const [tracked, untracked] = await Promise.all([
-    git(["diff", "--name-only", "--no-renames", "--relative", "-z", "HEAD", ...paths]),
+    git(["diff", "--name-only", "--no-renames", "--relative", "--ignore-submodules=dirty", "-z", "HEAD", ...paths]),
     git(["ls-files", "--others", "--exclude-standard", "-z", ...paths]),
   ]);
   return [...new Set(`${tracked}${untracked}`.split("\0").filter(Boolean))];

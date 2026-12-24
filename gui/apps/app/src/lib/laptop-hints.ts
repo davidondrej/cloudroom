@@ -3,7 +3,7 @@ import { isBusyThread } from "@cloudroom/client-core";
 import type { RoomDesktopInfo, RoomDesktopVitals } from "@cloudroom/desktop-contract";
 import type { ThreadListEntry } from "@cloudroom/domain";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { withLocalStorage } from "@/lib/browser-storage";
+import { withLocalStorage } from "@/lib/settings/storage";
 import { useCloudroomAccount, useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
 import { useSidebarNavigationThreadSelection } from "@/hooks/queries/sidebar-navigation-query";
 import { useSystemConfig } from "@/hooks/queries/system-queries";

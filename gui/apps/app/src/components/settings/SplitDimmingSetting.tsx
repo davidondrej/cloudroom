@@ -1,7 +1,7 @@
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { useAtom } from "jotai";
 import { SettingsWithControl } from "@/components/ui/settings-section";
-import { dimInactiveSplitsAtom } from "@/lib/split-layout/atoms";
+import { dimInactiveSplitsAtom } from "@/lib/split/state";
 
 export const SPLIT_DIMMING_SETTING_LABEL = "Fade inactive splits";
 

@@ -1,13 +1,13 @@
 import { useEffect, useLayoutEffect, useSyncExternalStore } from "react";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { refreshThemeColorMeta } from "@/hooks/useTheme";
-import { applyResolvedCodeTheme } from "@/lib/code-theme";
+import { applyResolvedCodeTheme } from "@/lib/theme/code-theme";
 import {
   applyAppThemeCss,
   getAppThemeEpoch,
   resolveAppThemeCss,
   subscribeAppThemeChange,
-} from "@/lib/themes";
+} from "@/lib/theme/app-theme";
 
 export function useAppTheme(): void {
   const { data } = useSystemConfig();

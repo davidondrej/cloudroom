@@ -5,7 +5,7 @@ import type {
   ThreadArchiveAllResponse,
   ThreadResponse,
 } from "@cloudroom/server-contract";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { invalidateThreadListQueries } from "../cache-owners/mutation-cache-effects";
 import { applyArchivedThreadIds } from "../cache-owners/thread-archive-cache";
 import {

@@ -27,13 +27,13 @@ import { useHostDaemon } from "@/hooks/useHostDaemon";
 import {
   findEnvironmentDisplayProvider,
   getEnvironmentSummaryChrome,
-} from "@/lib/environment-workspace-display";
+  formatWorkspaceCheckoutDisplay,
+} from "@/lib/display/workspaces";
 import {
   getProjectComposeRoutePath,
   getThreadRoutePath,
-} from "@/lib/route-paths";
-import { RoomHttpError } from "@/lib/sdk";
-import { formatWorkspaceCheckoutDisplay } from "@/lib/workspace-checkout-display";
+} from "@cloudroom/client-core";
+import { RoomHttpError } from "@/lib/net/sdk";
 import { PluginContext } from "./plugin-context";
 
 const SKELETON_WIDTHS = ["w-3/4", "w-2/3", "w-1/2"] as const;

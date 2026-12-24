@@ -43,19 +43,19 @@ import {
   useNativeBrowserViewShown,
 } from "@/hooks/useBrowserDimmingModal";
 import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
-import type { AppShortcutPresentation } from "@/lib/app-keybindings";
+import type { AppShortcutPresentation } from "@/lib/settings/shortcuts";
 import {
   useBrowserHistory,
   type BrowserHistoryEntry,
-} from "@/lib/browser-history";
+} from "@/lib/links/visited-pages";
 import {
   getBrowserUrlHost,
   getBrowserUrlSecurity,
   resolveBrowserAddressInput,
-} from "@/lib/browser-url";
-import { BROWSER_VIEW_BOUNDS_SYNC_EVENT } from "@/lib/browser-view-bounds-sync";
-import { isLocalOnlyUrl } from "@/lib/loopback-hostname";
-import { formatRelativeTime } from "@/lib/relative-time";
+  isLocalOnlyUrl,
+} from "@/lib/links/addresses";
+import { BROWSER_VIEW_BOUNDS_SYNC_EVENT } from "@/lib/shell/desktop-browser";
+import { formatRelativeTime } from "@/lib/threads/time";
 import { getDesktopBrowserApi, getRoomDesktopInfo } from "@/lib/room-desktop";
 import {
   BrowserTabLifecycleObserver,

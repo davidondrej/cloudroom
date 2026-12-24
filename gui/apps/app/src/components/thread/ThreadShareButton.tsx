@@ -16,13 +16,16 @@ import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/po
 import { ActionMenuItem } from "@/components/ui/action-menu-items";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { HOSTING_PRICE, useRunning, useThreadSite } from "@/hooks/useThreadSite";
-import { useAppNavigationHost } from "@/lib/app-navigation-host";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { getMutationErrorMessage, showMutationErrorToast } from "@/lib/mutation-errors";
+import { useAppNavigationHost } from "@/lib/shell/navigation";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
+import {
+  getMutationErrorMessage,
+  showMutationErrorToast,
+} from "@/lib/display/errors";
 import { nativeApp } from "@/lib/native-app";
-import { formatRelativeTime } from "@/lib/relative-time";
-import { sdk } from "@/lib/sdk";
+import { formatRelativeTime } from "@/lib/threads/time";
+import { sdk } from "@/lib/net/sdk";
 
 /** The iOS share symbol (a box with an arrow up), which our icon set doesn't have. */
 const ShareGlyph = () => (

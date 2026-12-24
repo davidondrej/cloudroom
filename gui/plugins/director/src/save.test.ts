@@ -12,7 +12,7 @@ afterEach(async () => {
 
 async function bootDirector(
   initialConfig: Record<string, unknown>,
-  opts: { rawConfig?: boolean; remote?: Record<string, unknown>; staleLearned?: boolean } = {},
+  opts: { rawConfig?: boolean; remote?: Record<string, unknown>; staleLearned?: boolean; state?: Record<string, unknown> } = {},
 ) {
   const { bb, harness } = createFakePluginHost({
     pluginId: "director",
@@ -36,8 +36,9 @@ async function bootDirector(
   await bb.storage.kv.set("agentSet", true);
   await bb.storage.kv.set("config", opts.rawConfig ? initialConfig : { ...DEFAULTS, ...initialConfig });
   await bb.storage.kv.set("learned", { ...LEARNED, account: "acct_1", at: opts.staleLearned ? 0 : Date.now() });
+  if (opts.state) await bb.storage.kv.set("state", opts.state);
   await directorPlugin(bb);
-  return { harness };
+  return { harness, bb };
 }
 
 describe("director save RPC", () => {
@@ -274,4 +275,24 @@ describe("director save RPC", () => {
     expect(spawned[2]?.executionTarget).toBe("cloud");
     expect(spawned[2]?.providerId).toBe("claude-code");
   });
+});
+
+it("only the Director's own bare learn skip marks every thread its ping listed (#3633)", async () => {
+  const listed = { thr_a: Date.now() - 60_000, thr_b: Date.now() - 90_000 };
+  const boot = () => bootDirector({ mode: "learning", autonomous: false }, { state: {
+    threadId: "thr_dir", seen: {}, nextAt: Date.now() + 3_600_000, last: null,
+    subject: { threadId: "", title: "All threads", project: "", at: Date.now(), open: true, listed },
+  } });
+  type Harness = Awaited<ReturnType<typeof boot>>["harness"];
+  const after = async (skip: (harness: Harness) => Promise<unknown>) => {
+    const { harness, bb } = await boot();
+    await skip(harness);
+    return (await bb.storage.kv.get<{ seen: Record<string, number>; subject: { open: boolean } }>("state"))!;
+  };
+  // The Skip button, an empty --thread, and an ID without --thread only close the ping.
+  for (const skip of [(h: Harness) => h.callRpc("skip", null), (h: Harness) => h.runCli(["learn", "skip", "--thread="], { threadId: "thr_dir" }), (h: Harness) => h.runCli(["learn", "skip", "thr_x"], { threadId: "thr_dir" })]) {
+    const state = await after(skip);
+    expect([state.seen, state.subject.open]).toEqual([{}, false]);
+  }
+  expect((await after((h) => h.runCli(["learn", "skip"], { threadId: "thr_dir" }))).seen).toEqual(listed);
 });

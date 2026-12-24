@@ -114,12 +114,11 @@ function handleCodeModeWarning(
   if (
     method !== "warning" ||
     !isRecord(params) ||
-    typeof params.message !== "string"
+    typeof params.message !== "string" ||
+    !CODE_MODE_HOST_MISSING_RE.test(params.message)
   ) {
     return params;
   }
-  const missing = CODE_MODE_HOST_MISSING_RE.exec(params.message)?.[1];
-  if (missing === undefined) return params;
 
   // Missing code-mode host persists for the lifetime of this app-server (#4331).
   session.rebuildBeforeNextTurnReason = CODE_MODE_RESTART_REASON;
@@ -128,8 +127,9 @@ function handleCodeModeWarning(
   const codex = findCliExecutable("codex");
   const incomplete = codex !== null && codexLacksHelper(codex);
   if (incomplete || session.codeModeHostRestarted) {
-    // The app's ProviderCliProblemRow matches the "Update" text, updates Codex, and retries.
-    session.missingHelperError = `Codex can't run commands on this machine: its helper program is missing (${missing}). ${incomplete ? "Update" : "Reinstall"} Codex, then retry.`;
+    // The app's ProviderCliProblemRow matches the "Update" text, updates Codex, and retries. No folder here: telemetry
+    // gets this text, and a user name with a space survives its scrubber. Codex's own warning in the chat names it.
+    session.missingHelperError = `Codex can't run commands on this machine: its helper program is missing. ${incomplete ? "Update" : "Reinstall"} Codex, then retry.`;
     return params;
   }
   return {

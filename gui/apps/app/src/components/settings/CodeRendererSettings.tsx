@@ -2,7 +2,7 @@ import {
   diffRendererProviderAtom,
   sourceCodeRendererProviderAtom,
 } from "@/components/code/codeRendererProvider";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import { ReplacementProviderSetting } from "./ReplacementProviderSetting";
 
 export function CodeRendererSettings() {

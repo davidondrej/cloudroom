@@ -9,8 +9,8 @@ import type {
 } from "@cloudroom/server-contract";
 import { liftActiveProjectAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
 import { noteSentPromptAttachments } from "@/lib/autosave-uploads";
-import type { QueuedMessageReorderRequest } from "@/lib/queued-message-reorder";
-import { RoomHttpError, sdk } from "@/lib/sdk";
+import type { QueuedMessageReorderRequest } from "@/lib/composer/queue";
+import { RoomHttpError, sdk } from "@/lib/net/sdk";
 import {
   applyQueuedMessageCreateResult,
   applyQueuedMessageDeleteResult,

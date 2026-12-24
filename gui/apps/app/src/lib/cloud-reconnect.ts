@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 import type { CloudLoginProvider } from "@cloudroom/domain";
-import { RoomHttpError, sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { RoomHttpError, sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 /** One Reconnect for an agent Cloud refused, shared by the banner, the thread row, and paused loop cards (no modal).
  *  Plugins ask with `cloudroom:reconnect` (detail: provider) and follow `cloudroom:reconnect-state`. */

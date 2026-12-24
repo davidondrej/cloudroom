@@ -4,8 +4,8 @@ import type { ConnectorCatalogItem, ConnectorSummary } from "@cloudroom/sdk/brow
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { Card, errorText } from "./CloudEnvironmentSettingsSection";
 
 const CONNECTORS_KEY = ["cloudroom-connectors"];

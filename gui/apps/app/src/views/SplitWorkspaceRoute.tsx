@@ -6,9 +6,9 @@ import {
   getRootComposeRoutePath,
   LEGACY_PROJECT_COMPOSE_ROUTE_PATH,
   PLUGIN_PANEL_ROUTE_PATH,
-} from "@/lib/route-paths";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
-import type { PaneContent } from "@/lib/split-layout";
+} from "@cloudroom/client-core";
+import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
+import type { PaneContent } from "@/lib/split/layout";
 import { useRouteState } from "@/hooks/useRouteState";
 import { useSplitWorkspaceActive } from "@/hooks/useSplitWorkspaceActive";
 import { RouteLoadingSkeleton } from "@/components/ui/route-loading-skeleton";

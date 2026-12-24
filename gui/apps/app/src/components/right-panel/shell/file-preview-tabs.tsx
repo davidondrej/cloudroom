@@ -29,15 +29,15 @@ import {
   useThreadHostFilePreview,
   useThreadStorageFilePreview,
 } from "@/hooks/queries/thread-queries";
-import { getAbsoluteDirname } from "@/lib/absolute-file-path";
-import { RoomHttpError } from "@/lib/sdk";
+import { getAbsoluteDirname } from "@/lib/links/paths";
+import { RoomHttpError } from "@/lib/net/sdk";
 import {
   buildProjectFileContentUrl,
   buildRawFilesystemHtmlContentUrl,
   buildThreadHostFileContentUrl,
   buildThreadStorageRawContentUrl,
   buildThreadWorktreeRawContentUrl,
-} from "@/lib/file-content-urls";
+} from "@/lib/links/content-urls";
 
 // The daemon's root check refuses a checkout symlink that points outside it (#3509).
 function isReadRootEscapeError(error: unknown): boolean {

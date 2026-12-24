@@ -18,13 +18,13 @@ import {
 } from "@cloudroom/host-daemon-contract";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeSystemConfig } from "@/test/fixtures/system-config";
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
 import { MachineSettingsView } from "./MachineSettingsView";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     hosts: {
       delete: vi.fn(),
@@ -42,7 +42,7 @@ vi.mock("@/lib/sdk", () => ({
   },
 }));
 
-vi.mock("@/lib/ws", () => ({
+vi.mock("@/lib/net/socket", () => ({
   wsManager: { subscribe: vi.fn(), unsubscribe: vi.fn() },
 }));
 

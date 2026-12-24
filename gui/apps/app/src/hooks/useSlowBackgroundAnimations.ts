@@ -1,6 +1,6 @@
 import { getDefaultStore, useAtom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
-import { booleanLocalStorage } from "@/lib/browser-storage";
+import { booleanLocalStorage } from "@/lib/settings/storage";
 
 // Keep animations smooth when Cloudroom is unfocused by default (ADR 20261128-224732).
 // Users on lower-powered devices can opt in to throttle unfocused animations.

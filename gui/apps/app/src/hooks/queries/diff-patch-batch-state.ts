@@ -6,7 +6,7 @@ import {
   type DiffPatchEntry,
   type EnvironmentDiffPatchResponse,
 } from "@cloudroom/server-contract";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import {
   getDiffPatchEvictionGeneration,
   getDiffPatchFreshnessGeneration,

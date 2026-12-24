@@ -1,5 +1,5 @@
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { useClipboardCopy } from "@/lib/clipboard";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
 
 /** Tells users an agent can change these settings for them, with a copyable example prompt. */
 export function AgentTip({ title, prompt }: { title: string; prompt: string }) {

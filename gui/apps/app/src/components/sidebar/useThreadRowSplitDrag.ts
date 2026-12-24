@@ -2,7 +2,7 @@ import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-vie
 import { useStore } from "jotai";
 import { useCallback, type PointerEvent } from "react";
 import { useRouteNavigate } from "@/components/ui/app-route-anchor";
-import { openThreadInSplit } from "@/lib/split-layout/openThreadInSplit";
+import { openThreadInSplit } from "@/lib/split/open";
 import { beginSidebarPaneContentSplitDrag } from "./usePaneContentSplitDrag";
 
 interface ThreadSplitDragTarget {

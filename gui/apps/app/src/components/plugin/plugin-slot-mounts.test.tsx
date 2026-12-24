@@ -30,25 +30,25 @@ import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   type PluginNavPanelSlot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   AUTOMATIONS_PLUGIN_ID,
   PLUGIN_PANEL_ROUTE_PATH,
   AUTOMATIONS_PLUGIN_PANEL_PATH,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import {
   markPluginFrontendsSettled,
   resetPluginFrontendBootStateForTest,
-} from "@/lib/plugin-frontend-boot-state";
-import { writeLastKnownPluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
+} from "@/lib/plugins/boot-state";
+import { writeLastKnownPluginNavPanelChrome } from "@/lib/plugins/nav-panels";
 import { PluginPanelView } from "@/views/PluginPanelView";
 import {
   PluginPanelHeaderActions,
   PluginPanelHeaderCenter,
 } from "./PluginPanelHeader";
 import { resetAllCrashedPluginSlotsForTest } from "./PluginSlotMount";
-import { resetDeprecatedAliasWarningsForTests } from "@/lib/plugin-sdk-deprecated-aliases";
-import { applyPluginCss, resetPluginCssForTest } from "@/lib/plugin-css";
+import { resetDeprecatedAliasWarningsForTests } from "@/lib/plugins/old-names";
+import { applyPluginCss, resetPluginCssForTest } from "@/lib/plugins/styles";
 import { ComposerActionsSlot } from "./PluginComposerActions";
 import { PluginContext } from "./plugin-context";
 import {
@@ -65,9 +65,11 @@ import {
   getComposerInputLock,
   useComposer,
   useComposerView,
-} from "@/lib/plugin-sdk-hooks";
-import { subscribeComposerFocusRequests } from "@/lib/composer-focus-requests";
-import { getComposerTextEffects } from "@/lib/composer-text-effects";
+} from "@/lib/plugins/composer";
+import {
+  subscribeComposerFocusRequests,
+  getComposerTextEffects,
+} from "@/lib/composer/registry";
 import { usePromptDraftStorage } from "@/hooks/usePromptDraftStorage";
 import {
   PluginPanelTabContent,
@@ -77,7 +79,7 @@ import {
 } from "./PluginPanelActions";
 import { NewTabActions } from "@/components/right-panel/tabs/new-tab";
 import { buildFileOpenerPanelTab } from "./file-opener-tabs";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
+import { splitLayoutAtom } from "@/lib/split/state";
 import type { PromptDraftState } from "@cloudroom/client-core";
 
 function composerTextEffectValues(storageKey: string | null) {

@@ -25,8 +25,8 @@ import {
 } from "@/hooks/queries/cloudroom-queries";
 import { useAppCommandRunner } from "@/components/commands/AppCommandProvider";
 import { formatModelId } from "@/cloud/cloud-api";
-import { getSettingsRoutePath } from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
+import { getSettingsRoutePath } from "@cloudroom/client-core";
+import { sdk } from "@/lib/net/sdk";
 import {
   inNativeApp,
   openUpgrade,

@@ -3,7 +3,7 @@ import type { ExperimentalFileOpenOptions } from "@cloudroom/plugin-sdk";
 import { appToast } from "@/components/ui/app-toast";
 import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
 import { useResolvedLiveFileTarget } from "@/hooks/useResolvedLiveFileTarget";
-import { getExperimentalFileLocationStart } from "@/lib/live-file-navigation";
+import { getExperimentalFileLocationStart } from "@/lib/links/plugin-files";
 
 export function AppFileExternalNavigationDispatcher({
   intent,

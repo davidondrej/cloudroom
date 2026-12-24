@@ -31,12 +31,6 @@ export type TerminalSessionCloseReason = z.infer<
 export const terminalColsSchema = positive.max(TERMINAL_COLS_MAX);
 export const terminalRowsSchema = positive.max(TERMINAL_ROWS_MAX);
 
-export function isActiveTerminalSessionStatus(
-  status: TerminalSessionStatus,
-): boolean {
-  return status === "starting" || status === "running";
-}
-
 export function getTerminalBase64DecodedByteLength(base64: string): number {
   const padding = Number(base64.endsWith("=")) + Number(base64.endsWith("=="));
   return (base64.length * 3) / 4 - padding;

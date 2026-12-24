@@ -27,7 +27,7 @@ import {
   useStoredUploads,
   useWaitsForUpload,
 } from "@/lib/stored-uploads";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { AttachmentChip } from "./AttachmentPreview";
 import { PromptAttachmentFailures } from "./PromptBoxView";
 

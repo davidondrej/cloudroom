@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@cloudroom/shared-ui/button";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 /** Cloud only: the less prominent alternative to a Claude subscription. */
 export function ClaudeApiKeyForm({ inline = false }: { inline?: boolean }) {

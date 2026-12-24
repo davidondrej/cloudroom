@@ -1,5 +1,5 @@
 import type { ExperimentalPluginBrowserPage } from "@cloudroom/plugin-sdk";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import { PluginSlotMount } from "./PluginSlotMount";
 import { createPluginRemountKey } from "./plugin-runtime-helpers";
 

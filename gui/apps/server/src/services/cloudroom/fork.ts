@@ -751,12 +751,26 @@ async function packCode(at: { run: (script: string, signal?: AbortSignal) => Pro
  *  files in folders named in `skip` stay out; tracked changes there still count. */
 function snapshotScript(ref: string, keep: boolean, skip: readonly string[] = []): string[] {
   const add = skip.length
-    ? `git add -u -- :/ >/dev/null 2>&1 && GIT_INDEX_FILE="$index" git add -A -- :/ ${skip.map((name) => quote(`:(top,exclude,glob)**/${name}/**`)).join(" ")}`
-    : "git add -A";
+    ? `add -u >/dev/null 2>&1 && add -A ${skip.map((name) => quote(`:(top,exclude,glob)**/${name}/**`)).join(" ")}`
+    : "add -A";
   return [
-    `index=$(mktemp) && rm -f "$index" && trap 'rm -f "$index"${keep ? "" : `; git update-ref -d ${ref} 2>/dev/null`}' EXIT`,
+    `tmp=$(mktemp -d) || exit 1`,
+    `index="$tmp/index"; paths="$tmp/paths"; subs="$tmp/subs"`,
+    `trap 'rm -f "$index" "$index.lock" "$paths" "$subs"; rmdir "$tmp"${keep ? "" : `; git update-ref -d ${ref} 2>/dev/null`}' EXIT`,
     `cp "$(git rev-parse --git-path index)" "$index" 2>/dev/null`,
-    `GIT_INDEX_FILE="$index" ${add} >/dev/null 2>&1 && tree=$(GIT_INDEX_FILE="$index" git write-tree) || exit 1`,
+    // A submodule's own Git config can run outside the agent sandbox. Exclude gitlinks from add and stage their
+    // HEADs with update-index. Refresh before each pass because add -u can turn a tracked file into a gitlink.
+    `add() {
+      flag=$1; shift
+      GIT_INDEX_FILE="$index" git ls-files -s --full-name -- :/ > "$paths" &&
+      LC_ALL=C sed -n 's/^160000 [^\t]*\t//p' "$paths" > "$subs" &&
+      printf '%s\\n' :/ "$@" > "$paths" &&
+      LC_ALL=C sed 's/^"\\{0,1\\}/&:(top,exclude,literal)/' "$subs" >> "$paths" &&
+      GIT_INDEX_FILE="$index" git add "$flag" --pathspec-from-file="$paths"
+    }`,
+    `${add} >/dev/null 2>&1 || exit 1`,
+    `[ ! -s "$subs" ] || (cd -P "./$(git rev-parse --show-cdup)" && GIT_INDEX_FILE="$index" git update-index --add --remove --ignore-skip-worktree-entries --stdin < "$subs") || exit 1`,
+    `tree=$(GIT_INDEX_FILE="$index" git write-tree) || exit 1`,
     `commit=$(git -c user.name=Cloudroom -c user.email=cloudroom@localhost commit-tree "$tree" -p HEAD -m 'Cloudroom fork: uncommitted changes') || exit 1`,
     `git update-ref ${ref} "$commit" || exit 1`,
   ];

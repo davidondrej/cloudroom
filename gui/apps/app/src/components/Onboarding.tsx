@@ -28,16 +28,26 @@ import { GitForWindowsBanner } from "@/components/layout/DesktopUpdateBanner";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
 import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
 import { usePromptBoxProviderPreference } from "@/hooks/thread-creation-options/persisted-selection-fields";
-import { booleanLocalStorage, createLocalStorageSyncStorage } from "@/lib/browser-storage";
+import {
+  booleanLocalStorage,
+  createLocalStorageSyncStorage,
+} from "@/lib/settings/storage";
 import { getRoomDesktopInfo, MACOS_APP_REGION_NO_DRAG_CLASS, MACOS_WINDOW_DRAG_CLASS } from "@/lib/room-desktop";
-import { copyTextToClipboard, copyToClipboardWithToast, useClipboardCopy } from "@/lib/clipboard";
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import {
+  copyTextToClipboard,
+  copyToClipboardWithToast,
+  useClipboardCopy,
+} from "@/lib/composer/clipboard";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
-import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
-import { getRootComposeRoutePath } from "@/lib/route-paths";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import {
+  getProviderIconInfo,
+  getProviderIconTintStyle,
+} from "@/lib/display/provider-icons";
+import { getRootComposeRoutePath } from "@cloudroom/client-core";
+import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import cloudUrl from "../../../../assets/room-cloud.png";
 
 const dismissedAtom = atomWithStorage("cloudroom.setup.dismissed", false, booleanLocalStorage, { getOnInit: true });

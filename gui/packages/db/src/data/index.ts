@@ -79,6 +79,7 @@ export {
   getStoredTurnRequestEventForTurn,
   getUnfinishedAgentMessageText,
   hasOpenTurnContextCompaction,
+  hasParentedTimelineBoundaryRequest,
   hasRootStoredTurnStarted,
   hasStoredTurnStarted,
   hasTimelineGroupingContextRowsInRange,

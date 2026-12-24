@@ -8,13 +8,13 @@ import {
 } from "@cloudroom/shared-ui/context-menu";
 import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
 import { useResolvedLiveFileTarget } from "@/hooks/useResolvedLiveFileTarget";
-import { useAppNavigationHost } from "@/lib/app-navigation-host";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { useAppNavigationHost } from "@/lib/shell/navigation";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import {
   getExperimentalFileLocationStart,
   getFileBasename,
-} from "@/lib/live-file-navigation";
-import { usePluginSlots } from "@/lib/plugin-slots";
+} from "@/lib/links/plugin-files";
+import { usePluginSlots } from "@/lib/plugins/slots";
 
 type FileMenuNode =
   | { kind: "separator"; id: string }

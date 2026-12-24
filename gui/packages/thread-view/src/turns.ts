@@ -823,14 +823,6 @@ function markPlanLimitSwitches(
       preserveTurns,
     );
   }
-  const switches = events.filter(
-    ({ event }) =>
-      event.type === "system/operation" &&
-      (event.operation === THREAD_HARNESS_SWITCH_OPERATION ||
-        event.operation === THREAD_ACCOUNT_SWITCH_OPERATION),
-  );
-  if (switches.length === 0) return rows;
-
   const flat: TimelineRow[] = [];
   const walk = (list: readonly TimelineRow[]) => {
     for (const r of list) {
@@ -839,6 +831,15 @@ function markPlanLimitSwitches(
     }
   };
   walk(rows);
+
+  const refusalModels = collectRefusalModels(flat, events);
+  const switches = events.filter(
+    ({ event }) =>
+      event.type === "system/operation" &&
+      (event.operation === THREAD_HARNESS_SWITCH_OPERATION ||
+        event.operation === THREAD_ACCOUNT_SWITCH_OPERATION),
+  );
+  if (switches.length === 0 && refusalModels.size === 0) return rows;
 
   const limitProviders = new Map<string, string>();
   const errorProviders = new Map<string, string>();
@@ -935,7 +936,14 @@ function markPlanLimitSwitches(
     }
   }
 
-  if (limitProviders.size === 0 && errorProviders.size === 0 && accountMarks.size === 0) return rows;
+  if (
+    refusalModels.size === 0 &&
+    limitProviders.size === 0 &&
+    errorProviders.size === 0 &&
+    accountMarks.size === 0
+  ) {
+    return rows;
+  }
 
   const applyMarks = (list: TimelineRow[]): TimelineRow[] =>
     list.map((r) => {
@@ -947,11 +955,15 @@ function markPlanLimitSwitches(
       const account = accountMarks.get(r.id);
       const provider = limitProviders.get(r.id);
       const errProvider = errorProviders.get(r.id);
-      if (!harness && !account && !provider && !errProvider) return r;
+      const refusalModel = refusalModels.get(r.id);
+      if (!harness && !account && !provider && !errProvider && !refusalModel) {
+        return r;
+      }
       return {
         ...r,
         ...(provider ? { planLimitProvider: provider } : {}),
         ...(errProvider ? { errorProvider: errProvider } : {}),
+        ...(refusalModel ? { refusalModel } : {}),
         ...(harness ? { planLimitSwitch: harness } : {}),
         ...(account ? { planLimitAccountSwitch: account } : {}),
       };
@@ -960,6 +972,97 @@ function markPlanLimitSwitches(
   return applyMarks(rows).filter(
     (r) => !agentSwitchOf(r) || !markedSeqs.has(r.sourceSeqEnd),
   );
+}
+
+/** Finds the requested model for each refusal row so multi-model harnesses (like Cloudroom) name the refusing model. */
+function collectRefusalModels(
+  flat: readonly TimelineRow[],
+  events: readonly ThreadEventWithMeta[],
+): Map<string, string> {
+  const refusalRows = flat.filter(
+    (r): r is TimelineNonOperationSystemRow =>
+      r.kind === "system" && r.systemKind === "error" && r.refusal === true,
+  );
+  const out = new Map<string, string>();
+  if (refusalRows.length === 0) return out;
+
+  const requestModels = new Map<string, string>();
+  const requestsBySeq: { seq: number; model: string }[] = [];
+  const acceptedByTurn: { seq: number; turnId: string; requestId: string }[] = [];
+  const turnStarts: { seq: number; turnId: string }[] = [];
+  const completedSeqByTurn = new Map<string, number>();
+
+  for (const { event, meta } of events) {
+    if (event.type === "client/turn/requested") {
+      const model = event.execution?.model?.trim();
+      if (model && model !== "cloud") {
+        requestModels.set(event.requestId, model);
+        requestsBySeq.push({ seq: meta.seq, model });
+      }
+    } else if (event.type === "turn/input/accepted") {
+      if (!event.clientRequestId) continue;
+      acceptedByTurn.push({
+        seq: meta.seq,
+        turnId: requireThreadEventScopeTurnId({
+          type: event.type,
+          scope: event.scope,
+        }),
+        requestId: event.clientRequestId,
+      });
+    } else if (event.type === "turn/started") {
+      turnStarts.push({
+        seq: meta.seq,
+        turnId: requireThreadEventScopeTurnId({
+          type: event.type,
+          scope: event.scope,
+        }),
+      });
+    } else if (event.type === "turn/completed") {
+      const turnId = requireThreadEventScopeTurnId({
+        type: event.type,
+        scope: event.scope,
+      });
+      completedSeqByTurn.set(turnId, meta.seq);
+    }
+  }
+  requestsBySeq.sort((a, b) => a.seq - b.seq);
+  acceptedByTurn.sort((a, b) => a.seq - b.seq);
+  turnStarts.sort((a, b) => a.seq - b.seq);
+
+  const turnModels = new Map<string, string>();
+  for (const entry of acceptedByTurn) {
+    const model = requestModels.get(entry.requestId);
+    if (model && !turnModels.has(entry.turnId)) turnModels.set(entry.turnId, model);
+  }
+
+  for (const r of refusalRows) {
+    let model = r.turnId ? turnModels.get(r.turnId) : undefined;
+    let latestReq: { seq: number; model: string } | undefined;
+    for (const req of requestsBySeq) {
+      if (req.seq <= r.sourceSeqEnd) latestReq = req;
+      else break;
+    }
+    if (!model && !r.turnId) {
+      // Soft-refusal and Cloud system/error rows carry turnId = null; match the turn running or just finished.
+      let priorTurn: { seq: number; turnId: string } | undefined;
+      for (const started of turnStarts) {
+        if (started.seq <= r.sourceSeqEnd) priorTurn = started;
+        else break;
+      }
+      if (priorTurn) {
+        const endedSeq = completedSeqByTurn.get(priorTurn.turnId);
+        // If that turn ended before a newer request, the error belongs to the newer request, not the old turn.
+        const stalePriorTurn =
+          endedSeq !== undefined &&
+          latestReq !== undefined &&
+          endedSeq < latestReq.seq;
+        if (!stalePriorTurn) model = turnModels.get(priorTurn.turnId);
+      }
+    }
+    if (!model && latestReq) model = latestReq.model;
+    if (model) out.set(r.id, model);
+  }
+  return out;
 }
 
 // ── Main Assembly Pipeline ───────────────────────────────────────────────────

@@ -5,8 +5,8 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount, type CloudRestore } from "@/hooks/queries/cloudroom-queries";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { sdk } from "@/lib/sdk";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { sdk } from "@/lib/net/sdk";
 import { inNativeApp, openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
 import { limitDay } from "@/components/CloudQueue";
 

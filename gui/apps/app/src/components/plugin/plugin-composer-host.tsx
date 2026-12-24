@@ -25,6 +25,8 @@ export interface PluginComposerHost {
   getCurrent(): PromptDraftState;
   subscribeDraft(listener: () => void): () => void;
   setDraft(next: PromptDraftState): void;
+  /** Only edits of one message have this: their draft is gone once they end. Any other draft stays. */
+  isOpen?(): boolean;
   focus(): void;
   submit?(
     options: ExperimentalComposerSubmitOptions,
@@ -134,9 +136,9 @@ export function usePluginComposerViewModel({
   }, [attachmentCount, isRunning, isSubmitting, layout, scope, text]);
 }
 
-export const PluginComposerViewContext = createContext<
-  ComposerView | undefined
->(undefined);
+const PluginComposerViewContext = createContext<ComposerView | undefined>(
+  undefined,
+);
 
 export function PluginComposerViewProvider({
   children,

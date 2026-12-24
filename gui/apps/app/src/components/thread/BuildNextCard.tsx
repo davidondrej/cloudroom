@@ -5,8 +5,8 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
 import { useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
-import { fetchWithAppSurface, getAppSurface } from "@/lib/app-surface";
-import { getLocalStorage } from "@/lib/browser-storage";
+import { fetchWithAppSurface, getAppSurface } from "@/lib/shell/surface";
+import { getLocalStorage } from "@/lib/settings/storage";
 import { sendCorner, useCard, useCardBudget } from "@/lib/popups";
 
 // One round of the question. A new round needs a new `ROUND` and its own `BETS`: every account is then asked again.

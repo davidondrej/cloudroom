@@ -7,7 +7,7 @@ import type {
   ThreadResponse,
   ThreadWithIncludesResponse,
 } from "@cloudroom/server-contract";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import {
   findSidebarNavigationThreadPlaceholder,
   getCachedThreadListPlaceholder,

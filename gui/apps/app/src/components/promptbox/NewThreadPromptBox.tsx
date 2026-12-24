@@ -14,7 +14,7 @@ import type { Host, ProjectSource, PromptTextMention } from "@cloudroom/domain";
 import type { SystemEnvironmentProvider } from "@cloudroom/server-contract";
 import type { ComposerView } from "@cloudroom/plugin-sdk";
 import { OverlayCloseFocusContext } from "@cloudroom/shared-ui/overlay-trigger";
-import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
+import type { ComposerTextEffectSource } from "@/lib/composer/registry";
 import { ComposerBannersSlot } from "@/components/plugin/PluginComposerBanners";
 import { PROMPT_STACK_TRACK_CLASS } from "@/components/promptbox/banner/PromptStackCard";
 import {

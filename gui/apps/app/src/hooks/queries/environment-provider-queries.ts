@@ -7,8 +7,8 @@ import {
   environmentProviderListCacheKey,
   readCachedEnvironmentProviderList,
   writeCachedEnvironmentProviderList,
-} from "@/lib/environment-provider-list-cache";
-import { sdk } from "@/lib/sdk";
+} from "@/lib/settings/caches";
+import { sdk } from "@/lib/net/sdk";
 import { SERVER_SESSION_QUERY_POLICY } from "./query-policies";
 
 const KEY_TAG = "systemEnvironmentProviders" as const;

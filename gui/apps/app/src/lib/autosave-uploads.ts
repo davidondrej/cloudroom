@@ -8,10 +8,10 @@ import type { CloudroomStatus } from "@cloudroom/sdk";
 import type { SystemConfigResponse } from "@cloudroom/server-contract";
 import { macIsOff } from "@/cloud/cloud-mode";
 import { systemConfigQueryKey } from "@/hooks/queries/query-keys";
-import { getLocalStorage } from "@/lib/browser-storage";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { getLocalStorage } from "@/lib/settings/storage";
+import { getMutationErrorMessage } from "@/lib/display/errors";
 import { inNativeApp } from "@/lib/native-app";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 // Post-send auto-save to Cloud Storage (docs/scopes/storage-offering.md#auto-save-uploads).
 // Auto-save starts off. When off, a real-file upload (non-image, >5 MB, or 2+ files) shows

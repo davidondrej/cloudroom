@@ -15,11 +15,14 @@ import { appToast } from "@/components/ui/app-toast";
 import { importProgressAtom, useImportSessions } from "@/hooks/queries/cloudroom-queries";
 import { useSidebarProjects } from "@/hooks/queries/sidebar-navigation-query";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { isDocumentVisible, subscribeToDocumentVisibility } from "@/lib/document-visibility";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import {
+  isDocumentVisible,
+  subscribeToDocumentVisibility,
+} from "@/lib/shell/visibility";
 import { useOnboardingOpen } from "@/lib/popups";
-import { getThreadRoutePath } from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
+import { getThreadRoutePath } from "@cloudroom/client-core";
+import { sdk } from "@/lib/net/sdk";
 import { ghostRowsAtom, sidebarOrganizationModeAtom } from "./sidebarCollapsedAtoms";
 
 // Ghost chats (docs/scopes/ghost-chats.md): the empty part of a new user's sidebar shows their chats from other agent apps,

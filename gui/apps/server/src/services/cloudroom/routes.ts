@@ -75,6 +75,7 @@ import { noteActiveMinute, timeInApp } from "./time-in-app.js";
 import { starPrompt, starRepo } from "./star-prompt.js";
 import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, directorTrialOpen, freePlanLoopsReady, inviteTicket, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
 import { loopCard } from "./loop-card.js";
+import { quietNudge, quietNudgeOpened } from "./quiet-nudge.js";
 import { activation, noteSkillDone } from "./activation.js";
 import { GHOST_AGENTS, GHOST_ASKS, ghostOffer } from "./ghost-chats.js";
 import { copyMacGithub, disconnectGithub, githubAccount, githubAuth } from "./github-login.js";
@@ -767,6 +768,17 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     }) as Record<string, unknown>);
   });
 
+  // The notification a quiet paying customer gets, for the push-notifications plugin (quiet-nudge.ts), and its click.
+  app.post("/api/v1/cloudroom/account/quiet-nudge", async (context) => {
+    if (getGateAuthKind(context) !== null) return context.json({ message: "Only this computer asks for its notifications." }, 403);
+    const { opened } = z.object({ opened: z.literal(true).optional() }).strict().parse(await context.req.json());
+    const nudge = await (opened ? quietNudgeOpened(deps).then(() => null) : quietNudge(deps, plugins)).catch((error: unknown) => {
+      deps.logger.debug({ error }, "Quiet notification failed");
+      return null;
+    });
+    return context.json({ nudge });
+  });
+
   // The Director's lessons, settings, and Cloud state (docs/scopes/director.md): passed to the website as this account.
   app.post("/api/v1/cloudroom/account/director", async (context) => {
     if (getGateAuthKind(context) !== null) return context.json({ message: "Use the Director plugin on this device." }, 403);
@@ -819,24 +831,21 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     }) as Record<string, unknown>);
   });
   // Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time acceptance, and scoped token.
-  let uncensoredRefreshDepth = 0;
   app.post("/api/v1/cloudroom/account/uncensored", async (context) => {
-    const parsed = z.object({ action: z.enum(["status", "accept", "refresh"]).optional() }).strict().safeParse(await context.req.json().catch(() => ({})));
+    const parsed = z.object({ action: z.enum(["status", "accept", "refresh", "poll"]).optional() }).strict().safeParse(await context.req.json().catch(() => ({})));
     const action = parsed.success ? (parsed.data.action ?? "status") : "status";
-    const result = await cloudroom(deps).sandboxes.uncensored(action).catch((error: unknown) => {
+    const result = await cloudroom(deps).sandboxes.uncensored(action === "poll" ? "status" : action).catch((error: unknown) => {
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 401 || status === 403 ? status : 503, "cloud_uncensored", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>;
-    if (action !== "status" || (uncensoredRefreshDepth === 0 && typeof result?.token === "string")) {
+    // The plugin's own poll must return before its refresh handler can finish.
+    if (action !== "poll" && (action !== "status" || typeof result?.token === "string")) {
       const plugin = plugins.list().find((entry) => entry.source === "builtin:provider-uncensored");
       const handler = plugin ? plugins.getRpcHandler(plugin.id, "refresh") : null;
       if (plugin && handler?.outcome === "found") {
-        uncensoredRefreshDepth += 1;
         try {
           await plugins.invokeRpcHandler(plugin.id, "refresh", handler.value, action !== "status", { kind: "client" });
-        } catch { /* best-effort: background poll still catches up */ } finally {
-          uncensoredRefreshDepth -= 1;
-        }
+        } catch { /* best-effort: background poll still catches up */ }
       }
     }
     if (getGateAuthKind(context) !== null) {

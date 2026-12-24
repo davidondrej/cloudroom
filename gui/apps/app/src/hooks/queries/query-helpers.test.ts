@@ -42,8 +42,8 @@ import {
   resolveThreadTimelinePlaceholder,
 } from "./query-placeholders";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
-import { HttpError } from "@/lib/api";
-import { RoomHttpError } from "@/lib/sdk";
+import { HttpError } from "@/lib/net/http";
+import { RoomHttpError } from "@/lib/net/sdk";
 import { isTransientReadError, requireEnabledQueryArg } from "./query-helpers";
 
 describe("requireEnabledQueryArg", () => {

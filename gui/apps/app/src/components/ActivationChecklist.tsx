@@ -16,11 +16,17 @@ import { appToast } from "@/components/ui/app-toast";
 import { SettingsWithControl } from "@/components/ui/settings-section";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { oneClickScanStateQueryKey } from "@/hooks/queries/query-keys";
-import { createBooleanPreferenceAtom } from "@/lib/browser-storage";
+import { createBooleanPreferenceAtom } from "@/lib/settings/storage";
 import { openRoomCliAtom, useChecklistHides, useHiddenUntil } from "@/lib/popups";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
-import { getPluginConfigurationRoutePath, getRootComposeRoutePath, getSkillsRoutePath, getThreadRoutePath, LEGACY_PROJECT_COMPOSE_ROUTE_PATH } from "@/lib/route-paths";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
+import {
+  getPluginConfigurationRoutePath,
+  getRootComposeRoutePath,
+  getSkillsRoutePath,
+  getThreadRoutePath,
+  LEGACY_PROJECT_COMPOSE_ROUTE_PATH,
+} from "@cloudroom/client-core";
 import { inNativeApp, openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
 import { selectCloudForNewThreads } from "@/hooks/useStartingMachine";
 

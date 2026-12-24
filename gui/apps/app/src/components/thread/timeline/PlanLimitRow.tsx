@@ -25,14 +25,14 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { formatUsageReset } from "@cloudroom/shared-ui/lib/usage-format";
 import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
 import { useUpdateThread } from "@/hooks/mutations/thread-state-mutations";
-import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
-import { sdk } from "@/lib/sdk";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
+import { sdk } from "@/lib/net/sdk";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
 import {
   getProviderIconInfo,
   getProviderIconTintStyle,
-} from "@/lib/provider-icon";
+} from "@/lib/display/provider-icons";
 import {
   restartProviderModels,
   useProviderCliFix,
@@ -100,6 +100,7 @@ export function PlanLimitRow({
   limitProvider,
   switched,
   refusal = false,
+  refusalModel,
   title,
   detail = null,
   className,
@@ -116,6 +117,8 @@ export function PlanLimitRow({
   switched?: PlanLimitSwitch | undefined;
   /** The provider refused the work instead of hitting a limit. */
   refusal?: boolean | undefined;
+  /** The model that ran the refusing turn (used to name the model on multi-model harnesses like Cloudroom). */
+  refusalModel?: string | undefined;
   title?: string | undefined;
   /** The provider's own words, folded away on a refusal. */
   detail?: string | null;
@@ -125,6 +128,7 @@ export function PlanLimitRow({
     thread,
     environmentId,
     model,
+    selfModel,
     self,
     selfResetsAt,
     selfLimit,
@@ -136,7 +140,7 @@ export function PlanLimitRow({
     cloudroomAgent,
     cloudroomAgentMissing,
     uncensoredAgent,
-  } = usePlanLimitAgents(threadId, { refusal });
+  } = usePlanLimitAgents(threadId, { refusal, refusalModel });
   // Cloudroom Agent that isn't on this computer yet is installed by the same click, then takes over.
   const agentInstall = useProviderCliFix(
     CLOUDROOM_AGENT_ID,
@@ -178,9 +182,9 @@ export function PlanLimitRow({
     };
   }, [threadId]);
   const navigate = useNavigate();
-  // Kept from the click: the thread moves to `to` midway, and `from` is the agent that hit the limit.
+  // Kept from the click: the thread moves to `to` midway, and `from` is the agent or model that stopped.
   const [switching, setSwitching] = useState<{
-    from: Agent | null;
+    from: Pick<Agent, "name"> | null;
     to: PlanLimitAgent;
     startedAt: number;
   } | null>(null);
@@ -230,13 +234,26 @@ export function PlanLimitRow({
   const effectiveLimitLabel =
     modelLimitName(detail) ??
     (selfLimit !== "plan limit" ? selfLimit : limitName(detail));
+  const activeRefusalModel = refusalModel ?? (model || undefined);
   const switchTo = (
     agent: PlanLimitAgent,
     bridgeOptions?: { auto?: boolean },
   ) => {
     const isBridge =
       !refusal && !creditsTitle && agent.providerId === CLOUDROOM_AGENT_ID;
-    setSwitching({ from: self, to: agent, startedAt: Date.now() });
+    const from =
+      refusal && thread
+        ? {
+            name: refusalSubject({
+              providerId: thread.providerId,
+              providerName: self?.name ?? thread.providerId,
+              model: activeRefusalModel,
+              modelDisplayName: selfModel?.displayName,
+              modelCreator: selfModel?.modelInfo?.creator,
+            }).pastName,
+          }
+        : self;
+    setSwitching({ from, to: agent, startedAt: Date.now() });
     update.mutate(
       {
         id: threadId,
@@ -362,6 +379,7 @@ export function PlanLimitRow({
           creditsTitle={creditsTitle}
           switched={switched}
           refusal={refusal}
+          refusalModel={refusalModel}
           detail={detail}
           className={className}
         />
@@ -370,10 +388,21 @@ export function PlanLimitRow({
     const to = switching?.to ?? agentOf(switched!.to);
     const landed =
       switched !== undefined || thread.providerId === switching?.to.providerId;
+    const switchedFrom = switched
+      ? refusal
+        ? {
+            name: refusalSubject({
+              providerId: switched.from,
+              providerName: agentOf(switched.from).name,
+              model: refusalModel,
+            }).pastName,
+          }
+        : agentOf(switched.from)
+      : null;
     return (
       <SwitchChecklist
         creditsTitle={creditsTitle}
-        from={switching?.from ?? (switched ? agentOf(switched.from) : null)}
+        from={switching?.from ?? switchedFrom}
         to={to}
         refusal={refusal}
         step={!landed ? 0 : status === "active" ? 2 : 1}
@@ -392,6 +421,7 @@ export function PlanLimitRow({
         provider={limitProvider ?? thread.providerId}
         rowAt={rowAt}
         refusal={refusal}
+        refusalModel={activeRefusalModel}
         title={title}
         detail={detail}
         className={className}
@@ -419,14 +449,15 @@ export function PlanLimitRow({
   const canSwitch = !refusal && (cloudAgy || accounts.others.length > 0);
   const inUse = accounts.inUse;
   const listed = accounts.others;
-  const vendor =
-    thread.providerId === "codex"
-      ? "OpenAI"
-      : thread.providerId === "claude-code"
-        ? "Anthropic"
-        : thread.providerId === "acp-antigravity"
-          ? "Google"
-          : name;
+  const subject = refusal
+    ? refusalSubject({
+        providerId: thread.providerId,
+        providerName: name,
+        model: activeRefusalModel,
+        modelDisplayName: selfModel?.displayName,
+        modelCreator: selfModel?.modelInfo?.creator,
+      })
+    : null;
   const SelfIcon = self?.icon;
   const retryAt = refusal || creditsTitle
     ? null
@@ -556,7 +587,7 @@ export function PlanLimitRow({
   return (
     <div className={cn("flex flex-col gap-3 py-1", className)}>
       <p className="flex items-center gap-2.5 text-base font-semibold text-foreground">
-        {SelfIcon ? (
+        {SelfIcon && !subject?.hideAgentIcon ? (
           <SelfIcon className="size-[18px] shrink-0 text-muted-foreground" />
         ) : (
           <Icon
@@ -565,10 +596,10 @@ export function PlanLimitRow({
             aria-hidden
           />
         )}
-        {creditsTitle ?? (refusal ? `${name} refused this task` : `${name} hit its ${limit}`)}
-        {refusal || reset ? (
+        {creditsTitle ?? (subject ? `${subject.activeName} refused this task` : `${name} hit its ${limit}`)}
+        {subject || reset ? (
           <span className="text-sm font-normal text-muted-foreground">
-            {refusal ? `${vendor}'s safety filter` : reset}
+            {subject ? subject.filterLabel : reset}
           </span>
         ) : null}
       </p>
@@ -753,14 +784,14 @@ export function PlanLimitRow({
           {detail}
         </p>
       ) : null}
-      {refusal && detail ? (
+      {subject && detail ? (
         <div className="pl-7 text-sm text-muted-foreground">
           <button
             type="button"
             className="flex items-center gap-1 hover:text-foreground"
             onClick={() => setShowDetail(!showDetail)}
           >
-            {vendor}'s message
+            {subject.messageLabel}
             <Icon
               name={showDetail ? "ChevronDown" : "ChevronRight"}
               className="size-3.5"
@@ -874,7 +905,7 @@ export function SwitchChecklist({
 }: {
   creditsTitle?: string | undefined;
   refusal: boolean;
-  from: Agent | null;
+  from: Pick<Agent, "name"> | null;
   to: Agent;
   step: number;
   seconds: number;
@@ -1022,12 +1053,14 @@ export function PlanLimitSwitchedRow({
   creditsTitle,
   switched,
   refusal = false,
+  refusalModel,
   detail = null,
   className,
 }: {
   creditsTitle?: string | undefined;
   switched: PlanLimitSwitch;
   refusal?: boolean | undefined;
+  refusalModel?: string | undefined;
   detail?: string | null;
   className?: string;
 }) {
@@ -1043,6 +1076,13 @@ export function PlanLimitSwitchedRow({
   }
   const from = agentOf(switched.from);
   const to = agentOf(switched.to);
+  const subject = refusal
+    ? refusalSubject({
+        providerId: switched.from,
+        providerName: from.name,
+        model: refusalModel,
+      })
+    : null;
   return (
     <p
       className={cn(
@@ -1050,8 +1090,12 @@ export function PlanLimitSwitchedRow({
         className,
       )}
     >
-      <LogoIcon logo={from} className="size-3.5" />
-      {creditsTitle ?? `${from.name} ${refusal ? "refused the task" : `hit its ${limitName(detail)}`}`}
+      {subject?.hideAgentIcon ? (
+        <Icon name="AlertCircle" className="size-3.5 shrink-0" aria-hidden />
+      ) : (
+        <LogoIcon logo={from} className="size-3.5" />
+      )}
+      {creditsTitle ?? `${subject ? subject.pastName : from.name} ${refusal ? "refused the task" : `hit its ${limitName(detail)}`}`}
       <Icon name="ArrowRight" className="size-3.5" aria-hidden />
       <LogoIcon logo={to} className="size-3.5" />
       {to.name} took over
@@ -1065,6 +1109,7 @@ export function PlanLimitPastRow({
   provider,
   rowAt,
   refusal = false,
+  refusalModel,
   title,
   detail = null,
   className,
@@ -1073,27 +1118,43 @@ export function PlanLimitPastRow({
   provider: string | undefined;
   rowAt?: number | undefined;
   refusal?: boolean | undefined;
+  refusalModel?: string | undefined;
   title?: string | undefined;
   detail?: string | null;
   className?: string;
 }) {
   const agentOf = useAgentOf();
   const [showDetail, setShowDetail] = useState(false);
-  const providerId = provider ?? pastLimitProvider(title, detail);
+  const providerId =
+    provider ??
+    pastLimitProvider(title, detail) ??
+    (refusal && refusalModel?.startsWith("cloudroom/")
+      ? CLOUDROOM_AGENT_ID
+      : refusal && refusalModel?.includes("/")
+        ? "pi"
+        : null);
   const agent = providerId ? agentOf(providerId) : null;
   const name = agent?.name ?? "Agent";
+  const subject =
+    refusal && providerId
+      ? refusalSubject({
+          providerId,
+          providerName: name,
+          model: refusalModel,
+        })
+      : null;
   const reset = refusal || creditsTitle ? null : detailReset(detail, rowAt);
   const expandableRefusal = refusal && Boolean(detail);
   const summary = (
     <>
-      {agent ? (
+      {agent && !subject?.hideAgentIcon ? (
         <LogoIcon logo={agent} className="size-3.5" />
       ) : (
         <Icon name="AlertCircle" className="size-3.5 shrink-0" aria-hidden />
       )}
       <span>
         {creditsTitle ?? (refusal
-          ? `${name} refused the task`
+          ? `${subject ? subject.pastName : name} refused the task`
           : `${name} hit its ${limitName(detail)}`)}
         {reset ? ` · ${reset}` : ""}
       </span>
@@ -1278,11 +1339,190 @@ const FALLBACK_AGENT_NAMES: Record<string, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
   "acp-cursor": "Cursor",
+  "acp-dsh": "DeepSeek Harness",
   "acp-kimi": "Kimi Code",
   pi: "Pi",
   uncensored: "Uncensored",
   "acp-antigravity": "Antigravity",
 };
+
+const LAB_DISPLAY_NAMES: Record<string, string> = {
+  anthropic: "Anthropic",
+  openai: "OpenAI",
+  google: "Google",
+  deepseek: "DeepSeek",
+  moonshot: "Moonshot",
+  moonshotai: "Moonshot",
+  zai: "Z.ai",
+  xai: "xAI",
+  "x-ai": "xAI",
+  meta: "Meta",
+  "meta-llama": "Meta",
+  mistral: "Mistral",
+  mistralai: "Mistral",
+  qwen: "Qwen",
+  alibaba: "Alibaba",
+  minimax: "MiniMax",
+  amazon: "Amazon",
+  cohere: "Cohere",
+  nvidia: "NVIDIA",
+};
+
+const MODEL_WORD_CASE: Record<string, string> = {
+  deepseek: "DeepSeek",
+  gpt: "GPT",
+  glm: "GLM",
+  claude: "Claude",
+  gemini: "Gemini",
+  kimi: "Kimi",
+  qwen: "Qwen",
+  grok: "Grok",
+  llama: "Llama",
+  minimax: "MiniMax",
+  mistral: "Mistral",
+  openai: "OpenAI",
+};
+
+const GENERIC_MODEL_NAMES = new Set([
+  "auto",
+  "cloud",
+  "cloudroom",
+  "cloudroom-agent",
+  "default",
+]);
+
+const WRAPPER_ROUTE_PREFIXES = new Set([
+  "cloudroom",
+  "llamacpp",
+  "lmstudio",
+  "mlx",
+  "ollama",
+  "openrouter",
+  "vercel",
+  "vllm",
+]);
+
+function bareModelId(model: string): string {
+  const trimmed = model.trim();
+  const slash = trimmed.lastIndexOf("/");
+  return slash === -1 ? trimmed : trimmed.slice(slash + 1);
+}
+
+function humanizeModelId(model: string | undefined): string | null {
+  if (!model) return null;
+  const bare = bareModelId(model);
+  if (!bare || GENERIC_MODEL_NAMES.has(bare.toLowerCase())) return null;
+  const parts = bare.split("-").filter(Boolean);
+  const words: string[] = [];
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    const formatted =
+      MODEL_WORD_CASE[lower] ??
+      (/^o[134](?:$|\.)/u.test(lower)
+        ? lower
+        : /^[a-z]/u.test(part)
+          ? `${part.charAt(0).toUpperCase()}${part.slice(1)}`
+          : part);
+    if (words.at(-1) === "GPT" && /^\d/u.test(formatted)) {
+      words[words.length - 1] = `GPT-${formatted}`;
+    } else {
+      words.push(formatted);
+    }
+  }
+  return words.length > 0 ? words.join(" ") : null;
+}
+
+function labName(raw: string | undefined): string | null {
+  const trimmed = raw?.trim();
+  const key = trimmed?.toLowerCase();
+  if (!trimmed || !key || WRAPPER_ROUTE_PREFIXES.has(key)) return null;
+  return (
+    LAB_DISPLAY_NAMES[key] ?? `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}`
+  );
+}
+
+function modelVendor(
+  model: string | undefined,
+  creator?: string,
+): string | null {
+  const fromCreator = labName(creator);
+  if (fromCreator) return fromCreator;
+  if (!model) return null;
+  const segments = model.trim().split("/").filter(Boolean);
+  for (let i = segments.length - 2; i >= 0; i -= 1) {
+    const fromRoute = labName(segments[i]);
+    if (fromRoute) return fromRoute;
+  }
+  const bare = bareModelId(model).toLowerCase();
+  if (!bare || GENERIC_MODEL_NAMES.has(bare)) return null;
+  if (bare.startsWith("deepseek")) return "DeepSeek";
+  if (/^(?:claude|opus|sonnet|haiku|fable)\b/u.test(bare)) return "Anthropic";
+  if (/^(?:gpt|codex|o[134])(?:$|[.-])/u.test(bare)) return "OpenAI";
+  if (/^(?:gemini|gemma)\b/u.test(bare)) return "Google";
+  if (/^(?:kimi|moonshot)\b/u.test(bare)) return "Moonshot";
+  if (bare.startsWith("glm")) return "Z.ai";
+  if (/^(?:qwen|qwq)\b/u.test(bare)) return "Qwen";
+  if (bare.startsWith("grok")) return "xAI";
+  if (bare.startsWith("llama")) return "Meta";
+  if (/^(?:mistral|mixtral|codestral|devstral)\b/u.test(bare)) return "Mistral";
+  if (bare.startsWith("minimax")) return "MiniMax";
+  return null;
+}
+
+/** Names the refusing model on multi-model harnesses (Cloudroom, Pi) so Cloudroom is never blamed for a model's refusal. */
+function refusalSubject({
+  providerId,
+  providerName,
+  model,
+  modelDisplayName,
+  modelCreator,
+}: {
+  providerId: string;
+  providerName: string;
+  model?: string | undefined;
+  modelDisplayName?: string | undefined;
+  modelCreator?: string | undefined;
+}): {
+  activeName: string;
+  pastName: string;
+  filterLabel: string;
+  messageLabel: string;
+  hideAgentIcon: boolean;
+} {
+  const isCloudroom = providerId === CLOUDROOM_AGENT_ID;
+  const cleanDisplay = modelDisplayName?.trim();
+  const namedModel =
+    (cleanDisplay && !GENERIC_MODEL_NAMES.has(cleanDisplay.toLowerCase())
+      ? cleanDisplay
+      : null) ?? humanizeModelId(model);
+  if (isCloudroom || (providerId === "pi" && namedModel)) {
+    const vendor = modelVendor(model, modelCreator);
+    return {
+      activeName: namedModel ?? "This model",
+      pastName: namedModel ?? "The model",
+      filterLabel: vendor ? `${vendor}'s safety filter` : "Safety filter",
+      messageLabel: vendor ? `${vendor}'s message` : "Model's message",
+      hideAgentIcon: true,
+    };
+  }
+  const vendor =
+    providerId === "codex"
+      ? "OpenAI"
+      : providerId === "claude-code"
+        ? "Anthropic"
+        : providerId === "acp-antigravity"
+          ? "Google"
+          : providerId === "acp-dsh"
+            ? "DeepSeek"
+            : providerName;
+  return {
+    activeName: providerName,
+    pastName: providerName,
+    filterLabel: `${vendor}'s safety filter`,
+    messageLabel: `${vendor}'s message`,
+    hideAgentIcon: false,
+  };
+}
 
 export function useAgentOf(): (providerId: string) => Agent {
   const providers = useSystemProviders().data;

@@ -35,11 +35,11 @@ import { SidebarMenuButton, SidebarMenuItem } from "@/components/ui/sidebar.js";
 import {
   usePluginSlots,
   type PluginSidebarFooterItemSlot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   getPluginConfigurationRoutePath,
   getSettingsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import { PluginIcon, pluginIconName } from "./PluginIcon";
 import { PluginSlotMount } from "./PluginSlotMount";
 import {

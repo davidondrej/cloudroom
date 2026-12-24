@@ -49,20 +49,31 @@ export function registerLocalProviders(
           models: provider.models.map((model: unknown) => {
             if (!model || typeof model !== "object") return model;
             const own = (model as { compat?: unknown }).compat;
-            // Ollama reads reasoning_effort "none" as think=false (#4111). With "ant-ling" Pi sends nothing for an
-            // unmapped level (Medium keeps the model's default) and the off value for None, compaction included.
+            // Ollama reads reasoning_effort "none" as think=false (#4111). Compaction skips before_provider_request,
+            // so Pi itself must send it right. With "baseten", Pi 0.84 and 1.x send the off value for None, and a
+            // level mapped to false stays selectable but sends nothing, keeping the model's default (#5151).
             const ollamaThinking =
               provider.id === "ollama" &&
               (model as { reasoning?: unknown }).reasoning === true;
             return {
               ...model,
-              ...(ollamaThinking ? { thinkingLevelMap: { off: "none" } } : {}),
+              ...(ollamaThinking
+                ? {
+                    thinkingLevelMap: {
+                      off: "none",
+                      minimal: false,
+                      low: false,
+                      medium: false,
+                      high: false,
+                    },
+                  }
+                : {}),
               compat: {
                 ...defaultCompat,
                 ...(ollamaThinking
                   ? {
                       supportsReasoningEffort: true,
-                      thinkingFormat: "ant-ling",
+                      thinkingFormat: "baseten",
                     }
                   : {}),
                 ...(own && typeof own === "object" ? own : {}),

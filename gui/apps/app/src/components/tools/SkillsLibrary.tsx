@@ -12,6 +12,7 @@ import { buildSkillEditThreadPrompt } from "@cloudroom/shared-ui/resource-edit-p
 import type {
   EditableSkillScope,
   SkillSummary,
+  RegistrySkill,
 } from "@cloudroom/server-contract";
 import {
   ResourceListState,
@@ -35,10 +36,17 @@ import {
   groupSkillCopies,
   isSkillEditable,
 } from "@/components/tools/skill-taxonomy";
-import { CREATE_SKILL_PROMPT } from "@cloudroom/client-core";
+import {
+  CREATE_SKILL_PROMPT,
+  getRegistrySkillDetailRoutePath,
+  getRegistrySkillsRoutePath,
+  getRootComposeRoutePath,
+  getSkillDetailRoutePath,
+  getSkillsRoutePath,
+} from "@cloudroom/client-core";
 import { usePrimaryHost } from "@/hooks/queries/host-queries";
 import { useHostFilePreview } from "@/hooks/queries/host-file-preview-query";
-import { getAbsoluteDirname } from "@/lib/absolute-file-path";
+import { getAbsoluteDirname } from "@/lib/links/paths";
 import { buildMarkdownLeaseImageRouting } from "@/components/ui/markdown-file-image-routing";
 import {
   fetchRegistrySkillDetail,
@@ -50,17 +58,10 @@ import {
   isRegistrySkillAdded,
   registryRepositoryKey,
   resolveInstalledRegistrySkill,
-} from "@/lib/skills-registry";
+} from "@/lib/display/skills";
 import { invalidateProjectSkillsMutationQueries } from "@/hooks/cache-owners/skills-cache-effects";
 import { appToast } from "@/components/ui/app-toast";
-import type { RegistrySkill } from "@/lib/skills-registry";
-import {
-  getRegistrySkillDetailRoutePath,
-  getRegistrySkillsRoutePath,
-  getRootComposeRoutePath,
-  getSkillDetailRoutePath,
-  getSkillsRoutePath,
-} from "@/lib/route-paths";
+import type {} from "@cloudroom/server-contract";
 import {
   prefetchSkillDetail,
   useDeleteSkill,

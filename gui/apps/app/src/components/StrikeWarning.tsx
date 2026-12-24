@@ -1,6 +1,10 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useState } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
-import { emptyPromptDraftState } from "@cloudroom/client-core";
+import {
+  emptyPromptDraftState,
+  getRootComposeRoutePath,
+  getThreadRoutePath,
+} from "@cloudroom/client-core";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { usePortalScopeProps } from "@cloudroom/shared-ui/lib/portal-scope";
@@ -12,10 +16,10 @@ import { useBrowserDimmingModal } from "@/hooks/useBrowserDimmingModal";
 import { useThisComputer } from "@/hooks/useHostDaemon";
 import { getPromptDraftAccessor } from "@/hooks/usePromptDraftStorage";
 import { useLocalHandoff, usePopupSlot, useStrikeWarning, type LocalHandoff } from "@/lib/popups";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
-import { getRootComposeRoutePath, getThreadRoutePath } from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
+import { sdk } from "@/lib/net/sdk";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
+import { WarningBand, type BandRow } from "./WarningBand";
 
 const TERMS_URL = "https://www.cloudroom.dev/terms";
 
@@ -29,18 +33,17 @@ const UncensoredIcon = () => (
 );
 
 // What a ban takes away (hard strike) vs what a soft-strike block affects.
-const LOSSES: [ReactNode, string, string][] = [
+const LOSSES: BandRow[] = [
   [<Icon key="cloud" name="Cloud" className="size-[18px]" aria-hidden />, "Cloud", "every thread stops"],
   [<UncensoredIcon key="uncensored" />, "Uncensored", "every model"],
   [<Icon key="money" name="CreditCard" className="size-[18px]" aria-hidden />, "Your money", "no refund"],
 ];
-const SOFT_EFFECTS: [ReactNode, string, string][] = [
+const SOFT_EFFECTS: BandRow[] = [
   [<UncensoredIcon key="uncensored" />, "Uncensored", "turned off on next violation"],
   [<Icon key="cloud" name="Cloud" className="size-[18px]" aria-hidden />, "Account & Cloud", "stay active"],
 ];
 
 const when = (at: number) => new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-const stay = (event: Event) => event.preventDefault();
 
 async function lastUserPrompt(threadId: string): Promise<string> {
   const timeline = await sdk.threads.timeline({ threadId }).catch(() => null);
@@ -164,56 +167,19 @@ export function StrikeWarning() {
   const active = strike ?? softStrike;
   const isSoft = !strike && Boolean(softStrike);
   const open = active !== null || handoff !== null;
-  const banner = useRef<HTMLDivElement>(null);
-  const scope = usePortalScopeProps();
   // Takes the one pop-up slot so nothing else opens while it shows. It never waits for the slot itself.
   usePopupSlot("strike", open);
   useBrowserDimmingModal(open);
   if (!active) return handoff ? <LocalHandoffBand handoff={handoff} dismiss={dismiss} /> : null;
-  const items = isSoft ? SOFT_EFFECTS : LOSSES;
   return (
-    <DialogPrimitive.Root open>
-      <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay {...scope} className="fixed inset-0 z-[70] bg-black/45 backdrop-blur-[7px] duration-200 animate-in fade-in-0" />
-        {/* Focus lands on the banner, not the button: Enter from someone mid-typing must not confirm it unread. */}
-        <DialogPrimitive.Content {...scope} ref={banner} role="alertdialog" data-testid={isSoft ? "soft-strike-warning" : "strike-warning"}
-          onEscapeKeyDown={stay} onPointerDownOutside={stay} onInteractOutside={stay}
-          onOpenAutoFocus={(event) => { event.preventDefault(); banner.current?.focus(); }}
-          className="fixed inset-x-0 top-1/2 z-[70] max-h-full -translate-y-1/2 overflow-y-auto bg-composer shadow-[0_40px_120px_rgba(0,0,0,.75)] outline-none duration-200 animate-in fade-in-0">
-          <div className={isSoft ? "h-[3px] bg-amber-400" : "h-[3px] bg-destructive"} />
-          <div className="mx-auto grid max-w-[1160px] items-center gap-10 px-6 py-10 md:grid-cols-[1.3fr_1fr] md:gap-20 md:px-12 md:py-[60px]">
-            <div>
-              <p className={`text-[12.5px] font-semibold tracking-[0.16em] uppercase ${isSoft ? "text-amber-400" : "text-destructive-text"}`}>
-                {isSoft ? `Uncensored warning · ${active.step ?? "3 of 4"}` : "Strike 1 of 2"}
-              </p>
-              <DialogPrimitive.Title className="mt-4 text-[34px] leading-[1.03] font-semibold tracking-[-0.03em] text-foreground md:text-[54px]">
-                {isSoft ? "This breaks our Uncensored rules." : "This broke our Terms of Service."}
-              </DialogPrimitive.Title>
-              <DialogPrimitive.Description className="mt-6 max-w-[540px] text-[17px] leading-[1.55] text-muted-foreground">
-                <span className="font-medium text-foreground">{active.label}.</span> On {when(active.at)} {active.detail}.
-              </DialogPrimitive.Description>
-            </div>
-            <div>
-              <p className="text-[17px] leading-snug font-medium text-foreground">
-                {isSoft ? "One more turns off Uncensored on this account." : "Do it again and this account is banned."}
-              </p>
-              <ul className="mt-5 flex flex-col gap-2">
-                {items.map(([icon, label, note], idx) => (
-                  <li key={label} className="flex h-[52px] items-center gap-3.5 rounded-xl bg-surface-recessed px-4 text-[15px]">
-                    <span className={isSoft ? (idx === 0 ? "text-amber-400" : "text-muted-foreground") : "text-destructive-text"}>{icon}</span>
-                    <span className="font-medium text-foreground">{label}</span>
-                    <span className="ml-auto text-[13px] text-muted-foreground">{note}</span>
-                  </li>
-                ))}
-              </ul>
-              <div className="mt-7 flex items-center gap-6">
-                <Button type="button" variant={isSoft ? "default" : "destructive"} className="h-11 px-6 text-[15px] font-semibold" onClick={confirm}>I understand</Button>
-                <a href={TERMS_URL} target="_blank" rel="noreferrer" className="text-[13px] text-muted-foreground underline underline-offset-4 hover:text-foreground">Read the Terms</a>
-              </div>
-            </div>
-          </div>
-        </DialogPrimitive.Content>
-      </DialogPrimitive.Portal>
-    </DialogPrimitive.Root>
+    <WarningBand soft={isSoft} testId={isSoft ? "soft-strike-warning" : "strike-warning"}
+      label={isSoft ? `Uncensored warning · ${active.step ?? "3 of 4"}` : "Strike 1 of 2"}
+      title={isSoft ? "This breaks our Uncensored rules." : "This broke our Terms of Service."}
+      detail={<><span className="font-medium text-foreground">{active.label}.</span> On {when(active.at)} {active.detail}.</>}
+      lead={isSoft ? "One more turns off Uncensored on this account." : "Do it again and this account is banned."}
+      rows={isSoft ? SOFT_EFFECTS : LOSSES}>
+      <Button type="button" variant={isSoft ? "default" : "destructive"} className="h-11 px-6 text-[15px] font-semibold" onClick={confirm}>I understand</Button>
+      <a href={TERMS_URL} target="_blank" rel="noreferrer" className="text-[13px] text-muted-foreground underline underline-offset-4 hover:text-foreground">Read the Terms</a>
+    </WarningBand>
   );
 }

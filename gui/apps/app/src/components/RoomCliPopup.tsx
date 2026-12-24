@@ -6,11 +6,11 @@ import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-vie
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { SUBAGENTS_PROMPT } from "@/components/ActivationChecklist";
 import { getPromptDraftAccessor, usePromptDraftHasInput } from "@/hooks/usePromptDraftStorage";
-import { getAppSurface } from "@/lib/app-surface";
-import { requestComposerFocus } from "@/lib/composer-focus-requests";
+import { getAppSurface } from "@/lib/shell/surface";
+import { requestComposerFocus } from "@/lib/composer/registry";
 import { useOnboardingOpen, usePlanLoopsPopup, usePopup, usePopupState } from "@/lib/popups";
-import { getProviderIconInfo } from "@/lib/provider-icon";
-import { getRootComposeRoutePath } from "@/lib/route-paths";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
+import { getRootComposeRoutePath } from "@cloudroom/client-core";
 import { isVoiceInputBusy } from "@/lib/voice-recording-backup";
 
 /** The new-thread screen stays empty this long first, so it never opens over someone typing or talking. The Loops pop-up

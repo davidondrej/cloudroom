@@ -2,7 +2,7 @@ import Database from "better-sqlite3";
 import { existsSync, statSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { missingDir, scanFiles, type FileScan } from "./session-files.js";
 import { compact, headLines, parseLine, readLines, shorten, type Found, type Line, type Turn } from "./session-import.js";
@@ -73,6 +73,8 @@ function buildTurns(rows: ChatRow[]): Turn[] {
 // --- 1. Google Antigravity CLI (`agy`) ---
 
 const antigravityDir = () => process.env.ANTIGRAVITY_CLI_DIR?.trim() || join(homedir(), ".gemini", "antigravity-cli");
+// The CLI's folder first, then the Antigravity app's (~/.gemini/antigravity).
+const antigravityRoots = () => [...new Set([resolve(antigravityDir()), join(homedir(), ".gemini", "antigravity")])];
 const cleanAntigravityUser = (raw: unknown) => textOf(raw)?.replace(/^<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>$/i, "$1").trim() || null;
 
 function antigravityWorkspace(uris: unknown, { exists }: FileScan): string {
@@ -81,50 +83,73 @@ function antigravityWorkspace(uris: unknown, { exists }: FileScan): string {
   return homedir();
 }
 
-export async function antigravitySessions(options: FileScan): Promise<Found[]> {
-  const root = antigravityDir(), dbPath = join(root, "conversation_summaries.db");
-  if (!existsSync(dbPath)) return [];
-  const rows = withDb(dbPath, (db) => {
+function antigravitySummaries(dbPath: string) {
+  return withDb(dbPath, (db) => {
     if (!tableNames(db).has("conversation_summaries")) return [];
     const cols = columnNames(db, "conversation_summaries"), opt = (n: string) => (cols.has(n) ? n : "NULL");
     return db.prepare(`SELECT conversation_id AS id, ${opt("title")} AS title, ${opt("preview")} AS preview, ${opt("step_count")} AS steps,
       ${opt("last_modified_time")} AS updatedAt, ${opt("workspace_uris")} AS workspaces, ${opt("parent_conversation_id")} AS parentId, ${opt("nesting_depth")} AS depth
       FROM conversation_summaries`).all() as { id: string; title: string | null; preview: string | null; steps: number | null; updatedAt: unknown; workspaces: unknown; parentId: string | null; depth: number | null }[];
   });
-  const byPath = new Map<string, (typeof rows)[number]>();
-  for (const row of rows) {
-    if (!SAFE_ID.test(row.id)) continue;
-    if (options.ids && !options.ids.has(row.id)) continue;
-    if (row.parentId?.trim() || (row.depth ?? 0) > 0) { options.exclude(SUBAGENT); continue; }
-    if (row.steps !== null && row.steps <= 0) { options.exclude(EMPTY); continue; }
-    const logs = join(root, "brain", row.id, ".system_generated", "logs");
-    const path = [join(logs, "transcript_full.jsonl"), join(logs, "transcript.jsonl")].find((file) => existsSync(file));
-    if (!path) { options.exclude(EMPTY); continue; }
-    byPath.set(path, row);
+}
+
+export async function antigravitySessions(options: FileScan): Promise<Found[]> {
+  const roots = antigravityRoots();
+  const rows = roots.flatMap((root, index) => {
+    const dbPath = join(root, "conversation_summaries.db");
+    if (!existsSync(dbPath)) return [];
+    // An unreadable app database must not hide the CLI's chats.
+    try {
+      return antigravitySummaries(dbPath).map((row) => ({ ...row, root }));
+    } catch (error) {
+      if (index === 0) throw error;
+      return [];
+    }
+  });
+
+  // Prefer each summary's own transcripts, CLI first. A file can contain only system messages,
+  // so wait until after scanning to pick a copy and count each missing chat once.
+  const byPath = new Map<string, (typeof rows)[number]>(), pending = new Map<string, string>();
+  for (const own of [true, false]) for (const row of rows) {
+    if (typeof row.id !== "string" || !SAFE_ID.test(row.id) || (options.ids && !options.ids.has(row.id))) continue;
+    const subagent = row.parentId?.trim() || (row.depth ?? 0) > 0;
+    if (!pending.has(row.id)) pending.set(row.id, subagent ? SUBAGENT : EMPTY);
+    if (subagent || (row.steps !== null && row.steps <= 0)) continue;
+    for (const root of roots) {
+      if ((root === row.root) !== own) continue;
+      const logs = join(root, "brain", row.id, ".system_generated", "logs");
+      for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
+        const path = join(logs, name);
+        if (!byPath.has(path) && existsSync(path)) byPath.set(path, row);
+      }
+    }
   }
   const chats = await scanFiles([...byPath.keys()], options, async (path, info) => {
     const row = byPath.get(path)!;
     const lines = await headLines(path, 128 * 1024, info.size).catch(() => [] as Line[]);
     const firstLine = lines.find((line) => line.type === "USER_INPUT" && line.source !== "SYSTEM" && cleanAntigravityUser(line.content));
-    if (!firstLine) return EMPTY;
-    if (OWN_PROMPT.test(String(firstLine.content ?? ""))) return SCRIPT;
+    if (!firstLine) return null;
     return {
       id: row.id,
-      title: shorten(row.title?.trim() || row.preview?.trim() || cleanAntigravityUser(firstLine.content)!),
+      title: shorten(cleanAntigravityUser(firstLine.content)!),
       cwd: homedir(),
-      updatedAt: toMs(row.updatedAt) ?? info.mtimeMs,
+      updatedAt: info.mtimeMs,
       path,
+      ...(OWN_PROMPT.test(String(firstLine.content ?? "")) ? { skip: SCRIPT } : {}),
     };
   }, 4);
+  const found: Found[] = [];
   for (const chat of chats) {
-    const row = byPath.get(chat.path);
-    if (!row) continue;
-    if (row.title?.trim()) chat.title = shorten(row.title.trim());
-    const at = toMs(row.updatedAt);
-    if (at !== null) chat.updatedAt = at;
+    if (!pending.delete(chat.id)) continue;
+    if (chat.skip) { options.exclude(chat.skip); continue; }
+    const row = byPath.get(chat.path)!;
+    chat.title = shorten(row.title?.trim() || row.preview?.trim() || chat.title);
+    chat.updatedAt = toMs(row.updatedAt) ?? chat.updatedAt;
     chat.cwd = antigravityWorkspace(row.workspaces, options);
+    found.push(chat);
   }
-  return chats;
+  for (const reason of pending.values()) options.exclude(reason);
+  return found;
 }
 
 async function antigravityTurns(path: string): Promise<Turn[]> {

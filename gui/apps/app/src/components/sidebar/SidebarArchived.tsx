@@ -9,8 +9,8 @@ import {
 } from "@/components/thread/ThreadUnarchiveButton";
 import { OverflowFade } from "@/components/ui/overflow-fade";
 import { useArchivedThreads } from "@/hooks/queries/thread-queries";
-import { getThreadRoutePath } from "@/lib/route-paths";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getThreadRoutePath } from "@cloudroom/client-core";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import { showSidebarArchivedAtom } from "./sidebarCollapsedAtoms";
 
 const DEFAULT_DIRECTOR_ICON_INK =

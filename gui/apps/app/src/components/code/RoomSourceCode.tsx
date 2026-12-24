@@ -4,9 +4,9 @@ import { File as PierreFile, type FileOptions } from "@pierre/diffs/react";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { usePierreLineSelectionActions } from "@/components/diff/line-selection";
 import { usePreferredTheme } from "@/hooks/useTheme";
-import { useResolvedCodeThemePair } from "@/lib/code-theme";
-import { usePierreStrictModeRecoveryOptions } from "@/lib/pierre-strict-mode-recovery";
-import { PierreWorkerPoolBoundary } from "@/lib/pierre-worker-pool-boundary";
+import { useResolvedCodeThemePair } from "@/lib/theme/code-theme";
+import { usePierreStrictModeRecoveryOptions } from "@/lib/diffs/worker-gate";
+import { PierreWorkerPoolBoundary } from "@/lib/diffs/worker-boundary";
 import { SourceLoadingSkeleton } from "./code-loading-skeletons";
 import {
   buildPierreInteractiveOptions,

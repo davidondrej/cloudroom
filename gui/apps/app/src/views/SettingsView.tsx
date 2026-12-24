@@ -8,7 +8,7 @@ import { NeverStopSettingsSection } from "@/components/settings/NeverStopSetting
 import { DefaultsSettingsSection } from "@/components/settings/DefaultsSettingsSection";
 import { MachineEnvironmentSettings } from "@/components/settings/MachineEnvironmentSettings";
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { useSlowRenderSpan } from "@/lib/perf";
 import {
   Link,
@@ -96,7 +96,11 @@ import {
 } from "@/components/settings/settings-sections";
 import { PluginsOverview } from "@/components/plugin/PluginsOverview";
 import { PluginDetailPaneView } from "@/views/ToolsView";
-import { SETTINGS_PLUGIN_ROUTE_PATH } from "@/lib/route-paths";
+import {
+  SETTINGS_PLUGIN_ROUTE_PATH,
+  SETTINGS_ROUTE_PATH,
+  getRootComposeRoutePath,
+} from "@cloudroom/client-core";
 import { PluginSettingsForm } from "@/components/plugin/PluginSettings";
 import { PluginSettingsSections } from "@/components/plugin/PluginSettingsSections";
 import { CloudStorageSettingsSection } from "@/components/settings/CloudStorageSettingsSection";
@@ -135,21 +139,16 @@ import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { WorktreeDiskUse } from "@/components/layout/LowDiskBanner";
 import { useWorkspaceOpenTargets } from "@/hooks/useWorkspaceOpenTargets";
 import { isDesktopBrowserAvailable } from "@/lib/room-desktop";
-import {
-  FAVICON_COLOR_VALUES,
-  getFaviconGlyphHref,
-} from "@/lib/favicon-color-preference";
+import { FAVICON_COLOR_VALUES, getFaviconGlyphHref } from "@/lib/theme/favicon";
 import {
   useOpenLinksInAppBrowserPreference,
   type OpenLinksInAppBrowser,
-} from "@/lib/in-app-browser-link-preference";
-import { useRewriteLocalhostLinksPreference } from "@/lib/localhost-link-rewrite-preference";
-import { useRichTextEditingPreference } from "@/lib/rich-text-editing-preference";
+  useRewriteLocalhostLinksPreference,
+} from "@/lib/links/link-target";
 import {
-  SETTINGS_ROUTE_PATH,
-  getRootComposeRoutePath,
-} from "@/lib/route-paths";
-import { useNavigateToThreadAfterCreatePreference } from "@/lib/root-compose-create-preference";
+  useRichTextEditingPreference,
+  useNavigateToThreadAfterCreatePreference,
+} from "@/lib/settings/preferences";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   resolvePreferredWorkspaceOpenTarget,
@@ -158,9 +157,9 @@ import {
   useWorkspaceOpenTargetPreference,
   type StoredWorkspaceOpenTargetPreference,
   type WorkspaceOpenTargetCapability,
-} from "@/lib/workspace-open-target-preference";
+} from "@/lib/links/open-in";
 import { getWorkspaceOpenTargetFallbackLabel } from "@/components/workspace-open-target/workspace-open-target-display";
-import type { LocalHostDaemonAccessState } from "@/lib/local-host-daemon-access";
+import type { LocalHostDaemonAccessState } from "@/lib/net/local-helper";
 
 interface ThemePreferenceOption {
   label: string;
@@ -1084,7 +1083,7 @@ export function PrivacySettingsSection({
             label="Share usage data and setup errors"
             description={
               telemetryAllowed
-                ? "Send usage counts, performance data, and error reports without your prompts or code. DeepAPI approval support and spending choices sync separately."
+                ? "Send usage counts, performance data, and error reports without your prompts or code. Also lets Cloudroom remind you of a thread you left waiting. DeepAPI approval support and spending choices sync separately."
                 : "An environment variable disables sharing on this server. No usage data or setup errors are sent."
             }
           >
@@ -1112,13 +1111,16 @@ export function PrivacySettingsSection({
                 and feature use.
                 Reports include your agent and public model, clicks on offers,
                 and short, letters-only settings searches that find no matches.
+                The iOS and Android apps also report one open a day, and with each
+                Cloud message whether your computer was on.
                 Custom model names are hidden.
               </p>
               <p>
                 <strong className="font-medium text-foreground">Diagnostics.</strong>{" "}
                 Reports include setup details, response times, UI freezes,
-                unexpected scroll jumps, memory and CPU use, and error and crash
-                logs with sensitive details removed.
+                unexpected scroll jumps, memory and CPU use, whether known
+                malware was found, and error and crash logs with sensitive
+                details removed.
                 When you sign in, Cloudroom links reports to your account.
               </p>
               <p>

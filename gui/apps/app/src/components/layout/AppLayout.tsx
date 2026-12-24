@@ -36,8 +36,8 @@ import { OptionalLazy } from "@/components/AppErrorBoundary";
 import { AppCommandShortcutHint } from "@/components/commands/AppCommandShortcutHint";
 import type { CommandPaletteInitialOpen } from "@/components/commands/CommandPalette";
 import { getActiveThreadPanelOpener } from "@/components/plugin/plugin-thread-panel-navigation";
-import { buildPluginPaletteActions } from "@/lib/command-palette/palette-plugin-actions";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { buildPluginPaletteActions } from "@/lib/shell/palette";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import {
   resolveAutomationBreadcrumbs,
   resolvePluginsWorkspaceHeaderMeta,
@@ -57,16 +57,16 @@ import {
   useThreadPendingInteractions,
 } from "@/hooks/queries/thread-queries";
 import { useRouteState } from "@/hooks/useRouteState";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { APP_OVERLAY_LAYER } from "@/components/ui/app-overlay-layers";
 import { ProjectActionsProvider } from "@/components/project/ProjectActionsProvider";
 import { ThreadActionsProvider } from "@/components/thread/ThreadActionsProvider";
-import { usePluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
+import { usePluginNavPanelChrome } from "@/lib/plugins/nav-panels";
 import {
   booleanLocalStorage,
   createLocalStorageSyncStorage,
-} from "@/lib/browser-storage";
+} from "@/lib/settings/storage";
 import {
   BROWSER_COLLAPSED_HEADER_RESERVE_CLASS,
   BROWSER_SIDEBAR_TRIGGER_INSET_CLASS,
@@ -91,11 +91,11 @@ import {
   getThreadRoutePath,
   PLUGIN_PANEL_ROUTE_PATH,
   SETTINGS_ROUTE_PATH,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
-import { IframeDragGuardOverlay } from "@/lib/iframe-drag-guard";
-import { dispatchBrowserViewBoundsSync } from "@/lib/browser-view-bounds-sync";
-import { useFaviconBadge } from "@/lib/favicon-color-preference";
+import { IframeDragGuardOverlay } from "@/lib/shell/dom";
+import { dispatchBrowserViewBoundsSync } from "@/lib/shell/desktop-browser";
+import { useFaviconBadge } from "@/lib/theme/favicon";
 import {
   countAttentionThreads,
   shouldShowFaviconAttentionDot,
@@ -118,16 +118,16 @@ import {
   shouldRestoreIOSViewportOnKeyboardDismissal,
   useMobileVisualViewportHeight,
 } from "./useMobileVisualViewportHeight";
-import { wsManager } from "@/lib/ws";
+import { wsManager } from "@/lib/net/socket";
 import { isPhoneRelay } from "@/cloud/cloud-mode";
 import { appToast } from "@/components/ui/app-toast";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import { countPanes } from "@/lib/split-layout";
+import { splitLayoutAtom } from "@/lib/split/state";
+import { countPanes } from "@/lib/split/layout";
 import { useAppSettingsRouteMemory } from "@/hooks/useAppSettingsRouteMemory";
 import {
   useSetRootComposeIntent,
   useSetRootComposeProjectId,
-} from "@/lib/root-compose-selection";
+} from "@/lib/composer/new-thread";
 import { BackToAppCommandHandler } from "./BackToAppCommandHandler";
 
 const SIDEBAR_WIDTH_KEY = "room.sidebar.width";

@@ -1,7 +1,7 @@
 import { Suspense, type ComponentType, type ReactNode } from "react";
 import { PluginReplacementSlot } from "@/components/plugin/PluginReplacementSlot";
-import { deprecatedOriginalAlias } from "@/lib/plugin-sdk-deprecated-aliases";
-import type { ResolvedReplacement } from "@/lib/plugin-slot-resolvers";
+import { deprecatedOriginalAlias } from "@/lib/plugins/old-names";
+import type { ResolvedReplacement } from "@/lib/plugins/resolvers";
 
 interface ReplacementRegistrationBase {
   generation: number;

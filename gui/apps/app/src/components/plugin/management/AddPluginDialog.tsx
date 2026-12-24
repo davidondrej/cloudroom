@@ -19,7 +19,7 @@ import {
   useCatalogInstallPlan,
   type PluginCatalogSearchEntry,
 } from "@/hooks/queries/plugin-catalog-queries";
-import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
+import { pluginAdminErrorMessage } from "@/lib/display/errors";
 import { pluginToast } from "../PluginNotificationDescription";
 import { pluginPrint, Print, PrintDialog, PrintField } from "../PluginPrint";
 import { cardArt } from "./PluginsFeatured";

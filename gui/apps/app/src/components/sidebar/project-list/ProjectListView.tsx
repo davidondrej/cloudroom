@@ -11,6 +11,7 @@ import {
   getCollapsedChildActivity,
   isSidebarProjectThread,
   type ThreadComparator,
+  getRootComposeRoutePath,
 } from "@cloudroom/client-core";
 import { useThreadTitleMentionResources } from "@/components/thread/ThreadTitleMentions";
 import { useReorderPinnedThread } from "@/hooks/mutations/thread-state-mutations";
@@ -24,9 +25,8 @@ import { reuseEqualObjects, useStableValue } from "@/hooks/useStableValue";
 import {
   useSetRootComposeIntent,
   useSetRootComposeProjectId,
-} from "@/lib/root-compose-selection";
-import { getRootComposeRoutePath } from "@/lib/route-paths";
-import { useUiPreferencesReady } from "@/lib/ui-preferences/UiPreferencesSync";
+} from "@/lib/composer/new-thread";
+import { useUiPreferencesReady } from "@/lib/settings/synced";
 import type { BuiltInSidebarSectionOptions } from "../BuiltInSidebarSection";
 import {
   PinnedThreadTree,

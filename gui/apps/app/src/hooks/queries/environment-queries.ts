@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import type { Environment } from "@cloudroom/domain";
 import type { WorkspacePathListResponse } from "@cloudroom/server-contract";
 import { useEnvironmentDetailRealtimeSubscription } from "@/hooks/useRealtimeSubscription";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { requireEnabledQueryArg, type QueryOptions } from "./query-helpers";
 import { environmentPathsQueryKey, environmentQueryKey } from "./query-keys";
 import { TYPEAHEAD_QUERY_POLICY } from "./query-policies";

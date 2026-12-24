@@ -2,7 +2,7 @@ import { DSH, MODEL_LEVELS, type ProviderInfo } from "@cloudroom/domain";
 import type { SystemExecutionOptionsResponse } from "@cloudroom/server-contract";
 import { cloudHarness, cloudHarnessName, cloudroomConnectionQuery, coreHarnessId } from "@/hooks/queries/cloudroom-queries";
 import { antigravityCloudModels } from "@/lib/antigravity-cloud";
-import { appQueryClient } from "@/lib/app-query-client";
+import { appQueryClient } from "@/lib/net/app-query";
 import { CLAUDE_CODE_ACTIVE_CATALOG_DATA } from "../../../../plugins/provider-claude-code/src/model-catalog-data";
 import { cloudApi, cloudModelOptions, visibleCloudModels, type CloudModel } from "./cloud-api";
 

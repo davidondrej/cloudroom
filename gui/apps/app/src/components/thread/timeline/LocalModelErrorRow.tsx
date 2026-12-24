@@ -4,7 +4,7 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import type { ThreadTimelineViewRow } from "@cloudroom/thread-view";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { failedStart } from "./CloudLoginRow";
 import { FallbackAgentActions, useFallbackSwitch } from "./ErrorRecoveryRow";
 import { LogoIcon } from "./PlanLimitRow";

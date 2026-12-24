@@ -2,7 +2,7 @@ import { assertNever } from "@cloudroom/core-ui";
 import type { WorkspaceStatus } from "@cloudroom/domain";
 import type { WorkspaceResolutionFailure } from "@cloudroom/host-daemon-contract";
 import { RoomHttpError } from "@cloudroom/sdk/browser";
-import { describeLifecycleError } from "@/lib/lifecycle-errors";
+import { describeLifecycleError } from "@/lib/display/errors";
 
 export interface ThreadGitStatusDisplay {
   label:

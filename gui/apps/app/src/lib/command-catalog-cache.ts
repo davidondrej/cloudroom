@@ -2,7 +2,7 @@ import {
   commandListResponseSchema,
   type CommandListResponse,
 } from "@cloudroom/server-contract";
-import { createLastKnownCache } from "@/lib/last-known-cache";
+import { createLastKnownCache } from "@/lib/settings/caches";
 
 // The last slash-command list per project and provider. Threads in other
 // environments preview it while their own list loads, so `/` feels instant.

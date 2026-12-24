@@ -729,6 +729,8 @@ pub struct Manager {
     codex_login: Mutex<Option<String>>,
     /// When plan reports may be sent again after an outage, and the last wait (ms).
     report_retry: Mutex<(u64, u64)>,
+    /// When this Core started: a wake or restart starts a fresh one, so a drain reads how long it has been awake.
+    started: Instant,
 }
 
 /// Fails the queued messages from other threads that waited over `max` ms (`prompt::stale_tell`), which a restart
@@ -1053,6 +1055,7 @@ impl Manager {
             plan: Mutex::new(plan),
             codex_login: Mutex::new(None),
             report_retry: Mutex::new((0, 0)),
+            started: Instant::now(),
             // Bound cold-start CPU contention, not the number of running sessions.
             startups: Semaphore::new(
                 std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1)),
@@ -1480,7 +1483,7 @@ impl Manager {
                 }
                 "missing" => {
                     return Err(Error::Conflict(
-                        "connect Codex before starting cloud work: this sandbox has no Codex login. Sign in to Codex in Cloudroom's Agents settings, then retry",
+                        "connect Codex before starting cloud work: this sandbox has no Codex login. Signed in can mean your computer only. Use Connect in Harness settings, then retry",
                     ));
                 }
                 "waiting" => {

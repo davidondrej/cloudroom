@@ -1,6 +1,6 @@
 import { getDefaultStore, useAtom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
-import { createLocalStorageEnumStorage } from "@/lib/browser-storage";
+import { createLocalStorageEnumStorage } from "@/lib/settings/storage";
 
 export type Corners = "sharp" | "rounded";
 

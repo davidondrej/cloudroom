@@ -50,7 +50,7 @@ import {
   type PluginComposerHost,
 } from "@/components/plugin/plugin-composer-host";
 import { ThreadPendingInteractionBanner } from "@/components/thread/pending-interactions/ThreadPendingInteractionBanner";
-import { isChatCardPluginInteraction } from "@/lib/plugin-slot-resolvers";
+import { isChatCardPluginInteraction } from "@/lib/plugins/resolvers";
 import {
   QueuedMessagesList,
   type QueuedMessageInlineEditor,
@@ -108,8 +108,11 @@ import {
 import { resolveModelReasoningLevel } from "@/hooks/thread-creation-options/model-catalog-selection";
 import { plainError } from "@/lib/fix-prompts";
 import { useThreadReadTracking } from "@/hooks/useThreadReadTracking";
-import { useComposerTextEffects } from "@/lib/composer-text-effects";
-import { isDefiniteRejection, showMutationErrorToast } from "@/lib/mutation-errors";
+import { useComposerTextEffects } from "@/lib/composer/registry";
+import {
+  isDefiniteRejection,
+  showMutationErrorToast,
+} from "@/lib/display/errors";
 import { FailedMessageNotice } from "@/components/promptbox/banner/FailedMessageNotice";
 import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
 import { appToast } from "@/components/ui/app-toast";
@@ -302,7 +305,7 @@ function EmbeddedThreadChatWithComposer({
   const activePendingInteraction = getLatestPendingInteraction(
     pendingInteractionsQuery.data,
   );
-  // Like the main thread: a plugin request (the Secrets form) replaces the composer; chat cards (GPU, browser setup) keep it.
+  // Like the main thread: a plugin request replaces the composer; chat cards (the Secrets form, GPU) sit at the end of the chat.
   const hasComposerBlockingPendingInteraction =
     activePendingInteraction !== null &&
     !(
@@ -1124,6 +1127,7 @@ function EmbeddedThreadChatWithComposer({
           isCurrentQueuedEdit(current) ? { ...current, draft } : current,
         );
       },
+      isOpen: () => activeQueuedComposerIdentityRef.current === identity,
       focus: () => {
         if (activeQueuedComposerIdentityRef.current === identity) {
           setInlineComposerFocusNonce((nonce) => nonce + 1);
@@ -1651,6 +1655,16 @@ function EmbeddedThreadChatWithComposer({
       projectId={projectId}
       resolveMentionLink={resolveMentionLink}
       threadId={threadId}
+      trailingContent={
+        activePendingInteraction && !hasComposerBlockingPendingInteraction ? (
+          <div className="pt-2">
+            <ThreadPendingInteractionBanner
+              interaction={activePendingInteraction}
+              threadId={threadId}
+            />
+          </div>
+        ) : null
+      }
       workspaceRootPath={workspaceRootPath}
     />
   );
@@ -1661,7 +1675,7 @@ function EmbeddedThreadChatWithComposer({
         key={surfaceKey}
         data-thread-window=""
         data-surface-tone={surfaceTone}
-        className={cn("flex min-w-0 flex-col", surfaceClassName)}
+        className={cn("flex min-w-0 flex-col overflow-x-clip", surfaceClassName)}
       >
         <div
           className={cn(

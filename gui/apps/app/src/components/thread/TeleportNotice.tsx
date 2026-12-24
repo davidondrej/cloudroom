@@ -18,9 +18,9 @@ import { useThisComputer } from "@/hooks/useHostDaemon";
 import { RouteAnchor } from "@/components/ui/app-route-anchor";
 import { FixPrompt } from "@/components/ui/fix-prompt";
 import { plainError, projectFilesFixPrompt } from "@/lib/fix-prompts";
-import { withLocalStorage } from "@/lib/browser-storage";
+import { withLocalStorage } from "@/lib/settings/storage";
 import { timeLeft } from "./ProjectCopyNotice";
-import { getThreadRoutePath } from "@/lib/route-paths";
+import { getThreadRoutePath } from "@cloudroom/client-core";
 
 export const teleportLocalSteps = (here: string): [TeleportLocalStep, string][] => [
   ["stopping", "Stop cloud agent"],

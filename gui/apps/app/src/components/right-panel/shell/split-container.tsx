@@ -39,10 +39,10 @@ import {
   type SidebarTabPlacement,
 } from "@/components/right-panel/store/split-state";
 import type { SecondaryPanelTabReorderRequest } from "@/components/right-panel/store/tab-ops";
-import { withLocalStorage } from "@/lib/browser-storage";
-import { IframeDragGuardOverlay } from "@/lib/iframe-drag-guard";
+import { withLocalStorage } from "@/lib/settings/storage";
+import { IframeDragGuardOverlay } from "@/lib/shell/dom";
 import { MACOS_APP_REGION_NO_DRAG_CLASS } from "@/lib/room-desktop";
-import { beginSplitDrag, type SplitDropTarget } from "@/lib/split-drag";
+import { beginSplitDrag, type SplitDropTarget } from "@/lib/split/drag";
 import {
   computePaneRects,
   countPanes,
@@ -52,12 +52,12 @@ import {
   type SplitLayout,
   type SplitPath,
   type SplitSide,
-} from "@/lib/split-layout";
-import { dimInactiveSplitsAtom } from "@/lib/split-layout/atoms";
+} from "@/lib/split/layout";
+import { dimInactiveSplitsAtom } from "@/lib/split/state";
 import {
   createSplitResizeFlexPair,
   createSplitResizeSnapSession,
-} from "@/lib/split-resize-snap";
+} from "@/lib/split/resize";
 import {
   PaneContext,
   useOptionalPaneContext,

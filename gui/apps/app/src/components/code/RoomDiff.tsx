@@ -12,10 +12,12 @@ import {
   type ParsedGitDiffFile,
 } from "@/components/diff/patch-utils";
 import { usePreferredTheme } from "@/hooks/useTheme";
-import { useResolvedCodeThemePair } from "@/lib/code-theme";
-import { usePierreStrictModeRecoveryOptions } from "@/lib/pierre-strict-mode-recovery";
-import { PierreWorkerPoolBoundary } from "@/lib/pierre-worker-pool-boundary";
-import { useRequirePierreWorkerPool } from "@/lib/pierre-worker-pool-gate";
+import { useResolvedCodeThemePair } from "@/lib/theme/code-theme";
+import {
+  usePierreStrictModeRecoveryOptions,
+  useRequirePierreWorkerPool,
+} from "@/lib/diffs/worker-gate";
+import { PierreWorkerPoolBoundary } from "@/lib/diffs/worker-boundary";
 import { DiffLoadingSkeleton } from "./code-loading-skeletons";
 import {
   buildPierreInteractiveOptions,

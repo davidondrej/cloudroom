@@ -1082,6 +1082,7 @@ parentPort.once("message", async ({ inputBytes }) => {
             : "module.exports = {};\n",
         );
       }
+      await writeFile(resolve(piRoot, "node_modules", "quickjs-wasi", "quickjs.wasm"), "");
 
       const pass = await runPiSmoke(resources);
       const parsed = JSON.parse(pass.stdout.trim().split("\n").at(-1) ?? "{}");

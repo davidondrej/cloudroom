@@ -18,7 +18,7 @@ import {
   SETTINGS_PROJECT_ROUTE_PATH,
   SETTINGS_ROUTE_PATH,
   getSettingsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 
 export type SettingsStoryRoute =
   | { kind: "machine"; id: string }

@@ -33,8 +33,8 @@ import {
 } from "@/components/plugin/plugin-composer-host";
 import { recordFeatureUse } from "@/lib/feature-usage";
 import { flushPromptDraftNotifies } from "@/hooks/usePromptDraftStorage";
-import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
-import { useComposerInputLock } from "@/lib/plugin-sdk-hooks";
+import type { ComposerTextEffectSource } from "@/lib/composer/registry";
+import { useComposerInputLock } from "@/lib/plugins/composer";
 import { nativeHaptic } from "@/lib/native-app";
 import { AttachmentPreview, useUploadingImageCount } from "./AttachmentPreview";
 import { blurPromptEditor, ComposerEditorSlot } from "./ComposerEditorSlot";

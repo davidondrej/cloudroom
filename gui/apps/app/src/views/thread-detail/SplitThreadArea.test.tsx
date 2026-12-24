@@ -24,16 +24,16 @@ import {
   maximizedPaneIdAtom,
   splitLayoutAtom,
   warmDirectorThreadAtom,
-} from "@/lib/split-layout/atoms";
-import { wsManager } from "@/lib/ws";
+} from "@/lib/split/state";
+import { wsManager } from "@/lib/net/socket";
 import {
   listPanes,
   movePane,
   serializeSplitLayout,
   SPLIT_LAYOUT_STORAGE_KEY,
   splitPane,
-} from "@/lib/split-layout";
-import type { PaneContent, SplitLayout } from "@/lib/split-layout";
+} from "@/lib/split/layout";
+import type { PaneContent, SplitLayout } from "@/lib/split/layout";
 import { usePromptDraftStorage } from "@/hooks/usePromptDraftStorage";
 import { createRoomDesktopApi } from "@/test/room-desktop-test-utils";
 import { MACOS_COLLAPSED_TOP_LEFT_RESERVE_CLASS } from "@/lib/room-desktop";
@@ -41,7 +41,7 @@ import { resourceRouteLabelAtom } from "@/components/layout/resourceRouteLabelAt
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   usePluginComposerHost,
   type PluginComposerHost,

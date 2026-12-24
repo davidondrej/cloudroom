@@ -21,7 +21,7 @@ import type {
 } from "@cloudroom/host-daemon-contract";
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
 import { resetProviderCliInstallStoreForTests } from "@/components/provider-cli/provider-cli-install-store";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { ProvidersSettingsSection } from "./ProvidersSettingsSection";
 
 const mocks = vi.hoisted(() => ({

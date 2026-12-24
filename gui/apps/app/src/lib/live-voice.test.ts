@@ -4,7 +4,7 @@ import { startLiveVoice } from "./live-voice";
 
 const website = vi.hoisted(() => ({ token: "token" as string | null }));
 vi.mock("@/cloud/phone-relay", () => ({ isPhoneRelay: () => true }));
-vi.mock("./app-surface", () => ({
+vi.mock("@/lib/shell/surface", () => ({
   fetchWithAppSurface: async () => Response.json({ token: website.token }),
 }));
 

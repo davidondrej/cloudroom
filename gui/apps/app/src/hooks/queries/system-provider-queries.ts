@@ -38,15 +38,13 @@ import {
   noteModelNames,
   readCachedModelCatalog,
   writeCachedModelCatalog,
-} from "@/lib/model-catalog-cache";
-import { isAbortLikeError } from "@/lib/mutation-errors";
-import { notOffered } from "@/lib/native-app";
-import {
   providerListCacheKey,
   readCachedProviderList,
   writeCachedProviderList,
-} from "@/lib/provider-list-cache";
-import { RoomHttpError, sdk } from "@/lib/sdk";
+} from "@/lib/settings/caches";
+import { isAbortLikeError } from "@/lib/display/errors";
+import { notOffered } from "@/lib/native-app";
+import { RoomHttpError, sdk } from "@/lib/net/sdk";
 import { requireEnabledQueryArg, type QueryOptions } from "./query-helpers";
 import {
   SYSTEM_EXECUTION_OPTIONS_QUERY_KEY,

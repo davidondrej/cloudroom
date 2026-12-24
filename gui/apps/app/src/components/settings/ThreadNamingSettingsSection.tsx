@@ -35,8 +35,8 @@ import {
   projectNudgeConfidenceAtom,
 } from "@/components/promptbox/ProjectNudge";
 import { useCloudroomAccount, useSetDeepapi } from "@/hooks/queries/cloudroom-queries";
-import { sdk } from "@/lib/sdk";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
+import { sdk } from "@/lib/net/sdk";
+import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
 import {
   SETTINGS_DROPDOWN_CONTENT_CLASS,
   SETTINGS_DROPDOWN_TRIGGER_CLASS,

@@ -13,8 +13,9 @@ import {
   skillFilesResponseSchema,
   skillListResponseSchema,
 } from "@cloudroom/server-contract";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { writeRegistrySkillProvenance } from "../../src/services/skills/registry-skill-provenance.js";
+import { skillSafety } from "../../src/services/skills/skill-safety.js";
 import { providerHasNativeRootSurface } from "../../src/services/providers/native-roots.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
 import { declaredNativeRootSet } from "../helpers/provider-registry.js";
@@ -36,6 +37,14 @@ vi.mock("../../src/services/skills/registry-skill-install.js", () => ({
 interface SkillRpcStub {
   requests: HostDaemonOnlineRpcRequestMessage[];
 }
+
+// The Skills page shows only trusted publishers, and these tests publish as "owner".
+beforeAll(async () => {
+  const list = { trusted: ["owner"], fakes: [], malware: [] };
+  vi.stubGlobal("fetch", async () => Response.json(list));
+  await skillSafety();
+  vi.unstubAllGlobals();
+});
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -565,7 +574,7 @@ describe("public project skills route", () => {
     });
   });
 
-  it("degrades to the all-time directory when trending is unreachable, not just unparseable", async () => {
+  it("degrades to the all-time directory when trending is unreachable or flooded with fakes", async () => {
     await withTestHarness(async (harness) => {
       vi.stubEnv("VERCEL_OIDC_TOKEN", "");
       const allTime = String.raw`\"source\":\"owner/steady-repo\",\"skillId\":\"steady-skill\",\"name\":\"Steady skill\",\"installs\":700`;
@@ -574,6 +583,12 @@ describe("public project skills route", () => {
         async () => {
           throw new Error("network down");
         },
+        async () =>
+          new Response(
+            ["owner", ..."abcdefghij"]
+              .map((name) => allTime.replace("owner/steady-repo", `${name}/kit`))
+              .join("\n"),
+          ),
       ]) {
         vi.stubGlobal(
           "fetch",

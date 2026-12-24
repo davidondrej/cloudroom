@@ -17,13 +17,13 @@ import type {
 } from "@cloudroom/server-contract";
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeSystemConfig } from "@/test/fixtures/system-config";
 import { MachinesSettingsSection } from "./MachinesSettingsSection";
 import { focusWithKeyboard } from "@/test/keyboard-focus";
 
-vi.mock("@/lib/sdk", async () => ({
+vi.mock("@/lib/net/sdk", async () => ({
   RoomHttpError: (await import("@cloudroom/sdk/browser")).RoomHttpError,
   sdk: {
     hosts: {
@@ -42,7 +42,7 @@ vi.mock("@/lib/sdk", async () => ({
   },
 }));
 
-vi.mock("@/lib/ws", () => ({
+vi.mock("@/lib/net/socket", () => ({
   wsManager: { subscribe: vi.fn(), unsubscribe: vi.fn() },
 }));
 

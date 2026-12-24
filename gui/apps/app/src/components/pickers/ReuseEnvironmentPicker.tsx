@@ -20,7 +20,7 @@ import {
   getEnvironmentLabelIconName,
   REUSE_ENVIRONMENT_ICON_NAME,
   UNNAMED_ENVIRONMENT_LABEL,
-} from "@/lib/environment-workspace-display";
+} from "@/lib/display/workspaces";
 import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provider-queries";
 import { resolveEnvironmentDisplayName } from "@cloudroom/core-ui";
 import type { SystemEnvironmentProvider } from "@cloudroom/server-contract";

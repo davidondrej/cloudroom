@@ -10,7 +10,7 @@ import { FixPrompt } from "@/components/ui/fix-prompt";
 import { useRetryProjectCopy } from "@/hooks/queries/cloudroom-queries";
 import { useThisComputer } from "@/hooks/useHostDaemon";
 import { projectFilesFixPrompt } from "@/lib/fix-prompts";
-import { withLocalStorage } from "@/lib/browser-storage";
+import { withLocalStorage } from "@/lib/settings/storage";
 
 const megabytes = (bytes: number) => Math.max(1, Math.round(bytes / 1e6));
 export const timeLeft = (seconds: number) => seconds < 60 ? "under a minute left" : `about ${Math.round(seconds / 60)} min left`;

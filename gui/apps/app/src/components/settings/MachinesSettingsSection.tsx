@@ -39,7 +39,7 @@ import { OsTile, PlaceChip, osFromPlatform, type OsKind } from "@/components/mac
 import { getSettingsSectionRoutePath } from "@/components/settings/settings-sections";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { DESKTOP_DOWNLOAD_URL } from "@/hooks/useDesktopUpdateInfo";
-import { useClipboardCopy } from "@/lib/clipboard";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
 import { appToast } from "@/components/ui/app-toast";
 import { MachineLifecycleActions } from "@/components/machines/MachineLifecycleActions";
 import {
@@ -80,11 +80,11 @@ import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-quer
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
-import { getSettingsMachineRoutePath } from "@/lib/route-paths";
+import { getSettingsMachineRoutePath } from "@cloudroom/client-core";
 import {
   formatHostUpdateStatus,
   hostCanRetryUpdate,
-} from "@/lib/host-update-status";
+} from "@/lib/display/machines";
 
 const MACHINE_MENU_ITEM_CLASS = "min-h-9 px-2.5 py-2";
 

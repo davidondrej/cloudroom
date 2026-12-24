@@ -12,11 +12,11 @@ import type { SystemExecutionOptionsResponse } from "@cloudroom/server-contract"
 import { appToast } from "@/components/ui/app-toast";
 import { cloudCanRunHarness } from "@/hooks/queries/cloudroom-queries";
 import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
-import { appQueryClient } from "@/lib/app-query-client";
-import { getAppSurface } from "@/lib/app-surface";
+import { appQueryClient } from "@/lib/net/app-query";
+import { getAppSurface } from "@/lib/shell/surface";
 import { isVoiceInputBusy } from "@/lib/voice-recording-backup";
-import { formatRelativeTime } from "@/lib/relative-time";
-import { wsManager } from "@/lib/ws";
+import { formatRelativeTime } from "@/lib/threads/time";
+import { wsManager } from "@/lib/net/socket";
 import {
   cloudApi,
   type CloudUncensoredCatalog,

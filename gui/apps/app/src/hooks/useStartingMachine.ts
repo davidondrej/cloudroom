@@ -1,7 +1,7 @@
 import { getDefaultStore, useAtom } from "jotai";
 import { cloudCanRunHarness } from "@/hooks/queries/cloudroom-queries";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
-import { withLocalStorage } from "@/lib/browser-storage";
+import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
+import { withLocalStorage } from "@/lib/settings/storage";
 
 export type StartingMachine = "cloud" | "local" | "last";
 

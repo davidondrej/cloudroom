@@ -4,8 +4,8 @@ import { atom, useAtom } from "jotai";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import { sendCorner } from "@/lib/popups";
 import { inNativeApp } from "@/lib/upgrade-prompt";
 

@@ -2,8 +2,8 @@ import { useNavigate } from "react-router";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { useCloudroomAccount, useCloudroomSignIn } from "@/hooks/queries/cloudroom-queries";
-import { getProjectComposeRoutePath } from "@/lib/route-paths";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { getProjectComposeRoutePath } from "@cloudroom/client-core";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 /** Replaces a Cloud thread's chat while this computer is signed out (docs/scopes/sandboxes.md). Signing in brings the chat back. */
 export default function SignedOutThread({ endedBy, projectId }: { endedBy: "website" | "user"; projectId: string }) {

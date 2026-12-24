@@ -27,7 +27,7 @@ import {
   useSystemConfig,
   useSystemExecutionOptions,
 } from "@/hooks/queries/system-queries";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 function formatReturnClock(atMs: number | null): string | null {
   if (atMs === null || !Number.isFinite(atMs)) return null;

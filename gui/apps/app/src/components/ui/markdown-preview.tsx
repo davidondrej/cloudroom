@@ -73,13 +73,11 @@ import type { TimelineTitleLinkResolver } from "@/components/thread/timeline/Tim
 import { useThreadFileExists } from "@/hooks/queries/host-path-queries";
 import { useBrowserDimmingOverlay } from "@/hooks/useBrowserDimmingModal";
 import { usePreferredTheme, type Theme } from "@/hooks/useTheme";
-import { useClipboardCopy } from "@/lib/clipboard";
-import {
-  rewriteLocalhostLinkHref,
-  useRewriteLocalhostLinksPreference,
-} from "@/lib/localhost-link-rewrite-preference";
-import { localPages } from "@/lib/loopback-hostname";
-import { resolveRouteHref } from "@/lib/route-paths";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
+import { rewriteLocalhostLinkHref } from "@cloudroom/client-core";
+import { useRewriteLocalhostLinksPreference } from "@/lib/links/link-target";
+import { localPages } from "@/lib/links/addresses";
+import { resolveRouteHref } from "@/lib/links/routes";
 import { RouteAnchor } from "./app-route-anchor.js";
 import { CopyButton } from "./copy-button.js";
 import { ImageLightbox, getWrappedImageIndex } from "./image-lightbox.js";
@@ -147,7 +145,7 @@ import { normalizePromptBlockquoteBoundaries } from "./markdown-prompt-blockquot
 import {
   getImageDimensions,
   rememberImageDimensions,
-} from "@/lib/attachment-local-previews";
+} from "@/lib/composer/image-previews";
 import {
   PromptMentionView,
   remarkPromptMentions,

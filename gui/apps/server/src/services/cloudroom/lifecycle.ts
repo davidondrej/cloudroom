@@ -578,9 +578,11 @@ export class CloudLifecycle {
     if (workspace.workspace === ROOT_WORKSPACE) return previousPath;
     const moved = binding(this.rt.host.db, thread.id)!;
     const sandbox = sandboxThread(moved.coreUrl);
+    // Only a clone or full upload, or a checkout there before the copy, gets the branch: a later one is the agent's (#1370).
+    const checkout = sandbox === thread.id && moved.sessionId ? await client.sessionWorkspace(moved.sessionId).then(({ head }) => head, () => null) : null;
     const job = await planProjectCopy(this.rt.host.deps, client, thread.id, workspace.workspace, { key: copyKey(sandbox, workspace.workspace) });
-    if (job) this.transfers.copyInto(client, job, () => void this.transfers.ensureBranch(thread.id, true));
-    else void this.transfers.ensureBranch(thread.id, true);
+    if (job && (job.clone || job.copyAll)) this.transfers.copyInto(client, job, () => void this.transfers.ensureBranch(thread.id, true));
+    else { if (job) this.transfers.copyInto(client, job); if (checkout) void this.transfers.ensureBranch(thread.id, true); }
     return previousPath;
   }
 

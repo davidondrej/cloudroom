@@ -12,7 +12,7 @@ import {
   allSystemProviderStatesQueryKeyPrefix,
   hostProviderCliStatusQueryKey,
 } from "@/hooks/queries/query-keys";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 type ProviderCliInstallCompletedEvent = Extract<
   ProviderCliInstallEvent,

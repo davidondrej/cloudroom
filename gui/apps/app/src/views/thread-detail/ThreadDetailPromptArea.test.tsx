@@ -38,15 +38,15 @@ import type {
   PromptDraftAttachment,
   PromptDraftContext,
 } from "@cloudroom/client-core";
-import { RoomHttpError, sdk } from "@/lib/sdk";
+import { RoomHttpError, sdk } from "@/lib/net/sdk";
 import { CURSOR_ONE_WAY, teleportLocalLabel } from "@/components/thread/ThreadActionsMenu";
 import type { TypeaheadConfig } from "@/components/promptbox/PromptBoxInternal";
 import type { PluginComposerHost } from "@/components/plugin/plugin-composer-host";
-import { setComposerTextEffect } from "@/lib/composer-text-effects";
+import { setComposerTextEffect } from "@/lib/composer/registry";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import type { ChildThreadPendingAttention } from "@/hooks/queries/child-thread-pending-interactions";
 import {
   ThreadDetailPromptArea,
@@ -1823,10 +1823,12 @@ describe("ThreadDetailPromptArea", () => {
       kind: "queued-message",
       queuedMessageId: "qmsg_1",
     });
+    expect(staleHost?.isOpen?.()).toBe(true);
 
     fireEvent.click(
       screen.getByRole("button", { name: "Edit queued message 2" }),
     );
+    expect(staleHost?.isOpen?.()).toBe(false);
     inlineEditor = within(screen.getByTestId("inline-queued-message-editor"));
     expect(inlineEditor.getByTestId("plugin-composer-scope").textContent).toBe(
       "queued-message:qmsg_2",

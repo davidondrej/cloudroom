@@ -22,8 +22,8 @@ import type { SkillSummary } from "@cloudroom/server-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
-import { sdk } from "@/lib/sdk";
-import { type RegistrySkill } from "@/lib/skills-registry";
+import { sdk } from "@/lib/net/sdk";
+import { type RegistrySkill } from "@cloudroom/server-contract";
 import { SkillDetailView } from "../components/tools/SkillDetailView";
 import {
   RegistrySkillDetailView,

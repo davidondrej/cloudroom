@@ -12,7 +12,7 @@ import {
   type PluginCatalogSearchEntry,
 } from "@/hooks/queries/plugin-catalog-queries";
 import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
-import { getPluginsRoutePath } from "@/lib/route-paths";
+import { getPluginsRoutePath } from "@cloudroom/client-core";
 import type { AddPluginInitial } from "./AddPluginDialog";
 import {
   PLUGINS_LIST_BAND_CLASSES,

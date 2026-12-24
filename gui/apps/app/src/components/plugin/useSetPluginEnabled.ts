@@ -6,18 +6,16 @@ import { QueryClientContext } from "@tanstack/react-query";
 import { useStore } from "jotai";
 import { setPluginEnabled } from "@/hooks/queries/plugin-settings-queries";
 import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
-import {
-  getPluginPanelRoutePluginId,
-  getRootComposeRoutePath,
-} from "@/lib/route-paths";
+import { getPluginPanelRoutePluginId } from "@/lib/links/routes";
+import { getRootComposeRoutePath } from "@cloudroom/client-core";
 import {
   findPane,
   listPanes,
   removePane,
   replacePaneContent,
   type SplitLayout,
-} from "@/lib/split-layout";
-import { maximizedPaneIdAtom, splitLayoutAtom } from "@/lib/split-layout/atoms";
+} from "@/lib/split/layout";
+import { maximizedPaneIdAtom, splitLayoutAtom } from "@/lib/split/state";
 import { focusedPaneRoute } from "@/views/thread-detail/splitThreadNavigation";
 
 function stripPluginPanesFromLayout(

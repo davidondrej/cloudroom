@@ -1,6 +1,6 @@
 import type { PendingInteraction } from "@cloudroom/domain";
 import type { ResolvePendingInteractionRequest } from "@cloudroom/server-contract";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { invalidateThreadPendingInteractionResolutionQueries } from "../cache-owners/mutation-cache-effects";
 import { useScopedMutation } from "./mutation-helpers";
 

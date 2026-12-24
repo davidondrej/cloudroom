@@ -19,8 +19,8 @@ import {
   type ThreadTitleMentionResources,
 } from "@/components/thread/ThreadTitleMentions";
 import type { ConnectionAwareQueryStatus } from "@/hooks/queries/connection-aware-query-state";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getMutationErrorMessage } from "@/lib/display/errors";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import type { ProjectThreadListState } from "../ProjectRow";
 import type {
   CollapsibleSidebarSectionId,

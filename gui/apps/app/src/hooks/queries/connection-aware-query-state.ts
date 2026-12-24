@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { WebSocketConnectionState } from "@/lib/ws";
+import type { WebSocketConnectionState } from "@/lib/net/socket";
 import { useServerConnectionState } from "../useServerConnectionState";
 
 const DISCONNECT_GRACE_MS = 10_000;

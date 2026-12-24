@@ -9,7 +9,10 @@ import { importProgressAtom, useImportConductorExport, useImportSessions, useNat
 import { useSystemProviders } from "@/hooks/queries/system-queries";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
-import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
+import {
+  getProviderIconInfo,
+  getProviderIconTintStyle,
+} from "@/lib/display/provider-icons";
 
 export const DAY_MS = 86_400_000;
 const APPS = [

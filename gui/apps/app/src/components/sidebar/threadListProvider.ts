@@ -1,8 +1,8 @@
 import { useAtomValue } from "jotai";
-import { resolvePreferredReplacement } from "@/lib/plugin-replacement-preference";
-import type { ResolvedReplacement } from "@/lib/plugin-slot-resolvers";
-import { usePluginSlots, type PluginThreadListSlot } from "@/lib/plugin-slots";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
+import { resolvePreferredReplacement } from "@/lib/plugins/resolvers";
+import type { ResolvedReplacement } from "@/lib/plugins/resolvers";
+import { usePluginSlots, type PluginThreadListSlot } from "@/lib/plugins/slots";
+import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
 
 export const threadListProviderAtom = createSyncedPreferenceAtom(
   "sidebar.threadListProvider",

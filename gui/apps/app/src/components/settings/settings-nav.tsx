@@ -2,14 +2,14 @@ import { useMemo } from "react";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { matchPath, useLocation } from "react-router";
 import { useHostDaemon, useLocalHostDaemonAccess } from "@/hooks/useHostDaemon";
-import { usePluginSlots, type PluginFileOpenerSlot } from "@/lib/plugin-slots";
+import { usePluginSlots, type PluginFileOpenerSlot } from "@/lib/plugins/slots";
 import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
 import {
   SETTINGS_MACHINE_ROUTE_PATH,
   SETTINGS_PLUGIN_ROUTE_PATH,
   SETTINGS_PROJECT_ROUTE_PATH,
   SETTINGS_SECTION_ROUTE_PATH,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import {
   isSettingsSectionId,
   pluginHasSettingsTab,

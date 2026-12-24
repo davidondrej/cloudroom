@@ -64,7 +64,7 @@ const remoteStateSchema = z.object({
   spawnRole: z.string().nullable().optional(),
   seen: z.record(z.string(), z.number()).optional(),
   last: z.object({ at: z.number(), text: z.string() }).nullable().optional(),
-  subject: z.object({ threadId: z.string(), title: z.string(), project: z.string(), at: z.number(), open: z.boolean() }).nullable().optional(),
+  subject: z.object({ threadId: z.string(), title: z.string(), project: z.string(), at: z.number(), open: z.boolean(), listed: z.record(z.string(), z.number()).optional() }).nullable().optional(),
   spentTurn: z.union([z.string(), z.number()]).nullable().optional(),
   scanPending: z.object({ scannedThreads: z.number(), at: z.number(), projects: z.array(z.string()).optional() }).nullable().optional(),
   scans: scansMapSchema.optional(),

@@ -1,6 +1,6 @@
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { useClipboardCopy } from "@/lib/clipboard";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
 
 /** A quiet button that copies a prompt for the user's own AI agent (ADR 0131). The prompt stays out of sight;
  *  `iconOnly` fits it into a one-line banner. */

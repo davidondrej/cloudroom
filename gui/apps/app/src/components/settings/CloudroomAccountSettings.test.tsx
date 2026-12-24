@@ -3,14 +3,14 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { CloudroomAccountSettings } from "./CloudroomAccountSettings";
 import { SettingsAccountMenu } from "./SettingsAccountMenu";
 
-vi.mock("@/lib/sdk", () => ({ sdk: { cloudroom: { status: vi.fn(), signIn: vi.fn(), cancel: vi.fn(), logout: vi.fn() }, projects: { list: vi.fn() } } }));
-vi.mock("@/lib/url-open-routing", () => ({ openUrlInExternalBrowser: vi.fn(async () => true) }));
+vi.mock("@/lib/net/sdk", () => ({ sdk: { cloudroom: { status: vi.fn(), signIn: vi.fn(), cancel: vi.fn(), logout: vi.fn() }, projects: { list: vi.fn() } } }));
+vi.mock("@/lib/links/open-url", () => ({ openUrlInExternalBrowser: vi.fn(async () => true) }));
 const clients: QueryClient[] = [];
 afterEach(() => { cleanup(); clients.forEach(client => client.clear()); clients.length = 0; vi.resetAllMocks(); });
 const signedOut = { ready: false, account: null, projectId: null, repository: null, model: null, error: "Sign in to Cloudroom", signingIn: false, signInError: null };

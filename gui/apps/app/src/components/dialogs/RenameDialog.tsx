@@ -17,7 +17,7 @@ import {
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { Input } from "@cloudroom/shared-ui/input";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { browserPlatform, presentAppShortcut } from "@/lib/app-keybindings";
+import { browserPlatform, presentAppShortcut } from "@/lib/settings/shortcuts";
 import { EmojiPicker } from "../ui/emoji-picker";
 
 const EMOJI_SHORTCUT = {

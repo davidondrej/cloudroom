@@ -9,6 +9,7 @@ import {
   resolveTimelineSnapshot,
   timelineSnapshotKey,
   type TimelineContentCursor,
+  type TimelineSnapshot,
 } from "./timeline-snapshot.js";
 import {
   buildThreadTimelineFromEvents,
@@ -101,6 +102,7 @@ import {
   dataCharsOfStoredEventRows,
   forgetLatestTimelineSelections,
   lookupLatestTimelineSelection,
+  pageAvoidsReleasedOutputs,
   rememberLatestTimelineContextWindow,
   rememberLatestTimelinePreparedEvents,
   rememberLatestTimelineSelection,
@@ -110,6 +112,7 @@ import {
   type RetainedOutputTruncation,
   type StandardTimelineEventRowSelection,
   type ThreadTimelineEventSelectionStrategy,
+  type TimelineMemoPage,
 } from "./timeline-selection-memo.js";
 import {
   paginateTimelineRows,
@@ -128,7 +131,7 @@ interface TimelineTurnSummarySelection {
   turnId: string;
 }
 
-function resolveThreadWorkspaceRoot(
+export function resolveThreadWorkspaceRoot(
   db: DbConnection,
   thread: Thread,
 ): string | null {
@@ -1452,7 +1455,7 @@ function completeThreadTimelineBuildProfile(
   };
 }
 
-function withContextWindowUsageHistory(
+export function withContextWindowUsageHistory(
   usage: ThreadContextWindowUsage,
   history: number[],
   compactions: number,
@@ -1461,6 +1464,55 @@ function withContextWindowUsageHistory(
     ...usage,
     ...(history.length > 0 ? { history } : {}),
     ...(compactions > 0 ? { compactions } : {}),
+  };
+}
+
+export function buildTurnSummaryDetailsPageRequest(options: {
+  beforeCursor?: string;
+  sourceSeqStart: number;
+}): ThreadTimelinePageRequest {
+  return options.beforeCursor === undefined
+    ? { kind: "latest", segmentLimit: 1 }
+    : {
+        kind: "older",
+        segmentLimit: 1,
+        beforeCursor: {
+          anchorId: options.beforeCursor,
+          anchorSeq: Math.max(1, options.sourceSeqStart),
+        },
+      };
+}
+
+export function paginateTurnSummaryDetailsResponse(
+  rows: readonly TimelineRow[],
+  snapshot: TimelineSnapshot,
+  options: { sourceSeqStart: number; turnId: string },
+  contentCursor: TimelineContentCursor | undefined,
+): TimelineTurnSummaryDetailsResponse {
+  const contents = paginateTimelineContents(
+    rows,
+    contentCursor?.beforeLeaf,
+    1_500,
+    THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
+  );
+  const cursor =
+    contents.start === 0
+      ? null
+      : bindTimelineCursor(
+          {
+            anchorId: options.turnId,
+            anchorSeq: Math.max(1, options.sourceSeqStart),
+          },
+          snapshot,
+          {
+            beforeLeaf: contents.start,
+            beforeSequence: snapshot.maxSeq + 1,
+          },
+        );
+  return {
+    rows: contents.rows,
+    olderCursor: cursor?.anchorId ?? null,
+    historySnapshot: timelineSnapshotKey(snapshot),
   };
 }
 
@@ -1478,6 +1530,7 @@ function buildThreadTimelineInternal(
   db: DbConnection,
   thread: Thread,
   options: BuildThreadTimelineOptions,
+  profile = createThreadTimelineBuildProfileAccumulator(),
 ): BuildThreadTimelineInternalResult {
   const workspaceRoot = resolveThreadWorkspaceRoot(db, thread);
   const resolved = resolveTimelineSnapshot(
@@ -1504,7 +1557,6 @@ function buildThreadTimelineInternal(
     ? { ...resolved, maxSeq: options.maxSeq }
     : resolved;
   const contentCursor = readTimelineContentCursor(options.page);
-  const profile = createThreadTimelineBuildProfileAccumulator();
   const includeNestedRows = options.includeNestedRows ?? false;
   const includeDiagnosticOperations = options.includeDiagnosticOperations;
   const contextBoundarySeq = getLatestCompletedThreadContextClearSequence(db, {
@@ -1630,7 +1682,7 @@ function buildThreadTimelineInternal(
       };
     },
   );
-  const preparedResult = measureThreadTimelineStage(
+  const { durablePrepared, preparedResult } = measureThreadTimelineStage(
     profile,
     "summary-compaction",
     () => {
@@ -1644,32 +1696,14 @@ function buildThreadTimelineInternal(
             decodedStep.fullDecoded!,
             decodedStep.fullBytes,
           );
-      if (canMemoizeLiveHead) {
-        if (coldSelection !== null) {
-          rememberLatestTimelineSelection(
-            db,
-            memoArgs,
-            memoLookup!,
-            coldSelection,
-            durablePrepared,
-          );
-        } else if (
-          !canReusePreparedBase ||
-          decodedStep.appendedDecoded.length > 0
-        ) {
-          rememberLatestTimelinePreparedEvents(
-            db,
-            memoArgs,
-            memoLookup!,
-            durablePrepared,
-          );
-        }
-      }
-      return extendPreparedTimelineEvents(
+      return {
         durablePrepared,
-        decodedStep.liveDecoded,
-        decodedStep.liveBytes,
-      );
+        preparedResult: extendPreparedTimelineEvents(
+          durablePrepared,
+          decodedStep.liveDecoded,
+          decodedStep.liveBytes,
+        ),
+      };
     },
   );
   profile.eventRowCount = preparedResult.decodedEventCount;
@@ -1789,6 +1823,41 @@ function buildThreadTimelineInternal(
   );
   profile.responseRowCount = paginatedTimeline.rows.length;
   profile.returnedSegmentCount = paginatedTimeline.returnedSegmentCount;
+  const memoPage: TimelineMemoPage = {
+    allRows: projectedTimelineRows,
+    rows: paginatedTimeline.rows,
+  };
+  if (
+    canReusePreparedBase &&
+    !pageAvoidsReleasedOutputs(memoPage, memoLookup!.baseReleasedItemIds)
+  ) {
+    // The page reached rows whose output the memo let go of (#2898).
+    forgetLatestTimelineSelections(db, thread.id);
+    return buildThreadTimelineInternal(db, thread, options, profile);
+  }
+  if (canMemoizeLiveHead) {
+    if (coldSelection !== null) {
+      rememberLatestTimelineSelection(
+        db,
+        memoArgs,
+        memoLookup!,
+        coldSelection,
+        durablePrepared,
+        memoPage,
+      );
+    } else if (
+      !canReusePreparedBase ||
+      decodedStep.appendedDecoded.length > 0
+    ) {
+      rememberLatestTimelinePreparedEvents(
+        db,
+        memoArgs,
+        memoLookup!,
+        durablePrepared,
+        memoPage,
+      );
+    }
+  }
 
   let contextWindowUsageHistory: number[] | null =
     cachedContextWindowUsage?.history ?? null;
@@ -1816,20 +1885,26 @@ function buildThreadTimelineInternal(
         (cachedContextWindowUsage.history === null ||
           memoLookup!.compactions === null)))
   ) {
-    rememberLatestTimelineContextWindow(db, memoArgs, memoLookup!, {
-      compactions: compactionCount,
-      contextWindowUsage: {
-        dataBytes: contextWindowEventDataBytes,
-        dataChars:
-          cachedContextWindowUsage !== null
-            ? cachedContextWindowUsage.dataChars
-            : loadedContextWindowUsageRows === null
-              ? 0
-              : dataCharsOfStoredEventRows(loadedContextWindowUsageRows),
-        decodedEvents: contextWindowEvents,
-        history: contextWindowUsageHistory,
+    rememberLatestTimelineContextWindow(
+      db,
+      memoArgs,
+      memoLookup!,
+      {
+        compactions: compactionCount,
+        contextWindowUsage: {
+          dataBytes: contextWindowEventDataBytes,
+          dataChars:
+            cachedContextWindowUsage !== null
+              ? cachedContextWindowUsage.dataChars
+              : loadedContextWindowUsageRows === null
+                ? 0
+                : dataCharsOfStoredEventRows(loadedContextWindowUsageRows),
+          decodedEvents: contextWindowEvents,
+          history: contextWindowUsageHistory,
+        },
       },
-    });
+      memoPage,
+    );
   }
 
   const response: ThreadTimelineResponse = {
@@ -2269,6 +2344,53 @@ function selectClientRequestContextRowsFromEvents(
   };
 }
 
+export function projectThreadConversationOutlineItems(
+  db: DbConnection,
+  thread: Thread,
+  events: ThreadEventWithMeta[],
+  options: Pick<
+    BuildThreadConversationOutlineOptions,
+    "completedTurnDisplay" | "providerDisplayName"
+  >,
+  acceptedClientRequestContext: AcceptedClientRequestContext = {
+    acceptedClientRequestEvents: [],
+    rejectedClientRequestEvents: [],
+  },
+): ThreadConversationOutlineItem[] {
+  const timeline = buildThreadTimelineFromEvents({
+    acceptedClientRequestContext,
+    contextWindowEvents: [],
+    events,
+    options: {
+      completedTurnDisplay: options.completedTurnDisplay,
+      includeNestedRows: false,
+      includeDiagnosticOperations: false,
+      isLatestPage: true,
+      providerDisplayName: options.providerDisplayName,
+      providerId: thread.providerId,
+      threadName: thread.title ?? thread.titleFallback ?? "",
+      threadStatus: thread.status,
+      turnMessageDetail: "summary",
+      workspaceRoot: resolveThreadWorkspaceRoot(db, thread),
+    },
+  });
+  const items: ThreadConversationOutlineItem[] = [];
+  for (const row of timeline.rows) {
+    if (row.kind !== "conversation") {
+      continue;
+    }
+    items.push({
+      id: row.id,
+      role: row.role,
+      preview: toConversationOutlinePreview(row.text),
+      attachmentSummary: toConversationOutlineAttachmentSummary(
+        row.attachments,
+      ),
+    });
+  }
+  return items;
+}
+
 export function buildThreadConversationOutline(
   db: DbConnection,
   thread: Thread,
@@ -2297,46 +2419,21 @@ export function buildThreadConversationOutline(
         threadId: thread.id,
       },
     );
-    const acceptedClientRequestContext: AcceptedClientRequestContext = {
-      acceptedClientRequestEvents: clientRequestContextRows.acceptedRows.map(
-        (row) => toThreadEventWithMeta(row),
+    return {
+      items: projectThreadConversationOutlineItems(
+        db,
+        thread,
+        decodedEvents,
+        options,
+        {
+          acceptedClientRequestEvents:
+            clientRequestContextRows.acceptedRows.map(toThreadEventWithMeta),
+          rejectedClientRequestEvents:
+            clientRequestContextRows.rejectedRows.map(toThreadEventWithMeta),
+        },
       ),
-      rejectedClientRequestEvents: clientRequestContextRows.rejectedRows.map(
-        (row) => toThreadEventWithMeta(row),
-      ),
+      maxSeq: options.maxSeq,
     };
-    const timeline = buildThreadTimelineFromEvents({
-      acceptedClientRequestContext,
-      contextWindowEvents: [],
-      events: decodedEvents,
-      options: {
-        completedTurnDisplay: options.completedTurnDisplay,
-        includeNestedRows: false,
-        includeDiagnosticOperations: false,
-        isLatestPage: true,
-        providerDisplayName: options.providerDisplayName,
-        providerId: thread.providerId,
-        threadName: thread.title ?? thread.titleFallback ?? "",
-        threadStatus: thread.status,
-        turnMessageDetail: "summary",
-        workspaceRoot: resolveThreadWorkspaceRoot(db, thread),
-      },
-    });
-    const items: ThreadConversationOutlineItem[] = [];
-    for (const row of timeline.rows) {
-      if (row.kind !== "conversation") {
-        continue;
-      }
-      items.push({
-        id: row.id,
-        role: row.role,
-        preview: toConversationOutlinePreview(row.text),
-        attachmentSummary: toConversationOutlineAttachmentSummary(
-          row.attachments,
-        ),
-      });
-    }
-    return { items, maxSeq: options.maxSeq };
   });
 }
 
@@ -2704,17 +2801,7 @@ function buildTimelineTurnSummaryDetailsPage(
     );
   }
 
-  const detailsPage: ThreadTimelinePageRequest =
-    options.beforeCursor === undefined
-      ? { kind: "latest", segmentLimit: 1 }
-      : {
-          kind: "older",
-          segmentLimit: 1,
-          beforeCursor: {
-            anchorId: options.beforeCursor,
-            anchorSeq: Math.max(1, options.sourceSeqStart),
-          },
-        };
+  const detailsPage = buildTurnSummaryDetailsPageRequest(options);
   const snapshot = resolveTimelineSnapshot(
     db,
     thread,
@@ -2898,32 +2985,16 @@ function buildTimelineTurnSummaryDetailsPage(
   });
 
   if (children.kind !== "missing-match") {
-    const contents = paginateTimelineContents(
+    return paginateTurnSummaryDetailsResponse(
       applyRetainedOutputPreviews(
         children.rows,
         projectionEvents,
         "detail-limit",
       ),
-      contentCursor?.beforeLeaf,
-      1_500,
-      THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
+      snapshot,
+      options,
+      contentCursor,
     );
-    const cursor =
-      contents.start === 0
-        ? null
-        : bindTimelineCursor(
-            {
-              anchorId: options.turnId,
-              anchorSeq: Math.max(1, options.sourceSeqStart),
-            },
-            snapshot,
-            { beforeLeaf: contents.start, beforeSequence: snapshot.maxSeq + 1 },
-          );
-    return {
-      rows: contents.rows,
-      olderCursor: cursor?.anchorId ?? null,
-      historySnapshot: timelineSnapshotKey(snapshot),
-    };
   }
 
   throw new Error(

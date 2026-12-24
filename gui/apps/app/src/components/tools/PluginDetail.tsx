@@ -59,8 +59,8 @@ import {
   getPluginFrontendDiagnostics,
   subscribePluginFrontendDiagnostics,
   type PluginFrontendDiagnostic,
-} from "@/lib/plugin-frontend";
-import { useClipboardCopy } from "@/lib/clipboard";
+} from "@/lib/plugins/loader";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
 
 export function pluginIsLocalSource(plugin: PluginListItem): boolean {
   return plugin.source.startsWith("path:");

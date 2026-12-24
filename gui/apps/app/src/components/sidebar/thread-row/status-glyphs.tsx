@@ -20,7 +20,7 @@ import type { CSSProperties } from "react";
 import { pluginIconName } from "@/components/plugin/PluginIcon";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
 import { useSystemProviders } from "@/hooks/queries/system-queries";
-import { getProviderIconInfo } from "@/lib/provider-icon";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 import {
   SIDEBAR_ROW_GLYPH_SLOT_CLASS,
   SIDEBAR_SUCCESS_STATUS_COLOR_CLASS,

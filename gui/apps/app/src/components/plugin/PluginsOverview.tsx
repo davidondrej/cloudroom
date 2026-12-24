@@ -25,7 +25,13 @@ import {
   TooltipTrigger,
 } from "@cloudroom/shared-ui/tooltip";
 import { rankPluginSearch } from "@cloudroom/domain";
-import { CREATE_PLUGIN_PROMPT } from "@cloudroom/client-core";
+import {
+  CREATE_PLUGIN_PROMPT,
+  getPluginConfigurationRoutePath,
+  getPluginDetailRoutePath,
+  getRootComposeRoutePath,
+  getSettingsRoutePath,
+} from "@cloudroom/client-core";
 import {
   AddPluginDialog,
   type AddPluginInitial,
@@ -50,12 +56,6 @@ import {
   usePluginList,
   type PluginListItem,
 } from "@/hooks/queries/plugin-settings-queries";
-import {
-  getPluginConfigurationRoutePath,
-  getPluginDetailRoutePath,
-  getRootComposeRoutePath,
-  getSettingsRoutePath,
-} from "@/lib/route-paths";
 
 export type InstalledPluginSort = "recent" | "name";
 

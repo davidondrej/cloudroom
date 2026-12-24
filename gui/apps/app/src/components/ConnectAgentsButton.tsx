@@ -11,8 +11,11 @@ import { useProviderLogin } from "@/components/settings/ProviderLoginButton";
 import { cloudCanRunHarness } from "@/hooks/queries/cloudroom-queries";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useSystemProviders, useSystemProviderStates } from "@/hooks/queries/system-queries";
-import { getLocalStorage } from "@/lib/browser-storage";
-import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
+import { getLocalStorage } from "@/lib/settings/storage";
+import {
+  getProviderIconInfo,
+  getProviderIconTintStyle,
+} from "@/lib/display/provider-icons";
 
 const HIDDEN_KEY = "cloudroom.connectAgents.hidden";
 export const CONNECT_AGENT_IDS = ["claude-code", "codex", "acp-cursor"];

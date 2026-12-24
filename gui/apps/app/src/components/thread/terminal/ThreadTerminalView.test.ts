@@ -1,7 +1,7 @@
 import { TERMINAL_DATA_MAX_BYTES } from "@cloudroom/domain";
 import type { ILink, ILinkProvider } from "ghostty-web";
 import { describe, expect, it, vi } from "vitest";
-import { decodeBase64Bytes } from "@/lib/base64-bytes";
+import { decodeBase64Bytes } from "@/lib/composer/image-previews";
 import {
   buildTerminalThemeFromCssColors,
   applyTerminalFontFamily,

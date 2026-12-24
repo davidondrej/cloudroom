@@ -26,8 +26,8 @@ import { useThread } from "@/hooks/queries/thread-queries";
 import {
   getProviderIconInfo,
   getProviderIconTintStyle,
-} from "@/lib/provider-icon";
-import { reasoningLevelLabel } from "@/lib/reasoning-labels";
+} from "@/lib/display/provider-icons";
+import { reasoningLevelLabel } from "@/lib/composer/labels";
 
 type ProviderIconComponent = ComponentType<{ className?: string }>;
 
@@ -151,7 +151,7 @@ export function cloudroomModelLabel(
  *  otherwise the Claude ↔ Codex pair comes first. */
 export function usePlanLimitAgents(
   threadId: string,
-  options: { refusal?: boolean; enabled?: boolean } = {},
+  options: { refusal?: boolean; refusalModel?: string; enabled?: boolean } = {},
 ) {
   const enabled = options.enabled ?? true;
   const thread = useThread(threadId, { enabled }).data;
@@ -355,11 +355,19 @@ export function usePlanLimitAgents(
   const planAgents = agents.filter(
     (agent) => agent !== own && agent !== uncensored,
   );
+  const selfModelId = options.refusalModel || currentModel;
+  const selfModel =
+    current.data?.models.find((entry) => entry.model === selfModelId) ??
+    current.data?.selectedOnlyModels.find(
+      (entry) => entry.model === selfModelId,
+    ) ??
+    null;
   const canSwitchAgent = !macIsOff();
   return {
     thread,
     environmentId,
     model: currentModel,
+    selfModel,
     self: self
       ? {
           name: self.displayName,

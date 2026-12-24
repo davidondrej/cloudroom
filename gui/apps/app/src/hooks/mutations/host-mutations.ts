@@ -1,7 +1,7 @@
 import type { Host, PermissionMode } from "@cloudroom/domain";
-import { request } from "@/lib/api";
-import { apiClient } from "@/lib/api-server";
-import { sdk } from "@/lib/sdk";
+import { request } from "@/lib/net/http";
+import { apiClient } from "@/lib/net/api-client";
+import { sdk } from "@/lib/net/sdk";
 import { invalidateHostListQueries } from "../cache-owners/mutation-cache-effects";
 import { hostsQueryKey } from "../queries/query-keys";
 import { useScopedMutation } from "./mutation-helpers";

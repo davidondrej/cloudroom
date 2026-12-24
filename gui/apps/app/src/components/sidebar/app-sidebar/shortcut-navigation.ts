@@ -15,7 +15,7 @@ import {
   useIsAppCommandModifierHeld,
 } from "@/components/commands/AppCommandProvider";
 import { getThreadConversationCollapsedAtom } from "@/components/right-panel/store/panel-prefs";
-import { getThreadRoutePath } from "@/lib/route-paths";
+import { getThreadRoutePath } from "@cloudroom/client-core";
 import {
   sidebarProjectRevealRequestAtom,
   sidebarProjectRevealStateAtom,

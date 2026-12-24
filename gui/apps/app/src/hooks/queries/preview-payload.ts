@@ -3,7 +3,10 @@ import {
   normalizeFilePreviewMimeType,
   type FilePreview,
 } from "@cloudroom/client-core";
-import { decodeBase64Bytes, encodeBase64Bytes } from "@/lib/base64-bytes";
+import {
+  decodeBase64Bytes,
+  encodeBase64Bytes,
+} from "@/lib/composer/image-previews";
 
 const MEDIA_KINDS = new Set<FilePreview["kind"]>(["image", "video", "audio"]);
 

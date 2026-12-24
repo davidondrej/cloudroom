@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getNotifications,
   resetNotificationStore,
-} from "@/lib/notifications/notification-store";
+} from "@/lib/shell/notifications";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { MarketplacesSettingsSection } from "./MarketplacesSettingsSection";
 

@@ -4,7 +4,7 @@ import { z } from "zod";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 const LOOPS_PLUGIN_ID = "automations";
 const DAYS = 91;

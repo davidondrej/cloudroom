@@ -6,6 +6,7 @@ import {
   type CollapsedChildActivity,
   type ProjectThreadItem,
   type ThreadComparator,
+  getSettingsProjectRoutePath,
 } from "@cloudroom/client-core";
 import type { ThreadListEntry } from "@cloudroom/domain";
 import type { ProjectResponse } from "@cloudroom/server-contract";
@@ -29,7 +30,6 @@ import {
 } from "@/components/project/ProjectActionsMenu";
 import type { ConsumeDragClickSuppression } from "@/components/ui/use-drag-click-suppression";
 import { usePromptDraftInputThreadIds } from "@/hooks/usePromptDraftStorage";
-import { getSettingsProjectRoutePath } from "@/lib/route-paths";
 import { useChronologicalSectionThreadDnd } from "../SectionThreadDndContext";
 import { SidebarHeaderControls } from "../SidebarHeaderControls";
 import type { SidebarSortableDragBindings } from "../sortableMotion";

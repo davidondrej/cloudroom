@@ -241,7 +241,8 @@ export class CloudTransfers {
       const missing = error ?? partial;
       // `ready` comes after the branch, so the agent never starts work on the default branch.
       if (!started?.code) {
-        const branch = await this.ensureBranch(threadId, true, undefined, retries);
+        // Unmarked, the folder had no checkout at the start, so one here now is the agent's own clone (#1370).
+        const branch = marked ? await this.ensureBranch(threadId, true, undefined, retries) : null;
         await finish(missing ?? branch);
         return;
       }

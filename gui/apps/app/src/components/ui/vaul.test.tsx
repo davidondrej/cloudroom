@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import * as Vaul from "@cloudroom/shared-ui/lib/vaul";
-import { installPluginRuntime } from "@/lib/plugin-frontend";
+import { installPluginRuntime } from "@/lib/plugins/loader";
 
 const origSetPointerCapture = HTMLElement.prototype.setPointerCapture;
 const origGetComputedStyle = window.getComputedStyle;

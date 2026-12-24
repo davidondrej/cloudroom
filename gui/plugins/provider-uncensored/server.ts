@@ -145,7 +145,7 @@ export default function plugin(room: RoomPluginApi): void {
     const run = (async () => {
       let delayMs = ERROR_POLL_MS;
       try {
-        const next = parseGrant(await room.sdk.cloudroom.uncensored());
+        const next = parseGrant(await room.sdk.cloudroom.uncensored({ action: "poll" }));
         if (disposed || version !== startVersion) return;
         grant = next.grant;
         if (next.problem) problem = next.problem;

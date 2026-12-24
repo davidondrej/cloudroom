@@ -16,8 +16,8 @@ import {
   usePopperHiddenWithActivity,
 } from "@cloudroom/shared-ui/overlay-trigger";
 import { PluginActionIcon } from "@/components/plugin/PluginIcon";
-import { usePortalScopeProps } from "@/lib/portal-scope";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { usePortalScopeProps } from "@/lib/shell/overlay-scope";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
 import type { MessageProseSelection } from "./SelectableMessageProse.js";
 import type { ThreadTimelinePluginMessageAction } from "./types.js";

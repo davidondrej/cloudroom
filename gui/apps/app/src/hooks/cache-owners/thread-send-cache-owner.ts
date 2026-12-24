@@ -16,7 +16,7 @@ import type {
   ThreadTimelineResponse,
   UpdateThreadRequest,
 } from "@cloudroom/server-contract";
-import { prependPromptHistoryEntry } from "@/lib/prompt-history";
+import { prependPromptHistoryEntry } from "@/lib/composer/inputs";
 import { randomId } from "@/lib/random-id";
 import type { SendThreadMessageMutationRequest } from "../mutations/mutation-request-types";
 import {

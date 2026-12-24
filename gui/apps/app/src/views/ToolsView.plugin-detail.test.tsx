@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { createStore, Provider } from "jotai";
-import { splitLayoutAtom, maximizedPaneIdAtom } from "@/lib/split-layout/atoms";
+import { splitLayoutAtom, maximizedPaneIdAtom } from "@/lib/split/state";
 import type { ReactNode } from "react";
 import {
   act,
@@ -29,7 +29,7 @@ import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { SettingsPluginsContent } from "./SettingsView";
 import { PluginDetailPaneView, PluginsView } from "./ToolsView";
 import { AppRoutes } from "../App";
@@ -43,7 +43,7 @@ import {
 } from "@/components/tools/PluginDetail";
 import type { PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-queries";
 import { pluginSourceQueryKey } from "@/hooks/queries/query-keys";
-import type { PluginFrontendDiagnostic } from "@/lib/plugin-frontend";
+import type { PluginFrontendDiagnostic } from "@/lib/plugins/loader";
 import {
   makeInstalledPlugin,
   makePluginListItem,

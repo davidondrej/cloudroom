@@ -5,14 +5,14 @@ import type { PluginPanelFixedPanelTab } from "@/components/right-panel/store/ta
 import {
   parsePersistedPluginPanelParams,
   serializePluginPanelParams,
-} from "@/lib/plugin-json-value";
-import { deprecatedOriginalAlias } from "@/lib/plugin-sdk-deprecated-aliases";
-import { resolveReplacement } from "@/lib/plugin-slot-resolvers";
+} from "@/lib/plugins/panel-params";
+import { deprecatedOriginalAlias } from "@/lib/plugins/old-names";
+import { resolveReplacement } from "@/lib/plugins/resolvers";
 import {
   usePluginSlots,
   type PluginNewThreadPanelActionSlot,
   type PluginThreadPanelActionSlot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   fileOpenerIdFromActionId,
   parseFileOpenerParams,

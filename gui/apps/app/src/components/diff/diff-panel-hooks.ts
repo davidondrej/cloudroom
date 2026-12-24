@@ -10,8 +10,8 @@ import { appToast } from "@/components/ui/app-toast";
 import {
   describeLifecycleError,
   parseLifecycleError,
-} from "@/lib/lifecycle-errors";
-import { showMutationErrorToast } from "@/lib/mutation-errors";
+  showMutationErrorToast,
+} from "@/lib/display/errors";
 import { useUpdateEnvironment } from "@/hooks/mutations/environment-mutations";
 import {
   useEnvironmentMergeBaseBranches,

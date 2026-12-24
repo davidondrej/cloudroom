@@ -7,10 +7,10 @@ import { appToast } from "@/components/ui/app-toast";
 import { invalidatePluginList } from "@/hooks/cache-owners/plugin-cache-owner";
 import { useStoringAccount } from "@/hooks/queries/cloudroom-queries";
 import { setPluginEnabled, useLoadedPlugins } from "@/hooks/queries/plugin-settings-queries";
-import { appQueryClient } from "@/lib/app-query-client";
-import { getLocalStorage } from "@/lib/browser-storage";
-import type { PluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
-import { sdk } from "@/lib/sdk";
+import { appQueryClient } from "@/lib/net/app-query";
+import { getLocalStorage } from "@/lib/settings/storage";
+import type { PluginNavPanelChrome } from "@/lib/plugins/nav-panels";
+import { sdk } from "@/lib/net/sdk";
 
 /** The Sites & files plugin's sidebar row, for while the plugin is off or still loading. Same as in gui/plugins/sites/app.tsx. */
 export const SITES_ROW: PluginNavPanelChrome = { pluginId: "sites", id: "sites", path: "sites", title: "Sites & files", icon: "Globe" };

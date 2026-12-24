@@ -34,9 +34,9 @@ import {
   ArchivedDirectorIcon,
   formatArchivedDirectorDateTime,
 } from "@/components/sidebar/SidebarArchived";
-import { getThreadRoutePath } from "@/lib/route-paths";
-import { formatRelativeTime } from "@/lib/relative-time";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getThreadRoutePath } from "@cloudroom/client-core";
+import { formatRelativeTime } from "@/lib/threads/time";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 
 const ALL_PROJECTS = "all";
 const ARCHIVED_THREAD_SEARCH_LIMIT = 50;

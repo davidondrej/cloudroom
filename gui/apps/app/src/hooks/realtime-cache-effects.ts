@@ -12,7 +12,7 @@ import {
 import {
   isDocumentVisible,
   subscribeToDocumentVisibility,
-} from "@/lib/document-visibility";
+} from "@/lib/shell/visibility";
 import { createBufferedEnvironmentInvalidator } from "./buffered-environment-invalidator";
 import {
   collectCachedThreadIdsForEnvironment,

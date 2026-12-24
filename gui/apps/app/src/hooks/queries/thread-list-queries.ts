@@ -19,7 +19,7 @@ import {
   type ThreadSearchResponse,
 } from "@cloudroom/server-contract";
 import { useThreadListRealtimeSubscription } from "@/hooks/useRealtimeSubscription";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { getCachedSidebarMentionableThreads } from "../cache-owners/query-cache";
 import { pendingArchiveIdsAtom } from "../cache-owners/thread-archive-cache";
 import {

@@ -7,9 +7,9 @@ import { systemRow } from "@/test/fixtures/thread-timeline-rows";
 
 const h = vi.hoisted(() => ({ retry: vi.fn(async () => ({})), openUrl: vi.fn() }));
 vi.mock("@/hooks/queries/cloudroom-queries", () => ({ useCloudroomAccount: () => ({ data: { plan: "free" } }) }));
-vi.mock("@/lib/sdk", () => ({ sdk: { threads: { retry: h.retry } } }));
-vi.mock("@/lib/app-surface", () => ({ fetchWithAppSurface: async () => new Response() }));
-vi.mock("@/lib/url-open-routing", () => ({ openUrlInExternalBrowser: h.openUrl }));
+vi.mock("@/lib/net/sdk", () => ({ sdk: { threads: { retry: h.retry } } }));
+vi.mock("@/lib/shell/surface", () => ({ fetchWithAppSurface: async () => new Response() }));
+vi.mock("@/lib/links/open-url", () => ({ openUrlInExternalBrowser: h.openUrl }));
 
 import { OutOfCreditsRow } from "./OutOfCreditsRow";
 

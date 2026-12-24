@@ -1,6 +1,6 @@
 import type { QueryKey } from "@tanstack/react-query";
 import { markCommandCatalogsStale } from "@/lib/command-catalog-cache";
-import { schedulePluginFrontendReconcile } from "../../lib/plugin-frontend-lazy";
+import { schedulePluginFrontendReconcile } from "@/lib/plugins/boot";
 import { getThreadTimelineInvalidationQueryKeys } from "./cache-invalidation-groups";
 import { bumpDiffPatchFreshnessGeneration } from "./environment-diff-patch-cache-owner";
 import {

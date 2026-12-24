@@ -3,7 +3,7 @@ import { memo } from "react";
 import { useThreadCreditBurn } from "@/hooks/queries/cloudroom-queries";
 import { threadPendingInteractionsQueryKey } from "@/hooks/queries/query-keys";
 import { REALTIME_OWNED_NO_FOCUS_QUERY_POLICY } from "@/hooks/queries/query-policies";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { ChildProgressGrid, useHiddenChildCells } from "./ChildProgressGrid";
 import { getSidebarThreadRowPaddingLeft } from "./sidebarRowClasses";
 import {

@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { useAtom, useAtomValue, useSetAtom, useStore } from "jotai";
 import { PERSONAL_PROJECT_ID, type ThreadListEntry } from "@cloudroom/domain";
 import { resolveSidebarProjectId } from "@cloudroom/client-core";
-import { haveSameOrder } from "@/lib/stored-order";
+import { haveSameOrder } from "@/lib/settings/user-order";
 import {
   collapsedProjectIdsAtom,
   collapsedSidebarSectionIdsAtom,

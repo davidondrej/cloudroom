@@ -10,7 +10,7 @@ import {
 } from "@cloudroom/domain";
 import { useHoverPopover } from "../../ui/hooks/use-hover-popover.js";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { getSettingsRoutePath } from "@/lib/route-paths";
+import { getSettingsRoutePath } from "@cloudroom/client-core";
 import {
   calculateContextWindowUsagePercent,
   estimateContextTurnsLeft,

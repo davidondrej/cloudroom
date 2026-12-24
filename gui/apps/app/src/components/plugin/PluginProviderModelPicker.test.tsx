@@ -17,16 +17,14 @@ import { systemExecutionOptionsQueryKey } from "@/hooks/queries/query-keys";
 import {
   modelCatalogCacheKey,
   writeCachedModelCatalog,
-} from "@/lib/model-catalog-cache";
-import {
   providerListCacheKey,
   writeCachedProviderList,
-} from "@/lib/provider-list-cache";
-import { sdk } from "@/lib/sdk";
+} from "@/lib/settings/caches";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { PluginProviderModelPicker } from "./PluginProviderModelPicker";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     hosts: { list: vi.fn().mockResolvedValue([]) },
     system: {

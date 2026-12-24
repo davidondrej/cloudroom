@@ -15,11 +15,11 @@ import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   type PluginRegistrationSet,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   PLUGIN_COMPOSER_ACTION_USAGE_STORAGE_KEY,
   resetPluginComposerActionUsageForTest,
-} from "@/lib/plugin-composer-action-usage";
+} from "@/lib/plugins/action-usage";
 import { resetAllCrashedPluginSlotsForTest } from "./PluginSlotMount";
 import { ComposerActionsSlot } from "./PluginComposerActions";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";

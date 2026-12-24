@@ -22,32 +22,28 @@ import {
   useAppCommandShortcuts,
 } from "./AppCommandProvider";
 import { AppCommandShortcutPill } from "./AppCommandShortcutHint";
-import type { PaletteAction } from "@/lib/command-palette/palette-action";
+import type { PaletteAction } from "@/lib/shell/palette";
 import {
   buildAppCommandActions,
   PALETTE_COMMAND_IDS,
-} from "@/lib/command-palette/palette-app-commands";
-import {
   rankPaletteActions,
   type RankedPaletteAction,
-} from "@/lib/command-palette/palette-ranking";
-import {
   readPaletteRecents,
   recordPaletteRecent,
-} from "@/lib/command-palette/palette-recents";
-import { buildPluginPaletteActions } from "@/lib/command-palette/palette-plugin-actions";
-import { buildSettingsPaletteActions } from "@/lib/command-palette/palette-settings-actions";
-import { buildPluginPagePaletteActions } from "@/lib/command-palette/palette-plugin-page-actions";
-import { usePluginSlots } from "@/lib/plugin-slots";
+  buildPluginPaletteActions,
+  buildSettingsPaletteActions,
+  buildPluginPagePaletteActions,
+} from "@/lib/shell/palette";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import { getActiveThreadPanelOpener } from "@/components/plugin/plugin-thread-panel-navigation";
 import {
   getRootComposeRoutePath,
   getThreadRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import {
   useSetRootComposeIntent,
   useSetRootComposeProjectId,
-} from "@/lib/root-compose-selection";
+} from "@/lib/composer/new-thread";
 import { requestSidebarProjectRevealAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
 import { flashSidebarSearchResult } from "@/components/sidebar/sidebarThreadShortcuts";
 import { pluginListQueryOptions } from "@/hooks/queries/plugin-settings-queries";
@@ -56,8 +52,8 @@ import {
   type PluginSettingsCandidate,
 } from "@/components/settings/plugin-settings-entries";
 import { useSettingsNavSections } from "@/components/settings/settings-nav";
-import { appQueryClient } from "@/lib/app-query-client";
-import { sdk } from "@/lib/sdk";
+import { appQueryClient } from "@/lib/net/app-query";
+import { sdk } from "@/lib/net/sdk";
 import {
   ThreadPaletteResults,
   type SearchFilters,

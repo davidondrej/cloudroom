@@ -15,8 +15,8 @@ import {
   useSystemProviderStates,
 } from "@/hooks/queries/system-queries";
 import { useCloudLocked } from "@/hooks/useCloudLocked";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 export type CloudClaudeState = "ready" | "checking" | "missing";
 

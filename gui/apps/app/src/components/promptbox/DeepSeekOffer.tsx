@@ -15,8 +15,8 @@ import {
   UNCENSORED_DEFAULT_MODEL,
 } from "@/components/thread/timeline/plan-limit-agents";
 import { useOutOfCredits } from "@/hooks/queries/cloudroom-queries";
-import { sdk } from "@/lib/sdk";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
+import { sdk } from "@/lib/net/sdk";
+import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
 
 const SHOW_OVER_PERCENT = 60;
 const TYPING_MS = 2_000;

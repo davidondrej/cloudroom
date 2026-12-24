@@ -141,6 +141,8 @@ export const timelineSystemRowSchema = z.union([
     errorProvider: text.optional(),
     /** The provider refused the work, say OpenAI's cybersecurity filter. */
     refusal: flag.optional(),
+    /** The model that ran the refusing turn (used to name the model on multi-model harnesses like Cloudroom). */
+    refusalModel: text.optional(),
     /** Google had no capacity for the model (Antigravity's 503 retries); not a stop. */
     outage: flag.optional(),
     /** The thread moved to another agent: `to` took over from `from` at `at` (ms). */

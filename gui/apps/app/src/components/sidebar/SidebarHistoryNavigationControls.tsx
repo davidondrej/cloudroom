@@ -4,7 +4,7 @@ import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { useCallback } from "react";
 import { useAppCommandHandler } from "@/components/commands/AppCommandProvider";
-import { useRouteStateHistoryNavigation } from "@/lib/app-route-history";
+import { useRouteStateHistoryNavigation } from "@/lib/shell/history";
 
 const HISTORY_BUTTON_CLASS = cn(
   COARSE_POINTER_HEADER_ICON_BUTTON_CLASS,

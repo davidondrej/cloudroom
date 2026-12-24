@@ -6,13 +6,13 @@ import {
   resolveComposerDraftObservers,
   resolveComposerEditorEffects,
   resolveComposerPlusMenuItems,
-} from "@/lib/plugin-slot-resolvers";
+} from "@/lib/plugins/resolvers";
 import {
   EMPTY_PLUGIN_SLOT_SNAPSHOT,
   getPluginSlotSnapshot,
   subscribePluginSlots,
   type PluginComposerCustomizationSlot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 
 type ScopeKindOrNull = PluginComposerScope["kind"] | null;
 

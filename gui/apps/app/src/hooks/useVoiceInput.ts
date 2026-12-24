@@ -3,11 +3,11 @@ import { appToast } from "@/components/ui/app-toast";
 import {
   buildAudioInputConstraints,
   useAudioInputDevicePreferenceValue,
-} from "@/lib/audio-input-device-preference";
+} from "@/lib/settings/preferences";
 import {
   isDocumentVisible,
   subscribeToDocumentVisibility,
-} from "@/lib/document-visibility";
+} from "@/lib/shell/visibility";
 import {
   startLiveVoice,
   type LiveText,

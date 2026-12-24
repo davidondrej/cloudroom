@@ -15,7 +15,7 @@ import { systemMachineProvidersQueryKey } from "@/hooks/queries/query-keys";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   PluginSettingsDetail,
   PluginSettingsForm,

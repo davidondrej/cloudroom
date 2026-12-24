@@ -1,5 +1,5 @@
 import { createBrowserRoomSdk } from "@cloudroom/sdk/browser";
-import { appSurfaceRequestInit } from "@/lib/app-surface";
+import { appSurfaceRequestInit } from "@/lib/shell/surface";
 
 export function createPluginsClient(fetchFn: typeof fetch) {
   return createBrowserRoomSdk({

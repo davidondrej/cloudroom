@@ -15,12 +15,12 @@ import {
   useProjectListRealtimeSubscription,
   useThreadListRealtimeSubscription,
 } from "@/hooks/useRealtimeSubscription";
-import { request, requestOptions } from "@/lib/api";
-import { apiClient } from "@/lib/api-server";
+import { request, requestOptions } from "@/lib/net/http";
+import { apiClient } from "@/lib/net/api-client";
 import {
   readCachedSidebarBootstrap,
   writeCachedSidebarBootstrap,
-} from "@/lib/sidebar-bootstrap-cache";
+} from "@/lib/settings/sidebar-cache";
 import type { QueryOptions } from "./query-helpers";
 import { sidebarNavigationQueryKey } from "./query-keys";
 import { REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY } from "./query-policies";

@@ -1,7 +1,7 @@
 import type { CSSProperties } from "react";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { usePluginCompactBranding } from "@/lib/plugin-logos";
+import { usePluginCompactBranding } from "@/lib/plugins/branding";
 
 const FALLBACK_GLYPH: IconName = "Zap";
 

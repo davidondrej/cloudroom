@@ -1,7 +1,7 @@
 import {
   usePluginSlots,
   type PluginSettingsSectionSlot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { PluginSlotMount } from "./PluginSlotMount";
 import { createPluginRemountKey } from "./plugin-runtime-helpers";
 

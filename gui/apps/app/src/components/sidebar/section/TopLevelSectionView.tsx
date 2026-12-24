@@ -26,7 +26,7 @@ import {
   SIDEBAR_HOVER_ACTIONS_ROW_CLASS,
 } from "@/components/ui/sidebar-hover-actions.js";
 import type { ConsumeDragClickSuppression } from "@/components/ui/use-drag-click-suppression";
-import { usePluginThreadRowStatusForThreads } from "@/lib/plugin-thread-row-status";
+import { usePluginThreadRowStatusForThreads } from "@/lib/plugins/row-status";
 import {
   useThreadGroupSplitIndicator,
   type MiniMapSlot,

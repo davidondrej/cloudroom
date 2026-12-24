@@ -1,10 +1,10 @@
 import type { ResolvedThreadExecutionOptions } from "@cloudroom/domain";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import {
   readCachedThreadExecutionOptions,
   threadExecutionOptionsCacheKey,
   writeCachedThreadExecutionOptions,
-} from "@/lib/thread-execution-options-cache";
+} from "@/lib/settings/caches";
 import { requireThreadId } from "./query-helpers";
 import { threadDefaultExecutionOptionsQueryKey } from "./query-keys";
 import { REALTIME_OWNED_NO_FOCUS_QUERY_POLICY } from "./query-policies";

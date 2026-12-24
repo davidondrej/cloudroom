@@ -2,9 +2,12 @@ import { useSyncExternalStore } from "react";
 import type { PromptDraftAttachment } from "@cloudroom/client-core";
 import { storedFilePath } from "@cloudroom/domain";
 import { appToast } from "@/components/ui/app-toast";
-import { getMutationErrorMessage, getUploadErrorMessage } from "@/lib/mutation-errors";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import {
+  getMutationErrorMessage,
+  getUploadErrorMessage,
+} from "@/lib/display/errors";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 // Files too big to attach, on their way to cloud storage (docs/scopes/storage-offering.md#too-big-to-attach). They can
 // take minutes, so they live outside the chat boxes: one goes on while another thread is open, then joins its own draft.

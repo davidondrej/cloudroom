@@ -9,12 +9,12 @@ import { macIsOff } from "@/cloud/cloud-mode";
 import { useStoringAccount } from "@/hooks/queries/cloudroom-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
 import { useThisComputer } from "@/hooks/useHostDaemon";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { getMutationErrorMessage } from "@/lib/display/errors";
 import { inNativeApp } from "@/lib/native-app";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { CREDITS_PER_GB_MONTH, monthlyPrice, splitBillingLink } from "@/lib/stored-uploads";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { LINE, RING, WHITE } from "./PublishSite";
 
 /** A chat's file, by its full path. */

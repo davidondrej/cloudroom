@@ -11,7 +11,7 @@ import {
   pluginAttentionLabel,
   pluginsNeedingAttention,
 } from "@/hooks/usePluginAttention";
-import { createJsonLocalStorage } from "@/lib/browser-storage";
+import { createJsonLocalStorage } from "@/lib/settings/storage";
 
 const dismissedPluginAttentionAtom = atomWithStorage<string | null>(
   "room.sidebar.pluginAttentionAcknowledged",

@@ -11,7 +11,7 @@ import {
   antigravityLogin,
   useAntigravityCloud,
 } from "@/lib/antigravity-cloud";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { CLOUD_LOGIN_FIXED_EVENT } from "@/lib/cloud-reconnect";
 
 export type AntigravityCloudDialogMode = "google" | "key";

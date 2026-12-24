@@ -7,19 +7,19 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useResolvedCodeThemePair } from "@/lib/code-theme";
+import { useResolvedCodeThemePair } from "@/lib/theme/code-theme";
 import {
   PierreWorkerPoolGateContext,
   type PierreWorkerPoolGate,
-} from "@/lib/pierre-worker-pool-gate";
-import { createRetryingModuleLoader } from "@/lib/plugin-frontend-lazy";
+} from "@/lib/diffs/worker-gate";
+import { createRetryingModuleLoader } from "@/lib/plugins/boot";
 
-type PierreWorkerPoolModule = typeof import("@/lib/pierre-worker-pool");
+type PierreWorkerPoolModule = typeof import("@/lib/diffs/worker-pool");
 
 const IDLE_RELEASE_MS = 30_000;
 
 const loadPierreWorkerPool = createRetryingModuleLoader<PierreWorkerPoolModule>(
-  () => import("@/lib/pierre-worker-pool"),
+  () => import("@/lib/diffs/worker-pool"),
 );
 
 interface LoadedPool {

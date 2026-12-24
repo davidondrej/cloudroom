@@ -1,5 +1,5 @@
 import { storedFileNote } from "@cloudroom/domain";
-import { registerLocalAttachmentPreview } from "@/lib/attachment-local-previews";
+import { registerLocalAttachmentPreview } from "@/lib/composer/image-previews";
 import { cloudApi, CloudError, type CloudAttachmentRef } from "./cloud-api";
 
 type Json = Record<string, unknown>;

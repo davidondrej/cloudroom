@@ -20,13 +20,12 @@ import { useSidebarReorderDnd } from "@/components/sidebar/useSidebarReorderDnd"
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   AUTOMATIONS_PLUGIN_ID,
   getPluginPanelRoutePath,
-  isPluginsRoutePath,
-  isSkillsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
+import { isPluginsRoutePath, isSkillsRoutePath } from "@/lib/links/routes";
 import {
   resetAllCrashedPluginSlotsForTest,
   resetCrashedPluginSlots,
@@ -51,14 +50,14 @@ import {
   resetPluginFrontendBootStateForTest,
   setServerPluginsStarting,
   setPluginFrontendReconcilePending,
-} from "@/lib/plugin-frontend-boot-state";
-import { writeLastKnownPluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
-import { maximizedPaneIdAtom, splitLayoutAtom } from "@/lib/split-layout/atoms";
+} from "@/lib/plugins/boot-state";
+import { writeLastKnownPluginNavPanelChrome } from "@/lib/plugins/nav-panels";
+import { maximizedPaneIdAtom, splitLayoutAtom } from "@/lib/split/state";
 import {
   countPanes,
   findPaneByContent,
   type SplitLayout,
-} from "@/lib/split-layout";
+} from "@/lib/split/layout";
 vi.mock("@/components/ui/app-toast", () => ({
   appToast: {
     dismiss: vi.fn(),

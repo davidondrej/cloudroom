@@ -15,7 +15,7 @@ import type {
   TerminalFixedPanelTab,
 } from "@/components/right-panel/store/tab-model";
 import { TerminalHostSelector } from "@/components/right-panel/tabs/tab-primitives";
-import type { PluginNewThreadPanelActionSlot } from "@/lib/plugin-slots";
+import type { PluginNewThreadPanelActionSlot } from "@/lib/plugins/slots";
 import { isDesktopBrowserAvailable } from "@/lib/room-desktop";
 import { createFileOpenerOriginalTab } from "../file-opener-tabs";
 import { PluginPanelTabContent } from "../PluginPanelActions";

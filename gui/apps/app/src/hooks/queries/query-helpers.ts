@@ -1,6 +1,6 @@
 import { toRecord } from "@cloudroom/core-ui";
-import { HttpError } from "@/lib/api";
-import { RoomHttpError } from "@/lib/sdk";
+import { HttpError } from "@/lib/net/http";
+import { RoomHttpError } from "@/lib/net/sdk";
 
 export const PROMPT_HISTORY_STALE_TIME_MS = 10_000;
 export const TRANSIENT_READ_RETRY_DELAY_MS = 250;

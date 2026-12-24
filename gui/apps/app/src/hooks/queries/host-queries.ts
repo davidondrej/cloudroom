@@ -4,7 +4,7 @@ import type { Host } from "@cloudroom/domain";
 import type { HostDirectoryListing } from "@cloudroom/server-contract";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useHostListRealtimeSubscription } from "@/hooks/useRealtimeSubscription";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import type { QueryOptions } from "./query-helpers";
 import {
   hostCloneDefaultPathQueryKey,

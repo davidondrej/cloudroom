@@ -1,5 +1,5 @@
 import type { Thread } from "@cloudroom/domain";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import {
   ConfirmDialog,
   ConfirmDialogContent,

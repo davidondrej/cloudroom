@@ -21,8 +21,8 @@ import type { Thread } from "@cloudroom/domain";
 import { makeThread as makeThreadFixture } from "@cloudroom/test-helpers/domain-fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { appToast } from "@/components/ui/app-toast";
-import { sdk } from "@/lib/sdk";
-import { getThreadRoutePath } from "@/lib/route-paths";
+import { sdk } from "@/lib/net/sdk";
+import { getThreadRoutePath } from "@cloudroom/client-core";
 import {
   ThreadActionsProvider,
   useThreadActions,
@@ -102,7 +102,7 @@ vi.mock("@/components/commands/AppCommandProvider", () => ({
   ) => appCommandHandlers.set(command, { handler, enabled }),
   useAppCommandShortcut: () => null,
 }));
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     threads: {
       archiveAll: vi.fn(),

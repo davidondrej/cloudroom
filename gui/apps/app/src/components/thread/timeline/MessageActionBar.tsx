@@ -15,7 +15,7 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { preventOverlayTriggerSelection } from "@cloudroom/shared-ui/overlay-trigger";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -30,7 +30,7 @@ import {
 } from "@cloudroom/shared-ui/tooltip";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import type { PromptDraftAttachment } from "@cloudroom/client-core";
-import { usePortalScopeProps } from "@/lib/portal-scope";
+import { usePortalScopeProps } from "@/lib/shell/overlay-scope";
 import { PluginActionIcon } from "@/components/plugin/PluginIcon";
 import type { ThreadTimelinePluginMessageAction } from "./types.js";
 

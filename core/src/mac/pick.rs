@@ -297,6 +297,53 @@ fn summary(run: &super::Run) -> (&'static str, String) {
     )
 }
 
+/// A fresh sandbox's helpers connect as their computers find it: the app that woke it tells its own helper at once,
+/// the others check within a minute (#3578). So a try that began at `began` waits, within `attach`'s one deadline, for
+/// the computer whose app sent this Core a prompt, unless it held a stream before, its app says it can't connect, or a
+/// computer got chosen. It or the card decides, never whichever helper came first; one computer waits no longer.
+async fn user_first(m: &Arc<Manager>, peer: Peer, began: std::time::Instant) {
+    let mac = &m.mac;
+    let Some(user) = mac.using.lock().unwrap().clone() else {
+        return;
+    };
+    let streamed = || {
+        (mac.devices.lock().unwrap())
+            .get(&user)
+            .is_some_and(|d| d.streamed)
+    };
+    if !mac.fresh_at(began) {
+        return;
+    }
+    let until = mac.until(began, Duration::ZERO);
+    let mut changed = mac.changed.subscribe();
+    loop {
+        let online = mac.online_devices();
+        let chosen = m.previews.remembered().is_some() || m.previews.pinned().is_some();
+        let (reason, _) = mac.why_not_connected(Some(&user), false);
+        if chosen
+            || streamed()
+            || online.iter().any(|(id, ..)| *id == user)
+            || super::away::code(reason) != super::away::AWAY
+        {
+            return;
+        }
+        // Another computer could take it now. With nobody to ask, `home` waits for this one instead (2026-12-17).
+        let other = !online.is_empty() || mac.line(None).is_some();
+        if (other && askable(m, peer).is_none())
+            || std::time::Instant::now() >= until
+            || mac.unsupported()
+        {
+            return;
+        }
+        // Not every pick touches `changed`.
+        let tick = (std::time::Instant::now() + Duration::from_secs(1)).min(until);
+        tokio::select! {
+            _ = changed.changed() => {},
+            _ = tokio::time::sleep_until(tick.into()) => {},
+        }
+    }
+}
+
 /// Before a Mac command: when two or more computers could run it, probes each one and asks the user only if two or
 /// more actually answer. Some(wait) when the pairing moved and the command should wait that long for the computer.
 /// None runs the command as before: one live computer, a pick that still holds, or no app that can show the card.
@@ -304,8 +351,10 @@ pub(super) async fn choose(
     m: &Arc<Manager>,
     peer: Peer,
     run: &super::Run,
+    began: std::time::Instant,
 ) -> Result<Option<Duration>> {
     let mac = &m.mac;
+    user_first(m, peer, began).await;
     let mut online = mac.online_devices();
     let remembered = home(m, peer);
     if let Some(pinned) = m.previews.pinned() {
@@ -330,7 +379,7 @@ pub(super) async fn choose(
     // Nothing guesses a remembered computer is gone (#3007): one that isn't online gets time to come back.
     let away = match &remembered {
         Some(pick) => {
-            if let Ok(wait) = returned(m, pick).await {
+            if let Ok(wait) = returned(m, pick, began).await {
                 return Ok(wait);
             }
             // A protected pairing needs a click. An offline computer stays on the card exactly once.
@@ -506,15 +555,20 @@ fn askable(m: &Manager, peer: Peer) -> Option<String> {
     (!m.unattended_loop(&session) && shown()).then_some(session)
 }
 
-/// Waits for a remembered computer to come back. On a fresh sandbox as long as `attach`: its helper finds new ones once
-/// a minute.
+/// Waits for a remembered computer to come back, within the try that began at `began`. On a fresh sandbox as long as
+/// `attach`, in the same deadline: its helper finds new ones once a minute.
 async fn returned(
     m: &Manager,
     pick: &Arc<Remembered>,
+    began: std::time::Instant,
 ) -> std::result::Result<Option<Duration>, ()> {
-    let fresh = !cfg!(test) && m.mac.since.lock().unwrap().elapsed() < super::FRESH;
-    let wait = if fresh { super::ATTACH } else { BACK };
-    (tokio::time::timeout(wait, restore(m, pick, false)).await).unwrap_or(Err(()))
+    let fresh = !cfg!(test) && m.mac.fresh_at(began);
+    let until = if fresh {
+        m.mac.until(began, Duration::ZERO)
+    } else {
+        began + BACK
+    };
+    (tokio::time::timeout_at(until.into(), restore(m, pick, false)).await).unwrap_or(Err(()))
 }
 
 /// `choose` for `mac status`, which runs nothing: how long the remembered computer may take to connect, or the refusal
@@ -523,7 +577,7 @@ pub(super) async fn kept(m: &Manager, peer: Peer) -> Result<Duration> {
     let Some(pick) = home(m, peer) else {
         return Ok(Duration::ZERO);
     };
-    match returned(m, &pick).await {
+    match returned(m, &pick, std::time::Instant::now()).await {
         Err(()) if askable(m, peer).is_none() => Err(unavailable(m, &pick.device)),
         back => Ok(back.ok().flatten().unwrap_or_default()),
     }

@@ -42,7 +42,7 @@ import { isFirefoxAndroid } from "./components/layout/useMobileVisualViewportHei
 import { appToast } from "./components/ui/app-toast";
 import { useCloudroomAccount } from "./hooks/queries/cloudroom-queries";
 import { useThisComputer } from "./hooks/useHostDaemon";
-import { sdk } from "./lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { registerProviderCliInstallQueryClient } from "./components/provider-cli/provider-cli-install-store";
 import { initializeCloudIconStyle } from "./hooks/useCloudIconStyle";
 import { initializeCorners } from "./hooks/useCorners";
@@ -51,13 +51,13 @@ import {
   subscribeSlowBackgroundAnimations,
 } from "./hooks/useSlowBackgroundAnimations";
 import { initializePreferredTheme } from "./hooks/useTheme";
-import { initializeFavicon } from "./lib/favicon-color-preference";
-import { installForeignDomMutationGuard } from "./lib/foreign-dom-mutation-guard";
+import { initializeFavicon } from "@/lib/theme/favicon";
+import { installForeignDomMutationGuard } from "@/lib/plugins/dom-guard";
 import { installStreamerModeMask } from "./lib/streamer-mode-mask";
-import { installAppQueryClientBrowserEvents } from "./lib/query-client";
-import { appQueryClient } from "./lib/app-query-client";
+import { installAppQueryClientBrowserEvents } from "@/lib/net/query";
+import { appQueryClient } from "@/lib/net/app-query";
 import { getRoomDesktopInfo } from "./lib/room-desktop";
-import { applyCachedAppThemeCss } from "./lib/themes";
+import { applyCachedAppThemeCss } from "@/lib/theme/app-theme";
 import { installPerfMonitor } from "./lib/perf";
 import { flushPendingPromptDraftPersists } from "./hooks/usePromptDraftStorage";
 import {

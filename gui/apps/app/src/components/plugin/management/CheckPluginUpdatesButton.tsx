@@ -14,7 +14,7 @@ import {
   checkPluginUpdates,
   type PluginUpdatesEntry,
 } from "@/hooks/queries/plugin-catalog-queries";
-import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
+import { pluginAdminErrorMessage } from "@/lib/display/errors";
 
 export interface UpdateCheckToastSummary {
   tone: "success" | "message" | "warning";

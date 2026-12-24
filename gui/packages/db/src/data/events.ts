@@ -106,6 +106,7 @@ export {
   findStoredTimelineWindowByteBudgetFloor,
   findTimelineWindowBudgetFloorSequence,
   getFirstParentedTimelineBoundarySequence,
+  hasParentedTimelineBoundaryRequest,
   hasTimelineGroupingContextRowsInRange,
   isTimelineCursorSequencePresent,
   listEvents,

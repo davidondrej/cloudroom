@@ -1,11 +1,11 @@
 import { useAtomValue } from "jotai";
-import { resolvePreferredReplacement } from "@/lib/plugin-replacement-preference";
-import type { ResolvedReplacement } from "@/lib/plugin-slot-resolvers";
+import { resolvePreferredReplacement } from "@/lib/plugins/resolvers";
+import type { ResolvedReplacement } from "@/lib/plugins/resolvers";
 import {
   usePluginSlots,
   type ExperimentalSidebarNavigationSlot,
-} from "@/lib/plugin-slots";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
+} from "@/lib/plugins/slots";
+import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
 
 export const sidebarNavigationProviderAtom = createSyncedPreferenceAtom(
   "sidebar.navigationProvider",

@@ -6,7 +6,7 @@ import {
   clearLocalAttachmentPreviews,
   getLocalAttachmentAspectRatio,
   registerLocalAttachmentPreview,
-} from "@/lib/attachment-local-previews";
+} from "@/lib/composer/image-previews";
 import { AttachmentPreview } from "./AttachmentPreview";
 
 describe("AttachmentPreview", () => {

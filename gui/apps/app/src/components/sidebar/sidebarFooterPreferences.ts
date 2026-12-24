@@ -2,9 +2,12 @@ import { useAtom } from "jotai";
 import {
   usePluginSlots,
   type PluginSidebarFooterItemSlot,
-} from "@/lib/plugin-slots";
-import { arrangeByStoredOrder, reorderStoredOrder } from "@/lib/stored-order";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
+} from "@/lib/plugins/slots";
+import {
+  arrangeByStoredOrder,
+  reorderStoredOrder,
+} from "@/lib/settings/user-order";
+import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
 
 export type BuiltinFooterId = "settings" | "report-bug";
 

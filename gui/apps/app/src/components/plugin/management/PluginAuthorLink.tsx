@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 import { Link, useLocation } from "react-router";
 import type { PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-queries";
-import { getPluginsRoutePath, isPluginsRoutePath } from "@/lib/route-paths";
+import { getPluginsRoutePath } from "@cloudroom/client-core";
+import { isPluginsRoutePath } from "@/lib/links/routes";
 import { pluginMarketplaceAuthorKey } from "./plugin-marketplace-author";
 
 export function pluginAuthorPageSearch(

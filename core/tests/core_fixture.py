@@ -316,7 +316,7 @@ class ReplayTests(unittest.TestCase):
         start = {'request_id': 'auth-gated', 'harness': 'codex', 'model': 'fixture'}
         refused = api('POST', '/v1/sessions', start, 409)
         self.assertEqual(refused['code'], 'codex_auth_required')
-        self.assertIn('this sandbox has no Codex login. Sign in to Codex in', refused['error'])
+        self.assertIn('this sandbox has no Codex login. Signed in can mean your computer only. Use Connect in', refused['error'])
         # The website passes only short plain text on to a parent agent (web/lib/remote.ts plainReason).
         self.assertRegex(refused['error'], re.compile(r"^[\w ,;:'.()-]{1,160}$", re.ASCII))
         first = api('POST', '/v1/accounts/codex/login', {'request_id': 'login-one'}, 202)

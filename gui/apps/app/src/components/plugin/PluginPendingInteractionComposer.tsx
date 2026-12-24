@@ -11,9 +11,9 @@ import {
   drawsOwnPluginInteractionCard,
   isChatCardPluginInteraction,
   resolvePendingInteraction,
-} from "@/lib/plugin-slot-resolvers";
-import { usePluginSlots } from "@/lib/plugin-slots";
-import { sdk } from "@/lib/sdk";
+} from "@/lib/plugins/resolvers";
+import { usePluginSlots } from "@/lib/plugins/slots";
+import { sdk } from "@/lib/net/sdk";
 import {
   ACCESS_UNLOCK_PLUGIN_ID,
   ACCESS_UNLOCK_RENDERER_ID,
@@ -141,9 +141,20 @@ function InteractionPresentationFrame({
   sourceThread?: PendingInteractionSourceThread;
   children: ReactNode;
 }) {
+  const sourceLink = sourceThread ? (
+    <NavLink
+      to={sourceThread.href}
+      title={sourceThread.title}
+      className="mb-1.5 block max-w-full truncate text-xs text-subtle-foreground no-underline hover:underline"
+    >
+      From {sourceThread.title}
+    </NavLink>
+  ) : null;
+
   if (mode === "chat-card") {
     return (
       <section aria-label={title}>
+        {sourceLink}
         {children}
         <InteractionErrorText message={errorText} />
       </section>
@@ -157,15 +168,7 @@ function InteractionPresentationFrame({
         data-testid="plugin-interaction-own-card"
         className="mb-2"
       >
-        {sourceThread ? (
-          <NavLink
-            to={sourceThread.href}
-            title={sourceThread.title}
-            className="mb-1.5 block max-w-full truncate text-xs text-subtle-foreground no-underline hover:underline"
-          >
-            From {sourceThread.title}
-          </NavLink>
-        ) : null}
+        {sourceLink}
         {children}
         <InteractionErrorText message={errorText} />
       </section>

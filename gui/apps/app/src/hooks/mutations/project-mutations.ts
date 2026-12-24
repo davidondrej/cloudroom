@@ -5,9 +5,9 @@ import type {
   UpdateProjectRequest,
   UploadedPromptAttachment,
 } from "@cloudroom/server-contract";
-import { registerLocalAttachmentPreview } from "@/lib/attachment-local-previews";
+import { registerLocalAttachmentPreview } from "@/lib/composer/image-previews";
 import { recordUploadedAttachmentSize } from "@/lib/autosave-uploads";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import {
   invalidateProjectListQueries,
   invalidateProjectSourceQueries,

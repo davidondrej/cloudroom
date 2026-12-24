@@ -20,7 +20,7 @@ pub(super) fn command(config: &Config, profile: &HarnessConfig) -> Command {
     command
 }
 
-/// Fingerprint of the Codex account (ChatGPT `account_id`, or API key). `codex app-server` reloads a refreshed login on
+/// Fingerprint of the Codex account (ChatGPT workspace and user, or API key). `codex app-server` reloads a refreshed login on
 /// its own but skips another account's, so only an account switch restarts an idle agent (#4068). A missing or
 /// unreadable login is unknown (`None`), never a switch: a file briefly gone mid-write restarts nothing.
 pub(super) fn login(config: &Config) -> Option<u64> {
@@ -54,7 +54,27 @@ pub(super) fn login(config: &Config) -> Option<u64> {
     }
     let mut hasher = DefaultHasher::new();
     account.hash(&mut hasher);
+    // Every seat of a ChatGPT Business workspace shares its `account_id`: only who signed in tells them apart (#4109).
+    user(&auth["tokens"]["id_token"]).hash(&mut hasher);
     Some(hasher.finish())
+}
+
+/// Match the website's order of preference for identifying a seat, including email-only logins.
+fn user(id_token: &Value) -> Option<String> {
+    let payload = id_token.as_str()?.split('.').nth(1)?;
+    let claims: Value = serde_json::from_slice(&crate::fs::unbase64(payload)).ok()?;
+    let auth = &claims["https://api.openai.com/auth"];
+    let id = [&auth["chatgpt_user_id"], &auth["user_id"], &claims["sub"]]
+        .into_iter()
+        .find_map(|value| value.as_str().filter(|s| !s.is_empty()));
+    if let Some(id) = id {
+        return Some(id.to_owned());
+    }
+    let profile = &claims["https://api.openai.com/profile"];
+    [&claims["email"], &profile["email"]]
+        .into_iter()
+        .find_map(|value| value.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_lowercase)
 }
 
 pub(super) async fn initialize(handle: &Handle) -> io::Result<()> {

@@ -16,7 +16,7 @@ import {
   type CollapsedChildActivity,
 } from "@cloudroom/client-core";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
+import { splitLayoutAtom } from "@/lib/split/state";
 
 const childActivity = (
   overrides: Partial<CollapsedChildActivity> = {},

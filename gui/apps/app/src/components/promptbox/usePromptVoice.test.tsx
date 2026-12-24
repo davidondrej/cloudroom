@@ -6,7 +6,7 @@ import { useVoiceInput } from "@/hooks/useVoiceInput";
 import type { PromptBoxHandle } from "./PromptBoxInternal";
 import { usePromptVoice } from "./usePromptVoice";
 
-vi.mock("@/lib/api", () => ({
+vi.mock("@/lib/net/voice", () => ({
   transcribeVoiceInput: vi.fn(),
 }));
 

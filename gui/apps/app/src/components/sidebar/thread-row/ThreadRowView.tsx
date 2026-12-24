@@ -2,6 +2,7 @@ import {
   hasThreadListWorkingActivity,
   NO_COLLAPSED_CHILD_ACTIVITY,
   type CollapsedChildActivity,
+  getThreadRoutePath,
 } from "@cloudroom/client-core";
 import { cloudGitEnvironmentId, type ThreadListEntry } from "@cloudroom/domain";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
@@ -48,9 +49,8 @@ import { useComposedRefs } from "@/hooks/useComposedRefs";
 import { useHasFailedVoice } from "@/hooks/useUnsentVoice";
 import { useComputerUseActivity } from "@/lib/computer-use-active";
 import { useStartedByLoop } from "@/lib/loop-threads";
-import { usePluginThreadRowStatus } from "@/lib/plugin-thread-row-status";
-import { getThreadRoutePath } from "@/lib/route-paths";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { usePluginThreadRowStatus } from "@/lib/plugins/row-status";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import { usePaneContentSplitIndicator } from "../paneContentSplitIndicator";
 import { SidebarChildToggleChevron } from "../SidebarChildToggleChevron";
 import { showLoopMarkAtom } from "../sidebarCollapsedAtoms";
@@ -228,7 +228,7 @@ export function ThreadRowView({
   const hasHiddenChildren =
     parentMeta !== null && isParentCollapsed && hasChildren;
 
-  // A thread family burning credits fast gets a red second line and a red bottom edge (David, 2026-11-23, design D2,
+  // A thread family burning credits fast gets a small red second line and a red loader (David, 2026-12-24, design 6B,
   // docs/scopes/credit-burn.md). A GPU or resize row wins.
   const burnLine = formatCreditBurnSubtitle(burn, waiting);
   // A two-line row would break the pinned stack, so it scrolls like a normal row.
@@ -487,10 +487,13 @@ export function ThreadRowView({
         pluginRowStatus={pluginRowStatus}
       />
 
-      {/* A second line under the title, the row's full width (design D2). */}
+      {/* Every burn line starts with its number, which is a bit bolder than the words. */}
       {burnLine ? (
-        <span className="-mt-1 basis-full truncate pr-2 pl-5 text-xs font-medium text-destructive">
-          {burnLine}
+        <span className="-mt-[5px] basis-full truncate pr-2 pb-[5px] pl-5 text-xs text-destructive">
+          <span className="font-medium tabular-nums">
+            {burnLine.slice(0, burnLine.indexOf(" "))}
+          </span>
+          {burnLine.slice(burnLine.indexOf(" "))}
         </span>
       ) : null}
     </>

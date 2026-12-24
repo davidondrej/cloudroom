@@ -11,9 +11,9 @@ import { Ring } from "@/components/right-panel/tabs/SaveFile";
 import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount, useStoringAccount, type CloudDisk } from "@/hooks/queries/cloudroom-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { getMutationErrorMessage } from "@/lib/display/errors";
 import { inNativeApp } from "@/lib/native-app";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { CREDITS_PER_GB_MONTH, splitBillingLink } from "@/lib/stored-uploads";
 import { openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
 

@@ -47,7 +47,13 @@ import {
   autoStartProviderCliInstall,
   providerCliJobKey,
 } from "@/components/provider-cli/provider-cli-install-store";
-import { GIT_WORKTREE_ENVIRONMENT_PROVIDER_ID, PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID } from "@cloudroom/client-core";
+import {
+  GIT_WORKTREE_ENVIRONMENT_PROVIDER_ID,
+  PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
+  getThreadRoutePath,
+  getProjectComposeRoutePath,
+  getRootComposeRoutePath,
+} from "@cloudroom/client-core";
 import {
   encodeProviderValue,
   encodeReuseValue,
@@ -74,9 +80,9 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
-import type { FileOpenerOverride } from "@/lib/plugin-slot-resolvers";
+import type { FileOpenerOverride } from "@/lib/plugins/resolvers";
 import { usePluginNewThreadPanelActions } from "@/components/plugin/PluginPanelActions";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import { useCreateThread } from "@/hooks/mutations/thread-runtime-mutations";
 import {
   useCloseTerminal,
@@ -91,7 +97,7 @@ import { useHostProviderCliStatus } from "@/hooks/queries/system-queries";
 import {
   requestComposerFocus,
   subscribeComposerFocusRequests,
-} from "@/lib/composer-focus-requests";
+} from "@/lib/composer/registry";
 import { PluginComposerHostProvider } from "@/components/plugin/plugin-composer-host";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
@@ -102,17 +108,12 @@ import {
   type ForkThreadCreateSeed,
 } from "@cloudroom/client-core";
 import { recordModelPickAtom } from "@/lib/model-usage";
-import { useNavigateToThreadAfterCreatePreference } from "@/lib/root-compose-create-preference";
+import { useNavigateToThreadAfterCreatePreference } from "@/lib/settings/preferences";
 import {
   readInitialPromptFromSearch,
   stripInitialPromptFromSearch,
 } from "./root-compose-initial-prompt";
-import {
-  getThreadRoutePath,
-  getProjectComposeRoutePath,
-  getRootComposeRoutePath,
-  isRoutePath,
-} from "@/lib/route-paths";
+import { isRoutePath } from "@/lib/links/routes";
 import {
   getDesktopBrowserApi,
   isDesktopBrowserAvailable,
@@ -134,24 +135,22 @@ import type {
 import {
   resolveUrlOpenTarget,
   useOpenLinksInAppBrowserPreference,
-} from "@/lib/in-app-browser-link-preference";
+} from "@/lib/links/link-target";
 import type { MarkdownPreviewLinkHandler } from "@/components/ui/markdown-link";
-import { UrlOpenRoutingProvider } from "@/lib/url-open-routing";
+import { UrlOpenRoutingProvider } from "@/lib/links/open-url";
 import {
   AppNavigationHostProvider,
   type AppFilePreviewIntent,
   type AppFixedTabOpenIntent,
-} from "@/lib/app-navigation-host";
-import { openAppFixedTabFromDestinations } from "@/lib/app-fixed-tab-navigation";
-import {
-  normalizeExperimentalFileOpenOptions,
-  toFilePreviewLineRange,
-} from "@/lib/live-file-navigation";
+  openAppFixedTabFromDestinations,
+} from "@/lib/shell/navigation";
+import { normalizeExperimentalFileOpenOptions } from "@cloudroom/plugin-sdk/internal/file-navigation-validation";
+import { toFilePreviewLineRange } from "@/lib/links/plugin-files";
 import { useNewThreadOpenTiming, useSlowRenderSpan } from "@/lib/perf";
 import {
   rootComposeIntentAtom,
   useRootComposeProjectId,
-} from "@/lib/root-compose-selection";
+} from "@/lib/composer/new-thread";
 import {
   ROOT_COMPOSE_PINNED_PANEL_TOGGLE_POSITION_CLASS,
   RootComposeSecondaryContent,

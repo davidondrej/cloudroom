@@ -37,7 +37,7 @@ import {
   getPullRequestFix,
   getPullRequestGithubCheckStatus,
   PULL_REQUEST_STATE_DISPLAY,
-} from "@/lib/pull-request-display";
+} from "@/lib/display/pull-requests";
 import { PullRequestStatusPill } from "@/components/pull-request/PullRequestStatusPill";
 import { AnimatedBody } from "@/components/promptbox/banner/AnimatedBody";
 import {
@@ -58,7 +58,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@cloudroom/shared-ui/tooltip";
-import { useUrlAnchorClickHandler } from "@/lib/url-open-routing";
+import { useUrlAnchorClickHandler } from "@/lib/links/open-url";
 
 export interface ContextBannerMergeBaseConfig {
   branch: string;

@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { WaitingWake } from "room-plugin-automations/wake-events";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { appToast } from "@/components/ui/app-toast";
-import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
 import { clockTime, wakeKey } from "./PlanLimitRow.js";
 import { timelineRowHeaderClassName } from "./TimelineRowHeader.js";
 

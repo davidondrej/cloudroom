@@ -31,7 +31,7 @@ vi.mock("@/hooks/queries/host-queries", async (importOriginal) => ({
   usePrimaryHost: () => mocks.primaryHost,
 }));
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: { hosts: { pickFolder: mocks.pickFolder } },
 }));
 

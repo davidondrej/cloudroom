@@ -11,7 +11,7 @@ import {
   useSentAttachmentSave,
 } from "@/lib/autosave-uploads";
 import { splitBillingLink } from "@/lib/stored-uploads";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 const BENEFITS = [
   "They stay after you delete a thread",

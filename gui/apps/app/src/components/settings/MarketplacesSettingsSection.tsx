@@ -7,7 +7,7 @@ import { Input } from "@cloudroom/shared-ui/input";
 import { SettingsSection } from "@/components/ui/settings-section";
 import { appToast } from "@/components/ui/app-toast";
 import { Print, PrintDialog } from "@/components/plugin/PluginPrint";
-import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
+import { pluginAdminErrorMessage } from "@/lib/display/errors";
 import { invalidatePluginMarketplaces } from "@/hooks/cache-owners/plugin-cache-owner";
 import {
   addPluginMarketplace,

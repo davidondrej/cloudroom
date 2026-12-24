@@ -13,14 +13,17 @@ import { Textarea } from "@cloudroom/shared-ui/textarea";
 import { useUpdateExperiments } from "@/hooks/mutations/settings-mutations";
 import { useCloudroomAccount, useSetCopyLogins } from "@/hooks/queries/cloudroom-queries";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
-import { sdk } from "@/lib/sdk";
-import { copyToClipboardWithToast, useClipboardCopy } from "@/lib/clipboard";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
-import { formatRelativeTime } from "@/lib/relative-time";
+import { sdk } from "@/lib/net/sdk";
+import {
+  copyToClipboardWithToast,
+  useClipboardCopy,
+} from "@/lib/composer/clipboard";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
+import { formatRelativeTime } from "@/lib/threads/time";
 import { useMcpSignIn } from "@/components/CloudMcpSignIn";
 import { useThisComputer } from "@/hooks/useHostDaemon";
 import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
-import { getPluginConfigurationRoutePath } from "@/lib/route-paths";
+import { getPluginConfigurationRoutePath } from "@cloudroom/client-core";
 import { Link, useLocation } from "react-router";
 import { AutoMatchCard, EnvironmentSwitcher, GithubAccountsRow } from "./CloudEnvironmentsBar";
 
@@ -817,7 +820,7 @@ function SkillsCard({
 }
 
 /** MCP servers from this Mac's Claude Code and Codex. The Cloud environment says which ones are in the cloud. */
-function McpCard({ envId, inCloud, onSaved }: { envId: string | null; inCloud: string[]; onSaved: (data: CloudEnvironment) => void }) {
+export function McpCard({ envId, inCloud, onSaved }: { envId: string | null; inCloud: string[]; onSaved: (data: CloudEnvironment) => void }) {
   const here = useThisComputer();
   const signIn = useMcpSignIn(envId, "settings");
   const mac = signIn.servers;
@@ -834,7 +837,8 @@ function McpCard({ envId, inCloud, onSaved }: { envId: string | null; inCloud: s
     .map((server) => ({ ...server, cloud: inCloud.includes(server.name), macOnly: server.macOnly && !inCloud.includes(server.name) }))
     .sort((a, b) => Number(a.macOnly) - Number(b.macOnly) || a.name.localeCompare(b.name));
   const usable = servers.filter((server) => !server.macOnly);
-  const needSignIn = servers.filter((server) => server.cloud && "signIn" in server && server.signIn === "needed");
+  // A saved sign-in can expire or be revoked without the app knowing (#150), so signed-in servers can sign in again.
+  const signIns = servers.flatMap((server) => (server.cloud && "signIn" in server && server.signIn ? [{ name: server.name, again: server.signIn === "done" }] : []));
   const set = (cloud: boolean) => {
     const names = usable.filter((server) => server.cloud !== cloud).map((server) => server.name);
     if (names.length) change.mutate({ names, cloud });
@@ -880,15 +884,15 @@ function McpCard({ envId, inCloud, onSaved }: { envId: string | null; inCloud: s
             )}
           </div>
           {/* Servers that use OAuth need one sign-in for the cloud; the Mac's own login stays on the Mac. */}
-          {needSignIn.map((server) => (
+          {signIns.map((server) => (
             <div key={server.name} className="flex items-center justify-between gap-3 border-t border-border px-4 py-2.5">
               <div className="flex min-w-0 items-center gap-2.5 text-xs">
                 <Icon name="Lock" className="size-3.5 shrink-0 text-subtle-foreground" />
                 <span className="truncate font-mono text-foreground">{server.name}</span>
-                <span className="shrink-0 text-subtle-foreground">needs a cloud sign-in</span>
+                <span className="shrink-0 text-subtle-foreground">{server.again ? "cloud sign-in saved" : "needs a cloud sign-in"}</span>
               </div>
               <Button size="sm" variant="outline" disabled={signIn.waitingFor === server.name} onClick={() => signIn.start(server.name)}>
-                {signIn.waitingFor === server.name ? "Waiting for your browser…" : "Sign in"}
+                {signIn.waitingFor === server.name ? "Waiting for your browser…" : server.again ? "Sign in again" : "Sign in"}
               </Button>
             </div>
           ))}

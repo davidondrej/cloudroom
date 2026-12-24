@@ -18,12 +18,12 @@ import { appToast } from "@/components/ui/app-toast";
 import {
   recordPluginComposerActionUse,
   usePluginComposerActionUsage,
-} from "@/lib/plugin-composer-action-usage";
-import { useComposer, useComposerView } from "@/lib/plugin-sdk-hooks";
+} from "@/lib/plugins/action-usage";
+import { useComposer, useComposerView } from "@/lib/plugins/composer";
 import type {
   ResolvedComposerAction,
   ResolvedComposerPlusMenuItem,
-} from "@/lib/plugin-slot-resolvers";
+} from "@/lib/plugins/resolvers";
 import { useResolvedComposerActions } from "./composer-slot-hooks";
 import { PluginIcon } from "./PluginIcon";
 import { PluginSlotMount } from "./PluginSlotMount";
@@ -255,6 +255,7 @@ function PlusMenuEntryInner({
   className?: string;
   iconClassName?: string;
 }) {
+  "use no memo"; // The compiler can't see that a handle's draft changes: the handle stays the same.
   const composer = useComposer();
   const view = useComposerView();
   const disabledContext = { ...composer, draft: composer.draft, run: view.run };

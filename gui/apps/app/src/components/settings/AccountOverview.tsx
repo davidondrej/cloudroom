@@ -16,11 +16,14 @@ import { RoomLogo } from "@/components/ui/cloudroom-logo";
 import { SETTINGS_CARD_CLASS, SETTINGS_CARD_ROW_CLASS } from "@/components/ui/settings-section";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { useSystemProviders } from "@/hooks/queries/system-queries";
-import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
-import { CLOUD_CREDITS_SETTINGS_PATH } from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
+import {
+  getProviderIconInfo,
+  getProviderIconTintStyle,
+} from "@/lib/display/provider-icons";
+import { CLOUD_CREDITS_SETTINGS_PATH } from "@/lib/links/routes";
+import { sdk } from "@/lib/net/sdk";
 import { openUpgrade } from "@/lib/upgrade-prompt";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { inNativeApp } from "@/lib/upgrade-prompt";
 import { nativeApp } from "@/lib/native-app";
 import { getSettingsSectionRoutePath } from "./settings-sections";

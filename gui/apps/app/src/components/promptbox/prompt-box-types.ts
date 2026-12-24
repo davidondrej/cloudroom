@@ -18,7 +18,7 @@ import type { ComponentType, ReactNode, Ref } from "react";
 import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
 import type { VoiceUnsupportedReason } from "@/hooks/voice-input-support";
 import type { FeatureUsageExecution } from "@/lib/feature-usage";
-import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
+import type { ComposerTextEffectSource } from "@/lib/composer/registry";
 import type { LiveText } from "@/lib/live-voice";
 import type { ComposerEditorLayout } from "./ComposerEditorSlot";
 import type { PromptMentionLinkResolver } from "./editor/prompt-mention-link";

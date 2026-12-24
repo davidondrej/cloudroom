@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
-import type { PluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
-import type { PluginNavPanelSlot } from "@/lib/plugin-slots";
+import type { PluginNavPanelChrome } from "@/lib/plugins/nav-panels";
+import type { PluginNavPanelSlot } from "@/lib/plugins/slots";
 import { SITES_ROW } from "@/lib/sites-offer";
 
 export const MORE_MENU_TRIGGER_TEST_ID = "sidebar-navigation-more-trigger";

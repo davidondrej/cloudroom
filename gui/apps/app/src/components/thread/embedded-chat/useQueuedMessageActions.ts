@@ -8,9 +8,9 @@ import {
   useSendThreadQueuedMessage,
   useUpdateThreadQueuedMessage,
 } from "@/hooks/mutations/thread-runtime-mutations";
-import { showMutationErrorToast } from "@/lib/mutation-errors";
-import type { QueuedMessageReorderRequest } from "@/lib/queued-message-reorder";
-import { RoomHttpError } from "@/lib/sdk";
+import { showMutationErrorToast } from "@/lib/display/errors";
+import type { QueuedMessageReorderRequest } from "@/lib/composer/queue";
+import { RoomHttpError } from "@/lib/net/sdk";
 import type { InlineQueuedMessageEditState } from "./useInlineQueuedMessageEditing";
 
 type QueuedMessageSendGuard = "current-head" | "exists" | "none";

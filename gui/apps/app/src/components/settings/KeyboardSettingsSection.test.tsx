@@ -19,7 +19,7 @@ import { collectPluginAppRegistrations } from "@cloudroom/plugin-sdk/internal/pl
 import {
   setPluginSlotRegistrations,
   removePluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { KeyboardSettingsSection } from "./KeyboardSettingsSection";
 
 const testState = vi.hoisted(() => {

@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 219
+
+Secure input for your API keys (2026-12-24)
+
+### Changes
+
+- When an agent needs an API key, a Secure input field opens right in the chat, and the key is never sent to the agent.
+- On a Mac, Computer Use reads the words on screen, so agents can work in apps that hide their button names.
+- Very long turns and busy subagents keep updating smoothly in the chat.
+- The Skills page shows only trusted publishers, and Cloudroom warns you if a known fake skill is installed.
+- Two Codex Business seats from the same workspace now work as separate accounts.
+- Security fixes.
+
 ## 218
 
 Huge chats open in an instant (2026-12-23)

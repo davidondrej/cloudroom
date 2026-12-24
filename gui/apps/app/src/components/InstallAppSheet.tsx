@@ -2,7 +2,7 @@ import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react
 import { Button } from "@cloudroom/shared-ui/button";
 import { useMediaQuery } from "@cloudroom/shared-ui/hooks/use-media-query";
 import { RoomLogo } from "@/components/ui/cloudroom-logo";
-import { getAppSurface } from "@/lib/app-surface";
+import { getAppSurface } from "@/lib/shell/surface";
 import { usePopup } from "@/lib/popups";
 
 type InstallPromptEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: "accepted" | "dismissed" }> };

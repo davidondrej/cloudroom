@@ -17,8 +17,8 @@ import {
   resetComputerUseActiveForTest,
   setComputerUseActiveForTest,
 } from "@/lib/computer-use-active";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import { SPLIT_LAYOUT_STORAGE_KEY } from "@/lib/split-layout/persistence";
+import { splitLayoutAtom } from "@/lib/split/state";
+import { SPLIT_LAYOUT_STORAGE_KEY } from "@/lib/split/layout";
 import {
   SIDEBAR_ROW_COMPUTER_USE_STATE_CLASS,
   SIDEBAR_ROW_OPEN_IN_SPLIT_STATE_CLASS,

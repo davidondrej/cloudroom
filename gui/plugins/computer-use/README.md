@@ -10,6 +10,7 @@ plugin asks the user once per thread, then forwards calls to a private
 - **Host** (`host.ts`): downloads the pinned driver on first use, starts it on a private socket, runs calls, saves screenshots to files.
 - **App** (`app.tsx`): the approval card and the Settings section (macOS permissions, driver controls).
 - **Multi-step calls** (`steps.ts`): keeps every step of Cua's `run_steps` in the one app the call names.
+- **Screen text** (`screen-text.ts`): on a Mac, ends the tree of a window that names few controls with the words on its screenshot and their `x,y`, read by macOS's own Vision.
 - **Faster routes** (`routes.ts`): tells agents once per app about a better way than clicking, like Roblox Studio's MCP server.
 - **Skill** (`skills/computer-use`): teaches agents to look once, plan, act in one call, and read what changed.
 

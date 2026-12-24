@@ -8,11 +8,15 @@ import { ProviderIcon } from "@/components/plugin/ProviderIcon";
 import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
-import { getAppSurface } from "@/lib/app-surface";
+import { getAppSurface } from "@/lib/shell/surface";
 import { CLOUD_LOGIN_FIXED_EVENT } from "@/lib/cloud-reconnect";
-import { callPluginRpc, useProviders, useRoomContext } from "@/lib/plugin-sdk-hooks";
+import {
+  callPluginRpc,
+  useProviders,
+  useRoomContext,
+} from "@/lib/plugins/sdk-hooks";
 import { useOnboardingOpen, usePlanLoopsPopup, usePopupSlot } from "@/lib/popups";
-import { getPluginPanelRoutePath } from "@/lib/route-paths";
+import { getPluginPanelRoutePath } from "@cloudroom/client-core";
 import { openUpgrade, splitUpgradeLink } from "@/lib/upgrade-prompt";
 
 // The 1-click Loops pop-up (ADR 20261201-134030, docs/scopes/loops.md#after-buying-a-plan):

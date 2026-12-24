@@ -5,10 +5,10 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@cloudro
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { COMPUTER } from "@cloudroom/domain";
 import { SettingsRow, SettingsRowList, SettingsSection } from "@/components/ui/settings-section";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { isPhoneRelay, signOutPhone } from "@/cloud/cloud-mode";
 import { viewingOtherMac } from "@/cloud/mac-connection";
-import { useClipboardCopy } from "@/lib/clipboard";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
 import { useCloudroomAccount, useSignInLinkOpener } from "@/hooks/queries/cloudroom-queries";
 import { MacAccessMenuItems, useMacAccessLevel, MAC_ACCESS_TITLE } from "@/components/sidebar/MacAccessChip";
 import { FixPrompt } from "@/components/ui/fix-prompt";

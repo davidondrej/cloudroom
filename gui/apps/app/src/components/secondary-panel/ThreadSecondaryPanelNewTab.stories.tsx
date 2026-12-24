@@ -9,7 +9,7 @@ import type {
 } from "@cloudroom/server-contract";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 import { WithDesktopBrowser } from "../../../.ladle/story-desktop";
-import { createAppQueryClient } from "@/lib/query-client";
+import { createAppQueryClient } from "@/lib/net/query";
 import {
   environmentPathsQueryKey,
   threadStoragePathsQueryKey,

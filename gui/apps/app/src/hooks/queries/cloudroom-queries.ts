@@ -6,16 +6,20 @@ import { COMPUTER_TITLE, DSH, deriveProjectNameFromPath, isKnownModel, reasoning
 import type { CloudEnvironmentSummary, CloudroomStatus, MacAccessLevel, NativeSession, NativeSessionBatch, RepoSuggestion, SessionImportResult } from "@cloudroom/sdk/browser";
 import type { ProjectSelectorSuggestions } from "@/components/pickers/ProjectSelector";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
 import { relayConnectionError, OtherMacUnavailableError, viewingOtherMac } from "@/cloud/mac-connection";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { sdk } from "@/lib/sdk";
-import { noteModelNames } from "@/lib/model-catalog-cache";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { sdk } from "@/lib/net/sdk";
+import { noteModelNames } from "@/lib/settings/caches";
 import { sidebarNavigationQueryKey, threadReasoningSaveKey } from "@/hooks/queries/query-keys";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { appToast } from "@/components/ui/app-toast";
-import { getMutationErrorMessage, shouldShowMutationErrorToast, showMutationErrorToast } from "@/lib/mutation-errors";
-import { reasoningLevelLabel } from "@/lib/reasoning-labels";
+import {
+  getMutationErrorMessage,
+  shouldShowMutationErrorToast,
+  showMutationErrorToast,
+} from "@/lib/display/errors";
+import { reasoningLevelLabel } from "@/lib/composer/labels";
 import { checkStrikeSoon } from "@/lib/popups";
 
 export const cloudroomStatusSchema = z.object({

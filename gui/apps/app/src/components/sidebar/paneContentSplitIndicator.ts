@@ -9,8 +9,8 @@ import {
   type PaneContent,
   type PaneRect,
   type SplitLayout,
-} from "@/lib/split-layout";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
+} from "@/lib/split/layout";
+import { splitLayoutAtom } from "@/lib/split/state";
 
 export interface MiniMapSlot {
   paneId: string;

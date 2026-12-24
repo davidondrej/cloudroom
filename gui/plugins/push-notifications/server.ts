@@ -245,6 +245,7 @@ export function createPushNotificationsPlugin(options: PluginOptions = {}) {
         phones = null;
         return { ok: true as const };
       },
+      "notifications.quiet": (input) => room.sdk.cloudroom.quietNudge(input),
     });
 
     room.cli.register({

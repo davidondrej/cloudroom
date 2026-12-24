@@ -4,7 +4,7 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { PROMPT_STACK_ON_INPUT_CLASS, PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
 import { useLiveSite } from "@/hooks/useThreadSite";
-import { getLocalStorage } from "@/lib/browser-storage";
+import { getLocalStorage } from "@/lib/settings/storage";
 import { sendCorner, useCard, useCardBudget } from "@/lib/popups";
 import { useSitesOffer } from "@/lib/sites-offer";
 

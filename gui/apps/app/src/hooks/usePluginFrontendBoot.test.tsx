@@ -6,18 +6,19 @@ import {
   markPluginFrontendsSettled,
   resetPluginFrontendBootStateForTest,
   usePluginFrontendsSettled,
-} from "@/lib/plugin-frontend-boot-state";
+} from "@/lib/plugins/boot-state";
 import {
   markRouteContentPainted,
   resetRouteContentPaintForTest,
-} from "@/lib/route-content-paint";
+} from "@/lib/shell/dom";
 
 const mocks = vi.hoisted(() => ({
   bootPluginFrontends: vi.fn(async () => {}),
   systemConfigData: undefined as unknown,
 }));
 
-vi.mock("@/lib/plugin-frontend-lazy", () => ({
+vi.mock("@/lib/plugins/boot", async (original) => ({
+  ...(await original<object>()),
   bootPluginFrontends: mocks.bootPluginFrontends,
 }));
 

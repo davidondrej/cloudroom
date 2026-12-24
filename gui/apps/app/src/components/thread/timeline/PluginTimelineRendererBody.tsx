@@ -11,8 +11,8 @@ import {
   getPluginSlotSnapshot,
   subscribePluginSlots,
   type PluginTimelineRendererSlot,
-} from "@/lib/plugin-slots";
-import { resolveTimelineRenderer } from "@/lib/plugin-slot-resolvers";
+} from "@/lib/plugins/slots";
+import { resolveTimelineRenderer } from "@/lib/plugins/resolvers";
 import { useThreadProvider } from "../thread-provider-context.js";
 
 export type PluginRenderableWorkRow = Extract<

@@ -28,6 +28,8 @@ import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { trackEnvironmentAttach } from "../environments/environment-engine.js";
 import { DEFAULT_ENVIRONMENT_PROVIDER_ID } from "../environments/environment-provider-ids.js";
+import { isLocalManagedWorktree } from "../environments/engine-state.js";
+import { worktreeHasWork } from "../environments/worktree-work.js";
 import { runLiveHostCommand } from "../hosts/live-command.js";
 import { isHostUnavailableApiError } from "../hosts/online-rpc.js";
 import { appendThreadEventInTransaction } from "./thread-events.js";
@@ -216,6 +218,7 @@ function attachReadyEnvironment(
   args: {
     currentEnvironment: EnvironmentRow;
     createdEnvironment: boolean;
+    keepCurrentFolder: boolean;
     targetEnvironment: ReadyEnvironment;
     thread: Thread;
     turnId: string;
@@ -244,12 +247,27 @@ function attachReadyEnvironment(
         return { kind: "environment_changed" };
       }
 
+      // Cleanup may have parked or retired the target meanwhile (#5194).
+      const target = getEnvironment(tx, args.targetEnvironment.id);
+      const retiring = (row: EnvironmentRow) =>
+        row.teardownStatus === "running" || row.teardownStatus === "removed";
+      if (
+        target?.status !== "ready" ||
+        target.path !== args.targetEnvironment.path ||
+        (target.parkedAt !== null &&
+          args.targetEnvironment.parkedAt === null) ||
+        (retiring(target) && !retiring(args.targetEnvironment))
+      ) {
+        return { kind: "environment_changed" };
+      }
+
       updateThread(tx, deps.hub, latestThread.id, {
         environmentId: args.targetEnvironment.id,
       });
       if (
+        args.keepCurrentFolder ||
         args.currentEnvironment.environmentProviderId ===
-        DEFAULT_ENVIRONMENT_PROVIDER_ID.personalWorkspace
+          DEFAULT_ENVIRONMENT_PROVIDER_ID.personalWorkspace
       )
         detachEnvironmentWithoutOpenThreads(tx, args.currentEnvironment.id);
       appendThreadEventInTransaction(tx, {
@@ -517,6 +535,11 @@ export async function handleUpdateEnvironmentDirectoryToolCall(
     createdEnvironment = true;
   }
 
+  // A Local worktree left with uncommitted work stays as it is: cleanup
+  // would commit that work and delete the folder (#5194).
+  const keepCurrentFolder =
+    isLocalManagedWorktree(deps, args.currentEnvironment) &&
+    (await worktreeHasWork(args.currentEnvironment.path!));
   let attachResult: AttachEnvironmentResult;
   try {
     assertEnvironmentPathAvailable(deps, {
@@ -526,6 +549,7 @@ export async function handleUpdateEnvironmentDirectoryToolCall(
     attachResult = attachReadyEnvironment(deps, {
       currentEnvironment: args.currentEnvironment,
       createdEnvironment,
+      keepCurrentFolder,
       targetEnvironment,
       thread: args.thread,
       turnId: args.turnId,

@@ -73,9 +73,12 @@
 - `room-cli skill show <skill-id> --json` returns the revision. Pass that revision,
   plus `--file`, to `room-cli skill update <skill-id>`. Use update or delete only when
   the list says editable.
-- Use `room-cli skill search [query]` for live skills.sh results. With no query it
-  lists what is trending. The page defaults to zero, and the page size defaults
-  to 24. The `ranking` field names the selected leaderboard.
+- Use `room-cli skill search [query]` for live skills.sh results from publishers
+  Cloudroom trusts. With no query it lists what is trending. The page defaults
+  to zero, and the page size defaults to 24. The `ranking` field names the
+  selected leaderboard.
+- Add skills with `room-cli skill install`, not `npx skills add`: it refuses known
+  fakes that install malware.
 - In JSON, `installs` is the ranking-window count. `lifetimeInstalls` is the
   resolved lifetime count or `null`. Resolution covers at most 48 rows and can
   fail at any page size. Human output prints `—` for an unresolved lifetime

@@ -29,6 +29,7 @@ import {
   readTimelineSelectionMemoDataChars,
   readTimelineSelectionMemoRetainedRows,
   rememberLatestTimelineSelection,
+  setTimelineSelectionMemoMaxDataCharsForTesting,
   TIMELINE_SELECTION_MEMO_MAX_ENTRIES,
   TIMELINE_SELECTION_MEMO_MAX_ROWS,
 } from "../../../src/services/threads/timeline-selection-memo.js";
@@ -55,6 +56,7 @@ interface BuildArgs {
   includeDiagnosticOperations: boolean;
   maxSeq?: number;
   page: ThreadTimelinePageRequest;
+  responseByteBudget?: number;
   variant: TimelineVariant;
 }
 
@@ -650,6 +652,47 @@ function planStepsRow(turnId: string, id: string, step: string): RowSpec {
   });
 }
 
+function steerTo(expectedTurnId: string, kind = "steer") {
+  return { kind, expectedTurnId };
+}
+
+function rejected(value: number): RowSpec {
+  return {
+    data: {
+      requestId: encodeClientTurnRequestIdNumber({ value }),
+      reason: "turn_not_active",
+      message: "Turn ended",
+    },
+    type: "client/turn/rejected",
+  };
+}
+
+function rateLimitsRow(): RowSpec {
+  return {
+    data: {
+      rateLimits: {
+        providerId: "codex",
+        status: "allowed",
+        kind: "subscription-window",
+        windows: [],
+        reachedReason: null,
+        overageStatus: null,
+        overageReason: null,
+      },
+    },
+    providerThreadId,
+    type: "provider/rateLimits/updated",
+  };
+}
+
+function warningRow(turnId: string): RowSpec {
+  return {
+    data: { category: "general", summary: "Bash was denied" },
+    turnId,
+    type: "provider/warning",
+  };
+}
+
 describe("latest timeline selection memo", () => {
   it("matches a cold build over randomized streaming, out-of-order deltas, rewrites, prunes and context clears", () => {
     let reused = 0;
@@ -748,7 +791,7 @@ describe("latest timeline selection memo", () => {
     });
   });
 
-  it("reuses the selection for root deltas, plain items and childless tool calls, and rebuilds for parented rows or tool calls with children", () => {
+  it("reuses the selection for root deltas, plain items, tool calls and their child rows, and rebuilds for a child row past a user request", () => {
     withTestThread((testThread) => {
       const args = latestArgs("default");
       append(testThread, [
@@ -844,7 +887,7 @@ describe("latest timeline selection memo", () => {
         },
       ]);
       const parented = expectWarmEqualsCold(testThread, args, "parented");
-      expect(selectionWasReused(parented.profile)).toBe(false);
+      expect(selectionWasReused(parented.profile)).toBe(true);
 
       append(testThread, [
         agentToolCall("item/completed", "turn-1", "agent-1"),
@@ -854,7 +897,30 @@ describe("latest timeline selection memo", () => {
         args,
         "tool call with child rows",
       );
-      expect(selectionWasReused(delegatingCompleted.profile)).toBe(false);
+      expect(selectionWasReused(delegatingCompleted.profile)).toBe(true);
+
+      append(testThread, [agentToolCall("item/started", "turn-1", "agent-2")]);
+      expectWarmEqualsCold(testThread, args, "agent-2 started");
+      // A system notice and a steer at the running turn don't move the boundary.
+      const notice = userRequest(2, { kind: "new-turn" }, "Task finished");
+      notice.data!.initiator = "system";
+      append(testThread, [
+        notice,
+        userRequest(3, { kind: "steer", expectedTurnId: "turn-1" }, "Steer"),
+      ]);
+      expectWarmEqualsCold(testThread, args, "notice and steer");
+      append(testThread, [childCommand("turn-1", "child-2", "agent-2")]);
+      const pastNotice = expectWarmEqualsCold(testThread, args, "past notice");
+      expect(selectionWasReused(pastNotice.profile)).toBe(true);
+      append(testThread, [userRequest(4, { kind: "new-turn" }, "Next")]);
+      expectWarmEqualsCold(testThread, args, "user request");
+      append(testThread, [childCommand("turn-1", "child-3", "agent-2")]);
+      const pastRequest = expectWarmEqualsCold(
+        testThread,
+        args,
+        "child row past a user request",
+      );
+      expect(selectionWasReused(pastRequest.profile)).toBe(false);
     });
   });
 
@@ -1802,7 +1868,7 @@ describe("latest timeline selection memo", () => {
     });
   });
 
-  it("skips the repeat child probe when a childless tool call completes, and re-probes after a child row", () => {
+  it("skips repeat child and parent probes for tool calls whose rows are in the selection", () => {
     withTestThread((testThread) => {
       const args = latestArgs("default");
       append(testThread, [
@@ -1842,7 +1908,7 @@ describe("latest timeline selection memo", () => {
           selectionWasReused(
             expectWarmEqualsCold(testThread, args, "tc-2 child").profile,
           ),
-        ).toBe(false);
+        ).toBe(true);
 
         prepare.mockClear();
         append(testThread, [agentToolCall("item/completed", "turn-1", "tc-2")]);
@@ -1851,11 +1917,286 @@ describe("latest timeline selection memo", () => {
           args,
           "tc-2 completed",
         );
-        expect(selectionWasReused(completedWithChild.profile)).toBe(false);
-        expect(prepare).toHaveBeenCalledWith(childProbeSql);
+        expect(selectionWasReused(completedWithChild.profile)).toBe(true);
+        expect(prepare).not.toHaveBeenCalledWith(childProbeSql);
+
+        // A parent the cold build read is confirmed once, then trusted.
+        append(testThread, [agentToolCall("item/started", "turn-1", "tc-3")]);
+        clearCrossBuildTimelineCaches(testThread.db);
+        expectWarmEqualsCold(testThread, args, "tc-3 cold");
+        const parentProbeSql = expect.stringContaining(
+          "events_delegating_item_lookup_idx",
+        );
+        prepare.mockClear();
+        append(testThread, [childCommand("turn-1", "child-2", "tc-3")]);
+        const probed = expectWarmEqualsCold(testThread, args, "tc-3 child");
+        expect(selectionWasReused(probed.profile)).toBe(true);
+        expect(prepare).toHaveBeenCalledWith(parentProbeSql);
+        prepare.mockClear();
+        append(testThread, [childCommand("turn-1", "child-3", "tc-3")]);
+        const trusted = expectWarmEqualsCold(testThread, args, "tc-3 child 2");
+        expect(selectionWasReused(trusted.profile)).toBe(true);
+        expect(prepare).not.toHaveBeenCalledWith(parentProbeSql);
       } finally {
         prepare.mockRestore();
       }
+    });
+  });
+
+  it("lets an oversized entry drop output far above its page, and rebuilds cold once a page reaches it", () => {
+    const cap = 250_000;
+    setTimelineSelectionMemoMaxDataCharsForTesting(cap);
+    try {
+      withTestThread((testThread) => {
+        const args = latestArgs("default");
+        const command = (index: number): RowSpec[] => {
+          const output = `${index} `.padEnd(2_000, "x");
+          const item = {
+            approvalStatus: null,
+            command: `cat file-${index}`,
+            cwd: "/tmp/memo",
+            id: `command-${index}`,
+            type: "commandExecution",
+          } as const;
+          return [
+            itemRow("item/started", "turn-1", { ...item, status: "pending" }),
+            deltaRow(
+              "item/commandExecution/outputDelta",
+              "turn-1",
+              item.id,
+              output,
+            ),
+            itemRow("item/completed", "turn-1", {
+              ...item,
+              aggregatedOutput: output,
+              exitCode: 0,
+              status: "completed",
+            }),
+          ];
+        };
+        append(testThread, [
+          ...startTurn(initialState()),
+          agentToolCall("item/started", "turn-1", "agent-1"),
+        ]);
+        for (let index = 0; index < 100; index += 1) {
+          append(testThread, command(index));
+        }
+        expectWarmEqualsCold(testThread, args, "initial");
+        expect(
+          readTimelineSelectionMemoDataChars(testThread.db),
+        ).toBeGreaterThan(0);
+        expect(
+          readTimelineSelectionMemoDataChars(testThread.db),
+        ).toBeLessThanOrEqual(cap);
+
+        append(testThread, [
+          ...command(100),
+          childCommand("turn-1", "child-1", "agent-1"),
+        ]);
+        const appended = expectWarmEqualsCold(testThread, args, "appended");
+        expect(selectionWasReused(appended.profile)).toBe(true);
+
+        // A one-row page lets more go; the next full page reaches that output.
+        forgetLatestTimelineSelections(testThread.db, testThread.thread.id);
+        expectWarmEqualsCold(
+          testThread,
+          { ...args, responseByteBudget: 1 },
+          "one row",
+        );
+        const reached = expectWarmEqualsCold(testThread, args, "reached");
+        expect(
+          reached.profile.stageTimings.filter(
+            (timing) => timing.stage === "selection-memo-lookup",
+          ),
+        ).toHaveLength(2);
+        append(testThread, command(101));
+        const after = expectWarmEqualsCold(testThread, args, "after");
+        expect(selectionWasReused(after.profile)).toBe(true);
+      });
+    } finally {
+      setTimelineSelectionMemoMaxDataCharsForTesting(null);
+    }
+  });
+
+  it("lets go of every output shape off the page across parallel subagents, and charges what stays by its decoded size", () => {
+    const cap = 200_000;
+    setTimelineSelectionMemoMaxDataCharsForTesting(cap);
+    try {
+      withTestThread((testThread) => {
+        const args = latestArgs("default");
+        // Escaped Windows output: its stored JSON is much longer than its text.
+        let windowsOutput = "";
+        while (windowsOutput.length < 2_000) {
+          windowsOutput += 'C:\\code\\app\\src\\file.ts "ok"\r\n';
+        }
+        const round = (index: number): RowSpec[] => {
+          const command = {
+            approvalStatus: null,
+            command: "dir",
+            cwd: "C:\\code",
+            id: `command-${index}`,
+            type: "commandExecution",
+          } as const;
+          const acp = {
+            arguments: { cmd: "run" },
+            id: `acp-${index}`,
+            server: "acp",
+            tool: "terminal",
+            type: "toolCall",
+          } as const;
+          return [
+            itemRow(
+              "item/started",
+              "turn-1",
+              { ...command, status: "pending" },
+              "agent-a",
+            ),
+            {
+              ...deltaRow(
+                "item/commandExecution/outputDelta",
+                "turn-1",
+                command.id,
+                windowsOutput,
+              ),
+              parentToolCallId: "agent-a",
+            },
+            itemRow(
+              "item/completed",
+              "turn-1",
+              {
+                ...command,
+                aggregatedOutput: windowsOutput,
+                exitCode: 0,
+                status: "completed",
+              },
+              "agent-a",
+            ),
+            itemRow(
+              "item/completed",
+              "turn-1",
+              {
+                ...acp,
+                result: { exitCode: 0, stdout: `${index} `.padEnd(2_000, "x") },
+                status: "completed",
+              },
+              "agent-b",
+            ),
+          ];
+        };
+        append(testThread, [
+          ...startTurn(initialState()),
+          agentToolCall("item/started", "turn-1", "agent-a"),
+          agentToolCall("item/started", "turn-1", "agent-b"),
+        ]);
+        for (let index = 0; index < 100; index += 1) {
+          append(testThread, round(index));
+        }
+        expectWarmEqualsCold(testThread, args, "initial");
+        const memoChars = readTimelineSelectionMemoDataChars(testThread.db);
+        expect(memoChars).toBeGreaterThan(0);
+        expect(memoChars).toBeLessThanOrEqual(cap);
+        append(testThread, round(100));
+        const appended = expectWarmEqualsCold(testThread, args, "appended");
+        expect(selectionWasReused(appended.profile)).toBe(true);
+      });
+    } finally {
+      setTimelineSelectionMemoMaxDataCharsForTesting(null);
+    }
+  });
+
+  it("covers a parent from its first child row on, and uncovers it at its completion in the same batch", () => {
+    withTestThread((testThread) => {
+      const args = latestArgs("default");
+      append(testThread, [
+        ...startTurn(initialState()),
+        agentToolCall("item/started", "turn-1", "agent-1"),
+      ]);
+      expectWarmEqualsCold(testThread, args, "initial");
+      append(testThread, [
+        childCommand("turn-1", "child-1", "agent-1"),
+        agentToolCall("item/completed", "turn-1", "agent-1"),
+      ]);
+      const batch = expectWarmEqualsCold(testThread, args, "child, completion");
+      expect(selectionWasReused(batch.profile)).toBe(true);
+      const prepare = vi.spyOn(testThread.db.$client, "prepare");
+      try {
+        append(testThread, [childCommand("turn-1", "child-2", "agent-1")]);
+        expectWarmEqualsCold(testThread, args, "late child");
+        expect(prepare).toHaveBeenCalledWith(
+          expect.stringContaining("events_delegating_item_lookup_idx"),
+        );
+      } finally {
+        prepare.mockRestore();
+      }
+    });
+  });
+
+  it("reuses the selection for notices and for pending, accepted, rejected and system steers", () => {
+    withTestThread((testThread) => {
+      const args = latestArgs("default");
+      append(testThread, [
+        ...startTurn(initialState()),
+        agentToolCall("item/started", "turn-1", "agent-1"),
+      ]);
+      expectWarmEqualsCold(testThread, args, "initial");
+      const notice = userRequest(3, steerTo("turn-1", "auto"), "Task done");
+      notice.data!.initiator = "system";
+      const steps: [string, RowSpec[]][] = [
+        [
+          "notices",
+          [
+            rateLimitsRow(),
+            warningRow("turn-1"),
+            { ...warningRow("turn-1"), parentToolCallId: "agent-1" },
+          ],
+        ],
+        ["pending", [userRequest(2, steerTo("turn-1"), "Steer")]],
+        ["accepted", [acceptedInput(2, "turn-1")]],
+        ["system", [notice, acceptedInput(3, "turn-1")]],
+        ["pending again", [userRequest(5, steerTo("turn-1"), "More")]],
+        ["accepted from rows", [acceptedInput(5, "turn-1")]],
+        ["rejected", [userRequest(4, steerTo("turn-1"), "Late"), rejected(4)]],
+      ];
+      for (const [label, rows] of steps) {
+        const sent = getLatestThreadSequence(testThread.db, {
+          threadId: testThread.thread.id,
+        });
+        append(testThread, rows);
+        if (label === "accepted from rows") {
+          // A lagging read leaves an entry of rows, not prepared events.
+          clearCrossBuildTimelineCaches(testThread.db);
+          expectWarmEqualsCold(testThread, { ...args, maxSeq: sent }, "lag");
+        }
+        const warm = expectWarmEqualsCold(testThread, args, label);
+        expect(selectionWasReused(warm.profile), label).toBe(true);
+      }
+    });
+  });
+
+  it("rebuilds for a steer that moves the boundary, an accepted request before the window, or a request another turn accepted", () => {
+    withTestThread((testThread) => {
+      const args = singleSegmentArgs;
+      const state = initialState();
+      append(testThread, [...startTurn(state), acceptedInput(9, "turn-1")]);
+      const notice = userRequest(8, steerTo("turn-1", "auto"), "Task done");
+      notice.data!.initiator = "system";
+      append(testThread, [notice, userRequest(5, steerTo("turn-1"), "Wait")]);
+      expectWarmEqualsCold(testThread, args, "pending");
+      append(testThread, [
+        userRequest(6, steerTo("turn-1"), "Steer"),
+        acceptedInput(6, "turn-1"),
+      ]);
+      const boundary = expectWarmEqualsCold(testThread, args, "boundary");
+      expect(selectionWasReused(boundary.profile)).toBe(false);
+      state.requestCounter = 10;
+      append(testThread, [completeTurn(state, "turn-1"), ...startTurn(state)]);
+      expectWarmEqualsCold(testThread, args, "turn 2");
+      append(testThread, [acceptedInput(8, "turn-2")]);
+      const late = expectWarmEqualsCold(testThread, args, "before window");
+      expect(selectionWasReused(late.profile)).toBe(false);
+      append(testThread, [userRequest(9, steerTo("turn-2"), "Again")]);
+      const other = expectWarmEqualsCold(testThread, args, "other turn");
+      expect(selectionWasReused(other.profile)).toBe(false);
     });
   });
 

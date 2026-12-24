@@ -7,7 +7,7 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { BANNER_CLASS, publishBannerHeight } from "./DesktopUpdateBanner";
 import { useCloudLogins, useCloudroomAccount, useCloudroomThread } from "@/hooks/queries/cloudroom-queries";
 import { DeviceCode } from "@/components/thread/timeline/CloudLoginRow";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import { cancelCloudReconnect, CLOUD_LOGIN_FIXED_EVENT, RECONNECT_EVENT, reconnectCloud, useCloudReconnect } from "@/lib/cloud-reconnect";
 
 // The X hides it until the app restarts (David, 2026-11-09).

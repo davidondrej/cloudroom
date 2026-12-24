@@ -1,8 +1,8 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { appToast } from "@/components/ui/app-toast";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { sdk } from "@/lib/sdk";
+import { getMutationErrorMessage } from "@/lib/display/errors";
+import { sdk } from "@/lib/net/sdk";
 import { timelineRowHeaderClassName } from "./TimelineRowHeader.js";
 
 /** "Do this every day at 9:00?" under a finished job worth repeating (docs/scopes/loops.md, "Finished jobs offer a loop").

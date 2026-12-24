@@ -161,6 +161,30 @@ it("copies a non-repo-root project's .env files only from its root and the roots
     execFileSync("git", ["init", "-q", join(root, "checkout")]);
     writeFileSync(join(root, "checkout/.gitignore"), ".env*\n");
     expect((await localFiles(inner, "env")).sort()).toEqual([".env"]);
+
+    // An untracked `.env` link that can never work in Cloud stays here: an absolute one, or one out of the checkout, or out
+    // of a folder in none. One to a new untracked file in the checkout still goes, and so does one Git tracks (#1370).
+    symlinkSync("/Users/a/.env", join(root, ".env.local"));
+    symlinkSync("../../.env", join(root, "checkout/.env.up"));
+    symlinkSync("/Users/a/.env", join(root, "checkout/.env.example"));
+    symlinkSync("config/dev.env", join(inner, ".env.dev"));
+    symlinkSync("../../.env", join(inner, ".env.out"));
+    symlinkSync("/Users/a/.env", join(inner, ".env.kept"));
+    writeFileSync(join(inner, "config/dev.env"), "x");
+    execFileSync("git", ["-C", join(root, "checkout"), "add", "-f", ".env.example", "workspace/.env.kept"]);
+    expect((await localFiles(root, "env")).sort()).toEqual([".env", "api/.env.production", "checkout/.env.example", "web/.env"]);
+    expect((await localFiles(inner, "env")).sort()).toEqual([".env", ".env.dev", ".env.kept"]);
+
+    // Git failing in a subfolder opened through a symlink must not drop a loop's link to its parent.
+    const alias = join(root, "alias");
+    symlinkSync(inner, alias, "dir");
+    symlinkSync("../.env.shared", join(inner, ".env.shared"));
+    vi.stubEnv("GIT_DIR", join(root, "missing"));
+    try {
+      expect(await localFiles(alias, "env")).toContain(".env.shared");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -5,8 +5,8 @@ import {
   getLocalStorage,
   withLocalStorage,
   type SyncStorage,
-} from "@/lib/browser-storage";
-import { hasThreadId } from "@/lib/thread-id";
+} from "@/lib/settings/storage";
+import { hasThreadId } from "@/lib/threads/threads";
 
 function readWithFallback(key: string, legacyKey?: string): string | null {
   return withLocalStorage((storage) => {

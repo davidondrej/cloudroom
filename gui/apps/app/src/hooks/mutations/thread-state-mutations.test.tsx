@@ -8,7 +8,7 @@ import type {
   ThreadResponse,
 } from "@cloudroom/server-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeThreadListEntry as makeThreadListEntryFixture } from "@cloudroom/test-helpers/domain-fixtures";
 import { makeThreadResponse as makeThreadResponseFixture } from "@/test/fixtures/thread-responses";
@@ -30,7 +30,7 @@ import {
   waitForThreadExecutionSave,
 } from "./thread-state-mutations";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: { threads: { unpin: vi.fn(), update: vi.fn() } },
 }));
 

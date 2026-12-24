@@ -17,8 +17,8 @@ import {
   skillContentQueryKey,
   skillFilesQueryKey,
 } from "@/hooks/queries/query-keys";
-import { createLastKnownCache } from "@/lib/last-known-cache";
-import { sdk } from "@/lib/sdk";
+import { createLastKnownCache } from "@/lib/settings/caches";
+import { sdk } from "@/lib/net/sdk";
 
 const PREFETCH_STALE_MS = 5_000;
 const ENTRYPOINT_FILE = "SKILL.md";

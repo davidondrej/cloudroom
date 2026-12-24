@@ -45,7 +45,7 @@ import {
   type PluginListItem,
 } from "@/hooks/queries/plugin-settings-queries";
 import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
-import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
+import { pluginAdminErrorMessage } from "@/lib/display/errors";
 import {
   REGISTRY_SKILLS_ROUTE_PATH,
   SETTINGS_PLUGINS_ROUTE_PATH,
@@ -54,8 +54,8 @@ import {
   getPluginDetailRoutePath,
   getPluginsRoutePath,
   getRootComposeRoutePath,
-  isPluginsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
+import { isPluginsRoutePath } from "@/lib/links/routes";
 import { TOOLS_PAGE_BAND_CLASSES } from "@/components/tools/tools-navigation";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { SkillsLibrary } from "@/components/tools/SkillsLibrary";

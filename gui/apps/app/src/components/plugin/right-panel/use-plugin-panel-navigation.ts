@@ -8,16 +8,14 @@ import type { OpenSecondaryPanelTabRequest } from "@/components/right-panel/stor
 import type {
   AppFilePreviewIntent,
   AppFixedTabOpenIntent,
-} from "@/lib/app-navigation-host";
-import {
-  normalizeExperimentalFileOpenOptions,
-  toFilePreviewLineRange,
-} from "@/lib/live-file-navigation";
+} from "@/lib/shell/navigation";
+import { normalizeExperimentalFileOpenOptions } from "@cloudroom/plugin-sdk/internal/file-navigation-validation";
+import { toFilePreviewLineRange } from "@/lib/links/plugin-files";
 import {
   getDesktopBrowserApi,
   isDesktopBrowserAvailable,
 } from "@/lib/room-desktop";
-import { isRoutePath } from "@/lib/route-paths";
+import { isRoutePath } from "@/lib/links/routes";
 
 export function usePluginPanelNavigation({
   panelRegistered,

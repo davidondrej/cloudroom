@@ -34,7 +34,7 @@ import {
   CLOUDROOM_CLOUD_PRIMARY,
   cloudroomEnvironmentPresentation,
 } from "@/lib/cloudroom-environment-label";
-import { REUSE_ENVIRONMENT_ICON_NAME } from "@/lib/environment-workspace-display";
+import { REUSE_ENVIRONMENT_ICON_NAME } from "@/lib/display/workspaces";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   OPTION_BASE_CLASS_NAME,
@@ -49,8 +49,8 @@ import {
   parseEnvironmentValue,
   type ParsedEnvironmentValue,
 } from "./environment-picker-value";
-import { formatHostUpdateStatus } from "@/lib/host-update-status";
-import { formatRelativeTime } from "@/lib/relative-time";
+import { formatHostUpdateStatus } from "@/lib/display/machines";
+import { formatRelativeTime } from "@/lib/threads/time";
 import { selectHosts } from "@/hooks/queries/host-queries";
 import { providerInputsControlRequired } from "./environment-provider-inputs";
 import { PickerLoadingRows } from "./PickerLoadingRows";

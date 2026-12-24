@@ -3,7 +3,7 @@ import { COMPUTER } from "@cloudroom/domain";
 import { macIsOff } from "@/cloud/cloud-mode";
 import { canRecoverCloudSend } from "@/cloud/remote-cloud-send";
 import { OtherMacUnavailableError, onMacConnectionChange, otherMacLostAt, viewingOtherMac } from "@/cloud/mac-connection";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import { withDraftEdits } from "@/lib/draft-edits";
 import { TeleportLocalNotice, TeleportNotice } from "@/components/thread/TeleportNotice";
 import { TeleportCheckCard } from "@/components/thread/TeleportCheckCard";
@@ -80,7 +80,7 @@ import type {
 import type { ExperimentalComposerSubmitOptions } from "@cloudroom/plugin-sdk";
 import type { ChildThreadPendingAttention } from "@/hooks/queries/child-thread-pending-interactions";
 import { ThreadPendingInteractionBanner } from "@/components/thread/pending-interactions/ThreadPendingInteractionBanner";
-import { isChatCardPluginInteraction } from "@/lib/plugin-slot-resolvers";
+import { isChatCardPluginInteraction } from "@/lib/plugins/resolvers";
 import {
   type PluginComposerHost,
   useComposerHostDraftNotifier,
@@ -119,9 +119,9 @@ import type { MachineProviderPresentation } from "@/components/plugin/MachinePro
 import {
   formatWorkspaceCheckoutDisplay,
   type WorkspaceCheckoutDisplay,
-} from "@/lib/workspace-checkout-display";
+} from "@/lib/display/workspaces";
 import { CLOUDROOM_CLOUD_PRIMARY } from "@/lib/cloudroom-environment-label";
-import { useComposerTextEffects } from "@/lib/composer-text-effects";
+import { useComposerTextEffects } from "@/lib/composer/registry";
 import { requestCloudThreadWake, useCloudThreadWake } from "@/hooks/useCloudThreadWake";
 import { useOptionalPaneContext } from "./PaneContext";
 import { useLatestRef } from "@/hooks/useLatestRef";
@@ -164,8 +164,8 @@ import {
   getMutationErrorMessage,
   isDefiniteRejection,
   showMutationErrorToast,
-} from "@/lib/mutation-errors";
-import { promptHistoryEntriesToDrafts } from "@/lib/prompt-history";
+} from "@/lib/display/errors";
+import { promptHistoryEntriesToDrafts } from "@/lib/composer/inputs";
 import { usePromptHistoryEnabled } from "@/hooks/usePromptHistoryEnabled";
 import {
   emptyPromptDraftState,
@@ -2258,6 +2258,12 @@ export function ThreadDetailPromptArea({
         editSessionId: inlineEditSessionId,
         queuedMessageId: inlineEditQueuedMessageId,
       };
+      const getCurrent = () =>
+        readInlineQueuedMessageDraft(
+          inlineEditingQueuedMessageRef,
+          session,
+          ENDED_EDIT_SESSION_DRAFT,
+        );
       return {
         scope: {
           kind: "queued-message",
@@ -2265,12 +2271,7 @@ export function ThreadDetailPromptArea({
           queuedMessageId: inlineEditQueuedMessageId,
         },
         textEffectKey: `queued-message:${thread.id}:${inlineEditQueuedMessageId}:${inlineEditSessionId}`,
-        getCurrent: () =>
-          readInlineQueuedMessageDraft(
-            inlineEditingQueuedMessageRef,
-            session,
-            ENDED_EDIT_SESSION_DRAFT,
-          ),
+        getCurrent,
         subscribeDraft: subscribeInlineQueuedDraft,
         setDraft: (draft) =>
           writeInlineQueuedMessageDraft(
@@ -2279,6 +2280,7 @@ export function ThreadDetailPromptArea({
             draft,
             commitInlineQueuedMessage,
           ),
+        isOpen: () => getCurrent() !== ENDED_EDIT_SESSION_DRAFT,
         focus: focusInlinePluginComposer,
       };
     }, [
@@ -2380,18 +2382,20 @@ export function ThreadDetailPromptArea({
         return null;
       }
       const operationId = sentMessageEditOperationId;
+      const getCurrent = () =>
+        readSentMessageEditDraft(
+          sentMessageEditRef,
+          operationId,
+          ENDED_EDIT_SESSION_DRAFT,
+        );
       return {
         scope: { kind: "thread", threadId: thread.id },
         textEffectKey: `sent-message:${thread.id}:${operationId}`,
-        getCurrent: () =>
-          readSentMessageEditDraft(
-            sentMessageEditRef,
-            operationId,
-            ENDED_EDIT_SESSION_DRAFT,
-          ),
+        getCurrent,
         subscribeDraft: subscribeSentMessageEditDraft,
         setDraft: (nextDraft) =>
           writeSentMessageEditDraft(sentMessageEditRef, operationId, nextDraft),
+        isOpen: () => getCurrent() !== ENDED_EDIT_SESSION_DRAFT,
         focus: focusInlinePluginComposer,
       };
     }, [

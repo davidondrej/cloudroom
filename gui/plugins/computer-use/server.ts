@@ -30,7 +30,7 @@ import {
   WHOLE_SCREEN,
 } from "./driver.js";
 import { fasterRoute } from "./routes.js";
-import { holdToApp, nested, stepsReply } from "./steps.js";
+import { holdToApp, nested, stepsReply, tooManyZooms } from "./steps.js";
 
 const APPROVAL_WAIT_MS = 90_000;
 const APP_BUSY_MS = 60_000;
@@ -92,7 +92,7 @@ export function decideGate(args: {
   const { tool, input } = args;
   if (BLOCKED_TOOLS.has(tool))
     return { kind: "error", message: `${tool} is not available to agents in Cloudroom.` };
-  const outside = tool === "run_steps" ? holdToApp(input) : null;
+  const outside = tool === "run_steps" ? (holdToApp(input) ?? tooManyZooms(input)) : null;
   if (outside) return { kind: "error", message: outside };
   if (tool === "browser_prepare" && input.allow_launch === true)
     return { kind: "isolated_browser" };

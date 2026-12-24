@@ -5,12 +5,12 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, expect, it, vi } from "vitest";
 import { PublishPagesContext } from "@/components/ui/markdown-link-routing";
 import { MarkdownPreview } from "@/components/ui/markdown-preview";
-import { localPages } from "@/lib/loopback-hostname";
-import { sdk } from "@/lib/sdk";
+import { localPages } from "@/lib/links/addresses";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { PublishSite } from "./PublishSite";
 
-vi.mock("@/lib/sdk", () => ({ sdk: { threads: { send: vi.fn() }, cloudroom: { hosting: vi.fn(), threadPublish: vi.fn(), publishPage: vi.fn(), publishable: vi.fn() } } }));
+vi.mock("@/lib/net/sdk", () => ({ sdk: { threads: { send: vi.fn() }, cloudroom: { hosting: vi.fn(), threadPublish: vi.fn(), publishPage: vi.fn(), publishable: vi.fn() } } }));
 vi.mock("@/hooks/queries/thread-queries", () => ({ useThread: () => ({ data: { id: "thr_1", archivedAt: null, executionTarget: "local", runtime: { displayStatus: "idle" } } }) }));
 vi.mock(import("@/hooks/queries/cloudroom-queries"), async (original) => ({ ...(await original()), useCloudroomAccount: (() => ({ data: { account: { id: "a" }, plan: "pro" } })) as never }));
 afterEach(() => { cleanup(); vi.resetAllMocks(); });

@@ -5,7 +5,7 @@ import type {
   Experiments,
 } from "@cloudroom/domain";
 import type { SystemInstallCliSkillsRequest } from "@cloudroom/server-contract";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import {
   invalidateGeneralSettingsDependencies,
   invalidateSystemConfig,

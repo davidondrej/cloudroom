@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 /** This Mac's MCP servers, with which cloud ones still need a sign-in. Shared with Settings → Cloud environment. */
 const MAC_MCP_KEY = ["cloudroom-mac-mcp"];

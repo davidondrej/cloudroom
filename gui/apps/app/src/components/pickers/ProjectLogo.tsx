@@ -2,8 +2,8 @@ import { useState } from "react";
 import { useAtom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { booleanLocalStorage } from "@/lib/browser-storage";
-import { buildProjectLogoUrl } from "@/lib/file-content-urls";
+import { booleanLocalStorage } from "@/lib/settings/storage";
+import { buildProjectLogoUrl } from "@/lib/links/content-urls";
 
 // Settings → Appearance → Project logos. Off by default: the project menu has no icons (onboarding scope).
 const projectLogosAtom = atomWithStorage(

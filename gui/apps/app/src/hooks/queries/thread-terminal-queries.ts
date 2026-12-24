@@ -11,7 +11,7 @@ import type {
   TerminalSession,
   UpdateTerminalRequest,
 } from "@cloudroom/server-contract";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import {
   applyTerminalSessionClose,
   applyTerminalSessionUpsert,

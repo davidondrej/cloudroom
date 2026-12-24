@@ -7,7 +7,7 @@ import {
   PaneContext,
   type PaneContextValue,
 } from "@/views/thread-detail/PaneContext";
-import { beginSplitDrag, decideThreadDrop } from "@/lib/split-drag";
+import { beginSplitDrag, decideThreadDrop } from "@/lib/split/drag";
 import { SecondaryPanelLayout } from "@/components/right-panel/shell/responsive-panel-host";
 
 const noop = () => {};

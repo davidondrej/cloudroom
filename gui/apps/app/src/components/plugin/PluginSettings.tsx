@@ -21,8 +21,8 @@ import {
   usePluginSettingsView,
   type PluginListItem,
 } from "@/hooks/queries/plugin-settings-queries";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { getMutationErrorMessage } from "@/lib/display/errors";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import { PluginIcon } from "./PluginIcon";
 import { PluginSettingsSections } from "./PluginSettingsSections";
 import { formatPluginError } from "./plugin-runtime-helpers";

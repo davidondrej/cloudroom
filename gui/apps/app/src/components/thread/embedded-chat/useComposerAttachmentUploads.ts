@@ -3,8 +3,8 @@ import { useUploadPromptAttachment } from "@/hooks/mutations/project-mutations";
 import {
   getUploadErrorMessage,
   isNetworkTransportError,
-} from "@/lib/mutation-errors";
-import { RoomHttpError } from "@/lib/sdk";
+} from "@/lib/display/errors";
+import { RoomHttpError } from "@/lib/net/sdk";
 import type { PromptDraftAttachment } from "@cloudroom/client-core";
 import type { AttachmentFailure } from "@/components/promptbox/PromptBoxInternal";
 import {

@@ -35,7 +35,7 @@ import {
   getNextCodeOverflowMode,
   type CodeOverflowMode,
   type CodeOverflowModeChangeHandler,
-} from "@/lib/code-overflow-mode";
+} from "@/lib/diffs/worker-gate";
 import { useSlowRenderSpan } from "@/lib/perf";
 import { DiffFileCard } from "./diff-card";
 import {

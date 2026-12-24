@@ -6,8 +6,8 @@ import type {
   UpdateThreadRequest,
 } from "@cloudroom/server-contract";
 import { useCommittedRef } from "@/hooks/useLatestRef";
-import type { LifecycleErrorOperation } from "@/lib/lifecycle-errors";
-import { sdk } from "@/lib/sdk";
+import type { LifecycleErrorOperation } from "@/lib/display/errors";
+import { sdk } from "@/lib/net/sdk";
 import {
   applyThreadReadStateResult,
   applyThreadReasoningResult,

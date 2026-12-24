@@ -452,7 +452,8 @@ export class CloudDelivery {
     if (copy) this.transfers.copy(client, started.code ? { ...copy, forkCode: true } : copy, landed, firstSent);
     else if (replan && workspace) reportProjectCopy(this.rt.host.deps, threadId, { phase: "waiting", completed: 0, total: 0, error: unplanned });
     else if (workspace || started.code) void landed(unplanned);
-    else if (sandbox) void this.transfers.ensureBranch(threadId, true);
+    // A project folder left unmarked had no checkout above (or isn't this sandbox's): one made later is the agent's (#1370).
+    else if (sandbox && !target) void this.transfers.ensureBranch(threadId, true);
     return updated;
   }
 

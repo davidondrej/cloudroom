@@ -15,8 +15,10 @@ import type {
   TimelineConversationAttachments,
   TimelineRow,
 } from "@cloudroom/server-contract";
-import { collectPromptAttachments } from "@/lib/prompt-attachments";
-import { prependPromptHistoryEntry } from "@/lib/prompt-history";
+import {
+  collectPromptAttachments,
+  prependPromptHistoryEntry,
+} from "@/lib/composer/inputs";
 import { randomId } from "@/lib/random-id";
 import type { SendThreadMessageMutationRequest } from "../mutations/mutation-request-types";
 import {

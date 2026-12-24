@@ -418,6 +418,9 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
             .map_err(|_| "Tool arguments must be one JSON object, e.g. '{\"pid\":123}'.")?,
         None => serde_json::Map::new(),
     };
+    if tool == "run_steps" && too_many_zooms(&args) {
+        return Err("run_steps can end with at most 7 zoom steps: one reply carries at most 8 images, and the end read can take one. Zoom the rest in another call.".into());
+    }
     if SESSION_TOOLS.contains(&tool) && !args.contains_key("session") {
         args.insert("session".into(), SESSION.into());
     }
@@ -444,7 +447,7 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
             .and_then(Value::as_str)
             .is_some_and(|q| !q.is_empty())
         {
-            // Cua calls a filtered diff "no change" when rows only shift index (#910, still so in 0.77.1).
+            // Cua calls a filtered diff "no change" when rows only shift index (#910, still so in 0.84.0).
             read.remove("since");
         }
         wants_shot = read
@@ -546,7 +549,11 @@ fn steps_reply(stdout: &[u8]) -> Option<String> {
             window["window_title"],
             text(&window["snapshot_id"])
         ));
-        if let Some(file) = window["screenshot_file_path"].as_str() {
+        // Like Local, prefer the last inline image (a trailing zoom) over the full window saved by Cua.
+        if let Some(file) = reply["screenshot_file"]
+            .as_str()
+            .or(window["screenshot_file_path"].as_str())
+        {
             lines.push(format!("screenshot_file: {file}"));
         }
         lines.push(text(&window["tree_markdown"]));
@@ -721,14 +728,108 @@ pub async fn cli(args: &[String]) -> Result<i32, Error> {
     }
 }
 
+/// The read tool a run_steps step only reads with, like Cua's `read_step` in batch_tools.rs.
+fn read_step(step: &Value) -> Option<&str> {
+    let object = step.as_object()?;
+    if object.contains_key("wait_for") || object.contains_key("expect") {
+        return None;
+    }
+    let name = match object.get("tool") {
+        Some(tool) => tool.as_str()?,
+        None => {
+            let step_keys = ["args", "wait_for", "expect", "timeout_ms"];
+            let mut keys = object
+                .keys()
+                .filter(|key| !step_keys.contains(&key.as_str()));
+            let key = keys.next()?;
+            if keys.next().is_some() {
+                return None;
+            }
+            key.as_str()
+        }
+    };
+    const READS: [&str; 6] = [
+        "get_window_state",
+        "get_desktop_state",
+        "get_browser_state",
+        "list_windows",
+        "verify_state",
+        "zoom",
+    ];
+    if READS.contains(&name) {
+        Some(name)
+    } else {
+        name.to_ascii_lowercase()
+            .contains("screenshot")
+            .then_some("screenshot")
+    }
+}
+
+/// Each zoom a run_steps call ends with sends its image inline, after the steps acted. Cua sends at most 8 images in
+/// one reply (ring.rs SLOTS) and fails the whole reply past that; the end read can take one slot. Local's
+/// `tooManyZooms` in steps.ts refuses the same.
+fn too_many_zooms(args: &serde_json::Map<String, Value>) -> bool {
+    let Some(mut steps) = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return false;
+    };
+    let mut zooms = 0;
+    while let [rest @ .., last] = steps {
+        if !rest.iter().any(|step| read_step(step).is_none()) {
+            break;
+        }
+        match read_step(last) {
+            Some("zoom") => zooms += 1,
+            Some(_) => {}
+            None => break,
+        }
+        steps = rest;
+    }
+    zooms > 7
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refuses_more_zooms_than_one_reply_carries() {
+        use serde_json::json;
+        let call = |zooms: usize| {
+            let mut steps = vec![json!({"type_text": {"text": "a"}})];
+            steps.extend((0..zooms).map(|_| json!({"tool": "zoom", "args": {"x1": 0}})));
+            steps.push(json!({"list_windows": {}}));
+            json!({ "steps": steps }).as_object().unwrap().clone()
+        };
+        assert!(!super::too_many_zooms(&call(7)));
+        assert!(super::too_many_zooms(&call(8)));
+        // Zooms between actions are skipped, and a call of reads alone is Cua's to refuse.
+        let skipped = json!({"steps": [{"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"click": {}}]});
+        assert!(!super::too_many_zooms(skipped.as_object().unwrap()));
+        let reads = json!({"steps": (0..9).map(|_| json!({"zoom": {}})).collect::<Vec<_>>()});
+        assert!(!super::too_many_zooms(reads.as_object().unwrap()));
+    }
+
     #[test]
     fn retries_only_on_x11_match() {
         let shm = "Capture error: window screenshot failed for window 8388610: all Linux window capture backends failed\n- XGetImage: get_image reply: X11 error X11Error { error_kind: Match, error_code: 8, request_name: Some(\"GetImage\") }";
         assert!(super::x11_match(shm.as_bytes()));
         let format = "Capture error: all Linux window capture backends failed\n- XGetImage: unsupported pixel format depth 30";
         assert!(!super::x11_match(format.as_bytes()));
+    }
+
+    #[test]
+    fn steps_show_the_final_zoom_when_the_window_was_also_saved() {
+        let reply = br#"{
+            "steps": [], "total": 0, "screenshot_file": "/tmp/zoom.jpg",
+            "observation": {"state": {"screenshot_file_path": "/tmp/window.png"}}
+        }"#;
+        assert!(
+            super::steps_reply(reply)
+                .unwrap()
+                .contains("screenshot_file: /tmp/zoom.jpg")
+        );
     }
 
     #[test]

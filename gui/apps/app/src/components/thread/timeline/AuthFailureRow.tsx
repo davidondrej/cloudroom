@@ -17,12 +17,15 @@ import { useCloudroomThread, useRetryCloudStart } from "@/hooks/queries/cloudroo
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
-import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
-import { isLoopbackHostname } from "@/lib/loopback-hostname";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
+import { isLoopbackHostname } from "@/lib/links/addresses";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
+import {
+  getProviderIconInfo,
+  getProviderIconTintStyle,
+} from "@/lib/display/provider-icons";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import {
   nextAccount,
   switchAccount,

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CloudroomUncensoredStatus } from "@cloudroom/sdk";
 import { UncensoredGateDialog } from "./UncensoredGateDialog";
 
-vi.mock("@/lib/sdk", () => ({ sdk: { cloudroom: { uncensored: vi.fn() } } }));
+vi.mock("@/lib/net/sdk", () => ({ sdk: { cloudroom: { uncensored: vi.fn() } } }));
 
 afterEach(() => {
   cleanup();

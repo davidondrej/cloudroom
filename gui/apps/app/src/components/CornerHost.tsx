@@ -3,7 +3,7 @@ import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-vie
 import { CORNER_CARDS, setCorner, useCornerState, type CornerAnswer, type CornerShown } from "@cloudroom/shared-ui/lib/corner";
 import { useCornerTop } from "@/components/ActivationChecklist";
 import { useIsNativeBrowserViewShown } from "@/hooks/useBrowserDimmingModal";
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 
 // The one place that decides which card shows at the top right (ADR 20261115-004019, docs/scopes/corner-cards.md).
 // Cards ask with `useCorner`. The most important one that wants to show gets the corner. Wrapped and Scan wait for

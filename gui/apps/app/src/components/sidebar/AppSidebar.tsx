@@ -26,8 +26,8 @@ import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
 import { useRouteState } from "@/hooks/useRouteState";
 import { useSidebarScrollJankMonitor, useSlowRenderSpan } from "@/lib/perf";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { useSetRootComposeIntent } from "@/lib/root-compose-selection";
-import { getRootComposeRoutePath } from "@/lib/route-paths";
+import { useSetRootComposeIntent } from "@/lib/composer/new-thread";
+import { getRootComposeRoutePath } from "@cloudroom/client-core";
 import {
   LazyGhostChats,
   LazyPluginThreadList,

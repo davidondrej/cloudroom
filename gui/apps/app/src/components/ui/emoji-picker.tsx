@@ -6,7 +6,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@cloudroom/shared-ui/popover";
-import type { AppShortcutPresentation } from "../../lib/app-keybindings";
+import type { AppShortcutPresentation } from "@/lib/settings/shortcuts";
 import type { EMOJI_GROUPS } from "../../lib/emoji-data";
 
 type Emoji = (typeof EMOJI_GROUPS)[number][1][number];

@@ -438,6 +438,32 @@ export function listStoredEventRowsInSequenceRange(
     .all();
 }
 
+/** A user's own turn request: what a root delegating span may not cover. */
+function parentedBoundaryRequestPredicate(threadId: string): SQL | undefined {
+  return allOf(
+    eq(events.type, "client/turn/requested"),
+    anchorEventPredicate(threadId),
+    sql`json_extract(${events.data}, '$.initiator') = 'user'`,
+  );
+}
+
+/** Whether a request the boundary below counts lies strictly between two sequences. */
+export function hasParentedTimelineBoundaryRequest(
+  db: DbConnection,
+  args: { afterSequence: number; beforeSequence: number; threadId: string },
+): boolean {
+  if (args.beforeSequence <= args.afterSequence + 1) return false;
+  return (
+    db.get(sql`
+      SELECT 1 FROM ${events} INDEXED BY events_thread_type_sequence_idx
+      WHERE ${parentedBoundaryRequestPredicate(args.threadId)}
+        AND ${events.sequence} > ${args.afterSequence}
+        AND ${events.sequence} < ${args.beforeSequence}
+      LIMIT 1
+    `) !== undefined
+  );
+}
+
 export function getFirstParentedTimelineBoundarySequence(
   db: DbConnection,
   args: { threadId: string; sequenceStart: number; maxSeq: number },
@@ -473,9 +499,7 @@ export function getFirstParentedTimelineBoundarySequence(
       UNION ALL
       SELECT ${events.sequence}, NULL
       FROM events INDEXED BY events_thread_type_sequence_idx
-      WHERE ${events.type} = 'client/turn/requested'
-        AND ${anchorEventPredicate(args.threadId)}
-        AND json_extract(${events.data}, '$.initiator') = 'user'
+      WHERE ${parentedBoundaryRequestPredicate(args.threadId)}
         AND ${events.sequence} > (SELECT min(start_seq) FROM parent_spans)
         AND ${events.sequence} < (SELECT max(end_seq) FROM parent_spans)
     ), open_points AS (

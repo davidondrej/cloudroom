@@ -4,7 +4,7 @@ import type {
 } from "./markdown-link-routing.js";
 import type { MarkdownPreviewLinkHandler } from "./markdown-link.js";
 import type { MarkdownPreviewLocalFileLinkHandler } from "./markdown-local-file-link.js";
-import { buildThreadHostFileContentUrl } from "@/lib/file-content-urls";
+import { buildThreadHostFileContentUrl } from "@/lib/links/content-urls";
 
 interface BuildMarkdownMessageLinkRoutingArgs {
   onOpenLink?: MarkdownPreviewLinkHandler;

@@ -28,8 +28,8 @@ import {
 import {
   getImageDimensions,
   rememberImageDimensions,
-} from "@/lib/attachment-local-previews";
-import { buildThreadHostFileContentUrl } from "@/lib/file-content-urls";
+} from "@/lib/composer/image-previews";
+import { buildThreadHostFileContentUrl } from "@/lib/links/content-urls";
 import { useCloudImageRetry } from "@/cloud/cloud-image-retry";
 import type { ThreadTimelineImageViewSrcResolver } from "./types.js";
 

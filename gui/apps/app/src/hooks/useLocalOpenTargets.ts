@@ -13,7 +13,7 @@ import {
   type WorkspaceOpenTargetContextKind,
   useFileOpenTargetPreference,
   useWorkspaceOpenTargetPreference,
-} from "@/lib/workspace-open-target-preference";
+} from "@/lib/links/open-in";
 import { useHostDaemon } from "./useHostDaemon";
 import { useWorkspaceOpenTargets } from "./useWorkspaceOpenTargets";
 

@@ -2,13 +2,13 @@ import { useAtomValue } from "jotai";
 import {
   createReplacementPreferenceAtom,
   resolvePreferredReplacement,
-} from "@/lib/plugin-replacement-preference";
-import type { ResolvedReplacement } from "@/lib/plugin-slot-resolvers";
+} from "@/lib/plugins/resolvers";
+import type { ResolvedReplacement } from "@/lib/plugins/resolvers";
 import {
   usePluginSlots,
   type PluginDiffRendererSlot,
   type PluginSourceCodeRendererSlot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 
 // Persisted user preference keys; keep stable so device renderer selections survive updates.
 const SOURCE_CODE_PREFERENCE_KEY = "room.appearance.sourceCodeRenderer";

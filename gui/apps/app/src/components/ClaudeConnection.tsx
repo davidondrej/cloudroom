@@ -23,10 +23,10 @@ import {
   useHostProviderCliStatus,
   useSystemConfig,
 } from "@/hooks/queries/system-queries";
-import { sdk } from "@/lib/sdk";
-import { localHostDaemonHostIdAtom } from "@/lib/system-config-atoms";
-import { useAsyncAtomState } from "@/lib/use-async-atom-value";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { sdk } from "@/lib/net/sdk";
+import { localHostDaemonHostIdAtom } from "@/lib/settings/system-config";
+import { useAsyncAtomState } from "@/lib/settings/async-atom";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { ClaudeApiKeyForm } from "./ClaudeApiKeyForm";
 import { CopyableInlineLabel } from "@/components/ui/copy-button";
 

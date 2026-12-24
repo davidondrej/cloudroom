@@ -8,7 +8,7 @@ import type { ExecutionControlsProps } from "@/components/promptbox/ExecutionCon
 import type { FollowUpComposerProps } from "@/components/promptbox/FollowUpPromptBox";
 import type { PluginComposerHost } from "@/components/plugin/plugin-composer-host";
 import { getPromptDraftAccessor } from "@/hooks/usePromptDraftStorage";
-import { HttpError } from "@/lib/api";
+import { HttpError } from "@/lib/net/http";
 import { EmbeddedThreadChat } from "./EmbeddedThreadChat";
 
 const mocks = vi.hoisted(() => ({
@@ -206,6 +206,7 @@ vi.mock("@/components/thread/timeline", () => ({
             {row.text}
           </div>
         ))}
+        {props.trailingContent as ReactNode}
       </div>
     );
   },
@@ -772,7 +773,7 @@ describe("EmbeddedThreadChat", () => {
     expect(screen.getByTestId("embedded-chat-composer").hidden).toBe(true);
   });
 
-  it("keeps the composer and attached queue for a chat-card plugin request", () => {
+  it("shows a chat-card plugin request in the chat and keeps the composer and attached queue", () => {
     mocks.pendingInteractions = [
       {
         id: "int_2",
@@ -785,7 +786,9 @@ describe("EmbeddedThreadChat", () => {
 
     renderEmbeddedChat({ threadId: "thr_side_chat" });
 
-    expect(screen.queryByTestId("pending-interaction-banner")).toBeNull();
+    expect(screen.getByTestId("pending-interaction-banner").textContent).toBe(
+      "thr_side_chat",
+    );
     expect(screen.getByTestId("embedded-chat-composer").hidden).toBe(false);
     expect(
       screen

@@ -33,20 +33,20 @@ import {
   getComposerInputLock,
   useComposer,
   useComposerView,
-} from "@/lib/plugin-sdk-hooks";
+} from "@/lib/plugins/composer";
 import {
   getComposerTextEffects,
   useComposerTextEffects,
-} from "@/lib/composer-text-effects";
+} from "@/lib/composer/registry";
 import {
   getPluginThreadRowStatus,
   resetPluginThreadRowStatusesForTest,
-} from "@/lib/plugin-thread-row-status";
+} from "@/lib/plugins/row-status";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   type PluginRegistrationSet,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   PluginComposerHostProvider,
   type PluginComposerHost,
@@ -56,7 +56,7 @@ import { QueuedEditorTypeaheadLayoutContext } from "@/components/promptbox/queue
 import {
   resetPluginLogoStoreForTest,
   setPluginLogoUrls,
-} from "@/lib/plugin-logos";
+} from "@/lib/plugins/branding";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 import {
   AUTOMATION_PROMPT_ACTION,

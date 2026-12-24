@@ -4,7 +4,7 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { LIST_HOVER_TRANSITION } from "@cloudroom/shared-ui/motion";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { recordFeatureUse, type FeatureUsageExecution } from "@/lib/feature-usage";
-import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
+import { PERMISSION_MODE_OPTIONS } from "@/lib/composer/labels";
 import { OptionPicker, type PickerOption } from "./OptionPicker";
 
 type PermissionModeOption = PickerOption<PermissionMode>;

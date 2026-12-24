@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import type { ExperimentalFileOpenOptions } from "@cloudroom/plugin-sdk";
-import { AppNavigationHostProvider } from "@/lib/app-navigation-host";
+import { AppNavigationHostProvider } from "@/lib/shell/navigation";
 
 const PENDING_INTENT_LIMIT = 32;
 

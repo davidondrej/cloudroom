@@ -1,7 +1,7 @@
 import {
   isAbsoluteFilePathWithinRoot,
   normalizeAbsoluteFilePath,
-} from "@/lib/absolute-file-path";
+} from "@/lib/links/paths";
 import {
   createFilePreviewLineRange,
   type FilePreviewLineRange,

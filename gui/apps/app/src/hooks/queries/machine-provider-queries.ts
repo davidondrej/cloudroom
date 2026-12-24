@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import type { SystemMachineProvider } from "@cloudroom/server-contract";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { systemMachineProvidersQueryKey } from "./query-keys";
 import { SERVER_SESSION_QUERY_POLICY } from "./query-policies";
 

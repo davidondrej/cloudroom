@@ -56,7 +56,7 @@ vi.mock("@/hooks/queries/system-queries", () => ({
         : { "claude-code": { installed: state.cliInstalled } },
   }),
 }));
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     cloudroom: {
       codexAuth: vi.fn(async () => ({ state: state.codexCloudState })),
@@ -64,7 +64,7 @@ vi.mock("@/lib/sdk", () => ({
     },
   },
 }));
-vi.mock("@/lib/url-open-routing", () => ({
+vi.mock("@/lib/links/open-url", () => ({
   openUrlInExternalBrowser: vi.fn(),
 }));
 

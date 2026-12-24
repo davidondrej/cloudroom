@@ -26,11 +26,14 @@ import { useThisComputer } from "@/hooks/useHostDaemon";
 import { useThread } from "@/hooks/queries/thread-queries";
 import { ClaudeInlineSignIn, useClaudeConnection } from "@/components/ClaudeConnection";
 import { cancelCloudReconnect, connectCursorKey, reconnectCloud, useCloudReconnect } from "@/lib/cloud-reconnect";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { withLocalStorage } from "@/lib/browser-storage";
-import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
+import { withLocalStorage } from "@/lib/settings/storage";
+import {
+  getProviderIconInfo,
+  getProviderIconTintStyle,
+} from "@/lib/display/provider-icons";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import type { ThreadTimelineViewRow } from "@cloudroom/thread-view";
 import { FallbackAgentActions, useFallbackSwitch } from "./ErrorRecoveryRow";
 import { LogoIcon } from "./PlanLimitRow";

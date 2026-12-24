@@ -30,10 +30,10 @@ vi.mock("@/hooks/queries/cloudroom-queries", () => ({
   useCloudroomThread: () => ({ data: undefined }),
   useRetryCloudStart: () => ({ mutate: vi.fn(), isPending: false, error: null }),
 }));
-vi.mock("@/lib/plugin-sdk-hooks", () => ({ callPluginRpc: h.rpc }));
-vi.mock("@/lib/sdk", () => ({ sdk: { threads: { retry: h.retry } } }));
-vi.mock("@/lib/url-open-routing", () => ({ openUrlInExternalBrowser: vi.fn() }));
-vi.mock("@/lib/ws", () => ({ wsManager: { onPluginSignal: () => () => {} } }));
+vi.mock("@/lib/plugins/sdk-hooks", () => ({ callPluginRpc: h.rpc }));
+vi.mock("@/lib/net/sdk", () => ({ sdk: { threads: { retry: h.retry } } }));
+vi.mock("@/lib/links/open-url", () => ({ openUrlInExternalBrowser: vi.fn() }));
+vi.mock("@/lib/net/socket", () => ({ wsManager: { onPluginSignal: () => () => {} } }));
 vi.mock("@/components/ClaudeConnection", () => ({
   ClaudeInlineSignIn: () => <div>THIS-MAC-SIGN-IN</div>,
   useClaudeConnection: () => ({ data: { state: "connected" } }),

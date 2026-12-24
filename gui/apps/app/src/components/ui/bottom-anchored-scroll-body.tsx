@@ -12,7 +12,7 @@ import type { ReactNode, RefObject } from "react";
 import { useStore } from "jotai";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
-import { supportsScrollAnchoring } from "@/lib/scroll-anchoring-support";
+import { supportsScrollAnchoring } from "@/lib/shell/dom";
 import {
   formatRecentScrollWrites,
   hasRecentVirtualizerScrollWrite,
@@ -22,7 +22,7 @@ import {
 import {
   threadTimelineScrollAnchorAtomFamily,
   type ScrollAnchor,
-} from "@/lib/thread-timeline-scroll-anchor.js";
+} from "@/lib/threads/threads";
 
 export interface BottomAnchorContextValue {
   getScrollElement: () => HTMLElement | null;

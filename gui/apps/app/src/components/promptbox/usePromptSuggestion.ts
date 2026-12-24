@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 export type PromptSuggestionAction = "shown" | "accepted";
 

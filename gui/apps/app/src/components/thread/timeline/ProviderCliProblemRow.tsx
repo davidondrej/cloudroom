@@ -23,7 +23,7 @@ import { useHosts } from "@/hooks/queries/host-queries";
 import { useHostProviderCliStatus } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
 import { useThisComputer } from "@/hooks/useHostDaemon";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { FallbackAgentActions, useFallbackSwitch } from "./ErrorRecoveryRow";
 import { LogoIcon } from "./PlanLimitRow";
 
@@ -112,10 +112,11 @@ export function ProviderCliProblemRow({
   const status = trusted ? cliStatus.data?.[provider] : undefined;
   const name = status?.displayName ?? fallbackName;
   const outdated = kind !== "missing";
+  // An "incomplete" row in an old chat must not start every later Codex update.
   const ok =
     status?.installed === true &&
     !(kind === "outdated" && status.versionUnsupported) &&
-    !(kind === "incomplete" && status.needsUpdate);
+    !(kind === "incomplete" && failed && status.needsUpdate);
   const issue = status ? buildProviderCliIssue({ provider, status }) : null;
   const { busyJobKeys, queuedJobKeys, runningJob, runningJobKey, startInstall } =
     useProviderCliInstallRunner();

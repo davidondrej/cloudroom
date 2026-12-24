@@ -16,11 +16,11 @@ import {
   turnRow,
 } from "@/test/fixtures/thread-timeline-rows";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { ThreadTimelineRows } from "./ThreadTimelineRows";
 import { useTimelineWorkRowFullOutput } from "./useTimelineWorkRowFullOutput";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: { threads: { timelineTurnSummaryDetails: vi.fn() } },
 }));
 

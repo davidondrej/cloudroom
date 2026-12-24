@@ -13,7 +13,7 @@ import {
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import type { PromptDraftAttachment } from "@cloudroom/client-core";
 import { formatStoredSize, storedFileKey } from "@cloudroom/domain";
-import { toUserAttachmentImageSrc } from "@/lib/user-attachment-images";
+import { toUserAttachmentImageSrc } from "@/lib/links/content-urls";
 import {
   type AttachmentThumbnail,
   canMakeAttachmentThumbnails,
@@ -21,7 +21,7 @@ import {
   getLocalAttachmentPreviewSrc,
   releaseLocalAttachmentPreview,
   rememberLocalAttachmentAspectRatio,
-} from "@/lib/attachment-local-previews";
+} from "@/lib/composer/image-previews";
 import { formatFileSize } from "@/lib/format-file-size";
 import { noteStillStored } from "@/lib/stored-uploads";
 

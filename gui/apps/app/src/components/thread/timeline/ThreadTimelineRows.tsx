@@ -15,7 +15,7 @@ import { useComposedRefs } from "@/hooks/useComposedRefs";
 import { PublishPagesContext } from "@/components/ui/markdown-link-routing";
 import { linkedPages } from "@/components/ui/markdown-local-file-link";
 import { useIsCloudThread } from "@/hooks/queries/thread-queries";
-import { localPages } from "@/lib/loopback-hostname";
+import { localPages } from "@/lib/links/addresses";
 import { useSlowRenderSpan } from "@/lib/perf";
 import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "react-router";
@@ -60,6 +60,7 @@ import {
   collectTimelineAutoExpansionRowIds,
   isNonExpandableSummary,
   isRowExpandable,
+  getThreadRoutePath,
 } from "@cloudroom/client-core";
 import { isRunningThreadRuntimeDisplayStatus } from "@cloudroom/client-core";
 import type {
@@ -163,7 +164,7 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { AutoHeightContainer } from "../../ui/height-transition.js";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { presentationTintStyle } from "./presentation-display.js";
-import { usePluginIconUrl } from "@/lib/plugin-logos";
+import { usePluginIconUrl } from "@/lib/plugins/branding";
 import {
   PluginTimelineRendererBody,
   isPluginRenderableWorkRow,
@@ -190,7 +191,6 @@ import {
   useArmTopLevelTimelineRowContainment,
 } from "./timeline-row-containment.js";
 import { NESTED_TIMELINE_GROUP_LINE_CLASS_NAME } from "./timeline-nested-group-line.js";
-import { getThreadRoutePath } from "@/lib/route-paths";
 import { recordThreadScrollEvent } from "@/lib/perf";
 import {
   fetchThreadConversationOutline,
@@ -205,8 +205,8 @@ import {
   getPluginSlotSnapshot,
   subscribePluginSlots,
   type PluginMessageActionSlot,
-} from "@/lib/plugin-slots.js";
-import { runPluginMessageAction } from "@/lib/plugin-message-actions.js";
+} from "@/lib/plugins/slots";
+import { runPluginMessageAction } from "@/lib/plugins/message-actions";
 import {
   buildMessageDirectiveRegistry,
   MessageDirectiveRegistryProvider,
@@ -1888,6 +1888,7 @@ function TimelineRowView({
         limitProvider={errorRow?.planLimitProvider}
         switched={planLimitSwitch}
         refusal={errorRow?.refusal}
+        refusalModel={errorRow?.refusalModel}
         title={errorRow?.title}
         detail={errorRow?.detail ?? (errorRow?.refusal ? null : errorRow?.title)}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
@@ -1900,6 +1901,7 @@ function TimelineRowView({
         creditsTitle={creditsTitle}
         switched={planLimitSwitch}
         refusal={errorRow?.refusal}
+        refusalModel={errorRow?.refusalModel}
         detail={errorRow?.detail ?? errorRow?.title}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />
@@ -1912,6 +1914,7 @@ function TimelineRowView({
         provider={errorRow.planLimitProvider}
         rowAt={row.createdAt}
         refusal={errorRow.refusal}
+        refusalModel={errorRow.refusalModel}
         title={errorRow.title}
         detail={errorRow.detail ?? (errorRow.refusal ? null : errorRow.title)}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}

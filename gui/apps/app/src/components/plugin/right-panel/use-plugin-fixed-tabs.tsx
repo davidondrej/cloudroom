@@ -15,8 +15,8 @@ import {
   openAppFixedTabFromDestinations,
   type AppFixedTabDestination,
   type AppFixedTabTargetState,
-} from "@/lib/app-fixed-tab-navigation";
-import type { PluginNavPanelSlot } from "@/lib/plugin-slots";
+} from "@/lib/shell/navigation";
+import type { PluginNavPanelSlot } from "@/lib/plugins/slots";
 import { PluginIcon } from "../PluginIcon";
 import { PluginSlotMount } from "../PluginSlotMount";
 import { createPluginRemountKey } from "../plugin-runtime-helpers";

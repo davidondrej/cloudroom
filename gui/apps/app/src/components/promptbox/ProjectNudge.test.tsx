@@ -7,10 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useProjectNudge } from "./ProjectNudge";
 
 const projectSuggestion = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/sdk", () => ({ sdk: { cloudroom: { projectSuggestion } } }));
-vi.mock("@/lib/ui-preferences/synced-preference-atom", async () => {
+vi.mock("@/lib/net/sdk", () => ({ sdk: { cloudroom: { projectSuggestion } } }));
+vi.mock("@/lib/settings/synced", async (original) => {
   const { atom } = await import("jotai");
-  return { createSyncedPreferenceAtom: () => atom(null) };
+  return { ...(await original<object>()), createSyncedPreferenceAtom: () => atom(null) };
 });
 
 const PROMPT = "fix the billing page in the app";

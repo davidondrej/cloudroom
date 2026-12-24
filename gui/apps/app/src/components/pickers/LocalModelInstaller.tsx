@@ -10,7 +10,7 @@ import type {
 } from "@cloudroom/sdk";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { restartProviderModels } from "./ModelUnavailable";
 
 export const LOCAL_CAPABLE_PROVIDER_IDS = new Set(["pi", "acp-hermes-agent"]);

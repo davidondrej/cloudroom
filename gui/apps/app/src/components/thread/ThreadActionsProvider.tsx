@@ -12,9 +12,10 @@ import { useSetAtom, useStore } from "jotai";
 import { useLocation } from "react-router";
 import {
   closePanesForThreadsAtom,
-  splitLayoutAtom, maximizedPaneIdAtom,
+  splitLayoutAtom,
+  maximizedPaneIdAtom,
   type ClosePanesForThreadsResult,
-} from "@/lib/split-layout/atoms";
+} from "@/lib/split/state";
 import type { Thread } from "@cloudroom/domain";
 import {
   useDeleteThread,
@@ -25,11 +26,11 @@ import {
   useUnpinThread,
   useUpdateThread,
 } from "@/hooks/mutations/thread-state-mutations";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { useRouteState } from "@/hooks/useRouteState";
 import { useDialogState } from "@/hooks/useDialogState";
-import { showMutationErrorToast } from "@/lib/mutation-errors";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { showMutationErrorToast } from "@/lib/display/errors";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import {
   ThreadRenameDialog,
   type ThreadRenameDialogPayload,
@@ -45,10 +46,12 @@ import {
 } from "@cloudroom/shared-ui/confirm-dialog";
 import { useThreadArchive } from "./useThreadArchive";
 import { destroyPersistedBrowserViewsForThread } from "@/components/right-panel/tabs/browser-visibility";
-import { getThreadReadToggleAction } from "@cloudroom/client-core";
-import type { PaneContent } from "@/lib/split-layout";
+import {
+  getThreadReadToggleAction,
+  getThreadRoutePath,
+} from "@cloudroom/client-core";
+import type { PaneContent } from "@/lib/split/layout";
 import { paneContentRoute, reconcileLayoutForContent, threadPaneContent } from "@/views/thread-detail/splitThreadNavigation";
-import { getThreadRoutePath } from "@/lib/route-paths";
 import { getDesktopBrowserApi, getRoomDesktopInfo } from "@/lib/room-desktop";
 import {
   useAppCommandHandler,

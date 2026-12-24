@@ -7,7 +7,7 @@ import {
   BottomAnchoredScrollBody,
   useBottomAnchoredScroll,
 } from "@/components/ui/bottom-anchored-scroll-body";
-import { threadTimelineScrollAnchorAtomFamily } from "@/lib/thread-timeline-scroll-anchor";
+import { threadTimelineScrollAnchorAtomFamily } from "@/lib/threads/threads";
 
 interface ScrollMetrics {
   scrollHeight: number;

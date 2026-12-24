@@ -1,8 +1,8 @@
 import { useCallback, type MouseEvent as ReactMouseEvent } from "react";
 import type { UrlLinkProps } from "@cloudroom/plugin-sdk";
 import { RouteAnchor } from "@/components/ui/app-route-anchor";
-import { useAppNavigationHost } from "@/lib/app-navigation-host";
-import { resolveRouteHref } from "@/lib/route-paths";
+import { useAppNavigationHost } from "@/lib/shell/navigation";
+import { resolveRouteHref } from "@/lib/links/routes";
 
 const SAME_CONTEXT_TARGETS = new Set([
   "",

@@ -2,7 +2,7 @@ import { PluginSlotMount } from "@/components/plugin/PluginSlotMount";
 import {
   usePluginSlots,
   type PluginMachineProviderInputsSlot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import type { JsonValue } from "@cloudroom/domain";
 import type { PluginMachineProviderInputsChange } from "@cloudroom/plugin-sdk";
 import { useCallback, useState, type ReactNode } from "react";

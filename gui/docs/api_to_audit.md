@@ -2009,7 +2009,7 @@ component end to end. They persist the same tuple and pass it to
 `bb.sdk.threads.spawn`; neither plugin exposes a parallel catalog RPC.
 
 Implementation: `apps/app/src/components/plugin/PluginProviderModelPicker.tsx`,
-bound in `apps/app/src/lib/plugin-sdk-app-impl.tsx`.
+bound in `apps/app/src/lib/plugins/sdk-app.tsx`.
 
 **Audit before stabilizing.**
 
@@ -2053,7 +2053,7 @@ provider directory or implement permission reconciliation. Server-side spawn
 and update validation remains authoritative.
 
 Implementation: `apps/app/src/components/plugin/PluginPermissionModePicker.tsx`,
-bound in `apps/app/src/lib/plugin-sdk-app-impl.tsx`.
+bound in `apps/app/src/lib/plugins/sdk-app.tsx`.
 
 **Audit before stabilizing.**
 
@@ -2160,7 +2160,7 @@ rule is: the composer owns user selections; the plugin owns filing
 Implementation: the shared workflow is
 `apps/app/src/components/promptbox/NewThreadComposer.tsx`; the SDK adapter is
 `apps/app/src/components/plugin/PluginNewThreadComposer.tsx`, bound in
-`apps/app/src/lib/plugin-sdk-app-impl.tsx`.
+`apps/app/src/lib/plugins/sdk-app.tsx`.
 
 **Audit before stabilizing.**
 

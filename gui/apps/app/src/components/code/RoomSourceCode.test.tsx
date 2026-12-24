@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   PierreWorkerPoolGateContext,
   type PierreWorkerPoolGate,
-} from "@/lib/pierre-worker-pool-gate";
+} from "@/lib/diffs/worker-gate";
 import {
   SOURCE_CODE_MAX_LINES,
   extractSourceLines,

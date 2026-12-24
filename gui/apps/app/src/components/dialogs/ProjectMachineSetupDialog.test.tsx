@@ -11,13 +11,13 @@ import {
 import type { ProjectSource } from "@cloudroom/domain";
 import { RoomHttpError } from "@cloudroom/sdk/browser";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import {
   ProjectMachineSetupDialog,
   type ProjectMachineSetupDialogTarget,
 } from "./ProjectMachineSetupDialog";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     hosts: {
       cloneDefaultPath: vi.fn(),

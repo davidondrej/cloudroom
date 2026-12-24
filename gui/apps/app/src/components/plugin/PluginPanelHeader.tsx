@@ -1,7 +1,7 @@
 import { Component, type ReactNode } from "react";
-import type { PluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
-import type { PluginNavPanelSlot } from "@/lib/plugin-slots";
-import { usePluginCss } from "@/lib/plugin-css";
+import type { PluginNavPanelChrome } from "@/lib/plugins/nav-panels";
+import type { PluginNavPanelSlot } from "@/lib/plugins/slots";
+import { usePluginCss } from "@/lib/plugins/styles";
 import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
 import { PluginIcon } from "./PluginIcon";
 import { PluginContext } from "./plugin-context";

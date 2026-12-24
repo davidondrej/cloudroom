@@ -1,4 +1,4 @@
-import { RoomHttpError } from "@/lib/sdk";
+import { RoomHttpError } from "@/lib/net/sdk";
 import { macIsOff } from "@/cloud/cloud-mode";
 import {
   useCallback,
@@ -10,7 +10,7 @@ import {
 } from "react";
 import { randomId } from "@/lib/random-id";
 import { useCommittedRef } from "@/hooks/useLatestRef";
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 import { useQueryClient } from "@tanstack/react-query";
 import { invalidateEnvironmentWorkspaceStateQueries } from "@/hooks/cache-owners/environment-cache-effects";
 import { moveThreadDetailBootstrap } from "@/hooks/cache-owners/thread-detail-cache-owner";
@@ -18,9 +18,9 @@ import { useSystemProviderInfo } from "@/hooks/queries/system-queries";
 import { useCloudLock, useCloudroomConnection, cloudFeatureSupported, useOpenCloudFile, useCloudroomThread, useCloudroomThreadWorkspace } from "@/hooks/queries/cloudroom-queries";
 import { useNavigate } from "react-router";
 import { useAtom, useAtomValue, useSetAtom } from "jotai";
-import { findPane, replacePaneContent } from "@/lib/split-layout";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import { useDesktopBrowserReveal } from "@/lib/use-desktop-browser-reveal";
+import { findPane, replacePaneContent } from "@/lib/split/layout";
+import { splitLayoutAtom } from "@/lib/split/state";
+import { useDesktopBrowserReveal } from "@/lib/shell/desktop-browser";
 import { atomWithStorage } from "jotai/utils";
 import {
   isRunningThreadRuntimeDisplayStatus,
@@ -35,7 +35,7 @@ import {
   type TimelineTitleActionResolver,
   useThreadTimelineController,
 } from "@/components/thread/timeline";
-import { serializePluginPanelParams } from "@/lib/plugin-json-value";
+import { serializePluginPanelParams } from "@/lib/plugins/panel-params";
 import { ThreadProviderContext } from "@/components/thread/thread-provider-context";
 import {
   cloudGitEnvironmentId,
@@ -48,6 +48,7 @@ import {
   type PromptInput,
   type ThreadListEntry,
   type ThreadWithRuntime,
+  SIDE_CHAT_PLUGIN_ID,
 } from "@cloudroom/domain";
 import type {
   PullRequestMergeMethod,
@@ -57,7 +58,7 @@ import type {
 } from "@cloudroom/server-contract";
 import type { WorkspaceOpenTarget } from "@cloudroom/host-daemon-contract";
 import { appToast } from "@/components/ui/app-toast";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import {
   setPerfUiState,
   useSlowRenderSpan,
@@ -68,14 +69,20 @@ import type {
   ThreadSecondaryPanel as ThreadSecondaryPanelTab,
 } from "@/components/right-panel/store/tab-model";
 import { useForkThreadFromMessage } from "@/hooks/useForkThreadFromMessage";
-import { isThreadForkable } from "@cloudroom/client-core";
+import {
+  isThreadForkable,
+  getProjectComposeRoutePath,
+  getRootComposeRoutePath,
+  getThreadRoutePath,
+  type ThreadRoutePathArgs,
+} from "@cloudroom/client-core";
 import { useRequestEnvironmentAction } from "../../hooks/mutations/environment-mutations";
 import {
   useArchiveThreadAndChildren,
   useMarkThreadRead,
   useUpdateThread,
 } from "../../hooks/mutations/thread-state-mutations";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
 import {
   useCreateThreadQueuedMessage,
   useEditThreadMessage,
@@ -106,7 +113,7 @@ import {
 } from "../../hooks/queries/thread-queries";
 import { isTransientReadError } from "@/hooks/queries/query-helpers";
 import { getPromptDraftAccessor } from "@/hooks/usePromptDraftStorage";
-import { subscribeComposerFocusRequests } from "@/lib/composer-focus-requests";
+import { subscribeComposerFocusRequests } from "@/lib/composer/registry";
 import { ThreadGitActionDialog } from "@/components/dialogs/ThreadGitActionDialog";
 import { PageShell } from "@/components/ui/page-shell.js";
 import { RouteLoadingSkeleton } from "@/components/ui/route-loading-skeleton";
@@ -138,28 +145,30 @@ import {
   findEnvironmentDisplayProvider,
   getEnvironmentSummaryChrome,
   isHostAmbiguous,
-} from "@/lib/environment-workspace-display";
+  formatWorkspaceCheckoutDisplay,
+} from "@/lib/display/workspaces";
 import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provider-queries";
 import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
-import { formatWorkspaceCheckoutDisplay } from "@/lib/workspace-checkout-display";
 import {
   getAbsoluteDirname,
   isAbsoluteFilePathWithinRoot,
   resolveAbsoluteFilePath,
-} from "@/lib/absolute-file-path";
+} from "@/lib/links/paths";
 import { getGitStatusDisplay } from "@/components/workspace/workspace-status";
 import {
   selectWorkspaceChangedFilesSection,
   type WorkspaceChangedFileSelection,
 } from "@/components/workspace/workspace-change-summary";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
-import { hasThreadProvisioningFailure } from "@/lib/thread-provisioning-failure";
+import {
+  getThreadDisplayTitle,
+  hasThreadProvisioningFailure,
+} from "@/lib/threads/threads";
 import { hasThreadAuthFailure } from "@/lib/thread-auth-failure";
 import { hasMissingSession } from "@/components/MissingSessionNotice";
 import {
   getMutationErrorMessage,
   showMutationErrorToast,
-} from "@/lib/mutation-errors";
+} from "@/lib/display/errors";
 import {
   isPromptDraftEmpty,
   promptInputToDraft,
@@ -168,14 +177,8 @@ import {
 import {
   createJsonLocalStorage,
   createLocalStorageEnumStorage,
-} from "@/lib/browser-storage";
-import {
-  getProjectComposeRoutePath,
-  getRootComposeRoutePath,
-  getThreadRoutePath,
-  isRoutePath,
-  type ThreadRoutePathArgs,
-} from "@/lib/route-paths";
+} from "@/lib/settings/storage";
+import { isRoutePath } from "@/lib/links/routes";
 import {
   useEnvironmentMergeBase,
   useGitDiffPanel,
@@ -227,10 +230,7 @@ import {
   LazyWorkspaceFilePreviewTabContent,
 } from "@/components/right-panel/shell/lazy-chunks";
 import type { BrowserAddressFocusRequest } from "@/components/right-panel/tabs/browser-tab";
-import {
-  SIDE_CHAT_PLUGIN_ID,
-  SIDE_CHAT_PLUGIN_PANEL_ACTION_ID,
-} from "@/lib/side-chat-plugin";
+import { SIDE_CHAT_PLUGIN_PANEL_ACTION_ID } from "@/lib/composer/inputs";
 import { buildSecondaryPanelTabs } from "@/components/right-panel/shell/buildSecondaryPanelTabs";
 import { WorkspaceFileTabIcon } from "@/components/right-panel/tabs/agent-file-edit";
 import {
@@ -243,8 +243,11 @@ import {
   usePublishThreadPanelOpener,
 } from "@/components/plugin/plugin-thread-panel-navigation";
 import { ThreadTimelineNavigationProvider } from "@/components/thread/timeline/ThreadTimelineNavigationContext";
-import { usePluginSlots } from "@/lib/plugin-slots";
-import { getFileExtension, isChatCardPluginInteraction } from "@/lib/plugin-slot-resolvers";
+import { usePluginSlots } from "@/lib/plugins/slots";
+import {
+  getFileExtension,
+  isChatCardPluginInteraction,
+} from "@/lib/plugins/resolvers";
 import { ThreadPendingInteractionBanner } from "@/components/thread/pending-interactions/ThreadPendingInteractionBanner";
 import { CloudDiskNotice } from "@/components/CloudDiskNotice";
 import { CloudUsageLimitNotice } from "@/components/CloudUsageLimitNotice";
@@ -259,24 +262,24 @@ import {
   isDesktopBrowserAvailable,
 } from "@/lib/room-desktop";
 import {
-  openUrlByPreference,
   useOpenLinksInAppBrowserPreference,
-} from "@/lib/in-app-browser-link-preference";
+} from "@/lib/links/link-target";
 import {
+  openUrlByPreference,
   openUrlInExternalBrowser,
   UrlOpenRoutingProvider,
-} from "@/lib/url-open-routing";
+} from "@/lib/links/open-url";
 import {
   AppNavigationHostProvider,
   type AppFilePreviewIntent,
   type AppFixedTabOpenIntent,
-} from "@/lib/app-navigation-host";
-import { openAppFixedTabFromDestinations } from "@/lib/app-fixed-tab-navigation";
+  openAppFixedTabFromDestinations,
+} from "@/lib/shell/navigation";
 import {
   getFileBasename,
-  normalizeExperimentalFileOpenOptions,
   toFilePreviewLineRange,
-} from "@/lib/live-file-navigation";
+} from "@/lib/links/plugin-files";
+import { normalizeExperimentalFileOpenOptions } from "@cloudroom/plugin-sdk/internal/file-navigation-validation";
 import { getFilePreviewLineRangeStart } from "@cloudroom/client-core";
 import {
   useThreadStorageBrowser,
@@ -311,7 +314,7 @@ import {
   readRowFilePath,
   resolveThreadLocalFileLink,
   type ThreadLocalFileLinkResolution,
-} from "@/lib/thread-local-file-links";
+} from "@/lib/links/file-links";
 import {
   MarkdownLocalFileContextMenuContext,
   type MarkdownLocalFileContextMenuItem,

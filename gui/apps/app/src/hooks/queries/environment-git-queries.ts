@@ -14,8 +14,8 @@ import type {
   EnvironmentStatusResponse,
 } from "@cloudroom/server-contract";
 import { useEnvironmentDetailRealtimeSubscription } from "@/hooks/useRealtimeSubscription";
-import { buildEnvironmentDiffFileContentUrl } from "@/lib/file-content-urls";
-import { sdk } from "@/lib/sdk";
+import { buildEnvironmentDiffFileContentUrl } from "@/lib/links/content-urls";
+import { sdk } from "@/lib/net/sdk";
 import {
   buildPreviewWithDataUrlFallback,
   isInlineMediaKind,

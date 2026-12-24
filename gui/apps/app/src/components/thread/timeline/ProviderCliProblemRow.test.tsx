@@ -89,13 +89,13 @@ vi.mock("@/components/provider-cli/provider-cli-install", async (load) => ({
     startInstall: mocks.startInstall,
   }),
 }));
-vi.mock("@/lib/sdk", () => ({ sdk: { threads: { retry: mocks.retry } } }));
+vi.mock("@/lib/net/sdk", () => ({ sdk: { threads: { retry: mocks.retry } } }));
 
 const OUTDATED =
   'Provider "claude-code" 2.1.90 at ~/Library/Application Support/claude is too old for this operation. Update it to 2.1.280 or newer.';
 
 const INCOMPLETE =
-  "Codex can't run commands on this machine: its helper program is missing (C:\\Users\\me\\codex-code-mode-host.exe). Update Codex, then retry.";
+  "Codex can't run commands on this machine: its helper program is missing. Update Codex, then retry.";
 
 function codexStatus(needsUpdate: boolean) {
   return {
@@ -249,6 +249,13 @@ describe("ProviderCliProblemRow for a too-old CLI", () => {
     view.rerender(incomplete());
     expect(screen.getByText("Codex is ready")).toBeTruthy();
     await waitFor(() => expect(mocks.retry).toHaveBeenCalledTimes(1));
+
+    // Later, a normal Codex update is out: the old row in this chat starts nothing.
+    state.threadStatus = "idle";
+    state.cli = { isLoading: false, data: codexStatus(true) };
+    view.rerender(incomplete());
+    expect(screen.getByText("Codex is ready")).toBeTruthy();
+    expect(mocks.autoStart).toHaveBeenCalledTimes(1);
   });
 
   it("says it is updating while the update runs", async () => {

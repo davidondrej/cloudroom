@@ -31,10 +31,10 @@ import {
 import {
   modelCatalogCacheKey,
   writeCachedModelCatalog,
-} from "@/lib/model-catalog-cache";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { sdk } from "@/lib/sdk";
-import { useUrlAnchorClickHandler } from "@/lib/url-open-routing";
+} from "@/lib/settings/caches";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { sdk } from "@/lib/net/sdk";
+import { useUrlAnchorClickHandler } from "@/lib/links/open-url";
 import {
   AntigravityLoginPlace,
   type AntigravityCloudDialogMode,
@@ -76,6 +76,8 @@ function modelFailure(error: SystemExecutionOptionsModelLoadError) {
 }
 
 const signInsInProgress = new Set<string>();
+// Reload found the provider still signed out, so the login didn't take, whatever its window did (#3475).
+class StillSignedOut extends Error {}
 // A filled chip instead of an outline, like the chat input.
 const QUIET_FILL = "border-transparent bg-surface-recessed";
 
@@ -280,7 +282,7 @@ export function ModelUnavailable({
       }
       const result = await restartProviderModels(queryClient, providerId, routing);
       if (result.modelLoadError?.code === "auth_required") {
-        throw new Error(`Still signed out of ${providerLabel}.`);
+        throw new StillSignedOut(`Still signed out of ${providerLabel}.`);
       }
       if (result.modelLoadError) {
         throw new Error(
@@ -397,7 +399,7 @@ export function ModelUnavailable({
       <SignInSteps
         providerLabel={providerLabel}
         ProviderIcon={ProviderIcon}
-        opened={signInOpened}
+        opened={signInOpened && !(retry.error instanceof StillSignedOut)}
         checking={retry.isPending}
         problem={retry.isError ? retry.error.message : undefined}
         note={note}

@@ -17,7 +17,7 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   openNotificationCenter,
   recordNotification,
-} from "@/lib/notifications/notification-store";
+} from "@/lib/shell/notifications";
 
 export type AppToastTone =
   | "message"

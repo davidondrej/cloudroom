@@ -17,7 +17,7 @@ import {
   flushPromptDraftNotifies,
   hasPendingPromptDraftNotifies,
 } from "@/hooks/usePromptDraftStorage";
-import { useRichTextEditingPreference } from "@/lib/rich-text-editing-preference";
+import { useRichTextEditingPreference } from "@/lib/settings/preferences";
 import { recordEditorCreate, recordSlowWork } from "@/lib/perf";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { blurPromptEditor } from "./ComposerEditorSlot";

@@ -1,7 +1,7 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -14,6 +14,7 @@ import { CloudChildren } from "../../src/services/cloudroom/children.js";
 import { setCopyLogins } from "../../src/services/cloudroom/sync.js";
 import { HELPER_NOT_STARTED } from "../../src/services/cloudroom/status-previews.js";
 import { macSkills, SandboxDirectory } from "../../src/services/cloudroom/sandboxes.js";
+import { copyRunning } from "../../src/services/cloudroom/project-copy.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
 import {
   reportQueuedCommandSuccess,
@@ -696,6 +697,34 @@ it("listing Cloud Loops while signed out returns 401 without an unhandled reject
   await new Promise(resolve => setImmediate(resolve));
 });
 
+it("asks for a new cloud MCP sign-in when a missing or expired token cannot refresh (#150)", async () => {
+  const mcpOAuth = {
+    expired: { serverName: "expired", accessToken: "old", expiresAt: Date.now() - 1 },
+    empty: { serverName: "empty", accessToken: "" },
+    renewable: { serverName: "renewable", accessToken: "old", expiresAt: Date.now() - 1, refreshToken: "refresh" },
+    valid: { serverName: "valid", accessToken: "current", expiresAt: Date.now() + 60_000 },
+    timeless: { serverName: "timeless", accessToken: "current" },
+    keyed: { serverName: "keyed", accessToken: "old" },
+  };
+  const names = Object.keys(mcpOAuth);
+  const website = createServer((req, res) => {
+    if (req.url === "/api/desktop/environment") res.end(JSON.stringify({ variables: [], setup: "", repos: [], mcp: names }));
+    else if (req.url === "/api/desktop/logins") res.end(JSON.stringify({ value: JSON.stringify({ mcpOAuth }) }));
+    else res.writeHead(404).end();
+  });
+  const url = await listen(website);
+  const directory = new SandboxDirectory(async () => ({ website: url, userId: "u", token: "u".repeat(64) }));
+  try {
+    const servers = names.map(name => {
+      const headers: Record<string, string> = name === "keyed" ? { Authorization: "key" } : {};
+      return { name, server: { type: "http" as const, url: url + "/" + name, headers } };
+    });
+    expect(await directory.mcpSignIns(servers)).toEqual({
+      expired: "needed", empty: "needed", renewable: "done", valid: "done", timeless: "done",
+    });
+  } finally { directory.reset(); website.closeAllConnections(); website.close(); }
+});
+
 it("MCP refresh and environment cache never cross Cloudroom accounts (#3886)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mcp-switch-"));
   const { SandboxDirectory } = await import("../../src/services/cloudroom/sandboxes.js");
@@ -1079,6 +1108,97 @@ it.each([
     await rm(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+// #1370: an `.env`-only copy (no GitHub remote, too big to upload) writes no status, so the agent clones, and keeps its
+// branch when the copy lands. Only the start reads the folder, even when its first read gets no answer.
+it("never switches the agent's own clone when a new thread's late `.env`-only copy lands (#1370)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cloudroom-env-only-"));
+  const folder = join(root, "project"), origin = join(root, "origin.git"), mac = join(root, "mac");
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.email=a@example.com", "-c", "user.name=A", ...args], { cwd, encoding: "utf8" }).trim();
+  await mkdir(folder); await mkdir(mac);
+  git(root, "init", "-q", "-b", "main", "seed"); await writeFile(join(root, "seed", ".gitignore"), ".env\n");
+  git(join(root, "seed"), "add", "-A"); git(join(root, "seed"), "commit", "-q", "-m", "Base");
+  git(root, "clone", "-q", "--bare", "seed", origin);
+  await writeFile(join(mac, ".env"), "A=1\n");
+  for (const big of ["a.bin", "b.bin"]) { await writeFile(join(mac, big), ""); await truncate(join(mac, big), 30 * 1024 * 1024); }
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id, path: mac });
+  const service = cloudroom(harness.deps);
+  let atFirstPrompt: string | null | undefined, unpacked = false, coreUrl = "", reads = 0;
+  let cloned!: () => void; const agentCloned = new Promise<void>((resolve) => { cloned = resolve; });
+  const coreServer = createServer(async (req, res) => {
+    const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
+    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, root_workspace: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }] });
+    if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
+    if (req.url?.startsWith("/v1/workspaces/")) return json({ id: decodeURIComponent(req.url.split("/")[3]!), path: folder });
+    if (req.url === "/v1/sessions/cr_one/workspace") return ++reads === 1 ? undefined : json({ path: folder, branch: null, head: spawnSync("git", ["rev-parse", "HEAD"], { cwd: folder }).status === 0 ? "head" : null });
+    const input = await body(req);
+    if (req.url?.split("?")[0] === "/v1/vm/run") {
+      // The copy packs and sends its `.env` files only after the agent cloned, as in prod.
+      if (String(input.command).includes("tar -xzf")) { await agentCloned; unpacked = true; }
+      const result = spawnSync("/bin/bash", ["-c", String(input.command)], { cwd: input.cwd ?? root, input: Buffer.from(input.stdin ?? "", "hex") });
+      return json({ code: result.status, stdout: result.stdout.toString("hex"), stderr: result.stderr.toString("hex"), truncated: false });
+    }
+    if (req.url === "/v1/sessions") return json({ session_id: "cr_one", receipt: { request_id: input.request_id, command: "start", input, state: "accepted" }, saving: {} }, 202);
+    if (req.url?.startsWith("/v1/sessions/cr_one/prompts")) {
+      atFirstPrompt ??= await readFile(`${folder}.cloudroom-files`, "utf8").catch(() => null);
+      return json({ session_id: "cr_one", receipt: { request_id: input.request_id, command: "prompt", input, state: "accepted" }, saving: {} }, 202);
+    }
+    return json({}, 404);
+  });
+  const websiteServer = createServer(async (req, res) => {
+    const json = (value: unknown) => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
+    const input = await body(req);
+    if (req.url === "/api/desktop/logins") return json({ claude: false, codex: false, pi: false, github: false });
+    json({ thread: input.thread, state: "awake", generation: 1, issue: null, origin: coreUrl, token: "t".repeat(64), secrets: [] });
+  });
+  coreUrl = await listen(coreServer);
+  const websiteUrl = await listen(websiteServer);
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, websiteUrl, "a".repeat(64));
+    const created = await harness.app.request("/api/v1/threads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ executionTarget: "cloud", requestId: "env-only", title: "Env only", projectId: project.id, providerId: "codex", origin: "app", model: "test-model", reasoningLevel: "medium", environment: { type: "project-default" }, input: [{ type: "text", text: "test", mentions: [] }] }) });
+    expect(created.status, await created.clone().text()).toBe(201);
+    const { id } = (await created.json()) as { id: string };
+    await waitFor(() => atFirstPrompt !== undefined, "first message", 20_000);
+    git(root, "clone", "-q", origin, folder);
+    cloned();
+    await waitFor(() => unpacked && !copyRunning(id), "late copy", 20_000);
+    expect({ marker: atFirstPrompt, reads, branch: git(folder, "symbolic-ref", "--short", "HEAD"), env: await readFile(join(folder, ".env"), "utf8") }).toEqual({ marker: null, reads: 2, branch: "main", env: "A=1\n" });
+  } finally {
+    service.stop();
+    coreServer.close(); websiteServer.close();
+    await harness.cleanup();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+// A move into a folder getting only `.env` files: only a checkout there before the copy gets the branch (#1370).
+it.each([[null, [".env copy"]], ["head", [".env copy", "branch"]], ["fails", [".env copy"]]] as const)("sets a moved thread's branch only on a checkout there before its `.env`-only copy (#1370, head: %s)", async (head, expected) => {
+  const mac = await mkdtemp(join(tmpdir(), "cloudroom-move-env-"));
+  await writeFile(join(mac, ".env"), "A=1\n");
+  for (const big of ["a.bin", "b.bin"]) { await writeFile(join(mac, big), ""); await truncate(join(mac, big), 30 * 1024 * 1024); }
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id, path: mac });
+  const thread = createThread(harness.deps.db, harness.deps.hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "idle" });
+  harness.deps.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: "cr_one", startRequestId: "one", model: "test-model", reasoning: "medium" }).run();
+  const service = cloudroom(harness.deps) as unknown as { rt: { client: () => Promise<unknown> }; lifecycle: { moveProject: (...args: unknown[]) => Promise<unknown>; restartSession: () => Promise<boolean> }; transfers: { copyInto: (client: unknown, job: { clone: boolean }, done?: () => void) => void; ensureBranch: () => Promise<null> } };
+  const client = { sessionWorkspace: async () => { if (head === "fails") throw new Error("lost"); return { path: "/code/new", head }; }, workspace: async (id: string) => ({ id, path: "/code/new" }), runOnVm: async () => ({ code: 0, stdout: "", stderr: "", truncated: false }) };
+  const order: string[] = [];
+  vi.spyOn(service.rt, "client").mockResolvedValue(client);
+  vi.spyOn(service.lifecycle, "restartSession").mockResolvedValue(false);
+  vi.spyOn(service.transfers, "copyInto").mockImplementation((_, job, done) => void order.push(`${job.clone ? "clone" : ".env"} copy${done ? ", then branch" : ""}`));
+  vi.spyOn(service.transfers, "ensureBranch").mockImplementation(async () => (order.push("branch"), null));
+  try {
+    await service.lifecycle.moveProject(thread, project.id, async () => () => {});
+    expect(order).toEqual(expected);
+  } finally {
+    vi.restoreAllMocks();
+    await harness.cleanup();
+    await rm(mac, { recursive: true, force: true });
+  }
+});
 
 it("tells the user to remove forced API login when Codex refuses ChatGPT sign-in", async () => {
   const dir = await mkdtemp(join(tmpdir(), "codex-forced-api-"));

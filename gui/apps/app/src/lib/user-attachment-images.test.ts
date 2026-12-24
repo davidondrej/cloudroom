@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { toUserAttachmentImageSrc } from "./user-attachment-images";
+import { toUserAttachmentImageSrc } from "@/lib/links/content-urls";
 
 describe("toUserAttachmentImageSrc", () => {
   it("reads a photo sent from the phone from its Cloud thread, which the project's attachment folder never holds", () => {

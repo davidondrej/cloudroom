@@ -4,7 +4,7 @@ import type {
   EnvironmentActionResponse,
   UpdateEnvironmentRequest,
 } from "@cloudroom/server-contract";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { invalidateEnvironmentActionQueries } from "../cache-owners/environment-cache-effects";
 import { applyEnvironmentUpdateResult } from "../cache-owners/environment-workspace-cache-owner";
 import { useScopedMutation } from "./mutation-helpers";

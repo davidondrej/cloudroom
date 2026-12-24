@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { expect, it, vi } from "vitest";
 
 const clearDisk = vi.hoisted(() => vi.fn(async () => ({ freedBytes: 1e9 })));
-vi.mock("@/lib/sdk", () => ({ sdk: { cloudroom: { clearDisk } } }));
+vi.mock("@/lib/net/sdk", () => ({ sdk: { cloudroom: { clearDisk } } }));
 vi.mock("@/hooks/queries/cloudroom-queries", () => ({ useCloudroomAccount: () => ({}), useStoringAccount: () => undefined }));
 vi.mock("@/hooks/queries/thread-queries", () => ({ useThread: () => ({}) }));
 import { CloudDiskNotice } from "./CloudDiskNotice";

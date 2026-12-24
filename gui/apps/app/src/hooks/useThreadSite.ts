@@ -3,9 +3,9 @@ import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tansta
 import type { HostedSite, ThreadSite } from "@cloudroom/sdk";
 import { appToast } from "@/components/ui/app-toast";
 import { useStoringAccount, useThreadPublish } from "@/hooks/queries/cloudroom-queries";
-import { showMutationErrorToast } from "@/lib/mutation-errors";
+import { showMutationErrorToast } from "@/lib/display/errors";
 import { inNativeApp } from "@/lib/native-app";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 /** What a site costs (ADR 20261219-222305). */
 export const HOSTING_PRICE = "1 credit a day, plus 1 per 20 visits";

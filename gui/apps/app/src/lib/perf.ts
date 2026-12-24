@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
-import { fetchWithAppSurface } from "./app-surface";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 import { getRoomDesktopInfo } from "./room-desktop";
 
 type PerfMetric =

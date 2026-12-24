@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import type { HostDirectoryListing } from "@cloudroom/server-contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import {
   RemotePathBrowser,
@@ -17,7 +17,7 @@ import {
   joinHostPath,
 } from "./RemotePathBrowser";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   RoomHttpError: class RoomHttpError extends Error {},
   sdk: {
     files: { mkdir: vi.fn() },

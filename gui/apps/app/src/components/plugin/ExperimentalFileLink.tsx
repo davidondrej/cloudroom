@@ -17,8 +17,8 @@ import {
   ContextMenuTrigger,
 } from "@cloudroom/shared-ui/context-menu";
 import { RouteAnchor } from "@/components/ui/app-route-anchor";
-import { useAppNavigationHost } from "@/lib/app-navigation-host";
-import { normalizeExperimentalFileOpenOptions } from "@/lib/live-file-navigation";
+import { useAppNavigationHost } from "@/lib/shell/navigation";
+import { normalizeExperimentalFileOpenOptions } from "@cloudroom/plugin-sdk/internal/file-navigation-validation";
 
 const LazyContextMenuBody = lazy(async () => {
   const mod = await import("./ExperimentalFileLinkMenu");

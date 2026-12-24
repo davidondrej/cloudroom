@@ -24,7 +24,7 @@ import {
 } from "@cloudroom/db";
 import { chatImagePaths, getHostPathComparisonKey, legacyChatFileCopySegments, PERSONAL_PROJECT_ID, THREAD_TELEPORT_LOCAL_OPERATION, threadScope, type PromptInput, type TeleportLocalStep, type Thread, COMPUTER } from "@cloudroom/domain";
 import { chatFileCopyPath, readRegularFile } from "@cloudroom/config/chat-file-copies";
-import { gitSafetyArgs, withConfigHooksOff } from "@cloudroom/host-workspace";
+import { GIT_NO_FETCH_ENV, gitSafetyArgs, repoConfigSafety } from "@cloudroom/host-workspace";
 import { ensureDataTempDir, folderOpenerCommand, tarCommand } from "@cloudroom/process-utils";
 import { moveAntigravityConversation } from "@cloudroom/process-utils/antigravity-status";
 import type { CreateThreadEnvironmentArgs } from "@cloudroom/server-contract";
@@ -353,10 +353,10 @@ async function fetchBundleBranch(folder: string, id: string, branch: string, cod
     const file = join(temporary, "code.bundle");
     await writeFile(file, code.data);
     // GIT_ALLOW_PROTOCOL=file: a checkout's `url.*.insteadOf` can't turn the local bundle into a proxy or SSH fetch.
-    const fetch = async () => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "--no-tags", file, `refs/cloudroom/${id}:refs/heads/${branch}`], { env: await withConfigHooksOff(folder, BUNDLE_ONLY), windowsHide: true });
+    const fetch = async () => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "--no-tags", file, `refs/cloudroom/${id}:refs/heads/${branch}`], { env: (await repoConfigSafety(folder, { env: bundleOnlyEnv() })).env, windowsHide: true });
     await fetch().catch(async () => {
-      await withConfigHooksOff(folder, { ...process.env, GIT_TERMINAL_PROMPT: "0" })
-        .then((env) => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "origin"], { env, timeout: 60_000, windowsHide: true }))
+      await repoConfigSafety(folder, { env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })
+        .then(({ env }) => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "origin"], { env, timeout: 60_000, windowsHide: true }))
         .catch(() => {});
       await fetch().catch(async (error: unknown) => {
         const localOrigin = (await git(folder, ["remote", "get-url", "origin"]))?.trim() ?? "";
@@ -592,7 +592,7 @@ export async function copyToMac(deps: AppDeps, threadId: string): Promise<{ bran
       try { await writeFile(file, await download(client, path)); }
       finally { await vm(client, `rm -f ${quote(path)}`).catch(() => {}); }
       if (!full && await git(environment.path, ["bundle", "verify", "-q", file]) === null) continue;
-      try { await exec("git", [...gitSafetyArgs(), "-C", environment.path, "fetch", "-q", file, `refs/heads/${branch}:refs/heads/${branch}`], { env: await withConfigHooksOff(environment.path, BUNDLE_ONLY), windowsHide: true }); }
+      try { await exec("git", [...gitSafetyArgs(), "-C", environment.path, "fetch", "-q", file, `refs/heads/${branch}:refs/heads/${branch}`], { env: (await repoConfigSafety(environment.path, { env: bundleOnlyEnv() })).env, windowsHide: true }); }
       catch (error) {
         const reason = error instanceof Error && "stderr" in error ? String(error.stderr).trim() : "";
         throw new ApiError(409, "copy_unavailable", /checked out|rejected|non-fast-forward/.test(reason)
@@ -1003,8 +1003,8 @@ async function inside(root: string, path: string): Promise<boolean> {
 
 async function dirtyPaths(root: string, base: string): Promise<Set<string> | null> {
   const [status, committed] = await Promise.all([
-    git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
-    git(root, ["diff", "-z", "--name-only", "--no-renames", base, "HEAD"]),
+    git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty"]),
+    git(root, ["diff", "-z", "--name-only", "--no-renames", "--ignore-submodules=dirty", base, "HEAD"]),
   ]);
   if (status === null || committed === null) return null;
   const dirty = new Set(committed.split("\0").filter(Boolean));
@@ -1023,7 +1023,7 @@ async function same(a: string, b: string): Promise<boolean> {
 }
 
 /** Env for fetching a local bundle file: no other transport, so repo config can't redirect it. */
-const BUNDLE_ONLY = { ...process.env, GIT_ALLOW_PROTOCOL: "file" };
+const bundleOnlyEnv = () => ({ ...process.env, GIT_ALLOW_PROTOCOL: "file" });
 
 /** HEAD and up to 30 parents, for `cloudChanges` to find shared history. Stops at a merge, which it includes: past it,
  *  a newer shared commit could hide on the merge's other side. */
@@ -1036,10 +1036,10 @@ export async function localCommits(cwd: string): Promise<string | null> {
   return chain.join("\n") || null;
 }
 
-/** Stdout, or null when Git fails. Never runs the folder's config hooks, which `gitSafetyArgs()` can't name. */
+/** Stdout, or null when Git fails. Runs no program the checkout's own config names, and never lazy-fetches. */
 async function git(cwd: string, args: string[]): Promise<string | null> {
-  return withConfigHooksOff(cwd)
-    .then((env) => exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { env, maxBuffer: 64 * 1024 * 1024, windowsHide: true }))
+  return repoConfigSafety(cwd, { env: { ...process.env, ...GIT_NO_FETCH_ENV } })
+    .then(({ env }) => exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { env, maxBuffer: 64 * 1024 * 1024, windowsHide: true }))
     .then((result) => result.stdout, () => null);
 }
 

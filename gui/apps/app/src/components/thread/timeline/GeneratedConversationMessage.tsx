@@ -23,7 +23,10 @@ import {
   ConversationAttachments,
   type ConversationAttachmentItems,
 } from "./ConversationAttachments.js";
-import { computeMutedPrefixLength } from "@cloudroom/client-core";
+import {
+  computeMutedPrefixLength,
+  getThreadRoutePath,
+} from "@cloudroom/client-core";
 import {
   clipMentionTextToVisibleRange,
   shiftMentionsToTextRange,
@@ -44,7 +47,6 @@ import { useOverflowMeasurement } from "./conversation-message-overflow.js";
 import { PromptMentionPill } from "./ConversationMessageMentions.js";
 import { RouteAnchor } from "@/components/ui/app-route-anchor.js";
 import { useThreadTitleDisplayText } from "@/components/thread/ThreadTitleMentions.js";
-import { getThreadRoutePath } from "@/lib/route-paths";
 import { ChildLoginFix, childLoginFailure } from "./ChildLoginFix.js";
 import {
   boundedMarkdownPreview,

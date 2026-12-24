@@ -4,7 +4,7 @@ import {
   getRootComposeRoutePath,
   SETTINGS_ROUTE_PATH,
   LEGACY_PROJECT_SETTINGS_ROUTE_PATH,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 
 interface AppSettingsRouteMemory {
   appRoutePath: string;

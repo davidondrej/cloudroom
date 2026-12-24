@@ -15,6 +15,9 @@ const CHECK_EVERY: Duration = Duration::from_secs(5);
 /// suites and builds, and half the website's 2-hour cap on background work. A lost clearing list costs at most this;
 /// a longer job that the process count also misses then sleeps as before.
 const BASH_TRUST_MS: u64 = 60 * 60 * 1000;
+/// A leftover flag stops holding a resting session's sandbox awake this long after its last activity, and after Core
+/// started (#5304): the website's two hours for a working agent with no output.
+const LEFTOVER_MS: u64 = 2 * 60 * 60 * 1000;
 /// How long after the user's setup script began a sandbox's first agent still waits for it (#2628).
 const SETUP_WAIT: Duration = Duration::from_secs(600);
 
@@ -103,6 +106,33 @@ impl Session {
 
     pub(super) fn has_work(&self) -> bool {
         !self.queue.is_empty() && !self.queue_paused
+    }
+
+    /// What makes a drain refuse a sleep (`session_busy`). Closed sessions keep their close request forever, but
+    /// nothing of theirs is running. A low-disk pause may never lift on its own, so it must not keep the machine awake.
+    /// A resting session with no queued work held only by a leftover (a close that never finished, an interrupt that
+    /// never settled, a dead turn's request) no longer holds it once its own last activity and Core's `awake` time
+    /// are both past `LEFTOVER_MS` (#5304). A compaction can run on a live agent at rest and a rewind settles on its
+    /// own, so both hold. So does a failed or lost agent whose process was never cleaned up: it would survive a
+    /// memory snapshot and keep the next Core from starting.
+    pub(super) fn holds_drain(&self, now: u64, awake: u64) -> bool {
+        if self.state == SessionState::Closed || self.storage_paused {
+            return false;
+        }
+        let held = self.busy()
+            || self.compacting
+            || self.rewind_request.is_some()
+            || self.close_request.is_some()
+            || self.interrupt_pending();
+        let gone = self.harness_pid.is_none() && self.handle.is_none() && self.leftover.is_none();
+        let resting = match self.state {
+            SessionState::Idle => true,
+            SessionState::Failed | SessionState::ProcessLost => gone,
+            _ => false,
+        };
+        let old = (self.last_activity).is_some_and(|at| now.saturating_sub(at) > LEFTOVER_MS);
+        let settles = self.compacting || self.rewind_request.is_some();
+        held && !(resting && self.queue.is_empty() && !settles && old && awake > LEFTOVER_MS)
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -312,19 +342,8 @@ impl Manager {
             }
             return json!({"drained": false});
         }
-        // Closed sessions keep their close request forever, but nothing of theirs is running.
-        // A low-disk pause may never lift on its own, so it must not keep the machine awake.
-        let busy = local
-            .sessions
-            .values()
-            .filter(|s| s.state != SessionState::Closed && !s.storage_paused)
-            .find(|s| {
-                s.busy()
-                    || s.compacting
-                    || s.rewind_request.is_some()
-                    || s.close_request.is_some()
-                    || s.interrupt_pending()
-            });
+        let (now, awake) = (now_ms(), elapsed_ms(self.started));
+        let busy = (local.sessions.values()).find(|s| s.holds_drain(now, awake));
         if let Some(session) = busy {
             return json!({"drained":false,"reason":"session_busy","session_id":session.session_id});
         }
@@ -794,6 +813,77 @@ mod tests {
         }
         session.background_bash(false);
         assert!(!session.listed_bash(at));
+    }
+
+    /// #5304: an unfinished close can block sleep even after the agent's exit and cleanup are confirmed.
+    #[test]
+    fn a_leftover_holds_a_drain_for_two_hours_and_work_always_does() {
+        let (now, past) = (10 * LEFTOVER_MS, LEFTOVER_MS + 1);
+        let leftover = Session {
+            session_id: "s".into(),
+            state: SessionState::ProcessLost,
+            close_request: Some("close_1".into()),
+            last_activity: Some(now - past),
+            ..Default::default()
+        };
+        assert!(
+            !leftover.holds_drain(now, past),
+            "two hours quiet, Core awake as long, no process left: it sleeps"
+        );
+        assert!(
+            leftover.holds_drain(now, LEFTOVER_MS),
+            "a fresh Core waits its own two hours"
+        );
+        let recent = Some(now - 60_000);
+        for held in [
+            Session {
+                last_activity: recent,
+                ..leftover.clone()
+            },
+            Session {
+                queue: vec!["p1".into()],
+                ..leftover.clone()
+            },
+            Session {
+                state: SessionState::Running,
+                ..leftover.clone()
+            },
+            Session {
+                state: SessionState::WaitingForFiles,
+                ..leftover.clone()
+            },
+            Session {
+                compacting: true,
+                ..leftover.clone()
+            },
+            Session {
+                rewind_request: Some("r1".into()),
+                ..leftover.clone()
+            },
+            // A lost agent whose process was never cleaned up would block the next Core's start.
+            Session {
+                harness_pid: Some(42),
+                ..leftover.clone()
+            },
+        ] {
+            assert!(held.holds_drain(now, past), "{:?}", held.state);
+        }
+        // A prompt accepted just before the drain: its record is new activity and queued work.
+        let dir = std::env::temp_dir().join(format!("cloudroom-5304-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let dead_turn = Session {
+            state: SessionState::Failed,
+            close_request: None,
+            current_request: Some("p0".into()),
+            ..leftover
+        };
+        local.sessions.insert("s".into(), dead_turn);
+        assert!(!local.sessions["s"].holds_drain(now, past));
+        let prompt = json!({"request_id":"p1","command":"prompt","input":{"text":"go on"},"state":"accepted"});
+        local.append("s", "receipt", prompt, None).unwrap();
+        assert!(local.sessions["s"].holds_drain(now_ms(), past));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

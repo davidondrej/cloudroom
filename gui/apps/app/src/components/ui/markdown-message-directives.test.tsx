@@ -12,7 +12,7 @@ import {
   type Mock,
 } from "vitest";
 import type { PluginMessageDirectiveProps } from "@cloudroom/plugin-sdk";
-import { useRoomNavigate } from "@/lib/plugin-sdk-hooks";
+import { useRoomNavigate } from "@/lib/plugins/sdk-hooks";
 import { MarkdownPreview } from "./markdown-preview";
 import {
   buildMessageDirectiveRegistry,
@@ -25,7 +25,7 @@ import {
   resetAllCrashedPluginSlotsForTest,
   resetCrashedPluginSlots,
 } from "@/components/plugin/PluginSlotMount";
-import type { PluginMessageDirectiveSlot } from "@/lib/plugin-slots";
+import type { PluginMessageDirectiveSlot } from "@/lib/plugins/slots";
 import { ConversationMessageContent } from "@/components/thread/timeline/ConversationMessageContent";
 import { MemoryRouter } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -39,7 +39,7 @@ import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   type PluginRegistrationSet,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { makePluginRegistrationSet as emptyRegistrationSet } from "@/test/fixtures/plugins";
 
 function InlineVis(props: PluginMessageDirectiveProps) {

@@ -32,12 +32,16 @@ import { runEnvironmentHook } from "./environment-hooks.js";
 import { toEnvironmentResponse } from "./environment-response.js";
 import { applyLoggedEnvironmentLifecycleEvent } from "./lifecycle-outcome.js";
 import {
+  hasUnmergedPaths,
   markRemovalStarted,
   ownIgnoredDir,
   savedBeforeRemoval,
   saveWorktreeWork,
   undoWorktreeSave,
+  UNMERGED_REASON,
 } from "./worktree-work.js";
+
+const KEPT_REASON = "Its work could not be saved automatically";
 
 export type QuietTeardownMode = number | "finish";
 
@@ -112,6 +116,12 @@ class EnvironmentTeardownTask {
         // Last guards, before the hook and again before the folder goes (#1284):
         // never remove a folder a live thread or another environment still uses.
         if (await this.abortIfInUse()) {
+          return;
+        }
+
+        // A conflict keeps the folder before the hook tears anything down (#5194).
+        if (autoMode && (await hasUnmergedPaths(this.env.path!))) {
+          await this.keepFolder(`${KEPT_REASON}: ${UNMERGED_REASON}`);
           return;
         }
 
@@ -282,7 +292,7 @@ class EnvironmentTeardownTask {
       return { folderIsEmpty, savedBranch: null, shouldProceed: true };
     }
 
-    let keptReason = "Its work could not be saved automatically";
+    let keptReason = KEPT_REASON;
     const handleMassDelete = (deletedFiles: number) => {
       keptReason = `Its changes delete ${deletedFiles} tracked files, too many to save automatically`;
       this.deps.logger.warn(
@@ -311,7 +321,7 @@ class EnvironmentTeardownTask {
       handleLargeIgnored,
       (errInfo) => {
         if (errInfo.reason !== null) {
-          keptReason = `Its work could not be saved automatically: ${errInfo.reason}`;
+          keptReason = `${KEPT_REASON}: ${errInfo.reason}`;
         }
         this.deps.logger.warn(
           {
@@ -326,17 +336,7 @@ class EnvironmentTeardownTask {
     );
 
     if (branch === null) {
-      // Open threads clear a recheck time, so a quiet park sets none.
-      const recheckAt =
-        this.quietMode === undefined ? Date.now() + WORK_RECHECK_MS : null;
-      await deleteFileBestEffort(this.markerPath);
-      // A kept folder that waits for its recheck says why (#3991).
-      writeEnvironmentFields(this.deps, this.env.id, {
-        retireAt: recheckAt,
-        status: "ready",
-        teardownMessage: recheckAt === null ? null : keptReason,
-        teardownStatus: null,
-      });
+      await this.keepFolder(keptReason);
       return { folderIsEmpty: false, savedBranch: null, shouldProceed: false };
     }
 
@@ -344,6 +344,20 @@ class EnvironmentTeardownTask {
     // reuses it above; the mass-deletion check keeps other half-deleted folders.
     writeEnvironmentFields(this.deps, this.env.id, { branchName: branch });
     return { folderIsEmpty: false, savedBranch: branch, shouldProceed: true };
+  }
+
+  private async keepFolder(reason: string): Promise<void> {
+    // Open threads clear a recheck time, so a quiet park sets none.
+    const recheckAt =
+      this.quietMode === undefined ? Date.now() + WORK_RECHECK_MS : null;
+    await deleteFileBestEffort(this.markerPath);
+    // A kept folder that waits for its recheck says why (#3991).
+    writeEnvironmentFields(this.deps, this.env.id, {
+      retireAt: recheckAt,
+      status: "ready",
+      teardownMessage: recheckAt === null ? null : reason,
+      teardownStatus: null,
+    });
   }
 
   private async deleteWorkspaceFolder(

@@ -17,13 +17,13 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useAtomValue } from "jotai";
 import { useInRouterContext, useNavigate } from "react-router";
 import { formatModelId } from "@/cloud/cloud-api";
-import { getSettingsRoutePath } from "@/lib/route-paths";
+import { getSettingsRoutePath } from "@cloudroom/client-core";
 import {
   stripModelBrandPrefix,
   type ProviderPickerOption,
 } from "./model-brand-prefix";
 import { MAX_MOVED_UP, modelPicksAtom, mostUsedModels } from "@/lib/model-usage";
-import { fastServiceTierLabel } from "@/lib/reasoning-labels";
+import { fastServiceTierLabel } from "@/lib/composer/labels";
 import { showUltraEffortsAtom, withoutHiddenUltraEfforts } from "@/lib/ultra-efforts";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
@@ -97,7 +97,7 @@ import {
 } from "@/components/AntigravityCloudLogin";
 import { useProviderLogin } from "@/components/settings/ProviderLoginButton";
 import { appToast } from "@/components/ui/app-toast";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import type { ModelPickerOption } from "./model-picker-option";
 import { searchPickerOptions } from "./picker-search";
 import { useResetPickerScroll } from "./useResetPickerScroll";
@@ -115,7 +115,7 @@ import {
 import {
   isEditableKeyboardTarget,
   type AppShortcutPresentation,
-} from "@/lib/app-keybindings";
+} from "@/lib/settings/shortcuts";
 import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
 import {
   ownsModelPickerCycleChord,

@@ -32,7 +32,7 @@ import {
   type ProjectRenameDialogTarget,
 } from "@/components/dialogs/ProjectRenameDialog";
 import { collapsedProjectIdsAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
-import { getRootComposeRoutePath } from "@/lib/route-paths";
+import { getRootComposeRoutePath } from "@cloudroom/client-core";
 
 const LazyProjectPathDialog = lazy(() =>
   import("@/components/dialogs/ProjectPathDialog").then((m) => ({

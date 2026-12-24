@@ -3,7 +3,7 @@ import {
   SETTINGS_ROUTE_PATH,
   getPluginConfigurationRoutePath,
   getSettingsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import type { PluginSettingsEntry } from "./plugin-settings-entries";
 
 export const SETTINGS_NAV_SECTIONS = [

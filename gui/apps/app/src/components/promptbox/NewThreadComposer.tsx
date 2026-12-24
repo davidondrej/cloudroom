@@ -22,9 +22,9 @@ import {
 } from "@/hooks/queries/cloudroom-queries";
 import { CLOUD_LOCKED_REASON, showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";
 import { macIsOff } from "@/cloud/cloud-mode";
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 import { dropFailedUploads } from "@/lib/stored-uploads";
-import { withLocalStorage } from "@/lib/browser-storage";
+import { withLocalStorage } from "@/lib/settings/storage";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { ProviderRequirementBanner } from "./banner/ProviderRequirementBanner";
 import { UNCENSORED_AGENT_ID } from "@/components/thread/timeline/plan-limit-agents";
@@ -41,10 +41,6 @@ import { CloudBranchPicker } from "./CloudBranchPicker";
 import { limitPassed, tooBigReason, useTooBigFiles } from "./TooBigFiles";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import {
-  getPluginConfigurationRoutePath,
-  getSettingsRoutePath,
-} from "@/lib/route-paths";
 import {
   useCallback,
   useEffect,
@@ -99,7 +95,7 @@ import { type PluginComposerHost } from "@/components/plugin/plugin-composer-hos
 import type { ExperimentalComposerSubmitOptions } from "@cloudroom/plugin-sdk";
 import { newThreadEnvironmentArgsToSeed } from "@/components/plugin/new-thread-environment-seed";
 import { PluginSlotMount } from "@/components/plugin/PluginSlotMount";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import { useUploadPromptAttachment } from "@/hooks/mutations/project-mutations";
 import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provider-queries";
 import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
@@ -129,13 +125,13 @@ import { useThreadCreationOptions } from "@/hooks/useThreadCreationOptions";
 
 const CLOUD_TARGET_KEY = "cloudroom.cloudTarget";
 import type { ExecutionPermissionConfig } from "@/components/promptbox/ExecutionControls";
-import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
-import { useComposerTextEffects } from "@/lib/composer-text-effects";
+import { PERMISSION_MODE_OPTIONS } from "@/lib/composer/labels";
+import { useComposerTextEffects } from "@/lib/composer/registry";
 import {
   getMutationErrorMessage,
   getUploadErrorMessage,
-} from "@/lib/mutation-errors";
-import { promptHistoryEntriesToDrafts } from "@/lib/prompt-history";
+} from "@/lib/display/errors";
+import { promptHistoryEntriesToDrafts } from "@/lib/composer/inputs";
 import { usePromptHistoryEnabled } from "@/hooks/usePromptHistoryEnabled";
 import {
   arePromptDraftStatesEqual,
@@ -144,13 +140,13 @@ import {
   promptDraftToInput,
   type PromptDraftAttachment,
   type PromptDraftState,
-} from "@cloudroom/client-core";
-import {
+  getPluginConfigurationRoutePath,
+  getSettingsRoutePath,
   getProjectComposeRoutePath,
   getThreadRoutePath,
   isProjectlessProjectId,
-} from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
+} from "@cloudroom/client-core";
+import { sdk } from "@/lib/net/sdk";
 import { reportCloudChoice, type CloudChoiceReason } from "@/lib/upgrade-prompt";
 import {
   buildReuseThreadOptions,

@@ -2,9 +2,9 @@ import { useMemo } from "react";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { PATHS_EXIST_MAX_PATHS } from "@cloudroom/host-daemon-contract/local";
 import type { HostPathsExistResponse } from "@cloudroom/server-contract";
-import { request } from "@/lib/api";
-import { apiClient } from "@/lib/api-server";
-import { sdk } from "@/lib/sdk";
+import { request } from "@/lib/net/http";
+import { apiClient } from "@/lib/net/api-client";
+import { sdk } from "@/lib/net/sdk";
 import {
   hostPathExistenceQueryKey,
   threadFileExistenceQueryKey,

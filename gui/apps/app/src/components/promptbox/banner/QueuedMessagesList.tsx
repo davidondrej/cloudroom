@@ -16,7 +16,7 @@ import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "@/components/ui/markdown-gfm";
 import { useSecondTick } from "@/hooks/useSecondTick";
-import { usePluginDisplayName } from "@/lib/plugin-logos";
+import { usePluginDisplayName } from "@/lib/plugins/branding";
 import { PluginIcon } from "@/components/plugin/PluginIcon";
 import {
   describeQueuedMessageWait,
@@ -26,7 +26,7 @@ import {
   queuedMessageFallbackTitle,
   queuedMessageHasWaitLine,
   queuedMessageWaitIcon,
-} from "@/lib/queued-message-wait";
+} from "@/lib/composer/queue";
 import {
   DndContext,
   KeyboardSensor,
@@ -87,7 +87,7 @@ import {
   splitMessageContextSegments,
   type MessageContextBlockSegment,
 } from "@cloudroom/client-core";
-import type { QueuedMessageReorderRequest } from "@/lib/queued-message-reorder";
+import type { QueuedMessageReorderRequest } from "@/lib/composer/queue";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import { PROMPT_MENTION_PILL_CLASS } from "@/components/promptbox/mentions/prompt-mention-display";
 import { MessageContextQuoteGlyph } from "@/components/thread/timeline/MessageContextChip";

@@ -589,7 +589,12 @@ fn is_local_url(url: &str) -> bool {
     };
     if matches!(
         host,
-        "localhost" | "0.0.0.0" | "::1" | "::" | "host.docker.internal"
+        "localhost"
+            | "0.0.0.0"
+            | "::1"
+            | "::"
+            | "host.docker.internal"
+            | "cloudroom-local-only.invalid"
     ) || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.starts_with("127.")
@@ -1430,6 +1435,19 @@ while running:
             previous_exit_wait: Duration::ZERO,
         };
         let storage = Arc::new(Guard::new(&config).unwrap());
+
+        // A Cloud wake replaces local endpoints. Keep the actionable preflight error before launch.
+        let settings = hermes_home.join("config.yaml");
+        std::fs::write(
+            &settings,
+            "model:\n  base_url: http://cloudroom-local-only.invalid:8080/v1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            prepare(&config, &storage).await.unwrap_err().to_string(),
+            super::LOCAL_PROVIDER
+        );
+        std::fs::remove_file(settings).unwrap();
 
         // Without gateway_server.py (v0.21), prepare is a no-op.
         prepare(&config, &storage).await.unwrap();

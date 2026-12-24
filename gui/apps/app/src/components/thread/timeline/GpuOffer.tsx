@@ -12,8 +12,8 @@ import {
   TooltipTrigger,
 } from "@cloudroom/shared-ui/tooltip";
 import { appToast } from "@/components/ui/app-toast";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { sdk } from "@/lib/sdk";
+import { getMutationErrorMessage } from "@/lib/display/errors";
+import { sdk } from "@/lib/net/sdk";
 
 /** Quick jobs never show it (David, 2026-12-20). */
 const SLOW_MS = 30_000;

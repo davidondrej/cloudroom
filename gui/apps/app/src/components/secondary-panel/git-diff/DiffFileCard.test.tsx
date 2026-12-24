@@ -14,7 +14,7 @@ import type { DiffPatchState } from "@/hooks/queries/use-environment-diff-patche
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { DiffFileCard } from "@/components/diff/diff-card";
 import { makeDiffFileEntry } from "@/test/fixtures/diff-files";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";

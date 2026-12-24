@@ -8,8 +8,8 @@ import {
   getWrappedImageIndex,
 } from "../../ui/image-lightbox.js";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { buildProjectAttachmentContentUrl } from "@/lib/file-content-urls";
-import { getLocalAttachmentAspectRatio } from "@/lib/attachment-local-previews";
+import { buildProjectAttachmentContentUrl } from "@/lib/links/content-urls";
+import { getLocalAttachmentAspectRatio } from "@/lib/composer/image-previews";
 import { AttachmentFileIcon } from "@/components/promptbox/AttachmentPreview";
 import { openStoredFile } from "@/lib/stored-uploads";
 import { useCloudImageRetry } from "@/cloud/cloud-image-retry";

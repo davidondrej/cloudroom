@@ -4,7 +4,7 @@ import { atom, useAtom } from "jotai";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { PROMPT_STACK_ON_INPUT_CLASS, PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { withLocalStorage } from "@/lib/browser-storage";
+import { withLocalStorage } from "@/lib/settings/storage";
 import { useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
 import { LAPTOP_HINT_PROMPT, useLaptopHint, type LaptopHint } from "@/lib/laptop-hints";
 import { useCard, useCardBudget } from "@/lib/popups";

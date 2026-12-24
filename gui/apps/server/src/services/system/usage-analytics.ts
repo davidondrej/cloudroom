@@ -71,6 +71,7 @@ export function agentHours(db: DbQueryConnection, range: Range) {
 }
 
 interface PromptRow {
+  thread: string;
   at: number;
   target: string;
   child: number;
@@ -85,7 +86,7 @@ interface PromptRow {
 export function readPrompts(db: DbQueryConnection, range: Range): PromptRow[] {
   const seen = new Set<string>();
   return db.all<PromptRow>(sql`
-    SELECT e.created_at AS at, t.execution_target AS target, t.parent_thread_id IS NOT NULL AS child,
+    SELECT e.thread_id AS thread, e.created_at AS at, t.execution_target AS target, t.parent_thread_id IS NOT NULL AS child,
       json_extract(e.data, '$.requestId') AS request,
       json_extract(e.data, '$.execution.model') AS model,
       json_extract(e.data, '$.initiator') AS initiator,
@@ -133,14 +134,17 @@ export function models(rows: readonly PromptRow[], range: Range) {
 }
 
 /**
- * Prompts you sent: not loop runs, not agent messages, not the prompt a child thread was started with.
+ * A prompt you sent: not a loop run, not an agent message, not the prompt a child thread was started with.
  * Known limit: most messages agents send with `room-cli` are saved as user prompts, so they count as yours.
  */
+export const byHand = (row: PromptRow) =>
+  row.initiator === "user" && !(row.child && row.source === "spawn") && !LOOP_PREFIXES.some((prefix) => row.text?.startsWith(prefix));
+
+/** Prompts you sent, per day and per hour of the week. */
 export function prompts(rows: readonly PromptRow[], range: Range) {
   const daily = zeros(range.days), hours = zeros(7 * 24);
   for (const row of rows) {
-    if (row.initiator !== "user" || (row.child && row.source === "spawn")) continue;
-    if (LOOP_PREFIXES.some((prefix) => row.text?.startsWith(prefix))) continue;
+    if (!byHand(row)) continue;
     const local = new Date(row.at + range.offset);
     daily[dayOf(range, row.at)]! += 1;
     hours[((local.getUTCDay() + 6) % 7) * 24 + local.getUTCHours()]! += 1;

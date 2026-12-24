@@ -185,7 +185,7 @@ describe("Windows computer-use helpers", () => {
       platform: "win32",
       supported: true,
       reason: null,
-      version: "0.77.1",
+      version: "0.84.0",
       installed: true,
       running: true,
       permissions: { accessibility: null, screenRecording: null },

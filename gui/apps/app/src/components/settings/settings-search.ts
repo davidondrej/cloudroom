@@ -3,10 +3,10 @@ import { useEffect } from "react";
 import { useQueries } from "@tanstack/react-query";
 import { useLocation } from "react-router";
 import { pluginSettingsViewQueryOptions } from "@/hooks/queries/plugin-settings-queries";
-import { APP_COMMAND_GROUPS } from "@/lib/app-command-metadata";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { usePluginSlots } from "@/lib/plugin-slots";
-import { getPluginConfigurationRoutePath } from "@/lib/route-paths";
+import { APP_COMMAND_GROUPS } from "@/lib/shell/commands";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { usePluginSlots } from "@/lib/plugins/slots";
+import { getPluginConfigurationRoutePath } from "@cloudroom/client-core";
 import type { PluginSettingsEntry } from "./plugin-settings-entries";
 import {
   getSettingsGroupLinks,

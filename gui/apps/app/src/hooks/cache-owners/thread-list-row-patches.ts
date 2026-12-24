@@ -11,7 +11,7 @@ import type {
   ThreadTimelineResponse,
   TimelineRow,
 } from "@cloudroom/server-contract";
-import { readCachedSidebarBootstrap } from "@/lib/sidebar-bootstrap-cache";
+import { readCachedSidebarBootstrap } from "@/lib/settings/sidebar-cache";
 import {
   sidebarNavigationQueryKey,
   threadQueryKey,

@@ -89,7 +89,7 @@ const ALLOWED = new Map([
     new Set(["bb.thread.fixedPanelTabsState"]),
   ],
   [
-    "gui/apps/app/src/lib/ui-preferences/legacy-local-preferences.ts",
+    "gui/apps/app/src/lib/settings/synced.ts",
     new Set([
       "bb.sidebar.folderSectionOrder",
       "bb.sidebar.collapsedFolders",
@@ -139,11 +139,11 @@ const ALLOWED = new Map([
     "gui/apps/app/src/components/ui/theme.test.ts",
     new Set(["data-bb-portaled-overlay"]),
   ],
-  ["gui/apps/app/src/lib/app-surface.ts", new Set(["bbDesktop"])],
-  ["gui/apps/app/src/lib/plugin-frontend.ts", new Set(["__bbPluginRuntime"])],
-  ["gui/apps/app/src/lib/plugin-sdk-app-impl.tsx", new Set(["useBbNavigate"])],
+  ["gui/apps/app/src/lib/shell/surface.ts", new Set(["bbDesktop"])],
+  ["gui/apps/app/src/lib/plugins/loader.ts", new Set(["__bbPluginRuntime"])],
+  ["gui/apps/app/src/lib/plugins/sdk-app.tsx", new Set(["useBbNavigate"])],
   [
-    "gui/apps/app/src/lib/portal-scope.ts",
+    "gui/apps/app/src/lib/shell/overlay-scope.ts",
     new Set(["data-bb-plugin-root", "data-bb-plugin"]),
   ],
   ["gui/apps/app/src/lib/room-desktop.ts", new Set(["bbDesktop"])],

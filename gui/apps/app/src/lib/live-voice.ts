@@ -2,8 +2,8 @@
 // It sits on top of the recording. If any of its text may be missing, the recording is transcribed as before.
 // The website hands out the connections and charges Cloud Credits for them (web/lib/live-voice.ts).
 import { isPhoneRelay } from "@/cloud/phone-relay";
-import { fetchWithAppSurface } from "./app-surface";
-import { withLocalStorage } from "./browser-storage";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { withLocalStorage } from "@/lib/settings/storage";
 
 export interface LiveText {
   settled: string;

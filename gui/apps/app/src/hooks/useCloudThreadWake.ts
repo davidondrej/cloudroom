@@ -11,8 +11,12 @@ import {
   archiveConfirmationIdsAtom,
   pendingArchiveIdsAtom,
 } from "@/hooks/cache-owners/thread-archive-cache";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { isDocumentVisible, subscribeToDocumentVisibility, useDocumentVisibilityRevision } from "@/lib/document-visibility";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import {
+  isDocumentVisible,
+  subscribeToDocumentVisibility,
+  useDocumentVisibilityRevision,
+} from "@/lib/shell/visibility";
 
 export type CloudWakeReason = "view" | "typing" | "retry";
 

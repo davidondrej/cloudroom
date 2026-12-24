@@ -8,8 +8,8 @@ import {
   BUILT_IN_PREVIEW_EXTENSIONS,
   buildFileOpenerRef,
   useFileOpenerPreference,
-} from "@/lib/file-opener-preference";
-import { usePluginSlots, type PluginFileOpenerSlot } from "@/lib/plugin-slots";
+} from "@/lib/plugins/resolvers";
+import { usePluginSlots, type PluginFileOpenerSlot } from "@/lib/plugins/slots";
 import { SettingsDropdown } from "./settings-dropdown";
 
 const AUTOMATIC_FILE_OPENER_PREFERENCE = "__automatic__";

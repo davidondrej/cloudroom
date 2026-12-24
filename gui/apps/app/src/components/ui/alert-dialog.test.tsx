@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import * as AlertDialogPrimitive from "@cloudroom/shared-ui/lib/alert-dialog-primitive";
-import { installPluginRuntime } from "@/lib/plugin-frontend";
+import { installPluginRuntime } from "@/lib/plugins/loader";
 
 class ErrorBoundary extends React.Component<
   { onError: (error: Error) => void; children: React.ReactNode },

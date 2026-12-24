@@ -1,6 +1,6 @@
 import { COMPUTER } from "@cloudroom/domain";
 import { isVoiceInputBusy } from "@/lib/voice-recording-backup";
-import { wsManager } from "@/lib/ws";
+import { wsManager } from "@/lib/net/socket";
 
 import { isPhoneApp } from "./phone-relay";
 

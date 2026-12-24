@@ -14,40 +14,24 @@ import { AuthCallbackView } from "./views/AuthCallbackView";
 import { QuickCreateProjectProvider } from "./hooks/useQuickCreateProject";
 import { RouteNavigationProvider } from "./components/ui/app-route-anchor";
 import { RouteNavigationIndicator } from "./components/ui/route-navigation-indicator";
-import { AppNavigationUrlHost } from "./lib/url-open-routing";
+import { AppNavigationUrlHost } from "@/lib/links/open-url";
 import { watchMacosDesktopZoom } from "./lib/room-desktop";
-import { UiPreferencesSync } from "@/lib/ui-preferences/UiPreferencesSync";
+import { UiPreferencesSync } from "@/lib/settings/synced";
 import { AppFileExternalNavigationHost } from "./components/plugin/AppFileExternalNavigationHost";
 import { useAppTheme } from "./hooks/useAppTheme";
-import { useFaviconColorSync } from "./lib/favicon-color-preference";
+import { useFaviconColorSync } from "@/lib/theme/favicon";
 import { useDesktopThemeSync } from "./hooks/useDesktopThemeSync";
 import { usePluginFrontendBoot } from "./hooks/usePluginFrontendBoot";
 import { useStreamerModeSync } from "./hooks/useStreamerModeSync";
 import {
   markRouteContentPainted,
   whenRouteContentPainted,
-} from "./lib/route-content-paint";
-import { useRememberPluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
+} from "@/lib/shell/dom";
+import { useRememberPluginNavPanelChrome } from "@/lib/plugins/nav-panels";
 import { useWebSocket } from "./hooks/useWebSocket";
 import { useUnsentVoiceRecovery } from "./hooks/useUnsentVoice";
 import {
   APP_ROOT_ROUTE_PATH,
-  AUTH_CALLBACK_ROUTE_PATH,
-  CLOUD_CREDITS_SETTINGS_PATH,
-  isPluginsRoutePath,
-  isSkillsRoutePath,
-  LEGACY_AUTOMATION_DETAIL_ROUTE_PATH,
-  LEGACY_AUTOMATIONS_ROUTE_PATH,
-  LEGACY_TOOLS_AUTOMATION_BROWSE_ROUTE_PATH,
-  LEGACY_TOOLS_AUTOMATION_DETAIL_ROUTE_PATH,
-  LEGACY_TOOLS_AUTOMATION_EDIT_ROUTE_PATH,
-  LEGACY_TOOLS_AUTOMATIONS_ROUTE_PATH,
-  LEGACY_TOOLS_PREFIX_ROUTE_PATH,
-  LEGACY_TOOLS_SKILL_DETAIL_ROUTE_PATH,
-  LEGACY_TOOLS_SPLAT_ROUTE_PATH,
-  PROJECT_ARCHIVED_ROUTE_PATH,
-  PROJECTLESS_ARCHIVED_ROUTE_PATH,
-  LEGACY_PROJECT_SETTINGS_ROUTE_PATH,
   PLUGIN_DETAIL_ROUTE_PATH,
   PLUGINS_ROUTE_PATH,
   REGISTRY_SKILL_DETAIL_ROUTE_PATH,
@@ -60,20 +44,12 @@ import {
   SETTINGS_SECTION_ROUTE_PATH,
   SKILL_DETAIL_ROUTE_PATH,
   SKILLS_ROUTE_PATH,
-  TOOLS_PLUGIN_BROWSE_ROUTE_PATH,
-  TOOLS_PLUGIN_DETAIL_ROUTE_PATH,
-  TOOLS_PLUGINS_ROUTE_PATH,
-  TOOLS_REGISTRY_SKILL_DETAIL_ROUTE_PATH,
-  TOOLS_REGISTRY_SKILLS_ROUTE_PATH,
-  TOOLS_ROUTE_PATH,
-  TOOLS_SKILL_DETAIL_ROUTE_PATH,
-  TOOLS_SKILLS_ROUTE_PATH,
-  getAutomationDetailRoutePath,
-  getAutomationEditRoutePath,
-  getAutomationsRoutePath,
-  getSettingsRoutePath,
-  getSettingsProjectRoutePath,
-} from "./lib/route-paths";
+} from "@cloudroom/client-core";
+import {
+  AUTH_CALLBACK_ROUTE_PATH,
+  isToolsRoutePath,
+  resolveMovedPage,
+} from "@/lib/links/routes";
 import { AppCommandProvider } from "./components/commands/AppCommandProvider";
 import { RouteLoadingSkeleton } from "./components/ui/route-loading-skeleton";
 
@@ -130,10 +106,7 @@ if (typeof window !== "undefined") {
   const isNonWorkspace =
     pathname === AUTH_CALLBACK_ROUTE_PATH ||
     pathname.startsWith("/settings") ||
-    isPluginsRoutePath(pathname) ||
-    isSkillsRoutePath(pathname) ||
-    pathname === TOOLS_ROUTE_PATH ||
-    pathname.startsWith(`${TOOLS_ROUTE_PATH}/`);
+    isToolsRoutePath(pathname);
   if (!isNonWorkspace) {
     loadSplitWorkspaceRoute().catch(() => {});
     if (!isCompact) {
@@ -151,117 +124,6 @@ if (typeof window !== "undefined") {
   }
 }
 const SplitWorkspaceRoute = lazy(loadSplitWorkspaceRoute);
-
-function NavigatePreservingLocation({ pathname }: { pathname: string }) {
-  const location = useLocation();
-  return (
-    <Navigate
-      to={{ pathname, search: location.search, hash: location.hash }}
-      replace
-    />
-  );
-}
-
-function LegacyProjectSettingsRedirect() {
-  const { projectId } = useParams<{ projectId: string }>();
-  return (
-    <NavigatePreservingLocation
-      pathname={
-        projectId
-          ? getSettingsProjectRoutePath(projectId)
-          : getSettingsRoutePath("projects")
-      }
-    />
-  );
-}
-
-export function LegacyAutomationDetailRedirect() {
-  const location = useLocation();
-  const { projectId, automationId } = useParams<{
-    projectId?: string;
-    automationId?: string;
-  }>();
-
-  if (!projectId || !automationId) {
-    return <Navigate to={getAutomationsRoutePath()} replace />;
-  }
-  return (
-    <Navigate
-      to={
-        location.pathname.endsWith("/edit")
-          ? getAutomationEditRoutePath({ projectId, automationId })
-          : getAutomationDetailRoutePath({ projectId, automationId })
-      }
-      replace
-    />
-  );
-}
-
-export function LegacyAutomationCollectionRedirect() {
-  const location = useLocation();
-  const browse =
-    location.pathname.endsWith("/browse") ||
-    new URLSearchParams(location.search).get("view") === "browse";
-  return (
-    <Navigate
-      to={
-        browse
-          ? `${getAutomationsRoutePath()}/browse`
-          : getAutomationsRoutePath()
-      }
-      replace
-    />
-  );
-}
-
-function normalizeLegacyPluginSuffix(suffix: string): string {
-  return matchPath("/browse", suffix) !== null ? "" : suffix;
-}
-
-export function LegacyPluginsPathRedirect() {
-  const location = useLocation();
-  const suffix = normalizeLegacyPluginSuffix(
-    location.pathname.slice(TOOLS_PLUGINS_ROUTE_PATH.length),
-  );
-  return (
-    <NavigatePreservingLocation pathname={`${PLUGINS_ROUTE_PATH}${suffix}`} />
-  );
-}
-
-function normalizeLegacySkillSuffix(suffix: string): string {
-  if (suffix === "/installed") return "/library";
-  if (suffix.startsWith("/installed/")) {
-    return `/library/${suffix.slice("/installed/".length)}`;
-  }
-  return suffix;
-}
-
-export function LegacySkillsPathRedirect() {
-  const location = useLocation();
-  const suffix = normalizeLegacySkillSuffix(
-    location.pathname.slice(TOOLS_SKILLS_ROUTE_PATH.length),
-  );
-  return (
-    <NavigatePreservingLocation pathname={`${SKILLS_ROUTE_PATH}${suffix}`} />
-  );
-}
-
-export function LegacyToolsPathRedirect() {
-  const location = useLocation();
-  const suffix = location.pathname.slice(LEGACY_TOOLS_PREFIX_ROUTE_PATH.length);
-  const pathname = suffix.startsWith("/plugins")
-    ? `${PLUGINS_ROUTE_PATH}${normalizeLegacyPluginSuffix(
-        suffix.slice("/plugins".length),
-      )}`
-    : suffix.startsWith("/skills")
-      ? `${SKILLS_ROUTE_PATH}${normalizeLegacySkillSuffix(
-          suffix.slice("/skills".length),
-        )}`
-      : suffix === "" || suffix === "/"
-        ? PLUGINS_ROUTE_PATH
-        : `${TOOLS_ROUTE_PATH}${suffix}`;
-  return <NavigatePreservingLocation pathname={pathname} />;
-}
 
 function hashTargetId(hash: string): string | null {
   if (hash.length <= 1) return null;
@@ -316,134 +178,56 @@ export function HashNavigationScroll() {
 }
 
 export function AppRoutes() {
+  const movedTo = resolveMovedPage(useLocation());
   return (
     <AppLayout>
       <Suspense fallback={null}>
-        <Routes>
-          <Route
-            path="/settings/usage"
-            element={<Navigate to={CLOUD_CREDITS_SETTINGS_PATH} replace />}
-          />
-          <Route path={SETTINGS_ROUTE_PATH} element={<SettingsView />} />
-          <Route
-            path={SETTINGS_SECTION_ROUTE_PATH}
-            element={<SettingsView />}
-          />
-          <Route
-            path={SETTINGS_PLUGINS_ROUTE_PATH}
-            element={<SettingsView />}
-          />
-          <Route path={SETTINGS_PLUGIN_ROUTE_PATH} element={<SettingsView />} />
-          <Route
-            path={SETTINGS_MACHINE_ROUTE_PATH}
-            element={<MachineSettingsView />}
-          />
-          <Route
-            path={SETTINGS_PROJECT_ROUTE_PATH}
-            element={<ProjectDetailSettingsView />}
-          />
-          <Route
-            path={LEGACY_PROJECT_SETTINGS_ROUTE_PATH}
-            element={<LegacyProjectSettingsRedirect />}
-          />
-          <Route
-            path={PROJECT_ARCHIVED_ROUTE_PATH}
-            element={<Navigate to={getSettingsRoutePath("archived")} replace />}
-          />
-          <Route
-            path={PROJECTLESS_ARCHIVED_ROUTE_PATH}
-            element={<Navigate to={getSettingsRoutePath("archived")} replace />}
-          />
-          <Route
-            path={LEGACY_TOOLS_AUTOMATIONS_ROUTE_PATH}
-            element={<LegacyAutomationCollectionRedirect />}
-          />
-          <Route
-            path={LEGACY_TOOLS_AUTOMATION_BROWSE_ROUTE_PATH}
-            element={<LegacyAutomationCollectionRedirect />}
-          />
-          <Route
-            path={LEGACY_TOOLS_AUTOMATION_DETAIL_ROUTE_PATH}
-            element={<LegacyAutomationDetailRedirect />}
-          />
-          <Route
-            path={LEGACY_TOOLS_AUTOMATION_EDIT_ROUTE_PATH}
-            element={<LegacyAutomationDetailRedirect />}
-          />
-          <Route
-            path={LEGACY_AUTOMATIONS_ROUTE_PATH}
-            element={<LegacyAutomationCollectionRedirect />}
-          />
-          <Route
-            path={LEGACY_AUTOMATION_DETAIL_ROUTE_PATH}
-            element={<LegacyAutomationDetailRedirect />}
-          />
-          <Route
-            path={TOOLS_ROUTE_PATH}
-            element={
-              <NavigatePreservingLocation pathname={PLUGINS_ROUTE_PATH} />
-            }
-          />
-          <Route
-            path={TOOLS_PLUGINS_ROUTE_PATH}
-            element={<LegacyPluginsPathRedirect />}
-          />
-          <Route
-            path={TOOLS_PLUGIN_BROWSE_ROUTE_PATH}
-            element={<LegacyPluginsPathRedirect />}
-          />
-          <Route
-            path={TOOLS_PLUGIN_DETAIL_ROUTE_PATH}
-            element={<LegacyPluginsPathRedirect />}
-          />
-          <Route
-            path={TOOLS_SKILLS_ROUTE_PATH}
-            element={<LegacySkillsPathRedirect />}
-          />
-          <Route
-            path={TOOLS_SKILL_DETAIL_ROUTE_PATH}
-            element={<LegacySkillsPathRedirect />}
-          />
-          <Route
-            path={LEGACY_TOOLS_SKILL_DETAIL_ROUTE_PATH}
-            element={<LegacySkillsPathRedirect />}
-          />
-          <Route
-            path={TOOLS_REGISTRY_SKILLS_ROUTE_PATH}
-            element={<LegacySkillsPathRedirect />}
-          />
-          <Route
-            path={TOOLS_REGISTRY_SKILL_DETAIL_ROUTE_PATH}
-            element={<LegacySkillsPathRedirect />}
-          />
-          <Route
-            path={LEGACY_TOOLS_PREFIX_ROUTE_PATH}
-            element={<LegacyToolsPathRedirect />}
-          />
-          <Route
-            path={LEGACY_TOOLS_SPLAT_ROUTE_PATH}
-            element={<LegacyToolsPathRedirect />}
-          />
-          <Route path={SKILLS_ROUTE_PATH} element={<SkillsView />} />
-          <Route path={SKILL_DETAIL_ROUTE_PATH} element={<SkillsView />} />
-          <Route path={REGISTRY_SKILLS_ROUTE_PATH} element={<SkillsView />} />
-          <Route
-            path={REGISTRY_SKILL_DETAIL_ROUTE_PATH}
-            element={<SkillsView />}
-          />
-          <Route path={PLUGINS_ROUTE_PATH} element={<PluginsRoute />} />
-          <Route path={PLUGIN_DETAIL_ROUTE_PATH} element={<PluginsRoute />} />
-          <Route
-            path="*"
-            element={
-              <Suspense
-                fallback={<RouteLoadingSkeleton isBoundedPane={false} />}
-              >
-                <SplitWorkspaceRoute />
-              </Suspense>
-            }
-          />
-        </Routes>
+        {movedTo !== null ? (
+          <Navigate to={movedTo} replace />
+        ) : (
+          <Routes>
+            <Route path={SETTINGS_ROUTE_PATH} element={<SettingsView />} />
+            <Route
+              path={SETTINGS_SECTION_ROUTE_PATH}
+              element={<SettingsView />}
+            />
+            <Route
+              path={SETTINGS_PLUGINS_ROUTE_PATH}
+              element={<SettingsView />}
+            />
+            <Route
+              path={SETTINGS_PLUGIN_ROUTE_PATH}
+              element={<SettingsView />}
+            />
+            <Route
+              path={SETTINGS_MACHINE_ROUTE_PATH}
+              element={<MachineSettingsView />}
+            />
+            <Route
+              path={SETTINGS_PROJECT_ROUTE_PATH}
+              element={<ProjectDetailSettingsView />}
+            />
+            <Route path={SKILLS_ROUTE_PATH} element={<SkillsView />} />
+            <Route path={SKILL_DETAIL_ROUTE_PATH} element={<SkillsView />} />
+            <Route path={REGISTRY_SKILLS_ROUTE_PATH} element={<SkillsView />} />
+            <Route
+              path={REGISTRY_SKILL_DETAIL_ROUTE_PATH}
+              element={<SkillsView />}
+            />
+            <Route path={PLUGINS_ROUTE_PATH} element={<PluginsRoute />} />
+            <Route path={PLUGIN_DETAIL_ROUTE_PATH} element={<PluginsRoute />} />
+            <Route
+              path="*"
+              element={
+                <Suspense
+                  fallback={<RouteLoadingSkeleton isBoundedPane={false} />}
+                >
+                  <SplitWorkspaceRoute />
+                </Suspense>
+              }
+            />
+          </Routes>
+        )}
         <RouteContentPaintSignal />
       </Suspense>
     </AppLayout>

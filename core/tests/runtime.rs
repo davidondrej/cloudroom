@@ -993,6 +993,50 @@ async fn a_codex_account_switch_restarts_an_idle_agent_but_a_token_refresh_does_
     handle.request_shutdown();
 }
 
+#[tokio::test]
+async fn another_seat_of_the_same_codex_workspace_restarts_an_idle_agent() {
+    // #4109: every seat of a ChatGPT Business workspace shares its `account_id`.
+    let (dir, config) = fixture();
+    let auth_path = dir.0.join(".codex/auth.json");
+    // ID token payloads: `{"sub":"auth0|user-a","https://api.openai.com/auth":{"chatgpt_user_id":"user-a"}}`, and user-b's.
+    let (user_a, user_b) = (
+        "eyJzdWIiOiJhdXRoMHx1c2VyLWEiLCJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlci1hIn19",
+        "eyJzdWIiOiJhdXRoMHx1c2VyLWIiLCJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlci1iIn19",
+    );
+    let login = |user: &str, token: &str| {
+        let auth = format!(
+            r#"{{"tokens":{{"id_token":"e30.{user}.sig","refresh_token":"{token}","account_id":"fake-workspace"}}}}"#
+        );
+        fs::write(&auth_path, auth).unwrap();
+    };
+    // With only an email, a change in case is still the same seat (A@corp.test, a@corp.test, b@corp.test).
+    for (user_a, renewed, user_b) in [
+        (user_a, user_a, user_b),
+        (
+            "eyJlbWFpbCI6IkFAY29ycC50ZXN0In0",
+            "eyJlbWFpbCI6ImFAY29ycC50ZXN0In0",
+            "eyJlbWFpbCI6ImJAY29ycC50ZXN0In0",
+        ),
+    ] {
+        login(user_a, "fake-1");
+        let (handle, _events) = runtime::Handle::spawn_guarded(
+            &config,
+            runtime::Kind::Codex,
+            None,
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        login(renewed, "fake-2");
+        assert!(!handle.login_changed(&config));
+        login(user_b, "fake-3");
+        assert!(handle.login_changed(&config));
+        handle.request_shutdown();
+    }
+}
+
 #[test]
 fn process_exited_tells_a_live_pid_from_a_reaped_one() {
     assert!(!runtime::process_exited(std::process::id()));

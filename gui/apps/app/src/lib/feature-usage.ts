@@ -1,4 +1,4 @@
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 
 export type FeatureUsageKey =
   | "slash_skill" | "slash_fast" | "slash_reasoning" | "slash_model" | "slash_location"

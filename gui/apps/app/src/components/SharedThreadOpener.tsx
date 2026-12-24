@@ -4,8 +4,8 @@ import { useEffect } from "react";
 import { useNavigate } from "react-router";
 import { appToast } from "@/components/ui/app-toast";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { getThreadRoutePath } from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
+import { getThreadRoutePath } from "@cloudroom/client-core";
+import { sdk } from "@/lib/net/sdk";
 
 export function SharedThreadOpener() {
   const navigate = useNavigate();

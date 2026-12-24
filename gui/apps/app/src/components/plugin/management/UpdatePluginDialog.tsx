@@ -7,7 +7,7 @@ import {
   type PluginUpdateResult,
 } from "@/hooks/queries/plugin-catalog-queries";
 import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
-import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
+import { pluginAdminErrorMessage } from "@/lib/display/errors";
 import { pluginToast } from "../PluginNotificationDescription";
 import { pluginPrint, Print, PrintDialog } from "../PluginPrint";
 import { cardArt } from "./PluginsFeatured";

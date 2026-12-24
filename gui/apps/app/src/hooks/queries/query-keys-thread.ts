@@ -5,11 +5,9 @@ import type {
 import {
   DEFAULT_FILE_ONLY_PATH_LIST_OPTIONS,
   type PathListOptions,
-} from "@/lib/path-list-options";
-import {
   DEFAULT_THREAD_STORAGE_FILE_LIST_OPTIONS,
   type ThreadStorageFileListOptions,
-} from "@/lib/thread-storage-files";
+} from "@/lib/threads/threads";
 import { tagKey, tagPrefix, type OptionalId } from "./query-key-builders";
 
 export const SIDEBAR_NAVIGATION_QUERY_KEY = "sidebarNavigation";

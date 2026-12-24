@@ -5,14 +5,14 @@ import { randomUUID } from "node:crypto";
 import { constants, createWriteStream, existsSync, realpathSync, type Stats } from "node:fs";
 import { lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, posix, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { createGzip } from "node:zlib";
 import { z } from "zod";
 import { getProject, getThread, listProjectSourcesByProjectIds, replaceProjectGitRemoteUrl, setProjectGitRemoteUrlIfMissing } from "@cloudroom/db";
-import { gitSafetyArgs, withConfigHooksOff } from "@cloudroom/host-workspace";
+import { GIT_NO_FETCH_ENV, gitSafetyArgs, repoConfigSafety } from "@cloudroom/host-workspace";
 import { ensureDataTempDir, tarCommand } from "@cloudroom/process-utils";
 import type { ProjectCopyProgress } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
@@ -131,7 +131,8 @@ export async function localProjectNote(deps: Deps, projectId: string): Promise<s
   const remote = await projectRemote(deps, project, path);
   if (cloudRepository(remote) || (await smallProject(path))) return undefined;
   const rest = `The rest is on the user's ${COMPUTER} at \`${bashPath(path)}\`. Pull only what the task needs with \`room-cli mac pull\`.`;
-  return `This project has no supported Git remote and is too large to copy, so only its \`.env\` files and small skill folders are here. ${rest}`;
+  // A new thread's `.env`-only copy writes no status (#337, #3505), so `files wait` can't wait for it. It only adds missing files.
+  return `This project has no supported Git remote and is too large to copy whole, so its project copy brings at most its \`.env\` files and small skill folders. They can arrive after \`room-cli files wait\` says no project copy is running, even in new folders. They never replace a file already here. ${rest}`;
 }
 
 /** What the agent does when a failed copy left the project on the user's computer. */
@@ -403,8 +404,10 @@ export async function retry<T>(attempt: () => Promise<T>, signal?: AbortSignal):
 }
 
 async function git(cwd: string, args: string[], timeout = 0): Promise<string | null> {
-  // A partial clone's diff fetches missing objects, which runs the folder's config hooks unless they are off by name.
-  return await withConfigHooksOff(cwd).then((env) => exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { env, maxBuffer: 256 * 1024 * 1024, windowsHide: true, timeout })).then((result) => result.stdout, () => null);
+  // Never run programs the checkout's own config names, and never lazy-fetch missing objects.
+  return await repoConfigSafety(cwd, { env: { ...process.env, ...GIT_NO_FETCH_ENV } })
+    .then(({ env }) => exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { env, maxBuffer: 256 * 1024 * 1024, windowsHide: true, timeout }))
+    .then((result) => result.stdout, () => null);
 }
 
 /** A folder's repo top and its path in it (`gems/pkg/`, or "" at the top). A Cloud clone holds the whole repo, so a
@@ -571,18 +574,19 @@ async function listFiles(root: string, scope: "all" | "changed" | "env", limit: 
   const listed = await git(root, ["ls-files", "-z", scope === "all" ? "--cached" : "--modified", "--others", "--exclude-standard"]);
   // `--modified` skips staged edits and staged new files, so add what the index changed since the last commit, in this folder
   // and relative to it like `ls-files` (#626).
-  const staged = listed === null || scope === "all" ? "" : await git(root, ["diff", "-z", "--name-only", "--cached", "--relative"]) ?? "";
+  const staged = listed === null || scope === "all" ? "" : await git(root, ["diff", "-z", "--name-only", "--cached", "--relative", "--ignore-submodules=dirty"]) ?? "";
   const ignored = listed === null ? "" : await git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]) ?? "";
   // A repo root keeps ignored `.env` files at any depth, since monorepo apps need theirs. Any other folder (a workspace, or a
   // folder inside a checkout) keeps them only at its root and nested repo roots, so it doesn't send every secret under it (#140).
-  const repoRoot = listed !== null && (await git(root, ["rev-parse", "--show-prefix"]))?.trim() === "";
+  const place = listed === null ? null : (await git(root, ["rev-parse", "--show-prefix"]))?.trim() ?? null;
+  const repoRoot = place === "";
   const envAt = (path: string) => repoRoot || dirname(path) === "." || existsSync(join(root, dirname(path), ".git"));
   const env = ignored.split("\0").filter((path) => path && !path.endsWith("/") && isEnv(path) && envAt(path));
   // Unignored `.env` files follow the same rule, unless Git tracks them (a committed `.env.example` is project code).
   const tracked = (repoRoot && scope !== "env") || listed === null ? null : new Set((await git(root, ["ls-files", "-z", "--cached"]) ?? "").split("\0"));
   const committed = scope !== "env" || listed === null ? null : new Set((await git(root, ["ls-tree", "-r", "-z", "--name-only", "HEAD"]) ?? "").split("\0"));
   const found = listed === null ? walk(root, "") : [...new Set([...listed.split("\0"), ...staged.split("\0"), ...env].filter(Boolean))];
-  const files: string[] = [];
+  const files: string[] = [], links: string[] = [];
   let total = 0;
   for await (const path of found) {
     if (scope === "env" && !isEnv(path)) continue;
@@ -593,8 +597,38 @@ async function listFiles(root: string, scope: "all" | "changed" | "env", limit: 
     total += info.size;
     if (total > limit) throw new Error("This project is over 1 GB without ignored and large files.");
     files.push(path);
+    if (isEnv(path) && info.isSymbolicLink()) links.push(path);
   }
-  return files;
+  if (!links.length) return files;
+  // Git can fail inside a checkout, including one opened through a symlink to a subfolder.
+  const inGit = (path: string): boolean => existsSync(join(path, ".git")) || (dirname(path) !== path && inGit(dirname(path)));
+  const top = listed !== null ? place : inGit(resolvedPath(root)) ? null : "";
+  return top === null ? files : withoutStrayLinks(root, files, links, top, listed !== null);
+}
+
+/** Leaves out the untracked `.env` links that can never work in Cloud, on any branch, fork or copy (F#4170, F#4230): an
+ *  absolute target, or a relative one leading out of the checkout (`prefix` is the folder's path in it, "" outside one).
+ *  Every other link goes as before, and so does each one Git tracks or can't say it doesn't. Only link texts are read (#1370). */
+async function withoutStrayLinks(root: string, files: string[], links: string[], prefix: string, checkout: boolean): Promise<string[]> {
+  const stray = new Set<string>();
+  const byRepo = new Map<string, string[]>();
+  for (const path of links) {
+    const to = (await readlink(join(root, path)).catch(() => "")).replaceAll(sep, "/");
+    const target = posix.join(prefix, posix.dirname(path), to);
+    if (!to || !(isAbsolute(to) || target === ".." || target.startsWith("../"))) continue;
+    stray.add(path);
+    // Outside Git, envAt only admits nested links at the root of their own repo. Check that index too.
+    const folder = checkout ? "." : posix.dirname(path);
+    if (!checkout && folder === ".") continue;
+    const names = byRepo.get(folder) ?? [];
+    names.push(checkout ? path : posix.basename(path));
+    byRepo.set(folder, names);
+  }
+  for (const [folder, names] of byRepo) {
+    const tracked = await git(join(root, folder), ["ls-files", "-z", "--cached", "--", ...names.map((name) => `:(literal)${name}`)]);
+    for (const name of tracked === null ? names : tracked.split("\0")) stray.delete(posix.join(folder, name));
+  }
+  return stray.size ? files.filter((path) => !stray.has(path)) : files;
 }
 
 /** The scripts inside `root` that its `.claude/settings*.json` hooks run and Git ignores, like
@@ -642,7 +676,8 @@ export async function ignoredHookScripts(root: string): Promise<string[]> {
     const paths = [...new Set([...scripts.values()].flat())].slice(0, 200);
     if (!paths.length) return [];
     // One Git call for the settings files and scripts together; it exits 1 when none is ignored.
-    const check = exec("git", [...gitSafetyArgs(), "-C", root, "check-ignore", "-z", "--stdin"], { env: await withConfigHooksOff(root), timeout: 10_000, windowsHide: true });
+    const { env } = await repoConfigSafety(root, { env: { ...process.env, ...GIT_NO_FETCH_ENV } });
+    const check = exec("git", [...gitSafetyArgs(), "-C", root, "check-ignore", "-z", "--stdin"], { env, timeout: 10_000, windowsHide: true });
     check.child.stdin?.on("error", () => {}).end([...scripts.keys(), ...paths].map((path) => `${path}\0`).join(""));
     const ignored = new Set((await check.then((result) => result.stdout, () => "")).split("\0").filter(Boolean));
     return [...new Set([...scripts].filter(([settings]) => !ignored.has(settings)).flatMap(([, list]) => list))].filter((path) => ignored.has(path));

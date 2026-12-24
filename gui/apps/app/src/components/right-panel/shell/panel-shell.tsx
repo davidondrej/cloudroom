@@ -45,20 +45,20 @@ import { ImageTabLightboxProvider } from "@/components/right-panel/tabs/image-li
 import { useOptionalIsSidebarShowing } from "@/components/ui/sidebar.js";
 import { useEnvironmentDiffFiles } from "@/hooks/queries/environment-queries";
 import { useDesktopWindowState } from "@/hooks/useDesktopWindowState";
-import { dispatchBrowserViewBoundsSync } from "@/lib/browser-view-bounds-sync";
+import { dispatchBrowserViewBoundsSync } from "@/lib/shell/desktop-browser";
 import { useSlowRenderSpan } from "@/lib/perf";
 import {
   DEFAULT_CODE_OVERFLOW_MODE,
   type CodeOverflowMode,
-} from "@/lib/code-overflow-mode";
-import { IframeDragGuardOverlay } from "@/lib/iframe-drag-guard";
+} from "@/lib/diffs/worker-gate";
+import { IframeDragGuardOverlay } from "@/lib/shell/dom";
 import {
   MACOS_COLLAPSED_TOP_LEFT_RESERVE_CLASS,
   getRoomDesktopInfo,
   shouldReserveMacosTrafficLights,
   shouldUseMacosDesktopChrome,
 } from "@/lib/room-desktop";
-import type { SplitSide } from "@/lib/split-layout";
+import type { SplitSide } from "@/lib/split/layout";
 import { GitDiffTabContent } from "./diff-tab-host";
 import {
   PanelEdgeResizeHandle,

@@ -30,15 +30,18 @@ import {
   type PluginListItem,
 } from "@/hooks/queries/plugin-settings-queries";
 import { projectSkillsQueryKey } from "@/hooks/queries/query-keys";
-import { getPluginHomepageSectionAnchor } from "@/lib/plugin-homepage-section";
-import { usePluginSlots, type PluginSlotSnapshot } from "@/lib/plugin-slots";
+import {
+  getPluginHomepageSectionAnchor,
+  usePluginSlots,
+  type PluginSlotSnapshot,
+} from "@/lib/plugins/slots";
 import {
   getPluginPanelRoutePath,
   getRootComposeRoutePath,
   getSettingsRoutePath,
   getSkillDetailRoutePath,
   getSkillsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 
 const FRAME_CLASS =
   "max-w-full overflow-hidden rounded-lg bg-surface-recessed align-top";

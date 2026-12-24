@@ -12,9 +12,8 @@ import { DEFAULT_BUILT_IN_SIDEBAR_NAVIGATION_ORDER } from "@/components/plugin/p
 import {
   getPluginsRoutePath,
   getSkillsRoutePath,
-  isPluginsRoutePath,
-  isSkillsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
+import { isPluginsRoutePath, isSkillsRoutePath } from "@/lib/links/routes";
 import {
   ProjectListNewThreadAction,
   ProjectListSearchThreadsAction,

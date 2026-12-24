@@ -23,7 +23,7 @@ import {
 import {
   removePluginSlotRegistrations,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   CatalogPluginDetail,
   CatalogPluginDetailBanner,

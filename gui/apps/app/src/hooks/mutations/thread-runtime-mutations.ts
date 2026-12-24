@@ -4,8 +4,8 @@ import { recoverRemoteCloudSend } from "@/cloud/remote-cloud-send";
 import { liftActiveProjectAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
 import { noteSentPromptAttachments } from "@/lib/autosave-uploads";
 import { retryTransient } from "@/lib/retry-transient";
-import { RoomHttpError, sdk } from "@/lib/sdk";
-import { wsManager } from "@/lib/ws";
+import { RoomHttpError, sdk } from "@/lib/net/sdk";
+import { wsManager } from "@/lib/net/socket";
 import {
   invalidateThreadBannerQueries,
   invalidateThreadHistoryRewriteQueries,

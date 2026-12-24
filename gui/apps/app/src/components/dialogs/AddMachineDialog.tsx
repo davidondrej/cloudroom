@@ -21,10 +21,10 @@ import { MachineAccessControls } from "@/components/settings/MachineAccessSettin
 import { useHosts } from "@/hooks/queries/host-queries";
 import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
-import { useClipboardCopy } from "@/lib/clipboard";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { getSettingsMachineRoutePath } from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
+import { getMutationErrorMessage } from "@/lib/display/errors";
+import { getSettingsMachineRoutePath } from "@cloudroom/client-core";
+import { sdk } from "@/lib/net/sdk";
 
 const POLL_INTERVAL_MS = 1_000;
 

@@ -25,7 +25,7 @@ import {
 import { appToast } from "@/components/ui/app-toast";
 import { useStopThread } from "@/hooks/mutations/thread-runtime-mutations";
 import { useUpdateThread } from "@/hooks/mutations/thread-state-mutations";
-import { rawStringLocalStorage } from "@/lib/browser-storage";
+import { rawStringLocalStorage } from "@/lib/settings/storage";
 
 interface ThreadModelFallbackCardProps {
   fallback: ThreadTimelineModelFallback;

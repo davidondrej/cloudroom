@@ -12,7 +12,7 @@ import {
   CHROME_ROW_CLASS,
   MACOS_CHROME_CONTROL_AXIS_CLASS,
 } from "@/lib/room-desktop";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 

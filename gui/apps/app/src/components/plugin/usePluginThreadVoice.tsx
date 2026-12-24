@@ -8,9 +8,12 @@ import { usePromptDraftStorage } from "@/hooks/usePromptDraftStorage";
 import { saveVoiceText, useUnsentVoice } from "@/hooks/useUnsentVoice";
 import { useVoiceInput, type TranscriptDelivery } from "@/hooks/useVoiceInput";
 import { recordFeatureUse } from "@/lib/feature-usage";
-import { isDefiniteRejection, showMutationErrorToast } from "@/lib/mutation-errors";
+import {
+  isDefiniteRejection,
+  showMutationErrorToast,
+} from "@/lib/display/errors";
 import { nativeHaptic } from "@/lib/native-app";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 
 /**
  * Talking to a thread from outside its message box: the box's own recorder, live words and retries, but Send goes

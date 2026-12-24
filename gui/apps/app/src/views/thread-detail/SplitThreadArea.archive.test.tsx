@@ -20,8 +20,8 @@ import {
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { threadQueryKey } from "@/hooks/queries/query-keys";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import type { SplitLayout } from "@/lib/split-layout";
+import { splitLayoutAtom } from "@/lib/split/state";
+import type { SplitLayout } from "@/lib/split/layout";
 import { PaneContext } from "./PaneContext";
 import { SplitThreadArea } from "./SplitThreadArea";
 
@@ -54,7 +54,7 @@ vi.mock("@/hooks/useRealtimeSubscription", () => ({
   useThreadListRealtimeSubscription: () => undefined,
 }));
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     threads: { get: () => new Promise<never>(() => {}) },
   },

@@ -18,7 +18,7 @@ import {
   setPluginSafeMode,
   usePluginSafeMode,
 } from "@/hooks/queries/plugin-settings-queries";
-import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
+import { pluginAdminErrorMessage } from "@/lib/display/errors";
 
 // Safe mode stops every plugin that doesn't ship with Cloudroom, so a broken
 // plugin can be ruled out in one click. Turning it off restores the rest.

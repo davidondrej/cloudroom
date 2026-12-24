@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PromptBoxHandle } from "@/components/promptbox/PromptBoxInternal";
 import { usePromptVoice } from "@/components/promptbox/usePromptVoice";
 import { appToast } from "@/components/ui/app-toast";
-import { transcribeVoiceInput } from "@/lib/api";
+import { transcribeVoiceInput } from "@/lib/net/voice";
 import { getPromptDraftAccessor } from "./usePromptDraftStorage";
 import {
   deleteVoiceRecording,
@@ -24,7 +24,7 @@ import {
 } from "./useUnsentVoice";
 import { useVoiceInput } from "./useVoiceInput";
 
-vi.mock("@/lib/api", () => ({
+vi.mock("@/lib/net/voice", () => ({
   transcribeVoiceInput: vi.fn(),
 }));
 
@@ -37,7 +37,7 @@ vi.mock("@/components/ui/app-toast", () => ({
   },
 }));
 
-vi.mock("@/lib/audio-input-device-preference", () => ({
+vi.mock("@/lib/settings/preferences", async (original) => ({ ...(await original<object>()),
   buildAudioInputConstraints: vi.fn(() => ({ audio: true })),
   useAudioInputDevicePreferenceValue: vi.fn(() => null),
 }));

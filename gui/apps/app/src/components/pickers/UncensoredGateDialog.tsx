@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type SVGProps } from "react";
 import { useInRouterContext, useNavigate } from "react-router";
 import type { CloudroomUncensoredStatus } from "@cloudroom/sdk";
-import { getSettingsRoutePath } from "@/lib/route-paths";
+import { getSettingsRoutePath } from "@cloudroom/client-core";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Checkbox } from "@cloudroom/shared-ui/checkbox";
 import {
@@ -15,7 +15,7 @@ import {
 } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { billingUrl, inNativeApp, reportUpgradePromptClick, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
 
 type GlyphProps = SVGProps<SVGSVGElement>;

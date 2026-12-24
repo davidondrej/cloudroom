@@ -6,7 +6,7 @@ import {
   streamerModePattern,
   subscribeStreamerMode,
 } from "@cloudroom/shared-ui/lib/streamer-mode";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 
 // Streamer mode's on-screen mask (docs/scopes/streamer-mode.md). It finds private text anywhere in the window and
 // draws over it. It never changes the text itself, so React, the editor, copying and agents are untouched:

@@ -22,7 +22,7 @@ import {
 import { DEFAULT_GOAL, delegateText, directorState, formatLearnings, goalReachedHint, isAutonomous, learnedSchema, milestoneHint, nextMilestone, patchForState, qualifiesForPostScanAutonomous, type Learned, type Lesson } from "./src/learn.js";
 import { EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs, logEntrySchema, summarizeUnreadDirectorActivity, syncAllDirectorLogs, syncDirectorThreadLogs, unreadActivitySchema, type LogMode } from "./src/logs.js";
 import { HOMES, canAutoPick, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
-import { LIVE_THREAD_STATUSES, focusThreads, mergeSeen, pruneSeen } from "./src/pick.js";
+import { LIVE_THREAD_STATUSES, focusThreads, listedOf, mergeSeen, pruneSeen, skippedStops } from "./src/pick.js";
 import { DEFAULT_MINUTES, DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, LIGHT_PINGS_PER_SWEEP, NEW_SESSION, NO_PROJECT, WELCOME_ONLY, WELCOME_THEN, buildPing, candidateLine, oneLine, parseLearnForget, parseLearnUpdate, roleChange, titleOf, welcome } from "./src/prompt.js";
 import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, STARTER_PACK, buildScanDigest, consumeUpskillBatch, extractHumanMessages, formatCompactLessons, formatScanData, miniScanPrompt, miniScanThreshold, ownCount, parseScanProposal, recordMiniScanOutcome, recordUpskillMessages, scanItemSchema, scanTrigger, scansMapSchema, upskillStateSchema, type ScanRecord, type UpskillState } from "./src/scan.js";
 import { estimatedCredits, nextCreditRetry, uncensoredFailure } from "./src/uncensored.js";
@@ -173,8 +173,9 @@ const stateSchema = z.object({
   seen: z.record(z.string(), z.number()),
   nextAt: z.number(),
   last: z.object({ at: z.number(), text: z.string() }).nullable(),
-  /** The thread the Director was last handed. `open`: it proposed and waits for the user's answer. */
-  subject: z.object({ threadId: z.string(), title: z.string(), project: z.string(), at: z.number(), open: z.boolean() }).nullable().default(null),
+  /** The thread the Director was last handed. `open`: it proposed and waits for the user's answer. `listed`: a ping
+   *  that listed several threads, each with the stop it was listed at (#3633). */
+  subject: z.object({ threadId: z.string(), title: z.string(), project: z.string(), at: z.number(), open: z.boolean(), listed: z.record(z.string(), z.number()).optional() }).nullable().default(null),
   /** The Director turn that already counted an answer, or that a ping started: `latestAttentionAt` on Local or
    *  Core's prompt `request_id` on Cloud. At most one answer counts per turn. */
   spentTurn: z.union([z.number(), z.string()]).nullable().default(null),
@@ -1691,7 +1692,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           ? null
           : singleTarget !== null
             ? { threadId: singleTarget.row.id, title: titleOf(singleTarget.row), project: singleTarget.project, at: now, open: true }
-            : { threadId: "", title: focusLabel, project: "", at: now, open: true };
+            : { threadId: "", title: focusLabel, project: "", at: now, open: true, listed: listedOf(pingCandidates, res.listedIds) };
         // The turn this ping starts can't count an answer: the user has not answered yet. It is sent, so a failed read still records it.
         const spentTurn = live?.latestAttentionAt ?? (await currentTurn().catch(() => null));
         const baseSummary =
@@ -2343,9 +2344,11 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       const skipId = named || (subject?.threadId ? subject.threadId : undefined);
       const skipThread = skipId ? await room.sdk.threads.get({ threadId: skipId }).catch(() => null) : null;
       const now = Date.now();
+      // The Director's own bare skip ("No proposal?") closes every thread its ping listed; the Skip button does not.
+      const swept = fromDirector && args.length === 0 && subject?.open ? skippedStops(subject, now) : {};
       const nextSeen = skipId
         ? pruneSeen({ ...state.seen, [skipId]: Math.max(state.seen[skipId] ?? 0, skipThread?.latestAttentionAt ?? 0, now) }, now)
-        : undefined;
+        : Object.keys(swept).length > 0 ? mergeSeen(state.seen, swept, now) : undefined;
       const patch: Partial<State> = {
         ...(subject?.open ? { subject: { ...subject, open: false } } : {}),
         ...(nextSeen ? { seen: nextSeen } : {}),

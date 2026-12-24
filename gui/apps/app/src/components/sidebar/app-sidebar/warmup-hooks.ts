@@ -19,8 +19,8 @@ import {
   prefetchThreadTimeline,
 } from "@/hooks/queries/thread-queries";
 import { requestCloudThreadWake } from "@/hooks/useCloudThreadWake";
-import { isDocumentVisible } from "@/lib/document-visibility";
-import { warmDirectorThreadAtom } from "@/lib/split-layout/atoms";
+import { isDocumentVisible } from "@/lib/shell/visibility";
+import { warmDirectorThreadAtom } from "@/lib/split/state";
 import {
   getSidebarThreadNavigationTargets,
   getSidebarThreadShortcutTargets,

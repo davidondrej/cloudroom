@@ -45,8 +45,8 @@ import {
   ConfirmDialogContent,
 } from "@cloudroom/shared-ui/confirm-dialog";
 import { notOffered } from "@/lib/native-app";
-import { getPluginConfigurationRoutePath } from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
+import { getPluginConfigurationRoutePath } from "@cloudroom/client-core";
+import { sdk } from "@/lib/net/sdk";
 import { allSystemExecutionOptionsQueryKeyPrefix, systemConfigQueryKey } from "@/hooks/queries/query-keys";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Switch } from "@cloudroom/shared-ui/switch";
@@ -89,8 +89,8 @@ import {
   useSystemProviders,
 } from "@/hooks/queries/system-queries";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
-import { getProviderIconInfo } from "@/lib/provider-icon";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { ProviderIconMark } from "./ProviderIconMark";
 import { ProviderLoginButton, type LoginRefresh } from "./ProviderLoginButton";
 import { SettingsDropdown } from "./settings-dropdown";

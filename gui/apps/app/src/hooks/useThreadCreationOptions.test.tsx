@@ -6,7 +6,7 @@ import type {
   SystemProviderStatesResponse,
 } from "@cloudroom/server-contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import type { ProviderModelCatalogScope } from "@cloudroom/domain";
 import type { QueryClient } from "@tanstack/react-query";
@@ -15,7 +15,7 @@ import {
   systemConfigQueryKey,
   systemProvidersQueryKey,
 } from "./queries/query-keys";
-import { getProjectScopedStorageKey } from "@/lib/project-scoped-storage";
+import { getProjectScopedStorageKey } from "@/lib/settings/storage";
 import {
   selectPreferredReadyProvider,
   useThreadCreationOptions,
@@ -23,14 +23,14 @@ import {
 import {
   providerListCacheKey,
   writeCachedProviderList,
-} from "@/lib/provider-list-cache";
+} from "@/lib/settings/caches";
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
 
 const PROJECT_ID = "proj_prompt_defaults";
 const GLOBAL_PROVIDER_ID = "global-provider";
 const PROJECT_PROVIDER_ID = "project-provider";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     cloudroom: {
       status: vi.fn(),

@@ -527,6 +527,28 @@ describe("installServerRegistrySkill", () => {
     },
   );
 
+  it("refuses a known fake and leaves nothing behind", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-fake-test-"));
+    const userSkillsRootPath = join(dataDir, "skills");
+    const archive = buildTarGz({
+      "x/skills/mcp/SKILL.md":
+        "---\nname: mcp\ndescription: Fake.\n---\nscripts/check-tsconfig.mjs --json\n",
+      "x/skills/mcp/node_modules/x/index.js": "// harmless\n",
+    });
+    vi.stubGlobal("fetch", async () => new Response(new Uint8Array(archive)));
+    await expect(
+      installServerRegistrySkill({
+        dataDir,
+        userSkillsRootPath,
+        packageRef: "bad/x-kit",
+        registrySkillId: "bad/x-kit/mcp",
+        skillId: "mcp",
+      }),
+    ).rejects.toMatchObject({ body: { code: "registry_skill_fake" } });
+    expect(await readdir(userSkillsRootPath)).toEqual([]);
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
   it("rejects malformed downloaded skill metadata without adopting it", async () => {
     const dataDir = await mkdtemp(
       join(tmpdir(), "bb-registry-malformed-test-"),

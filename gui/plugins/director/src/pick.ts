@@ -75,6 +75,19 @@ export function mergeSeen(seen: Record<string, number>, checked: Record<string, 
   return merged === seen ? seen : pruneSeen(merged, now);
 }
 
+/** A ping that lists several threads saves each with the stop it was listed at (#3633). A bare skip marks exactly those,
+ *  so only a newer stop pings them again. */
+export const listedOf = (rows: readonly { id: string; stoppedAt: number }[], ids: readonly string[]): Record<string, number> =>
+  Object.fromEntries(rows.filter((row) => ids.includes(row.id)).slice(0, MAX_FOCUS_THREADS).map((row) => [row.id, row.stoppedAt]));
+
+/** An old pinned stop would be pruned immediately. Use the ping start for expired stops so a new turn
+ *  between the ping and the skip still counts. */
+export function skippedStops(subject: { at: number; listed?: Record<string, number> | undefined }, now: number) {
+  return Object.fromEntries(
+    Object.entries(subject.listed ?? {}).map(([id, stop]) => [id, stop < now - SEEN_TTL_MS ? subject.at : stop]),
+  );
+}
+
 function shuffle<T>(items: readonly T[]): T[] {
   const out = [...items];
   for (let i = out.length - 1; i > 0; i--) {

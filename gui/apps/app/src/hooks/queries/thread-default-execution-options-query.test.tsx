@@ -6,12 +6,12 @@ import { threadDefaultExecutionOptionsQueryKey } from "./query-keys";
 import {
   readCachedThreadExecutionOptions,
   threadExecutionOptionsCacheKey,
-} from "@/lib/thread-execution-options-cache";
-import { sdk } from "@/lib/sdk";
+} from "@/lib/settings/caches";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { useThreadDefaultExecutionOptions } from "./thread-default-execution-options-query";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     threads: {
       defaultExecutionOptions: vi.fn(),

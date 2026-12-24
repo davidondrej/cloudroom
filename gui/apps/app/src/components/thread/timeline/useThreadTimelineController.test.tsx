@@ -26,7 +26,7 @@ import {
   BottomAnchorContext,
   type BottomAnchorContextValue,
 } from "@/components/ui/bottom-anchored-scroll-body.js";
-import { RoomHttpError, sdk } from "@/lib/sdk";
+import { RoomHttpError, sdk } from "@/lib/net/sdk";
 import { OPTIMISTIC_TIMELINE_ROW_ID_PREFIX } from "@cloudroom/client-core";
 import { threadTimelineQueryKey } from "@/hooks/queries/query-keys";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
@@ -42,8 +42,8 @@ import { makeThreadTimelineResponse as makeTimelineResponse } from "@/test/fixtu
 
 const readTimelineQueryResultKeys = vi.hoisted(() => new Set<PropertyKey>());
 
-vi.mock("@/lib/sdk", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/sdk")>();
+vi.mock("@/lib/net/sdk", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/net/sdk")>();
   return {
     ...actual,
     sdk: { threads: { timeline: vi.fn() } },

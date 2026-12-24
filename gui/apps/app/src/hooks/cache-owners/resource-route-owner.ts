@@ -8,7 +8,7 @@ import {
 } from "@/components/right-panel/tabs/browser-visibility";
 import { collapsedProjectIdsAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
 import { getDesktopBrowserApi } from "@/lib/room-desktop";
-import { getRootComposeRoutePath } from "@/lib/route-paths";
+import { getRootComposeRoutePath } from "@cloudroom/client-core";
 import { useRouteState } from "../useRouteState";
 
 export function useDeletedResourceRouteOwner(): (

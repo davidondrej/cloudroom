@@ -75,10 +75,10 @@ vi.mock("@/hooks/mutations/settings-mutations", () => ({
   }),
 }));
 vi.mock("@/components/pickers/ModelUnavailable", () => ({ useProviderCliFix: () => null, restartProviderModels: vi.fn() }));
-vi.mock("@/lib/plugin-sdk-hooks", () => ({ callPluginRpc: vi.fn() }));
+vi.mock("@/lib/plugins/sdk-hooks", () => ({ callPluginRpc: vi.fn() }));
 vi.mock("react-router", () => ({ useNavigate: () => vi.fn(), useInRouterContext: () => false }));
 
-import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
 import { PlanLimitRow } from "./PlanLimitRow";
 import { WaitingWakes } from "./WaitingWakes";
 

@@ -4,7 +4,7 @@ import type { WorkerPoolManager } from "@pierre/diffs/worker";
 import {
   usePierreWorkerPool,
   useRequirePierreWorkerPool,
-} from "@/lib/pierre-worker-pool-gate";
+} from "@/lib/diffs/worker-gate";
 
 type WorkerManagerState = "waiting" | "initializing" | "initialized";
 

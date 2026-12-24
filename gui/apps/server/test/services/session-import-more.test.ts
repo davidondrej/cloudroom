@@ -5,12 +5,14 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, utimes, writeFi
 import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { zstdCompressSync } from "node:zlib";
 import { applyThreadLifecycleEvent, createRemoteProject, getEnvironment, getProject, getThread, listEvents, listProjectSourcesByProjectIds } from "@cloudroom/db";
 import { turnScope } from "@cloudroom/domain";
 import { groupHostDaemonEvents, type HostDaemonEventEnvelope } from "@cloudroom/host-daemon-contract";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, movedClaudeFolder, stripWindowsVerbatimPrefix, type LeftOut } from "../../src/services/cloudroom/session-import.js";
+import { antigravitySessions } from "../../src/services/cloudroom/session-import-agents.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
 import { getLastExecutionOptions } from "../../src/services/threads/thread-events.js";
 import { pendingImportFork } from "../../src/services/threads/thread-fork-history.js";
@@ -23,10 +25,16 @@ import { textInput } from "../helpers/prompt-input.js";
 import { seedHostSession, seedThreadFixture, seedTurnStarted } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
 
-beforeEach(() => {
-  const none = join(tmpdir(), "import-none-unused");
+function stubHome(home: string) {
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("USERPROFILE", home);
+}
+
+beforeEach(async () => {
+  const home = await mkdtemp(join(tmpdir(), "import-home-"));
+  stubHome(home);
   for (const name of ["ANTIGRAVITY_CLI_DIR", "OPENCODE_DATA_DIR", "OPENCODE_DB", "CURSOR_USER_DIR", "CURSOR_CONFIG_DIR", "CONDUCTOR_APP_DIR"]) {
-    vi.stubEnv(name, join(none, name));
+    vi.stubEnv(name, join(home, name));
   }
 });
 afterEach(() => vi.unstubAllEnvs());
@@ -1203,9 +1211,8 @@ describe("Antigravity, OpenCode, and Cursor chat import", () => {
   it.each([
     ["Claude Code, Codex, Pi, and Hermes", fixtures], ["T3 Code", t3Fixtures], ["Conductor", conductorFixtures], ["Antigravity, OpenCode, and Cursor", agentFixtures],
   ])("looks in no chat's folder until the user clicks Import: %s", async (_apps, create) => {
-    const home = await mkdtemp(join(tmpdir(), "import-home-")), platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const home = homedir(), platform = Object.getOwnPropertyDescriptor(process, "platform")!;
     await mkdir(join(home, "Documents"));
-    vi.stubEnv("HOME", home);
     vi.stubEnv("TMPDIR", join(home, "Documents"));
     await create();
     const spies = (["existsSync", "statSync", "accessSync"] as const).map((name) => vi.spyOn(fs, name));
@@ -1222,6 +1229,47 @@ describe("Antigravity, OpenCode, and Cursor chat import", () => {
       expect(mac.looked.filter((path) => folders.includes(path))).toEqual([]);
       expect(linux.looked.filter((path) => folders.includes(path))).not.toEqual([]);
     });
+  });
+
+  it("finds Antigravity chats in ~/.gemini/antigravity too, once each, own folder first (#4940)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "import-agy-")), gemini = join(root, ".gemini");
+    const cli = join(gemini, "antigravity-cli"), app = join(gemini, "antigravity"), oldWs = join(root, "old"), newWs = join(root, "new");
+    stubHome(root);
+    vi.stubEnv("ANTIGRAVITY_CLI_DIR", cli);
+    for (const dir of [cli, oldWs, newWs]) await mkdir(dir, { recursive: true });
+    for (const id of ["agy-app", "agy-ws", "agy-retry", "agy-only-app"]) {
+      await mkdir(join(app, "brain", id, ".system_generated", "logs"), { recursive: true });
+      await writeFile(join(app, "brain", id, ".system_generated", "logs", "transcript.jsonl"), [
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: `Task ${id}` },
+        { type: "PLANNER_RESPONSE", content: `Reply ${id}` },
+      ].map((line) => JSON.stringify(line)).join("\n"));
+    }
+    const summaries = (dir: string, rows: [string, number, string][]) => {
+      const db = new Database(join(dir, "conversation_summaries.db"));
+      db.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, step_count INTEGER, workspace_uris TEXT, app_data_dir TEXT)");
+      for (const [id, steps, ws] of rows) db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)").run(id, id, steps, JSON.stringify([pathToFileURL(ws).href]), app);
+      db.close();
+    };
+    summaries(cli, [["agy-app", 2, oldWs], ["agy-ws", 2, oldWs], ["agy-retry", 0, oldWs], ["agy-none", 2, oldWs]]);
+    summaries(app, [["agy-ws", 2, newWs], ["agy-retry", 2, newWs], ["agy-only-app", 2, newWs], ["agy-none", 2, newWs]]);
+    // A CLI transcript can exist without any user messages.
+    for (const id of ["agy-app", "agy-ws"]) {
+      const logs = join(cli, "brain", id, ".system_generated", "logs");
+      await mkdir(logs, { recursive: true });
+      await writeFile(join(logs, "transcript.jsonl"), JSON.stringify({ type: "USER_INPUT", source: "SYSTEM", content: "Setup" }));
+    }
+    const scan = async (reasons: string[] = []) => (await antigravitySessions({ harness: "acp-antigravity", exclude: (reason) => (reasons.push(reason), null), exists: existsSync }))
+      .map((chat) => [chat.id, chat.cwd]).sort((a, b) => a[0]!.localeCompare(b[0]!));
+    const reasons: string[] = [];
+    expect(await scan(reasons)).toEqual([["agy-app", oldWs], ["agy-only-app", newWs], ["agy-retry", newWs], ["agy-ws", newWs]]);
+    expect(reasons).toEqual(["with no messages"]);
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-agy" });
+      const result = await importAll(harness, host.id, [{ harness: "acp-antigravity", id: "agy-app" }]);
+      expect(threadMessages(harness.deps.db, result.imported[0]!.threadId)).toEqual([{ role: "user", text: "Task agy-app" }, { role: "agent", text: "Reply agy-app" }]);
+    });
+    await writeFile(join(app, "conversation_summaries.db"), "not a database");
+    expect((await scan()).map(([id]) => id)).toEqual(["agy-app", "agy-ws"]);
   });
 
   it("preserves imported history after a failed first start on a Claude-to-Codex switch and on a text-only import (#137)", async () => {

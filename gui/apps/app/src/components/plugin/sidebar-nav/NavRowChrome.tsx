@@ -49,11 +49,11 @@ import {
   SIDEBAR_HOVER_ACTIONS_MOBILE_ALWAYS_VALUE,
   SIDEBAR_HOVER_ACTIONS_ROW_CLASS,
 } from "@/components/ui/sidebar-hover-actions";
-import type { PluginNavPanelSlot } from "@/lib/plugin-slots";
+import type { PluginNavPanelSlot } from "@/lib/plugins/slots";
 import {
   getPluginConfigurationRoutePath,
   getPluginPanelRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import { PluginIcon } from "../PluginIcon";
 import { PluginSlotMount } from "../PluginSlotMount";
 import { getPluginNavPanelKey } from "../pluginNavSidebarOrder";

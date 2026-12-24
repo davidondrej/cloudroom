@@ -4,7 +4,7 @@ import { appToast } from "@/components/ui/app-toast";
 import {
   getPluginConfigurationRoutePath,
   getPluginDetailRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 
 interface PluginToastTarget {
   id: string;

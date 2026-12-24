@@ -229,8 +229,6 @@ export const commandListResponseSchema = z.object({
 });
 export type CommandListResponse = z.infer<typeof commandListResponseSchema>;
 export type ProviderCommand = CommandListResponse["commands"][number];
-export type ProviderCommandSource = ProviderCommand["source"];
-export type ProviderCommandOrigin = ProviderCommand["origin"];
 
 export const projectCommandsQuerySchema = workspaceQuery
   .safeExtend({

@@ -1,9 +1,11 @@
 import {
   keepPreviousData,
   queryOptions,
+  replaceEqualDeep,
   useQuery,
 } from "@tanstack/react-query";
 import { z } from "zod";
+import type { UiPreferenceKey } from "@cloudroom/domain";
 import {
   systemUsageAnalyticsResponseSchema,
   type SystemCliSkillsStatusResponse,
@@ -12,10 +14,11 @@ import {
   type SystemUsageAnalyticsResponse,
   type SystemVersionResponse,
   type SystemWorktreeStorageResponse,
+  type UiPreferencesResponse,
 } from "@cloudroom/server-contract";
 import { useSystemRealtimeSubscription } from "@/hooks/useRealtimeSubscription";
-import { createLastKnownCache } from "@/lib/last-known-cache";
-import { sdk } from "@/lib/sdk";
+import { createLastKnownCache } from "@/lib/settings/caches";
+import { sdk } from "@/lib/net/sdk";
 import type { QueryOptions } from "./query-helpers";
 import {
   systemCliSkillsQueryKey,
@@ -97,6 +100,18 @@ export function uiPreferencesQueryOptions() {
     queryFn: ({ signal }) => sdk.system.uiPreferences.list({ signal }),
     queryKey: uiPreferencesQueryKey(),
     staleTime: SYSTEM_SETTINGS_TIMINGS.defaultStaleMs,
+    // A slow read must not undo a newer save, so each preference keeps its highest revision.
+    structuralSharing: (cached, incoming) => {
+      const before = cached as UiPreferencesResponse | undefined;
+      const { preferences } = incoming as UiPreferencesResponse;
+      const newer = Object.entries(before?.preferences ?? {}).filter(
+        ([key, { revision }]) =>
+          revision > preferences[key as UiPreferenceKey]?.revision,
+      );
+      return replaceEqualDeep(cached, {
+        preferences: { ...preferences, ...Object.fromEntries(newer) },
+      });
+    },
   });
 }
 

@@ -8,7 +8,7 @@ import {
   getTopVisibleTimelineRow,
   useBottomAnchoredScroll,
 } from "@/components/ui/bottom-anchored-scroll-body.js";
-import { observeSharedResize } from "@/lib/shared-resize-observer";
+import { observeSharedResize } from "@/lib/shell/resize-observer";
 
 interface Prompt {
   id: string;
