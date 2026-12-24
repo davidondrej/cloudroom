@@ -3,7 +3,7 @@
 # running from the mount then dies with SIGBUS. Run the app as a child, then kill leftovers first.
 # Only from its own mount: extracted or unpacked copies share a folder with other instances.
 
-self="$(readlink -f "$0")"
+self="$(PATH=/usr/bin:/bin readlink -f "$0")"
 appdir="${self%/*}"
 app="$self.bin"
 
