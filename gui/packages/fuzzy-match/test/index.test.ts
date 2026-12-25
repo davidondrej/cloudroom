@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   FUZZY_MATCH_QUERY_MAX_LENGTH,
+  createPathMatcher,
   fuzzyMatchPaths,
   fuzzyMatchText,
 } from "../src/index.js";
+import { createFzf } from "../src/fzf.js";
 
 describe("fuzzyMatchPaths", () => {
   it("keeps positions stable across identical searches", () => {
@@ -116,7 +118,10 @@ describe("fuzzyMatchPaths", () => {
       limit: 2,
     });
 
-    expect(matches.map((match) => match.item)).toEqual(["app/spec.ts", "application/spec/app.ts"]);
+    expect(matches.map((match) => match.item)).toEqual([
+      "app/spec.ts",
+      "application/spec/app.ts",
+    ]);
   });
 
   it("treats exact directory prefixes as scoped path searches", () => {
@@ -496,5 +501,174 @@ describe("fuzzyMatchText", () => {
         limit: 3,
       }),
     ).toEqual([]);
+  });
+});
+
+describe("slab isolation, unicode, fallback, and createPathMatcher", () => {
+  it("isolates scratch-buffer state across consecutive candidates", () => {
+    const isolated = createFzf(["\n\naa>"], "smart-case")("\n>");
+    const afterLonger = createFzf(["\n>>>>", "\n\naa>"], "smart-case")("\n>");
+    const second = afterLonger.find((hit) => hit.index === 1);
+
+    expect(isolated).toHaveLength(1);
+    expect(second?.score).toBe(isolated[0]!.score);
+    expect(second?.start).toBe(0);
+    expect([...(second?.positions ?? [])].sort((a, b) => a - b)).toEqual([
+      0, 4,
+    ]);
+  });
+
+  it("keeps scores, starts, and positions invariant under candidate shuffling", () => {
+    const pool = [
+      "\n>>>>",
+      "\n\naa>",
+      "src/components/Timeline.tsx",
+      "docs/cafe\u0301.md",
+      "docs/café.md",
+      "\ud800aaaaaaaa/aa",
+      "src/İstanbul/file.ts",
+    ];
+    const normalize = (items: readonly string[], query: string) =>
+      createFzf(
+        items,
+        "smart-case",
+      )(query)
+        .map((hit) => ({
+          text: items[hit.index]!,
+          score: hit.score,
+          start: hit.start,
+          positions: [...hit.positions].sort((a, b) => a - b),
+        }))
+        .sort((a, b) =>
+          a.text < b.text ? -1 : a.text > b.text ? 1 : a.score - b.score,
+        );
+
+    const reversed = [...pool].reverse();
+    for (const query of ["\n>", "cafe", "café", "tim", "i", "aa"]) {
+      expect(normalize(reversed, query)).toEqual(normalize(pool, query));
+    }
+  });
+
+  it("handles Unicode fold boundaries, combining marks, surrogates, and the V2->V1 fallback", () => {
+    const boundaryChars = [
+      String.fromCharCode(191),
+      String.fromCharCode(192),
+      "ß",
+      "ø",
+      "ǅ",
+      "ᴀ",
+      "Ấ",
+      "ự",
+      String.fromCharCode(8580),
+      String.fromCharCode(8581),
+      "\ud800",
+      "😀",
+    ];
+    const find = createFzf(boundaryChars, "case-insensitive");
+    for (const ch of boundaryChars) {
+      const hits = find(ch);
+      if (ch === "ǅ") {
+        // Titlecase "ǅ" classifies as LOWER (toUpperCase() !== self), so its
+        // case-insensitive text rune stays U+01C5 while the query lowercases to U+01C6.
+        expect(hits).toEqual([]);
+      } else {
+        expect(hits.length).toBeGreaterThan(0);
+      }
+    }
+    expect(createFzf(["ǅ"], "smart-case")("ǅ")).toHaveLength(1);
+    // "İ" lowercases to two UTF-16 code units ("i\u0307"), matching fzf's single-unit behavior.
+    expect(createFzf(["aİb"], "case-insensitive")("İ")).toEqual([]);
+
+    const v2Text = "x".repeat(1020) + "ab";
+    const v1Text = "x".repeat(1021) + "ab";
+    const query = "a".repeat(50) + "b".repeat(50);
+    const v2Hit = createFzf([v2Text], "smart-case")(query);
+    const v1Hit = createFzf([v1Text], "smart-case")(query);
+    expect(v2Hit).toEqual([]);
+    expect(v1Hit).toEqual([]);
+
+    const matchedV2 = "x".repeat(1024 - 100) + query;
+    const matchedV1 = "x".repeat(1025 - 100) + query;
+    expect(createFzf([matchedV2], "smart-case")(query)[0]?.positions.size).toBe(
+      100,
+    );
+    expect(createFzf([matchedV1], "smart-case")(query)[0]?.positions.size).toBe(
+      100,
+    );
+  });
+
+  it("matches fuzzyMatchPaths identically through createPathMatcher", () => {
+    const items = [
+      "src/a/b/c/d/e/f/g/h/i/j.ts",
+      "a/b/c/d/e/f/g/h/Target.ts",
+      "apps\\app\\src\\components\\promptbox\\PromptBox.tsx",
+      "apps/app/src/components/promptbox/PromptBox.tsx",
+      "plans/code-quality-follow-ups.md",
+      "docs/cafe\u0301.md",
+      "src/İstanbul/file.ts",
+      "\n>>>>",
+      "\n\naa>",
+    ];
+    const matcher = createPathMatcher(items, (path) => path);
+    const queries = [
+      "",
+      "///",
+      "a/b/c/d/e/f/g/h/i",
+      "comp/prompt",
+      "plans/",
+      "plans/code",
+      "café",
+      "istanbul",
+      "\n>",
+      "nonexistentxyz",
+    ];
+    for (const query of queries) {
+      for (const limit of [0, 1, 2, 20]) {
+        expect(matcher.search(query, limit)).toEqual(
+          fuzzyMatchPaths({
+            items,
+            query,
+            getPath: (path) => path,
+            limit,
+          }),
+        );
+      }
+    }
+  });
+
+  it("ranks ultra-long folder segments and high-repeat plain paths identically to exact scores", () => {
+    const longDirs = [
+      `qa${"b".repeat(26_000)}/file.ts`,
+      `qa${"b".repeat(25_000)}/file.ts`,
+    ];
+    const longOneShot = fuzzyMatchPaths({
+      items: longDirs,
+      query: "qa",
+      getPath: (path) => path,
+      limit: 2,
+    });
+    const longPrepared = createPathMatcher(longDirs, (path) => path).search(
+      "qa",
+      2,
+    );
+    expect(longOneShot.map((m) => m.item)).toEqual([longDirs[1], longDirs[0]]);
+    expect(longOneShot[0]!.score).toBe(1_005_000);
+    expect(longOneShot[1]!.score).toBe(1_004_000);
+    expect(longPrepared).toEqual(longOneShot);
+
+    const repeatPaths = ["aa/x.ts", `aa/${"aa".repeat(2050)}.ts`];
+    const repeatOneShot = fuzzyMatchPaths({
+      items: repeatPaths,
+      query: "aa",
+      getPath: (path) => path,
+      limit: 1,
+    });
+    const repeatPrepared = createPathMatcher(
+      repeatPaths,
+      (path) => path,
+    ).search("aa", 1);
+    expect(repeatOneShot[0]!.item).toBe(repeatPaths[1]);
+    expect(repeatOneShot[0]!.score).toBeGreaterThan(1_035_000);
+    expect(repeatPrepared).toEqual(repeatOneShot);
   });
 });

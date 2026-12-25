@@ -1,4 +1,4 @@
-import { createFzf, type Casing } from "./fzf.js";
+import { createFzf, isAsciiString, type Casing } from "./fzf.js";
 
 export interface Hit<T> {
   item: T;
@@ -35,16 +35,76 @@ export function sorted(values: Iterable<number>, offset = 0): number[] {
 }
 
 export function range(start: number, length: number): number[] {
-  return Array.from({ length }, (_, index) => start + index);
+  const result = new Array<number>(length);
+  for (let i = 0; i < length; i++) result[i] = start + i;
+  return result;
 }
 
 export function isSubsequence(query: string, value: string): boolean {
+  const qLen = query.length;
+  if (qLen === 0) return true;
+  if (isAsciiString(value)) {
+    let queryIndex = 0;
+    let target = query.charCodeAt(0);
+    for (let i = 0; i < value.length; i++) {
+      if (value.charCodeAt(i) === target) {
+        queryIndex += 1;
+        if (queryIndex === qLen) return true;
+        target = query.charCodeAt(queryIndex);
+      }
+    }
+    return false;
+  }
   let queryIndex = 0;
   for (const char of value) {
     if (char === query[queryIndex]) queryIndex += 1;
-    if (queryIndex === query.length) return true;
+    if (queryIndex === qLen) return true;
   }
-  return query.length === 0;
+  return false;
+}
+
+export function isSubsequenceFrom(
+  query: string,
+  value: string,
+  startIndex: number,
+  valueIsAscii: boolean,
+): boolean {
+  const qLen = query.length;
+  if (qLen === 0) return true;
+  if (valueIsAscii) {
+    let queryIndex = 0;
+    let target = query.charCodeAt(0);
+    for (let i = startIndex; i < value.length; i++) {
+      if (value.charCodeAt(i) === target) {
+        queryIndex += 1;
+        if (queryIndex === qLen) return true;
+        target = query.charCodeAt(queryIndex);
+      }
+    }
+    return false;
+  }
+  return isSubsequence(query, value.slice(startIndex));
+}
+
+export function countOccurrencesFrom(
+  haystack: string,
+  needle: string,
+  from: number,
+): number {
+  const needleLen = needle.length;
+  if (needleLen === 0) return 0;
+  let count = 0;
+  let pos = from;
+  for (;;) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx < 0) return count;
+    count += 1;
+    pos = idx + needleLen;
+  }
+}
+
+export function countOccurrences(haystack: string, needle: string): number {
+  return countOccurrencesFrom(haystack, needle, 0);
 }
 
 export function bestPerKey<M>(

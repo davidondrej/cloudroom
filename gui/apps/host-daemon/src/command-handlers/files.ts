@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { lookupMimeType } from "@cloudroom/config/mime-types";
-import { fuzzyMatchPaths } from "@cloudroom/fuzzy-match";
+import { createPathMatcher, type PathMatcher } from "@cloudroom/fuzzy-match";
 import type {
   HostDaemonOnlineRpcResult,
   HostPathEntry,
@@ -42,39 +42,75 @@ function core(): string | null {
 }
 
 /** Runs `cloudroom fs COMMAND` with one JSON request, and turns its refusals into the daemon's errors. */
-function coreFs<T>(binary: string, command: string, request: object, options?: Options): Promise<T> {
-  const shellPath = userExecutableProcessOptions(options?.runtimeManager.getShellEnv() ?? {}).shellPath;
+function coreFs<T>(
+  binary: string,
+  command: string,
+  request: object,
+  options?: Options,
+): Promise<T> {
+  const shellPath = userExecutableProcessOptions(
+    options?.runtimeManager.getShellEnv() ?? {},
+  ).shellPath;
   return new Promise((resolve, reject) => {
-    const child = execFile(binary, ["fs", command], {
-      encoding: "utf8",
-      env: sanitizeInheritedChildProcessEnv({ env: process.env, ...(shellPath !== undefined ? { shellPath } : {}) }),
-      maxBuffer: MAX_OUTPUT_BYTES,
-      timeout: TIMEOUT_MS,
-      windowsHide: true,
-    }, (error, stdout, stderr) => {
-      let reply: { error?: { code: string; message: string; expected: boolean } } | undefined;
-      try { reply = JSON.parse(stdout) as typeof reply; } catch { reply = undefined; }
-      if (!error && reply) return resolve(reply as T);
-      const refusal = error?.code === 1 ? reply?.error : undefined;
-      if (refusal) {
-        return reject(refusal.expected
-          ? new ExpectedCommandDispatchError(refusal.code, refusal.message)
-          : new CommandDispatchError(refusal.code, refusal.message));
-      }
-      reject(new Error(`cloudroom fs ${command} failed: ${stderr.trim() || error?.message || "no reply"}`));
-    });
+    const child = execFile(
+      binary,
+      ["fs", command],
+      {
+        encoding: "utf8",
+        env: sanitizeInheritedChildProcessEnv({
+          env: process.env,
+          ...(shellPath !== undefined ? { shellPath } : {}),
+        }),
+        maxBuffer: MAX_OUTPUT_BYTES,
+        timeout: TIMEOUT_MS,
+        windowsHide: true,
+      },
+      (error, stdout, stderr) => {
+        let reply:
+          | { error?: { code: string; message: string; expected: boolean } }
+          | undefined;
+        try {
+          reply = JSON.parse(stdout) as typeof reply;
+        } catch {
+          reply = undefined;
+        }
+        if (!error && reply) return resolve(reply as T);
+        const refusal = error?.code === 1 ? reply?.error : undefined;
+        if (refusal) {
+          return reject(
+            refusal.expected
+              ? new ExpectedCommandDispatchError(refusal.code, refusal.message)
+              : new CommandDispatchError(refusal.code, refusal.message),
+          );
+        }
+        reject(
+          new Error(
+            `cloudroom fs ${command} failed: ${stderr.trim() || error?.message || "no reply"}`,
+          ),
+        );
+      },
+    );
     child.stdin?.end(JSON.stringify(request));
   });
 }
 
-function fileType(path: string): { mimeType: string | undefined; image: boolean; limit: number } {
+function fileType(path: string): {
+  mimeType: string | undefined;
+  image: boolean;
+  limit: number;
+} {
   const mimeType = lookupMimeType(path) || undefined;
   // SVG is text the viewer can show and edit; other images are bytes.
-  const image = Boolean(mimeType?.startsWith("image/") && mimeType !== "image/svg+xml");
+  const image = Boolean(
+    mimeType?.startsWith("image/") && mimeType !== "image/svg+xml",
+  );
   return { mimeType, image, limit: READ_FILE_BYTES };
 }
 
-function withType<T extends object>(result: T, mimeType: string | undefined): T {
+function withType<T extends object>(
+  result: T,
+  mimeType: string | undefined,
+): T {
   return mimeType ? { ...result, mimeType } : result;
 }
 
@@ -82,12 +118,26 @@ export function readHostFile(
   command: CommandOf<"host.read_file"> & { ifNoneMatch?: undefined },
   options?: Options,
 ): Promise<ContentResult>;
-export function readHostFile(command: CommandOf<"host.read_file">, options?: Options): Promise<ReadResult>;
-export async function readHostFile(command: CommandOf<"host.read_file">, options?: Options): Promise<ReadResult> {
+export function readHostFile(
+  command: CommandOf<"host.read_file">,
+  options?: Options,
+): Promise<ReadResult>;
+export async function readHostFile(
+  command: CommandOf<"host.read_file">,
+  options?: Options,
+): Promise<ReadResult> {
   const binary = core();
   if (!binary) return legacy.readHostFile(command, options);
   const { mimeType, image, limit } = fileType(command.path);
-  return withType(await coreFs<ReadResult>(binary, "read", { ...command, image, limit }, options), mimeType);
+  return withType(
+    await coreFs<ReadResult>(
+      binary,
+      "read",
+      { ...command, image, limit },
+      options,
+    ),
+    mimeType,
+  );
 }
 
 export async function readHostRelativeFile(
@@ -96,14 +146,19 @@ export async function readHostRelativeFile(
   const binary = core();
   if (!binary) return legacy.readHostRelativeFile(command);
   const { mimeType, image } = fileType(command.path);
-  return withType(await coreFs<ContentResult>(binary, "read-relative", { ...command, image }), mimeType);
+  return withType(
+    await coreFs<ContentResult>(binary, "read-relative", { ...command, image }),
+    mimeType,
+  );
 }
 
 export async function readHostFileMetadata(
   command: CommandOf<"host.file_metadata">,
 ): Promise<HostDaemonOnlineRpcResult<"host.file_metadata">> {
   const binary = core();
-  return binary ? coreFs(binary, "metadata", command) : legacy.readHostFileMetadata(command);
+  return binary
+    ? coreFs(binary, "metadata", command)
+    : legacy.readHostFileMetadata(command);
 }
 
 /** Core locks the file's folder, so saves from the same version take turns: one wins, the other gets a conflict. */
@@ -111,14 +166,28 @@ export async function writeHostFile(
   command: CommandOf<"host.write_file">,
 ): Promise<HostDaemonOnlineRpcResult<"host.write_file">> {
   const binary = core();
-  const result = binary ? await coreFs<HostDaemonOnlineRpcResult<"host.write_file">>(binary, "write", command) : await legacyWrite(command);
+  const result = binary
+    ? await coreFs<HostDaemonOnlineRpcResult<"host.write_file">>(
+        binary,
+        "write",
+        command,
+      )
+    : await legacyWrite(command);
   clearListingCaches();
   return result;
 }
 
-export async function mkdirHostPath(command: CommandOf<"host.mkdir">): Promise<HostDaemonOnlineRpcResult<"host.mkdir">> {
+export async function mkdirHostPath(
+  command: CommandOf<"host.mkdir">,
+): Promise<HostDaemonOnlineRpcResult<"host.mkdir">> {
   const binary = core();
-  const result = binary ? await coreFs<HostDaemonOnlineRpcResult<"host.mkdir">>(binary, "mkdir", command) : await legacyPaths.mkdirHostPath(command);
+  const result = binary
+    ? await coreFs<HostDaemonOnlineRpcResult<"host.mkdir">>(
+        binary,
+        "mkdir",
+        command,
+      )
+    : await legacyPaths.mkdirHostPath(command);
   clearListingCaches();
   return result;
 }
@@ -127,7 +196,13 @@ export async function moveHostPath(
   command: CommandOf<"host.move_path">,
 ): Promise<HostDaemonOnlineRpcResult<"host.move_path">> {
   const binary = core();
-  const result = binary ? await coreFs<HostDaemonOnlineRpcResult<"host.move_path">>(binary, "move", command) : await legacyPaths.moveHostPath(command);
+  const result = binary
+    ? await coreFs<HostDaemonOnlineRpcResult<"host.move_path">>(
+        binary,
+        "move",
+        command,
+      )
+    : await legacyPaths.moveHostPath(command);
   clearListingCaches();
   return result;
 }
@@ -136,7 +211,13 @@ export async function removeHostPath(
   command: CommandOf<"host.remove_path">,
 ): Promise<HostDaemonOnlineRpcResult<"host.remove_path">> {
   const binary = core();
-  const result = binary ? await coreFs<HostDaemonOnlineRpcResult<"host.remove_path">>(binary, "remove", command) : await legacyPaths.removeHostPath(command);
+  const result = binary
+    ? await coreFs<HostDaemonOnlineRpcResult<"host.remove_path">>(
+        binary,
+        "remove",
+        command,
+      )
+    : await legacyPaths.removeHostPath(command);
   clearListingCaches();
   return result;
 }
@@ -145,7 +226,9 @@ export async function checkHostPathsExist(
   command: CommandOf<"host.paths_exist">,
 ): Promise<HostDaemonOnlineRpcResult<"host.paths_exist">> {
   const binary = core();
-  return binary ? coreFs(binary, "exists", command) : legacy.checkHostPathsExist(command);
+  return binary
+    ? coreFs(binary, "exists", command)
+    : legacy.checkHostPathsExist(command);
 }
 
 const LISTING_CACHE_TTL_MS = 3_000;
@@ -155,6 +238,7 @@ interface CachedListing {
   stamp: string;
   expiresAt: number;
   promise: Promise<Listed[]>;
+  matcher?: PathMatcher<Listed>;
 }
 
 /** Short-lived walks reused for consecutive `@` keystrokes (query calls only). */
@@ -175,7 +259,12 @@ async function readListingStamp(rootPath: string): Promise<string> {
   return `${rootStat?.mtimeMs ?? 0}:${ignoreStat?.mtimeMs ?? 0}`;
 }
 
-async function listPaths(binary: string, command: CommandOf<"host.list_files"> | CommandOf<"host.list_paths">, files: boolean, folders: boolean) {
+async function listPaths(
+  binary: string,
+  command: CommandOf<"host.list_files"> | CommandOf<"host.list_paths">,
+  files: boolean,
+  folders: boolean,
+): Promise<{ paths: Listed[]; matcher?: PathMatcher<Listed> }> {
   const request = {
     path: command.path,
     includeFiles: files,
@@ -188,24 +277,36 @@ async function listPaths(binary: string, command: CommandOf<"host.list_files"> |
   if (!command.query) {
     listings.delete(key);
     const active = inFlightListings.get(key);
-    if (active !== undefined) return active;
-    const promise = coreFs<{ paths: Listed[] }>(binary, "list", request).then((reply) => reply.paths);
+    if (active !== undefined) return { paths: await active };
+    const promise = coreFs<{ paths: Listed[] }>(binary, "list", request).then(
+      (reply) => reply.paths,
+    );
     inFlightListings.set(key, promise);
     void promise.finally(() => {
       if (inFlightListings.get(key) === promise) inFlightListings.delete(key);
     });
-    return promise;
+    return { paths: await promise };
   }
   const stamp = await readListingStamp(command.path);
   const now = Date.now();
   const cached = listings.get(key);
-  if (cached !== undefined && cached.stamp === stamp && cached.expiresAt > now) {
-    return cached.promise;
+  if (
+    cached !== undefined &&
+    cached.stamp === stamp &&
+    cached.expiresAt > now
+  ) {
+    const paths = await cached.promise;
+    if (cached.matcher === undefined) {
+      cached.matcher = createPathMatcher(paths, (item) => item.path);
+    }
+    return { paths, matcher: cached.matcher };
   }
-  const promise = coreFs<{ paths: Listed[] }>(binary, "list", request).then((reply) => reply.paths);
+  const promise = coreFs<{ paths: Listed[] }>(binary, "list", request).then(
+    (reply) => reply.paths,
+  );
   const entry: CachedListing = {
     stamp,
-    expiresAt: now + LISTING_CACHE_TTL_MS,
+    expiresAt: Number.POSITIVE_INFINITY,
     promise,
   };
   if (listings.size >= LISTING_CACHE_MAX_ENTRIES && !listings.has(key)) {
@@ -223,14 +324,28 @@ async function listPaths(binary: string, command: CommandOf<"host.list_files"> |
       if (listings.get(key) === entry) listings.delete(key);
     },
   );
-  return promise;
+  const paths = await promise;
+  if (entry.matcher === undefined) {
+    entry.matcher = createPathMatcher(paths, (item) => item.path);
+  }
+  return { paths, matcher: entry.matcher };
 }
 
 /** Best matches first when there is a query, else the folder's order; at most `limit`. */
-function rank(paths: Listed[], limit: number, query: string | undefined): { paths: HostPathEntry[]; truncated: boolean } {
+function rank(
+  paths: Listed[],
+  limit: number,
+  query: string | undefined,
+  matcher?: PathMatcher<Listed>,
+): { paths: HostPathEntry[]; truncated: boolean } {
   const ranked: HostPathEntry[] = query
-    ? fuzzyMatchPaths({ items: paths, query, getPath: (entry) => entry.path, limit: limit + 1 })
-      .map((match) => ({ ...match.item, score: match.score, positions: match.positions }))
+    ? (matcher ?? createPathMatcher(paths, (entry) => entry.path))
+        .search(query, limit + 1)
+        .map((match) => ({
+          ...match.item,
+          score: match.score,
+          positions: match.positions,
+        }))
     : paths.map((entry) => ({ ...entry, score: 0, positions: [] }));
   return { paths: ranked.slice(0, limit), truncated: ranked.length > limit };
 }
@@ -240,7 +355,13 @@ export async function listHostFiles(
 ): Promise<HostDaemonOnlineRpcResult<"host.list_files">> {
   const binary = core();
   if (!binary) return legacy.listHostFiles(command);
-  const { paths, truncated } = rank(await listPaths(binary, command, true, false), command.limit, command.query);
+  const listed = await listPaths(binary, command, true, false);
+  const { paths, truncated } = rank(
+    listed.paths,
+    command.limit,
+    command.query,
+    listed.matcher,
+  );
   return { files: paths.map(({ path, name }) => ({ path, name })), truncated };
 }
 
@@ -249,6 +370,11 @@ export async function listHostPaths(
 ): Promise<HostDaemonOnlineRpcResult<"host.list_paths">> {
   const binary = core();
   if (!binary) return legacy.listHostPaths(command);
-  const listed = await listPaths(binary, command, command.includeFiles, command.includeDirectories);
-  return rank(listed, command.limit, command.query);
+  const listed = await listPaths(
+    binary,
+    command,
+    command.includeFiles,
+    command.includeDirectories,
+  );
+  return rank(listed.paths, command.limit, command.query, listed.matcher);
 }
