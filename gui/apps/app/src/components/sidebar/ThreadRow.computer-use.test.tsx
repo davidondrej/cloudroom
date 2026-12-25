@@ -137,12 +137,13 @@ describe("ThreadRow computer-use indicator", () => {
     ).not.toBeNull();
   });
 
-  it("keeps selected row background while preserving glowing laptop and spinner", () => {
+  it("keeps the blue on the open thread, with its glowing laptop and spinner", () => {
     setComputerUseActiveForTest([{ threadId: "thr_cu", appName: "Brave" }]);
 
     const { row } = renderRow({ isActive: true });
 
-    expect(row.className).not.toContain(SIDEBAR_ROW_COMPUTER_USE_STATE_CLASS);
+    expect(row.className).toContain("bb-sidebar-selected-row");
+    expect(row.className).toContain(SIDEBAR_ROW_COMPUTER_USE_STATE_CLASS);
     expect(row.querySelector(".bb-sidebar-computer-use-laptop")).not.toBeNull();
     expect(row.querySelector(".bb-sidebar-computer-use-spinner")).not.toBeNull();
   });

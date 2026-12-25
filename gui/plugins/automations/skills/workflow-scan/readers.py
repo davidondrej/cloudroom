@@ -8,10 +8,12 @@ and each spawn and wait saves progress for the scan's progress card (room-cli lo
                                           threads land on the user's own VPS, it starts only the first WAVE: wait starts
                                           the rest
   readers.py wait DIR [--max 540]      -> blocks until every reader is done or --max seconds pass; restarts a failed,
-                                          archived or never-started (pending 5 minutes) reader once; prints "done" (and
+                                          archived or never-started (pending 5 minutes) reader once, unless a retry
+                                          can't change why it failed (DENIED); prints "done" (and
                                           writes DIR/lines.txt, without chat IDs that are not in a reader's slice) or
                                           "running: N/M read, F failed, P not started yet"; a failed room-cli read is retried until --max, then it exits with the error.
-                                          At "done", it names readers that could not run and why (a failed retry spawn, or Cloud's error or wait notice)
+                                          At "done", it names readers that could not run and why (a failed retry spawn, Cloud's error or wait notice,
+                                          or the error an idle reader's turn failed on)
   readers.py archive DIR               -> archives every reader thread
 
 Other scans reuse it (the Cyber scan): SCAN_READER_PROMPT, SCAN_TITLE and SCAN_READER_REASONING, set on spawn, replace
@@ -28,8 +30,12 @@ ID = re.compile(r"(?<![A-Za-z0-9-])([a-z]-[0-9a-f]{8})(?![A-Za-z0-9])(?:, *| +)?
 LEAD = re.compile(r"[\s#|*_`>\[(\d.)+-]*")  # markup before a chat line's own ID: headings, tables, lists, bold, code
 NOT_READ = re.compile(r"^[\s`*>-]*(error \| .*?)[\s`*]*$", re.I | re.M)  # the Cyber reader's clone-error row, on any line, fenced or not (#2710)
 CYBER_ROW = re.compile(r"^[\s`*>-]*(critical|high|medium|none) \| ", re.I | re.M)  # a Cyber reader's report row (cyber-scan/reader.md)
+# A refusal a retry can't change, read from a failed turn's or Cloud's error, never from an answer (#5181): Uncensored's
+# plan or notice gate, or a model the account can't use. Other 403s, like Cloudflare's challenge, can pass.
+DENIED = re.compile(r"""\bUncensored requires\b|Confirm the one-time Uncensored notice|issue with the selected model|no longer offers the selected model|doesn't know the selected model|refused model |model is not supported when using Codex with a ChatGPT account|login can't use this model|\b(?:model_not_found|modelNotFound|invalid_model|model_rejected)\b|\bthe model ["'`]?[\w./:@-]+["'`]? (?:does not exist|is not (?:available|offered))|\bmodel ["'`][\w./:@-]+["'`] (?:does not exist|(?:was )?not found|is not (?:available|offered))|\bmodels/[\w./:@-]+ (?:is )?not found|\bmodel is unavailable on Cloud""", re.I)
 PENDING = 300  # seconds a reader may wait to start; past it, it is restarted once, then failed (#2515)
 WAVE = 3  # readers started at once on the user's own VPS: 31 at once took one offline before its busy check saw them
+OWN_CORE = "cloudroom_own_core"  # the app's code for --secrets on the user's own Core server (cloudroom/messaging.ts create)
 
 
 def cli(*args, check=False, timeout=None):
@@ -147,8 +153,21 @@ def start(d, state, n):
     parent = ["--parent-self"] if os.environ.get("ROOM_THREAD_ID") else []
     tries = state["readers"].get(n, {}).get("tries", 0) + 1
     request = f"scan-{hashlib.sha1(os.path.abspath(d).encode()).hexdigest()[:12]}-{n}-{tries}"
-    thread = room("thread", "spawn", *parent, "--request-id", request, "--visibility", "hidden", "--project", PROJECT, "--machine", "cloud", "--provider", state["provider"],
-                  "--model", state["model"], "--reasoning-level", state.get("reasoning") or "low", "--title", f"{state.get('title') or 'Workflow scan'} · reader {n}", *prompt_args)
+    args = ["thread", "spawn", *parent, "--request-id", request, "--visibility", "hidden", "--project", PROJECT, "--machine", "cloud", "--provider", state["provider"],
+             "--model", state["model"], "--reasoning-level", state.get("reasoning") or "low", "--title", f"{state.get('title') or 'Workflow scan'} · reader {n}", *prompt_args]
+    # Readers read untrusted chats and repos: no saved API keys, .env files or user's computer; they keep the account's
+    # logins (#5340). Where that can't hold, the spawn fails, never starts with every key. Only the user's own Core server
+    # (one set of keys, on their own server) refuses it with OWN_CORE, before making anything: there it starts as before.
+    try:
+        thread = room(*args, "--secrets", "none")
+    except subprocess.CalledProcessError as e:
+        try:
+            code = json.loads(e.stdout or "").get("code")
+        except (ValueError, AttributeError):
+            code = None
+        if code != OWN_CORE:
+            raise
+        thread = room(*args)
     state["readers"][n] = {"id": thread["id"], "tries": tries, "at": time.time()}
     state["all"].append(thread["id"])
     return thread.get("status")
@@ -165,14 +184,21 @@ def max_readers():
 
 
 def verify_cloud_reader(provider):
-    """Fail fast before spawning Cloud readers when the chosen agent has no Cloud login (never silently switch plans)."""
-    sub = {"claude-code": "claude", "codex": "codex"}.get(provider)
+    """Fail fast before spawning Cloud readers when the chosen agent has no Cloud login, or the account can't use
+    Uncensored: each refused reader would still spend a Cloud thread (#5181). Never silently switch plans."""
+    sub = {"claude-code": "claude", "codex": "codex", "uncensored": "uncensored"}.get(provider)
     if not sub:
         return
     try:
-        state = room("cloud", sub, "status").get("state")
+        got = room("cloud", sub, "status")
+        state = got.get("state")
     except (subprocess.CalledProcessError, ValueError, AttributeError):
-        return
+        got, state = {}, None
+    if sub == "uncensored":
+        if state == "ready":
+            return
+        why = got.get("message") or "Could not verify Uncensored access. Retry room-cli cloud uncensored status."
+        sys.exit(f"{why}\nNo new readers started. Connect Claude Code or Codex in Cloud (Settings → Agents), or retry once Uncensored is ready.")
     if state in ("missing", "expired", "error", "waiting"):
         name = "Claude Code" if provider == "claude-code" else "Codex"
         detail = "sign-in is still in progress" if state == "waiting" else "is not connected in Cloud"
@@ -267,7 +293,7 @@ def show_reason(thread_id, budget):
 
 
 def refusals(state, end):
-    """At "done": why each reader that read nothing could not run (a failed retry spawn, or Cloud's error/wait notice
+    """At "done": why each reader that read nothing could not run (a failed retry spawn or turn, or Cloud's error/wait notice
     while `thread show` still says error or pending, keeping the last confirmed notice if a later lookup fails).
     At most 5 s a reader and 15 s in all, never past --max."""
     found, stop = {}, min(end, time.time() + 15)
@@ -275,9 +301,9 @@ def refusals(state, end):
         if r["output"]:
             r.pop("notice", None)
             continue
-        if r.get("refused"):
+        if r.get("denied") or r.get("refused"):
             r.pop("notice", None)
-            found[n] = r["refused"]
+            found[n] = r.get("denied") or r["refused"]
             continue
         if (r.get("last") or "").strip():
             r.pop("notice", None)
@@ -347,7 +373,7 @@ def _same_reason(a, b):
 
 
 def not_checked(r, refused):
-    last = answer_reason(r.get("last"))
+    last = r.get("denied") or answer_reason(r.get("last"))
     if r.get("first"):
         if r.get("stuck") and not r.get("refused"):
             if _same_reason(r["first"], refused):
@@ -392,8 +418,12 @@ def wait(d, limit=540):
                     r.pop("first_stuck", None)
                 continue
             last = error[1] if error else output.splitlines()[-1].strip() if output else ""
-            if r["tries"] < 2:
-                first = answer_reason(last) if last else ""
+            turn = got.get("error") if isinstance(got.get("error"), str) else ""  # why an idle reader's turn failed (#5181)
+            turn = turn.strip().splitlines()[0].strip() if turn.strip() else ""
+            if DENIED.search(turn):
+                r["denied"] = turn
+            elif r["tries"] < 2:
+                first = answer_reason(last) if last else turn
                 seen = status.get(r["id"])  # a missing ID (archived before a Stop) is no proof try 1 ran
                 if not first and now != "idle":
                     at = time.time()
@@ -405,25 +435,30 @@ def wait(d, limit=540):
                 if time.time() >= end:  # a slow output read or lookup ran out --max: the next wait reads and retries it (#3982)
                     continue
                 stuck = seen == "pending"  # a resumed pending reader (absent from thread list) never started either (#3982)
-                cli("thread", "archive", r["id"])
-                try:
-                    status[state["readers"][n]["id"]] = start(d, state, n) or "pending"  # the replacement counts as not started (#2675)
-                    if first:  # keep it separate from "last": refusals() still needs to check the replacement (#3982)
-                        state["readers"][n]["first"] = first
-                        if stuck:
-                            state["readers"][n]["first_stuck"] = True
-                    elif not stuck and seen in ("idle", "error"):  # try 1 ran but left no reason (#3982)
-                        state["readers"][n]["first_empty"] = True
-                    continue
-                except (subprocess.CalledProcessError, ValueError, OSError) as e:  # Cloud unreachable, start refused or prompt gone; never print e: it holds the prompt (#2376)
-                    if first and not last:
-                        r["first"] = first
-                        if stuck:
-                            r["first_stuck"] = True
-                    r["refused"] = cli_error(e)
+                if not last and DENIED.search(first):  # Cloud can refuse a start before a turn exists.
+                    r["denied"] = first
+                else:
+                    cli("thread", "archive", r["id"])
+                    try:
+                        status[state["readers"][n]["id"]] = start(d, state, n) or "pending"  # the replacement counts as not started (#2675)
+                        if first:  # keep it separate from "last": refusals() still needs to check the replacement (#3982)
+                            state["readers"][n]["first"] = first
+                            if stuck:
+                                state["readers"][n]["first_stuck"] = True
+                        elif not stuck and seen in ("idle", "error"):  # try 1 ran but left no reason (#3982)
+                            state["readers"][n]["first_empty"] = True
+                        continue
+                    except (subprocess.CalledProcessError, ValueError, OSError) as e:  # Cloud unreachable, start refused or prompt gone; never print e: it holds the prompt (#2376)
+                        if first and not last:
+                            r["first"] = first
+                            if stuck:
+                                r["first_stuck"] = True
+                        r["refused"] = cli_error(e)
             # the last try: an answer with no line (a usage limit message) is a failed reader (#2515)
             if r.pop("first_empty", None) and stuck:  # only the retry never started: "no output; retry never started" (#3982)
                 r["first"] = "no output"
+            if turn and not last:  # refusals() finds no reason for an idle reader (#5181)
+                r.setdefault("refused", turn)
             r.pop("notice", None)
             r["output"], r["stuck"], r["last"] = "", stuck, last
         save(d, state)

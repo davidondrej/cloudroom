@@ -80,6 +80,7 @@ const remoteStateSchema = z.object({
 export const remoteDirectorSchema = learnedSchema.extend({
   threadId: z.string().nullable().optional(),
   threadIdConflict: z.boolean().optional(),
+  environmentConflict: z.boolean().optional(),
   config: z.record(z.string(), z.unknown()).nullable().optional(),
   state: remoteStateSchema.optional(),
   pingEnabled: z.boolean().optional(),

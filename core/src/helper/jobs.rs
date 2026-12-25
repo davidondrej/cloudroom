@@ -145,12 +145,13 @@ const SIGKILL: i32 = 9;
 // it can't create, rename or remove anything there, since those check the entry's own path. They can listen on Unix
 // sockets only in their own temp folder. No signals to other processes, and no tools that drive apps, system settings
 // or the Keychain. Beyond those, they cannot run programs from the temp folders, open apps or URLs through Launch
-// Services, send Apple Events, create launchd jobs, or write preferences through cfprefsd.
+// Services, send Apple Events, create launchd jobs, write preferences through cfprefsd, or talk to Keychain daemons
+// (trustd stays open for HTTPS).
 // Nothing they start outlives them (end). They also cannot reach this Mac's own servers and sockets or read Cloudroom's
 // folders beyond its tools (hidden_folders), so they cannot act through the app, its tokens or its browser's logins
 // (ADR 0260), nor the user's own keys (USER_KEYS). The internet works. Seatbelt's localhost misses IPv4-mapped IPv6, so
 // IPv6 is blocked outright and clients fall back to IPv4.
-const READ_ONLY: &str = r##"(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))(deny signal (target others))(deny process-exec (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/shortcuts") (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults") (literal "/usr/bin/security"))(deny process-exec (subpath "/private/tmp") (subpath "/private/var/folders"))(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.open") (global-name "com.apple.lsd.openurl") (global-name "com.apple.lsd.modifydb"))(deny appleevent-send)(deny job-creation)(deny user-preference-write)(deny network-outbound (remote ip4 "localhost:*") (remote ip6 "*:*") (remote unix-socket))(allow network-outbound (literal "/private/var/run/mDNSResponder"))(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))"##;
+const READ_ONLY: &str = r##"(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))(deny signal (target others))(deny mach-priv-task-port (target others))(deny file-mount)(deny process-exec (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/shortcuts") (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults") (literal "/usr/bin/security") (regex #"/git-credential-osxkeychain$") (regex #"/docker-credential-osxkeychain$") (regex #"/docker-credential-desktop$"))(deny process-exec (subpath "/private/tmp") (subpath "/private/var/folders"))(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.open") (global-name "com.apple.lsd.openurl") (global-name "com.apple.lsd.modifydb") (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc") (global-name "com.apple.securityd.general") (global-name "com.apple.securityd.sos") (global-name "com.apple.securityd.ckks") (global-name "com.apple.securityd.systemkeychain") (global-name "com.apple.secd") (global-name "com.apple.security.octagon") (global-name "com.apple.security.kcsharing") (global-name "com.apple.security.agent") (global-name "com.apple.security.agent.login") (global-name "com.apple.security.authhost") (global-name "com.apple.security.swcagent") (global-name "com.apple.ctkd.token-client"))(deny appleevent-send)(deny job-creation)(deny user-preference-write)(deny network-outbound (remote ip4 "localhost:*") (remote ip6 "*:*") (remote unix-socket))(allow network-outbound (literal "/private/var/run/mDNSResponder"))(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))"##;
 // Cloudroom's own tools stay readable in its hidden data folder.
 pub(super) const READ_ONLY_TOOLS: &str = r#"(allow file-read* (literal (param "DATA")) (subpath (param "DATA_BIN")) (subpath (param "DATA_HARNESS")))"#;
 // Older machine installers kept the relay key in a temp file, and an interrupted install left it behind.
@@ -158,8 +159,8 @@ pub(super) const READ_ONLY_OLD_KEYS: &str = r##"(regex #"/bb-app\.[^/]+/access\.
 // The desktop app's name on each release channel. Its Electron profile, ~/Library/Application Support/NAME, holds the
 // built-in browser's logins (Electron keeps cookies in plain text) and the app's own sessions. As client.py's.
 const DESKTOP_APPS: [&str; 3] = ["Cloudroom", "Cloudroom Nightly", "Cloudroom Dev"];
-// The user's own SSH, cloud, GitHub and Docker logins (ADR 20261223-132238). As client.py's.
-pub(super) const USER_KEYS: &str = ".ssh .aws .azure .gnupg .kube .netrc .git-credentials .config/gh .config/gcloud .docker/config.json";
+// The user's own SSH, cloud, GitHub, Docker and Keychain logins (ADR 20261223-132238). As client.py's.
+pub(super) const USER_KEYS: &str = ".ssh .aws .azure .gnupg .kube .netrc .git-credentials .config/gh .config/gcloud .docker/config.json Library/Keychains";
 const ASK: &str = "on run argv\nactivate\ndisplay dialog (item 1 of argv) with title \"Cloudroom\" buttons {\"Allow\", \"Allow for this sandbox\", \"Deny\"} default button \"Deny\" cancel button \"Deny\" with icon caution giving up after 300\nreturn button returned of result\nend run";
 
 const OFF: &str = "Mac access is off.";
@@ -2319,6 +2320,26 @@ impl Jobs {
                 b"\nCloudroom: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read SSH and cloud keys, the Keychain or Cloudroom's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
             } else {
                 b"\nCloudroom: this ran read-only, without this Mac's local servers, sockets, SSH and cloud keys, Keychain, or Cloudroom's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, rerun with `room-cli mac run --write ...`; the user approves it first.\n"
+            });
+        }
+        // Blocking com.apple.SecurityServer hides macOS Keychain roots from tools forced onto the system CA store (#5384).
+        if cfg!(target_os = "macos")
+            && sandboxed
+            && failed
+            && [
+                &b"unknown issuer"[..],
+                b"unknownissuer",
+                b"local issuer certificate",
+                b"verify the first certificate",
+                b"certificate verify failed",
+            ]
+            .iter()
+            .any(|sign| contains(&lower, sign))
+        {
+            err.extend_from_slice(if read_only {
+                b"\nCloudroom: Mac access is Read-only, so macOS Keychain root certificates are hidden. Use the tool's built-in certificates instead of the system store; never disable TLS certificate verification.\n"
+            } else {
+                b"\nCloudroom: this ran read-only, so macOS Keychain root certificates are hidden. Use the tool's built-in certificates, or rerun with `room-cli mac run --write ...` (the user approves it first). Never disable TLS certificate verification.\n"
             });
         }
         // Reading an iCloud file that "Optimize Mac Storage" moved off the Mac downloads it, which the sandbox blocks (#144).

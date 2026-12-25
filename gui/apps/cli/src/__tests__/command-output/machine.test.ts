@@ -370,6 +370,54 @@ describe("room-cli machine command output", () => {
     expect(JSON.parse(json!)).toMatchObject({ storage: null, vps });
   });
 
+  it("room-cli cloud uncensored status says whether this account can use Uncensored, never its token (#5181)", async () => {
+    const cloud: CommandRegistrar = (program) =>
+      registerCloudCommands(program, () => "http://server");
+    const bodies: unknown[] = [];
+    let answers: object[] = [];
+    vi.mocked(globalThis.fetch).mockImplementation(async (url, init) => {
+      expect(String(url)).toBe(
+        "http://server/api/v1/cloudroom/account/uncensored",
+      );
+      bodies.push(JSON.parse(String(init?.body)));
+      return Response.json(answers.shift());
+    });
+    const run = async (...given: object[]) => {
+      answers = given;
+      bodies.length = 0;
+      vi.mocked(console.log).mockClear();
+      await runCommand(["cloud", "uncensored", "status", "--json"], cloud);
+      return JSON.parse(collectLogPayloads(vi.mocked(console.log))[0]!);
+    };
+    const denied = { eligible: false, accepted: false };
+    // A cached denial is read once more, so credits bought a moment ago count.
+    expect(
+      await run(denied, {
+        eligible: true,
+        accepted: true,
+        token: "unc_secret",
+      }),
+    ).toEqual({ state: "ready", message: null });
+    expect(bodies).toEqual([{}, { action: "refresh" }]);
+    expect(await run(denied, denied)).toEqual({
+      state: "not-eligible",
+      message: expect.stringContaining("paid Cloudroom plan"),
+    });
+    // So does a notice confirmed a moment ago.
+    expect(
+      await run(
+        { eligible: true, accepted: false },
+        { eligible: true, accepted: true },
+      ),
+    ).toEqual({ state: "ready", message: null });
+    expect(bodies).toEqual([{}, { action: "refresh" }]);
+    const unconfirmed = { eligible: true, accepted: false };
+    expect(await run(unconfirmed, unconfirmed)).toEqual({
+      state: "not-accepted",
+      message: expect.stringContaining("one-time Uncensored notice"),
+    });
+  });
+
   it("room-cli cloud vps handles code, settings, disconnect, and status --wait", async () => {
     const cloud: CommandRegistrar = (program) =>
       registerCloudCommands(program, () => "http://server");

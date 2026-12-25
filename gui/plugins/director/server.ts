@@ -65,10 +65,12 @@ const SUMMARY_MIN_TOKENS = 50_000;
 const SUMMARY_MAX_MS = 10 * 60_000;
 /** Cloud harnesses that change model inside their session (Core's `set_model`). The others start a new one (ADR 0211). */
 const CLOUD_SAME_SESSION = new Set(["claude-code", "acp-hermes-agent"]);
+const CLOUD_UNAVAILABLE = "Cloud is unavailable. Try again later or choose Auto or Local.";
 
 /** Full Director settings. Keep fields free of `.default(...)`: `directorRpc.save` uses `.partial()`, and Zod 4 still applies inner defaults to omitted keys. */
 export const configSchema = z.object({
   ping: z.boolean(),
+  environment: z.enum(["auto", "local", "cloud"]),
   minutes: z.number().int().min(1).max(24 * 60),
   /** The Director's role, added to its system prompt. */
   role: z.string().min(1).max(4096),
@@ -106,6 +108,7 @@ export type Config = z.infer<typeof configSchema>;
 export const DEFAULTS: Config = {
   // Off until the user turns the timer on (David, 2026-11-22).
   ping: false,
+  environment: "auto",
   minutes: DEFAULT_MINUTES,
   role: DEFAULT_ROLE,
   prompt: DEFAULT_PING,
@@ -179,7 +182,7 @@ const stateSchema = z.object({
   /** The Director turn that already counted an answer, or that a ping started: `latestAttentionAt` on Local or
    *  Core's prompt `request_id` on Cloud. At most one answer counts per turn. */
   spentTurn: z.union([z.number(), z.string()]).nullable().default(null),
-  /** Local fallback thread kept separate while Cloud is temporarily unavailable so the Cloud thread stays intact. */
+  /** Local chat used alongside the Cloud chat, for Local mode or automatic fallback. */
   fallbackThreadId: z.string().nullable().default(null),
   /** Old Local Director kept alive during Cloud migration until the new Cloud Director finishes its first turn. */
   migratingFromThreadId: z.string().nullable().default(null),
@@ -221,6 +224,7 @@ const SCAN_WINDOW_MS = 15 * 60_000;
 
 const viewSchema = z.object({
   config: configSchema,
+  environmentPending: z.boolean(),
   threadId: z.string().nullable(),
   nextAt: z.number(),
   last: stateSchema.shape.last,
@@ -349,7 +353,11 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   const lastLogSyncAttention = new Map<string, number>();
   let logsBackfilled = false;
   let logsBackfillPromise: Promise<void> | null = null;
-  const stored: Partial<Config> = (await kv.get<object>("config")) ?? {};
+  const stored: Partial<Config> & { pendingEnvironment?: unknown } = (await kv.get<object>("config")) ?? {};
+  // Keep the retry with the choice in one local write. Never replay it on a different account.
+  let pendingEnvironment = z.object({ owner: z.string(), previous: configSchema.shape.environment })
+    .nullable().catch(null).parse(stored.pendingEnvironment);
+  let environmentGeneration = 0, retryEnvironmentAt = 0;
   // A Director enabled for the first time on this computer shows its three-step tour once (ADR 20261206-222158).
   const look = await kv.get<number>("look");
   let tour: boolean | "replay" = look == null || (await kv.get<boolean>("tour")) === true;
@@ -407,7 +415,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     const { role, prompt, agent, ...rest } = config;
     configUpdatedAt = updatedAt;
     await kv.set("configUpdatedAt", configUpdatedAt);
-    await kv.set("config", { ...rest, ...(needsAgent ? {} : { agent }), ...(role === DEFAULT_ROLE ? {} : { role }), ...(prompt === DEFAULT_PING ? {} : { prompt }) });
+    await kv.set("config", { ...rest, ...(pendingEnvironment ? { pendingEnvironment } : {}), ...(needsAgent ? {} : { agent }), ...(role === DEFAULT_ROLE ? {} : { role }), ...(prompt === DEFAULT_PING ? {} : { prompt }) });
   };
 
   async function setState(change: Partial<State>): Promise<void> {
@@ -428,6 +436,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
 
   const cloudConfig = () => {
     const out = configForCloud(config, DEFAULTS);
+    // Only an explicit environment edit uses configPatch. Other saves may have a stale copy.
+    delete out.environment;
     // Never upload the unresolved Claude Code default to Postgres, or its echo locks `agentSet`.
     if (needsAgent) delete out.agent;
     return out;
@@ -492,7 +502,12 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   };
   const account = async () => (await cloudStatus())?.account?.id ?? null;
 
-  async function applyRemoteSnapshot(remote: RemoteDirector): Promise<void> {
+  // A resumed chat has its own model and history. Apply the chosen agent before reading its composer.
+  const switchedChat: Partial<State> = {
+    role: null, synced: null, handover: null, subject: null, pendingAgentSync: true,
+  };
+
+  async function applyRemoteSnapshot(remote: RemoteDirector, generation: number): Promise<void> {
     remoteSnapshot = remote;
     if (remote.threadId !== undefined) cloudSchemaReady = true;
     // Merge scan cards proposed in Cloud (via `room-cli director scan-propose`) or saved on another computer.
@@ -500,11 +515,21 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       const mergedScans = mergeScans(scans, remote.state.scans, MAX_STORED_SCANS);
       if (JSON.stringify(mergedScans) !== JSON.stringify(scans)) await saveScans(mergedScans);
     }
-    // Pull newer config saved from another computer.
+    // The account's environment can be newer even when this computer just saved another field.
+    const previous = config.environment;
+    const choice = configSchema.shape.environment.safeParse(remote.config?.environment);
+    const confirmed = generation === environmentGeneration && pendingEnvironment &&
+      (remote.environmentConflict || choice.data === previous || pendingEnvironment.owner !== signedIn);
+    if (confirmed) pendingEnvironment = null;
+    if (generation === environmentGeneration && !pendingEnvironment && remote.config) {
+      config.environment = choice.data ?? "auto";
+    }
+    const switched = config.environment !== previous;
+    if (switched || confirmed) environmentGeneration++;
     if (remote.config && typeof remote.configUpdatedAt === "number" && remote.configUpdatedAt > configUpdatedAt) {
       const base: Config = { ...config };
       if (!("mode" in remote.config)) delete base.mode;
-      config = mergeConfig(base, remote.config);
+      config = mergeConfig(base, { ...remote.config, environment: base.environment });
       if (agentKey(base.agent) !== agentKey(config.agent)) {
         switchingFrom = base.agent;
         cloudClaudeAuth = null;
@@ -513,7 +538,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       if (remoteHasAgent) needsAgent = false;
       await saveConfig(remote.configUpdatedAt);
       if (remoteHasAgent) await kv.set("agentSet", true);
-    }
+    } else if (switched || confirmed) await saveConfig(configUpdatedAt);
     // Merge newer runtime state (e.g. pings fired by website cron while this computer was off).
     const statePatch: Partial<State> = {};
     const remoteLastNewer = Boolean(remote.state?.last && (!state.last || remote.state.last.at > state.last.at));
@@ -563,12 +588,15 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           archiveOldLocalId = state.migratingFromThreadId;
         }
         statePatch.threadId = adopted.id;
-        statePatch.fallbackThreadId = null;
+        // A pinned environment keeps the other chat available for switching back.
+        statePatch.fallbackThreadId = config.environment === "auto" ? null : archiveOldLocalId ?? state.fallbackThreadId;
+        if (config.environment !== "auto") archiveOldLocalId = null;
         statePatch.migratingFromThreadId = null;
         const remoteSynced = remote.state?.synced;
         statePatch.synced = remoteSynced?.threadId === adopted.id ? remoteSynced : null;
       }
     }
+    if (switched) Object.assign(statePatch, switchedChat);
     if (Object.keys(statePatch).length > 0) await setState(statePatch);
     if (archiveOldLocalId) {
       await room.sdk.threads.archive({ threadId: archiveOldLocalId }).catch(() => {});
@@ -599,41 +627,41 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     }
   }
 
-  async function keep(answer: unknown, owner: string): Promise<Learned> {
+  async function requestDirector(owner: string, input: Parameters<typeof room.sdk.cloudroom.director>[0]): Promise<RemoteDirector> {
+    const generation = environmentGeneration;
+    const answer = await room.sdk.cloudroom.director(input);
+    if (owner !== signedIn) throw new Error("The Director account changed. Try again.");
     const wasPing = config.ping;
     const parsedRemote = remoteDirectorSchema.safeParse(answer);
     const core = parsedRemote.success ? parsedRemote.data : learnedSchema.parse(answer);
     saved = { reviewed: core.reviewed, approved: core.approved, goal: core.goal, lessons: core.lessons, account: owner, at: Date.now() };
     await kv.set("learned", saved);
-    if (parsedRemote.success) await applyRemoteSnapshot(parsedRemote.data);
+    if (parsedRemote.success && owner === signedIn) await applyRemoteSnapshot(parsedRemote.data, generation);
     if (!wasPing && config.ping) resetUpskillWindow();
     room.realtime.publish(CHANGED, { at: Date.now() });
-    return saved;
+    return core;
   }
 
-  /** Push settings/state to the website (best-effort; never breaks Local fallback when offline). */
-  async function pushToCloud(payload: Record<string, unknown>): Promise<RemoteDirector | null> {
+  /** After an account change only read the new account's settings. */
+  async function syncAccount(payload?: Record<string, unknown>, expectedOwner?: string): Promise<RemoteDirector | null> {
     const owner = await account();
     if (owner === null) return null;
-    try {
-      const answer = await room.sdk.cloudroom.director({ action: "sync", ...payload });
-      await keep(answer, owner);
-      return remoteSnapshot;
-    } catch {
-      return null;
-    }
+    const write = payload && (!expectedOwner || owner === expectedOwner);
+    return requestDirector(owner, write ? { action: "sync", ...payload } : { action: "read" }).catch(() => null);
   }
+  const pushToCloud = (payload: Record<string, unknown>) => syncAccount(payload);
 
-  /** Force a fresh read from `/api/desktop/director` (e.g. after a Cloud Director turn ends). */
-  async function refreshFromCloud(): Promise<RemoteDirector | null> {
-    const owner = await account();
-    if (owner === null) return null;
+  // Called in the turn queue. A delayed retry yields to a newer choice on another device.
+  async function syncEnvironment(retry = false) {
+    if (!pendingEnvironment) return;
+    retryEnvironmentAt = Infinity;
     try {
-      const answer = await room.sdk.cloudroom.director({ action: "read" });
-      await keep(answer, owner);
-      return remoteSnapshot;
-    } catch {
-      return null;
+      await syncAccount({
+        configPatch: { environment: config.environment },
+        ...(retry ? { expectedEnvironment: pendingEnvironment.previous } : {}),
+      }, pendingEnvironment.owner);
+    } finally {
+      retryEnvironmentAt = Date.now() + FIRST_PING_MS;
     }
   }
 
@@ -647,7 +675,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     const mine = saved?.account === owner ? saved : null, now = Date.now();
     if (mine !== null && now - mine.at < SYNC_MS) return mine;
     if (reading === null && now - failedAt >= 60_000) {
-      reading = room.sdk.cloudroom.director({ action: "read" }).then((answer) => keep(answer, owner));
+      reading = requestDirector(owner, { action: "read" });
       reading.catch(() => (failedAt = Date.now())).finally(() => (reading = null));
     }
     // Unreachable and never read: nothing taught, so it asks before it acts.
@@ -658,7 +686,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   async function teach(event: "approved" | "corrected" | "lesson" | "forget" | "update", lesson?: Record<string, unknown>): Promise<Learned> {
     const owner = config.learning ? await account() : null;
     if (owner === null) throw new Error(config.learning ? "Sign in to Cloudroom to teach the Director." : "Learning is off. Turn it on in the Director's settings.");
-    const result = await keep(await room.sdk.cloudroom.director({ action: "teach", event, ...(lesson ? { lesson } : {}) }), owner);
+    const result = await requestDirector(owner, { action: "teach", event, ...(lesson ? { lesson } : {}) });
     const manualChange = lesson?.auto !== true && lesson?.autoOnly !== true && (event === "corrected" || event === "lesson" || (event === "update" && typeof lesson?.words === "string"));
     if (manualChange) resetEmptyStreak();
     return result;
@@ -667,7 +695,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   async function teachSeed(lessons: readonly { scope: "general" | "project"; target: string | null; words: string; meaning: string }[]): Promise<Learned> {
     const owner = config.learning ? await account() : null;
     if (owner === null) throw new Error(config.learning ? "Sign in to Cloudroom to save learnings." : "Learning is off. Turn it on in the Director's settings.");
-    const result = await keep(await room.sdk.cloudroom.director({ action: "teach", event: "seed", lessons }), owner);
+    const result = await requestDirector(owner, { action: "teach", event: "seed", lessons });
     resetEmptyStreak();
     return result;
   }
@@ -689,16 +717,25 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   // Know the account and its meter before the first Director turn.
   void learned();
 
-  /** The Director's thread, or null when none exists or it was archived or deleted. Any other failed lookup throws, so
+  // Local threads can omit executionTarget.
+  const allowsTarget = (target?: "local" | "cloud" | null) => config.environment === "auto" || config.environment === (target ?? "local");
+  function requireTarget(target?: "local" | "cloud" | null) {
+    if (!allowsTarget(target)) throw new Error("The Director environment changed. Try again.");
+  }
+  const directorId = () => config.environment === "local" ? state.fallbackThreadId ?? state.threadId : state.threadId;
+
+  /** The selected environment's thread, or null when none exists or it was archived or deleted. Any other failed lookup throws, so
    *  a passing error never replaces the live conversation: the next send retries (#3182). */
   async function director() {
-    if (state.threadId === null) return null;
-    const thread = await room.sdk.threads.get({ threadId: state.threadId }).catch((error: unknown) => {
+    const threadId = directorId();
+    if (threadId === null) return null;
+    const thread = await room.sdk.threads.get({ threadId }).catch((error: unknown) => {
       const { status, code } = (error ?? {}) as { status?: unknown; code?: unknown };
       if (status === 404 && code === "thread_not_found") return null;
       throw error;
     });
-    return thread !== null && thread.archivedAt === null && thread.deletedAt === null ? thread : null;
+    if (!thread || thread.archivedAt !== null || thread.deletedAt !== null) return null;
+    return allowsTarget(thread.executionTarget) ? thread : null;
   }
   /** Names the Director's current turn: when its previous turn ended. */
   const currentTurn = async () => (await director())?.latestAttentionAt ?? null;
@@ -875,7 +912,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       if (state.activeAgent !== null) await setState({ activeAgent: null });
       return;
     }
-    if (syncingAgent > 0 || state.pendingAgentSync || state.threadId !== live.id) return;
+    if (syncingAgent > 0 || state.pendingAgentSync || directorId() !== live.id) return;
     const nextAgent: Config["agent"] = {
       providerId: live.providerId,
       model: opts.model,
@@ -950,28 +987,27 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   /** The last text (or builder) sent to the Cloud Director. If that turn fails before the agent starts, Local gets it. */
   let cloudSent: { threadId: string; text: MessagePayload; at: number } | null = null;
   const cloudAvailable = (status: CloudStatusLike | null) => {
+    if (config.environment === "local" || (config.environment === "auto" && Date.now() < cloudFailedUntil)) return false;
     const providerId = effectiveAgent().providerId;
     const owner = status?.account?.id ?? null;
     const cached = owner !== null && cloudClaudeAuth?.account === owner ? cloudClaudeAuth : null;
     const authOk = providerId !== "claude-code" || (cached?.ok ?? true);
-    return Date.now() >= cloudFailedUntil && canRunDirectorInCloud(status, providerId, authOk);
+    return canRunDirectorInCloud(status, providerId, authOk);
   };
 
   /** Sync settings and adopt an existing Cloud Director from another Mac (David, 2026-12-01).
    *  Never archives a working Local Director early: `say()` spawns the new Cloud Director and keeps the Local
    *  thread alive as fallback until the Cloud Director completes its first turn. Call inside `inTurn`. */
-  async function migrateLocalToCloud(
-    prefetched?: { status?: CloudStatusLike | null; live?: Awaited<ReturnType<typeof director>> },
-  ): Promise<void> {
-    const status = prefetched && "status" in prefetched ? (prefetched.status ?? null) : await cloudStatus();
+  async function migrateLocalToCloud(): Promise<void> {
+    const status = await cloudStatus();
     // Read remote account settings even when Cloud Claude is disconnected, so a remote `ping: false` or agent change still applies.
     if (!canRunDirectorInCloud(status, effectiveAgent().providerId)) return;
     const owner = status!.account!.id;
-    const live = prefetched && "live" in prefetched ? (prefetched.live ?? null) : await director();
-    const needsSync = !cloudSchemaReady || cloudMigratedAccount !== owner || (live !== null && live.executionTarget !== "cloud");
+    const live = await director();
+    const needsSync = !cloudSchemaReady || cloudMigratedAccount !== owner || (config.environment === "auto" && live !== null && live.executionTarget !== "cloud");
     if (!needsSync) return;
 
-    const remote = await refreshFromCloud();
+    const remote = await syncAccount();
     // Offline or pre-migration website (no `threadId` field yet): stay Local silently and try again later.
     if (remote === null || remote.threadId === undefined) return;
 
@@ -985,6 +1021,10 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       return;
     }
 
+    if (config.environment === "local") {
+      cloudMigratedAccount = owner;
+      return;
+    }
     // Wait until a real agent is resolved and Cloud execution is allowed before uploading local config to Postgres.
     if (needsAgent || !cloudAvailable(status)) return;
 
@@ -1009,9 +1049,12 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     payload: MessagePayload,
     options: { fallback?: boolean; migratingFrom?: string | null } = {},
   ) {
+    requireTarget(target);
     const { role } = config;
     const fallback = options.fallback === true;
     const migratingFrom = options.migratingFrom ?? null;
+    const keepLocal = target === "cloud" && !migratingFrom
+      ? state.fallbackThreadId ?? (config.environment === "cloud" ? state.threadId : null) : null;
     const text = resolvePayload(payload, "", false);
     const sentAt = Date.now();
     const spawned = await room.sdk.threads.spawn({
@@ -1034,7 +1077,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         ? { fallbackThreadId: spawned.id }
         : {
             threadId: spawned.id,
-            fallbackThreadId: migratingFrom,
+            fallbackThreadId: keepLocal ?? migratingFrom,
             migratingFromThreadId: migratingFrom,
           }),
       role,
@@ -1064,11 +1107,11 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         await room.sdk.threads.archive({ threadId: spawned.id }).catch(() => {});
         const winner = await room.sdk.threads.get({ threadId: pushed.threadId }).catch(() => null);
         if (winner !== null && winner.archivedAt === null && winner.deletedAt === null) {
-          await setState({ threadId: winner.id, fallbackThreadId: null, migratingFromThreadId: null });
+          await setState({ threadId: winner.id, fallbackThreadId: keepLocal, migratingFromThreadId: null });
           if (migratingFrom) await room.sdk.threads.archive({ threadId: migratingFrom }).catch(() => {});
           return winner;
         }
-        await setState({ threadId: migratingFrom, fallbackThreadId: null, migratingFromThreadId: null });
+        await setState({ threadId: keepLocal ?? migratingFrom, fallbackThreadId: null, migratingFromThreadId: null });
       }
     }
     return spawned;
@@ -1083,10 +1126,12 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       ? await room.sdk.threads.get({ threadId: fallbackId }).catch(() => null)
       : null;
     if (existing !== null && existing.archivedAt === null && existing.deletedAt === null && existing.executionTarget !== "cloud") {
+      requireTarget("local");
       if (existing.providerId !== providerId) {
         await room.sdk.threads.update({ threadId: existing.id, providerId, model, reasoningLevel });
       }
       const text = resolvePayload(payload, existing.id, existing.status === "error");
+      requireTarget("local");
       const input = state.role === role ? text : roleChange(role) + text;
       await room.sdk.threads.send({ threadId: existing.id, mode: "auto", model, reasoningLevel, serviceTier, input: [{ type: "text", text: input, mentions: [] }] });
       if (state.role !== role) await setState({ role });
@@ -1103,10 +1148,18 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     await ensureAgent(true);
     if (needsAgent) throw new Error(creditOffer ? "Choose Uncensored in Director settings to use Cloud Credits." : "Sign in to an agent harness first (Settings → Agents).");
     await migrateLocalToCloud();
-    const { role } = config;
     const status = await cloudStatus();
-    const cloudOk = cloudAvailable(status) && cloudSchemaReady;
     let live = await director();
+    // A missing desktop copy can mean sync lag or a deleted chat. Only replace a confirmed deletion.
+    const missing = remoteSnapshot?.threadId;
+    if (missing && live?.executionTarget !== "cloud" && cloudAvailable(status)) {
+      const remote = await pushToCloud({ recoverThreadId: missing });
+      if (remote?.threadId === null && state.threadId === missing) await setState({ threadId: null });
+      live = await director();
+    }
+    const { role } = config;
+    const cloudOk = cloudAvailable(status) && cloudSchemaReady;
+    if (config.environment === "cloud" && !cloudOk) throw new Error(CLOUD_UNAVAILABLE);
     if (live !== null) {
       // Safe auto-migration: spawn a Cloud Director and keep the working Local Director alive until Cloud succeeds.
       if (live.executionTarget !== "cloud" && cloudOk && remoteSnapshot?.threadId === null && Date.now() >= state.migrateRetryAt) {
@@ -1128,6 +1181,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         live = synced.live;
       }
       const { model, reasoningLevel, serviceTier } = active;
+      requireTarget(live.executionTarget);
       const text = resolvePayload(payload, live.id, live.status === "error");
       const input = (state.handover?.step === "recent" ? NEW_SESSION : "") + (state.role === role ? text : roleChange(role) + text);
       try {
@@ -1138,7 +1192,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         else room.realtime.publish(CHANGED, { at: Date.now() });
         return live.id;
       } catch (error) {
-        if (live.executionTarget === "cloud") {
+        if (live.executionTarget === "cloud" && config.environment === "auto") {
           cloudFailedUntil = Date.now() + CLOUD_FALLBACK_COOLDOWN_MS;
           room.log.info(`Cloud Director send failed, falling back to Local: ${message(error)}`);
           return sendLocalFallback(payload);
@@ -1146,20 +1200,25 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         throw error;
       }
     }
-    if (state.threadId !== null) {
+    if (config.environment === "auto" && state.threadId !== null) {
       await room.sdk.threads.archive({ threadId: state.threadId }).catch(() => {});
       await setState({ threadId: null });
     }
     // Its instructions are fixed at start, so they need this account's meter.
     await learned();
+    if (config.environment === "local") {
+      return (await spawnDirector("local", payload, { fallback: state.threadId !== null })).id;
+    }
     // Another Mac already owns the Cloud Director, just waiting for cloud-sync to adopt it here: never spawn a second.
     if (remoteSnapshot?.threadId) {
+      if (config.environment === "cloud") throw new Error("The Cloud Director is still syncing. Try again shortly.");
       return sendLocalFallback(payload);
     }
     if (cloudOk) {
       try {
-        return (await spawnDirector("cloud", payload, { fallback: false })).id;
+        return (await spawnDirector("cloud", payload)).id;
       } catch (error) {
+        if (config.environment === "cloud") throw error;
         cloudFailedUntil = Date.now() + CLOUD_FALLBACK_COOLDOWN_MS;
         room.log.info(`Cloud Director spawn failed, falling back to Local: ${message(error)}`);
       }
@@ -1490,13 +1549,16 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     };
     try {
       await inTurn(async () => {
+        if (force && pendingEnvironment) await syncEnvironment(true);
+        else if (force) await syncAccount();
+        if (pendingEnvironment) return;
         await migrateLocalToCloud();
         let live = await director();
         const status = await cloudStatus();
-        const cloudMode = cloudSchemaReady && (live?.executionTarget === "cloud" || (live === null && cloudAvailable(status)));
+        const cloudMode = cloudSchemaReady && (remoteSnapshot?.threadId != null || live?.executionTarget === "cloud" || (live === null && cloudAvailable(status)));
         if (cloudMode) {
           const claim = await room.sdk.cloudroom
-            .director({ action: "claim_ping", minutes: config.minutes, force })
+            .director({ action: "claim_ping", environment: config.environment, minutes: config.minutes, force })
             .then((res) => {
               if (!res || typeof res !== "object") return { claimed: true, nextPingAt: null as number | null };
               const obj = res as { claimed?: unknown; nextPingAt?: unknown };
@@ -1506,13 +1568,14 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
               };
             })
             .catch(() => ({ claimed: true, nextPingAt: null as number | null }));
-          if (!claim.claimed && !force) {
-            await refreshFromCloud();
+          if (!claim.claimed && (!force || claim.nextPingAt === null)) {
+            await syncAccount();
             // Back off at least 60 s so the 5 s ticker never spams claim_ping while another Mac or cron holds the lease.
             await setState({ nextAt: Math.max(state.nextAt, claim.nextPingAt ?? 0, Date.now() + FIRST_PING_MS) });
             return;
           }
         }
+        if (config.environment === "cloud" && !cloudAvailable(status)) return done("paused", CLOUD_UNAVAILABLE, {}, cloudMode);
         const usingLocalFallback = live !== null && live.executionTarget === "cloud" && !cloudAvailable(status);
         /** The chat is being compacted: ping again soon, on fresh context. */
         const soon = async (text: string) => {
@@ -1730,7 +1793,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     // Display only: a failed read hides the unread dot once and replaces nothing.
     const [primary, status, all, known] = await Promise.all([director().catch(() => null), cloudStatus(), projects().catch(() => []), learned()]);
     let live = primary;
-    if (primary !== null && primary.executionTarget === "cloud" && !cloudAvailable(status) && state.fallbackThreadId) {
+    if (config.environment === "auto" && primary?.executionTarget === "cloud" && !cloudAvailable(status) && state.fallbackThreadId) {
       const fb = await room.sdk.threads.get({ threadId: state.fallbackThreadId }).catch(() => null);
       if (fb !== null && fb.archivedAt === null && fb.deletedAt === null) live = fb;
     }
@@ -1749,6 +1812,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     }
     return {
       config: known === null ? { ...config, mode: isAutonomous(config, saved) ? "autonomous" : "learning" } : config,
+      environmentPending: pendingEnvironment !== null,
       threadId: live?.id ?? null,
       nextAt: state.nextAt,
       last: state.last,
@@ -1795,6 +1859,9 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
             : effectivePatch.autonomous !== undefined
               ? { mode: effectivePatch.autonomous ? "autonomous" : "learning" }
               : {};
+        const explicit = effectivePatch.environment !== undefined;
+        const lastAccount = signedIn ?? saved?.account;
+        const status = explicit ? await cloudStatus() : null;
         const next = configSchema.parse({ ...config, ...effectivePatch, ...syncedMode });
         const edits = [next.agent, ...next.fallbacks].filter((agent, index) =>
           agent.providerId === "uncensored" && (index === 0 ? pickedAgent : !config.fallbacks.some(fb => sameAgentSpec(fb, agent))));
@@ -1814,6 +1881,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
             }
           }
         }
+        const environmentChanged = config.environment !== next.environment;
         const agentCoreChanged = pickedAgent && !sameAgentCore(config.agent, next.agent);
         const nextChain = agentChain(next.agent, next.fallbacks);
         const activeDropped =
@@ -1846,6 +1914,12 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         for (const key of Object.keys(effectivePatch) as (keyof Config)[]) {
           if (!["ping", "mode", "autonomous"].includes(key) && JSON.stringify(next[key]) !== JSON.stringify(config[key])) track.count(`set_${key}`);
         }
+        if (explicit) {
+          const owner = status ? status.account?.id : lastAccount;
+          environmentGeneration++;
+          const previous = pendingEnvironment && pendingEnvironment.owner === owner ? pendingEnvironment.previous : config.environment;
+          pendingEnvironment = owner ? { owner, previous } : null;
+        } else next.environment = config.environment;
         config = next;
         await saveConfig();
         if (modeOf() !== was) track.event("mode", { from: was, to: modeOf(), how: fromCli ? "cli" : "app" });
@@ -1859,7 +1933,9 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           ? { subject: { ...state.subject, open: false } }
           : {};
         const nextAt = turnedOn ? Date.now() + FIRST_PING_MS : Math.min(state.nextAt, sooner);
+        if (environmentChanged) Object.assign(agentStatePatch, switchedChat);
         await setState({ ...resetFailures, ...closeWaiting, ...agentStatePatch, nextAt });
+        if (explicit) await syncEnvironment();
         const cloudStatePatch = {
           ...(closeWaiting.subject ? { subject: closeWaiting.subject } : {}),
           ...(agentStatePatch.synced === null ? { synced: null } : {}),
@@ -1867,17 +1943,14 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           ...(agentStatePatch.limitedAgents !== undefined ? { limitedAgents: agentStatePatch.limitedAgents } : {}),
         };
         // Avoid uploading full config while `needsAgent` is true, so we never overwrite another computer's agent or lock the default.
-        if (!needsAgent) {
+        if (!needsAgent && (!explicit || Object.keys(effectivePatch).length > 1)) {
           void pushToCloud({
-            config: cloudConfig(),
-            configUpdatedAt,
-            pingEnabled: config.ping,
-            nextPingAt: nextAt,
+            config: cloudConfig(), configUpdatedAt, pingEnabled: config.ping, nextPingAt: nextAt,
             ...(Object.keys(cloudStatePatch).length > 0 ? { state: cloudStatePatch } : {}),
           });
         }
         // Starting the summary can take a Cloud wake, so the settings don't wait for it.
-        if (state.pendingAgentSync && state.handover?.step === "summarize") runInTurn(async () => flushPendingAgentSync(await director()));
+        if (state.pendingAgentSync && (environmentChanged || state.handover?.step === "summarize")) runInTurn(async () => flushPendingAgentSync(await director()));
         // Turning auto-compact on or lowering the threshold compacts right away if the Director is already over it.
         if (tighterCompact) runInTurn(async () => maybeAutoCompact(await director(), { force: true }));
       });
@@ -2063,6 +2136,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     if (known === null || signedIn === null) return;
     const [status, live] = await Promise.all([cloudStatus(), director()]);
     if (live === null || (effectiveAgent().providerId === "uncensored" && (outOfCredits(status) || (state.creditRetry?.until ?? 0) > Date.now()))) return;
+    if (config.environment === "cloud" && !cloudAvailable(status)) return;
     const usingLocalFallback = live.executionTarget === "cloud" && !cloudAvailable(status);
     if (!usingLocalFallback && live.status !== "idle" && live.status !== "error") return;
     if (state.compact?.threadId === live.id && state.compact.pending) return;
@@ -2175,9 +2249,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       // Try syncing saved scan state directly through the website when signed in; fall back to local seed.
       const owner = config.learning ? await account() : null;
       if (owner !== null) {
-        const synced = await room.sdk.cloudroom
-          .director({ action: "save_scan", id, keptIds: chosen.map((item) => item.id) })
-          .then((ans) => keep(ans, owner))
+        const synced = await requestDirector(owner, { action: "save_scan", id, keptIds: chosen.map((item) => item.id) })
           .catch(() => null);
         if (synced !== null) return finishSave(synced);
       }
@@ -2222,33 +2294,14 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       }
       return formatScanData(pending);
     });
-  const OPEN_MIGRATE_COOLDOWN_MS = 60_000;
-  let lastOpenMigrateAt = 0;
-  const open = async () => {
-    // Fast path: existing, welcomed Director thread with Cloud schema synced and no pending agent switch or fallback.
-    if (
-      state.threadId !== null &&
-      state.threadId === welcomed &&
-      !state.pendingAgentSync &&
-      state.fallbackThreadId === null &&
-      cloudSchemaReady &&
-      Date.now() >= cloudFailedUntil
-    ) {
-      const live = await director();
-      if (
-        live !== null &&
-        (live.executionTarget === "cloud" || Date.now() - lastOpenMigrateAt < OPEN_MIGRATE_COOLDOWN_MS)
-      ) {
-        return { threadId: live.id };
-      }
-    }
-    return inTurn(async () => {
-      const [status, initialLive] = await Promise.all([cloudStatus(), director()]);
-      const beforeThreadId = state.threadId;
-      await migrateLocalToCloud({ status, live: initialLive });
-      lastOpenMigrateAt = Date.now();
-      let live = state.threadId === beforeThreadId ? initialLive : await director();
-      if (live !== null && live.executionTarget === "cloud" && !cloudAvailable(status) && state.fallbackThreadId) {
+  const open = () =>
+    inTurn(async () => {
+      // The sidebar navigates optimistically. Reconcile a phone or another computer's choice before returning a chat.
+      if (pendingEnvironment) await syncEnvironment(true);
+      else await syncAccount();
+      const status = await cloudStatus();
+      let live = await director();
+      if (config.environment === "auto" && live?.executionTarget === "cloud" && !cloudAvailable(status) && state.fallbackThreadId) {
         const fallback = await room.sdk.threads.get({ threadId: state.fallbackThreadId }).catch(() => null);
         if (fallback !== null && fallback.archivedAt === null && fallback.deletedAt === null) return { threadId: fallback.id };
       }
@@ -2270,7 +2323,6 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       await markWelcomed(threadId);
       return { threadId };
     });
-  };
   /** Archive current Director thread(s) and clear local + Cloud thread pointers. Call inside `inTurn`. */
   async function clearThread(): Promise<void> {
     const ids = [...new Set([state.threadId, state.fallbackThreadId, state.migratingFromThreadId].filter((id): id is string => id !== null))];
@@ -2564,6 +2616,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     return { autoCompact: true, autoCompactPercent: cleaned ? Number(cleaned) : Number.NaN };
   };
   const SETTINGS: Record<string, (value: string) => Partial<Config>> = {
+    environment: (value) => ({ environment: value.toLowerCase() as Config["environment"] }),
     mode: (value) => (value === "off" || value === "learning" || value === "autonomous" ? patchForState(value) : { mode: value as Config["mode"] }),
     ping: (value) => ({ ping: onOff(value) as boolean }),
     minutes: (value) => ({ minutes: Number(value) }),
@@ -2614,6 +2667,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   room-cli director learn update <lesson-id> --words <rule> [--meaning <habit>] [--scope general|project] [--project <name>] [--auto]
   room-cli director learn forget <lesson-id> [--auto]   Delete one lesson
 Settings:
+  environment auto|local|cloud                 Auto prefers Cloud and falls back to Local
   mode off|learning|autonomous · minutes 1-1440 · provider <id> <model> · model <id> · effort <level> · tier default|fast|ultrafast
   fallbacks clear|<provider:model[:effort],...>
   pinned on|off · projects all|<id,id> · learning on|off · discovery on|off · compact on|off|30-95 · guard auto|80|90|off · icon <name or emoji> · color <CSS color|default>
@@ -2644,8 +2698,8 @@ Settings:
       const [command = "status", key = "", ...rest] = argv.filter((arg) => arg !== "--json" && arg !== "--compact");
       const status = async () => {
         await ensureAgent(true);
-        const { config: settings, threadId, nextAt, last, learned: known, activeAgent, handover, switchingAgent } = await view();
-        if (asJson) return { exitCode: 0, stdout: `${JSON.stringify({ ...settings, threadId, nextAt, last, learned: known, activeAgent, handover }, null, 2)}\n` };
+        const { config: settings, environmentPending, threadId, nextAt, last, learned: known, activeAgent, handover, switchingAgent } = await view();
+        if (asJson) return { exitCode: 0, stdout: `${JSON.stringify({ ...settings, environmentPending, threadId, nextAt, last, learned: known, activeAgent, handover }, null, 2)}\n` };
         const currentMode = directorState(settings, known);
         const { agent, fallbacks, role, prompt, mode: _, ping: _ping, autonomous: _auto, ...plain } = settings;
         const fallbackSummary =
@@ -2653,6 +2707,7 @@ Settings:
             ? "none"
             : fallbacks.map((fb) => `${fb.providerId}:${fb.model}:${fb.reasoningLevel}`).join(", ");
         const lines = Object.entries({ mode: currentMode, ...plain, provider: agent.providerId, model: agent.model, effort: agent.reasoningLevel, tier: agent.serviceTier ?? "default", fallbacks: fallbackSummary, ...(activeAgent ? { active: `${activeAgent.providerId}:${activeAgent.model}:${activeAgent.reasoningLevel}` } : {}), pinned: plain.pinnedOnly, projects: plain.projectIds?.join(",") ?? "all", compact: plain.autoCompact ? `${plain.autoCompactPercent}%` : "off", guard: plain.usageGuard }).filter(([name]) => name !== "pinnedOnly" && name !== "projectIds" && name !== "autoCompact" && name !== "autoCompactPercent" && name !== "usageGuard");
+        if (environmentPending) lines.push(["environment sync", "Pending sync"]);
         const actingAlone = isAutonomous(settings, known);
         const text = [...lines.map(([name, value]) => `${name}: ${typeof value === "boolean" ? (value ? "on" : "off") : value || "default"}`), `role: ${role === DEFAULT_ROLE ? "default" : "custom"}`, `prompt: ${prompt === DEFAULT_PING ? "default" : prompt}`, `thread: ${threadId ?? "none"}`, ...(handover?.step === "summarize" ? ["switching: the old model is summarizing the chat first"] : switchingAgent ? ["switching: once its current turn ends"] : []), `last ping: ${last?.text ?? "none"}`, `taught: ${known ? `${formatLearnings(settings, known)} (${actingAlone ? "acting on its own" : "asking first"})` : settings.learning ? "sign in to Cloudroom to teach it" : "off"}`];
         return { exitCode: 0, stdout: `${text.join("\n")}\n` };
@@ -2779,6 +2834,7 @@ Settings:
         if (!next.success) return { exitCode: 2, stderr: `Not a valid value for ${key}.\n${USAGE}` };
         try {
           await apply(patch, true);
+          if (key === "environment" && pendingEnvironment) return { exitCode: 1, stderr: "Pending sync. Saved on this computer and will retry automatically.\n" };
         } catch (error) {
           return { exitCode: 1, stderr: `${message(error)}\n` };
         }
@@ -2828,12 +2884,12 @@ Settings:
     runInTurn(async () => {
       if (thread.executionTarget === "cloud") {
         // Safe migration completion: archive the old Local Director only after the Cloud Director finishes a turn.
-        if (thread.id === state.threadId && state.migratingFromThreadId && state.migratingFromThreadId !== thread.id) {
+        if (config.environment === "auto" && thread.id === state.threadId && state.migratingFromThreadId && state.migratingFromThreadId !== thread.id) {
           const oldLocal = state.migratingFromThreadId;
           await setState({ migratingFromThreadId: null, fallbackThreadId: null });
           await room.sdk.threads.archive({ threadId: oldLocal }).catch(() => {});
         }
-        await refreshFromCloud();
+        await syncAccount();
       }
       if (thread.providerId === "uncensored" && state.creditRetry) {
         await setState({ creditRetry: null });
@@ -2885,7 +2941,7 @@ Settings:
     runInTurn(async () => {
       if (event.threadId !== state.threadId && event.threadId !== state.fallbackThreadId) return;
       const live = await room.sdk.threads.get({ threadId: event.threadId }).catch(() => null);
-      if (live && sameAgentCore(current, effectiveAgent())) await failover(live, failureCooldownUntil(event, Date.now()));
+      if (live && allowsTarget(live.executionTarget) && sameAgentCore(current, effectiveAgent())) await failover(live, failureCooldownUntil(event, Date.now()));
     });
   });
 
@@ -2962,6 +3018,7 @@ Settings:
     const failure = thread.providerId === "uncensored" ? uncensoredFailure(event.error, event.errorInfo) : null;
     runInTurn(async () => {
       if (thread.id !== state.threadId && thread.id !== state.fallbackThreadId) return;
+      if (!allowsTarget(thread.executionTarget)) return;
       const current = state.compact;
       const isCompactFailure = Boolean(current?.threadId === thread.id && current.pending);
       if (isCompactFailure && current) {
@@ -2982,7 +3039,7 @@ Settings:
       const pending = state.pendingAgentSync;
       const migration = cloud && state.migratingFromThreadId;
       const handledByTurn = !failure && config.fallbacks.length > 0 && isRateLimitErrorInfo(event.errorInfo);
-      const local = cloud && !isCompactFailure && !handledByTurn && (!!migration || !failure || failure === "credits");
+      const local = config.environment === "auto" && cloud && !isCompactFailure && !handledByTurn && (!!migration || !failure || failure === "credits");
       // Consume the send once. Check for work before a failed migration archives its Cloud thread.
       const stop = isCompactFailure || handledByTurn || event.notify === false || failure === "policy" || failure === "request";
       const canReplay = sent && !stop && (local || pending) &&
@@ -3029,6 +3086,7 @@ Settings:
 
   // Auto-migrate existing Local Directors to Cloud once Cloud is ready after startup, warm saved lessons, and flush any buffered mini-scan.
   runInTurn(async () => {
+    await syncEnvironment(true);
     await migrateLocalToCloud();
     if (config.learning) await learned().catch(() => null);
     await maybeMiniScan();
@@ -3040,7 +3098,7 @@ Settings:
       runningNotified = true;
       room.realtime.publish(CHANGED, { at: Date.now() });
     }
-    if (thread.id !== state.threadId || syncingAgent > 0 || state.pendingAgentSync) return;
+    if (thread.id !== directorId() || syncingAgent > 0 || state.pendingAgentSync) return;
     if (thread.status !== "idle" && thread.status !== "error" && thread.providerId === effectiveAgent().providerId) return;
     runInTurn(async () => adoptThreadAgent(await director()));
   });
@@ -3088,7 +3146,8 @@ Settings:
       let countsAt = Date.now() + 3_600_000, snapshotAt = Date.now() + FIRST_PING_MS;
       const timer = setInterval(() => {
         const now = Date.now();
-        if (config.ping && now >= state.nextAt) void ping();
+        if (pendingEnvironment && now >= retryEnvironmentAt) runInTurn(() => syncEnvironment(true));
+        if (config.ping && !pendingEnvironment && now >= state.nextAt) void ping();
         if (now >= countsAt) {
           countsAt = now + 3_600_000;
           track.flush({ mode: modeOf() });

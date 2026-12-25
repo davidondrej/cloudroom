@@ -46,9 +46,10 @@ export class CloudQueue {
     return speed && speed !== this.coreSpeed(threadId) ? speed : undefined;
   }
 
-  /** Fast belongs to the thread, like a picked effort: saved here at once, and queued for Core ahead of the next work. */
-  saveSpeed(thread: Thread, speed: ServiceTier, tx: DbQueryConnection = this.rt.host.db): void {
-    const before = getThreadSpeed(this.rt.host.db, thread.id) ?? "default";
+  /** Fast belongs to the thread, like a picked effort: saved here at once, and queued for Core ahead of the next work.
+   *  Without a pick, it only tells a session that doesn't have the thread's speed yet. */
+  saveSpeed(thread: Thread, picked?: ServiceTier, tx: DbQueryConnection = this.rt.host.db): void {
+    const before = getThreadSpeed(this.rt.host.db, thread.id) ?? "default", speed = picked ?? before;
     if (speed !== before || speed !== this.coreSpeed(thread.id)) this.insertCommand(tx, thread, randomUUID(), "model", { service_tier: speed });
     this.rt.host.setExecutionOverride({ threadId: thread.id, serviceTierOverride: speed }, tx);
   }

@@ -184,6 +184,10 @@ pub struct Session {
     /// `tell` lifts it. A user's Stop while paused makes it the user's until a resume.
     #[serde(default)]
     pub agent_paused: bool,
+    /// The pause is Core's own (`LOGIN_PAUSE`): Codex can't renew its login, so what waits would fail one by one. A new
+    /// login lifts it (`continue_rejected`); a message sent meanwhile lifts it too and tries again.
+    #[serde(default)]
+    pub login_paused: bool,
     #[serde(default)]
     pub compacting: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -292,7 +296,7 @@ pub struct Session {
     // The latest turn stopped on a subscription usage limit.
     #[serde(skip)]
     usage_limited: bool,
-    // Claude rejected the login on its latest reply: a new login continues the thread, as after a usage limit.
+    // The agent's login was rejected on its latest reply: a new login continues the thread, as after a usage limit.
     #[serde(skip)]
     login_rejected: bool,
     // The user switched accounts while this turn ran on the old login: if the limit stops it, it continues on the
@@ -4125,8 +4129,11 @@ impl Manager {
                 && session.harness != runtime::Kind::Codex
                 && (session.handle.as_ref()).is_some_and(|h| h.login_changed(&self.config)));
         if replaced && (session.usage_limited || session.login_rejected) && session.can_resume() {
-            let queued = session.has_work();
-            local.sessions.get_mut(id).unwrap().switched_mid_turn = false;
+            // What a rejected login refused never ran, so it still goes first.
+            let queued = session.has_work() && !session.login_rejected;
+            let session = local.sessions.get_mut(id).unwrap();
+            session.switched_mid_turn = false;
+            session.login_rejected = false;
             let _ = local.append(id, "state", json!({"state":SessionState::Idle}), None);
             if queued {
                 self.release(local, id);
@@ -4135,6 +4142,13 @@ impl Manager {
             }
             return;
         }
+        if turn_ended && session.login_rejected && session.harness == runtime::Kind::Codex {
+            local.sessions.get_mut(id).unwrap().login_rejected = false;
+            if local.settle_pause(id, "stop").is_ok() {
+                return self.advance(local, id, turn_ended);
+            }
+        }
+        let session = &local.sessions[id];
         // Child reports and tells can pass a held Hard Queue prompt, also one released just now,
         // so an arriving report still goes first; later user messages wait behind the Hard Queue head.
         let next = session.next_queued(cleared);
@@ -4780,9 +4794,9 @@ impl Manager {
         }
         match event {
             runtime::Event::Authentication { accepted } => {
+                local.sessions.get_mut(id).unwrap().login_rejected = !accepted;
                 if local.sessions[id].harness == runtime::Kind::Claude {
                     self.claude_auth.request(accepted, &self.observability);
-                    local.sessions.get_mut(id).unwrap().login_rejected = !accepted;
                     // A process still on a login the user has replaced must not hold the new one.
                     let old_login = (local.sessions[id].handle.as_ref())
                         .is_some_and(|h| h.login_changed(&self.config));

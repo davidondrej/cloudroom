@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { SettingsSignInCode, SIGN_IN_CODE_LENGTH, formatSignInCode, useLateSignIn, useSignInCode } from "./SignInCode";
 import { useAtom, useSetAtom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -329,7 +330,7 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
           <div key={step} className={cn("my-auto w-full duration-300 animate-in fade-in-0 slide-in-from-bottom-1", step === 3 ? "max-w-[860px]" : "max-w-[600px]")}>
             {step === 1 && stamped ? <TickStamp key={`${claude}-${codex}`} /> : <RoomLogo className="mb-6 size-[72px] -rotate-[5deg]" />}
             <p className="font-serif text-base text-(--ob-muted) italic">Step {step + 1} of 4</p>
-            {step === 0 && (progress.ownCore ? <OwnCoreDone next={next} /> : signedOut && ownCoreForm ? <OwnCoreStep /> : <AccountStep email={account.data?.account?.email ?? null} signingIn={account.data?.signingIn === true} error={account.data?.signInError ?? null} next={next} fresh={fresh} skip={signedOut ? skip : null} />)}
+            {step === 0 && (progress.ownCore ? <OwnCoreDone next={next} /> : signedOut && ownCoreForm ? <OwnCoreStep /> : <AccountStep email={account.data?.account?.email ?? null} signingIn={account.data?.signingIn === true} signInUrl={account.data?.signInUrl ?? null} error={account.data?.signInError ?? null} next={next} fresh={fresh} skip={signedOut ? skip : null} />)}
             {step === 1 && <AgentStep progress={progress} onDone={(detail) => { trackAgentDone(detail); finishAgentStep(); }} onPickExtra={markPickedExtra} stamped={stamped} left={countdown} choices={choices} setChoices={setChoices} onChoiceShown={markChoiceShown} />}
             {step === 2 && <GithubStep progress={progress} next={next} stay={()=>setPicked(2)} />}
             {step === 3 && <ProjectStep close={leave} added={added} setAdded={setAdded} imported={imported} setImported={setImported} />}
@@ -486,10 +487,60 @@ function UnopenedLink({ url }: { url: string }) {
 }
 
 const SIGN_IN_COUNTDOWN = 3;
+/** Waiting state for Step 1 (Design 01 "Quiet line"): clean for 5s, then one faint link expands an auto-submitting paste field. */
+function AccountWaiting({ url, unopened, openCodePage, cancel }: { url: string | null; unopened: string | null; openCodePage: (url: string | null) => void; cancel: () => void }) {
+  const [codeOpen, setCodeOpen] = useState(false);
+  const codeInput = useSignInCode();
+  const late = useLateSignIn(true, url);
+  return (
+    <div className="relative mt-8 max-w-[420px]">
+      <Cta disabled className="w-full"><Icon name="Loading" className="animate-spin" aria-hidden />{codeInput.checking ? "Signing you in…" : "Waiting for your browser…"}</Cta>
+      <div className={cn("grid transition-[grid-template-rows,margin-top] duration-300 ease-out", codeOpen ? "mt-3 grid-rows-[1fr]" : "grid-rows-[0fr]")}>
+        <div className="min-h-0 overflow-hidden">
+          {codeOpen && (
+            <input
+              autoFocus
+              aria-label="Sign-in code"
+              placeholder="Paste your sign-in code"
+              value={formatSignInCode(codeInput.code)}
+              disabled={codeInput.checking}
+              onChange={(event) => codeInput.change(event.target.value)}
+              onPaste={(event) => { event.preventDefault(); codeInput.paste(event.clipboardData.getData("text")); }}
+              onKeyDown={(event) => { if (event.key === "Enter" && codeInput.code.length === SIGN_IN_CODE_LENGTH) codeInput.submitNow(); }}
+              autoComplete="off"
+              spellCheck={false}
+              className={cn(FIELD, "h-12 duration-300 animate-in fade-in-0", codeInput.code && "font-mono tracking-[0.08em]")}
+            />
+          )}
+        </div>
+      </div>
+      {codeInput.error && (
+        <p role="alert" className="mt-2 text-[13px] text-(--ob-error)">
+          {codeInput.error}
+          {url && <>{" "}<button type="button" className={LINK} onClick={() => openCodePage(url)}>Get a new code</button></>}
+        </p>
+      )}
+      {unopened && <div className="mt-3"><UnopenedLink url={unopened} /></div>}
+      <div className={cn("mt-3", codeInput.checking && "invisible")}>
+        <Note>
+          {codeOpen ? <>Copy it from your browser. </> : !unopened ? <>Finish in your browser.{" "}{url && <>Wrong browser? <CopyLink key={url} url={url} /> · </>}</> : null}
+          <button type="button" className={LINK} onClick={() => { codeInput.reset(); setCodeOpen(false); cancel(); }}>Cancel</button>
+        </Note>
+      </div>
+      {late && !codeOpen && (
+        <p className="absolute top-full left-0 mt-2.5 text-[13px] text-(--ob-muted) duration-1000 ease-out animate-in fade-in-0 fill-mode-both">
+          Not working? <button type="button" className={QUIET_LINK} onClick={() => { setCodeOpen(true); openCodePage(url); }}>Use a sign-in code</button>
+        </p>
+      )}
+    </div>
+  );
+}
+
 /** `skip` closes setup with no account: the app works without sign-in (ADR 20261116-210853). */
-function AccountStep({ email, signingIn, error, next, fresh, skip }: { email: string | null; signingIn: boolean; error: string | null; next: () => void; fresh: boolean; skip: (() => void) | null }) {
+function AccountStep({ email, signingIn, signInUrl, error, next, fresh, skip }: { email: string | null; signingIn: boolean; signInUrl: string | null; error: string | null; next: () => void; fresh: boolean; skip: (() => void) | null }) {
   const signIn = useCloudroomSignIn();
   const busy = signingIn || signIn.isPending;
+  const activeUrl = signIn.data ?? signInUrl;
   const [autoDone, setAutoDone] = useAtom(autoSignInDoneAtom);
   const start = (detail: SetupDetail | null = null) => { track("account", "started", detail); signIn.mutate("signIn"); };
   const begin = () => { setAutoDone(true); if (!busy && !email) start("auto"); };
@@ -510,14 +561,7 @@ function AccountStep({ email, signingIn, error, next, fresh, skip }: { email: st
           <Note>Signed in as {email}.</Note>
         </div>
       ) : busy ? (
-        <div className="mt-8 flex max-w-[420px] flex-col gap-3">
-          <Cta disabled className="w-full"><Icon name="Loading" className="animate-spin" aria-hidden />Waiting for your browser…</Cta>
-          {signIn.unopened && <UnopenedLink url={signIn.unopened} />}
-          <Note>
-            {!signIn.unopened && <>Finish in your browser.{" "}{signIn.data && <>Wrong browser? <CopyLink key={signIn.data} url={signIn.data} /> · </>}</>}
-            <button type="button" className={LINK} onClick={() => signIn.mutate("cancel")}>Cancel</button>
-          </Note>
-        </div>
+        <AccountWaiting url={activeUrl} unopened={signIn.unopened} openCodePage={signIn.openCodePage} cancel={() => signIn.mutate("cancel")} />
       ) : left !== null ? (
         <>
           <p className="mt-3 text-base text-(--ob-muted)">Use the account you made on cloudroom.dev.</p>
@@ -823,7 +867,9 @@ function CloudroomSlot({ on, waiting, freeCredits, onClick }: { on: boolean; wai
 
 function CloudOffline() {
   const signIn = useCloudroomSignIn();
-  const signingIn = useCloudroomAccount().data?.signingIn === true;
+  const account = useCloudroomAccount().data;
+  const signingIn = account?.signingIn === true;
+  const activeUrl = signIn.data ?? account?.signInUrl ?? null;
   return (
     <div className="mt-3">
       <Note>
@@ -831,6 +877,7 @@ function CloudOffline() {
         <button type="button" className={LINK} disabled={signIn.isPending || signingIn} onClick={() => signIn.mutate("signIn")}>{signingIn ? "Finish in your browser…" : "Sign in again"}</button>
       </Note>
       {signingIn && signIn.unopened && <UnopenedLink url={signIn.unopened} />}
+      {signingIn && <SettingsSignInCode key={activeUrl ?? "pending"} url={activeUrl} openCodePage={signIn.openCodePage} className="mt-2.5 max-w-[420px]" />}
     </div>
   );
 }

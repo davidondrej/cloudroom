@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { SettingsSignInCode, manualSignInUrl } from "@/components/SignInCode";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@cloudroom/shared-ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@cloudroom/shared-ui/dropdown-menu";
@@ -29,10 +30,14 @@ export function CloudroomAccountSettings() {
   const queryClient = useQueryClient();
   const [signInUrl, setSignInUrl] = useState<string | null>(null);
   const browser = useSignInLinkOpener();
-  const copyLink = useClipboardCopy({ text: signInUrl ?? "" });
-  const unopened = signInUrl !== null && browser.unopened === signInUrl;
   const [signOutOpen, setSignOutOpen] = useState(false);
   const status = useCloudroomAccount();
+  const activeSignInUrl = signInUrl ?? status.data?.signInUrl ?? null;
+  const unopenedUrl = browser.unopened !== null && activeSignInUrl !== null
+    && (browser.unopened === activeSignInUrl || browser.unopened === manualSignInUrl(activeSignInUrl))
+    ? browser.unopened
+    : null;
+  const copyLink = useClipboardCopy({ text: unopenedUrl ?? activeSignInUrl ?? "" });
   const refresh = useRefreshCloudroom();
   const action = useMutation({
     mutationFn: async (kind: "sign-in" | "cancel") => {
@@ -99,8 +104,13 @@ export function CloudroomAccountSettings() {
         {error && <p role="alert">{error}</p>}
         {status.data?.signingIn ? <>
           <p role="status">Finish signing in and confirm your account in the browser.</p>
-          {unopened && <p role="alert" className="break-all">Your browser didn't open. Copy this link into any browser:<span className="mt-1 block text-muted-foreground select-all">{signInUrl}</span></p>}
-          <div className="flex gap-2">{signInUrl && <Button variant="outline" onClick={() => browser.open(signInUrl)}>Open browser again</Button>}{unopened && <Button variant="outline" onClick={() => void copyLink.copy()}>{copyLink.copied ? "Copied" : "Copy link"}</Button>}<Button variant="outline" disabled={action.isPending} onClick={() => action.mutate("cancel")}>Cancel sign-in</Button></div>
+          {unopenedUrl && <p role="alert" className="break-all">Your browser didn't open. Copy this link into any browser:<span className="mt-1 block text-muted-foreground select-all">{unopenedUrl}</span></p>}
+          <div className="flex gap-2">{activeSignInUrl && <Button variant="outline" onClick={() => browser.open(activeSignInUrl)}>Open browser again</Button>}{unopenedUrl && <Button variant="outline" onClick={() => void copyLink.copy()}>{copyLink.copied ? "Copied" : "Copy link"}</Button>}<Button variant="outline" disabled={action.isPending} onClick={() => action.mutate("cancel")}>Cancel sign-in</Button></div>
+          <SettingsSignInCode
+            key={activeSignInUrl ?? "pending"}
+            url={activeSignInUrl}
+            openCodePage={(target) => { const manual = manualSignInUrl(target); if (manual) browser.open(manual); }}
+          />
         </> : !status.data?.selfHosted && <div className="flex gap-2"><Button disabled={action.isPending || status.isPending || status.isError} onClick={() => action.mutate("sign-in")}>Sign in to Cloudroom</Button></div>}
         {status.data && !account && !status.data.signingIn && <SelfHostedCoreForm connected={status.data.selfHosted === true} ready={status.data.ready} error={status.data.error} />}
       </div>

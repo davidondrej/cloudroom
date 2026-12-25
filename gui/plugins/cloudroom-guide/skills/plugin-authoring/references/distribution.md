@@ -174,7 +174,7 @@ hosts the package itself, so it needs no GitHub repository, npm account, or PR:
 2. Set `roomMarketplace.category` in `package.json` and include `PLUGIN_OVERVIEW.md` beside `package.json`.
 3. Sign in to Cloudroom in the app and run `room-cli plugin publish`. It builds `dist/`, packs the folder, and uploads it.
 
-Every publish needs a new `version`: a published version never changes. The package
+Every publish needs a new `version`: a published version never changes. Publishing requires a paid plan and is capped at 20 updates per account per day (unpublishing still works on Free). The package
 must be under 3 MB packed. Files that `.gitignore` or `.npmignore` exclude stay out
 of it, apart from the built `dist/`. Nobody reviews published plugins, and the install
 dialog says so. `room-cli plugin unpublish <id>` takes your plugin off the page, and

@@ -9,7 +9,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::process::Command;
 
@@ -339,7 +339,7 @@ pub(super) async fn start(handle: &Handle) -> io::Result<String> {
         }
         None => "session/new",
     };
-    let (id, mut session) = cursor::attach(handle, "Antigravity", method, params)
+    let (id, mut session) = cursor::attach(handle, "Antigravity", method, params.clone())
         .await
         .map_err(|e| {
             if e.to_string().contains("Authentication required") {
@@ -348,8 +348,22 @@ pub(super) async fn start(handle: &Handle) -> io::Result<String> {
                 e
             }
         })?;
-    *handle.acp_config.lock().unwrap() = session.clone();
     let model = handle.profile.model.as_str();
+    // Without Google, agy opens a chat with no model list, and loads the list on a later resume. Ask for 60 s.
+    let deadline = Instant::now() + handle.rpc_timeout / 2;
+    while model != "default" && cursor::option_value(&session, "model").is_none() {
+        if Instant::now() > deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Antigravity timed out reaching Google, so its models didn't load.",
+            ));
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        params["sessionId"] = json!(id);
+        (_, session) =
+            cursor::attach(handle, "Antigravity", "session/resume", params.clone()).await?;
+    }
+    *handle.acp_config.lock().unwrap() = session.clone();
     if model != "default" && cursor::option_value(&session, "model") != Some(model) {
         if !cursor::offers(&session, "model", model) {
             return Err(io::Error::other(

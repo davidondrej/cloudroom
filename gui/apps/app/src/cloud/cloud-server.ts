@@ -451,7 +451,6 @@ class CloudThread {
     requestId: string | undefined,
     surface?: string,
     attachments?: readonly CloudAttachmentRef[],
-    serviceTier?: string,
   ) {
     const content = queuedPromptContent(text, attachments);
     const outgoing: Outgoing | null =
@@ -470,7 +469,8 @@ class CloudThread {
       requestId,
       surface,
       attachments,
-      serviceTier,
+      // An older Core doesn't keep a picked speed, so each message carries it.
+      this.events.speed || undefined,
     );
     setCloudThreadAwake(this.id, true);
     if (outgoing && !this.logged(outgoing)) this.outbox.push(outgoing);
@@ -1055,16 +1055,11 @@ class CloudServer {
       const uploaded = parsed.staged.length
         ? await this.attachments.uploadToThread(thread[1], parsed.staged)
         : undefined;
-      const serviceTier =
-        body.serviceTier === "fast" || body.serviceTier === "default"
-          ? body.serviceTier
-          : undefined;
       const queuedMessage = await this.thread(thread[1]).send(
         parsed.text,
         requestId,
         await this.usageSurface(),
         uploaded,
-        serviceTier,
       );
       this.markRead(thread[1], Date.now());
       return json(
@@ -1203,7 +1198,10 @@ class CloudServer {
           ? body.serviceTier
           : undefined;
       if (!title && !model && !reasoning && !speed) return needsMac();
-      if (speed) await cloudApi.setSpeed(thread[1], speed);
+      if (speed) {
+        await cloudApi.setSpeed(thread[1], speed);
+        this.thread(thread[1]).events.speed = speed;
+      }
       if (title) {
         await cloudApi.rename(thread[1], title);
         const summary = this.summaryFor(thread[1]);

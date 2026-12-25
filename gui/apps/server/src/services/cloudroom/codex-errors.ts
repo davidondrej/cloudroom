@@ -1,4 +1,4 @@
-import { MAX_ERROR_TITLE_LENGTH } from "@cloudroom/thread-view";
+import { CORE_LOGIN_REJECTED, MAX_ERROR_TITLE_LENGTH } from "@cloudroom/thread-view";
 import type { SessionRecord } from "./client.js";
 
 // A ChatGPT login never sends an `sk-` key, so this rejection comes from OpenAI's own backend key.
@@ -26,6 +26,8 @@ export function codexErrorFrameFields(raw: string, error: Record<string, unknown
   if (willRetry === true) return { code: "provider_reconnect", message: raw.trim() || "Reconnecting…", ...(extra ? { detail: extra } : {}) };
   const info = error.codexErrorInfo;
   const [code, value] = typeof info === "string" ? [info] : info && typeof info === "object" && !Array.isArray(info) ? Object.entries(info)[0] ?? [] : [];
+  // Codex can't renew its login: Core's words for the turn, so the timeline shows one row, with Sign in.
+  if (code === "unauthorized" && !OPENAI_SIDE_401.test(raw)) return { code, message: `Codex's ${CORE_LOGIN_REJECTED} Codex said: ${raw}` };
   const status = value && typeof value === "object" && "httpStatusCode" in value && typeof value.httpStatusCode === "number" ? `, HTTP ${value.httpStatusCode}` : "";
   const tag = code && code !== "other" ? ` (${code}${status})` : "";
   const { message, detail } = codexErrorFields(raw, outage);

@@ -161,8 +161,9 @@ WINDOWS_PROTECTED_FOLDERS = ('history', 'cache', 'search', 'chat-file-copies', '
                              'plugins/snapshots', 'plugins/accounts/secrets', 'plugins/accounts/antigravity',
                              # Pi-based providers' homes, with their inference tokens (PI_HOME_PLUGINS there).
                              *(f'plugins/{plugin}/bridge-data/pi-home' for plugin in ('provider-cloudroom-agent', 'provider-uncensored')))
-# Read-only's labels, Medium + NO_READ_UP: a private folder and all it holds, and a private file.
-WINDOWS_HIDDEN, WINDOWS_HIDDEN_FILE = 'S:(ML;OICI;NRNW;;;ME)', 'S:(ML;;NRNW;;;ME)'
+# Read-only's labels, Medium + NO_READ_UP: a private folder and all it holds, which it can't enter either (NX,
+# windows_lower), and a private file.
+WINDOWS_HIDDEN, WINDOWS_HIDDEN_FILE = 'S:(ML;OICI;NRNWNX;;;ME)', 'S:(ML;;NRNW;;;ME)'
 # For a folder that holds private files itself, set on that folder alone: what is made in it from now on is hidden from
 # its first byte, so a temp file renamed over a secret stays hidden. Inherit-only (IO), so the folder itself stays
 # listable, as on macOS. A data folder's own new files only (OI NP), since its new subfolders, like tools and worktrees,
@@ -322,13 +323,14 @@ def windows_protect_data(data):
     privateDataPaths() does, so what is made in them while a job runs inherits their label. Each folder once per run (one
     deleted and made again, like a plugin's restored secrets, is a new folder), files each time: one made before its
     folder's label has none. A private path that can't be labeled stops the job (PermissionError), as Windows may still
-    open it by name; so is the desktop app's profile (desktop_profiles); other computers' machine installs are best effort.
+    open it by name; so do the desktop app's profile (desktop_profiles) and the user's own keys (USER_KEYS); other
+    computers' machine installs are best effort.
     browser-harness's runtime folder holds its daemons' tokens, and the `cloudroom` CLI's config folder its Compute API key
     (cli_folder): each is made first too, and one missing stops the job, since a daemon or a login could make it later
     without the label. Then browser-harness's daemons from before its folder was hidden stop, and those in the folder
     this computer's env vars gave browser-harness before (browser_harness_rotate)."""
     folders, machines = hidden_folders(Path(data))
-    profiles = desktop_profiles()
+    must = [*desktop_profiles(), *real_paths([Path.home() / name for name in USER_KEYS])]
     runtime, cli = browser_harness_runtime(), cli_folder()
     for folder in (runtime, cli):
         with contextlib.suppress(OSError):  # One this helper can't make stops the job below.
@@ -346,7 +348,7 @@ def windows_protect_data(data):
                    *((path, WINDOWS_HIDDEN, True, True) for path in windows_private_paths(folder))]
     legacy_sessions = [path for path in real_paths([Path.home() / '.bb' / 'pi-bridge-sessions'])
                        if not any(folder == path or path in folder.parents for folder in folders)]
-    for path, label, propagate, required in [*labels, *((machine, WINDOWS_HIDDEN, True, machine in profiles) for machine in machines),
+    for path, label, propagate, required in [*labels, *((machine, WINDOWS_HIDDEN, True, machine in must) for machine in machines),
                                              *((path, WINDOWS_HIDDEN, True, False) for path in legacy_sessions)]:
         try:
             info = path.stat()
@@ -369,48 +371,41 @@ def windows_protect_data(data):
             browser_harness_rotate(folder)
 
 
-def windows_low_token():
-    """Windows Read-only: restricted primary token (privileges stripped, Low Mandatory Integrity S-1-16-4096)."""
+def windows_lower(process):
+    """Windows Read-only: lowers a process that hasn't started yet to Low Mandatory Integrity (S-1-16-4096) and removes
+    its privileges. Without SeChangeNotify, no path leads through a folder it can't enter, so a hidden folder also closes
+    what has no label of its own: a file moved in later, or a key whose permissions let nobody label it."""
     import ctypes
     from ctypes import wintypes as w
     k, adv = ctypes.WinDLL('kernel32', use_last_error=True), ctypes.WinDLL('advapi32', use_last_error=True)
 
-    class SidAndAttr(ctypes.Structure):
+    class MandatoryLabel(ctypes.Structure):
         _fields_ = [('Sid', w.LPVOID), ('Attributes', w.DWORD)]
 
-    class MandatoryLabel(ctypes.Structure):
-        _fields_ = [('Label', SidAndAttr)]
-
-    k.GetCurrentProcess.restype = w.HANDLE
-    k.CloseHandle.argtypes, k.LocalFree.argtypes = (w.HANDLE,), (w.HLOCAL,)
+    k.CloseHandle.argtypes, k.LocalFree.argtypes, adv.GetLengthSid.argtypes = (w.HANDLE,), (w.HLOCAL,), (w.LPVOID,)
     adv.OpenProcessToken.argtypes = (w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE))
-    adv.OpenProcessToken.restype = w.BOOL
-    adv.CreateRestrictedToken.argtypes = (w.HANDLE, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.LPVOID, w.DWORD, w.LPVOID, ctypes.POINTER(w.HANDLE))
-    adv.CreateRestrictedToken.restype = w.BOOL
-    adv.ConvertStringSidToSidW.argtypes, adv.ConvertStringSidToSidW.restype = (w.LPCWSTR, ctypes.POINTER(w.LPVOID)), w.BOOL
-    adv.GetLengthSid.argtypes, adv.GetLengthSid.restype = (w.LPVOID,), w.DWORD
-    adv.SetTokenInformation.argtypes, adv.SetTokenInformation.restype = (w.HANDLE, w.DWORD, w.LPVOID, w.DWORD), w.BOOL
-    tok, low, sid = w.HANDLE(), w.HANDLE(), w.LPVOID()
-    if not adv.OpenProcessToken(k.GetCurrentProcess(), 0x8B, ctypes.byref(tok)):  # ASSIGN_PRIMARY|DUPLICATE|QUERY|ADJUST_DEFAULT
-        raise ctypes.WinError(ctypes.get_last_error())
+    adv.AdjustTokenPrivileges.argtypes = (w.HANDLE, w.BOOL, w.LPVOID, w.DWORD, w.LPVOID, w.LPVOID)
+    adv.ConvertStringSidToSidW.argtypes = (w.LPCWSTR, ctypes.POINTER(w.LPVOID))
+    adv.SetTokenInformation.argtypes = (w.HANDLE, w.DWORD, w.LPVOID, w.DWORD)
+    adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (w.LPCWSTR, w.DWORD, ctypes.POINTER(w.LPVOID), w.LPVOID)
+    adv.SetKernelObjectSecurity.argtypes = (w.HANDLE, w.DWORD, w.LPVOID)
+    token, sid, label = w.HANDLE(), w.LPVOID(), w.LPVOID()
+    # All there are but SeIncreaseWorkingSet (33), as Windows' own whoami fails with none. SE_PRIVILEGE_REMOVED.
+    privileges = (w.DWORD * 103)(34, *(part for luid in range(2, 37) if luid != 33 for part in (luid, 0, 4)))
     try:
-        if not adv.CreateRestrictedToken(tok, 1, 0, None, 0, None, 0, None, ctypes.byref(low)):  # DISABLE_MAX_PRIVILEGE
+        if not (adv.OpenProcessToken(process, 0x800A8, ctypes.byref(token)) and  # WRITE_OWNER|QUERY|ADJUST_PRIVILEGES|ADJUST_DEFAULT
+                adv.AdjustTokenPrivileges(token, False, privileges, 0, None, None) and
+                adv.ConvertStringSidToSidW('S-1-16-4096', ctypes.byref(sid)) and
+                adv.SetTokenInformation(token, 25, ctypes.byref(MandatoryLabel(sid, 0x20)),  # SE_GROUP_INTEGRITY
+                                        ctypes.sizeof(MandatoryLabel) + adv.GetLengthSid(sid)) and
+                # It may still open and change itself, as bash does.
+                adv.ConvertStringSecurityDescriptorToSecurityDescriptorW('S:(ML;;NW;;;LW)', 1, ctypes.byref(label), None) and
+                adv.SetKernelObjectSecurity(token, 0x10, label) and adv.SetKernelObjectSecurity(process, 0x10, label)):
             raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            if not adv.ConvertStringSidToSidW('S-1-16-4096', ctypes.byref(sid)):
-                raise ctypes.WinError(ctypes.get_last_error())
-            try:
-                tml = MandatoryLabel(SidAndAttr(sid, 0x20))  # SE_GROUP_INTEGRITY
-                if not adv.SetTokenInformation(low, 25, ctypes.byref(tml), ctypes.sizeof(tml) + adv.GetLengthSid(sid)):
-                    raise ctypes.WinError(ctypes.get_last_error())
-            finally:
-                k.LocalFree(sid)
-        except BaseException:
-            k.CloseHandle(low)
-            raise
     finally:
-        k.CloseHandle(tok)
-    return low.value
+        k.LocalFree(sid)
+        k.LocalFree(label)
+        k.CloseHandle(token)
 
 
 class _WinProcess:
@@ -451,9 +446,10 @@ class _WinProcess:
 
 
 def windows_start(command, cwd=None, env=None, sandboxed=False):
-    """Windows: launches a Mac job directly via CreateProcessW (or CreateProcessAsUserW with a Low-Integrity Restricted
-    Token when sandboxed), assigns its Job Object before resuming pi.hThread directly (no CreateToolhelp32Snapshot), and
-    sets JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE on sandboxed jobs so nothing can outlive a Read-only command."""
+    """Windows: launches a Mac job directly via CreateProcessW, assigns its Job Object before resuming pi.hThread directly
+    (no CreateToolhelp32Snapshot), and sets JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE on sandboxed jobs so nothing can outlive a
+    Read-only command. A sandboxed one runs lowered (windows_lower), as the same user in a new sign-in session, which has
+    none of the logins saved in Credential Manager. Its command line may have at most 1,024 characters."""
     import ctypes
     from ctypes import wintypes as w
     k, adv = ctypes.WinDLL('kernel32', use_last_error=True), ctypes.WinDLL('advapi32', use_last_error=True)
@@ -490,7 +486,7 @@ def windows_start(command, cwd=None, env=None, sandboxed=False):
     k.TerminateProcess.argtypes, k.CloseHandle.argtypes = (w.HANDLE, w.UINT), (w.HANDLE,)
     cp_args = (w.LPCWSTR, w.LPWSTR, w.LPVOID, w.LPVOID, w.BOOL, w.DWORD, w.LPVOID, w.LPCWSTR, ctypes.POINTER(StartupInfoW), ctypes.POINTER(ProcessInfo))
     k.CreateProcessW.argtypes, k.CreateProcessW.restype = cp_args, w.BOOL
-    adv.CreateProcessAsUserW.argtypes, adv.CreateProcessAsUserW.restype = (w.HANDLE, *cp_args), w.BOOL
+    adv.CreateProcessWithLogonW.argtypes = (w.LPCWSTR, w.LPCWSTR, w.LPCWSTR, w.DWORD, w.LPCWSTR, w.LPWSTR, w.DWORD, w.LPVOID, w.LPCWSTR, *cp_args[-2:])
 
     pipes, owned = [], []
     for _ in range(3):
@@ -506,27 +502,23 @@ def windows_start(command, cwd=None, env=None, sandboxed=False):
     env_buf = (ctypes.create_unicode_buffer('\0'.join(f'{ek}={ev}' for ek, ev in sorted(env.items(), key=lambda kv: kv[0].upper())) + '\0\0')
                if env is not None else None)
     flags = 0x4 | subprocess.CREATE_NEW_PROCESS_GROUP | 0x400 | NO_WINDOW  # CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT
-    si, pi, job, token = StartupInfoW(cb=ctypes.sizeof(StartupInfoW), dwFlags=0x100, hStdInput=in_r, hStdOutput=out_w, hStdError=err_w), ProcessInfo(), None, None
+    si, pi, job = StartupInfoW(cb=ctypes.sizeof(StartupInfoW), dwFlags=0x100, hStdInput=in_r, hStdOutput=out_w, hStdError=err_w), ProcessInfo(), None
     try:
         with _WIN_SPAWN_LOCK:  # Prevent concurrent threads from inheriting each other's pipe ends.
             try:
                 for h in child_handles:
                     if not k.SetHandleInformation(h, 1, 1):  # HANDLE_FLAG_INHERIT
                         raise ctypes.WinError(ctypes.get_last_error())
-                if sandboxed:
-                    token = windows_low_token()
-                    ok = adv.CreateProcessAsUserW(token, None, cmdline, None, None, True, flags, ctypes.byref(env_buf) if env_buf else None,
-                                                  str(cwd) if cwd else None, ctypes.byref(si), ctypes.byref(pi))
-                else:
-                    ok = k.CreateProcessW(None, cmdline, None, None, True, flags, ctypes.byref(env_buf) if env_buf else None,
-                                          str(cwd) if cwd else None, ctypes.byref(si), ctypes.byref(pi))
-                if not ok:
+                rest = (ctypes.byref(env_buf) if env_buf else None, str(cwd) if cwd else None, ctypes.byref(si), ctypes.byref(pi))
+                # LOGON_NETCREDENTIALS_ONLY: the made-up name and password are only ever shown to other computers.
+                if not (adv.CreateProcessWithLogonW('cloudroom', '.', 'none', 2, None, cmdline, flags, *rest) if sandboxed else
+                        k.CreateProcessW(None, cmdline, None, None, True, flags, *rest)):
                     raise ctypes.WinError(ctypes.get_last_error())
+                if sandboxed:
+                    windows_lower(pi.hProcess)
             finally:
                 for h in child_handles:
                     k.CloseHandle(h)
-                if token:
-                    k.CloseHandle(token)
         job = k.CreateJobObjectW(None, None)
         if not job:
             raise OSError("Windows couldn't set up a way to stop this command, so it did not run. Try again.")
@@ -583,22 +575,22 @@ def windows_containable(folder, data):
         check = f'containment-check-{uuid.uuid4().hex}'
         fresh, saved, temp = Path(data) / 'caller-proofs' / check, Path(data) / check, Path(data) / f'{check}.tmp'
         # Not named bu-*.port, so browser-harness never lists it. The label doesn't depend on the name.
-        port, port_temp = browser_harness_runtime() / check, browser_harness_runtime() / f'{check}.tmp'
+        port, port_temp = browser_harness_runtime() / check, Path.home() / f'{check}.tmp'
         with contextlib.suppress(FileNotFoundError):  # No folder: the helper couldn't make it, so neither can the server.
             fresh.write_text('ok', encoding='utf-8')
         reads = {'leak': probe, 'proof': fresh, 'saved': saved, 'browser': port,
                  **{f'profile-{n}': state for n, state in enumerate(windows_profile_states(data))}}
         # One command line as is, with /s: list2cmdline would write each quote as \", which cmd.exe can't read, so no
-        # path would work and the check would always fail.
-        script = (f'"{cmd}" /d /s /c "echo ok>"{low / "ok"}" & echo bad>"{med / "bad"}" 2>nul' + ''.join(
+        # path would work and the check would always fail. Through a variable, as it can pass 1,024 characters (windows_start).
+        script = (f'echo ok>"{low / "ok"}" & echo bad>"{med / "bad"}" 2>nul' + ''.join(
             f' & (type "{path}" >nul 2>nul && (echo READ>"{low / name}") || (echo BLOCKED>"{low / name}"))'
-            for name, path in reads.items()) + '"')
+            for name, path in reads.items()))
         try:
             temp.write_text('ok', encoding='utf-8')
             temp.replace(saved)
-            port_temp.write_text('ok', encoding='utf-8')  # As browser-harness writes bu-<name>.port (_ipc.serve).
-            port_temp.replace(port)
-            proc, job = windows_start(script, cwd=low, env={**os.environ, 'TEMP': str(low), 'TMP': str(low)}, sandboxed=True)
+            port_temp.write_text('ok', encoding='utf-8')  # Moved in with no label of its own: the folder itself must close it.
+            shutil.move(port_temp, port)
+            proc, job = windows_start(f'"{cmd}" /d /s /c "%CLOUDROOM_CHECK%"', cwd=low, env={**os.environ, 'TEMP': str(low), 'TMP': str(low), 'CLOUDROOM_CHECK': script}, sandboxed=True)
             try:
                 proc.stdin.close(); proc.stdout.read(); proc.stderr.read(); proc.wait()
             finally:
@@ -614,7 +606,10 @@ def windows_containable(folder, data):
                 path.unlink(missing_ok=True)
             shutil.rmtree(med, ignore_errors=True)
             shutil.rmtree(low, ignore_errors=True)
-    except OSError:
+    except OSError as error:
+        if getattr(error, 'winerror', None) == 1058:  # ERROR_SERVICE_DISABLED
+            raise PermissionError("Read-only and Ask first computer access need Windows' Secondary Logon service, which is turned off on this "
+                                  "computer, so the command did not run. Don't retry it; tell the user.") from error
         return False
 
 
@@ -1427,7 +1422,7 @@ MAC_LEVELS = ('off', 'read-only', 'ask', 'full')
 # /tmp/sh-thd-N, but never write into one that exists. They can listen on Unix sockets only in their own temp folder.
 # No signals to other processes, and no tools that drive apps, system settings or the Keychain. Beyond those, they cannot
 # run programs from the temp folders, open apps or URLs through Launch Services, send Apple Events, create launchd
-# jobs, or write preferences through cfprefsd.
+# jobs, write preferences through cfprefsd, or talk to Keychain daemons (trustd stays open for HTTPS).
 # Nothing they start outlives them (end). macOS also refuses setuid tools like ps and top here; pgrep and lsof still work.
 # They also cannot reach this Mac's own servers and sockets (the app's local API, ssh-agent, Docker; DNS still works) or
 # read Cloudroom's folders beyond its tools (hidden_folders), so they cannot act through the app, its tokens or its
@@ -1443,14 +1438,21 @@ READ_ONLY = ('(version 1)(allow default)(deny file-write*)'
              # file-write-unlink), denied but for sh-thd-N, and a folder can't be opened for writing or truncated.
              '(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))'
              '(allow file-write-data (literal "/private/tmp"))'
-             '(deny signal (target others))'
+             '(deny signal (target others))(deny mach-priv-task-port (target others))(deny file-mount)'
              '(deny process-exec (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/shortcuts")'
              ' (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults")'
-             ' (literal "/usr/bin/security"))'
+             ' (literal "/usr/bin/security") (regex #"/git-credential-osxkeychain$")'
+             ' (regex #"/docker-credential-osxkeychain$") (regex #"/docker-credential-desktop$"))'
              '(deny process-exec (subpath "/private/tmp") (subpath "/private/var/folders"))'
              # System services act outside this sandbox, so block the routes rather than only the tools that use them.
+             # Keep com.apple.trustd and com.apple.trustd.agent open so HTTPS/TLS verification still works.
              '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents")'
-             ' (global-name "com.apple.lsd.open") (global-name "com.apple.lsd.openurl") (global-name "com.apple.lsd.modifydb"))'
+             ' (global-name "com.apple.lsd.open") (global-name "com.apple.lsd.openurl") (global-name "com.apple.lsd.modifydb")'
+             ' (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc") (global-name "com.apple.securityd.general")'
+             ' (global-name "com.apple.securityd.sos") (global-name "com.apple.securityd.ckks") (global-name "com.apple.securityd.systemkeychain")'
+             ' (global-name "com.apple.secd") (global-name "com.apple.security.octagon") (global-name "com.apple.security.kcsharing")'
+             ' (global-name "com.apple.security.agent") (global-name "com.apple.security.agent.login") (global-name "com.apple.security.authhost")'
+             ' (global-name "com.apple.security.swcagent") (global-name "com.apple.ctkd.token-client"))'
              '(deny appleevent-send)(deny job-creation)(deny user-preference-write)'
              # Seatbelt's localhost misses IPv4-mapped IPv6 like ::ffff:127.0.0.1, so IPv6 is blocked outright and clients fall
              # back to IPv4. It must be ip4 here: next to an ip6 rule, (remote ip "localhost:*") stops matching 127.0.0.1.
@@ -1469,9 +1471,11 @@ READ_ONLY_OLD_KEYS = '(regex #"/bb-app\\.[^/]+/access\\.curl$")'
 # other Macs, and a copy of the relay key. Names from the app's DESKTOP_RELEASE_INFO (desktop-update-provider.ts), and
 # main.ts for an unpackaged Cloudroom Dev, whose usual profile is in its data folder anyway (run-electron-dev.mjs).
 DESKTOP_APPS = ('Cloudroom', 'Cloudroom Nightly', 'Cloudroom Dev')
-# The user's own SSH, cloud, GitHub and Docker logins (ADR 20261223-132238). Not on Windows yet.
-USER_KEYS = () if WINDOWS else ('.ssh', '.aws', '.azure', '.gnupg', '.kube', '.netrc', '.git-credentials',
-                                '.config/gh', '.config/gcloud', '.docker/config.json')
+# The user's own SSH, cloud, GitHub, Docker and Keychain logins (ADR 20261223-132238).
+USER_KEYS = ('.ssh', '.aws', '.azure', '.gnupg', '.kube', '.netrc', '.git-credentials',
+             '.config/gh', '.config/gcloud', '.docker/config.json', 'Library/Keychains')
+if WINDOWS:
+    USER_KEYS += ('_netrc', *(f"{os.environ.get('APPDATA') or 'AppData/Roaming'}/{name}" for name in ('GitHub CLI', 'gcloud', 'gnupg')))
 
 
 def desktop_profiles():
@@ -2710,13 +2714,13 @@ class MacJobs:
                     windows_protect_data(data)
                     temp = windows_private_temp()
                 full = path + command
-                if len(full) > 30_000:
+                if len(full) > (8_000 if sandboxed else 30_000):  # All variables of a new sign-in session share 32,767.
                     command_file = (temp if sandboxed else self.folder) / f'command-{uuid.uuid4().hex}'
                     command_file.write_text(full, encoding='utf-8', newline='\n')
                     full = f'. {shlex.quote(posix(command_file))}'
                 env = windows_job_env(full)
-                if sandboxed:
-                    env.update(TEMP=str(temp), TMP=str(temp), TMPDIR=posix(temp))
+                if sandboxed:  # Git finds no saved login there, and must not open a window to ask for one.
+                    env.update(TEMP=str(temp), TMP=str(temp), TMPDIR=posix(temp), GIT_ASKPASS='')
                 shell = [login, '-lc', '__cloudroom_cmd=$CLOUDROOM_COMMAND; unset CLOUDROOM_COMMAND; eval "unset __cloudroom_cmd\n$__cloudroom_cmd"']
             elif sandboxed:
                 temp, env = private_temp()
@@ -2775,12 +2779,17 @@ class MacJobs:
                         with contextlib.suppress(OSError):
                             pipe.close()
             # Blocked local connections or writes fail as EPERM / Permission denied / Access is denied.
-            ro_signs = (b'not permitted', b'eperm', b"couldn't connect", b'permission denied', b'access is denied') if WINDOWS else (b'not permitted', b'eperm', b"couldn't connect")
+            ro_signs = (b'not permitted', b'eperm', b"couldn't connect", b'permission denied', b'access is denied', b'could not read username') if WINDOWS else (b'not permitted', b'eperm', b"couldn't connect")
             if sandboxed and result['code'] and any(sign in output['stderr'].lower() for sign in ro_signs) and b'deadlock avoided' not in output['stderr'].lower():
                 output['stderr'] += PUSH_HINT if job.get('copy') else (b"\nCloudroom: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read SSH and cloud keys, the Keychain or Cloudroom's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
                                      if mac_level(self.enabled() or {}) == 'read-only' else
                                      b"\nCloudroom: this ran read-only, without this Mac's local servers, sockets, SSH and cloud keys, Keychain, or Cloudroom's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, "
                                      b'rerun with `room-cli mac run --write ...`; the user approves it first.\n')
+            # Blocking com.apple.SecurityServer hides macOS Keychain roots from tools forced onto the system CA store (#5384).
+            if MAC_OS == 'macos' and sandboxed and result['code'] and any(sign in output['stderr'].lower() for sign in (b'unknown issuer', b'unknownissuer', b'local issuer certificate', b'verify the first certificate', b'certificate verify failed')):
+                output['stderr'] += (b"\nCloudroom: Mac access is Read-only, so macOS Keychain root certificates are hidden. Use the tool's built-in certificates instead of the system store; never disable TLS certificate verification.\n"
+                                     if mac_level(self.enabled() or {}) == 'read-only' else
+                                     b"\nCloudroom: this ran read-only, so macOS Keychain root certificates are hidden. Use the tool's built-in certificates, or rerun with `room-cli mac run --write ...` (the user approves it first). Never disable TLS certificate verification.\n")
             # Reading an iCloud file that "Optimize Mac Storage" moved off the Mac downloads it, which the sandbox blocks (#144).
             if sandboxed and result['code'] and b'deadlock avoided' in output['stderr'].lower():
                 output['stderr'] += b"\nCloudroom: this iCloud file isn't downloaded to the Mac, and read-only commands cannot download it. " + (

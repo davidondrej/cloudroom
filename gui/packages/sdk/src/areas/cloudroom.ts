@@ -54,6 +54,8 @@ export interface CloudroomStatus {
   /** Agent and GitHub CLI logins found on this computer. Claude's is checked through its provider plugin. */
   localLogins?: { codex: boolean; github?: boolean; githubUser?: string | null };
   signingIn: boolean;
+  /** The pending desktop sign-in link while waiting for the browser (contains only callback/state/challenge, never verifier). */
+  signInUrl?: string | null;
   signInError: string | null;
   /** The account's place in the cloud queue, or a blocked region: new Cloud threads wait. Null when it may start them. */
   cloudQueue?: { position: number; total: number; regionBlocked: boolean } | null;
@@ -594,6 +596,7 @@ export interface CloudroomArea {
   status(signal?: AbortSignal): Promise<CloudroomStatus>;
   /** `provider` opens that provider's sign-in directly instead of the website's sign-in page. */
   signIn(input?: { projectId?: string; websiteUrl?: string; provider?: "github" | "google" }): Promise<{ url: string }>;
+  submitSignInCode(code: string): Promise<void>;
   /** Connects a self-hosted core by its HTTPS URL and API token. The backend checks it before saving. */
   connect(input: { url: string; token: string }): Promise<void>;
   /** `true` means Full access. */
@@ -1013,6 +1016,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     restoreAgent: (providerId) => transport.readVoid(request(`/agents/${encodeURIComponent(providerId)}/restore`, {})),
     checkPreviews: () => transport.readVoid(request("/previews/check", {})),
     status: (signal) => transport.readJson(request("", undefined, signal)) as Promise<CloudroomStatus>,
+    submitSignInCode: (code) => transport.readVoid(request("/sign-in-code", { code })),
     signIn: (input = {}) => transport.readJson(request("/sign-in", input)) as Promise<{ url: string }>,
     connect: (input) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })),
     cancel: () => transport.readVoid(request("/cancel", {})),

@@ -19,6 +19,7 @@ interface RemoteDirectorResponse {
 
 interface DirectorConfig {
   ping: boolean;
+  environment: "auto" | "local" | "cloud";
   minutes: number;
   role: string;
   prompt: string;
@@ -55,6 +56,7 @@ const EMPTY_UNREAD = { acted: 0, needsYou: 0, sinceAt: null, items: [] };
 
 const DEFAULT_CONFIG: DirectorConfig = {
   ping: false,
+  environment: "auto",
   minutes: DEFAULT_MINUTES,
   role: DEFAULT_ROLE,
   prompt: DEFAULT_PING,
@@ -132,6 +134,7 @@ function mergeConfig(raw: Json | null | undefined, pingEnabled?: boolean): Direc
     ...DEFAULT_CONFIG,
     ...(src as Partial<DirectorConfig>),
     agent: validAgent,
+    environment: src.environment === "local" || src.environment === "cloud" ? src.environment : "auto",
     ping: typeof src.ping === "boolean" ? src.ping : pingEnabled === true,
     minutes: typeof src.minutes === "number" && src.minutes >= 1 ? src.minutes : DEFAULT_CONFIG.minutes,
     role: typeof src.role === "string" && src.role.trim() ? src.role : DEFAULT_ROLE,
@@ -211,6 +214,8 @@ export class CloudDirector {
     if (!threadId || !thread) return null;
     const config = mergeConfig(data.config, data.pingEnabled);
     const state = obj(data.state);
+    // Keep settings available while the computer is off, without opening the parked Cloud chat.
+    const local = config.environment === "local";
     const status = this.deps.statusFor(threadId, thread);
     const running = status === "active";
     const attentionAt = parseMs(thread.last_turn_at) || parseMs(thread.woke_at) || null;
@@ -236,17 +241,18 @@ export class CloudDirector {
     const projects = await this.deps.listProjects().catch(() => []);
     return {
       config,
-      threadId,
+      environmentPending: false,
+      threadId: local ? null : threadId,
       nextAt: typeof data.nextPingAt === "number" && Number.isFinite(data.nextPingAt) ? data.nextPingAt : 0,
       last: state.last && typeof state.last === "object" ? state.last : null,
-      unread,
-      attentionAt,
+      unread: !local && unread,
+      attentionAt: local ? null : attentionAt,
       unreadActivity: EMPTY_UNREAD,
-      running,
+      running: !local && running,
       projects,
       defaults: { role: DEFAULT_ROLE, prompt: DEFAULT_PING },
       learned,
-      waiting,
+      waiting: !local && waiting,
       modelCheck: null,
       resolvingAgent: false,
       switchingAgent: false,
@@ -345,6 +351,9 @@ export class CloudDirector {
       }
       if (method === "open") {
         const data = await this.read();
+        if (data.config?.environment === "local") {
+          return rpcError("needs_mac", `Open Cloudroom on your ${COMPUTER} to use the Local Director.`);
+        }
         if (typeof data.threadId === "string" && data.threadId && data.thread?.thread_id === data.threadId) {
           return ok({ threadId: data.threadId });
         }

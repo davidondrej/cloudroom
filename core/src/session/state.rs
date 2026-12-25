@@ -3,6 +3,8 @@ use super::*;
 
 /// Bump when `apply` builds state differently, so older snapshots are replayed from the journal instead.
 const SNAPSHOT_VERSION: u32 = 1;
+/// The request IDs of Core's own Stop and resume for a rejected login.
+const LOGIN_PAUSE: &str = "login_";
 /// A busy sandbox wrote up to ~100k records an hour; this bounds the replay after an unplanned stop.
 const SNAPSHOT_EVERY: u64 = 20_000;
 
@@ -482,6 +484,15 @@ impl Local {
         counts
     }
 
+    /// Core's own Stop or resume for a rejected login, saved like a user's, so it survives a sleep and apps show the
+    /// messages that wait.
+    pub(super) fn settle_pause(&mut self, id: &str, command: &str) -> Result<()> {
+        let request = format!("{LOGIN_PAUSE}{command}_{}", now_ms());
+        let receipt = json!({"request_id":request,"command":command,"state":"accepted","input":{}});
+        self.append(id, "receipt", receipt, None)?;
+        self.finish_receipt(id, &request, "completed")
+    }
+
     pub(super) fn finish_receipt(&mut self, id: &str, request: &str, state: &str) -> Result<()> {
         self.finish_receipt_with(id, request, state, None)
     }
@@ -721,6 +732,7 @@ impl Local {
                         let agent = super::thread::agent_stop(&receipt.request_id);
                         session.agent_paused =
                             agent && (session.agent_paused || !session.queue_paused);
+                        session.login_paused = receipt.request_id.starts_with(LOGIN_PAUSE);
                         session.queue_paused = true;
                     }
                     // Only a resume without `keep_paused` lifts the pause; older journals never have it.

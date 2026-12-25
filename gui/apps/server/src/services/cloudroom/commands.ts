@@ -154,6 +154,7 @@ class CloudroomService {
     this.stream = new CloudStream(this.rt, this.transfers, this.children, {
       deepapiConsent: this.deepapiConsent,
       currentUserArchive: (saved, client, sessionId, signal) => this.lifecycle.currentUserArchive(saved, client, sessionId, signal),
+      healCodex: () => this.auth.healCodex(),
     });
     this.delivery = new CloudDelivery(this.rt, this.auth, this.statusPreviews, this.transfers, this.children, this.lifecycle, this.queueEngine, this.messaging, this.stream);
 

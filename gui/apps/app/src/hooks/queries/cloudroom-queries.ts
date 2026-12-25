@@ -272,7 +272,7 @@ const cloudDiskSchema = z.object({ paused: z.boolean(), reason: z.enum(["disk_ca
 export type CloudDisk = z.infer<typeof cloudDiskSchema>;
 const cloudRestoreSchema = z.object({ state: z.enum(["queued", "running"]), doneMb: z.number(), totalMb: z.number(), pct: z.number(), queuePos: z.number().optional() });
 export type CloudRestore = z.infer<typeof cloudRestoreSchema>;
-const threadStatusSchema = z.object({ cloudEnvironmentId: z.string().nullable().optional(), authRequired: z.boolean().default(false), starting: z.boolean().default(false), sessionId: z.string().nullable(), paused: z.boolean(), failedStart: z.boolean().default(false), model: z.string(), reasoning: reasoningLevelSchema, serviceTier: serviceTierSchema.default("default"), error: z.string().nullable(), reconnecting: z.boolean().default(false), reconnectReason: z.string().optional(), usageLimit: z.boolean().default(false), launchCap: z.boolean().default(false), disk: cloudDiskSchema.nullable().default(null), awake: z.boolean().default(false), waking: z.boolean().default(false), agentWaking: z.boolean().default(false), vps: z.boolean().default(false), move: z.enum(["moving", "failed"]).nullable().default(null), waiting: z.string().nullable().default(null), restore: cloudRestoreSchema.nullable().default(null), fromCopy: z.boolean().default(false), outOfMemory: z.boolean().default(false), pendingDelivery: z.number() }).nullable();
+const threadStatusSchema = z.object({ cloudEnvironmentId: z.string().nullable().optional(), authRequired: z.boolean().default(false), codexHealing: z.boolean().default(false), starting: z.boolean().default(false), sessionId: z.string().nullable(), paused: z.boolean(), failedStart: z.boolean().default(false), model: z.string(), reasoning: reasoningLevelSchema, serviceTier: serviceTierSchema.default("default"), error: z.string().nullable(), reconnecting: z.boolean().default(false), reconnectReason: z.string().optional(), usageLimit: z.boolean().default(false), launchCap: z.boolean().default(false), disk: cloudDiskSchema.nullable().default(null), awake: z.boolean().default(false), waking: z.boolean().default(false), agentWaking: z.boolean().default(false), vps: z.boolean().default(false), move: z.enum(["moving", "failed"]).nullable().default(null), waiting: z.string().nullable().default(null), restore: cloudRestoreSchema.nullable().default(null), fromCopy: z.boolean().default(false), outOfMemory: z.boolean().default(false), pendingDelivery: z.number() }).nullable();
 
 const accountQuery = { queryKey: ["cloudroom-account"], queryFn: async ({ signal }: { signal: AbortSignal }) => {
   const status = await sdk.cloudroom.status(signal);
@@ -328,6 +328,15 @@ export function useCloudLock(executionTarget: string | undefined): "website" | "
   return executionTarget === "cloud" ? endedBy : null;
 }
 
+function parseDesktopSignInUrl(url: string): URL | null {
+  try {
+    const parsed = new URL(url);
+    return parsed.pathname === "/desktop" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Opens a sign-in link in the system browser. `unopened` is the link when it didn't open, so the screen can offer it
  *  to copy (#4251). Each sign-in has its own link, and only the latest one counts. */
 export function useSignInLinkOpener() {
@@ -337,10 +346,31 @@ export function useSignInLinkOpener() {
     latest.current = url;
     setUnopened(null);
     void openUrlInExternalBrowser(url).then((opened) => {
-      if (!opened && latest.current === url) setUnopened(url);
+      if (latest.current !== url) return;
+      if (!opened) setUnopened(url);
+      const link = parseDesktopSignInUrl(url);
+      const trace = link && link.searchParams.get("manual") !== "1" ? link.searchParams.get("trace") : null;
+      if (trace) {
+        void fetchWithAppSurface("/api/v1/cloudroom/account/browser-launch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ trace, opened }),
+        }).catch(() => {});
+      }
     });
   }, []);
   return { unopened, open };
+}
+
+function appendManualFlag(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    parsed.searchParams.set("manual", "1");
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 /** Starts browser sign-in, or cancels the one in progress. GitHub and Google skip the website's login page. */
@@ -361,8 +391,16 @@ export function useCloudroomSignIn() {
     onSuccess: () => client.invalidateQueries({ queryKey: ["cloudroom-account"] }),
     onError: (error) => appToast.error(error.message),
   });
+  const openCodePage = useCallback((target: string | null) => {
+    const manual = appendManualFlag(target);
+    if (manual) browser.open(manual);
+  }, [browser]);
   // Cancel or a new attempt changes `data`, which hides an older failure.
-  return { ...mutation, unopened: browser.unopened !== null && browser.unopened === mutation.data ? browser.unopened : null };
+  const url = mutation.data ?? null;
+  const unopened = browser.unopened !== null && (
+    browser.unopened === url || (url !== null && browser.unopened === appendManualFlag(url))
+  ) ? browser.unopened : null;
+  return { ...mutation, openCodePage, unopened };
 }
 
 export const cloudroomConnectionQuery = { queryKey: ["cloudroom-connection"], queryFn: async ({ signal }: { signal: AbortSignal }) => cloudroomStatusSchema.parse(await (await fetchWithAppSurface("/api/v1/cloudroom", { signal })).json()) };

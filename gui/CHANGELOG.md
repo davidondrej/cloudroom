@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 221
+
+Choose where your Director runs (2026-12-25)
+
+### Changes
+
+- Set your Director to Auto, Local, or Cloud in its settings, and the choice syncs across your computers.
+- Attach big screenshots without resizing them: images over 10 MB shrink on their own.
+- Cloud threads recover from an expired Codex login or a short Antigravity network drop, and keep your waiting messages.
+- If your browser can't finish signing you in to the app, a one-time code does it instead.
+- Security fixes.
+
 ## 220
 
 New threads appear right after Send (2026-12-24)

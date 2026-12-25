@@ -16,6 +16,7 @@ export {
 } from "./utils.js";
 export {
   ANTIGRAVITY_QUOTA_USED_UP,
+  CORE_LOGIN_REJECTED,
   MAX_ERROR_TITLE_LENGTH,
   fableCreditsTitle,
   googleVerifyLink,

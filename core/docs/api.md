@@ -71,7 +71,7 @@ Session `state` values: `pending`, `starting`, `resuming`, `starting_turn`, `run
 
 Harness logins run on the VM. Responses report status and sign-in links, never tokens ([harnesses](harnesses.md)).
 
-- Codex: `GET /v1/accounts/codex`; `POST .../login`, `.../import`, `.../switched`, `.../cancel`.
+- Codex: `GET /v1/accounts/codex`; `POST .../login`, `.../import`, `.../switched`, `.../renewed`, `.../cancel`.
 - Claude Code: `GET /v1/accounts/claude`; `POST .../{login|cancel|complete|token}`.
 - Cursor: `GET /v1/accounts/cursor`; `POST .../{login|cancel|key}`.
 - Pi: `GET /v1/accounts/pi`; `POST .../import`, `.../key`, `.../setup`.

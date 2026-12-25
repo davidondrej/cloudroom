@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
@@ -9,7 +9,7 @@ import { SidebarProvider } from "@/components/ui/sidebar";
 import { CloudroomAccountSettings } from "./CloudroomAccountSettings";
 import { SettingsAccountMenu } from "./SettingsAccountMenu";
 
-vi.mock("@/lib/net/sdk", () => ({ sdk: { cloudroom: { status: vi.fn(), signIn: vi.fn(), cancel: vi.fn(), logout: vi.fn() }, projects: { list: vi.fn() } } }));
+vi.mock("@/lib/net/sdk", () => ({ sdk: { cloudroom: { status: vi.fn(), signIn: vi.fn(), submitSignInCode: vi.fn(), cancel: vi.fn(), logout: vi.fn() }, projects: { list: vi.fn() } } }));
 vi.mock("@/lib/links/open-url", () => ({ openUrlInExternalBrowser: vi.fn(async () => true) }));
 const clients: QueryClient[] = [];
 afterEach(() => { cleanup(); clients.forEach(client => client.clear()); clients.length = 0; vi.resetAllMocks(); });
@@ -29,9 +29,27 @@ it("opens system-browser sign-in without a project and exposes cancellation", as
   });
   mount();
   await waitFor(() => expect((screen.getByRole("button", { name: "Sign in to Cloudroom" }) as HTMLButtonElement).disabled).toBe(false));
-  fireEvent.click(screen.getByRole("button", { name: "Sign in to Cloudroom" }));
-  await waitFor(() => expect(openUrlInExternalBrowser).toHaveBeenCalledWith("https://www.cloudroom.dev/desktop?challenge=public"));
-  fireEvent.click(await screen.findByRole("button", { name: "Cancel sign-in" }));
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to Cloudroom" }));
+    await waitFor(() => expect(openUrlInExternalBrowser).toHaveBeenCalledWith("https://www.cloudroom.dev/desktop?challenge=public"));
+    await screen.findByRole("button", { name: "Cancel sign-in" });
+    // Backup code link stays hidden during the first 5 seconds so fast sign-ins stay uncluttered.
+    expect(screen.queryByRole("button", { name: "Use a sign-in code" })).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    fireEvent.click(screen.getByRole("button", { name: "Use a sign-in code" }));
+    expect(openUrlInExternalBrowser).toHaveBeenCalledWith("https://www.cloudroom.dev/desktop?challenge=public&manual=1");
+    const field = screen.getByLabelText("Sign-in code") as HTMLInputElement;
+    vi.mocked(sdk.cloudroom.submitSignInCode).mockRejectedValueOnce(new Error("This code is invalid or expired."));
+    fireEvent.change(field, { target: { value: "k7qf-m2xd" } });
+    expect(field.value).toBe("K7QF-M2XD");
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    expect(sdk.cloudroom.submitSignInCode).toHaveBeenCalledWith("K7QFM2XD");
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("This code is invalid or expired."));
+  } finally {
+    vi.useRealTimers();
+  }
+  fireEvent.click(screen.getByRole("button", { name: "Cancel sign-in" }));
   await waitFor(() => expect(sdk.cloudroom.cancel).toHaveBeenCalledOnce());
 });
 it("shows the sign-in link to copy when the system browser didn't open", async () => {

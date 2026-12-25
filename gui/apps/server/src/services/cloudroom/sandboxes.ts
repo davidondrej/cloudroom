@@ -282,6 +282,7 @@ const SKILL_ROOTS = [".agents/skills", ".claude/skills", ".codex/skills", ".pi/a
 // account sync, which Cloud sandboxes lack. Cloud gets them as plain `.claude/skills/<skill>` (#4053).
 const SYNCED_SKILLS = ".claude/skills/synced";
 const INSTRUCTION_FILES = [".claude/CLAUDE.md", ".codex/AGENTS.md", ".pi/agent/AGENTS.md", ".config/opencode/AGENTS.md"];
+const uploadsSchema = z.object({ userId: z.string(), logins: z.record(z.string(), z.string()) });
 const CONFIG_LIMIT = 45 * 1024 * 1024;
 const CONFIG_TAR_LIMIT = 4 * CONFIG_LIMIT;
 const CONFIG_TAR_BUDGET = CONFIG_TAR_LIMIT - 1024 * 1024;
@@ -3359,13 +3360,27 @@ export class SandboxDirectory {
     if (!force && Date.now() - this.copiedAt < RECHECK_MS) return Promise.resolve();
     const signal = this.session.signal;
     const run = this.withLogins(async () => {
+      const only = await this.bind(signal), remember = await this.rememberedUploads(only.account.userId);
       // A finished copy counts even when one login failed, or every wake would wait for the next full copy again.
-      try { await this.uploadMacLogins(await this.bind(signal)); } finally { if (!signal.aborted) this.copiedAt = Date.now(); }
+      try { await this.uploadMacLogins(only); } finally { if (!signal.aborted) { this.copiedAt = Date.now(); await remember(); } }
     }).finally(() => {
       if (this.activeCopy === run) this.activeCopy = null;
     });
     this.activeCopy = run;
     return run;
+  }
+
+  /** Loads what this computer last sent for the account, and answers how to save it again. An unchanged login sent after
+   *  every restart would put an old copy over a newer one that another computer or a sandbox saved since. */
+  private async rememberedUploads(userId: string): Promise<() => Promise<void>> {
+    if (!this.copiedFile) return async () => {};
+    const file = join(dirname(this.copiedFile), "cloudroom-logins-copied.json");
+    const saved = await readFile(file, "utf8").then((text) => uploadsSchema.parse(JSON.parse(text))).catch(() => null);
+    if (!this.copiedAt && saved?.userId === userId) this.uploaded = new Map([...Object.entries(saved.logins), ...this.uploaded]);
+    return async () => {
+      const now = JSON.stringify({ userId, logins: Object.fromEntries(this.uploaded) });
+      if (now !== JSON.stringify(saved)) await writeFile(file, now, { mode: 0o600 }).catch(() => {});
+    };
   }
 
   /** Sends this Mac's Codex login again, even unchanged: Cloud's copy may have died while this one still works.

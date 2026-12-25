@@ -14,6 +14,8 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `room-cli cloud codex status`
 - `room-cli cloud codex login`
 - `room-cli cloud codex cancel`
+- `room-cli cloud uncensored`
+- `room-cli cloud uncensored status`
 - `room-cli cloud github`
 - `room-cli cloud github status`
 - `room-cli cloud github login`

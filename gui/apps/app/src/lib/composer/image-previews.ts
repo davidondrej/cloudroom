@@ -1,4 +1,8 @@
-// Pictures in the composer: local previews, small tile copies, remembered sizes, base64.
+// Pictures in the composer: local previews, small tile copies, smaller uploads, remembered sizes, base64.
+import {
+  PROMPT_FILE_ATTACHMENT_LIMIT_BYTES,
+  PROMPT_IMAGE_ATTACHMENT_LIMIT_BYTES,
+} from "@cloudroom/domain";
 
 /** Sets the newest entry and returns the oldest one that no longer fits. */
 function setNewest<Value>(
@@ -131,6 +135,70 @@ export function getAttachmentThumbnail(
   // Its URL stays alive: a mounted tile may still show it, and each is about 1KB.
   if (oldest !== undefined) thumbnails.delete(oldest);
   return thumbnail;
+}
+
+// What every agent takes: Claude refuses images over 8000px a side or, on some clouds, over 5MB in base64.
+// iPhones can't draw more than 4096x4096 pixels.
+const MAX_SHRUNK_SIDE_PX = 8000;
+const MAX_SHRUNK_PIXELS = 4096 * 4096;
+const MAX_SHRUNK_BYTES = 3_750_000;
+
+async function shrinkImage(file: File): Promise<File> {
+  const bitmap = await createImageBitmap(file);
+  try {
+    const { width, height } = bitmap;
+    const canvas = document.createElement("canvas");
+    let scale = Math.min(
+      1,
+      MAX_SHRUNK_SIDE_PX / Math.max(width, height),
+      Math.sqrt(MAX_SHRUNK_PIXELS / (width * height)),
+    );
+    let jpeg: Blob | null;
+    do {
+      canvas.width = Math.max(1, Math.floor(width * scale));
+      canvas.height = Math.max(1, Math.floor(height * scale));
+      const context = canvas.getContext("2d");
+      if (!context) return file;
+      context.imageSmoothingQuality = "high";
+      // JPEG turns see-through parts black.
+      context.fillStyle = "white";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      jpeg = await new Promise<Blob | null>((done) =>
+        canvas.toBlob(done, "image/jpeg", 0.9),
+      );
+      // Half the pixels. Screenshots rarely need it: they fit in full size.
+      scale *= Math.SQRT1_2;
+    } while (jpeg && jpeg.size > MAX_SHRUNK_BYTES);
+    if (!jpeg) return file;
+    // Agents read an image's type from its name.
+    const name = `${file.name.replace(/\.[a-z]{3,4}$/iu, "")}.jpg`;
+    return new File([jpeg], name, {
+      type: "image/jpeg",
+      lastModified: file.lastModified,
+    });
+  } finally {
+    bitmap.close();
+  }
+}
+
+/**
+ * Makes images over the attach limit fit, as smaller JPEGs. A full-screen screenshot can be over it. The rest stays as
+ * it is, like GIFs, which would stop moving, and what the browser can't draw.
+ */
+export async function shrinkBigImages(files: readonly File[]): Promise<File[]> {
+  const result: File[] = [];
+  for (const file of files) {
+    const shrinks =
+      file.type.startsWith("image/") &&
+      file.type !== "image/gif" &&
+      file.size > PROMPT_IMAGE_ATTACHMENT_LIMIT_BYTES &&
+      // Drawing one loads it into memory, so never a giant one.
+      file.size <= PROMPT_FILE_ATTACHMENT_LIMIT_BYTES;
+    // One at a time: each full-size one briefly holds up to ~200MB.
+    result.push(shrinks ? await shrinkImage(file).catch(() => file) : file);
+  }
+  return result;
 }
 
 const MAX_IMAGE_DIMENSIONS = 500;

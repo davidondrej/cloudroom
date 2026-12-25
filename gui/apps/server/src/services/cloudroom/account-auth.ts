@@ -53,7 +53,9 @@ export class CloudAccountAuth {
   private signInCopyAt = 0;
   /** The Mac Codex login last resent after a Cloud refusal: each one is tried once, then only a new sign-in helps. */
   private codexTried: string | null = null;
-  private healingCodex = false;
+  private healingCodex = 0;
+  /** This Mac's Codex login is on its way to Cloud: a waiting thread shows that before it offers Sign in. */
+  get codexHealing(): boolean { return this.healingCodex > Date.now(); }
   private skillSyncTimer: ReturnType<typeof setTimeout> | null = null;
   /** A Codex sign-in started here on the cloud VM (not a sandbox), so the status that sees it connected resumes. */
   private codexSigningIn = false;
@@ -338,13 +340,13 @@ export class CloudAccountAuth {
   /** Self-heal: when Cloud refuses Codex, resend this Mac's working login and continue the waiting starts, with no click.
    *  Skipped while Cloud uses a website Codex account: only the website renews those (ADR 0195). */
   healCodex(): void {
-    if (this.healingCodex) return;
-    this.healingCodex = true;
+    if (this.codexHealing) return;
+    this.healingCodex = Date.now() + 30_000;
     void (async () => {
       const digest = await macCodexDigest();
-      if (!digest || digest === this.codexTried || await this.rt.codexAccounts.selected()) return;
-      if (await this.resendMacCodex()) this.codexFixed();
-    })().catch((error) => this.rt.host.warn("This Mac's Codex login could not be resent to Cloud", error)).finally(() => { this.healingCodex = false; });
+      if (!digest || digest === this.codexTried || await this.rt.codexAccounts.selected() || !await this.resendMacCodex()) this.healingCodex = 0;
+      else this.codexFixed();
+    })().catch((error) => { this.healingCodex = 0; this.rt.host.warn("This Mac's Codex login could not be resent to Cloud", error); });
   }
 
   /** Codex works in Cloud again: waiting starts continue, and the banner asks the website about paused loops again. */

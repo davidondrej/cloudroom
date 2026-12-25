@@ -35,8 +35,8 @@ You are the lead of a Workflow scan the user started on their own computer. It r
    Cloud refuses other Codex models.
    A refused reader still uses one of the plan's new Cloud threads.
    No Terra in that list: use its newest `luna`, such as `codex gpt-6-luna`.
-   Neither Claude Code nor Codex has a reader model: if `room-cli provider models uncensored` lists `uncensored/deepseek-v4-1-flash-1214-uncensored`, use `uncensored uncensored/deepseek-v4-1-flash-1214-uncensored`.
-   None of those has a reader model: stop. Tell the user the readers need Claude Code, Codex, or Uncensored.
+   Neither Claude Code nor Codex has a reader model: if `room-cli cloud uncensored status --json` reports `ready`, use `uncensored uncensored/deepseek-v4-1-flash-1214-uncensored`.
+   None of those has a reader model: start no readers and stop. Tell the user their choices: connect Claude Code or Codex in Cloud (Settings → Agents), or Uncensored as its status `message` says.
    ```
    "$py" -B "$s/readers.py" spawn "$d" claude-code claude-haiku-5-5
    ```

@@ -19,4 +19,4 @@ The Director keeps your other agents moving. It is a normal thread that wakes on
 
 At each ping, plain code checks whether any stopped threads in your focus need attention (skipping with zero tokens when nothing changed), then hands the focus list to the Director. The Director itself picks which thread(s) matter most, reads them with `room-cli`, and either sends a short message, retries a failed turn, or leaves them and says why in its own thread. It never answers permission prompts or forms, and it leaves real decisions to you.
 
-The Director runs as a Cloud thread by default—watching both Local and Cloud threads while your computer is open, continuing on Cloud threads while your computer is off, and silently falling back to a Local thread whenever Cloud is unavailable.
+Choose **Environment** in Director settings or run `room-cli director set environment auto|local|cloud` on your computer. **Auto** (default) prefers Cloud and falls back to Local. **Local** needs the app open. **Cloud** waits when Cloud is unavailable. The setting applies the next time you open or run the Director. Each environment has its own chat.

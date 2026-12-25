@@ -774,6 +774,27 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
     assert!(profile.contains(
         r#"(deny mach-lookup (global-name "helper.read-only") (global-name "helper.read-only.job"))"#
     ));
+    // #5384: Keychain files, helpers and Mach services stay closed while trustd stays open for HTTPS.
+    assert!(
+        jobs::USER_KEYS
+            .split(' ')
+            .any(|key| key == "Library/Keychains")
+    );
+    for rule in [
+        r#"(deny mach-priv-task-port (target others))"#,
+        r#"(deny file-mount)"#,
+        r##"(regex #"/git-credential-osxkeychain$")"##,
+        r##"(regex #"/docker-credential-osxkeychain$")"##,
+        r##"(regex #"/docker-credential-desktop$")"##,
+        r#"(global-name "com.apple.SecurityServer")"#,
+        r#"(global-name "com.apple.securityd.xpc")"#,
+        r#"(global-name "com.apple.secd")"#,
+        r#"(global-name "com.apple.security.agent")"#,
+        r#"(global-name "com.apple.ctkd.token-client")"#,
+    ] {
+        assert!(profile.contains(rule), "missing {rule}");
+    }
+    assert!(!profile.contains("com.apple.trustd"));
     std::fs::remove_dir_all(home).unwrap();
 }
 

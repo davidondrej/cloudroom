@@ -1,6 +1,9 @@
 import {
   canHydrateRetainedEventOutputRowsWithinDataByteLimit,
+  findLastRootStoredTurnStarted,
   findStoredEventRow as findStoredEventRowRecord,
+  getLastStoredTurnRequestEvent,
+  getLatestStoredThreadEventOfTypes,
   getLatestThreadOutputEventRow,
   getLatestThreadSystemErrorEventRow,
   hydrateRetainedEventOutputRows,
@@ -17,6 +20,7 @@ import {
   LEGACY_TOOL_CALL_UPGRADE_ITEM_KINDS,
   maskStoredShellEnvValues,
   parseStoredThreadEvent,
+  withoutHtmlPages,
 } from "@cloudroom/domain";
 import { threadScope, turnScope } from "@cloudroom/domain";
 import type {
@@ -369,17 +373,48 @@ export function getTurnErrorText(
     includeProviderErrors: true,
     ...(turnId === undefined ? {} : { turnId }),
   });
-  if (!row) return null;
+  return row ? formatTurnError(row) : null;
+}
+
+function formatTurnError(row: StoredEventRow): string | null {
   const eventRow = parseStoredEventRow(row);
   if (eventRow.type !== "system/error" && eventRow.type !== "provider/error")
     return null;
-  return (
+  // A provider's HTML error page (Cloudflare's challenge, #2601) is named, never pasted into an agent's context (#5181).
+  return withoutHtmlPages(
     [eventRow.data.message, eventRow.data.detail]
       .filter((part) => part !== undefined && part.trim() !== "")
       .join(": ")
       // Google's account-check link is for the thread's own card, never for another agent's prompt.
-      .replace(/\s*https:\/\/accounts\.google\.com\/\S+/gu, "")
+      .replace(/\s*https:\/\/accounts\.google\.com\/\S+/gu, ""),
   );
+}
+
+/** Why an idle thread's last turn failed: a Cloud thread goes idle again after one (#3982). Only errors since its
+ *  request, never an earlier, recovered one, and none for a turn that never ended, such as a stopped stalled start.
+ *  The small end row comes first: only a failed turn loads its request, prompt included (#5181). */
+export function getIdleTurnErrorText(
+  db: DbConnection,
+  threadId: string,
+): string | null {
+  const done = getLatestStoredThreadEventOfTypes(db, {
+    threadId,
+    types: ["turn/completed"],
+  });
+  if (!done || toRecord(JSON.parse(done.data))?.status !== "failed")
+    return null;
+  const root = findLastRootStoredTurnStarted(db, { threadId });
+  if (!root || root.turnId !== done.turnId) return null;
+  const request = getLastStoredTurnRequestEvent(db, threadId);
+  if (!request || request.sequence > done.sequence) return null;
+  const error = getLatestThreadSystemErrorEventRow(db, {
+    threadId,
+    includeProviderErrors: true,
+  });
+  if (!error || error.sequence <= request.sequence) return null;
+  // Cloud can also report the failure at thread scope.
+  if (error.turnId !== null && error.turnId !== root.turnId) return null;
+  return formatTurnError(error);
 }
 
 /** A turn's start (#3202) or silence (#977) warning, or a provider retry (#1853), while nothing has followed it. */

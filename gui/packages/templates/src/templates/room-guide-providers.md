@@ -24,6 +24,8 @@ Cloud Codex uses a separate VM login. Check it with `room-cli cloud codex status
 
 Cloud Antigravity uses its own Cloud login (local `agy` logins do not sync to Cloud automatically). Check it with `room-cli cloud antigravity status --json`; start Google sign-in with `room-cli cloud antigravity login`, pipe Google's code into `room-cli cloud antigravity complete <ticket>` (or cancel with `cancel <ticket>`), pipe a Gemini API key into `room-cli cloud antigravity key`, or remove the Cloud login with `room-cli cloud antigravity disconnect` (on the computer running the Cloudroom app). You can also connect it in Settings → Agents → Harness → Antigravity.
 
+Check whether this account can use Uncensored with `room-cli cloud uncensored status --json`: `ready`, or `not-eligible` or `not-accepted` with a `message` saying what to do. `room-cli provider models uncensored` lists its models either way.
+
 Use these before spawning threads if you are unsure which provider or model to use.
 `--host` is an alias for `--machine`. Machine and environment selectors are
 mutually exclusive because an environment already selects its machine. When no

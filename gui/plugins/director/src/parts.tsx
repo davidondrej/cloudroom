@@ -198,7 +198,7 @@ export function useSettings() {
     const harnessSwitch = view.threadId !== null && change.agent !== undefined && change.agent.providerId !== base.agent.providerId;
     unsaved.current = next;
     guard.current.version += 1;
-    setView((prev) => (prev ? { ...prev, config: next } : prev));
+    setView((prev) => (prev ? { ...prev, config: next, environmentPending: prev.environmentPending || change.environment !== undefined } : prev));
     setError(null);
     if (harnessSwitch) {
       switches.current += 1;

@@ -812,7 +812,6 @@ export function ThreadDetailPromptArea({
     selectedProviderComposerActions,
     selectedModel,
     setSelectedModel,
-    serviceTier: savedServiceTier,
     reasoningLevel,
     permissionMode,
     setPermissionMode,
@@ -846,7 +845,7 @@ export function ThreadDetailPromptArea({
     initialPermissionMode: defaultExecutionOptions?.permissionMode,
     initialEnvironmentSelectionValue: thread.environmentId ?? undefined,
   });
-  const [selectedServiceTier, setServiceTier] = useThreadSpeed(thread.id, savedServiceTier);
+  const [selectedServiceTier, setServiceTier] = useThreadSpeed(thread.id, defaultExecutionOptions?.serviceTier);
   const activeModelName = activeModel?.model;
   const cloudStateModel = cloudState.data?.model;
   const cloudFollowUpReasoningOptions = useMemo(
@@ -1285,7 +1284,6 @@ export function ThreadDetailPromptArea({
       model: cloudModel,
       reasoningLevel: cloudReasoning,
       permissionMode: "full" as const,
-      serviceTier: cloudFastSupported && serviceTier ? serviceTier : "default" as const,
       mode: steer && thread.status === "active" ? "steer-if-active" as const : "queue-if-active" as const,
     };
     const cleared = promptDraft.clearIfCurrentMatches(submittedDraft);
@@ -1317,7 +1315,7 @@ export function ThreadDetailPromptArea({
       showMutationErrorToast({ error, fallbackMessage: "Cloud message was not confirmed", lifecycleOperation: "send_message" });
       return false;
     }
-  }, [checkUncensoredBeforeSubmit, remoteMac, cloudFastSupported, cloudModel, cloudReasoning, movingToLocal, promptDraft, sendMessage, serviceTier, thread.id, thread.status]);
+  }, [checkUncensoredBeforeSubmit, remoteMac, cloudModel, cloudReasoning, movingToLocal, promptDraft, sendMessage, thread.id, thread.status]);
 
   // Reads the stored draft, not this render's copy: a voice message can send after the user leaves.
   // Resolves true once the message is sent or queued.
@@ -1403,8 +1401,6 @@ export function ThreadDetailPromptArea({
       if (!isCloud && localAuthBlockedReason !== null) return;
       const input: PromptInput[] = [{ type: "text", text, mentions: [] }];
       const isQueuingMessage = shouldQueueFollowUpMessage(runtimeDisplayStatus);
-      const resolvedCloudServiceTier =
-        cloudFastSupported && serviceTier ? serviceTier : "default";
       const fallbackMessage = isQueuingMessage
         ? "Failed to queue message"
         : "Failed to send message";
@@ -1419,7 +1415,6 @@ export function ThreadDetailPromptArea({
             model: cloudModel!,
             reasoningLevel: cloudReasoning,
             permissionMode: "full",
-            serviceTier: resolvedCloudServiceTier,
             mode: "queue-if-active",
             requestId: crypto.randomUUID(),
           });
@@ -1451,7 +1446,6 @@ export function ThreadDetailPromptArea({
       }
     },
     [
-      cloudFastSupported,
       cloudModel,
       cloudReasoning,
       createQueuedMessage,
@@ -1462,7 +1456,6 @@ export function ThreadDetailPromptArea({
       movingToLocal,
       runtimeDisplayStatus,
       sendMessage,
-      serviceTier,
       thread.id,
     ],
   );
@@ -1511,7 +1504,6 @@ export function ThreadDetailPromptArea({
           model: cloudModel,
           reasoningLevel: cloudReasoning,
           permissionMode: "full" as const,
-          serviceTier: cloudFastSupported && serviceTier ? serviceTier : "default" as const,
         }
       : finalizeLocalFollowUpRequest(
           buildCreateQueuedFollowUpRequest({
@@ -1537,7 +1529,6 @@ export function ThreadDetailPromptArea({
     }
   }, [
     checkUncensoredBeforeSubmit,
-    cloudFastSupported,
     cloudModel,
     cloudReasoning,
     createQueuedMessage,
@@ -1548,7 +1539,6 @@ export function ThreadDetailPromptArea({
     isCloud,
     localAuthBlockedReason,
     movingToLocal,
-    serviceTier,
     promptDraft,
     dismissBottomAttachmentFailures,
     thread.id,

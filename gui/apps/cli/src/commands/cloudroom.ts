@@ -390,6 +390,35 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     const result = await createCliRoomSdk(getUrl()).cloudroom.codexAuth();
     if (!outputJson(options, result)) console.log(`${result.state}${result.email ? ` · ${result.email}` : ""}${result.message ? `\n${result.message}` : ""}`);
   }));
+  // Whether this account may use Uncensored, as the website says: scans check it before starting its readers (#5181).
+  // A denial is read once more, so credits bought or the notice confirmed a moment ago count.
+  const uncensored = group
+    .command("uncensored")
+    .description("Check whether this account can use Uncensored");
+  uncensored
+    .command("status")
+    .option("--json", "Print JSON")
+    .action(
+      action(async (options: JsonOutputOptions) => {
+        const sdk = createCliRoomSdk(getUrl());
+        let status = await sdk.cloudroom.uncensored();
+        if (status.eligible !== true || status.accepted !== true)
+          status = await sdk.cloudroom.uncensored({ action: "refresh" });
+        const state = status.eligible !== true
+          ? "not-eligible"
+          : status.accepted !== true
+            ? "not-accepted"
+            : "ready";
+        const message =
+          state === "not-eligible"
+            ? "Uncensored requires a paid Cloudroom plan or at least $10 in purchased Cloud Credits. Visit https://www.cloudroom.dev/billing"
+            : state === "not-accepted"
+              ? "Confirm the one-time Uncensored notice in the app's harness picker first."
+              : null;
+        if (!outputJson(options, { state, message }))
+          console.log(`${state}${message ? `\n${message}` : ""}`);
+      }),
+    );
   codex.command("login").requiredOption("--request-id <id>", "Required. Any new ID, like a UUID; reuse it only after an uncertain response").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions & { requestId: string }) => {
     const result = await createCliRoomSdk(getUrl()).cloudroom.codexLogin(options.requestId);
     if (!outputJson(options, result)) console.log(result.state === "waiting" ? `Open ${result.verification_url}\nEnter code: ${result.user_code}\nRun room-cli cloud codex status to verify.` : result.message ?? result.state);
@@ -603,6 +632,11 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
       const result = await createCliRoomSdk(getUrl()).cloudroom.signIn({ projectId: options.project, websiteUrl: options.websiteUrl });
       if (!outputJson(options, result)) console.log(`Open this link in your browser:\n${result.url}`);
     }));
+  group.command("sign-in-code").description("Finish a pending sign-in with the browser code from stdin").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
+    if (process.stdin.isTTY) throw new Error("Pipe the sign-in code into this command.");
+    await createCliRoomSdk(getUrl()).cloudroom.submitSignInCode((await readStdin()).toString().trim());
+    if (!outputJson(options, { ok: true })) console.log("Signed in to Cloudroom.");
+  }));
   for (const name of ["cancel", "logout"] as const) {
     group.command(name).option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
       await createCliRoomSdk(getUrl()).cloudroom[name]();

@@ -28,6 +28,7 @@ For flags, Cloud loops, and scripts:
 - **Webhooks:** a Cloud `--webhook` loop's run reads only up to the first 16 KB of a request, less with a long prompt. Have bigger senders POST a link or split the report.
 - **Access:** read only. No edits, commits, or pushes until the user approves a fix.
 - **Secrets:** a Cloud loop gets only the API keys its job needs: `--secrets KEY,.env` or `--secrets none`. Mac access is separate: off once keys are picked, `--allow-mac` turns it on. Named environments never get it, and a thread can't give a loop keys or Mac access it lacks.
+  Restricting `--secrets` (including `none`) or turning off Mac access also blocks `room-cli deploy` and `room-cli storage`.
 - **Safety:** include the safety sentence below verbatim in every Local or Cloud loop prompt, including prompts embedded in scripts.
 - **Finish:** all fine → 1-2 lines, then the thread archives itself. Something matters → a short verdict, thread left open for the user's Review tab.
 - **No repeats:** skip anything the past runs' Loop notes already cover.

@@ -235,8 +235,13 @@ impl Manager {
         Ok(status)
     }
 
-    pub fn start_auth_monitor(&self) {
+    pub fn start_auth_monitor(self: &Arc<Self>) {
         self.claude_auth.start(&self.config, &self.observability);
+        // A sandbox wakes with the newest saved login, which may be the one a paused thread waits for.
+        if !self.login_paused().is_empty() {
+            let manager = self.clone();
+            tokio::spawn(async move { manager.codex_switched(true).await });
+        }
     }
 
     pub async fn codex_auth_status(self: &Arc<Self>) -> runtime::auth::Status {
@@ -249,6 +254,7 @@ impl Manager {
         self.apply_codex_status(&status);
         if switched {
             self.continue_limited(&[runtime::Kind::Codex, runtime::Kind::Pi]);
+            self.continue_rejected();
         }
         status
     }
@@ -347,18 +353,38 @@ impl Manager {
         self.clear_plan("pi", true);
     }
 
-    /// Verify a login installed outside the core, then continue quota-stopped work.
-    pub async fn codex_switched(self: &Arc<Self>) -> (runtime::auth::Status, Vec<String>) {
+    /// Verify a login installed outside the core, then continue the work the old one stopped. `renewed`: the same
+    /// account's newer login, so its plan limits still hold.
+    pub async fn codex_switched(
+        self: &Arc<Self>,
+        renewed: bool,
+    ) -> (runtime::auth::Status, Vec<String>) {
         self.invalidate_catalog(runtime::Kind::Codex);
         let status = self.codex_auth.verify(&self.config).await;
-        let continued = if status.state == "connected" {
+        let mut continued = Vec::new();
+        if status.state == "connected" && !renewed {
             self.codex_login_changed();
             self.apply_codex_status(&status);
-            self.continue_limited(&[runtime::Kind::Codex, runtime::Kind::Pi])
-        } else {
-            Vec::new()
-        };
+            continued = self.continue_limited(&[runtime::Kind::Codex, runtime::Kind::Pi]);
+        }
+        if matches!(status.state, "connected" | "limited") {
+            continued.extend(self.continue_rejected());
+        }
         (status, continued)
+    }
+
+    fn login_paused(&self) -> Vec<String> {
+        let local = self.local.lock().unwrap();
+        (local.sessions.values())
+            .filter(|s| s.queue_paused && s.login_paused && !s.archived)
+            .map(|s| s.session_id.clone())
+            .collect()
+    }
+
+    /// Codex's login works again: threads the old one paused take up what it refused, then what waited behind it.
+    fn continue_rejected(self: &Arc<Self>) -> Vec<String> {
+        let ids = self.login_paused();
+        self.continue_sessions(&mut self.local.lock().unwrap(), ids)
     }
 
     /// The website wrote a new Claude login (ADR 0197): continue Claude work its plan limit stopped.
@@ -429,11 +455,16 @@ impl Manager {
         }
         let mut continued = Vec::new();
         for id in ids {
-            if !local.sessions[&id].can_resume() {
+            // Opening the thread already starts its agent, on the new login.
+            let starting = local.sessions[&id].state == SessionState::Resuming;
+            if !starting && !local.sessions[&id].can_resume() {
                 continue;
             }
-            // The continuation of a `plan_only` loop run stays `plan_only` (ADR 0292).
-            let mut input = json!({"text":"keep working"});
+            if local.sessions[&id].queue_paused && local.settle_pause(&id, "resume").is_err() {
+                continue;
+            }
+            // The continuation of a `plan_only` loop run stays `plan_only` (ADR 0292). It goes before what waits.
+            let mut input = json!({"text":"keep working","first":true});
             if local.sessions[&id].resume_plan_only {
                 input["plan_only"] = json!(true);
             }
@@ -454,9 +485,9 @@ impl Manager {
                 continue;
             }
             // A sleep, not a crash: it settles the switch's own pending sleep and keeps the turn's one recovery.
-            if local.sessions[&id].handle.is_some() {
+            if !starting && local.sessions[&id].handle.is_some() {
                 self.release(local, &id);
-            } else if self.wake(local, &id).is_err() {
+            } else if !starting && self.wake(local, &id).is_err() {
                 continue;
             }
             continued.push(id);

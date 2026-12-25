@@ -447,7 +447,6 @@ function EmbeddedThreadChatWithComposer({
     selectedProviderComposerActions,
     selectedModel,
     setSelectedModel,
-    serviceTier: savedServiceTier,
     reasoningLevel,
     setReasoningLevel,
     permissionMode,
@@ -468,7 +467,7 @@ function EmbeddedThreadChatWithComposer({
     isLoadingModels,
   } = threadCreationOptions;
   const { save: saveModel, pendingModel } = useSaveThreadModel(threadId, setSelectedModel);
-  const [selectedServiceTier, setServiceTier] = useThreadSpeed(threadId, savedServiceTier);
+  const [selectedServiceTier, setServiceTier] = useThreadSpeed(threadId, defaultExecutionOptions?.serviceTier);
   const activeCloudProviderId = pendingSwitch?.providerId ?? threadProviderId;
   const cloudProviderOptions = useMemo(
     () => providerOptions.filter((option) => cloudCanRunHarness(option.value)),
@@ -617,11 +616,8 @@ function EmbeddedThreadChatWithComposer({
       updateExecution,
     ],
   );
-  const selectedExecutionServiceTier = isCloud
-    ? (cloudFastSupported ? serviceTier : undefined)
-    : supportsServiceTier
-      ? serviceTier
-      : undefined;
+  // A Cloud thread already has its speed, so its messages don't carry one.
+  const selectedExecutionServiceTier = !isCloud && supportsServiceTier ? serviceTier : undefined;
   const snapshotPermissionMode = defaultExecutionOptions?.permissionMode;
   const effectivePermissionMode =
     composer.permissionPolicy === "snapshot"

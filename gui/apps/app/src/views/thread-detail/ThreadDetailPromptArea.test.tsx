@@ -1317,7 +1317,7 @@ describe("ThreadDetailPromptArea", () => {
         model: "gpt-5",
         permissionMode: "auto",
         reasoningLevel: "medium",
-        serviceTier: undefined,
+        serviceTier: "default",
         supportsServiceTier: false,
         executionInputSources: {},
       },
@@ -1456,8 +1456,7 @@ describe("ThreadDetailPromptArea", () => {
 
     await waitFor(() => {
       expect(mocks.createQueuedMessageMutateAsync).toHaveBeenCalledWith(expect.objectContaining({
-        id: thread.id, model: "gpt-6-astra", reasoningLevel: "high", permissionMode: "full",
-        serviceTier: "default", hardQueue: true,
+        id: thread.id, model: "gpt-6-astra", reasoningLevel: "high", permissionMode: "full", hardQueue: true,
       }));
     });
   });

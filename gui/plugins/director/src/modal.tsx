@@ -394,6 +394,30 @@ function AutoCompact({ view, config, save }: Ready) {
   );
 }
 
+const ENVIRONMENTS = [
+  ["auto", "Auto", "Uses Cloud when available and falls back to Local."],
+  ["local", "Local", "Runs on your computer while Cloudroom is open."],
+  ["cloud", "Cloud", "Runs only in Cloud. Waits if Cloud is unavailable."],
+] as const;
+
+function Environment({ config, save, view }: Ready) {
+  return (
+    <div className="space-y-2" role="group" aria-label="Director environment">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className={`${LABEL} mr-auto`}>Environment</span>
+        {ENVIRONMENTS.map(([environment, label]) => (
+          <Chip key={environment} on={config.environment === environment} onClick={() => save({ environment })}>
+            {label}
+          </Chip>
+        ))}
+      </div>
+      <p role="status" className="text-xs text-muted-foreground">
+        {view.environmentPending ? "Pending sync. Other devices may still use the previous setting." : ENVIRONMENTS.find(([value]) => value === config.environment)?.[2]}
+      </p>
+    </div>
+  );
+}
+
 function UsageGuard({ config, save }: Ready) {
   return (
     <div className="space-y-2">
@@ -949,6 +973,7 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
                 >
                   <div className="space-y-6">
                     <Interval {...props} />
+                    <Environment {...props} />
                     {section(config.fallbacks.length > 0 ? "Agents" : "Agent", <Agent {...props} />)}
                     <Where {...props} />
                     <OpenThreadDiscovery {...props} />

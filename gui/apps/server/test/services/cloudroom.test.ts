@@ -1325,12 +1325,19 @@ it.each<[string, string[]]>([["a Cloud loop's pick", ["SENTRY_TOKEN"]], ["a name
     expect(service.sandboxes.keySource(odd.id)).toEqual({ secrets: "all,SENTRY_TOKEN" });
     // A Cloud thread's child and a fork get their source's files from this app, so it can't limit them.
     for (const asked of [{ originKind: null, parentThreadId: shared.id }, { originKind: "fork" as const, sourceThreadId: run.id }]) {
-      await expect(service.create({ ...start, ...asked, requestId: "limited", cloudSecrets: "none" }, true)).rejects.toThrow("of its own");
+      await expect(service.create({ ...start, ...asked, requestId: "limited", cloudSecrets: "none" }, true)).rejects.toMatchObject({ body: { code: "cloudroom_unsupported" } });
     }
     // Only a child or fork the user made in the app marks its first message as theirs, so it may unlock on turn 1 (#5005).
     const userChild = await service.create({ ...start, origin: "app", parentThreadId: shared.id, requestId: "user-child", originKind: null }, true);
     const userFork = await service.create({ ...start, origin: "app", originKind: "fork", sourceThreadId: run.id, requestId: "user-fork" }, true);
     expect([child, fork, userChild, userFork].map((made) => JSON.parse(command(harness.db, `first_${made.id}`)!.input).person)).toEqual([undefined, undefined, true, true]);
+    // Signed out, it says to sign in, as without --secrets. Only a real own Core server (no account) gets its own code,
+    // which scans start their readers on without --secrets; an account's VM keeps the refusal (#5340).
+    const account = { id: "11111111-1111-4111-8111-111111111111", email: "parent@example.com" }, core = { url: "http://127.0.0.1:9", token: "t".repeat(32) };
+    for (const [saved, body] of [[{ account }, { code: "cloudroom_not_configured" }], [core, { code: "cloudroom_own_core" }], [{ ...core, account }, { code: "cloudroom_unsupported" }]] as const) {
+      await writeFile(join(harness.config.dataDir, "cloudroom.json"), JSON.stringify(saved), { mode: 0o600 });
+      await expect(service.create({ ...start, requestId: "limited", originKind: null, cloudSecrets: "none" }, true)).rejects.toMatchObject({ body });
+    }
   } finally { service.stop(); await harness.cleanup(); }
 });
 
@@ -1629,12 +1636,12 @@ it("keeps Fast on the thread for every turn, and only the user changes it", asyn
     let text = ""; for await (const chunk of req) text += chunk;
     const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
     if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model", service_tier: true }] });
-    const command = req.url === "/v1/sessions/cr_speed/prompts" ? "prompt" : req.url === "/v1/sessions/cr_speed/model" ? "model" : null;
+    const [, session, action] = /^\/v1\/sessions\/(cr_\w+)\/(prompts|model)$/.exec(req.url ?? "") ?? [], command = action === "prompts" ? "prompt" : action;
     if (!command) return json({});
     const body = JSON.parse(text);
     sent.push([command, body.text, body.service_tier]);
     if (command === "model" && tooOld) return json({}, 422);
-    json({ session_id: "cr_speed", receipt: { request_id: body.request_id, command, state: "accepted", input: {} }, saving: {} }, 202);
+    json({ session_id: session, receipt: { request_id: body.request_id, command, state: "accepted", input: {} }, saving: {} }, 202);
   });
   core.listen(0, "127.0.0.1"); await once(core, "listening");
   const address = core.address();
@@ -1652,13 +1659,17 @@ it("keeps Fast on the thread for every turn, and only the user changes it", asyn
     expect((await request(thread.id, "PATCH", { serviceTier: "fast" })).status).toBe(200);
     await expect.poll(() => sent).toEqual([["model", undefined, "fast"]]);
     // Core has it, so messages leave it out and queued ones follow a later pick. Another agent's own speed is for its message.
-    await say("yours", { serviceTier: "fast" });
+    await say("yours");
     await say("agent", { senderThreadId: agent.id });
     await say("slow agent", { senderThreadId: agent.id, serviceTier: "default" });
     await expect.poll(() => sent.slice(1)).toEqual([["prompt", "yours", undefined], ["prompt", "agent", undefined], ["prompt", "slow agent", "default"]]);
     expect(speed()).toBe("fast");
+    // A new session (a project move) hears it with your next message.
+    harness.db.update(cloudroomThreads).set({ sessionId: "cr_moved" }).where(eq(cloudroomThreads.threadId, thread.id)).run();
+    await say("moved");
+    await expect.poll(() => sent.slice(4)).toEqual([["model", undefined, "fast"], ["prompt", "moved", undefined]]);
     // Picked on another device.
-    projectRecords(harness.db, thread.id, [{ sequence: 1, timestamp_ms: Date.now(), session_id: "cr_speed", kind: "receipt", data: { request_id: "phone", command: "model", state: "accepted", input: { service_tier: "default" } } }]);
+    projectRecords(harness.db, thread.id, [{ sequence: 1, timestamp_ms: Date.now(), session_id: "cr_moved", kind: "receipt", data: { request_id: "phone", command: "model", state: "accepted", input: { service_tier: "default" } } }]);
     expect(speed()).toBe("default");
     // An older Core refuses the pick, so each message carries it, another agent's too.
     tooOld = true;

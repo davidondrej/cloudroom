@@ -60,7 +60,7 @@ export function endedTurn(record: SessionRecord): ThreadEventTurnStatus | null {
   return turnStatus(receipt.data.state);
 }
 // The last error already says this: same title, or a Codex message moved to the start of its detail.
-const sameError = (last: { message?: unknown; detail?: unknown }, message: string) => last.message === message || (typeof last.detail === "string" && `${last.detail}\n\n`.startsWith(`${message}\n\n`));
+const sameError = (last: { message?: unknown; detail?: unknown }, message: string) => (typeof last.message === "string" && last.message.endsWith(message)) || (typeof last.detail === "string" && `${last.detail}\n\n`.startsWith(`${message}\n\n`));
 // A lost or failed agent: its stderr tail and Core's diagnostic ID (#949), which finds the exit record.
 const exitDetail = (data: Record<string, unknown>) => {
   const detail = [typeof data.stderr === "string" && `Harness stderr (last lines):\n${data.stderr.trimEnd()}`, typeof data.diagnostic_id === "string" && `Cloudroom diagnostic ID: ${data.diagnostic_id}`].filter(Boolean).join("\n\n");

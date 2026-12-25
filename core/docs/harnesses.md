@@ -81,6 +81,10 @@ With `pi_setup`, the helper also copies custom providers from `models.json` (Mac
 
 A Codex or Pi turn that fails on a subscription usage limit is recorded as `usage_limited`. A limited account may sign in with another ChatGPT account. After a successful sign-in, import, or authenticated `POST /v1/accounts/codex/switched` (for logins installed outside the core), the core verifies the account. If it is usable, the core restarts each quota-stopped session's harness so it loads the new login, then sends `keep working`. The response lists `continued` session IDs. Manually stopped, busy, or queued sessions are left alone; nothing is resent twice. Other idle Codex sessions keep their loaded login until their next restart.
 
+### Continue after a rejected Codex login
+
+When OpenAI refuses to renew a session's Codex login, the turn fails with `Codex's login was rejected (not Cloudroom's). Codex said: …`. Core then pauses that session as Stop does (`login_paused`, a `stop` receipt whose ID starts with `login_`), so queued prompts wait instead of failing one by one, also through a sleep. A sign-in, `.../switched`, `POST /v1/accounts/codex/renewed` (a newer login of the same account, which leaves plan limits alone), or a restart verifies the new login. If it works, Core lifts the pause and sends `keep working` first, since Codex still has the refused message in its history, then the queued prompts in order. A user's `resume` or Stop works as always.
+
 ## API and compatibility
 
 Select a configured harness when creating a session:

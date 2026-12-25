@@ -49,6 +49,7 @@ pub fn router(manager: Arc<Manager>, token: String) -> Router {
         .route("/v1/accounts/codex/login", post(codex_login))
         .route("/v1/accounts/codex/import", post(codex_import))
         .route("/v1/accounts/codex/switched", post(codex_switched))
+        .route("/v1/accounts/codex/renewed", post(codex_renewed))
         .route("/v1/accounts/claude/switched", post(claude_switched))
         .route("/v1/accounts/cursor/switched", post(cursor_switched))
         .route(
@@ -367,7 +368,12 @@ async fn codex_import(
     Ok(Json(manager.import_codex_login(credentials).await?))
 }
 async fn codex_switched(State(manager): State<Arc<Manager>>) -> Json<Value> {
-    let (status, continued) = manager.codex_switched().await;
+    let (status, continued) = manager.codex_switched(false).await;
+    Json(json!({"account":status,"continued":continued}))
+}
+/// The website wrote a newer login of the same account: only threads the old one paused continue.
+async fn codex_renewed(State(manager): State<Arc<Manager>>) -> Json<Value> {
+    let (status, continued) = manager.codex_switched(true).await;
     Json(json!({"account":status,"continued":continued}))
 }
 /// The website wrote a new Claude login to this sandbox (ADR 0117).

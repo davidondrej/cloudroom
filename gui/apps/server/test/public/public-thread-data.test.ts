@@ -2409,6 +2409,86 @@ describe("public thread data routes", () => {
     });
   });
 
+  it("names why an idle thread's last turn failed, never an earlier recovered error (#3982)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedThreadFixture(harness, {
+        thread: { status: "idle" },
+      });
+      const message =
+        "The model `gpt-6.1-terra` does not exist: Reported by Codex (modelNotFound).";
+      let sequence = 0;
+      const seed = (type: string, data: object, turnId?: string) =>
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          providerThreadId: "provider-output",
+          scope: turnId ? turnScope(turnId) : threadScope(),
+          sequence: ++sequence,
+          type,
+          data: type.startsWith("turn/")
+            ? { providerThreadId: "provider-output", ...data }
+            : data,
+        } as never);
+      // A Cloud thread goes idle again after a failed turn: its error counts until a later turn completes.
+      const turn = (turnId: string, status: string | null, error?: string) => {
+        seed("client/turn/requested", {
+          direction: "outbound",
+          requestId: encodeClientTurnRequestIdNumber({ value: sequence + 1 }),
+          input: [{ type: "text", text: "Read" }],
+          target: { kind: "new-turn" },
+          initiator: "user",
+          senderThreadId: null,
+          request: { method: "turn/start", params: {} },
+          execution: {
+            model: "gpt-6.1-terra",
+            reasoningLevel: "low",
+            permissionMode: "full",
+            serviceTier: "default",
+            source: "client/turn/requested",
+          },
+          source: "tell",
+        });
+        if (status) seed("turn/started", {}, turnId);
+        if (error)
+          seed(
+            "system/error",
+            { code: "modelNotFound", message: error },
+            turnId,
+          );
+        if (status) seed("turn/completed", { status }, turnId);
+      };
+      const error = async () =>
+        (
+          (await readJson(
+            await harness.app.request(`/api/v1/threads/${thread.id}/output`),
+          )) as { error: unknown }
+        ).error;
+      turn("turn-1", "failed", message);
+      expect(await error()).toBe(message);
+      turn("turn-2", "completed");
+      expect(await error()).toBeNull();
+      // A late child failure does not undo the parent's successful reply.
+      seed("turn/started", { parentToolCallId: "call-1" }, "child");
+      seed("system/error", { code: "modelNotFound", message }, "child");
+      seed("turn/completed", { status: "failed" }, "child");
+      expect(await error()).toBeNull();
+      turn("turn-3", "failed");
+      expect(await error()).toBeNull();
+      // A stalled start stopped before its turn began never failed.
+      turn("turn-4", null, "The provider did not start this turn within 120s.");
+      expect(await error()).toBeNull();
+      // Cloudflare's challenge page is named, never pasted (#2601, #5181).
+      const page = `<!DOCTYPE html><html><head><title>Just a moment...</title><style>${"x".repeat(2_000)}</style></head><body></body></html>`;
+      turn(
+        "turn-5",
+        "failed",
+        `unexpected status 403 Forbidden: ${page}, request id: req_1`,
+      );
+      expect(await error()).toBe(
+        'unexpected status 403 Forbidden: [HTML page "Just a moment..." omitted], request id: req_1',
+      );
+    });
+  });
+
   it("names a newer reply the open turn is still writing, until it completes (#2451)", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedThreadFixture(harness, {

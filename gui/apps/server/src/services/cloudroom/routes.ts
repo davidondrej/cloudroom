@@ -1276,6 +1276,14 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     });
   }
   app.post("/api/v1/cloudroom/account/sign-in", async (context) => context.json(await cloudroomAccount(deps).signIn(await context.req.json())));
+  app.post("/api/v1/cloudroom/account/browser-launch", async (context) => {
+    cloudroomAccount(deps).browserLaunch(await context.req.json());
+    return context.json({ ok: true });
+  });
+  app.post("/api/v1/cloudroom/account/sign-in-code", async (context) => {
+    await cloudroomAccount(deps).submitCode(await context.req.json());
+    return context.json({ ok: true });
+  });
   app.post("/api/v1/cloudroom/account/cancel", (context) => { cloudroomAccount(deps).cancel(); return context.json({ ok: true }); });
   app.post("/api/v1/cloudroom/account/logout", async (context) => { await cloudroomAccount(deps).logout(); return context.json({ ok: true }); });
   app.get("/api/v1/cloudroom", async (context) => context.json(await cloudroom(deps).status()));

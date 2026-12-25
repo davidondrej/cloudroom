@@ -5619,6 +5619,39 @@ describe("workflow scan chat redaction", () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toBe("<system-reminder>a".repeat(10_000));
   });
+
+  it("masks short prefixed keys and Telegram bot tokens, keeps lookalike words, in linear time (#5340)", () => {
+    // Made-up tokens, built from pieces.
+    const body = "Xq7Rt2Lm9Kw4Zs8Vn3Bc6Hy1Pd5FgHjKl";
+    const keys = [
+      `dap${"i_p-"}${body.slice(0, 30)}`,
+      `h${"f_"}${body.replace(/\d/g, "a").slice(0, 34)}`,
+      `tvl${"y-dev-"}${body.slice(0, 32)}`,
+      `f${"c-"}${"3f9a1c7e5b2d8a4f".repeat(2)}`,
+      `glpa${"t-"}${body.slice(0, 20)}`,
+      `gs${"k_"}${body.slice(0, 30)}`,
+      `密钥是h${"f_"}${body.slice(0, 32)}`,
+      `api.telegram.org/bot${"7012345678"}:A${"A"}${body}/sendMessage`,
+    ];
+    const kept =
+      "fc-barcelona-highlights-video hf_hub_download_with_retry dapi_client_wrapper_module ports 8080:8080";
+    const result = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        "import sys, time; sys.path.insert(0, sys.argv[1]); import extract; t = time.time(); extract.clean('密fc-1 hf_ dapi_9 tvly- 12345:AA ' * 3300); print(round(time.time() - t, 1)); print(extract.clean(sys.stdin.read()), end='')",
+        join(import.meta.dirname, "../skills/workflow-scan"),
+      ],
+      { encoding: "utf8", input: [...keys, kept].join(" "), timeout: 5_000 },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const [seconds, cleaned] = result.stdout.split("\n");
+    expect(Number(seconds)).toBeLessThan(1);
+    expect(cleaned).toBe(
+      `${"[masked] ".repeat(6)}密钥是[masked] api.telegram.org/bot[masked]/sendMessage ${kept}`,
+    );
+  });
 });
 
 describe("scan readers on Windows (#2810)", () => {
@@ -6156,6 +6189,87 @@ finally:
     expect(out.status, out.stderr).toBe(0);
   });
 
+  it("wait names an idle reader's failed turn and skips a retry only for a refusal in that error, never in an answer (#5181)", () => {
+    const out = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `
+import contextlib, io, json, os, subprocess, sys, tempfile; sys.path.insert(0, sys.argv[1]); import readers
+readers.time.sleep = lambda s: None
+def run(answer, error, title=None, status="idle", show=None, first=None):
+    spawned, shows = [], []
+    def cli(*a, check=False, timeout=None):
+        if a[:2] == ("thread", "list"): result = [{"id": t, "status": status} for t in ("t1", "t2")]
+        elif a[:2] == ("thread", "output"): result = {"output": answer, "error": error}
+        elif a[:2] == ("thread", "spawn"): spawned.append(a); result = {"id": "t2"}
+        elif a[:2] == ("thread", "show"): shows.append(a); result = show or {}
+        else: result = {}
+        return subprocess.CompletedProcess(a, 0, json.dumps(result), "")
+    readers.cli = cli
+    with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
+        os.mkdir(d + "/slices"); open(d + "/slices/slice-01.txt", "w").write("Repo: acme/x\\n")
+        readers.save(d, {"provider": "p", "model": "m", "all": ["t1"], "title": title, "readers": {"01": {"id": "t1", "tries": 2 if first else 1, "first": first}}})
+        readers.wait(d, 60)
+    print(json.dumps([len(spawned), out.getvalue(), len(shows)]))
+run(None, '403: {"message":"Uncensored requires a paid Cloudroom plan.","type":"authentication_error"}\\ndetail')
+run(None, "The model \`gpt-6.1-terra\` does not exist or you do not have access to it.")  # Codex modelNotFound
+run(None, 'unexpected status 403 Forbidden: [HTML page "Just a moment..." omitted], request id: req_1')  # Codex's Cloudflare challenge (#2601)
+run("There's an issue with the selected model. GitHub authentication is not available in Cloud.", None, "Cyber scan")
+run("You've hit your limit · resets 3pm (UTC)", "Claude's plan limit (not Cloudroom's). Resumes at 15:00 UTC")
+claude = "There's an issue with the selected model (claude-haiku-5-5). Run /model to pick a different model."
+run(claude, claude)  # Claude says its model refusal as its answer and as the turn's error
+run(None, None, status="error", show={"thread": {"status": "error"}, "cloud": {"error": "This model is unavailable on Cloud. Refresh the model selection."}})
+run(None, "Confirm the one-time Uncensored notice in the harness picker before sending a message.")
+run(claude, claude, first="Start failed")`,
+        join(import.meta.dirname, "../skills/workflow-scan"),
+      ],
+      { encoding: "utf8" },
+    );
+    expect(out.status, out.stderr).toBe(0);
+    const [denied, model, flaky, answered, limit, claude, errored, notice, retry] = out.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as [number, string, number]);
+    expect(denied).toEqual([
+      0,
+      'done, no output from readers 01\nReaders 01 could not run: 403: {"message":"Uncensored requires a paid Cloudroom plan.","type":"authentication_error"}\n',
+      0,
+    ]);
+    expect(model![0]).toBe(0);
+    expect(notice![0]).toBe(0);
+    expect(retry![1]).toContain("Start failed; retry failed: There's an issue with the selected model");
+    expect(model![1]).toContain("could not run: The model `gpt-6.1-terra`");
+    // A retry can change other errors, a 403 included; the retry's own reason is kept.
+    expect(flaky).toEqual([
+      1,
+      'done, no output from readers 01\nReaders 01 could not run: unexpected status 403 Forbidden: [HTML page "Just a moment..." omitted], request id: req_1\n',
+      0,
+    ]);
+    // An answer is never read as a refusal (#3982's Cyber reader), and a usage-limit answer still wins.
+    expect(answered![0]).toBe(1);
+    expect(limit).toEqual([
+      1,
+      expect.stringContaining(
+        "1 of 1 readers answered only: reader reported a usage limit (resets 3pm UTC)",
+      ),
+      0,
+    ]);
+    // A refusal that skips the retry is the reader's reason, next to main's "answered only" line.
+    expect(claude).toEqual([
+      0,
+      `done, no output from readers 01\n1 of 1 readers answered only: answer contained no scan lines\nReaders 01 could not run: ${"There's an issue with the selected model (claude-haiku-5-5). Run /model to pick a different model."}\n`,
+      0,
+    ]);
+    // An errored reader's saved refusal needs no second lookup at "done".
+    expect(errored).toEqual([
+      0,
+      "done, no output from readers 01\nReaders 01 could not run: This model is unavailable on Cloud. Refresh the model selection.\n",
+      1,
+    ]);
+  });
+
   it("wait restarts a reader with its skill's reader.md after an app restart moved the skills folder (#3494)", async () => {
     const dir = await mkdtemp(join(tmpdir(), "bb-3494-"));
     onTestFinished(() => rm(dir, { recursive: true, force: true }));
@@ -6219,6 +6333,103 @@ readers.wait(d, 20)`,
     expect(await readFile(join(dir, "lines.txt"), "utf8")).toContain(
       `not checked: No such file or directory: ${gone}`,
     );
+  });
+
+  it("spawn starts no Uncensored reader on an account that can't use it (#5181)", () => {
+    const out = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `
+import json, os, subprocess, sys, tempfile; sys.path.insert(0, sys.argv[1]); import readers
+for status in ("not-eligible", "not-accepted", "ready", "fails", "unknown"):
+    spawned = []
+    def cli(*a, check=False, timeout=None):
+        if a[:3] == ("cloud", "uncensored", "status"):
+            if status == "fails": raise subprocess.CalledProcessError(1, a, "", "Error: Cloud unavailable")
+            message = {"not-eligible": "Uncensored needs a paid plan.", "not-accepted": "Confirm the notice."}.get(status)
+            return subprocess.CompletedProcess(a, 0, json.dumps({"state": status, "message": message}), "")
+        if a[:2] == ("thread", "spawn"): spawned.append(a)
+        return subprocess.CompletedProcess(a, 0, json.dumps({"id": "t1", "status": "pending"}), "")
+    readers.cli = cli
+    with tempfile.TemporaryDirectory() as d:
+        os.mkdir(d + "/slices"); open(d + "/slices/slice-01.txt", "w").write("### c-0123abcd x\\n")
+        try: readers.spawn(d, "uncensored", "uncensored/deepseek-v4-1-flash-1214-uncensored")
+        except SystemExit as e: print(status, "exit:", str(e).splitlines()[0])
+    print(status, "spawned:", len(spawned))`,
+        join(import.meta.dirname, "../skills/workflow-scan"),
+      ],
+      { encoding: "utf8" },
+    );
+    expect(out.status, out.stderr).toBe(0);
+    // Only confirmed access should spend Cloud threads.
+    expect(
+      out.stdout
+        .split("\n")
+        .filter((line) => !line.includes("reader threads created")),
+    ).toEqual([
+      "not-eligible exit: Uncensored needs a paid plan.",
+      "not-eligible spawned: 0",
+      "not-accepted exit: Confirm the notice.",
+      "not-accepted spawned: 0",
+      "ready spawned: 1",
+      "fails exit: Could not verify Uncensored access. Retry room-cli cloud uncensored status.",
+      "fails spawned: 0",
+      "unknown exit: Could not verify Uncensored access. Retry room-cli cloud uncensored status.",
+      "unknown spawned: 0",
+      "",
+    ]);
+  });
+
+  it("spawn and wait's retry start every reader with --secrets none, and without it only on own Core's refusal (#5340)", () => {
+    const out = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `
+import json, os, subprocess, sys, tempfile; sys.path.insert(0, sys.argv[1]); import readers
+# The app's answer to --secrets at spawn, then at wait: only own Core's code may start a reader without it.
+codes = {"own core": "cloudroom_own_core", "vm": "cloudroom_unsupported", "unknown": None}
+for name, at_spawn, at_wait in [("cloud", "cloud", "cloud"), ("own core", "own core", "own core"), ("vm", "vm", None), ("unknown", "unknown", None), ("switched", "own core", "cloud")]:
+    now, tried = [at_spawn], []
+    def cli(*a, check=False, timeout=None):
+        if a[:2] == ("thread", "spawn"):
+            tried.append("none" if "--secrets" in a else "all")
+            if "--secrets" in a and now[0] != "cloud":
+                code = codes[now[0]]
+                raise subprocess.CalledProcessError(1, a, json.dumps({"ok": False, "code": code}) if code else "", "Error: refused")
+        return subprocess.CompletedProcess(a, 0, json.dumps([{"id": "t1", "status": "error"}] if a[:2] == ("thread", "list") else {"id": "t1", "status": "pending"}), "")
+    readers.cli = cli
+    with tempfile.TemporaryDirectory() as d:
+        os.mkdir(d + "/slices"); open(d + "/slices/slice-01.txt", "w").write("### c-0123abcd x\\n")
+        try:
+            readers.spawn(d, "p", "m")
+        except SystemExit as e:
+            print(name, "spawn", tried, str(e).splitlines()[0])
+            continue
+        print(name, "spawn", tried)
+        now[0], tried[:] = at_wait, []
+        readers.wait(d, 1)
+        print(name, "wait", tried)`,
+        join(import.meta.dirname, "../skills/workflow-scan"),
+      ],
+      { encoding: "utf8" },
+    );
+    expect(out.status, out.stderr).toBe(0);
+    expect(
+      out.stdout.split("\n").filter((line) => / (spawn|wait) \[/.test(line)),
+    ).toEqual([
+      "cloud spawn ['none']",
+      "cloud wait ['none']",
+      "own core spawn ['none', 'all']",
+      "own core wait ['none', 'all']",
+      "vm spawn ['none'] Reader 01 could not start: refused",
+      "unknown spawn ['none'] Reader 01 could not start: refused",
+      "switched spawn ['none', 'all']",
+      "switched wait ['none']",
+    ]);
   });
 });
 

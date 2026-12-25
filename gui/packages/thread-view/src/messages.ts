@@ -115,7 +115,7 @@ const CORE_PLAN_LIMIT = "plan limit (not Cloudroom's).";
 export const ANTIGRAVITY_QUOTA_USED_UP =
   "Antigravity's quota is used up (not Cloudroom's).";
 /** How Core marks a login the agent rejected mid-thread (core/src/runtime/mod.rs `LOGIN_REJECTED`). */
-const CORE_LOGIN_REJECTED = "login was rejected (not Cloudroom's).";
+export const CORE_LOGIN_REJECTED = "login was rejected (not Cloudroom's).";
 /** Claude/Codex plan-limit text when an older Core or saved history missed the wrapper ("You've hit your Fable limit · resets …"). */
 const PROVIDER_PLAN_LIMIT_RE =
   /\bYou['’]ve (?:hit|reached) your (?:\S+\s+){0,4}limit\b/iu;

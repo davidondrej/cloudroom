@@ -3,7 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { ApiError } from "../../src/errors.js";
-import { startSetupTelemetry, scrub, scrubFeedback } from "../../src/services/cloudroom/setup-telemetry.js";
+import { startSetupTelemetry, reportSignIn, signInTrackingEnabled, scrub, scrubFeedback } from "../../src/services/cloudroom/setup-telemetry.js";
 import { CloudStatusPreviews } from "../../src/services/cloudroom/status-previews.js";
 
 // Telemetry never sends paths or secrets (ADR 0198). Every setup message, Windows error, and crash log goes through scrub().
@@ -78,8 +78,9 @@ it("reports helper failures with only fixed fields, and nothing when opted out",
   let calls = 0, bothSent = () => {};
   const sent = new Promise<void>(resolve => { bothSent = resolve; });
   const setupEvent = vi.fn(async () => { if (++calls === 2) bothSent(); });
-  startSetupTelemetry({ telemetry: { capture() {} }, config: { dataDir }, logger: { debug() {} }, db: {}, sandboxes: { setupEvent }, telemetryAllowed: true } as never);
-  const previews = () => new CloudStatusPreviews({ epoch: 1, stopped: false, host: { deps: {} }, changeConnection: (run: () => Promise<void>) => run() } as never, {} as never);
+  const capture = vi.fn();
+  startSetupTelemetry({ telemetry: { capture }, config: { dataDir }, logger: { debug() {} }, db: {}, sandboxes: { setupEvent }, telemetryAllowed: true } as never);
+  const previews = () => new CloudStatusPreviews({ epoch: 1, stopped: false, host: { deps: {} }, savedConnection: async () => null, changeConnection: (run: () => Promise<void>) => run() } as never, {} as never);
   const failTwice = async () => {
     const helper = previews();
     for (let i = 0; i < 2; i++) { helper.retryPreviews(); await helper.ensurePreviews({ previews: true } as never); }
@@ -89,7 +90,15 @@ it("reports helper failures with only fixed fields, and nothing when opted out",
   expect(await failTwice()).toContain("/grant 'ACME\\jdoe:(OI)(CI)F'");
   // Opted out, both reporters return before any async work, so nothing can arrive later.
   expect(setupEvent).not.toHaveBeenCalled();
+  expect(signInTrackingEnabled()).toBe(false);
+  const attempt = "a".repeat(32);
+  reportSignIn(attempt, "started");
+  expect(capture).not.toHaveBeenCalled();
   telemetryEnabled = true;
+  expect(signInTrackingEnabled()).toBe(true);
+  reportSignIn(undefined, "completed");
+  reportSignIn(attempt, "code_submitted");
+  expect(capture.mock.calls).toEqual([[{ name: "desktop_sign_in", properties: { attempt, stage: "code_submitted", seconds_since_first_launch: expect.any(Number) } }]]);
   await failTwice();
   await sent;
   const fixed = { outcome: "failed", seconds_since_first_launch: expect.any(Number), install_id: expect.stringMatching(/^[a-f0-9]{32}$/) };

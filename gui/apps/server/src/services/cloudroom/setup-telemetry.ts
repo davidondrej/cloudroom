@@ -103,6 +103,17 @@ export function reportCliInstall(cli: string, trigger: CliInstallTrigger, outcom
   }), {}, details.saveToDb !== false);
 }
 
+type SignInStage = "started" | "listening" | "listen_failed" | "browser_launched" | "browser_failed" | "callback_received" | "callback_rejected" | "code_submitted"
+  | "code_rejected" | "redeem_failed" | "redeemed" | "save_failed" | "completed" | "expired" | "cancelled" | "replaced";
+
+export function signInTrackingEnabled() {
+  try { return sharingEnabled(deps); } catch { return false; }
+}
+
+export function reportSignIn(attempt: string | undefined, stage: SignInStage) {
+  if (attempt) capture("desktop_sign_in", () => ({ attempt, stage }));
+}
+
 export function reportSignInFailed(message: string): void {
   capture("account_sign_in_failed", () => ({ message: scrub(message) }));
 }
@@ -309,9 +320,9 @@ export function reportMacHelperDown(): void {
 }
 
 /** Telemetry must never break setup, so building or sending an event can't throw. `eventOnly` never reaches our database. */
-function capture(name: "setup_snapshot" | "agent_connect" | "cli_install" | "account_sign_in_failed" | "update_install" | "update_ready" | "app_crash" | "windows_install", properties: () => Record<string, TelemetryValue>, eventOnly: Record<string, TelemetryValue> = {}, saveToDb = true): void {
-  if (!sharingEnabled(deps)) return;
+function capture(name: "setup_snapshot" | "agent_connect" | "cli_install" | "desktop_sign_in" | "account_sign_in_failed" | "update_install" | "update_ready" | "app_crash" | "windows_install", properties: () => Record<string, TelemetryValue>, eventOnly: Record<string, TelemetryValue> = {}, saveToDb = true): void {
   try {
+    if (!sharingEnabled(deps)) return;
     const event: Record<string, TelemetryValue> = { ...properties(), seconds_since_first_launch: secondsSinceFirstLaunch() };
     deps.telemetry.capture({ name, properties: { ...event, ...eventOnly } });
     if (saveToDb && (event.outcome === "failed" || event.reason === "connect_failed" || event.reason === "cloud_failed")) void save(name, event);

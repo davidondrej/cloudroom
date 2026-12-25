@@ -12,6 +12,7 @@ import {
   tooBigReason,
   type TooBigFiles,
 } from "@/components/promptbox/TooBigFiles";
+import { shrinkBigImages } from "@/lib/composer/image-previews";
 import { dropFailedUploads } from "@/lib/stored-uploads";
 import type { InlineComposerDraftSession } from "./useActiveComposerDraft";
 
@@ -114,7 +115,7 @@ export function useDraftAttachmentUploads({
       }));
       const failures: AttachmentFailure[] = [];
       try {
-        for (const file of files) {
+        for (const file of await shrinkBigImages(files)) {
           // Oversized files never start uploading.
           const limit = limitPassed(file);
           if (limit !== null) {

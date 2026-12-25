@@ -1,5 +1,5 @@
 export const PLUGIN_SDK_PACKAGE_NAME = "@cloudroom-dev/plugin-sdk";
-export const PLUGIN_SDK_VERSION = "0.6.64";
+export const PLUGIN_SDK_VERSION = "0.6.65";
 export const PLUGIN_SDK_NPM_VERSION = PLUGIN_SDK_VERSION;
 /** The last compatible version on npm under the old name, `@get-bb/plugin-sdk`. */
 export const LEGACY_BB_PLUGIN_SDK_NPM_VERSION = "0.6.49";

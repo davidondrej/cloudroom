@@ -10,6 +10,7 @@ it("exposes account status, sign-in, cancellation and local logout over the same
   } }) });
   expect(await sdk.cloudroom.status()).toEqual({ account: null, ready: false });
   expect(await sdk.cloudroom.signIn()).toEqual({ url: "https://www.cloudroom.dev/desktop" });
+  await sdk.cloudroom.submitSignInCode("K7QF-M2XD");
   await sdk.cloudroom.cancel(); await sdk.cloudroom.logout();
   await sdk.cloudroom.retryStart("thread");
   await sdk.cloudroom.threadWorkspace("thread");
@@ -26,6 +27,7 @@ it("exposes account status, sign-in, cancellation and local logout over the same
   expect(calls).toEqual([
     { path: "/api/v1/cloudroom/account", method: "GET", body: null },
     { path: "/api/v1/cloudroom/account/sign-in", method: "POST", body: {} },
+    { path: "/api/v1/cloudroom/account/sign-in-code", method: "POST", body: { code: "K7QF-M2XD" } },
     { path: "/api/v1/cloudroom/account/cancel", method: "POST", body: {} },
     { path: "/api/v1/cloudroom/account/logout", method: "POST", body: {} },
     { path: "/api/v1/cloudroom/threads/thread/retry-start", method: "POST", body: {} },

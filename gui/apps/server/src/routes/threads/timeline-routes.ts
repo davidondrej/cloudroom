@@ -48,6 +48,7 @@ import {
 import {
   findThreadEvent,
   formatStoredEventRows,
+  getIdleTurnErrorText,
   getLastThreadOutput,
   getOpenTurnWarning,
   getTurnErrorText,
@@ -514,11 +515,14 @@ export function registerThreadTimelineDataRoutes(
       thread.status !== "idle" && thread.status !== "error";
 
     // Surface terminal errors (#571, #390) and active stall/retry notices (#977, #1853).
+    // Scans read why an idle one's last turn failed (#5181).
     let errorText: string | null = null;
     if (thread.status === "error") {
       errorText = getTurnErrorText(deps.db, thread.id);
     } else if (thread.status === "active") {
       errorText = getOpenTurnWarning(deps.db, thread.id);
+    } else if (thread.status === "idle") {
+      errorText = getIdleTurnErrorText(deps.db, thread.id);
     }
 
     return context.json({

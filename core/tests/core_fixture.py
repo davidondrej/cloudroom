@@ -145,6 +145,13 @@ def codex():
                     event("turn/completed", turn={"id": turn, "status": "failed", "error": {"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}})
                     continue
                 reply = {"id": message["id"], "result": {"turn": {"id": turn}}}
+                if Path('auth-state').exists() and Path('auth-state').read_text() == 'unauthorized':
+                    # OpenAI refuses to renew the login, as real Codex reports it.
+                    refused = {"message": "Your access token could not be refreshed because your refresh token was already used.", "codexErrorInfo": "unauthorized"}
+                    send(reply); event("turn/started", turn={"id": turn, "status": "inProgress"})
+                    event("error", turnId=turn, error=refused, willRetry=False)
+                    event("turn/completed", turn={"id": turn, "status": "failed", "error": refused})
+                    continue
                 if text == "reply-first":
                     send(reply)
                     time.sleep(.05)
@@ -991,6 +998,29 @@ class RecoveryTests(unittest.TestCase):
                 self.assertNotIn(f"auto_{loop.replace('-', '')}_{n}", self.status()["receipts"])
         finally:
             api.close()
+
+    def test_a_rejected_codex_login_holds_the_queue_until_a_new_one_then_runs_all_in_order(self):
+        login, done = self.repo / "auth-state", lambda key: self.status()["receipts"][key]["state"] == "completed"
+        renewed = lambda: self.service.request("POST", "/v1/accounts/codex/renewed", {})["continued"]
+        login.write_text("unauthorized")
+        self.seed(); self.start(); self.ready()
+        self.prompt("one", "delay one"); self.prompt("two", "two"); self.prompt("three", "three")
+        (self.repo / "release").touch()
+        self.wait(lambda: self.status()["login_paused"], "held queue")
+        self.assertIn("login was rejected (not Cloudroom's)", self.status()["receipts"]["one"]["error"])
+        # Neither the same dead login nor a sleep of the sandbox runs or loses a waiting message.
+        self.assertEqual(renewed(), [])
+        self.service.stop(); self.start(); self.ready()
+        self.assertEqual((self.status()["queue"], self.status()["queue_paused"], self.turns()), (["two", "three"], True, ["delay one"]))
+        login.write_text("ready")
+        self.assertEqual(renewed(), ["cr_seed"])
+        self.wait(lambda: done("three"), "waiting messages ran")
+        self.assertEqual((self.turns(), self.status()["queue_paused"], renewed()), (["delay one", "keep working", "two", "three"], False, []))
+        # A sandbox that slept through the sign-in goes on when it wakes with the new login.
+        login.write_text("unauthorized")
+        self.prompt("four", "four"); self.wait(lambda: self.status()["login_paused"] and self.status()["queue_paused"], "held again")
+        self.service.stop(); login.write_text("ready"); self.start()
+        self.wait(lambda: self.turns()[-1] == "keep working" and not self.status()["queue_paused"], "went on after the wake")
 
     def test_malformed_rollout_does_not_poison_the_journal_or_service_restart(self):
         self.seed(); self.start(); self.ready()
@@ -1995,7 +2025,8 @@ for line in sys.stdin:
         self.assertEqual([(m["model"], m["reasoning_levels"]) for m in harness["models"]],
                          [("gemini-4-hydrogen", ["low", "high"]), ("gemini-4-neon", ["low", "high"])])
 
-    def test_acp_rewind_restarts_with_prior_transcript(self):
+    def fake_agy(self):
+        """`agy acp`. The `offline` file counts the next chats opened without a model list, as when Google is unreachable."""
         home = self.root / "home"
         log = self.root / "agy-prompts.jsonl"
         fail_next = self.root / "fail-next-start"
@@ -2004,7 +2035,7 @@ for line in sys.stdin:
         agy = home / ".local" / "bin" / "agy"
         agy.write_text(f"""#!{sys.executable}
 import json, os, pathlib, sys, time, uuid
-fail = pathlib.Path({str(fail_next)!r})
+fail, offline = pathlib.Path({str(fail_next)!r}), pathlib.Path({str(self.root / "offline")!r})
 if fail.exists():
     fail.unlink()
     if fail.with_suffix(".kill").exists():  # #4166: the live agent dies while its replacement starts.
@@ -2019,8 +2050,10 @@ for line in sys.stdin:
     method = ask["method"]
     if method == "initialize":
         result = {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}
-    elif method == "session/new":
-        result = {{"sessionId": sid, "configOptions": []}}
+    elif method in ("session/new", "session/resume"):
+        sid, left = ask["params"].get("sessionId", sid), int(offline.read_text()) if offline.exists() else 0
+        if left: offline.write_text(str(left - 1))
+        result = {{"sessionId": sid, "configOptions": [] if left else [{{"id": "model", "currentValue": "gemini-4-neon"}}]}}
     elif method == "session/prompt":
         n += 1
         text = "".join(p.get("text", "") for p in ask["params"]["prompt"] if p.get("type") == "text")
@@ -2032,6 +2065,28 @@ for line in sys.stdin:
     print(json.dumps({{"jsonrpc": "2.0", "id": ask["id"], "result": result}}), flush=True)
 """)
         agy.chmod(0o755)
+        return log, fail_next
+
+    def test_antigravity_waits_for_google_and_keeps_queued_messages(self):
+        self.fake_agy()
+        offline = self.root / "offline"
+        self.env["CLOUDROOM_TEST_RPC_TIMEOUT_MS"] = "2000"  # Gives up after 4 s instead of 60.
+        state = lambda: self.service.session("cr_agy")
+        send = lambda key: self.service.request("POST", "/v1/sessions/cr_agy/prompts", {"request_id": key, "text": key}, 202)
+        offline.write_text("1"); self.start()
+        self.service.request("POST", "/v1/sessions", {"request_id": "agy", "harness": "antigravity", "model": "gemini-4-neon"}, 202)
+        send("first")
+        until(lambda: state()["receipts"]["first"]["state"] == "completed", "a late model list", 20)
+        (self.root / "home/.gemini/antigravity-cli/conversations" / f"{state()['native_id']}.db").touch()
+        self.service.stop(); offline.write_text("99"); self.start(); send("kept")
+        until(lambda: state().get("startup_error") == "startup_timeout", "Google stays unreachable", 20)
+        self.assertEqual(state()["queue"], ["kept"])
+        offline.unlink()
+        self.service.request("POST", "/v1/sessions/cr_agy/resume", {"request_id": "again"}, 202)
+        until(lambda: state()["receipts"]["kept"]["state"] == "completed", "the kept message", 20)
+
+    def test_acp_rewind_restarts_with_prior_transcript(self):
+        log, fail_next = self.fake_agy()
         self.start()
         self.service.request("POST", "/v1/sessions", {"request_id": "agy1", "harness": "antigravity"}, 202)
         sid = "cr_agy1"

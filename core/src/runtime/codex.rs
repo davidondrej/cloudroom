@@ -773,6 +773,15 @@ impl Adapter for Protocol {
                     let said = error.as_deref().unwrap_or("usage limit reached");
                     error = Some(super::plan_limit_error("Codex", resets, said));
                 }
+                // Codex says this only when OpenAI refuses to renew its ChatGPT login: nothing but a new login helps.
+                if params["turn"]["error"]["codexErrorInfo"] == "unauthorized" {
+                    events.push(Event::Authentication { accepted: false });
+                    let said = error.as_deref().unwrap_or("sign in again");
+                    error = Some(format!(
+                        "Codex's {} Codex said: {said}",
+                        super::LOGIN_REJECTED
+                    ));
+                }
                 events.extend(state.finished(
                     params["turn"]["status"].as_str().unwrap_or("unknown"),
                     error,

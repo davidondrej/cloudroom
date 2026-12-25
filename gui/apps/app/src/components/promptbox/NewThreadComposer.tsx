@@ -99,6 +99,7 @@ import { newThreadEnvironmentArgsToSeed } from "@/components/plugin/new-thread-e
 import { PluginSlotMount } from "@/components/plugin/PluginSlotMount";
 import { usePluginSlots } from "@/lib/plugins/slots";
 import { useUploadPromptAttachment } from "@/hooks/mutations/project-mutations";
+import { shrinkBigImages } from "@/lib/composer/image-previews";
 import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provider-queries";
 import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
 import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
@@ -1742,9 +1743,13 @@ export function NewThreadComposer({
     add: promptDraft.addAttachment,
   });
   const handleAttachFiles = useCallback(
-    async (files: File[]) => {
-      if (!projectId || files.length === 0 || isUploadingRef.current) return;
+    async (attached: File[]) => {
+      if (!projectId || attached.length === 0 || isUploadingRef.current) return;
       const capturedTarget = `${projectId}\0${promptDraft.storageKey}`;
+      const files = await runWithBusyFlag(isUploadingRef, setIsUploading, () =>
+        shrinkBigImages(attached),
+      );
+      if (currentUploadTargetRef.current !== capturedTarget) return;
       const refused = files.flatMap((file) => {
         const limit = limitPassed(file);
         return limit === null || offerStorage?.(file)

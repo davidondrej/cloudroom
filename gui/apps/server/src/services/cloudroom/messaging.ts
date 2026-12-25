@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { cloudroomCommands, cloudroomThreads, type DbQueryConnection } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, getThreadSpeed, type DbQueryConnection } from "@cloudroom/db";
 import {
   LIMITED_NOTE,
   cliSelectsModel,
@@ -84,13 +84,20 @@ export class CloudMessaging {
     private readonly hooks: MessagingHooks,
   ) {}
 
-  threadStatus(threadId: string) { return cloudThreadStatus(this.rt, this.queue, threadId); }
+  threadStatus(threadId: string) {
+    const status = cloudThreadStatus(this.rt, this.queue, threadId);
+    return status && { ...status, codexHealing: this.auth.codexHealing };
+  }
 
   async create(request: CreateThreadRequest, awaitingCore = false, fork?: { sourceThreadId: string; endSequence: number }): Promise<Thread> {
     const limited = request.cloudSecrets !== undefined && request.cloudSecrets !== "all", from = request.parentThreadId ? this.rt.host.getThread(request.parentThreadId) : null;
     // A fork and a Cloud thread's child also get their source's files from here, and an own Core server has one set of keys.
-    if ((limited || request.cloudAllowMac) && (request.originKind || request.sourceThreadId || (from && isCloudThread(from)) || !await this.rt.newThreadsInSandboxes())) {
-      throw new ApiError(400, "cloudroom_unsupported", "--secrets and --allow-mac need a new thread in a Cloud sandbox of its own. They don't work for a fork, or on your own Core server. A Cloud thread limits its own children: ask it to start this one.");
+    // Signed out, connection() throws its sign-in error first, as without --secrets (#5340).
+    const elsewhere = request.originKind || request.sourceThreadId || (from && isCloudThread(from));
+    if ((limited || request.cloudAllowMac) && (elsewhere || (!await this.rt.newThreadsInSandboxes() && await this.rt.connection()))) {
+      // Only the user's own Core server (a saved token, no account) gets its own code: scans start readers there without it.
+      const ownCore = !elsewhere && !(await this.rt.savedConnection())?.account;
+      throw new ApiError(400, ownCore ? "cloudroom_own_core" : "cloudroom_unsupported", "--secrets and --allow-mac need a new thread in a Cloud sandbox of its own. They don't work for a fork, or on your own Core server. A Cloud thread limits its own children: ask it to start this one.");
     }
     if (request.originKind === "fork" && request.sourceThreadId && !fork) return this.lifecycle.createFork(request, request.sourceThreadId);
     const parentId = request.originKind || request.sourceThreadId ? undefined : request.parentThreadId;
@@ -463,7 +470,7 @@ export class CloudMessaging {
     }
     if (!previous) this.pickEffort(thread, saved, reasoning, capabilities);
     // Your speed is the thread's, so it stays off the message. Another agent's is only for its own message.
-    if (!previous && !payload.senderThreadId && payload.serviceTier) this.queue.saveSpeed(thread, payload.serviceTier);
+    if (!previous && !payload.senderThreadId) this.queue.saveSpeed(thread, payload.serviceTier);
     const pendingModel = this.rt.host.db.select({ id: cloudroomCommands.id, input: cloudroomCommands.input }).from(cloudroomCommands)
       .where(and(eq(cloudroomCommands.threadId, thread.id), eq(cloudroomCommands.command, "model"), eq(cloudroomCommands.state, "sending"))).get();
     const stored = {
@@ -582,7 +589,7 @@ export class CloudMessaging {
     const reasoning = payload.reasoningLevel ?? (thread.providerId === "uncensored"
       ? original?.replacement?.reasoning ?? this.queue.currentReasoning(thread.id, saved, this.queue.prompts(thread.id, history))
       : saved.reasoning);
-    const replacement = { request_id: promptId, ...parsed, reasoning, service_tier: payload.serviceTier ?? "default" };
+    const replacement = { request_id: promptId, ...parsed, reasoning, service_tier: payload.serviceTier ?? getThreadSpeed(this.rt.host.db, thread.id) ?? "default" };
     if (previous) {
       if (previous.threadId !== thread.id || original.expected_request_sequence !== payload.expectedRequestSequence || JSON.stringify(original.replacement) !== JSON.stringify(replacement)) {
         throw new ApiError(409, "request_conflict", "This edit operation ID belongs to another edit");

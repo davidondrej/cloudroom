@@ -430,6 +430,9 @@ class WindowsPathTests(unittest.TestCase):
                 fail(PermissionError(5, 'Access is denied'), 'accounts')
             fail(FileNotFoundError(2, 'gone'))
             fail(PermissionError(5, 'Access is denied'), '.cloudroom-machines')
+            (Path(home) / '.ssh').mkdir()  # Security fix: the user's own keys are hidden too, and stop the command as well.
+            with self.assertRaisesRegex(PermissionError, "couldn't hide .ssh"):
+                fail(PermissionError(5, 'Access is denied'), '.ssh')
             # Security fix: the Windows desktop profile (%APPDATA%\Cloudroom) holds plain-text cookies and a copy of the relay
             # key. It is hidden too, and one that can't be labeled stops the command.
             appdata = Path(home).resolve() / 'AppData' / 'Roaming'
@@ -624,9 +627,9 @@ class WindowsPathTests(unittest.TestCase):
 
             def run(answer):
                 def start(command, cwd=None, env=None, sandboxed=False):
-                    seen.append(command)
                     self.assertTrue(sandboxed)
-                    self.assertIn(' /d /s /c "', command)  # One command line as is, plain quotes.
+                    self.assertIn(' /d /s /c "%CLOUDROOM_CHECK%"', command)  # Short: a new sign-in session takes 1,024 characters.
+                    seen.append(command := env['CLOUDROOM_CHECK'])
                     Path(command.split('echo ok>"')[1].split('"')[0]).write_text('ok')
                     # Only the probe, renamed over its final name: never a bu-*.port file browser-harness would list.
                     self.assertEqual([path.name for path in runtime.iterdir()], [command.split(f'type "{runtime}{os.sep}')[1].split('"')[0]])
@@ -958,6 +961,15 @@ class MacJobTests(unittest.TestCase):
         self.assertTrue(profile.endswith(f' {preview.READ_ONLY_OLD_KEYS})'))
         # The marks that let the helper end everything the command starts (end).
         self.assertIn('(deny mach-lookup (global-name "helper.read-only") (global-name "helper.read-only.job"))', profile)
+        # #5384: Keychain files, helpers and Mach services stay closed while trustd stays open for HTTPS.
+        self.assertIn('Library/Keychains', preview.USER_KEYS)
+        for rule in ('(deny mach-priv-task-port (target others))', '(deny file-mount)',
+                     '(regex #"/git-credential-osxkeychain$")', '(regex #"/docker-credential-osxkeychain$")',
+                     '(regex #"/docker-credential-desktop$")', '(global-name "com.apple.SecurityServer")',
+                     '(global-name "com.apple.securityd.xpc")', '(global-name "com.apple.secd")',
+                     '(global-name "com.apple.security.agent")', '(global-name "com.apple.ctkd.token-client")'):
+            self.assertIn(rule, profile)
+        self.assertNotIn('com.apple.trustd', profile)
 
     @unittest.skipIf(os.name == 'nt', 'Links and FIFOs')
     def test_review_never_reads_hidden_files_through_links(self):

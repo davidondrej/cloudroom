@@ -256,9 +256,9 @@ added/updated/unchanged counts.
   room-cli plugin publish [path]       Publish a plugin (default: cwd) for every
                                  Cloudroom user: build it, pack it, and upload it
                                  to cloudroom.dev, which hosts it and lists it on
-                                 the Plugins page. Needs a Cloudroom sign-in, the
-                                 package name room-plugin-<name>, and a new
-                                 version each time
+                                 the Plugins page. Needs a paid Cloudroom account
+                                 (up to 20 publishes/day), the package name
+                                 room-plugin-<name>, and a new version each time
   room-cli plugin unpublish <id>       Take a plugin you published off the Plugins
                                  page; publishing a new version brings it back
   room-cli plugin dev [path]           Watch a plugin's sources (default: cwd) and
@@ -344,7 +344,7 @@ Publish a plugin for every Cloudroom user with `room-cli plugin publish`. Cloudr
 the package itself:
 1. Name the package `room-plugin-<name>` in `package.json`. The first account to publish a name owns it.
 2. Set `roomMarketplace.category` in `package.json` and include `PLUGIN_OVERVIEW.md`.
-3. Sign in to Cloudroom in the app and run `room-cli plugin publish`. Every publish needs a new `version`.
+3. Sign in to a paid Cloudroom account in the app and run `room-cli plugin publish` (up to 20 publishes/day; unpublishing works on Free). Every publish needs a new `version`.
 Nobody reviews published plugins, so cloudroom treats every community catalog entry like
 a third-party listing (below): the install shows its author and exact source, and
 installs only the commit or version shown.

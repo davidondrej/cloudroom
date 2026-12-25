@@ -1,6 +1,7 @@
 import { useNavigate } from "react-router";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import { SettingsSignInCode } from "@/components/SignInCode";
 import { useCloudroomAccount, useCloudroomSignIn } from "@/hooks/queries/cloudroom-queries";
 import { getProjectComposeRoutePath } from "@cloudroom/client-core";
 import { openUrlInExternalBrowser } from "@/lib/links/open-url";
@@ -9,7 +10,8 @@ import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 export default function SignedOutThread({ endedBy, projectId }: { endedBy: "website" | "user"; projectId: string }) {
   const navigate = useNavigate();
   const signIn = useCloudroomSignIn();
-  const { signingIn, signInError } = useCloudroomAccount().data ?? {};
+  const { signingIn, signInUrl, signInError } = useCloudroomAccount().data ?? {};
+  const activeUrl = signIn.data ?? signInUrl ?? null;
   const problem = signIn.unopened ? `Your browser didn't open. Paste this link into any browser: ${signIn.unopened}` : signingIn ? null : signInError;
   return (
     <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-8 pb-[7vh] text-center">
@@ -23,7 +25,7 @@ export default function SignedOutThread({ endedBy, projectId }: { endedBy: "webs
         <Button
           className="h-11 border-transparent bg-black px-7 text-[15px] font-semibold text-white hover:bg-black/85 dark:bg-white dark:text-black dark:hover:bg-white/90"
           disabled={signIn.isPending}
-          onClick={() => signingIn && signIn.data ? void openUrlInExternalBrowser(signIn.data) : signIn.mutate("signIn")}
+          onClick={() => signingIn && activeUrl ? void openUrlInExternalBrowser(activeUrl) : signIn.mutate("signIn")}
         >
           {signingIn ? "Finish in your browser…" : "Sign in"}
         </Button>
@@ -31,6 +33,7 @@ export default function SignedOutThread({ endedBy, projectId }: { endedBy: "webs
           New Local thread
         </Button>
       </div>
+      {signingIn && <SettingsSignInCode key={activeUrl ?? "pending"} url={activeUrl} openCodePage={signIn.openCodePage} className="mt-5 flex w-full max-w-[360px] flex-col items-center" />}
       {problem && <p role="alert" className="mt-6 max-w-[430px] text-sm break-words text-muted-foreground select-text">{problem}</p>}
     </div>
   );

@@ -28,6 +28,7 @@ import type { CloudTransfers } from "./transfers.js";
 export interface StreamHooks {
   deepapiConsent: (thread: string, id: string, signal: AbortSignal) => Promise<boolean>;
   currentUserArchive: (saved: Binding, client: CloudroomClient, sessionId: string, signal: AbortSignal) => Promise<Thread | null>;
+  healCodex: () => void;
 }
 
 /** Records a woken idle agent writes with no work to do: token counts, and the harness environment notices Core also
@@ -456,8 +457,10 @@ export class CloudStream {
     if (owned) await this.children.noticeCloudParent(saved.threadId, owned, turn);
     const held = owned && this.children.teleportingParent(saved.threadId) ? owned : null;
     if (held) await this.children.holdChildReport(saved.threadId, held, turn, cause);
-    const receipt = fresh && record.kind === "receipt" ? record.data as { command?: string; state?: string; input?: { keep_paused?: boolean } } : null;
+    const receipt = fresh && record.kind === "receipt" ? record.data as { request_id?: string; command?: string; state?: string; input?: { keep_paused?: boolean } } : null;
     if (receipt?.state === "accepted" && receipt.command === "stop") this.rt.state(saved.threadId).stopReceipt = { session: record.session_id, at: Date.now() };
+    // Core's own stop (state.rs `LOGIN_PAUSE`): OpenAI refused this sandbox's Codex login, but this Mac's may still work.
+    if (receipt?.state === "accepted" && receipt.request_id?.startsWith("login_stop_")) this.hooks.healCodex();
     if (receipt?.state === "accepted" && receipt.command === "resume" && !receipt.input?.keep_paused) this.rt.state(saved.threadId).stopReceipt = undefined;
     const turnReceipt = record.kind === "receipt" ? z.object({ request_id: z.string(), command: z.string(), state: z.string() }).safeParse(record.data) : null;
     if (turnReceipt?.success) {

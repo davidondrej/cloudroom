@@ -53,7 +53,7 @@ Cheap readers review GitHub repos in the cloud.
    Cloud refuses other Codex models.
    A refused reader still uses one of the plan's new Cloud threads.
    No Terra in that list: use its newest `luna`, such as `codex gpt-6-luna`.
-   Neither Claude Code nor Codex has a reader model: if `room-cli provider models uncensored` lists `uncensored/deepseek-v4-1-flash-1214-uncensored`, use `uncensored uncensored/deepseek-v4-1-flash-1214-uncensored` (with `SCAN_READER_REASONING=high`).
+   Neither Claude Code nor Codex has a reader model: if `room-cli cloud uncensored status --json` reports `ready`, use `uncensored uncensored/deepseek-v4-1-flash-1214-uncensored` (with `SCAN_READER_REASONING=high`).
    None of those has a reader model: start no readers, as with no slice files below.
    Name each GitHub repo in `scope` as not checked: no Claude Code, Codex, or Uncensored reader model.
    If it fails partway, run the same command again.
@@ -74,7 +74,7 @@ Cheap readers review GitHub repos in the cloud.
    Under it, write 2-3 short plain-English sentences: the biggest risk and the first fix.
    On `Free plan`, if "Not fully checked" lists GitHub repos with no code review, add one line: Pro reviews the code of up to 8 repos.
    With 0 readers, say why:
-   - You skipped them in step 2 for no reader model: code review needs Claude Code or Codex.
+   - You skipped them in step 2 for no reader model: code review needs Claude Code or Codex connected in Cloud (Settings → Agents), or Uncensored as its status `message` says.
    - `room-cli loop scan-progress --data '{}' --json` shows `"readersReason": "region"`: Cloud code review isn't available in your region.
    - It shows `"readersReason": "quota"`: Free's 10 Cloud threads are used up.
 6. **Loops:** find the 2 biggest gaps. Pick the 2 loops that would prevent that class of problem from coming back.

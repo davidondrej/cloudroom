@@ -216,10 +216,7 @@ export function composeThreadRowClasses(args: {
       ? SIDEBAR_ROW_SELECTED_STATE_CLASS
       : SIDEBAR_ROW_INTERACTIVE_STATE_CLASS,
     // A waiting row's red or yellow wins over computer-use and split tints.
-    !isActive &&
-      !flagged &&
-      computerUseActive &&
-      SIDEBAR_ROW_COMPUTER_USE_STATE_CLASS,
+    !flagged && computerUseActive && SIDEBAR_ROW_COMPUTER_USE_STATE_CLASS,
     !isActive &&
       !flagged &&
       !computerUseActive &&

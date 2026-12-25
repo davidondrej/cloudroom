@@ -20,7 +20,13 @@ MARKER = ".cloudroom-scan"
 SECRET = re.compile(r"-----BEGIN\s[A-Z\s]*PRIVATE\s+KEY-----.*?-----END\s[A-Z\s]*PRIVATE\s+KEY-----"
                     r"|(sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}"
                     r"|xox[abpr]-[A-Za-z0-9\-]{10,}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}|\b[A-Za-z0-9_\-]{40,}\b)"
-                    r"|AIza[0-9A-Za-z_\-]{35}|\b[rsp]k_(?:live|test)_[0-9A-Za-z]{16,}|\bBearer\s+[A-Za-z0-9._~+/\-]{12,}=*", re.S)
+                    r"|AIza[0-9A-Za-z_\-]{35}|\b[rsp]k_(?:live|test)_[0-9A-Za-z]{16,}|\bBearer\s+[A-Za-z0-9._~+/\-]{12,}=*"
+                    # Known prefixes too short for the 40-character rule (#5340): DeepAPI, Tavily, GitLab, Groq, Hugging Face, Firecrawl
+                    # and Telegram bot tokens (also after "bot" in their URL). Words like fc-barcelona or hf_hub_download stay readable.
+                    # An ASCII boundary, not \b: Python counts Chinese or Japanese letters as word characters ("密钥是hf_...").
+                    r"|(?<![A-Za-z0-9_])(?:tvly-|gl(?:pat|dt|rt|ptt|cbt)-|(?:dapi|gsk)_(?=[A-Za-z0-9_\-]{0,39}\d))[A-Za-z0-9_\-]{20,}|(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{30,}"
+                    r"|(?<![A-Za-z0-9_])fc-(?=[a-z0-9]{0,31}\d)[a-z0-9]{32}"
+                    r"|(?<!\d)\d{5,16}:AA[A-Za-z0-9_\-]{30,}", re.S)
 URL_PASSWORD = re.compile(r"(\b[a-z][a-z0-9+.\-]*://[^\s:/@]+:)[^\s@/]+(@)", re.I)
 # English labels; their value may still sit on the next line ("password:\nHunter22!"), as before #2478.
 SECRET_VALUE = re.compile(r"(?i)(\b[\w.\-]*(?:passw(?:or)?d|pwd|secret|token|api[_\-]?key|access[_\-]?key|auth|credential)s?[\w.\-]*[\"']?\s*[:=]\s*[\"']?)"

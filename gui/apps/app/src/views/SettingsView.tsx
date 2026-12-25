@@ -1117,7 +1117,9 @@ export function PrivacySettingsSection({
               </p>
               <p>
                 <strong className="font-medium text-foreground">Diagnostics.</strong>{" "}
-                Reports include setup details, response times, UI freezes,
+                Reports include setup details, desktop sign-in provider, steps,
+                and outcomes (linked by a random per-attempt ID, never sign-in
+                codes or links), response times, UI freezes,
                 unexpected scroll jumps, memory and CPU use, whether known
                 malware was found, and error and crash logs with sensitive
                 details removed.
@@ -1135,6 +1137,8 @@ export function PrivacySettingsSection({
                 model billing, computer access, Compute CLI sign-in, shared
                 threads, or the sites and files you publish or upload. Approved GPU
                 volumes keep files in private cloud storage after a GPU stops.
+                When signed in, Director settings and lessons sync with your
+                account even when you choose Local.
                 DeepSeek Harness uses your key directly. If you choose Cloud Credits,
                 requests go through Cloudroom and Vercel AI Gateway.
                 Connectors store encrypted credentials on our servers and route
@@ -1146,7 +1150,8 @@ export function PrivacySettingsSection({
                 decide, go to AI models that keep nothing. On the logged-in web
                 dashboard, we record which pages, tabs, and buttons you click
                 and how far you scroll, never typed text, prompts, or
-                credentials.
+                credentials. Email sign-in, sign-up, and password reset on
+                cloudroom.dev run Cloudflare Turnstile to check for bots.
               </p>
               <button
                 type="button"
