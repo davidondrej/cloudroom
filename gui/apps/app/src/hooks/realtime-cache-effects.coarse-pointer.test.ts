@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createAppQueryClient } from "@/lib/query-client";
+import { createAppQueryClient } from "@/lib/net/query";
 import { threadTimelineQueryKey } from "./queries/query-keys";
 
 describe("createRealtimeCacheEffects on coarse pointers", () => {

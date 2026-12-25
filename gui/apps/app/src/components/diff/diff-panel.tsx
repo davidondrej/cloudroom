@@ -35,7 +35,8 @@ import {
   getNextCodeOverflowMode,
   type CodeOverflowMode,
   type CodeOverflowModeChangeHandler,
-} from "@/lib/code-overflow-mode";
+} from "@/lib/diffs/worker-gate";
+import { useSlowRenderSpan } from "@/lib/perf";
 import { DiffFileCard } from "./diff-card";
 import {
   diffFileCardStateAtomFamily,
@@ -91,6 +92,7 @@ export function DiffFilesPanel({
   // The virtualizer is one mutable object, so the React Compiler must not
   // memoize what this reads from it.
   "use no memo";
+  useSlowRenderSpan("diff");
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const {
     requestPaths,

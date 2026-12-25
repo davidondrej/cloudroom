@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { createStore, Provider } from "jotai";
-import { splitLayoutAtom, maximizedPaneIdAtom } from "@/lib/split-layout/atoms";
+import { splitLayoutAtom, maximizedPaneIdAtom } from "@/lib/split/state";
 import type { ReactNode } from "react";
 import {
   act,
@@ -29,7 +29,7 @@ import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { SettingsPluginsContent } from "./SettingsView";
 import { PluginDetailPaneView, PluginsView } from "./ToolsView";
 import { AppRoutes } from "../App";
@@ -43,7 +43,7 @@ import {
 } from "@/components/tools/PluginDetail";
 import type { PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-queries";
 import { pluginSourceQueryKey } from "@/hooks/queries/query-keys";
-import type { PluginFrontendDiagnostic } from "@/lib/plugin-frontend";
+import type { PluginFrontendDiagnostic } from "@/lib/plugins/loader";
 import {
   makeInstalledPlugin,
   makePluginListItem,
@@ -769,9 +769,9 @@ describe("Cloudroom Official plugin detail routing", () => {
       screen.getAllByRole("button", { name: "Install GitHub" }).at(-1)!,
     );
     expect(
-      await screen.findByRole("heading", { name: "Install GitHub?" }),
+      await screen.findByRole("heading", { name: "Install plugin GitHub" }),
     ).toBeTruthy();
-    expect(screen.getByTestId("full-trust-warning")).toBeTruthy();
+    expect(screen.getByText("Full access to your computer.")).toBeTruthy();
   });
 
   it("opens a listing over Browse and restores row focus across the real app routes", async () => {
@@ -1139,16 +1139,14 @@ describe("plugin removal confirmation", () => {
     );
 
     expect(
-      await screen.findByRole("heading", {
-        name: "Remove plugin from Cloudroom?",
-      }),
+      await screen.findByRole("heading", { name: "Remove plugin GitHub" }),
     ).toBeTruthy();
-    const description = screen.getByText(/Remove "github" from Cloudroom/);
-    expect(description.textContent).toContain(
-      "delete its settings, secrets, and schedules",
-    );
-    expect(description.textContent).toContain("source files stay on disk");
-    expect(description.textContent).toContain("install the new path instead");
+    expect(
+      screen.getByText(
+        "Deletes its settings, secrets and schedules. Its folder stays on your disk.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText(/Install the new one instead/)).toBeTruthy();
   });
 });
 

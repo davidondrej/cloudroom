@@ -18,6 +18,7 @@ import {
 } from "@cloudroom/host-daemon-contract";
 import {
   CALLER_TOKEN_HEADER,
+  createServerProofFetch,
   DAEMON_CALLER_PROOF_PATH,
   proveLocalCaller,
 } from "@cloudroom/config/caller-proof";
@@ -127,6 +128,33 @@ describe("local API server", () => {
       await postOpenInTarget({ "content-type": "application/json", ...caller }),
     ).toBe(200);
     expect(openInTarget).toHaveBeenCalledTimes(2);
+  });
+
+  it("signs every reply for its own port, so the desktop app's checked proof passes (#4455)", async () => {
+    const dataDir = await tempDataDir();
+    server = await startLocalApiServer({
+      dataDir,
+      hostId: "host-1",
+      localApiConfig: createLocalApiConfig(),
+      serverUrl: "http://server.test",
+      serverPort: 3334,
+      getConnected: () => true,
+    });
+    const baseUrl = `http://localhost:${server.port}`;
+    // Throws for a reply without this data folder's proof for this port.
+    const checked = createServerProofFetch(() => dataDir);
+
+    expect((await checked(`${baseUrl}/health`)).status).toBe(200);
+    expect(
+      (await checked(`${baseUrl}/open-in-target`, { method: "OPTIONS" })).ok,
+    ).toBe(true);
+    expect(
+      await proveLocalCaller({
+        baseUrl,
+        fetch: checked,
+        proofPath: DAEMON_CALLER_PROOF_PATH,
+      }),
+    ).toEqual(expect.any(String));
   });
 
   it("allows the exact remote server origin the daemon is enrolled with", async () => {

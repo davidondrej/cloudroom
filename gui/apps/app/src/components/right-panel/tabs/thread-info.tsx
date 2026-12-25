@@ -38,10 +38,12 @@ import {
 } from "@/components/workspace/workspace-change-summary";
 import { useUnarchiveThread } from "@/hooks/mutations/thread-state-mutations";
 import { useThreads } from "@/hooks/queries/thread-queries";
-import type { AppFixedTabDestination } from "@/lib/app-fixed-tab-navigation";
-import type { AppFixedTabReference } from "@/lib/app-navigation-host";
-import { getThreadRoutePath } from "@/lib/route-paths";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import type {
+  AppFixedTabDestination,
+  AppFixedTabReference,
+} from "@/lib/shell/navigation";
+import { getThreadRoutePath } from "@cloudroom/client-core";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import { buildParentSelectorOptions } from "@/views/thread-detail/threadParentSelectorOptions";
 import {
   BranchRow,

@@ -1,0 +1,37 @@
+{
+  "name": "room-plugin-provider-a0lite",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Run Cloudroom threads with A0 Lite, Agent Zero's small terminal agent.",
+  "engines": {
+    "room": ">=0.0"
+  },
+  "room": {
+    "name": "A0 Lite",
+    "description": "Run Cloudroom threads with A0 Lite, Agent Zero's small terminal agent.",
+    "branding": {
+      "icon": "./icons/a0lite.svg",
+      "experimental_icons": {
+        "a0lite": "./icons/a0lite.svg"
+      }
+    },
+    "server": "./server.ts",
+    "host": "./src/host.ts"
+  },
+  "keywords": [
+    "room-plugin"
+  ],
+  "scripts": {
+    "typecheck": "bun check",
+    "prepare:bundled": "room-plugin-build prepare-bundled"
+  },
+  "dependencies": {
+    "@cloudroom/plugin-sdk": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudroom/plugin-build": "workspace:*",
+    "@types/node": "^22.0.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2"
+  }
+}

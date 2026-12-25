@@ -9,15 +9,15 @@ import {
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginTimelineRendererProps } from "@cloudroom/plugin-sdk";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
-import { pluginSdkAppImplementation } from "@/lib/plugin-sdk-app-impl";
+import { pluginSdkAppImplementation } from "@/lib/plugins/sdk-app";
 import { toolRow } from "@/test/fixtures/thread-timeline-rows";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   PluginSlotMount,
   resetAllCrashedPluginSlotsForTest,
@@ -29,8 +29,8 @@ import {
   makeThreadTimelineResponse,
 } from "@/test/fixtures/thread-responses";
 
-vi.mock("@/lib/sdk", async (importOriginal) => {
-  const mod = await importOriginal<typeof import("@/lib/sdk")>();
+vi.mock("@/lib/net/sdk", async (importOriginal) => {
+  const mod = await importOriginal<typeof import("@/lib/net/sdk")>();
   return {
     ...mod,
     sdk: {

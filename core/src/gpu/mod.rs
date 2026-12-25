@@ -1,11 +1,11 @@
-//! `room-cli gpu` in Cloud threads (ADR 0333). The website runs the whole tool: this passes the agent's words on,
+//! `room-cli gpu` and `room-cli macos` in Cloud threads (ADR 0333; a Mac's words are the same, after `macos`). The website runs the whole tool: this passes the agent's words on,
 //! prints the answers, copies files, and records approval requests, which the user's app shows as a card. The user's
 //! answer goes to the website, never back through this sandbox, so no agent can approve its own GPU.
 use crate::{
     preview::Peer,
     session::{
         Manager,
-        thread::{Failure, caller, fail},
+        thread::{Failure, caller, fail, website},
     },
 };
 use axum::{
@@ -23,8 +23,9 @@ use std::{
 };
 
 pub const SKILL: &str = include_str!("SKILL.md");
-/// Files go straight between this sandbox and the GPU box through signed links.
-const UPLOAD: &str = r#"TGZ=$(mktemp) && tar -czf "$TGZ" -C "$(dirname "$SRC")" "$(basename "$SRC")" && curl -sSf -X POST -F "file=@$TGZ" "$URL" >/dev/null; code=$?; rm -f "$TGZ"; exit $code"#;
+pub const MACOS_SKILL: &str = include_str!("MACOS_SKILL.md");
+/// Files go through signed links: a GPU box takes a multipart POST, a Mac's storage a PUT.
+const UPLOAD: &str = r#"TGZ=$(mktemp) && tar -czf "$TGZ" -C "$(dirname "$SRC")" "$(basename "$SRC")" && if [ "$METHOD" = PUT ]; then curl -sSf -T "$TGZ" "$URL"; else curl -sSf -X POST -F "file=@$TGZ" "$URL"; fi >/dev/null; code=$?; rm -f "$TGZ"; exit $code"#;
 const DOWNLOAD: &str = r#"mkdir -p "$DIR" && curl -sSf "$URL" | tar -xzf - -C "$DIR""#;
 
 #[derive(Deserialize)]
@@ -47,26 +48,8 @@ async fn gpu(
     if input.argv.len() > 200 {
         return Err(fail(StatusCode::BAD_REQUEST, "Too many words"));
     }
-    let Some(api) = &m.history.api else {
-        return Err(fail(
-            StatusCode::CONFLICT,
-            "Run room-cli gpu from a Cloudroom cloud thread",
-        ));
-    };
     // Copying a large folder on the GPU box can use most of the website's 60 seconds.
-    let reply = api
-        .post_waking("gpu", &json!({"argv": input.argv}))
-        .await
-        .map_err(|error| match error {
-            crate::session::history::ApiError::Status(status, message) => fail(
-                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                &message,
-            ),
-            error => fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &format!("Could not reach Cloudroom: {error}"),
-            ),
-        })?;
+    let reply = website(&m, "gpu", &json!({"argv": input.argv})).await?;
     if let Some(approval) = reply.get("approval").filter(|a| a.is_object()) {
         m.note(&session, "gpu_request", approval.clone())
             .map_err(|error| {
@@ -119,7 +102,8 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
         io::stdout().flush()?;
         if let Some(upload) = reply.get("upload").filter(|u| u.is_object()) {
             let (url, path) = link(upload, "path")?;
-            copy(UPLOAD, &[("URL", url), ("SRC", path)])?;
+            let method = upload["method"].as_str().unwrap_or("POST");
+            copy(UPLOAD, &[("URL", url), ("SRC", path), ("METHOD", method)])?;
         }
         if let Some(download) = reply.get("download").filter(|d| d.is_object()) {
             let (url, dir) = link(download, "dir")?;

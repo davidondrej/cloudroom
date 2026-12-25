@@ -1,8 +1,5 @@
-import { isHostCleanupAllowed } from "../hosts/cleanup-context.js";
-import { defaultKeyHasher } from "@better-auth/api-key";
-import { getMachineProvider } from "../plugins/plugin-machine-provider-registry.js";
-import { setTimeout as delay } from "node:timers/promises";
-import { and, eq, gt, sql } from "drizzle-orm";
+import { setTimeout as sleep } from "node:timers/promises";
+import { and, eq, gt, type SQL } from "drizzle-orm";
 import {
   authApiKeys,
   getHost,
@@ -10,258 +7,283 @@ import {
   type DbConnection,
 } from "@cloudroom/db";
 import type { ServerAccessGrant } from "@cloudroom/plugin-sdk";
+import { isHostCleanupAllowed } from "../hosts/cleanup-context.js";
+import { runSerialized } from "../lib/async-deduper.js";
 import {
   DAEMON_ENROLL_CONFIG_ID,
   DAEMON_HOST_CONFIG_ID,
+  hashMachineAuthKey,
+  metadataHasHostId,
   type MachineAuthService,
 } from "../machine-auth.js";
-import { runSerialized } from "../lib/async-deduper.js";
+import { getMachineProvider } from "../plugins/plugin-machine-provider-registry.js";
+
+const GRANT_RESOLVE_TIMEOUT_MS = 60_000;
+const POLL_CADENCE_MS = 250;
+const CREDENTIAL_LENGTH_CAP = 512;
 
 export interface EnrollmentBootstrap {
   hostId: string;
   serverUrl: string;
-  headers?: ServerAccessGrant["headers"];
   credential: string;
   expiresAt: number;
+  headers?: ServerAccessGrant["headers"];
 }
 
 export type MachineEnrollment =
+  | { state: "enrolled"; id: string; hostId: string }
   | {
+      state: "pending";
       id: string;
       hostId: string;
-      state: "pending";
       bootstrap: EnrollmentBootstrap;
-    }
-  | { id: string; hostId: string; state: "enrolled" };
+    };
 
 export interface MachineEnrollments {
-  clearPending(key: string): void;
-  prepare(request: {
+  clearPending: (launchKey: string) => void;
+  prepare: (args: {
     key: string;
     signal: AbortSignal;
-  }): Promise<MachineEnrollment>;
-  waitForConnection(request: {
+  }) => Promise<MachineEnrollment>;
+  waitForConnection: (args: {
     enrollmentId: string;
-    timeoutMs: number;
     signal: AbortSignal;
-  }): Promise<{ hostId: string }>;
+    timeoutMs: number;
+  }) => Promise<{ hostId: string }>;
 }
 
-interface EnrollmentServiceDependencies {
+interface EnrollmentServiceDeps {
   db: DbConnection;
+  isConnected: (hostId: string) => boolean;
   machineAuth: MachineAuthService;
   serverAccess: {
-    resolve(request: {
-      key: string;
+    resolve: (args: {
       hostId: string;
+      key: string;
       signal: AbortSignal;
-    }): Promise<ServerAccessGrant>;
+    }) => Promise<ServerAccessGrant>;
   };
-  isConnected(hostId: string): boolean;
 }
 
-export function createMachineEnrollmentService(
-  deps: EnrollmentServiceDependencies,
-) {
-  const pending = new Map<
-    string,
-    { owner: string; launchKey: string; bootstrap: EnrollmentBootstrap }
-  >();
-  const locks = new Map<string, Promise<unknown>>();
+interface ActivePendingRecord {
+  bootstrap: EnrollmentBootstrap;
+  launchKey: string;
+  owner: string;
+}
 
-  function hasIssuedDaemonCredential(hostId: string): boolean {
+function existsAuthKey(db: DbConnection, ...clauses: SQL[]): boolean {
+  return (
+    db
+      .select({ id: authApiKeys.id })
+      .from(authApiKeys)
+      .where(and(...clauses))
+      .limit(1)
+      .get() !== undefined
+  );
+}
+
+class EnrollmentRegistry {
+  private readonly pendingMap = new Map<string, ActivePendingRecord>();
+  private readonly prepareChains = new Map<string, Promise<unknown>>();
+
+  constructor(private readonly serviceDeps: EnrollmentServiceDeps) {}
+
+  private matchesOwner(
+    row: NonNullable<ReturnType<typeof getHost>>,
+    owner: string,
+  ): boolean {
     return (
-      deps.db
-        .select({ id: authApiKeys.id })
-        .from(authApiKeys)
-        .where(
-          and(
-            eq(authApiKeys.configId, DAEMON_HOST_CONFIG_ID),
-            eq(authApiKeys.enabled, true),
-            sql`json_extract(${authApiKeys.metadata}, '$.hostId') = ${hostId}`,
-          ),
-        )
-        .limit(1)
-        .get() !== undefined
+      row.machineProviderId !== null &&
+      getMachineProvider(row.machineProviderId)?.pluginId === owner
     );
   }
 
-  async function hasUnusedEnrollmentCredential(
+  private isCancelled(row: {
+    destroyedAt: number | null;
+    id: string;
+    phase: string;
+  }): boolean {
+    return (
+      row.destroyedAt !== null ||
+      row.phase === "destroyed" ||
+      (row.phase === "removing" &&
+        !isHostCleanupAllowed(this.serviceDeps, row.id))
+    );
+  }
+
+  private async mintBootstrap(
+    owner: string,
+    launchKey: string,
     hostId: string,
-    credential: string,
-    now: number,
-  ): Promise<boolean> {
-    const hashedCredential = await defaultKeyHasher(credential);
-    return (
-      deps.db
-        .select({ id: authApiKeys.id })
-        .from(authApiKeys)
-        .where(
-          and(
-            eq(authApiKeys.configId, DAEMON_ENROLL_CONFIG_ID),
-            eq(authApiKeys.key, hashedCredential),
-            eq(authApiKeys.enabled, true),
-            gt(authApiKeys.remaining, 0),
-            gt(authApiKeys.expiresAt, new Date(now)),
-            sql`json_extract(${authApiKeys.metadata}, '$.hostId') = ${hostId}`,
-          ),
-        )
-        .limit(1)
-        .get() !== undefined
-    );
+    lockKey: string,
+    signal: AbortSignal,
+  ): Promise<MachineEnrollment> {
+    const grant = await this.serviceDeps.serverAccess.resolve({
+      hostId,
+      key: lockKey,
+      signal: AbortSignal.any([
+        signal,
+        AbortSignal.timeout(GRANT_RESOLVE_TIMEOUT_MS),
+      ]),
+    });
+    signal.throwIfAborted();
+
+    await this.serviceDeps.machineAuth.revokeHostEnrollKeys({ hostId });
+    const minted = await this.serviceDeps.machineAuth.issueHostEnrollKey({
+      enrollSource: "public-multi-machine",
+      hostId,
+    });
+    if (signal.aborted) {
+      await this.serviceDeps.machineAuth.revokeHostEnrollKeys({ hostId });
+      signal.throwIfAborted();
+    }
+
+    const bootstrap: EnrollmentBootstrap = {
+      credential: minted.key,
+      expiresAt: minted.expiresAt,
+      hostId,
+      serverUrl: grant.serverUrl,
+      ...(grant.headers ? { headers: grant.headers } : {}),
+    };
+    this.pendingMap.set(hostId, { bootstrap, launchKey, owner });
+    return { state: "pending", id: hostId, hostId, bootstrap };
   }
 
-  function scoped(owner: string): MachineEnrollments {
-    function hostForId(id: string) {
-      const host = getHost(deps.db, id);
-      const provider =
-        host?.machineProviderId === null
-          ? undefined
-          : getMachineProvider(host?.machineProviderId ?? "");
-      if (!host || provider?.pluginId !== owner)
-        throw new Error("Machine enrollment was not found");
-      return host;
-    }
+  scopeForOwner(owner: string): MachineEnrollments {
     return {
-      clearPending(key) {
-        for (const [hostId, entry] of pending) {
-          if (entry.owner === owner && entry.launchKey === key)
-            pending.delete(hostId);
+      clearPending: (launchKey) => {
+        for (const [hostId, rec] of this.pendingMap) {
+          if (rec.owner === owner && rec.launchKey === launchKey) {
+            this.pendingMap.delete(hostId);
+          }
         }
       },
-      async prepare(request) {
-        request.signal.throwIfAborted();
-        if (!request.key.trim())
+      prepare: async ({ key, signal }) => {
+        signal.throwIfAborted();
+        if (!key.trim()) {
           throw new Error("Machine enrollment key must not be empty");
-        const lockKey = JSON.stringify([owner, request.key]);
-        return runSerialized(locks, lockKey, async () => {
-          request.signal.throwIfAborted();
-          const host = getNonDestroyedHostByLaunchKey(deps.db, request.key);
-          if (!host) throw new Error("Machine creation host was not found");
-          if (
-            host.phase === "destroyed" ||
-            (host.phase === "removing" && !isHostCleanupAllowed(deps, host.id))
-          )
+        }
+        const lockKey = JSON.stringify([owner, key]);
+        return runSerialized(this.prepareChains, lockKey, async () => {
+          signal.throwIfAborted();
+          const row = getNonDestroyedHostByLaunchKey(this.serviceDeps.db, key);
+          if (!row) {
+            throw new Error("Machine creation host was not found");
+          }
+          if (this.isCancelled(row)) {
             throw new Error("Machine enrollment was cancelled");
-          if (
-            getMachineProvider(host.machineProviderId ?? "")?.pluginId !== owner
-          )
+          }
+          if (!this.matchesOwner(row, owner)) {
             throw new Error("Machine creation belongs to a different plugin");
-          if (host.lastSeenAt !== null || deps.isConnected(host.id)) {
-            pending.delete(host.id);
-            return { id: host.id, hostId: host.id, state: "enrolled" };
           }
-          const grant = await deps.serverAccess.resolve({
-            key: lockKey,
-            hostId: host.id,
-            signal: AbortSignal.any([
-              request.signal,
-              AbortSignal.timeout(60_000),
-            ]),
-          });
-          request.signal.throwIfAborted();
-          await deps.machineAuth.revokeHostEnrollKeys({ hostId: host.id });
-          const credential = await deps.machineAuth.issueHostEnrollKey({
-            hostId: host.id,
-            enrollSource: "public-multi-machine",
-          });
-          const expiresAt = credential.expiresAt;
-          const result: Extract<MachineEnrollment, { state: "pending" }> = {
-            id: host.id,
-            hostId: host.id,
-            state: "pending",
-            bootstrap: {
-              hostId: host.id,
-              serverUrl: grant.serverUrl,
-              ...(grant.headers === undefined
-                ? {}
-                : { headers: grant.headers }),
-              credential: credential.key,
-              expiresAt,
-            },
-          };
-          if (request.signal.aborted) {
-            await deps.machineAuth.revokeHostEnrollKeys({ hostId: host.id });
-            request.signal.throwIfAborted();
+          if (row.lastSeenAt !== null || this.serviceDeps.isConnected(row.id)) {
+            this.pendingMap.delete(row.id);
+            return { state: "enrolled" as const, id: row.id, hostId: row.id };
           }
-          pending.set(host.id, {
-            owner,
-            launchKey: request.key,
-            bootstrap: result.bootstrap,
-          });
-          return result;
+          return this.mintBootstrap(owner, key, row.id, lockKey, signal);
         });
       },
-      async waitForConnection({ enrollmentId, timeoutMs, signal }) {
-        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
+      waitForConnection: async ({ enrollmentId, signal, timeoutMs }) => {
+        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
           throw new Error("Connection timeout must be positive");
-        const deadline = Date.now() + timeoutMs;
-        while (true) {
+        }
+        const stopAt = Date.now() + timeoutMs;
+        for (;;) {
           signal.throwIfAborted();
-          const host = hostForId(enrollmentId);
-          if (
-            host.destroyedAt !== null ||
-            (host.phase === "removing" && !isHostCleanupAllowed(deps, host.id))
-          )
-            throw new Error("Machine enrollment was cancelled");
-          if (deps.isConnected(host.id)) {
-            pending.delete(host.id);
-            return { hostId: host.id };
+          const row = getHost(this.serviceDeps.db, enrollmentId);
+          if (!row || !this.matchesOwner(row, owner)) {
+            throw new Error("Machine enrollment was not found");
           }
-          const remaining = deadline - Date.now();
-          if (remaining <= 0)
+          if (this.isCancelled(row)) {
+            throw new Error("Machine enrollment was cancelled");
+          }
+          if (this.serviceDeps.isConnected(row.id)) {
+            this.pendingMap.delete(row.id);
+            return { hostId: row.id };
+          }
+          const leftMs = stopAt - Date.now();
+          if (leftMs <= 0) {
             throw new Error("Timed out waiting for machine connection");
-          await delay(Math.min(250, remaining), undefined, { signal });
+          }
+          await sleep(Math.min(POLL_CADENCE_MS, leftMs), undefined, { signal });
         }
       },
     };
   }
-  async function pendingBootstrapForHost(request: {
-    hostId: string;
-    owner: string;
-  }): Promise<EnrollmentBootstrap | null> {
-    const host = getHost(deps.db, request.hostId);
-    const entry = pending.get(request.hostId);
-    if (
-      !host ||
-      host.phase !== "creating" ||
-      host.destroyedAt !== null ||
-      !entry ||
-      entry.owner !== request.owner ||
-      entry.bootstrap.expiresAt <= Date.now() ||
-      deps.isConnected(host.id) ||
-      hasIssuedDaemonCredential(host.id)
-    )
+
+  async lookupHost(
+    hostId: string,
+    owner: string,
+  ): Promise<EnrollmentBootstrap | null> {
+    const rec = this.pendingMap.get(hostId);
+    const nowMs = Date.now();
+    if (!rec || rec.owner !== owner || rec.bootstrap.expiresAt <= nowMs) {
       return null;
-    const bootstrap = entry.bootstrap;
+    }
+
+    const row = getHost(this.serviceDeps.db, hostId);
     if (
-      !(await hasUnusedEnrollmentCredential(
-        host.id,
-        bootstrap.credential,
-        Date.now(),
-      ))
-    )
+      !row ||
+      row.destroyedAt !== null ||
+      row.phase !== "creating" ||
+      this.serviceDeps.isConnected(row.id)
+    ) {
       return null;
-    if (pending.get(request.hostId) !== entry) return null;
-    return bootstrap;
+    }
+
+    const hasDaemonKey = existsAuthKey(
+      this.serviceDeps.db,
+      eq(authApiKeys.configId, DAEMON_HOST_CONFIG_ID),
+      eq(authApiKeys.enabled, true),
+      metadataHasHostId(row.id),
+    );
+    if (hasDaemonKey) {
+      return null;
+    }
+
+    const enrollKeyValid = existsAuthKey(
+      this.serviceDeps.db,
+      eq(authApiKeys.configId, DAEMON_ENROLL_CONFIG_ID),
+      eq(authApiKeys.key, hashMachineAuthKey(rec.bootstrap.credential)),
+      eq(authApiKeys.enabled, true),
+      eq(authApiKeys.remaining, 1),
+      gt(authApiKeys.expiresAt, new Date(nowMs)),
+      metadataHasHostId(row.id),
+    );
+    if (!enrollKeyValid) {
+      return null;
+    }
+
+    return this.pendingMap.get(hostId) === rec ? rec.bootstrap : null;
   }
+
+  async lookupCredential(
+    credential: string,
+  ): Promise<EnrollmentBootstrap | null> {
+    if (!credential || credential.length > CREDENTIAL_LENGTH_CAP) {
+      return null;
+    }
+    for (const [hostId, rec] of this.pendingMap) {
+      if (rec.bootstrap.credential !== credential) {
+        continue;
+      }
+      const valid = await this.lookupHost(hostId, rec.owner);
+      return valid?.credential === credential ? valid : null;
+    }
+    return null;
+  }
+}
+
+export function createMachineEnrollmentService(
+  serviceDeps: EnrollmentServiceDeps,
+) {
+  const registry = new EnrollmentRegistry(serviceDeps);
   return {
-    forOwner: scoped,
-    pendingBootstrapForHost,
-    async pendingBootstrapForCredential(
-      credential: string,
-    ): Promise<EnrollmentBootstrap | null> {
-      if (!credential || credential.length > 512) return null;
-      const row = [...pending].find(
-        ([, entry]) => entry.bootstrap.credential === credential,
-      );
-      if (!row) return null;
-      const [hostId, entry] = row;
-      const bootstrap = await pendingBootstrapForHost({
-        hostId,
-        owner: entry.owner,
-      });
-      return bootstrap?.credential === credential ? bootstrap : null;
-    },
+    forOwner: (owner: string): MachineEnrollments =>
+      registry.scopeForOwner(owner),
+    pendingBootstrapForCredential: (credential: string) =>
+      registry.lookupCredential(credential),
+    pendingBootstrapForHost: (req: { hostId: string; owner: string }) =>
+      registry.lookupHost(req.hostId, req.owner),
   };
 }

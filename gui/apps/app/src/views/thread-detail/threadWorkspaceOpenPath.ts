@@ -9,7 +9,7 @@ import type {
   EnvironmentFilePreviewSource,
   WorkspaceFilePreviewStatusLabel,
 } from "@cloudroom/client-core";
-import { buildAbsoluteFilePath } from "@/lib/absolute-file-path";
+import { buildAbsoluteFilePath } from "@/lib/links/paths";
 
 interface ResolveThreadWorkspaceOpenPathArgs {
   canOpenWorkspace: boolean;

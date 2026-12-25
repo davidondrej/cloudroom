@@ -1,7 +1,7 @@
 import { isStandaloneBuiltinClearCommand, isStandaloneBuiltinCompactCommand, type PromptInput } from "@cloudroom/domain";
 import { RoomHttpError, RoomRequestTimeoutError } from "@cloudroom/sdk/browser";
 import { sendMessageResponseSchema, type SendMessageResponse } from "@cloudroom/server-contract";
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 import { OtherMacUnavailableError, onMacConnectionChange, otherMacLostAt, relayConnectionError } from "./mac-connection";
 
 // The server executes a bare /compact or /clear (or its command chip) separately from the message ledger.

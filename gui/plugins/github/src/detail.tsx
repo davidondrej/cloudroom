@@ -22,13 +22,54 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@cloudroom/shared-ui/tabs";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
 import { toast } from "sonner";
-import type { githubRpcContract, IssueDetail, PullDetail, RepoBinding, ThreadLink } from "./contract.js";
+import type { githubRpcContract, IssueDetail, PullDetail, RepoBinding, SourceThread, ThreadLink } from "./contract.js";
 import { isUntrustedAuthor, SafeMarkdown } from "./query.js";
 
 function ExternalAuthorWarning({ author }: { author: string }) {
   return (
     <div className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground">
       Opened by external author <span className="font-mono font-medium">@{author}</span>. Inspect before handing off to an agent.
+    </div>
+  );
+}
+
+export function SourceThreadLink({ source }: { source: SourceThread }) {
+  const navigate = useRoomNavigate();
+  const rpc = useRpc<typeof githubRpcContract>();
+  const [restoring, setRestoring] = useState(false);
+
+  const restore = async () => {
+    setRestoring(true);
+    try {
+      await rpc.call("unarchiveThread", { threadId: source.threadId });
+      navigate.toThread(source.threadId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not unarchive thread");
+    } finally {
+      setRestoring(false);
+    }
+  };
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs">
+      <button
+        type="button"
+        onClick={() => navigate.toThread(source.threadId)}
+        title={`${source.title} (${source.threadId})`}
+        className="flex min-w-0 cursor-pointer items-center gap-1.5 hover:underline"
+      >
+        <span className="shrink-0 text-muted-foreground">{source.archived ? "Archived thread" : "Thread"}</span>
+        <span className="truncate text-file-accent">{source.title}</span>
+      </button>
+      {source.archived ? (
+        <button
+          type="button"
+          disabled={restoring}
+          onClick={() => void restore()}
+          className="cursor-pointer font-medium text-foreground underline underline-offset-2 disabled:opacity-50"
+        >
+          {restoring ? "Restoring…" : "Unarchive and open"}
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -45,7 +86,7 @@ function LinkedThreads({ links }: { links: readonly ThreadLink[] }) {
           onClick={() => navigate.toThread(l.threadId)}
           className="cursor-pointer rounded-full bg-surface-selected px-2 py-0.5 text-[11px] font-medium text-foreground hover:opacity-80"
         >
-          ⚡ Thread {l.threadId.slice(0, 10)}
+          {l.kind === "pr" ? "Review" : "Thread"} {l.threadId.slice(0, 10)}
         </button>
       ))}
     </div>
@@ -251,6 +292,7 @@ export function PullDetailView({
   number,
   viewer,
   links,
+  source,
   environmentId,
   onBack,
 }: {
@@ -258,6 +300,7 @@ export function PullDetailView({
   number: number;
   viewer: string | null;
   links: readonly ThreadLink[];
+  source?: SourceThread;
   environmentId?: string | null;
   onBack?: () => void;
 }) {
@@ -336,6 +379,7 @@ export function PullDetailView({
       </div>
 
       <h2 className="text-base font-semibold text-foreground">{pull.title}</h2>
+      {source ? <SourceThreadLink source={source} /> : null}
       {isUntrustedAuthor(pull, viewer) ? <ExternalAuthorWarning author={pull.author} /> : null}
       <LinkedThreads links={links} />
 
@@ -484,7 +528,7 @@ export function ThreadPullTab({ threadId }: PluginThreadPanelProps) {
   if (!done) return <p className="p-4 text-xs text-muted-foreground">Looking up pull request…</p>;
   if (!info) return <p className="p-4 text-xs text-muted-foreground">No GitHub pull request linked to this thread.</p>;
   return (
-    <div className="p-4">
+    <div className="h-full min-h-0 overflow-y-auto p-4">
       <PullDetailView repo={info.repo} number={info.number} environmentId={info.environmentId} viewer={null} links={[]} />
     </div>
   );

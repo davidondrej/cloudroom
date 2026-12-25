@@ -987,16 +987,17 @@ describe("thread command dispatch", () => {
     expect(fetchProjectAttachment).toHaveBeenCalledTimes(2);
     expect(harness.provisions).toEqual([]);
     expect(harness.runtimeState.startedThreadId).toBeUndefined();
-    await expect(
-      fs.stat(
-        path.join(
-          threadStorageRootPath,
-          "thread-failed-stage-attachments",
-          "Attachments",
-          "first-uploaded.txt",
-        ),
+    const firstStaged = fs.stat(
+      path.join(
+        threadStorageRootPath,
+        "thread-failed-stage-attachments",
+        "Attachments",
+        "first-uploaded.txt",
       ),
-    ).rejects.toThrow();
+    );
+    // macOS keeps it: Node has no unlinkat there, so cleanup never unlinks by path.
+    if (process.platform === "darwin") await expect(firstStaged).resolves.toBeTruthy();
+    else await expect(firstStaged).rejects.toThrow();
   });
 
   it("rejects attachment responses that do not match declared size", async () => {
@@ -2404,6 +2405,7 @@ describe("thread command dispatch", () => {
       {
         bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         type: "provider.list_models",
+        env: {},
         providerId: "fake",
         cwd: "/tmp/worktree",
       },
@@ -2664,6 +2666,60 @@ describe("thread command dispatch", () => {
       message: expect.stringContaining("escapes"),
     });
   });
+
+  it.skipIf(process.platform === "win32")(
+    "rejects thread.start when threadStoragePath traverses a symlink outside storage root",
+    async () => {
+      const tempDir = await makeTempDir("bb-thread-storage-start-symlink-");
+      const storageRoot = path.join(tempDir, "storage");
+      const outsideDir = path.join(tempDir, "outside");
+      await fs.mkdir(storageRoot, { recursive: true });
+      await fs.mkdir(outsideDir, { recursive: true });
+      await fs.symlink(outsideDir, path.join(storageRoot, "thr_1"));
+      const harness = createHarness();
+
+      await expect(
+        dispatchCommand(
+          {
+            bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+            type: "thread.start",
+            environmentId: "env-1",
+            threadId: "thr_1",
+            workspaceContext: {
+              workspacePath: "/tmp/env-1",
+            },
+            projectId: "project-1",
+            providerId: "fake",
+            requestId: nextClientRequestId(),
+            input: [textPromptInput("hello")],
+            options: {
+              model: "gpt-5",
+              serviceTier: "default",
+              reasoningLevel: "medium",
+              providerOptions: {},
+              permissionMode: "full",
+              permissionScope: "full",
+              approvalReviewer: null,
+              permissionEscalation: null,
+            },
+            instructions: "test",
+            dynamicTools: [],
+            contributedEnv: [],
+            injectedSkillSources: [],
+            instructionMode: "append",
+            threadStoragePath: path.join(storageRoot, "thr_1", "nested"),
+          },
+          harness.dispatchOptions({ threadStorageRootPath: storageRoot }),
+        ),
+      ).rejects.toMatchObject({
+        code: "invalid_path",
+        message: expect.stringContaining("escapes"),
+      });
+      await expect(
+        fs.lstat(path.join(outsideDir, "nested")),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+    },
+  );
 });
 
 describe("reopening a thread before a message", () => {

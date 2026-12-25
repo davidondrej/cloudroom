@@ -1,37 +1,35 @@
-import { sql } from "drizzle-orm";
-import type { SQL } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { RETAINED_EVENT_OUTPUT_TARGETS } from "../retained-event-output.js";
 import { events } from "../schema.js";
 
-const INLINE_OUTPUT_JSON_PATHS = Array.from(
-  new Set(
-    RETAINED_EVENT_OUTPUT_TARGETS.map(
-      (target) => `$.item.${target.outputPath}`,
-    ),
+const SENTINEL_JSON_PATH = "$.__room_timeline_truncation_noop__";
+
+const OUTPUT_FIELD_JSON_PATHS: readonly string[] = [
+  ...new Set(
+    RETAINED_EVENT_OUTPUT_TARGETS.map((entry) => `$.item.${entry.outputPath}`),
   ),
-);
+];
 
-const NOOP_JSON_PATH = "$.__room_timeline_truncation_noop__";
-
-function truncationMarkerSql(originalLength: SQL, max: number): SQL {
-  return sql`char(10) || '…[' || printf('%,d', ${originalLength} - ${max}) || ' more characters truncated]'`;
+function buildTruncatedPreviewSql(fieldExpr: SQL, limitChars: number): SQL {
+  const lenExpr = sql`length(${fieldExpr})`;
+  return sql`substr(${fieldExpr}, 1, ${limitChars}) || char(10) || '…[' || printf('%,d', ${lenExpr} - ${limitChars}) || ' more characters truncated]'`;
 }
 
 export function truncatedEventDataColumn(
   maxInlineOutputChars: number,
 ): SQL<string> {
-  const pairs: SQL[] = [];
-  for (const path of INLINE_OUTPUT_JSON_PATHS) {
-    const value = sql`json_extract(${events.data}, ${path})`;
-    const overflows = sql`json_type(${events.data}, ${path}) = 'text' AND length(${value}) > ${maxInlineOutputChars}`;
-    pairs.push(
-      sql`CASE WHEN ${overflows} THEN ${path} ELSE ${NOOP_JSON_PATH} END`,
-      sql`substr(${value}, 1, ${maxInlineOutputChars}) || ${truncationMarkerSql(sql`length(${value})`, maxInlineOutputChars)}`,
+  const replacementArgs: SQL[] = [];
+  for (const jsonPath of OUTPUT_FIELD_JSON_PATHS) {
+    const extracted = sql`json_extract(${events.data}, ${jsonPath})`;
+    const needsTrim = sql`json_type(${events.data}, ${jsonPath}) = 'text' AND length(${extracted}) > ${maxInlineOutputChars}`;
+    replacementArgs.push(
+      sql`CASE WHEN ${needsTrim} THEN ${jsonPath} ELSE ${SENTINEL_JSON_PATH} END`,
+      buildTruncatedPreviewSql(extracted, maxInlineOutputChars),
     );
   }
 
   return sql<string>`CASE
     WHEN length(${events.data}) <= ${maxInlineOutputChars} THEN ${events.data}
-    ELSE json_replace(${events.data}, ${sql.join(pairs, sql`, `)})
+    ELSE json_replace(${events.data}, ${sql.join(replacementArgs, sql`, `)})
   END`;
 }

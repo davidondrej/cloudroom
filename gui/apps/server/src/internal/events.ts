@@ -4,8 +4,11 @@ import {
   appendDaemonEventsInTransaction,
   deriveStoredEventItemFields,
   getEnvironment,
+  getLatestStoredThreadEventOfTypes,
   getLatestThreadSequence,
   getThread,
+  hasQueuedThreadNoticeWaitingForTurnEnd,
+  isHermesLostTurnErrorText,
   isLiveStreamEventType,
   listStoredEventRows,
   listStoredTurnCompletedKeys,
@@ -29,11 +32,15 @@ import {
   type HostDaemonRejectedEvent,
 } from "@cloudroom/host-daemon-contract";
 import {
+  isStandaloneBuiltinCompactCommand,
+  LOCAL_WORKFLOW_TASK_TYPE,
   requireThreadEventScopeTurnId,
   UNDELIVERED_MESSAGE_WARNING,
+  type ProviderRateLimitState,
   type ThreadEventType,
   type ThreadEventTurnStatus,
 } from "@cloudroom/domain";
+import { emitPluginProviderRateLimits } from "../services/plugins/plugin-thread-events.js";
 import type { Hono } from "hono";
 import { ApiError } from "../errors.js";
 import type {
@@ -57,6 +64,7 @@ import { isParentNotifiableChildThread } from "../services/threads/thread-parent
 import { hasPendingWorktreeAutoContinue } from "../services/threads/thread-worktree-move.js";
 import { chosenStopSequence } from "../services/threads/turn-retry.js";
 import {
+  requestQueuedMessageDispatch,
   runQueuedMessageDispatch,
   type QueuedMessageDispatchWake,
 } from "../services/threads/queued-message-dispatch.js";
@@ -68,6 +76,8 @@ import {
 import { applyLoggedThreadLifecycleEvent } from "../services/threads/lifecycle-outcome.js";
 import { settleDanglingBackgroundTasks } from "../services/threads/background-task-reconciliation.js";
 import { loadFailedTurn } from "../services/threads/turn-failed.js";
+import { ANTIGRAVITY_MEDIA_BUDGET_ERROR } from "../services/threads/thread-transcript.js";
+import { isCloudThread } from "../services/cloudroom/commands.js";
 import { clearAcceptedUnconfirmedQueuedRetry } from "../services/threads/queue-waits.js";
 import { applyTurnCompletedEvent } from "./turn-completed-events.js";
 import { settleCompactFollowUp } from "../services/threads/compact-follow-up.js";
@@ -168,16 +178,20 @@ function preserveTerminalProvisioningStatus(
   };
 }
 
-function parseStoredBackgroundTaskItemStatus(data: string): string | undefined {
+function parseStoredBackgroundTaskItemField(
+  data: string,
+  field: "status" | "taskType",
+): string | undefined {
   const parsed: unknown = JSON.parse(data);
   if (parsed === null || typeof parsed !== "object" || !("item" in parsed)) {
     return undefined;
   }
   const item = parsed.item;
-  if (item === null || typeof item !== "object" || !("status" in item)) {
+  if (item === null || typeof item !== "object") {
     return undefined;
   }
-  return typeof item.status === "string" ? item.status : undefined;
+  const value: unknown = (item as Record<string, unknown>)[field];
+  return typeof value === "string" ? value : undefined;
 }
 
 function eventInputChangesBackgroundActivity(
@@ -196,7 +210,9 @@ function eventInputChangesBackgroundActivity(
     return false;
   }
   try {
-    return parseStoredBackgroundTaskItemStatus(input.data) !== "pending";
+    return (
+      parseStoredBackgroundTaskItemField(input.data, "status") !== "pending"
+    );
   } catch {
     return false;
   }
@@ -225,11 +241,6 @@ interface HasThreadCommandFailureSystemErrorForTurnDeps {
 }
 
 interface HasThreadCommandFailureSystemErrorForTurnArgs {
-  threadId: string;
-  turnId: string;
-}
-
-interface HasThreadStopBeforeTurnStartedArgs {
   threadId: string;
   turnId: string;
 }
@@ -273,9 +284,17 @@ interface QueuedMessageDispatchFollowUp {
   >;
 }
 
+interface AntigravityMediaRecoveryFollowUp {
+  kind: "antigravity-media-recovery";
+  threadId: string;
+  turnRequestId: string;
+  providerThreadId: string | null;
+}
+
 type EventEffectFollowUp =
   | ParentTurnNotificationFollowUp
-  | QueuedMessageDispatchFollowUp;
+  | QueuedMessageDispatchFollowUp
+  | AntigravityMediaRecoveryFollowUp;
 
 function isRootTurnStartedEvent(
   event: Extract<HostDaemonEventEnvelope["event"], { type: "turn/started" }>,
@@ -424,6 +443,7 @@ function addParentTurnNotificationFollowUp(
 
 async function applyEventEffects(
   deps: LoggedPendingInteractionWorkSessionDeps,
+  hostId: string,
   events: HostDaemonEventEnvelope[],
 ): Promise<EventEffectFollowUp[]> {
   const followUps: EventEffectFollowUp[] = [];
@@ -437,10 +457,10 @@ async function applyEventEffects(
           scope: event.scope,
         });
         if (
-          hasThreadStopBeforeTurnStarted(deps, {
+          readTurnStart(deps, {
             threadId: entry.threadId,
             turnId,
-          })
+          })?.interruption
         ) {
           continue;
         }
@@ -475,21 +495,30 @@ async function applyEventEffects(
           type: event.type,
           scope: event.scope,
         });
+        const start =
+          event.status === "interrupted"
+            ? null
+            : readTurnStart(deps, {
+                threadId: entry.threadId,
+                turnId,
+              });
+        const interruption = start?.interruption;
         if (
-          event.status !== "interrupted" &&
-          hasThreadStopBeforeTurnStarted(deps, {
-            threadId: entry.threadId,
-            turnId,
-          })
+          interruption &&
+          (event.status !== "completed" || !interruption.hostLossOnly)
         ) {
           continue;
         }
-        const turnCompleted = applyTurnCompletedEvent(deps, {
-          ...event,
-          threadId: entry.threadId,
-        });
+        const turnCompleted = applyTurnCompletedEvent(
+          deps,
+          { ...event, threadId: entry.threadId },
+          interruption?.requestSequence,
+        );
         if (turnCompleted.isRootTurnCompletion) {
           clearTurnEndDeadline(entry.threadId);
+          if (start && event.status === "completed" && turnCompleted.thread?.providerId === "claude-code") {
+            deps.lifecycleDedupers.providerModelCatalogs.afterClaudeTurn(deps, hostId, start.startedAt);
+          }
         }
         // `room-cli thread compact`'s follow-up says how the compaction went, and runs next even after a failure.
         const followUp =
@@ -531,6 +560,45 @@ async function applyEventEffects(
               turnId,
               turnStatus: event.status,
             });
+          }
+        }
+        if (
+          event.status === "failed" &&
+          !followUp &&
+          turnCompleted.nextStatus === "error" &&
+          turnCompleted.thread &&
+          turnCompleted.thread.providerId === "acp-antigravity" &&
+          !isCloudThread(turnCompleted.thread)
+        ) {
+          const failed = loadFailedTurn(deps.db, entry.threadId);
+          if (
+            failed &&
+            !isStandaloneBuiltinCompactCommand(failed.request.input)
+          ) {
+            const direct =
+              event.error !== undefined &&
+              ANTIGRAVITY_MEDIA_BUDGET_ERROR.test(event.error.message);
+            let detailMatched = direct;
+            if (!detailMatched) {
+              const providerErr = getLatestStoredThreadEventOfTypes(deps.db, {
+                threadId: entry.threadId,
+                types: ["provider/error"],
+                afterSequence: failed.requestSequence,
+              });
+              if (providerErr) {
+                detailMatched = ANTIGRAVITY_MEDIA_BUDGET_ERROR.test(
+                  providerErr.data,
+                );
+              }
+            }
+            if (detailMatched) {
+              followUps.push({
+                kind: "antigravity-media-recovery",
+                threadId: entry.threadId,
+                turnRequestId: failed.request.requestId,
+                providerThreadId: event.providerThreadId ?? null,
+              });
+            }
           }
         }
         if (turnCompleted.nextStatus === "idle" || followUp) {
@@ -593,10 +661,18 @@ async function applyEventEffects(
 
       if (
         event.type === "provider/error" &&
-        event.willRetry !== true &&
-        event.errorInfo?.providerCode === "modelNotFound"
+        event.willRetry !== true
       ) {
-        refreshThreadModelCatalog(deps, entry.threadId);
+        if (event.errorInfo?.providerCode === "modelNotFound") {
+          refreshThreadModelCatalog(deps, entry.threadId);
+        }
+        const errText = `${event.detail ?? ""} ${event.message ?? ""}`;
+        if (
+          isHermesLostTurnErrorText(errText) &&
+          getThread(deps.db, entry.threadId)?.providerId === "acp-hermes-agent"
+        ) {
+          deps.hub.notifyThread(entry.threadId, ["queue-changed"]);
+        }
       }
     } catch (error) {
       deps.logger.error(
@@ -667,6 +743,31 @@ async function executeEventFollowUpBestEffort(
       case "queued-message-dispatch":
         await runQueuedMessageDispatch(deps, followUp.wake);
         return;
+      case "antigravity-media-recovery": {
+        const { recoverAntigravityMediaBudget } = await import(
+          "../services/threads/thread-harness-switch.js"
+        );
+        try {
+          await recoverAntigravityMediaBudget(deps, followUp.threadId, {
+            turnRequestId: followUp.turnRequestId,
+            providerThreadId: followUp.providerThreadId,
+          });
+        } catch (error) {
+          if (
+            !(error instanceof ApiError && error.body.code === "no_failed_turn")
+          ) {
+            deps.logger.warn(
+              {
+                threadId: followUp.threadId,
+                turnRequestId: followUp.turnRequestId,
+                ...runtimeErrorLogFields(deps.config, error),
+              },
+              "Antigravity media-budget auto-recovery failed",
+            );
+          }
+        }
+        return;
+      }
     }
   } catch (error) {
     if (isCommandTimeoutError(error)) {
@@ -737,12 +838,12 @@ function hasThreadCommandFailureSystemErrorForTurn(
   );
 }
 
-function hasThreadStopBeforeTurnStarted(
+function readTurnStart(
   deps: Pick<AppDeps, "db">,
-  args: HasThreadStopBeforeTurnStartedArgs,
-): boolean {
+  args: TurnKeyArgs,
+) {
   const turnStarted = deps.db
-    .select({ sequence: storedEvents.sequence })
+    .select({ sequence: storedEvents.sequence, startedAt: storedEvents.createdAt })
     .from(storedEvents)
     .where(
       and(
@@ -754,7 +855,7 @@ function hasThreadStopBeforeTurnStarted(
     .limit(1)
     .get();
   if (!turnStarted) {
-    return false;
+    return null;
   }
 
   const latestTurnRequest = deps.db
@@ -772,21 +873,27 @@ function hasThreadStopBeforeTurnStarted(
     .get();
   const lowerSequence = latestTurnRequest?.sequence ?? 0;
 
-  return (
-    deps.db
-      .select({ id: storedEvents.id })
-      .from(storedEvents)
-      .where(
-        and(
-          eq(storedEvents.threadId, args.threadId),
-          eq(storedEvents.type, "system/thread/interrupted"),
-          gt(storedEvents.sequence, lowerSequence),
-          lt(storedEvents.sequence, turnStarted.sequence),
-        ),
-      )
-      .limit(1)
-      .get() !== undefined
-  );
+  // A real Stop anywhere since the request wins, even if the host also dropped (#3460).
+  const interruption = deps.db
+    .select({
+      first: sql<number | null>`min(${storedEvents.sequence})`,
+      hostLossOnly: sql<number>`min(json_extract(${storedEvents.data}, '$.reason') IS 'host-daemon-restarted')`,
+    })
+    .from(storedEvents)
+    .where(
+      and(
+        eq(storedEvents.threadId, args.threadId),
+        eq(storedEvents.type, "system/thread/interrupted"),
+        gt(storedEvents.sequence, lowerSequence),
+      ),
+    )
+    .get();
+  return {
+    startedAt: turnStarted.startedAt,
+    interruption: interruption?.first != null && interruption.first < turnStarted.sequence
+      ? { hostLossOnly: interruption.hostLossOnly === 1, requestSequence: lowerSequence }
+      : null,
+  };
 }
 
 function hasThreadAlreadyStartedRun(
@@ -1035,6 +1142,22 @@ function dropInteractionLifecycleEvents(entries: PostableEventBatchEntry[]): {
 }
 
 /**
+ * The runtime's "may be stalled" warnings (#977, #3202) are noise once the thread is archived: archive stops its turn,
+ * a parent never hears of an archived child, and a self-archived loop run got 17 of them while it stayed open (#4186).
+ */
+function isStallWarningOnArchivedThread(
+  db: AppDeps["db"],
+  { event, threadId }: HostDaemonEventEnvelope,
+): boolean {
+  return (
+    event.type === "system/error" &&
+    (event.code === "provider_turn_silent" ||
+      event.code === "provider_turn_start_timeout") &&
+    (getThread(db, threadId)?.archivedAt ?? null) !== null
+  );
+}
+
+/**
  * The bridge marks a message it may have lost at any stop of a turn. The mark
  * stands only for a Stop someone chose; an edit, move, or harness switch plans
  * the turn's messages itself. A turn stops once and the bridge sends all its
@@ -1118,10 +1241,13 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
         });
       const { entries: daemonEntries, droppedLifecycleEvents } =
         dropInteractionLifecycleEvents(ownedEntries);
+      // The server alone writes `client/*` turn requests; a forged one could make retry resolve plugin mentions for a remote host.
       const entries = daemonEntries.filter(
         ({ envelope }) =>
           envelope.event.type !== "system/operation" &&
-          isWarningForChosenStop(deps.db, envelope),
+          !envelope.event.type.startsWith("client/") &&
+          isWarningForChosenStop(deps.db, envelope) &&
+          !isStallWarningOnArchivedThread(deps.db, envelope),
       );
       if (droppedLifecycleEvents.length > 0) {
         deps.logger.warn(
@@ -1401,6 +1527,22 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
         eventInputs,
         insertedInputIndexes: appendResult.insertedInputIndexes,
       });
+      const latestRateLimitsByThread = new Map<
+        string,
+        { rateLimits: ProviderRateLimitState; observedAtMs: number }
+      >();
+      for (const index of appendResult.insertedInputIndexes) {
+        const item = postableEvents[index];
+        if (item?.event.type === "provider/rateLimits/updated") {
+          latestRateLimitsByThread.set(item.threadId, {
+            rateLimits: item.event.rateLimits,
+            observedAtMs: Date.now(),
+          });
+        }
+      }
+      for (const [threadId, entry] of latestRateLimitsByThread) {
+        emitPluginProviderRateLimits(threadId, entry.rateLimits, entry.observedAtMs);
+      }
       // The daemon says a job finished, by completion or progress, so it was
       // never lost, even if the server already marked it stopped (#1026).
       for (const input of eventInputs) {
@@ -1408,15 +1550,26 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
           (input.type === "item/backgroundTask/completed" ||
             input.type === "item/backgroundTask/progress") &&
           input.itemId !== null &&
-          parseStoredBackgroundTaskItemStatus(input.data) !== "pending"
+          parseStoredBackgroundTaskItemField(input.data, "status") !== "pending"
         ) {
           forgetLostBackgroundTask(input.threadId, input.itemId);
           releaseHeldChildThreadReport(deps, input.threadId);
+          // A notice its workflow held goes once that workflow ends (#4543).
+          if (
+            parseStoredBackgroundTaskItemField(input.data, "taskType") ===
+              LOCAL_WORKFLOW_TASK_TYPE &&
+            hasQueuedThreadNoticeWaitingForTurnEnd(deps.db, input.threadId)
+          )
+            requestQueuedMessageDispatch(deps, {
+              kind: "thread-ready",
+              threadId: input.threadId,
+            });
         }
       }
 
       const followUps = await applyEventEffects(
         deps,
+        session.hostId,
         resolveEventsToApply({
           db: deps.db,
           events: postableEvents,

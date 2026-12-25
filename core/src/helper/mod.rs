@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tunnel::Tunnel;
 
 const USAGE: &str = "Usage: cloudroom helper configure|run|status|stop|pause DIRECTORY [--connection FILE] [--no-start] \
-[--allow-private-ssh] [--mac-access off|read-only|ask|full|on] [--launcher PATH] [--restart] [--own-threads]";
+[--allow-private-ssh] [--mac-access off|read-only|ask|full|on] [--launcher PATH] [--restart] [--own-threads] [--computer DIGEST]";
 // Each core gets a check every 10 s: about one new HTTPS connection a second on metered networks at 2 s.
 // Core trusts a report for 15 s, and an agent's `room-cli preview` waits 30 s for this Mac.
 const POLL: Duration = Duration::from_secs(10);
@@ -45,7 +45,9 @@ pub async fn cli(args: &[String]) -> std::result::Result<(), String> {
     while let Some(flag) = flags.next() {
         let value = match flag.as_str() {
             "--no-start" | "--allow-private-ssh" | "--restart" | "--own-threads" => String::new(),
-            "--connection" | "--mac-access" | "--launcher" => flags.next().ok_or(USAGE)?.clone(),
+            "--connection" | "--mac-access" | "--launcher" | "--computer" => {
+                flags.next().ok_or(USAGE)?.clone()
+            }
             _ => return Err(USAGE.into()),
         };
         options.insert(flag.as_str(), value);
@@ -76,6 +78,7 @@ pub async fn cli(args: &[String]) -> std::result::Result<(), String> {
                 launcher,
                 restart: options.contains_key("--restart"),
                 own: options.contains_key("--own-threads"),
+                computer: options.remove("--computer"),
             };
             configure(&folder, &connection, setup).map(|()| println!("{{\"enabled\":true}}"))
         }
@@ -450,6 +453,7 @@ struct Setup {
     launcher: Option<PathBuf>,
     restart: bool,
     own: bool,
+    computer: Option<String>,
 }
 
 fn configure(folder: &Path, connection_file: &Path, setup: Setup) -> Result<()> {
@@ -460,6 +464,10 @@ fn configure(folder: &Path, connection_file: &Path, setup: Setup) -> Result<()> 
         .trim_end_matches('/')
         .to_owned();
     let binding = json!([url, account(&connection)]);
+    let computer = account(&connection)
+        .filter(|a| !a.is_empty())
+        .zip(setup.computer.filter(|c| !c.is_empty()))
+        .map(|(account, digest)| sha256(format!("{account}:{digest}").as_bytes()));
     let read_old = || {
         folder
             .join("config.json")
@@ -524,6 +532,7 @@ fn configure(folder: &Path, connection_file: &Path, setup: Setup) -> Result<()> 
     let extra = extra_ca();
     let program_text = program.to_string_lossy().into_owned();
     let unchanged = old["binding"] == binding
+        && text(&old, "computer") == computer.as_deref()
         && text(&old, "connectionFile") == connection_file.to_str()
         && old["allowPrivateSsh"].as_bool().unwrap_or(false) == allow_private
         && old["macAccess"].as_str() == Some(level.as_str())
@@ -557,6 +566,9 @@ fn configure(folder: &Path, connection_file: &Path, setup: Setup) -> Result<()> 
     };
     config.insert("device".into(), json!(device));
     config.insert("binding".into(), binding);
+    if let Some(tag) = computer {
+        config.insert("computer".into(), json!(tag));
+    }
     config.insert(
         "connectionFile".into(),
         json!(connection_file.to_string_lossy()),
@@ -722,6 +734,10 @@ async fn run(folder: PathBuf) -> Result<()> {
 impl Previews {
     /// One check; returns how long to rest before the next.
     async fn pass(&mut self) -> Duration {
+        if jobs::dark_wake().await {
+            let _ = status(&self.folder, json!({"state": "offline"}));
+            return Duration::from_secs(5);
+        }
         match self.check().await {
             Ok(()) => {
                 self.delay = 2;

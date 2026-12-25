@@ -11,6 +11,7 @@ import { createCliRoomSdk } from "../../client.js";
 import {
   formatMachineLastSeen,
   registerMachineCommands,
+  resolveMachineHostId,
   resolveMachineId,
 } from "../../commands/machine.js";
 import { registerCloudCommands } from "../../commands/cloudroom.js";
@@ -181,7 +182,7 @@ describe("room-cli machine command output", () => {
     async (command) => {
       const pending = { ...creating, id: "host-pending", name: "pending" };
       const get = vi.fn(async () => pending);
-      const remove = vi.fn(async () => undefined);
+      const remove = vi.fn(async () => ({ ok: true, removal: "removed" }));
       stubServerApi({
         "v1.hosts.$get": vi.fn(
           async ({ query }: { query: { includeCreating?: string } }) =>
@@ -223,6 +224,66 @@ describe("room-cli machine command output", () => {
       "Name         ID            Type        Status        Provider       Last seen\n-----------  ------------  ----------  ------------  -------------  ---------\nworkstation  host-primary  persistent  connected     user-enrolled  2m ago\nlaptop       host-remote   persistent  disconnected  ssh            never",
       "",
     ]);
+  });
+
+  it("room-cli machine list and --machine name a rejected daemon protocol", async () => {
+    const offline = hosts[1]!;
+    vi.mocked(globalThis.fetch).mockImplementation(async (input) =>
+      String(input).endsWith("/install/version")
+        ? Response.json({ protocolVersion: 241 })
+        : Response.json({}, { status: 404 }),
+    );
+    stubServerApi({
+      "v1.hosts.$get": vi.fn(async () => [
+        { ...offline, name: "old-mac", lastRejectedProtocolVersion: 240 },
+        { ...offline, id: "host-new", lastRejectedProtocolVersion: 242 },
+      ]),
+    });
+
+    await runCommand(["machine", "list"], register);
+    const out = collectLogPayloads(vi.mocked(console.log)).join("\n");
+    expect(out).toContain(
+      "disconnected: daemon needs update (daemon protocol 240, server 241)",
+    );
+    expect(out).toContain(
+      "disconnected: server needs update (daemon protocol 242, server 241)",
+    );
+    expect(out).toContain("room-cli updates");
+
+    await expect(
+      resolveMachineHostId({
+        requireConnected: true,
+        serverUrl: "http://server",
+        target: "old-mac",
+      }),
+    ).rejects.toThrow(
+      "Machine 'old-mac' is disconnected: daemon needs update (daemon protocol 240, server 241). Retry on the server's computer: room-cli machine retry-update host-remote",
+    );
+  });
+
+  it("room-cli machine list keeps the daemon protocol when the server version lookup stalls", async () => {
+    vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+      if (!String(input).endsWith("/install/version")) {
+        return Response.json({}, { status: 404 });
+      }
+      return new Promise((_resolve, reject) =>
+        init?.signal?.addEventListener("abort", () =>
+          reject(new Error("aborted")),
+        ),
+      );
+    });
+    stubServerApi({
+      "v1.hosts.$get": vi.fn(async () => [
+        { ...hosts[1]!, lastRejectedProtocolVersion: 240 },
+      ]),
+    });
+
+    const started = Date.now();
+    await runCommand(["machine", "list"], register);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(collectLogPayloads(vi.mocked(console.log)).join("\n")).toContain(
+      "disconnected: protocol mismatch (daemon protocol 240)",
+    );
   });
 
   it("hides disposable sandboxes from room-cli machine list until --all", async () => {
@@ -377,6 +438,124 @@ describe("room-cli machine command output", () => {
     }
   });
 
+  it("room-cli cloud antigravity handles status, Google login/complete/cancel, API key, and disconnect (#4094)", async () => {
+    const cloud: CommandRegistrar = (program) =>
+      registerCloudCommands(program, () => "http://server");
+    const bodies: Array<Record<string, unknown>> = [];
+    let statusConnected = false;
+    let completeRestart = false;
+    let keyRestart = false;
+    vi.mocked(globalThis.fetch).mockImplementation(async (url, init) => {
+      expect(String(url)).toBe("http://server/api/v1/cloudroom/account/antigravity");
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      bodies.push(body);
+      if (body.action === "status") {
+        return Response.json(
+          statusConnected
+            ? { connected: true, email: "user@example.com", catalog: "gemini-4-neon\tNeon\thigh\thigh", refreshDue: false }
+            : { connected: false, email: null, catalog: null, refreshDue: false },
+        );
+      }
+      if (body.action === "begin") {
+        return Response.json({ url: "https://accounts.google.com/o/oauth2/auth?x=1", ticket: "sealedTicket==" });
+      }
+      if (body.action === "complete") {
+        return Response.json(completeRestart ? { restart: true } : { connected: true, email: "user@example.com", catalog: "gemini-4-neon\tNeon\thigh\thigh" });
+      }
+      if (body.action === "cancel") return Response.json({ cancelled: true });
+      if (body.action === "key") {
+        return Response.json(keyRestart ? { restart: true } : { connected: true, email: null, catalog: "gemini-4-neon\tNeon\thigh\thigh" });
+      }
+      if (body.action === "disconnect") return Response.json({ connected: false, catalog: null });
+      return Response.json({ ok: true });
+    });
+
+    const withPipedStdin = async (input: string, fn: () => Promise<void>) => {
+      const ttyDesc = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+      Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
+      const iter = vi.spyOn(process.stdin, Symbol.asyncIterator).mockImplementation(async function* () {
+        yield Buffer.from(input);
+      });
+      try {
+        await fn();
+      } finally {
+        iter.mockRestore();
+        if (ttyDesc) Object.defineProperty(process.stdin, "isTTY", ttyDesc);
+      }
+    };
+
+    try {
+      await runCommand(["cloud", "antigravity", "status"], cloud);
+      statusConnected = true;
+      await runCommand(["cloud", "antigravity", "status"], cloud);
+      await runCommand(["cloud", "antigravity", "status", "--json"], cloud);
+
+      // Explicit uppercase UUID is lowercased for the website's lowercase UUID check.
+      await runCommand(["cloud", "antigravity", "login", "--request-id", "11111111-1111-4111-8111-11111111111A"], cloud);
+      await withPipedStdin("4/google-oauth-code\n", () =>
+        runCommand(["cloud", "antigravity", "complete", "sealedTicket=="], cloud),
+      );
+      await runCommand(["cloud", "antigravity", "cancel", "sealedTicket=="], cloud);
+      await withPipedStdin("AIzaSy-test-key\n", () =>
+        runCommand(["cloud", "antigravity", "key", "--request-id", "22222222-2222-4222-8222-222222222222"], cloud),
+      );
+      await runCommand(["cloud", "antigravity", "disconnect"], cloud);
+
+      const outputs = collectLogPayloads(vi.mocked(console.log));
+      expect(outputs[0]).toContain("not connected");
+      expect(outputs[0]).toContain("Settings → Agents → Harness → Antigravity");
+      expect(outputs[1]).toBe("connected · user@example.com");
+      expect(JSON.parse(outputs[2]!)).toMatchObject({ connected: true, email: "user@example.com" });
+      expect(outputs[3]).toContain("Open https://accounts.google.com/o/oauth2/auth?x=1");
+      expect(outputs[3]).toContain("Ticket: sealedTicket==");
+      expect(outputs[3]).toContain("room-cli cloud antigravity complete sealedTicket==");
+      expect(outputs[4]).toBe("connected · user@example.com");
+      expect(outputs[5]).toBe("Sign-in cancelled.");
+      expect(outputs[6]).toBe("connected");
+      expect(outputs[7]).toBe("Antigravity disconnected in Cloud.");
+      expect(bodies).toEqual([
+        { action: "status" },
+        { action: "status" },
+        { action: "status" },
+        { action: "begin", requestId: "11111111-1111-4111-8111-11111111111a" },
+        { action: "complete", ticket: "sealedTicket==", code: "4/google-oauth-code" },
+        { action: "cancel", ticket: "sealedTicket==" },
+        { action: "key", requestId: "22222222-2222-4222-8222-222222222222", apiKey: "AIzaSy-test-key" },
+        { action: "disconnect" },
+      ]);
+
+      // Rejects invalid --request-id, TTY stdin, empty stdin, and overlong stdin without calling the server.
+      const beforeRejects = bodies.length;
+      await expect(runCommand(["cloud", "antigravity", "login", "--request-id", "not-a-uuid"], cloud)).rejects.toThrow("process.exit:1");
+      await expect(runCommand(["cloud", "antigravity", "key"], cloud)).rejects.toThrow("process.exit:1");
+      await expect(runCommand(["cloud", "antigravity", "complete", "sealedTicket=="], cloud)).rejects.toThrow("process.exit:1");
+      await withPipedStdin("   \n", async () => {
+        await expect(runCommand(["cloud", "antigravity", "key"], cloud)).rejects.toThrow("process.exit:1");
+      });
+      await withPipedStdin("x".repeat(4200), async () => {
+        await expect(runCommand(["cloud", "antigravity", "complete", "sealedTicket=="], cloud)).rejects.toThrow("process.exit:1");
+      });
+      expect(bodies.length).toBe(beforeRejects);
+
+      // Server `restart: true` reports failure and exits non-zero.
+      completeRestart = true;
+      await withPipedStdin("4/bad-code\n", () =>
+        runCommand(["cloud", "antigravity", "complete", "sealedTicket=="], cloud),
+      );
+      expect(process.exitCode).toBe(1);
+      process.exitCode = undefined;
+
+      keyRestart = true;
+      await withPipedStdin("bad-key\n", () =>
+        runCommand(["cloud", "antigravity", "key", "--json"], cloud),
+      );
+      expect(process.exitCode).toBe(1);
+      expect(JSON.parse(collectLogPayloads(vi.mocked(console.log)).at(-1)!)).toEqual({ restart: true });
+    } finally {
+      process.exitCode = undefined;
+    }
+  });
+
   it("room-cli machine retry-update resolves the machine and requests a retry", async () => {
     const retryUpdate = vi.fn(async () => ({ ok: true as const }));
     stubServerApi({
@@ -480,7 +659,7 @@ describe("room-cli machine command output", () => {
   });
 
   it("room-cli machine remove resolves and removes a provider machine", async () => {
-    const remove = vi.fn(async () => undefined);
+    const remove = vi.fn(async () => ({ ok: true, removal: "removed" }));
     stubServerApi({
       "v1.hosts.$get": vi.fn(async () => hosts),
       "v1.hosts.:id.$delete": remove,
@@ -491,6 +670,23 @@ describe("room-cli machine command output", () => {
     expect(remove).toHaveBeenCalledWith({ param: { id: "host-remote" } });
     expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
       "Machine host-remote removed",
+    ]);
+  });
+
+  it("room-cli machine remove says when cleanup is still in progress", async () => {
+    stubServerApi({
+      "v1.hosts.$get": vi.fn(async () => hosts),
+      "v1.hosts.:id.$delete": vi.fn(async () => ({
+        ok: true,
+        removal: "pending",
+        message: "Machine cleanup is still in progress.",
+      })),
+    });
+
+    await runCommand(["machine", "remove", "laptop", "--yes"], register);
+
+    expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
+      "Machine host-remote is being removed. Check progress with: room-cli machine list",
     ]);
   });
 });

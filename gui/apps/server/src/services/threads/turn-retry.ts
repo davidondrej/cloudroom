@@ -15,8 +15,6 @@ import {
   permissionModeSchema,
   providerErrorCategorySchema,
   THREAD_ACCOUNT_SWITCH_OPERATION,
-  THREAD_HARNESS_SWITCH_OPERATION,
-  THREAD_MODEL_SELECTION_OPERATION,
   threadScope,
 } from "@cloudroom/domain";
 import type {
@@ -35,14 +33,21 @@ import { ApiError } from "../../errors.js";
 import { emitPluginMessageCancelled } from "../plugins/plugin-thread-events.js";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { queueChildThreadContinuedNotificationBestEffort } from "./child-thread-notifications.js";
+import {
+  hasHistorySeed,
+  stripLeadingHistorySeeds,
+} from "./deferred-first-turn-context.js";
 import { attemptDispatch } from "./dispatch-attempt.js";
+import { isNeverStopInFlight } from "./never-stop.js";
 import { threadOutputText } from "./thread-data.js";
-import { appendThreadEvent } from "./thread-events.js";
+import { appendThreadEvent, switchedProviderSince } from "./thread-events.js";
 import { toThreadQueuedMessage } from "./thread-queued-messages.js";
+import { latestSessionResetSequence } from "./thread-transcript.js";
 import {
   loadFailedTurn,
   loadFailedTurnInterruption,
   loadProviderError,
+  piDeliveryUncertain,
   RETRY_NUDGE_PREFIX,
   retryChain,
   wasFailedTurnInputAccepted,
@@ -210,9 +215,9 @@ function failureReason(
  */
 function retryInput(
   deps: Pick<TurnRetryDeps, "db">,
-  args: { threadId: string; failed: FailedTurnRecord; providerId: string },
+  args: { threadId: string; failed: FailedTurnRecord; providerId: string; accepted: boolean },
 ): { input: PromptInput[]; inputGroups?: PromptInput[][] } {
-  if (wasFailedTurnInputAccepted(deps.db, args)) {
+  if (args.accepted) {
     const stop = loadFailedTurnInterruption(deps.db, args);
     const saw = lastSeenReplyText(deps, args.threadId);
     return {
@@ -235,40 +240,27 @@ function retryInput(
     visibility: "agent-only",
   });
   const groups = args.failed.request.inputGroups;
-  return {
-    input: args.failed.request.input.map(agentOnly),
-    ...(groups === undefined
-      ? {}
-      : { inputGroups: groups.map((group) => group.map(agentOnly)) }),
-  };
-}
-
-/**
- * Whether the thread moved to another provider after a request's sequence, or after a time in ms (ADR 0211). An
- * unstarted side chat's switch writes a model pick naming both providers instead (#4018).
- */
-export function switchedProviderSince(
-  deps: Pick<TurnRetryDeps, "db">,
-  threadId: string,
-  since: { sequence: number } | { at: number },
-): boolean {
-  const row = deps.db
-    .select({ sequence: events.sequence })
-    .from(events)
-    .where(
-      and(
-        eq(events.threadId, threadId),
-        eq(events.type, "system/operation"),
-        "sequence" in since
-          ? gt(events.sequence, since.sequence)
-          : gt(events.createdAt, since.at),
-        sql`json_extract(${events.data}, '$.operation') IN (${THREAD_HARNESS_SWITCH_OPERATION}, ${THREAD_MODEL_SELECTION_OPERATION})`,
-        sql`json_extract(${events.data}, '$.metadata.from') IS NOT json_extract(${events.data}, '$.metadata.to')`,
-      ),
+  // Never resurrect a history seed from before a context clear, newer harness switch, or message edit.
+  const hasSeed =
+    hasHistorySeed(args.failed.request.input) ||
+    (groups?.[0] !== undefined && hasHistorySeed(groups[0]));
+  const superseded =
+    hasSeed &&
+    latestSessionResetSequence(deps.db, args.threadId) >
+      args.failed.requestSequence;
+  const sanitize = (blocks: PromptInput[]) =>
+    (superseded ? stripLeadingHistorySeeds(blocks) : blocks).map(agentOnly);
+  const sanitizedGroups = groups
+    ?.map((group, index) =>
+      index === 0 ? sanitize(group) : group.map(agentOnly),
     )
-    .limit(1)
-    .get();
-  return row !== undefined;
+    .filter((group) => group.length > 0);
+  return {
+    input: sanitize(args.failed.request.input),
+    ...(sanitizedGroups !== undefined && sanitizedGroups.length > 0
+      ? { inputGroups: sanitizedGroups }
+      : {}),
+  };
 }
 
 /** How agents say they don't know a model: Claude Code, then Codex. Others send no code for it. */
@@ -432,6 +424,13 @@ export async function retryFailedTurn(
   args: RetryFailedTurnArgs,
 ): Promise<RetryTurnResponse> {
   const { request, thread } = args;
+  if (request.reason === "Rate limited" && isNeverStopInFlight(thread.id)) {
+    throw new ApiError(
+      409,
+      "never_stop_bridging",
+      `Never Stop is bridging thread ${thread.id} onto Cloudroom Agent.`,
+    );
+  }
   const failed = requireFailedTurn(deps, {
     thread,
     turnRequestId: request.turnRequestId,
@@ -448,7 +447,10 @@ export async function retryFailedTurn(
       `Thread ${thread.id} was stopped after turn ${failed.request.requestId} failed.`,
     );
   }
-  refuseRejectedModelReplay(deps, { thread, failed });
+  // Automatic retries must still stop on an unknown model (#3048).
+  if (!request.confirmedModel || request.confirmedModel !== failed.request.execution.model) {
+    refuseRejectedModelReplay(deps, { thread, failed });
+  }
   const chain = retryChain(failed.request);
   const originalRequestId = chain.originalRequestId;
   const inFlightKey = `${thread.id}:${originalRequestId}`;
@@ -465,6 +467,18 @@ export async function retryFailedTurn(
   retriesInFlight.add(inFlightKey);
   try {
     await args.prepare?.(failed);
+    const acceptance = { threadId: thread.id, failed };
+    const accepted = wasFailedTurnInputAccepted(deps.db, acceptance);
+    const replayPiInput = !accepted && thread.providerId === "pi" && thread.executionTarget !== "cloud";
+    const checkPiDelivery = () => {
+      if (!replayPiInput || !piDeliveryUncertain(deps.db, acceptance)) return;
+      throw new ApiError(
+        409,
+        "delivery_uncertain",
+        "Pi may have started this request before the connection was lost. Check the thread and any work it did before sending the message again.",
+      );
+    };
+    checkPiDelivery();
     const attempt = chain.attemptNumber + 1;
     // `status` when the dispatch's transaction already read it.
     const cancelledWhileScheduling = (status?: Thread["status"]) =>
@@ -483,11 +497,7 @@ export async function retryFailedTurn(
         // A retry never steers: it re-runs a turn, so a thread that is busy
         // again is something to wait behind rather than to interrupt.
         mode: "queue-if-active",
-        ...retryInput(deps, {
-          threadId: thread.id,
-          failed,
-          providerId: thread.providerId,
-        }),
+        ...retryInput(deps, { ...acceptance, accepted, providerId: thread.providerId }),
         ...retryExecution(deps, { threadId: thread.id, failed }),
         ...(request.sendAt === null ? {} : { sendAt: request.sendAt }),
       },
@@ -503,6 +513,10 @@ export async function retryFailedTurn(
       beforeDispatch: (_requestId, status) => {
         const cancelled = cancelledWhileScheduling(status);
         if (cancelled !== null) throw cancelled;
+        if (replayPiInput && wasFailedTurnInputAccepted(deps.db, acceptance)) {
+          throw revivedWhileScheduling(thread.id);
+        }
+        checkPiDelivery();
       },
       origin: null,
       originPluginId: null,

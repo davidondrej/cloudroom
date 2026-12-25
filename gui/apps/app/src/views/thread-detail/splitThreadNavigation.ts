@@ -1,4 +1,4 @@
-import type { ThreadRoutePathArgs } from "@/lib/route-paths";
+import type { ThreadRoutePathArgs } from "@cloudroom/client-core";
 import type { ThreadOpenSplit, ThreadPaneAction } from "@cloudroom/server-contract";
 import {
   countPanes,
@@ -9,9 +9,9 @@ import {
   replacePaneContent,
   setFocus,
   splitPane,
-} from "@/lib/split-layout";
-import { decideThreadDrop, type SplitZone } from "@/lib/split-drag";
-import type { PaneContent, SplitLayout } from "@/lib/split-layout";
+} from "@/lib/split/layout";
+import { decideThreadDrop } from "@/lib/split/drag";
+import type { PaneContent, SplitLayout } from "@/lib/split/layout";
 import { matchPath } from "react-router";
 import {
   APP_ROOT_ROUTE_PATH,
@@ -19,7 +19,7 @@ import {
   getRootComposeRoutePath,
   getThreadRoutePath,
   PLUGIN_PANEL_ROUTE_PATH,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 
 const FIRST_PANE_ID = "pane-1";
 const SPLITTABLE_THREAD_ROUTE_PATH = "/projects/:projectId/threads/:threadId";
@@ -118,12 +118,9 @@ export function reconcileLayoutForContent(
   return replacePaneContent(layout, layout.focusedPaneId, content);
 }
 
-export function focusedPaneRoute(layout: SplitLayout): string | null {
-  const focused = findPane(layout.root, layout.focusedPaneId);
-  return focused === null ? null : paneContentRoute(focused.content);
-}
-
-function threadOpenSplitZone(split: ThreadOpenSplit): SplitZone {
+function threadOpenSplitZone(
+  split: ThreadOpenSplit,
+): "center" | "left" | "right" | "top" | "bottom" {
   return split === "replace" ? "center" : split === "down" ? "bottom" : split;
 }
 
@@ -150,6 +147,11 @@ export function applyThreadOpenToLayout(
   return decision.zone === "center"
     ? replacePaneContent(layout, layout.focusedPaneId, content)
     : splitPane(layout, layout.focusedPaneId, decision.zone, content);
+}
+
+export function focusedPaneRoute(layout: SplitLayout): string | null {
+  const focused = findPane(layout.root, layout.focusedPaneId);
+  return focused === null ? null : paneContentRoute(focused.content);
 }
 
 interface ThreadPaneActionLayoutResult {

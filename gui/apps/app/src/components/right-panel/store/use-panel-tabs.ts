@@ -16,15 +16,15 @@ import type {
 } from "@cloudroom/client-core";
 import { cloudGitThreadId } from "@cloudroom/domain";
 import { panelFeatureKey, recordFeatureUse } from "@/lib/feature-usage";
-import { usePluginSlots } from "@/lib/plugin-slots";
-import { useFileOpenerPreferenceValue } from "@/lib/file-opener-preference";
+import { usePluginSlots } from "@/lib/plugins/slots";
+import { useFileOpenerPreferenceValue } from "@/lib/plugins/resolvers";
 import {
   createFileOpenerOriginalTab,
   createFileOpenerTabForRequest,
   fileOpenerIdFromActionId,
   parseFileOpenerParams,
 } from "@/components/plugin/file-opener-tabs";
-import type { FileOpenerOverride } from "@/lib/plugin-slot-resolvers";
+import type { FileOpenerOverride } from "@/lib/plugins/resolvers";
 import type { OpenPluginPanelArgs } from "@/components/plugin/PluginPanelActions";
 import {
   createBrowserFixedPanelTab,

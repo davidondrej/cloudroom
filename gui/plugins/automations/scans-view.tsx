@@ -73,7 +73,7 @@ export function ScansTabLabel() {
   return (
     <span className="inline-flex items-center gap-1.5">
       Scans
-      <span className="inline-flex h-4 items-center rounded-full border border-primary/50 bg-primary/10 px-2 text-[9px] leading-none font-bold tracking-wider text-primary uppercase">
+      <span className="inline-flex h-4 items-center rounded-full border border-foreground/20 bg-primary/10 px-2 text-[9px] leading-none font-bold tracking-wider text-primary uppercase">
         New
       </span>
     </span>
@@ -93,7 +93,7 @@ export function ScansView() {
   // because nothing showed that one was already running (David, 2026-11-26).
   const [state, setState] = useState<ScanState | null>(null);
   // Off macOS the Cyber scan checks repos only (collect.py), so its card must not promise this computer (#3758).
-  const [computer, setComputer] = useState(true);
+  const [computer, setComputer] = useState<boolean>();
   const anyRunning = Boolean(state?.workflow.running || state?.cyber.running);
   useEffect(() => {
     let cancelled = false;
@@ -106,7 +106,7 @@ export function ScansView() {
             cyber: { used: cyber.used, running: cyber.running ? cyber.thread : null },
           });
           setCheapPlan(detected ?? null);
-          setComputer(computerChecks !== false);
+          setComputer(computerChecks);
         },
         // Unknown counts as unused and not running: the server still refuses a second free scan.
         () => !cancelled && setState((old) => old ?? { workflow: { used: false, running: null }, cyber: { used: false, running: null } }),
@@ -136,8 +136,12 @@ export function ScansView() {
   }, [rpc]);
   const free = plan === "free";
   const upgrade = (kind: ScanKind) => free && state !== null && state[kind].used;
+  // The iOS and Android app never points at buying (App Review 3.1.3(f)).
+  const native = "cloudroomNative" in window;
+  const upgradeLabel = native ? "Paid plans only" : "Upgrade to scan";
   const start = (kind: ScanKind, confirmed = false) => {
     if (upgrade(kind)) {
+      if (native) return;
       rpc.call("scans_upgrade_clicked", null).catch(() => {});
       return navigate.openUrl("https://www.cloudroom.dev/billing?from=scans");
     }
@@ -166,7 +170,7 @@ export function ScansView() {
       kind,
       running: running !== null,
       disabled: running === null && (starting !== null || plan === undefined || state === null || (kind === "workflow" && !agents?.length)),
-      cta: running ? "Open your scan" : upgrade(kind) ? "Upgrade to scan" : starting === kind ? "Starting…" : kind === "workflow" ? "Scan my workflow" : "Cyber scan",
+      cta: running ? "Open your scan" : upgrade(kind) ? upgradeLabel : starting === kind ? "Starting…" : kind === "workflow" ? "Scan my workflow" : "Cyber scan",
       onClick: () => (running ? navigate.toThread(running) : start(kind)),
     };
   };
@@ -199,7 +203,7 @@ export function ScansView() {
               ? runningBody
               : computer
                 ? "Checks this computer and your repos for known CVEs and leaked keys. Gives you 2 loops."
-                : "Checks only your repos for known CVEs and leaked keys. Computer checks are Mac only. Gives you 2 loops."
+                : `Checks ${computer === false ? "only " : ""}your repos for known CVEs and leaked keys. Computer checks are Mac only. Gives you 2 loops.`
           }
           note={cyberNote(free)}
         />

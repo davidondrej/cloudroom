@@ -9,7 +9,7 @@ import {
 } from "@cloudroom/tunnel-contract";
 import { relayedResponse } from "./response-encoding.js";
 import { RELAY_SIGNAL_HEADER, SESSION_REVOKED_HEADER, TUNNEL_MACHINE_HEADER, TUNNEL_SESSION_HEADER, TUNNEL_TARGET_HEADER, TUNNEL_VPS_HEADER } from "./protocol-headers.js";
-import { machineOwner, markServerSeen, markSessionSeenByHash, sessionLookup } from "./store.js";
+import { machineOwner, markServerSeen, markSessionSeenByHash, sessionLookup, sha256Hex } from "./store.js";
 import { timedDb } from "./timeout.js";
 
 export interface Env {
@@ -20,6 +20,8 @@ export interface Env {
   ASSETS?: Fetcher;
   /** Shared with the website (Vercel), which alone tells the relay an account's Cloud threads changed (#237). */
   CONNECT_SIGNAL_SECRET?: string;
+  /** Ed25519 private key (PKCS8, base64) the relay signs phone proofs with; the website holds only the public key. */
+  PHONE_PROOF_KEY?: string;
 }
 
 const TUNNEL_TAG = "tunnel";
@@ -83,6 +85,12 @@ function forwardableHeaders(headers: Headers): HeaderPair[] {
   return pairs;
 }
 
+function declaredLength(headers: HeaderPair[]): number | null {
+  const values = headers.filter(([name]) => name.toLowerCase() === "content-length").map(([, value]) => value.trim());
+  if (values.length !== 1 || !/^\d{1,15}$/.test(values[0])) return null;
+  return Number(values[0]);
+}
+
 function isStaticAppRequest(request: Request, url: URL, target: string | undefined): boolean {
   if (target !== undefined) return false;
   if (request.method !== "GET" && request.method !== "HEAD") return false;
@@ -131,6 +139,10 @@ interface PendingHttp {
   /** A bodyless GET or HEAD can be sent once more on the next tunnel, if the Mac hadn't answered when the tunnel dropped. */
   resend: OpenHttp | null;
   held: boolean;
+  /** The sign-in that opened it (SHA-256 of its token), so revoking that sign-in ends it. */
+  tokenHash?: string;
+  /** A HEAD answer carries the GET's content-length but no body, so it can't be held to that length. */
+  isHead: boolean;
 }
 
 export class TunnelDO {
@@ -143,6 +155,8 @@ export class TunnelDO {
   /** When the Mac last sent a frame. A big download can queue pings behind it, so frames count as alive too. */
   private lastFrameAt = 0;
   private lastHeardSentAt = 0;
+  /** Bumped synchronously on any visitor/session revoke so async WS auth can verify no revoke raced in flight. */
+  private revocationEpoch = 0;
 
   private readonly env: Env;
 
@@ -208,33 +222,39 @@ export class TunnelDO {
       request.method === "POST" &&
       url.pathname === "/__control/revoke-visitors"
     ) {
-      return this.state.blockConcurrencyWhile(async () => {
-        this.abandonStreams("phone access revoked", "phone access revoked");
-        for (const phone of this.state.getWebSockets(PHONE_EVENT_TAG)) {
-          try {
-            phone.close(1000, "phone access revoked");
-          } catch {}
-        }
-        this.releaseWaiters(null);
-        return new Response(null, { status: 204 });
-      });
+      this.revocationEpoch += 1;
+      this.abandonStreams("phone access revoked", "phone access revoked");
+      for (const phone of this.state.getWebSockets(PHONE_EVENT_TAG)) {
+        try {
+          phone.close(1000, "phone access revoked");
+        } catch {}
+      }
+      this.releaseWaiters(null);
+      return new Response(null, { status: 204 });
     }
     if (
       request.method === "POST" &&
       url.pathname === "/__control/revoke-session"
     ) {
       return request.json().then((body) => {
-        const parsed = body as { sessionId?: unknown; sessionIds?: unknown } | null;
+        const parsed = body as { sessionId?: unknown; sessionIds?: unknown; tokenHashes?: unknown } | null;
+        const hashes = new Set(Array.isArray(parsed?.tokenHashes) ? parsed.tokenHashes : []);
         const ids = Array.isArray(parsed?.sessionIds)
           ? parsed.sessionIds.filter((value): value is string => typeof value === "string" && value.length > 0)
           : typeof parsed?.sessionId === "string" && parsed.sessionId
             ? [parsed.sessionId]
             : [];
         if (ids.length === 0) return new Response(null, { status: 204 });
-        return this.state.blockConcurrencyWhile(async () => {
-          for (const id of ids) this.revokeSessionVisitors(id);
-          return new Response(null, { status: 204 });
-        });
+        this.revocationEpoch += 1;
+        for (const id of ids) this.revokeSessionVisitors(id);
+        // Its open HTTP streams too, such as a shared port's event stream.
+        const tunnel = this.tunnelSocket();
+        for (const [streamId, entry] of [...this.pendingHttp]) {
+          if (!entry.tokenHash || !hashes.has(entry.tokenHash)) continue;
+          if (tunnel) this.trySend(tunnel, encodeFrame({ type: "close-stream", streamId, code: 1000, reason: "session revoked" }));
+          this.failHttpStream(streamId, 401, "session revoked");
+        }
+        return new Response(null, { status: 204 });
       }, () => new Response(null, { status: 400 }));
     }
     if (
@@ -256,7 +276,7 @@ export class TunnelDO {
 
     const tunnel = this.tunnelSocket();
     if (!tunnel) {
-      return this.waitForTunnel().then((next) => (next ? this.relay(request, url, next) : this.offlineResponse()));
+      return this.waitForTunnel().then((next) => (next ? this.relay(request, url, next, true) : this.offlineResponse()));
     }
     return this.relay(request, url, tunnel);
   }
@@ -280,7 +300,7 @@ export class TunnelDO {
     for (const waiter of [...this.gapWaiters]) waiter(tunnel);
   }
 
-  private relay(request: Request, url: URL, tunnel: WebSocket): Response | Promise<Response> {
+  private relay(request: Request, url: URL, tunnel: WebSocket, waited = false): Response | Promise<Response> {
     const target = readTunnelTarget(request.headers);
     if (target !== undefined && (tunnelInfo(tunnel).protocolVersion ?? 0) < 1) {
       return new Response(`cloudroom: ${PORT_SHARE_TOO_OLD}\n`, {
@@ -290,51 +310,68 @@ export class TunnelDO {
     }
 
     if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
-      return this.state.blockConcurrencyWhile(async () => {
-        // Only the Worker sets this, for a VPS's ports: its Cores check their own tokens (ADR 0319).
-        if (request.headers.get(TUNNEL_VPS_HEADER) === "1" && target !== undefined) {
+      return this.authorizeAndOpenWebSocket(request, url, tunnel, target);
+    }
+    return this.proxyHttp(request, url, tunnel, target, waited);
+  }
+
+  /** Verifies WS auth against D1 without holding blockConcurrencyWhile (which would stall parallel HTTP boot calls).
+   *  Checks revocationEpoch synchronously after D1 returns so a mid-flight revoke re-verifies before accepting the socket. */
+  private async authorizeAndOpenWebSocket(
+    request: Request,
+    url: URL,
+    tunnel: WebSocket,
+    target: string | undefined,
+  ): Promise<Response> {
+    // Only the Worker sets this, for a VPS's ports: its Cores check their own tokens (ADR 0319).
+    if (request.headers.get(TUNNEL_VPS_HEADER) === "1" && target !== undefined) {
+      return this.openVisitorWebSocket(request, url, tunnel, target);
+    }
+    const machineId = request.headers.get(TUNNEL_MACHINE_HEADER);
+    const token = request.headers.get(TUNNEL_SESSION_HEADER);
+    if (!machineId && (!token || !/^[a-f0-9]{64}$/.test(token))) {
+      return new Response("Sign in required\n", { status: 401 });
+    }
+    try {
+      const { serverId } = tunnelInfo(tunnel);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const epoch = this.revocationEpoch;
+        if (machineId) {
+          if (target !== undefined || (await machineOwner(this.env.DB, machineId)) !== serverId) {
+            return new Response("Machine not authorized\n", { status: 403 });
+          }
+          if (this.revocationEpoch !== epoch) continue;
+          if (this.tunnelSocket() !== tunnel) return this.offlineResponse();
           return this.openVisitorWebSocket(request, url, tunnel, target);
         }
-        const machineId = request.headers.get(TUNNEL_MACHINE_HEADER);
-        const token = request.headers.get(TUNNEL_SESSION_HEADER);
-        if (!machineId && (!token || !/^[a-f0-9]{64}$/.test(token))) {
+        const lookup = await sessionLookup(this.env.DB, token!);
+        if (lookup.status === "revoked") {
+          return new Response("Sign in required\n", {
+            status: 401,
+            headers: { [SESSION_REVOKED_HEADER]: "1" },
+          });
+        }
+        const session = lookup.status === "active" ? lookup.session : null;
+        if (
+          !session ||
+          session.serverId !== serverId ||
+          session.target !== (target ?? null)
+        ) {
           return new Response("Sign in required\n", { status: 401 });
         }
-        try {
-          const { serverId } = tunnelInfo(tunnel);
-          if (machineId) {
-            if (target !== undefined || (await machineOwner(this.env.DB, machineId)) !== serverId) {
-              return new Response("Machine not authorized\n", { status: 403 });
-            }
-            return this.openVisitorWebSocket(request, url, tunnel, target);
-          }
-          const lookup = await sessionLookup(this.env.DB, token!);
-          if (lookup.status === "revoked") {
-            return new Response("Sign in required\n", {
-              status: 401,
-              headers: { [SESSION_REVOKED_HEADER]: "1" },
-            });
-          }
-          const session = lookup.status === "active" ? lookup.session : null;
-          if (
-            !session ||
-            session.serverId !== serverId ||
-            session.target !== (target ?? null)
-          ) {
-            return new Response("Sign in required\n", { status: 401 });
-          }
-          const seenHash = session.target === null ? session.tokenHash : undefined;
-          const response = this.openVisitorWebSocket(request, url, tunnel, target, session.id, seenHash);
-          if (seenHash) {
-            void markSessionSeenByHash(this.env.DB, seenHash).catch(() => {});
-          }
-          return response;
-        } catch {
-          return new Response("Could not verify phone sign-in\n", { status: 503 });
+        if (this.revocationEpoch !== epoch) continue;
+        if (this.tunnelSocket() !== tunnel) return this.offlineResponse();
+        const seenHash = session.target === null ? session.tokenHash : undefined;
+        const response = this.openVisitorWebSocket(request, url, tunnel, target, session.id, seenHash);
+        if (seenHash) {
+          void markSessionSeenByHash(this.env.DB, seenHash).catch(() => {});
         }
-      });
+        return response;
+      }
+      return new Response("Could not verify phone sign-in\n", { status: 503 });
+    } catch {
+      return new Response("Could not verify phone sign-in\n", { status: 503 });
     }
-    return this.proxyHttp(request, url, tunnel, target);
   }
 
   private tunnelSocket(): WebSocket | null {
@@ -572,7 +609,19 @@ export class TunnelDO {
     url: URL,
     tunnel: WebSocket,
     target: string | undefined,
+    waited = false,
   ): Promise<Response> {
+    const token = request.headers.get(TUNNEL_SESSION_HEADER);
+    const tokenHash = token ? await sha256Hex(token) : undefined;
+    // A request that waited for the Mac: its sign-in may have ended meanwhile, when there was no stream to close yet.
+    // Checked right before the stream is listed, so a later revoke finds it.
+    if (waited && token) {
+      const lookup = await sessionLookup(this.env.DB, token).catch(() => null);
+      if (!lookup) return new Response("Could not verify phone sign-in\n", { status: 503 });
+      if (lookup.status !== "active") {
+        return new Response("Sign in required\n", { status: 401, headers: lookup.status === "revoked" ? { [SESSION_REVOKED_HEADER]: "1" } : {} });
+      }
+    }
     const streamId = this.nextStreamId++;
     const hasBody = request.body !== null;
     const open: OpenHttp = {
@@ -598,6 +647,8 @@ export class TunnelDO {
         deadline,
         resend: !hasBody && (request.method === "GET" || request.method === "HEAD") ? open : null,
         held: false,
+        tokenHash,
+        isHead: request.method === "HEAD",
       });
     });
 
@@ -804,10 +855,12 @@ export class TunnelDO {
           entry.resolve(new Response(null, { status: frame.status, headers }));
           return;
         }
-        const { readable, writable } = new TransformStream<
-          Uint8Array,
-          Uint8Array
-        >();
+        // A known length rides along, so a body cut short mid-relay fails at the visitor instead of ending as a clean 200 (#4103).
+        const length = entry.isHead ? null : declaredLength(headers);
+        const { readable, writable } =
+          length === null
+            ? new TransformStream<Uint8Array, Uint8Array>()
+            : new FixedLengthStream(length);
         let response: Response;
         try {
           response = relayedResponse(readable, frame.status, headers);

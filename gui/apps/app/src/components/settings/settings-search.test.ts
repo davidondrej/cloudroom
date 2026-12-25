@@ -27,8 +27,10 @@ describe("searchSettings", () => {
   it("finds every settings card and section by its title", () => {
     const titles = visibleSectionTitles();
     expect(titles.length).toBeGreaterThan(20);
+    // One card is on this plugin's page, which search lists only while the plugin is on.
+    const withPlugin = { ...state, pluginEntries: [{ id: "custom-instructions", label: "Custom instructions", icon: null }] };
     const missing = titles.filter(
-      (title) => !searchSettings(title, state).some((result) => result.label === title),
+      (title) => !searchSettings(title, withPlugin).some((result) => result.label === title),
     );
     expect(missing).toEqual([]);
   });

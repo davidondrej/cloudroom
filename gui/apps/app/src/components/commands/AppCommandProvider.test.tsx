@@ -377,6 +377,31 @@ describe("AppCommandProvider", () => {
     vi.useRealTimers();
   });
 
+  it("clears keyboard hints when a missed release shows up on pointer or focus events", () => {
+    vi.useFakeTimers();
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    renderProvider(<ModifierState />);
+
+    fireEvent.keyDown(window, { key: "Meta", metaKey: true });
+    act(() => vi.advanceTimersByTime(700));
+    fireEvent.pointerMove(window, { metaKey: true });
+    expect(screen.getByText("held")).toBeDefined();
+    fireEvent.pointerMove(window, { metaKey: false });
+    expect(screen.getByText("released")).toBeDefined();
+
+    fireEvent.keyDown(window, { key: "Meta", metaKey: true });
+    fireEvent.pointerDown(window, { metaKey: false });
+    act(() => vi.advanceTimersByTime(700));
+    expect(screen.getByText("released")).toBeDefined();
+
+    fireEvent.keyDown(window, { key: "Control", ctrlKey: true });
+    act(() => vi.advanceTimersByTime(700));
+    expect(screen.getByText("held")).toBeDefined();
+    fireEvent.focus(window);
+    expect(screen.getByText("released")).toBeDefined();
+    vi.useRealTimers();
+  });
+
   it("cancels keyboard hints when the modifier becomes part of a shortcut chord", () => {
     vi.useFakeTimers();
     renderProvider(<ModifierState />);

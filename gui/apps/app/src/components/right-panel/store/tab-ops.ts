@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { arrayMove } from "@cloudroom/client-core";
 import type { TerminalSession } from "@cloudroom/server-contract";
-import { shouldShowRetainedTerminalSession } from "@/lib/terminal-session-visibility";
+import { shouldShowRetainedTerminalSession } from "@/lib/threads/threads";
 import {
   areFixedPanelTabsEquivalent,
   createTerminalFixedPanelTab,

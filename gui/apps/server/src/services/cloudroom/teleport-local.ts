@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { backup, DatabaseSync } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { chmod, cp, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, sep } from "node:path";
 import { promisify } from "node:util";
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
@@ -24,8 +24,8 @@ import {
 } from "@cloudroom/db";
 import { chatImagePaths, getHostPathComparisonKey, legacyChatFileCopySegments, PERSONAL_PROJECT_ID, THREAD_TELEPORT_LOCAL_OPERATION, threadScope, type PromptInput, type TeleportLocalStep, type Thread, COMPUTER } from "@cloudroom/domain";
 import { chatFileCopyPath, readRegularFile } from "@cloudroom/config/chat-file-copies";
-import { gitSafetyArgs } from "@cloudroom/host-workspace";
-import { folderOpenerCommand, tarCommand } from "@cloudroom/process-utils";
+import { GIT_NO_FETCH_ENV, gitSafetyArgs, repoConfigSafety } from "@cloudroom/host-workspace";
+import { ensureDataTempDir, folderOpenerCommand, tarCommand } from "@cloudroom/process-utils";
 import { moveAntigravityConversation } from "@cloudroom/process-utils/antigravity-status";
 import type { CreateThreadEnvironmentArgs } from "@cloudroom/server-contract";
 import type { AppDeps } from "../../types.js";
@@ -54,18 +54,21 @@ import { settleDanglingBackgroundTasksForStoppedThreadInTransaction } from "../t
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import { requireHostDataDir, saveChatFileCopyForThread } from "../threads/thread-storage.js";
 import { cloudroom } from "./commands.js";
-import { RECORD_VALUES, values, type CloudroomClient } from "./client.js";
-import { clonePlace, projectRepository, remoteKey, SKIPPED } from "./project-copy.js";
-import { telemetryErrorCode } from "./protocol.js";
+import { CloudroomError, RECORD_VALUES, values, type CloudroomClient } from "./client.js";
+import { clonePlace, projectRepository, remoteKey, retry, SKIPPED } from "./project-copy.js";
+import { sessionNotFound, telemetryErrorCode } from "./protocol.js";
+import { SandboxBusyError, sandboxThread } from "./sandboxes.js";
 import { scrub } from "./setup-telemetry.js";
 import { claudeTranscriptThrough, cloudForkPoint, FORK_HARNESSES, isFiles, localCheckpoint, sourceCode } from "./fork.js";
+import { assertTeleportAllowed } from "./teleport.js";
 import { binding, localTeleports, teleportProgress } from "./store.js";
 
-type Harness = "codex" | "pi" | "uncensored" | "claude-code" | "acp-cursor" | "acp-opencode" | "acp-antigravity";
+type Harness = "codex" | "pi" | "uncensored" | "cloudroom-agent" | "claude-code" | "acp-cursor" | "acp-opencode" | "acp-antigravity";
 const VM_SESSIONS: Record<Harness, string> = {
   codex: "$HOME/.codex/sessions",
   pi: "$HOME/.pi/agent/sessions",
   uncensored: "$HOME/.pi/agent/sessions",
+  "cloudroom-agent": "$HOME/.pi/agent/sessions",
   "claude-code": "$HOME/.claude/projects",
   "acp-cursor": "$HOME/.cursor/chats",
   "acp-opencode": "$HOME/.local/share/opencode",
@@ -82,7 +85,7 @@ const MAX_DOWNLOAD_MB = 1024;
  *  hold the file as one string anyway. */
 const CONVERSATION_VALUES = 64 * RECORD_VALUES;
 /** The bytes left for one operation's downloads, which they share. */
-export type Allowance = { mb: number; bytes: number };
+export type Allowance = { mb: number; bytes: number; signal?: AbortSignal };
 export const allowance = (mb = MAX_DOWNLOAD_MB): Allowance => ({ mb, bytes: mb * 1024 * 1024 });
 const exec = promisify(execFile);
 // User-facing wording: Windows says "PC", as in claude-token.ts.
@@ -111,7 +114,9 @@ export const teleportingToLocal = (threadId: string) => localTeleports.has(threa
 export async function teleportToLocal(deps: AppDeps, threadId: string): Promise<{ conflicts: number }> {
   if (localTeleports.has(threadId)) throw new ApiError(409, "teleport_in_progress", "Teleport to Local is already running.");
   const startedAt = Date.now();
-  const provider = getThread(deps.db, threadId)?.providerId ?? "unknown";
+  const thread = getThread(deps.db, threadId);
+  assertTeleportAllowed(thread);
+  const provider = thread?.providerId ?? "unknown";
   let stage = "preflight";
   const step = (value?: TeleportLocalStep) => {
     if (value) localTeleports.set(threadId, value);
@@ -119,8 +124,9 @@ export async function teleportToLocal(deps: AppDeps, threadId: string): Promise<
     deps.hub.notifyThread(threadId, ["status-changed"]);
   };
   step("stopping");
+  let client: CloudroomClient | undefined;
   try {
-    const result = await run(deps, threadId, step, (next) => { stage = next; });
+    const result = await run(deps, threadId, step, (next) => { stage = next; }, (value) => { client = value; });
     const ms = Math.max(0, Date.now() - startedAt);
     deps.logger.info({ threadId, direction: "to_local", provider, ms, conflicts: result.conflicts }, "Teleport to Local completed");
     deps.telemetry.capture({
@@ -128,7 +134,8 @@ export async function teleportToLocal(deps: AppDeps, threadId: string): Promise<
       properties: { direction: "to_local", provider, outcome: "ok", step: null, code: null, ms, conflicts: result.conflicts, error_message: null },
     });
     return result;
-  } catch (error) {
+  } catch (caught) {
+    const error = (client && await sessionGone(deps, threadId, client, caught)) || caught;
     const ms = Math.max(0, Date.now() - startedAt);
     const code = telemetryErrorCode(error);
     const message = error instanceof Error ? error.message : String(error);
@@ -147,9 +154,43 @@ export async function teleportToLocal(deps: AppDeps, threadId: string): Promise<
   }
 }
 
+/** An older thread's sandbox can come back without its Core session, and so without a conversation to move (#4278).
+ *  Its own sandbox starts a new session on the next message (delivery's recoverMissingSession), which can then move.
+ *  Core gives the same 404 for a session without a workspace, so only the session itself confirms it's gone. */
+async function sessionGone(deps: AppDeps, threadId: string, client: CloudroomClient, error: unknown): Promise<ApiError | null> {
+  // Delivery wraps Core's answer to Stop; its cause is Core's own error.
+  const saved = binding(deps.db, threadId);
+  if (!saved?.sessionId || !sessionNotFound(error instanceof ApiError ? error.cause : error)) return null;
+  // A short probe: Teleport still holds the thread, and a stalled answer falls back to the original error, as on main.
+  if (!sessionNotFound(await client.session(saved.sessionId, AbortSignal.timeout(3_000)).then(() => null, (e: unknown) => e))) return null;
+  const own = sandboxThread(saved.coreUrl) === threadId;
+  return new ApiError(409, "teleport_unavailable", `This thread's Cloud session is gone from its sandbox, so there is no Cloud conversation to move. The thread stays in Cloud${own ? ": send it a message to start a new Cloud session, then Teleport again." : "."}`);
+}
+
+async function localTransferClient(deps: AppDeps, thread: Thread, sessionId: string, fork = false): Promise<CloudroomClient> {
+  const service = cloudroom(deps);
+  const code = fork ? "fork_source_unavailable" : "teleport_unavailable";
+  // Forks use the source thread's own connection and ownership check.
+  const pending = fork ? service.threadClient(thread.id, true, "teleport_local") : service.teleportClient(thread.id, "teleport_local");
+  const client = await pending.catch((error: unknown) => {
+    if (error instanceof SandboxBusyError) throw new ApiError(409, code, error.message, { retryable: true });
+    if (error instanceof CloudroomError && error.code === "transfer_changed") throw new ApiError(409, code, error.message);
+    throw error;
+  });
+  // Login sync can outlast the session, before the sandbox starts tracking the transfer.
+  const current = deps.db.select({ session: cloudroomThreads.sessionId, parent: threads.parentThreadId,
+    project: threads.projectId, provider: threads.providerId, archived: threads.archivedAt })
+    .from(threads).innerJoin(cloudroomThreads, eq(cloudroomThreads.threadId, threads.id))
+    .where(and(eq(threads.id, thread.id), eq(threads.executionTarget, "cloud"), isNull(threads.deletedAt))).get();
+  if (current?.session !== sessionId || current.parent !== thread.parentThreadId || current.project !== thread.projectId ||
+      current.provider !== thread.providerId || current.archived !== thread.archivedAt)
+    throw new ApiError(409, code, "The thread changed during transfer.");
+  return client;
+}
+
 const freezes = new Map<string, NonNullable<Awaited<ReturnType<ReturnType<typeof cloudroom>["freezeForTeleport"]>>>>();
 
-async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalStep) => void, onStage: (stage: string) => void): Promise<{ conflicts: number }> {
+async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalStep) => void, onStage: (stage: string) => void, onClient: (client: CloudroomClient) => void): Promise<{ conflicts: number }> {
   const thread = getThread(deps.db, threadId);
   const saved = binding(deps.db, threadId);
   const harness = thread?.providerId as Harness | undefined;
@@ -172,7 +213,8 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
     ? getEnvironmentProvider(DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree) ?? null
     : null;
   const canWorktree = worktreeRecord !== null && (await git(checkout.path, ["rev-parse", "-q", "--verify", "HEAD"])) !== null;
-  const client = await cloudroom(deps).teleportClient(threadId, "teleport_local");
+  const client = await localTransferClient(deps, thread, saved.sessionId);
+  onClient(client);
   // Other computers' sends wait until this lands (Core's freeze, #237); every message Core queued must be here first.
   onStage("freeze");
   const frozen = await cloudroom(deps).freezeForTeleport(threadId, client, saved.sessionId);
@@ -180,7 +222,15 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
   await frozen?.check();
 
   onStage("stop");
-  await cloudroom(deps).control(threadId, "stop");
+  try {
+    await cloudroom(deps).control(threadId, "stop");
+  } catch (error) {
+    const cause = error instanceof ApiError ? error.cause : error;
+    if (!(cause instanceof CloudroomError && cause.status === 409 && cause.message.endsWith("process unavailable; history does not restore execution"))) throw error;
+    // Closed sessions get the same refusal. Only a crashed agent with no turn left can be rescued.
+    const session = await client.session(saved.sessionId);
+    if (session.current_request !== null || (session.state !== "process_lost" && session.state !== "failed")) throw error;
+  }
   await waitUntilStopped(client, saved.sessionId);
   onStage("download");
   step("downloading");
@@ -190,15 +240,20 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
   if (!vmPath) throw new ApiError(409, "teleport_unavailable", "The cloud conversation file was not found. The thread stays in Cloud.");
   const cloud = await client.sessionWorkspace(saved.sessionId);
   const lineage = harness === "codex" ? await codexLineage(client, vmPath) : [];
-  const allowed = allowance();
+  const reads = new AbortController();
+  const allowed = { ...allowance(), signal: reads.signal };
   const transferId = `teleport_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
   const place = canWorktree ? null : await clonePlace(checkout.path, await projectRepository(deps, thread.projectId, checkout.path));
+  const commits = canWorktree ? null : await localCommits(checkout.path);
   const [session, packedCode, fallbackChanges, parents] = await Promise.all([
     download(client, vmPath, allowed),
     canWorktree ? sourceCode(client, cloud.path, transferId) : Promise.resolve(null),
-    canWorktree ? Promise.resolve(null) : cloudChanges(client, cloud.path, await localCommits(checkout.path), thread.createdAt, allowed, place?.repository),
+    canWorktree ? Promise.resolve(null) : cloudChanges(client, cloud.path, commits, thread.createdAt, allowed, place?.repository),
     downloadEach(client, lineage, allowed),
-  ]);
+  ]).catch((error: unknown) => {
+    reads.abort();
+    throw error;
+  });
   const bundle = packedCode && !isFiles(packedCode.data) ? packedCode : null;
   const nonGitPlace = !bundle && canWorktree ? await clonePlace(checkout.path, await projectRepository(deps, thread.projectId, checkout.path)) : place;
   const changes = bundle ? null : fallbackChanges ?? await cloudChanges(client, cloud.path, await localCommits(checkout.path), thread.createdAt, allowed, nonGitPlace?.repository);
@@ -215,7 +270,7 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
     if (bundle) {
       const tempBranch = `cloudroom/${transferId}`;
       const pathKey = `${threadId}-${transferId}`;
-      await fetchBundleBranch(checkout.path, transferId, tempBranch, bundle, "teleport_unavailable");
+      await fetchBundleBranch(checkout.path, transferId, tempBranch, bundle, "teleport_unavailable", deps.config.dataDir);
       try {
         worktreePathKey = pathKey;
         environment = await createTeleportWorktree(deps, thread, checkout, worktreeRecord!, tempBranch, transferId, pathKey);
@@ -223,7 +278,7 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
         await git(checkout.path, ["update-ref", "-d", `refs/heads/${tempBranch}`]);
       }
     } else if (changes) {
-      kept = await applyChanges(checkout.path, changes.archive, aside, changes.base, changes.top ? nonGitPlace?.top : undefined, changes.older);
+      kept = await applyChanges(checkout.path, changes.archive, aside, changes.base, deps.config.dataDir, changes.top ? nonGitPlace?.top : undefined, changes.older);
     }
 
     // A parent file that differs on the Mac is set aside, unless another Local thread is still using it.
@@ -292,15 +347,17 @@ const WORKTREE_SETUP_TIMEOUT_MS = 20 * 60_000;
 type PackedBundle = { data: Buffer; origin: string; full?: () => Promise<Buffer> };
 
 /** Fetches a packed Cloud Git bundle into `folder`'s .git without touching its working tree or HEAD. */
-async function fetchBundleBranch(folder: string, id: string, branch: string, code: PackedBundle, errorCode: string): Promise<void> {
-  const temporary = await mkdtemp(join(tmpdir(), "cloudroom-bundle-"));
+async function fetchBundleBranch(folder: string, id: string, branch: string, code: PackedBundle, errorCode: string, dataDir: string): Promise<void> {
+  const temporary = await mkdtemp(join(ensureDataTempDir(dataDir), "cloudroom-bundle-"));
   try {
     const file = join(temporary, "code.bundle");
     await writeFile(file, code.data);
     // GIT_ALLOW_PROTOCOL=file: a checkout's `url.*.insteadOf` can't turn the local bundle into a proxy or SSH fetch.
-    const fetch = () => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "--no-tags", file, `refs/cloudroom/${id}:refs/heads/${branch}`], { env: BUNDLE_ONLY, windowsHide: true });
+    const fetch = async () => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "--no-tags", file, `refs/cloudroom/${id}:refs/heads/${branch}`], { env: (await repoConfigSafety(folder, { env: bundleOnlyEnv() })).env, windowsHide: true });
     await fetch().catch(async () => {
-      await exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "origin"], { env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, timeout: 60_000, windowsHide: true }).catch(() => {});
+      await repoConfigSafety(folder, { env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })
+        .then(({ env }) => exec("git", [...gitSafetyArgs(), "-C", folder, "fetch", "-q", "origin"], { env, timeout: 60_000, windowsHide: true }))
+        .catch(() => {});
       await fetch().catch(async (error: unknown) => {
         const localOrigin = (await git(folder, ["remote", "get-url", "origin"]))?.trim() ?? "";
         const sameRepo = !code.origin || !localOrigin || remoteKey(code.origin) === remoteKey(localOrigin);
@@ -423,7 +480,7 @@ export async function prepareLocalFork(deps: AppDeps, source: Thread, request: {
   if (!saved?.sessionId || !saved.nativeId || !/^[A-Za-z0-9_-]+$/.test(saved.nativeId) || !FORK_HARNESSES.includes(harness))
     throw new ApiError(409, "fork_source_unavailable", `Only a started Claude Code or Codex Cloud thread can be forked to this ${computer}.`);
   const point = await cloudForkPoint(deps, source, request.sourceSeqEnd);
-  const client = await cloudroom(deps).threadClient(source.id, true, "teleport_local");
+  const client = await localTransferClient(deps, source, saved.sessionId, true);
   const vmPath = (await vm(client, findNative(harness, saved.nativeId))).toString().trim();
   if (!vmPath) throw new ApiError(409, "fork_source_unavailable", "The source conversation file was not found in its sandbox.");
   const lineage = harness === "codex" ? await codexLineage(client, vmPath) : [];
@@ -450,7 +507,7 @@ export async function prepareLocalForkCode(deps: AppDeps, source: Thread, folder
   requireThisMac(deps, requested);
   const saved = binding(deps.db, source.id);
   if (!saved?.sessionId) throw new ApiError(409, "fork_source_unavailable", "The source Cloud thread has not started yet.");
-  const client = await cloudroom(deps).threadClient(source.id, true, "teleport_local");
+  const client = await localTransferClient(deps, source, saved.sessionId, true);
   const cloud = await client.sessionWorkspace(saved.sessionId);
   const code = await landLocalForkCode(deps, client, source, cloud.path, folder ?? await localForkFolder(deps, source), requested);
   return {
@@ -485,7 +542,7 @@ async function landLocalForkCode(deps: AppDeps, client: CloudroomClient, source:
   if (path) {
     const place = await clonePlace(path, await projectRepository(deps, source.projectId, path));
     const changes = await cloudChanges(client, cloudPath, await localCommits(path), source.createdAt, undefined, place?.repository);
-    const conflicts = (await applyChanges(path, changes.archive, id, changes.base, changes.top ? place?.top : undefined, changes.older)).length;
+    const conflicts = (await applyChanges(path, changes.archive, id, changes.base, deps.config.dataDir, changes.top ? place?.top : undefined, changes.older)).length;
     return { environment: requested, note: `Cloudroom copied the files the Cloud thread changed into ${changes.top ? "this repo, at their paths from its top folder" : "this folder"}.${conflicts ? ` ${conflicts} of them also changed here, so the Cloud copies are in .cloudroom/teleport/${id}/.` : ""}` };
   }
   const personal = source.projectId === PERSONAL_PROJECT_ID || (requested.type === "host" && requested.workspace.type === "personal")
@@ -496,7 +553,7 @@ async function landLocalForkCode(deps: AppDeps, client: CloudroomClient, source:
   const code = personal || named || switching || !hostId || (await git(folder, ["rev-parse", "--git-dir"])) === null ? null : await sourceCode(client, cloudPath, id).then((packed) => packed && !isFiles(packed.data) ? packed : null);
   if (!code) return { environment: requested, note: "The Cloud thread's code was not copied here." };
   const branch = `cloudroom/fork-${id}`;
-  await fetchBundleBranch(folder, id, branch, code, "fork_code_unavailable");
+  await fetchBundleBranch(folder, id, branch, code, "fork_code_unavailable", deps.config.dataDir);
   return {
     environment: { type: "provider", environmentProviderId: DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree, machine: { type: "existing", hostId: hostId! }, inputs: worktreeProviderInputs({ kind: "named", name: branch }, undefined, { kind: "default" }) },
     note: `It runs in a new worktree based on branch ${branch}, which holds the Cloud thread's code. The last commit, "Cloudroom fork: uncommitted changes", holds the work the Cloud thread had not committed.`,
@@ -513,9 +570,9 @@ export async function copyToMac(deps: AppDeps, threadId: string): Promise<{ bran
   const environment = await localEnvironment(deps, thread);
   if (await git(environment.path, ["rev-parse", "--git-dir"]) === null)
     throw new ApiError(409, "copy_unavailable", `This project's folder on this ${computer} is not a Git repository.`);
-  const client = await cloudroom(deps).teleportClient(threadId, "teleport_local");
+  const client = await localTransferClient(deps, thread, saved.sessionId);
   const cloud = await client.sessionWorkspace(saved.sessionId);
-  const folder = await mkdtemp(join(tmpdir(), "cloudroom-copy-"));
+  const folder = await mkdtemp(join(ensureDataTempDir(deps.config.dataDir), "cloudroom-copy-"));
   try {
     // First only the commits the remote lacks; the whole branch if this Mac lacks their base.
     for (const full of [false, true]) {
@@ -535,7 +592,7 @@ export async function copyToMac(deps: AppDeps, threadId: string): Promise<{ bran
       try { await writeFile(file, await download(client, path)); }
       finally { await vm(client, `rm -f ${quote(path)}`).catch(() => {}); }
       if (!full && await git(environment.path, ["bundle", "verify", "-q", file]) === null) continue;
-      try { await exec("git", [...gitSafetyArgs(), "-C", environment.path, "fetch", "-q", file, `refs/heads/${branch}:refs/heads/${branch}`], { env: BUNDLE_ONLY, windowsHide: true }); }
+      try { await exec("git", [...gitSafetyArgs(), "-C", environment.path, "fetch", "-q", file, `refs/heads/${branch}:refs/heads/${branch}`], { env: (await repoConfigSafety(environment.path, { env: bundleOnlyEnv() })).env, windowsHide: true }); }
       catch (error) {
         const reason = error instanceof Error && "stderr" in error ? String(error.stderr).trim() : "";
         throw new ApiError(409, "copy_unavailable", /checked out|rejected|non-fast-forward/.test(reason)
@@ -584,10 +641,11 @@ function savedCloudFiles(dataDir: string, threadId: string, path: string): strin
   return [copy, join(dataDir, "thread-storage", threadId, ...legacy)];
 }
 
-/** When a turn ends, its sandbox is still awake: saves the images its last message shows, so they still show after the
- *  sandbox is rebuilt from a copy without /tmp (a failover's move home, cold storage). Never wakes the sandbox. */
-export async function saveCloudImages(deps: ImageDeps, threadId: string, text: string): Promise<void> {
-  const paths = chatImagePaths(text).filter((path) => path.startsWith("/"));
+/** When a turn ends, its sandbox is still awake: saves the images its messages (oldest first) show, so they still show
+ *  after the sandbox is rebuilt from a copy without /tmp (a failover's move home, cold storage). Never wakes the sandbox.
+ *  The last message's images go first, so a sandbox lost midway still leaves the ones main always saved. */
+export async function saveCloudImages(deps: ImageDeps, threadId: string, texts: string[]): Promise<void> {
+  const paths = [...new Set([...texts.slice(-1), ...texts.slice(0, -1)].flatMap(chatImagePaths))].filter((path) => path.startsWith("/"));
   if (!paths.length) return;
   const requireThread = Boolean(getThread(deps.db, threadId));
   const client = await cloudroom(deps).threadClient(threadId, false).catch(() => null);
@@ -735,11 +793,17 @@ else: sys.exit("This forked Codex chat has too many parents.")`;
   return parents;
 }
 
-export async function download(client: CloudroomClient, path: string, limit: number | Allowance = MAX_DOWNLOAD_MB, run = (command: string) => vm(client, command)): Promise<Buffer> {
+export async function download(client: CloudroomClient, path: string, limit: number | Allowance = MAX_DOWNLOAD_MB, read?: (command: string) => Promise<Buffer>): Promise<Buffer> {
   const allowed = typeof limit === "number" ? allowance(limit) : limit;
-  const size = Number((await run(`[ -f ${quote(path)} ] && wc -c < ${quote(path)} || echo -1`)).toString().trim());
+  // Only Teleport retries. Keep Core's five-minute read budget and stop when a sibling fails.
+  const signal = allowed.signal;
+  const run = read ?? ((command: string) => signal
+    ? retry(() => vm(client, command, AbortSignal.any([signal, AbortSignal.timeout(5 * 60_000)])), signal)
+    : vm(client, command));
+  const reported = (await run(`[ -f ${quote(path)} ] && wc -c < ${quote(path)} || echo -1`)).toString().trim();
+  const size = Number(reported);
   if (size < 0) throw new ApiError(404, "cloud_file_missing", `${path} is not a file in the cloud.`);
-  if (!Number.isSafeInteger(size)) throw new Error(`The cloud sent no valid size for ${basename(path)}.`);
+  if (!reported || !Number.isSafeInteger(size)) throw new Error(`The cloud sent no valid size for ${basename(path)}.`);
   if (size > allowed.bytes) throw new ApiError(413, "cloud_file_too_large", `${basename(path)} is over the ${allowed.mb} MB limit.`);
   allowed.bytes -= size;
   const parts: Buffer[] = [];
@@ -748,6 +812,7 @@ export async function download(client: CloudroomClient, path: string, limit: num
     const part = await run(`tail -c +${offset + 1} ${quote(path)} | head -c ${wanted}`);
     // `head -c` never sends more, so a download keeps at most its reported size, even of a file still growing.
     if (part.length > wanted) throw new Error(`The cloud sent more of ${basename(path)} than was asked for.`);
+    if (part.length < wanted) throw new Error(`The cloud sent only part of ${basename(path)}.`);
     parts.push(part);
   }
   return Buffer.concat(parts);
@@ -852,10 +917,10 @@ const copying = new Map<string, Promise<unknown>>();
  *  Returns the files that kept the Mac's version, whose cloud copies went to `.cloudroom/teleport/<id>/` in `folder`.
  *  `top`: the repo's top when the cloud's paths start there and `folder` is a subfolder of it (#626). Files then land on
  *  their real paths, in other folders of the repo too, behind the same dirty-file check. */
-export async function applyChanges(folder: string, archive: Buffer, id: string, base: string | null, top = folder, older = false): Promise<string[]> {
+export async function applyChanges(folder: string, archive: Buffer, id: string, base: string | null, dataDir: string, top = folder, older = false): Promise<string[]> {
   const real = await realpath(top), own = top === folder ? real : await realpath(folder);
   const key = getHostPathComparisonKey(real) ?? real;
-  const run = (copying.get(key) ?? Promise.resolve()).catch(() => {}).then(() => copyChanges(top, real, archive, join(folder, ".cloudroom", "teleport", id), own, base, older));
+  const run = (copying.get(key) ?? Promise.resolve()).catch(() => {}).then(() => copyChanges(top, real, archive, join(folder, ".cloudroom", "teleport", id), own, base, dataDir, older));
   const done = run.catch(() => {});
   copying.set(key, done);
   try {
@@ -867,10 +932,10 @@ export async function applyChanges(folder: string, archive: Buffer, id: string, 
 
 /** `own`: the project folder's real path, which holds the set-aside copies (`aside`); `real`: the folder files land in.
  *  `older`: `base` is an older Mac commit, so only plainly tracked regular files replace in place; others (a submodule too) are set aside. */
-async function copyChanges(root: string, real: string, archive: Buffer, aside: string, own: string, base: string | null, older = false): Promise<string[]> {
+async function copyChanges(root: string, real: string, archive: Buffer, aside: string, own: string, base: string | null, dataDir: string, older = false): Promise<string[]> {
   if (!(await inside(own, join(aside, "file"))))
     throw new ApiError(409, "teleport_unavailable", "This project's .cloudroom folder points outside the project. The thread stays in Cloud.");
-  const folder = await mkdtemp(join(tmpdir(), "cloudroom-teleport-local-"));
+  const folder = await mkdtemp(join(ensureDataTempDir(dataDir), "cloudroom-teleport-local-"));
   try {
     const file = join(folder, "changes.tgz");
     const staged = join(folder, "files");
@@ -938,8 +1003,8 @@ async function inside(root: string, path: string): Promise<boolean> {
 
 async function dirtyPaths(root: string, base: string): Promise<Set<string> | null> {
   const [status, committed] = await Promise.all([
-    git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
-    git(root, ["diff", "-z", "--name-only", "--no-renames", base, "HEAD"]),
+    git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty"]),
+    git(root, ["diff", "-z", "--name-only", "--no-renames", "--ignore-submodules=dirty", base, "HEAD"]),
   ]);
   if (status === null || committed === null) return null;
   const dirty = new Set(committed.split("\0").filter(Boolean));
@@ -958,7 +1023,7 @@ async function same(a: string, b: string): Promise<boolean> {
 }
 
 /** Env for fetching a local bundle file: no other transport, so repo config can't redirect it. */
-const BUNDLE_ONLY = { ...process.env, GIT_ALLOW_PROTOCOL: "file" };
+const bundleOnlyEnv = () => ({ ...process.env, GIT_ALLOW_PROTOCOL: "file" });
 
 /** HEAD and up to 30 parents, for `cloudChanges` to find shared history. Stops at a merge, which it includes: past it,
  *  a newer shared commit could hide on the merge's other side. */
@@ -971,8 +1036,11 @@ export async function localCommits(cwd: string): Promise<string | null> {
   return chain.join("\n") || null;
 }
 
+/** Stdout, or null when Git fails. Runs no program the checkout's own config names, and never lazy-fetches. */
 async function git(cwd: string, args: string[]): Promise<string | null> {
-  return exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { maxBuffer: 64 * 1024 * 1024, windowsHide: true }).then((result) => result.stdout, () => null);
+  return repoConfigSafety(cwd, { env: { ...process.env, ...GIT_NO_FETCH_ENV } })
+    .then(({ env }) => exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { env, maxBuffer: 64 * 1024 * 1024, windowsHide: true }))
+    .then((result) => result.stdout, () => null);
 }
 
 /** `lineage`: a Codex fork's parent file (see `codexLineage`), kept byte-for-byte. A Mac copy that already holds
@@ -996,7 +1064,7 @@ async function installNative(harness: Harness, nativeId: string, vmPath: string,
         header.payload.runtime_workspace_roots = mapped.length || !roots.length ? mapped : [cwd]; // [] would mean "no workspace"
       }
     }
-    if ((harness === "pi" || harness === "uncensored") && header.type === "session") header.cwd = cwd;
+    if ((harness === "pi" || harness === "uncensored" || harness === "cloudroom-agent") && header.type === "session") header.cwd = cwd;
     data = Buffer.concat([Buffer.from(JSON.stringify(header)), bytes.subarray(end)]);
   }
   if (!nativeId) throw new Error("The cloud conversation file has an unexpected name.");
@@ -1065,7 +1133,7 @@ async function importAntigravity(id: string, bytes: Buffer, from: string, to: st
 
 async function importOpenCode(deps: AppDeps, threadId: string, environment: { id: string; hostId: string; path: string }, nativeId: string, data: Buffer) {
   conversationParser()(data.toString("utf8"));
-  const folder = await mkdtemp(join(tmpdir(), "cloudroom-teleport-local-"));
+  const folder = await mkdtemp(join(ensureDataTempDir(deps.config.dataDir), "cloudroom-teleport-local-"));
   try {
     const file = join(folder, `${nativeId}.json`);
     await writeFile(file, data, { mode: 0o600 });
@@ -1117,7 +1185,7 @@ async function installCursor(nativeId: string, archive: Buffer, cwd: string) {
 }
 
 async function nativeTarget(harness: Harness, nativeId: string, name: string, cwd: string): Promise<string> {
-  if (harness === "pi" || harness === "uncensored")
+  if (harness === "pi" || harness === "uncensored" || harness === "cloudroom-agent")
     return join(
       process.env.ROOM_PI_BRIDGE_SESSION_DIR?.trim() ||
         process.env.BB_PI_BRIDGE_SESSION_DIR?.trim() ||

@@ -1,44 +1,70 @@
-import type { PluginEnvironmentProviderProgress } from "@cloudroom/plugin-sdk/environment-provider";
 import { stripTextGitUrlCredentials } from "@cloudroom/domain";
+import type { PluginEnvironmentProviderProgress } from "@cloudroom/plugin-sdk/environment-provider";
+
+const CLONE_PROGRESS_INTERVAL_MS = 1_000;
+
+class CloneProgressThrottle {
+  private queuedLine: string | null = null;
+  private lastDeliveredLine: string | null = null;
+  private nextAllowedAt = Number.NEGATIVE_INFINITY;
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private closed = false;
+
+  constructor(private readonly sink: PluginEnvironmentProviderProgress) {}
+
+  readonly push = (rawText: string): void => {
+    if (this.closed) {
+      return;
+    }
+    // Older daemons send git's lines as is, tokens included (#2190).
+    this.queuedLine = stripTextGitUrlCredentials(rawText);
+
+    const remainingMs = this.nextAllowedAt - Date.now();
+    if (remainingMs <= 0) {
+      this.emitQueued();
+      return;
+    }
+    if (this.flushTimer === null) {
+      this.flushTimer = setTimeout(() => {
+        this.emitQueued();
+      }, remainingMs);
+      this.flushTimer.unref();
+    }
+  };
+
+  readonly close = (): void => {
+    this.closed = true;
+    this.emitQueued();
+  };
+
+  private emitQueued(): void {
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    const candidate = this.queuedLine;
+    this.queuedLine = null;
+    if (candidate === null || candidate === this.lastDeliveredLine) {
+      return;
+    }
+    this.lastDeliveredLine = candidate;
+    this.nextAllowedAt = Date.now() + CLONE_PROGRESS_INTERVAL_MS;
+    this.sink.log(candidate);
+  }
+}
 
 export function createCloneProgressReporter(
   target: PluginEnvironmentProviderProgress,
-) {
-  let pending: string | null = null;
-  let lastText: string | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let lastEmittedAt = Number.NEGATIVE_INFINITY;
-  let disposed = false;
-
-  function flush() {
-    if (timer !== null) clearTimeout(timer);
-    timer = null;
-    if (pending === null) return;
-    const text = pending;
-    pending = null;
-    if (text === lastText) return;
-    lastText = text;
-    lastEmittedAt = Date.now();
-    target.log(text);
-  }
-
-  function log(text: string) {
-    if (disposed) return;
-    // Older daemons send git's lines as is, tokens included (#2190).
-    pending = stripTextGitUrlCredentials(text);
-    const delay = Math.max(0, 1_000 - (Date.now() - lastEmittedAt));
-    if (delay === 0) flush();
-    else if (timer === null) {
-      timer = setTimeout(flush, delay);
-      timer.unref();
-    }
-  }
-
+): {
+  report: PluginEnvironmentProviderProgress;
+  dispose: () => void;
+} {
+  const throttle = new CloneProgressThrottle(target);
   return {
-    report: { log, step: log } satisfies PluginEnvironmentProviderProgress,
-    dispose() {
-      disposed = true;
-      flush();
+    report: {
+      log: throttle.push,
+      step: throttle.push,
     },
+    dispose: throttle.close,
   };
 }

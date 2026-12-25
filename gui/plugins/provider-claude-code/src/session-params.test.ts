@@ -190,6 +190,27 @@ describe("claude session workspace-write roots", () => {
     });
   });
 
+  it("marks the daemon's repo skill root as a project plugin (#4258)", () => {
+    const params = buildClaudeSessionParams({
+      threadId: "bb-thread-1",
+      cwd: "/tmp/worktree",
+      instructionMode: "append",
+      options: toWireOptionsWithRoots({
+        policy: WORKSPACE_ACCEPT_EDITS_POLICY,
+        additionalWorkspaceWriteRoots: [],
+      }),
+      skillRoots: [
+        { id: "global-skills:abc", localPluginPath: "/tmp/global" },
+        { id: "project-skills:abc", localPluginPath: "/tmp/repo" },
+      ],
+    });
+
+    expect(params.plugins).toEqual([
+      { type: "local", path: "/tmp/global" },
+      { type: "local", path: "/tmp/repo", project: true },
+    ]);
+  });
+
   it("omits empty workspace-write roots", () => {
     expect(
       buildClaudeSessionParams({

@@ -4,7 +4,7 @@ import { useEffect } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { PaneContent } from "@/lib/split-layout";
+import type { PaneContent } from "@/lib/split/layout";
 import SplitWorkspaceRoute from "./SplitWorkspaceRoute";
 
 const workspaceLifecycle = vi.hoisted(() => ({ mounts: 0, unmounts: 0 }));
@@ -44,7 +44,7 @@ describe("SplitWorkspaceRoute", () => {
     workspaceLifecycle.unmounts = 0;
   });
 
-  it("preserves the workspace mount across focus-driven page URL changes", () => {
+  it("preserves the workspace mount across focus-driven page URL changes", async () => {
     render(
       <MemoryRouter initialEntries={["/"]}>
         <NavigationControls />
@@ -54,7 +54,9 @@ describe("SplitWorkspaceRoute", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByTestId("route-content").textContent).toBe("new-thread");
+    expect((await screen.findByTestId("route-content")).textContent).toBe(
+      "new-thread",
+    );
 
     fireEvent.click(screen.getByRole("button", { name: "plugin" }));
     expect(screen.getByTestId("route-content").textContent).toBe(

@@ -20,16 +20,26 @@ self.addEventListener("activate", (event) =>
   ),
 );
 
+// Claude's and Codex's limits come from the Mac as a POST. Saved like the Mac's GET answers, so a phone with the Mac off
+// can show the last ones, with their age (phone roadmap Phase 5c).
+const PROVIDER_USAGE = "/api/v1/plugins/provider-usage/rpc/getUsage";
+
 self.addEventListener("fetch", (event) => {
   const { request } = event;
+  if (
+    request.method === "POST" &&
+    !DESKTOP_APP &&
+    new URL(request.url).pathname === PROVIDER_USAGE
+  )
+    return event.respondWith(providerUsage(request));
   if (request.method !== "GET") return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
   if (request.mode === "navigate") event.respondWith(page(request));
   else if (url.pathname.startsWith("/assets/"))
-    event.respondWith(asset(request, ASSETS));
+    event.respondWith(asset(request, ASSETS, event));
   else if (PLUGIN_ASSET.test(url.pathname) && url.searchParams.has("h"))
-    event.respondWith(asset(request, PLUGINS));
+    event.respondWith(asset(request, PLUGINS, event));
   else if (url.pathname === "/api/v1/system/version")
     event.respondWith(probe(request));
   else if (url.pathname.startsWith("/api/v1/") && !LIVE_API.test(url.pathname))
@@ -78,7 +88,7 @@ async function savedPlugin(request) {
   return saved && !noStore(saved) ? saved : undefined;
 }
 
-async function asset(request, name) {
+async function asset(request, name, event) {
   const assets = await caches.open(name);
   const saved = await storable(assets, request);
   if (saved) return saved;
@@ -89,14 +99,24 @@ async function asset(request, name) {
       ? ((await savedPlugin(request).catch(() => undefined)) ?? response)
       : response;
   if (noStore(response)) return response;
-  const copy = response.clone();
+  // Saved as no-cache: a saved file that turns out not to fit the build gets dropped by the page (#4581), and then
+  // WebKit's memory cache must ask here again rather than reuse it for a year, as the network's answer allows.
+  const headers = new Headers(response.headers);
+  headers.set("cache-control", "no-cache");
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  const copy = new Response(response.clone().body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
   const save = async () => {
     if (name === PLUGINS) {
       await assets.delete(request, { ignoreSearch: true });
     }
     await assets.put(request, copy);
   };
-  await save().catch(() => undefined);
+  event.waitUntil(save().catch(() => undefined));
   return response;
 }
 
@@ -195,7 +215,71 @@ async function api(request, clientId) {
   return (await savedFor(request, mac).catch(() => undefined)) ?? response;
 }
 
+async function providerUsage(request) {
+  const response = await fetch(request);
+  const mac = macOf(response);
+  if (response.ok && mac !== null)
+    await (await macCache(mac))
+      .put(PROVIDER_USAGE, response.clone())
+      .catch(() => undefined);
+  return response;
+}
+
 async function tellMacOffline() {
   for (const client of await self.clients.matchAll())
     client.postMessage({ type: "mac-offline" });
 }
+
+// Phone push (ADR 20261119-190200): the website sends one when a thread finishes while the app is closed. Safari
+// revokes push for a site whose pushes show nothing, so every push shows one. A repeat of the same turn has its tag,
+// so it replaces the first without a new sound.
+// A push can arrive an hour after it was sent: the text shows only while this phone is still signed in to the account
+// it was for. Otherwise, or when the relay doesn't answer, a notice without thread text.
+async function shownText(message) {
+  if (!message.account) return false;
+  const response = await fetch("/__session", {
+    cache: "no-store",
+    signal: AbortSignal.timeout(3000),
+  }).catch(() => null);
+  const session = response?.ok ? await response.json().catch(() => null) : null;
+  return session?.account === message.account;
+}
+
+self.addEventListener("push", (event) => {
+  let message = {};
+  try {
+    message = event.data?.json() ?? {};
+  } catch {}
+  event.waitUntil(
+    shownText(message).then((own) =>
+      self.registration.showNotification(own ? message.title || "Cloudroom" : "Cloudroom", {
+        body: own ? message.body || "" : "A thread has news. Open Cloudroom to see it.",
+        tag: message.tag || undefined,
+        icon: "/icon-192.png",
+        badge: "/icon-monochrome-192.png",
+        data: { thread: own ? (message.thread ?? null) : null },
+      }),
+    ),
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const thread = event.notification.data?.thread;
+  const path = thread ? `/threads/${encodeURIComponent(thread)}` : "/";
+  event.waitUntil(
+    (async () => {
+      const [open] = await self.clients.matchAll({
+        type: "window",
+        includeUncontrolled: true,
+      });
+      if (open) {
+        if (thread) open.postMessage({ type: "open-thread", thread });
+        try {
+          return await open.focus();
+        } catch {}
+      }
+      await self.clients.openWindow(path).catch(() => undefined);
+    })(),
+  );
+});

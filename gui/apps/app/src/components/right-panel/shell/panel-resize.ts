@@ -7,7 +7,7 @@ import {
   threadSecondaryPanelResizingAtom,
 } from "@/components/right-panel/store/panel-prefs";
 import { useResizeObserver } from "@/hooks/useElementObservers";
-import { createSplitResizeSnapSession } from "@/lib/split-resize-snap";
+import { createSplitResizeSnapSession } from "@/lib/split/resize";
 import {
   THREAD_SECONDARY_PANEL_MAX_SIZE_PERCENT,
   THREAD_SECONDARY_PANEL_MIN_SIZE_PERCENT,

@@ -1,6 +1,4 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { GIT_NO_FETCH_ENV, gitSafetyArgs } from "@cloudroom/host-workspace";
+import { GIT_NO_FETCH_ENV, runGit } from "@cloudroom/host-workspace";
 import { renderTemplate } from "@cloudroom/templates";
 import {
   THREAD_PURPOSE_CLAUDE_MODEL,
@@ -38,10 +36,9 @@ import { cloudTurnsElsewhere } from "../plugins/plugin-thread-events.js";
 const MAX_MESSAGE_LENGTH = 600;
 const MAX_REPLY_LENGTH = 2_000;
 const RECENT_MESSAGES = 4;
-const MAX_GOAL_LENGTH = 60;
+const MAX_GOAL_LENGTH = 75;
 const GIT_FACTS_TIMEOUT_MS = 10_000;
-const exec = promisify(execFile);
-const MAX_PURPOSE_LENGTH = 110;
+const MAX_PURPOSE_LENGTH = 150;
 const LOGIN_CHECK_MS = 5 * 60_000;
 const PERCENT_STAGES = [10, 25, 50, 75, 90, 100];
 const EARLIER_REPLIES = 3;
@@ -65,7 +62,7 @@ let logins: {
   value: Promise<{ claude: boolean; codex: boolean }>;
 } | null = null;
 
-type LoginDeps = Pick<CommandResultSideEffectsDeps, "config">;
+type LoginDeps = CommandResultSideEffectsDeps;
 
 /** Claude Code can answer on the Mac's own login, or on one Cloudroom passes in: a picked account or the cloud login. */
 async function claudeSignedIn(deps: LoginDeps): Promise<boolean> {
@@ -79,7 +76,7 @@ async function claudeSignedIn(deps: LoginDeps): Promise<boolean> {
   );
 }
 
-function signedInHarnesses(
+export function signedInHarnesses(
   deps: LoginDeps,
 ): Promise<{ claude: boolean; codex: boolean }> {
   if (!logins || Date.now() - logins.at > LOGIN_CHECK_MS) {
@@ -284,18 +281,17 @@ function previousNote(previous: ThreadPurpose): string {
  */
 export async function readGitFacts(path: string): Promise<string> {
   // --no-optional-locks: never take the index lock the agent's own Git may need.
+  // runGit applies repoConfigSafety + gitSafetyArgs so the worktree's own Git config runs no programs.
   const git = (...args: string[]) =>
-    exec(
-      "git",
-      [...gitSafetyArgs(), "--no-optional-locks", "-C", path, ...args],
-      {
-        timeout: GIT_FACTS_TIMEOUT_MS,
-        env: { ...process.env, ...GIT_NO_FETCH_ENV },
-        windowsHide: true,
-      },
-    ).then(({ stdout }) => stdout.trim());
+    runGit(["--no-optional-locks", ...args], {
+      cwd: path,
+      env: GIT_NO_FETCH_ENV,
+      signal: AbortSignal.timeout(GIT_FACTS_TIMEOUT_MS),
+    }).then(({ stdout }) => stdout.trim());
   const [status, remotes] = await Promise.all([
-    git("status", "--porcelain", "--no-renames"),
+    // --ignore-submodules=dirty: never spawn Git inside a submodule (whose own config repoConfigSafety does not read),
+    // while still noticing submodule commit changes.
+    git("status", "--porcelain", "--no-renames", "--ignore-submodules=dirty"),
     git("remote"),
   ]);
   const unpushed = remotes

@@ -31,6 +31,10 @@ export const BUILTIN_PLUGINS_DIRECTORY_NAME = "builtin-plugins";
 
 export const ALWAYS_ENABLED_PLUGIN_ERROR = "This built-in plugin is always on.";
 
+/** The mode is on only while its plugin is: turning it on installs the plugin, and it goes off with the plugin
+ *  (docs/scopes/streamer-mode.md). */
+export const STREAMER_MODE_PLUGIN = "streamer-mode";
+
 const REPO_PLUGINS_DIRECTORY_NAME = "plugins";
 
 /**
@@ -164,12 +168,13 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     name: "provider-pi",
     pluginId: "provider-pi",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
-  // Off until the user turns it on (David, 2026-11-18, docs/scopes/cloudroom-agent.md).
+  // On by default (David, 2026-12-15, ADR 20261215-211500, docs/scopes/cloudroom-agent.md).
   {
     name: "provider-cloudroom-agent",
     pluginId: "provider-cloudroom-agent",
-    defaultEnabled: false,
+    defaultEnabled: true,
   },
   // On by default (David, 2026-12-05, docs/scopes/uncensored.md); gated by paid/$10+ credits and one-time confirmation.
   {
@@ -187,6 +192,18 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     name: "organization",
     pluginId: "organization",
     defaultEnabled: false,
+  },
+  // "Sites & files": off until the user turns it on (David, 2026-12-19, docs/scopes/hosting-offering.md).
+  {
+    name: "sites",
+    pluginId: "sites",
+    defaultEnabled: false,
+  },
+  // `/swarm` on every harness: on for everyone, and people can turn it off (docs/scopes/swarm.md).
+  {
+    name: "swarm",
+    pluginId: "swarm",
+    defaultEnabled: true,
   },
   // Shared projects (docs/scopes/shared-projects.md): on for everyone, so "Share project" is in every project's menu.
   {
@@ -209,6 +226,11 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "provider-acp",
     defaultEnabled: true,
     alwaysEnabled: true,
+  },
+  {
+    name: "provider-a0lite",
+    pluginId: "provider-a0lite",
+    defaultEnabled: true,
   },
   {
     name: "computer-use",
@@ -296,14 +318,14 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "workflows",
     defaultEnabled: false,
   },
-  // Off while the team uses it internally (docs/scopes/director.md).
+  // Off by default. A trial switches it on for 30% of current users, from the website (docs/scopes/director.md#trial).
   {
     name: "director",
     pluginId: "director",
     defaultEnabled: false,
-    // Another computer can't steer this one's Director; the phone can (a session, not a machine).
-    // Fail closed so newly added write/steering RPCs can't slip past remote-host isolation.
-    refuseMachineRpcsExcept: ["get", "logs"],
+    // Another computer can't read or steer this one's Director; the phone can (a session, not a machine).
+    // Fail closed so no Director RPC can slip past remote-host isolation (#4434).
+    refuseMachineRpcsExcept: [],
     refuseMachineCli: true,
   },
 ];
@@ -324,6 +346,11 @@ export const OFFICIAL_PLUGINS = [
   {
     name: "skill-cleanup",
     pluginId: "skill-cleanup",
+    defaultEnabled: true,
+  },
+  {
+    name: STREAMER_MODE_PLUGIN,
+    pluginId: STREAMER_MODE_PLUGIN,
     defaultEnabled: true,
   },
   {

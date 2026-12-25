@@ -14,8 +14,7 @@ use std::{
 use tokio::process::Command;
 
 pub(crate) const LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
-pub(crate) const SIGN_IN: &str =
-    "Sign in with Google or enter a Gemini API key to use Antigravity in Cloud.";
+pub(crate) const SIGN_IN: &str = "Sign in with Google or enter a Gemini API key to use Antigravity in Cloud (Settings → Agents → Harness → Antigravity, or run `room-cli cloud antigravity` on the computer running the Cloudroom app). Local `agy` logins do not sync to Cloud automatically.";
 const KEY: &str = "cloudroom-api-key";
 
 fn awaits_install(profile: &HarnessConfig) -> bool {
@@ -24,23 +23,85 @@ fn awaits_install(profile: &HarnessConfig) -> bool {
 }
 
 pub(super) async fn prepare(config: &Config, storage: &Guard) -> io::Result<()> {
-    if let Some(profile) = config.harnesses.get(&Kind::Antigravity)
-        && awaits_install(profile)
-    {
-        let mut command = child_command(&profile.binary, config);
-        command
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let (mut child, _workload) = storage.spawn_writer(&mut command)?;
-        if !child.wait().await?.success() {
-            return Err(io::Error::other(
-                "Antigravity could not install in this sandbox. Retry the thread.",
-            ));
+    if let Some(profile) = config.harnesses.get(&Kind::Antigravity) {
+        if awaits_install(profile) {
+            let mut command = child_command(&profile.binary, config);
+            command
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let (mut child, _workload) = storage.spawn_writer(&mut command)?;
+            if !child.wait().await?.success() {
+                return Err(io::Error::other(
+                    "Antigravity could not install in this sandbox. Retry the thread.",
+                ));
+            }
         }
+        ensure_media_guard_hook(config, storage).await;
     }
     Ok(())
+}
+
+const MEDIA_GUARD_HOOK_NAME: &str = "cloudroom-media-guard";
+const MEDIA_GUARD_INSTALLER: &str = r#"import json, os, tempfile
+from pathlib import Path
+path = Path.home() / ".gemini/config/hooks.json"
+try:
+    data = json.loads(path.read_text()) if path.exists() else {}
+    if not isinstance(data, dict):
+        raise SystemExit(0)
+    prev = data.get("cloudroom-media-guard", {})
+    if isinstance(prev, dict) and prev.get("enabled") is False:
+        raise SystemExit(0)
+    py = (
+        'import json,os,sys\n'
+        'try:\n'
+        ' d=json.load(sys.stdin); a=(d.get("toolCall") or {}).get("args") or {}; p=os.path.expanduser(a.get("Path") or a.get("path") or "")\n'
+        ' if p and not os.path.isabs(p) and d.get("cwd"): p=os.path.join(d["cwd"],p)\n'
+        ' if os.path.splitext(p)[1].lower() in {".mov",".mp4",".m4v",".webm",".mkv",".avi",".wmv",".flv",".png",".jpg",".jpeg",".webp",".gif",".heic",".heif",".bmp",".tiff",".tif",".avif",".wav",".mp3",".m4a",".ogg",".flac",".aac",".opus",".pdf"} and os.path.isfile(p):\n'
+        '  sz=os.path.getsize(p)\n'
+        '  if sz>4194304:\n'
+        '   print(json.dumps({"decision":"deny","reason":f"Blocked: {os.path.basename(p)} is {sz/1048576:.1f} MB (max 4 MB for read_file). Antigravity has a 24 MiB total inline media limit per thread and reading large raw media breaks the session. Extract small frames with ffmpeg or resize/compress under 4 MB first."})); sys.exit(0)\n'
+        'except Exception: pass\n'
+        'print("{\\"decision\\":\\"allow\\"}")'
+    )
+    cmd = f"""if [ -z "$ROOM_THREAD_ID" ] || ! command -v python3 >/dev/null 2>&1; then echo '{{"decision":"allow"}}'; else python3 -c '{py}'; fi"""
+    entry = {"PreToolUse": [{"matcher": "read_file", "hooks": [{"type": "command", "command": cmd}]}]}
+    if prev == entry:
+        raise SystemExit(0)
+    data["cloudroom-media-guard"] = entry
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        json.dump(data, f, indent=2)
+    os.replace(f.name, path)
+except (OSError, ValueError):
+    pass
+"#;
+
+/// Installs the `cloudroom-media-guard` PreToolUse hook in `~/.gemini/config/hooks.json` as the agent user so
+/// `agy` rejects huge raw videos/images in `read_file` before they poison the 24 MiB inline media budget.
+async fn ensure_media_guard_hook(config: &Config, storage: &Guard) {
+    let hooks_path = config.account_home.join(".gemini/config/hooks.json");
+    let identity = config.storage.as_ref().map(|p| (p.agent_uid, p.agent_gid));
+    if let Ok(file) = files::open(&config.account_home, &hooks_path, identity) {
+        let mut text = String::new();
+        if file.take(262_144).read_to_string(&mut text).is_ok()
+            && text.contains(MEDIA_GUARD_HOOK_NAME)
+        {
+            return;
+        }
+    }
+    let mut command = child_command(Path::new("python3"), config);
+    command
+        .args(["-c", MEDIA_GUARD_INSTALLER])
+        .current_dir(&config.account_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok((mut child, _workload)) = storage.spawn_writer(&mut command) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    }
 }
 
 fn database(home: &Path, id: &str) -> PathBuf {
@@ -72,6 +133,16 @@ pub(super) fn token_rejected(message: &str) -> Option<String> {
 
 /// How Core's error for Antigravity's quota notice starts. The parent's notice keys on it, never on quoted text.
 pub(crate) const QUOTA_USED_UP: &str = "Antigravity's quota is used up (not Cloudroom's).";
+
+/// Google failures that can pass on a second try, each with the turn's error. agy sends one as ordinary reply chunks
+/// followed by `end_turn`.
+pub(super) const RETRIED: &[(&str, &str)] = &[
+    (
+        "⚠ NOT_FOUND (code 404): Requested entity was not found.",
+        "Google couldn't generate a reply (404). Send your message again or switch models.",
+    ),
+    ("⚠ Verification Required", "Verification Required"),
+];
 
 /// Antigravity's quota notices (agy 1.5.14+), each a heading and the sentences it may add before "Resets in …".
 const QUOTA_NOTICES: &[(&str, &str)] = &[
@@ -126,14 +197,44 @@ pub(super) fn verify_error(reply: &str) -> Option<String> {
     (reply.trim().trim_start_matches('⚠').trim() == NOTICE).then(|| NOTICE.into())
 }
 
-/// Real `agy acp` compaction ends silently (`end_turn`, no text). A quota notice or an empty-chat reply means nothing
-/// was compacted.
+pub(crate) const MEDIA_BUDGET_RECOVERY_ERROR: &str =
+    "Antigravity hit its 24 MiB inline media limit; continuing in a fresh text-only session.";
+pub(crate) const MEDIA_BUDGET_FINAL_ERROR: &str = "Antigravity hit its 24 MiB inline media limit (request inline media budget exceeded). Attach smaller images or extract smaller frames before retrying.";
+
+/// Whether an Antigravity error or reply hit agy's 24 MiB per-request inline media budget (`mediaresolve`), which
+/// permanently poisons that native session until a fresh session starts.
+pub(crate) fn media_budget_error(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .contains("request inline media budget exceeded")
+}
+
+/// agy emits internal executor failures as a single-line assistant message (`⚠ agent executor error: ...`) and ends
+/// the turn with `end_turn` instead of an ACP error, even after tool calls earlier in the turn.
+pub(crate) fn executor_error(reply: &str) -> Option<String> {
+    let trimmed = reply.trim();
+    if trimmed.contains('\n') {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix('⚠')?
+        .trim_start_matches('\u{fe0f}')
+        .trim_start();
+    rest.starts_with("agent executor error:")
+        .then(|| rest.to_owned())
+}
+
+/// Real `agy acp` compaction ends silently (`end_turn`, no text). A quota notice, executor error, or empty-chat reply
+/// means nothing was compacted.
 pub(super) fn compaction_rejected(reply: &str) -> bool {
     let text = reply.trim();
     if text.is_empty() {
         return false;
     }
-    if quota_error(text).is_some() || verify_error(text).is_some() {
+    if RETRIED.iter().any(|(notice, _)| text == *notice)
+        || quota_error(text).is_some()
+        || executor_error(text).is_some()
+        || media_budget_error(text)
+    {
         return true;
     }
     let lower = text.to_ascii_lowercase();
@@ -360,7 +461,7 @@ pub(crate) fn saved_models(config: &Config) -> io::Result<Vec<Model>> {
             .filter_map(|row| {
                 let mut columns = row.split('\t');
                 let model = columns.next()?;
-                let _label = columns.next()?;
+                let label = columns.next()?;
                 let levels = columns
                     .next()?
                     .split(',')
@@ -369,8 +470,9 @@ pub(crate) fn saved_models(config: &Config) -> io::Result<Vec<Model>> {
                     .collect::<Vec<_>>();
                 (!model.is_empty() && !levels.is_empty()).then(|| Model {
                     model: model.to_owned(),
+                    name: Some(label.to_owned()),
                     reasoning_levels: levels,
-                    service_tiers: vec![],
+                    ..Default::default()
                 })
             })
             .collect();
@@ -420,7 +522,7 @@ pub(crate) async fn models(config: &Config, storage: &Guard) -> io::Result<Vec<M
             result.push(Model {
                 model: family.into(),
                 reasoning_levels: vec![level.into()],
-                service_tiers: vec![],
+                ..Default::default()
             });
         }
     }
@@ -543,14 +645,20 @@ mod tests {
         let mut acp = cursor::Protocol::new(&home, None, super::AGY);
         let id = "00000000-0000-4000-8000-000000000000";
         let mut frames = vec![json!({"id":1,"result":{"sessionId":id}})];
-        let (last, chunks) = match chunks.split_last() {
+        let (mut last, chunks) = match chunks.split_last() {
             Some((error, rest)) if error.starts_with("error:") => (
                 json!({"id":2,"error":{"code":-32603,"message":&error[6..]}}),
                 rest,
             ),
             _ => (json!({"id":2,"result":{"stopReason":"end_turn"}}), chunks),
         };
+        if chunks.contains(&"retry") {
+            last["id"] = json!("retry-2");
+        }
         frames.extend(chunks.iter().map(|text| {
+            if *text == "retry" {
+                return json!({"id":2,"result":{"stopReason":"end_turn"}});
+            }
             let update = match text.strip_prefix("tool:") {
                 Some(tool) => json!({"sessionUpdate":"tool_call","toolCallId":tool,"status":"completed"}),
                 None => json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
@@ -594,10 +702,24 @@ mod tests {
         ]);
         let expected_limit = json!({"harness":"antigravity","resets_at_ms":null,"model_only":true});
         assert_eq!((status.as_str(), limit), ("failed", expected_limit.clone()));
-        let verify = turn(&["\n⚠ Verification Required\n"]);
+        // Google's account check fails the turn only when it refuses the retry too (#4829).
+        let refused = "\n⚠ Verification Required\n";
+        let verify = turn(&[refused, "retry", refused]);
         assert_eq!(
             (verify.0.as_str(), verify.1.as_str(), verify.2),
             ("failed", "Verification Required", Value::Null)
+        );
+        assert_eq!(turn(&[refused, "retry", "pong"]).0, "completed");
+        // Executor errors (including media budget overflow) fail even after tool calls earlier in the turn.
+        let media = "\n⚠ agent executor error: generating and executing: resolving message[82] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824\n";
+        let mid_turn = turn(&["I'll inspect the video.", "tool:t1", media]);
+        assert_eq!(mid_turn.0, "failed");
+        assert!(super::media_budget_error(&mid_turn.1));
+        assert!(super::compaction_rejected(media));
+        // Multi-line prose mentioning the error does not trip executor_error.
+        assert_eq!(
+            turn(&["Here is the log:\n⚠ agent executor error: boom"]).0,
+            "completed"
         );
         assert!(
             error.starts_with(super::QUOTA_USED_UP) && !error.contains(crate::runtime::PLAN_LIMIT)
@@ -677,6 +799,13 @@ mod tests {
         assert!(super::signed_out(&ours));
         assert!(!super::signed_out(&Error::from_raw_os_error(13)));
         assert!(!super::signed_out(&Error::other(super::SIGN_IN)));
+        assert!(super::SIGN_IN.contains("to use Antigravity in Cloud"));
+        assert!(super::SIGN_IN.contains("Settings → Agents → Harness → Antigravity"));
+        assert!(
+            super::SIGN_IN
+                .contains("`room-cli cloud antigravity` on the computer running the Cloudroom app")
+        );
+        assert!(super::SIGN_IN.contains("Local `agy` logins do not sync to Cloud"));
     }
 
     #[test]

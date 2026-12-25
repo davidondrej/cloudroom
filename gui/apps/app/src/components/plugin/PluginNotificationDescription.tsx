@@ -1,67 +1,61 @@
-import { type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { Link } from "react-router";
 import { appToast } from "@/components/ui/app-toast";
 import {
   getPluginConfigurationRoutePath,
   getPluginDetailRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 
-interface PluginNotificationTarget {
+interface PluginToastTarget {
   id: string;
   name: string | null;
 }
 
-/** "installed" links to the plugin's page in Settings, "catalog" to its listing. */
-type PluginView = "catalog" | "installed";
+type PluginDestinationView = "catalog" | "installed";
+type ToastSeverity = "error" | "message" | "success";
 
-function PluginNotificationLink({
-  plugin,
-  view,
-}: {
-  plugin: PluginNotificationTarget;
-  view: PluginView;
-}) {
-  const to =
-    view === "installed"
-      ? getPluginConfigurationRoutePath({ pluginId: plugin.id })
-      : getPluginDetailRoutePath({ pluginId: plugin.id });
-  return (
-    <Link
-      to={to}
-      className="rounded-sm underline underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-    >
-      {plugin.name ?? plugin.id}
-    </Link>
-  );
+function resolvePluginRoute(
+  pluginId: string,
+  destination: PluginDestinationView,
+): string {
+  return destination === "installed"
+    ? getPluginConfigurationRoutePath({ pluginId })
+    : getPluginDetailRoutePath({ pluginId });
 }
 
 export function pluginNotificationDescription(
-  plugin: PluginNotificationTarget,
-  view: PluginView,
+  plugin: PluginToastTarget,
+  view: PluginDestinationView,
   detail?: ReactNode,
 ): ReactNode {
+  const route = resolvePluginRoute(plugin.id, view);
   return (
     <>
-      <PluginNotificationLink plugin={plugin} view={view} />
-      {detail === undefined ? null : <> — {detail}</>}
+      <Link
+        to={route}
+        className="rounded-sm underline underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        {plugin.name ?? plugin.id}
+      </Link>
+      {detail !== undefined ? <> — {detail}</> : null}
     </>
   );
 }
 
-function createPluginToast(tone: "error" | "message" | "success") {
+function buildToastEmitter(severity: ToastSeverity) {
   return (
-    title: ReactNode,
-    plugin: PluginNotificationTarget,
-    view: PluginView,
+    heading: ReactNode,
+    plugin: PluginToastTarget,
+    view: PluginDestinationView,
     detail?: ReactNode,
   ) =>
-    appToast[tone](title, {
+    appToast[severity](heading, {
       description: pluginNotificationDescription(plugin, view, detail),
     });
 }
 
 export const pluginToast = {
-  error: createPluginToast("error"),
-  message: createPluginToast("message"),
-  success: createPluginToast("success"),
+  error: buildToastEmitter("error"),
+  message: buildToastEmitter("message"),
+  success: buildToastEmitter("success"),
 };

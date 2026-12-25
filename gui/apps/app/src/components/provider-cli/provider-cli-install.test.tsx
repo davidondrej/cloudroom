@@ -9,7 +9,7 @@ import {
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ProviderCliInstallEvent } from "@cloudroom/host-daemon-contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { appToast } from "@/components/ui/app-toast";
 import {
   allSystemExecutionOptionsQueryKeyPrefix,
@@ -52,7 +52,7 @@ vi.mock("@/components/ui/app-toast", () => ({
   },
 }));
 
-vi.mock("@/lib/sdk", () => {
+vi.mock("@/lib/net/sdk", () => {
   return {
     sdk: {
       hosts: {

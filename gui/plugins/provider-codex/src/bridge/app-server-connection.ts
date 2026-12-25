@@ -4,19 +4,19 @@ import {
   experimental_killPortableProcess,
   experimental_recordProviderChildIo,
   experimental_spawnPortableProcess,
+  isRecord,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import type { z } from "zod";
 
-const STDERR_TAIL_MAX_CHUNKS = 40;
-const CLOSE_AFTER_EXIT_GRACE_MS = 1_000;
-const KILL_ESCALATION_MS = 4_000;
-// Same codes as process-utils' isClosedPipeError. Plugins only see the plugin
-// SDK (pinned to BB's 0.6.49), so this is a copy. Windows reports EOF.
-const CLOSED_STDIN_ERROR_CODES = new Set([
-  "EPIPE",
-  "ERR_STREAM_DESTROYED",
-  ...(process.platform === "win32" ? ["EOF"] : []),
-]);
+const MAX_STDERR_LINES = 40;
+const EXIT_TO_CLOSE_GRACE_MS = 1_000;
+const SIGKILL_AFTER_SIGTERM_MS = 4_000;
+
+const BROKEN_PIPE_CODES = new Set(
+  process.platform === "win32"
+    ? ["EPIPE", "ERR_STREAM_DESTROYED", "EOF"]
+    : ["EPIPE", "ERR_STREAM_DESTROYED"],
+);
 
 export interface CodexAppServerRequestResponder {
   result(value: unknown): void;
@@ -30,30 +30,13 @@ export interface CodexAppServerExitInfo {
   spawnFailed: boolean;
 }
 
-interface CreateCodexAppServerConnectionOptions {
-  command: string;
-  args: string[];
-  cwd: string;
-  env: Record<string, string | undefined>;
-  recordThreadId: string | null;
-  onNotification(method: string, params: unknown): void;
-  onRequest(
-    method: string,
-    params: unknown,
-    responder: CodexAppServerRequestResponder,
-  ): void;
-  onExit(info: CodexAppServerExitInfo): void;
-}
-
-interface CodexAppServerRequestArgs<TResult> {
-  method: string;
-  params?: unknown;
-  resultSchema: z.ZodType<TResult>;
-  timeoutMs?: number;
-}
-
 export interface CodexAppServerConnection {
-  request<TResult>(args: CodexAppServerRequestArgs<TResult>): Promise<TResult>;
+  request<TResult>(args: {
+    method: string;
+    params?: unknown;
+    resultSchema: z.ZodType<TResult>;
+    timeoutMs?: number;
+  }): Promise<TResult>;
   kill(): Promise<void>;
   readonly exited: boolean;
 }
@@ -68,344 +51,379 @@ export class CodexAppServerExitedError extends Error {
   }
 }
 
-interface PendingChildRequest {
-  resolve(value: unknown): void;
-  reject(error: Error): void;
-  timeout: NodeJS.Timeout | null;
+interface ConnectionOptions {
+  command: string;
+  args: string[];
+  cwd: string;
+  env: Record<string, string | undefined>;
+  recordThreadId: string | null;
+  onNotification(method: string, params: unknown): void;
+  onRequest(
+    method: string,
+    params: unknown,
+    responder: CodexAppServerRequestResponder,
+  ): void;
+  onExit(info: CodexAppServerExitInfo): void;
 }
 
-interface ParsedChildMessage {
-  id?: string | number;
-  method?: string;
-  result?: unknown;
-  error?: { code?: number; message?: string };
-  params?: unknown;
+interface InFlightRpc {
+  readonly settleValue: (value: unknown) => void;
+  readonly reject: (error: Error) => void;
+  readonly timer: NodeJS.Timeout | null;
 }
 
-function parseChildLine(line: string): ParsedChildMessage | null {
+// Track every running child until exit so bridge shutdown waits for SIGKILL fallback (#607).
+const activeAppServers = new Set<() => Promise<void>>();
+
+export function killAllCodexAppServers(): Promise<void> {
+  const kills = Array.from(activeAppServers, (stop) => stop());
+  return Promise.all(kills).then(() => undefined);
+}
+
+function decodeJsonObjectLine(line: string): Record<string, unknown> | null {
   const trimmed = line.trim();
-  if (!trimmed) {
-    return null;
-  }
-  let parsed: unknown;
+  if (!trimmed) return null;
   try {
-    parsed = JSON.parse(trimmed);
+    const value: unknown = JSON.parse(trimmed);
+    return isRecord(value) ? value : null;
   } catch {
     return null;
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return null;
-  }
-  return parsed as ParsedChildMessage;
 }
 
-// Every app-server until it has exited, wherever it was started, so the
-// bridge's exit waits for each (#607). They stay in the bridge's process group:
-// the runtime signals that group however the bridge dies, even by SIGKILL.
-const live = new Set<() => Promise<void>>();
-
-/** Stops every app-server and resolves once each has exited. */
-export function killAllCodexAppServers(): Promise<void> {
-  return Promise.all([...live].map((kill) => kill())).then(() => undefined);
+function hasRpcId(value: unknown): value is string | number {
+  return typeof value === "string" || typeof value === "number";
 }
 
-function isClosedChildStdinError(error: Error): boolean {
-  return (
-    "code" in error &&
-    typeof error.code === "string" &&
-    CLOSED_STDIN_ERROR_CODES.has(error.code)
-  );
+function isBrokenPipeError(error: Error): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return typeof code === "string" && BROKEN_PIPE_CODES.has(code);
 }
 
-export function createCodexAppServerConnection(
-  options: CreateCodexAppServerConnectionOptions,
-): CodexAppServerConnection {
-  const child: ChildProcess =
-    process.platform === "win32"
-      ? experimental_spawnPortableProcess({
-          command: options.command,
-          args: options.args,
-          cwd: options.cwd,
-          env: options.env,
-          stdio: ["pipe", "pipe", "pipe"],
-          windowsHide: true,
-        })
-      : spawn(options.command, options.args, {
-          cwd: options.cwd,
-          env: options.env,
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-  experimental_recordProviderChildIo(child, {
-    threadId: options.recordThreadId,
-  });
-  live.add(killChild);
+class AppServerProcessConnection implements CodexAppServerConnection {
+  private readonly child: ChildProcess;
+  private readonly callbacks: ConnectionOptions;
+  private readonly inFlight = new Map<number, InFlightRpc>();
+  private readonly stderrBuffer: string[] = [];
+  private readonly exitDone: Promise<void>;
+  private readonly stopRef: () => Promise<void>;
+  private markExited!: () => void;
 
-  const pending = new Map<number, PendingChildRequest>();
-  const stderrChunks: string[] = [];
-  let nextRequestId = 1;
-  let finalized = false;
-  let spawnFailed = false;
-  let exitStatus: {
+  private seq = 1;
+  private closed = false;
+  private spawnErrored = false;
+  private stopping = false;
+  private observedExit: {
     code: number | null;
     signal: NodeJS.Signals | null;
   } | null = null;
-  let killStarted = false;
-  let stdinFailure: CodexAppServerExitedError | null = null;
-  let closeGraceTimer: NodeJS.Timeout | null = null;
-  let stdoutLines: Interface | null = null;
-  let resolveExit!: () => void;
-  const exitPromise = new Promise<void>((resolve) => {
-    resolveExit = resolve;
-  });
+  private stdinFault: CodexAppServerExitedError | null = null;
+  private closeTimer: NodeJS.Timeout | null = null;
+  private stdoutReader: Interface | null = null;
 
-  function pushStderrChunk(chunk: string): void {
-    stderrChunks.push(chunk);
-    if (stderrChunks.length > STDERR_TAIL_MAX_CHUNKS) {
-      stderrChunks.shift();
-    }
+  constructor(options: ConnectionOptions) {
+    this.callbacks = options;
+    this.exitDone = new Promise<void>((resolve) => {
+      this.markExited = resolve;
+    });
+    this.stopRef = () => this.kill();
+
+    this.child =
+      process.platform === "win32"
+        ? experimental_spawnPortableProcess({
+            command: options.command,
+            args: options.args,
+            cwd: options.cwd,
+            env: options.env,
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+          })
+        : spawn(options.command, options.args, {
+            cwd: options.cwd,
+            env: options.env,
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+
+    experimental_recordProviderChildIo(this.child, {
+      threadId: options.recordThreadId,
+    });
+    activeAppServers.add(this.stopRef);
+    this.attachStreams();
+    this.attachLifecycle();
   }
 
-  function rejectAllPending(error: Error): void {
-    for (const [, request] of pending) {
-      if (request.timeout !== null) {
-        clearTimeout(request.timeout);
+  get exited(): boolean {
+    return this.closed || this.stdinFault !== null;
+  }
+
+  request<TResult>(args: {
+    method: string;
+    params?: unknown;
+    resultSchema: z.ZodType<TResult>;
+    timeoutMs?: number;
+  }): Promise<TResult> {
+    if (this.closed) {
+      return Promise.reject(
+        new CodexAppServerExitedError("codex app-server is not running", {
+          spawnFailed: this.spawnErrored,
+        }),
+      );
+    }
+    if (this.stdinFault !== null) {
+      return Promise.reject(this.stdinFault);
+    }
+
+    const requestId = this.seq;
+    this.seq += 1;
+
+    return new Promise<TResult>((resolve, reject) => {
+      let timer: NodeJS.Timeout | null = null;
+      if (args.timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          this.inFlight.delete(requestId);
+          reject(
+            new Error(
+              `codex app-server did not answer ${args.method} within ${args.timeoutMs}ms`,
+            ),
+          );
+        }, args.timeoutMs);
+        timer.unref?.();
       }
-      request.reject(error);
-    }
-    pending.clear();
+
+      this.inFlight.set(requestId, {
+        timer,
+        reject,
+        settleValue: (raw) => {
+          const parsed = args.resultSchema.safeParse(raw);
+          if (parsed.success) {
+            resolve(parsed.data);
+          } else {
+            reject(
+              new Error(
+                `codex app-server returned an unexpected ${args.method} result: ${parsed.error.message}`,
+              ),
+            );
+          }
+        },
+      });
+
+      this.sendJson({
+        jsonrpc: "2.0",
+        id: requestId,
+        method: args.method,
+        params: args.params,
+      });
+    });
   }
 
-  function killChild(): Promise<void> {
-    if (finalized || killStarted) {
-      return exitPromise;
-    }
-    killStarted = true;
-    const escalation = setTimeout(() => {
-      if (!finalized) {
-        experimental_killPortableProcess(child, "SIGKILL");
+  kill(): Promise<void> {
+    if (this.closed || this.stopping) return this.exitDone;
+    this.stopping = true;
+
+    const killTimer = setTimeout(() => {
+      if (!this.closed) {
+        experimental_killPortableProcess(this.child, "SIGKILL");
       }
-    }, KILL_ESCALATION_MS);
-    escalation.unref?.();
-    experimental_killPortableProcess(child, "SIGTERM");
-    return exitPromise;
+    }, SIGKILL_AFTER_SIGTERM_MS);
+    killTimer.unref?.();
+
+    experimental_killPortableProcess(this.child, "SIGTERM");
+    return this.exitDone;
   }
 
-  function handleBrokenStdin(error: Error): void {
-    if (finalized || exitStatus !== null || stdinFailure !== null) {
-      return;
+  private attachStreams(): void {
+    if (this.child.stdout) {
+      this.stdoutReader = createInterface({
+        input: this.child.stdout,
+        terminal: false,
+      });
+      this.stdoutReader.on("line", (line) => this.handleStdoutLine(line));
     }
-    const code =
-      "code" in error && typeof error.code === "string"
-        ? ` (${error.code})`
-        : "";
-    const detail = `stdin failed${code}: ${error.message}`;
-    stdinFailure = new CodexAppServerExitedError(`codex app-server ${detail}`);
-    pushStderrChunk(detail);
-    killStarted = true;
-    experimental_killPortableProcess(child, "SIGKILL");
+
+    if (this.child.stderr) {
+      const stderrReader = createInterface({
+        input: this.child.stderr,
+        terminal: false,
+      });
+      stderrReader.on("line", (line) => this.recordStderr(line));
+    }
+
+    this.child.stdin?.on("error", (err) => {
+      if (!isBrokenPipeError(err)) throw err;
+      this.failStdin(err);
+    });
   }
 
-  function writeLine(message: object): void {
-    if (stdinFailure !== null) {
-      return;
+  private attachLifecycle(): void {
+    this.child.on("error", (err) => {
+      this.spawnErrored = true;
+      this.recordStderr(err.message);
+      this.finishExit({ code: null, signal: null });
+    });
+
+    this.child.on("exit", (code, signal) => {
+      this.observedExit = { code: code ?? null, signal: signal ?? null };
+      this.closeTimer = setTimeout(() => {
+        this.finishExit(this.observedExit ?? { code: null, signal: null });
+      }, EXIT_TO_CLOSE_GRACE_MS);
+      this.closeTimer.unref?.();
+    });
+
+    this.child.on("close", (code, signal) => {
+      this.finishExit(
+        this.observedExit ?? { code: code ?? null, signal: signal ?? null },
+      );
+    });
+  }
+
+  private recordStderr(line: string): void {
+    this.stderrBuffer.push(line);
+    if (this.stderrBuffer.length > MAX_STDERR_LINES) {
+      this.stderrBuffer.shift();
     }
-    const stdin = child.stdin;
+  }
+
+  private failStdin(error: Error): void {
+    if (this.closed || this.observedExit !== null || this.stdinFault !== null)
+      return;
+    const code = (error as NodeJS.ErrnoException).code;
+    const tag = typeof code === "string" ? ` (${code})` : "";
+    const detail = `stdin failed${tag}: ${error.message}`;
+    this.stdinFault = new CodexAppServerExitedError(
+      `codex app-server ${detail}`,
+    );
+    this.recordStderr(detail);
+    this.stopping = true;
+    experimental_killPortableProcess(this.child, "SIGKILL");
+  }
+
+  private sendJson(payload: object): void {
+    if (this.stdinFault !== null) return;
+    const stdin = this.child.stdin;
     if (!stdin || stdin.destroyed || !stdin.writable) {
-      if (exitStatus === null) {
-        handleBrokenStdin(new Error("stdin is not writable"));
+      if (this.observedExit === null) {
+        this.failStdin(new Error("stdin is not writable"));
       }
       return;
     }
-    stdin.write(JSON.stringify(message) + "\n");
+    stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
-  function finalizeExit(status: {
+  private handleStdoutLine(line: string): void {
+    if (this.closed) return;
+    const msg = decodeJsonObjectLine(line);
+    if (!msg) return;
+
+    const id = msg.id;
+    const method = msg.method;
+
+    if (hasRpcId(id) && method === undefined) {
+      this.handleRpcResponse(id, msg);
+      return;
+    }
+
+    if (typeof method !== "string") return;
+
+    if (hasRpcId(id)) {
+      this.dispatchInboundRequest(id, method, msg.params);
+      return;
+    }
+
+    this.callbacks.onNotification(method, msg.params);
+  }
+
+  private handleRpcResponse(
+    id: string | number,
+    msg: Record<string, unknown>,
+  ): void {
+    const key = typeof id === "number" ? id : Number(id);
+    const entry = this.inFlight.get(key);
+    if (!entry) return;
+    this.inFlight.delete(key);
+    if (entry.timer !== null) clearTimeout(entry.timer);
+
+    if ("error" in msg && msg.error !== undefined && msg.error !== null) {
+      const errObj = isRecord(msg.error) ? msg.error : null;
+      const errMsg =
+        errObj !== null
+          ? typeof errObj.message === "string"
+            ? errObj.message
+            : `codex app-server returned error code ${String(errObj.code ?? "unknown")}`
+          : String(msg.error);
+      entry.reject(new Error(errMsg));
+      return;
+    }
+
+    entry.settleValue(msg.result);
+  }
+
+  private dispatchInboundRequest(
+    id: string | number,
+    method: string,
+    params: unknown,
+  ): void {
+    let answered = false;
+    const responder: CodexAppServerRequestResponder = {
+      result: (value) => {
+        if (answered || this.closed) return;
+        answered = true;
+        this.sendJson({ jsonrpc: "2.0", id, result: value ?? null });
+      },
+      error: (code, message) => {
+        if (answered || this.closed) return;
+        answered = true;
+        this.sendJson({ jsonrpc: "2.0", id, error: { code, message } });
+      },
+    };
+    this.callbacks.onRequest(method, params, responder);
+  }
+
+  private finishExit(status: {
     code: number | null;
     signal: NodeJS.Signals | null;
   }): void {
-    if (finalized) {
-      return;
+    if (this.closed) return;
+    this.closed = true;
+
+    if (this.closeTimer !== null) {
+      clearTimeout(this.closeTimer);
+      this.closeTimer = null;
     }
-    finalized = true;
-    if (closeGraceTimer !== null) {
-      clearTimeout(closeGraceTimer);
-      closeGraceTimer = null;
-    }
-    live.delete(killChild);
-    stdoutLines?.close();
-    child.stdout?.destroy();
-    child.stderr?.destroy();
-    const stderrTail = stderrChunks.join("\n");
-    rejectAllPending(
-      new CodexAppServerExitedError(
-        `codex app-server exited (code ${status.code ?? "null"}, signal ${status.signal ?? "null"})${
-          stderrTail ? `: ${stderrTail}` : ""
-        }`,
-        { spawnFailed },
-      ),
+
+    activeAppServers.delete(this.stopRef);
+    this.stdoutReader?.close();
+    this.child.stdout?.destroy();
+    this.child.stderr?.destroy();
+
+    const stderrTail = this.stderrBuffer.join("\n");
+    const exitError = new CodexAppServerExitedError(
+      `codex app-server exited (code ${status.code ?? "null"}, signal ${status.signal ?? "null"})${
+        stderrTail ? `: ${stderrTail}` : ""
+      }`,
+      { spawnFailed: this.spawnErrored },
     );
+
+    for (const pending of this.inFlight.values()) {
+      if (pending.timer !== null) clearTimeout(pending.timer);
+      pending.reject(exitError);
+    }
+    this.inFlight.clear();
+
     try {
-      options.onExit({ ...status, stderrTail, spawnFailed });
-    } finally {
-      resolveExit();
-    }
-  }
-
-  if (child.stdout) {
-    stdoutLines = createInterface({ input: child.stdout, terminal: false });
-    stdoutLines.on("line", (line) => {
-      if (finalized) {
-        return;
-      }
-      const message = parseChildLine(line);
-      if (!message) {
-        return;
-      }
-
-      const id = message.id;
-      if (
-        (typeof id === "string" || typeof id === "number") &&
-        message.method === undefined
-      ) {
-        const numericId = typeof id === "number" ? id : Number(id);
-        const request = pending.get(numericId);
-        if (!request) {
-          return;
-        }
-        pending.delete(numericId);
-        if (request.timeout !== null) {
-          clearTimeout(request.timeout);
-        }
-        if (message.error) {
-          request.reject(
-            new Error(
-              message.error.message ??
-                `codex app-server returned error code ${message.error.code ?? "unknown"}`,
-            ),
-          );
-        } else {
-          request.resolve(message.result);
-        }
-        return;
-      }
-
-      if (typeof message.method !== "string") {
-        return;
-      }
-
-      if (typeof id === "string" || typeof id === "number") {
-        let settled = false;
-        options.onRequest(message.method, message.params, {
-          result(value) {
-            if (settled || finalized) return;
-            settled = true;
-            writeLine({ jsonrpc: "2.0", id, result: value ?? null });
-          },
-          error(code, errorMessage) {
-            if (settled || finalized) return;
-            settled = true;
-            writeLine({
-              jsonrpc: "2.0",
-              id,
-              error: { code, message: errorMessage },
-            });
-          },
-        });
-        return;
-      }
-
-      options.onNotification(message.method, message.params);
-    });
-  }
-
-  if (child.stderr) {
-    const stderrLines = createInterface({
-      input: child.stderr,
-      terminal: false,
-    });
-    stderrLines.on("line", (line) => {
-      pushStderrChunk(line);
-    });
-  }
-
-  child.on("error", (error) => {
-    spawnFailed = true;
-    pushStderrChunk(error.message);
-    finalizeExit({ code: null, signal: null });
-  });
-
-  child.stdin?.on("error", (error) => {
-    if (!isClosedChildStdinError(error)) {
-      throw error;
-    }
-    handleBrokenStdin(error);
-  });
-
-  child.on("exit", (code, signal) => {
-    exitStatus = { code: code ?? null, signal: signal ?? null };
-    closeGraceTimer = setTimeout(() => {
-      finalizeExit(exitStatus ?? { code: null, signal: null });
-    }, CLOSE_AFTER_EXIT_GRACE_MS);
-    closeGraceTimer.unref?.();
-  });
-
-  child.on("close", (code, signal) => {
-    finalizeExit(exitStatus ?? { code: code ?? null, signal: signal ?? null });
-  });
-
-  return {
-    get exited() {
-      return finalized || stdinFailure !== null;
-    },
-
-    request({ method, params, resultSchema, timeoutMs }) {
-      if (finalized) {
-        return Promise.reject(
-          new CodexAppServerExitedError("codex app-server is not running", {
-            spawnFailed,
-          }),
-        );
-      }
-      if (stdinFailure !== null) {
-        return Promise.reject(stdinFailure);
-      }
-      const id = nextRequestId;
-      nextRequestId += 1;
-      return new Promise((resolve, reject) => {
-        const entry: PendingChildRequest = {
-          resolve: (value) => {
-            const parsed = resultSchema.safeParse(value);
-            if (parsed.success) {
-              resolve(parsed.data);
-            } else {
-              reject(
-                new Error(
-                  `codex app-server returned an unexpected ${method} result: ${parsed.error.message}`,
-                ),
-              );
-            }
-          },
-          reject,
-          timeout: null,
-        };
-        if (timeoutMs !== undefined) {
-          entry.timeout = setTimeout(() => {
-            pending.delete(id);
-            reject(
-              new Error(
-                `codex app-server did not answer ${method} within ${timeoutMs}ms`,
-              ),
-            );
-          }, timeoutMs);
-          entry.timeout.unref?.();
-        }
-        pending.set(id, entry);
-        writeLine({ jsonrpc: "2.0", id, method, params });
+      this.callbacks.onExit({
+        code: status.code,
+        signal: status.signal,
+        stderrTail,
+        spawnFailed: this.spawnErrored,
       });
-    },
+    } finally {
+      this.markExited();
+    }
+  }
+}
 
-    kill() {
-      return killChild();
-    },
-  };
+export function createCodexAppServerConnection(
+  options: ConnectionOptions,
+): CodexAppServerConnection {
+  return new AppServerProcessConnection(options);
 }

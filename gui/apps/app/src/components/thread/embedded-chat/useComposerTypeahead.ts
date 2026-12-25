@@ -12,7 +12,7 @@ interface UseComposerTypeaheadArgs {
   /** When false, skips project-scoped mention sources (e.g. projectless new-thread drafts). */
   hasMentionsProject?: boolean;
   providerId: string | undefined;
-  commandScope?: "new-thread" | "thread";
+  commandScope?: LiveTypeaheadConfig["commandScope"];
   environmentId: string | null;
   hostId?: string | null;
   currentThreadId?: string;

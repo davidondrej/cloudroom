@@ -505,6 +505,170 @@ describe("pi delta translation equivalence", () => {
     ]);
   });
 
+  it("names thinking budget exhaustion when length stop produced only thinking", () => {
+    const harness = createHarness();
+    harness.translate(loadFixture("agent-start.json"));
+    const events = harness.translate({
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          provider: "llamacpp",
+          content: [{ type: "thinking", thinking: "Still thinking..." }],
+          stopReason: "length",
+          usage: { output: 4096 },
+        },
+      ],
+      willRetry: false,
+    });
+    expect(events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: "provider/error",
+          message: "Thinking used the full output limit",
+          detail: expect.stringContaining(
+            "The local model spent its entire output budget thinking",
+          ),
+          errorInfo: expect.objectContaining({ category: "max-output-tokens" }),
+        }),
+      ]),
+    );
+  });
+
+  it("preserves both halves and total usage across an auto-continued length reply", () => {
+    const harness = createHarness();
+    harness.translate(loadFixture("agent-start.json"));
+    const turnId = harness.openTurnId();
+
+    harness.translate({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "First half. " },
+    });
+    const part1Events = harness.translate({
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          provider: "ollama",
+          content: [{ type: "text", text: "First half. " }],
+          stopReason: "length",
+          usage: { input: 100, output: 16384, totalTokens: 16484 },
+        },
+      ],
+      willRetry: true,
+    });
+    expect(part1Events.map((event) => event.type)).toEqual([
+      "item/completed",
+      "thread/tokenUsage/updated",
+    ]);
+    expect(part1Events[0]).toMatchObject({
+      item: { type: "agentMessage", text: "First half." },
+    });
+
+    harness.translate(loadFixture("agent-start.json"));
+    harness.translate({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "Second half." },
+    });
+    const part2Events = harness.translate({
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          provider: "ollama",
+          content: [{ type: "text", text: "Second half." }],
+          stopReason: "stop",
+          usage: { input: 200, output: 50, totalTokens: 250 },
+        },
+      ],
+      willRetry: false,
+    });
+    expect(part2Events.map((event) => event.type)).toEqual([
+      "item/completed",
+      "thread/tokenUsage/updated",
+      "turn/completed",
+    ]);
+    expect(part2Events[0]).toMatchObject({
+      scope: turnScope(turnId),
+      item: { type: "agentMessage", text: "Second half." },
+    });
+    expect(part2Events[1]).toMatchObject({
+      tokenUsage: { total: expect.objectContaining({ outputTokens: 16434 }) },
+    });
+    expect(part2Events[2]).toMatchObject({
+      scope: turnScope(turnId),
+      status: "completed",
+    });
+  });
+
+  it("consumes overflow compaction marker on willRetry so a later cutoff still fails", () => {
+    const harness = createHarness();
+    harness.translate(loadFixture("agent-start.json"));
+    harness.translate({ type: "compaction_start", reason: "overflow" });
+    harness.translate({
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          provider: "ollama",
+          content: [],
+          stopReason: "length",
+          usage: { output: 5 },
+        },
+      ],
+      willRetry: true,
+    });
+    harness.translate({
+      type: "compaction_end",
+      reason: "overflow",
+      aborted: false,
+      willRetry: true,
+    });
+    harness.translate(loadFixture("agent-start.json"));
+    const events = harness.translate({
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          provider: "ollama",
+          content: [{ type: "thinking", thinking: "Looping..." }],
+          stopReason: "length",
+          usage: { output: 16384 },
+        },
+      ],
+      willRetry: false,
+    });
+    expect(events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: "provider/error",
+          detail: expect.stringContaining(
+            "The local model spent its entire output budget thinking",
+          ),
+        }),
+        expect.objectContaining({ type: "turn/completed", status: "failed" }),
+      ]),
+    );
+  });
+
+  it("prefixes raw compaction failure details when compaction is not named", () => {
+    const harness = createHarness();
+    harness.translate(loadFixture("agent-start.json"));
+    const events = harness.translate({
+      type: "compaction_end",
+      reason: "threshold",
+      aborted: false,
+      errorMessage: "400 context size exceeded",
+    });
+    expect(events).toEqual([
+      expect.objectContaining({
+        type: "provider/error",
+        message: "Context compaction failed",
+        detail: "Context compaction failed: 400 context size exceeded",
+      }),
+    ]);
+  });
+
   it.each([
     ["Pi compacted it for an overflow", 5, true],
     ["nothing came out (Pi's isContextOverflow)", 0, false],

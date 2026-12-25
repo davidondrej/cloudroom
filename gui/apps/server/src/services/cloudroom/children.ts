@@ -38,7 +38,7 @@ import {
 } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread, type AutomationRun } from "./sandboxes.js";
-import { accessRefusal, chatAnswer, OTHER_ENVIRONMENT, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, type ThreadRequest } from "./thread-access.js";
+import { accessRefusal, chatAnswer, handleThreadQueueRequest, isThreadWriteAction, OTHER_ENVIRONMENT, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, THREAD_STOP_REQUEST_MS, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, type CloudQueueAccess, type ThreadRequest } from "./thread-access.js";
 import { binding, command, commands, localTeleports, teleportBlocked, type Binding, type Command } from "./store.js";
 
 export interface ChildrenHooks {
@@ -47,6 +47,7 @@ export interface ChildrenHooks {
   create: (request: CreateThreadRequest, awaitingCore?: boolean) => Promise<Thread>;
   enqueue: (threadId: string, id: string, action: Command["command"], input: object, at?: number) => void;
   currentReasoning: (threadId: string, saved: Binding) => string;
+  cloudQueue: CloudQueueAccess;
 }
 
 /** Coordinates Cloud subagents, child adoption, parent labels, agent forks, and child turn reports. */
@@ -65,7 +66,8 @@ export class CloudChildren {
   /** A top-level thread in another thread's sandbox was a child there. As soon as that sandbox is awake, Core stops
    *  reporting it to that former parent, which may be archived. Repeats are harmless, so a failure retries a minute
    *  later or before its next work. Once Core detaches the session, or answers that it has no such session (a stale
-   *  sandbox address answers 404 too, without saying so), that session is done. */
+   *  sandbox address answers 404 too, without saying so), that session is done. Unless the user moved it, it left as its
+   *  parent was archived, and Core keeps that parent's link for its next archive (#4451). */
   async leaveFormerParent(saved: Binding, client: CloudroomClient): Promise<void> {
     const sandbox = sandboxThread(saved.coreUrl);
     const mark = this.rt.peek(saved.threadId)?.leftParent ?? 0;
@@ -75,8 +77,10 @@ export class CloudChildren {
       || this.rt.host.getThread(saved.threadId)?.parentThreadId
     ) return;
     try {
-      await client.detach(saved.sessionId);
-      this.rt.state(saved.threadId).leftParent = saved.sessionId;
+      const keep = !this.rt.peek(saved.threadId)?.movedOut;
+      await client.detach(saved.sessionId, keep);
+      // The user moved it out while an archive's detach was on the way: leave the mark off so a plain detach follows.
+      if (keep === !this.rt.peek(saved.threadId)?.movedOut) this.rt.state(saved.threadId).leftParent = saved.sessionId;
     } catch (error) {
       this.rt.state(saved.threadId).leftParent = error instanceof CloudroomError && error.status === 404 && error.message.endsWith(": session not found")
         ? saved.sessionId
@@ -142,7 +146,9 @@ export class CloudChildren {
       ...(saved.sessionId ? { session: saved.sessionId } : {}),
       harness: thread.providerId,
       model: thread.modelOverride ?? saved.model,
-      pinned_at: pinnedAt,
+      reasoning: this.hooks.currentReasoning(threadId, saved),
+      // A thread made pinned says so with its first label: no pin change follows it. Only a pin change sends an unpin.
+      ...(change === "pin" || pinnedAt ? { pinned_at: pinnedAt } : {}),
       ...(thread.visibility === "hidden" && thread.originPluginId === DIRECTOR_PLUGIN_ID ? { hidden: true } : {}),
       // The website's link is the truth for a child it started: only a move changes it (ADR 20261104-015709).
       ...(parent === undefined && saved.startRequestId?.startsWith(WEBSITE_CHILD) ? {} : { parent: this.linkParent(saved, parent === undefined ? thread.parentThreadId ?? null : parent) }),
@@ -155,12 +161,13 @@ export class CloudChildren {
     if (Object.keys(label).length === 1) return null;
     const key = JSON.stringify(label);
     const entry = this.rt.state(threadId);
-    if (entry.labelKey === key) return null;
+    // A pin is always sent: the list may have followed another device's pin since the last one sent from here.
+    if (change !== "pin" && entry.labelKey === key) return null;
     entry.labelKey = undefined;
     // A move is the only label that may take a child the website started out from under its parent (ADR 20261104-015709).
     const stored = await this.rt.sandboxes.label(threadId, parent === undefined ? label : { ...label, moved: true });
     entry.labelKey = key;
-    if (change === "pin" && stored) void this.rt.sync.notePin(threadId, pinnedAt);
+    if (stored && "pinned_at" in label) void this.rt.sync.notePin(threadId, pinnedAt);
     return stored;
   }
 
@@ -189,7 +196,15 @@ export class CloudChildren {
         if (error instanceof CloudroomError && !error.retryable && error.status !== null && !signIn) throw new ApiError(400, "cloudroom_parent_unsaved", publicError(error));
         throw new ApiError(503, "cloudroom_parent_unsaved", `Couldn't save the new parent to Cloud: ${(signIn ? "Sign in to Cloudroom to use cloud sandboxes" : publicError(error)).replace(/\.?$/, ".")} Try again.`);
       }
-      try { await apply(); }
+      try {
+        await apply();
+        // The user's own move to the top level, not one that follows a parent's archive (leaveFormerParent). It detaches
+        // again even after that archive's detach, so Core drops the link that archive kept (#4451).
+        if (parent === null) {
+          Object.assign(this.rt.state(threadId), { movedOut: true, leftParent: undefined });
+          void this.hooks.deliver(threadId).catch(() => {});
+        }
+      }
       finally { await this.saveLabel(threadId, "parent").catch((error: unknown) => this.rt.host.warn("Cloud thread label not saved", error, { threadId })); }
     });
   }
@@ -298,7 +313,7 @@ export class CloudChildren {
     const start = Object.values(session.receipts).find((receipt) => receipt.command === "start");
     const input = z.object({
       parent_session: z.string().refine((id) => parentSessions.includes(id)),
-      reasoning: z.string().nullable().optional(), title: z.string().optional(), prompt: z.string().optional(),
+      reasoning: z.string().nullable().optional(), title: z.string().optional(), prompt: z.string().optional(), service_tier: serviceTierSchema.optional(),
     }).parse(start?.input);
     // Core keeps Pi's provider apart from its model; the app saves them as `provider/model`.
     const model = start?.model ? (session.harness === "pi" && start.provider ? `${start.provider}/${start.model}` : start.model) : parent.model;
@@ -318,6 +333,7 @@ export class CloudChildren {
         threadId: thread.id, coreUrl: parent.coreUrl, sessionId: childId, startRequestId: start.request_id,
         model, reasoning: input.reasoning ?? parent.reasoning,
       }).run();
+      this.rt.host.setExecutionOverride({ threadId: thread.id, serviceTierOverride: input.service_tier }, tx);
       for (const receipt of Object.values(session.receipts).filter((receipt) => receipt.command === "prompt")) {
         tx.insert(cloudroomCommands).values({ id: receipt.request_id, threadId: thread.id, command: "prompt", input: JSON.stringify(receipt.input), state: "accepted", createdAt: Date.now() }).run();
       }
@@ -515,7 +531,11 @@ export class CloudChildren {
         const text = input.action === "tell" ? input.text : undefined;
         if (child && text && await this.servable(child.id)) {
           await this.outsideRefusal(parent, "tell", child)
-            .then((refusal) => { if (refusal) throw new ApiError(403, "thread_access", refusal); return this.tellOther(parentThread.id, child, text, once("tell")); })
+            .then((refusal) => {
+              if (refusal) throw new ApiError(403, "thread_access", refusal);
+              this.rt.host.requireActiveSender(parentThread.id);
+              return this.tellOther(parentThread.id, child, text, once("tell"));
+            })
             .catch((error: unknown) => this.rt.host.warn("A message to another thread was not sent", error, { threadId: parentThread.id }));
         }
         return;
@@ -573,7 +593,7 @@ export class CloudChildren {
   async agentFork(parent: Binding, client: CloudroomClient, record: SessionRecord): Promise<void> {
     const parentThread = this.rt.host.getThread(parent.threadId);
     if (!parentThread || parentThread.archivedAt || parentThread.deletedAt) return;
-    const input = z.object({ id: z.string().min(1).max(80), prompt: z.string().min(1), machine: z.enum(["local", "cloud"]).optional(), provider: z.string().optional(), model: z.string().optional(), reasoning: z.string().optional(), title: z.string().optional() }).parse(record.data);
+    const input = z.object({ id: z.string().min(1).max(80), prompt: z.string().min(1), machine: z.enum(["local", "cloud"]).optional(), provider: z.string().optional(), model: z.string().optional(), reasoning: z.string().optional(), title: z.string().optional(), unattended: z.literal(true).optional() }).parse(record.data);
     const requestId = `fork_${createHash("sha256").update(`${parent.threadId}:${input.id}`).digest("hex").slice(0, 40)}`;
     const forks = await this.rt.records(AGENT_FORKS, z.string());
     let fork = forks[requestId] ?? this.rt.host.db.select().from(cloudroomThreads).where(eq(cloudroomThreads.startRequestId, requestId)).get()?.threadId ?? null;
@@ -620,7 +640,8 @@ export class CloudChildren {
     }
     const first = command(this.rt.host.db, `first_${fork}`);
     if (first && held(fork)) {
-      this.rt.host.db.update(cloudroomCommands).set({ input: JSON.stringify({ ...JSON.parse(first.input), awaiting_core: undefined }) }).where(eq(cloudroomCommands.id, first.id)).run();
+      // An unattended loop's fork: its first message says so, and it shows no computer pick until the user writes (#5005).
+      this.rt.host.db.update(cloudroomCommands).set({ input: JSON.stringify({ ...JSON.parse(first.input), awaiting_core: undefined, ...(input.unattended ? { unattended: true } : {}) }) }).where(eq(cloudroomCommands.id, first.id)).run();
       void this.hooks.deliver(fork).catch(() => {});
     }
   }
@@ -633,9 +654,10 @@ export class CloudChildren {
    *  their parent's sandbox (ADR 0286). Only live requests of this account count. The computer holding the thread
    *  answers; home answers a search, and a thread no computer holds after a moment. */
   async threadRequest(parent: Binding, client: CloudroomClient, record: SessionRecord): Promise<void> {
-    const deadline = (record.timestamp_ms ?? Date.now()) + THREAD_REQUEST_MS - 3_000;
-    const live = async () => !this.rt.stopped && Date.now() < deadline && !await this.rt.otherAccountThread(binding(this.rt.host.db, parent.threadId) ?? parent);
     const parsed = threadRequestSchema.safeParse(record.data);
+    const wait = parsed.success && parsed.data.action === "stop" ? THREAD_STOP_REQUEST_MS : THREAD_REQUEST_MS;
+    const deadline = (record.timestamp_ms ?? Date.now()) + wait - 3_000;
+    const live = async () => !this.rt.stopped && Date.now() < deadline && !await this.rt.otherAccountThread(binding(this.rt.host.db, parent.threadId) ?? parent);
     const key = `${parent.threadId}:${parsed.data?.id}`;
     if (!parsed.success || this.threadRequests.has(key) || !await live()) return;
     const request = parsed.data, home = this.rt.isHome(parent.threadId);
@@ -652,16 +674,20 @@ export class CloudChildren {
       // it: that one's own check decides, so a refusal here never beats it (#3124).
       const refusal = !held && request.action !== "search" ? null : await this.outsideRefusal(parent, request.action, held);
       if (refusal) throw new ApiError(403, "thread_access", refusal);
-      // A slow check can outlast Core's wait: nothing is read or sent for a request it gave up on.
+      // The sender can be archived during authorization, even while its shared sandbox stays awake.
       if (!await live()) return;
+      this.rt.host.requireActiveSender(parent.threadId);
       if (request.action === "search") answer = { output: searchAnswer(this.rt.host.localThreads(request.search, request.archived, SEARCH_LIMIT + 1)) };
-      else if (!held || held.id === parent.threadId) throw new ApiError(404, "thread_not_found", held ? "That is this thread: its chat is already in your context." : "No Local or Cloud thread of this user has this ID on the computers that answered. A Local thread on another computer that is off can't be reached until it is back on.");
+      else if (!held || held.id === parent.threadId) throw new ApiError(404, "thread_not_found", held ? (request.action === "stop" ? "To stop this thread, run `room-cli thread stop --self`." : "That is this thread: its chat is already in your context.") : "No Local or Cloud thread of this user has this ID on the computers that answered. A Local thread on another computer that is off can't be reached until it is back on.");
       else if (request.action === "read") {
         // Read again after the access check, which can take seconds: its state and failure are now's, not the request's.
         const target = this.rt.host.getThread(held.id) ?? held;
         const { messages, cut } = this.rt.host.recentMessages(held.id, THREAD_MESSAGES);
-        answer = { output: chatAnswer(target, messages, cut, request.all, this.rt.host.failure(target)) };
+        const queuedCount = target.executionTarget === "cloud" ? this.hooks.cloudQueue.queue(target.id).length : this.rt.host.queuedMessageCount(held.id);
+        answer = { output: chatAnswer(target, messages, cut, request.all, this.rt.host.failure(target), queuedCount) };
       }
+      else if (request.action === "stop") answer = { output: await this.stopOther(held, `relay_stop_${createHash("sha256").update(`${parent.threadId}:${request.id}`).digest("hex").slice(0, 40)}`) };
+      else if (request.action !== "tell") answer = { output: await handleThreadQueueRequest(this.rt.host, this.hooks.cloudQueue, held, request) };
       else {
         // A tell sent again under its request ID (`--request-id`) gets the first answer and is delivered once.
         const sent = `${parent.threadId}:${request.key ?? request.id}`;
@@ -680,9 +706,10 @@ export class CloudChildren {
    *  the same Core and keys. */
   private async outsideRefusal(caller: Binding, action: ThreadRequest["action"], target: Thread | null): Promise<string | null> {
     const sandbox = sandboxThread((binding(this.rt.host.db, caller.threadId) ?? caller).coreUrl);
-    if (sandbox && target && sandboxThread(binding(this.rt.host.db, target.id)?.coreUrl ?? "") === sandbox) return null;
+    if (action !== "stop" && sandbox && target && sandboxThread(binding(this.rt.host.db, target.id)?.coreUrl ?? "") === sandbox) return null;
     // Up its own tree (its parent and the threads under it) needs no Thread access, as on the website. A tell to its
     // parent always works; a read still needs every key and the Mac, since that parent may hold them (ADR 0342).
+    // A stop is downward-only without Full access; outside threads need Director or Full + full sandbox reach.
     // The user's own Cloud Director thread is also allowed to read and unblock Local threads (ADR 20261201-155723),
     // while still requiring every sandbox key and the Mac (`accessRefusal`).
     const callerThread = this.rt.host.getThread(caller.threadId);
@@ -696,10 +723,12 @@ export class CloudChildren {
     // and a Cloud thread sharing another sandbox as that sandbox's. The Director watches them all.
     let above = target?.parentThreadId ?? null;
     for (let depth = 0; above && above !== caller.threadId && depth < 64; depth++) above = this.rt.host.getThread(above)?.parentThreadId ?? null;
-    const own = parent || isDirector || above === caller.threadId;
+    // A stop of a thread under the caller works at any level, like `stop CHILD_ID`.
+    if (action === "stop" && above === caller.threadId) return null;
+    const own = (parent && !isThreadWriteAction(action)) || (parent && action === "tell") || isDirector || above === caller.threadId;
     const theirs = own || target?.executionTarget !== "cloud" ? null : sandboxThread(binding(this.rt.host.db, target.id)?.coreUrl ?? "");
     const [setting, reach, home] = await Promise.all([
-      tree || isDirector ? { level: "full" } : this.rt.sandboxes.threadAccess({ action: "get" }),
+      (tree && (action === "tell" || !isThreadWriteAction(action))) || isDirector || above === caller.threadId ? { level: "full" } : this.rt.sandboxes.threadAccess({ action: "get" }),
       this.rt.sandboxReach(caller.threadId, caller).catch(() => undefined),
       theirs ? this.rt.sandboxes.sandboxReach(theirs).then((found) => found?.environment, () => undefined) : null,
     ]);
@@ -724,14 +753,29 @@ export class CloudChildren {
     return saved && sandboxThread(saved.coreUrl) !== target.id && !await this.rt.otherAccountThread(saved) ? target : null;
   }
 
+  private async stopOther(target: Thread, id: string) {
+    if (target.archivedAt) return { id: target.id, state: "archived", note: "That thread is archived, so nothing runs." };
+    if (target.executionTarget === "local") return this.rt.host.stopLocal(target);
+    const saved = binding(this.rt.host.db, target.id);
+    if (!saved?.sessionId) throw new ApiError(409, "cloudroom_missing_binding", "It has not started yet, so there is nothing to stop.");
+    const client = await this.rt.client(saved, false, undefined, true).catch((error: unknown) => {
+      if (error instanceof SandboxAsleep) return null;
+      throw error;
+    });
+    if (!client) return { id: target.id, state: "asleep", note: "Its sandbox is asleep, so nothing is running." };
+    // A live stop, like the app's: no `after` guard, since the saved turn ID can be stale (it is never cleared).
+    const { receipt } = await client.stop(saved.sessionId, id);
+    return { id: target.id, state: receipt.state, note: "Stop sent." };
+  }
+
   private async tellOther(sender: string, target: Thread, said: string, id: string) {
     if (target.archivedAt) throw new ApiError(409, "thread_archived", "That thread is archived: agents can read it, not message it.");
     // An older Core passes an agent's words on as they were written.
     const text = defuseInstructions(said);
-    let sent: { state: string; status?: string } = { state: "queued" };
+    let sent: { state: string; status?: string; queuedMessageId?: string } = { state: "queued" };
     if (target.executionTarget === "local") sent = await this.rt.host.tellLocal(target, text, sender);
     else this.queuePrompt(target.id, id, `[message from thread:${sender}${directorSenderNote(this.rt.host.getThread(sender))}]\n\n${text}`, sender);
-    return { id: target.id, state: sent.state, note: `${sent.status ?? "Sent."} It isn't your subagent, so it won't report back: read its reply with \`room-cli thread output ${target.id}\`.` };
+    return { id: target.id, state: sent.state, ...(sent.queuedMessageId ? { queuedMessageId: sent.queuedMessageId } : {}), note: `${sent.status ?? "Sent."} It isn't your subagent, so it won't report back: read its reply with \`room-cli thread output ${target.id}\`.` };
   }
 
   /** True when Core confirmed the child. A refusal is final; a network error is retried briefly. */

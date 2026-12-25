@@ -7,7 +7,10 @@ import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import type { DbConnection } from "@cloudroom/db";
 import { defaultFeatureFlags } from "@cloudroom/domain";
-import { createCallerProofIssuer } from "@cloudroom/config/caller-proof";
+import {
+  createCallerProofFetch,
+  createCallerProofIssuer,
+} from "@cloudroom/config/caller-proof";
 import {
   acquireDaemonLock,
   createHostDaemonApp,
@@ -33,7 +36,9 @@ import {
 } from "../../../apps/server/test/helpers/provider-registry.js";
 import {
   copyBuiltinSkills,
+  copySharedBuiltinSkills,
   resolveBuiltinSkillsRootPath,
+  resolveSharedBuiltinSkillsRootPath,
 } from "../../../apps/server/src/services/skills/builtin-skills-copy.js";
 import { SkillTreeRegistry } from "../../../apps/server/src/services/skills/injected-skills.js";
 import { PluginHostArtifactRegistry } from "../../../apps/server/src/services/plugins/plugin-host-artifact-registry.js";
@@ -178,6 +183,10 @@ async function startIntegrationServer(
     skillsRootPath: resolveBuiltinSkillsRootPath(),
     targetPath: builtinSkillsRootPath,
   });
+  await copySharedBuiltinSkills(
+    resolveSharedBuiltinSkillsRootPath(resolveBuiltinSkillsRootPath()),
+    path.join(serverDataDir, "shared-skills"),
+  );
 
   const db = initDb(":memory:");
   const hub = new NotificationHub();
@@ -213,7 +222,6 @@ async function startIntegrationServer(
     openTimeoutMs: 50,
   });
   const machineAuth = await createMachineAuthService({
-    dataDir: serverDataDir,
     db,
     logger: testLogger,
   });
@@ -350,6 +358,7 @@ async function startHarnessDaemon(
     await persistHostId({ dataDir, hostId: identity.hostId });
     const daemonApp = await createHostDaemonApp({
       dataDir,
+      fetchFn: createCallerProofFetch(fetch),
       hostKey,
       hostId: identity.hostId,
       hostName: identity.hostName,
@@ -488,7 +497,7 @@ export async function createIntegrationHarness(
   try {
     server = await startIntegrationServer(tmpRoot, options);
     const api = createPublicApiClient(server.baseUrl, {
-      fetch: createIntegrationFetch(),
+      fetch: createCallerProofFetch(createIntegrationFetch()),
     });
     daemonResources = await startHarnessDaemon(daemonDataDir, server);
     await waitForHostConnected(api);

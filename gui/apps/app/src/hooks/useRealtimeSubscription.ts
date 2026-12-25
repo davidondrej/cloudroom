@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 import type { RealtimeSubscriptionTarget } from "@cloudroom/server-contract";
-import { wsManager } from "@/lib/ws";
+import { wsManager } from "@/lib/net/socket";
 
 interface RealtimeSubscriptionOptions {
   enabled?: boolean;

@@ -8,8 +8,9 @@ import { timeInApp } from "./time-in-app.js";
 
 const REPO = "davidondrej/cloudroom";
 const REPO_URL = `https://github.com/${REPO}`;
+const STAR_AFTER_DAYS = 3;
 const CARD_AFTER_PROMPTS = 4;
-const POPUP_AFTER_MINUTES = 60;
+const TRACKED_PROMPTS_MAX = 5;
 const STARS_CACHE_MS = 60 * 60_000;
 type Deps = Pick<AppDeps, "config">;
 type StarPrompt = { eligible: boolean; card: boolean; done: boolean; login: string | null; url: string; days: number; stars: number | null };
@@ -21,7 +22,7 @@ const github = (token: string, path: string, method: "GET" | "PUT" = "GET") => f
 
 const promptsFile = (deps: Deps) => join(deps.config.dataDir, "cloudroom-prompts.json");
 const prompts = new Map<string, Promise<number>>();
-function promptCount(deps: Deps): Promise<number> {
+export function promptCount(deps: Deps): Promise<number> {
   let count = prompts.get(deps.config.dataDir);
   if (!count) {
     count = readFile(promptsFile(deps), "utf8").then((text) => z.object({ prompts: z.number().int() }).parse(JSON.parse(text)).prompts).catch(() => 0);
@@ -33,7 +34,7 @@ function promptCount(deps: Deps): Promise<number> {
 export function noteUserPrompt(deps: Deps): void {
   const next = promptCount(deps).then((count) => count + 1);
   prompts.set(deps.config.dataDir, next);
-  void next.then((count) => count <= CARD_AFTER_PROMPTS ? writeFile(promptsFile(deps), JSON.stringify({ prompts: count }), { mode: 0o600 }) : undefined).catch(() => {});
+  void next.then((count) => count <= TRACKED_PROMPTS_MAX ? writeFile(promptsFile(deps), JSON.stringify({ prompts: count }), { mode: 0o600 }) : undefined).catch(() => {});
 }
 
 let stars: { at: number; count: number | null } | null = null;
@@ -47,10 +48,11 @@ async function repoStars(token: string): Promise<number | null> {
 
 export async function starPrompt(deps: AppDeps): Promise<StarPrompt> {
   const [{ days: minutesByDay }, sent] = await Promise.all([timeInApp(deps), promptCount(deps)]);
-  const minutes = Object.values(minutesByDay).reduce((sum, day) => sum + day, 0);
   const days = Object.keys(minutesByDay).length;
   const none = { eligible: false, card: false, done: false, login: null, url: REPO_URL, days, stars: null };
-  const due = { card: sent >= CARD_AFTER_PROMPTS, popup: minutes >= POPUP_AFTER_MINUTES || days >= 2 };
+  // Demote both GitHub star asks until Day 3+ so they never compete with Day-0/1 Loops activation.
+  const ready = days >= STAR_AFTER_DAYS;
+  const due = { card: ready && sent >= CARD_AFTER_PROMPTS, popup: ready };
   if (!due.card && !due.popup) return none;
   const state = await popupState(deps);
   if (!state || starDone(state)) return { ...none, done: state !== null };

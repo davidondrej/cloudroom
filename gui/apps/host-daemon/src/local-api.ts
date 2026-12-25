@@ -7,6 +7,9 @@ import {
   CALLER_TOKEN_HEADER,
   createCallerProofIssuer,
   DAEMON_CALLER_PROOF_PATH,
+  SERVER_CHALLENGE_HEADER,
+  SERVER_PROOF_HEADER,
+  type CallerPeer,
 } from "@cloudroom/config/caller-proof";
 import { serve } from "@hono/node-server";
 import {
@@ -207,6 +210,25 @@ export async function startLocalApiServer(
   options: StartLocalApiServerOptions,
 ): Promise<LocalApiServer> {
   const app = new Hono();
+  const callerProofs = await createCallerProofIssuer({
+    dataDir: options.dataDir,
+  });
+  // First, so every reply is signed, like the server's (signServerProof): the desktop app trusts a helper port, and
+  // writes a caller proof for it, only when it answers for that port with this data folder's key (#4455).
+  app.use("*", async (c, next) => {
+    await next();
+    const env = c.env as { incoming?: { socket?: CallerPeer } } | undefined;
+    const proof = callerProofs.serverProof(
+      c.req.header(SERVER_CHALLENGE_HEADER),
+      env?.incoming?.socket,
+    );
+    if (proof === null) return;
+    try {
+      c.header(SERVER_PROOF_HEADER, proof);
+    } catch {
+      // A reply whose headers can't change goes out unsigned; the app drops it.
+    }
+  });
   const clientConfigLoader = createClientConfigLoader(options.dataDir);
   const originArgs: BuildLocalAppOriginsArgs = {
     serverPort: options.serverPort,
@@ -272,9 +294,6 @@ export async function startLocalApiServer(
     await next();
   });
 
-  const callerProofs = await createCallerProofIssuer({
-    dataDir: options.dataDir,
-  });
   app.post(DAEMON_CALLER_PROOF_PATH, (c) => c.json(callerProofs.start()));
   app.post(`${DAEMON_CALLER_PROOF_PATH}/:id`, async (c) => {
     const body: unknown = await c.req.json().catch(() => null);

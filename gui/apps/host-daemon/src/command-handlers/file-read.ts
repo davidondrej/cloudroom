@@ -1,4 +1,5 @@
 import { isUtf8 } from "node:buffer";
+import type { Stats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { lookupMimeType } from "@cloudroom/config/mime-types";
@@ -20,156 +21,38 @@ import { isFsErrorWithCode } from "../fs-errors.js";
 import { sha256Hex } from "../sha256-hex.js";
 import { resolveNonSymlinkDirectoryPath } from "./root-path.js";
 
-const FILE_READ_SIZE_LIMIT_BYTES = 50 * 1024 * 1024;
+const TRANSPORT_READ_LIMIT_BYTES = 50 * 1024 * 1024;
 export const NON_IMAGE_FILE_SIZE_LIMIT_BYTES = 25 * 1024 * 1024;
 
-type FileContentEncoding = "base64" | "utf8";
+type PayloadEncoding = "utf8" | "base64";
 
-interface ReadFileForTransportMetadata {
-  contentEncoding: FileContentEncoding;
+type EncodedFileHeader = {
+  contentEncoding: PayloadEncoding;
   mimeType?: string;
   modifiedAtMs?: number;
   path: string;
   sha256: string;
   sizeBytes: number;
-}
+};
 
-export interface ReadFileContentForTransportResult extends ReadFileForTransportMetadata {
+export interface ReadFileContentForTransportResult extends EncodedFileHeader {
   content: string;
 }
 
-interface ReadFileNotModifiedForTransportResult extends ReadFileForTransportMetadata {
+type ReadFileNotModifiedResult = EncodedFileHeader & {
   notModified: true;
-}
+};
 
 export type ReadFileForTransportResult =
   | ReadFileContentForTransportResult
-  | ReadFileNotModifiedForTransportResult;
+  | ReadFileNotModifiedResult;
 
-interface ReadFileMetadataForTransportResult {
-  modifiedAtMs: number;
-  path: string;
-  sizeBytes: number;
-}
-
-interface ReadFileForTransportArgs {
-  ifNoneMatch?: HostReadFileIfNoneMatch;
-  resolvedPath: string;
-  resultPath: string;
-  rootPath?: string;
-}
-
-interface ReadRootRelativeFileForTransportArgs {
-  rootPath: string;
-  relativePath: string;
-  dotfiles: HostReadFileRelativeDotfilePolicy;
-}
-
-interface ResolveRootPathForReadArgs {
-  resultPath: string;
-  rootPath: string;
-}
-
-interface ValidateRootRelativePathArgs {
-  relativePath: string;
-  dotfiles: HostReadFileRelativeDotfilePolicy;
-}
-
-interface ValidatedRootRelativePath {
-  segments: readonly string[];
-  resultPath: string;
-}
-
-interface ReadFileFromGitRefArgs extends GitProcessOptions {
-  ifNoneMatch?: HostReadFileIfNoneMatch;
-  rootPath: string;
-  resolvedPath: string;
-  resultPath: string;
-  ref: string;
-}
-
-function isBinaryImageMimeType(mimeType?: string): boolean {
-  return Boolean(
-    mimeType && mimeType.startsWith("image/") && mimeType !== "image/svg+xml",
-  );
-}
-
-function getFileSizeLimitBytes(): number {
-  return FILE_READ_SIZE_LIMIT_BYTES;
-}
-
-function getContentEncoding(
-  fileContents: Buffer,
-  mimeType?: string,
-): FileContentEncoding {
-  if (isBinaryImageMimeType(mimeType)) {
-    return "base64";
-  }
-
-  if (isUtf8(fileContents)) {
-    return "utf8";
-  }
-  return "base64";
-}
-
-interface ReadFileBytes {
-  contents: Buffer;
-  mimeType?: string;
-  modifiedAtMs?: number;
-  path: string;
-  sizeBytes: number;
-}
-
-function createReadFileForTransportMetadata(
-  args: ReadFileBytes,
-): ReadFileForTransportMetadata {
-  const contentEncoding = getContentEncoding(args.contents, args.mimeType);
-  return {
-    contentEncoding,
-    ...(args.mimeType ? { mimeType: args.mimeType } : {}),
-    ...(args.modifiedAtMs !== undefined
-      ? { modifiedAtMs: args.modifiedAtMs }
-      : {}),
-    path: args.path,
-    sha256: sha256Hex(args.contents),
-    sizeBytes: args.sizeBytes,
-  };
-}
-
-function addFileContent(
-  metadata: ReadFileForTransportMetadata,
-  contents: Buffer,
-): ReadFileContentForTransportResult {
-  return {
-    ...metadata,
-    content:
-      metadata.contentEncoding === "utf8"
-        ? contents.toString("utf8")
-        : contents.toString("base64"),
-  };
-}
-
-function createReadFileForTransportResult(
-  args: ReadFileBytes & { ifNoneMatch?: HostReadFileIfNoneMatch },
-): ReadFileForTransportResult {
-  const metadata = createReadFileForTransportMetadata(args);
-  if (
-    args.ifNoneMatch?.kind === "any" ||
-    args.ifNoneMatch?.values.includes(metadata.sha256)
-  ) {
-    return { ...metadata, notModified: true };
-  }
-  return addFileContent(metadata, args.contents);
-}
-
-function createUnconditionalReadFileForTransportResult(
-  args: ReadFileBytes,
-): ReadFileContentForTransportResult {
-  return addFileContent(
-    createReadFileForTransportMetadata(args),
-    args.contents,
-  );
-}
+type ReadTargetSpec = {
+  readonly ifNoneMatch?: HostReadFileIfNoneMatch;
+  readonly resolvedPath: string;
+  readonly resultPath: string;
+  readonly rootPath?: string;
+};
 
 export function createMissingTargetError(
   resultPath: string,
@@ -180,121 +63,150 @@ export function createMissingTargetError(
   );
 }
 
-function validateRootRelativePath(
-  args: ValidateRootRelativePathArgs,
-): ValidatedRootRelativePath {
-  if (
-    args.relativePath.includes("\0") ||
-    args.relativePath.includes("\\") ||
-    path.posix.isAbsolute(args.relativePath)
-  ) {
-    throw new CommandDispatchError("invalid_path", "Path must be relative");
-  }
+class TransportFileEncoder {
+  static encode(input: {
+    bytes: Buffer;
+    displayPath: string;
+    ifNoneMatch?: HostReadFileIfNoneMatch;
+    modifiedAtMs?: number;
+    sizeBytes: number;
+  }): ReadFileForTransportResult {
+    const mimeType = lookupMimeType(input.displayPath) || undefined;
+    const isBinaryImage =
+      mimeType?.startsWith("image/") === true && mimeType !== "image/svg+xml";
+    const contentEncoding: PayloadEncoding =
+      isBinaryImage || !isUtf8(input.bytes) ? "base64" : "utf8";
+    const sha256 = sha256Hex(input.bytes);
 
-  const segments = args.relativePath.split("/");
-  if (
-    segments.some(
-      (segment) => segment.length === 0 || segment === "." || segment === "..",
-    )
-  ) {
-    throw new CommandDispatchError("invalid_path", "Path must be relative");
-  }
+    const header: EncodedFileHeader = {
+      contentEncoding,
+      path: input.displayPath,
+      sha256,
+      sizeBytes: input.sizeBytes,
+      ...(mimeType ? { mimeType } : {}),
+      ...(input.modifiedAtMs !== undefined
+        ? { modifiedAtMs: input.modifiedAtMs }
+        : {}),
+    };
 
-  if (
-    args.dotfiles === "deny" &&
-    segments.some((segment) => segment.startsWith("."))
-  ) {
-    throw createMissingTargetError(args.relativePath);
-  }
-
-  return {
-    segments,
-    resultPath: segments.join("/"),
-  };
-}
-
-async function resolveRootPathOrThrowMissingPath(
-  args: ResolveRootPathForReadArgs,
-): Promise<string> {
-  try {
-    return await resolveNonSymlinkDirectoryPath({
-      description: "Root path",
-      path: args.rootPath,
-    });
-  } catch (error) {
-    if (isFsErrorWithCode(error, "ENOENT")) {
-      throw createMissingTargetError(args.resultPath);
+    const matchesCondition =
+      input.ifNoneMatch?.kind === "any" ||
+      input.ifNoneMatch?.values.includes(sha256) === true;
+    if (matchesCondition) {
+      return { ...header, notModified: true };
     }
-    throw toPermissionDeniedOr(error);
+    return {
+      ...header,
+      content: input.bytes.toString(contentEncoding),
+    };
   }
 }
 
-// macOS privacy checks fail with EPERM, and they can stop allowing a long-running app mid-session (#1127). Unix
-// permissions fail with EACCES, so those keep their own message.
-function toPermissionDeniedOr(error: unknown): unknown {
-  if (
-    !isFsErrorWithCode(error, "EPERM") &&
-    !isFsErrorWithCode(error, "EACCES")
-  ) {
-    return error;
-  }
-  const message =
-    process.platform === "darwin" && error.code === "EPERM"
-      ? "macOS blocked Cloudroom from reading this folder. Quit and reopen Cloudroom; if it keeps happening, check Cloudroom's access in System Settings > Privacy & Security."
-      : error.message;
-  return new CommandDispatchError("permission_denied", message, {
-    cause: error,
-  });
-}
+class GuardedDiskReader {
+  constructor(private readonly spec: ReadTargetSpec) {}
 
-async function throwMissingTargetOrRethrow(
-  args: ReadFileForTransportArgs,
-  error: unknown,
-): Promise<never> {
-  if (!isFsErrorWithCode(error, "ENOENT")) {
-    throw toPermissionDeniedOr(error);
+  async readStatAndPath(): Promise<{
+    pathOnDisk: string;
+    stat: Stats;
+  }> {
+    const pathOnDisk = await this.resolveContainedPath();
+    const stat = await this.wrapFsCall(() => fs.stat(pathOnDisk));
+    return { pathOnDisk, stat };
   }
 
-  const rootPath = args.rootPath;
-  if (!rootPath) {
-    throw createMissingTargetError(args.resultPath);
+  async readBytes(pathOnDisk: string): Promise<Buffer> {
+    return this.wrapFsCall(() => fs.readFile(pathOnDisk));
   }
 
-  await resolveRootPathOrThrowMissingPath({
-    resultPath: args.resultPath,
-    rootPath,
-  });
-
-  throw createMissingTargetError(args.resultPath);
-}
-
-async function resolveReadablePath(
-  args: ReadFileForTransportArgs,
-): Promise<string> {
-  const rootPath = args.rootPath;
-  if (!rootPath) {
-    return args.resolvedPath;
-  }
-
-  const realRootPath = await resolveRootPathOrThrowMissingPath({
-    resultPath: args.resultPath,
-    rootPath,
-  });
-  const realResolvedPath = await fs
-    .realpath(args.resolvedPath)
-    .catch((error: unknown) => throwMissingTargetOrRethrow(args, error));
-  if (!isPathWithinDirectory(realRootPath, realResolvedPath)) {
-    throw new CommandDispatchError(
-      "invalid_path",
-      `Path "${args.resultPath}" escapes read root`,
+  private async resolveContainedPath(): Promise<string> {
+    if (!this.spec.rootPath) return this.spec.resolvedPath;
+    const canonicalRoot = await this.resolveRoot(this.spec.rootPath);
+    const canonicalTarget = await this.wrapFsCall(() =>
+      fs.realpath(this.spec.resolvedPath),
     );
+    if (!isPathWithinDirectory(canonicalRoot, canonicalTarget)) {
+      throw new CommandDispatchError(
+        "invalid_path",
+        `Path "${this.spec.resultPath}" escapes read root`,
+      );
+    }
+    return canonicalTarget;
   }
 
-  return realResolvedPath;
+  private async resolveRoot(rootPath: string): Promise<string> {
+    try {
+      return await resolveNonSymlinkDirectoryPath({
+        description: "Root path",
+        path: rootPath,
+      });
+    } catch (caught) {
+      if (isFsErrorWithCode(caught, "ENOENT")) {
+        throw createMissingTargetError(this.spec.resultPath);
+      }
+      throw translateReadPermissionError(caught);
+    }
+  }
+
+  private async wrapFsCall<T>(op: () => Promise<T>): Promise<T> {
+    try {
+      return await op();
+    } catch (caught) {
+      if (!isFsErrorWithCode(caught, "ENOENT")) {
+        throw translateReadPermissionError(caught);
+      }
+      if (this.spec.rootPath) {
+        await this.resolveRoot(this.spec.rootPath);
+      }
+      throw createMissingTargetError(this.spec.resultPath);
+    }
+  }
+}
+
+function translateReadPermissionError(caught: unknown): unknown {
+  // macOS privacy checks fail with EPERM, and they can stop allowing a long-running app mid-session (#1127).
+  // Unix permission failures surface as EACCES; map both into a structured permission_denied dispatch error.
+  if (
+    !isFsErrorWithCode(caught, "EPERM") &&
+    !isFsErrorWithCode(caught, "EACCES")
+  ) {
+    return caught;
+  }
+  const detail =
+    process.platform === "darwin" && caught.code === "EPERM"
+      ? "macOS blocked Cloudroom from reading this folder. Quit and reopen Cloudroom; if it keeps happening, check Cloudroom's access in System Settings > Privacy & Security."
+      : caught.message;
+  return new CommandDispatchError("permission_denied", detail, {
+    cause: caught,
+  });
+}
+
+function splitValidatedRelativePath(
+  rawPath: string,
+  dotfilePolicy: HostReadFileRelativeDotfilePolicy,
+): string[] {
+  if (/[\0\\]/u.test(rawPath) || path.posix.isAbsolute(rawPath)) {
+    throw new CommandDispatchError("invalid_path", "Path must be relative");
+  }
+  const parts = rawPath.split("/");
+  for (const part of parts) {
+    if (part.length === 0 || part === "." || part === "..") {
+      throw new CommandDispatchError("invalid_path", "Path must be relative");
+    }
+    if (dotfilePolicy === "deny" && part.startsWith(".")) {
+      throw createMissingTargetError(rawPath);
+    }
+  }
+  return parts;
 }
 
 export async function readFileFromGitRef(
-  args: ReadFileFromGitRefArgs,
+  args: GitProcessOptions & {
+    ifNoneMatch?: HostReadFileIfNoneMatch;
+    rootPath: string;
+    resolvedPath: string;
+    resultPath: string;
+    ref: string;
+  },
 ): Promise<ReadFileForTransportResult> {
   if (!path.isAbsolute(args.rootPath)) {
     throw new CommandDispatchError("invalid_path", "rootPath must be absolute");
@@ -302,121 +214,90 @@ export async function readFileFromGitRef(
   if (!path.isAbsolute(args.resolvedPath)) {
     throw new CommandDispatchError("invalid_path", "Path must be absolute");
   }
-  const relativePath = path.relative(args.rootPath, args.resolvedPath);
-  if (
-    relativePath === "" ||
-    relativePath.startsWith("..") ||
-    path.isAbsolute(relativePath)
-  ) {
+  const relative = path.relative(args.rootPath, args.resolvedPath);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
     throw new CommandDispatchError(
       "invalid_path",
       `Path "${args.resultPath}" escapes read root`,
     );
   }
-  const gitRelativePath = relativePath.split(path.sep).join("/");
-  const mimeType = lookupMimeType(args.resultPath) || undefined;
-  const fileSizeLimitBytes = getFileSizeLimitBytes();
 
-  let blob;
+  let gitBlob;
   try {
-    blob = await readGitBlob(
+    gitBlob = await readGitBlob(
       args.rootPath,
       args.ref,
-      gitRelativePath,
-      fileSizeLimitBytes,
+      relative.split(path.sep).join("/"),
+      TRANSPORT_READ_LIMIT_BYTES,
       args,
     );
-  } catch (error) {
-    if (error instanceof WorkspaceError && error.code === "blob_too_large") {
-      throw new CommandDispatchError("file_too_large", error.message);
+  } catch (caught) {
+    if (caught instanceof WorkspaceError && caught.code === "blob_too_large") {
+      throw new CommandDispatchError("file_too_large", caught.message);
     }
-    throw error;
+    throw caught;
   }
 
-  if (blob.contents === null) {
-    return createReadFileForTransportResult({
-      contents: Buffer.alloc(0),
-      ...(args.ifNoneMatch !== undefined
-        ? { ifNoneMatch: args.ifNoneMatch }
-        : {}),
-      mimeType,
-      path: args.resultPath,
-      sizeBytes: 0,
-    });
-  }
-
-  return createReadFileForTransportResult({
-    contents: blob.contents,
-    ...(args.ifNoneMatch !== undefined
-      ? { ifNoneMatch: args.ifNoneMatch }
-      : {}),
-    mimeType,
-    path: args.resultPath,
-    sizeBytes: blob.sizeBytes,
+  const bytes = gitBlob.contents ?? Buffer.alloc(0);
+  return TransportFileEncoder.encode({
+    bytes,
+    displayPath: args.resultPath,
+    ifNoneMatch: args.ifNoneMatch,
+    sizeBytes: gitBlob.contents === null ? 0 : gitBlob.sizeBytes,
   });
 }
 
 export async function readFileForTransport(
-  args: ReadFileForTransportArgs,
+  args: ReadTargetSpec,
 ): Promise<ReadFileForTransportResult> {
-  const readablePath = await resolveReadablePath(args);
-  const stat = await fs
-    .stat(readablePath)
-    .catch((error: unknown) => throwMissingTargetOrRethrow(args, error));
+  const reader = new GuardedDiskReader(args);
+  const { pathOnDisk, stat } = await reader.readStatAndPath();
   if (stat.isDirectory()) {
     throw new CommandDispatchError(
       "invalid_path",
       "Path is a directory, not a file",
     );
   }
-  // Reading a FIFO blocks until a writer appears.
   if (stat.isFIFO()) {
-    throw new CommandDispatchError("invalid_path", "Path is a FIFO, not a file");
+    throw new CommandDispatchError(
+      "invalid_path",
+      "Path is a FIFO, not a file",
+    );
   }
-
-  const mimeType = lookupMimeType(args.resultPath) || undefined;
-  const fileSizeLimitBytes = getFileSizeLimitBytes();
-  if (stat.size > fileSizeLimitBytes) {
+  if (stat.size > TRANSPORT_READ_LIMIT_BYTES) {
+    const limitMb = Math.floor(TRANSPORT_READ_LIMIT_BYTES / (1024 * 1024));
     throw new CommandDispatchError(
       "file_too_large",
-      `File size ${stat.size} bytes exceeds the ${Math.floor(fileSizeLimitBytes / (1024 * 1024))} MB limit`,
+      `File size ${stat.size} bytes exceeds the ${limitMb} MB limit`,
     );
   }
 
-  const fileContents = await fs
-    .readFile(readablePath)
-    .catch((error: unknown) => throwMissingTargetOrRethrow(args, error));
-  return createReadFileForTransportResult({
-    contents: fileContents,
+  const bytes = await reader.readBytes(pathOnDisk);
+  return TransportFileEncoder.encode({
+    bytes,
+    displayPath: args.resultPath,
     ifNoneMatch: args.ifNoneMatch,
-    mimeType,
     modifiedAtMs: stat.mtimeMs,
-    path: args.resultPath,
     sizeBytes: stat.size,
   });
 }
 
-export async function readRootRelativeFileForTransport(
-  args: ReadRootRelativeFileForTransportArgs,
-): Promise<ReadFileContentForTransportResult> {
+export async function readRootRelativeFileForTransport(args: {
+  rootPath: string;
+  relativePath: string;
+  dotfiles: HostReadFileRelativeDotfilePolicy;
+}): Promise<ReadFileContentForTransportResult> {
   if (!path.isAbsolute(args.rootPath)) {
     throw new CommandDispatchError("invalid_path", "rootPath must be absolute");
   }
-
-  const relativePath = validateRootRelativePath({
-    relativePath: args.relativePath,
-    dotfiles: args.dotfiles,
-  });
-  const resolvedPath = path.join(args.rootPath, ...relativePath.segments);
-  const readArgs: ReadFileForTransportArgs = {
-    resolvedPath,
-    resultPath: relativePath.resultPath,
+  const parts = splitValidatedRelativePath(args.relativePath, args.dotfiles);
+  const displayPath = parts.join("/");
+  const reader = new GuardedDiskReader({
+    resolvedPath: path.join(args.rootPath, ...parts),
+    resultPath: displayPath,
     rootPath: args.rootPath,
-  };
-  const readablePath = await resolveReadablePath(readArgs);
-  const stat = await fs
-    .stat(readablePath)
-    .catch((error: unknown) => throwMissingTargetOrRethrow(readArgs, error));
+  });
+  const { pathOnDisk, stat } = await reader.readStatAndPath();
   if (stat.isDirectory()) {
     throw new CommandDispatchError(
       "invalid_path",
@@ -424,36 +305,32 @@ export async function readRootRelativeFileForTransport(
     );
   }
 
-  const mimeType = lookupMimeType(relativePath.resultPath) || undefined;
-  const fileContents = await fs
-    .readFile(readablePath)
-    .catch((error: unknown) => throwMissingTargetOrRethrow(readArgs, error));
-  return createUnconditionalReadFileForTransportResult({
-    contents: fileContents,
-    mimeType,
+  const bytes = await reader.readBytes(pathOnDisk);
+  return TransportFileEncoder.encode({
+    bytes,
+    displayPath,
     modifiedAtMs: stat.mtimeMs,
-    path: relativePath.resultPath,
     sizeBytes: stat.size,
-  });
+  }) as ReadFileContentForTransportResult;
 }
 
 export async function readFileMetadataForTransport(
-  args: ReadFileForTransportArgs,
-): Promise<ReadFileMetadataForTransportResult> {
-  const readablePath = await resolveReadablePath(args);
-  const stat = await fs
-    .stat(readablePath)
-    .catch((error: unknown) => throwMissingTargetOrRethrow(args, error));
+  args: ReadTargetSpec,
+): Promise<{
+  modifiedAtMs: number;
+  path: string;
+  sizeBytes: number;
+}> {
+  const { stat } = await new GuardedDiskReader(args).readStatAndPath();
   if (stat.isDirectory()) {
     throw new CommandDispatchError(
       "invalid_path",
       "Path is a directory, not a file",
     );
   }
-
   return {
-    path: args.resultPath,
     modifiedAtMs: stat.mtimeMs,
+    path: args.resultPath,
     sizeBytes: stat.size,
   };
 }

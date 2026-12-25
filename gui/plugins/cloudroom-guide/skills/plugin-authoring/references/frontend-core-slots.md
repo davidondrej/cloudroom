@@ -7,7 +7,7 @@ bundled JavaScript/TypeScript in the cloudroom app shell without a React slot. I
 full-trust, same-origin page code — **not a security sandbox**. It can access
 the app DOM and any authenticated client state available to ordinary page
 code, so install only plugins you trust. cloudroom does not use `eval`, `Function`,
-or persisted source strings: the existing `bb.app` build emits a normal CSP-
+or persisted source strings: the existing `room.app` build emits a normal CSP-
 compatible ESM bundle.
 
 The host mounts scripts in registration order after the bundle loads and
@@ -47,7 +47,7 @@ follows the plugin UI and content scripts that use it: the host keeps the
 stylesheet active while a slot, panel header/accessory, or plugin portal is
 rendered and throughout an active content-script generation, then releases it
 after the final consumer. Imported `app.css` is therefore not an app-wide CSS
-hook. Put app-wide selectable palette CSS in manifest `bb.themes` entries;
+hook. Put app-wide selectable palette CSS in manifest `room.themes` entries;
 theme CSS has an independent app-theme lifetime.
 
 Styling or decorating existing app-shell DOM belongs in a content script. A
@@ -68,7 +68,7 @@ Slot props contracts (versioned, additive-only):
   `{ id, title?, description?, component }`; `title` is an optional host-rendered
   section heading and `description` is optional supporting copy rendered with
   that heading. Use the existing hooks (`useRpc`, `useRealtime`,
-  `useRealtimeConnectionState`, `useSettings`, `useBbNavigate`, `useBbContext`)
+  `useRealtimeConnectionState`, `useSettings`, `useRoomNavigate`, `useRoomContext`)
   for data. Enabled plugins appear in the
   settings sidebar when they declare settings descriptors OR register
   settings sections.
@@ -78,8 +78,8 @@ Slot props contracts (versioned, additive-only):
   through `PluginSlotMount`, outside route-owned layout regions. The component
   can therefore call app-level SDK hooks, including the sidebar thread data and
   action hooks, and keep their React contexts through a portal. Hooks whose
-  contract requires a particular surface, including `useComposer` and
-  `useComposerView`, remain limited to that surface. Cloudroom supplies no chrome,
+  contract requires a particular surface, such as `useComposer`,
+  remain limited to that surface. Cloudroom supplies no chrome,
   positioning, visibility, focus, or responsive behavior; render fixed UI
   directly or use the vendored responsive overlay primitives. A crash hides
   only that overlay. Use a content script instead for DOM enhancement that does
@@ -89,7 +89,7 @@ Slot props contracts (versioned, additive-only):
   is the route remainder after the panel root (`""` at the root), so deep
   links like `/plugins/notes/notes/work/ideas.md` land with
   `subPath: "work/ideas.md"`. Navigate within the panel via
-  `useBbNavigate().toPluginPanel(path, { subPath, replace? })` — browser
+  `useRoomNavigate().toPluginPanel(path, { subPath, replace? })` — browser
   back/forward then walks panel-internal history (prefer this over hash
   routing).
   Registration:
@@ -182,13 +182,13 @@ target? })`. Inside the fixed-tab component,
   `openPanel` returns `boolean` — true when the host accepted the open, false
   when it declined (non-JSON `params`, unavailable action, or a surface with
   no side panel). A decline is a return value, never a throw, and matches
-  `messageAction`'s `openPanel` and `useBbNavigate().openThreadPanel`, so one
+  `messageAction`'s `openPanel` and `useRoomNavigate().openThreadPanel`, so one
   open routine can serve every action kind. Because `run` is declared
   `void | Promise<void>`, call `openPanel` from a braced body
   (`run: ({ openPanel }) => { openPanel(); }`), not a concise arrow.
   Omitting `run` opens a tab immediately with defaults. Write parameters are
   typed as the recursively JSON-safe `JsonValue` exported by both
-  `@get-bb/plugin-sdk` and `@get-bb/plugin-sdk/app`; they persist with the tab across reloads (null when
+  `@cloudroom-dev/plugin-sdk` and `@cloudroom-dev/plugin-sdk/app`; they persist with the tab across reloads (null when
   none was passed); identical action+params re-opens focus the existing
   tab (title refreshed), different params open sibling tabs. The tab pill
   shows your compact plugin icon + the tab title. Errors thrown from `run`
@@ -211,7 +211,7 @@ target? })`. Inside the fixed-tab component,
 - Removed pre-1.0: `composerAccessory` was the legacy composer footer. Migrate
   controls to `app.composer.customize({ actions })` or `plusMenu`, larger
   content to `banners`, and legacy `{ projectId, threadId }` prop reads to
-  `useComposerView().scope`.
+  `useComposer().scope`.
 - `pendingInteraction` → `{ interaction, submit, cancel }` — replaces the
   thread composer only while a matching plugin interaction is pending.
   Registration: `{ id, component }`; `id` must equal the backend request's
@@ -268,5 +268,5 @@ projectId, experimental_hostId? }` (nullable fields). The optional host ID
   delegate conditionally without re-entering plugin replacement resolution.
   Applies only to live file content — git-ref snapshots and deleted files
   always use the built-in preview, and a removed/disabled opener degrades
-  back to it. Pair with `bb.sdk.files` (rpc from your server) to load and
+  back to it. Pair with `room.sdk.files` (rpc from your server) to load and
   CAS-save the content.

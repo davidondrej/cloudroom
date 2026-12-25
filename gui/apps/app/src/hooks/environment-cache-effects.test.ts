@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createAppQueryClient } from "@/lib/query-client";
+import { createAppQueryClient } from "@/lib/net/query";
 import {
   environmentDiffFilesQueryKey,
   environmentDiffPatchQueryKey,

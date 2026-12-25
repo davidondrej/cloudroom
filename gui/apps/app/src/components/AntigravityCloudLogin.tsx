@@ -3,14 +3,15 @@ import { useMutation, useQueryClient, type QueryClient } from "@tanstack/react-q
 import { COMPUTER } from "@cloudroom/domain/computer-name";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { PersistentResponsiveDrawerShell } from "@cloudroom/shared-ui/responsive-overlay";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { PersistentResponsiveDrawerShell, POPUP_SURFACE_CLASS } from "@cloudroom/shared-ui/responsive-overlay";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import {
   agyLoginQueryKey,
   antigravityLogin,
   useAntigravityCloud,
 } from "@/lib/antigravity-cloud";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { CLOUD_LOGIN_FIXED_EVENT } from "@/lib/cloud-reconnect";
 
 export type AntigravityCloudDialogMode = "google" | "key";
@@ -18,7 +19,7 @@ export type AntigravityCloudDialogMode = "google" | "key";
 /** Where an Antigravity login runs. Cloud and this computer sign in apart, so each sign-in shows it plainly. */
 export function AntigravityLoginPlace({ cloud }: { cloud: boolean }) {
   return (
-    <span className="inline-flex w-fit shrink-0 items-center gap-1.5 rounded-md border border-primary/40 bg-primary/10 px-2 py-0.5 text-xs font-semibold text-primary-text">
+    <span className="inline-flex w-fit shrink-0 items-center gap-1.5 rounded-full bg-foreground/[0.08] px-2.5 py-1 text-xs font-medium text-foreground">
       <Icon name={cloud ? "Cloud" : "Laptop"} className="size-3.5" aria-hidden />
       {cloud ? "Cloud threads" : `This ${COMPUTER} · Local threads`}
     </span>
@@ -417,12 +418,12 @@ function AntigravityCloudDialogBody({
       labelledBy={titleId}
       describedBy={descriptionId}
       backdropClassName="bg-black/25 backdrop-blur-xs"
-      contentClassName="inset-0 m-auto h-fit w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-xl p-8 shadow-2xl data-[state=closed]:invisible [&>[data-persistent-drawer-handle]]:hidden"
+      contentClassName={cn(POPUP_SURFACE_CLASS, "inset-0 m-auto h-fit w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-2xl p-8 data-[state=closed]:invisible [&>[data-persistent-drawer-handle]]:hidden")}
     >
-      <div className="space-y-5">
+      <div className="space-y-5 [&_button]:rounded-full">
         <div className="space-y-2">
           <AntigravityLoginPlace cloud />
-          <h2 id={titleId} className="text-xl font-semibold">
+          <h2 id={titleId} className="text-xl leading-tight font-semibold tracking-[-0.025em]">
             {title}
           </h2>
           <p id={descriptionId} className="text-sm text-muted-foreground">

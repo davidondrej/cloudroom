@@ -3,10 +3,19 @@ import { describeCron } from "./describe-cron.js";
 
 export const PERSONAL_PROJECT_ID = "proj_personal";
 
+const MODEL_SHORT_NAMES: Record<string, string> = {
+  "deepseek-v4-1-flash-1214-uncensored": "DeepSeek 1214",
+};
+
 /** A model ID as people read it: "claude-opus-5-5" is "Opus 5.5", "gpt-6.1-sol" is "GPT-6.1 Sol". */
 export function formatModelName(model: string): string {
   const [, base = model, context] = /^(.+?)(?:\[(\w+)\])?$/u.exec(model) ?? [];
-  const name = (base.split("/").at(-1) ?? base)
+  const leaf = base.split("/").at(-1) ?? base;
+  const known = MODEL_SHORT_NAMES[leaf.toLowerCase()];
+  if (known) {
+    return context === undefined ? known : `${known} (${context.toUpperCase()})`;
+  }
+  const name = leaf
     .replace(/^claude-/u, "")
     .split("-")
     .map((part) =>

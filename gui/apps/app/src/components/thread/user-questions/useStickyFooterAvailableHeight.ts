@@ -3,6 +3,10 @@ import { useBottomAnchoredScroll } from "@/components/ui/bottom-anchored-scroll-
 
 export const SCROLL_FOOTER_ATTRIBUTE = "data-scroll-footer";
 const STICKY_FOOTER_FLEX_ATTRIBUTE = "data-sticky-footer-flex";
+// Chat kept visible above the card: this much, or a third of a small window,
+// but never at the cost of a card's room for one option and Submit (#3677).
+const TIMELINE_STRIP_PX = 180;
+const MIN_CARD_PX = 120;
 
 export function useStickyFooterAvailableHeight(
   ref: RefObject<HTMLElement | null>,
@@ -31,8 +35,18 @@ export function useStickyFooterAvailableHeight(
         flexHeight += flexElement.offsetHeight;
       }
       const fixedHeight = footer.offsetHeight - flexHeight;
-      const shared = Math.max(0, scrollElement.clientHeight - fixedHeight);
-      const next = Math.floor(shared / Math.max(1, flexElements.length));
+      const viewHeight = scrollElement.clientHeight;
+      const cards = Math.max(1, flexElements.length);
+      const strip = Math.max(
+        0,
+        Math.min(
+          TIMELINE_STRIP_PX,
+          Math.floor(viewHeight / 3),
+          viewHeight - fixedHeight - cards * MIN_CARD_PX,
+        ),
+      );
+      const shared = Math.max(0, viewHeight - fixedHeight - strip);
+      const next = Math.floor(shared / cards);
       setAvailableHeight((current) => (current === next ? current : next));
     };
     measure();

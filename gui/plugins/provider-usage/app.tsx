@@ -38,7 +38,7 @@ import {
   formatUsdCents,
   usageBarColorClass,
 } from "@cloudroom/shared-ui/lib/usage-format";
-import { hideEmail, usePrivacyMode } from "@cloudroom/shared-ui/lib/privacy-mode";
+import { hideEmail, useStreamerMode } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { LIST_HOVER_TRANSITION } from "@cloudroom/shared-ui/motion";
 import {
   OPTION_BASE_CLASS_NAME,
@@ -269,12 +269,14 @@ function UsageLine({
   prefix = null,
   usedPercent,
   detail,
+  trailingSlot = false,
 }: {
   last: boolean;
   label: string;
   prefix?: string | null;
   usedPercent: number;
   detail: string;
+  trailingSlot?: boolean;
 }) {
   return (
     <span className="@container flex items-center gap-[7px] whitespace-nowrap">
@@ -297,12 +299,13 @@ function UsageLine({
       >
         {Math.round(usedPercent)}%
       </span>
-      {/* Starts at the 10ch the bar leaves it, so a long detail truncates instead of squeezing the bar. */}
+      {/* Starts at the 10ch the bar leaves it, so a long detail truncates instead of squeezing the bar. A row's
+          chevron sits over the detail's last 20px, inside it, so every row sizes the same and its bar lines up (#3908). */}
       <span
         aria-hidden="true"
         className="ml-[1ch] min-w-0 grow basis-[10ch] truncate tabular-nums text-subtle-foreground"
       >
-        {detail}
+        {trailingSlot ? <span className="block truncate pr-5">{detail}</span> : detail}
       </span>
     </span>
   );
@@ -321,16 +324,17 @@ function PlanUsage({ plan }: { plan: PlanSummary }) {
         <span className="min-w-0 flex-1 truncate text-subtle-foreground">
           {plan.plan}
         </span>
-        {/* Every plan can buy extra credits or upgrade on the billing page (ADR 20261112-235440). */}
-        <UrlLink
+        {/* Every plan can buy extra credits or upgrade on the billing page (ADR 20261112-235440), except in the native
+            app, which shows no purchase links (App Review 3.1.3(f), phone roadmap Phase 5). */}
+        {!("cloudroomNative" in window) && <UrlLink
           href={BILLING_URL}
           target="_blank"
           rel="noreferrer"
           onClick={() => { lastPlanAt = 0; }}
-          className="ml-auto shrink-0 border border-primary/60 px-1.5 leading-5 text-primary-text no-underline hover:bg-primary/10"
+          className="ml-auto shrink-0 border border-border px-1.5 leading-5 text-primary-text no-underline hover:bg-primary/10"
         >
           + buy more
-        </UrlLink>
+        </UrlLink>}
       </h2>
       {plan.meters.map((meter, index) => (
         <p
@@ -384,10 +388,7 @@ function UsageWindow({
   const row = (
     <button
       type="button"
-      className={cn(
-        "block rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring",
-        trailing ? "min-w-0 flex-1" : "w-full",
-      )}
+      className="block w-full rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
       title={`${window.label} · ${reset ?? "Reset time not reported"}`}
       aria-label={`${window.label}: ${value}. ${reset ?? "Reset time not reported"}`}
       aria-expanded={showReset}
@@ -399,6 +400,7 @@ function UsageWindow({
         prefix={prefix}
         usedPercent={window.usedPercent}
         detail={countdown ?? "—"}
+        trailingSlot={Boolean(trailing)}
       />
       {showReset ? (
         <span className="block whitespace-normal pl-3.5 text-subtle-foreground">
@@ -410,9 +412,9 @@ function UsageWindow({
   );
   if (!trailing) return row;
   return (
-    <div className="flex items-start">
+    <div className="relative">
       {row}
-      {trailing}
+      <div className="absolute right-0 top-0">{trailing}</div>
     </div>
   );
 }
@@ -714,8 +716,8 @@ function AccountChip({
   const shown =
     accounts.find((account) => account.inUse) ??
     (accounts.length === 1 ? accounts[0] : undefined);
-  // Privacy mode hides emails. A name the user wrote stays.
-  const [privacy] = usePrivacyMode();
+  // Streamer mode hides emails. A name the user wrote stays.
+  const [privacy] = useStreamerMode();
   const name = (account: UsageProvider) => {
     const label = accountName(account);
     return label === null ? null : hideEmail(label, privacy);
@@ -959,7 +961,7 @@ export function ProviderUsageStatusContent({
   reloadPlan?: () => void;
   refreshEnabled?: boolean;
 }) {
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
   const [, refreshCountdowns] = useState(0);
   useEffect(() => {
     const timer = window.setInterval(

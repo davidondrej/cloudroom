@@ -10,7 +10,8 @@ import {
 import { looksLikePath, permissionModeRank } from "@cloudroom/domain";
 import { z } from "zod";
 import type { AutomationService } from "./service.js";
-import { offeredAgent, type LoopTemplate } from "../templates.js";
+import { newCopySettings, type CloudLoopRow, type LoopTemplate } from "../templates.js";
+import { firstRun, readyAgents, templateAgents } from "../lib/template-agents.js";
 import { bundledTemplatesCatalog, type TemplatesCatalogReader } from "./templates-catalog.js";
 import type {
   AgentEnvironment,
@@ -39,6 +40,7 @@ import {
 } from "./provider-permissions.js";
 import {
   AUTOMATION_SCRIPT_TIMEOUT_DEFAULT_MS,
+  AUTOMATION_SCRIPT_TIMEOUT_MAX_MS,
   DEFAULT_LOOP_PRIORITY,
   INTERVAL_SECONDS_MAX,
   INTERVAL_SECONDS_MIN,
@@ -76,6 +78,33 @@ interface ParsedArgs {
   lists: Map<string, string[]>;
 }
 
+// Pure on/off flags that never consume the following token as a value (#392).
+// Flags with optional values (like `--if-changed [branch]`) stay out of this set.
+const BOOLEAN_FLAGS = new Set([
+  "active",
+  "all",
+  "allow-mac",
+  "this-computer",
+  "backoff",
+  "cloud",
+  "disabled",
+  "json",
+  "local",
+  "new-thread",
+  "no-allow-mac",
+  "no-backoff",
+  "no-if-changed",
+  "no-pin-model",
+  "no-script",
+  "no-single-pin",
+  "pin-model",
+  "same-thread",
+  "single-pin",
+  "undo",
+  "webhook",
+  "yes",
+]);
+
 function parseArgs(argv: string[]): ParsedArgs {
   const [command = "help", ...rest] = argv;
   const positionals: string[] = [];
@@ -92,6 +121,10 @@ function parseArgs(argv: string[]): ParsedArgs {
       if (!rawName) throw new Error(`Invalid flag ${arg}`);
       if (inlineValue !== undefined) {
         set(rawName, inlineValue);
+        continue;
+      }
+      if (BOOLEAN_FLAGS.has(rawName)) {
+        flags.set(rawName, true);
         continue;
       }
       const next = rest[index + 1];
@@ -126,6 +159,12 @@ function requireFlag(args: ParsedArgs, name: string): string {
 
 function optionalFlag(args: ParsedArgs, name: string): string | undefined {
   return args.flags.has(name) ? requireFlag(args, name) : undefined;
+}
+
+function onOffFlag(args: ParsedArgs, name: string): boolean | undefined {
+  const value = optionalFlag(args, name);
+  if (value !== undefined && value !== "on" && value !== "off") throw new Error(`Use --${name} on or off.`);
+  return value && value === "on";
 }
 
 function optionalJson(args: ParsedArgs, value: unknown): string | null {
@@ -196,7 +235,18 @@ function formatDurationShort(ms: number): string {
 function parseLoopControls(args: ParsedArgs): {
   ifChanged?: { branch?: string } | null;
   backoff?: { maxMs: number } | null;
+  pinModel?: boolean;
+  singlePin?: boolean;
+  /** --fallback on|off: whether this loop falls back at its agent's plan limit (docs/scopes/loop-fallback.md). */
+  fallback?: boolean;
 } {
+  const fallback = onOffFlag(args, "fallback");
+  // --pin-model keeps the exact model; --no-pin-model follows its family's newest again (ADR 20261214-222358).
+  if (boolFlag(args, "pin-model") && boolFlag(args, "no-pin-model")) throw new Error("Use --pin-model or --no-pin-model, not both.");
+  const pinModel = boolFlag(args, "pin-model") ? true : boolFlag(args, "no-pin-model") ? false : undefined;
+  // --single-pin keeps at most one pinned thread per fresh-thread loop by unpinning earlier pinned runs.
+  if (boolFlag(args, "single-pin") && boolFlag(args, "no-single-pin")) throw new Error("Use --single-pin or --no-single-pin, not both.");
+  const singlePin = boolFlag(args, "single-pin") ? true : boolFlag(args, "no-single-pin") ? false : undefined;
   const hasIfChanged = args.flags.has("if-changed");
   const hasNoIfChanged = boolFlag(args, "no-if-changed");
   if (hasIfChanged && hasNoIfChanged) {
@@ -240,6 +290,9 @@ function parseLoopControls(args: ParsedArgs): {
   return {
     ...(ifChanged !== undefined ? { ifChanged } : {}),
     ...(backoff !== undefined ? { backoff } : {}),
+    ...(pinModel !== undefined ? { pinModel } : {}),
+    ...(singlePin !== undefined ? { singlePin } : {}),
+    ...(fallback !== undefined ? { fallback } : {}),
   };
 }
 
@@ -247,10 +300,16 @@ function cloudControls(args: ParsedArgs): {
   if_changed?: string | boolean | null;
   backoff?: boolean | null;
   max_interval?: string;
+  pin_model?: boolean;
+  single_pin?: boolean;
+  fallback?: boolean;
 } {
-  const { ifChanged, backoff } = parseLoopControls(args);
+  const { ifChanged, backoff, pinModel, singlePin, fallback } = parseLoopControls(args);
   const rawMax = optionalFlag(args, "max-interval");
   return {
+    ...(fallback !== undefined ? { fallback } : {}),
+    ...(pinModel !== undefined ? { pin_model: pinModel } : {}),
+    ...(singlePin !== undefined ? { single_pin: singlePin } : {}),
     ...(ifChanged !== undefined
       ? { if_changed: ifChanged === null ? null : (ifChanged.branch ?? true) }
       : {}),
@@ -317,7 +376,7 @@ function parseReasoningLevel(value: string): ReasoningLevel {
   const parsed = reasoningLevelSchema.safeParse(value);
   if (parsed.success) return parsed.data;
   throw new Error(
-    "Invalid --reasoning. Expected none, low, medium, high, xhigh, ultracode, max, or ultra.",
+    "Invalid --reasoning. Expected none, low, medium, high, xhigh, ultracode, max, ultra, or persistent.",
   );
 }
 
@@ -355,18 +414,34 @@ function parseLimit(args: ParsedArgs, fallback: number): number {
   return limit;
 }
 
+/** Every Local and Cloud loop, for a template's other copies, like the Templates tab: a list that can't be read
+ *  (signed out, offline) counts as empty. */
+async function allLoops(
+  room: Pick<RoomPluginApi, "sdk">,
+  service: Pick<AutomationService, "overview">,
+): Promise<{ local: AutomationReadResult[]; cloud: CloudLoopRow[] }> {
+  const [local, cloud] = await Promise.all([
+    Promise.resolve().then(() => service.overview())
+      .then(overview => overview.automations.map(entry => entry.automation), () => []),
+    Promise.resolve().then(() => room.sdk.cloudroom.automations({ action: "list" }))
+      .then(result => result.automations ?? [], () => []),
+  ]);
+  return { local, cloud };
+}
+
 /** `create --template ID`: the template fills every setting the flags leave out, like the Templates tab: a Cloud loop
  *  on paid plans (Local by default on Free so scheduled runs don't burn the 10/month Cloud cap), and the template's
- *  agent when it is set up here, else the project's default agent. A Local loop's environment and model read come back,
+ *  first connected agent for that destination. A Local loop's environment and model read come back,
  *  so creating it resolves the one and its model check reuses the other (#3907). */
 async function applyTemplate(
   room: Pick<RoomPluginApi, "sdk">,
+  service: Pick<AutomationService, "overview">,
   args: ParsedArgs,
   ctx: Pick<PluginCliContext, "threadId">,
   ceiling: PermissionMode | undefined,
   catalog: TemplatesCatalogReader,
 ): Promise<
-  | { environment: AgentEnvironment; models: OfferedModelsRead | null }
+  | { environment: AgentEnvironment; models: OfferedModelsRead | null; permissionCeiling: PermissionMode }
   | undefined
 > {
   if (!args.flags.has("template")) return undefined;
@@ -391,10 +466,6 @@ async function applyTemplate(
   if (local) args.flags.set("local", true);
   else args.flags.set("cloud", true);
   const projectId = requireFlag(args, "project");
-  const [providers, defaults] = await Promise.all([
-    room.sdk.providers.list().catch(() => []),
-    room.sdk.projects.defaultExecutionOptions({ projectId }).catch(() => null),
-  ]);
   const callerPickedAgent = ["agent", "provider", "model", "reasoning", "service-tier"].some((name) =>
     args.flags.has(name),
   );
@@ -410,42 +481,21 @@ async function applyTemplate(
         ? read
         : (providerId: string) =>
             room.sdk.providers.models({ providerId, projectId });
-  const availableTurns =
-    template.agents &&
-    (await Promise.all(
-      template.agents
-        .filter((candidate) =>
-          providers.some(
-            (provider) =>
-              provider.id === candidate.providerId && provider.available,
-          ),
-        )
-        .map((candidate) =>
-          models ? offeredAgent(candidate, models) : candidate,
-        ),
-    ));
-  const turns =
-    availableTurns && availableTurns.length >= 2
-      ? availableTurns
-      : defaults === null && template.agents && template.agents.length >= 2
-        ? template.agents
-        : undefined;
-  const ownAgent = providers.some(
-    (provider) => provider.id === template.providerId && provider.available,
-  );
-  const fallbackSingle = availableTurns?.length === 1 ? availableTurns[0]! : null;
-  const agent =
-    fallbackSingle
-      ? {
-          providerId: fallbackSingle.providerId,
-          model: fallbackSingle.model,
-          reasoningLevel: fallbackSingle.reasoningLevel ?? template.reasoningLevel,
-        }
-      : ownAgent
-        ? models
-          ? await offeredAgent(template, models)
-          : template
-        : (defaults ?? template);
+  const [ready, defaults] = await Promise.all([
+    readyAgents(room.sdk, !local, environment && providerRoutingForEnvironment(environment)),
+    room.sdk.projects.defaultExecutionOptions({ projectId }),
+  ]);
+  const provider = flag(args, "provider");
+  const explicit = parseAgents(args);
+  for (const id of explicit?.map(a => a.providerId) ?? (provider ? [provider] : [])) {
+    if (!ready.has(id)) throw new Error(`Connect ${id} ${local ? "on this computer" : "in Cloud"} before enabling this loop.`);
+  }
+  if (args.flags.has("model") && !provider && !ready.has(template.providerId))
+    throw new Error("Specify --provider with --model when the template’s agent is disconnected.");
+  const agent = explicit || (provider && args.flags.has("model"))
+    ? template
+    : await templateAgents(template, provider ? new Set([provider]) : ready, defaults, models ?? undefined);
+  const turns = agent.agents;
   const mode = defaults?.permissionMode ?? "full";
   const nonCron = ["every", "at", "in", "webhook"].some((name) =>
     args.flags.has(name),
@@ -463,6 +513,11 @@ async function applyTemplate(
     args.lists.set("agent", specs);
     args.flags.set("agent", specs[specs.length - 1]!);
   }
+  // The schedule and priority of the template's other copies, where they differ from the template's (newCopySettings).
+  const copied = newCopySettings(template, {
+    ...(scheduled && args.flags.has("priority") ? { local: [], cloud: [] } : await allLoops(room, service)),
+    timezone: flag(args, "timezone") ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+  });
   const filled: Record<string, string | true> = {
     name: template.name,
     prompt: template.prompt,
@@ -473,22 +528,11 @@ async function applyTemplate(
           model: agent.model,
           reasoning: agent.reasoningLevel,
         }),
-    priority: String(template.priority),
+    priority: String(copied.priority),
     ...(!local && template.secrets !== undefined && !sameThread
       ? { secrets: template.secrets.length ? template.secrets.join(",") : "none" }
       : {}),
-    // Above a thread's own mode, the mode is left out, so creation picks the agent's highest one within it.
-    ...(local &&
-    (ceiling === undefined ||
-      permissionModeRank(mode) <= permissionModeRank(ceiling))
-      ? { "permission-mode": mode }
-      : {}),
-    ...(scheduled
-      ? {}
-      : {
-          cron: template.cron,
-          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-        }),
+    ...(scheduled ? {} : { cron: copied.cron, timezone: copied.timezone }),
     ...(template.ifChanged !== undefined && !args.flags.has("no-if-changed") && !sameThread && !nonCron
       ? { "if-changed": template.ifChanged }
       : {}),
@@ -502,7 +546,9 @@ async function applyTemplate(
   for (const [name, value] of Object.entries(filled)) {
     if (!args.flags.has(name)) args.flags.set(name, value);
   }
-  return environment && { environment, models: read ?? null };
+  // An inherited default limits the choice. Only a user's explicit flag requires an exact match.
+  const permissionCeiling = ceiling && permissionModeRank(ceiling) < permissionModeRank(mode) ? ceiling : mode;
+  return environment && { environment, models: read ?? null, permissionCeiling };
 }
 
 function printTemplates(templates: readonly LoopTemplate[]): string {
@@ -561,15 +607,31 @@ function parseScriptInterpreter(
   );
 }
 
+/** A duration like 30s or 15m; a plain number stays milliseconds (#4325). Under a second means a lost unit, like
+ *  PowerShell passing an unquoted 30s as 30, so it fails instead of timing out at once. */
 function parseTimeoutMs(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) {
+  const trimmed = value.trim();
+  const plainMs = /^(\d+)(?:\s*ms)?$/iu.exec(trimmed)?.[1];
+  if (plainMs === undefined && !DURATION_PATTERN.test(trimmed)) {
     throw new Error(
-      "--timeout must be a positive integer number of milliseconds.",
+      "--timeout must be a duration like 30s or 5m, or milliseconds like 5000.",
     );
   }
-  return parsed;
+  const ms =
+    plainMs !== undefined
+      ? Number(plainMs)
+      : parseDurationMs(trimmed, "--timeout");
+  if (ms < 1_000) {
+    throw new Error(
+      `--timeout ${trimmed} is under a second. PowerShell turns an unquoted 30s into 30, so use minutes or quote it: --timeout 5m.`,
+    );
+  }
+  if (ms > AUTOMATION_SCRIPT_TIMEOUT_MAX_MS)
+    throw new Error(
+      `--timeout must be at most ${formatDurationShort(AUTOMATION_SCRIPT_TIMEOUT_MAX_MS)}.`,
+    );
+  return ms;
 }
 
 function parseScriptEnv(
@@ -994,6 +1056,9 @@ async function buildExecution(
         ),
         environment,
         ...(targetThreadId ? { targetThreadId } : {}),
+        ...(controls.pinModel ? { pinModel: true as const } : {}),
+        ...(controls.singlePin ? { singlePin: true as const } : {}),
+        ...(controls.fallback === false ? { fallback: false as const } : {}),
         ...(controls.ifChanged ? { ifChanged: controls.ifChanged } : {}),
         ...(controls.backoff ? { backoff: controls.backoff } : {}),
       },
@@ -1014,7 +1079,11 @@ async function buildExecution(
     args.flags.has("no-if-changed") ||
     args.flags.has("backoff") ||
     args.flags.has("max-interval") ||
-    args.flags.has("no-backoff")
+    args.flags.has("no-backoff") ||
+    args.flags.has("pin-model") ||
+    args.flags.has("single-pin") ||
+    args.flags.has("no-single-pin") ||
+    args.flags.has("fallback")
   ) {
     throw new Error("Script loops do not accept agent execution flags.");
   }
@@ -1089,6 +1158,11 @@ async function buildAgentExecutionUpdate(
     "backoff",
     "max-interval",
     "no-backoff",
+    "pin-model",
+    "no-pin-model",
+    "single-pin",
+    "no-single-pin",
+    "fallback",
   ] as const;
   if (!agentOptionNames.some((name) => args.flags.has(name))) return undefined;
 
@@ -1097,6 +1171,9 @@ async function buildAgentExecutionUpdate(
   const controls = parseLoopControls(args);
   if (controls.ifChanged !== undefined) update.ifChanged = controls.ifChanged;
   if (controls.backoff !== undefined) update.backoff = controls.backoff;
+  if (controls.pinModel !== undefined) update.pinModel = controls.pinModel;
+  if (controls.singlePin !== undefined) update.singlePin = controls.singlePin;
+  if (controls.fallback !== undefined) update.fallback = controls.fallback;
   const agents = parseAgents(args);
   if (agents) update.agents = agents;
   if (args.flags.has("prompt")) update.prompt = requireFlag(args, "prompt");
@@ -1261,6 +1338,9 @@ function printAutomation(
     `  Mode:      ${automation.execution.mode}`,
     `  Schedule:  ${formatAutomationTrigger(automation)}`,
     `  Next run:  ${formatTimestamp(automation.nextRunAt)}`,
+    ...(automation.waitingReason
+      ? [`  Waiting:   ${automation.waitingReason}`]
+      : []),
     `  Last run:  ${formatTimestamp(automation.lastRunAt)}`,
     `  Runs:      ${automation.runCount}`,
     `  Origin:    ${automation.origin}`,
@@ -1285,12 +1365,14 @@ function printAutomation(
   if (automation.execution.mode === "agent") {
     lines.push(
       `  Provider:  ${automation.execution.providerId}`,
-      `  Model:     ${automation.execution.model}`,
+      `  Model:     ${automation.execution.model}${automation.execution.pinModel ? " (pinned)" : ""}`,
       `  Reasoning: ${automation.execution.reasoningLevel}`,
       `  Tier:      ${automation.execution.serviceTier ?? "-"}`,
       `  Permission: ${automation.execution.permissionMode}`,
       `  Target:    ${automation.execution.targetThreadId ?? "new thread each run"}`,
     );
+    if (automation.execution.singlePin) lines.push("  Single pin: latest run only (--single-pin)");
+    if (automation.execution.fallback === false) lines.push("  At a limit: waits (--fallback off)");
     if (automation.execution.ifChanged) {
       lines.push(
         `  If changed: ${automation.execution.ifChanged.branch ?? "default branch"}`,
@@ -1410,7 +1492,9 @@ function printAutomationTable(automations: AutomationReadResult[]): string {
             automation.id,
             automation.name,
             `P${automation.priority}`,
-            "-",
+            automation.waitingReason
+              ? `Waiting: ${automation.waitingReason}`
+              : "-",
             automation.enabled ? "yes" : "no",
             formatAutomationTrigger(automation),
             formatTimestamp(automation.nextRunAt),
@@ -1437,13 +1521,13 @@ function printRunTable(runs: AutomationRunResponse[]): string {
 function helpText(): string {
   return `Loop commands (room-cli automation is the same command)
 
-room-cli loop list --project <id> [--active] [--limit <count>] [--offset <n>]   Also lists the Cloud loops whose thread is in that project; --active leaves out paused and finished ones, like done wakes
-room-cli loop create --project <id> --name <name> (--cron <expr> --timezone <tz> | --every <duration> | --at <datetime> | --in <duration> | --webhook) (--prompt <text> (--provider <id> --model <model> [--reasoning <level>] | --agent <provider,model[,level]>...) [--service-tier default|fast] [--permission-mode accept-edits|auto|full] | --script <inline> | --script-file <path> [--host <name-or-id>]) [--priority 1-4]
-room-cli wake <when> "<prompt>"            A timer or reminder: wakes this thread once, in 5m/2h/24h or at a time (same as loop wake)
-room-cli loop create --template <id> --project <id> [--cloud|--local] [any flag above]   Cloud on paid plans, Local by default on Free; the template fills in the rest
+room-cli loop list --project <id> [--active] [--limit <count>] [--offset <n>]   Also lists the Cloud loops whose thread is in that project; --active leaves out paused and finished ones
+room-cli loop create --project <id> --name <name> (--cron <expr> --timezone <tz> | --every <duration> | --at <datetime> | --in <duration> | --webhook) (--prompt <text> (--provider <id> --model <model> [--reasoning <level>] | --agent <provider,model[,level]>...) [--pin-model] [--single-pin] [--service-tier default|fast] [--permission-mode accept-edits|auto|full] | --script <inline> | --script-file <path> [--host <name-or-id>]) [--priority 1-4]
+room-cli wake <when> "<prompt>"            Not a loop: a timer or reminder that wakes this thread once, in 5m/2h/24h or at a time (see room-cli wake --help)
+room-cli loop create --template <id> --project <id> [--cloud|--local] [any flag above]   Uses a connected agent. Scheduled templates run immediately, then on schedule.
 room-cli loop templates                    Ready-made loops, with their priority, schedule, and agent
 room-cli loop show <loopId> --project <id>
-room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [--prompt <text>] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--service-tier default|fast|none] [--permission-mode accept-edits|auto|full] [--target-thread <id> | --environment <id-or-path> | --new-environment worktree] [--script <inline> | --script-file <path>] [--interpreter <name>] [--timeout <ms>] [--env-json <json>] (omitted settings are kept; switching between agent and script replaces them)
+room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [--prompt <text>] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model|--no-pin-model] [--single-pin|--no-single-pin] [--fallback on|off] [--service-tier default|fast|none] [--permission-mode accept-edits|auto|full] [--target-thread <id> | --environment <id-or-path> | --new-environment worktree] [--script <inline> | --script-file <path>] [--interpreter <name>] [--timeout <duration>] [--env-json <json>] (omitted settings are kept; switching between agent and script replaces them)
 room-cli loop pause <loopId> --project <id>
 room-cli loop resume <loopId> --project <id>
 room-cli loop run <loopId> --project <id> [--idempotency-key <key>]
@@ -1454,23 +1538,23 @@ room-cli loop review [--all]                List what loops did in the last 7 da
 room-cli loop review mark <itemId...> [--undo]
 room-cli loop report --outcome done|acted|needs-you|failed --confidence high|medium|low --reason TEXT [--action TEXT]... [--next 15m|24h]   Inside a loop run: record what it did and why (optional --next overrides only the next run on scheduled loops)
 room-cli loop scan-progress --data JSON   Inside a Workflow or Cyber scan: save its progress for the progress card
-room-cli loop settings [--stop-at-limit on|off] [--fallback on|off]   Cloud loops wait while their agent is at its plan limit; loops at a Claude or Codex limit switch to the other (both on by default)
+room-cli loop settings [--stop-at-limit on|off] [--fallback on|off] [--agent <provider,model[,level]>...] [--refusal-fallback off|uncensored|gemini]   At its agent's plan limit, a loop runs on the first connected, free one of these agents until the reset, or waits with --fallback off (both on by default); --refusal-fallback opts into rerunning on a Jev-confirmed soft refusal (off by default)
 
 --prompt-file <path> reads --prompt from a UTF-8 file on create and update. Use it for multiline prompts on Windows.
 A path --environment or --new-environment worktree runs on the calling thread's machine; --host <name-or-id> picks another.
-Priority is P1 (essential) to P4 (niche); loops start at P3, or at their template's.
+Priority is P1 (essential) to P4 (niche); loops start at P3, or at their template's or its other copies'.
 Cloud loops run on Cloudroom's servers, even while this Mac is off: every minute with a script, else at most every
 15 minutes. A --cron run starts a fresh Cloud thread in its own sandbox from that thread's project and agent;
 --same-thread re-prompts the thread instead.
 A one-time --at/--in run re-prompts the thread; --new-thread gives it a fresh one.
-A fresh-thread Cloud loop runs the agent --provider, --model, and --reasoning pick; update changes it. Repeat --agent (2-8 times) instead for agents that take turns, one per run in order; one that can't run is skipped for the next, and one --agent ends the turns.
+A fresh-thread Cloud loop runs the agent --provider, --model, and --reasoning pick; update changes it. A loop runs the newest model of its family (Astra, Opus, Neon) its harness lists, and --model takes the family name alone (astra); --pin-model keeps the exact one. Repeat --agent (2-8 times) instead for agents that take turns, one per run in order; one that can't run is skipped for the next, and one --agent ends the turns.
 A --script/--script-file runs first (60 s), in the loop's own sandbox with fresh threads, else in the thread's:
 no output skips the run (exit 0 or 1; other exit codes fail it, 3 in a row pause it), output is added to the prompt.
 A --webhook loop, Local or Cloud, runs when its secret URL gets a POST: create prints the URL once, and each run gets
 the requests that arrived as data. Cloud runs start within seconds; this Mac checks for Local ones about once a minute,
 and they wait while it is off. A Local webhook loop made here starts paused: a person turns it on in Loops.
 A URL takes up to 64 KB a request, but a Cloud run reads only up to its first 16 KB, less with a long prompt: send bigger reports as a link or in parts.
-room-cli loop create --cloud --project <id> --name <name> --prompt <text> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--new-thread | --same-thread] [--script <inline> | --script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--priority 1-4] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
+room-cli loop create --cloud --project <id> --name <name> --prompt <text> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--new-thread | --same-thread] [--script <inline> | --script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--single-pin] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model] [--priority 1-4] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
 room-cli loop create --cloud --project <id> --name <name> --cron <expr> --timezone <tz> --script-file <path> --jev <questions.json> (--act-file <path> | --act <inline>) [--secrets ...] [--allow-mac | --no-allow-mac]
 A Jev loop runs no agent (paid plans; a few Cloud Credits per thousand items). Its script prints items, one per line,
 JSON objects best. Jev, a fast decision model, answers the --jev questions for each item: {"id": {"type": "noul" |
@@ -1482,12 +1566,13 @@ both scripts safe to run twice: print only items not yet handled. loop update ta
 .env for the project's .env files: pick just what it needs, like --secrets SENTRY_TOKEN,.env, or none. Without it, all.
 Mac access (room-cli mac) is separate: pass --allow-mac or --no-allow-mac (defaults to off when secrets are picked, on
 when all). Changing --secrets does not change Mac access. A Cloud thread without Mac access can't enable it on a loop.
+A loop uses one computer for them, the one it was made on. --this-computer moves it to this one.
 A Cloud loop belongs to its project: it saves the project's GitHub repo, .env files and agent, and needs no thread.
 Use --thread <cloudThreadId> --same-thread instead for a loop that re-prompts one Cloud thread.
 room-cli loop list --cloud [--thread <cloudThreadId>] [--active]   All Cloud loops, in every project
-room-cli loop show|pause|resume|run|hook <cloudLoopId>
+room-cli loop show|pause|resume|run|hook <cloudLoopId> [--cloud]   Full UUID or unique 8+ char prefix
 room-cli loop runs <cloudLoopId> [--limit <count>]   What each run did, from its loop report
-room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
+room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--pin-model|--no-pin-model] [--fallback on|off] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac] [--this-computer]
   (--target-thread, --environment, and --new-environment are Local only: a Cloud loop can't move)
 room-cli loop delete <cloudLoopId> --yes
 `;
@@ -1495,11 +1580,17 @@ room-cli loop delete <cloudLoopId> --yes
 
 // Cloud automations (ADR 0212) live on the website, so the Mac can be off. Their IDs are UUIDs; local ones start with auto_.
 const CLOUD_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const CLOUD_ID_PREFIX = /^[0-9a-f]{8}(?:-[0-9a-f]+)*-?$/i;
+const CLOUD_ID_COMMANDS = new Set(["show", "update", "pause", "resume", "run", "hook", "delete", "runs"]);
 type Cloud = Pick<RoomPluginApi, "sdk">["sdk"]["cloudroom"];
 type CloudAutomation = NonNullable<Awaited<ReturnType<Cloud["automations"]>>["automation"]>;
 
 function isCloudCommand(args: ParsedArgs): boolean {
-  const cloud = boolFlag(args, "cloud") || CLOUD_ID.test(args.positionals[0] ?? "");
+  const first = args.positionals[0] ?? "";
+  const cloud =
+    boolFlag(args, "cloud") ||
+    CLOUD_ID.test(first) ||
+    (CLOUD_ID_COMMANDS.has(args.command) && CLOUD_ID_PREFIX.test(first));
   // Never a Local loop that quietly drops them.
   if (!cloud && JEV_FLAGS.some((name) => args.flags.has(name))) throw new Error("Jev loops are Cloud loops. Add --cloud, or give a Cloud loop's ID.");
   return cloud;
@@ -1539,19 +1630,23 @@ function printCloudRuns(runs: CloudLoopRun[]): string {
   );
 }
 
+const cloudAgentText = (agent: NonNullable<CloudAutomation["agent"]>) => `${agent.provider} · ${agent.model ?? "default model"}${agent.reasoning ? ` · ${agent.reasoning}` : ""}`;
+
 function printCloudAutomation(a: CloudAutomation): string {
   const webhook = !a.cron && !a.run_at;
   const schedule = a.cron ? `${a.cron} (${a.timezone})` : webhook ? "on webhook" : `once at ${a.run_at}`;
   const state = !a.enabled ? "paused" : webhook ? (a.next_run_at ? "running its webhooks" : "waiting for a webhook") : `next run ${a.next_run_at ?? "within a minute"}`;
   const mode = a.jev_action ? "Jev decides, no agent · script + action script" : `${a.new_thread ? "new thread per run" : "re-prompts"}${a.script ? " · script" : ""}`;
-  const one = (agent: NonNullable<CloudAutomation["agent"]>) => `${agent.provider} · ${agent.model ?? "default model"}${agent.reasoning ? ` · ${agent.reasoning}` : ""}`;
-  const agent = a.agents?.length ? `\n  Agents (take turns, next: run ${a.runs % a.agents.length + 1}): ${a.agents.map(one).join("  ⇄  ")}` : a.jev_action ? "" : a.agent ? `\n  Agent: ${one(a.agent)}` : "";
+  const agent = a.agents?.length ? `\n  Agents (take turns, next: run ${a.runs % a.agents.length + 1}): ${a.agents.map(cloudAgentText).join("  ⇄  ")}` : a.jev_action ? "" : a.agent ? `\n  Agent: ${cloudAgentText(a.agent)}` : "";
   const secrets = a.new_thread && a.secrets !== undefined ? `\n  Secrets: ${a.secrets === null ? "all API keys and .env files" : a.secrets.join(", ") || "none"}` : "";
-  const mac = a.new_thread && typeof a.allow_mac === "boolean" ? `\n  Mac access: ${a.environment_id ? "off (named environment)" : a.allow_mac ? "allowed" : "off"}` : "";
+  const mac = a.new_thread && typeof a.allow_mac === "boolean" ? `\n  Mac access: ${a.environment_id ? "off (named environment)" : a.allow_mac ? `allowed${a.computer?.name ? ` on ${a.computer.name}` : ""}` : "off"}` : "";
   const env = a.environment_id ? `\n  Environment: ${a.environment_id}` : "";
   const controls = [
     ...(a.if_changed ? [`if-changed: ${a.if_changed === true ? "default branch" : a.if_changed}`] : []),
     ...(a.backoff ? [`backoff: up to ${formatDurationShort(a.backoff.max_ms)}${a.backoff.streak ? ` (streak ${a.backoff.streak})` : ""}`] : []),
+    ...(a.pin_model ? ["pinned model"] : []),
+    ...(a.single_pin ? ["single pin"] : []),
+    ...(a.fallback?.off ? ["fallback off"] : []),
   ];
   const controlLine = controls.length ? `\n  Controls: ${controls.join(" · ")}` : "";
   return `${a.id}  ${a.name}  P${a.priority ?? DEFAULT_LOOP_PRIORITY}\n  ${a.thread_id.startsWith("proj_") ? "Project" : "Cloud thread"} ${a.thread_id} · ${mode} · ${schedule} · ${state} · ${a.runs} runs${agent}${secrets}${mac}${env}${controlLine}${a.last_error ? `\n  Last error: ${a.last_error}` : ""}\n${a.url ? webhookNote(a.url) : ""}`;
@@ -1563,13 +1658,30 @@ const CLOUD_LIST_TIMEOUT_MS = 20_000;
 async function projectCloudAutomations(
   room: Pick<RoomPluginApi, "sdk">,
   projectId: string,
+  wakes: boolean,
   strict = false,
   signal?: AbortSignal,
+  active = false,
 ): Promise<CloudAutomation[]> {
-  const { automations = [] } = await room.sdk.cloudroom.automations({ action: "list" });
+  const { automations: all = [] } = await room.sdk.cloudroom.automations({
+    action: "list",
+  });
   // loop list already answered without Cloud loops, so a late answer starts no thread lookups.
   signal?.throwIfAborted();
-  const threadIds = [...new Set(automations.filter((a) => a.thread_id !== projectId).map((a) => a.thread_id))];
+  // --active drops paused and finished loops first, so their threads aren't looked up and can't fail a page (#3644).
+  const automations = all.filter((a) => (a.kind === "wake") === wakes && (!active || a.enabled));
+  // A project loop's home is its project, the website's isProjectHome: another project's is no thread to look up (#3644).
+  const threadIds = [
+    ...new Set(
+      automations
+        .filter(
+          (a) =>
+            a.thread_id !== projectId &&
+            !/^proj_[a-z0-9]{4,40}$/.test(a.thread_id),
+        )
+        .map((a) => a.thread_id),
+    ),
+  ];
   const projects = new Map(await Promise.all(threadIds.map(async (threadId) => {
     const thread = await room.sdk.threads.get({ threadId }).catch((error: unknown) => {
       // A thread this computer doesn't know isn't in the project. Strict (paged) lists fail on any other error.
@@ -1591,11 +1703,18 @@ async function runListCommand(
   service: Pick<AutomationService, "list">,
   args: ParsedArgs,
   jsonError: boolean,
+  wakes: boolean,
 ): Promise<PluginCliResult> {
   const projectId = requireFlag(args, "project");
   const active = boolFlag(args, "active");
+  const json = boolFlag(args, "json");
+  const offset = Number(flag(args, "offset") ?? 0);
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw new Error("--offset must be 0 or a positive integer.");
+  }
+  const end = offset + parseLimit(args, Infinity);
   const result = service
-    .list({ projectId })
+    .list({ projectId, wakes })
     .filter(
       (loop) =>
         !active ||
@@ -1603,46 +1722,45 @@ async function runListCommand(
         matchesAutomationStatusFilters(loop, ["active"]),
     );
   const paged = args.flags.has("limit") || args.flags.has("offset");
-  // Connect drops an answer after 30 s, so a stalled website must not hide the Local loops behind a 504 (#3506).
-  // A late lookup ends at the server's own website limit; its answer is dropped.
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new AbortController();
-  const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      const error = new Error(
-        `the Cloud loop lookup took over ${CLOUD_LIST_TIMEOUT_MS / 1000} seconds`,
-      );
-      timeout.abort(error);
-      reject(error);
-    }, CLOUD_LIST_TIMEOUT_MS);
-  });
-  const cloud = await Promise.race([
-    projectCloudAutomations(room, projectId, paged, timeout.signal),
-    late,
-  ])
-    .then(
-      (automations) => ({
-        automations: active
-          ? automations.filter((a) => a.enabled)
-          : automations,
-        error: "",
-      }),
-      (error: unknown) => ({
-        automations: [],
-        error: `Cloud loops unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
-      }),
-    )
-    .finally(() => clearTimeout(timer));
-  const json = boolFlag(args, "json");
-  const offset = Number(flag(args, "offset") ?? 0);
-  if (!Number.isInteger(offset) || offset < 0) throw new Error("--offset must be 0 or a positive integer.");
-  const end = offset + parseLimit(args, Infinity);
+  const needsCloud = end > result.length;
+  // Local loops come first, so a page filled by them needs no Cloud list or thread lookups (#3644).
+  let cloud: { automations: CloudAutomation[]; error: string } = {
+    automations: [],
+    error: "",
+  };
+  if (needsCloud) {
+    // Connect drops an answer after 30 s, so a stalled website must not hide the Local loops behind a 504 (#3506).
+    // A late lookup ends at the server's own website limit; its answer is dropped.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new AbortController();
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error(
+          `the Cloud loop lookup took over ${CLOUD_LIST_TIMEOUT_MS / 1000} seconds`,
+        );
+        timeout.abort(error);
+        reject(error);
+      }, CLOUD_LIST_TIMEOUT_MS);
+    });
+    cloud = await Promise.race([
+      projectCloudAutomations(room, projectId, wakes, paged, timeout.signal, active),
+      late,
+    ])
+      .then(
+        (automations) => ({ automations, error: "" }),
+        (error: unknown) => ({
+          automations: [],
+          error: `Cloud loops unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+        }),
+      )
+      .finally(() => clearTimeout(timer));
+  }
   // Same shape as the host's own output-limit error, which picks JSON only for a literal --json.
   const fail = (error: { code: string; message: string }): PluginCliResult =>
     jsonError ? { exitCode: 1, stdout: JSON.stringify({ error }) } : { exitCode: 1, stderr: error.message };
   // An empty page would look like the end of the list, so a page that needs Cloud loops fails and can be retried.
   // Signed out, there are no Cloud loops to wait for, so the page just shows the Local ones.
-  if (cloud.error && end > result.length && paged && !(await signedOut(room.sdk))) {
+  if (cloud.error && needsCloud && paged && !(await signedOut(room.sdk))) {
     return fail({ code: "cloud_loops_unavailable", message: `${cloud.error.trim()}. Retry this page.` });
   }
   const render = (stop: number): PluginCliResult => {
@@ -1650,12 +1768,12 @@ async function runListCommand(
     const cloudPage = cloud.automations.slice(Math.max(0, offset - result.length), Math.max(0, stop - result.length));
     const text =
       (local.length === 0 ? "" : printAutomationTable(local)) +
-      (cloudPage.length === 0 ? "" : `Cloud loops\n${cloudPage.map(printCloudAutomation).join("")}`);
+      (cloudPage.length === 0 ? "" : `Cloud ${wakes ? "wake events" : "loops"}\n${cloudPage.map(printCloudAutomation).join("")}`);
     return {
       exitCode: 0,
       stdout:
         optionalJson(args, [...local, ...cloudPage.map((automation) => ({ ...automation, cloud: true }))]) ??
-        (text || (cloud.error ? "No Local loops found\n" : "No loops found\n")),
+        (text || `No ${cloud.error ? "Local " : ""}${wakes ? "wake events waiting" : "loops found"}\n`),
       ...(cloud.error ? { stderr: cloud.error } : {}),
     };
   };
@@ -1677,7 +1795,7 @@ async function runListCommand(
   const big = result[offset] ?? cloud.automations[offset - result.length]!;
   const next =
     fit > 0
-      ? `Page it: room-cli loop list --project ${projectId}${active ? " --active" : ""}${json ? " --json" : ""} --limit ${fit} --offset ${offset}, then go on from --offset ${offset + fit}.`
+      ? `Page it: room-cli ${wakes ? "wake" : "loop"} list --project ${projectId}${active && !wakes ? " --active" : ""}${json ? " --json" : ""} --limit ${fit} --offset ${offset}, then go on from --offset ${offset + fit}.`
       : `Loop ${big.id} alone is too big for one page. Read it with room-cli loop show ${big.id}${offset < result.length ? ` --project ${projectId}` : ""}, then go on from --offset ${offset + 1}.`;
   const error: PluginCliOutputLimitError = {
     code: "plugin_cli_output_too_large",
@@ -1706,11 +1824,12 @@ function cloudSecrets(args: ParsedArgs): { secrets?: string[] | null } {
   return { secrets: value === "all" ? null : value === "none" ? [] : value.split(",").map((name) => name.trim()).filter(Boolean) };
 }
 
-/** Whether a fresh-thread cloud loop's runs may use `room-cli mac` (--allow-mac / --no-allow-mac), decoupled from --secrets. */
-function cloudAllowMac(args: ParsedArgs): { allow_mac?: boolean } {
+/** Whether a fresh-thread cloud loop's runs may use `room-cli mac` (--allow-mac / --no-allow-mac), decoupled from --secrets,
+ *  and on which computer (--this-computer). */
+function cloudAllowMac(args: ParsedArgs): { allow_mac?: boolean; computer?: "this" } {
   const allow = boolFlag(args, "allow-mac"), deny = boolFlag(args, "no-allow-mac");
   if (allow && deny) throw new Error("Use --allow-mac or --no-allow-mac, not both.");
-  return allow ? { allow_mac: true } : deny ? { allow_mac: false } : {};
+  return { ...(allow || deny ? { allow_mac: allow } : {}), ...(boolFlag(args, "this-computer") ? { computer: "this" as const } : {}) };
 }
 
 /** Optional named Cloud environment override for a Cloud loop (--env <envId|auto>). */
@@ -1750,34 +1869,53 @@ async function cloudScript(room: Pick<RoomPluginApi, "sdk">, args: ParsedArgs, c
   return file ? { script: file.content } : {};
 }
 
-async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArgs, ctx: PluginCliContext): Promise<PluginCliResult> {
+async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArgs, ctx: PluginCliContext, wakes: boolean): Promise<PluginCliResult> {
   const cloud = room.sdk.cloudroom;
   const id = args.positionals[0];
   const one = async (request: Parameters<Cloud["automations"]>[0], verb: string) => {
     const { automation } = await cloud.automations(request);
     if (!automation) throw new Error("The website returned no loop.");
-    // The website returns an identical existing loop instead of a copy (#703).
+    // Never restart a duplicate returned by the website (#703).
+    if (request.action === "create" && args.flags.has("template") && automation.enabled &&
+        request.cron && !request.webhook && !("existing" in automation))
+      await firstRun(cloud.automations({ action: "run", id: automation.id }));
     const said = "existing" in automation ? "already exists with this name, prompt and schedule; unchanged" : verb;
     return { exitCode: 0, stdout: optionalJson(args, automation) ?? `Cloud loop ${said}\n${printCloudAutomation(automation)}` };
   };
-  const requireId = () => {
-    if (!id || !CLOUD_ID.test(id)) throw new Error("Missing cloud loop ID.");
-    return id;
+  const resolveId = async (existing?: CloudAutomation[]): Promise<string> => {
+    if (!id) throw new Error("Missing cloud loop ID.");
+    if (CLOUD_ID.test(id)) return id;
+    if (!CLOUD_ID_PREFIX.test(id)) {
+      throw new Error(`No Cloud loop matches ${id}. Run room-cli loop list --cloud.`);
+    }
+    const list = existing ?? (await cloud.automations({ action: "list" })).automations ?? [];
+    const prefix = id.toLowerCase();
+    const matches = list.filter((a) => a.id.toLowerCase().startsWith(prefix));
+    if (matches.length === 1) return matches[0]!.id;
+    if (matches.length > 1) {
+      throw new Error(
+        `Multiple Cloud loops match ${id} (${matches.map((m) => m.id).join(", ")}). Give more characters or run room-cli loop list --cloud.`,
+      );
+    }
+    throw new Error(`No Cloud loop matches ${id}. Run room-cli loop list --cloud.`);
   };
   if (args.command === "list") {
     const { automations: all = [] } = await cloud.automations({
       action: "list",
       ...(flag(args, "thread") ? { thread: flag(args, "thread")! } : {}),
     });
-    const automations = boolFlag(args, "active")
-      ? all.filter((a) => a.enabled)
-      : all;
-    return { exitCode: 0, stdout: optionalJson(args, automations) ?? (automations.length ? automations.map(printCloudAutomation).join("") : "No cloud loops found\n") };
+    const automations = all.filter((a) => (a.kind === "wake") === wakes && (!boolFlag(args, "active") || a.enabled));
+    return { exitCode: 0, stdout: optionalJson(args, automations) ?? (automations.length ? automations.map(printCloudAutomation).join("") : `No cloud ${wakes ? "wake events waiting" : "loops found"}\n`) };
   }
   if (args.command === "show") {
+    if (!id) throw new Error("Missing cloud loop ID.");
+    if (!CLOUD_ID.test(id) && !CLOUD_ID_PREFIX.test(id)) {
+      throw new Error(`No Cloud loop matches ${id}. Run room-cli loop list --cloud.`);
+    }
     const { automations = [] } = await cloud.automations({ action: "list" });
-    const found = automations.find((a) => a.id === requireId());
-    if (!found) throw new Error(`Cloud loop ${id} not found.`);
+    const resolvedId = await resolveId(automations);
+    const found = automations.find((a) => a.id.toLowerCase() === resolvedId.toLowerCase());
+    if (!found) throw new Error(`Cloud loop ${resolvedId} not found.`);
     return { exitCode: 0, stdout: optionalJson(args, found) ?? printCloudAutomation(found) };
   }
   if (args.command === "create") {
@@ -1789,7 +1927,7 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
     const schedule = boolFlag(args, "webhook") && buildTrigger(args).triggerType === "webhook" ? { webhook: true as const } : cloudSchedule(args);
     if (!schedule) throw new Error("Provide exactly one trigger flag: --cron, --at, --in, or --webhook.");
     const jev = await cloudJev(room, args, ctx, true);
-    return one({ action: "create", ...(thread ? { thread } : { project }), name: requireFlag(args, "name"), prompt: jev.prompt ?? requireFlag(args, "prompt"), ...(jev.jev_action === undefined ? {} : { jev_action: jev.jev_action }), ...schedule, enabled: !boolFlag(args, "disabled"),
+    return one({ action: "create", ...(args.flags.has("template") ? { experimental_template: true } : {}), ...(thread ? { thread } : { project }), name: requireFlag(args, "name"), prompt: jev.prompt ?? requireFlag(args, "prompt"), ...(jev.jev_action === undefined ? {} : { jev_action: jev.jev_action }), ...schedule, enabled: !boolFlag(args, "disabled"),
       ...(boolFlag(args, "new-thread") ? { new_thread: true } : boolFlag(args, "same-thread") ? { new_thread: false } : {}), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudAllowMac(args), ...cloudEnv(args), ...cloudControls(args) }, "created");
   }
   if (args.command === "update") {
@@ -1799,42 +1937,56 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
     // Nor can it switch between re-prompting a thread and fresh threads (#3392): refuse, never report success.
     const mode = ["same-thread", "new-thread"].find((name) => args.flags.has(name));
     if (mode) throw new Error(`--${mode} works only with create: a Cloud loop's thread mode can't change after it's made. "room-cli loop create --cloud ... --${mode}" makes a new loop with that mode.`);
-    const fields = { ...(flag(args, "name") ? { name: flag(args, "name") } : {}), ...(flag(args, "prompt") ? { prompt: flag(args, "prompt") } : {}), ...await cloudJev(room, args, ctx, false), ...cloudSchedule(args), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudAllowMac(args), ...cloudEnv(args), ...cloudControls(args) };
-    return one({ action: "update", id: requireId(), ...fields }, "updated");
+    const resolvedId = await resolveId();
+    const agentFields = cloudAgent(args);
+    const switchThread =
+      !("agents" in agentFields) &&
+      ("harness" in agentFields || "model" in agentFields || "reasoning" in agentFields)
+        ? { switch_thread: true }
+        : {};
+    const fields = { ...(flag(args, "name") ? { name: flag(args, "name") } : {}), ...(flag(args, "prompt") ? { prompt: flag(args, "prompt") } : {}), ...await cloudJev(room, args, ctx, false), ...cloudSchedule(args), ...await cloudScript(room, args, ctx), ...agentFields, ...switchThread, ...parsePriority(args), ...cloudSecrets(args), ...cloudAllowMac(args), ...cloudEnv(args), ...cloudControls(args) };
+    return one({ action: "update", id: resolvedId, ...fields }, "updated");
   }
-  if (args.command === "pause" || args.command === "resume") return one({ action: "update", id: requireId(), enabled: args.command === "resume" }, args.command === "pause" ? "paused" : "resumed");
-  if (args.command === "run") return one({ action: "run", id: requireId() }, "will run within a minute");
+  if (args.command === "pause" || args.command === "resume") return one({ action: "update", id: await resolveId(), enabled: args.command === "resume" }, args.command === "pause" ? "paused" : "resumed");
+  if (args.command === "run") return one({ action: "run", id: await resolveId() }, "will run within a minute");
   if (args.command === "hook") {
-    const { url } = await cloud.automations({ action: "hook", id: requireId() });
+    const resolvedId = await resolveId();
+    const { url } = await cloud.automations({ action: "hook", id: resolvedId });
     if (!url) throw new Error("The website returned no webhook URL.");
-    return { exitCode: 0, stdout: optionalJson(args, { id, url }) ?? `New URL for cloud loop ${id}; the old one no longer works.\n${webhookNote(url)}` };
+    return { exitCode: 0, stdout: optionalJson(args, { id: resolvedId, url }) ?? `New URL for cloud loop ${resolvedId}; the old one no longer works.\n${webhookNote(url)}` };
   }
   if (args.command === "delete") {
     if (!boolFlag(args, "yes")) throw new Error("Deletion requires --yes when run through the plugin CLI.");
-    await cloud.automations({ action: "delete", id: requireId() });
-    return { exitCode: 0, stdout: optionalJson(args, { ok: true, id }) ?? `Cloud loop ${id} deleted\n` };
+    const resolvedId = await resolveId();
+    await cloud.automations({ action: "delete", id: resolvedId, ...(wakes ? { kind: "wake" } : {}) });
+    return { exitCode: 0, stdout: optionalJson(args, { ok: true, id: resolvedId }) ?? `${resolvedId} deleted\n` };
   }
   if (args.command === "runs") {
-    const { history = [] } = await cloud.automations({ action: "history", id: requireId(), limit: Math.min(parseLimit(args, 20), 100) });
+    const { history = [] } = await cloud.automations({ action: "history", id: await resolveId(), limit: Math.min(parseLimit(args, 20), 100) });
     return { exitCode: 0, stdout: optionalJson(args, history) ?? (history.length ? printCloudRuns(history) : "No runs recorded yet\n") };
   }
   throw new Error(`Unknown loop command: ${args.command}`);
 }
 
-/** Stop at plan limit (ADR 0292) and Switch provider at a limit (ADR 0345): account settings for loops. */
+/** The account's settings for loops at plan limits (ADR 0292, docs/scopes/loop-fallback.md) and opt-in soft-refusal fallback (ADR 20261217-090337). */
 async function runSettingsCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArgs): Promise<PluginCliResult> {
-  const value = optionalFlag(args, "stop-at-limit");
-  if (value !== undefined && value !== "on" && value !== "off") throw new Error("Use --stop-at-limit on or off.");
-  const fallbackValue = optionalFlag(args, "fallback");
-  if (fallbackValue !== undefined && fallbackValue !== "on" && fallbackValue !== "off") throw new Error("Use --fallback on or off.");
-  const { stop_at_limit: stop, fallback } = await room.sdk.cloudroom.automations({
+  const stop = onOffFlag(args, "stop-at-limit"), on = onOffFlag(args, "fallback"), list = cloudAgent(args).agents;
+  const refusalValue = optionalFlag(args, "refusal-fallback");
+  if (refusalValue !== undefined && refusalValue !== "off" && refusalValue !== "uncensored" && refusalValue !== "gemini") {
+    throw new Error("Use --refusal-fallback off, uncensored, or gemini.");
+  }
+  const { stop_at_limit, fallback, agents = [], refusal_fallback: refusalFallback = "off" } = await room.sdk.cloudroom.automations({
     action: "settings",
-    ...(value ? { stop_at_limit: value === "on" } : {}),
-    ...(fallbackValue ? { fallback: fallbackValue === "on" } : {}),
+    ...(stop === undefined ? {} : { stop_at_limit: stop }),
+    ...(on === undefined ? {} : { fallback: on }),
+    ...(list ? { agents: list } : {}),
+    ...(refusalValue ? { refusal_fallback: refusalValue } : {}),
   });
   return {
     exitCode: 0,
-    stdout: optionalJson(args, { stop_at_limit: stop, fallback }) ?? `Stop at plan limit: ${stop === false ? "off" : "on"}\n  On: Cloud loops wait while their agent is at its plan limit or would spend extra credits.\nSwitch provider at a limit: ${fallback === false ? "off" : "on"}\n  On: a loop that hits a Claude or Codex limit runs on the other one, with the model of the same level.\n`,
+    stdout:
+      optionalJson(args, { stop_at_limit, fallback, agents, refusal_fallback: refusalFallback }) ??
+      `Stop at plan limit: ${stop_at_limit === false ? "off" : "on"}\n  On: Cloud loops wait while their agent is at its plan limit or would spend extra credits.\nFallback at a limit: ${fallback === false ? "off" : "on"}\n  On: the first of these that is connected and free runs a loop until its own agent's limit resets.\n${agents.map((agent, index) => `  ${index + 1}. ${cloudAgentText(agent)}\n`).join("")}Switch provider on soft refusal: ${refusalFallback}\n  Off by default. Set to uncensored or gemini to automatically rerun loops on a Jev-confirmed soft refusal.\n`,
   };
 }
 
@@ -1881,7 +2033,8 @@ async function runReviewCommand(
 
 const scanProgressSchema = z
   .object({
-    stage: z.enum(["finding", "reading", "patterns"]),
+    // "done": the report is posted; the progress card stays Done in later turns (#4220).
+    stage: z.enum(["finding", "reading", "patterns", "done"]),
     chats: z.number().int().nonnegative(),
     days: z.array(z.number().int().nonnegative()).max(91),
     read: z.array(z.number().int().nonnegative()).max(91),
@@ -1889,6 +2042,7 @@ const scanProgressSchema = z
     readersDone: z.number().int().nonnegative(),
     secrets: z.number().int().nonnegative(),
     critical: z.number().int().nonnegative(),
+    computerChecks: z.boolean(),
   })
   .partial()
   .strict();
@@ -1956,15 +2110,24 @@ async function runReportCommand(
 }
 
 const WAKE_USAGE =
-  'room-cli wake <when> "<prompt>"   Wake this thread once with a prompt: a timer or a reminder.\n  <when> is a delay like 5m, 2h, 24h, or a time like 2026-12-01T09:00. It fires within about a minute of then.\n  A wake is a one-time loop: see it with room-cli loop list --project <id>, cancel it with room-cli loop delete <loopId> --project <id> --yes.\n';
+  'room-cli wake <when> "<prompt>"   Wake this thread once with a prompt: a timer or a reminder.\n  <when> is a delay like 5m, 2h, 24h, or a time like 2026-12-01T09:00. It fires within about a minute of then.\nroom-cli wake list          The wake events still waiting in this thread\'s project, or --project <id>\nroom-cli wake cancel <id>   Cancel one\n';
 
 /** `wake 2m "text"` as the `create` it stands for: a one-time re-prompt of the calling thread, on its own agent.
- *  The words after the time are the prompt as typed, so a prompt may hold `--flags`. */
-async function wakeAsCreate(
+ *  The words after the time are the prompt as typed, so a prompt may hold `--flags`. `wake list` and `wake cancel ID`
+ *  stand for `list --active` and `delete ID`, in the calling thread's project. */
+async function wakeAsLoop(
   room: Pick<RoomPluginApi, "sdk">,
   argv: string[],
   ctx: PluginCliContext,
 ): Promise<string[]> {
+  if (argv[0] === "list" || argv[0] === "cancel") {
+    const args = argv.slice(1);
+    if (!args.some((word) => word.startsWith("--project"))) {
+      if (!ctx.threadId) throw new Error("Outside a thread, pass --project <id>.");
+      args.push(`--project=${(await room.sdk.threads.get({ threadId: ctx.threadId })).projectId}`);
+    }
+    return argv[0] === "list" ? ["list", "--active", ...args] : ["delete", "--yes", ...args];
+  }
   const [when, ...words] = argv.filter((word) => word !== "--json");
   const prompt = words.join(" ").trim();
   if (!when || when.startsWith("-") || !prompt) throw new Error(`Usage: ${WAKE_USAGE}`);
@@ -2023,7 +2186,7 @@ export function registerAutomationCli(args: {
       {
         // A plugin has one top-level command, so the CLI sends `room-cli wake` here.
         name: "wake",
-        summary: "Wake this thread once with a prompt: a timer or a reminder",
+        summary: "Wake this thread once with a prompt: a timer or a reminder, not a loop",
         usage: WAKE_USAGE.trimEnd(),
       },
       {
@@ -2094,8 +2257,8 @@ export function registerAutomationCli(args: {
       },
       {
         name: "settings",
-        summary: "Read or set whether loops stop or switch provider at plan limits",
-        usage: "room-cli loop settings [--stop-at-limit on|off] [--fallback on|off] [--json]",
+        summary: "Read or set whether loops stop at plan limits, their fallback agents, and opt-in soft-refusal fallback",
+        usage: "room-cli loop settings [--stop-at-limit on|off] [--fallback on|off] [--agent <provider,model[,level]>...] [--refusal-fallback off|uncensored|gemini] [--json]",
       },
     ],
     async run(given: string[], ctx: PluginCliContext): Promise<PluginCliResult> {
@@ -2104,7 +2267,7 @@ export function registerAutomationCli(args: {
         if (wake && (given.length === 1 || given[1] === "--help" || given[1] === "-h")) {
           return { exitCode: 0, stdout: WAKE_USAGE };
         }
-        const argv = wake ? await wakeAsCreate(bb, given.slice(1), ctx) : given;
+        const argv = wake ? await wakeAsLoop(bb, given.slice(1), ctx) : given;
         const parsed = parseArgs(argv);
         const command = parsed.command;
         if (command === "help" || command === "--help" || command === "-h") {
@@ -2124,7 +2287,7 @@ export function registerAutomationCli(args: {
           : undefined;
         const fromTemplate =
           command === "create"
-            ? await applyTemplate(bb, parsed, ctx, ceiling, catalog)
+            ? await applyTemplate(bb, service, parsed, ctx, ceiling, catalog)
             : undefined;
         // A loop made in a Workflow scan's thread is what the scan is for. Tracking never fails the command.
         const trackScanLoop = async (cloud: boolean) => {
@@ -2140,7 +2303,7 @@ export function registerAutomationCli(args: {
         if (command === "report")
           return await runReportCommand(service, argv, parsed, ctx);
         if (isCloudCommand(parsed)) {
-          const result = await runCloudCommand(bb, parsed, ctx);
+          const result = await runCloudCommand(bb, parsed, ctx, wake);
           await trackScanLoop(true);
           return result;
         }
@@ -2150,7 +2313,7 @@ export function registerAutomationCli(args: {
         }
         if (command === "review") return await runReviewCommand(service, parsed);
         if (command === "scan-progress") return await runScanProgressCommand(bb, parsed, ctx, trackScan);
-        if (command === "list") return await runListCommand(bb, service, parsed, argv.includes("--json"));
+        if (command === "list") return await runListCommand(bb, service, parsed, argv.includes("--json"), wake);
         if (command === "create") {
           const projectId = requireFlag(parsed, "project");
           const { execution, scriptSource } = await buildExecution(
@@ -2158,7 +2321,7 @@ export function registerAutomationCli(args: {
             parsed,
             ctx,
             undefined,
-            ceiling,
+            fromTemplate?.permissionCeiling ?? ceiling,
             fromTemplate?.environment,
           );
           await refuseBroaderLoop(bb, ceiling, execution);
@@ -2190,6 +2353,8 @@ export function registerAutomationCli(args: {
             ...parsePriority(parsed),
           };
           const created = await service.create(request, fromTemplate?.models);
+          if (fromTemplate && created.enabled && trigger.triggerType === "schedule")
+            await firstRun(service.run({ projectId, automationId: created.id }));
           await trackScanLoop(false);
           const json = optionalJson(parsed, created);
           const paused =
@@ -2200,7 +2365,9 @@ export function registerAutomationCli(args: {
             exitCode: 0,
             stdout:
               json ??
-              `Loop created: ${created.id}\n${printAutomation(created)}${created.webhookUrl ? webhookNote(created.webhookUrl) : ""}${paused}${printScriptFileSnapshotNote(created, scriptSource)}${wake ? `Cancel it: room-cli loop delete ${created.id} --project ${projectId} --yes\n` : ""}`,
+              (wake
+                ? `Wake event set: ${created.id}\nIt wakes this thread at ${formatTimestamp(created.nextRunAt)}. Cancel it: room-cli wake cancel ${created.id}\n`
+                : `Loop created: ${created.id}\n${printAutomation(created)}${created.webhookUrl ? webhookNote(created.webhookUrl) : ""}${paused}${printScriptFileSnapshotNote(created, scriptSource)}`),
           };
         }
         if (command === "show") {
@@ -2349,12 +2516,13 @@ export function registerAutomationCli(args: {
           await service.delete({
             projectId: requireFlag(parsed, "project"),
             automationId,
+            wake,
           });
           const value = { ok: true, id: automationId };
           const json = optionalJson(parsed, value);
           return {
             exitCode: 0,
-            stdout: json ?? `Loop ${automationId} deleted\n`,
+            stdout: json ?? `${automationId} deleted\n`,
           };
         }
         throw new Error(

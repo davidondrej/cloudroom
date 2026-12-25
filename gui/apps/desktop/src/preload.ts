@@ -75,6 +75,7 @@ import {
   ROOM_DESKTOP_BROWSER_SET_VISIBLE_WITHOUT_FOCUS_CHANNEL,
   ROOM_DESKTOP_BROWSER_SNAPSHOT_CHANNEL,
   ROOM_DESKTOP_BROWSER_STATE_CHANNEL,
+  ROOM_DESKTOP_BROWSER_STILL_CHANNEL,
   ROOM_DESKTOP_BROWSER_STOP_CHANNEL,
   ROOM_DESKTOP_BROWSER_STOP_FIND_IN_PAGE_CHANNEL,
   ROOM_DESKTOP_BROWSER_LIST_IMPORT_SOURCES_CHANNEL,
@@ -89,6 +90,8 @@ import {
   ROOM_DESKTOP_AUTO_RELOAD_CHECK_CHANNEL,
   ROOM_DESKTOP_AUTO_RELOAD_RESPONSE_CHANNEL,
   ROOM_DESKTOP_REPORT_FREEZES_CHANNEL,
+  ROOM_DESKTOP_SET_RECORDING_DETECT_CHANNEL,
+  ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL,
   ROOM_DESKTOP_GET_WINDOW_STATE_CHANNEL,
   ROOM_DESKTOP_OPEN_LINK_CHANNEL,
   ROOM_DESKTOP_TOP_RIGHT_DRAG_CHANNEL,
@@ -340,6 +343,9 @@ const roomBrowserApi: RoomDesktopBrowserApi = {
   onSnapshot(listener): RoomDesktopBrowserUnsubscribe {
     return addListener(browserSnapshotListeners, listener);
   },
+  async captureStill(tabId) {
+    return z.string().nullable().parse(await ipcRenderer.invoke(ROOM_DESKTOP_BROWSER_STILL_CHANNEL, { tabId }));
+  },
   findInPage(request): void {
     ipcRenderer.send(ROOM_DESKTOP_BROWSER_FIND_IN_PAGE_CHANNEL, request);
   },
@@ -395,6 +401,9 @@ const roomDesktopApi: RoomDesktopApi = {
     return currentInfo.pendingVersion;
   },
   platform: resolveRoomDesktopPlatform(process.platform),
+  get recordingApp() {
+    return currentInfo.recordingApp;
+  },
   get serverDaemonLogsAvailable() {
     return currentInfo.serverDaemonLogsAvailable;
   },
@@ -472,8 +481,14 @@ const roomDesktopApi: RoomDesktopApi = {
   reportRendererFreezes(freezeCount: number): void {
     ipcRenderer.send(ROOM_DESKTOP_REPORT_FREEZES_CHANNEL, freezeCount);
   },
-  openExternalUrl(url: string): void {
-    ipcRenderer.send(ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL, url);
+  setRecordingDetect(enabled: boolean): void {
+    ipcRenderer.send(ROOM_DESKTOP_SET_RECORDING_DETECT_CHANNEL, enabled);
+  },
+  setVoiceActive(active: boolean): void {
+    ipcRenderer.send(ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL, active);
+  },
+  openExternalUrl(url: string): Promise<boolean> {
+    return ipcRenderer.invoke(ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL, url);
   },
   async openComputer(handle: string | null): Promise<void> {
     await ipcRenderer.invoke(ROOM_DESKTOP_OPEN_COMPUTER_CHANNEL, handle);

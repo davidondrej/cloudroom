@@ -19,6 +19,7 @@ import {
   ResourceInfiniteScrollSentinel,
   useResourceInfiniteItems,
 } from "@cloudroom/shared-ui/resource-pagination";
+import { SOFT_CONTROL_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import {
@@ -34,24 +35,26 @@ import {
   usePluginList,
   type PluginListItem,
 } from "@/hooks/queries/plugin-settings-queries";
-import {
-  addPluginInitialFromEntry,
-  type AddPluginInitial,
-} from "./AddPluginDialog";
+import type { AddPluginInitial } from "./AddPluginDialog";
 import { usePluginEnabledToggle } from "./InstalledPluginsTab";
 import { PluginRowSignalView } from "./PluginRowSignal";
 import { UpdatePluginDialog } from "./UpdatePluginDialog";
 import {
   filterPluginRows,
   groupPluginRows,
+  installedPluginSections,
   isAlwaysEnabledRow,
   isCloudroomRow,
+  isCommunityRow,
+  isLocalRow,
+  isPreinstalledRow,
   pluginListFilter,
   pluginListRows,
   pluginRowHasUpdate,
   popularPluginRows,
   searchPluginRows,
   slicePluginGroups,
+  type InstalledRowSnapshot,
   type PluginListFilter,
   type PluginListGroup,
   type PluginListRow,
@@ -114,7 +117,6 @@ export function BrowsePluginsTab({
   const filter = pluginListFilter(searchParams.get("view"));
   const category = searchParams.get("category");
   const searching = deferredQuery.trim() !== "";
-  // The front page: Cloudroom's own plugins on top, everyone else's folded shut below.
   const front = filter === "all" && !searching;
   const catalogQuery = usePluginCatalogSearch("", { enabled: true });
   const listQuery = usePluginList({ enabled: true });
@@ -126,55 +128,80 @@ export function BrowsePluginsTab({
       ),
     [catalogQuery.data?.entries, listQuery.data?.plugins],
   );
-  const { browsableRows, alwaysEnabledRows } = useMemo(() => {
-    const browsable: PluginListRow[] = [];
-    const alwaysOn: PluginListRow[] = [];
-    for (const row of rows) {
-      if (isAlwaysEnabledRow(row)) alwaysOn.push(row);
-      else browsable.push(row);
-    }
-    alwaysOn.sort((left, right) => left.title.localeCompare(right.title));
-    return { browsableRows: browsable, alwaysEnabledRows: alwaysOn };
-  }, [rows]);
-  const updateCount = useMemo(
-    () => rows.filter(pluginRowHasUpdate).length,
+  const browsableRows = useMemo(
+    () => rows.filter((row) => !isAlwaysEnabledRow(row)),
     [rows],
   );
-  const searchResults = useMemo(
-    () => (searching ? searchPluginRows(rows, filter, deferredQuery) : null),
-    [rows, filter, deferredQuery, searching],
+  const updateCount = useMemo(
+    () => browsableRows.filter(pluginRowHasUpdate).length,
+    [browsableRows],
   );
+  const searchResults = useMemo(
+    () =>
+      searching ? searchPluginRows(browsableRows, filter, deferredQuery) : null,
+    [browsableRows, filter, deferredQuery, searching],
+  );
+  // Freeze section membership and sort keys while Installed stays open so toggling a switch doesn't jump rows.
+  const [installedSnapshot] = useState(
+    () => new Map<string, InstalledRowSnapshot>(),
+  );
+  const installedSections = useMemo(() => {
+    if (searching || filter !== "installed") {
+      installedSnapshot.clear();
+      return null;
+    }
+    const activeIds = new Set<string>();
+    for (const row of browsableRows) {
+      if (!row.installed) continue;
+      activeIds.add(row.pluginId);
+      if (row.plugin !== null && !installedSnapshot.has(row.pluginId)) {
+        installedSnapshot.set(row.pluginId, {
+          preinstalled: isPreinstalledRow(row),
+          changedAt: row.plugin.changedAt,
+          enabled: row.plugin.enabled,
+        });
+      }
+    }
+    for (const id of installedSnapshot.keys()) {
+      if (!activeIds.has(id)) installedSnapshot.delete(id);
+    }
+    return installedPluginSections(browsableRows, installedSnapshot);
+  }, [browsableRows, filter, installedSnapshot, searching]);
   const groups = useMemo(
     () =>
-      searching
+      searching || filter === "installed"
         ? []
         : groupPluginRows(filterPluginRows(browsableRows, filter, "")),
     [browsableRows, filter, searching],
   );
-  const builtInRows = useMemo(
-    () => (searching ? [] : filterPluginRows(alwaysEnabledRows, filter, "")),
-    [alwaysEnabledRows, filter, searching],
-  );
-  const { cloudroomRows, thirdPartyGroups } = useMemo(() => {
-    const cloudroom: PluginListRow[] = [];
-    const thirdParty: PluginListRow[] = [];
-    for (const row of browsableRows) {
-      (isCloudroomRow(row) ? cloudroom : thirdParty).push(row);
-    }
-    return {
-      cloudroomRows: cloudroom,
-      thirdPartyGroups: groupPluginRows(thirdParty),
-    };
-  }, [browsableRows]);
+  const { officialRows, communityRows, localRows, thirdPartyGroups } =
+    useMemo(() => {
+      const officialRows: PluginListRow[] = [];
+      const communityRows: PluginListRow[] = [];
+      const localRows: PluginListRow[] = [];
+      const thirdParty: PluginListRow[] = [];
+      for (const row of browsableRows) {
+        if (isCloudroomRow(row)) officialRows.push(row);
+        else if (isCommunityRow(row)) communityRows.push(row);
+        else if (isLocalRow(row)) localRows.push(row);
+        else thirdParty.push(row);
+      }
+      return {
+        officialRows,
+        communityRows,
+        localRows,
+        thirdPartyGroups: groupPluginRows(thirdParty),
+      };
+    }, [browsableRows]);
 
   const handleOpenPlugin: OpenPlugin = (pluginId, trigger, marketplace) => {
     onOpenPlugin(pluginId, trigger, marketplace, flushQuery());
   };
 
   let content: ReactNode;
-  if (catalogQuery.isPending && rows.length === 0) {
+  if (catalogQuery.isPending && browsableRows.length === 0) {
     content = <ResourceListState state="loading" message="Loading plugins" />;
-  } else if (catalogQuery.isError && rows.length === 0) {
+  } else if (catalogQuery.isError && browsableRows.length === 0) {
     content = (
       <ResourceListState
         state="error"
@@ -195,17 +222,58 @@ export function BrowsePluginsTab({
           onOpenPlugin={handleOpenPlugin}
         />
       );
-  } else if (groups.length === 0 && builtInRows.length === 0) {
+  } else if (installedSections !== null) {
+    const hasInstalled =
+      installedSections.user.length > 0 ||
+      installedSections.preinstalled.length > 0;
+    content = !hasInstalled ? (
+      <ResourceListState state="empty" message={EMPTY_MESSAGES[filter]} />
+    ) : (
+      <>
+        <PluginSection
+          label="Your plugins"
+          note="Installed or enabled by you"
+          columns={1}
+          rows={installedSections.user}
+          onInstall={onInstall}
+          onOpenPlugin={handleOpenPlugin}
+        />
+        <PluginSection
+          label="Preinstalled"
+          note="Included with Cloudroom"
+          columns={1}
+          rows={installedSections.preinstalled}
+          onInstall={onInstall}
+          onOpenPlugin={handleOpenPlugin}
+        />
+      </>
+    );
+  } else if (groups.length === 0) {
     content = (
       <ResourceListState state="empty" message={EMPTY_MESSAGES[filter]} />
     );
-  } else if (groups.length === 0) {
-    content = null;
   } else if (front) {
     content = (
       <>
-        <CloudroomPlugins
-          rows={cloudroomRows}
+        <PluginSection
+          label="Cloudroom Official"
+          note="Built by the Cloudroom team"
+          featured
+          rows={officialRows}
+          onInstall={onInstall}
+          onOpenPlugin={handleOpenPlugin}
+        />
+        <PluginSection
+          label="Cloudroom Community"
+          note="Built by Cloudroom users"
+          rows={communityRows}
+          onInstall={onInstall}
+          onOpenPlugin={handleOpenPlugin}
+        />
+        <PluginSection
+          label="Your plugins"
+          note="Installed on this computer"
+          rows={localRows}
           onInstall={onInstall}
           onOpenPlugin={handleOpenPlugin}
         />
@@ -242,6 +310,7 @@ export function BrowsePluginsTab({
       bandClassName={PLUGINS_LIST_BAND_CLASSES}
       toolbar={
         <ResourceToolbar
+          soft
           searchValue={inputQuery}
           searchPlaceholder="Search plugins"
           onSearchChange={onQueryChange}
@@ -265,24 +334,17 @@ export function BrowsePluginsTab({
       <div
         className={cn(
           "pb-8",
-          front ? "space-y-6" : "space-y-3",
+          front || filter === "installed" ? "space-y-4" : "space-y-3",
           PLUGINS_LIST_BAND_CLASSES,
         )}
       >
         <PluginSafeModeBanner />
-        {catalogQuery.isError && rows.length > 0 ? (
+        {catalogQuery.isError && browsableRows.length > 0 ? (
           <p className="px-3 text-xs text-warning-text" role="status">
             The plugin catalog is not available. Showing installed plugins.
           </p>
         ) : null}
         {content}
-        {builtInRows.length > 0 ? (
-          <BuiltInPluginsSection
-            rows={builtInRows}
-            onInstall={onInstall}
-            onOpenPlugin={handleOpenPlugin}
-          />
-        ) : null}
       </div>
     </ResourceCollectionViewport>
   );
@@ -410,13 +472,13 @@ function PluginFilterToggle({
       onValueChange={(next) => {
         if (next !== "") onChange(pluginListFilter(next));
       }}
-      className="h-8 gap-0.5 rounded-md border border-input bg-background p-0.5"
+      className={cn("h-8 gap-0.5 p-0.5", SOFT_CONTROL_CLASS)}
     >
       {options.map((option) => (
         <ToggleGroupItem
           key={option.value}
           value={option.value}
-          className="h-6 rounded-sm px-2.5 text-xs font-medium text-muted-foreground shadow-none hover:bg-state-hover hover:text-foreground data-[state=on]:bg-state-active data-[state=on]:text-foreground data-[state=on]:hover:bg-state-active"
+          className="h-7 rounded-md px-2.5 text-xs font-medium text-muted-foreground shadow-none hover:bg-state-hover hover:text-foreground data-[state=on]:bg-foreground/19 data-[state=on]:text-foreground data-[state=on]:hover:bg-foreground/19"
         >
           {option.label}
         </ToggleGroupItem>
@@ -639,7 +701,6 @@ function CategoryPill({
   );
 }
 
-/** The header of a section that stays folded until clicked: its name, how many plugins it holds, and a short note. */
 function FoldButton({
   label,
   count,
@@ -657,55 +718,88 @@ function FoldButton({
     <button
       type="button"
       aria-expanded={open}
+      aria-label={`${label}, ${count} ${count === 1 ? "plugin" : "plugins"}. ${note}`}
       onClick={onToggle}
-      className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-x-3 rounded-lg px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
     >
-      <span className="flex items-center gap-1.5 font-medium">
+      <span className="flex items-center gap-2 font-medium">
         <Icon
           name="ChevronRight"
           className={cn("size-3.5 transition-transform", open && "rotate-90")}
           aria-hidden
         />
-        {label}
-        <span className="font-normal text-subtle-foreground">{count}</span>
+        <span
+          className={cn(
+            "text-[15px] font-semibold tracking-tight",
+            open && "text-foreground",
+          )}
+        >
+          {label}
+        </span>
+        <span className="font-normal tabular-nums text-subtle-foreground">
+          {count}
+        </span>
       </span>
       <span className="text-subtle-foreground">{note}</span>
     </button>
   );
 }
 
-/** The top of the front page: every plugin Cloudroom builds. The featured ones are cards, the rest a list. */
-function CloudroomPlugins({
+function PluginSection({
+  label,
+  note,
   rows,
+  featured = false,
+  defaultOpen = true,
+  columns = 2,
   onInstall,
   onOpenPlugin,
 }: {
+  label: string;
+  note: string;
   rows: readonly PluginListRow[];
+  featured?: boolean;
+  defaultOpen?: boolean;
+  columns?: 1 | 2;
   onInstall: (initial: AddPluginInitial) => void;
   onOpenPlugin: OpenPlugin;
 }) {
+  const [open, setOpen] = useState(defaultOpen);
   const [setUpdateTargetId, updateDialog] = useUpdateDialog(rows);
   if (rows.length === 0) return null;
+  const list = featured
+    ? rows.filter((row) => !FEATURED_PLUGIN_IDS.has(row.pluginId))
+    : rows;
   return (
-    <section aria-label="Cloudroom plugins" className="@container space-y-2">
-      <div className="px-1">
-        <h2 className="text-sm font-medium text-foreground">
-          Cloudroom plugins{" "}
-          <span className="font-normal text-subtle-foreground">
-            {rows.length}
-          </span>
-        </h2>
-        <p className="text-xs text-muted-foreground">Built for Cloudroom.</p>
-      </div>
-      <PluginsFeatured
-        rows={rows}
-        onInstall={onInstall}
-        onOpenPlugin={onOpenPlugin}
-      />
-      <div className="grid grid-cols-1 gap-x-4 gap-y-0.5 @3xl:grid-cols-2">
-        {rows
-          .filter((row) => !FEATURED_PLUGIN_IDS.has(row.pluginId))
-          .map((row) => (
+    <section
+      aria-label={label}
+      className="@container space-y-2 border-t border-border/60 pt-3 first:border-0 first:pt-0"
+    >
+      <h2>
+        <FoldButton
+          label={label}
+          count={rows.length}
+          note={note}
+          open={open}
+          onToggle={() => setOpen((current) => !current)}
+        />
+      </h2>
+      {open && featured && (
+        <PluginsFeatured
+          rows={rows}
+          onInstall={onInstall}
+          onOpenPlugin={onOpenPlugin}
+        />
+      )}
+      {open && (
+        <div
+          className={
+            columns === 1
+              ? "space-y-0.5"
+              : "grid grid-cols-1 gap-x-4 gap-y-0.5 @3xl:grid-cols-2"
+          }
+        >
+          {list.map((row) => (
             <PluginRow
               key={row.key}
               row={row}
@@ -714,14 +808,13 @@ function CloudroomPlugins({
               onUpdate={setUpdateTargetId}
             />
           ))}
-      </div>
+        </div>
+      )}
       {updateDialog}
     </section>
   );
 }
 
-/** Everyone else's plugins, folded shut under Cloudroom's: fewer of them are sure to work here. Open, they are
- *  ranked most installed first, and a category pill narrows the list to that category. */
 function ThirdPartyPlugins({
   groups,
   open,
@@ -755,7 +848,7 @@ function ThirdPartyPlugins({
   return (
     <section
       aria-label="Third-party compatible"
-      className="@container border-t border-border/60 pt-4"
+      className="@container border-t border-border/60 pt-3"
     >
       <FoldButton
         label="Third-party compatible"
@@ -903,9 +996,7 @@ function PluginRow({
           <ResourceInstallControl
             accessibleLabel={`Install ${row.title}`}
             className="h-7 px-2.5 text-xs"
-            onAction={() =>
-              row.entry && onInstall(addPluginInitialFromEntry(row.entry))
-            }
+            onAction={() => row.entry && onInstall(row.entry)}
           />
         ) : null}
       </div>
@@ -966,51 +1057,6 @@ function PluginRowIcon({
         </span>
       ) : null}
     </span>
-  );
-}
-
-/** Always-on built-in plugins: collapsed at the bottom with no toggles so users can inspect status without disabling them. */
-function BuiltInPluginsSection({
-  rows,
-  onInstall,
-  onOpenPlugin,
-}: {
-  rows: readonly PluginListRow[];
-  onInstall: (initial: AddPluginInitial) => void;
-  onOpenPlugin: OpenPlugin;
-}) {
-  const [open, setOpen] = useState(false);
-  const [setUpdateTargetId, updateDialog] = useUpdateDialog(rows);
-  return (
-    <section
-      aria-label="Built into Cloudroom"
-      className="@container border-t border-border/60 pt-4"
-    >
-      <FoldButton
-        label="Built into Cloudroom"
-        count={rows.length}
-        note="Always on"
-        open={open}
-        onToggle={() => setOpen((current) => !current)}
-      />
-      {open ? (
-        <div
-          className="mt-2 grid grid-cols-1 gap-x-4 gap-y-0.5 @3xl:grid-cols-2"
-          data-testid="builtin-plugin-list"
-        >
-          {rows.map((row) => (
-            <PluginRow
-              key={row.key}
-              row={row}
-              onInstall={onInstall}
-              onOpenPlugin={onOpenPlugin}
-              onUpdate={setUpdateTargetId}
-            />
-          ))}
-        </div>
-      ) : null}
-      {updateDialog}
-    </section>
   );
 }
 

@@ -4,23 +4,53 @@ import {
   pluginMarketplaceNameSchema,
   pluginMarketplaceRefreshRequestSchema,
 } from "@cloudroom/server-contract";
-import type { Hono } from "hono";
-import type {
-  PluginCatalogEntrySelector,
-  PluginCatalogService,
-} from "../services/plugin-catalog/plugin-catalog-service.js";
+import type { Context, Hono } from "hono";
+import type { z } from "zod";
 import { errorMessage } from "../services/lib/error-log-fields.js";
+import type { PluginCatalogService } from "../services/plugin-catalog/plugin-catalog-service.js";
 import { hashedAssetCacheControl } from "./plugin-image-response.js";
 
-function entrySelector(
-  entryId: string | undefined,
-  marketplace: string | undefined,
-): PluginCatalogEntrySelector | null {
-  const parsed = pluginCatalogInstallRequestSchema.safeParse({
-    entryId,
-    ...(marketplace === undefined ? {} : { marketplace }),
-  });
-  return parsed.success ? parsed.data : null;
+const CATALOG_ICON_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+function respondUnprocessable(context: Context, error: string): Response {
+  return context.json({ error }, 422);
+}
+
+async function runValidatedAction<TInput>(args: {
+  context: Context;
+  execute: (input: TInput) => Promise<Record<string, unknown>>;
+  invalidMessage: string;
+  parse: () => Promise<TInput | null> | TInput | null;
+}): Promise<Response> {
+  const input = await args.parse();
+  if (input === null) {
+    return respondUnprocessable(args.context, args.invalidMessage);
+  }
+  try {
+    return args.context.json(await args.execute(input));
+  } catch (error) {
+    return respondUnprocessable(args.context, errorMessage(error));
+  }
+}
+
+async function runJsonCatalogAction<TSchema extends z.ZodType>(args: {
+  context: Context;
+  emptyDefault?: unknown;
+  execute: (input: z.output<TSchema>) => Promise<Record<string, unknown>>;
+  invalidMessage: string;
+  schema: TSchema;
+}): Promise<Response> {
+  const raw: unknown = await args.context.req.json().catch(() => null);
+  const checked = args.schema.safeParse(raw ?? args.emptyDefault ?? null);
+  if (!checked.success) {
+    return respondUnprocessable(args.context, args.invalidMessage);
+  }
+  try {
+    return args.context.json(await args.execute(checked.data));
+  } catch (error) {
+    return respondUnprocessable(args.context, errorMessage(error));
+  }
 }
 
 export function registerPluginCatalogRoutes(
@@ -33,8 +63,8 @@ export function registerPluginCatalogRoutes(
 
   app.get("/plugin-catalog/search", async (context) =>
     context.json({
-      results: await catalog.search(context.req.query("q") ?? ""),
       collections: catalog.collections(),
+      results: await catalog.search(context.req.query("q") ?? ""),
     }),
   );
 
@@ -43,114 +73,95 @@ export function registerPluginCatalogRoutes(
       context.req.param("marketplace"),
       context.req.param("entryId"),
     );
-    if (icon === undefined) {
-      return context.json({ ok: false, error: "unknown catalog icon" }, 404);
+    if (!icon) {
+      return context.json({ error: "unknown catalog icon", ok: false }, 404);
     }
     return context.body(new Uint8Array(icon.bytes), 200, {
-      "content-type": icon.contentType,
       "cache-control": hashedAssetCacheControl(
         context.req.query("h"),
         icon.hash,
       ),
-      "content-security-policy":
-        "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      "content-security-policy": CATALOG_ICON_CSP,
+      "content-type": icon.contentType,
       "x-content-type-options": "nosniff",
     });
   });
 
-  app.get("/plugin-catalog/install-plan", async (context) => {
-    const selector = entrySelector(
-      context.req.query("entryId"),
-      context.req.query("marketplace"),
-    );
-    if (selector === null) {
-      return context.json(
-        { error: "expected ?entryId=<id>[&marketplace=<name>]" },
-        422,
-      );
-    }
-    try {
-      return context.json({ plan: await catalog.installPlan(selector) });
-    } catch (error) {
-      return context.json({ error: errorMessage(error) }, 422);
-    }
-  });
+  app.get("/plugin-catalog/install-plan", (context) =>
+    runValidatedAction({
+      context,
+      execute: async (selector) => ({
+        plan: await catalog.installPlan(selector),
+      }),
+      invalidMessage: "expected ?entryId=<id>[&marketplace=<name>]",
+      parse: () => {
+        const marketplace = context.req.query("marketplace");
+        const checked = pluginCatalogInstallRequestSchema.safeParse({
+          entryId: context.req.query("entryId"),
+          ...(marketplace !== undefined ? { marketplace } : {}),
+        });
+        return checked.success ? checked.data : null;
+      },
+    }),
+  );
 
-  app.post("/plugin-catalog/install", async (context) => {
-    const json: unknown = await context.req.json().catch(() => null);
-    const body = pluginCatalogInstallRequestSchema.safeParse(json);
-    if (!body.success) {
-      return context.json(
-        {
-          error:
-            'expected { "entryId": string, "marketplace"?: string, "confirmedSource"?: object }',
-        },
-        422,
-      );
-    }
-    try {
-      return context.json({
+  app.post("/plugin-catalog/install", (context) =>
+    runJsonCatalogAction({
+      context,
+      execute: async (payload) => ({
         ok: true as const,
-        plugin: await catalog.install(body.data),
-      });
-    } catch (error) {
-      return context.json({ error: errorMessage(error) }, 422);
-    }
-  });
+        plugin: await catalog.install(payload),
+      }),
+      invalidMessage:
+        'expected { "entryId": string, "marketplace"?: string, "confirmedSource"?: object }',
+      schema: pluginCatalogInstallRequestSchema,
+    }),
+  );
 
   app.get("/marketplaces", (context) =>
     context.json({ marketplaces: catalog.listMarketplaces() }),
   );
 
-  app.post("/marketplaces", async (context) => {
-    const json: unknown = await context.req.json().catch(() => null);
-    const body = pluginMarketplaceAddRequestSchema.safeParse(json);
-    if (!body.success) {
-      return context.json({ error: 'expected { "source": string }' }, 422);
-    }
-    try {
-      return context.json({
+  app.post("/marketplaces", (context) =>
+    runJsonCatalogAction({
+      context,
+      execute: async (payload) => ({
+        marketplace: await catalog.addMarketplace(payload.source),
         ok: true as const,
-        marketplace: await catalog.addMarketplace(body.data.source),
-      });
-    } catch (error) {
-      return context.json({ error: errorMessage(error) }, 422);
-    }
-  });
+      }),
+      invalidMessage: 'expected { "source": string }',
+      schema: pluginMarketplaceAddRequestSchema,
+    }),
+  );
 
-  app.post("/marketplaces/refresh", async (context) => {
-    const json: unknown = await context.req.json().catch(() => null);
-    const body = pluginMarketplaceRefreshRequestSchema.safeParse(json ?? {});
-    if (!body.success) {
-      return context.json({ error: 'expected { "name"?: string }' }, 422);
-    }
-    try {
-      return context.json({
-        results: await catalog.refreshMarketplaces(body.data),
-      });
-    } catch (error) {
-      return context.json({ error: errorMessage(error) }, 422);
-    }
-  });
+  app.post("/marketplaces/refresh", (context) =>
+    runJsonCatalogAction({
+      context,
+      emptyDefault: {},
+      execute: async (payload) => ({
+        results: await catalog.refreshMarketplaces(payload),
+      }),
+      invalidMessage: 'expected { "name"?: string }',
+      schema: pluginMarketplaceRefreshRequestSchema,
+    }),
+  );
 
-  app.delete("/marketplaces/:name", async (context) => {
-    const parsedName = pluginMarketplaceNameSchema.safeParse(
-      context.req.param("name"),
-    );
-    if (!parsedName.success) {
-      return context.json(
-        { error: `invalid marketplace name "${context.req.param("name")}"` },
-        422,
-      );
-    }
-    try {
-      const removed = await catalog.removeMarketplace(parsedName.data);
-      return context.json({
-        ok: true as const,
-        convertedPluginIds: removed.convertedPluginIds,
-      });
-    } catch (error) {
-      return context.json({ error: errorMessage(error) }, 422);
-    }
+  app.delete("/marketplaces/:name", (context) => {
+    const rawName = context.req.param("name");
+    return runValidatedAction({
+      context,
+      execute: async (name) => {
+        const removed = await catalog.removeMarketplace(name);
+        return {
+          convertedPluginIds: removed.convertedPluginIds,
+          ok: true as const,
+        };
+      },
+      invalidMessage: `invalid marketplace name "${rawName}"`,
+      parse: () => {
+        const checked = pluginMarketplaceNameSchema.safeParse(rawName);
+        return checked.success ? checked.data : null;
+      },
+    });
   });
 }

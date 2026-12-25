@@ -6,10 +6,12 @@ import {
   type AppKeybindingOverrides,
 } from "@cloudroom/domain";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
-import { usePluginSlots } from "@/lib/plugin-slots";
-import { browserPlatform } from "@/lib/app-keybindings";
+import { usePluginSlots } from "@/lib/plugins/slots";
+import {
+  browserPlatform,
+  resolvePluginCommandDefaults,
+} from "@/lib/settings/shortcuts";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { resolvePluginCommandDefaults } from "@/lib/plugin-command-keybindings";
 
 const EMPTY_DEFAULTS: AppDefaultKeybindings = [];
 const EMPTY_OVERRIDES: AppKeybindingOverrides = [];

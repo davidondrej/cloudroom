@@ -46,10 +46,6 @@
       "type": "registry:ui"
     },
     {
-      "name": "chart",
-      "type": "registry:ui"
-    },
-    {
       "name": "checkbox",
       "type": "registry:ui"
     },

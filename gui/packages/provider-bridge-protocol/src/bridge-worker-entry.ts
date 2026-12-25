@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { createPluginProcessTempDir } from "@cloudroom/process-utils";
 import { readBoundedLines } from "./bridge-kit/bounded-line-reader.js";
 import {
+  type BridgeRecorder,
   createRecordingLineSplitter,
   getBridgeRecorder,
 } from "./bridge-kit/bridge-recorder.js";
@@ -14,106 +15,152 @@ import {
   type ProviderBridgeEntry,
 } from "./bridge-kit/provider-bridge-entry.js";
 
-const [bridgeModulePath, pluginId, dataDir, runtimeTempDir] =
-  process.argv.slice(2);
+const TEMP_DIR_PREFIX = "bb-provider-bridge";
 
-function fail(message: string): never {
+interface BootstrapArgs {
+  bridgeModulePath: string;
+  pluginId: string;
+  dataDir: string;
+  runtimeTempDir: string | undefined;
+}
+
+function exitWithError(message: string): never {
   process.stderr.write(`${message}\n`);
   process.exit(1);
 }
 
-if (
-  bridgeModulePath === undefined ||
-  !isAbsolute(bridgeModulePath) ||
-  pluginId === undefined ||
-  pluginId === "" ||
-  dataDir === undefined ||
-  !isAbsolute(dataDir)
-) {
-  fail(
-    "provider bridge bootstrap usage: <bridgeModulePath> <pluginId> <pluginDataDir> [<tempDir>] (absolute paths)",
-  );
+function parseBootstrapArgs(argv: readonly string[]): BootstrapArgs {
+  const [bridgeModulePath, pluginId, dataDir, runtimeTempDir] = argv.slice(2);
+  if (
+    !bridgeModulePath ||
+    !isAbsolute(bridgeModulePath) ||
+    !pluginId ||
+    !dataDir ||
+    !isAbsolute(dataDir)
+  ) {
+    exitWithError(
+      "provider bridge bootstrap usage: <bridgeModulePath> <pluginId> <pluginDataDir> [<tempDir>] (absolute paths)",
+    );
+  }
+  return { bridgeModulePath, pluginId, dataDir, runtimeTempDir };
 }
 
-// The runtime makes the folder. On Windows it removes it once this process and
-// its children are gone: a Windows stop (TerminateProcess) skips all the
-// cleanup below (#1578). The cleanup removes it too, so only a bridge folder in this
-// plugin's own `.cloudroom-tmp` is taken; otherwise the bridge makes its own.
-const givenTempDir =
-  runtimeTempDir !== undefined && isAbsolute(runtimeTempDir)
-    ? resolve(runtimeTempDir)
-    : undefined;
-const tempDir =
-  givenTempDir !== undefined &&
-  basename(givenTempDir).startsWith("bb-provider-bridge-") &&
-  dirname(givenTempDir) === join(await realpath(dataDir), ".cloudroom-tmp")
-    ? givenTempDir
-    : await createPluginProcessTempDir({
-        prefix: "bb-provider-bridge",
-        dataDir,
-      });
-
-// Runs on stdin close and again at exit: async shutdown may still write here.
-function removeTempDir(): void {
-  try {
-    rmSync(tempDir, { recursive: true, force: true });
-  } catch {}
+/**
+ * Adopt the runtime-provided temp dir only when it lives directly inside this
+ * plugin's own `.cloudroom-tmp` directory with our prefix. On Windows, stopping
+ * the bridge via TerminateProcess bypasses JS cleanup handlers (#1578), so the
+ * runtime creates and later removes the folder after the process tree exits;
+ * since this process also removes the folder on normal exit, we must never
+ * adopt an arbitrary path.
+ */
+async function resolveWorkerTempDir(
+  dataDir: string,
+  runtimeTempDir: string | undefined,
+): Promise<string> {
+  if (runtimeTempDir !== undefined && isAbsolute(runtimeTempDir)) {
+    const candidate = resolve(runtimeTempDir);
+    const expectedParent = join(await realpath(dataDir), ".cloudroom-tmp");
+    if (
+      basename(candidate).startsWith(`${TEMP_DIR_PREFIX}-`) &&
+      dirname(candidate) === expectedParent
+    ) {
+      return candidate;
+    }
+  }
+  return createPluginProcessTempDir({
+    prefix: TEMP_DIR_PREFIX,
+    dataDir,
+  });
 }
-process.once("exit", removeTempDir);
 
-const recorder = getBridgeRecorder();
-if (recorder !== null) {
-  const originalStdoutWrite = process.stdout.write.bind(process.stdout);
-  const outbound = createRecordingLineSplitter((line) =>
+function attachOutboundRecording(recorder: BridgeRecorder): void {
+  const rawWrite = process.stdout.write.bind(process.stdout);
+  const splitter = createRecordingLineSplitter((line) =>
     recorder.recordRuntimeLine("bridge→runtime", line),
   );
   process.stdout.write = ((
     chunk: string | Uint8Array,
     ...rest: unknown[]
   ): boolean => {
-    outbound.push(chunk);
-    return (originalStdoutWrite as (...args: unknown[]) => boolean)(
-      chunk,
-      ...rest,
-    );
+    splitter.push(chunk);
+    return (rawWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
   }) as typeof process.stdout.write;
   process.once("exit", () => recorder.close());
 }
 
-let entry: ProviderBridgeEntry;
-try {
-  const imported: unknown = await import(pathToFileURL(bridgeModulePath).href);
-  const parsed = parseProviderBridgeEntry(
-    typeof imported === "object" && imported !== null
-      ? Reflect.get(imported, PROVIDER_BRIDGE_EXPORT_NAME)
-      : undefined,
-  );
-  if (parsed.entry === null) {
-    fail(
-      `plugin "${pluginId}" cannot run as a provider bridge: its host artifact ${parsed.problem} (${bridgeModulePath})`,
+async function loadBridgeEntry(
+  bridgeModulePath: string,
+  pluginId: string,
+  cleanup: () => void,
+): Promise<ProviderBridgeEntry> {
+  try {
+    const loaded: unknown = await import(pathToFileURL(bridgeModulePath).href);
+    const candidate =
+      typeof loaded === "object" && loaded !== null
+        ? Reflect.get(loaded, PROVIDER_BRIDGE_EXPORT_NAME)
+        : undefined;
+    const result = parseProviderBridgeEntry(candidate);
+    if (result.entry === null) {
+      exitWithError(
+        `plugin "${pluginId}" cannot run as a provider bridge: its host artifact ${result.problem} (${bridgeModulePath})`,
+      );
+    }
+    return result.entry;
+  } catch (err) {
+    cleanup();
+    const detail = err instanceof Error ? err.message : String(err);
+    exitWithError(
+      `plugin "${pluginId}" failed to load its provider bridge: ${detail}`,
     );
   }
-  entry = parsed.entry;
-} catch (error) {
-  removeTempDir();
-  fail(
-    `plugin "${pluginId}" failed to load its provider bridge: ${error instanceof Error ? error.message : String(error)}`,
-  );
 }
 
-entry.start?.({ pluginId, dataDir, tempDir });
+const config = parseBootstrapArgs(process.argv);
+const tempDir = await resolveWorkerTempDir(
+  config.dataDir,
+  config.runtimeTempDir,
+);
+
+// Invoked both on stdin EOF and on process "exit" because async teardown may
+// still write files into tempDir after stdin closes.
+const cleanupTempDir = (): void => {
+  try {
+    rmSync(tempDir, { recursive: true, force: true });
+  } catch {
+    // Best-effort cleanup during shutdown.
+  }
+};
+process.once("exit", cleanupTempDir);
+
+const recorder = getBridgeRecorder();
+if (recorder !== null) {
+  attachOutboundRecording(recorder);
+}
+
+const entry = await loadBridgeEntry(
+  config.bridgeModulePath,
+  config.pluginId,
+  cleanupTempDir,
+);
+
+entry.start?.({
+  pluginId: config.pluginId,
+  dataDir: config.dataDir,
+  tempDir,
+});
 
 if (entry.onSigterm) {
   process.once("SIGTERM", entry.onSigterm);
 } else {
-  // The runtime stops bridges with SIGTERM, and dying by it skips the "exit"
-  // cleanup. The temp folder is in the data folder, where no OS cleaner
-  // removes it, so remove it and then die by the same signal.
+  // The runtime terminates bridges with SIGTERM, which bypasses Node's "exit"
+  // event. Because tempDir sits inside the plugin data directory (not OS /tmp),
+  // clean it up explicitly before re-raising SIGTERM to preserve signal exit.
   process.once("SIGTERM", () => {
-    removeTempDir();
+    cleanupTempDir();
     process.kill(process.pid, "SIGTERM");
   });
 }
+
 if (entry.onSigint) {
   process.once("SIGINT", entry.onSigint);
 }
@@ -133,7 +180,7 @@ readBoundedLines({
     );
   },
   onClose: () => {
-    removeTempDir();
+    cleanupTempDir();
     entry.onClose?.();
   },
 });

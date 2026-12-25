@@ -370,7 +370,7 @@ describe("plugin CLI commands (bb.cli.register + endpoints + skill + logs)", () 
     );
     const content = await readFile(skillFile, "utf8");
     expect(content).toContain("name: plugin-commands");
-    expect(content).toContain("capped at 1048576 UTF-8 bytes");
+    expect(content).toContain(`capped at ${PLUGIN_CLI_OUTPUT_MAX_BYTES} UTF-8 bytes`);
     expect(content).toContain("plugin_cli_output_too_large");
     expect(content).toContain("## room-cli acme — Acme tools");
     expect(content).toContain("room-cli acme issues [--json]");

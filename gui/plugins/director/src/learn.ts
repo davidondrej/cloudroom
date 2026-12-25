@@ -15,14 +15,14 @@ export function qualifiesForPostScanAutonomous(keptCount: number, totalCount: nu
 export type DirectorModeSetting = "learning" | "autonomous";
 export type DirectorState = "off" | DirectorModeSetting;
 
-/** Effective autonomy: honors explicit `mode` when set; falls back to `autonomous || reviewed >= goal` for pre-mode configs (ADR 20261205-123329). */
+/** Effective autonomy: honors explicit `mode` when set, also while signed out (`learned` is null); falls back to `autonomous || reviewed >= goal` for pre-mode configs (ADR 20261205-123329). */
 export function isAutonomous(
   config: { learning?: boolean; autonomous?: boolean; mode?: DirectorModeSetting },
   learned: { reviewed: number; goal: number } | null,
 ): boolean {
-  if (config.learning === false || learned === null) return true;
+  if (config.learning === false) return true;
   if (config.mode !== undefined) return config.mode === "autonomous";
-  return config.autonomous === true || learned.reviewed >= learned.goal;
+  return learned === null || config.autonomous === true || learned.reviewed >= learned.goal;
 }
 
 /** Unified 3-state Director mode: Off (paused), Learning (running, asks first), or Autonomous (running, acts alone). */
@@ -98,9 +98,9 @@ export function nextMilestone(reviewed: number, goal: number, offered: readonly 
 export const milestoneHint = (reviewed: number, goal: number) =>
   `\nMilestone reached (${reviewed} of ${goal}). Ask the user if they want you to start acting on your own now, and include this exact line on its own line (not in backticks):\n::director-mode{at="${reviewed}"}`;
 
-/** Appended to `room-cli director learn --auto` stdout when passive mini-scans reach the goal without auto-graduating. */
-export const goalReachedHint = (reviewed: number, goal: number) =>
-  `\nGoal reached (${reviewed} of ${goal}). Tell the user you now have ${reviewed} learnings and are ready to act on your own, and include this exact line on its own line (not in backticks):\n::director-mode{at="${goal}"}`;
+/** Appended to `room-cli director learn --auto` stdout when passive mini-scans cross the goal without auto-graduating. */
+export const goalReachedHint = (reviewed: number, goal: number, lessons: number) =>
+  `\nGoal reached (${reviewed} of ${goal}). Tell the user you now have ${lessons} ${lessons === 1 ? "learning" : "learnings"} and are ready to act on your own, and include this exact line on its own line (not in backticks):\n::director-mode{at="${goal}"}`;
 
 /** Sent when the user clicks Delegate on another thread (docs/scopes/director-discovery.md): very short, one message, and
  *  it acts right away whether or not it is still learning (David, 2026-12-06). */

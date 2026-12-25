@@ -1,22 +1,9 @@
+import * as Domain from "@cloudroom/domain";
+import * as semver from "@cloudroom/domain/semver";
+import * as PluginBuild from "@cloudroom/plugin-build";
 import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import * as semver from "@cloudroom/domain/semver";
-import {
-  derivePluginId,
-  isCodeThemeFilePath,
-  isPluginOwnedIconPath,
-  pluginPackageJsonSchema,
-  type UiCodeThemeDeclaration,
-} from "@cloudroom/domain";
 import { resolvePluginCodeThemePath } from "../system/code-themes.js";
-import {
-  readPluginPackageJsonFile,
-  resolveManifestAssetFile,
-  resolveManifestEntryFile,
-  resolveManifestPath,
-  assertValidPluginCompactIconSvg,
-  assertValidPluginIconSvg,
-} from "@cloudroom/plugin-build";
 
 export interface PluginManifest {
   id: string;
@@ -27,10 +14,7 @@ export interface PluginManifest {
   branding: {
     icon?: string;
     compactIconPath?: string;
-    logo?: {
-      lightPath: string;
-      darkPath?: string;
-    };
+    logo?: { lightPath: string; darkPath?: string };
     icons: ReadonlyMap<string, string>;
   };
   roomEngineRange: string | undefined;
@@ -43,7 +27,7 @@ export interface PluginManifest {
     name: string;
     description: string | null;
     cssPath: string;
-    codeTheme: UiCodeThemeDeclaration | null;
+    codeTheme: Domain.UiCodeThemeDeclaration | null;
     codeThemePaths: { dark?: string; light?: string };
   }>;
   skillsRootPaths: string[];
@@ -51,198 +35,255 @@ export interface PluginManifest {
   rootDir: string;
 }
 
-async function readSkillNames(rootPaths: string[]): Promise<string[]> {
-  const names = new Set<string>();
-  for (const rootPath of rootPaths) {
-    let entries;
-    try {
-      entries = await readdir(rootPath, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      try {
-        const skillFile = await lstat(join(rootPath, entry.name, "SKILL.md"));
-        if (!skillFile.isFile()) continue;
-      } catch {
-        continue;
-      }
-      names.add(entry.name);
+const IMAGE_ASSET_EXT_RE = /\.(svg|png|webp)$/i;
+
+async function scanSkillNames(rootPaths: readonly string[]): Promise<string[]> {
+  const discovered = new Set<string>();
+  for (const dir of rootPaths) {
+    for (const dirent of await readdir(dir, { withFileTypes: true }).catch(
+      () => [],
+    )) {
+      if (!dirent.isDirectory()) continue;
+      const info = await lstat(join(dir, dirent.name, "SKILL.md")).catch(
+        () => null,
+      );
+      if (info?.isFile()) discovered.add(dirent.name);
     }
   }
-  return [...names].sort();
+  return [...discovered].sort();
+}
+
+function resolveImagePath(rootDir: string, rel: string, field: string): string {
+  if (!IMAGE_ASSET_EXT_RE.test(rel)) {
+    throw new Error(
+      `manifest ${field} must point at a .svg, .png, or .webp file, got "${rel}"`,
+    );
+  }
+  return PluginBuild.resolveManifestPath(rootDir, rel, field);
+}
+
+async function resolveBrandingManifest(
+  rootDir: string,
+  key: string,
+  raw: {
+    icon?: string;
+    logo?: { light: string; dark?: string };
+    experimental_icons?: Record<string, string>;
+  },
+): Promise<PluginManifest["branding"]> {
+  const iconField = `${key}.branding.icon`;
+  const compactIconPath =
+    raw.icon !== undefined && Domain.isPluginOwnedIconPath(raw.icon)
+      ? resolveImagePath(rootDir, raw.icon, iconField)
+      : undefined;
+  const logo = raw.logo
+    ? {
+        lightPath: resolveImagePath(
+          rootDir,
+          raw.logo.light,
+          `${key}.branding.logo.light`,
+        ),
+        ...(raw.logo.dark !== undefined && {
+          darkPath: resolveImagePath(
+            rootDir,
+            raw.logo.dark,
+            `${key}.branding.logo.dark`,
+          ),
+        }),
+      }
+    : undefined;
+  if (compactIconPath !== undefined) {
+    const resolved = await PluginBuild.resolveManifestAssetFile(
+      rootDir,
+      compactIconPath,
+      iconField,
+    );
+    PluginBuild.assertValidPluginCompactIconSvg(
+      await readFile(resolved),
+      iconField,
+    );
+  }
+  if (logo !== undefined) {
+    await PluginBuild.resolveManifestAssetFile(
+      rootDir,
+      logo.lightPath,
+      `${key}.branding.logo.light`,
+    );
+    if (logo.darkPath !== undefined) {
+      await PluginBuild.resolveManifestAssetFile(
+        rootDir,
+        logo.darkPath,
+        `${key}.branding.logo.dark`,
+      );
+    }
+  }
+  const icons = new Map<string, string>();
+  for (const [name, rel] of Object.entries(raw.experimental_icons ?? {})) {
+    const label = `${key}.branding.experimental_icons["${name}"]`;
+    const resolved = await PluginBuild.resolveManifestAssetFile(
+      rootDir,
+      PluginBuild.resolveManifestPath(rootDir, rel, label),
+      label,
+    );
+    PluginBuild.assertValidPluginIconSvg(await readFile(resolved), label);
+    icons.set(name, resolved);
+  }
+  return {
+    ...(raw.icon !== undefined && { icon: raw.icon }),
+    ...(compactIconPath !== undefined && { compactIconPath }),
+    ...(logo !== undefined && { logo }),
+    icons,
+  };
+}
+
+async function resolveThemeDeclarations(
+  rootDir: string,
+  key: string,
+  rawThemes: ReadonlyArray<{
+    id: string;
+    name: string;
+    description?: string;
+    css: string;
+    codeTheme?: Domain.UiCodeThemeDeclaration;
+  }>,
+): Promise<PluginManifest["themes"]> {
+  const seen = new Set<string>();
+  const resolved: PluginManifest["themes"] = [];
+  for (const t of rawThemes) {
+    if (seen.has(t.id)) {
+      throw new Error(`manifest ${key}.themes contains duplicate id "${t.id}"`);
+    }
+    seen.add(t.id);
+    if (!t.css.toLowerCase().endsWith(".css")) {
+      throw new Error(
+        `manifest ${key}.themes theme "${t.id}" must point at a .css file`,
+      );
+    }
+    const codeTheme = t.codeTheme ?? null;
+    const codeThemePaths: { dark?: string; light?: string } = {};
+    for (const side of ["dark", "light"] as const) {
+      const ref = codeTheme?.[side];
+      if (ref !== undefined && Domain.isCodeThemeFilePath(ref)) {
+        codeThemePaths[side] = resolvePluginCodeThemePath(
+          rootDir,
+          t.id,
+          side,
+          ref,
+        );
+      }
+    }
+    resolved.push({
+      id: t.id,
+      name: t.name,
+      description: t.description ?? null,
+      cssPath: PluginBuild.resolveManifestPath(
+        rootDir,
+        t.css,
+        `${key}.themes.${t.id}.css`,
+      ),
+      codeTheme,
+      codeThemePaths,
+    });
+  }
+  const mustExist = async (filePath: string, msg: string) => {
+    await stat(filePath).catch(() => {
+      throw new Error(msg);
+    });
+  };
+  for (const t of resolved) {
+    await mustExist(
+      t.cssPath,
+      `manifest ${key}.themes theme "${t.id}" points at a missing file`,
+    );
+    for (const [side, filePath] of Object.entries(t.codeThemePaths)) {
+      await mustExist(
+        filePath,
+        `manifest ${key}.themes theme "${t.id}" codeTheme.${side} points at a missing file`,
+      );
+    }
+  }
+  return resolved;
 }
 
 export async function readPluginManifest(
   rootDir: string,
 ): Promise<PluginManifest> {
-  const packageJsonPath = join(rootDir, "package.json");
-  const json = await readPluginPackageJsonFile(packageJsonPath);
-  const parsed = pluginPackageJsonSchema.safeParse(json);
+  const raw = await PluginBuild.readPluginPackageJsonFile(
+    join(rootDir, "package.json"),
+  );
+  const parsed = Domain.pluginPackageJsonSchema.safeParse(raw);
   if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    const path = issue?.path.join(".") ?? "";
+    const first = parsed.error.issues[0];
+    const loc = first?.path.join(".") ?? "";
     throw new Error(
-      `invalid plugin package.json${path ? ` (${path})` : ""}: ${issue?.message ?? "unknown error"}`,
+      `invalid plugin package.json${loc ? ` (${loc})` : ""}: ${first?.message ?? "unknown error"}`,
     );
   }
-  const { name: packageName, version, engines, room, manifestKey } = parsed.data;
-  const sdkRange = engines?.roomPluginSdk ?? engines?.bbPluginSdk;
-  const sdkEngineKey =
-    engines?.roomPluginSdk !== undefined ? "engines.roomPluginSdk" : "engines.bbPluginSdk";
-  if (sdkRange !== undefined && semver.validRange(sdkRange) === null) {
+  const {
+    name: packageName,
+    version,
+    engines,
+    room,
+    manifestKey,
+  } = parsed.data;
+  const pluginSdkRange = engines?.roomPluginSdk ?? engines?.bbPluginSdk;
+  if (
+    pluginSdkRange !== undefined &&
+    semver.validRange(pluginSdkRange) === null
+  ) {
+    const sdkKey =
+      engines?.roomPluginSdk !== undefined
+        ? "engines.roomPluginSdk"
+        : "engines.bbPluginSdk";
     throw new Error(
-      `invalid plugin package.json (${sdkEngineKey}): must be a valid semver range`,
+      `invalid plugin package.json (${sdkKey}): must be a valid semver range`,
     );
   }
-  const serverEntry = await resolveManifestEntryFile(
+  const serverEntry = await PluginBuild.resolveManifestEntryFile(
     rootDir,
     room.server,
     `${manifestKey}.server`,
   );
   const hostEntry = room.host
-    ? await resolveManifestEntryFile(rootDir, room.host, `${manifestKey}.host`)
+    ? await PluginBuild.resolveManifestEntryFile(
+        rootDir,
+        room.host,
+        `${manifestKey}.host`,
+      )
+    : undefined;
+  const appEntry = room.app
+    ? PluginBuild.resolveManifestPath(rootDir, room.app, `${manifestKey}.app`)
     : undefined;
   const skillsRootPaths = (room.skills ?? ["skills"]).map((entry) =>
-    resolveManifestPath(rootDir, entry.replace(/\/\*$/, ""), `${manifestKey}.skills`),
-  );
-  const resolveBrandingAsset = (entry: string, label: string): string => {
-    if (!/\.(svg|png|webp)$/i.test(entry)) {
-      throw new Error(
-        `manifest ${label} must point at a .svg, .png, or .webp file, got "${entry}"`,
-      );
-    }
-    return resolveManifestPath(rootDir, entry, label);
-  };
-  const brandingLogo =
-    room.branding.logo === undefined
-      ? undefined
-      : {
-          lightPath: resolveBrandingAsset(
-            room.branding.logo.light,
-            `${manifestKey}.branding.logo.light`,
-          ),
-          ...(room.branding.logo.dark === undefined
-            ? {}
-            : {
-                darkPath: resolveBrandingAsset(
-                  room.branding.logo.dark,
-                  `${manifestKey}.branding.logo.dark`,
-                ),
-              }),
-        };
-  const brandingCompactIconPath =
-    room.branding.icon !== undefined && isPluginOwnedIconPath(room.branding.icon)
-      ? resolveBrandingAsset(room.branding.icon, `${manifestKey}.branding.icon`)
-      : undefined;
-  for (const [label, assetPath] of [
-    [`${manifestKey}.branding.icon`, brandingCompactIconPath],
-    [`${manifestKey}.branding.logo.light`, brandingLogo?.lightPath],
-    [`${manifestKey}.branding.logo.dark`, brandingLogo?.darkPath],
-  ] as const) {
-    if (assetPath === undefined) continue;
-    const realAsset = await resolveManifestAssetFile(rootDir, assetPath, label);
-    if (label === `${manifestKey}.branding.icon`) {
-      assertValidPluginCompactIconSvg(await readFile(realAsset), label);
-    }
-  }
-  const brandingIcons = new Map<string, string>();
-  for (const [name, entry] of Object.entries(
-    room.branding.experimental_icons ?? {},
-  )) {
-    const label = `${manifestKey}.branding.experimental_icons["${name}"]`;
-    const realAsset = await resolveManifestAssetFile(
+    PluginBuild.resolveManifestPath(
       rootDir,
-      resolveManifestPath(rootDir, entry, label),
-      label,
-    );
-    assertValidPluginIconSvg(await readFile(realAsset), label);
-    brandingIcons.set(name, realAsset);
-  }
-  const themeIds = new Set<string>();
-  const themes = (room.themes ?? []).map((theme) => {
-    if (themeIds.has(theme.id)) {
-      throw new Error(`manifest ${manifestKey}.themes contains duplicate id "${theme.id}"`);
-    }
-    themeIds.add(theme.id);
-    if (!theme.css.toLowerCase().endsWith(".css")) {
-      throw new Error(
-        `manifest ${manifestKey}.themes theme "${theme.id}" must point at a .css file`,
-      );
-    }
-    const codeTheme = theme.codeTheme ?? null;
-    const codeThemePaths: { dark?: string; light?: string } = {};
-    if (codeTheme?.dark !== undefined && isCodeThemeFilePath(codeTheme.dark)) {
-      codeThemePaths.dark = resolvePluginCodeThemePath(
-        rootDir,
-        theme.id,
-        "dark",
-        codeTheme.dark,
-      );
-    }
-    if (
-      codeTheme?.light !== undefined &&
-      isCodeThemeFilePath(codeTheme.light)
-    ) {
-      codeThemePaths.light = resolvePluginCodeThemePath(
-        rootDir,
-        theme.id,
-        "light",
-        codeTheme.light,
-      );
-    }
-    return {
-      id: theme.id,
-      name: theme.name,
-      description: theme.description ?? null,
-      cssPath: resolveManifestPath(rootDir, theme.css, `${manifestKey}.themes.${theme.id}.css`),
-      codeTheme,
-      codeThemePaths,
-    };
-  });
-  for (const theme of themes) {
-    try {
-      await stat(theme.cssPath);
-    } catch {
-      throw new Error(
-        `manifest ${manifestKey}.themes theme "${theme.id}" points at a missing file`,
-      );
-    }
-    for (const [side, path] of Object.entries(theme.codeThemePaths)) {
-      try {
-        await stat(path);
-      } catch {
-        throw new Error(
-          `manifest ${manifestKey}.themes theme "${theme.id}" codeTheme.${side} points at a missing file`,
-        );
-      }
-    }
-  }
+      entry.replace(/\/\*$/, ""),
+      `${manifestKey}.skills`,
+    ),
+  );
   return {
-    id: derivePluginId(packageName),
+    id: Domain.derivePluginId(packageName),
     packageName,
     version,
     name: room.name,
     description: room.description,
-    branding: {
-      ...(room.branding.icon === undefined ? {} : { icon: room.branding.icon }),
-      ...(brandingCompactIconPath === undefined
-        ? {}
-        : { compactIconPath: brandingCompactIconPath }),
-      ...(brandingLogo === undefined ? {} : { logo: brandingLogo }),
-      icons: brandingIcons,
-    },
+    branding: await resolveBrandingManifest(
+      rootDir,
+      manifestKey,
+      room.branding,
+    ),
     roomEngineRange: engines?.room ?? engines?.bb,
-    pluginSdkRange: sdkRange,
+    pluginSdkRange,
     serverEntry,
-    appEntry: room.app
-      ? resolveManifestPath(rootDir, room.app, `${manifestKey}.app`)
-      : undefined,
+    appEntry,
     hostEntry,
-    themes,
+    themes: await resolveThemeDeclarations(
+      rootDir,
+      manifestKey,
+      room.themes ?? [],
+    ),
     skillsRootPaths,
-    skillNames: await readSkillNames(skillsRootPaths),
+    skillNames: await scanSkillNames(skillsRootPaths),
     rootDir,
   };
 }

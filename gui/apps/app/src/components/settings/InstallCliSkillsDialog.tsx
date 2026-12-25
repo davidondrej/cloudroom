@@ -110,7 +110,7 @@ function InstallCliSkillsDialogContent({
       <DialogFooter>
         <Button
           type="button"
-          variant="outline"
+          variant="secondary"
           disabled={pending}
           onClick={onCancel}
         >

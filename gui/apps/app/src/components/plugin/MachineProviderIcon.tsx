@@ -7,19 +7,18 @@ export interface MachineProviderPresentation {
   logoUrl: string | null;
 }
 
-export function MachineProviderIcon({
-  provider,
-  className,
-}: {
+interface MachineProviderIconProps {
   provider: MachineProviderPresentation;
   className?: string;
-}) {
+}
+
+export function MachineProviderIcon(props: MachineProviderIconProps) {
   return (
     <ProviderIcon
       providerKind="machine"
-      provider={provider}
       fallback="Zap"
-      className={className}
+      provider={props.provider}
+      className={props.className}
     />
   );
 }

@@ -125,6 +125,8 @@ async function callRelay(
   body: unknown,
   timeoutMs: number,
 ): Promise<ComputersResult<unknown>> {
+  // The key travels only to cloudroom.run, whatever a saved or served credential names.
+  if (!isRelayUrl(credential.serverUrl)) return { ok: false, reason: "unavailable" };
   try {
     const response = await fetch(
       new URL(path, deriveConnectBaseUrl(credential.serverUrl)),
@@ -189,6 +191,8 @@ export async function openComputer(
   const parsed = openSchema.safeParse(result.value);
   if (!parsed.success) return { ok: false, reason: "unavailable" };
   const { url, cookie } = parsed.data;
+  // The app window gets this address with the app's full rights: only another Mac on cloudroom.run.
+  if (!isRelayUrl(url)) return { ok: false, reason: "unavailable" };
   // The relay's __Host- cookie must have no domain, so it stays on that one Mac's address.
   try {
     await cookies.set({

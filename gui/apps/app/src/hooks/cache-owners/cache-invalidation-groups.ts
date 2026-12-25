@@ -1,12 +1,11 @@
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
-import { getCachedProjectThreadListInvalidationQueryKeys } from "./query-cache";
 import {
   allProjectPathsQueryKeyPrefix,
   allProjectSourceBranchesQueryKeyPrefix,
   allThreadConversationOutlineQueryKeyPrefix,
   allThreadPendingInteractionsQueryKeyPrefix,
-  allThreadQueuedMessagesQueryKeyPrefix,
   allThreadQueryKeyPrefix,
+  allThreadQueuedMessagesQueryKeyPrefix,
   allThreadTimelineQueryKeyPrefix,
   allThreadTimelineTurnSummaryDetailsQueryKeyPrefix,
   hostPathExistenceQueryKeyPrefix,
@@ -16,150 +15,137 @@ import {
   projectSourceBranchesQueryKeyPrefix,
   projectsQueryKey,
   sidebarNavigationQueryKey,
-  threadQueuedMessagesQueryKey,
+  threadConversationOutlineQueryKeyPrefix,
   threadPendingInteractionsQueryKey,
   threadPromptHistoryQueryKey,
   threadPromptHistoryQueryKeyPrefix,
   threadQueryKey,
-  threadConversationOutlineQueryKeyPrefix,
+  threadQueuedMessagesQueryKey,
   threadSearchQueryKeyPrefix,
-  threadsQueryKey,
   threadTimelineQueryKeyPrefix,
   threadTimelineTurnSummaryDetailsQueryKeyPrefix,
+  threadsQueryKey,
 } from "../queries/query-keys";
+import { getCachedProjectThreadListInvalidationQueryKeys } from "./query-cache";
 
-interface ProjectScopedInvalidationArgs {
+type ScopedKeySpec = readonly [
+  byId: (id: string) => QueryKey,
+  forAll: () => QueryKey,
+];
+
+function resolveScopedSpecs(
+  id: string | undefined,
+  specs: readonly ScopedKeySpec[],
+): QueryKey[] {
+  return specs.map(([byId, forAll]) => (id ? byId(id) : forAll()));
+}
+
+const SPECS = {
+  outline: [
+    [
+      threadConversationOutlineQueryKeyPrefix,
+      allThreadConversationOutlineQueryKeyPrefix,
+    ],
+  ] as readonly ScopedKeySpec[],
+  pendingInteractions: [
+    [
+      threadPendingInteractionsQueryKey,
+      allThreadPendingInteractionsQueryKeyPrefix,
+    ],
+  ] as readonly ScopedKeySpec[],
+  projectPromptHistory: [
+    [projectPromptHistoryQueryKey, projectPromptHistoryQueryKeyPrefix],
+  ] as readonly ScopedKeySpec[],
+  projectSources: [
+    [projectPathsQueryKeyPrefix, allProjectPathsQueryKeyPrefix],
+    [
+      projectSourceBranchesQueryKeyPrefix,
+      allProjectSourceBranchesQueryKeyPrefix,
+    ],
+  ] as readonly ScopedKeySpec[],
+  threadDetail: [
+    [threadQueryKey, allThreadQueryKeyPrefix],
+  ] as readonly ScopedKeySpec[],
+  threadPromptHistory: [
+    [threadPromptHistoryQueryKey, threadPromptHistoryQueryKeyPrefix],
+  ] as readonly ScopedKeySpec[],
+  threadQueue: [
+    [threadQueuedMessagesQueryKey, allThreadQueuedMessagesQueryKeyPrefix],
+    [threadPromptHistoryQueryKey, threadPromptHistoryQueryKeyPrefix],
+  ] as readonly ScopedKeySpec[],
+  threadTimeline: [
+    [threadTimelineQueryKeyPrefix, allThreadTimelineQueryKeyPrefix],
+    [
+      threadConversationOutlineQueryKeyPrefix,
+      allThreadConversationOutlineQueryKeyPrefix,
+    ],
+    [
+      threadTimelineTurnSummaryDetailsQueryKeyPrefix,
+      allThreadTimelineTurnSummaryDetailsQueryKeyPrefix,
+    ],
+  ] as readonly ScopedKeySpec[],
+  threadTimelineWindow: [
+    [threadTimelineQueryKeyPrefix, allThreadTimelineQueryKeyPrefix],
+  ] as readonly ScopedKeySpec[],
+};
+
+export const getProjectListInvalidationQueryKeys = (): QueryKey[] => [
+  projectsQueryKey(),
+  sidebarNavigationQueryKey(),
+  threadSearchQueryKeyPrefix(),
+];
+
+export const getProjectPromptHistoryInvalidationQueryKeys = (arg: {
   projectId: string | undefined;
-}
+}): QueryKey[] => resolveScopedSpecs(arg.projectId, SPECS.projectPromptHistory);
 
-interface ThreadScopedInvalidationArgs {
-  threadId: string | undefined;
-}
+export const getProjectSourceDependentInvalidationQueryKeys = (arg: {
+  projectId: string | undefined;
+}): QueryKey[] => [
+  projectsQueryKey(),
+  sidebarNavigationQueryKey(),
+  hostPathExistenceQueryKeyPrefix(),
+  ...resolveScopedSpecs(arg.projectId, SPECS.projectSources),
+];
 
-interface ThreadListInvalidationArgs extends ProjectScopedInvalidationArgs {
+export const getThreadListInvalidationQueryKeys = (arg: {
+  projectId: string | undefined;
   queryClient: QueryClient;
-}
-
-export function getProjectListInvalidationQueryKeys(): QueryKey[] {
-  return [
-    projectsQueryKey(),
-    sidebarNavigationQueryKey(),
-    threadSearchQueryKeyPrefix(),
-  ];
-}
-
-export function getProjectPromptHistoryInvalidationQueryKeys({
-  projectId,
-}: ProjectScopedInvalidationArgs): QueryKey[] {
-  return projectId
-    ? [projectPromptHistoryQueryKey(projectId)]
-    : [projectPromptHistoryQueryKeyPrefix()];
-}
-
-export function getProjectSourceDependentInvalidationQueryKeys({
-  projectId,
-}: ProjectScopedInvalidationArgs): QueryKey[] {
-  const sharedKeys: QueryKey[] = [
-    projectsQueryKey(),
-    sidebarNavigationQueryKey(),
-    hostPathExistenceQueryKeyPrefix(),
-  ];
-  if (!projectId) {
-    return [
-      ...sharedKeys,
-      allProjectPathsQueryKeyPrefix(),
-      allProjectSourceBranchesQueryKeyPrefix(),
-    ];
-  }
-  return [
-    ...sharedKeys,
-    projectPathsQueryKeyPrefix(projectId),
-    projectSourceBranchesQueryKeyPrefix(projectId),
-  ];
-}
-
-export function getThreadListInvalidationQueryKeys({
-  projectId,
-  queryClient,
-}: ThreadListInvalidationArgs): QueryKey[] {
-  const threadListQueryKeys = projectId
+}): QueryKey[] => [
+  ...(arg.projectId
     ? getCachedProjectThreadListInvalidationQueryKeys({
-        projectId,
-        queryClient,
+        projectId: arg.projectId,
+        queryClient: arg.queryClient,
       })
-    : [threadsQueryKey()];
-  return [
-    ...threadListQueryKeys,
-    sidebarNavigationQueryKey(),
-    threadSearchQueryKeyPrefix(),
-  ];
-}
+    : [threadsQueryKey()]),
+  sidebarNavigationQueryKey(),
+  threadSearchQueryKeyPrefix(),
+];
 
-export function getThreadDetailInvalidationQueryKeys({
-  threadId,
-}: ThreadScopedInvalidationArgs): QueryKey[] {
-  return threadId ? [threadQueryKey(threadId)] : [allThreadQueryKeyPrefix()];
-}
+export const getThreadDetailInvalidationQueryKeys = (arg: {
+  threadId: string | undefined;
+}): QueryKey[] => resolveScopedSpecs(arg.threadId, SPECS.threadDetail);
 
-export function getThreadTimelineInvalidationQueryKeys({
-  threadId,
-}: ThreadScopedInvalidationArgs): QueryKey[] {
-  return threadId
-    ? [
-        threadTimelineQueryKeyPrefix(threadId),
-        threadConversationOutlineQueryKeyPrefix(threadId),
-        threadTimelineTurnSummaryDetailsQueryKeyPrefix(threadId),
-      ]
-    : [
-        allThreadTimelineQueryKeyPrefix(),
-        allThreadConversationOutlineQueryKeyPrefix(),
-        allThreadTimelineTurnSummaryDetailsQueryKeyPrefix(),
-      ];
-}
+export const getThreadTimelineInvalidationQueryKeys = (arg: {
+  threadId: string | undefined;
+}): QueryKey[] => resolveScopedSpecs(arg.threadId, SPECS.threadTimeline);
 
-export function getThreadConversationOutlineInvalidationQueryKeys({
-  threadId,
-}: ThreadScopedInvalidationArgs): QueryKey[] {
-  return threadId
-    ? [threadConversationOutlineQueryKeyPrefix(threadId)]
-    : [allThreadConversationOutlineQueryKeyPrefix()];
-}
+export const getThreadConversationOutlineInvalidationQueryKeys = (arg: {
+  threadId: string | undefined;
+}): QueryKey[] => resolveScopedSpecs(arg.threadId, SPECS.outline);
 
-export function getThreadTimelineWindowInvalidationQueryKeys({
-  threadId,
-}: ThreadScopedInvalidationArgs): QueryKey[] {
-  return threadId
-    ? [threadTimelineQueryKeyPrefix(threadId)]
-    : [allThreadTimelineQueryKeyPrefix()];
-}
+export const getThreadTimelineWindowInvalidationQueryKeys = (arg: {
+  threadId: string | undefined;
+}): QueryKey[] => resolveScopedSpecs(arg.threadId, SPECS.threadTimelineWindow);
 
-export function getThreadQueueContentInvalidationQueryKeys({
-  threadId,
-}: ThreadScopedInvalidationArgs): QueryKey[] {
-  if (!threadId) {
-    return [
-      allThreadQueuedMessagesQueryKeyPrefix(),
-      threadPromptHistoryQueryKeyPrefix(),
-    ];
-  }
-  return [
-    threadQueuedMessagesQueryKey(threadId),
-    threadPromptHistoryQueryKey(threadId),
-  ];
-}
+export const getThreadQueueContentInvalidationQueryKeys = (arg: {
+  threadId: string | undefined;
+}): QueryKey[] => resolveScopedSpecs(arg.threadId, SPECS.threadQueue);
 
-export function getThreadPromptHistoryInvalidationQueryKeys({
-  threadId,
-}: ThreadScopedInvalidationArgs): QueryKey[] {
-  return threadId
-    ? [threadPromptHistoryQueryKey(threadId)]
-    : [threadPromptHistoryQueryKeyPrefix()];
-}
+export const getThreadPromptHistoryInvalidationQueryKeys = (arg: {
+  threadId: string | undefined;
+}): QueryKey[] => resolveScopedSpecs(arg.threadId, SPECS.threadPromptHistory);
 
-export function getThreadPendingInteractionInvalidationQueryKeys({
-  threadId,
-}: ThreadScopedInvalidationArgs): QueryKey[] {
-  return threadId
-    ? [threadPendingInteractionsQueryKey(threadId)]
-    : [allThreadPendingInteractionsQueryKeyPrefix()];
-}
+export const getThreadPendingInteractionInvalidationQueryKeys = (arg: {
+  threadId: string | undefined;
+}): QueryKey[] => resolveScopedSpecs(arg.threadId, SPECS.pendingInteractions);

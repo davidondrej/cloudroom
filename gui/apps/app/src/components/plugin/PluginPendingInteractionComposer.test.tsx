@@ -10,7 +10,7 @@ import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   type PluginRegistrationSet,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { resetAllCrashedPluginSlotsForTest } from "./PluginSlotMount";
 import { PluginPendingInteractionComposer } from "./PluginPendingInteractionComposer";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
@@ -74,15 +74,15 @@ describe("PluginPendingInteractionComposer", () => {
       );
     }
     setPluginSlotRegistrations(
-      "secrets",
-      registrations([{ id: "secret-request", component: QuestionRenderer }]),
+      "demo",
+      registrations([{ id: "demo-form", component: QuestionRenderer }]),
     );
     renderComposer(
       <PluginPendingInteractionComposer
         interaction={interaction}
         request={{
-          pluginId: "secrets",
-          rendererId: "secret-request",
+          pluginId: "demo",
+          rendererId: "demo-form",
           title: interaction.payload.title,
           data: interaction.payload.data,
         }}
@@ -132,8 +132,8 @@ describe("PluginPendingInteractionComposer", () => {
       );
     }
     setPluginSlotRegistrations(
-      "secrets",
-      registrations([{ id: "secret-request", component: Renderer }]),
+      "demo",
+      registrations([{ id: "demo-form", component: Renderer }]),
     );
     const client = new QueryClient();
     const composer = (id: string) => (
@@ -141,8 +141,8 @@ describe("PluginPendingInteractionComposer", () => {
         <PluginPendingInteractionComposer
           interaction={{ ...interaction, id }}
           request={{
-            pluginId: "secrets",
-            rendererId: "secret-request",
+            pluginId: "demo",
+            rendererId: "demo-form",
             title: interaction.payload.title,
             data: interaction.payload.data,
           }}

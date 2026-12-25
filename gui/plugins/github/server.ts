@@ -1,6 +1,6 @@
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
-import { githubRpcContract, positiveIntSchema, repoSlugSchema, type RepoBinding } from "./src/contract.js";
+import { githubRpcContract, positiveIntSchema, repoSlugSchema, type RepoBinding, type SourceThread } from "./src/contract.js";
 import { buildAgentPrompt, GhClient, isGhMissingOrOffline, parsePullUrl, splitExtraRepos, type CommandRunner } from "./src/gh.js";
 import { GithubStore } from "./src/store.js";
 
@@ -276,6 +276,45 @@ export default async function registerGithubPlugin(api: RoomPluginApi, deps?: Gi
     startWork: ({ repo, number }) => spawnForItem("issue", repo, number),
     startReview: ({ repo, number }) => spawnForItem("pr", repo, number),
     listLinks: async () => ({ links: await store.listLinks() }),
+    async pullThreads({ repos }) {
+      const threads: Record<string, SourceThread> = {};
+      for (const { repo, projectId } of repos) {
+        if (!projectId) continue;
+        const pulls = store.pullBranches(repo);
+        if (!pulls.length) continue;
+        // Omitting archived includes both active and archived threads in one project query. Newest only: this runs on
+        // every sync, and loading all of a big project's threads (19,000+) would freeze the app.
+        const candidates = await api.sdk.threads.list({ projectId, sort: "created", limit: 1000 }).catch((error) => {
+          api.log.warn(`github: thread lookup for ${repo} failed: ${String(error)}`);
+          return [];
+        });
+        for (const { number, branch, createdAt } of pulls) {
+          const opened = Date.parse(createdAt);
+          if (!Number.isFinite(opened)) continue;
+          // Cloud threads have no local checkout. Their generated branches end in the
+          // last four characters of the thread ID, or the full ID for a loop run.
+          const suffix = /^(?:room|cloudroom)\/[^/]+-([a-z0-9]{4}|[a-z0-9]{10})$/.exec(branch)?.[1];
+          const matches = candidates.filter((thread) => {
+            if (thread.deletedAt != null || thread.createdAt > opened) return false;
+            if (suffix && !thread.id.endsWith(suffix)) return false;
+            if (thread.environmentBranchName) return thread.environmentBranchName === branch;
+            return thread.executionTarget === "cloud" && suffix !== undefined;
+          });
+          if (matches.length !== 1) continue;
+          const thread = matches[0]!;
+          threads[`${repo}#${number}`] = {
+            threadId: thread.id,
+            title: thread.title?.trim() || thread.titleFallback?.trim() || thread.id,
+            archived: thread.archivedAt != null,
+          };
+        }
+      }
+      return { threads };
+    },
+    async unarchiveThread({ threadId }) {
+      await api.sdk.threads.unarchive({ threadId });
+      return { ok: true as const };
+    },
     async pullForThread({ threadId }) {
       const thread = await api.sdk.threads.get({ threadId }).catch(() => null);
       const environmentId = thread?.environmentId ?? null;

@@ -1,5 +1,4 @@
 import {
-  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -27,6 +26,7 @@ import {
   type ProjectSourceDeleteDialogTarget,
 } from "@/components/dialogs/ProjectSourceDeleteDialog";
 import { MachineStatusDot } from "@/components/machines/MachineStatusDot";
+import { useRelativeTimeNow } from "@/components/machines/machine-status";
 import {
   formatGitRemote,
   pluralize,
@@ -57,27 +57,14 @@ import {
   useLocalPathPicker,
   type LocalPathSubmitParams,
 } from "@/hooks/useLocalPathPicker";
-import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
-import { formatRelativeTime } from "@/lib/relative-time";
+import { PERMISSION_MODE_OPTIONS } from "@/lib/composer/labels";
+import { formatRelativeTime } from "@/lib/threads/time";
 import {
   getSettingsMachineRoutePath,
   getSettingsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 
 const EMPTY_SOURCES: readonly LocalPathProjectSource[] = [];
-const RELATIVE_TIME_TICK_MS = 60_000;
-
-function useRelativeTimeNow(dataUpdatedAt: number): number {
-  const [tickNow, setTickNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(
-      () => setTickNow(Date.now()),
-      RELATIVE_TIME_TICK_MS,
-    );
-    return () => clearInterval(timer);
-  }, []);
-  return Math.max(tickNow, dataUpdatedAt);
-}
 
 function DetailList({ rows }: { rows: readonly [string, ReactNode][] }) {
   return (

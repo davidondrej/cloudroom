@@ -1,12 +1,16 @@
 import type { Context } from "hono";
 
+const IMMUTABLE_CACHE_HEADER = "public, max-age=31536000, immutable";
+const NO_STORE_CACHE_HEADER = "no-store";
+const IMAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'";
+
 export function hashedAssetCacheControl(
   requestedHash: string | undefined,
-  hash: string,
+  actualHash: string,
 ): string {
-  return requestedHash === hash
-    ? "public, max-age=31536000, immutable"
-    : "no-store";
+  return requestedHash === actualHash
+    ? IMMUTABLE_CACHE_HEADER
+    : NO_STORE_CACHE_HEADER;
 }
 
 export function pluginImageResponse(
@@ -14,10 +18,11 @@ export function pluginImageResponse(
   asset: { bytes: Uint8Array; contentType: string },
   cacheControl: string,
 ): Response {
-  return context.body(new Uint8Array(asset.bytes), 200, {
+  const payload = new Uint8Array(asset.bytes);
+  return context.body(payload, 200, {
+    "cache-control": cacheControl,
+    "content-security-policy": IMAGE_CSP,
     "content-type": asset.contentType,
     "x-content-type-options": "nosniff",
-    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
-    "cache-control": cacheControl,
   });
 }

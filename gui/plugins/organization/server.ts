@@ -1,4 +1,5 @@
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
+import { parseGithubRemote } from "@cloudroom/domain/github-remote";
 import { z } from "zod";
 import { handoffSchema, messageSchema, orgRpcContract, settingsSchema, sharedThreadSchema, STATE_CHANNEL, stateSchema, type OrgMessage, type OrgState } from "./contract.js";
 
@@ -7,9 +8,7 @@ import { handoffSchema, messageSchema, orgRpcContract, settingsSchema, sharedThr
 const RETRY_MS = 5 * 60_000, MIN_POLL_MS = 30_000, SAVED = "state", ARCHIVE_TRIES = 10;
 const EFFORT = z.enum(["low", "medium", "high", "xhigh", "max"]);
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-// GitHub must be the remote's host. Mirrors and local paths can contain the same owner/repo.
-const GITHUB_REMOTE = /^(?:(?:https?|git|ssh|git\+ssh|ssh\+git):\/\/(?:[^/?#\\@\s]+@)?(?:www\.)?github\.com(?::\d+)?\/|(?:[\w.-]+@)?github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i;
-const repoKey = (url: string | null | undefined) => url?.trim().match(GITHUB_REMOTE)?.[1]?.toLowerCase() ?? null;
+const repoKey = (url: string | null | undefined) => parseGithubRemote(url)?.toLowerCase() ?? null;
 
 /** The first message of a taken-over Cloud thread. */
 export function takeoverInput(handoff: z.infer<typeof handoffSchema>) {
@@ -37,6 +36,9 @@ export default async function plugin(room: RoomPluginApi) {
     return repo && state?.org?.repos.includes(repo) ? repo : null;
   };
   const account = async () => (await room.sdk.cloudroom.status().catch(() => null))?.account?.id ?? null;
+  // An invite is offered only with its admins (contract.ts). One without them was saved by an app from before 2026-12-20,
+  // or comes from an older website: it waits for a poll that names them.
+  const named = (next: OrgState): OrgState => ({ ...next, invites: next.invites.filter((invite) => invite.admins.length > 0) });
 
   // Each project's GitHub repo. A project the plugin hasn't seen yet triggers a reload, once.
   let loadingProjects: Promise<void> | null = null;
@@ -51,7 +53,7 @@ export default async function plugin(room: RoomPluginApi) {
     const saved = await room.storage.kv.get<{ account?: string; state: unknown }>(SAVED).catch(() => undefined);
     const parsed = saved?.account && saved.account === await account() ? stateSchema.safeParse(saved.state) : null;
     if (!parsed?.success || state) return;
-    state = parsed.data;
+    state = named(parsed.data);
     await loadProjects();
     publish();
   }
@@ -59,7 +61,8 @@ export default async function plugin(room: RoomPluginApi) {
   async function refresh() {
     const at = changes;
     try {
-      const next = stateSchema.parse(await website({ action: "state" }));
+      // `showsAdmins`: this app shows who runs a team before anyone accepts, so the website sends it invites (contract.ts).
+      const next = named(stateSchema.parse(await website({ action: "state", showsAdmins: true })));
       if (at !== changes) return;
       state = next;
       error = null;
@@ -109,9 +112,10 @@ export default async function plugin(room: RoomPluginApi) {
 
   // Team rules and a repo's own rules reach threads in the team's repos only, Local and Cloud; personal work never gets
   // them (ADR 0277, David 2026-10-22).
-  room.agents.contributeInstructions(({ projectId }) => {
+  // A named Cloud environment's thread gets none of the team's (#5059).
+  room.agents.contributeInstructions(({ threadId, projectId }) => {
     const org = state?.org;
-    if (!org) return null;
+    if (!org || state?.excluded.includes(threadId)) return null;
     if (!repos.has(projectId) && !asked.has(projectId)) { asked.add(projectId); void loadProjects(); }
     const repo = inOrg(projectId);
     if (!repo) return null;
@@ -127,13 +131,14 @@ export default async function plugin(room: RoomPluginApi) {
   room.events.on("thread.idle", async ({ thread, lastAssistantText }) => {
     if (!state?.org || thread.executionTarget !== "cloud" || thread.parentThreadId || thread.archivedAt) return;
     const repo = inOrg(thread.projectId);
-    if (!repo || checked.has(thread.id) || state.mine.some((row) => row.thread === thread.id)) return;
+    if (!repo || checked.has(thread.id) || state.excluded.includes(thread.id) || state.mine.some((row) => row.thread === thread.id)) return;
     checked.add(thread.id);
     try {
-      const { shared } = z.object({ shared: z.boolean() }).parse(await website({
+      const { shared, eligible } = z.object({ shared: z.boolean(), eligible: z.boolean().default(true) }).parse(await website({
         action: "check", thread: thread.id, repo, title: thread.title ?? "", first: thread.titleFallback ?? "", reply: (lastAssistantText ?? "").slice(0, 2000),
       }));
-      state.mine.push({ thread: thread.id, shared, locked: false });
+      if (eligible) state.mine.push({ thread: thread.id, shared, locked: false });
+      else { state.excluded.push(thread.id); state.mine = state.mine.filter((row) => row.thread !== thread.id); }
       publish();
     } catch (failure) {
       checked.delete(thread.id);
@@ -177,7 +182,7 @@ export default async function plugin(room: RoomPluginApi) {
       const org = state?.org, adminsSee = org?.admins_see_locked ?? true;
       if (!org || org.member_view === "none") return { eligible: false, shared: false, adminsSee };
       const thread = await room.sdk.threads.get({ threadId }).catch(() => null);
-      const eligible = Boolean(thread && thread.executionTarget === "cloud" && !thread.parentThreadId && !thread.archivedAt && inOrg(thread.projectId));
+      const eligible = Boolean(thread && thread.executionTarget === "cloud" && !thread.parentThreadId && !thread.archivedAt && inOrg(thread.projectId) && !state?.excluded.includes(threadId));
       // Whether teammates see it: shared, or with "all team threads" unless its owner locked it.
       const row = state?.mine.find((item) => item.thread === threadId);
       return { eligible, shared: eligible && Boolean(row) && (org.member_view === "all" ? !row?.locked : Boolean(row?.shared)), adminsSee };
@@ -193,7 +198,7 @@ export default async function plugin(room: RoomPluginApi) {
       return result;
     },
     invite: async ({ orgId, accept }) => {
-      const next = stateSchema.parse(await website({ action: accept ? "accept" : "decline", orgId }));
+      const next = named(stateSchema.parse(await website({ action: accept ? "accept" : "decline", orgId, showsAdmins: true })));
       apply(next);
       wake?.();
       return { state: next, error };
@@ -212,7 +217,13 @@ export default async function plugin(room: RoomPluginApi) {
     },
     githubRepos: async () => {
       const github = await room.sdk.cloudroom.updateEnvironment({ action: "githubRepos" });
-      return { login: github.login ?? null, repos: github.available ?? [] };
+      return { login: github.login ?? null, repos: github.available ?? [], pushed: github.pushed ?? {} };
+    },
+    github: async ({ action, requestId }) => {
+      const cloud = room.sdk.cloudroom;
+      const auth = action === "login" ? await cloud.githubLogin(requestId) : action === "cancel" ? await cloud.cancelGithubLogin(requestId) : await cloud.githubAuth();
+      const url = auth.verification_url && new URL(auth.verification_url).origin === "https://github.com" ? auth.verification_url : null;
+      return { state: auth.state, code: auth.user_code, url, message: auth.message };
     },
   });
 }

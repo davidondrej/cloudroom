@@ -20,10 +20,7 @@ import {
   ResourceDetailIncludesSection,
 } from "@cloudroom/shared-ui/resource-list";
 import { RoomLogo } from "@/components/ui/cloudroom-logo";
-import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "@/components/dialogs/ConfirmDeleteDialog";
+import { Print, PrintDialog } from "@/components/plugin/PluginPrint";
 import { CreateWithTemplatesButton } from "@/components/create-via-prompt-examples";
 import { ProvenancePill } from "@/components/tools/ProvenancePill";
 import { SkillDetailView } from "@/components/tools/SkillDetailView";
@@ -35,7 +32,7 @@ import {
 } from "@/components/tools/skill-taxonomy";
 import type { ProviderInfo } from "@cloudroom/domain";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
-import { getProviderIconInfo } from "@/lib/provider-icon";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing";
 
 type ResourceProviderFilter = "room" | SkillProvider;
@@ -815,21 +812,30 @@ export function SkillDetailDialogView({
       }
       overflowMenu={headerActions}
       footer={
-        <ConfirmDeleteDialog
+        <PrintDialog
           open={confirmingDelete}
           onOpenChange={(open) => {
             if (!isDeleting) setConfirmingDelete(open);
           }}
+          testId="delete-skill-print"
         >
-          <ConfirmDeleteDialogContent
-            title="Delete skill?"
-            description={`Delete "${skill.name}" from its current location? This cannot be undone.`}
-            confirmLabel="Delete skill"
-            pending={isDeleting}
-            onConfirm={onDelete}
-            onCancel={() => setConfirmingDelete(false)}
-          />
-        </ConfirmDeleteDialog>
+          {confirmingDelete ? (
+            <Print
+              source="this can't be undone"
+              action={isDeleting ? "Deleting skill" : "Delete skill"}
+              name={skill.name}
+              what="Deletes its folder. Agents lose this copy."
+              icon="Zap"
+              removes
+              pending={isDeleting ? "Deleting…" : null}
+              approve={{ label: "Delete", onClick: onDelete }}
+              decline={{
+                label: "Cancel",
+                onClick: () => setConfirmingDelete(false),
+              }}
+            />
+          ) : null}
+        </PrintDialog>
       }
     />
   );

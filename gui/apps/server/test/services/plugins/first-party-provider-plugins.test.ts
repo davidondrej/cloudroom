@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ALWAYS_ENABLED_PLUGIN_ERROR } from "../../../src/services/plugins/builtin-registry.js";
 import { listSystemProviderInfos } from "../../../src/services/system/execution-options.js";
 import {
   withTestHarness,
@@ -39,21 +40,8 @@ const FIRST_PARTY_PROVIDER_DECLARATIONS = [
     displayName: "Antigravity",
     supportsThreadArchive: false,
     supportsThreadRename: false,
-    fork: "tip",
-    supportsManualCompaction: false,
-    supportsUsage: true,
-    visibility: "always",
-    hasLogo: true,
-  },
-  {
-    builtinName: "provider-acp",
-    pluginId: "provider-acp",
-    providerId: "acp-cursor",
-    displayName: "Cursor",
-    supportsThreadArchive: false,
-    supportsThreadRename: false,
     fork: "none",
-    supportsManualCompaction: false,
+    supportsManualCompaction: true,
     supportsUsage: true,
     visibility: "always",
     hasLogo: true,
@@ -68,6 +56,32 @@ const FIRST_PARTY_PROVIDER_DECLARATIONS = [
     fork: "checkpoint",
     supportsManualCompaction: true,
     supportsUsage: false,
+    visibility: "always",
+    hasLogo: true,
+  },
+  {
+    builtinName: "provider-acp",
+    pluginId: "provider-acp",
+    providerId: "acp-hermes-agent",
+    displayName: "Hermes Agent",
+    supportsThreadArchive: false,
+    supportsThreadRename: false,
+    fork: "tip",
+    supportsManualCompaction: false,
+    supportsUsage: false,
+    visibility: "always",
+    hasLogo: true,
+  },
+  {
+    builtinName: "provider-acp",
+    pluginId: "provider-acp",
+    providerId: "acp-cursor",
+    displayName: "Cursor",
+    supportsThreadArchive: false,
+    supportsThreadRename: false,
+    fork: "none",
+    supportsManualCompaction: false,
+    supportsUsage: true,
     visibility: "always",
     hasLogo: true,
   },
@@ -100,6 +114,19 @@ const FIRST_PARTY_PROVIDER_DECLARATIONS = [
   {
     builtinName: "provider-acp",
     pluginId: "provider-acp",
+    providerId: "acp-dsh",
+    displayName: "DeepSeek Harness",
+    supportsThreadArchive: false,
+    supportsThreadRename: false,
+    fork: "none",
+    supportsManualCompaction: false,
+    supportsUsage: false,
+    visibility: "always",
+    hasLogo: true,
+  },
+  {
+    builtinName: "provider-acp",
+    pluginId: "provider-acp",
     providerId: "acp-grok",
     displayName: "Grok Build",
     supportsThreadArchive: false,
@@ -118,19 +145,6 @@ const FIRST_PARTY_PROVIDER_DECLARATIONS = [
     supportsThreadArchive: false,
     supportsThreadRename: false,
     fork: "none",
-    supportsManualCompaction: false,
-    supportsUsage: false,
-    visibility: "installed",
-    hasLogo: true,
-  },
-  {
-    builtinName: "provider-acp",
-    pluginId: "provider-acp",
-    providerId: "acp-hermes-agent",
-    displayName: "Hermes Agent",
-    supportsThreadArchive: false,
-    supportsThreadRename: false,
-    fork: "tip",
     supportsManualCompaction: false,
     supportsUsage: false,
     visibility: "installed",
@@ -462,56 +476,62 @@ describe("first-party provider plugins", () => {
         expect(claude?.fallbackModels.map((model) => model.id)).toContain(
           "claude-opus-5[1m]",
         );
-        expect(claude?.envPassthrough).toEqual(["ROOM_CLAUDE_CODE_EXECUTABLE"]);
+        expect(claude?.envPassthrough).toEqual(["ROOM_CLAUDE_CODE_EXECUTABLE", "BB_CLAUDE_CODE_EXECUTABLE"]);
         expect(
           harness.deps.providerRegistry
             .get("codex")
             ?.info.serviceTiers?.map((tier) => tier.id),
-        ).toEqual(["default", "fast"]);
+        ).toEqual(["default", "fast", "ultrafast"]);
       },
     );
   }, 60_000);
 
-  it("disabling a provider plugin removes its provider, and re-enabling restores its position", async () => {
+  it("keeps core provider-pi always on, and disabling an optional provider plugin removes and restores its provider", async () => {
     await withTestHarness(
       { seedFirstPartyProviders: false },
       async (harness) => {
         const registry = harness.deps.providerRegistry;
         await installFirstPartyProviderPlugins(harness);
+        const beforeIds = registry.list().map((item) => item.info.id);
+        expect(registry.get("pi")?.pluginId).toBe("provider-pi");
+        await expect(
+          harness.pluginService.setEnabled("provider-pi", false),
+        ).rejects.toThrow(ALWAYS_ENABLED_PLUGIN_ERROR);
         expect(registry.get("pi")?.pluginId).toBe("provider-pi");
 
-        await harness.pluginService.setEnabled("provider-pi", false);
+        const entry = await harness.pluginService.install(
+          "builtin:provider-cloudroom-agent",
+          { kind: "root" },
+        );
+        expect(entry.status, entry.statusDetail ?? "").toBe("running");
+        expect(registry.get("cloudroom-agent")?.pluginId).toBe(
+          "provider-cloudroom-agent",
+        );
 
-        expect(registry.get("pi")).toBeNull();
-        expect(registry.getServerCapabilities("pi")).toBeNull();
-        expect(registry.getSupportedPermissionModes("pi")).toBeNull();
-        expect(registry.supportsFork("pi")).toBe(false);
-        expect(registry.supportsManualCompaction("pi")).toBe(false);
-        expect(registry.list().map((entry) => entry.info.id)).toEqual([
-          "claude-code",
-          "codex",
-          "acp-antigravity",
-          "acp-cursor",
-          "acp-opencode",
-          "acp-omp",
-          "acp-grok",
-          "acp-fx",
-          "acp-hermes-agent",
-          "acp-openclaw",
-          "acp-devin",
-          "acp-droid",
-          "acp-kilo",
-          "acp-cline",
-          "acp-kimi",
-          "acp-agent-zero",
-        ]);
+        await harness.pluginService.setEnabled(
+          "provider-cloudroom-agent",
+          false,
+        );
+
+        expect(registry.get("cloudroom-agent")).toBeNull();
+        expect(registry.getServerCapabilities("cloudroom-agent")).toBeNull();
+        expect(registry.getSupportedPermissionModes("cloudroom-agent")).toBeNull();
+        expect(registry.supportsFork("cloudroom-agent")).toBe(false);
+        expect(registry.supportsManualCompaction("cloudroom-agent")).toBe(
+          false,
+        );
+        expect(registry.list().map((item) => item.info.id)).toEqual(beforeIds);
         const infos = await listSystemProviderInfos(harness.deps, {});
-        expect(infos.find((info) => info.id === "pi")).toBeUndefined();
+        expect(
+          infos.find((info) => info.id === "cloudroom-agent"),
+        ).toBeUndefined();
 
-        await harness.pluginService.setEnabled("provider-pi", true);
-        expect(registry.get("pi")?.pluginId).toBe("provider-pi");
-        expect(registry.list().map((entry) => entry.info.id)).toEqual(
-          PROVIDER_IDS,
+        await harness.pluginService.setEnabled(
+          "provider-cloudroom-agent",
+          true,
+        );
+        expect(registry.get("cloudroom-agent")?.pluginId).toBe(
+          "provider-cloudroom-agent",
         );
       },
     );

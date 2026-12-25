@@ -10,7 +10,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) const LEVELS: [&str; 4] = ["off", "read-only", "ask", "full"];
@@ -143,22 +143,30 @@ const SIGKILL: i32 = 9;
 // /tmp/sh-thd-N, but never write into one that exists (another program's, while it reads it). bash picks that folder
 // with access(W_OK), which Seatbelt answers with file-write-data on the folder itself, so /private/tmp alone gets that:
 // it can't create, rename or remove anything there, since those check the entry's own path. They can listen on Unix
-// sockets only in their own temp folder. No signals to other processes, and no tools that drive apps or system
-// settings. Beyond those named tools, they cannot run programs from the temp folders, open apps or URLs through Launch
+// sockets only in their own temp folder. No signals to other processes, and no tools that drive apps, system settings
+// or the Keychain. Beyond those, they cannot run programs from the temp folders, open apps or URLs through Launch
 // Services, send Apple Events, create launchd jobs, or write preferences through cfprefsd.
 // Nothing they start outlives them (end). They also cannot reach this Mac's own servers and sockets or read Cloudroom's
-// folders beyond its tools, so they cannot act through the app or its tokens (ADR 0260). The internet works. Seatbelt's
-// localhost misses IPv4-mapped IPv6, so IPv6 is blocked outright and clients fall back to IPv4.
-const READ_ONLY: &str = r##"(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))(deny signal (target others))(deny process-exec (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/shortcuts") (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults"))(deny process-exec (subpath "/private/tmp") (subpath "/private/var/folders"))(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.open") (global-name "com.apple.lsd.openurl") (global-name "com.apple.lsd.modifydb"))(deny appleevent-send)(deny job-creation)(deny user-preference-write)(deny network-outbound (remote ip4 "localhost:*") (remote ip6 "*:*") (remote unix-socket))(allow network-outbound (literal "/private/var/run/mDNSResponder"))(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))"##;
+// folders beyond its tools (hidden_folders), so they cannot act through the app, its tokens or its browser's logins
+// (ADR 0260), nor the user's own keys (USER_KEYS). The internet works. Seatbelt's localhost misses IPv4-mapped IPv6, so
+// IPv6 is blocked outright and clients fall back to IPv4.
+const READ_ONLY: &str = r##"(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))(deny signal (target others))(deny process-exec (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/shortcuts") (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults") (literal "/usr/bin/security"))(deny process-exec (subpath "/private/tmp") (subpath "/private/var/folders"))(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.open") (global-name "com.apple.lsd.openurl") (global-name "com.apple.lsd.modifydb"))(deny appleevent-send)(deny job-creation)(deny user-preference-write)(deny network-outbound (remote ip4 "localhost:*") (remote ip6 "*:*") (remote unix-socket))(allow network-outbound (literal "/private/var/run/mDNSResponder"))(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))"##;
 // Cloudroom's own tools stay readable in its hidden data folder.
 pub(super) const READ_ONLY_TOOLS: &str = r#"(allow file-read* (literal (param "DATA")) (subpath (param "DATA_BIN")) (subpath (param "DATA_HARNESS")))"#;
 // Older machine installers kept the relay key in a temp file, and an interrupted install left it behind.
 pub(super) const READ_ONLY_OLD_KEYS: &str = r##"(regex #"/bb-app\.[^/]+/access\.curl$")"##;
+// The desktop app's name on each release channel. Its Electron profile, ~/Library/Application Support/NAME, holds the
+// built-in browser's logins (Electron keeps cookies in plain text) and the app's own sessions. As client.py's.
+const DESKTOP_APPS: [&str; 3] = ["Cloudroom", "Cloudroom Nightly", "Cloudroom Dev"];
+// The user's own SSH, cloud, GitHub and Docker logins (ADR 20261223-132238). As client.py's.
+pub(super) const USER_KEYS: &str = ".ssh .aws .azure .gnupg .kube .netrc .git-credentials .config/gh .config/gcloud .docker/config.json";
 const ASK: &str = "on run argv\nactivate\ndisplay dialog (item 1 of argv) with title \"Cloudroom\" buttons {\"Allow\", \"Allow for this sandbox\", \"Deny\"} default button \"Deny\" cancel button \"Deny\" with icon caution giving up after 300\nreturn button returned of result\nend run";
 
 const OFF: &str = "Mac access is off.";
 const LIMITED: &str = "This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.";
 const NO_MAC: &str = "Mac access is turned off for this Cloud loop. Do not retry. If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.";
+/// Loop denials can flip mid-wake after the user approves an inline chat card; re-check if `woke` moved or after 2 s.
+const NO_MAC_CACHE: Duration = Duration::from_secs(2);
 const ENVIRONMENT: &str = "This thread runs in a named Cloud environment, which keeps its logins and API keys apart from the Mac's, so it can't use the Mac. Do not retry. If the work needs the Mac, the user can run it in a Local thread or in a Cloud thread in the Default environment.";
 const UNCONFIRMED_KEYS: &str = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again.";
 const BAD_COPY: &str = "This copy has a name or place the Mac cannot use, so nothing was copied.";
@@ -175,6 +183,7 @@ const UNCONTAINED: &str =
     "This Mac can't make sure a read-only command leaves nothing running, so it did not run.";
 
 type Key = (String, String);
+type CachedScope = (Option<&'static str>, Instant, Option<SystemTime>);
 
 /// Why the website's row keeps a sandbox off the Mac, or None (`Jobs::limited`). A named Cloud environment
 /// (non-null `environment`, ADR 20261201-163000) never uses the Mac. Otherwise `allow_mac` (when the website sends it)
@@ -206,6 +215,15 @@ pub(super) fn scope(answer: &Value) -> Result<Option<&'static str>> {
     })
 }
 
+/// `NO_MAC` and `LIMITED` as Core tells the agent: a child started with `--secrets` is no loop.
+pub(crate) const KEPT_OFF: &str = "This thread has no access to the user's computer. Do not retry. A loop gets it in its settings (`room-cli loop update ID --allow-mac`) from its next run, a child thread when it starts (`room-cli thread spawn --allow-mac`).";
+
+/// `scope`'s refusal for Core's `mac status` and `mac run` while the Mac is away (#4152). None for an unconfirmed answer.
+pub(crate) fn refusal(answer: &Value) -> Option<&'static str> {
+    let why = scope(answer).ok().flatten()?;
+    Some(if why == ENVIRONMENT { why } else { KEPT_OFF })
+}
+
 /// Older setups stored on/off; on meant full access.
 pub(super) fn level(config: &Value) -> &'static str {
     match &config["macAccess"] {
@@ -224,7 +242,7 @@ fn rank(level: &str) -> usize {
 }
 
 /// The level the app saved, which setup may not have applied yet, or None without an app. Unreadable means off.
-fn saved_level(config: &Value) -> Option<&'static str> {
+pub(super) fn saved_level(config: &Value) -> Option<&'static str> {
     let file =
         Path::new(text(config, "connectionFile")?).with_file_name("cloudroom-mac-access.json");
     let raw = match std::fs::read_to_string(file) {
@@ -715,9 +733,12 @@ pub(super) fn staged_archive(
     Ok(archive)
 }
 
-/// Cloudroom's folders with keys: its data folders (this app's and any other copy's, like a dev build's), and each
-/// machine install here for another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's
-/// relay key. An install can be a link. Older installs could use another folder; their LaunchAgent names it.
+/// Cloudroom's folders with keys, in two lists. First its data folders (this app's and any other copy's, like a dev
+/// build's), whose tools stay readable (READ_ONLY_TOOLS). Then those nothing reopens: each machine install here for
+/// another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, the desktop app's
+/// profile on each release channel (DESKTOP_APPS), and the `cloudroom` CLI's config folder with its Compute API key, the
+/// one fixed place its configPath() names (cli/src/cloudroom.ts), and the user's own USER_KEYS. Any of them can be a
+/// link. Older installs could use another folder; their LaunchAgent names it.
 fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut machines = vec![home.join(".cloudroom-machines"), home.join(".bb-machines")];
     for root in machines.clone() {
@@ -765,6 +786,13 @@ fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
         }
         seen
     };
+    machines.extend(
+        DESKTOP_APPS
+            .iter()
+            .map(|name| home.join("Library/Application Support").join(name)),
+    );
+    machines.push(home.join(".config/cloudroom"));
+    machines.extend(USER_KEYS.split(' ').map(|name| home.join(name)));
     (
         real(vec![
             data.to_owned(),
@@ -814,9 +842,10 @@ pub(super) fn read_only(data: &Path, home: &Path, temp: &Path, marks: &[&str]) -
     } else {
         format!("(deny mach-lookup{names})")
     };
-    // Machine installs come last, after the tools and temp-folder exceptions, so neither can reopen them.
+    // The second list comes last, after the tools and temp-folder exceptions, so neither can reopen it. Only contents are
+    // hidden (file-read-data): without metadata, a plain `ls -la ~` fails.
     let profile = format!(
-        "{READ_ONLY}{names}(deny file-read*{}){READ_ONLY_TOOLS}(deny file-read* file-write*{} {READ_ONLY_OLD_KEYS})",
+        "{READ_ONLY}{names}(deny file-read-data{}){READ_ONLY_TOOLS}(deny file-read-data file-write*{} {READ_ONLY_OLD_KEYS})",
         subpaths("FOLDER", folders.len()),
         subpaths("MACHINE", machines.len())
     );
@@ -890,23 +919,39 @@ fn computer_name() -> String {
     name.chars().take(64).collect()
 }
 
-/// True when `ioreg -r -d1 -c IOPMrootDomain` shows a closed laptop lid that puts the Mac to sleep (so Dark Wake /
-/// Power Nap doesn't advertise a closed laptop as available, while desktop Macs and docked clamshell mode stay on).
+/// True when `ioreg -r -d1 -c IOPMrootDomain` shows macOS is in Dark Wake / Power Nap rather than Full Wake.
+/// Checks `System Capabilities` (`kIOPMSystemCapabilityGraphics`, 0x2) and `IOPMUserIsActive` instead of
+/// `AppleClamshellState` + `AppleClamshellCausesSleep`, because Apple Silicon leaves `AppleClamshellCausesSleep = Yes`
+/// even while docked to an external display in clamshell mode. Fails open if the field is missing or unparseable.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) fn clamshell_sleeping(ioreg: &str) -> bool {
-    let (mut closed, mut sleeps) = (false, false);
+pub(super) fn is_dark_wake(ioreg: &str) -> bool {
+    const GRAPHICS: u64 = 0x2; // kIOPMSystemCapabilityGraphics (IOKit/pwr_mgt/IOPM.h)
+    let (mut caps, mut user_active) = (None, false);
     for line in ioreg.lines() {
-        let line = line.trim();
-        if line.contains("\"AppleClamshellState\"") && line.ends_with("= Yes") {
-            closed = true;
-        } else if line.contains("\"AppleClamshellCausesSleep\"") && line.ends_with("= Yes") {
-            sleeps = true;
+        let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '|');
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key == "\"System Capabilities\"" {
+            let (body, radix) = match value
+                .strip_prefix("0x")
+                .or_else(|| value.strip_prefix("0X"))
+            {
+                Some(hex) => (hex, 16),
+                None => (value, 10),
+            };
+            caps = (!body.is_empty() && !body.starts_with(['+', '-']))
+                .then(|| u64::from_str_radix(body, radix).ok())
+                .flatten();
+        } else if key == "\"IOPMUserIsActive\"" && value == "Yes" {
+            user_active = true;
         }
     }
-    closed && sleeps
+    caps.is_some_and(|bits| (bits & GRAPHICS) == 0) && !user_active
 }
 
-async fn lid_asleep() -> bool {
+pub(super) async fn dark_wake() -> bool {
     if !cfg!(target_os = "macos") {
         return false;
     }
@@ -920,7 +965,7 @@ async fn lid_asleep() -> bool {
     )
     .await;
     output.ok().and_then(|res| res.ok()).is_some_and(|out| {
-        out.status.success() && clamshell_sleeping(&String::from_utf8_lossy(&out.stdout))
+        out.status.success() && is_dark_wake(&String::from_utf8_lossy(&out.stdout))
     })
 }
 
@@ -1097,10 +1142,6 @@ pub(super) fn end(mark: &str, allowed: Option<&str>) -> bool {
 /// A new session for each command and popup, so a stop ends everything it started.
 fn command(program: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
-    // Mac commands' curl and git verify with the macOS trust store, which blocks leaked CA keys such as eMudhra's.
-    if cfg!(target_os = "macos") && std::env::var_os("CURL_SSL_BACKEND").is_none() {
-        command.env("CURL_SSL_BACKEND", "secure-transport");
-    }
     unsafe {
         command.pre_exec(|| {
             setsid();
@@ -1157,8 +1198,9 @@ pub(super) struct Jobs {
     /// "Allow for this sandbox" trusts every agent on that sandbox's core (jobs carry no thread), until the helper
     /// restarts or the access level changes; with the level it was given at.
     trust: Mutex<(HashSet<Key>, Option<&'static str>)>,
-    /// Why each sandbox core may not use the Mac (`scope`), or None, asked once per wake, one question at a time.
-    lists: Mutex<HashMap<Key, Option<&'static str>>>,
+    /// Why each sandbox core may not use the Mac (`scope`), or None, asked once per wake (`NO_MAC` / `LIMITED` re-check
+    /// once `woke` is touched or after `NO_MAC_CACHE`), one question at a time.
+    lists: Mutex<HashMap<Key, CachedScope>>,
     checking: tokio::sync::Mutex<()>,
     pub(super) wanted: Mutex<HashSet<Key>>,
     /// Each Mac command also goes to the website's Jev check (ADR 0224). It never delays the job: at most four reports
@@ -1185,6 +1227,7 @@ pub(super) async fn serve(jobs: Arc<Jobs>) {
                 .and_then(|config| text(config, "device"))
                 .unwrap_or_default()
                 .to_owned();
+            let computer = config.as_ref().and_then(|c| text(c, "computer"));
             for core in listed {
                 if streams
                     .get(&core.key)
@@ -1192,7 +1235,11 @@ pub(super) async fn serve(jobs: Arc<Jobs>) {
                 {
                     streams.insert(
                         core.key.clone(),
-                        tokio::spawn(jobs.clone().follow(core, device.clone())),
+                        tokio::spawn(jobs.clone().follow(
+                            core,
+                            device.clone(),
+                            computer.map(str::to_owned),
+                        )),
                     );
                 }
             }
@@ -1380,10 +1427,10 @@ impl Jobs {
         .await;
     }
 
-    async fn follow(self: Arc<Self>, core: Core, device: String) {
+    async fn follow(self: Arc<Self>, core: Core, device: String, computer: Option<String>) {
         let mut delay = 2;
         while self.wanted.lock().unwrap().contains(&core.key) {
-            if lid_asleep().await {
+            if dark_wake().await {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                     _ = self.shared.nudge.notified() => {}
@@ -1391,7 +1438,9 @@ impl Jobs {
                 continue;
             }
             let mut opened = false;
-            let result = self.stream(&core, &device, &mut opened).await;
+            let result = self
+                .stream(&core, &device, computer.as_deref(), &mut opened)
+                .await;
             if opened {
                 delay = 2;
             }
@@ -1426,6 +1475,7 @@ impl Jobs {
         self: &Arc<Self>,
         core: &Core,
         device: &str,
+        computer: Option<&str>,
         opened: &mut bool,
     ) -> Result<()> {
         let os = if cfg!(target_os = "macos") {
@@ -1434,7 +1484,7 @@ impl Jobs {
             "linux"
         };
         let url = format!(
-            "{}/v1/mac/jobs?device={device}&boot={}&fetch=true&name={}&os={os}&standby=true",
+            "{}/v1/mac/jobs?device={device}&boot={}&fetch=true&name={}&os={os}&standby=true&back=true",
             core.url,
             self.shared.boot,
             quote_url(&self.name)
@@ -1444,6 +1494,9 @@ impl Jobs {
             .client()
             .get(url)
             .header("Accept", "text/event-stream");
+        if let Some(tag) = computer {
+            request = request.header("X-Cloudroom-Picker", tag);
+        }
         for (name, value) in &core.headers {
             request = request.header(name, value);
         }
@@ -1481,13 +1534,15 @@ impl Jobs {
                 } else if let Some(data) = line.strip_prefix("data:") {
                     let data: Value = serde_json::from_str(data)
                         .map_err(|error| Error::value(error.to_string()))?;
+                    if matches!(event.as_deref(), Some("job" | "ping" | "pair"))
+                        && dark_wake().await
+                    {
+                        return Ok(());
+                    }
                     match event.as_deref() {
                         Some("job") => self.take(core, device, data),
                         Some("cancel") => self.cancel(data["id"].as_str().unwrap_or_default()),
                         Some("ping") => {
-                            if lid_asleep().await {
-                                return Ok(());
-                            }
                             self.pong(core, device, data["id"].as_str().unwrap_or_default());
                         }
                         Some("pair") => return Err(Error::Http(403)),
@@ -1496,7 +1551,7 @@ impl Jobs {
                 } else if line.starts_with(':')
                     && (self.enabled().is_none()
                         || !self.wanted.lock().unwrap().contains(&core.key)
-                        || lid_asleep().await)
+                        || dark_wake().await)
                 {
                     return Ok(());
                 }
@@ -1598,16 +1653,28 @@ impl Jobs {
         if !core.sandbox {
             return None;
         }
+        let woke_mtime = || {
+            std::fs::metadata(self.shared.folder.join("woke"))
+                .and_then(|info| info.modified())
+                .ok()
+        };
+        let cached = || {
+            let entry = *self.lists.lock().unwrap().get(&core.key)?;
+            let recheck = matches!(entry.0, Some(NO_MAC | LIMITED));
+            (!recheck || (entry.1.elapsed() < NO_MAC_CACHE && woke_mtime() == entry.2))
+                .then_some(entry.0)
+        };
         let mut tries = 0;
         loop {
             // A known answer needs no lock, so one sandbox's check never holds up another's.
-            if let Some(limited) = self.lists.lock().unwrap().get(&core.key).copied() {
+            if let Some(limited) = cached() {
                 return limited.map(Into::into);
             }
             let one = self.checking.lock().await;
-            if self.lists.lock().unwrap().contains_key(&core.key) {
-                continue;
+            if let Some(limited) = cached() {
+                return limited.map(Into::into);
             }
+            let woke = woke_mtime();
             let answer: Result<Option<&'static str>> = async {
                 let token = text(&core.connection, "sandboxToken")
                     .ok_or_else(|| Error::value("No sign-in to check"))?;
@@ -1634,7 +1701,11 @@ impl Jobs {
             tries += 1;
             match answer {
                 Ok(limited) => {
-                    self.lists.lock().unwrap().insert(core.key.clone(), limited);
+                    self.lists
+                        .lock()
+                        .unwrap()
+                        .insert(core.key.clone(), (limited, Instant::now(), woke));
+                    return limited.map(Into::into);
                 }
                 // A network blip or website hiccup is asked again twice, without the lock (#2059). Any other answer
                 // decides at once.
@@ -1807,7 +1878,7 @@ impl Jobs {
                 body["script"] = Value::Null;
                 if !READING.swap(true, Ordering::SeqCst) {
                     let read = tokio::task::spawn_blocking(move || {
-                        let found = script_of(&job, &data);
+                        let found = script_of(&job, &data, &home());
                         READING.store(false, Ordering::SeqCst);
                         found
                     });
@@ -1958,7 +2029,16 @@ impl Jobs {
                 return json!({"state": "done", "code": 127, "stdout": "", "stderr": hex(error.to_string().as_bytes()), "truncated": false});
             }
         };
-        let login = login_shell().unwrap_or_else(|| "/bin/zsh".into());
+        let mut login = login_shell().unwrap_or_else(|| "/bin/zsh".into());
+        // Shells that can't parse the sh lines below run them through the system shell instead (#3989).
+        let name = login.rsplit('/').next().unwrap_or_default();
+        if ["xonsh", "nu", "csh", "tcsh", "elvish", "pwsh"].contains(&name) {
+            login = String::from(if cfg!(target_os = "macos") {
+                "/bin/zsh"
+            } else {
+                "/bin/sh"
+            });
+        }
         let fish = login.ends_with("/fish");
         // As in Local threads, Cloudroom's own tools come first, then the PATH the app read from an interactive login
         // shell, so tools set up in ~/.zshrc are found. On macOS that lookup always uses /bin/zsh, so other shells keep
@@ -2236,9 +2316,9 @@ impl Jobs {
             err.extend_from_slice(if truthy(&job["copy"]) {
                 PUSH_HINT
             } else if read_only {
-                b"\nCloudroom: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read Cloudroom's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
+                b"\nCloudroom: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read SSH and cloud keys, the Keychain or Cloudroom's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
             } else {
-                b"\nCloudroom: this ran read-only, without this Mac's local servers, sockets, or Cloudroom's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, rerun with `room-cli mac run --write ...`; the user approves it first.\n"
+                b"\nCloudroom: this ran read-only, without this Mac's local servers, sockets, SSH and cloud keys, Keychain, or Cloudroom's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, rerun with `room-cli mac run --write ...`; the user approves it first.\n"
             });
         }
         // Reading an iCloud file that "Optimize Mac Storage" moved off the Mac downloads it, which the sandbox blocks (#144).
@@ -2313,8 +2393,8 @@ fn local_disk(_: &std::fs::File, real: &Path) -> bool {
 /// It reads outside the read-only sandbox, and a read-only command can make links in /tmp (#4098), so it reads only a
 /// regular file with one name, on a local disk and downloaded (an iCloud file not downloaded has SF_DATALESS), whose
 /// real path from the open file names that same file and is not in Cloudroom's hidden folders (compared by identity,
-/// as in in_temp). Anything it can't tell attaches nothing. As in client.py.
-pub(super) fn script_of(job: &Value, data: &Path) -> Option<String> {
+/// as in in_temp). Anything it can't tell attaches nothing. As in client.py. `home` is the user's home folder.
+pub(super) fn script_of(job: &Value, data: &Path, home: &Path) -> Option<String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     #[cfg(target_os = "macos")]
     const O_NONBLOCK: i32 = 0x0004;
@@ -2333,18 +2413,17 @@ pub(super) fn script_of(job: &Value, data: &Path) -> Option<String> {
         info.file_type().is_file() && info.nlink() == 1 && !dataless
     };
     let id = |info: &std::fs::Metadata| (info.dev(), info.ino());
-    let home = home();
     let folder = home.join(expanduser(
         job["cwd"]
             .as_str()
             .filter(|cwd| !cwd.is_empty())
             .unwrap_or("~"),
-        &home,
+        home,
     ));
     for word in job["command"].as_str()?.split_whitespace() {
         let path = folder.join(expanduser(
             word.trim_matches(|c| "'\"();&|".contains(c)),
-            &home,
+            home,
         ));
         let remote = path.starts_with("/Volumes") || path.starts_with("/Network");
         if !script(&path) || (!cfg!(target_os = "macos") && remote) {
@@ -2374,7 +2453,7 @@ pub(super) fn script_of(job: &Value, data: &Path) -> Option<String> {
         {
             return None;
         }
-        let (folders, machines) = hidden_folders(data, &home);
+        let (folders, machines) = hidden_folders(data, home);
         let hidden: Vec<_> = folders
             .iter()
             .chain(&machines)

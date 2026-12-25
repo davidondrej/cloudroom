@@ -23,10 +23,28 @@ type QueuedRetry = {
   failureReason: string | null;
 };
 
+const agentsSchema = z.array(
+  z.object({ providerId: z.string(), model: z.string(), reasoningLevel: z.string() }),
+);
+const refusalFallbackSchema = z.enum(["off", "uncensored", "gemini"]);
+
 export const loopFallbackRpcContract = defineRpcContract({
+  /** Loops at a plan limit (switch + ordered agents) and opt-in soft-refusal fallback. The website keeps and checks all three. */
   loopFallback: {
-    input: z.object({ fallback: z.boolean().optional() }).strict(),
-    output: z.object({ fallback: z.boolean() }).strict(),
+    input: z
+      .object({
+        fallback: z.boolean().optional(),
+        agents: agentsSchema.optional(),
+        refusalFallback: refusalFallbackSchema.optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        fallback: z.boolean(),
+        agents: agentsSchema,
+        refusalFallback: refusalFallbackSchema,
+      })
+      .strict(),
   },
 });
 
@@ -254,12 +272,26 @@ export default async function plugin(room: RoomPluginApi) {
   });
 
   room.rpc.register(loopFallbackRpcContract, {
-    async loopFallback({ fallback }) {
+    async loopFallback({ fallback, agents, refusalFallback }) {
       const saved = await room.sdk.cloudroom.automations({
         action: "settings",
         ...(fallback === undefined ? {} : { fallback }),
+        ...(agents && {
+          agents: agents.map(({ providerId: harness, model, reasoningLevel: reasoning }) => ({ harness, model, reasoning })),
+        }),
+        ...(refusalFallback === undefined
+          ? {}
+          : { refusal_fallback: refusalFallback }),
       });
-      return { fallback: saved.fallback !== false };
+      return {
+        fallback: saved.fallback !== false,
+        agents: (saved.agents ?? []).map(({ provider, model, reasoning }) => ({
+          providerId: provider,
+          model: model!,
+          reasoningLevel: reasoning ?? "high",
+        })),
+        refusalFallback: saved.refusal_fallback ?? "off",
+      };
     },
   });
 

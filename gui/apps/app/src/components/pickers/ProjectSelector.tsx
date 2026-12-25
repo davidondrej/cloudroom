@@ -2,7 +2,8 @@ import { useCloudroomSignIn } from "@/hooks/queries/cloudroom-queries";
 import { useQuery } from "@tanstack/react-query";
 import { useGitlabConnection } from "@/hooks/useGitlabConnection";
 import { appToast } from "@/components/ui/app-toast";
-import { sdk } from "@/lib/sdk";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
+import { sdk } from "@/lib/net/sdk";
 import { useThisComputer } from "@/hooks/useHostDaemon";
 import { COMPUTER_TITLE, gitlabRepository, getHostPathComparisonKey, getHostPathDirname } from "@cloudroom/domain";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
@@ -27,7 +28,7 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import { FLOATING_DRAWER_CLASS_NAME } from "@cloudroom/shared-ui/responsive-overlay";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import { formatRelativeTime } from "@/lib/relative-time";
+import { formatRelativeTime } from "@/lib/threads/time";
 import { folderValue, tildePath } from "./folder-path";
 import {
   COMPACT_PICKER_ROW_CLASS_NAME,
@@ -874,6 +875,18 @@ function GitlabRepoRow({
   useEffect(() => {
     if (connection.error) appToast.error(connection.error);
   }, [connection.error]);
+  // The system browser didn't open (#4251): offer the sign-in link for any other browser.
+  const unopened = signIn.unopened;
+  useEffect(() => {
+    if (unopened)
+      appToast.error("Your browser didn't open", {
+        description: "Copy the sign-in link and paste it into any browser.",
+        action: {
+          label: "Copy link",
+          onClick: () => void copyToClipboardWithToast(unopened),
+        },
+      });
+  }, [unopened]);
   const [settled, setSettled] = useState("");
   useEffect(() => {
     const timer = setTimeout(() => setSettled(repo.repo), 400);

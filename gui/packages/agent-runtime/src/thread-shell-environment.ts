@@ -10,61 +10,14 @@ import type {
 /** fnm's per-shell link to the selected Node, as a PATH entry. */
 export const FNM_SHELL_LINK = /[^:]*fnm_multishells\/[^/:]+/gu;
 
-interface ThreadShellEnvironmentArgs {
-  environmentId: string;
-  projectId?: string;
-  threadStoragePath?: string;
-  threadId: string;
-}
-
-interface BuildThreadShellEnvironmentArgs extends ThreadShellEnvironmentArgs {
-  baseShellEnv: AgentRuntimeShellEnvironment | undefined;
-}
-
-/**
- * fnm gives every shell its own link to the selected Node, so `fnm use`
- * changes only that shell. Each thread gets its own link the same way (#1026).
- */
-function threadFnmEnv(
-  path: string | undefined,
-  threadId: string,
-): Record<string, string> {
-  const shared = path?.match(FNM_SHELL_LINK)?.[0];
-  if (path === undefined || shared === undefined) return {};
-  const own = `${shared}_${threadId}`;
-  try {
-    if (!lstatSync(own, { throwIfNoEntry: false })) {
-      symlinkSync(readlinkSync(shared), own);
-    }
-  } catch {
-    return {};
-  }
-  return { PATH: path.replace(shared, own), FNM_MULTISHELL_PATH: own };
-}
-
-export function buildThreadShellEnvironment(
-  args: BuildThreadShellEnvironmentArgs,
-): Record<string, string> {
-  return {
-    ...(args.baseShellEnv ?? {}),
-    ...threadFnmEnv(args.baseShellEnv?.PATH, args.threadId),
-    ...(args.projectId ? { ROOM_PROJECT_ID: args.projectId } : {}),
-    ...(args.threadStoragePath
-      ? { ROOM_THREAD_STORAGE: args.threadStoragePath }
-      : {}),
-    ROOM_THREAD_ID: args.threadId,
-    ROOM_ENVIRONMENT_ID: args.environmentId,
-  };
-}
-
 export interface ResolvedThreadEnvironmentEntry {
   name: string;
+  reason?: string;
   source:
     | "shell"
     | { plugin: string }
     | { core: "machine-git" | "machine-environment" };
   value: string | { masked: true };
-  reason?: string;
 }
 
 export interface DroppedThreadEnvironmentContribution {
@@ -72,80 +25,154 @@ export interface DroppedThreadEnvironmentContribution {
   plugin: string;
 }
 
-interface ResolveThreadEnvironmentArgs extends ThreadShellEnvironmentArgs {
+interface ThreadEnvIdentity {
+  environmentId: string;
+  projectId?: string;
+  threadId: string;
+  threadStoragePath?: string;
+}
+
+interface BuildThreadShellEnvironmentParams extends ThreadEnvIdentity {
+  baseShellEnv: AgentRuntimeShellEnvironment | undefined;
+}
+
+interface ResolveThreadEnvironmentParams extends ThreadEnvIdentity {
   baseShellEnv: AgentRuntimeShellEnvironment | undefined;
   contributedEnv: readonly AgentRuntimeContributedEnvEntry[];
   /** The environment the agent starts with on this computer: its user's own variables. */
   ownEnv?: Readonly<Record<string, string | undefined>>;
 }
 
-/** This computer's own DeepAPI setup, in its user's environment or `~/.deepapi`, wins over the key Cloudroom sends (#3119). */
-function hasOwnDeepapi(
-  env: Readonly<Record<string, string | undefined>>,
-): boolean {
-  return (
-    Boolean(env.DEEPAPI_API_KEY) ||
-    ["env", "env.ps1"].some((name) =>
-      existsSync(join(homedir(), ".deepapi", name)),
-    )
-  );
+const DEEPAPI_ENV_FILES = ["env", "env.ps1"] as const;
+
+/**
+ * fnm gives every shell its own link to the selected Node, so `fnm use`
+ * changes only that shell. Each thread gets its own link the same way (#1026).
+ */
+function buildIsolatedFnmOverrides(
+  rawPath: string | undefined,
+  threadId: string,
+): ReadonlyArray<readonly [string, string]> {
+  const sharedLink = rawPath?.match(FNM_SHELL_LINK)?.[0];
+  if (!rawPath || !sharedLink) return [];
+  const isolatedLink = `${sharedLink}_${threadId}`;
+  try {
+    if (!lstatSync(isolatedLink, { throwIfNoEntry: false })) {
+      symlinkSync(readlinkSync(sharedLink), isolatedLink);
+    }
+    return [
+      ["PATH", rawPath.replace(sharedLink, isolatedLink)],
+      ["FNM_MULTISHELL_PATH", isolatedLink],
+    ];
+  } catch {
+    return [];
+  }
 }
 
-export function resolveThreadEnvironment(args: ResolveThreadEnvironmentArgs): {
+export function buildThreadShellEnvironment({
+  baseShellEnv,
+  environmentId,
+  projectId,
+  threadId,
+  threadStoragePath,
+}: BuildThreadShellEnvironmentParams): Record<string, string> {
+  const pairs: Array<readonly [string, string]> = [
+    ...Object.entries(baseShellEnv ?? {}),
+    ...buildIsolatedFnmOverrides(baseShellEnv?.PATH, threadId),
+    ...(projectId ? ([["ROOM_PROJECT_ID", projectId]] as const) : []),
+    ...(threadStoragePath
+      ? ([["ROOM_THREAD_STORAGE", threadStoragePath]] as const)
+      : []),
+    ["ROOM_THREAD_ID", threadId],
+    ["ROOM_ENVIRONMENT_ID", environmentId],
+  ];
+  return Object.fromEntries(pairs);
+}
+
+/** This computer's own DeepAPI setup, in its user's environment or `~/.deepapi`, wins over the key Cloudroom sends (#3119). */
+function hasLocalDeepapiSetup(
+  baseShellEnv: AgentRuntimeShellEnvironment | undefined,
+  ownEnv: Readonly<Record<string, string | undefined>> | undefined,
+): boolean {
+  // The login shell's env counts too: a key exported in the user's shell profile is theirs.
+  // An explicit DEEPAPI_API_KEY in ownEnv (even empty) overrides baseShellEnv.
+  const effectiveKey =
+    ownEnv !== undefined && Object.hasOwn(ownEnv, "DEEPAPI_API_KEY")
+      ? ownEnv.DEEPAPI_API_KEY
+      : baseShellEnv?.DEEPAPI_API_KEY;
+  if (effectiveKey) return true;
+  const deepapiDir = join(homedir(), ".deepapi");
+  return DEEPAPI_ENV_FILES.some((file) => existsSync(join(deepapiDir, file)));
+}
+
+function contributionOwner(
+  source: AgentRuntimeContributedEnvEntry["source"],
+): string {
+  return "plugin" in source ? source.plugin : source.core;
+}
+
+export function resolveThreadEnvironment(
+  params: ResolveThreadEnvironmentParams,
+): {
   droppedContributions: DroppedThreadEnvironmentContribution[];
-  envVars: Record<string, string>;
   entries: ResolvedThreadEnvironmentEntry[];
+  envVars: Record<string, string>;
 } {
-  const envVars = buildThreadShellEnvironment(args);
+  const envVars = buildThreadShellEnvironment(params);
   const droppedContributions: DroppedThreadEnvironmentContribution[] = [];
   const entries: ResolvedThreadEnvironmentEntry[] = Object.entries(envVars).map(
-    ([name, value]) => ({
+    ([name, val]) => ({
       name,
       source: "shell",
-      value: diagnosticShellEnvValue(name, value),
+      value: diagnosticShellEnvValue(name, val),
     }),
   );
-  let ownDeepapi: boolean | undefined;
-  for (const contribution of args.contributedEnv) {
+
+  let cachedOwnDeepapi: boolean | undefined;
+  const serverUrl = params.baseShellEnv?.ROOM_SERVER_URL;
+
+  for (const contribution of params.contributedEnv) {
     if (contribution.deepapiFallback) {
-      // The login shell's env counts too: a key exported in the user's shell profile is theirs.
-      ownDeepapi ??= hasOwnDeepapi({ ...args.baseShellEnv, ...args.ownEnv });
-      if (ownDeepapi) continue;
+      cachedOwnDeepapi ??= hasLocalDeepapiSetup(
+        params.baseShellEnv,
+        params.ownEnv,
+      );
+      if (cachedOwnDeepapi) continue;
     }
-    let value: string;
-    if (typeof contribution.value === "string") {
-      value = contribution.value;
-    } else {
-      const serverUrl = args.baseShellEnv?.ROOM_SERVER_URL;
-      if (serverUrl === undefined) {
-        entries.push({
-          name: contribution.name,
-          source: contribution.source,
-          value: { masked: true },
-          reason: `${contribution.reason} (dropped: no ROOM_SERVER_URL)`,
-        });
-        droppedContributions.push({
-          name: contribution.name,
-          plugin:
-            "plugin" in contribution.source
-              ? contribution.source.plugin
-              : contribution.source.core,
-        });
-        continue;
-      }
-      value = `${serverUrl}${contribution.value.serverPath}`;
+
+    const resolvedValue =
+      typeof contribution.value === "string"
+        ? contribution.value
+        : serverUrl === undefined
+          ? null
+          : `${serverUrl}${contribution.value.serverPath}`;
+
+    if (resolvedValue === null) {
+      entries.push({
+        name: contribution.name,
+        reason: `${contribution.reason} (dropped: no ROOM_SERVER_URL)`,
+        source: contribution.source,
+        value: { masked: true },
+      });
+      droppedContributions.push({
+        name: contribution.name,
+        plugin: contributionOwner(contribution.source),
+      });
+      continue;
     }
-    envVars[contribution.name] = value;
-    const existingIndex = entries.findIndex(
-      (entry) => entry.name === contribution.name,
-    );
-    if (existingIndex !== -1) entries.splice(existingIndex, 1);
+
+    envVars[contribution.name] = resolvedValue;
+    const priorIdx = entries.findIndex((row) => row.name === contribution.name);
+    if (priorIdx >= 0) {
+      entries.splice(priorIdx, 1);
+    }
     entries.push({
       name: contribution.name,
+      reason: contribution.reason,
       source: contribution.source,
       value: { masked: true },
-      reason: contribution.reason,
     });
   }
-  return { droppedContributions, envVars, entries };
+
+  return { droppedContributions, entries, envVars };
 }

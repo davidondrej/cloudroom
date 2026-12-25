@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useRoomNavigate, useRpc, useSdk } from "@cloudroom/plugin-sdk/app";
 import { toast } from "sonner";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { Button } from "@cloudroom/shared-ui/button";
+import { useConfirm } from "@cloudroom/shared-ui/confirm-dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -35,6 +36,8 @@ export type CloudAutomation = {
   /** A Jev loop's action script (docs/scopes/loops.md, Jev loops): its `prompt` is Jev's questions and it runs no agent. */
   jev_action?: string | null;
   agent?: AutomationAgentSummary | null;
+  /** Same-thread Cloud loop's live thread agent (read by newer apps; `agent` stays null for older apps). */
+  thread_agent?: AutomationAgentSummary | null;
   /** Two or more agents that take turns, in order; `agent` is the first. */
   agents?: AutomationAgentSummary[];
   project_id?: string | null;
@@ -44,12 +47,18 @@ export type CloudAutomation = {
   secrets?: string[] | null;
   /** Whether a fresh-thread Cloud loop's runs and script sandbox may use `room-cli mac`, decoupled from `secrets`. */
   allow_mac?: boolean | null;
+  /** The one computer its runs use for Mac commands; `here` false offers this one instead. */
+  computer?: { name: string | null; here?: boolean | null };
   /** Optional named Cloud environment override for this loop's runs (ADR 20261201-163000). */
   environment_id?: string | null;
   /** Opt-in git change gate (--if-changed, ADR 20261203-111112): true (default branch) or branch name. */
   if_changed?: string | true | null;
   /** Opt-in quiet-streak backoff (--backoff, ADR 20261203-111112). */
   backoff?: { max_ms: number; streak: number } | null;
+  /** Keeps at most one pinned thread for this loop (--single-pin). */
+  single_pin?: boolean;
+  /** `off`: it waits at its agent's plan limit instead of falling back (docs/scopes/loop-fallback.md). */
+  fallback?: { off?: boolean } | null;
 };
 export type CloudAutomationChanges = {
   prompt?: string;
@@ -57,10 +66,15 @@ export type CloudAutomationChanges = {
   harness?: string;
   model?: string;
   reasoning?: string;
+  /** Explicit opt-in to switch a same-thread Cloud loop's thread agent in place. */
+  switch_thread?: boolean;
   /** Two or more agents that take turns, one per run. */
   agents?: { harness: string; model: string; reasoning?: string }[];
   secrets?: string[];
   allow_mac?: boolean;
+  computer?: "this";
+  single_pin?: boolean;
+  fallback?: boolean;
   /** With `prompt` (Jev's questions) and `jev_action`, saved together for a Jev loop. */
   script?: string;
   jev_action?: string;
@@ -81,17 +95,11 @@ type Request =
   | ({ action: "update"; id: string; enabled?: boolean; priority?: number } & CloudAutomationChanges)
   | { action: "run" | "delete" | "hook"; id: string };
 
-/** Asks, then replaces a webhook loop's secret URL and copies the new one. The website keeps only its hash, so this
+/** Replaces a webhook loop's secret URL and copies the new one. The website keeps only its hash, so this
  *  is the only time it shows. */
 export async function replaceWebhookUrl(
   replace: () => Promise<string | undefined>,
 ): Promise<void> {
-  if (
-    !window.confirm(
-      "Make a new webhook URL? The old one stops working at once.",
-    )
-  )
-    return;
   try {
     const url = await replace();
     if (!url) throw new Error("No URL came back.");
@@ -146,7 +154,8 @@ export function showLoopError(message: string, onUpgrade: () => void): void {
   }
   BILLING_URL.lastIndex = 0;
   const clean = message.replace(BILLING_URL, "").replace(/\s+([.,;:])/g, "$1").trim();
-  toast.error(clean, { action: { label: "Upgrade", onClick: onUpgrade } });
+  // The iOS and Android app never points at buying (App Review 3.1.3(f)): the message alone.
+  toast.error(clean, "cloudroomNative" in window ? undefined : { action: { label: "Upgrade", onClick: onUpgrade } });
 }
 
 const lastLoaded: {
@@ -154,18 +163,25 @@ const lastLoaded: {
   stopAtLimit: boolean | null;
 } = { rows: null, stopAtLimit: null };
 
-export function useCloudAutomations(): {
+export type CloudAutomationList = {
   rows: CloudAutomation[];
-  loaded: boolean;
+  status: "loading" | "loaded" | "error";
+};
+
+export function useCloudAutomations(): CloudAutomationList & {
   actions: CloudAutomationActions;
   reload: () => Promise<void>;
+  /** Asks before a delete or a new webhook URL. */
+  popup: ReactNode;
 } {
   const rpc = useRpc<typeof automationRpcContract>();
   const sdk = useSdk();
   const navigate = useRoomNavigate();
-  const [rows, setRows] = useState(() => lastLoaded.rows ?? []);
-  // True once the last list request succeeded, so an empty list means no Cloud loops.
-  const [loaded, setLoaded] = useState(() => lastLoaded.rows !== null);
+  const { ask, popup } = useConfirm();
+  const [list, setList] = useState<CloudAutomationList>(() => ({
+    rows: lastLoaded.rows ?? [],
+    status: lastLoaded.rows === null ? "loading" : "loaded",
+  }));
   const call = useCallback(
     (request: Request) => rpc.call("cloud_automations", request),
     [rpc],
@@ -176,13 +192,11 @@ export function useCloudAutomations(): {
         (value) => {
           lastLoaded.rows =
             (value as { automations?: CloudAutomation[] }).automations ?? [];
-          setRows(lastLoaded.rows);
-          setLoaded(true);
+          setList({ rows: lastLoaded.rows, status: "loaded" });
         },
         () => {
           lastLoaded.rows = null;
-          setRows([]);
-          setLoaded(false);
+          setList({ rows: [], status: "error" });
         },
       ),
     [call],
@@ -225,14 +239,28 @@ export function useCloudAutomations(): {
             navigate.toThread,
           );
         }),
-      onNewUrl: (a) =>
-        void replaceWebhookUrl(
-          async () =>
-            ((await call({ action: "hook", id: a.id })) as { url?: string })
-              .url,
-        ),
-      onDelete: (a) => {
-        if (window.confirm(`Delete "${a.name}"?`))
+      onNewUrl: async (a) => {
+        if (
+          await ask({
+            title: "Make a new webhook URL?",
+            description: "The old one stops working at once.",
+            confirmLabel: "Make new URL",
+          })
+        )
+          void replaceWebhookUrl(
+            async () =>
+              ((await call({ action: "hook", id: a.id })) as { url?: string })
+                .url,
+          );
+      },
+      onDelete: async (a) => {
+        if (
+          await ask({
+            title: "Delete loop?",
+            description: `“${a.name}” will be permanently removed.`,
+            confirmLabel: "Delete",
+          })
+        )
           void act({ action: "delete", id: a.id }, "Deleted");
       },
       onEnabledChange: (a, enabled) =>
@@ -261,9 +289,9 @@ export function useCloudAutomations(): {
         }
       },
     }),
-    [act, call, load, navigate, onUpgrade, sdk],
+    [act, ask, call, load, navigate, onUpgrade, sdk],
   );
-  return { rows, loaded, actions, reload: load };
+  return { ...list, actions, reload: load, popup };
 }
 
 export type LimitSetting = { stop_at_limit: boolean };

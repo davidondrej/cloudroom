@@ -25,8 +25,8 @@ import { Input } from "@cloudroom/shared-ui/input";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { invalidateHostDirectoryListing } from "@/hooks/cache-owners/host-directory-cache-owner";
 import { useHostDirectory } from "@/hooks/queries/host-queries";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { sdk } from "@/lib/sdk";
+import { getMutationErrorMessage } from "@/lib/display/errors";
+import { sdk } from "@/lib/net/sdk";
 import { useVirtualizer } from "@/lib/virtualizer";
 
 interface BreadcrumbSegment {

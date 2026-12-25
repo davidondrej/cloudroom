@@ -6,129 +6,157 @@ import {
 } from "@cloudroom/server-contract";
 import type { Hono } from "hono";
 import { z } from "zod";
-import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { isHumanClick } from "../../human-click.js";
 import { getGateAuthKind } from "../../request-context.js";
 import { requirePublicThread } from "../../services/lib/entity-lookup.js";
+import type { AppDeps } from "../../types.js";
 
-const pendingInteractionIdSchema = z
+const INTERACTION_ID_SCHEMA = z
   .string()
   .regex(/^pint_[23456789abcdefghijkmnpqrstuvwxyz]{10}$/);
 
-/** Cards only the user answers, in the app window: paid GPU sessions (ADR 0331), computer-use approvals, and the
- *  Connect card that picks which computer runs a Cloud agent's Mac command (#232).
- *  Requires a signed desktop human click or a signed-in Connect phone session (never a forged Origin header or a
- *  remote Connect machine). When the server was started without a human-click key (dev/test), falls back to
- *  requiring an Origin header while still refusing remote machines. */
-const APP_ONLY_PLUGINS = new Set(["gpu", "computer-use", "connect"]);
+/**
+ * High-trust plugin cards (GPU spend per ADR 0331, DeepAPI spend, computer-use approvals, and
+ * Connect Mac-command host picker per #232) require a verified desktop human
+ * click or signed-in Connect phone session, never a remote machine or forged call.
+ */
+const USER_ONLY_INTERACTION_PLUGINS: ReadonlySet<string> = new Set([
+  "gpu",
+  "computer-use",
+  "connect",
+  "accounts",
+]);
 
-function parsePendingInteractionId(rawInteractionId: string): string {
-  const parsedInteractionId =
-    pendingInteractionIdSchema.safeParse(rawInteractionId);
-  if (!parsedInteractionId.success) {
+function validateInteractionId(raw: string): string {
+  const checked = INTERACTION_ID_SCHEMA.safeParse(raw);
+  if (!checked.success) {
     throw new ApiError(
       400,
       "invalid_request",
       "Invalid pending interaction id",
     );
   }
-  return parsedInteractionId.data;
+  return checked.data;
+}
+
+function assertInteractiveCardCallerAllowed(
+  deps: AppDeps,
+  context: Parameters<typeof getGateAuthKind>[0] &
+    Parameters<typeof isHumanClick>[0] & {
+      req: { header(name: string): string | undefined };
+    },
+  origin: { kind: string; pluginId?: string } | null | undefined,
+): void {
+  if (
+    origin?.kind !== "plugin" ||
+    !origin.pluginId ||
+    !USER_ONLY_INTERACTION_PLUGINS.has(origin.pluginId)
+  ) {
+    return;
+  }
+
+  const isMachineCaller = getGateAuthKind(context) === "machine";
+  const lacksDevOriginFallback =
+    deps.config.humanClickPublicKey === undefined &&
+    !context.req.header("origin");
+
+  if (isMachineCaller || !isHumanClick(context) || lacksDevOriginFallback) {
+    throw new ApiError(
+      403,
+      "invalid_request",
+      "Only the user can answer this card, in the Cloudroom app.",
+    );
+  }
 }
 
 export function registerThreadInteractionRoutes(
   app: Hono,
   deps: AppDeps,
 ): void {
-  const { get, post } = typedRoutes<PublicApiSchema>(app, {
-    onValidationError: (msg) => new ApiError(400, "invalid_request", msg),
+  const router = typedRoutes<PublicApiSchema>(app, {
+    onValidationError: (message) =>
+      new ApiError(400, "invalid_request", message),
   });
-  const routes = publicApiRoutes.threads;
+  const endpoints = publicApiRoutes.threads;
 
-  get(routes.interactions, (context) => {
+  router.get(endpoints.interactions, (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     return context.json(
       deps.pendingInteractions.listPendingThreadInteractions(thread.id),
     );
   });
 
-  get(routes.interaction, (context) => {
+  router.get(endpoints.interaction, (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    const interactionId = validateInteractionId(
+      context.req.param("interactionId"),
+    );
     return context.json(
       deps.pendingInteractions.getThreadInteraction({
+        interactionId,
         threadId: thread.id,
-        interactionId: parsePendingInteractionId(
-          context.req.param("interactionId"),
-        ),
       }),
     );
   });
 
-  post(routes.resolveInteraction, (context, payload) => {
+  router.post(endpoints.resolveInteraction, (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    const interactionId = validateInteractionId(
+      context.req.param("interactionId"),
+    );
     return context.json(
       deps.pendingInteractions.resolvePendingInteraction({
-        threadId: thread.id,
-        interactionId: parsePendingInteractionId(
-          context.req.param("interactionId"),
-        ),
+        interactionId,
         resolution: payload,
+        threadId: thread.id,
       }),
     );
   });
 
-  post(routes.respondToInteraction, (context, payload) => {
+  router.post(endpoints.respondToInteraction, (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
-    const current = deps.pendingInteractions.getThreadInteraction({
+    const interactionId = validateInteractionId(
+      context.req.param("interactionId"),
+    );
+    const existing = deps.pendingInteractions.getThreadInteraction({
+      interactionId,
       threadId: thread.id,
-      interactionId: parsePendingInteractionId(
-        context.req.param("interactionId"),
-      ),
     });
-    if (
-      current.origin?.kind === "plugin" &&
-      APP_ONLY_PLUGINS.has(current.origin.pluginId) &&
-      (getGateAuthKind(context) === "machine" ||
-        !isHumanClick(context) ||
-        (deps.config.humanClickPublicKey === undefined &&
-          !context.req.header("origin")))
-    ) {
-      throw new ApiError(
-        403,
-        "invalid_request",
-        "Only the user can answer this card, in the Cloudroom app.",
-      );
-    }
-    if (
-      Buffer.byteLength(JSON.stringify(payload.value), "utf8") >
-      PLUGIN_INTERACTION_MAX_PAYLOAD_BYTES
-    ) {
+
+    assertInteractiveCardCallerAllowed(deps, context, existing.origin);
+
+    const payloadSize = Buffer.byteLength(
+      JSON.stringify(payload.value),
+      "utf8",
+    );
+    if (payloadSize > PLUGIN_INTERACTION_MAX_PAYLOAD_BYTES) {
       throw new ApiError(
         413,
         "invalid_request",
         "Interaction response exceeds 64 KiB",
       );
     }
+
     return context.json(
       deps.pendingInteractions.respondToInteraction({
+        interactionId,
         threadId: thread.id,
-        interactionId: parsePendingInteractionId(
-          context.req.param("interactionId"),
-        ),
         value: payload.value,
       }),
     );
   });
 
-  post(routes.cancelInteraction, (context) => {
+  router.post(endpoints.cancelInteraction, (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    const interactionId = validateInteractionId(
+      context.req.param("interactionId"),
+    );
     return context.json(
       deps.pendingInteractions.cancelPluginInteraction({
-        threadId: thread.id,
-        interactionId: parsePendingInteractionId(
-          context.req.param("interactionId"),
-        ),
+        interactionId,
         reason: "user",
+        threadId: thread.id,
       }),
     );
   });

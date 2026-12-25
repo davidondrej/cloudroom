@@ -13,10 +13,10 @@ import {
   type ReactNode,
 } from "react";
 import ReactMarkdown from "react-markdown";
-import type { Components, Options } from "react-markdown";
+import type { Components } from "react-markdown";
 import remarkGfm from "@/components/ui/markdown-gfm";
 import { useSecondTick } from "@/hooks/useSecondTick";
-import { usePluginDisplayName } from "@/lib/plugin-logos";
+import { usePluginDisplayName } from "@/lib/plugins/branding";
 import { PluginIcon } from "@/components/plugin/PluginIcon";
 import {
   describeQueuedMessageWait,
@@ -26,7 +26,7 @@ import {
   queuedMessageFallbackTitle,
   queuedMessageHasWaitLine,
   queuedMessageWaitIcon,
-} from "@/lib/queued-message-wait";
+} from "@/lib/composer/queue";
 import {
   DndContext,
   KeyboardSensor,
@@ -52,6 +52,7 @@ import type {
   ThreadQueuedMessage,
 } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
+import { isOptimisticQueuedMessageId } from "@/hooks/cache-owners/thread-runtime-cache-owner";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import {
   PROMPT_STACK_EDGE_CARET_BUTTON_WIDTH_CLASS,
@@ -65,6 +66,7 @@ import {
   resolveAttachmentPreviewSrc,
   useAttachmentThumbnail,
 } from "@/components/promptbox/AttachmentPreview";
+import { useCloudImageRetry } from "@/cloud/cloud-image-retry";
 import { useBottomAnchoredScroll } from "@/components/ui/bottom-anchored-scroll-body";
 import {
   HoverCard,
@@ -85,7 +87,7 @@ import {
   splitMessageContextSegments,
   type MessageContextBlockSegment,
 } from "@cloudroom/client-core";
-import type { QueuedMessageReorderRequest } from "@/lib/queued-message-reorder";
+import type { QueuedMessageReorderRequest } from "@/lib/composer/queue";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import { PROMPT_MENTION_PILL_CLASS } from "@/components/promptbox/mentions/prompt-mention-display";
 import { MessageContextQuoteGlyph } from "@/components/thread/timeline/MessageContextChip";
@@ -94,9 +96,10 @@ import {
   shiftMentionsToTextRange,
 } from "@/components/thread/timeline/ConversationMessageMentions";
 import {
-  buildPromptMentionComponent,
+  PromptMentionView,
   remarkPromptMentions,
-  substitutePromptMentions,
+  indexPromptMentions,
+  markdownNormalizationOffsets,
 } from "@/components/ui/markdown-prompt-mentions";
 import { normalizePromptBlockquoteBoundaries } from "@/components/ui/markdown-prompt-blockquote-boundaries";
 import {
@@ -280,11 +283,6 @@ function queuedMarkdownPreviewClass(compact: boolean): string {
   );
 }
 
-const QUEUED_MARKDOWN_REMARK_PLUGINS: Options["remarkPlugins"] = [
-  [remarkGfm, { singleTilde: false }],
-  remarkPromptMentions,
-];
-
 function compactInline(children: ReactNode): ReactElement {
   return <span>{children} </span>;
 }
@@ -292,7 +290,7 @@ function compactInline(children: ReactNode): ReactElement {
 const QUEUED_MARKDOWN_COMPONENTS: Components = {
   a: ({ children }) => <span>{children}</span>,
   blockquote: ({ children }) => (
-    <span className="inline border-l-2 border-surface-selected-border pl-2 text-muted-foreground">
+    <span className="inline border-l-2 border-foreground/20 pl-2 text-muted-foreground">
       {children}
     </span>
   ),
@@ -345,33 +343,44 @@ function CompactQueuedMarkdownPreview({
   preview: QueuedMessagePreviewText;
   resolveMentionLink?: PromptMentionLinkResolver;
 }) {
-  const promptMentionSubstitution = useMemo(
-    () => substitutePromptMentions(preview.text, preview.mentions),
-    [preview.mentions, preview.text],
-  );
-  const markdownContent = useMemo(
-    () =>
-      normalizePromptBlockquoteBoundaries(promptMentionSubstitution.content),
-    [promptMentionSubstitution.content],
-  );
+  const { body, mentions } = useMemo(() => {
+    const normalize = normalizePromptBlockquoteBoundaries;
+    const body = normalize(preview.text);
+    return {
+      body,
+      mentions: indexPromptMentions(
+        preview.text,
+        preview.mentions,
+        body,
+        () => markdownNormalizationOffsets(preview.text, false, true, false),
+        0,
+      ),
+    };
+  }, [preview.text, preview.mentions]);
   const components = useMemo<Components>(
     () => ({
       ...QUEUED_MARKDOWN_COMPONENTS,
-      "room-prompt-mention": buildPromptMentionComponent({
-        mentions: promptMentionSubstitution.mentions,
-        resolveMentionLink,
-      }),
+      "room-prompt-mention": (props) => (
+        <PromptMentionView
+          {...props}
+          mentions={mentions}
+          resolveMentionLink={resolveMentionLink}
+        />
+      ),
     }),
-    [promptMentionSubstitution.mentions, resolveMentionLink],
+    [mentions, resolveMentionLink],
   );
 
   return (
     <span className={queuedMarkdownPreviewClass(compact)}>
       <ReactMarkdown
         components={components}
-        remarkPlugins={QUEUED_MARKDOWN_REMARK_PLUGINS}
+        remarkPlugins={[
+          [remarkGfm, { singleTilde: false }],
+          [remarkPromptMentions, mentions],
+        ]}
       >
-        {markdownContent}
+        {body}
       </ReactMarkdown>
     </span>
   );
@@ -918,8 +927,10 @@ function QueuedMessageImageThumbnail({
   src: string;
   attachmentCount: number;
 }) {
-  const [failed, setFailed] = useState(false);
-  const thumbnail = useAttachmentThumbnail(src);
+  const cloudImage = useCloudImageRetry(src);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const thumbnail = useAttachmentThumbnail(cloudImage.src);
+  const failed = cloudImage.waitingForWake || failedSrc === cloudImage.src;
   return (
     <span
       data-queued-message-image=""
@@ -938,7 +949,11 @@ function QueuedMessageImageThumbnail({
           src={thumbnail?.src}
           alt=""
           draggable={false}
-          onError={() => setFailed(true)}
+          onLoad={cloudImage.onLoad}
+          onError={() => {
+            cloudImage.onError();
+            setFailedSrc(cloudImage.src);
+          }}
           className="block size-6 rounded-[5px] border border-white/15 object-cover"
         />
       )}
@@ -1080,7 +1095,11 @@ const QueuedMessageRow = memo(function QueuedMessageRow({
             ) : null}
             {imagePath === null ? null : (
               <QueuedMessageImageThumbnail
-                src={resolveAttachmentPreviewSrc(imagePath, attachmentProjectId)}
+                src={resolveAttachmentPreviewSrc(
+                  imagePath,
+                  attachmentProjectId,
+                  queuedMessage.threadId,
+                )}
                 attachmentCount={attachmentCount}
               />
             )}
@@ -1827,6 +1846,7 @@ export function QueuedMessagesList({
       inlineEditorInserted = true;
     }
     if (queuedMessage.id !== inlineEditor?.queuedMessageId) {
+      const isOptimisticRow = isOptimisticQueuedMessageId(queuedMessage.id);
       queueItems.push(
         <QueuedMessageRow
           key={queuedMessage.id}
@@ -1845,12 +1865,12 @@ export function QueuedMessagesList({
           index={messageIndex}
           isProcessing={processingMessageId === queuedMessage.id}
           processingLabel={processingLabel}
-          dragDisabled={sortingDisabled || inlineEditor !== undefined}
+          dragDisabled={sortingDisabled || inlineEditor !== undefined || isOptimisticRow}
           showDragHandle={reorderable}
           sendAction={sendAction}
-          sendDisabled={sendDisabled}
+          sendDisabled={sendDisabled || isOptimisticRow}
           sendBlocked={sendFirstOnly && messageIndex > 0}
-          actionDisabled={actionDisabled}
+          actionDisabled={actionDisabled || isOptimisticRow}
           mobileActionsExpanded={expandedMobileActionsId === queuedMessage.id}
           onExpandMobileActions={setExpandedMobileActionsId}
           compact={mode !== "workspace"}

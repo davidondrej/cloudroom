@@ -27,6 +27,7 @@ type SyncPayload = {
   start: {
     command_guard_enabled: boolean;
     strip_ai_co_authors: boolean;
+    codex_context_window?: number;
     system_prompt?: string;
   };
   env?: string;
@@ -42,6 +43,7 @@ function startSettingsFor(deps: Deps): SyncPayload["start"] {
   return {
     command_guard_enabled: settings.commandGuardEnabled,
     strip_ai_co_authors: settings.stripAiCoAuthorsEnabled,
+    ...(settings.codexContextWindow !== null ? { codex_context_window: settings.codexContextWindow } : {}),
     ...(systemPrompt ? { system_prompt: systemPrompt } : {}),
   };
 }
@@ -115,7 +117,7 @@ export function syncProjectWithEnvToCloud(deps: Deps, projectId: string | null |
     if (!project) return;
     const base = buildMetadataPayload(deps, project, startSettingsFor(deps));
     const root = localProjectPath(deps, project.id);
-    const env = await packedEnv(root, base.repository).catch(() => null);
+    const env = await packedEnv(root, base.repository, deps.config.dataDir).catch(() => null);
     const payload: SyncPayload = { ...base, ...(env !== null ? { env } : {}) };
     const hash = payloadDigest(payload);
     const key = digestKey(account.userId, project.id, true);

@@ -9,20 +9,6 @@ import {
 } from "react";
 import { Link, useNavigate } from "react-router";
 import type { ExperimentalSidebarFooterCommandKind } from "@cloudroom/plugin-sdk/internal/plugin-app-collector";
-import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { Icon } from "@cloudroom/shared-ui/icon";
-import { SidebarMenuButton, SidebarMenuItem } from "@/components/ui/sidebar.js";
-import { PluginIcon, pluginIconName } from "@/components/plugin/PluginIcon";
-import { PluginSlotMount } from "@/components/plugin/PluginSlotMount";
-import {
-  usePluginSlots,
-  type PluginSidebarFooterItemSlot,
-} from "@/lib/plugin-slots";
-import {
-  getSettingsRoutePath,
-  getPluginConfigurationRoutePath,
-} from "@/lib/route-paths";
-
 import {
   ContextMenu,
   ContextMenuContent,
@@ -36,70 +22,118 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@cloudroom/shared-ui/dropdown-menu";
+import { Icon } from "@cloudroom/shared-ui/icon";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
-  useSidebarFooterPreferences,
   SIDEBAR_FOOTER_MORE_ID,
-  type FooterItem,
+  useSidebarFooterPreferences,
   type BuiltinFooterId,
+  type FooterItem,
 } from "@/components/sidebar/sidebarFooterPreferences";
 import { SIDEBAR_FOOTER_ACTION_CLASS } from "@/components/sidebar/sidebarRowClasses";
+import { SidebarMenuButton, SidebarMenuItem } from "@/components/ui/sidebar.js";
+import {
+  usePluginSlots,
+  type PluginSidebarFooterItemSlot,
+} from "@/lib/plugins/slots";
+import {
+  getPluginConfigurationRoutePath,
+  getSettingsRoutePath,
+} from "@cloudroom/client-core";
+import { PluginIcon, pluginIconName } from "./PluginIcon";
+import { PluginSlotMount } from "./PluginSlotMount";
+import {
+  createPluginRemountKey,
+  invokePluginCallbackSafely,
+} from "./plugin-runtime-helpers";
 
-function footerItemKey(item: PluginSidebarFooterItemSlot): string {
-  return `${item.pluginId}/${item.id}/${item.generation}`;
+/** How long a hovered disclosure stays mounted hidden after the pointer leaves. */
+const DISCLOSURE_WARM_DURATION_MS = 30_000;
+
+function disclosureDomId(slot: PluginSidebarFooterItemSlot): string {
+  return `plugin-sidebar-footer-disclosure-${slot.pluginId}-${slot.id}-${slot.generation}`;
 }
 
-function footerDisclosureId(item: PluginSidebarFooterItemSlot): string {
-  return `plugin-sidebar-footer-disclosure-${item.pluginId}-${item.id}-${item.generation}`;
+function triggerDomId(slot: PluginSidebarFooterItemSlot): string {
+  return `plugin-sidebar-footer-trigger-${slot.pluginId}-${slot.id}-${slot.generation}`;
 }
 
-function footerTriggerId(item: PluginSidebarFooterItemSlot): string {
-  return `plugin-sidebar-footer-trigger-${item.pluginId}-${item.id}-${item.generation}`;
+function footerButtonTestId(slot: PluginSidebarFooterItemSlot): string {
+  const prefix =
+    slot.source === "sidebarFooterAction"
+      ? "plugin-sidebar-footer-action"
+      : "plugin-sidebar-footer-item";
+  return `${prefix}-${slot.pluginId}-${slot.id}`;
 }
 
-// A hovered disclosure mounts hidden, so its data loads before the click; it stays warm this long after the pointer leaves.
-// Not on focus: focus returns to the button on close and can stay there, which would keep a hidden card polling.
-const WARM_LINGER_MS = 30_000;
+export interface BuiltinFooterAction {
+  id: BuiltinFooterId;
+  onActivate(): void;
+  href?: string;
+  ariaLabel?: string;
+  ariaKeyShortcuts?: string;
+}
 
 export function usePluginSidebarFooterDisclosure() {
   const { sidebarFooterItems } = usePluginSlots();
-  const disclosures = useMemo(
-    () => sidebarFooterItems.filter((item) => item.kind === "disclosure"),
+  const disclosureSlots = useMemo(
+    () => sidebarFooterItems.filter((entry) => entry.kind === "disclosure"),
     [sidebarFooterItems],
   );
-  const [activeKey, setActiveKey] = useState<string | null>(null);
-  const [warmKey, setWarmKey] = useState<string | null>(null);
-  const coolTimer = useRef<number | null>(null);
-  const [restoreFocusKey, setRestoreFocusKey] = useState<string | null>(null);
-  const lastProgrammaticCommand = useRef(0);
+
+  const [openKey, setOpenKey] = useState<string | null>(null);
+  const [preheatedKey, setPreheatedKey] = useState<string | null>(null);
+  const [focusReturnKey, setFocusReturnKey] = useState<string | null>(null);
+  const coolDownTimerRef = useRef<number | null>(null);
+  const lastSequenceRef = useRef(0);
+
+  const findDisclosureByKey = useCallback(
+    (targetKey: string | null): PluginSidebarFooterItemSlot | null => {
+      if (targetKey === null) return null;
+      return (
+        disclosureSlots.find(
+          (entry) => createPluginRemountKey(entry) === targetKey,
+        ) ?? null
+      );
+    },
+    [disclosureSlots],
+  );
+
   const activeItem = useMemo(
-    () => disclosures.find((item) => footerItemKey(item) === activeKey) ?? null,
-    [activeKey, disclosures],
+    () => findDisclosureByKey(openKey),
+    [findDisclosureByKey, openKey],
   );
   const warmItem = useMemo(
-    () => disclosures.find((item) => footerItemKey(item) === warmKey) ?? null,
-    [warmKey, disclosures],
+    () => findDisclosureByKey(preheatedKey),
+    [findDisclosureByKey, preheatedKey],
   );
-  const handleWarm = useCallback((itemKey: string, warm: boolean) => {
-    if (coolTimer.current !== null) window.clearTimeout(coolTimer.current);
-    coolTimer.current = null;
-    if (warm) setWarmKey(itemKey);
-    else
-      coolTimer.current = window.setTimeout(() => {
-        coolTimer.current = null;
-        setWarmKey((current) => (current === itemKey ? null : current));
-      }, WARM_LINGER_MS);
+  const focusReturnItem = useMemo(
+    () => findDisclosureByKey(focusReturnKey),
+    [findDisclosureByKey, focusReturnKey],
+  );
+
+  const cancelCoolDown = useCallback(() => {
+    if (coolDownTimerRef.current !== null) {
+      window.clearTimeout(coolDownTimerRef.current);
+      coolDownTimerRef.current = null;
+    }
   }, []);
-  useEffect(
-    () => () => {
-      if (coolTimer.current !== null) window.clearTimeout(coolTimer.current);
+
+  useEffect(() => cancelCoolDown, [cancelCoolDown]);
+
+  const handleWarm = useCallback(
+    (itemKey: string, warm: boolean) => {
+      cancelCoolDown();
+      if (warm) {
+        setPreheatedKey(itemKey);
+        return;
+      }
+      coolDownTimerRef.current = window.setTimeout(() => {
+        coolDownTimerRef.current = null;
+        setPreheatedKey((prev) => (prev === itemKey ? null : prev));
+      }, DISCLOSURE_WARM_DURATION_MS);
     },
-    [],
-  );
-  const restoreFocusItem = useMemo(
-    () =>
-      disclosures.find((item) => footerItemKey(item) === restoreFocusKey) ??
-      null,
-    [disclosures, restoreFocusKey],
+    [cancelCoolDown],
   );
 
   const handleCommand = useCallback(
@@ -109,52 +143,52 @@ export function usePluginSidebarFooterDisclosure() {
       sequence?: number,
     ) => {
       if (sequence !== undefined) {
-        if (sequence <= lastProgrammaticCommand.current) return;
-        lastProgrammaticCommand.current = sequence;
+        if (sequence <= lastSequenceRef.current) return;
+        lastSequenceRef.current = sequence;
       }
-      const isClosing =
-        (command === "close" && activeKey === itemKey) ||
-        (command === "toggle" && activeKey === itemKey);
-      setRestoreFocusKey(isClosing ? itemKey : null);
-      setActiveKey((current) => {
+
+      const closingCurrent =
+        openKey === itemKey && (command === "close" || command === "toggle");
+      setFocusReturnKey(closingCurrent ? itemKey : null);
+      setOpenKey((current) => {
         if (command === "open") return itemKey;
         if (command === "close") return current === itemKey ? null : current;
         return current === itemKey ? null : itemKey;
       });
     },
-    [activeKey],
+    [openKey],
   );
 
   const dismiss = useCallback(() => {
     if (activeItem !== null) {
-      setRestoreFocusKey(footerItemKey(activeItem));
+      setFocusReturnKey(createPluginRemountKey(activeItem));
     }
-    setActiveKey(null);
+    setOpenKey(null);
   }, [activeItem]);
 
   useLayoutEffect(() => {
-    if (restoreFocusItem === null || activeItem !== null) return;
-    (
-      document.getElementById(footerTriggerId(restoreFocusItem)) ??
-      document.getElementById(SIDEBAR_FOOTER_MORE_ID)
-    )?.focus({ preventScroll: true });
-  }, [activeItem, restoreFocusItem]);
+    if (focusReturnItem === null || activeItem !== null) return;
+    const focusTarget =
+      document.getElementById(triggerDomId(focusReturnItem)) ??
+      document.getElementById(SIDEBAR_FOOTER_MORE_ID);
+    focusTarget?.focus({ preventScroll: true });
+  }, [activeItem, focusReturnItem]);
 
   useEffect(() => {
     if (activeItem === null) return;
-    const onKeyDown = (event: KeyboardEvent) => {
+    const handleCaptureKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
       dismiss();
     };
-    // Capture runs before app shortcuts, so Esc closes the card instead of running "Back to app".
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keydown", handleCaptureKeyDown, true);
+    return () =>
+      window.removeEventListener("keydown", handleCaptureKeyDown, true);
   }, [activeItem, dismiss]);
 
   return {
     activeItem,
-    activeKey: activeItem === null ? null : activeKey,
+    activeKey: activeItem === null ? null : openKey,
     warmItem,
     dismiss,
     handleCommand,
@@ -168,59 +202,227 @@ export function PluginSidebarFooterDisclosure({
   onDismiss,
 }: {
   item: PluginSidebarFooterItemSlot | null;
-  /** Mounted but invisible while its button is hovered, so opening it reuses the loaded component. */
   warmItem?: PluginSidebarFooterItemSlot | null;
   onDismiss: () => void;
 }) {
-  const item = activeItem ?? warmItem;
-  const contentRef = useRef<HTMLDivElement | null>(null);
-  const [contentHeight, setContentHeight] = useState<number | null>(null);
+  const renderedSlot = activeItem ?? warmItem;
+  const innerRef = useRef<HTMLDivElement | null>(null);
+  const [measuredHeight, setMeasuredHeight] = useState<number | null>(null);
 
   useLayoutEffect(() => {
-    const content = contentRef.current;
-    if (content === null) return;
-    const measure = () =>
-      setContentHeight(content.getBoundingClientRect().height);
-    measure();
+    const node = innerRef.current;
+    if (!node) return;
+    const syncHeight = () => {
+      setMeasuredHeight(node.getBoundingClientRect().height);
+    };
+    syncHeight();
     if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(content);
+    const observer = new ResizeObserver(syncHeight);
+    observer.observe(node);
     return () => observer.disconnect();
-  }, [item]);
+  }, [renderedSlot]);
 
-  if (item === null || item.kind !== "disclosure") return null;
-  const Component = item.component;
+  if (renderedSlot === null || renderedSlot.kind !== "disclosure") {
+    return null;
+  }
+
+  const DisclosureBody = renderedSlot.component;
+  const isHiddenPreheat = activeItem === null;
+
   return (
-    // z-[70] keeps the popup above the sidebar's sticky section labels (z-index up to 60).
     <section
-      id={footerDisclosureId(item)}
-      aria-label={item.label}
-      data-testid={`plugin-sidebar-footer-disclosure-${item.pluginId}-${item.id}`}
+      id={disclosureDomId(renderedSlot)}
+      aria-label={renderedSlot.label}
+      data-testid={`plugin-sidebar-footer-disclosure-${renderedSlot.pluginId}-${renderedSlot.id}`}
       className={cn(
         "absolute bottom-full left-2 z-[70] w-[calc(100%-1rem)] overflow-hidden rounded-lg border border-sidebar-border bg-sidebar shadow-xl transition-[height] duration-200 ease-out motion-reduce:transition-none",
-        activeItem === null && "invisible pointer-events-none",
+        isHiddenPreheat && "invisible pointer-events-none",
       )}
-      style={{ height: contentHeight ?? undefined }}
+      style={{ height: measuredHeight ?? undefined }}
     >
-      <div ref={contentRef} className="max-h-[calc(100dvh-8rem)] overflow-auto">
+      <div ref={innerRef} className="max-h-[calc(100dvh-8rem)] overflow-auto">
         <PluginSlotMount
-          pluginId={item.pluginId}
+          pluginId={renderedSlot.pluginId}
           slotKind="experimental_sidebarFooter"
-          slotId={item.id}
+          slotId={renderedSlot.id}
         >
-          <Component dismiss={onDismiss} />
+          <DisclosureBody dismiss={onDismiss} />
         </PluginSlotMount>
       </div>
     </section>
   );
 }
 
-export interface BuiltinFooterAction {
-  id: BuiltinFooterId;
-  onActivate(): void;
-  href?: string;
-  ariaLabel?: string;
-  ariaKeyShortcuts?: string;
+function FooterSlotCommandBridge({
+  slot,
+  onDisclosureCommand,
+}: {
+  slot: PluginSidebarFooterItemSlot;
+  onDisclosureCommand: (
+    itemKey: string,
+    command: ExperimentalSidebarFooterCommandKind,
+    sequence?: number,
+  ) => void;
+}) {
+  const runtimeState = useSyncExternalStore(
+    slot.runtime.subscribe,
+    slot.runtime.getSnapshot,
+    slot.runtime.getSnapshot,
+  );
+  const pendingCommand = runtimeState.command;
+
+  useEffect(() => {
+    if (pendingCommand === null || slot.kind !== "disclosure") return;
+    onDisclosureCommand(
+      createPluginRemountKey(slot),
+      pendingCommand.kind,
+      pendingCommand.sequence,
+    );
+    slot.runtime.acknowledgeCommand(pendingCommand.sequence);
+  }, [onDisclosureCommand, pendingCommand, slot]);
+
+  return null;
+}
+
+function FooterSlotAlertBadge({ slot }: { slot: PluginSidebarFooterItemSlot }) {
+  const snapshot = useSyncExternalStore(
+    slot.runtime.subscribe,
+    slot.runtime.getSnapshot,
+    slot.runtime.getSnapshot,
+  );
+  if (snapshot.alert === null) return null;
+
+  return (
+    <>
+      <span
+        aria-hidden="true"
+        data-footer-alert=""
+        className="pointer-events-none absolute right-0.5 top-0.5 size-2.5 rounded-full bg-destructive ring-2 ring-sidebar"
+      />
+      <span role="status" className="sr-only">
+        {snapshot.alert}
+      </span>
+    </>
+  );
+}
+
+export function FooterItemIcon({ item }: { item: FooterItem }) {
+  const usePluginBranding =
+    item.kind === "plugin" && item.slot.source === "sidebarFooterAction";
+
+  return (
+    <>
+      {usePluginBranding ? (
+        <PluginIcon pluginId={item.slot.pluginId} icon={item.icon} />
+      ) : (
+        <Icon
+          name={pluginIconName(item.icon)}
+          className="size-4 shrink-0"
+          aria-hidden="true"
+        />
+      )}
+      {item.kind === "plugin" ? (
+        <FooterSlotAlertBadge slot={item.slot} />
+      ) : null}
+    </>
+  );
+}
+
+function VisibleFooterButton({
+  item,
+  builtinAction,
+  isActive,
+  onActivate,
+  onDisclosureWarm,
+  onHide,
+  onCustomize,
+  onNavigate,
+}: {
+  item: FooterItem;
+  builtinAction: BuiltinFooterAction | undefined;
+  isActive: boolean;
+  onActivate: (item: FooterItem) => void;
+  onDisclosureWarm?: (itemKey: string, warm: boolean) => void;
+  onHide: (key: string) => void;
+  onCustomize: () => void;
+  onNavigate?: () => void;
+}) {
+  const label = builtinAction?.ariaLabel ?? item.label;
+  const isDisclosure =
+    item.kind === "plugin" && item.slot.kind === "disclosure";
+  const disclosureProps = isDisclosure
+    ? {
+        "aria-expanded": isActive,
+        "aria-controls": disclosureDomId(item.slot),
+        onPointerEnter: () =>
+          onDisclosureWarm?.(createPluginRemountKey(item.slot), true),
+        onPointerLeave: () =>
+          onDisclosureWarm?.(createPluginRemountKey(item.slot), false),
+      }
+    : {};
+
+  const innerContent = (
+    <>
+      <FooterItemIcon item={item} />
+      <span className="sr-only">{item.label}</span>
+    </>
+  );
+
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
+        <SidebarMenuItem className="min-w-0" data-footer-item={item.key}>
+          <SidebarMenuButton
+            asChild={builtinAction?.href !== undefined}
+            id={
+              item.kind === "plugin"
+                ? triggerDomId(item.slot)
+                : `sidebar-footer-${item.id}`
+            }
+            aria-label={label}
+            aria-keyshortcuts={builtinAction?.ariaKeyShortcuts}
+            tooltip={{ children: label, hidden: false, side: "top" }}
+            className={cn(
+              SIDEBAR_FOOTER_ACTION_CLASS,
+              "relative",
+              isActive &&
+                "bg-sidebar-accent text-sidebar-accent-foreground [&>[data-icon-root]]:opacity-100",
+            )}
+            data-testid={
+              item.kind === "plugin" ? footerButtonTestId(item.slot) : undefined
+            }
+            {...disclosureProps}
+            onClick={
+              builtinAction?.href === undefined
+                ? () => onActivate(item)
+                : undefined
+            }
+          >
+            {builtinAction?.href !== undefined ? (
+              <Link to={builtinAction.href} onClick={onNavigate}>
+                {innerContent}
+              </Link>
+            ) : (
+              innerContent
+            )}
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+      </ContextMenuTrigger>
+      <ContextMenuContent
+        onPointerUpCapture={(event) => {
+          if (event.button !== 0) event.preventDefault();
+        }}
+      >
+        <ContextMenuItem onSelect={() => onHide(item.key)}>
+          <Icon name="EyeOff" />
+          Hide
+        </ContextMenuItem>
+        <ContextMenuItem onSelect={onCustomize}>
+          Customize footer
+        </ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
+  );
 }
 
 export function PluginSidebarFooterItems({
@@ -241,160 +443,125 @@ export function PluginSidebarFooterItems({
   builtInActions?: readonly BuiltinFooterAction[];
 }) {
   const navigate = useNavigate();
-  const preferences = useSidebarFooterPreferences();
-  const previousHidden = useRef(preferences.hidden);
-  const items = preferences.items.filter(
-    (item) =>
-      item.kind === "plugin" ||
-      builtInActions.some((action) => action.id === item.id),
+  const prefs = useSidebarFooterPreferences();
+  const priorHiddenRef = useRef(prefs.hidden);
+
+  const builtinById = useMemo(
+    () => new Map(builtInActions.map((action) => [action.id, action])),
+    [builtInActions],
   );
-  const hidden = items.filter((item) => preferences.hidden.includes(item.key));
+  const eligibleItems = useMemo(
+    () =>
+      prefs.items.filter(
+        (entry) => entry.kind === "plugin" || builtinById.has(entry.id),
+      ),
+    [builtinById, prefs.items],
+  );
+
+  const hiddenSet = useMemo(() => new Set(prefs.hidden), [prefs.hidden]);
+  const visibleItems = useMemo(
+    () => eligibleItems.filter((entry) => !hiddenSet.has(entry.key)),
+    [eligibleItems, hiddenSet],
+  );
+  const overflowItems = useMemo(
+    () => eligibleItems.filter((entry) => hiddenSet.has(entry.key)),
+    [eligibleItems, hiddenSet],
+  );
+
   useEffect(() => {
-    for (const item of items) {
+    const previouslyHidden = new Set(priorHiddenRef.current);
+    for (const entry of eligibleItems) {
       if (
-        item.kind === "plugin" &&
-        item.slot.kind === "disclosure" &&
-        preferences.hidden.includes(item.key) &&
-        !previousHidden.current.includes(item.key)
+        entry.kind === "plugin" &&
+        entry.slot.kind === "disclosure" &&
+        hiddenSet.has(entry.key) &&
+        !previouslyHidden.has(entry.key)
       ) {
-        onDisclosureCommand(footerItemKey(item.slot), "close");
+        onDisclosureCommand(createPluginRemountKey(entry.slot), "close");
       }
     }
-    previousHidden.current = preferences.hidden;
-  }, [items, preferences.hidden, onDisclosureCommand]);
+    priorHiddenRef.current = prefs.hidden;
+  }, [eligibleItems, hiddenSet, onDisclosureCommand, prefs.hidden]);
 
-  function activate(item: FooterItem) {
-    if (item.kind === "builtin") {
-      builtInActions.find((action) => action.id === item.id)?.onActivate();
-      return;
-    }
-    const slot = item.slot;
-    if (slot.kind === "disclosure") {
-      onDisclosureCommand(footerItemKey(slot), "toggle");
-      return;
-    }
-    onNavigate?.();
-    runContainedFooterCallback(
-      slot.pluginId,
-      slot.source === "sidebarFooterAction"
-        ? `sidebarFooterAction "${slot.id}"`
-        : `experimental_sidebarFooter item "${slot.id}"`,
-      () =>
-        slot.onActivate({
-          openPluginDetails: () => {
-            void navigate(
-              getPluginConfigurationRoutePath({ pluginId: slot.pluginId }),
-            );
-          },
-        }),
-    );
-  }
-  function customize() {
+  const handleActivate = useCallback(
+    (entry: FooterItem) => {
+      if (entry.kind === "builtin") {
+        builtinById.get(entry.id)?.onActivate();
+        return;
+      }
+
+      const slot = entry.slot;
+      if (slot.kind === "disclosure") {
+        onDisclosureCommand(createPluginRemountKey(slot), "toggle");
+        return;
+      }
+
+      onNavigate?.();
+      const slotLabel =
+        slot.source === "sidebarFooterAction"
+          ? "sidebarFooterAction"
+          : "experimental_sidebarFooter item";
+      invokePluginCallbackSafely({
+        pluginId: slot.pluginId,
+        slotLabel,
+        itemId: slot.id,
+        execute: () =>
+          slot.onActivate({
+            openPluginDetails: () => {
+              void navigate(
+                getPluginConfigurationRoutePath({ pluginId: slot.pluginId }),
+              );
+            },
+          }),
+      });
+    },
+    [builtinById, navigate, onDisclosureCommand, onNavigate],
+  );
+
+  const openCustomizePage = useCallback(() => {
     onNavigate?.();
     void navigate(getSettingsRoutePath("appearance"));
-  }
+  }, [navigate, onNavigate]);
+
+  const hideFooterItem = useCallback(
+    (key: string) => {
+      prefs.setVisible(key, false);
+    },
+    [prefs],
+  );
+
   return (
     <>
-      {items.map((item) =>
-        item.kind === "plugin" ? (
-          <FooterCommandObserver
-            key={footerItemKey(item.slot)}
-            item={item.slot}
+      {eligibleItems.map((entry) =>
+        entry.kind === "plugin" ? (
+          <FooterSlotCommandBridge
+            key={createPluginRemountKey(entry.slot)}
+            slot={entry.slot}
             onDisclosureCommand={onDisclosureCommand}
           />
         ) : null,
       )}
-      {items
-        .filter((item) => !preferences.hidden.includes(item.key))
-        .map((item) => {
-          const builtin =
-            item.kind === "builtin"
-              ? builtInActions.find((action) => action.id === item.id)
-              : undefined;
-          const active =
-            item.kind === "plugin" &&
-            footerItemKey(item.slot) === activeDisclosureKey;
-          const label = builtin?.ariaLabel ?? item.label;
-          return (
-            <ContextMenu key={item.key}>
-              <ContextMenuTrigger asChild>
-                <SidebarMenuItem
-                  className="min-w-0"
-                  data-footer-item={item.key}
-                >
-                  <SidebarMenuButton
-                    asChild={builtin?.href !== undefined}
-                    id={
-                      item.kind === "plugin"
-                        ? footerTriggerId(item.slot)
-                        : `sidebar-footer-${item.id}`
-                    }
-                    aria-label={label}
-                    aria-keyshortcuts={builtin?.ariaKeyShortcuts}
-                    tooltip={{ children: label, hidden: false, side: "top" }}
-                    className={cn(
-                      SIDEBAR_FOOTER_ACTION_CLASS,
-                      "relative",
-                      active &&
-                        "bg-sidebar-accent text-sidebar-accent-foreground [&>[data-icon-root]]:opacity-100",
-                    )}
-                    data-testid={
-                      item.kind === "plugin"
-                        ? item.slot.source === "sidebarFooterAction"
-                          ? `plugin-sidebar-footer-action-${item.slot.pluginId}-${item.slot.id}`
-                          : `plugin-sidebar-footer-item-${item.slot.pluginId}-${item.slot.id}`
-                        : undefined
-                    }
-                    {...(item.kind === "plugin" &&
-                    item.slot.kind === "disclosure"
-                      ? {
-                          "aria-expanded": active,
-                          "aria-controls": footerDisclosureId(item.slot),
-                          onPointerEnter: () =>
-                            onDisclosureWarm?.(footerItemKey(item.slot), true),
-                          onPointerLeave: () =>
-                            onDisclosureWarm?.(footerItemKey(item.slot), false),
-                        }
-                      : {})}
-                    onClick={
-                      builtin?.href === undefined
-                        ? () => activate(item)
-                        : undefined
-                    }
-                  >
-                    {builtin?.href !== undefined ? (
-                      <Link to={builtin.href} onClick={onNavigate}>
-                        <FooterItemIcon item={item} />
-                        <span className="sr-only">{item.label}</span>
-                      </Link>
-                    ) : (
-                      <>
-                        <FooterItemIcon item={item} />
-                        <span className="sr-only">{item.label}</span>
-                      </>
-                    )}
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
-              </ContextMenuTrigger>
-              <ContextMenuContent
-                onPointerUpCapture={(event) => {
-                  if (event.button !== 0) event.preventDefault();
-                }}
-              >
-                <ContextMenuItem
-                  onSelect={() => preferences.setVisible(item.key, false)}
-                >
-                  <Icon name="EyeOff" />
-                  Hide
-                </ContextMenuItem>
-                <ContextMenuItem onSelect={customize}>
-                  Customize footer
-                </ContextMenuItem>
-              </ContextMenuContent>
-            </ContextMenu>
-          );
-        })}
-      {hidden.length > 0 ? (
+      {visibleItems.map((entry) => {
+        const builtin =
+          entry.kind === "builtin" ? builtinById.get(entry.id) : undefined;
+        const isActive =
+          entry.kind === "plugin" &&
+          createPluginRemountKey(entry.slot) === activeDisclosureKey;
+        return (
+          <VisibleFooterButton
+            key={entry.key}
+            item={entry}
+            builtinAction={builtin}
+            isActive={isActive}
+            onActivate={handleActivate}
+            onDisclosureWarm={onDisclosureWarm}
+            onHide={hideFooterItem}
+            onCustomize={openCustomizePage}
+            onNavigate={onNavigate}
+          />
+        );
+      })}
+      {overflowItems.length > 0 ? (
         <SidebarMenuItem className="min-w-0">
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -413,17 +580,17 @@ export function PluginSidebarFooterItems({
               align="start"
               mobileTitle="More footer actions"
             >
-              {hidden.map((item) => (
+              {overflowItems.map((entry) => (
                 <DropdownMenuItem
-                  key={item.key}
-                  onSelect={() => activate(item)}
+                  key={entry.key}
+                  onSelect={() => handleActivate(entry)}
                 >
-                  <FooterItemIcon item={item} />
-                  {item.label}
+                  <FooterItemIcon item={entry} />
+                  {entry.label}
                 </DropdownMenuItem>
               ))}
               <DropdownMenuSeparator />
-              <DropdownMenuItem onSelect={customize}>
+              <DropdownMenuItem onSelect={openCustomizePage}>
                 Customize footer
               </DropdownMenuItem>
             </DropdownMenuContent>
@@ -432,87 +599,4 @@ export function PluginSidebarFooterItems({
       ) : null}
     </>
   );
-}
-
-function FooterCommandObserver({
-  item,
-  onDisclosureCommand,
-}: {
-  item: PluginSidebarFooterItemSlot;
-  onDisclosureCommand: (
-    key: string,
-    command: ExperimentalSidebarFooterCommandKind,
-    sequence?: number,
-  ) => void;
-}) {
-  const snapshot = useSyncExternalStore(
-    item.runtime.subscribe,
-    item.runtime.getSnapshot,
-    item.runtime.getSnapshot,
-  );
-  const command = snapshot.command;
-  useEffect(() => {
-    if (command === null || item.kind !== "disclosure") return;
-    onDisclosureCommand(footerItemKey(item), command.kind, command.sequence);
-    item.runtime.acknowledgeCommand(command.sequence);
-  }, [command, item, onDisclosureCommand]);
-  return null;
-}
-
-export function FooterItemIcon({ item }: { item: FooterItem }) {
-  return (
-    <>
-      {item.kind === "plugin" && item.slot.source === "sidebarFooterAction" ? (
-        <PluginIcon pluginId={item.slot.pluginId} icon={item.icon} />
-      ) : (
-        <Icon
-          name={pluginIconName(item.icon)}
-          className="size-4 shrink-0"
-          aria-hidden="true"
-        />
-      )}
-      {item.kind === "plugin" ? <FooterItemAlert item={item.slot} /> : null}
-    </>
-  );
-}
-
-function FooterItemAlert({ item }: { item: PluginSidebarFooterItemSlot }) {
-  const { alert } = useSyncExternalStore(
-    item.runtime.subscribe,
-    item.runtime.getSnapshot,
-    item.runtime.getSnapshot,
-  );
-  if (alert === null) return null;
-  return (
-    <>
-      <span
-        aria-hidden="true"
-        data-footer-alert=""
-        className="pointer-events-none absolute right-0.5 top-0.5 size-2.5 rounded-full bg-destructive ring-2 ring-sidebar"
-      />
-      <span role="status" className="sr-only">
-        {alert}
-      </span>
-    </>
-  );
-}
-
-function runContainedFooterCallback(
-  pluginId: string,
-  label: string,
-  callback: () => void | Promise<void>,
-): void {
-  const warn = (error: unknown) => {
-    console.warn(
-      `[plugin:${pluginId}] ${label} failed: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-  };
-  try {
-    const result = callback();
-    if (result instanceof Promise) result.catch(warn);
-  } catch (error) {
-    warn(error);
-  }
 }

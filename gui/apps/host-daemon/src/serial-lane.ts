@@ -1,19 +1,19 @@
-export function runInSerialLane<T>(
-  lanes: Map<string, Promise<void>>,
-  key: string,
-  work: () => T | PromiseLike<T>,
-): Promise<T> {
-  const previousTail = lanes.get(key) ?? Promise.resolve();
-  const next = previousTail.catch(() => undefined).then(work);
-  const done = next.then(
+export function runInSerialLane<TResult>(
+  laneMap: Map<string, Promise<void>>,
+  laneKey: string,
+  task: () => TResult | PromiseLike<TResult>,
+): Promise<TResult> {
+  const prior = laneMap.get(laneKey) ?? Promise.resolve();
+  const execution = prior.then(task, task);
+  const settled = execution.then(
     () => undefined,
     () => undefined,
   );
-  lanes.set(key, done);
-  void done.then(() => {
-    if (lanes.get(key) === done) {
-      lanes.delete(key);
+  laneMap.set(laneKey, settled);
+  void settled.finally(() => {
+    if (laneMap.get(laneKey) === settled) {
+      laneMap.delete(laneKey);
     }
   });
-  return next;
+  return execution;
 }

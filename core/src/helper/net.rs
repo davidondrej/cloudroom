@@ -12,8 +12,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // Proxies such as Cloudflare refuse unnamed clients, so the helper names itself on every request.
 const USER_AGENT: &str = "Cloudroom-Helper";
 const WEBSITE: &str = "https://www.cloudroom.dev";
-// Every Mac asks the website once a minute; the app touches `woke` after a wake, so new sandboxes show up at once.
+// Default poll when the server omits recheck_ms; clamped to [30s, 30m]. Idle helpers with Mac access off back off to 15m.
+// The app touches `woke` after any wake, so new sandboxes still show up immediately.
 const AWAKE: Duration = Duration::from_secs(60);
+const AWAKE_MIN: Duration = Duration::from_secs(30);
+const AWAKE_MAX: Duration = Duration::from_secs(1800);
+const AWAKE_IDLE: Duration = Duration::from_secs(900);
 // While something fails, the helper rereads the Mac's proxy setting this often.
 const NETWORK: Duration = Duration::from_secs(30);
 const LIMIT: usize = 256 * 1024;
@@ -176,6 +180,9 @@ pub(super) struct Awake {
     key: Option<(String, String)>,
     list: Vec<Entry>,
     pub blocked: u32,
+    /// The last good check, and when the website last heard this computer is back (`tell_back`).
+    seen: SystemTime,
+    told: SystemTime,
 }
 
 /// State every part of the helper shares, as client.py's module globals.
@@ -213,6 +220,8 @@ impl Shared {
                 key: None,
                 list: Vec::new(),
                 blocked: 0,
+                seen: UNIX_EPOCH,
+                told: UNIX_EPOCH,
             }),
             problems: Mutex::default(),
             issuers: Mutex::default(),
@@ -557,6 +566,39 @@ impl Core {
     }
 }
 
+/// After a good check: tells the website once this computer has been awake and online for a minute, as client.py's
+/// `tell_back`.
+async fn tell_back(
+    shared: &Shared,
+    awake: &mut Awake,
+    config: &Value,
+    connection: &Value,
+    token: &str,
+) {
+    let now = SystemTime::now();
+    // A clock set back counts as a break.
+    let ago = |at: SystemTime| now.duration_since(at).unwrap_or(Duration::MAX);
+    let gap = ago(awake.seen);
+    if gap < Duration::from_secs(45) {
+        return;
+    }
+    awake.seen = now;
+    if gap >= 2 * AWAKE {
+        awake.told = UNIX_EPOCH;
+    } else if ago(awake.told) >= Duration::from_secs(3600)
+        && !super::jobs::dark_wake().await
+        && let (Ok(site), Some(headers)) = (website(config, connection), basic(connection, token))
+    {
+        let url = format!("{site}/api/desktop/automations");
+        let body = json!({"action": "back", "device": config["device"]});
+        let limit = Duration::from_secs(5);
+        let told = shared.control(&url, Some(&body), Some("POST"), &headers, limit);
+        if told.await.is_ok() {
+            awake.told = now;
+        }
+    }
+}
+
 /// The paired VM's core, if any, then every awake cloud sandbox's core (docs/scopes/sandboxes.md).
 pub(super) async fn cores(shared: &Shared, config: &Value) -> Result<Vec<Core>> {
     let connection_file =
@@ -595,7 +637,7 @@ pub(super) async fn cores(shared: &Shared, config: &Value) -> Result<Vec<Core>> 
         if due {
             (awake.next, awake.checked, awake.key) =
                 (Instant::now() + AWAKE, SystemTime::now(), Some(key));
-            let listed = async {
+            let listed: Result<(Vec<Entry>, Option<u64>)> = async {
                 let headers =
                     basic(&connection, token).ok_or_else(|| Error::value("Invalid account"))?;
                 let url = format!("{}/api/desktop/sandboxes", website(config, &connection)?);
@@ -608,7 +650,7 @@ pub(super) async fn cores(shared: &Shared, config: &Value) -> Result<Vec<Core>> 
                         Duration::from_secs(5),
                     )
                     .await?;
-                answer["sandboxes"]
+                let list = answer["sandboxes"]
                     .as_array()
                     .ok_or_else(|| Error::value("Invalid sandbox list"))?
                     .iter()
@@ -622,13 +664,27 @@ pub(super) async fn cores(shared: &Shared, config: &Value) -> Result<Vec<Core>> 
                             _ => Err(Error::value("Invalid sandbox list")),
                         },
                     )
-                    .collect::<Result<Vec<_>>>()
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((list, answer["recheck_ms"].as_u64()))
             }
             .await;
             match listed {
-                Ok(list) => {
+                Ok((list, recheck_ms)) => {
+                    let mut every = recheck_ms
+                        .filter(|&ms| ms > 0)
+                        .map(|ms| Duration::from_millis(ms).clamp(AWAKE_MIN, AWAKE_MAX))
+                        .unwrap_or(AWAKE);
+                    if list.is_empty()
+                        && super::jobs::saved_level(config)
+                            .unwrap_or_else(|| super::jobs::level(config))
+                            == "off"
+                    {
+                        every = every.max(AWAKE_IDLE);
+                    }
+                    awake.next = Instant::now() + every;
                     (awake.list, awake.blocked) = (list, 0);
                     shared.problems.lock().unwrap().remove("sandboxes");
+                    tell_back(shared, &mut awake, config, &connection, token).await;
                 }
                 Err(error) => {
                     // Keep the last list. A request that never reached our servers is retried in 10-20 s, at random so

@@ -1,18 +1,25 @@
-import { useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useCallback, useRef, useState } from "react";
+import { atom, useSetAtom } from "jotai";
+import { experimental_streamedQuery, useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { z } from "zod";
-import { COMPUTER_TITLE, deriveProjectNameFromPath, reasoningLevelSchema, serviceTierSchema, type ReasoningLevel, type Thread } from "@cloudroom/domain";
-import type { CloudroomStatus, MacAccessLevel, NativeSession, RepoSuggestion, SessionImportResult } from "@cloudroom/sdk/browser";
+import { COMPUTER_TITLE, DSH, deriveProjectNameFromPath, isKnownModel, reasoningLevelSchema, serviceTierSchema, type ReasoningLevel, type Thread } from "@cloudroom/domain";
+import type { CloudEnvironmentSummary, CloudroomStatus, MacAccessLevel, NativeSession, NativeSessionBatch, RepoSuggestion, SessionImportResult } from "@cloudroom/sdk/browser";
 import type { ProjectSelectorSuggestions } from "@/components/pickers/ProjectSelector";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
 import { relayConnectionError, OtherMacUnavailableError, viewingOtherMac } from "@/cloud/mac-connection";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { sdk } from "@/lib/sdk";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { sdk } from "@/lib/net/sdk";
+import { noteModelNames } from "@/lib/settings/caches";
 import { sidebarNavigationQueryKey, threadReasoningSaveKey } from "@/hooks/queries/query-keys";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { appToast } from "@/components/ui/app-toast";
-import { getMutationErrorMessage, showMutationErrorToast } from "@/lib/mutation-errors";
-import { reasoningLevelLabel } from "@/lib/reasoning-labels";
+import {
+  getMutationErrorMessage,
+  shouldShowMutationErrorToast,
+  showMutationErrorToast,
+} from "@/lib/display/errors";
+import { reasoningLevelLabel } from "@/lib/composer/labels";
 import { checkStrikeSoon } from "@/lib/popups";
 
 export const cloudroomStatusSchema = z.object({
@@ -53,9 +60,10 @@ export const cloudroomStatusSchema = z.object({
     model: z.string().optional(),
     provider: z.string().nullable().optional(),
     reasoning_levels: z.array(z.string()),
-    models: z.array(z.object({ model: z.string(), reasoning_levels: z.array(z.string()), service_tiers: z.array(z.string()).optional() })).nullable().optional(),
+    models: z.array(z.object({ model: z.string(), name: z.string().optional(), hidden: z.boolean().optional(), reasoning_levels: z.array(z.string()), service_tiers: z.array(z.string()).optional() })).nullable().optional(),
     service_tier: z.boolean().default(false),
     steer: z.boolean().optional(),
+    set_model: z.boolean().optional(),
     idle_set_model: z.boolean().optional(),
     compact: z.boolean().optional(),
     rewind: z.boolean().optional(),
@@ -63,17 +71,35 @@ export const cloudroomStatusSchema = z.object({
   })).nullable().default([]),
 });
 
-// Uncensored runs on Core's Pi (ADR 20261206-131201).
-const CORE_HARNESS_IDS: Record<string, string> = { uncensored: "pi", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero" };
+// Uncensored and Cloudroom run on Core's Pi (ADR 20261206-131201, docs/scopes/cloudroom-agent.md).
+const CORE_HARNESS_IDS: Record<string, string> = { uncensored: "pi", "cloudroom-agent": "pi", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp", [DSH.providerId]: DSH.harness, "acp-a0lite": "a0lite" };
+
+/** Core's name for one of the app's harnesses. */
+export const coreHarnessId = (harness: string) => CORE_HARNESS_IDS[harness] ?? harness;
 
 export function cloudHarness(status: z.infer<typeof cloudroomStatusSchema> | undefined, harness: string | undefined) {
-  const id = harness === undefined ? undefined : (CORE_HARNESS_IDS[harness] ?? harness);
+  const id = harness === undefined ? undefined : coreHarnessId(harness);
   return status?.harnesses?.find((item) => item.id === id);
 }
 
-const CLOUD_HARNESS_IDS = new Set(["claude-code", "codex", "pi", "cursor", "fx", "opencode", "hermes", "devin", "droid", "kimi", "antigravity", "openclaw", "agent-zero"]);
+/** Whether a Cloud thread can queue a same-harness model swap in its live session instead of replacing it.
+ *  Never gates on Cloud login/ready state: when capabilities haven't loaded yet, preserves Claude/Hermes `set_model`. */
+export function canCloudChangeModelInSession(
+  status: z.infer<typeof cloudroomStatusSchema> | undefined,
+  providerId: string,
+  sessionId: string | null | undefined,
+): boolean {
+  if (!sessionId) return false;
+  const profile = cloudHarness(status, providerId);
+  if (profile !== undefined) {
+    return Boolean(profile.set_model);
+  }
+  return providerId === "claude-code" || providerId === "acp-hermes-agent";
+}
+
+const CLOUD_HARNESS_IDS = new Set(["claude-code", "codex", "pi", "cursor", "fx", "opencode", "hermes", "devin", "droid", "kimi", "antigravity", "openclaw", "agent-zero", "omp", DSH.harness, "a0lite"]);
 export function cloudCanRunHarness(harness: string): boolean {
-  return CLOUD_HARNESS_IDS.has(CORE_HARNESS_IDS[harness] ?? harness);
+  return CLOUD_HARNESS_IDS.has(coreHarnessId(harness));
 }
 
 /** Whether Cloud has told us what it offers. Unknown (a new account before its first sandbox) must not block sends. */
@@ -81,7 +107,8 @@ export function cloudCatalogKnown(status: z.infer<typeof cloudroomStatusSchema> 
   return status?.ready === true && status.harnesses !== null;
 }
 
-const HARNESS_NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "Pi", cursor: "Cursor", fx: "fx", opencode: "opencode", hermes: "Hermes Agent", devin: "Devin", droid: "Droid", kimi: "Kimi Code", antigravity: "Antigravity", openclaw: "OpenClaw", "agent-zero": "Agent Zero" };
+const HARNESS_NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "Pi", cursor: "Cursor", fx: "fx", opencode: "opencode", hermes: "Hermes Agent", devin: "Devin", droid: "Droid", kimi: "Kimi Code", antigravity: "Antigravity", openclaw: "OpenClaw", "agent-zero": "Agent Zero", omp: "omp", [DSH.harness]: DSH.name, a0lite: "A0 Lite" };
+export const cloudHarnessName = (harness: string) => HARNESS_NAMES[coreHarnessId(harness)] ?? harness;
 export function cloudHarnessOption(coreId: string) {
   const label = HARNESS_NAMES[coreId];
   if (!label) return null;
@@ -102,10 +129,19 @@ export function cloudUltraFastSupported(status: z.infer<typeof cloudroomStatusSc
 }
 
 // ACP harnesses whose Core runtime switches effort per turn even before `/api/v1/cloudroom` loads.
-const CLOUD_PROMPT_REASONING_ACP = new Set(["acp-fx", "acp-antigravity", "acp-hermes-agent"]);
+const CLOUD_PROMPT_REASONING_ACP = new Set(["acp-fx", "acp-antigravity", "acp-hermes-agent", DSH.providerId, "acp-a0lite"]);
 
 export function cloudReasoningLevels(status: z.infer<typeof cloudroomStatusSchema> | undefined, harness: string | undefined, model: string | undefined): string[] {
   const profile = cloudHarness(status, harness);
+  if (harness === DSH.providerId) {
+    return DSH.cloudModels.find((item) => item.model === model)?.supportedReasoningEfforts.map((item) => item.reasoningEffort) ?? [];
+  }
+  if (harness === "cloudroom-agent") {
+    const allowed = ["low", "medium", "high"];
+    return profile?.reasoning_levels?.length
+      ? allowed.filter((level) => profile.reasoning_levels!.includes(level))
+      : allowed;
+  }
   if (harness === "uncensored") {
     const modelId = model?.includes("/") ? model.slice(model.indexOf("/") + 1) : (model ?? "");
     const allowed = modelId === "glm-5-3-flash-uncensored"
@@ -173,12 +209,27 @@ export function cloudOpenCodeCatalog(
   return models && models.length > 0 ? models : null;
 }
 
+const CLOUD_LOCAL_OPENCODE_PROVIDERS = new Set(["ollama", "lmstudio", "lm-studio", "llamacpp", "llama.cpp", "mlx", "localai", "local"]);
+
+function isLocalOpenCodeModelId(model: string): boolean {
+  const slash = model.indexOf("/");
+  return slash > 0 && CLOUD_LOCAL_OPENCODE_PROVIDERS.has(model.slice(0, slash).trim().toLowerCase());
+}
+
 export function cloudOpenCodeModelIssue(
   catalog: readonly { model: string }[] | null,
   model: string | undefined,
+  checkLocalWithoutCatalog = false,
 ): { alternatives: string[]; message: string } | null {
-  if (!model || model === "default" || !catalog || catalog.length === 0) return null;
-  if (catalog.some((item) => item.model === model)) return null;
+  if (!model || model === "default") return null;
+  if (catalog && catalog.length > 0 && catalog.some((item) => item.model === model)) return null;
+  if ((!catalog || catalog.length === 0) && checkLocalWithoutCatalog && isLocalOpenCodeModelId(model)) {
+    return {
+      alternatives: [],
+      message: `${model} runs on your computer and can't be reached from Cloud. Switch to Local or pick a Cloud model.`,
+    };
+  }
+  if (!catalog || catalog.length === 0) return null;
   const slash = model.indexOf("/");
   const suffix = slash > 0 ? model.slice(slash + 1) : "";
   const alternatives = suffix
@@ -221,7 +272,7 @@ const cloudDiskSchema = z.object({ paused: z.boolean(), reason: z.enum(["disk_ca
 export type CloudDisk = z.infer<typeof cloudDiskSchema>;
 const cloudRestoreSchema = z.object({ state: z.enum(["queued", "running"]), doneMb: z.number(), totalMb: z.number(), pct: z.number(), queuePos: z.number().optional() });
 export type CloudRestore = z.infer<typeof cloudRestoreSchema>;
-const threadStatusSchema = z.object({ authRequired: z.boolean().default(false), starting: z.boolean().default(false), sessionId: z.string().nullable(), paused: z.boolean(), failedStart: z.boolean().default(false), model: z.string(), reasoning: reasoningLevelSchema, serviceTier: serviceTierSchema.default("default"), error: z.string().nullable(), reconnecting: z.boolean().default(false), usageLimit: z.boolean().default(false), launchCap: z.boolean().default(false), disk: cloudDiskSchema.nullable().default(null), awake: z.boolean().default(false), waking: z.boolean().default(false), agentWaking: z.boolean().default(false), vps: z.boolean().default(false), move: z.enum(["moving", "failed"]).nullable().default(null), waiting: z.string().nullable().default(null), restore: cloudRestoreSchema.nullable().default(null), fromCopy: z.boolean().default(false), outOfMemory: z.boolean().default(false), pendingDelivery: z.number() }).nullable();
+const threadStatusSchema = z.object({ cloudEnvironmentId: z.string().nullable().optional(), authRequired: z.boolean().default(false), starting: z.boolean().default(false), sessionId: z.string().nullable(), paused: z.boolean(), failedStart: z.boolean().default(false), model: z.string(), reasoning: reasoningLevelSchema, serviceTier: serviceTierSchema.default("default"), error: z.string().nullable(), reconnecting: z.boolean().default(false), reconnectReason: z.string().optional(), usageLimit: z.boolean().default(false), launchCap: z.boolean().default(false), disk: cloudDiskSchema.nullable().default(null), awake: z.boolean().default(false), waking: z.boolean().default(false), agentWaking: z.boolean().default(false), vps: z.boolean().default(false), move: z.enum(["moving", "failed"]).nullable().default(null), waiting: z.string().nullable().default(null), restore: cloudRestoreSchema.nullable().default(null), fromCopy: z.boolean().default(false), outOfMemory: z.boolean().default(false), pendingDelivery: z.number() }).nullable();
 
 const accountQuery = { queryKey: ["cloudroom-account"], queryFn: async ({ signal }: { signal: AbortSignal }) => {
   const status = await sdk.cloudroom.status(signal);
@@ -243,10 +294,60 @@ export function useThreadCreditBurn(threadId: string, enabled: boolean) {
     select: (status: CloudroomStatus) => status.burning?.[threadId] ?? null }).data ?? null;
 }
 
+/** The account, if it can have sites or stored files: a paid plan `hosts` sites, and bought credits are enough to store
+ *  files (docs/scopes/storage-offering.md). Null when it can't, undefined while that isn't known. Only reads what the app's other users of the account loaded. */
+export function useStoringAccount() {
+  return useQuery({ enabled: false, queryKey: accountQuery.queryKey, queryFn: accountQuery.queryFn,
+    select: ({ account, plan, planUsage }: CloudroomStatus) => {
+      if (!account) return { can: null };
+      const hosts = Boolean(plan && plan !== "free");
+      if (hosts || (planUsage?.extraCreditsTotal ?? 0) > 0) return { can: { id: account.id, hosts } };
+      return { can: plan ? null : undefined };
+    } }).data?.can;
+}
+
+/** Whether the account has no Cloud Credits left. Only reads what the app's other users of the account loaded. */
+export function useOutOfCredits(): boolean {
+  return useQuery({ enabled: false, queryKey: accountQuery.queryKey, queryFn: accountQuery.queryFn,
+    select: ({ planUsage: usage }: CloudroomStatus) =>
+      Boolean(usage && usage.credits !== null && usage.credits >= usage.creditsLimit && !usage.extraCredits) }).data ?? false;
+}
+
+export const threadPublishKey = (threadId: string) => ["cloudroom-thread-publish", threadId];
+/** What a thread has online, and its page's publish while one runs (docs/scopes/hosting-offering.md#publish-button). */
+export function useThreadPublish(threadId: string, enabled = true) {
+  return useQuery({ queryKey: threadPublishKey(threadId), enabled, queryFn: ({ signal }) => sdk.cloudroom.threadPublish(threadId, signal),
+    refetchInterval: (query) => query.state.data?.step ? 700 : false });
+}
+
+/** Who ended this computer's sign-in, which locks its Cloud threads (docs/scopes/sandboxes.md). Null for Local threads,
+ *  while signed in, and when unsure, so an outage never locks one. Reads the cache, like `useThreadCreditBurn`. */
+export function useCloudLock(executionTarget: string | undefined): "website" | "user" | null {
+  const endedBy = useQuery({ queryKey: accountQuery.queryKey, queryFn: accountQuery.queryFn, staleTime: Infinity,
+    select: (status: CloudroomStatus) => !status.signedOut || status.selfHosted ? null : status.signedOutByWebsite ? "website" : "user" }).data ?? null;
+  return executionTarget === "cloud" ? endedBy : null;
+}
+
+/** Opens a sign-in link in the system browser. `unopened` is the link when it didn't open, so the screen can offer it
+ *  to copy (#4251). Each sign-in has its own link, and only the latest one counts. */
+export function useSignInLinkOpener() {
+  const [unopened, setUnopened] = useState<string | null>(null);
+  const latest = useRef<string | null>(null);
+  const open = useCallback((url: string) => {
+    latest.current = url;
+    setUnopened(null);
+    void openUrlInExternalBrowser(url).then((opened) => {
+      if (!opened && latest.current === url) setUnopened(url);
+    });
+  }, []);
+  return { unopened, open };
+}
+
 /** Starts browser sign-in, or cancels the one in progress. GitHub and Google skip the website's login page. */
 export function useCloudroomSignIn() {
   const client = useQueryClient();
-  return useMutation({
+  const browser = useSignInLinkOpener();
+  const mutation = useMutation({
     // Returns the sign-in link, so setup can offer it for a browser other than the default.
     mutationFn: async (action: "signIn" | "cancel") => {
       if (action === "cancel") {
@@ -254,12 +355,14 @@ export function useCloudroomSignIn() {
         return null;
       }
       const { url } = await sdk.cloudroom.signIn({});
-      openUrlInExternalBrowser(url);
+      browser.open(url);
       return url;
     },
     onSuccess: () => client.invalidateQueries({ queryKey: ["cloudroom-account"] }),
     onError: (error) => appToast.error(error.message),
   });
+  // Cancel or a new attempt changes `data`, which hides an older failure.
+  return { ...mutation, unopened: browser.unopened !== null && browser.unopened === mutation.data ? browser.unopened : null };
 }
 
 export const cloudroomConnectionQuery = { queryKey: ["cloudroom-connection"], queryFn: async ({ signal }: { signal: AbortSignal }) => cloudroomStatusSchema.parse(await (await fetchWithAppSurface("/api/v1/cloudroom", { signal })).json()) };
@@ -340,8 +443,6 @@ export function useHostDesktopUpdate(enabled: boolean) {
   };
 }
 
-export type HostDesktopUpdate = NonNullable<ReturnType<typeof useHostDesktopUpdate>>;
-
 const checkedPauseErrors = new Set<string>();
 
 export function useCloudroomThread(threadId: string, enabled: boolean) {
@@ -354,6 +455,8 @@ export function useCloudroomThread(threadId: string, enabled: boolean) {
       throw new Error(typeof body?.message === "string" ? body.message : `Could not load the Cloud thread (HTTP ${response.status}).`);
     }
     const status = threadStatusSchema.parse(await response.json());
+    // The thread's model may no longer be listed, as when its early access ended.
+    if (status?.model && !isKnownModel(status.model)) noteModelNames([{ model: status.model, displayName: status.model }]);
     if (status?.error?.startsWith("Paused")) {
       const key = `${threadId}:${status.error}`;
       if (!checkedPauseErrors.has(key)) {
@@ -414,15 +517,34 @@ export function useTeleportThread(threadId: string) {
   });
 }
 
-export function useTeleportLocal(threadId: string) {
+export function useTeleportLocal(
+  threadId: string,
+  handoff?: { threadName: string; computer: string; openThread: () => void },
+) {
   const client = useQueryClient();
-  return useMutation({
+  const mutation = useMutation({
     mutationKey: ["cloudroom", "teleport-local", threadId],
+    meta: handoff ? { showErrorToast: false } : { errorMessage: "Could not teleport to Local" },
     mutationFn: () => sdk.cloudroom.teleportLocal(threadId),
-    onSuccess: ({ conflicts }) => appToast.success(conflicts ? `Moved to this computer. ${conflicts} files could not be merged safely; the cloud versions are in .cloudroom/teleport/.` : "Moved to this computer."),
-    onError: (error) => showMutationErrorToast({ error, fallbackMessage: "Could not teleport to Local" }),
+    // The handoff dialog unmounts immediately, so its notifications must outlive the button.
+    onSuccess: ({ conflicts }) => {
+      appToast.success(handoff ? `${handoff.threadName} moved to ${handoff.computer}.` : "Moved to this computer.", {
+        className: handoff ? "room-toast-above-composer" : undefined,
+        description: conflicts ? `${conflicts} ${conflicts === 1 ? "file" : "files"} could not be merged safely. See .cloudroom/teleport/ for the cloud copies.` : undefined,
+        action: handoff ? { label: "Open thread", onClick: handoff.openThread } : undefined,
+      });
+    },
+    onError: (error) => {
+      if (!handoff || !shouldShowMutationErrorToast(error)) return;
+      appToast.error(`Could not move ${handoff.threadName} to ${handoff.computer}.`, {
+        className: "room-toast-above-composer",
+        description: getMutationErrorMessage({ error, fallbackMessage: "Could not teleport to Local." }),
+        action: { label: "Retry", onClick: () => mutation.mutate() },
+      });
+    },
     onSettled: () => client.invalidateQueries(),
   });
+  return mutation;
 }
 
 export function useTeleportDirection(thread: Pick<Thread, "id" | "teleport" | "teleportLocalStep">): "cloud" | "local" | null {
@@ -431,14 +553,6 @@ export function useTeleportDirection(thread: Pick<Thread, "id" | "teleport" | "t
   if (toLocal || thread.teleportLocalStep) return "local";
   if (toCloud || (thread.teleport && !["complete", "cancelled", "error"].includes(thread.teleport.phase))) return "cloud";
   return null;
-}
-
-export function useCopyToMac(threadId: string) {
-  return useMutation({
-    mutationFn: () => sdk.cloudroom.copyToMac(threadId),
-    onSuccess: ({ branch }) => appToast.success(`Copied to this computer as branch ${branch}. The cloud agent keeps working.`),
-    onError: (error) => showMutationErrorToast({ error, fallbackMessage: "Could not copy to this computer" }),
-  });
 }
 
 export function useOpenCloudFile(threadId: string) {
@@ -512,7 +626,17 @@ export function useImportRoom() {
 }
 
 export function useNativeSessions() {
-  return useQuery({ queryKey: ["cloudroom-native-sessions"], queryFn: ({ signal }) => sdk.cloudroom.nativeSessions(signal), retry: false, staleTime: 30_000 });
+  const query = useQuery<NativeSessionBatch[]>({
+    queryKey: ["cloudroom-native-sessions"], retry: false,
+    // Leaving mid-scan can cache partial batches. Only completed scans are fresh.
+    staleTime: query => query.state.data?.some(batch => "conductorApp" in batch) ? 30_000 : 0,
+    queryFn: experimental_streamedQuery({ streamFn: ({ signal }) => sdk.cloudroom.scanNativeSessions(signal), refetchMode: "replace" }),
+  });
+  const batches = query.data ?? [];
+  const sources = batches.filter(batch => "harness" in batch);
+  const end = batches.find(batch => "conductorApp" in batch);
+  const empty = !!end && !sources.some(source => source.sessions.length || source.error);
+  return { sources, end, empty, error: query.error, isFetching: query.isFetching, refetch: query.refetch };
 }
 
 const suggestionKey = (repo: RepoSuggestion) => repo.source === "mac" ? repo.path : repo.repo;
@@ -559,21 +683,44 @@ export function useCloudProjectBranches(projectId: string, enabled: boolean) {
   return useQuery({ queryKey: ["cloudroom-project-branches", accountId, projectId], queryFn: ({ signal }) => sdk.cloudroom.projectBranches(projectId, signal), enabled, retry: false, staleTime: 5 * 60_000 });
 }
 
-/** Imports in batches so a big import shows progress and keeps going after its screen closes. */
+const NO_ENVIRONMENTS: CloudEnvironmentSummary[] = [];
+
+/** The account's named Cloud environments, and the one the website starts `repository` (`owner/name`) in when none is
+ *  picked: a repo rule wins over an owner rule, as in its `pickMatchedEnvironment` (docs/scopes/cloud-environments.md). */
+export function useCloudEnvironments(repository: string | null, enabled: boolean) {
+  const { data } = useQuery({ queryKey: ["cloudroom-environment", "default"], queryFn: ({ signal }) => sdk.cloudroom.environment(signal), enabled, retry: false, staleTime: 60_000 });
+  const environments = data?.environments ?? NO_ENVIRONMENTS;
+  const repo = repository?.toLowerCase();
+  const owner = repo?.split("/")[0];
+  const matched = repo
+    ? environments.find((item) => item.matchRepos.some((rule) => rule.toLowerCase() === repo)) ??
+      environments.find((item) => item.matchOrgs.some((rule) => rule.toLowerCase() === owner)) ?? null
+    : null;
+  return { environments, matched };
+}
+
+/** The running import. Setup, Settings, and the sidebar show the same count. */
+export const importProgressAtom = atom<{ done: number; total: number } | null>(null);
+
+/** Imports in batches so a big import shows progress and keeps going after its screen closes. The first `oneByOne` chats go
+ *  alone, so each shows up in the sidebar as soon as it's in. */
 export function useImportSessions() {
   const client = useQueryClient();
+  const setProgress = useSetAtom(importProgressAtom);
   return useMutation({
-    mutationFn: async ({ hostId, sessions, onProgress }: { hostId: string; sessions: { harness: NativeSession["harness"]; id: string }[]; onProgress?: (done: number) => void }) => {
+    mutationFn: async ({ hostId, sessions, oneByOne = 0 }: { hostId: string; sessions: { harness: NativeSession["harness"]; id: string }[]; oneByOne?: number }) => {
       const result: SessionImportResult = { imported: [], skipped: [] };
-      for (let index = 0; index < sessions.length; index += 20) {
-        const batch = await sdk.cloudroom.importSessions(hostId, sessions.slice(index, index + 20));
+      for (let index = 0, size = 0; index < sessions.length; index += size) {
+        size = index < oneByOne ? 1 : 20;
+        setProgress({ done: index, total: sessions.length });
+        const batch = await sdk.cloudroom.importSessions(hostId, sessions.slice(index, index + size));
         result.imported.push(...batch.imported);
         result.skipped.push(...batch.skipped);
-        onProgress?.(Math.min(index + 20, sessions.length));
       }
       return result;
     },
-    onSettled: () => client.invalidateQueries(),
+    // Not awaited: refreshing everything can take seconds, and the result should show now.
+    onSettled: () => { setProgress(null); void client.invalidateQueries(); },
   });
 }
 
@@ -646,8 +793,8 @@ export function createCloudroomRequestId(
   return resolveCloudroomRequestId(key, input, true);
 }
 
-export async function cloudroomRequestId(key: string, input: unknown): Promise<string> {
-  return (await resolveCloudroomRequestId(key, input, false)).requestId;
+export function cloudroomRequestId(key: string, input: unknown) {
+  return resolveCloudroomRequestId(key, input, false);
 }
 
 export function clearCloudroomRequestId(key: string, expectedId?: string): void {

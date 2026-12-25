@@ -134,6 +134,19 @@ export async function claudeSetupToken(
   options: Pick<CommandDispatchOptions, "dataDir">,
 ): Promise<Result> {
   if (command.action === "read") return read(runs.get(command.runId));
+  if (command.action === "input") {
+    const run = runs.get(command.runId);
+    if (!run || run.exited) return read(run);
+    const clean = (command.input ?? "").replace(/[\x00-\x1f\x7f]/g, "").trim();
+    if (!clean) {
+      throw new CommandDispatchError(
+        "invalid_command",
+        "claude.setup_token input cannot be empty",
+      );
+    }
+    run.pty.write(`${clean}\r`);
+    return read(run);
+  }
   stop(command.runId);
   if (command.action === "cancel") return read(undefined);
   if (!command.binary) {

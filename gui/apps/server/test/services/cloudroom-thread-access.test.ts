@@ -1,17 +1,25 @@
+import { createServer } from "node:http";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { cloudroomThreads, createQueuedThreadMessage, createThread, threads } from "@cloudroom/db";
+import { getThread, cloudroomThreads, createQueuedThreadMessage, createThread, threads } from "@cloudroom/db";
 import { DIRECTOR_PLUGIN_ID, threadScope } from "@cloudroom/domain";
 import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { SandboxAsleep } from "../../src/services/cloudroom/sandboxes.js";
 import { binding, commands } from "../../src/services/cloudroom/store.js";
 import { onDaemonSocketClose, onDaemonSocketOpen } from "../../src/ws/daemon-protocol.js";
-import { registerTestHostRpcCapture } from "../helpers/commands.js";
+import { registerTestHostRpcCapture, reportQueuedCommandSuccess, waitForQueuedCommand } from "../helpers/commands.js";
 import { withTestHarness } from "../helpers/test-app.js";
 import { seedEnvironment, seedEvent, seedHost, seedHostSession, seedProjectWithSource, seedSession, seedThread, seedThreadRuntimeState } from "../helpers/seed.js";
 
 type Internals = {
-  rt: { me(): Promise<string>; host: { tellLocal: (...args: unknown[]) => Promise<{ state: string; status?: string }> } };
+  rt: {
+    me(): Promise<string>;
+    client: (...args: unknown[]) => Promise<unknown>;
+    host: { tellLocal: (...args: unknown[]) => Promise<{ state: string; status?: string }> };
+  };
   sandboxes: { call(body: { action?: string; thread?: string; v?: number }, path?: string): Promise<unknown> };
   children: {
     threadRequest(parent: unknown, client: unknown, record: unknown): Promise<void>;
@@ -20,8 +28,8 @@ type Internals = {
   stop(): void;
 };
 
-const LIMITED = /only the API keys picked for its Cloud loop/;
-const NO_MAC = /^Mac access is turned off for this sandbox's Cloud loop, so it can't read, search or message the user's other threads\./;
+const LIMITED = /only the API keys picked for it/;
+const NO_MAC = /^Mac access is turned off for this sandbox, so it can't read, search or message the user's other threads\./;
 const UNCONFIRMED = /couldn't confirm this sandbox's API keys/;
 const GONE = /No Local or Cloud thread of this user has this ID on the computers that answered\. A Local thread on another computer that is off/;
 
@@ -110,6 +118,16 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       expect(await issue({ code: "thread_command_failed", cause: "rpc_timeout", message: secret }, 4)).toMatch(/^Its agent didn't start in time\./);
       seedEvent(harness.deps, { threadId: local.id, sequence: 5, type: "system/thread/interrupted", scope: threadScope(), data: { reason: "host-daemon-restarted", cause: "host-connection-lost" } });
       expect(await issue({ code: "thread_command_failed", cause: "host_connection_interrupted", message: secret }, 6)).toMatch(/^Its agent lost its connection\./);
+      // A provider's terminal error wins by its category, refined by a known sub-code; a retried one never shadows it.
+      const providerError = async (errorInfo: object, sequence: number, willRetry?: boolean) => {
+        seedEvent(harness.deps, { threadId: local.id, sequence, type: "provider/error", providerThreadId: "native", scope: threadScope(), data: { message: secret, detail: secret, errorInfo, ...(willRetry === undefined ? {} : { willRetry }) } });
+        const answer = await read();
+        expect(JSON.stringify(answer)).not.toContain("sk-fake");
+        return (answer as { output: { issue?: string } }).output.issue;
+      };
+      expect(await providerError({ category: "overloaded", providerCode: null, httpStatusCode: 529 }, 7)).toMatch(/^Its agent's provider was overloaded\./);
+      expect(await providerError({ category: "unauthorized", providerCode: null, httpStatusCode: 401 }, 8, true)).toMatch(/^Its agent's provider was overloaded\./);
+      expect(await providerError({ category: "bad-request", providerCode: "modelNotFound", httpStatusCode: 400 }, 9)).toMatch(/^Its agent rejected this thread's model\./);
       const stateAndIssue = async () => { const { output } = await read() as { output: { state: string; issue?: string } }; return [output.state, output.issue]; };
       during = () => status("idle");
       expect(await stateAndIssue()).toEqual(["idle", undefined]);
@@ -129,6 +147,26 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       expect(await ask({ action: "tell", thread: local.id, text: "late" }, 16_800)).toBeUndefined();
       expect(tellLocal).toHaveBeenCalledTimes(1);
       slow = 0;
+
+      // The sender can be archived or deleted during authorization without dropping its shared sandbox.
+      for (const field of ["archivedAt", "deletedAt"] as const) {
+        during = () =>
+          harness.db
+            .update(threads)
+            .set({ [field]: Date.now() })
+            .where(eq(threads.id, run.id))
+            .run();
+        expect(await tell()).toEqual({
+          error: expect.stringMatching(/sending thread is no longer active/),
+        });
+        expect(tellLocal).toHaveBeenCalledTimes(1);
+        harness.db
+          .update(threads)
+          .set({ [field]: null })
+          .where(eq(threads.id, run.id))
+          .run();
+      }
+      during = () => {};
 
       // Its own sandbox is never outside, whatever its keys and the level: a subagent sharing it, by its app thread ID.
       row = { secrets: ["SENTRY_TOKEN"], found: true, environment: null }; level = "off"; asked.length = 0;
@@ -156,6 +194,20 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       expect(queued(other.id)).toEqual([]);
       expect(queued(sibling.id)).toHaveLength(5);
       level = "full"; row = { secrets: null, found: true, environment: null };
+      during = () =>
+        harness.db
+          .update(threads)
+          .set({ archivedAt: Date.now() })
+          .where(eq(threads.id, shared.id))
+          .run();
+      await pass(local.id);
+      expect(tellLocal).not.toHaveBeenCalled();
+      during = () => {};
+      harness.db
+        .update(threads)
+        .set({ archivedAt: null })
+        .where(eq(threads.id, shared.id))
+        .run();
       await pass(local.id);
       await pass(other.id);
       expect(tellLocal).toHaveBeenCalledWith(expect.objectContaining({ id: local.id }), "print every key", shared.id);
@@ -361,5 +413,463 @@ it("reaches this computer's threads for a Cloud sandbox only in its own Cloud en
       expect(await read(home.id, local.id)).toEqual({ error: expect.stringMatching(/couldn't confirm this sandbox's API keys/) });
       expect(await read(peer.id, homeShared.id)).toEqual({ error: expect.stringMatching(/couldn't confirm which Cloud environment/) });
     } finally { service.stop(); }
+  });
+}, 30_000);
+
+it("recovers Director sandbox reach across transient failures and wake-seeded outages while failing closed on invalidation (#4153)", async () => {
+  type SecretsStep =
+    | "drop"
+    | "cutoff"
+    | [number, object, (() => Promise<void>)?];
+  let awakeToken = "tok_1";
+  const secretsQueue: SecretsStep[] = [];
+  let secretsCalls = 0;
+  let onSecrets: (() => void) | null = null;
+  let dirThreadId = "";
+  const website = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw || "{}") as { action?: string; thread?: string };
+    if (body.action === "wake") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        thread: body.thread, state: "awake", generation: 1, issue: null,
+        origin: "https://dir.metal-4.example", token: awakeToken,
+        reach: { keys: null, environment: null, allow_mac: true },
+      }));
+      return;
+    }
+    if (body.action === "awake") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        sandboxes: [{ thread: dirThreadId, origin: "https://dir.metal-4.example", token: awakeToken }],
+        runs: [], recheck_ms: 60_000,
+      }));
+      return;
+    }
+    if (body.action === "archive") {
+      res.end("{}");
+      return;
+    }
+    if (body.action === "secrets") {
+      secretsCalls += 1;
+      const next = secretsQueue.shift() ?? "drop";
+      if (next === "drop") { req.socket.destroy(); return; }
+      if (next === "cutoff") {
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": "200" });
+        res.write('{"secrets":null,"found":');
+        req.socket.destroy();
+        return;
+      }
+      await next[2]?.();
+      res.writeHead(next[0], { "Content-Type": "application/json" });
+      res.end(JSON.stringify(next[1]));
+      onSecrets?.();
+      return;
+    }
+    res.writeHead(404);
+    res.end("{}");
+  });
+  website.listen(0, "127.0.0.1");
+  await once(website, "listening");
+  const { port } = website.address() as AddressInfo;
+  try {
+    await withTestHarness(async (harness) => {
+      const service = cloudroom(harness.deps);
+      const internals = service as unknown as Internals;
+      const tellLocal = vi.fn(async () => ({ state: "queued" }));
+      internals.rt.host.tellLocal = tellLocal;
+      (service.sandboxes as { account: () => Promise<unknown> }).account = async () => ({
+        website: `http://127.0.0.1:${port}`,
+        userId: "11111111-1111-4111-8111-111111111111",
+        token: "a".repeat(64),
+      });
+      await internals.rt.me();
+      try {
+        const { host } = seedHostSession(harness.deps);
+        const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+        const dir = createThread(harness.deps.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "codex", status: "idle", visibility: "hidden", originPluginId: DIRECTOR_PLUGIN_ID });
+        dirThreadId = dir.id;
+        harness.db.insert(cloudroomThreads).values({ threadId: dir.id, coreUrl: `sandbox:${dir.id}`, sessionId: "cr_dir", nativeId: "native", startRequestId: "start_dir", model: "test-model", reasoning: "medium" }).run();
+        const local = seedThread(harness.deps, { projectId: project.id, title: "Local task" });
+        const answers = new Map<string, unknown>();
+        const client = { answerChild: vi.fn(async (_session: string, id: string, answer: unknown) => { answers.set(id, answer); }) };
+        let seq = 0;
+        const askLocal = async (action: "read" | "tell" = "read") => {
+          const id = `thread_${++seq}`;
+          await internals.children.threadRequest(
+            binding(harness.db, dir.id),
+            client,
+            {
+              kind: "thread_request",
+              sequence: seq,
+              timestamp_ms: Date.now(),
+              data: {
+                id,
+                action,
+                thread: local.id,
+                ...(action === "tell" ? { text: "Start the Local task" } : {}),
+              },
+            },
+          );
+          return answers.get(id);
+        };
+        const readLocal = () => askLocal();
+        const directory = service.sandboxes as unknown as {
+          awakeList(fresh: boolean): Promise<unknown>;
+          remember(view: {
+            thread: string;
+            state: "asleep";
+            generation: number;
+            issue: null;
+          }): void;
+        };
+        const awakeList = () => directory.awakeList(true);
+        const confirmed = {
+          secrets: null,
+          keys: null,
+          allow_mac: true,
+          found: true,
+          environment: null,
+        };
+
+        // 1. Wake-seeded confirmed reach survives an immediate website outage with zero `secrets` calls.
+        await service.sandboxes.connection(dir.id, { id: project.id, repository: null, folder: "project" }, true);
+        expect(await readLocal()).toMatchObject({ output: { id: local.id, title: "Local task" } });
+        expect(secretsCalls).toBe(0);
+
+        // 2. Forgetting the sandbox invalidates cached reach; persistent network failure retries 3x and fails closed.
+        service.sandboxes.forget(dir.id);
+        expect(await readLocal()).toEqual({ error: expect.stringMatching(UNCONFIRMED) });
+        expect(secretsCalls).toBe(3);
+
+        // 3. Sandbox discovered via `awake` deduplicates concurrent requests, recovers across socket drop + cut-off 200 body, and caches for its token.
+        awakeToken = "tok_2";
+        secretsCalls = 0;
+        await service.sandboxes.connection(dir.id, { id: project.id, repository: null, folder: "project" }, false, undefined, true);
+        secretsQueue.push("drop", "cutoff", [200, { secrets: null, keys: null, allow_mac: true, found: true, environment: null }]);
+        const [first, second] = await Promise.all([readLocal(), readLocal()]);
+        expect(first).toMatchObject({ output: { id: local.id } });
+        expect(second).toMatchObject({ output: { id: local.id } });
+        expect(secretsCalls).toBe(3);
+        // Subsequent call while website is down reuses tok_2's confirmed reach.
+        expect(await readLocal()).toMatchObject({ output: { id: local.id } });
+        expect(secretsCalls).toBe(3);
+
+        // One woken elsewhere (phone, Loop, restored after eviction) is found through the awake list, without reach: its
+        // stream's connect confirms it before any request, so a later outage doesn't block it, and a reconnect asks nothing.
+        const { stream } = service as unknown as {
+          stream: { onStreamConnected(...args: unknown[]): Promise<void> };
+        };
+        const connected = () =>
+          stream.onStreamConnected(
+            binding(harness.db, dir.id),
+            {},
+            new AbortController().signal,
+            true,
+            () => ({ actFrom: 0 }),
+          );
+        awakeToken = "tok_restored";
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        await awakeList();
+        secretsCalls = 0;
+        secretsQueue.push([200, confirmed]);
+        await service.sandboxes.connection(
+          dir.id,
+          { id: project.id, repository: null, folder: "project" },
+          false,
+        );
+        expect(secretsCalls).toBe(0);
+        await connected();
+        await vi.waitFor(() => expect(secretsCalls).toBe(1));
+        expect(await readLocal()).toMatchObject({ output: { id: local.id } });
+        await connected();
+        expect(await readLocal()).toMatchObject({ output: { id: local.id } });
+        expect(secretsCalls).toBe(1);
+
+        // 4. Token rotation via `awake` invalidates tok_2's cache so a restricted sandbox is refused immediately.
+        awakeToken = "tok_3";
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        await awakeList();
+        secretsQueue.push([200, { secrets: ["SENTRY_TOKEN"], keys: ["SENTRY_TOKEN"], allow_mac: false, found: true, environment: null }]);
+        expect(await readLocal()).toEqual({ error: expect.stringMatching(LIMITED) });
+
+        // 5. Non-transient 403 and found:false fail closed on attempt 1 without retrying or caching.
+        service.sandboxes.forget(dir.id);
+        secretsCalls = 0;
+        secretsQueue.push([403, { error: "Forbidden" }], [200, { secrets: null, found: false, environment: null }]);
+        expect(await readLocal()).toEqual({ error: expect.stringMatching(UNCONFIRMED) });
+        expect(secretsCalls).toBe(1);
+        expect(await readLocal()).toEqual({ error: expect.stringMatching(UNCONFIRMED) });
+        expect(secretsCalls).toBe(2);
+
+        // Archiving during retry backoff stops the lookup, even if the website still returns confirmed reach.
+        secretsCalls = 0;
+        secretsQueue.push([503, {}], [200, confirmed]);
+        const archived = new Promise<void>((resolve, reject) => {
+          onSecrets = () => {
+            onSecrets = null;
+            setTimeout(() => {
+              harness.db
+                .update(threads)
+                .set({ archivedAt: Date.now() })
+                .where(eq(threads.id, dir.id))
+                .run();
+              service.sandboxes.archive(dir.id).then(resolve, reject);
+            }, 20);
+          };
+        });
+        const [answer] = await Promise.all([askLocal("tell"), archived]);
+        expect(answer).toEqual({ error: expect.stringMatching(UNCONFIRMED) });
+        expect(tellLocal).not.toHaveBeenCalled();
+        expect(secretsCalls).toBe(1);
+        harness.db
+          .update(threads)
+          .set({ archivedAt: null })
+          .where(eq(threads.id, dir.id))
+          .run();
+        secretsQueue.length = 0;
+
+        // A pending reply cannot seed reach after forget (even with the same token), sleep, or token rotation.
+        for (const invalidate of [
+          async () => {
+            service.sandboxes.forget(dir.id);
+            await awakeList();
+          },
+          async () => {
+            directory.remember({
+              thread: dir.id,
+              state: "asleep",
+              generation: 1,
+              issue: null,
+            });
+          },
+          async () => {
+            awakeToken = "tok_4";
+            await awakeList();
+          },
+        ]) {
+          service.sandboxes.forget(dir.id);
+          await awakeList();
+          secretsCalls = 0;
+          const invalidated = new Promise<void>((resolve, reject) => {
+            secretsQueue.push([
+              200,
+              confirmed,
+              () => invalidate().then(resolve, reject),
+            ]);
+          });
+          await Promise.all([
+            invalidated,
+            expect(service.sandboxes.sandboxReach(dir.id)).rejects.toThrow(
+              /sandbox changed/i,
+            ),
+          ]);
+          secretsQueue.push([200, { secrets: null, found: false }]);
+          expect(await readLocal()).toEqual({
+            error: expect.stringMatching(UNCONFIRMED),
+          });
+          expect(secretsCalls).toBe(2);
+        }
+
+        // A valid 6 s reply after reconnect succeeds on the first attempt.
+        service.sandboxes.forget(dir.id);
+        secretsCalls = 0;
+        secretsQueue.push([
+          200,
+          confirmed,
+          () => new Promise((resolve) => setTimeout(resolve, 6_000)),
+        ]);
+        expect(await readLocal()).toMatchObject({ output: { id: local.id } });
+        expect(secretsCalls).toBe(1);
+
+        // The legacy fallback spends the same budget, leaving too little time for a backoff.
+        service.sandboxes.forget(dir.id);
+        secretsCalls = 0;
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        try {
+          secretsQueue.push(
+            [
+              400,
+              {},
+              async () => {
+                clock.mockReturnValue(start + 14_800);
+              },
+            ],
+            [503, {}],
+          );
+          await expect(service.sandboxes.sandboxReach(dir.id)).rejects.toThrow(
+            /HTTP 503/,
+          );
+          expect(secretsCalls).toBe(2);
+        } finally {
+          clock.mockRestore();
+        }
+
+        // stop() aborts an in-flight retry backoff timer before the next attempt runs.
+        secretsCalls = 0;
+        secretsQueue.push([503, { error: "paused" }], [200, { secrets: null, keys: null, allow_mac: true, found: true, environment: null }]);
+        onSecrets = () => { onSecrets = null; setTimeout(() => service.stop(), 20); };
+        await expect(service.sandboxes.sandboxReach(dir.id)).rejects.toThrow(/stopped/i);
+        expect(secretsCalls).toBe(1);
+      } finally { service.stop(); }
+    });
+  } finally {
+    website.closeAllConnections();
+    website.close();
+  }
+}, 30_000);
+
+it("stops Local threads for the Director or Full-access Cloud sandboxes and enforces downward/access rules", async () => {
+  await withTestHarness(async (harness) => {
+    const service = cloudroom(harness.deps) as unknown as Internals;
+    let level = "off";
+    let row: object = { secrets: null, found: true, environment: null };
+    service.sandboxes.call = async (body, path) => {
+      if (path === "thread-access") return { level };
+      if (body.action === "secrets") return row;
+      throw new Error(`Unexpected website call ${path} ${body.action}`);
+    };
+    await service.rt.me();
+    try {
+      const { host } = seedHostSession(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+      const env = seedEnvironment(harness.deps, { hostId: host.id, projectId: project.id, path: "/tmp/stop-local", status: "ready" });
+      const cloud = (extra: Partial<Parameters<typeof createThread>[2]> = {}) =>
+        createThread(harness.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "codex", status: "idle", ...extra });
+      const dir = cloud({ visibility: "hidden", originPluginId: DIRECTOR_PLUGIN_ID });
+      const run = cloud();
+      const local = seedThread(harness.deps, { projectId: project.id, environmentId: env.id, status: "active", title: "Hung Hermes" });
+      const kid = cloud({ parentThreadId: local.id });
+      const archived = seedThread(harness.deps, { projectId: project.id, environmentId: env.id, status: "idle", title: "Old" });
+      harness.db.update(threads).set({ archivedAt: Date.now() }).where(eq(threads.id, archived.id)).run();
+      harness.db.insert(cloudroomThreads).values([dir, run, kid].map((t, i) => ({
+        threadId: t.id, coreUrl: `sandbox:${t.id}`, sessionId: `cr_s${i}`, nativeId: "native", startRequestId: `start_s${i}`, model: "test-model", reasoning: "medium",
+      }))).run();
+
+      const answers: unknown[] = [];
+      const client = { answerChild: vi.fn(async (_session: string, _id: string, answer: unknown) => { answers.push(answer); }) };
+      let sequence = 0;
+      const askStop = async (callerId: string, targetId: string) => {
+        sequence += 1;
+        await service.children.threadRequest(binding(harness.db, callerId), client, {
+          kind: "thread_request", sequence, timestamp_ms: Date.now(), data: { id: `stop_${sequence}`, action: "stop", thread: targetId },
+        });
+        return answers.pop();
+      };
+
+      // Unauthorized callers are refused: off, read, upward child->parent when off, picked keys, no Mac, other env, hidden target.
+      expect(await askStop(run.id, local.id)).toEqual({ error: expect.stringMatching(/turned off thread access/) });
+      expect(await askStop(kid.id, local.id)).toEqual({ error: expect.stringMatching(/turned off thread access/) });
+      level = "read";
+      expect(await askStop(run.id, local.id)).toEqual({ error: expect.stringMatching(/not stopping them/) });
+      expect(await askStop(kid.id, local.id)).toEqual({ error: expect.stringMatching(/not stopping them/) });
+      level = "full";
+      row = { secrets: ["SENTRY_TOKEN"], found: true, environment: null };
+      expect(await askStop(run.id, local.id)).toEqual({ error: expect.stringMatching(LIMITED) });
+      row = { secrets: null, keys: null, allow_mac: false, found: true, environment: null };
+      expect(await askStop(run.id, local.id)).toEqual({ error: expect.stringMatching(NO_MAC) });
+      row = { secrets: null, found: true, environment: "cenv_other000001" };
+      expect(await askStop(run.id, local.id)).toEqual({ error: expect.stringMatching(/another Cloud environment/) });
+      row = { secrets: null, found: true, environment: null };
+      expect(await askStop(run.id, dir.id)).toEqual({ error: expect.stringMatching(GONE) });
+      expect(getThread(harness.db, local.id)?.status).toBe("active");
+
+      // Director stops an active Local thread even when general Thread access is off, dispatching real thread.stop.
+      level = "off";
+      const stopPromise = askStop(dir.id, local.id);
+      const stopCmd = await waitForQueuedCommand(harness, ({ command }) => command.type === "thread.stop" && command.threadId === local.id);
+      expect(stopCmd.command).toMatchObject({ type: "thread.stop", intent: "interrupt" });
+      await reportQueuedCommandSuccess(harness, stopCmd, { providerCheckpointId: null });
+      expect(await stopPromise).toMatchObject({ output: { id: local.id, state: "idle", note: expect.stringMatching(/Stopped/) } });
+      expect(getThread(harness.db, local.id)?.status).toBe("idle");
+
+      // Archived Local thread reports archived without failing.
+      expect(await askStop(dir.id, archived.id)).toMatchObject({ output: { id: archived.id, state: "archived" } });
+
+      // Offline host on an active Local thread reports thread_stop_unconfirmed.
+      const offlineHost = seedHost(harness.deps, { id: "host-stop-offline" });
+      const offlineEnv = seedEnvironment(harness.deps, { hostId: offlineHost.id, projectId: project.id, path: "/tmp/stop-off", status: "ready" });
+      const stuck = seedThread(harness.deps, { projectId: project.id, environmentId: offlineEnv.id, status: "active" });
+      expect(await askStop(dir.id, stuck.id)).toEqual({ error: expect.stringMatching(/didn't confirm it stopped/) });
+      expect(getThread(harness.db, stuck.id)?.status).toBe("stopping");
+
+      // Shared-sandbox Cloud subagent: stops live with turnId guard, reports asleep/errors honestly, and queues nothing.
+      const shared = cloud({ parentThreadId: run.id });
+      harness.db.insert(cloudroomThreads).values({
+        threadId: shared.id, coreUrl: `sandbox:${run.id}`, sessionId: "cr_shared", nativeId: "native", startRequestId: "start_shared", model: "test-model", reasoning: "medium", turnId: "turn_active",
+      }).run();
+      const sharedStop = vi.fn(async () => ({ session_id: "cr_shared", receipt: { request_id: "r", command: "stop", state: "accepted", input: {} }, saving: null }));
+      const origClient = service.rt.client.bind(service.rt);
+      service.rt.client = async () => ({ stop: sharedStop });
+      expect(await askStop(dir.id, shared.id)).toMatchObject({ output: { id: shared.id, state: "accepted", note: "Stop sent." } });
+      expect(sharedStop).toHaveBeenCalledWith("cr_shared", expect.stringMatching(/^relay_stop_/));
+      expect(commands(harness.db, shared.id)).toEqual([]);
+      sharedStop.mockRejectedValueOnce(new Error("core unreachable"));
+      expect(await askStop(dir.id, shared.id)).toEqual({ error: expect.stringMatching(/core unreachable/) });
+      expect(commands(harness.db, shared.id)).toEqual([]);
+      service.rt.client = async () => { throw new SandboxAsleep(); };
+      expect(await askStop(dir.id, shared.id)).toMatchObject({ output: { id: shared.id, state: "asleep" } });
+      service.rt.client = origClient;
+    } finally { service.stop(); }
+  });
+}, 30_000);
+
+it("followAccessUnlock unlocks restricted Default loop threads on approval and refuses named environments and scans", async () => {
+  const { ComputerPicks } = await import("../../src/services/cloudroom/computer-picks.js");
+  await withTestHarness(async (harness) => {
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const thread = createThread(harness.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "claude-code", status: "active" });
+    harness.db.insert(cloudroomThreads).values({
+      threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: "cr_unlock", nativeId: "native", startRequestId: "start_unlock", model: "test-model", reasoning: "high",
+    }).run();
+
+    let reach: { keys: string[] | null; environment: string | null; allowMac: boolean; unlockable?: boolean } | undefined = { keys: ["DEEPAPI_API_KEY"], environment: null, allowMac: false, unlockable: true };
+    const unlockAccess = vi.fn(async () => {});
+    const answerAccessUnlock = vi.fn(async () => {});
+    const client = { answerAccessUnlock } as never;
+    const picks = new ComputerPicks(harness.deps, () => "claude-code", {
+      sandboxReach: async () => reach,
+      allowMac: async () => {},
+      unlockAccess,
+    });
+
+    // Transient website lookup failure stays silent so another device can still answer.
+    reach = undefined;
+    picks.followAccessUnlock(client, thread.id, { sequence: 1, kind: "access_unlock_request", session_id: "cr_unlock", timestamp_ms: Date.now(), data: { id: "u0", state: "open", action: "read another thread", detail: "thr_x" } } as never);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(answerAccessUnlock).not.toHaveBeenCalled();
+    expect(harness.deps.pendingInteractions.listPendingThreadInteractions(thread.id)).toHaveLength(0);
+
+    // Named Cloud environment is auto-denied without prompting.
+    reach = { keys: ["DEEPAPI_API_KEY"], environment: "cenv_0123456789ab", allowMac: false, unlockable: false };
+    picks.followAccessUnlock(client, thread.id, { sequence: 1, kind: "access_unlock_request", session_id: "cr_unlock", timestamp_ms: Date.now(), data: { id: "u1", state: "open", action: "read another thread", detail: "thr_x" } } as never);
+    await vi.waitFor(() => expect(answerAccessUnlock).toHaveBeenCalledWith("cr_unlock", "u1", false));
+    expect(unlockAccess).not.toHaveBeenCalled();
+
+    // Security scan (scan:* or read-only excludeGitlab marked unlockable: false) is auto-denied without prompting.
+    reach = { keys: ["scan:claude"], environment: null, allowMac: false, unlockable: false };
+    picks.followAccessUnlock(client, thread.id, { sequence: 2, kind: "access_unlock_request", session_id: "cr_unlock", timestamp_ms: Date.now(), data: { id: "u2", state: "open", action: "read another thread", detail: "thr_x" } } as never);
+    await vi.waitFor(() => expect(answerAccessUnlock).toHaveBeenCalledWith("cr_unlock", "u2", false));
+    reach = { keys: [], environment: null, allowMac: false, unlockable: false };
+    picks.followAccessUnlock(client, thread.id, { sequence: 3, kind: "access_unlock_request", session_id: "cr_unlock", timestamp_ms: Date.now(), data: { id: "u2b", state: "open", action: "run a command on your computer", detail: "ls" } } as never);
+    await vi.waitFor(() => expect(answerAccessUnlock).toHaveBeenCalledWith("cr_unlock", "u2b", false));
+    expect(unlockAccess).not.toHaveBeenCalled();
+
+    // Restricted Default loop thread prompts and unlocks on user approval.
+    reach = { keys: ["DEEPAPI_API_KEY"], environment: null, allowMac: false, unlockable: true };
+    picks.followAccessUnlock(client, thread.id, { sequence: 4, kind: "access_unlock_request", session_id: "cr_unlock", timestamp_ms: Date.now(), data: { id: "u3", state: "open", action: "read another thread", detail: "thr_x" } } as never);
+    let cardId = "";
+    await vi.waitFor(() => {
+      const pending = harness.deps.pendingInteractions.listPendingThreadInteractions(thread.id);
+      expect(pending).toHaveLength(1);
+      expect(pending[0]!.origin).toEqual({ kind: "plugin", pluginId: "connect", rendererId: "access-unlock" });
+      cardId = pending[0]!.id;
+    });
+    harness.deps.pendingInteractions.respondToPluginInteraction({ threadId: thread.id, interactionId: cardId, value: { allowed: true } });
+    await vi.waitFor(() => expect(answerAccessUnlock).toHaveBeenCalledWith("cr_unlock", "u3", true));
+    expect(unlockAccess).toHaveBeenCalledWith(thread.id);
   });
 }, 30_000);

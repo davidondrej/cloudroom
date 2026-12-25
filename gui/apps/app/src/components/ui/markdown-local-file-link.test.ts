@@ -243,9 +243,15 @@ describe("parseLocalFileHref", () => {
       lineRange: null,
       path: "/workspace/src",
     });
+    // An extensionless file:// URL stays a file link; a Local thread asks its host on click (#4190).
     expect(parseFolder("file:///workspace/src")).toEqual({
       lineRange: null,
+      maybeFolder: true,
       path: "/workspace/src",
+    });
+    expect(parseFolder("file:///C:/src/Makefile#L3")).toEqual({
+      lineRange: { startLineNumber: 3, endLineNumber: 3 },
+      path: "C:/src/Makefile",
     });
     expect(
       parseLocalFileHref({

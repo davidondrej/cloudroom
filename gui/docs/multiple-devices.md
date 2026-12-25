@@ -35,8 +35,7 @@ Existing remote host daemons that target a direct tailnet IP or
 `http://<machine>.<tailnet>.ts.net:38886` must migrate before restarting an
 upgraded server. Prefer signing in to Cloudroom and re-adding the machine from
 Settings → Machines so its installer records the cloudroom.run route. The
-private alternative is to open bb through the Tailscale Serve URL and re-run
-the Add machine installer from there. Machines refuse a non-loopback
+private alternative: pick **Manual** under Connection method, save an HTTPS address the target can reach, and re-run the Add machine installer. Machines refuse a non-loopback
 `http://` server URL. On a trusted network only, set
 `ROOM_ALLOW_INSECURE_SERVER_URL=1` in the server's `env.json`; new install
 commands pass it on, and an existing machine needs it in its own `env.json`
@@ -128,13 +127,17 @@ them when it starts, when it becomes active, and every five minutes.
 
 ## Add an execution machine
 
-Open Settings → Machines and choose Add machine. Run the generated one-line
+Open Settings → Machines → Advanced → Remote hosts and choose Add a machine, or
+run `room-cli machine create --provider manual`. Run the generated one-line
 installer on the computer that should
-execute work. It installs and enrolls a host daemon. When this Mac is signed in
-to Cloudroom, the installer also configures the machine's own Cloudroom Connect
-credential, so the machine reaches this Mac through cloudroom.run. Signed out,
-open the server through a Tailscale Serve URL before generating the installer;
-the loopback listener is not directly reachable from another machine. When this
+execute work. It installs and enrolls a host daemon. Only when the server is
+paired with Cloudroom Connect does the installer configure the machine's own
+Cloudroom Connect credential, so the machine reaches this Mac through
+cloudroom.run. With **Manual**, the installer uses the saved server address.
+Signed out, first pick **Manual** under Connection method and save an HTTPS address the target can reach.
+Run `room-cli machine create --provider manual` on the computer running the Cloudroom server; an enrolled host can't create machines (it gets HTTP 401 or 403).
+The target needs Node.js 22.19 or newer and npm on `PATH`.
+The loopback listener is not directly reachable from another machine. When this
 Mac is signed out and the server URL is a loopback or unspecified address, the
 dialog does not show an installer.
 

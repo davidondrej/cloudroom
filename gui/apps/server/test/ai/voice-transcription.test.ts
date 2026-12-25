@@ -745,10 +745,17 @@ describe("voice transcription", () => {
         transcribeVoiceInput(harness.deps, { file: voiceFile() }),
       ).resolves.toEqual({ text: "hello openai", source: "primary" });
       expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 10_000);
-      // Longer recordings get 30 s more per MB (#1338).
-      const longFile = new File([Buffer.alloc(2 * 1024 * 1024)], "long.webm");
-      await transcribeVoiceInput(harness.deps, { file: longFile });
-      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 70_000);
+      // Longer recordings at 24 kbps get 90 s more per MB, capped at 3 minutes (#1338).
+      const oneMbFile = new File([Buffer.alloc(1024 * 1024)], "mid.webm", {
+        type: "audio/webm;codecs=opus",
+      });
+      await transcribeVoiceInput(harness.deps, { file: oneMbFile });
+      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 100_000);
+      const sentForm = fetchStub.mock.calls.at(-1)?.[1]?.body as FormData;
+      expect((sentForm.get("file") as File).type).toBe("audio/webm");
+      const twoMbFile = new File([Buffer.alloc(2 * 1024 * 1024)], "long.webm");
+      await transcribeVoiceInput(harness.deps, { file: twoMbFile });
+      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 180_000);
     } finally {
       vi.unstubAllGlobals();
       setTimeoutSpy.mockRestore();

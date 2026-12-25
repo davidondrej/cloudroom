@@ -32,7 +32,7 @@ import {
   useHostPathExistence,
 } from "@/hooks/queries/host-path-queries";
 import { useHostCloneDefaultPath } from "@/hooks/queries/host-queries";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { getMutationErrorMessage } from "@/lib/display/errors";
 
 export interface ProjectMachineSetupDialogTarget {
   projectId: string;
@@ -266,7 +266,7 @@ function ProjectMachineSetupDialogContent({
                     <span className="text-foreground">{clonePath ?? "…"}</span>{" "}
                     <button
                       type="button"
-                      className="text-primary-text hover:underline disabled:opacity-50"
+                      className="text-foreground underline underline-offset-2 disabled:opacity-50"
                       disabled={pending}
                       onClick={() => setCloneEdit(clonePath ?? "")}
                     >
@@ -327,7 +327,7 @@ function ProjectMachineSetupDialogContent({
         <DialogFooter>
           <Button
             type="button"
-            variant="ghost"
+            variant="secondary"
             disabled={pending}
             onClick={onClose}
           >
@@ -370,8 +370,10 @@ function SetupOptionCard({
       aria-label={title}
       tabIndex={disabled ? -1 : 0}
       className={cn(
-        "flex items-start gap-3 rounded-md border p-3",
-        selected ? "border-primary" : "border-border",
+        "flex items-start gap-3 rounded-xl border p-3.5",
+        selected
+          ? "border-foreground/35 bg-foreground/[0.06]"
+          : "border-border",
         !disabled && "cursor-pointer",
       )}
       onClick={() => !disabled && onSelect()}
@@ -387,10 +389,12 @@ function SetupOptionCard({
         aria-hidden
         className={cn(
           "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border",
-          selected ? "border-primary" : "border-muted-foreground",
+          selected ? "border-foreground" : "border-muted-foreground",
         )}
       >
-        {selected ? <span className="size-2 rounded-full bg-primary" /> : null}
+        {selected ? (
+          <span className="size-2 rounded-full bg-foreground" />
+        ) : null}
       </span>
       <div className="min-w-0 flex-1 space-y-1">
         <p className="text-sm font-medium">{title}</p>

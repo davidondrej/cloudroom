@@ -1,6 +1,6 @@
 import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
-import { commands, parseCommand } from "./library.ts";
+import { commands, isOrgMutation, parseCommand } from "./library.ts";
 import {
   emptyDevice,
   snippetService,
@@ -60,11 +60,16 @@ export default function snippets(room: RoomPluginApi) {
     })),
     async run(argv) {
       try {
+        const cmd = parseCommand([...argv]);
+        if (isOrgMutation(cmd))
+          throw new Error(
+            "Agents cannot modify Organization snippets. Edit them in the Cloudroom app.",
+          );
         const result = await service.run([...argv]);
         return {
           exitCode: 0,
           stdout:
-            typeof result === "string" && !parseCommand([...argv]).options.json
+            typeof result === "string" && !cmd.options.json
               ? result
               : JSON.stringify(result),
         };

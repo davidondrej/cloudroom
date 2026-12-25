@@ -23,7 +23,7 @@ vi.mock("@/hooks/queries/system-queries", () => ({
 vi.mock("@/hooks/mutations/settings-mutations", () => ({
   useUpdateGeneralSettings: () => ({ isPending: false, mutate: vi.fn() }),
 }));
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     system: {
       machineEnvironment: mocks.list,

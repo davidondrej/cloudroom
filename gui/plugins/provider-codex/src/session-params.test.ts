@@ -1,4 +1,4 @@
-import {
+import fs, {
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -8,10 +8,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { PromptInput, RuntimePermissionPolicy } from "@cloudroom/domain";
 import {
   buildCodexConfig,
+  codexTempRoots,
   buildPrivateDataDenyConfig,
   codexManagedPolicyError,
   combineWorkspaceWriteRoots,
@@ -566,9 +567,9 @@ describe("codex permission settings", () => {
       sandbox: "workspace-write",
       sandboxPolicy: {
         type: "workspaceWrite",
-        writableRoots: [],
+        writableRoots: [tmpdir()],
         networkAccess: true,
-        excludeTmpdirEnvVar: false,
+        excludeTmpdirEnvVar: true,
         excludeSlashTmp: false,
       },
     });
@@ -589,8 +590,22 @@ describe("codex permission settings", () => {
         "/repo/.git/objects",
         "/repo/.git/refs",
         "/repo/.git/logs",
+        tmpdir(),
       ],
     });
+  });
+
+  it("makes only known temp folders writable, never a TMPDIR a repo's Codex config sets (#4449)", () => {
+    expect(
+      permissionSettings({
+        ...WORKSPACE_ASK_OPTIONS,
+        envVars: { TMPDIR: "/custom/tmp" },
+      }).sandboxPolicy,
+    ).toMatchObject({
+      writableRoots: [tmpdir(), "/custom/tmp"],
+      excludeTmpdirEnvVar: true,
+    });
+    expect(codexTempRoots({ TMPDIR: "../.." })).toEqual([tmpdir()]);
   });
 
   it("maps auto to automatic workspace review", () => {
@@ -802,6 +817,9 @@ describe("buildCodexConfig", () => {
     expect(
       configFor({ ...FULL_OPTIONS, reasoningLevel: "ultra" }),
     ).toMatchObject({ model_reasoning_effort: "ultra" });
+    expect(
+      configFor({ ...FULL_OPTIONS, reasoningLevel: "persistent" }),
+    ).toMatchObject({ model_reasoning_effort: "persistent" });
   });
 
   it("omits the writable-roots key for a full-access session", () => {
@@ -867,7 +885,7 @@ describe("resolveCodexInstructionOverrides", () => {
         options: { permissionScope },
       }).developerInstructions;
     expect(developerInstructions("win32", "workspace")).toContain(
-      "room-cli.cmd is \"not recognized\"",
+      'room-cli.cmd is "not recognized"',
     );
     expect(developerInstructions("win32", "full")).not.toContain("room-cli");
     expect(developerInstructions("darwin", "workspace")).not.toContain(
@@ -983,7 +1001,9 @@ describe("private data deny profile", () => {
       gitWritableRoots: [],
       options: { ...WORKSPACE_ASK_OPTIONS, envVars },
     });
-    expect(usesPrivateDataDenyProfile(config)).toBe(process.platform !== "win32");
+    expect(usesPrivateDataDenyProfile(config)).toBe(
+      process.platform !== "win32",
+    );
     if (process.platform === "win32") return;
     expect(config?.["permissions.cloudroom.filesystem"]).toMatchObject({
       ":root": "read",
@@ -1049,6 +1069,34 @@ describe("private data deny profile", () => {
     }
   });
 
+  it("denies only the server key in a proof folder the sandbox can't write, so approved commands can prove (#4449)", () => {
+    const proofs = "/data/caller-proofs";
+    const exists = vi
+      .spyOn(fs, "existsSync")
+      .mockImplementation((entry) => entry === proofs);
+    try {
+      const outside = buildPrivateDataDenyConfig(envVars, "darwin")[
+        "permissions.cloudroom.filesystem"
+      ];
+      expect(outside).toHaveProperty([`${proofs}/server-key`], "deny");
+      expect(outside).not.toHaveProperty([proofs]);
+      // Where the sandbox can write, only a deny keeps it from proving (#2192).
+      expect(
+        buildPrivateDataDenyConfig(envVars, "darwin", ["/data"])[
+          "permissions.cloudroom.filesystem"
+        ],
+      ).toHaveProperty([proofs], "deny");
+      // Codex makes a custom TMPDIR writable too.
+      expect(
+        buildPrivateDataDenyConfig({ ...envVars, TMPDIR: "/data" }, "darwin")[
+          "permissions.cloudroom.filesystem"
+        ],
+      ).toHaveProperty([proofs], "deny");
+    } finally {
+      exists.mockRestore();
+    }
+  });
+
   it("adds nothing in Full access, so Codex never runs bwrap to start it (#3622)", () => {
     expect(
       usesPrivateDataDenyProfile(
@@ -1065,11 +1113,15 @@ describe("private data deny profile", () => {
   it("adds nothing on Windows or without a data folder", () => {
     expect(buildPrivateDataDenyConfig(envVars, "win32")).toEqual({});
     expect(buildPrivateDataDenyConfig({}, "darwin")).toEqual({});
-    expect(usesPrivateDataDenyProfile(buildCodexConfig({
-      threadId: "bb-thread-1",
-      additionalWorkspaceWriteRoots: [],
-      gitWritableRoots: [],
-      options: WORKSPACE_ASK_OPTIONS,
-    }))).toBe(false);
+    expect(
+      usesPrivateDataDenyProfile(
+        buildCodexConfig({
+          threadId: "bb-thread-1",
+          additionalWorkspaceWriteRoots: [],
+          gitWritableRoots: [],
+          options: WORKSPACE_ASK_OPTIONS,
+        }),
+      ),
+    ).toBe(false);
   });
 });

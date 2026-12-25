@@ -398,8 +398,13 @@ export async function openCloudPty(args: OpenCloudPtyArgs): Promise<CloudPty> {
         websocket,
         (kind, data) => {
           if (kind === HELLO) {
-            hello = JSON.parse(data.toString("utf8")) as Hello;
-            received = hello.offset;
+            try {
+              hello = JSON.parse(data.toString("utf8")) as Hello;
+              received = hello.offset;
+            } catch {
+              socket.destroy();
+              return;
+            }
             if (ended) {
               socket.destroy();
             } else {
@@ -414,11 +419,17 @@ export async function openCloudPty(args: OpenCloudPtyArgs): Promise<CloudPty> {
             received += data.byteLength;
             emit(decoder.write(data));
           } else if (hello !== null && kind === EXIT) {
+            let code: number | null;
+            try {
+              code = (
+                JSON.parse(data.toString("utf8")) as { code: number | null }
+              ).code;
+            } catch {
+              socket.destroy();
+              return;
+            }
             exitConfirmed = true;
-            end(
-              (JSON.parse(data.toString("utf8")) as { code: number | null })
-                .code,
-            );
+            end(code);
           }
         },
         () => {

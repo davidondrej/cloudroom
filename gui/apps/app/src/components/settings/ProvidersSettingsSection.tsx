@@ -14,13 +14,15 @@ import { useNavigate } from "react-router";
 import { arrayMove } from "@/lib/sortable";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { invalidateHostProviderCliStatus } from "@/hooks/cache-owners/provider-cli-status-cache-owner";
-import { COMPUTER, COMPUTER_TITLE, type AppSettings, type CompletedTurnDisplay, type ProviderInfo } from "@cloudroom/domain";
+import { COMPUTER, COMPUTER_TITLE, type AppSettings, type ProviderInfo } from "@cloudroom/domain";
 import {
   UPDATE_STATE_PRESENTATION,
   type UpdateState,
 } from "@cloudroom/domain/update-state";
 import type { ProviderCliStatus } from "@cloudroom/host-daemon-contract";
 import type { SystemProviderState } from "@cloudroom/server-contract";
+import { LocalModelInstaller } from "@/components/pickers/LocalModelInstaller";
+import { PersistentResponsiveDrawerShell } from "@cloudroom/shared-ui/responsive-overlay";
 import { Button } from "@cloudroom/shared-ui/button";
 import { COARSE_POINTER_ICON_SIZE_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
@@ -32,22 +34,20 @@ import {
 } from "@cloudroom/shared-ui/tooltip";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@cloudroom/shared-ui/dropdown-menu";
 import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "@/components/dialogs/ConfirmDeleteDialog";
-import { getPluginConfigurationRoutePath } from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
-import { systemConfigQueryKey } from "@/hooks/queries/query-keys";
-import {
-  ResourceDetailConfigurationSection,
-  ResourceDetailPanel,
-} from "@cloudroom/shared-ui/resource-list";
+  ConfirmDialog,
+  ConfirmDialogContent,
+} from "@cloudroom/shared-ui/confirm-dialog";
+import { notOffered } from "@/lib/native-app";
+import { getPluginConfigurationRoutePath } from "@cloudroom/client-core";
+import { sdk } from "@/lib/net/sdk";
+import { allSystemExecutionOptionsQueryKeyPrefix, systemConfigQueryKey } from "@/hooks/queries/query-keys";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import {
@@ -63,6 +63,7 @@ import {
   buildProviderCliIssue,
   canAutoUpdateProviderCli,
   hasProviderCliAction,
+  missingProviderTarget,
   useProviderCliInstallRunner,
   type ProviderCliInstallTarget,
 } from "@/components/provider-cli/provider-cli-install";
@@ -80,6 +81,7 @@ import {
   useMacAgentWarnings,
 } from "@/hooks/queries/cloudroom-queries";
 import {
+  refreshPiHealth,
   useHostProviderCliStatus,
   useInstallableProviders,
   useSystemConfig,
@@ -87,14 +89,11 @@ import {
   useSystemProviders,
 } from "@/hooks/queries/system-queries";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
-import { getProviderIconInfo } from "@/lib/provider-icon";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { ProviderIconMark } from "./ProviderIconMark";
-import { ProviderLoginButton } from "./ProviderLoginButton";
-import {
-  SETTINGS_DROPDOWN_CONTENT_CLASS,
-  SETTINGS_DROPDOWN_TRIGGER_CLASS,
-} from "./settings-dropdown";
+import { ProviderLoginButton, type LoginRefresh } from "./ProviderLoginButton";
+import { SettingsDropdown } from "./settings-dropdown";
 import {
   SortableSettingsRowList,
   useSortableSettingsRow,
@@ -127,25 +126,6 @@ function inOrder(
     return index === -1 ? ids.length : index;
   };
   return [...providers].sort((a, b) => at(a.id) - at(b.id));
-}
-
-function withProviderCompletedTurnDisplay(
-  settings: AppSettings,
-  provider: ProviderInfo,
-  display: CompletedTurnDisplay,
-): AppSettings {
-  const overrides = Object.fromEntries(
-    Object.entries(settings.providerCompletedTurnDisplay).filter(
-      ([providerId]) => providerId !== provider.id,
-    ),
-  );
-  return {
-    ...settings,
-    providerCompletedTurnDisplay:
-      display === provider.completedTurnDisplay
-        ? overrides
-        : { ...overrides, [provider.id]: display },
-  };
 }
 
 function ProviderRowIcon({ provider }: { provider: ProviderInfo }) {
@@ -273,14 +253,14 @@ function MacLogin({
   state,
 }: {
   hostId: string | null;
-  onChange: () => void;
+  onChange: LoginRefresh;
   provider: ProviderInfo;
   state: SystemProviderState | undefined;
 }) {
   if (state === undefined) return null;
   if (state.status !== "unauthenticated" && state.status !== "expired") {
     return state.status === "ready" ? (
-      <Check label={`Signed in to ${provider.displayName} on this ${COMPUTER}`} />
+      <Check label={state.localOnly ? "Local models available" : `Signed in to ${provider.displayName} on this ${COMPUTER}`} />
     ) : (
       DASH
     );
@@ -298,8 +278,10 @@ function MacLogin({
     );
   return state.loginCommand ? (
     <ProviderLoginButton
+      providerId={provider.id}
       className={TABLE_BUTTON}
       command={state.loginCommand}
+      options={state.loginOptions}
       displayName={provider.displayName}
       hostId={hostId}
       onDone={onChange}
@@ -411,35 +393,37 @@ function CloudLogin({
 }
 
 function AutoUpdateSwitch({
+  inMenu,
   disabled,
   generalSettings,
   onGeneralSettingsChange,
   provider,
   status,
 }: {
+  inMenu: boolean;
   disabled: boolean;
   generalSettings: AppSettings;
   onGeneralSettingsChange: ProvidersSettingsSectionProps["onGeneralSettingsChange"];
   provider: ProviderInfo;
   status: ProviderCliStatus | undefined;
 }) {
-  if (status === undefined || !canAutoUpdateProviderCli(status)) return DASH;
+  if (status === undefined || !canAutoUpdateProviderCli(status)) return inMenu ? null : DASH;
   const autoUpdate = generalSettings.providerAutoUpdate ?? [];
-  return (
-    <Switch
-      checked={autoUpdate.includes(provider.id)}
-      disabled={disabled}
-      aria-label={`Auto-update ${provider.displayName}`}
-      onCheckedChange={(checked) =>
-        onGeneralSettingsChange({
-          ...generalSettings,
-          providerAutoUpdate: checked
-            ? [...autoUpdate, provider.id]
-            : autoUpdate.filter((id) => id !== provider.id),
-        })
-      }
-    />
-  );
+  const props = {
+    checked: autoUpdate.includes(provider.id),
+    disabled,
+    onCheckedChange: (checked: boolean) =>
+      onGeneralSettingsChange({
+        ...generalSettings,
+        providerAutoUpdate: checked
+          ? [...autoUpdate, provider.id]
+          : autoUpdate.filter((id) => id !== provider.id),
+      }),
+  };
+  if (inMenu) {
+    return <DropdownMenuCheckboxItem {...props}>Auto-update {provider.displayName}</DropdownMenuCheckboxItem>;
+  }
+  return <Switch {...props} aria-label={`Auto-update ${provider.displayName}`} />;
 }
 
 function useCliJob(hostId: string | null, providerId: string) {
@@ -580,10 +564,12 @@ function RowStateControl({
 }
 
 function UpdateStatus({
+  inMenu = false,
   hostId,
   provider,
   status,
 }: {
+  inMenu?: boolean;
   hostId: string | null;
   provider: ProviderInfo;
   status: ProviderCliStatus | undefined;
@@ -591,8 +577,10 @@ function UpdateStatus({
   const { busy, failure, startInstall } = useCliJob(hostId, provider.id);
   if (status === undefined) return null;
   const issue = buildProviderCliIssue({ provider: provider.id, status });
-  if (busy) return <RowStateControl live state="in-progress" />;
   const progress = autoUpdateProgress(status);
+  if (inMenu && (busy || progress))
+    return <DropdownMenuItem disabled><Icon name="Spinner" className="animate-spin" /> {progress ?? "Updating Pi…"}</DropdownMenuItem>;
+  if (busy) return <RowStateControl live state="in-progress" />;
   if (progress) return (
     <span role="status" className="text-xs text-muted-foreground">{progress}</span>
   );
@@ -601,13 +589,20 @@ function UpdateStatus({
     return <RowStateControl state="update-manually" />;
   const failed = status.autoUpdateState === "failed" ||
     failure?.issueFingerprint === issue.fingerprint;
+  if (inMenu) {
+    return (
+      <DropdownMenuItem onSelect={() => startInstall({ hostId, issue })}>
+        <Icon name="ArrowUp" /> {failed ? "Retry Pi update" : "Update Pi"}
+      </DropdownMenuItem>
+    );
+  }
   return (
     <TableButton
       label={`${failed ? "Retry" : "Update"} ${provider.displayName}`}
       primary={status.versionUnsupported && !failed}
       onClick={() => startInstall({ hostId, issue })}
     >
-      {failed ? "Retry" : "Update"}
+      {failed ? "Retry" : provider.id === "pi" && status.versionUnsupported ? "Update Pi" : "Update"}
     </TableButton>
   );
 }
@@ -681,6 +676,7 @@ function useAgentAction(onDone: () => void) {
 
 function ProviderMenu({
   canRemove,
+  children,
   isDefault,
   onDone,
   onMakeDefault,
@@ -689,6 +685,7 @@ function ProviderMenu({
   showCloud,
 }: {
   canRemove: boolean;
+  children?: ReactNode;
   isDefault: boolean;
   onDone: () => void;
   onMakeDefault: (() => void) | null;
@@ -726,6 +723,7 @@ function ProviderMenu({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-72">
+          {children}
           {onMakeDefault ? (
             <DropdownMenuItem
               disabled={isDefault || !provider.available}
@@ -832,13 +830,13 @@ function ProviderMenu({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
-      <ConfirmDeleteDialog
+      <ConfirmDialog
         open={confirm !== null}
         onOpenChange={(open) => {
           if (!open && !action.isPending) setConfirm(null);
         }}
       >
-        <ConfirmDeleteDialogContent
+        <ConfirmDialogContent
           title={
             confirm === "remove"
               ? `Remove ${name} from Cloudroom?`
@@ -857,22 +855,22 @@ function ProviderMenu({
                 : "Disconnect"
           }
           pending={action.isPending}
-          onCancel={() => setConfirm(null)}
           onConfirm={() => confirm && run(confirm)}
         />
-      </ConfirmDeleteDialog>
+      </ConfirmDialog>
     </>
   );
 }
 
 interface ProviderRowProps {
   canRemove: boolean;
+  checking: boolean;
   disabled: boolean;
   generalSettings: AppSettings;
   hostId: string | null;
   isDefault: boolean;
   onGeneralSettingsChange: ProvidersSettingsSectionProps["onGeneralSettingsChange"];
-  onLoginChange: () => void;
+  onLoginChange: LoginRefresh;
   onOpenAntigravityCloud: (mode: AntigravityCloudDialogMode) => void;
   provider: ProviderInfo;
   showCloud: boolean;
@@ -881,8 +879,69 @@ interface ProviderRowProps {
   cloudWarning?: string;
 }
 
+function PiLocalModels({ hostId }: { hostId: string }) {
+  const [open, setOpen] = useState(false);
+  const primaryHostId = useSystemConfig().data?.primaryHostId;
+  if (hostId !== primaryHostId) return null;
+  return (
+    <>
+      <button type="button" className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground" onClick={() => setOpen(true)}>
+        Download a local model
+      </button>
+      {open && (
+        <PersistentResponsiveDrawerShell open onOpenChange={setOpen} srLabel="Download a local model"
+          contentClassName="inset-0 m-auto h-fit w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-xl p-3 shadow-2xl">
+          <LocalModelInstaller providerId="pi" providerLabel="Pi" routing={{ hostId }}
+            onDownloaded={() => setOpen(false)} />
+          <Button className="w-full" variant="ghost" onClick={() => setOpen(false)}>Close</Button>
+        </PersistentResponsiveDrawerShell>
+      )}
+    </>
+  );
+}
+
+function piHealthOutcome(state: SystemProviderState | undefined) {
+  switch (state?.status) {
+    case "ready": return state.modelCount === 0 ? "empty" : "ready";
+    case "unsupported_version": return "unsupported_version";
+    case "not_installed": return "missing_executable";
+    case "unauthenticated": return state.modelCount === 0 ? "empty" : "auth_required";
+    case "expired": return "auth_required";
+    default: return "check_failed";
+  }
+}
+
+function piSetup(
+  state: SystemProviderState | undefined,
+  status: ProviderCliStatus | undefined,
+  checking: boolean,
+) {
+  const outcome = piHealthOutcome(state);
+  if (status?.versionUnsupported || outcome === "unsupported_version") {
+    return {
+      step: "update",
+      detail: status?.versionUnsupported && status.installAction
+        ? "Update Pi before you can connect a model."
+        : "Update Pi with your package manager to continue.",
+    };
+  }
+  if (outcome === "ready") {
+    const count = state?.modelCount;
+    return {
+      step: "ready",
+      detail: count === undefined ? "Models available" : `${count} ${state?.localOnly ? "local " : ""}${count === 1 ? "model" : "models"} available`,
+    };
+  }
+  if ((outcome === "auth_required" || outcome === "empty") && state?.loginCommand) {
+    return { step: "login", detail: "Sign in to load provider models." };
+  }
+  if (checking) return { step: "checking", detail: "Checking Pi models…" };
+  return { step: "retry", detail: "Couldn’t check Pi’s models." };
+}
+
 function ProviderRow({
   canRemove,
+  checking,
   cloudWarning,
   disabled,
   generalSettings,
@@ -906,6 +965,52 @@ function ProviderRow({
   });
   const notInstalled = state?.status === "not_installed";
 
+  const pi = provider.id === "pi" && provider.available && !notInstalled
+    ? piSetup(state, status, checking)
+    : null;
+  const login = <MacLogin hostId={hostId} onChange={onLoginChange} provider={provider} state={state} />;
+  function statusCell() {
+    if (notInstalled && state && hostId)
+      return <ProviderSetupButton hostId={hostId} provider={provider} state={state} />;
+    switch (pi?.step) {
+      case "login": return <span className="text-xs text-muted-foreground">Installed</span>;
+      case "ready": return <span className="text-xs font-medium text-primary">Ready</span>;
+      case "checking": return <Icon name="Spinner" className="size-4 animate-spin" />;
+      case "retry": return <TableButton label="Check Pi again" onClick={() => void onLoginChange()}>Retry</TableButton>;
+      case "update":
+        if (!status?.versionUnsupported) return <RowStateControl state="update-manually" />;
+    }
+    return <UpdateStatus hostId={hostId} provider={provider} status={status} />;
+  }
+  const auto = (
+    <AutoUpdateSwitch
+      inMenu={pi !== null}
+      disabled={disabled}
+      generalSettings={generalSettings}
+      onGeneralSettingsChange={onGeneralSettingsChange}
+      provider={provider}
+      status={status}
+    />
+  );
+  const menu = (
+    <ProviderMenu
+      canRemove={canRemove && !disabled}
+      isDefault={isDefault}
+      onDone={onLoginChange}
+      onMakeDefault={disabled ? null : () =>
+        onGeneralSettingsChange({ ...generalSettings, defaultProviderId: provider.id })
+      }
+      onOpenAntigravityCloud={onOpenAntigravityCloud}
+      provider={provider}
+      showCloud={showCloud}
+    >
+      {pi && auto}
+      {pi && pi.step !== "update" && status?.needsUpdate && status.installAction && (
+        <UpdateStatus hostId={hostId} provider={provider} status={status} inMenu />
+      )}
+    </ProviderMenu>
+  );
+
   return (
     <SettingsRow
       ref={setNodeRef}
@@ -917,7 +1022,7 @@ function ProviderRow({
     >
       {handle}
       <ProviderRowIcon provider={provider} />
-      <span className="flex min-w-0 flex-1 items-center gap-2">
+      <span className={cn("flex min-w-0 flex-1 items-center gap-2", pi && "flex-wrap gap-y-1")}>
         <span className="max-w-[60%] shrink-0 truncate font-medium">
           {provider.displayName}
         </span>
@@ -929,67 +1034,24 @@ function ProviderRow({
         <CliJobNote hostId={hostId} provider={provider} />
         {!provider.available ? <SettingsBadge>Unavailable</SettingsBadge> : null}
         {isDefault ? <SettingsBadge>Default</SettingsBadge> : null}
+        {pi && (
+          <span className={cn("flex w-full items-center gap-1 text-xs", pi.step === "ready" ? "text-primary" : "text-muted-foreground")}>
+            {pi.step === "ready" && <Icon name="Check" className="size-3" />}
+            {pi.detail}
+          </span>
+        )}
+        {pi?.step === "login" && hostId && <PiLocalModels hostId={hostId} />}
       </span>
       <Cells
         showCloud={showCloud}
-        menu={
-          <ProviderMenu
-            canRemove={canRemove && !disabled}
-            isDefault={isDefault}
-            onDone={onLoginChange}
-            onMakeDefault={
-              disabled
-                ? null
-                : () =>
-                    onGeneralSettingsChange({
-                      ...generalSettings,
-                      defaultProviderId: provider.id,
-                    })
-            }
-            onOpenAntigravityCloud={onOpenAntigravityCloud}
-            provider={provider}
-            showCloud={showCloud}
-          />
-        }
-        mac={
-          notInstalled ? (
-            DASH
-          ) : (
-            <MacLogin
-              hostId={hostId}
-              onChange={onLoginChange}
-              provider={provider}
-              state={state}
-            />
-          )
-        }
-        cloud={
-          <CloudLogin
-            provider={provider}
-            onOpenAntigravityCloud={onOpenAntigravityCloud}
-            warning={cloudWarning}
-          />
-        }
-        auto={
-          <AutoUpdateSwitch
-            disabled={disabled}
-            generalSettings={generalSettings}
-            onGeneralSettingsChange={onGeneralSettingsChange}
-            provider={provider}
-            status={status}
-          />
-        }
-        status={
-          notInstalled && state !== undefined && hostId !== null ? (
-            <ProviderSetupButton
-              hostId={hostId}
-              provider={provider}
-              state={state}
-            />
-          ) : (
-            <UpdateStatus hostId={hostId} provider={provider} status={status} />
-          )
-        }
+        menu={menu}
+        mac={notInstalled || (pi && pi.step !== "login" && pi.step !== "ready") ? DASH : login}
+        cloud={pi && !cloudWarning && (pi.step !== "ready" || state?.localOnly) ? DASH :
+          <CloudLogin provider={provider} onOpenAntigravityCloud={onOpenAntigravityCloud} warning={cloudWarning} />}
+        auto={!pi ? auto : status && canAutoUpdateProviderCli(status) ? (
+          <span className="text-xs text-muted-foreground">{generalSettings.providerAutoUpdate?.includes("pi") ? "On" : "Off"}</span>
+        ) : DASH}
+        status={statusCell()}
       />
     </SettingsRow>
   );
@@ -1013,7 +1075,7 @@ function ProviderSetupButton({
       label={`Install ${provider.displayName}`}
       onClick={() => {
         if (state.canInstall)
-          startInstall({ hostId, issue: hiddenProviderTarget(provider) });
+          startInstall({ hostId, issue: missingProviderTarget(provider) });
         else if (installUrl) openUrlInExternalBrowser(installUrl);
       }}
     >
@@ -1025,21 +1087,6 @@ function ProviderSetupButton({
 interface InstallableProvider {
   provider: ProviderInfo;
   target: ProviderCliInstallTarget;
-}
-
-function hiddenProviderTarget(
-  provider: ProviderInfo,
-): ProviderCliInstallTarget {
-  return {
-    provider: provider.id,
-    status: { displayName: provider.displayName },
-    action: {
-      kind: "install",
-      label: "Install",
-      command: `install ${provider.displayName}`,
-    },
-    fingerprint: `${provider.id}:missing`,
-  };
 }
 
 function NotInstalledRow({
@@ -1107,8 +1154,8 @@ function NotInstalledRow({
 }
 
 const PICKER_ORDER_OPTIONS = [
-  { label: "Most used", custom: false },
-  { label: "Custom", custom: true },
+  { label: "Most used", value: "most-used" },
+  { label: "Custom", value: "custom" },
 ] as const;
 
 /** Most used (the default first, then usage) or the order the user dragged. */
@@ -1142,40 +1189,16 @@ function PickerOrderSetting({
             Reset
           </Button>
         ) : null}
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              variant="outline"
-              size="sm"
-              className={SETTINGS_DROPDOWN_TRIGGER_CLASS}
-              aria-label="Picker order"
-              disabled={disabled}
-            >
-              {custom ? "Custom" : "Most used"}
-              <Icon name="ChevronDown" className="size-3.5 text-muted-foreground" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className={SETTINGS_DROPDOWN_CONTENT_CLASS}>
-            {PICKER_ORDER_OPTIONS.map((option) => (
-              <DropdownMenuItem
-                key={option.label}
-                onSelect={() => {
-                  if (option.custom !== custom) onChange(option.custom);
-                }}
-              >
-                {option.label}
-                <Icon
-                  name="Check"
-                  className={cn(
-                    "ml-auto",
-                    custom !== option.custom && "opacity-0",
-                    COARSE_POINTER_ICON_SIZE_CLASS,
-                  )}
-                />
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
+        <SettingsDropdown
+          label="Picker order"
+          options={PICKER_ORDER_OPTIONS}
+          selected={custom ? "custom" : "most-used"}
+          disabled={disabled}
+          onSelect={(value) => {
+            const next = value === "custom";
+            if (next !== custom) onChange(next);
+          }}
+        />
       </div>
     </SettingsWithControl>
   );
@@ -1211,46 +1234,6 @@ function useInstalledProviderCheck() {
   };
 }
 
-interface CompletedTurnDisplayRowProps {
-  disabled: boolean;
-  generalSettings: AppSettings;
-  onGeneralSettingsChange: ProvidersSettingsSectionProps["onGeneralSettingsChange"];
-  provider: ProviderInfo;
-}
-
-function CompletedTurnDisplayRow({
-  disabled,
-  generalSettings,
-  onGeneralSettingsChange,
-  provider,
-}: CompletedTurnDisplayRowProps) {
-  const display =
-    generalSettings.providerCompletedTurnDisplay[provider.id] ??
-    provider.completedTurnDisplay;
-  return (
-    <SettingsRow>
-      <ProviderRowIcon provider={provider} />
-      <span className="min-w-0 flex-1 truncate font-medium">
-        {provider.displayName}
-      </span>
-      <Switch
-        checked={display === "collapse"}
-        disabled={disabled}
-        aria-label={`Collapse finished ${provider.displayName} turns`}
-        onCheckedChange={(checked) =>
-          onGeneralSettingsChange(
-            withProviderCompletedTurnDisplay(
-              generalSettings,
-              provider,
-              checked ? "collapse" : "flat",
-            ),
-          )
-        }
-      />
-    </SettingsRow>
-  );
-}
-
 export function ProvidersSettingsSection({
   disabled,
   generalSettings,
@@ -1275,7 +1258,7 @@ export function ProvidersSettingsSection({
   const allProviders = inOrder(serverProviders, optimisticOrder);
   const hidden = new Set(generalSettings.hiddenProviderIds);
   const providers = allProviders.filter(
-    (provider) => isInstalled(provider) && !hidden.has(provider.id),
+    (provider) => isInstalled(provider) && !hidden.has(provider.id) && !notOffered(provider.id),
   );
   const defaultProviderId =
     generalSettings.defaultProviderId ?? allProviders[0]?.id ?? null;
@@ -1285,7 +1268,18 @@ export function ProvidersSettingsSection({
     poll: false,
   });
   const { refetch: refetchStates } = statesQuery;
-  const refreshStates = useCallback(() => void refetchStates(), [refetchStates]);
+  const refreshStates = useCallback(() => { void refetchStates(); }, [refetchStates]);
+  const refreshPi = useCallback<LoginRefresh>(async () => {
+    if (!hostId) return "host_unavailable";
+    const pi = await refreshPiHealth(queryClient, hostId);
+    if (pi?.status === "not_installed" || pi?.status === "unsupported_version")
+      void invalidateHostProviderCliStatus({ queryClient, hostId });
+    void queryClient.invalidateQueries({
+      queryKey: allSystemExecutionOptionsQueryKeyPrefix(),
+      predicate: ({ queryKey }) => queryKey[3] === "pi" && (queryKey[2] === null || queryKey[2] === hostId),
+    });
+    return piHealthOutcome(pi);
+  }, [hostId, queryClient]);
   const states = new Map(
     (statesQuery.data?.providers ?? []).map((state) => [
       state.providerId,
@@ -1295,14 +1289,17 @@ export function ProvidersSettingsSection({
         : state,
     ]),
   );
-  const staleInstall = (statesQuery.data?.providers ?? []).some(
-    (state) =>
-      state.status === "not_installed" &&
-      cliStatus?.[state.providerId]?.installed === true,
+  const stale = (statesQuery.data?.providers ?? []).filter((state) =>
+    cliStatus?.[state.providerId]?.installed &&
+    (state.status === "not_installed" ||
+      (state.providerId === "pi" && state.status === "unsupported_version" && !cliStatus.pi.versionUnsupported)),
   );
+  const stalePi = stale.some((state) => state.providerId === "pi");
+  const staleOthers = stale.some((state) => state.providerId !== "pi");
   useEffect(() => {
-    if (staleInstall) refreshStates();
-  }, [staleInstall, refreshStates]);
+    if (staleOthers) refreshStates();
+    else if (stalePi) void refreshPi();
+  }, [staleOthers, stalePi, refreshStates, refreshPi]);
   const installable: InstallableProvider[] = [
     ...allProviders.flatMap((provider) => {
       const status = cliStatus?.[provider.id];
@@ -1314,7 +1311,7 @@ export function ProvidersSettingsSection({
     }),
     ...hiddenInstallable.map((provider) => ({
       provider,
-      target: hiddenProviderTarget(provider),
+      target: missingProviderTarget(provider),
     })),
   ].filter(({ provider }) => !hidden.has(provider.id));
   const removed = [...allProviders, ...hiddenInstallable].filter(
@@ -1392,13 +1389,14 @@ export function ProvidersSettingsSection({
                 <ProviderRow
                   key={provider.id}
                   canRemove={providers.length > 1}
+                  checking={statesQuery.isFetching || cliStatusQuery.isFetching}
                   cloudWarning={showCloud ? macAgentWarnings[provider.id] : undefined}
                   disabled={disabled}
                   generalSettings={generalSettings}
                   hostId={hostId}
                   isDefault={provider.id === defaultProviderId}
                   onGeneralSettingsChange={onGeneralSettingsChange}
-                  onLoginChange={refreshStates}
+                  onLoginChange={provider.id === "pi" ? refreshPi : refreshStates}
                   onOpenAntigravityCloud={setAntigravityDialog}
                   provider={provider}
                   showCloud={showCloud}
@@ -1512,39 +1510,5 @@ function RemovedRow({
         Add back
       </Button>
     </SettingsRow>
-  );
-}
-
-export function ProviderTurnDisplaySection({
-  disabled,
-  generalSettings,
-  onGeneralSettingsChange,
-  pluginId,
-}: ProvidersSettingsSectionProps & { pluginId: string }) {
-  const { isInstalled } = useInstalledProviderCheck();
-  const providers = (useSystemProviders().data ?? []).filter(
-    (provider) => provider.pluginId === pluginId && isInstalled(provider),
-  );
-  if (providers.length === 0) return null;
-  return (
-    <ResourceDetailConfigurationSection label="Collapse finished turns">
-      <p className="text-xs text-muted-foreground">
-        When a turn finishes, fold its work into one Worked for row and keep the
-        final answer visible.
-      </p>
-      <ResourceDetailPanel surface="recessed" className="border-0 bg-surface-recessed px-3 py-1">
-        <SettingsRowList>
-          {providers.map((provider) => (
-            <CompletedTurnDisplayRow
-              key={provider.id}
-              disabled={disabled}
-              generalSettings={generalSettings}
-              onGeneralSettingsChange={onGeneralSettingsChange}
-              provider={provider}
-            />
-          ))}
-        </SettingsRowList>
-      </ResourceDetailPanel>
-    </ResourceDetailConfigurationSection>
   );
 }

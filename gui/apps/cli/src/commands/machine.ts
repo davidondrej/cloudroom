@@ -2,7 +2,7 @@ import { Command } from "commander";
 import { jsonValueSchema, type Host, type JsonValue } from "@cloudroom/domain";
 import type { CloudVps } from "@cloudroom/sdk/node";
 import { action, CliExitError } from "../action.js";
-import { CLI_READ_TIMEOUT_MS, createCliRoomSdk } from "../client.js";
+import { CLI_READ_TIMEOUT_MS, cliFetch, createCliRoomSdk } from "../client.js";
 import { columnWidths, printBorderlessTable } from "../table.js";
 import { confirmDestructiveAction, outputJson } from "./helpers.js";
 import {
@@ -66,6 +66,67 @@ export function resolveMachineTargetOption(args: {
   return args.machine ?? args.host;
 }
 
+/** A daemon protocol the server rejected while the machine is offline (#3422). Null server: it didn't report its own. */
+export interface ProtocolUpdate {
+  daemonProtocolVersion: number;
+  serverProtocolVersion: number | null;
+  needsUpdate: "daemon" | "server" | null;
+}
+
+// An older server may omit the field: read that as no rejection.
+export const rejectedProtocol = (host: Host): number | null =>
+  host.status === "connected"
+    ? null
+    : (host.lastRejectedProtocolVersion ?? null);
+
+// Short, so a stalled server lookup can't hold up `machine list` or a `--machine` error.
+const PROTOCOL_LOOKUP_TIMEOUT_MS = 2_000;
+
+// The server's own protocol, not this CLI's: a CLI on the stuck machine ships with that machine's older daemon.
+export async function fetchServerProtocolVersion(
+  baseUrl: string,
+  timeoutMs?: number,
+): Promise<number | null> {
+  try {
+    const res = await cliFetch(
+      `${baseUrl}/install/version`,
+      timeoutMs === undefined
+        ? undefined
+        : { signal: AbortSignal.timeout(timeoutMs) },
+    );
+    const body = res.ok
+      ? ((await res.json()) as { protocolVersion?: unknown })
+      : null;
+    return typeof body?.protocolVersion === "number"
+      ? body.protocolVersion
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+// The app's host-update-status rule: an older daemon updates itself from the server; a newer one needs a newer server.
+export function protocolUpdateFor(
+  host: Host,
+  server: number | null,
+): ProtocolUpdate | null {
+  const daemon = rejectedProtocol(host);
+  if (daemon === null || daemon === server) return null;
+  return {
+    daemonProtocolVersion: daemon,
+    serverProtocolVersion: server,
+    needsUpdate: server === null ? null : daemon < server ? "daemon" : "server",
+  };
+}
+
+// `machine list` and `--machine` errors name a protocol refusal instead of plain "disconnected" (#3730).
+function protocolMismatchReason(update: ProtocolUpdate): string {
+  if (update.needsUpdate === null) {
+    return `protocol mismatch (daemon protocol ${update.daemonProtocolVersion})`;
+  }
+  return `${update.needsUpdate} needs update (daemon protocol ${update.daemonProtocolVersion}, server ${update.serverProtocolVersion})`;
+}
+
 export async function resolveMachineHostId(args: {
   requireConnected?: boolean;
   serverUrl: string;
@@ -76,11 +137,28 @@ export async function resolveMachineHostId(args: {
     CLI_READ_TIMEOUT_MS,
   ).hosts.list({ includeCreating: true });
   const id = resolveMachineId(hosts, args.target);
-  if (
-    args.requireConnected &&
-    hosts.find((h) => h.id === id)?.status !== "connected"
-  ) {
-    throw new Error(`Machine '${args.target.trim()}' is disconnected.`);
+  const host = hosts.find((h) => h.id === id);
+  if (args.requireConnected && host?.status !== "connected") {
+    const update =
+      host && rejectedProtocol(host) !== null
+        ? protocolUpdateFor(
+            host,
+            await fetchServerProtocolVersion(
+              args.serverUrl,
+              PROTOCOL_LOOKUP_TIMEOUT_MS,
+            ),
+          )
+        : null;
+    const reason = update ? `: ${protocolMismatchReason(update)}` : "";
+    const hint =
+      update?.needsUpdate === "daemon"
+        ? ` Retry on the server's computer: room-cli machine retry-update ${id}`
+        : update?.needsUpdate === "server"
+          ? " Update Cloudroom on the server."
+          : "";
+    throw new Error(
+      `Machine '${args.target.trim()}' is disconnected${reason}.${hint}`,
+    );
   }
   return id;
 }
@@ -219,18 +297,21 @@ async function verifyCleanupResult(
   sdk: ReturnType<typeof createCliRoomSdk>,
   hostId: string,
   successText: string,
+  failure?: string,
 ): Promise<void> {
   const host = await sdk.hosts.get({ hostId }).catch(() => null);
   if (
-    host?.lifecycle.phase === "removing" &&
-    host.lifecycle.teardown?.status === "failed"
+    host === null
+      ? failure !== undefined
+      : host.lifecycle.phase === "removing" &&
+        host.lifecycle.teardown?.status === "failed"
   ) {
     const forgetHint =
-      host.status === "disconnected"
+      host?.status === "disconnected"
         ? `\nGone for good? Forget it with: room-cli machine forget ${hostId}`
         : "";
     throw new Error(
-      `Machine ${hostId} cleanup failed: ${host.lifecycle.message ?? "unknown error"}\nRetry with: room-cli machine retry-cleanup ${hostId}${forgetHint}`,
+      `Machine ${hostId} cleanup failed: ${host?.lifecycle.message ?? failure ?? "unknown error"}\nRetry with: room-cli machine retry-cleanup ${hostId}${forgetHint}`,
     );
   }
   console.log(successText);
@@ -242,16 +323,22 @@ function requireNonEmptyProviderId(raw: string): string {
   return id;
 }
 
-function renderMachineTable(hosts: Host[]): void {
+function renderMachineTable(
+  hosts: Host[],
+  serverProtocolVersion: number | null,
+): void {
   const now = Date.now();
-  const rows = hosts.map((h) => [
-    h.name,
-    h.id,
-    h.type,
-    h.status,
-    h.machineProviderId ?? "user-enrolled",
-    formatMachineLastSeen(h.lastSeenAt, now),
-  ]);
+  const rows = hosts.map((h) => {
+    const update = protocolUpdateFor(h, serverProtocolVersion);
+    return [
+      h.name,
+      h.id,
+      h.type,
+      update ? `${h.status}: ${protocolMismatchReason(update)}` : h.status,
+      h.machineProviderId ?? "user-enrolled",
+      formatMachineLastSeen(h.lastSeenAt, now),
+    ];
+  });
   printBorderlessTable(
     {
       head: ["Name", "ID", "Type", "Status", "Provider", "Last seen"],
@@ -429,8 +516,17 @@ export function registerMachineCommands(
         ]);
         const hosts = selectMachines(allHosts, opts.all ? "all" : "persistent");
         if (outputJson(opts, hosts)) return;
-        if (hosts.length > 0) renderMachineTable(hosts);
-        else if (!vps?.connected) console.log("No machines found");
+        if (hosts.length > 0) {
+          const server = hosts.some((h) => rejectedProtocol(h) !== null)
+            ? await fetchServerProtocolVersion(url, PROTOCOL_LOOKUP_TIMEOUT_MS)
+            : null;
+          renderMachineTable(hosts, server);
+          if (hosts.some((h) => protocolUpdateFor(h, server))) {
+            console.log(
+              "A machine refused for its protocol version needs an update, not a restart. How to fix it: room-cli updates",
+            );
+          }
+        } else if (!vps?.connected) console.log("No machines found");
         if (vps?.connected) {
           console.log(
             `VPS: ${vps.name ?? "your VPS"} (${formatVpsStatus(vps)}). Start threads on it from the app's new-thread picker; \`room-cli machine show vps\` shows it.`,
@@ -505,7 +601,14 @@ export function registerMachineCommands(
         }
         const res = await sdk.hosts.delete({ hostId });
         if (outputJson(opts, res)) return;
-        await verifyCleanupResult(sdk, hostId, `Machine ${hostId} removed`);
+        await verifyCleanupResult(
+          sdk,
+          hostId,
+          res.removal === "pending"
+            ? `Machine ${hostId} is being removed. Check progress with: room-cli machine list`
+            : `Machine ${hostId} removed`,
+          res.removal === "failed" ? res.message : undefined,
+        );
       }),
     );
 

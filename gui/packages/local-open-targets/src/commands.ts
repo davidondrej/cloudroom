@@ -24,6 +24,20 @@ import {
 type Runtime = WorkspaceOpenTargetRuntime;
 type Resolved = Omit<Invocation, "args"> & { argsPrefix: string[] };
 
+// Folders installed apps live in. macOS indexes and lists apps from any folder, an agent's
+// workspace too, where an app can claim any bundle ID. So an app found by bundle ID or listed for a
+// file only counts in one of these (Safari is in Preboot; /System/Volumes/Data holds users' files).
+export function isInAppFolder(appPath: string, runtime: Runtime) {
+  return [
+    "/Applications",
+    "/Library",
+    "/System/Applications",
+    "/System/Library",
+    "/System/Volumes/Preboot/Cryptexes",
+    ...runtime.applicationDirectories,
+  ].some((folder) => appPath.startsWith(`${folder}/`));
+}
+
 export async function findBundlePaths(
   bundleId: string,
   runtime: Runtime,
@@ -36,7 +50,7 @@ export async function findBundlePaths(
     return result.stdout
       .split("\n")
       .map((line) => line.trim())
-      .filter((line) => line.length > 0);
+      .filter((line) => line.length > 0 && isInAppFolder(line, runtime));
   } catch {
     return [];
   }

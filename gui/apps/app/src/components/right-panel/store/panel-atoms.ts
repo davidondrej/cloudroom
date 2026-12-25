@@ -3,6 +3,7 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -10,17 +11,19 @@ import { atom, useAtomValue, useSetAtom, useStore } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 import { atomFamily } from "@/lib/atom-family";
 import type { TerminalCreateTarget } from "@cloudroom/server-contract";
-import type { SyncStorage } from "@/lib/browser-storage";
+import type { SyncStorage } from "@/lib/settings/storage";
 import { panelFeatureKey, recordFeatureUse } from "@/lib/feature-usage";
-import { hasThreadId } from "@/lib/thread-id";
+import { hasThreadId } from "@/lib/threads/threads";
+import { wsManager } from "@/lib/net/socket";
 import { useThreadTabs } from "@/hooks/queries/thread-tabs-query";
 import {
   areThreadTabListsEquivalent,
   hasPendingThreadTabsWrite,
+  onThreadTabsWritesDone,
   reconcileFixedPanelTabsState,
   scheduleLocalThreadTabsMigration,
   scheduleThreadTabsPersistence,
-} from "@/lib/thread-tabs-sync";
+} from "@/lib/shell/thread-tabs";
 import { makeMigratingStorage } from "./panel-prefs";
 import {
   EMPTY_FIXED_PANEL_TABS_STATE,
@@ -163,6 +166,40 @@ export function useFixedPanelTabsState(
   const tabsQuery = useThreadTabs(resolvedThreadId ?? "", {
     enabled: resolvedThreadId !== null,
   });
+  const pendingRevealTabIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    pendingRevealTabIdRef.current = null;
+    if (resolvedThreadId === null) return;
+    return wsManager.onChanged((message) => {
+      if (
+        message.entity !== "thread" ||
+        message.id !== resolvedThreadId ||
+        !message.changes.includes("tabs-changed") ||
+        !message.metadata?.revealTabId
+      ) {
+        return;
+      }
+      const tabId = message.metadata.revealTabId;
+      const current = store.get(stateAtom);
+      if (current.secondary.tabs.some((tab) => tab.id === tabId)) {
+        pendingRevealTabIdRef.current = null;
+        setState({
+          ...current,
+          secondary: { ...current.secondary, isOpen: true, activeTabId: tabId },
+        });
+      } else {
+        pendingRevealTabIdRef.current = tabId;
+      }
+    });
+  }, [resolvedThreadId, setState, stateAtom, store]);
+
+  // Tabs that arrive during a save are ignored below, so look again after it.
+  const [savesDone, noteSavesDone] = useReducer((count: number) => count + 1, 0);
+  useEffect(() => {
+    if (resolvedThreadId === null) return;
+    return onThreadTabsWritesDone(queryClient, resolvedThreadId, noteSavesDone);
+  }, [queryClient, resolvedThreadId]);
 
   useEffect(() => {
     if (resolvedThreadId === null || tabsQuery.data === undefined) return;
@@ -176,13 +213,25 @@ export function useFixedPanelTabsState(
       return;
     }
     const current = store.get(stateAtom);
-    const next = ensureOpenFixedPanelHasActiveTab(
+    let next = ensureOpenFixedPanelHasActiveTab(
       reconcileFixedPanelTabsState(current, tabsQuery.data.tabs),
     );
+    const revealTabId = pendingRevealTabIdRef.current;
+    if (
+      revealTabId !== null &&
+      next.secondary.tabs.some((tab) => tab.id === revealTabId)
+    ) {
+      pendingRevealTabIdRef.current = null;
+      next = {
+        ...next,
+        secondary: { ...next.secondary, isOpen: true, activeTabId: revealTabId },
+      };
+    }
     if (next !== current) setState(next);
   }, [
     queryClient,
     resolvedThreadId,
+    savesDone,
     setState,
     state.secondary.tabs,
     stateAtom,

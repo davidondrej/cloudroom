@@ -1,18 +1,23 @@
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { experimental_createHostUsageSource } from "@cloudroom/plugin-sdk/provider-usage";
-import * as contract from "./usage-contract.js";
+import * as usageContract from "./usage-contract.js";
 
-export function registerUsageSource(room: RoomPluginApi) {
-  const source = experimental_createHostUsageSource(
+const USAGE_SOURCE_CONFIG = {
+  pluginId: "provider-codex",
+  providerId: "codex",
+} as const;
+
+export function registerUsageSource(room: RoomPluginApi): void {
+  const hostSource = experimental_createHostUsageSource(
     room,
-    { pluginId: "provider-codex", providerId: "codex" },
-    contract,
+    USAGE_SOURCE_CONFIG,
+    usageContract,
   );
   room.rpc.register(
-    contract.usageSourceRpcContract,
+    usageContract.usageSourceRpcContract,
     {
-      [contract.usageListMethod]: source.listResources,
-      [contract.usageFetchMethod]: source.getResource,
+      [usageContract.usageListMethod]: hostSource.listResources,
+      [usageContract.usageFetchMethod]: hostSource.getResource,
     },
     {
       experimental_discoverable: true,

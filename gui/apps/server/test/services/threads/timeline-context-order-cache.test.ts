@@ -4,13 +4,17 @@ import {
   type ThreadEventType,
 } from "@cloudroom/domain";
 import {
+  createThread,
   deleteThreadEventSuffixInTransaction,
   getLatestCompletedThreadContextClearSequence,
   getLatestThreadSequence,
+  noopNotifier,
   pruneThreadEventsBeforeSequence,
 } from "@cloudroom/db";
 import {
   clearTimelineOrderingContextCache,
+  countTimelineOrderingContextEntries,
+  forgetTimelineOrderingContext,
   getTimelineGroupingContext,
 } from "../../../src/services/threads/timeline-context-order.js";
 import {
@@ -38,6 +42,10 @@ function expectCachedEqualsCold(
     getTimelineGroupingContext(testThread.coldDb, args),
   );
   return cached;
+}
+
+function isParentedBoundaryQuery(sql: string): boolean {
+  return sql.includes("GROUP BY parent_tool_call_id");
 }
 
 function captureStatementSql(db: TestThread["db"], run: () => void): string[] {
@@ -329,6 +337,262 @@ describe("timeline grouping context cache", () => {
       expect(
         expectCachedEqualsCold(testThread, olderMaxSeq)
           .orderingBoundarySequence,
+      ).toBeNull();
+    });
+  });
+
+  it("forgets only the targeted thread without retaining keys and skips caching an invalidated in-flight compute", () => {
+    withTestThread((testThread) => {
+      const sibling: TestThread = {
+        ...testThread,
+        thread: createThread(testThread.db, noopNotifier, {
+          projectId: testThread.projectId,
+          providerId: "codex",
+          status: "active",
+        }),
+      };
+      const seqA = appendRows(testThread, [
+        turnStarted("turn-1"),
+        userRequest("request-1"),
+        accepted("request-1", "turn-1"),
+      ]);
+      const seqB = appendRows(sibling, [
+        turnStarted("sib-1"),
+        userRequest("sib-req-1"),
+        accepted("sib-req-1", "sib-1"),
+      ]);
+      expectCachedEqualsCold(testThread, seqA);
+      const warmB = expectCachedEqualsCold(sibling, seqB);
+      expect(countTimelineOrderingContextEntries(testThread.db)).toBe(2);
+
+      forgetTimelineOrderingContext(testThread.db, "thr_unknown");
+      expect(countTimelineOrderingContextEntries(testThread.db)).toBe(2);
+
+      forgetTimelineOrderingContext(testThread.db, testThread.thread.id);
+      expect(countTimelineOrderingContextEntries(testThread.db)).toBe(1);
+      const siblingSql = captureStatementSql(testThread.db, () => {
+        expect(
+          getTimelineGroupingContext(testThread.db, {
+            maxSeq: seqB,
+            sequenceStart: 0,
+            threadId: sibling.thread.id,
+          }),
+        ).toBe(warmB);
+      });
+      expect(siblingSql).toEqual([]);
+
+      // Invalidate mid-compute: result is still returned, but not cached.
+      const raw = testThread.db.$client;
+      const originalPrepare = raw.prepare.bind(raw);
+      let invalidated = false;
+      Object.defineProperty(raw, "prepare", {
+        configurable: true,
+        writable: true,
+        value: (source: string) => {
+          if (!invalidated && source.includes("json_extract")) {
+            invalidated = true;
+            forgetTimelineOrderingContext(testThread.db, testThread.thread.id);
+          }
+          return originalPrepare(source);
+        },
+      });
+      try {
+        expectCachedEqualsCold(testThread, seqA);
+      } finally {
+        Object.defineProperty(raw, "prepare", {
+          configurable: true,
+          writable: true,
+          value: originalPrepare,
+        });
+      }
+      expect(invalidated).toBe(true);
+      expect(countTimelineOrderingContextEntries(testThread.db)).toBe(1);
+
+      expectCachedEqualsCold(testThread, seqA);
+      expect(countTimelineOrderingContextEntries(testThread.db)).toBe(2);
+    });
+  });
+
+  it("extends cached ordering context incrementally across turn boundaries and >1024-row spans", () => {
+    withTestThread((testThread) => {
+      for (let turn = 1; turn <= 5; turn += 1) {
+        appendRows(testThread, [
+          userRequest(`req-${turn}`),
+          turnStarted(`turn-${turn}`),
+          accepted(`req-${turn}`, `turn-${turn}`),
+          ...(turn === 2
+            ? [
+                rootToolCall("call-2", "turn-2", "item/started"),
+                child("call-2", 1),
+                rootToolCall("call-2", "turn-2", "item/completed"),
+              ]
+            : []),
+          turnCompleted(`turn-${turn}`),
+        ]);
+      }
+      const warmSeq = getLatestThreadSequence(testThread.db, {
+        threadId: testThread.thread.id,
+      });
+      expectCachedEqualsCold(testThread, warmSeq);
+
+      // New turn extends incrementally without running the full parented CTE.
+      const turn6Seq = appendRows(testThread, [
+        userRequest("req-6"),
+        turnStarted("turn-6"),
+        accepted("req-6", "turn-6"),
+      ]);
+      let afterTurn6!: ReturnType<typeof getTimelineGroupingContext>;
+      const turn6Sql = captureStatementSql(testThread.db, () => {
+        afterTurn6 = expectCachedEqualsCold(testThread, turn6Seq);
+      });
+      expect(turn6Sql.some(isParentedBoundaryQuery)).toBe(false);
+
+      // >1024 deltas past the reuse span still avoid the parented CTE and keep the context.
+      const deltaSeq = appendRows(
+        testThread,
+        Array.from({ length: 1_100 }, () => delta("turn-6", "x")),
+      );
+      let afterDeltas!: ReturnType<typeof getTimelineGroupingContext>;
+      const deltaSql = captureStatementSql(testThread.db, () => {
+        afterDeltas = expectCachedEqualsCold(testThread, deltaSeq);
+      });
+      expect(afterDeltas).toBe(afterTurn6);
+      expect(deltaSql.some(isParentedBoundaryQuery)).toBe(false);
+
+      // A late root turn/started for a turn with an earlier delegating item still recomputes the parented boundary.
+      const preLateSeq = appendRows(testThread, [
+        rootToolCall("call-late", "turn-late", "item/started"),
+        userRequest("req-late"),
+        child("call-late", 1),
+      ]);
+      expect(
+        expectCachedEqualsCold(testThread, preLateSeq).orderingBoundarySequence,
+      ).toBeNull();
+      const lateStartSeq = appendRows(testThread, [turnStarted("turn-late")]);
+      expect(
+        expectCachedEqualsCold(testThread, lateStartSeq)
+          .orderingBoundarySequence,
+      ).toBe(preLateSeq - 1);
+    });
+  });
+
+  it("skips the redundant parented probe when a child row is already proven, and keeps it for ambiguous ranges", () => {
+    withTestThread((testThread) => {
+      const isParentedProbe = (sql: string) =>
+        sql.toLowerCase().includes("parent_tool_call_id") &&
+        sql.toLowerCase().includes("is not null") &&
+        !isParentedBoundaryQuery(sql) &&
+        !sql.includes('"type" in');
+
+      const warmSeq = appendRows(testThread, [
+        userRequest("req-1"),
+        turnStarted("turn-1"),
+        accepted("req-1", "turn-1"),
+        rootToolCall("call-1", "turn-1", "item/started"),
+        userRequest("req-2"),
+      ]);
+      expect(
+        expectCachedEqualsCold(testThread, warmSeq).orderingBoundarySequence,
+      ).toBeNull();
+
+      // Probed miss (span <= 1024) + empty ordering deltaRows proves a parented row exists.
+      const childSeq = appendRows(testThread, [child("call-1", 1)]);
+      let afterChild!: ReturnType<typeof getTimelineGroupingContext>;
+      const childSql = captureStatementSql(testThread.db, () => {
+        afterChild = expectCachedEqualsCold(testThread, childSeq);
+      });
+      expect(afterChild.orderingBoundarySequence).toBe(warmSeq);
+      expect(childSql.some(isParentedProbe)).toBe(false);
+      expect(childSql.some(isParentedBoundaryQuery)).toBe(true);
+
+      // Explicit parentToolCallId in deltaRows skips the probe even past the 1024-row reuse span.
+      const nestedLargeSeq = appendRows(testThread, [
+        ...Array.from({ length: 1_050 }, () => delta("turn-1", "x")),
+        {
+          data: {},
+          parentToolCallId: "call-1",
+          turnId: "nested-1",
+          type: "turn/started",
+        },
+      ]);
+      const nestedLargeSql = captureStatementSql(testThread.db, () => {
+        expectCachedEqualsCold(testThread, nestedLargeSeq);
+      });
+      expect(nestedLargeSql.some(isParentedProbe)).toBe(false);
+      expect(nestedLargeSql.some(isParentedBoundaryQuery)).toBe(true);
+
+      // Unprobed large empty deltas keep the probe so a hidden parented item is still caught.
+      const largeRootOnlySeq = appendRows(
+        testThread,
+        Array.from({ length: 1_050 }, () => delta("turn-1", "y")),
+      );
+      const largeRootOnlySql = captureStatementSql(testThread.db, () => {
+        expectCachedEqualsCold(testThread, largeRootOnlySeq);
+      });
+      expect(largeRootOnlySql.some(isParentedProbe)).toBe(true);
+      expect(
+        largeRootOnlySql.some((sql) =>
+          sql.includes(
+            "INDEXED BY events_parent_tool_call_thread_parent_sequence_idx",
+          ),
+        ),
+      ).toBe(true);
+      expect(largeRootOnlySql.some(isParentedBoundaryQuery)).toBe(false);
+
+      // Moderate spans (64 < span <= 1024) probe via events_thread_sequence_idx instead of scanning all historical parented rows.
+      const moderateSeq = appendRows(testThread, [
+        ...Array.from({ length: 120 }, () => delta("turn-1", "z")),
+        turnCompleted("turn-1"),
+      ]);
+      const moderateSql = captureStatementSql(testThread.db, () => {
+        expectCachedEqualsCold(testThread, moderateSeq);
+      });
+      expect(
+        moderateSql.some(
+          (sql) =>
+            isParentedProbe(sql) &&
+            sql.includes("INDEXED BY events_thread_sequence_idx"),
+        ),
+      ).toBe(true);
+      expect(
+        moderateSql.some((sql) =>
+          sql.includes(
+            "INDEXED BY events_parent_tool_call_thread_parent_sequence_idx",
+          ),
+        ),
+      ).toBe(false);
+    });
+  });
+
+  it("ignores inverted sequence ranges without querying or polluting the cache bucket", () => {
+    withTestThread((testThread) => {
+      const seq = appendRows(testThread, [
+        turnStarted("turn-1"),
+        userRequest("req-early"),
+        turnCompleted("turn-1"),
+        turnStarted("turn-2"),
+        userRequest("req-late"),
+        accepted("req-late", "turn-2"),
+        turnCompleted("turn-2"),
+      ]);
+      const invertedSql = captureStatementSql(testThread.db, () => {
+        expect(
+          getTimelineGroupingContext(testThread.db, {
+            maxSeq: 2,
+            sequenceStart: 4,
+            threadId: testThread.thread.id,
+          }),
+        ).toEqual({
+          acceptedTurnIds: new Map(),
+          orderingBoundarySequence: null,
+        });
+      });
+      expect(invertedSql).toEqual([]);
+      expect(countTimelineOrderingContextEntries(testThread.db)).toBe(0);
+
+      // Subsequent valid query at sequenceStart=4 must not include overlapping turn-1 rows from 1..3.
+      expect(
+        expectCachedEqualsCold(testThread, seq, 4).orderingBoundarySequence,
       ).toBeNull();
     });
   });

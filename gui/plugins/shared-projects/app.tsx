@@ -51,6 +51,8 @@ function ShareProjectPage({ projectId }: { projectId: string }) {
   };
   const others = page?.people.filter((person) => !person.you && person.joined).length ?? 0;
   const full = !!limit && limit.max !== null && limit.used >= limit.max;
+  // The iOS and Android app never points at buying (App Review 3.1.3(f)).
+  const native = "cloudroomNative" in window;
   const team = page?.team ?? [], unshared = team.filter((mate) => mate.state === "none").length;
 
   return (
@@ -69,7 +71,7 @@ function ShareProjectPage({ projectId }: { projectId: string }) {
             {limit?.max === 0 ? (
               <div className={`${card} flex items-center justify-between gap-3 px-4 py-3`}>
                 <span className="text-sm">Sharing a project needs a paid plan. The people you invite don't need one.</span>
-                <button type="button" className={primary} onClick={() => navigate.openUrl(BILLING_URL)}>See plans</button>
+                {!native && <button type="button" className={primary} onClick={() => navigate.openUrl(BILLING_URL)}>See plans</button>}
               </div>
             ) : (
               <form onSubmit={(event) => void invite(event)} className={`${card} space-y-2 px-4 py-3`}>
@@ -86,12 +88,12 @@ function ShareProjectPage({ projectId }: { projectId: string }) {
                 )}
                 <div className="flex items-center gap-2">
                   <input type="email" required value={email} onChange={(event) => setEmail(event.target.value)} placeholder="Their email" aria-label="Email to share this project with"
-                    disabled={full} className="min-w-0 flex-1 rounded-md border border-border bg-transparent px-3 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50" />
+                    disabled={full} className="min-w-0 flex-1 rounded-md border border-border bg-transparent px-3 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring disabled:opacity-50" />
                   <button type="submit" className={primary} disabled={busy || full || !email.trim()}>Share</button>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  {full ? `${limit.used} of ${limit.max} shares used. Remove one, or ` : "They get an email, and accept in the Cloudroom app."}
-                  {full && <button type="button" className="underline hover:text-foreground" onClick={() => navigate.openUrl(BILLING_URL)}>upgrade for more</button>}
+                  {full ? `${limit.used} of ${limit.max} shares used. Remove one${native ? "" : ", or "}` : "They get an email, and accept in the Cloudroom app."}
+                  {full && !native && <button type="button" className="underline hover:text-foreground" onClick={() => navigate.openUrl(BILLING_URL)}>upgrade for more</button>}
                   {full ? "." : limit && limit.max !== null ? ` ${limit.used} of ${limit.max} shares used.` : ""}
                 </p>
               </form>
@@ -102,7 +104,7 @@ function ShareProjectPage({ projectId }: { projectId: string }) {
                   <li key={person.id ?? `${person.name}/${index}`} className="flex items-center gap-3 px-4 py-2.5">
                     <span className="grid size-7 shrink-0 place-items-center rounded-full bg-muted text-xs font-semibold text-foreground">{person.name[0]?.toUpperCase()}</span>
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm text-foreground">{person.email ?? person.name}</span>
+                      <span title={person.email ?? person.name} className="block break-all text-sm text-foreground">{person.email ?? person.name}</span>
                       <span className="block text-xs text-muted-foreground">{status(person)}</span>
                     </span>
                     {person.id && person.role === "member" && (confirm === person.id ? (
@@ -135,7 +137,7 @@ function ShareProjectPage({ projectId }: { projectId: string }) {
                       <span className="grid size-7 shrink-0 place-items-center rounded-full bg-muted text-xs font-semibold text-foreground">{thread.ownerName[0]?.toUpperCase()}</span>
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm font-medium text-foreground">{thread.title}</span>
-                        <span className="block truncate text-xs text-muted-foreground">{[thread.ownerName, thread.model ?? thread.harness].filter(Boolean).join(" · ")}</span>
+                        <span title={thread.ownerName} className="block truncate text-xs text-muted-foreground">{[thread.ownerName, thread.model ?? thread.harness].filter(Boolean).join(" · ")}</span>
                       </span>
                       <span className="shrink-0 text-xs text-muted-foreground">{when(thread.at)}</span>
                     </button>
@@ -246,7 +248,8 @@ function InviteCard() {
   // In the sidebar, above the plan card. While the sidebar is hidden, the invite waits.
   return createPortal(
     <section {...scopeProps} aria-label="Project invite" className="rounded-lg border border-border bg-surface-raised-solid p-3">
-      <p className="truncate text-xs text-muted-foreground">{invite.from} shared a project</p>
+      {/* The sharer's full email, never cut off: a long address could hide its domain behind "…". */}
+      <p className="text-xs text-muted-foreground"><span className="break-all font-medium text-foreground">{invite.from}</span> shared a project</p>
       <p title={`github.com/${invite.repo}`} className="mt-1 truncate text-sm font-medium text-foreground">{invite.repo}</p>
       <p className="mt-2 text-xs text-muted-foreground">You'll both see each other's Cloud threads in it, and can take them over.</p>
       {problem && <p role="alert" className="mt-2 text-xs text-destructive">{problem}</p>}

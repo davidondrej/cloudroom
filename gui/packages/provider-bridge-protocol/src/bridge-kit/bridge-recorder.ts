@@ -7,9 +7,9 @@ import {
   writeSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import type { Readable, Writable } from "node:stream";
 import { MAX_JSON_RPC_LINE_BYTES } from "./bounded-line-reader.js";
+import { createLineSplitter } from "./line-splitter.js";
 
 export const PROVIDER_BRIDGE_RECORD_DIR_ENV = "ROOM_PROVIDER_BRIDGE_RECORD_DIR";
 
@@ -38,12 +38,6 @@ export interface BridgeRecordingEntry {
   line: string;
 }
 
-export function bridgeRecordingFileName(
-  direction: BridgeRecordingDirection,
-): string {
-  return `${direction}.ndjson`;
-}
-
 export interface RecordBridgeLineArgs {
   direction: BridgeRecordingDirection;
   line: string;
@@ -68,83 +62,18 @@ export interface BridgeRecorder {
   close(): void;
 }
 
+export function bridgeRecordingFileName(
+  direction: BridgeRecordingDirection,
+): string {
+  return `${direction}.ndjson`;
+}
+
 export function createRecordingLineSplitter(
   onLine: (line: string) => void,
   maxLineBytes: number = MAX_JSON_RPC_LINE_BYTES,
 ): { push: (chunk: string | Uint8Array) => void } {
-  const decoder = new StringDecoder("utf8");
-  let pending = "";
-  let discarding = false;
-  return {
-    push(chunk) {
-      const text =
-        typeof chunk === "string" ? chunk : decoder.write(Buffer.from(chunk));
-      let start = 0;
-      for (;;) {
-        const newlineIndex = text.indexOf("\n", start);
-        if (newlineIndex === -1) {
-          break;
-        }
-        if (!discarding) {
-          const line = pending + text.slice(start, newlineIndex);
-          onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
-        }
-        discarding = false;
-        pending = "";
-        start = newlineIndex + 1;
-      }
-      if (discarding) {
-        return;
-      }
-      pending += text.slice(start);
-      if (Buffer.byteLength(pending) > maxLineBytes) {
-        discarding = true;
-        pending = "";
-      }
-    },
-  };
-}
-
-function safeScopeSegment(threadId: string | null): string {
-  if (threadId === null || threadId === "") {
-    return BRIDGE_RECORDING_PROCESS_SCOPE;
-  }
-  const sanitized = threadId.replace(/[^A-Za-z0-9_.-]+/g, "-");
-  return sanitized === "" || sanitized.startsWith("_")
-    ? `t-${sanitized}`
-    : sanitized;
-}
-
-interface ParsedRuntimeLine {
-  id: string | number | undefined;
-  method: string | undefined;
-  threadId: string | undefined;
-}
-
-function parseRuntimeLine(line: string): ParsedRuntimeLine | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return null;
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return null;
-  }
-  const record = parsed as Record<string, unknown>;
-  const id =
-    typeof record.id === "string" || typeof record.id === "number"
-      ? record.id
-      : undefined;
-  const method = typeof record.method === "string" ? record.method : undefined;
-  const params = record.params;
-  const threadId =
-    typeof params === "object" &&
-    params !== null &&
-    typeof (params as Record<string, unknown>).threadId === "string"
-      ? ((params as Record<string, unknown>).threadId as string)
-      : undefined;
-  return { id, method, threadId };
+  const { push } = createLineSplitter({ maxLineBytes, onLine });
+  return { push };
 }
 
 // Credentials must never reach a recording file. Keys ending in a credential
@@ -213,180 +142,245 @@ function redactRecordingLine(line: string): string {
   return out.replace(BEARER_VALUE, `$1${REDACTED}`);
 }
 
-function pendingKey(id: string | number): string {
-  return `${typeof id}:${String(id)}`;
+function sanitizeThreadFolder(threadId: string | null): string {
+  if (!threadId) return BRIDGE_RECORDING_PROCESS_SCOPE;
+  const slug = threadId.replace(/[^A-Za-z0-9_.-]+/g, "-");
+  return !slug || slug.startsWith("_") ? `t-${slug}` : slug;
 }
 
-export function createBridgeRecorder(args: { dir: string }): BridgeRecorder {
-  const dir = resolve(args.dir);
-  const fds = new Map<string, number>();
-  const runtimeRequestThreads = new Map<string, string | null>();
-  const bridgeRequestThreads = new Map<string, string | null>();
-  const run = Date.now();
-  let seq = 0;
-  let closed = false;
+interface ParsedRouteHeader {
+  readonly id: string | number | undefined;
+  readonly method: string | undefined;
+  readonly threadId: string | null;
+}
 
-  function fdFor(scope: string, direction: BridgeRecordingDirection): number {
-    const key = `${scope}\u0000${direction}`;
-    const existing = fds.get(key);
-    if (existing !== undefined) {
-      return existing;
+function parseRouteHeader(line: string): ParsedRouteHeader | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const id =
+    typeof rec.id === "string" || typeof rec.id === "number"
+      ? rec.id
+      : undefined;
+  const method = typeof rec.method === "string" ? rec.method : undefined;
+  const params =
+    rec.params && typeof rec.params === "object"
+      ? (rec.params as Record<string, unknown>)
+      : null;
+  const threadId =
+    typeof params?.threadId === "string" ? params.threadId : null;
+  return { id, method, threadId };
+}
+
+class RuntimeThreadCorrelator {
+  readonly #inflightByOrigin: Record<
+    BridgeRecordingRuntimeDirection,
+    Map<string, string | null>
+  > = {
+    "runtime→bridge": new Map(),
+    "bridge→runtime": new Map(),
+  };
+
+  resolveThread(
+    direction: BridgeRecordingRuntimeDirection,
+    line: string,
+  ): string | null {
+    const header = parseRouteHeader(line);
+    if (header === null) return null;
+    if (header.id === undefined) return header.threadId;
+
+    const idKey = `${typeof header.id}:${String(header.id)}`;
+    if (header.method !== undefined) {
+      this.#inflightByOrigin[direction].set(idKey, header.threadId);
+      return header.threadId;
     }
-    const scopeDir = join(dir, scope);
-    // Owner-only: recordings hold full provider traffic. Existing scope
-    // folders and files from older runs are tightened too. Windows ignores
-    // POSIX modes, so skip the chmods there; a failed chmod keeps recording.
-    mkdirSync(scopeDir, { recursive: true, mode: 0o700 });
+
+    const peer: BridgeRecordingRuntimeDirection =
+      direction === "runtime→bridge" ? "bridge→runtime" : "runtime→bridge";
+    const peerMap = this.#inflightByOrigin[peer];
+    if (!peerMap.has(idKey)) return header.threadId;
+
+    const routed = peerMap.get(idKey) ?? null;
+    peerMap.delete(idKey);
+    return routed;
+  }
+}
+
+class LaneFileStore {
+  readonly #fds = new Map<string, number>();
+
+  constructor(private readonly rootDir: string) {}
+
+  append(
+    scopeFolder: string,
+    direction: BridgeRecordingDirection,
+    payload: string,
+  ): void {
+    const fd = this.#acquireDescriptor(scopeFolder, direction);
+    writeSync(fd, payload);
+  }
+
+  closeAll(): void {
+    const handles = [...this.#fds.values()];
+    this.#fds.clear();
+    for (const fd of handles) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore teardown close errors.
+      }
+    }
+  }
+
+  #acquireDescriptor(
+    scopeFolder: string,
+    direction: BridgeRecordingDirection,
+  ): number {
+    const key = `${scopeFolder}\u0000${direction}`;
+    const existing = this.#fds.get(key);
+    if (existing !== undefined) return existing;
+
+    const folderPath = join(this.rootDir, scopeFolder);
+    mkdirSync(folderPath, { recursive: true, mode: 0o700 });
     const fd = openSync(
-      join(scopeDir, bridgeRecordingFileName(direction)),
+      join(folderPath, bridgeRecordingFileName(direction)),
       "a",
       0o600,
     );
-    fds.set(key, fd);
+    this.#fds.set(key, fd);
+
     if (process.platform !== "win32") {
       try {
-        chmodSync(scopeDir, 0o700);
-      } catch {}
+        chmodSync(folderPath, 0o700);
+      } catch {
+        // Best-effort permission tightening.
+      }
       try {
         fchmodSync(fd, 0o600);
-      } catch {}
+      } catch {
+        // Best-effort permission tightening.
+      }
     }
     return fd;
   }
+}
 
-  function record(recordArgs: RecordBridgeLineArgs): void {
-    if (closed) {
-      return;
-    }
-    seq += 1;
+class FileBridgeRecorder implements BridgeRecorder {
+  readonly #rootDir: string;
+  readonly #lanes: LaneFileStore;
+  readonly #correlator = new RuntimeThreadCorrelator();
+  readonly #runId = Date.now();
+  #seq = 0;
+  #closed = false;
+
+  constructor(dir: string) {
+    this.#rootDir = resolve(dir);
+    this.#lanes = new LaneFileStore(this.#rootDir);
+  }
+
+  record(args: RecordBridgeLineArgs): void {
+    if (this.#closed) return;
     const entry: BridgeRecordingEntry = {
       ts: Date.now(),
-      run,
-      seq,
-      dir: recordArgs.direction,
-      line: redactRecordingLine(recordArgs.line),
+      run: this.#runId,
+      seq: ++this.#seq,
+      dir: args.direction,
+      line: redactRecordingLine(args.line),
     };
     try {
-      writeSync(
-        fdFor(safeScopeSegment(recordArgs.threadId), recordArgs.direction),
+      this.#lanes.append(
+        sanitizeThreadFolder(args.threadId),
+        args.direction,
         `${JSON.stringify(entry)}\n`,
       );
-    } catch (error) {
+    } catch (caught) {
+      const msg = caught instanceof Error ? caught.message : String(caught);
       process.stderr.write(
-        `provider bridge recorder: failed to append to ${dir}: ${
-          error instanceof Error ? error.message : String(error)
-        }\n`,
+        `provider bridge recorder: failed to append to ${this.#rootDir}: ${msg}\n`,
       );
     }
   }
 
-  function recordRuntimeLine(
+  recordRuntimeLine(
     direction: BridgeRecordingRuntimeDirection,
     line: string,
   ): void {
-    const parsed = parseRuntimeLine(line);
-    let threadId: string | null = parsed?.threadId ?? null;
-    if (parsed !== null && parsed.id !== undefined) {
-      const key = pendingKey(parsed.id);
-      if (parsed.method !== undefined) {
-        (direction === "runtime→bridge"
-          ? runtimeRequestThreads
-          : bridgeRequestThreads
-        ).set(key, threadId);
-      } else {
-        const pending =
-          direction === "runtime→bridge"
-            ? bridgeRequestThreads
-            : runtimeRequestThreads;
-        const owner = pending.get(key);
-        if (owner !== undefined) {
-          pending.delete(key);
-          threadId = owner;
-        }
-      }
-    }
-    record({ direction, line, threadId });
+    const threadId = this.#correlator.resolveThread(direction, line);
+    this.record({ direction, line, threadId });
   }
 
-  function recordChildIo(
+  recordChildIo(
     child: BridgeRecorderChildStreams,
     scope: { threadId: string | null },
   ): void {
-    const { stdin, stdout } = child;
-    if (stdout) {
-      const splitter = createRecordingLineSplitter((line) =>
-        record({
+    if (child.stdout) {
+      const reader = createRecordingLineSplitter((line) =>
+        this.record({
           direction: "provider→bridge",
           line,
           threadId: scope.threadId,
         }),
       );
-      stdout.on("data", (chunk: Buffer | string) => splitter.push(chunk));
+      child.stdout.on("data", (chunk: Buffer | string) => reader.push(chunk));
     }
-    if (stdin) {
-      const splitter = createRecordingLineSplitter((line) =>
-        record({
+
+    if (child.stdin) {
+      const writer = createRecordingLineSplitter((line) =>
+        this.record({
           direction: "bridge→provider",
           line,
           threadId: scope.threadId,
         }),
       );
-      const originalWrite = stdin.write.bind(stdin);
-      stdin.write = ((
+      const originalWrite = child.stdin.write.bind(child.stdin);
+      child.stdin.write = ((
         chunk: string | Uint8Array,
-        ...rest: unknown[]
+        ...args: unknown[]
       ): boolean => {
-        splitter.push(chunk);
-        return (originalWrite as (...args: unknown[]) => boolean)(
+        writer.push(chunk);
+        return (originalWrite as (...callArgs: unknown[]) => boolean)(
           chunk,
-          ...rest,
+          ...args,
         );
-      }) as typeof stdin.write;
+      }) as typeof child.stdin.write;
     }
   }
 
-  return {
-    record,
-    recordRuntimeLine,
-    recordChildIo,
-    close() {
-      closed = true;
-      for (const fd of fds.values()) {
-        try {
-          closeSync(fd);
-        } catch {}
-      }
-      fds.clear();
-    },
-  };
-}
-
-const RECORDER_GLOBAL_KEY = Symbol.for("bb.providerBridgeRecorder");
-
-interface RecorderGlobalSlot {
-  recorder: BridgeRecorder | null;
-  resolved: boolean;
-}
-
-function globalSlot(): RecorderGlobalSlot {
-  const holder = globalThis as unknown as Record<symbol, RecorderGlobalSlot>;
-  const existing = holder[RECORDER_GLOBAL_KEY];
-  if (existing !== undefined) {
-    return existing;
+  close(): void {
+    this.#closed = true;
+    this.#lanes.closeAll();
   }
-  const slot: RecorderGlobalSlot = { recorder: null, resolved: false };
-  holder[RECORDER_GLOBAL_KEY] = slot;
-  return slot;
+}
+
+export function createBridgeRecorder(args: { dir: string }): BridgeRecorder {
+  return new FileBridgeRecorder(args.dir);
+}
+
+// Keep the global symbol and `resolved`/`recorder` property names stable so
+// mixed-version host and plugin bundles in the same process share one recorder.
+const GLOBAL_RECORDER_SLOT = Symbol.for("bb.providerBridgeRecorder");
+
+interface GlobalRecorderSlot {
+  resolved: boolean;
+  recorder: BridgeRecorder | null;
 }
 
 export function getBridgeRecorder(): BridgeRecorder | null {
-  const slot = globalSlot();
+  const holder = globalThis as unknown as Record<symbol, GlobalRecorderSlot>;
+  let slot = holder[GLOBAL_RECORDER_SLOT];
+  if (slot === undefined) {
+    slot = { resolved: false, recorder: null };
+    holder[GLOBAL_RECORDER_SLOT] = slot;
+  }
   if (!slot.resolved) {
     slot.resolved = true;
-    const dir = process.env[PROVIDER_BRIDGE_RECORD_DIR_ENV];
-    if (dir !== undefined && dir.trim() !== "") {
-      slot.recorder = createBridgeRecorder({ dir: dir.trim() });
-    }
+    const targetDir = process.env[PROVIDER_BRIDGE_RECORD_DIR_ENV]?.trim();
+    slot.recorder = targetDir ? createBridgeRecorder({ dir: targetDir }) : null;
   }
   return slot.recorder;
 }

@@ -300,6 +300,12 @@ export interface PluginThreadEventPayloads {
   };
   /** Real accepted terminal input; excludes output, keepalives and input contents. */
   "experimental_terminal.input": { terminal: TerminalSession };
+  /** Fired after a provider reports rate-limit windows on a real turn (Local or Cloud). */
+  "experimental_provider.rateLimits": {
+    threadId: string;
+    rateLimits: ProviderRateLimitState;
+    observedAtMs: number;
+  };
   /**
    * Fired once after a machine is removed, whether a user removed it or its
    * machine provider finished tearing it down. `host` is the record as it was
@@ -1058,8 +1064,9 @@ export interface PluginCliResult {
 /**
  * Maximum combined UTF-8 bytes accepted from plugin CLI stdout and stderr.
  * This is the shared source of truth for production and the testing harness.
+ * Big enough for a screenshot, which Computer Use sends Cloud threads inside its reply.
  */
-export const PLUGIN_CLI_OUTPUT_MAX_BYTES = 1024 * 1024;
+export const PLUGIN_CLI_OUTPUT_MAX_BYTES = 8 * 1024 * 1024;
 
 export interface PluginCliOutputLimitError {
   code: "plugin_cli_output_too_large";
@@ -1304,15 +1311,7 @@ export type PluginProviderPermissionMode = "accept-edits" | "auto" | "full";
  * declared ladder is a fallback only: precise per-model reasoning sets come
  * from the provider's model list at runtime.
  */
-export type PluginProviderReasoningLevel =
-  | "none"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh"
-  | "ultracode"
-  | "max"
-  | "ultra";
+export type PluginProviderReasoningLevel = ReasoningLevel;
 
 /**
  * Composer actions a provider supports, by name only. The skills
@@ -1828,7 +1827,7 @@ export interface PluginProviders {
 }
 
 export interface ExperimentalPluginProviderEnvContext {
-  /** The thread starting a turn. Absent for a helper call, such as thread naming, that runs the provider outside a thread. */
+  /** The thread starting a turn. Absent for a call outside a thread, such as naming one or listing models. */
   threadId?: string;
   projectId?: string;
   hostId: string;
@@ -1896,6 +1895,7 @@ export interface PluginMentionProviderRegistration {
   /**
    * Composer trigger characters this provider should answer. Omit to use the
    * default `@` mention trigger. Valid triggers are `@`, `#`, `$`, `!`, and `~`.
+   * An empty list is never searched: the provider only resolves.
    */
   triggers?: readonly PluginMentionTrigger[];
   /**

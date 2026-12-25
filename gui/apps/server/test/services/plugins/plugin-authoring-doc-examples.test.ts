@@ -25,13 +25,7 @@ function readSkillTree(directory = SKILL_ROOT): string {
 }
 
 const repoRoot = resolve(import.meta.dirname, "..", "..", "..", "..", "..");
-const pluginSdkEntry = join(
-  repoRoot,
-  "packages",
-  "plugin-sdk",
-  "src",
-  "index.ts",
-);
+const pluginSdkSrc = join(repoRoot, "packages", "plugin-sdk", "src");
 const tsc = join(repoRoot, "node_modules", ".bin", "tsc6");
 
 interface SdkReference {
@@ -45,8 +39,8 @@ interface SdkFence {
   line: number;
 }
 
-const SDK_CALL = /bb\.sdk\.([A-Za-z0-9_$]+(?:\.[A-Za-z0-9_$]+)*)\s*\(/g;
-const SDK_CALL_IN_SOURCE = /bb\.sdk\.[A-Za-z0-9_$]+(?:\.[A-Za-z0-9_$]+)*\s*\(/;
+const SDK_CALL = /room\.sdk\.([A-Za-z0-9_$]+(?:\.[A-Za-z0-9_$]+)*)\s*\(/g;
+const SDK_CALL_IN_SOURCE = /room\.sdk\.[A-Za-z0-9_$]+(?:\.[A-Za-z0-9_$]+)*\s*\(/;
 const TYPESCRIPT_FENCE = /```(?:ts|typescript)([^\n]*)\n([\s\S]*?)```/g;
 
 function skillLine(skill: string, index: number): number {
@@ -101,7 +95,7 @@ function probeSource(
       (reference) =>
         `type SdkReferenceAtLine${reference.line} = AssertCallable<Sdk${typeIndex(reference.path)}>;`,
     ),
-    `declare const bb: RoomPluginApi;`,
+    `declare const room: RoomPluginApi;`,
     `type SpawnArgs = Parameters<Sdk["threads"]["spawn"]>[0];`,
     `declare const projectId: SpawnArgs["projectId"];`,
     `declare const threadId: Parameters<Sdk["threads"]["get"]>[0]["threadId"];`,
@@ -131,9 +125,13 @@ const PROBE_TSCONFIG = {
     noEmit: true,
     skipLibCheck: true,
     types: [],
-    paths: { "@cloudroom/plugin-sdk": [pluginSdkEntry] },
+    jsx: "preserve",
+    paths: {
+      "@cloudroom/plugin-sdk": [pluginSdkSrc],
+      "@cloudroom-dev/plugin-sdk": [pluginSdkSrc],
+      "@cloudroom-dev/plugin-sdk/*": [join(pluginSdkSrc, "*")],
+    },
   },
-  files: ["probe.ts"],
 };
 
 describe("plugin-authoring skill examples", () => {
@@ -165,8 +163,26 @@ describe("plugin-authoring skill examples", () => {
       "utf8",
     );
 
-    const result = spawnSync(tsc, ["--project", workDir], { encoding: "utf8" });
+    const imports = [...skill.matchAll(/```tsx?\n([\s\S]*?)```/g)].filter(
+      ([, source]) => source?.includes("@cloudroom-dev/plugin-sdk"),
+    );
+    expect(imports.length).toBeGreaterThan(0);
+    for (const { 1: source = "", index } of imports) {
+      const file = `example-${skillLine(skill, index)}.tsx`;
+      await writeFile(join(workDir, file), source, "utf8");
+    }
+
+    const result = spawnSync(tsc, ["--project", "."], {
+      cwd: workDir,
+      encoding: "utf8",
+    });
     if (result.error !== undefined) throw result.error;
-    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    // Whole-file examples leave their own helpers undefined, so only wrong SDK names count there.
+    const wrong = result.stdout
+      .split("\n")
+      .filter((line) =>
+        /^(?:probe|error)|^example.*(?:TS2305|TS2724|'@cloudroom-dev)/.test(line),
+      );
+    expect(wrong).toEqual([]);
   }, 60_000);
 });

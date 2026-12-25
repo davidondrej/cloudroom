@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
+import os from "node:os";
 import path from "node:path";
 import {
   calculateExponentialBackoffDelay,
   createDebouncedCallbackScheduler,
 } from "@cloudroom/domain";
 import { isPathWithinDirectory } from "@cloudroom/process-utils";
+import { repoConfigSafety } from "room-environment-provider-host/git";
 import {
   RootSubscription,
   type ParcelWatcherEventBatch,
@@ -60,9 +62,15 @@ interface WorkspaceRootWatchSpecArgs {
   rootPath: string;
 }
 
-function runGitIgnoredMatchingStatus(
+async function runGitIgnoredMatchingStatus(
   args: GitStatusCommandArgs,
 ): Promise<GitStatusCommandResult> {
+  const { env } = await repoConfigSafety(args.cwd, {
+    // Never fetches a partial clone's missing objects, so the checkout's SSH or proxy program can't start (#2189).
+    env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "none" },
+    // Nor runs its clean filters or other programs (#3721).
+    timeoutMs: WORKSPACE_ROOT_IGNORE_STATUS_TIMEOUT_MS,
+  });
   return new Promise<GitStatusCommandResult>((resolve, reject) => {
     execFile(
       "git",
@@ -70,23 +78,22 @@ function runGitIgnoredMatchingStatus(
         // A checkout's `core.fsmonitor` would run its program on every automatic status (#2189).
         "-c",
         "core.fsmonitor=false",
+        // Only reads ignored directories; never spawn Git inside a submodule (whose own config repoConfigSafety does not read).
+        "-c",
+        "status.submoduleSummary=false",
         "--no-optional-locks",
         "status",
         "--porcelain=v1",
         "-z",
         "--ignored=matching",
         "--untracked-files=normal",
+        "--ignore-submodules=all",
         "--no-renames",
       ],
       {
         cwd: args.cwd,
         encoding: "utf8",
-        // Never fetches a partial clone's missing objects, so the checkout's SSH or proxy program can't start (#2189).
-        env: {
-          ...process.env,
-          GIT_NO_LAZY_FETCH: "1",
-          GIT_ALLOW_PROTOCOL: "none",
-        },
+        env,
         maxBuffer: WORKSPACE_ROOT_IGNORE_STATUS_MAX_BUFFER_BYTES,
         timeout: WORKSPACE_ROOT_IGNORE_STATUS_TIMEOUT_MS,
         windowsHide: true,
@@ -187,6 +194,27 @@ async function resolveDataDirIgnore(
   return relativePath;
 }
 
+// Linux's inotify crawls and watches every folder under a root, so a home folder or one that holds it
+// (`/`, `/home`) pegs a core for minutes (#4280). FSEvents and ReadDirectoryChangesW don't crawl.
+async function holdsHomeFolderOnLinux(rootPath: string): Promise<boolean> {
+  if (process.platform !== "linux") {
+    return false;
+  }
+  if (path.parse(rootPath).root === rootPath) {
+    return true;
+  }
+  let homePath: string;
+  try {
+    homePath = os.homedir();
+  } catch {
+    return false;
+  }
+  return (
+    path.isAbsolute(homePath) &&
+    isPathWithinDirectory(rootPath, await canonicalizePath(homePath))
+  );
+}
+
 function isPathInsideDotGit(cwd: string, candidatePath: string): boolean {
   const relativePath = path.relative(cwd, candidatePath);
   return relativePath === ".git" || relativePath.startsWith(`.git${path.sep}`);
@@ -260,19 +288,30 @@ class WorkspaceStatusWatcher {
       rootPath,
       this.args.dataDir,
     );
+    const skipRootWatch = await holdsHomeFolderOnLinux(rootPath);
     if (this.disposed) {
       return;
     }
-    if (!(await pathExists(path.join(this.args.cwd, ".git")))) {
-      this.startWatchSubscription({
-        kind: "workspace-root",
-        options: { ignore: createPlainWorkspaceRootIgnores() },
+    if (skipRootWatch) {
+      this.args.onWatchError({
+        message: `Not watching ${rootPath} for file changes: it is a home folder or holds one, and Linux would watch every folder in it`,
         rootPath,
       });
+    }
+    if (!(await pathExists(path.join(this.args.cwd, ".git")))) {
+      if (!skipRootWatch) {
+        this.startWatchSubscription({
+          kind: "workspace-root",
+          options: { ignore: createPlainWorkspaceRootIgnores() },
+          rootPath,
+        });
+      }
       return;
     }
     this.gitWorkspace = true;
-    this.startWorkspaceRootWatchSubscription(rootPath);
+    if (!skipRootWatch) {
+      this.startWorkspaceRootWatchSubscription(rootPath);
+    }
     this.startMetadataWatchSubscriptions();
   }
 

@@ -42,6 +42,7 @@ pub(super) fn command(config: &Config, profile: &HarnessConfig) -> io::Result<Co
         ));
     }
     let mut command = child_command(&profile.binary, config);
+    super::cloudroom_inference::apply_env(&mut command, config);
     // The login and sessions live in this folder, whatever the user's Cloud environment sets. The image pins the version.
     command
         .env("KIMI_CODE_HOME", &profile.home)

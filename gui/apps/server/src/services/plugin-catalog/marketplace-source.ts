@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { PluginMarketplaceSourceKind } from "@cloudroom/db";
+// oxlint-disable-next-line no-restricted-imports -- only builds Git arguments for the server's own staging checkout.
+import { gitSafetyArgs } from "@cloudroom/host-workspace";
 import {
   parsePluginSource,
   realPathInside,
@@ -18,7 +20,6 @@ import {
   type MarketplaceManifest,
 } from "./marketplace-manifest.js";
 
-const GIT_NO_HOOKS = ["-c", "core.hooksPath=/dev/null"] as const;
 const SOURCE_SYNTAX =
   'expected "https://<manifest-url>", "git:<url>[@<ref>]", or "path:<directory>"';
 const noop = async (): Promise<void> => {};
@@ -184,7 +185,7 @@ export async function materializeMarketplace(args: {
     const dispose = () => rm(checkout, { recursive: true, force: true });
     try {
       await runInstallCommand("git", [
-        ...GIT_NO_HOOKS,
+        ...gitSafetyArgs(),
         "clone",
         "--quiet",
         "--no-checkout",
@@ -192,7 +193,7 @@ export async function materializeMarketplace(args: {
         checkout,
       ]);
       await runInstallCommand("git", [
-        ...GIT_NO_HOOKS,
+        ...gitSafetyArgs(),
         "-C",
         checkout,
         "checkout",

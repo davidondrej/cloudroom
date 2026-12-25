@@ -87,6 +87,8 @@ const INTERRUPTIBLE_PROMPT_TEXT = "/wait-for-interrupt";
  * the thread.
  */
 const SUBAGENT_THEN_CRASH_PROMPT_TEXT = "/subagent-then-crash";
+/** Ends the turn with its subagent still running. */
+const SUBAGENT_THEN_IDLE_PROMPT_TEXT = "/subagent-then-idle";
 
 function firstInputText(input) {
   const first = Array.isArray(input) ? input[0] : undefined;
@@ -492,7 +494,12 @@ async function handleRequest(message) {
         respondError(id, -32603, "turn/start failed");
         return;
       }
-      if (firstInputText(params.input) === SUBAGENT_THEN_CRASH_PROMPT_TEXT) {
+      const subagentThenIdle =
+        firstInputText(params.input) === SUBAGENT_THEN_IDLE_PROMPT_TEXT;
+      if (
+        subagentThenIdle ||
+        firstInputText(params.input) === SUBAGENT_THEN_CRASH_PROMPT_TEXT
+      ) {
         turnCounter += 1;
         const turnId = `turn-fx-${turnCounter}`;
         openTurnIdsByThreadId.set(params.threadId, turnId);
@@ -512,6 +519,14 @@ async function handleRequest(message) {
           },
         });
         respond(id, {});
+        if (subagentThenIdle) {
+          notify("turn/completed", {
+            threadId: params.threadId,
+            turn: { id: turnId, status: "completed" },
+          });
+          openTurnIdsByThreadId.delete(params.threadId);
+          return;
+        }
         setTimeout(() => process.exit(1), 20);
         return;
       }

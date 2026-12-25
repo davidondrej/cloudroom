@@ -86,6 +86,7 @@ describe("SettingsSidebarContent navigation", () => {
       "Account",
       "General",
       "Agents",
+      "Connectors",
       "Prompts",
       "Cloud",
       "Machines",

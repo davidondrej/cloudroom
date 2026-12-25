@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { installPercent } from "@cloudroom/domain/install-progress";
@@ -6,11 +6,27 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
+import {
+  buildProviderCliIssue,
+  hasProviderCliAction,
+  missingProviderTarget,
+  useProviderCliInstallRunner,
+} from "@/components/provider-cli/provider-cli-install";
+import {
+  openProviderCliInstallLog,
+  providerCliJobKey,
+} from "@/components/provider-cli/provider-cli-install-store";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { sdk } from "@/lib/sdk";
-import { localHostDaemonHostIdAtom } from "@/lib/system-config-atoms";
-import { useAsyncAtomState } from "@/lib/use-async-atom-value";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { useEnvironment } from "@/hooks/queries/environment-queries";
+import { allSystemProviderStatesQueryKeyPrefix } from "@/hooks/queries/query-keys";
+import {
+  useHostProviderCliStatus,
+  useSystemConfig,
+} from "@/hooks/queries/system-queries";
+import { sdk } from "@/lib/net/sdk";
+import { localHostDaemonHostIdAtom } from "@/lib/settings/system-config";
+import { useAsyncAtomState } from "@/lib/settings/async-atom";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { ClaudeApiKeyForm } from "./ClaudeApiKeyForm";
 import { CopyableInlineLabel } from "@/components/ui/copy-button";
 
@@ -56,7 +72,29 @@ const schema = z.object({
   host_id: z.string().optional(),
 });
 type Status = z.infer<typeof schema>;
-const returnsToMac = (url: string) => new URL(url).searchParams.get("redirect_uri")?.startsWith("http://localhost") === true;
+const returnsToMac = (url: string) => {
+  try {
+    const redirect = new URL(url).searchParams.get("redirect_uri");
+    return (
+      redirect?.startsWith("http://localhost") === true ||
+      redirect?.startsWith("http://127.0.0.1") === true
+    );
+  } catch {
+    return false;
+  }
+};
+function parseSignInCode(raw: string): { code: string; state?: string; pasted: string } {
+  try {
+    const url = new URL(raw);
+    const code = url.searchParams.get("code")?.trim();
+    const state = url.searchParams.get("state")?.trim() || undefined;
+    if (code) return { code, state, pasted: state ? `${code}#${state}` : code };
+  } catch {
+    // Plain one-time code or code#state.
+  }
+  const [code = "", state] = raw.split("#");
+  return { code: code.trim(), state: state?.trim() || undefined, pasted: raw };
+}
 /** True when Claude signs in on another machine than the one this browser runs on (added over SSH, or the app on a phone).
  *  Its automatic link returns to that machine's localhost, so those sign-ins use the one-time code, as Cloud does (#1510). */
 function useSignsInElsewhere() {
@@ -96,6 +134,57 @@ async function request(
 }
 /** Sign-ins whose link came after Connect returned (Claude Code was still installing or starting); opened once it arrives. */
 const openWhenReady = new Set<string>();
+const SIGN_IN_OPEN_EVENT = "cloudroom:claude-sign-in-open";
+let unopenedSignInUrl: string | null = null;
+let openAttempt = 0;
+
+function setUnopenedSignInUrl(url: string | null) {
+  if (unopenedSignInUrl === url) return;
+  unopenedSignInUrl = url;
+  if (typeof window !== "undefined") window.dispatchEvent(new Event(SIGN_IN_OPEN_EVENT));
+}
+
+/** Opens Claude's sign-in link and records when the desktop app reports the system browser didn't open (#4251). */
+function openClaudeSignInUrl(url: string) {
+  const attempt = ++openAttempt;
+  setUnopenedSignInUrl(null);
+  void Promise.resolve(openUrlInExternalBrowser(url)).then(
+    (opened) => {
+      if (opened === false && openAttempt === attempt) setUnopenedSignInUrl(url);
+    },
+    () => {
+      if (openAttempt === attempt) setUnopenedSignInUrl(url);
+    },
+  );
+}
+
+function clearUnopenedSignInUrl() {
+  openAttempt++;
+  setUnopenedSignInUrl(null);
+}
+
+function subscribeUnopenedSignInUrl(listener: () => void) {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener(SIGN_IN_OPEN_EVENT, listener);
+  return () => window.removeEventListener(SIGN_IN_OPEN_EVENT, listener);
+}
+
+function useUnopenedSignInUrl(): string | null {
+  return useSyncExternalStore(
+    subscribeUnopenedSignInUrl,
+    () => unopenedSignInUrl,
+    () => null,
+  );
+}
+
+/** Cancels a pending Cloud Claude install/sign-in when leaving setup so it never opens a stray browser tab later. */
+export function cancelPendingClaudeSignIn(loginId: string | null | undefined) {
+  if (loginId) openWhenReady.delete(loginId);
+  clearUnopenedSignInUrl();
+  void sdk.cloudroom
+    .claudeAuth({ action: "cancel", requestId: loginId || "setup" })
+    .catch(() => {});
+}
 
 /** `quiet`: for screens open all day, like the composer. One check, then again only after a sign-in or 5 minutes
  *  (db-load-budget: no polling every app makes all the time). `fresh`: bust the host's 15 s status cache after an auth failure. */
@@ -130,9 +219,66 @@ export function useClaudeConnection(
   });
   const { state, login_id: loginId, verification_url: url } = query.data ?? {};
   useEffect(() => {
-    if (state === "waiting" && loginId && url && openWhenReady.delete(loginId)) openUrlInExternalBrowser(url);
+    if (state === "waiting" && loginId && url && openWhenReady.delete(loginId)) openClaudeSignInUrl(url);
   }, [state, loginId, url]);
   return query;
+}
+
+function useLocalClaudeInstall(
+  target: ClaudeConnectionTarget,
+  state: Status["state"] | undefined,
+  enabled: boolean,
+) {
+  const isLocal = enabled && target.target === "local";
+  const environment = useEnvironment(target.environmentId ?? undefined, {
+    enabled: isLocal && Boolean(target.environmentId),
+  });
+  const primaryHostId = useSystemConfig({
+    enabled: isLocal && !target.environmentId && !target.hostId,
+  }).data?.primaryHostId ?? null;
+  const hostId = isLocal
+    ? target.environmentId
+      ? (environment.data?.hostId ?? null)
+      : (target.hostId ?? primaryHostId)
+    : null;
+  const cliStatus = useHostProviderCliStatus({
+    hostId,
+    enabled: isLocal && hostId !== null,
+  });
+  const status = cliStatus.data?.["claude-code"];
+  const cliIssue = status ? buildProviderCliIssue({ provider: "claude-code", status }) : null;
+  const installTarget =
+    cliIssue && hasProviderCliAction(cliIssue) && cliIssue.action.kind === "install"
+      ? cliIssue
+      : missingProviderTarget({ id: "claude-code", displayName: "Claude Code" });
+  const { busyJobKeys, failuresByJobKey, runningJob, runningJobKey, startInstall } =
+    useProviderCliInstallRunner();
+  const jobKey = hostId ? providerCliJobKey(hostId, "claude-code") : null;
+  const isInstalling = jobKey !== null && busyJobKeys.has(jobKey);
+  const installingSince =
+    jobKey !== null && runningJobKey === jobKey ? runningJob?.startedAt : undefined;
+  const installFailure = jobKey ? failuresByJobKey.get(jobKey) : undefined;
+  const cliResponded =
+    state === "connected" ||
+    state === "missing" ||
+    state === "expired" ||
+    state === "waiting";
+  const needsInstall =
+    isLocal &&
+    hostId !== null &&
+    !cliResponded &&
+    status?.installed === false;
+  return {
+    hostId,
+    needsInstall,
+    isInstalling,
+    installingSince,
+    installFailure,
+    startInstall: (onInstalled?: () => void) => {
+      if (!hostId) return;
+      startInstall({ hostId, issue: installTarget, onInstalled });
+    },
+  };
 }
 
 export function ClaudeConnectionButton({
@@ -143,19 +289,47 @@ export function ClaudeConnectionButton({
   text,
   onConnected,
   quiet = false,
+  startInstallOnOpen = false,
 }: ClaudeConnectionTarget & {
   className?: string;
   text?: string;
   onConnected?: () => void;
   /** See useClaudeConnection. The open panel still checks on its own. */
   quiet?: boolean;
+  /** Clicking the button when Claude CLI is missing opens the popover and starts installation right away. */
+  startInstallOnOpen?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [autoInstallNonce, setAutoInstallNonce] = useState(0);
   const auth = useClaudeConnection({ target, hostId, environmentId }, true, quiet);
   const connected = useRefreshOnClaudeConnect(auth.data?.state === "connected", onConnected);
-  if (auth.isPending || connected) return null;
+  const install = useLocalClaudeInstall(
+    { target, hostId, environmentId },
+    auth.data?.state,
+    !connected,
+  );
+  if ((auth.isPending && !install.needsInstall && !startInstallOnOpen) || connected) return null;
+  const showInstall = install.needsInstall || startInstallOnOpen;
+  const label = install.isInstalling
+    ? "Installing…"
+    : text ??
+      (auth.data?.state === "waiting"
+        ? "Finish"
+        : showInstall
+          ? "Install & Connect"
+          : auth.data?.state === "error" || auth.data?.state === "expired"
+            ? "Try again"
+            : "Connect");
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (next && startInstallOnOpen && install.needsInstall && !install.isInstalling && !install.installFailure) {
+          setAutoInstallNonce((n) => n + 1);
+        }
+      }}
+    >
       <PopoverTrigger asChild>
         <Button
           type="button"
@@ -164,7 +338,7 @@ export function ClaudeConnectionButton({
           className={cn("h-7 px-2.5 text-xs", className)}
           aria-label={`Connect Claude · ${target === "cloud" ? "Cloud" : "Local"}`}
         >
-          {text ?? (auth.data?.state === "waiting" ? "Finish" : "Connect")}
+          {label}
         </Button>
       </PopoverTrigger>
       <PopoverContent
@@ -176,6 +350,7 @@ export function ClaudeConnectionButton({
       >
         <ClaudeConnectionPanel
           target={{ target, hostId, environmentId }}
+          autoInstallNonce={autoInstallNonce}
           onClose={() => setOpen(false)}
         />
       </PopoverContent>
@@ -183,12 +358,13 @@ export function ClaudeConnectionButton({
   );
 }
 
-/** Once Claude connects, reloads the model lists so Claude's models show up. */
+/** Once Claude connects, reloads model lists and provider health so Send unblocks right away. */
 export function useRefreshOnClaudeConnect(connected: boolean, onConnected?: () => void) {
   const client = useQueryClient();
   useEffect(() => {
     if (!connected) return;
     void client.invalidateQueries({ queryKey: ["systemExecutionOptions"] });
+    void client.invalidateQueries({ queryKey: allSystemProviderStatesQueryKeyPrefix() });
     onConnected?.();
   }, [connected, client, onConnected]);
   return connected;
@@ -196,13 +372,15 @@ export function useRefreshOnClaudeConnect(connected: boolean, onConnected?: () =
 
 type SignInActionInput =
   | "login"
+  | "restart"
   | "cancel"
   | "complete"
-  | { kind: "login" | "cancel" | "complete"; force?: boolean };
+  | { kind: "login" | "restart" | "cancel" | "complete"; force?: boolean };
 
 function useClaudeSignInFlow(target: ClaudeConnectionTarget, fresh = false) {
   const [code, setCode] = useState("");
   const [manual, setManual] = useState(false);
+  const unopenedUrl = useUnopenedSignInUrl();
   const client = useQueryClient();
   const auth = useClaudeConnection(target, true, false, fresh);
   const elsewhere = useSignsInElsewhere();
@@ -211,21 +389,32 @@ function useClaudeSignInFlow(target: ClaudeConnectionTarget, fresh = false) {
     mutationFn: async (raw: SignInActionInput) => {
       const kind = typeof raw === "string" ? raw : raw.kind;
       const force = typeof raw === "string" ? false : raw.force === true;
+      const isLogin = kind === "login" || kind === "restart";
       const codeInput = code.trim();
-      setCode("");
-      const requestId =
-        kind === "login" ? crypto.randomUUID() : auth.data?.login_id;
+      if (kind !== "complete") setCode("");
+      if (kind === "cancel" || kind === "restart") {
+        const activeId = auth.data?.login_id;
+        if (activeId) openWhenReady.delete(activeId);
+        clearUnopenedSignInUrl();
+      }
+      if (kind === "restart" && auth.data?.login_id) {
+        await request(target, {
+          action: "cancel",
+          requestId: auth.data.login_id,
+        }).catch(() => null);
+      }
+      const requestId = isLogin ? crypto.randomUUID() : auth.data?.login_id;
       if (!requestId) throw new Error("Sign-in expired. Start again.");
       const openSignIn = (result: Status) => {
         if (result.state === "error") throw new Error(result.message ?? "Claude sign-in failed.");
-        if (result.state === "waiting" && result.verification_url) openUrlInExternalBrowser(result.verification_url);
+        if (result.state === "waiting" && result.verification_url) openClaudeSignInUrl(result.verification_url);
         else if (result.state === "waiting") openWhenReady.add(result.login_id ?? requestId);
         return result;
       };
       // Cloud first tries a one-year token made on this Mac (ADR 0121); the VM code flow is the fallback.
       // Sandboxes have no fallback, so its error must not hide why the token failed.
       let tokenError: unknown = null;
-      if (kind === "login" && target.target === "cloud") {
+      if (isLogin && target.target === "cloud") {
         const result = await request(target, {
           action: "setup-token",
           requestId,
@@ -237,18 +426,22 @@ function useClaudeSignInFlow(target: ClaudeConnectionTarget, fresh = false) {
         if (result) tokenError = new Error(result.message ?? "Claude sign-in failed.");
       }
       let input: Action = {
-        action: kind,
+        action: isLogin ? "login" : kind,
         requestId,
-        ...(kind === "login" && force && target.target === "local"
+        ...(isLogin && force && target.target === "local"
           ? { force: true }
           : {}),
       };
       if (kind === "complete") {
-        const [authorizationCode, state] = codeInput.split("#");
-        const expected = new URL(
-          (codeFlow ? auth.data?.manual_url : auth.data?.verification_url) ??
-            "",
-        ).searchParams.get("state");
+        const { code: authorizationCode, state, pasted } = parseSignInCode(codeInput);
+        const activeUrl =
+          (codeFlow ? auth.data?.manual_url : auth.data?.verification_url) ?? "";
+        let expected: string | null = null;
+        try {
+          expected = activeUrl ? new URL(activeUrl).searchParams.get("state") : null;
+        } catch {
+          expected = null;
+        }
         if (
           !authorizationCode ||
           !expected ||
@@ -258,7 +451,15 @@ function useClaudeSignInFlow(target: ClaudeConnectionTarget, fresh = false) {
           throw new Error(
             "Paste the one-time code from this sign-in, not a token or API key.",
           );
-        input = { ...input, code: authorizationCode, state: expected };
+        const isSetupToken =
+          target.target === "cloud" &&
+          Boolean(activeUrl) &&
+          returnsToMac(activeUrl);
+        input = {
+          ...input,
+          code: isSetupToken ? pasted : authorizationCode,
+          state: expected,
+        };
       }
       const result = await request(target, input).catch((error: unknown) => {
         throw tokenError ?? error;
@@ -266,30 +467,65 @@ function useClaudeSignInFlow(target: ClaudeConnectionTarget, fresh = false) {
       const link = elsewhere(result)
         ? result.manual_url
         : result.verification_url;
-      if (kind === "login" && link) {
+      if (isLogin && link) {
         setManual(false);
-        openUrlInExternalBrowser(link);
+        openClaudeSignInUrl(link);
       }
       if (
         result.state === "error" ||
         (kind === "complete" && result.state === "waiting" && result.message)
       )
         throw new Error(result.message ?? "Claude sign-in failed.");
+      if (kind === "complete") setCode("");
       return result;
     },
     meta: { showErrorToast: false },
-    onSettled: () =>
-      client.invalidateQueries({ queryKey: ["claude-connection"] }),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: ["claude-connection"] });
+      void client.invalidateQueries({ queryKey: allSystemProviderStatesQueryKeyPrefix() });
+      void client.invalidateQueries({ queryKey: ["systemExecutionOptions"] });
+    },
   });
   const state = auth.data?.state;
+  const install = useLocalClaudeInstall(target, state, target.target === "local");
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const startInstallAndConnect = () => {
+    install.startInstall(() => {
+      void request(target, { force: true })
+        .then((next) => {
+          void client.invalidateQueries({ queryKey: ["claude-connection"] });
+          void client.invalidateQueries({ queryKey: allSystemProviderStatesQueryKeyPrefix() });
+          void client.invalidateQueries({ queryKey: ["systemExecutionOptions"] });
+          if (mountedRef.current && next.state !== "connected") {
+            action.mutate("login");
+          }
+        })
+        .catch(() => {
+          void client.invalidateQueries({ queryKey: ["claude-connection"] });
+        });
+    });
+  };
   const error = (auth.error?.message ?? action.error?.message)?.replace(/^HTTP \d+: /, "");
+  const statusMessage =
+    auth.data?.message && auth.data.message !== error ? auth.data.message : null;
+  const statusIsError = state === "error" || state === "expired";
   const signInUrl = codeFlow
     ? auth.data?.manual_url
     : auth.data?.verification_url;
-  const pasteCode =
-    target.target === "cloud"
-      ? Boolean(signInUrl) && !returnsToMac(signInUrl!)
-      : codeFlow;
+  const browserUnopened = Boolean(signInUrl && unopenedUrl === signInUrl);
+  const tokenCodeReady =
+    target.target === "cloud" &&
+    state === "waiting" &&
+    Boolean(signInUrl) &&
+    returnsToMac(signInUrl!);
+  // Cloud supports pasting a one-time code immediately (both setup-token and VM code flow).
+  const pasteCode = target.target === "cloud" ? Boolean(signInUrl) : codeFlow;
   return {
     auth,
     action,
@@ -297,10 +533,16 @@ function useClaudeSignInFlow(target: ClaudeConnectionTarget, fresh = false) {
     setCode,
     codeFlow,
     setManual,
+    tokenCodeReady,
+    browserUnopened,
     state,
     error,
+    statusMessage,
+    statusIsError,
     signInUrl,
     pasteCode,
+    install,
+    startInstallAndConnect,
   };
 }
 
@@ -327,10 +569,16 @@ export function ClaudeInlineSignIn({
     setCode,
     codeFlow,
     setManual,
+    tokenCodeReady,
+    browserUnopened,
     state,
     error,
+    statusMessage,
+    statusIsError,
     signInUrl,
     pasteCode,
+    install,
+    startInstallAndConnect,
   } = useClaudeSignInFlow(target, fresh);
   const connected = state === "connected";
   const sawSignedOut = useRef(false);
@@ -398,7 +646,7 @@ export function ClaudeInlineSignIn({
               size="sm"
               disabled={!signInUrl}
               onClick={() => {
-                if (signInUrl) openUrlInExternalBrowser(signInUrl);
+                if (signInUrl) openClaudeSignInUrl(signInUrl);
               }}
             >
               <Icon name="ExternalLink" className="size-3.5" aria-hidden />
@@ -412,7 +660,7 @@ export function ClaudeInlineSignIn({
                 className="text-muted-foreground"
                 onClick={() => {
                   setManual(true);
-                  openUrlInExternalBrowser(auth.data!.manual_url!);
+                  openClaudeSignInUrl(auth.data!.manual_url!);
                 }}
               >
                 Use a code
@@ -424,18 +672,36 @@ export function ClaudeInlineSignIn({
               size="sm"
               className="text-muted-foreground"
               disabled={action.isPending}
+              onClick={() => action.mutate("restart")}
+            >
+              Try again
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-muted-foreground"
+              disabled={action.isPending}
               onClick={() => action.mutate("cancel")}
             >
               Cancel
             </Button>
           </div>
-          <p className="text-muted-foreground">
-            {!signInUrl
-              ? "Getting the sign-in link…"
-              : pasteCode
-                ? "Approve in your browser, then paste the one-time code."
-                : "Approve in your browser. This updates automatically."}
-          </p>
+          {browserUnopened ? (
+            <p role="alert" className="text-destructive">
+              Your browser didn't open. Copy this link and paste it into any browser:
+            </p>
+          ) : (
+            <p className="text-muted-foreground">
+              {!signInUrl
+                ? "Getting the sign-in link…"
+                : pasteCode
+                  ? tokenCodeReady
+                    ? "Approve in your browser, or paste the code from claude.ai."
+                    : "Approve in your browser, then paste the one-time code."
+                  : "Approve in your browser. This updates automatically."}
+            </p>
+          )}
           {signInUrl ? (
             <div className="max-w-sm rounded-md border border-input px-2 py-1">
               <CopyableInlineLabel
@@ -475,6 +741,32 @@ export function ClaudeInlineSignIn({
             </form>
           ) : null}
         </div>
+      ) : install.isInstalling ? (
+        <div className="max-w-xs text-xs">
+          <InstallProgress since={install.installingSince ?? Date.now()} label="Installing Claude Code" />
+        </div>
+      ) : install.needsInstall ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={startInstallAndConnect}
+          >
+            {install.installFailure ? "Retry Install & Connect" : "Install & Connect"}
+          </Button>
+          {install.installFailure ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-muted-foreground"
+              onClick={() => openProviderCliInstallLog(install.installFailure!.logDialogState)}
+            >
+              View log
+            </Button>
+          ) : null}
+        </div>
       ) : auth.isError || state === "unavailable" ? (
         <div className="flex flex-wrap items-center gap-2">
           <Button
@@ -496,14 +788,30 @@ export function ClaudeInlineSignIn({
             disabled={action.isPending}
             onClick={() => action.mutate("login")}
           >
-            {action.isPending ? "Opening sign-in…" : "Sign in with Claude"}
+            {action.isPending
+              ? "Opening sign-in…"
+              : statusIsError
+                ? "Try again"
+                : "Sign in with Claude"}
           </Button>
           {target.target === "cloud" ? <ClaudeApiKeyForm inline /> : null}
         </div>
       )}
-      {auth.data?.message ? (
-        <p role="status" className="text-xs text-muted-foreground">
-          {auth.data.message}
+      {statusMessage ? (
+        <p
+          role={statusIsError ? "alert" : "status"}
+          className={
+            statusIsError
+              ? "text-xs text-destructive"
+              : "text-xs text-muted-foreground"
+          }
+        >
+          {statusMessage}
+        </p>
+      ) : null}
+      {install.installFailure && !install.isInstalling ? (
+        <p role="alert" className="text-xs text-destructive">
+          {install.installFailure.logDialogState.message}
         </p>
       ) : null}
       {error ? (
@@ -519,10 +827,12 @@ export function ClaudeConnectionPanel({
   target,
   onClose,
   heading,
+  autoInstallNonce = 0,
 }: {
   target: ClaudeConnectionTarget;
   onClose?: () => void;
   heading?: ReactNode;
+  autoInstallNonce?: number;
 }) {
   const {
     auth,
@@ -531,11 +841,35 @@ export function ClaudeConnectionPanel({
     setCode,
     codeFlow,
     setManual,
+    tokenCodeReady,
+    browserUnopened,
     state,
     error,
+    statusMessage,
+    statusIsError,
     signInUrl,
     pasteCode,
+    install,
+    startInstallAndConnect,
   } = useClaudeSignInFlow(target);
+  const handledAutoInstallRef = useRef(0);
+  useEffect(() => {
+    if (
+      autoInstallNonce > handledAutoInstallRef.current &&
+      install.needsInstall &&
+      !install.isInstalling &&
+      !install.installFailure
+    ) {
+      handledAutoInstallRef.current = autoInstallNonce;
+      startInstallAndConnect();
+    }
+  }, [
+    autoInstallNonce,
+    install.installFailure,
+    install.isInstalling,
+    install.needsInstall,
+    startInstallAndConnect,
+  ]);
   return (
     <div className="space-y-2 text-xs">
       <div className="flex items-center justify-between gap-2">
@@ -565,9 +899,17 @@ export function ClaudeConnectionPanel({
           {error}
         </p>
       )}
-      {auth.data?.message && (
-        <p role="status" className="text-muted-foreground">
-          {auth.data.message}
+      {install.installFailure && !install.isInstalling && (
+        <p role="alert" className="text-destructive">
+          {install.installFailure.logDialogState.message}
+        </p>
+      )}
+      {statusMessage && (
+        <p
+          role={statusIsError ? "alert" : "status"}
+          className={statusIsError ? "text-destructive" : "text-muted-foreground"}
+        >
+          {statusMessage}
         </p>
       )}
       {state === "waiting" && auth.data?.installing_since ? (
@@ -589,12 +931,20 @@ export function ClaudeConnectionPanel({
             {!signInUrl
               ? "Getting the sign-in link…"
               : pasteCode
-                ? "Approve in your browser, then paste the one-time code."
+                ? tokenCodeReady
+                  ? "Approve in your browser, or paste the code from claude.ai."
+                  : "Approve in your browser, then paste the one-time code."
                 : "Approve in your browser. This updates automatically."}
           </p>
           {signInUrl && (
             <div className="space-y-0.5">
-              <p className="text-muted-foreground">Browser didn't open? Copy this link:</p>
+              {browserUnopened ? (
+                <p role="alert" className="text-destructive">
+                  Your browser didn't open. Copy this link and paste it into any browser:
+                </p>
+              ) : (
+                <p className="text-muted-foreground">Browser didn't open? Copy this link:</p>
+              )}
               <div className="rounded-md border border-input px-2 py-1">
                 <CopyableInlineLabel
                   text={signInUrl}
@@ -640,7 +990,7 @@ export function ClaudeConnectionPanel({
               className="h-7 text-xs"
               disabled={!signInUrl}
               onClick={() => {
-                if (signInUrl) openUrlInExternalBrowser(signInUrl);
+                if (signInUrl) openClaudeSignInUrl(signInUrl);
               }}
             >
               Open sign-in page
@@ -654,7 +1004,7 @@ export function ClaudeConnectionPanel({
                   className="h-7 text-xs text-muted-foreground"
                   onClick={() => {
                     setManual(true);
-                    openUrlInExternalBrowser(auth.data!.manual_url!);
+                    openClaudeSignInUrl(auth.data!.manual_url!);
                   }}
                 >
                   Use a code
@@ -665,12 +1015,44 @@ export function ClaudeConnectionPanel({
               size="sm"
               className="h-7 text-xs text-muted-foreground"
               disabled={action.isPending}
+              onClick={() => action.mutate("restart")}
+            >
+              Try again
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 text-xs text-muted-foreground"
+              disabled={action.isPending}
               onClick={() => action.mutate("cancel")}
             >
               Cancel
             </Button>
           </div>
+          {target.target === "cloud" && <ClaudeApiKeyForm />}
         </>
+      ) : install.isInstalling ? (
+        <InstallProgress since={install.installingSince ?? Date.now()} label="Installing Claude Code" />
+      ) : install.needsInstall ? (
+        <div className="flex flex-wrap gap-1.5">
+          <Button
+            size="sm"
+            className="h-7 flex-1 text-xs"
+            onClick={startInstallAndConnect}
+          >
+            {install.installFailure ? "Retry Install & Connect" : "Install & Connect"}
+          </Button>
+          {install.installFailure ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 text-xs text-muted-foreground"
+              onClick={() => openProviderCliInstallLog(install.installFailure!.logDialogState)}
+            >
+              View log
+            </Button>
+          ) : null}
+        </div>
       ) : auth.isError || state === "unavailable" ? (
         <Button
           variant="outline"
@@ -689,7 +1071,11 @@ export function ClaudeConnectionPanel({
             disabled={action.isPending}
             onClick={() => action.mutate("login")}
           >
-            {action.isPending ? "Opening sign-in…" : "Sign in with Claude"}
+            {action.isPending
+              ? "Opening sign-in…"
+              : statusIsError
+                ? "Try again"
+                : "Sign in with Claude"}
           </Button>
           {target.target === "cloud" && <ClaudeApiKeyForm />}
         </>

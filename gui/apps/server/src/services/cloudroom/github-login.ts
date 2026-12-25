@@ -128,7 +128,8 @@ async function reposPicked(current: Login, token: string): Promise<boolean> {
     if (response?.status === 401) throw new Error("GitHub rejected the new login.");
     const found = response?.ok ? z.object({ installations: z.array(z.object({ suspended_at: z.string().nullish() })) }).safeParse(await response.json().catch(() => null)) : null;
     if (found?.success && found.data.installations.some((install) => !install.suspended_at)) return true;
-    if (first) current.status = { ...idle, state: "waiting", login_id: current.id, verification_url: GITHUB_APP.install };
+    // GitHub's install page can fail (#4183) and tells this app nothing, so the status says how to get out.
+    if (first) current.status = { ...idle, state: "waiting", login_id: current.id, verification_url: GITHUB_APP.install, message: "Waiting up to 15 minutes for Cloudroom Agents to be installed on GitHub. If GitHub's Install page shows an error, try it again, or cancel and connect again." };
     await sleep(3000, undefined, { signal, ref: false });
   }
   return false;

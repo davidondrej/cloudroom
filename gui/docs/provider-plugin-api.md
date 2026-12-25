@@ -288,7 +288,7 @@ profile are codex extension kinds, with read-time conversion of persisted
 rows.
 
 Core keeps no table of tool names. The one exception is a quarantined
-legacy-data adapter in `packages/domain/src/legacy-thread-events.ts`: a
+legacy-data adapter in `packages/domain/src/old-events.ts`: a
 `toolCall` row persisted before bridges stamped `presentation` upgrades at
 read time to the item the bridge emits today (`fileRead` / `search`, a
 suppressed bookkeeping call, a trimmed agent result). It is keyed on the

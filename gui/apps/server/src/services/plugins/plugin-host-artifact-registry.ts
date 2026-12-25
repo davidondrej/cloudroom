@@ -1,21 +1,21 @@
 import type { PluginHostArtifactSnapshot } from "./plugin-service-internal.js";
 
 export class PluginHostArtifactRegistry {
-  readonly #byPluginId = new Map<string, PluginHostArtifactSnapshot>();
+  readonly #snapshots = new Map<string, PluginHostArtifactSnapshot>();
+
+  get(pluginId: string): PluginHostArtifactSnapshot | undefined {
+    return this.#snapshots.get(pluginId);
+  }
 
   set(pluginId: string, artifact: PluginHostArtifactSnapshot): void {
-    this.#byPluginId.set(pluginId, artifact);
+    this.#snapshots.set(pluginId, artifact);
   }
 
   delete(pluginId: string): void {
-    this.#byPluginId.delete(pluginId);
-  }
-
-  get(pluginId: string): PluginHostArtifactSnapshot | undefined {
-    return this.#byPluginId.get(pluginId);
+    this.#snapshots.delete(pluginId);
   }
 
   entries(): IterableIterator<[string, PluginHostArtifactSnapshot]> {
-    return this.#byPluginId.entries();
+    return this.#snapshots.entries();
   }
 }

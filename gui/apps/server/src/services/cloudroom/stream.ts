@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { reasoningLevelSchema, type Thread, type ThreadEventType } from "@cloudroom/domain";
 import { CloudroomClient, CloudroomConnectionError, CloudroomError, type Session, type SessionRecord } from "./client.js";
@@ -18,14 +19,23 @@ import {
 import { codexOutage } from "./openai-status.js";
 import { connectionFailure, connectionOrReplayFailed, continuedFrom, sessionNotFound, young } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
+import { hostedSiteSchema, openHostedBrowserTab } from "./hosting-tab.js";
 import { sandboxThread } from "./sandboxes.js";
 import { binding, bindings, commands, saveBinding, saveStatus, statusOf, unstartedTurn, type Binding } from "./store.js";
 import { saveCloudImages } from "./teleport-local.js";
 import type { CloudTransfers } from "./transfers.js";
 
 export interface StreamHooks {
+  deepapiConsent: (thread: string, id: string, signal: AbortSignal) => Promise<boolean>;
   currentUserArchive: (saved: Binding, client: CloudroomClient, sessionId: string, signal: AbortSignal) => Promise<Thread | null>;
 }
+
+/** Records a woken idle agent writes with no work to do: token counts, and the harness environment notices Core also
+ *  doesn't count as activity (core/src/session/state.rs). Any other saved record resets a child's catch-up wakes, as
+ *  on main; these kept waking it each time it slept (#4219). */
+const NOISE_PREFIXES = ["thread/tokenUsage/", "skills/", "account/", "mcpServer/", "config/"];
+const noise = (record: SessionRecord) => record.kind === "usage" || (record.kind === "native_event"
+  && NOISE_PREFIXES.some((prefix) => String((record.data as { method?: unknown } | null)?.method).startsWith(prefix)));
 
 /** Manages live Core SSE streams, sleeping-sandbox history reads, sleep transitions, and disk notices. */
 export class CloudStream {
@@ -177,18 +187,22 @@ export class CloudStream {
     if (state !== "awake" || tries >= 5) { const s = this.rt.peek(threadId); if (s) s.cutOffTries = undefined; }
   }
 
-  /** The disk pill from Core's own measurement: a full disk shows it, a disk with space clears it. A refusal alone never
-   *  does, because older Cores also refuse uploads as "storage unsafe" while a sandbox stops. */
-  measureDisk(threadId: string, client: CloudroomClient): void {
-    this.rt.storage(client).then((storage) => {
-      if (!storage?.enabled) return;
-      const entry = this.rt.state(threadId);
-      if (storage.level === "normal") entry.disk = undefined;
-      else if (storage.level === "blocked" && storage.reason === "disk_capacity" && storage.workspace_total_bytes !== null && storage.workspace_available_bytes !== null) {
-        entry.disk = { paused: true, reason: "disk_capacity", usedBytes: storage.workspace_total_bytes - storage.workspace_available_bytes, totalBytes: storage.workspace_total_bytes };
-      } else return;
-      this.rt.notify(threadId);
-    }, () => {});
+  /** The disk notice from Core's own measurement: a low or full disk shows it, a disk with space clears it. A refusal alone
+   *  never does, because older Cores also refuse uploads as "storage unsafe" while a sandbox stops. Core measures once a
+   *  second and answers with its last reading, so once files left the disk (`freed`) this waits for the next one: with its
+   *  agent asleep, no record would correct an old one. */
+  async measureDisk(threadId: string, client: CloudroomClient, freed = false): Promise<void> {
+    const read = () => this.rt.storage(client).catch(() => null), until = Date.now() + 6_000;
+    let storage = await read();
+    const old = storage?.sampled_at;
+    while (freed && storage?.sampled_at === old && Date.now() < until) { await sleep(500); storage = await read(); }
+    if (!storage?.enabled) return;
+    const entry = this.rt.state(threadId);
+    if (storage.level === "normal") entry.disk = undefined;
+    else if (storage.reason === "disk_capacity" && storage.workspace_total_bytes !== null && storage.workspace_available_bytes !== null) {
+      entry.disk = { paused: storage.level === "blocked", reason: "disk_capacity", usedBytes: storage.workspace_total_bytes - storage.workspace_available_bytes, totalBytes: storage.workspace_total_bytes };
+    } else return;
+    this.rt.notify(threadId);
   }
 
   /** Records only say paused or not, so each one also reads the disk size for the card's meter. */
@@ -263,7 +277,7 @@ export class CloudStream {
           if (eventTypes.length) this.rt.notify(saved.threadId, [...new Set(eventTypes)], false);
           throw failure ?? error;
         }
-        this.rt.state(saved.threadId).catchUpTries = 0;
+        if (!records.every(noise)) this.rt.state(saved.threadId).catchUpTries = 0;
         this.rt.setConnectionIssue(saved.threadId, "replay");
         this.rt.notify(saved.threadId, [...new Set(eventTypes)], false);
       };
@@ -320,6 +334,10 @@ export class CloudStream {
 
   private async onStreamConnected(saved: Binding, client: CloudroomClient, signal: AbortSignal, shared: boolean, state: () => CloudThreadState): Promise<void> {
     if (signal.aborted) return;
+    // Its agent may now ask for other threads, so confirm its sandbox's reach while the website answers. A wake's view
+    // carries it, but a sandbox found through the awake list (woken on the phone, by a Loop, or restored after eviction)
+    // doesn't. Kept per live Core token, so a reconnect asks nothing (#4153).
+    void this.rt.sandboxReach(saved.threadId, saved).catch(() => {});
     // Earlier sessions come from a website that lists threads (its saved records); a Core without `continued` has none.
     const empty = !shared && saved.cursor === 0 && !this.rt.host.hasShownEvents(saved.threadId) && await this.rt.sandboxes.followsThreads().catch(() => false);
     let snapshot: Session | null = null;
@@ -461,7 +479,7 @@ export class CloudStream {
     const nextHandled = Math.max(handled, record.sequence);
     if (marker !== null && state().history) this.rt.threadStates.set(saved.threadId, { ...state(), history: nextHandled >= shownTo ? undefined : { ...state().history!, from: nextHandled } });
     setProjecting(false);
-    this.rt.state(saved.threadId).catchUpTries = 0;
+    if (!noise(record)) this.rt.state(saved.threadId).catchUpTries = 0;
     // Like a Local turn's end (turn-completed-events.ts): the finished messages hold their full text, so their
     // streamed pieces go. Cloud never did this, and its threads kept every piece.
     if (ended) {
@@ -471,8 +489,8 @@ export class CloudStream {
     if (held) void this.children.deliverChildReports();
     else if (owned) this.children.tellLocalParent(saved.threadId, owned, turn, cause);
     if (record.kind === "parent_tell" && fresh && acts(record)) this.children.tellParent(saved.threadId, record.data);
-    const reply = ended ? this.rt.host.getLastOutput(saved.threadId) : null;
-    if (reply) void saveCloudImages(this.rt.host.deps, saved.threadId, reply).catch((error: unknown) => this.rt.host.warn("Chat images could not be saved", error, { threadId: saved.threadId }));
+    const replies = ended ? this.rt.host.getTurnOutputs(saved.threadId, turn) : [];
+    if (replies.length) void saveCloudImages(this.rt.host.deps, saved.threadId, replies).catch((error: unknown) => this.rt.host.warn("Chat images could not be saved", error, { threadId: saved.threadId }));
     if (mirroredArchive) this.rt.sync.local?.archive(mirroredArchive);
     // Agents archive their own thread with `room-cli thread archive --self`; like renames, this applies on reconnect,
     // on home. With Core reporting it, the website archives the thread, and home archives its children once the
@@ -488,9 +506,32 @@ export class CloudStream {
     }
     if (move && move.success) this.rt.host.hooks.moveRequest?.(saved.threadId, move.data.project);
     if (teleportLocal) this.rt.host.hooks.teleportLocalRequest?.(saved.threadId, { expired: teleportLocalExpired });
+    if (record.kind === "deepapi_request" && fresh && acts(record) && this.rt.isHome(saved.threadId)) {
+      const request = z.object({ id: z.string(), card: z.string().uuid() }).safeParse(record.data);
+      if (request.success && /^consent_[0-9a-f]{24}$/.test(request.data.id)) {
+        const { id, card } = request.data;
+        void this.hooks.deepapiConsent(saved.threadId, card, signal).catch(() => false)
+          .then(output => client.answerChild(record.session_id, id, { output })).catch(() => {});
+      }
+    }
     if (record.kind === "secret_request") this.rt.secrets.follow(client, saved.threadId, record);
     if (record.kind === "computer_pick") this.rt.computerPicks.follow(client, saved.threadId, record);
+    if (record.kind === "mac_access_request") this.rt.computerPicks.followMacAccess(client, saved.threadId, record);
+    if (record.kind === "access_unlock_request") this.rt.computerPicks.followAccessUnlock(client, saved.threadId, record);
     if (record.kind === "gpu_request" && fresh && acts(record)) this.rt.gpuApprovals.follow(saved.threadId, record);
+    if (record.kind === "sandbox_resize_request" && fresh && acts(record)) this.rt.gpuApprovals.followResize(saved.threadId, record);
+    if (record.kind === "hosted_deploy" && fresh && acts(record)) {
+      // Its agent controls Core, so the record may name any site: only its slug counts. The tab loads with no click, in
+      // the personal browser profile, so it opens only for a site the website lists as this account's, at the
+      // website's address for it (#4678). Not awaited: a slow website never holds up the thread's stream.
+      const deployed = z.object({ slug: z.string().min(1) }).safeParse(record.data);
+      if (deployed.success) {
+        void this.rt.sandboxes.hosting({ action: "list" }).then((reply) => {
+          const site = z.object({ sites: z.array(hostedSiteSchema) }).parse(reply).sites.find((s) => s.slug === deployed.data.slug);
+          if (site) show(() => openHostedBrowserTab(this.rt.host.db, (id, revealTabId) => this.rt.host.notifyThread(id, ["tabs-changed"], { revealTabId }), saved.threadId, site));
+        }).catch((error: unknown) => this.rt.host.warn("A deployed site's tab could not be opened", error, { threadId: saved.threadId }));
+      }
+    }
     this.rt.setConnectionIssue(saved.threadId, "replay");
     if (record.kind === "rewind" || record.kind === "context_cleared") this.rt.host.notifyThread(saved.threadId, ["history-rewritten"]);
     if (record.kind === "storage_recovered") this.rt.state(saved.threadId).disk = undefined;
@@ -502,7 +543,7 @@ export class CloudStream {
       this.rt.state(saved.threadId).agentWaking = data.state === "resuming";
     }
     if (record.kind === "storage_warning" || record.kind === "storage_pause") this.noteDisk(saved.threadId, client, record.data);
-    this.rt.notify(saved.threadId, eventTypes, ["state", "receipt", "native_identity", "background_task", "context_cleared", "storage_warning", "storage_pause", "storage_recovered"].includes(record.kind));
+    this.rt.notify(saved.threadId, eventTypes, ["state", "receipt", "native_identity", "background_task", "context_cleared", "session_reset", "storage_warning", "storage_pause", "storage_recovered"].includes(record.kind));
     return nextHandled;
   }
 

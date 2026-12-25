@@ -1,25 +1,35 @@
 import { defineRpcContract } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
+const nonEmptyText = () => z.string().min(1);
+
 export const usagePlanSchema = z.object({
-  id: z.string().min(1),
+  id: nonEmptyText(),
   multiplier: z.number().int().positive().nullable(),
 });
-const accountFields = {
-  plan: usagePlanSchema.nullable().default(null),
-  accountEmail: z.string().nullable(),
-  planLabel: z.string().nullable(),
-};
+
 export const usageWindowKindSchema = z.enum([
   "five-hour",
   "daily",
   "weekly",
   "custom",
 ]);
-const usageWindowSchema = z.object({
+
+const baseAccountMeta = {
+  plan: usagePlanSchema.nullable().default(null),
+  accountEmail: z.string().nullable(),
+  planLabel: z.string().nullable(),
+};
+
+const costBucketSchema = z.object({
+  usedUsdCents: z.number().nonnegative(),
+  limitUsdCents: z.number().positive(),
+});
+
+const quotaWindowSchema = z.object({
   kind: usageWindowKindSchema.default("custom"),
-  id: z.string().min(1),
-  label: z.string().min(1),
+  id: nonEmptyText(),
+  label: nonEmptyText(),
   usedPercent: z
     .number()
     .nonnegative()
@@ -32,70 +42,75 @@ const usageWindowSchema = z.object({
     .string()
     .nullable()
     .describe("Applicable model family, or null for all models."),
-  cost: z
-    .object({
-      usedUsdCents: z.number().nonnegative(),
-      limitUsdCents: z.number().positive(),
-    })
-    .nullable(),
+  cost: costBucketSchema.nullable(),
 });
-const usageSchema = z.discriminatedUnion("status", [
+
+const paidCreditsSchema = z
+  .object({
+    detail: nonEmptyText().nullable(),
+  })
+  .nullable()
+  .default(null)
+  .describe(
+    "Set while requests bill paid usage credits at API prices instead of the plan; detail is spend or balance text.",
+  );
+
+function simpleStatusVariant<
+  T extends "not_installed" | "unauthenticated" | "expired",
+>(status: T) {
+  return z.object({ status: z.literal(status), ...baseAccountMeta });
+}
+
+const usagePayloadSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("ok"),
-    ...accountFields,
-    windows: z.array(usageWindowSchema),
-    credits: z
-      .object({ detail: z.string().min(1).nullable() })
-      .nullable()
-      .default(null)
-      .describe(
-        "Set while requests bill paid usage credits at API prices instead of the plan; detail is spend or balance text.",
-      ),
+    ...baseAccountMeta,
+    windows: z.array(quotaWindowSchema),
+    credits: paidCreditsSchema,
   }),
-  z.object({ status: z.literal("not_installed"), ...accountFields }),
-  z.object({ status: z.literal("unauthenticated"), ...accountFields }),
-  z.object({ status: z.literal("expired"), ...accountFields }),
+  simpleStatusVariant("not_installed"),
+  simpleStatusVariant("unauthenticated"),
+  simpleStatusVariant("expired"),
   z.object({
     status: z.literal("error"),
-    ...accountFields,
+    ...baseAccountMeta,
     message: z.string(),
   }),
 ]);
-export const usageAccountKeySchema = z
-  .string()
-  .min(1)
+
+export const usageAccountKeySchema = nonEmptyText()
   .nullable()
   .default(null)
   .describe(
     "Provider-issued quota account identity, namespaced by issuer and account/organization scope. Never use email, a display label, a source-local ID, or credentials. Null means unknown; unknown accounts must not be merged.",
   );
+
+const resourceScopeSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("shared") }),
+  z.object({
+    kind: z.literal("host"),
+    hostId: nonEmptyText(),
+    hostName: nonEmptyText(),
+  }),
+]);
+
 export const usageResourceSchema = z.object({
   accountKey: usageAccountKeySchema,
-  id: z
-    .string()
-    .min(1)
-    .describe("Stable resource ID within this source plugin."),
-  providerId: z.string().min(1),
-  label: z.string().min(1),
-  scope: z.discriminatedUnion("kind", [
-    z.object({ kind: z.literal("shared") }),
-    z.object({
-      kind: z.literal("host"),
-      hostId: z.string().min(1),
-      hostName: z.string().min(1),
-    }),
-  ]),
+  id: nonEmptyText().describe("Stable resource ID within this source plugin."),
+  providerId: nonEmptyText(),
+  label: nonEmptyText(),
+  scope: resourceScopeSchema,
 });
+
 export const usageResourceListSchema = z.object({
-  label: z
-    .string()
-    .min(1)
+  label: nonEmptyText()
     .optional()
     .describe(
       "Declares a shared group even when empty. Host-only sources omit it; machine groups use host names.",
     ),
   resources: z.array(usageResourceSchema),
 });
+
 export const usageMeasurementSchema = z.object({
   accountKey: usageAccountKeySchema,
   observedAt: z
@@ -106,23 +121,28 @@ export const usageMeasurementSchema = z.object({
     .describe(
       "Last successful measurement time in epoch milliseconds; null if never observed.",
     ),
-  usage: usageSchema,
+  usage: usagePayloadSchema,
 });
+
 export const usageListInputSchema = z.object({});
+
 export const usageFetchInputSchema = z.object({
-  resourceId: z.string().min(1),
+  resourceId: nonEmptyText(),
   refresh: z
     .boolean()
     .describe(
       "False permits a cached measurement but still returns actual usage. True requests a fresh collection attempt for this resource only.",
     ),
 });
+
 export type UsageResourceList = z.infer<typeof usageResourceListSchema>;
 export type UsageMeasurement = z.infer<typeof usageMeasurementSchema>;
 export type UsageResource = z.infer<typeof usageResourceSchema> &
   UsageMeasurement;
+
 export const usageListMethod = "provider-usage.v1.listResources";
 export const usageFetchMethod = "provider-usage.v1.getResource";
+
 export const usageSourceRpcContract = defineRpcContract({
   [usageListMethod]: {
     input: usageListInputSchema,

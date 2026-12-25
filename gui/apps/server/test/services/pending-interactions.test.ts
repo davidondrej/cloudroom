@@ -3461,6 +3461,38 @@ describe("pending interaction lifecycle", () => {
         outcome: "rejected",
         reason: `Thread ${thread.id} is already awaiting user interaction`,
       });
+
+      // Once answered, the next request retries until the answer lands (#4192).
+      harness.db
+        .update(pendingInteractionTable)
+        .set({ status: "resolving" })
+        .where(eq(pendingInteractionTable.id, created.interaction.id))
+        .run();
+      expect(() =>
+        registerPendingInteraction(
+          harness.deps,
+          harness.deps.pendingInteractions,
+          {
+            threadId: thread.id,
+            turnId: "turn-concurrent-reject-1",
+            providerId: "codex",
+            providerThreadId: "provider-thread-concurrent-reject",
+            providerRequestId: "request-concurrent-reject-3",
+            payload: createFileChangeApprovalPayload({
+              itemId: "item-concurrent-reject-3",
+              reason: "Needs file write approval",
+            }),
+          },
+        ),
+      ).toThrow(
+        expect.objectContaining({
+          status: 503,
+          body: expect.objectContaining({
+            code: "interaction_resolution_pending",
+            retryable: true,
+          }),
+        }),
+      );
     });
   });
 

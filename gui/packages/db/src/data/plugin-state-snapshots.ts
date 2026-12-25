@@ -1,14 +1,4 @@
-import {
-  and,
-  asc,
-  eq,
-  gt,
-  inArray,
-  lte,
-  notExists,
-  notInArray,
-  or,
-} from "drizzle-orm";
+import { asc, eq, gt, inArray, lte, notExists, notInArray, or } from "drizzle-orm";
 import type { DbConnection } from "../connection.js";
 import {
   installedPlugins,
@@ -16,18 +6,32 @@ import {
   pluginKv,
   pluginSchedules,
   pluginSettings,
-  pluginStateSnapshots,
+  pluginStateSnapshots as snapshots,
 } from "../schema.js";
-import type { PluginKvRow, PluginSettingRow } from "./plugin-storage.js";
 import type { PluginScheduleRow } from "./plugin-schedules.js";
+import type { PluginKvRow, PluginSettingRow } from "./plugin-storage.js";
+import {
+  allOf,
+  deleteWhere,
+  findManyRows,
+  findOneRow,
+  updateManyRows,
+} from "./table-ops.js";
 
-export type PluginStateSnapshotRow = typeof pluginStateSnapshots.$inferSelect;
+export type PluginStateSnapshotRow = typeof snapshots.$inferSelect;
+
+const ROLLBACK_IN_PROGRESS: PluginStateSnapshotRow["status"][] = [
+  "rollback-pending",
+  "restoring",
+];
+
+const BY_CREATED_ORDER = [asc(snapshots.createdAt), asc(snapshots.id)] as const;
 
 export function createPluginStateSnapshot(
   db: DbConnection,
   snapshot: PluginStateSnapshotRow,
 ): PluginStateSnapshotRow {
-  db.insert(pluginStateSnapshots).values(snapshot).run();
+  db.insert(snapshots).values(snapshot).run();
   return snapshot;
 }
 
@@ -35,36 +39,26 @@ export function getPluginStateSnapshot(
   db: DbConnection,
   id: string,
 ): PluginStateSnapshotRow | undefined {
-  return db
-    .select()
-    .from(pluginStateSnapshots)
-    .where(eq(pluginStateSnapshots.id, id))
-    .get();
+  return findOneRow(db, snapshots, eq(snapshots.id, id)) ?? undefined;
 }
 
 export function listPluginStateSnapshots(
   db: DbConnection,
   pluginId?: string,
 ): PluginStateSnapshotRow[] {
-  const query = db.select().from(pluginStateSnapshots);
-  return (pluginId === undefined
-    ? query
-    : query.where(eq(pluginStateSnapshots.pluginId, pluginId)))
-    .orderBy(asc(pluginStateSnapshots.createdAt), asc(pluginStateSnapshots.id))
-    .all();
+  return findManyRows(db, snapshots, {
+    where: pluginId === undefined ? undefined : eq(snapshots.pluginId, pluginId),
+    orderBy: BY_CREATED_ORDER,
+  });
 }
 
 export function listIncompletePluginRollbackSnapshots(
   db: DbConnection,
 ): PluginStateSnapshotRow[] {
-  return db
-    .select()
-    .from(pluginStateSnapshots)
-    .where(
-      inArray(pluginStateSnapshots.status, ["rollback-pending", "restoring"]),
-    )
-    .orderBy(asc(pluginStateSnapshots.createdAt), asc(pluginStateSnapshots.id))
-    .all();
+  return findManyRows(db, snapshots, {
+    where: inArray(snapshots.status, ROLLBACK_IN_PROGRESS),
+    orderBy: BY_CREATED_ORDER,
+  });
 }
 
 export function setPluginStateSnapshotRollbackPending(
@@ -72,32 +66,36 @@ export function setPluginStateSnapshotRollbackPending(
   id: string,
   rollback: {
     candidateVersion: string;
-    sourceFingerprint: string;
+    detail: string;
     roomVersion: string;
     sdkVersion: string;
-    detail: string;
+    sourceFingerprint: string;
     updatedAt: number;
   },
 ): boolean {
+  const {
+    candidateVersion,
+    detail,
+    roomVersion,
+    sdkVersion,
+    sourceFingerprint,
+    updatedAt,
+  } = rollback;
   return (
-    db
-      .update(pluginStateSnapshots)
-      .set({
+    updateManyRows(
+      db,
+      snapshots,
+      allOf(eq(snapshots.id, id), eq(snapshots.status, "ready")),
+      {
+        rollbackCandidateVersion: candidateVersion,
+        rollbackDetail: detail,
+        rollbackRoomVersion: roomVersion,
+        rollbackSdkVersion: sdkVersion,
+        rollbackSourceFingerprint: sourceFingerprint,
         status: "rollback-pending",
-        rollbackCandidateVersion: rollback.candidateVersion,
-        rollbackSourceFingerprint: rollback.sourceFingerprint,
-        rollbackRoomVersion: rollback.roomVersion,
-        rollbackSdkVersion: rollback.sdkVersion,
-        rollbackDetail: rollback.detail,
-        updatedAt: rollback.updatedAt,
-      })
-      .where(
-        and(
-          eq(pluginStateSnapshots.id, id),
-          eq(pluginStateSnapshots.status, "ready"),
-        ),
-      )
-      .run().changes > 0
+        updatedAt,
+      },
+    ) > 0
   );
 }
 
@@ -107,45 +105,27 @@ export function setPluginStateSnapshotStatus(
   status: PluginStateSnapshotRow["status"],
   updatedAt: number,
 ): boolean {
-  return (
-    db
-      .update(pluginStateSnapshots)
-      .set({ status, updatedAt })
-      .where(eq(pluginStateSnapshots.id, id))
-      .run().changes > 0
-  );
+  return updateManyRows(db, snapshots, eq(snapshots.id, id), { status, updatedAt }) > 0;
 }
 
 export function listExpiredPluginStateSnapshots(
   db: DbConnection,
   now: number,
 ): PluginStateSnapshotRow[] {
-  return db
-    .select()
-    .from(pluginStateSnapshots)
-    .where(
-      and(
-        lte(pluginStateSnapshots.retainedUntil, now),
-        notInArray(pluginStateSnapshots.status, [
-          "rollback-pending",
-          "restoring",
-        ]),
-      ),
-    )
-    .orderBy(asc(pluginStateSnapshots.retainedUntil))
-    .all();
+  return findManyRows(db, snapshots, {
+    where: allOf(
+      lte(snapshots.retainedUntil, now),
+      notInArray(snapshots.status, ROLLBACK_IN_PROGRESS),
+    ),
+    orderBy: [asc(snapshots.retainedUntil)],
+  });
 }
 
 export function deletePluginStateSnapshot(
   db: DbConnection,
   id: string,
 ): boolean {
-  return (
-    db
-      .delete(pluginStateSnapshots)
-      .where(eq(pluginStateSnapshots.id, id))
-      .run().changes > 0
-  );
+  return deleteWhere(db, snapshots, eq(snapshots.id, id)) > 0;
 }
 
 export function replacePluginSnapshotState(
@@ -153,61 +133,50 @@ export function replacePluginSnapshotState(
   pluginId: string,
   state: {
     kv: PluginKvRow[];
-    settings: PluginSettingRow[];
     schedules: PluginScheduleRow[];
+    settings: PluginSettingRow[];
   },
 ): void {
   db.transaction((tx) => {
-    tx.delete(pluginKv).where(eq(pluginKv.pluginId, pluginId)).run();
-    tx.delete(pluginSettings).where(eq(pluginSettings.pluginId, pluginId)).run();
-    tx.delete(pluginSchedules)
-      .where(eq(pluginSchedules.pluginId, pluginId))
-      .run();
+    deleteWhere(tx, pluginKv, eq(pluginKv.pluginId, pluginId));
+    deleteWhere(tx, pluginSettings, eq(pluginSettings.pluginId, pluginId));
+    deleteWhere(tx, pluginSchedules, eq(pluginSchedules.pluginId, pluginId));
     if (state.kv.length > 0) tx.insert(pluginKv).values(state.kv).run();
-    if (state.settings.length > 0) {
-      tx.insert(pluginSettings).values(state.settings).run();
-    }
-    if (state.schedules.length > 0) {
-      tx.insert(pluginSchedules).values(state.schedules).run();
-    }
+    if (state.settings.length > 0) tx.insert(pluginSettings).values(state.settings).run();
+    if (state.schedules.length > 0) tx.insert(pluginSchedules).values(state.schedules).run();
   });
 }
 
 export function listGarbageCollectablePluginArtifacts(
   db: DbConnection,
-  args: { now: number; cutoff: number },
+  args: { cutoff: number; now: number },
 ): Array<typeof pluginArtifacts.$inferSelect> {
-  const activeArtifact = db
+  const activeInstalledRef = db
     .select({ id: installedPlugins.id })
     .from(installedPlugins)
     .where(eq(installedPlugins.activeArtifactId, pluginArtifacts.id));
-  const retainingSnapshot = db
-    .select({ id: pluginStateSnapshots.id })
-    .from(pluginStateSnapshots)
+
+  const liveSnapshotRef = db
+    .select({ id: snapshots.id })
+    .from(snapshots)
     .where(
-      and(
+      allOf(
         or(
-          gt(pluginStateSnapshots.retainedUntil, args.now),
-          inArray(pluginStateSnapshots.status, [
-            "rollback-pending",
-            "restoring",
-          ]),
+          gt(snapshots.retainedUntil, args.now),
+          inArray(snapshots.status, ROLLBACK_IN_PROGRESS),
         ),
         or(
-          eq(pluginStateSnapshots.fromArtifactId, pluginArtifacts.id),
-          eq(pluginStateSnapshots.toArtifactId, pluginArtifacts.id),
+          eq(snapshots.fromArtifactId, pluginArtifacts.id),
+          eq(snapshots.toArtifactId, pluginArtifacts.id),
         ),
       ),
     );
-  return db
-    .select()
-    .from(pluginArtifacts)
-    .where(
-      and(
-        lte(pluginArtifacts.updatedAt, args.cutoff),
-        notExists(activeArtifact),
-        notExists(retainingSnapshot),
-      ),
-    )
-    .all();
+
+  return findManyRows(db, pluginArtifacts, {
+    where: allOf(
+      lte(pluginArtifacts.updatedAt, args.cutoff),
+      notExists(activeInstalledRef),
+      notExists(liveSnapshotRef),
+    ),
+  });
 }

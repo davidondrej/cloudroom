@@ -3,6 +3,7 @@ import {
   events,
   getThread,
   listQueuedThreadMessages,
+  setQueuedThreadMessageWaitingOn,
   threads,
 } from "@cloudroom/db";
 import {
@@ -19,12 +20,15 @@ import { describe, expect, it, vi } from "vitest";
 import { queueChildThreadTurnNotificationBestEffort } from "../../../src/services/threads/child-thread-notifications.js";
 import { applyLoggedThreadLifecycleEvent } from "../../../src/services/threads/lifecycle-outcome.js";
 import { requestQueuedMessageDispatch } from "../../../src/services/threads/queued-message-dispatch.js";
+import { isHardQueueHeld } from "../../../src/services/threads/thread-parent.js";
 import { sendThreadMessage } from "../../../src/services/threads/thread-send.js";
 import { acceptThreadSendRequest } from "../../../src/services/threads/thread-send-request.js";
+import { parseStoredQueuedThreadMessageWaitingOn } from "../../../src/services/threads/thread-queued-messages.js";
 import { retryFailedTurn } from "../../../src/services/threads/turn-retry.js";
 import {
   internalAuthHeaders,
   reportQueuedCommandError,
+  reportQueuedCommandSuccess,
   waitForQueuedCommand,
 } from "../../helpers/commands.js";
 import { textInput } from "../../helpers/prompt-input.js";
@@ -32,6 +36,7 @@ import {
   seedEnvironment,
   seedHostSession,
   seedProjectWithSource,
+  seedQueuedMessage,
   seedThread,
   seedThreadRuntimeState,
 } from "../../helpers/seed.js";
@@ -100,6 +105,43 @@ async function postEventBatch(args: {
       eventGroups: groupHostDaemonEvents(args.events),
     }),
   });
+}
+
+/** Posts a family thread's events in one turn (#4543). */
+function familyPoster(
+  harness: TestAppHarness,
+  fixture: FamilyFixture,
+  suffix: string,
+) {
+  return (threadId: string, turnId: string, ...list: object[]) =>
+    postEventBatch({
+      harness,
+      sessionId: fixture.sessionId,
+      events: list.map(
+        (data) =>
+          ({
+            threadId,
+            event: {
+              threadId,
+              providerThreadId: `provider-${threadId === fixture.parent.id ? "parent" : "child"}-${suffix}`,
+              scope: turnScope(turnId),
+              ...data,
+            },
+          }) as HostDaemonEventEnvelope,
+      ),
+    });
+}
+
+function backgroundTask(taskType: string, done: boolean) {
+  return {
+    type: "backgroundTask",
+    id: `task:${taskType}`,
+    taskType,
+    description: "Review loop",
+    status: done ? "completed" : "pending",
+    taskStatus: done ? "completed" : "running",
+    skipTranscript: false,
+  };
 }
 
 function parentSystemMessageKinds(
@@ -252,30 +294,45 @@ describe("child outcome reconciliation", () => {
           });
         run("run.started", child.id);
         run("run.failed", child.id);
-        if (mode === "queued") run("run.started", parent.id);
+        // An active parent can take a steer. A pending approval guarantees the
+        // report actually queues before we stall its delivery.
+        const approval = mode === "queued"
+          ? vi.spyOn(harness.deps.pendingInteractions, "hasPendingThreadInteraction")
+              .mockImplementation((id) => id === parent.id)
+          : null;
         await queueChildThreadTurnNotificationBestEffort(harness.deps, {
           childThread: child,
           parentThreadId: parent.id,
           turnStatus: "failed",
         });
-        const gates: (() => void)[] = [];
+        let signalPreparing!: () => void;
+        let release!: () => void;
+        const preparing = new Promise<void>((resolve) => { signalPreparing = resolve; });
+        const gate = new Promise<void>((resolve) => { release = resolve; });
         const stall = () =>
-          vi
-            .spyOn(harness.deps.providerRegistry, "whenRegistrationsSettled")
-            .mockImplementationOnce(
-              () => new Promise<void>((resolve) => gates.push(resolve)),
-            );
-        if (mode === "slow") stall();
-        await sleep(2_100);
-        if (mode !== "slow") run("run.succeeded", parent.id);
-        if (mode === "queued") {
+          vi.spyOn(harness.deps.providerRegistry, "whenRegistrationsSettled")
+            .mockImplementationOnce(() => {
+              signalPreparing();
+              return gate;
+            });
+        if (approval) {
+          await vi.waitFor(
+            () => expect(listQueuedThreadMessages(harness.db, parent.id)).toHaveLength(1),
+            { timeout: 5_000 },
+          );
+          approval.mockRestore();
           stall();
           requestQueuedMessageDispatch(harness.deps, {
-            kind: "thread-ready",
+            kind: "interaction-settled",
             threadId: parent.id,
           });
-          await sleep(300);
+        } else if (mode === "slow") {
+          stall();
+        } else {
+          await sleep(2_100);
+          run("run.succeeded", parent.id);
         }
+        if (mode !== "sent") await preparing;
         await retryFailedTurn(harness.deps, {
           thread: getThread(harness.db, child.id)!,
           request: {
@@ -286,7 +343,7 @@ describe("child outcome reconciliation", () => {
           },
         });
         await sleep(2_100);
-        gates.forEach((open) => open());
+        release();
         await sleep(500);
 
         expect([
@@ -388,6 +445,28 @@ describe("child outcome reconciliation", () => {
     20_000,
   );
 
+  it("releases Hard Queue when a child with a held background report is archived", async () => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedFamily(harness, "held-archive");
+      const { child, parent } = fixture;
+      await familyPoster(harness, fixture, "held-archive")(
+        child.id,
+        "child-1",
+        { type: "turn/started" },
+        { type: "item/started", item: backgroundTask("local_bash", false) },
+        { type: "turn/completed", status: "completed" },
+      );
+      expect(getThread(harness.db, child.id)?.status).toBe("idle");
+      await vi.waitFor(() => expect(isHardQueueHeld(harness.db, parent)).toBe(true));
+      const response = await harness.app.request(
+        `/api/v1/threads/${child.id}/archive-all`,
+        { method: "POST" },
+      );
+      expect(response.status).toBe(200);
+      expect(isHardQueueHeld(harness.db, parent)).toBe(false);
+    });
+  });
+
   it("holds a waiting child's report until its background work ends, then sends it if no turn started (#862, F#6639)", async () => {
     await withTestHarness(async (harness) => {
       const fixture = seedFamily(harness, "waiting");
@@ -446,6 +525,221 @@ describe("child outcome reconciliation", () => {
       });
       await new Promise((resolve) => setTimeout(resolve, 7_300));
       expect(notices()).toBe(1);
+    });
+  }, 20_000);
+
+  it("still reports at once to an idle parent whose background command runs (#4543)", async () => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedFamily(harness, "command-parent");
+      const post = familyPoster(harness, fixture, "command-parent");
+      // A dev server or watcher holds nothing.
+      await post(
+        fixture.parent.id,
+        "parent-1",
+        { type: "turn/started" },
+        { type: "item/started", item: backgroundTask("local_bash", false) },
+        { type: "turn/completed", status: "completed" },
+      );
+      await post(
+        fixture.child.id,
+        "child-1",
+        { type: "turn/started" },
+        { type: "turn/completed", status: "completed" },
+      );
+      await vi.waitFor(
+        () =>
+          expect(parentSystemMessageKinds(harness, fixture.parent.id)).toEqual([
+            "child-completed",
+          ]),
+        { timeout: 4_000 },
+      );
+      expect(listQueuedThreadMessages(harness.db, fixture.parent.id)).toEqual(
+        [],
+      );
+    });
+  }, 20_000);
+
+  it("holds a child's report while its idle parent's workflow runs, then sends it (#4543)", async () => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedFamily(harness, "busy-parent");
+      const post = familyPoster(harness, fixture, "busy-parent");
+      // The parent's turn ends with its workflow still running.
+      await post(
+        fixture.parent.id,
+        "parent-1",
+        { type: "turn/started" },
+        { type: "item/started", item: backgroundTask("local_workflow", false) },
+        { type: "turn/completed", status: "completed" },
+      );
+      await post(
+        fixture.child.id,
+        "child-1",
+        { type: "turn/started" },
+        { type: "turn/completed", status: "completed" },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 2_100));
+      // No turn would cancel the workflow; the report waits in the queue.
+      expect(parentSystemMessageKinds(harness, fixture.parent.id)).toEqual([]);
+      const [held] = listQueuedThreadMessages(harness.db, fixture.parent.id);
+      expect(held?.systemNotice).not.toBeNull();
+      // A user's message queued behind it still sends; the report stays held.
+      seedQueuedMessage(harness.deps, {
+        threadId: fixture.parent.id,
+        content: textInput("Status?"),
+        waitingOn: { kind: "thread-busy" },
+      });
+      requestQueuedMessageDispatch(harness.deps, {
+        kind: "idle-recovery",
+        now: Date.now(),
+      });
+      await vi.waitFor(() =>
+        expect(
+          listQueuedThreadMessages(harness.db, fixture.parent.id).map(
+            (row) => row.id,
+          ),
+        ).toEqual([held?.id]),
+      );
+      const request = harness.db
+        .select()
+        .from(events)
+        .where(
+          and(
+            eq(events.threadId, fixture.parent.id),
+            eq(events.type, "client/turn/requested"),
+          ),
+        )
+        .all()
+        .map((row) => turnRequestEventDataSchema.parse(JSON.parse(row.data)))
+        .find((data) => data.initiator === "user");
+      await post(
+        fixture.parent.id,
+        "parent-2",
+        { type: "turn/started" },
+        { type: "turn/input/accepted", clientRequestId: request?.requestId },
+        { type: "turn/completed", status: "completed" },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(getThread(harness.db, fixture.parent.id)?.status).toBe("idle");
+      expect(parentSystemMessageKinds(harness, fixture.parent.id)).toEqual([]);
+      // The workflow ends: the report goes.
+      await post(fixture.parent.id, "parent-1", {
+        type: "item/backgroundTask/completed",
+        scope: threadScope(),
+        item: backgroundTask("local_workflow", true),
+      });
+      await vi.waitFor(() =>
+        expect(
+          parentSystemMessageKinds(harness, fixture.parent.id),
+        ).toHaveLength(1),
+      );
+      expect(listQueuedThreadMessages(harness.db, fixture.parent.id)).toEqual(
+        [],
+      );
+    });
+  }, 20_000);
+
+  it("turns a host-offline notice its parent's workflow holds into a thread-busy one the workflow's end sends (#4543)", async () => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedFamily(harness, "offline-parent");
+      const post = familyPoster(harness, fixture, "offline-parent");
+      await post(
+        fixture.parent.id,
+        "parent-1",
+        { type: "turn/started" },
+        { type: "item/started", item: backgroundTask("local_workflow", false) },
+        { type: "turn/completed", status: "completed" },
+      );
+      await post(
+        fixture.child.id,
+        "child-1",
+        { type: "turn/started" },
+        { type: "turn/completed", status: "completed" },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 2_100));
+      const [held] = listQueuedThreadMessages(harness.db, fixture.parent.id);
+      expect(held?.systemNotice).not.toBeNull();
+      // The report queued while the host was away.
+      setQueuedThreadMessageWaitingOn(harness.db, harness.deps.hub, {
+        id: held!.id,
+        threadId: fixture.parent.id,
+        waitingOn: { kind: "host-offline", hostName: "Host" },
+        sendAt: null,
+      });
+      requestQueuedMessageDispatch(harness.deps, {
+        kind: "host-connected",
+        hostId: fixture.environment.hostId,
+      });
+      await vi.waitFor(() =>
+        expect(
+          listQueuedThreadMessages(harness.db, fixture.parent.id).map(
+            (row) => parseStoredQueuedThreadMessageWaitingOn(row)?.kind,
+          ),
+        ).toEqual(["thread-busy"]),
+      );
+      expect(parentSystemMessageKinds(harness, fixture.parent.id)).toEqual([]);
+      await post(fixture.parent.id, "parent-1", {
+        type: "item/backgroundTask/completed",
+        scope: threadScope(),
+        item: backgroundTask("local_workflow", true),
+      });
+      await vi.waitFor(() =>
+        expect(
+          parentSystemMessageKinds(harness, fixture.parent.id),
+        ).toHaveLength(1),
+      );
+    });
+  }, 20_000);
+
+  it("keeps a report its parent's workflow held for the user after a Stop of the idle parent (#4543, #821)", async () => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedFamily(harness, "stopped-parent");
+      const post = familyPoster(harness, fixture, "stopped-parent");
+      await post(
+        fixture.parent.id,
+        "parent-1",
+        { type: "turn/started" },
+        { type: "item/started", item: backgroundTask("local_workflow", false) },
+        { type: "turn/completed", status: "completed" },
+      );
+      await post(
+        fixture.child.id,
+        "child-1",
+        { type: "turn/started" },
+        { type: "turn/completed", status: "completed" },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 2_100));
+      expect(
+        listQueuedThreadMessages(harness.db, fixture.parent.id),
+      ).toHaveLength(1);
+      const response = harness.app.request(
+        `/api/v1/threads/${fixture.parent.id}/stop`,
+        { method: "POST" },
+      );
+      const stop = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.stop" &&
+          command.threadId === fixture.parent.id,
+      );
+      // The stopped agent's workflow ends with it.
+      await post(fixture.parent.id, "parent-1", {
+        type: "item/backgroundTask/completed",
+        scope: threadScope(),
+        item: backgroundTask("local_workflow", true),
+      });
+      await reportQueuedCommandSuccess(harness, stop, {
+        providerCheckpointId: null,
+      });
+      expect((await response).status).toBe(200);
+      requestQueuedMessageDispatch(harness.deps, {
+        kind: "idle-recovery",
+        now: Date.now(),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(parentSystemMessageKinds(harness, fixture.parent.id)).toEqual([]);
+      expect(
+        listQueuedThreadMessages(harness.db, fixture.parent.id),
+      ).toHaveLength(1);
     });
   }, 20_000);
 

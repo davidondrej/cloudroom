@@ -50,6 +50,9 @@ const CLAUDE_RENEWS_MESSAGE =
   "Claude renews its sign-in on its next reply. Usage shows after that.";
 const CLAUDE_THROTTLED_MESSAGE =
   "Anthropic temporarily throttled this usage check. This does not mean your Claude limit is exhausted. Try again later.";
+// Fixed words: provider-usage's server.ts matches them exactly to show this advice (#4667).
+const CLAUDE_NO_USAGE_SCOPE_MESSAGE =
+  "This Claude login is a long-lived token that can't read usage. Sign in to Claude Code again (claude auth login) to see it.";
 const USAGE_THROTTLE_MIN_MS = 15_000;
 const USAGE_THROTTLE_BASE_MS = 5 * 60_000;
 const USAGE_THROTTLE_MAX_MS = 90 * 60_000;
@@ -208,6 +211,7 @@ const claudeCredentialsSchema = z.object({
     refreshTokenExpiresAt: z.number().nullish().catch(null),
     subscriptionType: z.string().nullish(),
     rateLimitTier: z.string().nullish(),
+    scopes: z.array(z.string()).nullish().catch(null),
   }),
 });
 type ClaudeCredentials = z.infer<
@@ -341,7 +345,14 @@ async function claudeNativeTags(): Promise<{
 }
 
 // Package managers whose installs Cloudroom leaves to the user (#54).
-const CLAUDE_MANUAL_MANAGERS = ["homebrew", "winget", "apt", "dnf", "apk"];
+const CLAUDE_MANUAL_MANAGERS = [
+  "homebrew",
+  "winget",
+  "apt",
+  "dnf",
+  "apk",
+  "pacman",
+];
 
 function claudeDoctor(
   value: string | null,
@@ -351,6 +362,7 @@ function claudeDoctor(
   installMethod: "native" | "npm-global" | "package-manager" | "unknown" | null;
   running: string | null;
   updateChannel: "latest" | "stable" | null;
+  updatesDisabled: boolean;
 } {
   const running =
     value === null ? null : /^Running:\s+([^\s(]+)/mu.exec(value)?.[1];
@@ -389,6 +401,10 @@ function claudeDoctor(
     running: running ?? null,
     updateChannel:
       channel === "latest" || channel === "stable" ? channel : null,
+    // `DISABLE_UPDATES=1` (Omarchy's pacman wrapper exports it) makes `claude
+    // update` exit 0 with "Updates are disabled by your administrator" (#4537).
+    // `DISABLE_AUTOUPDATER` only stops background updates, so it doesn't count.
+    updatesDisabled: /^Auto-updates:.*\bDISABLE_UPDATES\b/mu.test(value ?? ""),
   };
 }
 
@@ -422,10 +438,11 @@ async function claudeUpdatePlan(
   const doctor = claudeDoctor(doctorOutput, executablePath, platform);
   const homebrew = await homebrewUpgradeCommand(executablePath, platform);
   // Claude's own updater handles native, npm, and unknown installs. Other
-  // package managers (winget, apt, dnf, apk) need the user, often with sudo.
+  // package managers (winget, apt, dnf, apk, pacman) need the user, often with
+  // sudo, as do installs whose `claude update` is turned off.
   const update =
     homebrew ??
-    (doctor.installMethod === "package-manager"
+    (doctor.installMethod === "package-manager" || doctor.updatesDisabled
       ? null
       : {
           command,
@@ -951,6 +968,16 @@ export async function getClaudeProviderUsage(): Promise<ProviderUsageResult> {
     usage: { status: "error", message: CLAUDE_RENEWS_MESSAGE, ...known },
   };
   if (login === "renewable") return renewing;
+  // /api/oauth/usage needs `user:profile`, which long-lived setup tokens lack. No saved scopes reads usage as before.
+  if (credentials.scopes && !credentials.scopes.includes("user:profile"))
+    return {
+      supported: true,
+      usage: {
+        status: "error",
+        message: CLAUDE_NO_USAGE_SCOPE_MESSAGE,
+        ...known,
+      },
+    };
   const throttled: ProviderUsageResult = {
     supported: true,
     usage: { status: "error", message: CLAUDE_THROTTLED_MESSAGE, ...known },

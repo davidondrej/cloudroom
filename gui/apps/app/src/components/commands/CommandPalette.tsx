@@ -18,37 +18,32 @@ import { recordFeatureUse } from "@/lib/feature-usage";
 import { LAUNCHER_ACTION_ROW_BASE_CLASS } from "@/components/right-panel/tabs/tab-primitives";
 import {
   useAppCommandHandler,
-  useIndexedAppCommandHandlers,
   useAppCommandRunner,
   useAppCommandShortcuts,
 } from "./AppCommandProvider";
 import { AppCommandShortcutPill } from "./AppCommandShortcutHint";
-import type { PaletteAction } from "@/lib/command-palette/palette-action";
+import type { PaletteAction } from "@/lib/shell/palette";
 import {
   buildAppCommandActions,
   PALETTE_COMMAND_IDS,
-} from "@/lib/command-palette/palette-app-commands";
-import {
   rankPaletteActions,
   type RankedPaletteAction,
-} from "@/lib/command-palette/palette-ranking";
-import {
   readPaletteRecents,
   recordPaletteRecent,
-} from "@/lib/command-palette/palette-recents";
-import { buildPluginPaletteActions } from "@/lib/command-palette/palette-plugin-actions";
-import { buildSettingsPaletteActions } from "@/lib/command-palette/palette-settings-actions";
-import { buildPluginPagePaletteActions } from "@/lib/command-palette/palette-plugin-page-actions";
-import { usePluginSlots } from "@/lib/plugin-slots";
+  buildPluginPaletteActions,
+  buildSettingsPaletteActions,
+  buildPluginPagePaletteActions,
+} from "@/lib/shell/palette";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import { getActiveThreadPanelOpener } from "@/components/plugin/plugin-thread-panel-navigation";
 import {
   getRootComposeRoutePath,
   getThreadRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import {
   useSetRootComposeIntent,
   useSetRootComposeProjectId,
-} from "@/lib/root-compose-selection";
+} from "@/lib/composer/new-thread";
 import { requestSidebarProjectRevealAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
 import { flashSidebarSearchResult } from "@/components/sidebar/sidebarThreadShortcuts";
 import { pluginListQueryOptions } from "@/hooks/queries/plugin-settings-queries";
@@ -57,8 +52,8 @@ import {
   type PluginSettingsCandidate,
 } from "@/components/settings/plugin-settings-entries";
 import { useSettingsNavSections } from "@/components/settings/settings-nav";
-import { appQueryClient } from "@/lib/app-query-client";
-import { sdk } from "@/lib/sdk";
+import { appQueryClient } from "@/lib/net/app-query";
+import { sdk } from "@/lib/net/sdk";
 import {
   ThreadPaletteResults,
   type SearchFilters,
@@ -110,12 +105,25 @@ function invocationTarget(invocation: {
   );
 }
 
+export interface CommandPaletteInitialOpen {
+  mode: PaletteMode;
+  target: EventTarget | null;
+  seq: number;
+}
+
 export interface CommandPaletteProps {
   threadId: string | null;
   projectId: string | null;
+  initialOpen?: CommandPaletteInitialOpen | null;
+  onReady?: () => void;
 }
 
-export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
+export function CommandPalette({
+  threadId,
+  projectId,
+  initialOpen = null,
+  onReady,
+}: CommandPaletteProps) {
   const navigate = useNavigate();
   const setRootComposeProjectId = useSetRootComposeProjectId();
   const setRootComposeIntent = useSetRootComposeIntent();
@@ -182,19 +190,6 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
     [pluginSlots.commandPaletteActions],
   );
   const pluginShortcuts = useAppCommandShortcuts(pluginCommandIds);
-  useIndexedAppCommandHandlers(pluginCommandIds, (index) => {
-    const slot = pluginSlots.commandPaletteActions[index];
-    if (!slot) return false;
-    const action = buildPluginPaletteActions({
-      slots: [slot],
-      threadId,
-      projectId,
-      openThreadPanel: getActiveThreadPanelOpener(),
-    })[0];
-    if (!action) return false;
-    action.run();
-    return true;
-  });
   const sections = useSettingsNavSections(pluginSlots.fileOpeners);
   const pluginSettingsEntries = useMemo(
     () =>
@@ -279,6 +274,18 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
     },
     [buildActions, loadInstalledPlugins, stopDeep],
   );
+
+  const consumedInitialSeqRef = useRef<number | null>(null);
+  useEffect(() => {
+    onReady?.();
+  }, [onReady]);
+  useEffect(() => {
+    if (!initialOpen || consumedInitialSeqRef.current === initialOpen.seq) {
+      return;
+    }
+    consumedInitialSeqRef.current = initialOpen.seq;
+    openPalette(initialOpen.mode, initialOpen.target);
+  }, [initialOpen, openPalette]);
 
   useAppCommandHandler("palette.open", (invocation) => {
     openPalette("commands", invocationTarget(invocation));

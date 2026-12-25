@@ -177,6 +177,31 @@ export interface ExperimentalVoiceInputTextareaProps extends Omit<
   onVoiceInputActiveChange?(active: boolean): void;
 }
 
+/** What {@link PluginSdkApp.experimental_useThreadVoice} returns. */
+export interface ExperimentalThreadVoice {
+  /** False until the thread is loaded, and where this browser can't record. */
+  canStart: boolean;
+  /** `starting`: the mic is opening. `sending`: it becomes text and goes to the thread. */
+  state: "idle" | "starting" | "recording" | "sending";
+  /**
+   * The words heard so far, kept until the next recording. `changing` ones may
+   * still change. Null where live words are off: then the text only exists
+   * after `send`.
+   */
+  words: { settled: string; changing: string } | null;
+  /** The app's moving waveform. It fills its parent. */
+  waveform: ReactNode;
+  /** A voice message in this thread that didn't go out. The thread shows it too, with Try again. */
+  unsent: "retrying" | "failed" | null;
+  /** When the last one was sent or queued, in epoch ms. */
+  sentAt: number | null;
+  start(): void;
+  /** Stops recording, then sends the text to the thread, or queues it while the thread is busy. */
+  send(): void;
+  /** Throws the recording away. */
+  cancel(): void;
+}
+
 /**
  * Props for a `sidebarFooterAction` — host-rendered (no plugin component).
  * Deliberately empty; the registration's `run` carries the behavior.
@@ -4146,6 +4171,15 @@ export interface PluginSdkApp {
    * Experimental: see docs/api_to_audit.md.
    */
   experimental_VoiceInputTextarea: ComponentType<ExperimentalVoiceInputTextareaProps>;
+  /**
+   * Talk to a thread from outside its message box (see
+   * {@link ExperimentalThreadVoice}): the box's own recorder, live words, and
+   * retries. The plugin draws the controls. Experimental: see
+   * docs/api_to_audit.md.
+   */
+  experimental_useThreadVoice(args: {
+    threadId: string;
+  }): ExperimentalThreadVoice;
   /**
    * BB's controlled provider/model/reasoning picker. Provider changes emit
    * only after the new provider's verified defaults and capabilities resolve,

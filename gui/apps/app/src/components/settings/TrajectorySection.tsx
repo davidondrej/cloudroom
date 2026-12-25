@@ -5,8 +5,8 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { COLORS, REST, RangeToggle, Stat } from "@/components/settings/UsageSection";
 import { curve } from "@/components/settings/WavePlot";
 import { SettingsSection } from "@/components/ui/settings-section.js";
-import { createLastKnownCache } from "@/lib/last-known-cache";
-import { sdk } from "@/lib/sdk";
+import { createLastKnownCache } from "@/lib/settings/caches";
+import { sdk } from "@/lib/net/sdk";
 
 // Settings → Analytics → Trajectory: normalized Pace Grid (Option 2, David 2026-12-05).
 const LIME = COLORS[0]!;

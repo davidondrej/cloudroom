@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { execPortableFile, findCliExecutable, findCliOnPath, hermesHome, spawnPortableProcess } from "@cloudroom/process-utils";
 import { AGY_NO_AUTO_UPDATE } from "@cloudroom/process-utils/antigravity-status";
 import { stripLocalHermesConfigYaml } from "@cloudroom/process-utils/local-models";
-import { HERMES_CONFIG_KEY, macAgentZeroLogin, macCursorLogin, macKimiLogin, macOpenclawLogin, macOpencodeLogin, macVariables } from "./sandboxes.js";
+import { stripCloudroomYamlProvider } from "@cloudroom/process-utils/cloudroom-inference";
+import { HERMES_CONFIG_KEY, macA0liteLogin, macAgentZeroLogin, macCursorLogin, macKimiLogin, macOmpLogin, macOpenclawLogin, macOpencodeLogin, macVariables } from "./sandboxes.js";
 
 const read = (path: string) => readFile(path, "utf8").catch(() => "");
 const parse = (text: string | null): unknown => { try { return text ? JSON.parse(text) : null; } catch { return null; } };
@@ -21,7 +22,7 @@ const AGENTS: [id: string, cli: string, signedIn: () => Promise<boolean>][] = [
   ["acp-cursor", "cursor-agent", async () => Boolean(process.env.CURSOR_API_KEY) || (await macCursorLogin()) !== null],
   ["acp-hermes-agent", "hermes", async () => {
     const home = hermesHome();
-    return hasSecret(parse(await read(join(home, "auth.json")))) || setsSecret(await read(join(home, ".env"))) || HERMES_CONFIG_KEY.test(stripLocalHermesConfigYaml(await read(join(home, "config.yaml"))));
+    return hasSecret(parse(await read(join(home, "auth.json")))) || setsSecret(await read(join(home, ".env"))) || HERMES_CONFIG_KEY.test(stripCloudroomYamlProvider(stripLocalHermesConfigYaml(await read(join(home, "config.yaml")))));
   }],
   ["acp-openclaw", "openclaw", async () => (await macOpenclawLogin()) !== null],
   ["acp-grok", "grok", async () => Boolean(process.env.XAI_API_KEY) || hasSecret(parse(await read(join(dir("GROK_HOME", ".grok"), "auth.json"))))],
@@ -33,6 +34,8 @@ const AGENTS: [id: string, cli: string, signedIn: () => Promise<boolean>][] = [
     return agy !== null && await execPortableFile(agy, ["models"], { timeoutMs: 15_000, env: { ...process.env, ...AGY_NO_AUTO_UPDATE } }).then(() => true, () => false);
   }],
   ["acp-agent-zero", "a0", async () => (await macAgentZeroLogin()) !== null],
+  ["acp-omp", "omp", async () => (await macOmpLogin()) !== null],
+  ["acp-a0lite", "a0lite", async () => (await macA0liteLogin()) !== null],
   // Droid keeps its sign-in encrypted in ~/.factory (unlocked through the Keychain on macOS); an API key may live only in the login shell.
   ["acp-droid", "droid", async () => Boolean(process.env.FACTORY_API_KEY || (await macVariables()).FACTORY_API_KEY)
     || (await Promise.all(["auth.v2.loginkeychain", "auth.v2.file"].map((file) => read(join(homedir(), ".factory", file))))).some((text) => text.trim() !== "")],

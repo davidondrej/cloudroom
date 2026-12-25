@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompactViewportOverrideProvider } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import { dispatchBrowserViewBoundsSync } from "@/lib/browser-view-bounds-sync";
+import { dispatchBrowserViewBoundsSync } from "@/lib/shell/desktop-browser";
 import { setCompactSidebarDrawerShowing } from "@/components/ui/sidebar-mobile-drawer-visibility";
 import {
   PaneContext,
@@ -26,7 +26,8 @@ const drawerShellState = vi.hoisted(() => ({
   onContentAnimationEnd: undefined as DrawerShellCallback | undefined,
 }));
 
-vi.mock("@/lib/browser-view-bounds-sync", () => ({
+vi.mock("@/lib/shell/desktop-browser", async (original) => ({
+  ...(await original<object>()),
   dispatchBrowserViewBoundsSync: vi.fn(),
 }));
 

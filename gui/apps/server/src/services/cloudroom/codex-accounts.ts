@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createServer, type Server } from "node:http";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { z } from "zod";
 import type { HostDaemonContributedEnvEntry } from "@cloudroom/host-daemon-contract";
@@ -12,11 +13,42 @@ const signInRequired = () => new ApiError(503, "cloudroom_not_configured", "Sign
 
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const AUTH = "https://auth.openai.com";
+const OAUTH_HOST = "127.0.0.1";
+const OAUTH_PORT = 1455;
+const OAUTH_PATH = "/auth/callback";
+const OAUTH_REDIRECT_URI = `http://${OAUTH_HOST}:${OAUTH_PORT}${OAUTH_PATH}`;
+const OAUTH_SCOPE = "openid profile email offline_access api.connectors.read api.connectors.invoke";
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const SIGN_IN_MS = 10 * 60_000;
+const BROWSER_FINISHED_TTL_MS = 2 * 60_000;
 const USAGE_MS = 5 * 60_000;
 // The website renews a token once it has 5 of its 10 days left, so 4 days left means a renewal was missed.
 const TOKEN_MARGIN_MS = 4 * 86_400_000;
+
+export type BrowserCodexSignInErrorCode = "timed_out" | "cancelled" | "login_failed";
+export type BrowserCodexSignIn = {
+  url: string;
+  state: string;
+  verifier: string;
+  account: SandboxAccount;
+  server: Server | null;
+  timer: ReturnType<typeof setTimeout> | null;
+  startedAt: number;
+  finishedAt: number | null;
+  done: boolean;
+  cloudSynced: boolean;
+  error: string | null;
+  errorCode: BrowserCodexSignInErrorCode | null;
+  reported: boolean;
+};
+
+const CALLBACK_HTML = (title: string, body: string) =>
+  `<!doctype html><meta charset="utf-8"><title>${title}</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:420px;margin:80px auto;padding:0 20px;color:#111;line-height:1.5}h1{font-size:18px;margin:0 0 8px}p{margin:0;color:#555;font-size:14px}</style><h1>${title}</h1><p>${body}</p>`;
+
+function safeStateMatch(expected: string, actual: string): boolean {
+  const a = Buffer.from(expected), b = Buffer.from(actual);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 const remoteSchema = z.object({
   selected: z.string().nullable(),
@@ -79,6 +111,7 @@ export class CodexAccounts {
   private readonly usage = new Map<string, { windows: Window[]; credits: Credits; error: string | null; at: number }>();
   /** Each pending sign-in keeps the Cloudroom account that started it: its tokens go to that account or nowhere. */
   private readonly signIns = new Map<string, { authId: string; userCode: string; expiresAt: number; account: SandboxAccount }>();
+  private browserSignInRun: BrowserCodexSignIn | null = null;
 
   /** `call` sends a request only to the given account, refusing once the signed-in account is another one. */
   constructor(
@@ -86,6 +119,7 @@ export class CodexAccounts {
     private readonly account: () => Promise<SandboxAccount | null>,
     private readonly path: string,
     private readonly switched: () => void,
+    private readonly withLogins: <T>(work: () => Promise<T>) => Promise<T> = (work) => work(),
   ) {}
 
   /** The selected account's sign-in for a Local Codex thread. None means the Mac's own `~/.codex` login. */
@@ -109,7 +143,169 @@ export class CodexAccounts {
   }
 
   /** Drops pending sign-ins, on sign-out or an account change. */
-  reset(): void { this.signIns.clear(); }
+  reset(): void {
+    this.signIns.clear();
+    this.cancelBrowserSignIn();
+  }
+
+  /** Active or recently finished browser PKCE sign-in, if any. */
+  browserSignIn(): BrowserCodexSignIn | null {
+    const run = this.browserSignInRun;
+    if (!run) return null;
+    if (!run.done) return run;
+    if (run.finishedAt !== null && Date.now() - run.finishedAt > BROWSER_FINISHED_TTL_MS) {
+      this.browserSignInRun = null;
+      return null;
+    }
+    return run;
+  }
+
+  cancelBrowserSignIn(): void {
+    const run = this.browserSignInRun;
+    if (!run) return;
+    this.browserSignInRun = null;
+    if (run.timer) { clearTimeout(run.timer); run.timer = null; }
+    if (run.server) { run.server.close(); run.server = null; }
+    run.done = true;
+    run.finishedAt = Date.now();
+  }
+
+  /** Starts a browser PKCE OAuth sign-in against OpenAI and saves the resulting tokens directly to the website
+   *  (ADR 0195), with no local Codex CLI install and central website token renewal. */
+  async startBrowserSignIn(): Promise<BrowserCodexSignIn> {
+    const account = await this.account();
+    if (!account) throw signInRequired();
+    const existing = this.browserSignInRun;
+    if (existing && !existing.done && existing.account.userId === account.userId) return existing;
+    this.cancelBrowserSignIn();
+    const verifier = randomBytes(32).toString("base64url");
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const state = randomBytes(32).toString("base64url");
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: CLIENT_ID,
+      redirect_uri: OAUTH_REDIRECT_URI,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state,
+      scope: OAUTH_SCOPE,
+      id_token_add_organizations: "true",
+      codex_cli_simplified_flow: "true",
+      originator: "codex_cli_rs",
+    });
+    const run: BrowserCodexSignIn = {
+      url: `${AUTH}/oauth/authorize?${params.toString()}`,
+      state,
+      verifier,
+      account,
+      server: null,
+      timer: null,
+      startedAt: Date.now(),
+      finishedAt: null,
+      done: false,
+      cloudSynced: false,
+      error: null,
+      errorCode: null,
+      reported: false,
+    };
+    const finish = (patch: Partial<Pick<BrowserCodexSignIn, "cloudSynced" | "error" | "errorCode">>) => {
+      if (run.done) return;
+      run.done = true;
+      run.finishedAt = Date.now();
+      Object.assign(run, patch);
+      if (run.timer) { clearTimeout(run.timer); run.timer = null; }
+      if (run.server) { run.server.close(); run.server = null; }
+    };
+    let exchanging = false;
+    const server = createServer(async (req, res) => {
+      const parsed = new URL(req.url ?? "/", `http://${OAUTH_HOST}:${OAUTH_PORT}`);
+      if (req.method !== "GET" || parsed.pathname !== OAUTH_PATH) {
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", Connection: "close" }).end("Not found");
+        return;
+      }
+      const returnedState = parsed.searchParams.get("state") ?? "";
+      if (!safeStateMatch(run.state, returnedState)) {
+        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(CALLBACK_HTML("Invalid sign-in link", "This sign-in link is expired or does not match. Return to Cloudroom and try again."));
+        return;
+      }
+      if (exchanging || run.done) {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(CALLBACK_HTML("Finishing sign-in", "You can close this tab and return to Cloudroom."));
+        return;
+      }
+      const errParam = parsed.searchParams.get("error");
+      if (errParam) {
+        const cancelled = errParam === "access_denied";
+        finish({
+          errorCode: cancelled ? "cancelled" : "login_failed",
+          error: cancelled
+            ? "Codex sign-in was cancelled in your browser. Click Connect to try again."
+            : `Codex sign-in failed (${parsed.searchParams.get("error_description") || errParam}). Click Connect to try again.`,
+        });
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(CALLBACK_HTML("Sign-in cancelled", "You can close this tab and return to Cloudroom."));
+        return;
+      }
+      const code = parsed.searchParams.get("code");
+      if (!code) {
+        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(CALLBACK_HTML("Missing sign-in code", "Return to Cloudroom and try again."));
+        return;
+      }
+      exchanging = true;
+      try {
+        const exchanged = await postJson(`${AUTH}/oauth/token`, {
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: OAUTH_REDIRECT_URI,
+          client_id: CLIENT_ID,
+          code_verifier: run.verifier,
+        }, true);
+        if (!exchanged.ok) throw new Error(`OpenAI did not finish the Codex sign-in (HTTP ${exchanged.status}).`);
+        const tokens = tokensSchema.parse(await exchanged.json());
+        const saved = await this.withLogins(async () => {
+          if (this.browserSignInRun !== run || run.done) return false;
+          const current = await this.account();
+          if (!current || current.userId !== run.account.userId) {
+            throw new Error("Cloudroom account changed during sign-in. Click Connect to try again.");
+          }
+          await this.save({ action: "add", use: true, tokens }, run.account);
+          return this.browserSignInRun === run && !run.done;
+        });
+        if (!saved) {
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(CALLBACK_HTML("Sign-in cancelled", "You can close this tab and return to Cloudroom."));
+          return;
+        }
+        this.switched();
+        finish({ cloudSynced: true });
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(CALLBACK_HTML("Codex connected", "You can close this tab and return to Cloudroom."));
+      } catch (error) {
+        finish({
+          errorCode: "login_failed",
+          error: error instanceof Error ? error.message : "Codex sign-in failed. Click Connect to try again.",
+        });
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" }).end(CALLBACK_HTML("Codex sign-in failed", "Return to Cloudroom to see the error and try again."));
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", (err: NodeJS.ErrnoException) => {
+        if (err.code === "EADDRINUSE") {
+          reject(new ApiError(409, "codex_auth_busy", `Another Codex sign-in is already open on port ${OAUTH_PORT}. Close it and try again.`));
+        } else {
+          reject(new ApiError(503, "codex_auth_unavailable", `Could not start Codex browser sign-in: ${err.message}`));
+        }
+      });
+      server.listen(OAUTH_PORT, OAUTH_HOST, () => resolve());
+    });
+    server.unref();
+    run.server = server;
+    run.timer = setTimeout(() => {
+      finish({
+        errorCode: "timed_out",
+        error: "Codex sign-in timed out waiting for your browser. Click Connect to try again, or copy the link into another browser.",
+      });
+    }, SIGN_IN_MS);
+    run.timer.unref?.();
+    this.browserSignInRun = run;
+    return run;
+  }
 
   async request(input: CodexAccountsRequest) {
     if (input.action === "start") return this.start();

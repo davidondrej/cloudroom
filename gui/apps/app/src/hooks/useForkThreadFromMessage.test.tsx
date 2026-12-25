@@ -8,8 +8,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   FORK_THREAD_CREATE_SEED_LOCATION_STATE_KEY,
   type ForkThreadCreateSeed,
+  getRootComposeRoutePath,
 } from "@cloudroom/client-core";
-import { getRootComposeRoutePath } from "@/lib/route-paths";
 import { getPromptDraftAccessor } from "@/hooks/usePromptDraftStorage";
 import { appToast } from "@/components/ui/app-toast";
 import { RouteNavigationProvider } from "@/components/ui/app-route-anchor";
@@ -38,7 +38,7 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: { threads: { messageForkPoint: mocks.forkPoint } },
 }));
 
@@ -58,7 +58,7 @@ vi.mock("@tanstack/react-query", async (importOriginal) => {
   };
 });
 
-vi.mock("@/lib/root-compose-selection", () => ({
+vi.mock("@/lib/composer/new-thread", () => ({
   useSetRootComposeProjectId: () => mocks.setRootComposeProjectId,
 }));
 

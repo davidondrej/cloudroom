@@ -191,9 +191,97 @@ describe("turn-start watchdog", () => {
     expect(warnings).toHaveLength(row.warnings);
     if (warnings[0]?.type === "system/error") {
       expect(warnings[0].message).toContain(row.says);
+      expect(warnings[0].scope).toEqual({
+        kind: "turn",
+        turnId: runtime.getActiveTurnId("t1"),
+      });
     }
     // The warning never ends the turn: a slow provider may still answer.
     expect(runtime.getActiveTurnId("t1")).not.toBeNull();
+  });
+
+  it("does not drift across repeated short sleep/DarkWake cycles", async () => {
+    const events: ThreadEvent[] = [];
+    runtime = createScriptedEchoRuntime({
+      runtime: {
+        workspacePath: tmpDir,
+        onEvent: (event) => events.push(event),
+        turnStartWatchdog: { intervalMs: 30 },
+        turnSilenceWatchdog: { thresholdMs: 100 },
+      },
+    });
+    await runtime.startThread({
+      environmentId: "env-1",
+      threadId: "t1",
+      projectId: "p1",
+      providerId: "fake",
+      options: fullRuntimeOptions,
+    });
+    await runtime.runTurn({
+      clientRequestId: "creq_222222222w",
+      threadId: "t1",
+      input: [promptTextInput({ text: "hold_turn" })],
+      options: fullRuntimeOptions,
+    });
+    await waitFor(() => events.find((event) => event.type === "turn/started"));
+    for (let i = 0; i < 5; i += 1) {
+      await new Promise<void>((resolve) =>
+        setImmediate(() => {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+          resolve();
+        }),
+      );
+      await wait(5);
+    }
+    expect(
+      events.some(
+        (event) =>
+          event.type === "system/error" &&
+          event.code === "provider_turn_silent",
+      ),
+    ).toBe(false);
+  });
+
+  it("does not count a freeze of this process toward an open turn's silence (#4495)", async () => {
+    const events: ThreadEvent[] = [];
+    runtime = createScriptedEchoRuntime({
+      runtime: {
+        workspacePath: tmpDir,
+        onEvent: (event) => events.push(event),
+        turnStartWatchdog: { intervalMs: 25 },
+        turnSilenceWatchdog: { thresholdMs: 400 },
+      },
+    });
+    await runtime.startThread({
+      environmentId: "env-1",
+      threadId: "t1",
+      projectId: "p1",
+      providerId: "fake",
+      options: fullRuntimeOptions,
+    });
+    await runtime.runTurn({
+      clientRequestId: "creq_222222222v",
+      threadId: "t1",
+      input: [promptTextInput({ text: "heartbeat_turn" })],
+      options: fullRuntimeOptions,
+    });
+    await wait(100);
+    // Frozen in an immediate, as by sleep or a stalled loop: the next loop turn runs timers before it reads
+    // the heartbeats the bridge kept writing.
+    await new Promise<void>((resolve) =>
+      setImmediate(() => {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);
+        resolve();
+      }),
+    );
+    await wait(50);
+    expect(
+      events.some(
+        (event) =>
+          event.type === "system/error" &&
+          event.code === "provider_turn_silent",
+      ),
+    ).toBe(false);
   });
 
   const threadDelta = (delta: Record<string, unknown>) => ({
@@ -201,6 +289,34 @@ describe("turn-start watchdog", () => {
     params: { threadId: "t1", deltas: [delta] },
   });
   it.each([
+    ...["turn-1", "other-turn"].map((providerTurnId) => ({
+      name: `checks silence with a deferred command close for ${providerTurnId} (#3718)`,
+      afterStart: [
+        threadDelta({ kind: "turn.open", providerTurnId: "other-turn" }),
+        threadDelta({
+          kind: "turn.boundary",
+          providerTurnId: "other-turn",
+          status: "completed",
+        }),
+        threadDelta({ kind: "turn.open", providerTurnId: "turn-1" }),
+        threadDelta({
+          kind: "item.open",
+          key: { providerItemId: "cmd" },
+          providerTurnId: "turn-1",
+          item: { type: "command", command: "echo hi", cwd: "/repo" },
+        }),
+        {
+          method: "thread/delta",
+          params: {
+            threadId: "t1",
+            deltas: [],
+            completedCommand: { providerTurnId, providerItemId: "cmd" },
+          },
+        },
+      ],
+      failed: null,
+      silent: providerTurnId === "turn-1",
+    })),
     {
       name: "fails a pending turn start when the bridge reports the session failed",
       // As ACP and Pi do: a settling error before any turn opened, then the bridge's own `error`.
@@ -265,6 +381,7 @@ describe("turn-start watchdog", () => {
   ] as {
     name: string;
     noAck?: true;
+    silent?: boolean;
     afterStart: Record<string, unknown>[];
     failed: Record<string, unknown> | null;
   }[])("$name", async (row) => {
@@ -305,6 +422,7 @@ describe("turn-start watchdog", () => {
         onEvent: (event) => events.push(event),
         onToolCall: async () => ({ contentItems: [], success: true }),
         turnStartWatchdog: { intervalMs: 25, stopAfterMs: 300 },
+        turnSilenceWatchdog: { thresholdMs: 100 },
       }),
       createScriptedEchoLaunch({
         pluginId: "provider-pending-error",
@@ -337,9 +455,20 @@ describe("turn-start watchdog", () => {
         row.failed ? isStartFailure : (event) => event.type === "turn/started",
       ),
     );
-    expect(events.some((event) => event.type === "provider/error")).toBe(
-      row.afterStart.length > 0,
-    );
+    if (row.silent !== undefined) {
+      await wait(400);
+      expect(
+        events.filter(
+          (event) =>
+            event.type === "system/error" &&
+            event.code === "provider_turn_silent",
+        ),
+      ).toHaveLength(row.silent ? 1 : 0);
+    } else {
+      expect(events.some((event) => event.type === "provider/error")).toBe(
+        row.afterStart.length > 0,
+      );
+    }
     if (row.failed) {
       expect(events.filter(isStartFailure)).toEqual([
         expect.objectContaining(row.failed),
@@ -348,5 +477,64 @@ describe("turn-start watchdog", () => {
       expect(events.some(isStartFailure)).toBe(false);
       expect(runtime.getActiveTurnId("t1")).not.toBeNull();
     }
+  });
+  it("fails, never requeues, a Pi start the watchdog stopped after the prompt went out", async () => {
+    const bridgePath = join(tmpDir, "pi-stalled-start-bridge.mjs");
+    writeFileSync(
+      bridgePath,
+      [
+        "const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\\n`);",
+        "let pendingTurn;",
+        "export const experimental_providerBridge = {",
+        "  experimental_apiVersion: 1,",
+        "  handleLine(line) {",
+        "    const req = JSON.parse(line);",
+        '    if (req.method === "initialize") {',
+        '      send({ jsonrpc: "2.0", id: req.id, result: { ok: true, protocolVersion: 2, capabilities: { sessionRestore: false, threadArchive: false, threadRename: false, threadGoalClear: false, threadGoalSet: false, fork: "none", approvalEnforcedBy: "runtime", grammarVersions: [3, 3], steerMode: "queue", stopsUnopenedTurns: true } } });',
+        '    } else if (req.method === "thread/start") {',
+        '      send({ jsonrpc: "2.0", method: "thread/identity", params: { threadId: req.params.threadId, providerThreadId: "prov-1" } });',
+        '      send({ jsonrpc: "2.0", id: req.id, result: { providerThreadId: "prov-1", sessionRestorable: false } });',
+        '    } else if (req.method === "turn/start") {',
+        "      pendingTurn = req.id;",
+        '    } else if (req.method === "thread/stop") {',
+        "      // Pi's bridge answers a closing session's start this way.",
+        '      if (pendingTurn !== undefined) send({ jsonrpc: "2.0", id: pendingTurn, error: { code: -32000, message: "Stopped before message was sent.", data: { reason: "stopped_before_send" } } });',
+        '      send({ jsonrpc: "2.0", id: req.id, result: {} });',
+        "    } else if (req.id !== undefined) {",
+        '      send({ jsonrpc: "2.0", id: req.id, result: { ok: true } });',
+        "    }",
+        "  },",
+        "};",
+      ].join("\n"),
+    );
+    const events: ThreadEvent[] = [];
+    runtime = withBridgeLaunch(
+      createAgentRuntime({
+        workspacePath: tmpDir,
+        onEvent: (event) => events.push(event),
+        onToolCall: async () => ({ contentItems: [], success: true }),
+        turnStartWatchdog: { intervalMs: 25, stopAfterMs: 300 },
+      }),
+      createScriptedEchoLaunch({
+        pluginId: "provider-pi-stalled-start",
+        digest: "pi-stalled-start-v1",
+        modulePath: bridgePath,
+      }),
+    );
+    await runtime.startThread({
+      environmentId: "env-1",
+      threadId: "t1",
+      projectId: "p1",
+      providerId: "pi",
+      options: fullRuntimeOptions,
+    });
+    await expect(
+      runtime.runTurn({
+        clientRequestId: "creq_222222223a",
+        threadId: "t1",
+        input: [promptTextInput({ text: "hello" })],
+        options: fullRuntimeOptions,
+      }),
+    ).rejects.toMatchObject({ code: "provider_turn_start_failed" });
   });
 });

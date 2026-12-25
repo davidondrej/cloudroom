@@ -201,14 +201,14 @@ describe("checkout provider validate", () => {
     });
   });
 
-  it("refuses a branch switch during an in-progress rebase before reporting dirt", async () => {
+  it("refuses a branch switch during an in-progress rebase (detached HEAD) before reporting detached or dirt", async () => {
     const decision = await validateWith({
       environments: [],
       threads: [],
       inputs: { branch: { kind: "existing", name: "release" } },
       inspectCheckout: () => ({
         isGitRepo: true,
-        checkout: { kind: "branch", branchName: "main", headSha: "abc123" },
+        checkout: { kind: "detached", headSha: "abc123" },
         hasUncommittedChanges: true,
         operation: { kind: "rebase", hasConflicts: false },
       }),

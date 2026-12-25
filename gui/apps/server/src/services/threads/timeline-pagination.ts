@@ -243,7 +243,7 @@ export function paginateTimelineRows(
     returnedSegments.add(segment);
     returnedSegmentCount += 1;
     remainingLeaves -= contents.end - contents.start;
-    remainingBytes -= Buffer.byteLength(JSON.stringify(contents.rows));
+    remainingBytes = contents.remainingBytes;
     if (contents.start > 0 || remainingLeaves <= 0 || remainingBytes <= 0) {
       const hasOlderRows =
         contents.start > 0 ||

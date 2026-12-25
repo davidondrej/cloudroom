@@ -109,6 +109,20 @@ describe("resolveRoomCliLaunch", () => {
     });
   });
 
+  it("runs the dev sh wrapper's JS entry through Node on Windows", () => {
+    expect(
+      resolveRoomCliLaunch({
+        argv: ["status"],
+        nodePath: "C:\\node\\node.exe",
+        platform: "win32",
+        target: "C:\\repo\\gui\\apps\\cli\\bin\\room-cli",
+      }),
+    ).toEqual({
+      command: "C:\\node\\node.exe",
+      args: ["C:\\repo\\gui\\apps\\cli\\dist\\index.js", "status"],
+    });
+  });
+
   it("executes ROOM_CLI directly when the platform can run it", () => {
     expect(
       resolveRoomCliLaunch({

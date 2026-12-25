@@ -1,144 +1,150 @@
-import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import type { DbConnection, DbTransaction } from "../connection.js";
+import { count, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import type { DbQueryConnection } from "../connection.js";
 import { environments, hosts, threads } from "../schema.js";
+import { allOf, findManyRows, rowExists } from "./table-ops.js";
 
-type Connection = DbConnection | DbTransaction;
-
-const liveThreadCondition = or(
-  and(isNull(threads.archivedAt), isNull(threads.deletedAt)),
+const LIVE_THREAD_PREDICATE = or(
+  allOf(isNull(threads.archivedAt), isNull(threads.deletedAt)),
   eq(threads.status, "stopping"),
   eq(threads.status, "active"),
 );
 
-export function listProviderMachines(db: Connection, providerId: string) {
-  return db
-    .select()
-    .from(hosts)
-    .where(eq(hosts.machineProviderId, providerId))
-    .all();
-}
-
-export function machineHasLiveThreads(db: Connection, hostId: string): boolean {
-  return (
-    db
-      .select({ id: threads.id })
-      .from(threads)
-      .innerJoin(environments, eq(threads.environmentId, environments.id))
-      .where(and(eq(environments.hostId, hostId), liveThreadCondition))
-      .limit(1)
-      .get() !== undefined
-  );
-}
-
-function machineHasThreadLaunchWhere(
-  db: Connection,
+function hostLaunchMatches(
+  db: DbQueryConnection,
   hostId: string,
-  threadCondition: SQL | undefined,
+  threadPredicate: SQL | undefined,
 ): boolean {
   return (
     db
-      .select({ id: threads.id })
+      .select({ hit: sql<number>`1` })
       .from(hosts)
       .innerJoin(threads, eq(hosts.launchKey, threads.id))
       .where(
-        and(eq(hosts.id, hostId), isNull(hosts.destroyedAt), threadCondition),
+        allOf(eq(hosts.id, hostId), isNull(hosts.destroyedAt), threadPredicate),
       )
       .limit(1)
       .get() !== undefined
   );
+}
+
+function queryHostLiveThreads<TResult>(
+  db: DbQueryConnection,
+  hostId: string,
+  mode: "exists" | "count",
+): TResult {
+  const base = db
+    .select(mode === "count" ? { value: count() } : { value: sql<number>`1` })
+    .from(threads)
+    .innerJoin(environments, eq(threads.environmentId, environments.id))
+    .where(allOf(eq(environments.hostId, hostId), LIVE_THREAD_PREDICATE));
+  const row = mode === "count" ? base.get() : base.limit(1).get();
+  return (mode === "count" ? (row?.value ?? 0) : row !== undefined) as TResult;
+}
+
+export function listProviderMachines(
+  db: DbQueryConnection,
+  providerId: string,
+) {
+  return findManyRows(db, hosts, {
+    where: eq(hosts.machineProviderId, providerId),
+  });
+}
+
+export function machineHasLiveThreads(
+  db: DbQueryConnection,
+  hostId: string,
+): boolean {
+  return queryHostLiveThreads<boolean>(db, hostId, "exists");
+}
+
+export function countMachineLiveThreads(
+  db: DbQueryConnection,
+  hostId: string,
+): number {
+  return queryHostLiveThreads<number>(db, hostId, "count");
 }
 
 export function machineHasLiveThreadLaunch(
-  db: Connection,
+  db: DbQueryConnection,
   hostId: string,
 ): boolean {
-  return machineHasThreadLaunchWhere(db, hostId, liveThreadCondition);
-}
-
-export function machineHasPendingThreads(
-  db: Connection,
-  hostId: string,
-): boolean {
-  const intent = sql`case json_extract(${threads.startupContext}, '$.kind')
-    when 'pending' then json_extract(${threads.startupContext}, '$.environmentIntent')
-    when 'provisioning' then json_extract(${threads.startupContext}, '$.request.environmentIntent')
-  end`;
-  return (
-    db
-      .select({ id: threads.id })
-      .from(threads)
-      .leftJoin(
-        environments,
-        or(
-          and(
-            eq(environments.ownerThreadId, threads.id),
-            eq(threads.status, "starting"),
-          ),
-          and(
-            sql`json_extract(${intent}, '$.type') = 'reuse'`,
-            eq(
-              environments.id,
-              sql`json_extract(${intent}, '$.environmentId')`,
-            ),
-          ),
-        ),
-      )
-      .where(
-        and(
-          inArray(threads.status, ["pending", "starting"]),
-          isNull(threads.archivedAt),
-          isNull(threads.deletedAt),
-          or(
-            and(
-              eq(environments.hostId, hostId),
-              inArray(environments.status, [
-                "creating",
-                "provisioning",
-                "ready",
-              ]),
-              isNull(environments.teardownStatus),
-            ),
-            sql`json_extract(${intent}, '$.type') = 'provider'
-          and json_extract(${intent}, '$.machine.type') = 'existing'
-          and json_extract(${intent}, '$.machine.hostId') = ${hostId}`,
-          ),
-        ),
-      )
-      .limit(1)
-      .get() !== undefined
-  );
-}
-
-export function machineHasProvisioningEnvironment(
-  db: Connection,
-  hostId: string,
-): boolean {
-  return (
-    db
-      .select({ id: environments.id })
-      .from(environments)
-      .where(
-        and(
-          eq(environments.hostId, hostId),
-          inArray(environments.status, ["creating", "provisioning"]),
-        ),
-      )
-      .limit(1)
-      .get() !== undefined
-  );
+  return hostLaunchMatches(db, hostId, LIVE_THREAD_PREDICATE);
 }
 
 export function machineHasStartingThreadLaunch(
-  db: Connection,
+  db: DbQueryConnection,
   hostId: string,
 ): boolean {
-  return machineHasThreadLaunchWhere(
+  return hostLaunchMatches(
     db,
     hostId,
-    and(
+    allOf(
       eq(threads.status, "starting"),
       isNull(threads.archivedAt),
       isNull(threads.deletedAt),
     ),
+  );
+}
+
+export function machineHasProvisioningEnvironment(
+  db: DbQueryConnection,
+  hostId: string,
+): boolean {
+  return rowExists(
+    db,
+    environments,
+    allOf(
+      eq(environments.hostId, hostId),
+      inArray(environments.status, ["creating", "provisioning"]),
+    ),
+  );
+}
+
+export function machineHasPendingThreads(
+  db: DbQueryConnection,
+  hostId: string,
+): boolean {
+  const intentJson = sql`CASE json_extract(${threads.startupContext}, '$.kind')
+    WHEN 'pending' THEN json_extract(${threads.startupContext}, '$.environmentIntent')
+    WHEN 'provisioning' THEN json_extract(${threads.startupContext}, '$.request.environmentIntent')
+  END`;
+
+  const joinCondition = or(
+    allOf(
+      eq(environments.ownerThreadId, threads.id),
+      eq(threads.status, "starting"),
+    ),
+    allOf(
+      sql`json_extract(${intentJson}, '$.type') = 'reuse'`,
+      eq(environments.id, sql`json_extract(${intentJson}, '$.environmentId')`),
+    ),
+  );
+
+  const targetsHost = or(
+    allOf(
+      eq(environments.hostId, hostId),
+      inArray(environments.status, ["creating", "provisioning", "ready"]),
+      isNull(environments.teardownStatus),
+    ),
+    sql`json_extract(${intentJson}, '$.type') = 'provider'
+      AND json_extract(${intentJson}, '$.machine.type') = 'existing'
+      AND json_extract(${intentJson}, '$.machine.hostId') = ${hostId}`,
+  );
+
+  return (
+    db
+      .select({ hit: sql<number>`1` })
+      .from(threads)
+      .leftJoin(environments, joinCondition)
+      .where(
+        allOf(
+          inArray(threads.status, ["pending", "starting"]),
+          isNull(threads.archivedAt),
+          isNull(threads.deletedAt),
+          targetsHost,
+        ),
+      )
+      .limit(1)
+      .get() !== undefined
   );
 }

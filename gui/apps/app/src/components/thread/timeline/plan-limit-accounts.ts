@@ -2,9 +2,9 @@ import { useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
-import { wsManager } from "@/lib/ws";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
+import { wsManager } from "@/lib/net/socket";
 
 const PLUGIN = "accounts";
 const PROVIDERS = new Set(["claude-code", "codex", "acp-cursor", "acp-antigravity"]);

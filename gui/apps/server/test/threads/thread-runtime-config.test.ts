@@ -10,10 +10,12 @@ import {
   markThreadDeleted,
   setExperiments,
   setThreadExecutionOverride,
+  updateHost,
 } from "@cloudroom/db";
 import {
   defaultExperiments,
   encodeClientTurnRequestIdNumber,
+  turnScope,
 } from "@cloudroom/domain";
 import { validatePluginProviderDeclaration } from "@cloudroom/plugin-sdk/internal/host-policy";
 import type { PluginAgentConfigurationContext } from "@cloudroom/plugin-sdk";
@@ -31,6 +33,7 @@ import {
 } from "../../src/services/threads/thread-commands.js";
 import {
   seedEnvironment,
+  seedEvent,
   seedHostSession,
   seedPrimaryHost,
   seedProjectWithSource,
@@ -748,6 +751,140 @@ describe("thread runtime config", () => {
     });
   });
 
+  it("narrows a mode saved before a switch to an agent that lacks it, never widening (#4368)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+      });
+      // Each last ran Auto on Claude Code, then switched; a `thread tell` sends no mode.
+      const switched = (providerId: string) => {
+        const thread = seedThread(harness.deps, {
+          projectId: project.id,
+          environmentId: environment.id,
+          providerId,
+        });
+        seedThreadRuntimeState(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          providerThreadId: `provider-${providerId}`,
+          permissionMode: "auto",
+        });
+        return thread.id;
+      };
+
+      const antigravity = await buildExecutionOptions(
+        harness.deps,
+        { model: "gemini-3-pro" },
+        { threadId: switched("acp-antigravity") },
+      );
+      expect(antigravity.permissionMode).toBe("accept-edits");
+      const pi = switched("pi");
+      await expect(
+        buildExecutionOptions(
+          harness.deps,
+          { model: "openai/codex-mini" },
+          { threadId: pi },
+        ),
+      ).rejects.toThrow(
+        `won't widen its access on its own: the user can send it a message with \`room-cli thread tell ${pi} --permission-mode full\``,
+      );
+    });
+  });
+
+  it("keeps refusing a thread still in Codex's Plan mode rather than run it without Plan (#4368)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+      });
+      // An Auto Codex thread in Plan mode, switched to Antigravity.
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        providerId: "acp-antigravity",
+      });
+      seedThreadRuntimeState(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "codex-1",
+        permissionMode: "auto",
+        promptMode: "plan",
+      });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "codex-1",
+        sequence: 3,
+        type: "turn/input/accepted",
+        scope: turnScope("turn-plan"),
+        data: {
+          providerThreadId: "codex-1",
+          clientRequestId: encodeClientTurnRequestIdNumber({ value: 1 }),
+        },
+      });
+
+      await expect(
+        buildExecutionOptions(
+          harness.deps,
+          { model: "gemini-3-pro" },
+          { threadId: thread.id },
+        ),
+      ).rejects.toThrow(
+        "Provider acp-antigravity only supports accept-edits, full permission mode.",
+      );
+    });
+  });
+
+  it("names the fix only on a send whose named mode would pass (#4368)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+      });
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        providerId: "pi",
+      });
+      seedThreadRuntimeState(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "pi-1",
+        permissionMode: "accept-edits",
+      });
+      const plain = /^Provider pi only supports full permission mode\.$/;
+      const run = (projectDefaults?: null) =>
+        buildExecutionOptions(
+          harness.deps,
+          { model: "openai/codex-mini" },
+          {
+            threadId: thread.id,
+            ...(projectDefaults === null ? { projectDefaults } : {}),
+          },
+        );
+
+      // A create deletes its thread on this error, and a machine capped at Auto lowers Full back.
+      await expect(run(null)).rejects.toThrow(plain);
+      updateHost(harness.db, harness.hub, host.id, {
+        maxPermissionMode: "auto",
+      });
+      await expect(run()).rejects.toThrow(plain);
+    });
+  });
+
   it.each(["none", "max"] as const)(
     "accepts %s reasoning for Pi sessions",
     async (reasoningLevel) => {
@@ -808,7 +945,7 @@ describe("thread runtime config", () => {
           { threadId: thread.id },
         ),
       ).rejects.toThrow(
-        "Provider codex does not support ultracode reasoning level. Supported reasoning levels: low, medium, high, xhigh, max, ultra.",
+        "Provider codex does not support ultracode reasoning level. Supported reasoning levels: low, medium, high, xhigh, max, ultra, persistent.",
       );
     });
   });
@@ -877,7 +1014,7 @@ describe("thread runtime config", () => {
         entryPath: "SKILL.md",
       });
       expect(command.injectedSkillSources).toEqual([
-        ...["adr-verbatim", "browser-harness", "create-loop", "decisions", "deepapi", "file-tree", "malware-scan"].map(
+        ...["adr-verbatim", "browser-harness", "create-loop", "decisions", "deepapi", "file-tree", "hosting", "malware-scan"].map(
           sharedSkill,
         ),
         {
@@ -896,7 +1033,7 @@ describe("thread runtime config", () => {
           treeHash: readSkillTreeManifest(sourceRootPath).treeHash,
           entryPath: "SKILL.md",
         },
-        ...["risky-changes", "self-archive", "setup-help"].map(sharedSkill),
+        ...["risky-changes", "self-archive", "setup-help", "storage"].map(sharedSkill),
       ]);
     });
   });
@@ -1908,6 +2045,7 @@ describe("thread runtime config", () => {
       await withTestHarness(async (harness) => {
         const hostId = "host-runtime-plugin-instr";
         seedHostSession(harness.deps, { id: hostId });
+        seedPrimaryHost(harness.deps, hostId);
         const workspacePath = path.join(
           harness.config.dataDir,
           "plugin-instr-workspace",

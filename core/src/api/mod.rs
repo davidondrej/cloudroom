@@ -6,7 +6,7 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State},
-    http::{HeaderMap, StatusCode, Version, header},
+    http::{HeaderMap, Method, StatusCode, Version, header},
     middleware::{self, Next},
     response::{
         IntoResponse, Response,
@@ -20,7 +20,7 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     sync::{Arc, LazyLock, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
@@ -29,6 +29,7 @@ pub fn router(manager: Arc<Manager>, token: String) -> Router {
         .merge(crate::preview::routes())
         .merge(crate::runtime::terminal::routes())
         .merge(crate::mac::routes())
+        .merge(crate::compute::routes())
         .merge(crate::secrets::routes())
         .merge(crate::session::thread::routes())
         .merge(crate::session::relay::routes())
@@ -561,10 +562,15 @@ async fn authenticate(State(token): State<Arc<String>>, request: Request, next: 
     let custom = headers
         .get("x-cloudroom-token")
         .and_then(|h| h.to_str().ok());
-    let authorized = [bearer, custom]
-        .into_iter()
-        .flatten()
-        .any(|supplied| same_token(supplied, token.as_str()));
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let method = request.method();
+    let path = request.uri().path();
+    let authorized = [bearer, custom].into_iter().flatten().any(|supplied| {
+        same_token(supplied, token.as_str())
+            || valid_data_token(supplied, token.as_str(), method, path, now_secs)
+    });
     let mut response = if authorized {
         next.run(request).await
     } else {
@@ -579,6 +585,62 @@ async fn authenticate(State(token): State<Arc<String>>, request: Request, next: 
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     response
+}
+
+/// Verifies a short-lived HMAC-SHA256 data-plane token (`crdp.<exp>.<session_or_->.<sig_hex>`)
+/// signed with this sandbox's internal `coreToken`, scoped strictly to Compute data routes.
+fn valid_data_token(
+    supplied: &str,
+    secret: &str,
+    method: &Method,
+    path: &str,
+    now_secs: u64,
+) -> bool {
+    let Some((payload, sig_hex)) = supplied.rsplit_once('.') else {
+        return false;
+    };
+    let Some(rest) = payload.strip_prefix("crdp.") else {
+        return false;
+    };
+    let Some((exp_str, scope)) = rest.split_once('.') else {
+        return false;
+    };
+    let Ok(exp) = exp_str.parse::<u64>() else {
+        return false;
+    };
+    if exp < now_secs || sig_hex.len() != 64 {
+        return false;
+    }
+    let allowed = match (method.as_str(), path) {
+        ("POST", "/v1/exec") | ("GET" | "PUT", "/v1/files") => true,
+        ("GET", p) => p
+            .strip_prefix("/v1/sessions/")
+            .and_then(|s| s.strip_suffix("/stream"))
+            .is_some_and(|sid| scope != "-" && sid == scope),
+        _ => false,
+    };
+    if !allowed {
+        return false;
+    }
+    let Some(sig) = decode_hex_32(sig_hex) else {
+        return false;
+    };
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+    ring::hmac::verify(&key, payload.as_bytes(), &sig).is_ok()
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = (bytes[i * 2] as char).to_digit(16)?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
 }
 
 /// Compares every byte, so response timing does not reveal how much of the token matched.
@@ -671,6 +733,8 @@ impl IntoResponse for session::Error {
             "Codex account could not be verified" => "codex_auth_unavailable",
             "connect Cursor before starting cloud work" => "cursor_auth_required",
             crate::runtime::antigravity::SIGN_IN => "antigravity_auth_required",
+            crate::runtime::hermes::SIGN_IN => "hermes_auth_required",
+            crate::runtime::hermes::LOCAL_PROVIDER => "hermes_local_provider",
             "Cursor account could not be verified" => "cursor_auth_unavailable",
             "close Cursor sessions before changing the cloud login" => "cursor_auth_busy",
             "finish active Codex work before signing in" => "codex_auth_busy",
@@ -707,7 +771,10 @@ struct Start {
     workspace_name: Option<String>,
     command_guard_enabled: Option<bool>,
     strip_ai_co_authors: Option<bool>,
+    codex_context_window: Option<u64>,
     system_prompt: Option<String>,
+    /// Runs the newest model of `model`'s family this harness lists (a loop's run, ADR 20261214-222358).
+    follow_model: Option<bool>,
     /// Starts a child thread in this parent's folder; it inherits the parent's settings.
     parent_session: Option<String>,
     /// The app's parent thread in another sandbox, which this session reports its turns to (relay.rs).
@@ -721,6 +788,8 @@ struct Start {
     fork: Option<session::ForkFrom>,
     /// Continues this session's conversation in a new one: an agent switch or project move from any computer (#237).
     continue_from: Option<String>,
+    /// Strips the trailing assistant reply from transferred history when continuing past a soft refusal.
+    omit_last_reply: Option<bool>,
 }
 
 async fn workspace(
@@ -769,6 +838,8 @@ async fn workspace_alive(
 struct Prompt {
     request_id: String,
     #[serde(default)]
+    hard_queue: bool,
+    #[serde(default)]
     text: String,
     #[serde(default)]
     content: Option<Value>,
@@ -781,7 +852,7 @@ struct Prompt {
     /// A loop run that must not spend extra credits (ADR 0292); `false` says it is not guarded, even as a resume.
     #[serde(default)]
     plan_only: Option<bool>,
-    /// Cloudroom Auto-compact override for Claude Code's auto-compact window (tokens, >= 100k).
+    /// Cloudroom Auto-compact override for Claude Code's auto-compact window (tokens, >= 100k, or 0 to clear).
     #[serde(default)]
     auto_compact_window: Option<u64>,
 }
@@ -820,6 +891,8 @@ struct Steer {
     request_id: String,
     target_request_id: String,
     text: String,
+    #[serde(default)]
+    interrupt: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1029,6 +1102,7 @@ struct Resume {
     /// Restart a lost agent but keep a Stop's pause, so the client can queue and reorder before releasing it.
     #[serde(default)]
     keep_paused: bool,
+    send_now: Option<String>,
 }
 
 async fn resume(
@@ -1037,7 +1111,10 @@ async fn resume(
     Json(body): Json<Resume>,
 ) -> Result<impl IntoResponse> {
     key(&body.request_id)?;
-    let input = if body.keep_paused {
+    let input = if let Some(target) = body.send_now {
+        key(&target)?;
+        json!({"send_now":target})
+    } else if body.keep_paused {
         json!({"keep_paused":true})
     } else {
         json!({})
@@ -1069,8 +1146,11 @@ async fn wake_session(
 async fn detach(
     State(manager): State<Arc<Manager>>,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
-    manager.detach(&id)?;
+    // The app's own detach once it saw a parent archived keeps the link that archive saved (#4451).
+    let body = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+    manager.detach(&id, body["after_archive"] == true)?;
     Ok((StatusCode::ACCEPTED, Json(json!({"detached":true}))))
 }
 
@@ -1080,11 +1160,11 @@ async fn health(State(manager): State<Arc<Manager>>) -> Json<Value> {
 async fn start(
     State(manager): State<Arc<Manager>>,
     headers: HeaderMap,
-    Json(body): Json<Start>,
+    Json(mut body): Json<Start>,
 ) -> Result<impl IntoResponse> {
     key(&body.request_id)?;
     manager.mac.expect();
-    manager.mac.note_using(&headers);
+    manager.mac.note_using(&headers, &manager.previews);
     if body.provider.as_ref().is_some_and(|p| {
         p.is_empty()
             || p.chars()
@@ -1094,8 +1174,8 @@ async fn start(
     }
     if body
         .model
-        .as_ref()
-        .is_some_and(|m| m.is_empty() || m.len() > 256 || m.chars().any(char::is_control))
+        .as_deref()
+        .is_some_and(|m| !crate::runtime::valid_model_id(m))
     {
         return Err(session::Error::Conflict("invalid model"));
     }
@@ -1113,6 +1193,15 @@ async fn start(
     {
         return Err(session::Error::Conflict("invalid system prompt"));
     }
+    if let Some(model) = body.model.take() {
+        let follow = body.follow_model == Some(true);
+        let reasoning = body.reasoning.as_deref();
+        body.model = Some(
+            manager
+                .followed(body.harness, model, follow, reasoning)
+                .await,
+        );
+    }
     if let Some(from) = body.continue_from {
         if body.fork.is_some()
             || body.parent_session.is_some()
@@ -1120,6 +1209,7 @@ async fn start(
             || body.title.is_some()
             || body.command_guard_enabled.is_some()
             || body.strip_ai_co_authors.is_some()
+            || body.codex_context_window.is_some()
             || body.system_prompt.is_some()
             || body.parent_thread.is_some()
         {
@@ -1133,9 +1223,10 @@ async fn start(
         let agent = (body.harness, body.model, body.reasoning, body.provider);
         let place = (body.workspace, body.workspace_name);
         let ids = (body.thread_id, body.project_id);
+        let omit_last_reply = body.omit_last_reply == Some(true);
         let (id, receipt, pending) = tokio::spawn(async move {
             switching
-                .continue_session(request, from, agent, place, ids)
+                .continue_session(request, from, agent, place, ids, omit_last_reply)
                 .await
         })
         .await
@@ -1152,6 +1243,7 @@ async fn start(
             || body.workspace_name.is_some()
             || body.command_guard_enabled.is_some()
             || body.strip_ai_co_authors.is_some()
+            || body.codex_context_window.is_some()
             || body.system_prompt.is_some()
             || body.parent_thread.is_some();
         let disallowed_copy = !fork.fresh
@@ -1193,6 +1285,7 @@ async fn start(
             || body.provider.is_some()
             || body.command_guard_enabled.is_some()
             || body.strip_ai_co_authors.is_some()
+            || body.codex_context_window.is_some()
             || body.system_prompt.is_some()
             || body.parent_thread.is_some()
             || body.thread_id.is_some()
@@ -1227,6 +1320,14 @@ async fn start(
             "prompt and title require parent_session",
         ));
     }
+    if body
+        .codex_context_window
+        .is_some_and(|w| !(100_000..=872_000).contains(&w))
+    {
+        return Err(session::Error::Conflict(
+            "codex_context_window must be between 100000 and 872000",
+        ));
+    }
     let (id, receipt) = manager
         .start(
             body.request_id,
@@ -1238,6 +1339,7 @@ async fn start(
                 body.provider,
                 body.command_guard_enabled,
                 body.strip_ai_co_authors,
+                body.codex_context_window,
                 body.system_prompt,
                 body.parent_thread,
                 (body.thread_id, body.project_id),
@@ -1329,7 +1431,7 @@ async fn session_settings(
         .collect();
     Ok(Json(json!({"session":{
         "harness":s.harness,"reasoning":s.reasoning,"provider":s.provider,"archived":s.archived,
-        "workspace":s.workspace,"receipts":receipts,
+        "workspace":s.workspace,"receipts":receipts,"auto_compact_window":s.auto_compact_window,
     }})))
 }
 async fn recovery(
@@ -1387,7 +1489,7 @@ async fn prompt(
     Json(body): Json<Prompt>,
 ) -> Result<impl IntoResponse> {
     key(&body.request_id)?;
-    manager.mac.note_using(&headers);
+    manager.mac.note_using(&headers, &manager.previews);
     let mut input = prompt_input(
         body.text,
         body.content,
@@ -1395,10 +1497,13 @@ async fn prompt(
         body.reasoning.clone(),
         body.service_tier.clone(),
     )?;
+    if body.hard_queue {
+        input["hard_queue"] = json!(true);
+    }
     if let Some(plan_only) = body.plan_only {
         input["plan_only"] = json!(plan_only);
     }
-    if let Some(window) = body.auto_compact_window.filter(|&w| w >= 100_000) {
+    if let Some(window) = body.auto_compact_window.filter(|&w| w == 0 || w >= 100_000) {
         input["auto_compact_window"] = json!(window);
     }
     // A tell another thread sent through the app (a header, as older Cores refuse unknown body fields): when Core took
@@ -1409,6 +1514,7 @@ async fn prompt(
     {
         input["sent"] = json!(crate::observability::now_ms());
     }
+    marks(&headers, &mut input);
     // An accepted retry must not depend on the model catalog still being available.
     if !manager.known_request(&id, &body.request_id) {
         manager.check_plan_only(&id, &input).await?;
@@ -1426,6 +1532,21 @@ async fn prompt(
         .command(&id, body.request_id, "prompt", input)
         .map_err(|error| preserve_start_failure(&manager, &id, error))?;
     Ok(accepted(&manager, &id, receipt))
+}
+
+/// The marks on a thread's first message (#5005): `person`, the app's on one the user typed in a thread they made,
+/// such as a fork, whose request ID stays `first_<thread>`; `unattended`, the website's or app's on a child, launch or
+/// fork an unattended loop's agent asked for (thread.rs). Headers, as older Cores refuse unknown body fields. Only token
+/// holders reach these routes.
+fn marks(headers: &HeaderMap, input: &mut Value) {
+    for mark in ["person", "unattended"] {
+        if headers
+            .get(format!("x-cloudroom-{mark}"))
+            .is_some_and(|v| v == "1")
+        {
+            input[mark] = json!(true);
+        }
+    }
 }
 
 fn preserve_start_failure(manager: &Manager, id: &str, error: session::Error) -> session::Error {
@@ -1501,11 +1622,13 @@ struct Model {
     request_id: String,
     #[serde(default)]
     idle_only: bool,
-    model: String,
+    model: Option<String>,
     reasoning: Option<String>,
+    service_tier: Option<String>,
 }
 
-/// The user's model pick: the session runs it from its next turn, whoever sends it (`set_model`).
+/// The user's model pick (`set_model`), or an effort or speed alone (`set_effort`, `service_tier`): the session runs it
+/// from its next turn, whoever sends it.
 async fn model(
     State(manager): State<Arc<Manager>>,
     Path(id): Path<String>,
@@ -1517,16 +1640,27 @@ async fn model(
     }) {
         return Err(session::Error::Conflict("invalid reasoning effort"));
     }
-    let reasoning = if manager.known_request(&id, &body.request_id) {
+    manager.check_prompt_service_tier(&id, body.service_tier.as_deref())?;
+    let speed_only =
+        body.service_tier.is_some() && body.model.is_none() && body.reasoning.is_none();
+    let reasoning = if speed_only || manager.known_request(&id, &body.request_id) {
         body.reasoning
     } else {
         Some(
             manager
-                .check_model_switch(&id, &body.model, body.reasoning.as_deref())
+                .check_model_switch(&id, body.model.as_deref(), body.reasoning.as_deref())
                 .await?,
         )
     };
-    let mut input = json!({"model":body.model,"reasoning":reasoning});
+    // An effort alone is saved with the session's model, so an older Core that reads it back keeps that model.
+    let model = match body.model {
+        Some(model) => Some(model),
+        None => manager.session(&id).await?.model,
+    };
+    let mut input = json!({"model":model,"reasoning":reasoning});
+    if let Some(tier) = body.service_tier {
+        input["service_tier"] = json!(tier);
+    }
     if body.idle_only {
         input["idle_only"] = json!(true);
     }
@@ -1546,13 +1680,12 @@ async fn steer(
             "prompt must contain 1-262144 bytes of text",
         ));
     }
+    let mut input = json!({"target_request_id":body.target_request_id,"text":body.text});
+    if body.interrupt {
+        input["interrupt"] = json!(true);
+    }
     let receipt = manager
-        .command(
-            &id,
-            body.request_id,
-            "steer",
-            json!({"target_request_id":body.target_request_id,"text":body.text}),
-        )
+        .command(&id, body.request_id, "steer", input)
         .map_err(|error| preserve_start_failure(&manager, &id, error))?;
     Ok(accepted(&manager, &id, receipt))
 }
@@ -1625,10 +1758,12 @@ async fn clear(
 async fn rewind(
     State(manager): State<Arc<Manager>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<Rewind>,
 ) -> Result<impl IntoResponse> {
     key(&body.request_id)?;
     let mut input = json!({});
+    marks(&headers, &mut input);
     if let Some(before) = body.before {
         input["before"] = json!(before);
     }
@@ -1640,13 +1775,19 @@ async fn rewind(
     }
     if let Some(prompt) = body.replacement {
         key(&prompt.request_id)?;
-        let payload = prompt_input(
+        let mut payload = prompt_input(
             prompt.text,
             prompt.content,
             prompt.attachments,
             prompt.reasoning.clone(),
             prompt.service_tier.clone(),
         )?;
+        if let Some(window) = prompt
+            .auto_compact_window
+            .filter(|&w| w == 0 || w >= 100_000)
+        {
+            payload["auto_compact_window"] = json!(window);
+        }
         if !manager.known_request(&id, &body.request_id) {
             manager
                 .check_prompt_reasoning(&id, prompt.reasoning.as_deref())
@@ -1870,11 +2011,19 @@ async fn stream(
     let (sender, receiver) = tokio::sync::mpsc::channel(32);
     let shown = manager.clone();
     let open = forms.then(|| crate::secrets::Stream::open(manager.clone(), id.clone()));
-    // Newer apps also show the card that asks which computer runs a Mac command (#232).
+    // Newer apps also show the computer-pick (#232) and thread Mac-access approval cards.
     let picks = forms
         .then(|| crate::mac::PickStream::open(manager.clone(), id.clone(), &headers))
         .flatten();
-    let shows_picks = picks.is_some();
+    let shows_picks = picks
+        .as_ref()
+        .is_some_and(crate::mac::PickStream::shows_picks);
+    let shows_mac_ask = picks
+        .as_ref()
+        .is_some_and(crate::mac::PickStream::shows_mac_ask);
+    let shows_unlock_ask = picks
+        .as_ref()
+        .is_some_and(crate::mac::PickStream::shows_unlock_ask);
     tokio::spawn(async move {
         loop {
             if manager.is_stopping() {
@@ -1884,14 +2033,20 @@ async fn stream(
                 Ok(records) if !records.is_empty() => {
                     for record in records {
                         let sequence = record.sequence;
-                        let secret = ((forms && record.kind == "secret_request")
-                            || (shows_picks && record.kind == "computer_pick"))
-                            .then(|| {
-                                record.data["id"]
-                                    .as_str()
-                                    .map(|id| (record.kind == "computer_pick", id.to_owned()))
-                            })
-                            .flatten();
+                        let card_kind = if forms && record.kind == "secret_request" {
+                            Some(0u8)
+                        } else if shows_picks && record.kind == "computer_pick" {
+                            Some(1u8)
+                        } else if (shows_mac_ask && record.kind == "mac_access_request")
+                            || (shows_unlock_ask && record.kind == "access_unlock_request")
+                        {
+                            Some(2u8)
+                        } else {
+                            None
+                        };
+                        let secret = card_kind.and_then(|kind| {
+                            record.data["id"].as_str().map(|id| (kind, id.to_owned()))
+                        });
                         let event = Event::default()
                             .id(sequence.to_string())
                             .event("record")
@@ -1911,17 +2066,142 @@ async fn stream(
             }
         }
     });
-    // A secret request or computer pick counts as sent once the connection takes its record, not when it is queued.
-    let events = ReceiverStream::new(receiver).map(
-        move |(event, secret): (Event, Option<(bool, String)>)| {
+    // A secret request, computer pick, or Mac-access card counts as sent once the connection takes its record.
+    let events =
+        ReceiverStream::new(receiver).map(move |(event, secret): (Event, Option<(u8, String)>)| {
             let _ = (&open, &picks); // Counted as open until the connection drops this stream.
             match secret {
-                Some((true, id)) => shown.mac.pick.sent(&id),
-                Some((false, id)) => shown.secrets.sent(&id),
-                None => {}
+                Some((0, id)) => shown.secrets.sent(&id),
+                Some((1, id)) => shown.mac.pick.sent(&id),
+                Some((2, id)) => shown.mac.pick.ask_sent(&id),
+                _ => {}
             }
             Ok::<_, Infallible>(event)
-        },
-    );
+        });
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sign_data_token(secret: &str, exp: u64, scope: &str) -> String {
+        let payload = format!("crdp.{exp}.{scope}");
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+        let sig = ring::hmac::sign(&key, payload.as_bytes());
+        let hex: String = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        format!("{payload}.{hex}")
+    }
+
+    #[test]
+    fn data_plane_token_enforces_expiry_signature_and_route_scope() {
+        let secret = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+        let now = 1_700_000_000;
+        let with_sess = sign_data_token(secret, now + 3600, "cr_sess1");
+        let bare = sign_data_token(secret, now + 3600, "-");
+        let expired = sign_data_token(secret, now - 1, "cr_sess1");
+        let wrong_secret = sign_data_token("other-secret", now + 3600, "cr_sess1");
+
+        // Allowed data-plane routes.
+        assert!(valid_data_token(
+            &with_sess,
+            secret,
+            &Method::POST,
+            "/v1/exec",
+            now
+        ));
+        assert!(valid_data_token(
+            &with_sess,
+            secret,
+            &Method::GET,
+            "/v1/files",
+            now
+        ));
+        assert!(valid_data_token(
+            &with_sess,
+            secret,
+            &Method::PUT,
+            "/v1/files",
+            now
+        ));
+        assert!(valid_data_token(
+            &with_sess,
+            secret,
+            &Method::GET,
+            "/v1/sessions/cr_sess1/stream",
+            now
+        ));
+        assert!(valid_data_token(
+            &bare,
+            secret,
+            &Method::POST,
+            "/v1/exec",
+            now
+        ));
+
+        // Rejected: bare token on stream, mismatched session ID, expired, wrong key, admin routes.
+        assert!(!valid_data_token(
+            &bare,
+            secret,
+            &Method::GET,
+            "/v1/sessions/cr_sess1/stream",
+            now
+        ));
+        assert!(!valid_data_token(
+            &with_sess,
+            secret,
+            &Method::GET,
+            "/v1/sessions/cr_other/stream",
+            now
+        ));
+        assert!(!valid_data_token(
+            &expired,
+            secret,
+            &Method::POST,
+            "/v1/exec",
+            now
+        ));
+        assert!(!valid_data_token(
+            &wrong_secret,
+            secret,
+            &Method::POST,
+            "/v1/exec",
+            now
+        ));
+        assert!(!valid_data_token(
+            &with_sess,
+            secret,
+            &Method::POST,
+            "/v1/drain",
+            now
+        ));
+        assert!(!valid_data_token(
+            &with_sess,
+            secret,
+            &Method::POST,
+            "/v1/sessions",
+            now
+        ));
+        assert!(!valid_data_token(
+            &with_sess,
+            secret,
+            &Method::GET,
+            "/v1/dashboard",
+            now
+        ));
+        assert!(!valid_data_token(
+            &with_sess,
+            secret,
+            &Method::GET,
+            "/v1/sync",
+            now
+        ));
+        assert!(!valid_data_token(
+            secret,
+            secret,
+            &Method::POST,
+            "/v1/exec",
+            now
+        ));
+    }
 }

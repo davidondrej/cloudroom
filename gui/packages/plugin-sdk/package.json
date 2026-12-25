@@ -1,6 +1,6 @@
 {
   "name": "@cloudroom/plugin-sdk",
-  "version": "0.6.58",
+  "version": "0.6.64",
   "homepage": "https://github.com/davidondrej/cloudroom#readme",
   "bugs": {
     "url": "https://github.com/davidondrej/cloudroom/issues"
@@ -11,6 +11,7 @@
     "directory": "gui/packages/plugin-sdk"
   },
   "type": "module",
+  "sideEffects": false,
   "publishConfig": {
     "access": "public"
   },

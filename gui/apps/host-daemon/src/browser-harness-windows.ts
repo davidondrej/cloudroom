@@ -195,7 +195,8 @@ VENV = HOME / VERSION
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 # The default browser's https handler, to its profile folder under %LOCALAPPDATA%, as browser-harness names it.
 PROFILES = {"chromehtml": "Google/Chrome/User Data", "msedgehtm": "Microsoft/Edge/User Data",
-            "bravehtml": "BraveSoftware/Brave-Browser/User Data", "chromiumhtm": "Chromium/User Data"}
+            "bravehtml": "BraveSoftware/Brave-Browser/User Data", "chromiumhtm": "Chromium/User Data",
+            "vivaldihtm": "Vivaldi/User Data"}
 
 
 def lock():
@@ -289,12 +290,57 @@ def install():
         uv = lambda *args: subprocess.run([str(tmp / UV_EXE), *args], env=env, stdin=subprocess.DEVNULL, check=True)
         uv("venv", "--quiet", "--clear", "--python", "3.12", str(VENV))
         uv("pip", "install", "--quiet", "--python", str(VENV / SCRIPTS / ("python" + EXE)), f"browser-harness=={VERSION}")
-        for old in HOME.glob("0.*"):
-            if old != VENV:
-                shutil.rmtree(old, ignore_errors=True)
         (VENV / ".ready").touch()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def remove_old():
+    """Removes other versions' venvs, first ending what runs from one (#4496): its daemons outlive it, 0.1.13's never exit
+    on their own, and Windows can't remove a running file, so an upgrade left both. Runs until each is gone."""
+    old = [path for path in HOME.glob("0.*") if path != VENV]
+    try:
+        if old:
+            stop({os.path.normcase(str(path / SCRIPTS / ("python" + EXE))) for path in old})
+    except Exception:
+        pass  # Never fails a run; the next one tries again.
+    for path in old:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def stop(images):
+    """Ends each process whose image is one of these files: only those venvs' own python.exe, whose launcher takes its
+    child, the daemon on the shared Python, with it. Waits a little for each, so its files can go."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.K32EnumProcesses.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    pids, size = (wintypes.DWORD * 65536)(), wintypes.DWORD()
+    if not k.K32EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(size)):
+        return
+    for pid in pids[:size.value // ctypes.sizeof(wintypes.DWORD)]:
+        query = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not query:
+            continue
+        try:
+            image, length = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+            if not (k.QueryFullProcessImageNameW(query, 0, image, ctypes.byref(length))
+                    and os.path.normcase(image.value) in images):
+                continue
+            # Asked for only now, while query keeps its PID from being reused, so it is the same process.
+            handle = k.OpenProcess(0x00100001, False, pid)  # SYNCHRONIZE | PROCESS_TERMINATE
+            if handle:
+                if k.TerminateProcess(handle, 1):
+                    k.WaitForSingleObject(handle, 5000)
+                k.CloseHandle(handle)
+        finally:
+            k.CloseHandle(query)
 
 
 def swap(path, pairs, marker=None):
@@ -327,6 +373,23 @@ def swap(path, pairs, marker=None):
 def patch(pkg):
     # #981: check the default browser's profile folder (BH_CLOUDROOM_PREFER_PROFILE) first; unchanged without it.
     swap(pkg / "daemon.py", [("\nPROFILES = profile_dirs()\n", '\nPROFILES = sorted(profile_dirs(), key=lambda p, pref=os.environ.get("BH_CLOUDROOM_PREFER_PROFILE"): not (pref and p.as_posix().endswith("/" + pref)))\n')])
+    # #4426: 0.1.16 can't start Vivaldi (start vivaldi resolves through App Paths), never sees vivaldi.exe running, and never
+    # looks in its folder, so a default Vivaldi lost to Edge. All or none: its folder alone made recovery start Chrome.
+    admin, daemon = pkg / "admin.py", pkg / "daemon.py"
+    def has(path, text):
+        try:
+            return text in path.read_text(encoding="utf-8")
+        except OSError:
+            return False
+    comet = '\n    ("comet", "Comet", (), None),\n'
+    doctor = '\n            names = ("chrome.exe", "msedge.exe", "helium.exe")\n'
+    swap(admin, [(comet, '\n    ("vivaldi", "Vivaldi", ("vivaldi",), "vivaldi"),' + comet),
+                 (doctor, doctor[:-2] + ', "vivaldi.exe")\n')], '"vivaldi.exe"')
+    if has(admin, '"vivaldi.exe"'):
+        # The folder goes last, so the others keep their order. A file that already has it (an earlier patch) gets the rest.
+        brave = '\n    "BraveSoftware/Brave-Browser/User Data",\n'
+        folder = [] if has(daemon, '"Vivaldi/User Data"') else [(brave + ")\n", brave + '    "Vivaldi/User Data",\n)\n')]
+        swap(daemon, [('"brave.exe", "helium.exe"))', '"brave.exe", "helium.exe", "vivaldi.exe"))'), *folder], '"vivaldi.exe"')
     # #1962: hidden tabs stay unfocused, so Chromium pauses frames and times out screenshots and input. Emulate focus,
     # and omit Runtime.enable (nothing listens to Runtime.* events, Runtime.evaluate works without it, and it leaks to bot detectors).
     swap(pkg / "daemon.py", [
@@ -376,6 +439,17 @@ def patch(pkg):
             raise _IPCResponseTimeout(f"{e}: a {d.get('type')} dialog is open on this tab and blocks it; answer it with cdp('Page.handleJavaScriptDialog', accept=True) (accept=False stays)") from None
         raise
 ''')], "Cloudroom (#1233)")
+    # #3763: a <select> menu left open stalled later mouse input. A mouse timeout with no dialog names that case and
+    # select_option, and sends nothing more.
+    swap(helpers, [('''(accept=False stays)") from None
+        raise
+''', '''(accept=False stays)") from None
+        # Cloudroom (#3763 timeout): a hint, not a check: a page call would outlive this timeout in the daemon and could
+        # take the one-time tab-closed warning meant for the next command.
+        if method == "Input.dispatchMouseEvent":
+            raise _IPCResponseTimeout(f"{e}. If a native <select> menu is open on this tab, it can hold mouse input: choose with select_option(selector, value) instead of clicking it, and if clicks keep timing out, ask the user to close that menu") from None
+        raise
+''')], "Cloudroom (#3763 timeout)")
     # click_at_xy jumps straight to mousePressed+mouseReleased with zero mouse movement and 0 ms dwell,
     # which behavioral WAFs flag as robotic. Move along a short curve first and hold briefly.
     swap(helpers, [('''    cdp("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button=button, clickCount=clicks)
@@ -447,12 +521,25 @@ def select_option(target, value):
         ("\ndef ensure_daemon(wait=None, name=None, env=None):\n", "\n" + SPAWN + "\n\ndef ensure_daemon(wait=None, name=None, env=None):\n"),
         (spawn + "subprocess.Popen(\n", spawn + "(local and _cloudroom_spawn(e)) or subprocess.Popen(\n"),
     ], "_cloudroom_spawn")
+    # Read-only: every daemon's port file, with the token that drives the browser, goes in the one folder Windows Read-only
+    # hides (browser_harness_runtime in client.py), however browser-harness was started and whatever env it got. Required:
+    # without it, a run fails and says to retry, as a failed install does.
+    ipc, pin = pkg / "_ipc.py", '\nBH_RUNTIME_DIR = str(Path.home() / ".config" / "browser-harness" / "runtime")  # Cloudroom: Read-only hides it.\n'
+    swap(ipc, [('\nBH_RUNTIME_DIR = os.environ.get("BH_RUNTIME_DIR") or BH_TMP_DIR\n', pin)])
+    if ipc.is_file() and pin not in ipc.read_text(encoding="utf-8"):
+        raise RuntimeError(f"couldn't pin browser-harness's runtime folder in {ipc}")
+    # #4221: a file patched before kept a silent fallback. Its hook stays; these later definitions replace the old ones.
+    hook = "(local and _cloudroom_spawn(e)) or subprocess.Popen(\n"
+    swap(admin, [
+        ("\ndef ensure_daemon(wait=None, name=None, env=None):\n", "\n" + SPAWN + "\n\ndef ensure_daemon(wait=None, name=None, env=None):\n"),
+        (hook, hook),
+    ], "_cloudroom_here")
 
 
 HINTS = '''# Cloudroom (#1115): fixed hints for known daemon failures. Log text is never shown.
 _CLOUDROOM_HINTS = (
     ((b"chrome://inspect/#remote-debugging",), "The browser is running without remote debugging. Run 'room-cli computer-use setup --browser' to show the one-click setup card (or ask the user to tick 'Allow remote debugging for this browser instance' on their browser's inspect/#remote-debugging page), then retry."),
-    ((b"chrome-not-running",), "No Chromium-based browser is running. Ask the user to open Chrome, Edge, or Brave, then retry."),
+    ((b"chrome-not-running",), "No Chromium-based browser is running. Ask the user to open Chrome, Edge, Brave, or Vivaldi, then retry."),
 )
 
 
@@ -498,7 +585,8 @@ _CLOUDROOM_ENV = ("BU_NAME", "BH_HOME", "BROWSER_HARNESS_HOME", "XDG_CONFIG_HOME
 class _CloudroomDaemon:
     """Popen stand-in: poll() is None while that same process runs. A start time that can't be read means it exited,
     as browser-harness's own PID checks read it, so ensure_daemon cleans up and retries at once."""
-    died = False
+    died = 0  # Once this process saw one exit, its PID.
+    told = False
 
     def __init__(self, pid):
         self.pid, self.started = pid, _process_start_time(pid)
@@ -507,15 +595,37 @@ class _CloudroomDaemon:
         if self.started is not None and _process_start_time(self.pid) == self.started:
             return None
         # Its stderr went nowhere, so the retries start here, as before, and a crash shows in the daemon's log.
-        _CloudroomDaemon.died = True
+        _CloudroomDaemon.died = self.pid
         return 1
+
+
+def _cloudroom_here(why):
+    """None, so the daemon starts here, as before: inside this command, which can end it. Says why once (#4221)."""
+    if not _CloudroomDaemon.told:
+        _CloudroomDaemon.told = True
+        print(f"browser-harness: Cloudroom couldn't start the daemon outside this command ({why}), so it starts here "
+              "and may stop when the command ends; Chrome then asks to Allow again.", file=sys.stderr)
+
+
+def _cloudroom_why(error):
+    """A refusal's status and Cloudroom's own reason, else the error."""
+    if not isinstance(error, urllib.error.HTTPError):
+        return f"{type(error).__name__}: {error}"
+    try:
+        said = json.loads(error.read(4096))
+        said = said.get("error") or said.get("message")
+    except Exception:
+        said = None
+    return f"HTTP {error.code}" + (f": {said}" if isinstance(said, str) else "")
 
 
 def _cloudroom_spawn(env):
     """The daemon Cloudroom's host daemon started, or None to start it here, as before."""
     port = env.get("ROOM_HOST_DAEMON_PORT", "")
-    if _CloudroomDaemon.died or not port.isdigit():
-        return None
+    if not port.isdigit():
+        return None  # No host daemon to ask (a loop's script, the user's own terminal): the usual start, no failure.
+    if _CloudroomDaemon.died:
+        return _cloudroom_here(f"this command can't see the one it started, process {_CloudroomDaemon.died}, running")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def post(path, body, token=None):
@@ -528,9 +638,9 @@ def _cloudroom_spawn(env):
         proof = post("/caller-proofs", {})
         folder, name = Path(proof["directory"]), proof["id"]
         # Only a new file, named as Cloudroom names proofs, in this data folder's caller-proofs folder.
-        if not (re.fullmatch(r"[0-9a-f]{12}-[0-9a-f]{32}", name)
-                and folder.samefile(Path(sys.executable).parents[3] / "caller-proofs")):
-            return None
+        mine = Path(sys.executable).parents[3] / "caller-proofs"
+        if not (re.fullmatch(r"[0-9a-f]{12}-[0-9a-f]{32}", name) and folder.samefile(mine)):
+            return _cloudroom_here(f"its caller proof {folder / name} is not in {mine}")
         f = open(folder / name, "x")
         try:
             with f:
@@ -538,13 +648,13 @@ def _cloudroom_spawn(env):
             token = post("/caller-proofs/" + name, {"claim": proof["claim"]})["token"]
         finally:
             (folder / name).unlink(missing_ok=True)
-    except Exception:
-        return None
+    except Exception as error:
+        return _cloudroom_here(_cloudroom_why(error))
     try:
         env = {k: v for k, v in env.items() if k.upper() in _CLOUDROOM_ENV}
         pid = post("/browser-harness/daemon", {"python": sys.executable, "env": env}, token)["pid"]
-    except urllib.error.HTTPError:
-        return None  # Refused, so nothing started (an older Cloudroom too).
+    except urllib.error.HTTPError as error:
+        return _cloudroom_here(_cloudroom_why(error))  # Refused, so nothing started (an older Cloudroom too).
     except Exception as error:
         # It may have started one; a second would raise a second popup.
         raise RuntimeError(f"Cloudroom did not confirm it started the browser-harness daemon ({error}). Retry once.") from None
@@ -553,22 +663,54 @@ def _cloudroom_spawn(env):
     return _CloudroomDaemon(pid)'''
 
 
+def caller_runtime(environ):
+    """The runtime folder 0.1.16 would use from these settings (_ipc.py, paths.py), or None for its own default."""
+    raw = environ.get("BH_RUNTIME_DIR") or environ.get("BH_TMP_DIR")
+    home = environ.get("BH_HOME") or environ.get("BROWSER_HARNESS_HOME")
+    base = environ.get("XDG_CONFIG_HOME")
+    try:
+        if raw:
+            return Path(raw).expanduser().resolve()
+        if home:
+            return Path(home).expanduser().resolve() / "runtime"
+        if base:
+            return (Path(base).expanduser() / "browser-harness").resolve() / "runtime"
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
 def default_profile():
     """The default browser's profile folder, so it wins over other open browsers; "" when unknown."""
     try:
         import winreg
     except ImportError:
         return ""
-    base = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https" + "\\"
-    # Newer Windows 11 keeps the choice in UserChoiceLatest\ProgId. Per-user installs add ".<hash>" (ChromeHTML.ABC).
-    for key in ("UserChoiceLatest\\ProgId", "UserChoiceLatest", "UserChoice"):
+    def read(root, key, name):
         try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base + key) as k:
-                prog = str(winreg.QueryValueEx(k, "ProgId")[0])
+            with winreg.OpenKey(root, key) as k:
+                return str(winreg.QueryValueEx(k, name)[0])
         except OSError:
-            continue
-        return PROFILES.get(prog.lower().split(".", 1)[0], "")
-    return ""
+            return ""
+    user = winreg.HKEY_CURRENT_USER
+    base = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https" + "\\"
+    # Per-user installs add ".<hash>" (ChromeHTML.ABC). Newer Windows 11 keeps the choice in UserChoiceLatest\ProgId,
+    # but uses it only once it sets HashVersion; until then UserChoice counts and UserChoiceLatest is a leftover (#4204).
+    newer = read(user, base + "UserChoiceLatest\\ProgId", "ProgId") or read(user, base + "UserChoiceLatest", "ProgId")
+    prog = read(user, base + "UserChoice", "ProgId") or newer
+    if newer and prog.lower() != newer.lower():
+        try:
+            out = subprocess.run([str(Path(os.environ.get("SystemRoot", "C:/Windows"), "System32", "whoami.exe")), "/user", "/fo", "csv", "/nh"],
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=5,
+                                 creationflags=NO_WINDOW).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        sid = re.search(r'"(S-1-[\d-]+)"', out)
+        key = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SystemProtectedUserData\\%s\\AnyoneRead\\AppDefaults"
+        version = sid and read(winreg.HKEY_LOCAL_MACHINE, key % sid[1], "HashVersion")
+        if version and version.isdigit() and int(version) > 0:
+            prog = newer
+    return PROFILES.get(prog.lower().split(".", 1)[0], "")
 
 
 # 0.1.16's answers to skill, --help and --version, served before the lock so reading them installs nothing (#3120).
@@ -628,6 +770,7 @@ def main(args):
         # .ready stays when antivirus or a cleanup tool removes an executable, so reinstall then too (#3606).
         if not all(p.is_file() for p in (VENV / ".ready", exe, VENV / SCRIPTS / ("python" + EXE))):
             install()
+        remove_old()
         patch(VENV.joinpath(*SITE, "browser_harness"))
     except Exception as e:
         print(f"browser-harness: install failed ({e}). Retry once; if it fails again, tell the user.", file=sys.stderr)
@@ -639,11 +782,30 @@ def main(args):
     env.setdefault("BROWSER_USE_OFFLINE", "1")
     env.setdefault("BH_TAB_MARKER", "0")
     env.setdefault("PYTHONUTF8", "1")
+    # Each daemon's port file holds the token that drives the user's browser, and Windows can't keep Read-only commands
+    # off loopback. So it always goes in the one folder Read-only hides (browser_harness_runtime in client.py), 0.1.16's
+    # default, whatever runtime folder the caller set; patch() pins it in _ipc.py too. The daemon gets this env as well.
+    # A remote browser's name (bu-*.remote, so it never falls back to the local browser) and a BH_CDP_DENY mode (bu-*.deny)
+    # move there from the caller's own folder, copied so each copy takes that folder's label. A remote browser started
+    # before then starts again, as after its timeout.
+    runtime, old = Path.home() / ".config" / "browser-harness" / "runtime", caller_runtime(os.environ)
+    try:
+        for kept in [*old.glob("bu-*.remote"), *old.glob("bu-*.deny")] if old and old != runtime.resolve() else []:
+            if not (runtime / kept.name).exists():
+                runtime.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(kept, runtime / kept.name)
+            kept.unlink()
+    except OSError:
+        pass  # The next run moves the rest.
+    env["BH_RUNTIME_DIR"] = str(runtime)
     # #1335: BU_CDP_URL is an HTTP address. Pass a ws:// or wss:// one on as BU_CDP_WS.
     if env.get("BU_CDP_URL", "").startswith(("ws://", "wss://")):
         env["BU_CDP_WS"] = env.get("BU_CDP_WS") or env["BU_CDP_URL"]
         del env["BU_CDP_URL"]
-    if (not args or args[0] == "-c") and not (env.get("BU_CDP_WS") or env.get("BU_CDP_URL") or env.get("BU_NAME")):
+    # Every command that may start the shared daemon gets the default browser, not only bare runs and -c (#4281).
+    browser = not args or args[0] not in {"skill", "--help", "-h", "--version", "-V", "--reload", "--doctor", "doctor", "stop", "auth",
+                                          "telemetry", "recordings", "video", "--update", "feedback", "mac-approve"}
+    if browser and not (env.get("BU_CDP_WS") or env.get("BU_CDP_URL") or env.get("BU_NAME")):
         env["BH_CLOUDROOM_PREFER_PROFILE"] = default_profile()
     # One shared daemon for the user's local browser, with BH_OWNER per thread so parallel agents never act
     # in each other's tab and Chrome asks to Allow once per browser run instead of once per thread.
@@ -655,9 +817,9 @@ def main(args):
         if not env.get("BU_NAME") and endpoint:
             env["BU_NAME"] = f"{thread_key[:53]}-{zlib.crc32(endpoint.encode())}"
             env.setdefault("BH_IDLE_EXIT", "7200")
-        elif (not args or args[0] == "-c") and not (endpoint or env.get("BU_NAME")):
+        elif browser and not (endpoint or env.get("BU_NAME")):
             pref = env.get("BH_CLOUDROOM_PREFER_PROFILE", "")
-            app = "Brave" if "Brave" in pref else "Edge" if "Edge" in pref else "Chromium" if "Chromium" in pref else "Chrome" if "Chrome" in pref else ""
+            app = next((name for name in ("Brave", "Edge", "Vivaldi", "Chromium", "Chrome") if name in pref), "")
             cli = env.get("ROOM_CLI") or shutil.which("room-cli")
             if cli:
                 cmd = [cli, "computer-use", "browser-active", *(["--app", app] if app else [])]

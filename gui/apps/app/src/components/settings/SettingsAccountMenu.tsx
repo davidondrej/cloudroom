@@ -8,14 +8,14 @@ import {
   DropdownMenuTrigger,
 } from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
-import { hideEmail, usePrivacyMode } from "@cloudroom/shared-ui/lib/privacy-mode";
+import { hideEmail, useStreamerMode } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { CreditsBar } from "@/components/CloudQueue";
 import { useCloseMobileSidebar } from "@/components/ui/sidebar.js";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { CLOUD_CREDITS_SETTINGS_PATH } from "@/lib/route-paths";
-import { openUpgrade } from "@/lib/upgrade-prompt";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { CLOUD_CREDITS_SETTINGS_PATH } from "@/lib/links/routes";
+import { inNativeApp, openUpgrade } from "@/lib/upgrade-prompt";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { SignOutDialog } from "./CloudroomAccountSettings";
 import { getSettingsSectionRoutePath } from "./settings-sections";
 
@@ -88,7 +88,7 @@ export function SettingsAccountMenu() {
   const navigate = useNavigate();
   const closeOnMobile = useCloseMobileSidebar();
   const [signOutOpen, setSignOutOpen] = useState(false);
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
   const email = status?.signingIn ? undefined : status?.account?.email;
   const account = getSettingsSectionRoutePath("account");
 
@@ -117,7 +117,7 @@ export function SettingsAccountMenu() {
     );
   }
 
-  // Privacy mode hides the email here too, and the avatar's first letter with it.
+  // Streamer mode hides the email here too, and the avatar's first letter with it.
   const shown = hideEmail(email, privacy);
   const ready = status?.ready === true;
   const plan = status?.plan
@@ -187,13 +187,13 @@ export function SettingsAccountMenu() {
                   </span>{" "}
                   {extra > 0 ? "credits left" : `/ ${usage.creditsLimit.toLocaleString("en-US")} left`}
                 </span>
-                <button
+                {!inNativeApp() && <button
                   type="button"
-                  className="shrink-0 border border-primary/60 px-1.5 leading-5 text-primary-text hover:bg-primary/10"
+                  className="shrink-0 border border-border px-1.5 leading-5 text-primary-text hover:bg-primary/10"
                   onClick={() => openUpgrade("account_menu_buy")}
                 >
                   + buy more
-                </button>
+                </button>}
               </div>
               <CreditsBar
                 className="mt-1.5 h-1 bg-foreground/10"
@@ -238,7 +238,7 @@ export function SettingsAccountMenu() {
               onSelect={() => go(CLOUD_CREDITS_SETTINGS_PATH)}
             />
           )}
-          <MenuItem
+          {!inNativeApp() && <MenuItem
             icon="CreditCard"
             label="Plan & billing"
             detail={
@@ -249,7 +249,7 @@ export function SettingsAccountMenu() {
               />
             }
             onSelect={() => openUpgrade("account_menu")}
-          />
+          />}
           {/* Paid plans and $30+ credit buyers include a 1:1 call (docs/scopes/calls.md#one-booking-page). */}
           {((status?.plan && status.plan !== "free") || status?.planUsage?.callEligible) && (
             <MenuItem

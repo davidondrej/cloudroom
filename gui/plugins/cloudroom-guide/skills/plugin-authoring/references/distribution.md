@@ -8,7 +8,7 @@ does not cover:
 1. **`room-cli plugin types`**, run in the plugin directory (or given its path),
    syncs that plugin's SDK surface to the running Cloudroom — no server needed. For a
    plugin that depends on the npm package it repins the exact
-   `@cloudroom-dev/plugin-sdk` (or legacy `@get-bb/plugin-sdk`) devDependency to this
+   `@cloudroom-dev/plugin-sdk` devDependency to this
    Cloudroom's SDK version (a `dependencies` pin stays in `dependencies` when
    server or host code imports an SDK subpath) and brings the
    runtime-shimmed packages' type-only devDependencies (sonner, vaul, the
@@ -19,23 +19,15 @@ does not cover:
    thousands of lines behind. `--check` compares declared files and package
    pins without writing. Build and dev refresh legacy declarations and warn
    about stale package pins; they do not repin installed packages or lockfiles.
-2. **Read the bundled declarations** — the authoritative surface, ~13,000
-   lines of readable declarations with doc comments:
-   - plugins scaffolded by a current cloudroom depend on `@cloudroom-dev/plugin-sdk`, so after
-     `npm install` read
-     `node_modules/@cloudroom-dev/plugin-sdk/bundled-types/bb-plugin-sdk.d.ts`
-     (`bb-plugin-sdk-app.d.ts` for frontend symbols and
-     `bb-plugin-sdk-host.d.ts` for the host entry; BB plugins using `@get-bb/plugin-sdk`
-     continue to build and run unchanged);
-   - plugins scaffolded before that still carry the root declaration in
-     `types/bb-plugin-sdk.d.ts` (plus `types/bb-plugin-sdk-app.d.ts` for an
-     app), which the plugin's `tsconfig.json` maps
-     `@get-bb/plugin-sdk` onto. Read whichever the plugin in front of you has.
-     That layout still works for existing entries, but migrate before adding
-     `bb.host` so the `/host` and `/testing/host` subpaths are present;
-     `room-cli plugin migrate` converts such a plugin to the npm package (it
-     prints the plan and asks first, and needs `--yes` when stdin is not a
-     terminal). Never migrate a plugin the user did not ask you to migrate.
+2. **Search the bundled declarations** — the authoritative surface, with doc
+   comments, in `node_modules/@cloudroom-dev/plugin-sdk/bundled-types/` after
+   `npm install`: `room-plugin-sdk.d.ts` for the backend, `room-plugin-sdk-app.d.ts`
+   for the frontend, and one file per SDK subpath, such as
+   `room-plugin-sdk-host.d.ts`. BB plugins still build and run unchanged.
+   Older plugins keep their declarations in `types/` instead, and
+   `room-cli plugin migrate` moves them to the npm package (it asks first, and needs
+   `--yes` when stdin is not a terminal). Never migrate a plugin the user did not
+   ask you to migrate.
 3. **`git clone --depth 1 https://github.com/davidondrej/cloudroom`** for host behavior or
    a reference implementation: `packages/plugin-sdk/src/`,
    `apps/server/src/services/plugins/`, `plugins/`.
@@ -50,11 +42,11 @@ Users can install third-party plugins directly from a local path, npm package,
 or Git repository:
 
 ```sh
-room-cli plugin install ./bb-plugin-notes
-room-cli plugin install npm:bb-plugin-notes@^1.0.0
-room-cli plugin install https://github.com/acme/bb-plugin-notes
-room-cli plugin install git:https://github.com/acme/bb-plugin-notes.git@main
-room-cli plugin install git:https://github.com/acme/bb-plugin-notes.git@^1.2.0
+room-cli plugin install ./room-plugin-notes
+room-cli plugin install npm:room-plugin-notes@^1.0.0
+room-cli plugin install https://github.com/acme/room-plugin-notes
+room-cli plugin install git:https://github.com/acme/room-plugin-notes.git@main
+room-cli plugin install git:https://github.com/acme/room-plugin-notes.git@^1.2.0
 ```
 
 A bare HTTP(S) repository URL tracks its default branch. Use the `git:` form
@@ -79,7 +71,7 @@ fix as a new version rather than retagging.
 ### Several plugins in one repository
 
 Keep each plugin in its own directory with its own `package.json`, then index
-the directories in a `.bb/plugins.json` collection manifest at the repository
+the directories in a `.cloudroom/plugins.json` collection manifest at the repository
 root:
 
 ```json
@@ -99,8 +91,8 @@ file is an index only — it never overrides a plugin's identity, branding,
 entry points, or engine ranges. Users install one plugin at a time:
 
 ```sh
-room-cli plugin install git:https://github.com/acme/bb-plugins.git@main --plugin notes
-room-cli plugin install git:https://github.com/acme/bb-plugins.git@main --subdirectory plugins/notes
+room-cli plugin install git:https://github.com/acme/room-plugins.git@main --plugin notes
+room-cli plugin install git:https://github.com/acme/room-plugins.git@main --subdirectory plugins/notes
 room-cli plugin install path:. --plugin notes
 ```
 
@@ -116,7 +108,7 @@ installing an entry runs the same install pipeline a direct install runs.
 
 ```json
 {
-  "$schema": "https://getbb.app/schemas/marketplace.schema.json",
+  "$schema": "https://www.cloudroom.dev/marketplace/schemas/marketplace.schema.json",
   "schemaVersion": 1,
   "name": "acme-plugins",
   "displayName": "Acme Plugins",
@@ -131,7 +123,7 @@ installing an entry runs the same install pipeline a direct install runs.
       "author": { "name": "Acme", "github": "acme", "url": "https://acme.dev" },
       "source": {
         "git": {
-          "url": "https://github.com/acme/bb-plugins.git",
+          "url": "https://github.com/acme/room-plugins.git",
           "subdir": "plugins/notes",
           "range": "^1.0.0",
           "tagPrefix": "notes/"
@@ -154,7 +146,7 @@ Host it three ways, and users add whichever fits:
 
 ```sh
 room-cli marketplace add https://plugins.acme.dev/marketplace.json
-room-cli marketplace add git:github.com/acme/bb-marketplace@main
+room-cli marketplace add git:github.com/acme/room-marketplace@main
 room-cli marketplace add path:/work/acme-marketplace
 room-cli marketplace list
 room-cli marketplace refresh acme-plugins
@@ -190,7 +182,7 @@ publishing a new version brings it back.
 
 ### Store listing text
 
-A store listing has two text fields. The short `bb.description` in
+A store listing has two text fields. The short `room.description` in
 package.json is the one-sentence hook. It appears on every browse card and as
 the lead paragraph on the detail page. Keep it under about 140 characters.
 State the outcome the user gets.
@@ -200,18 +192,14 @@ detail page shows it in an Overview section under the lead paragraph in the
 app. `room-cli plugin new` scaffolds one, and a plugin that is only installed from
 a local path or a private source still reads better with one.
 
-The file is the same claim as `bb.description` at length: the same outcome, the
+The file is the same claim as `room.description` at length: the same outcome, the
 same surfaces, no capability the short text does not imply. Treat the two as
-one text in two lengths. Whenever you change `bb.description`, or add or remove
+one text in two lengths. Whenever you change `room.description`, or add or remove
 a surface, update this file in the same change so the lead paragraph and the
 Overview section never disagree.
 
-A marketplace submission copies the file into the marketplace repository as
-`overview/<plugin-id>.md` and references it from the entry with
-`"overview": "./overview/<plugin-id>.md"`. A bundled Cloudroom plugin uses the same
-file, and the room-official generator folds it into the built catalog.
-
-Follow these rules. Marketplace CI rejects a file that breaks one.
+An entry in your own marketplace shows the file with
+`"overview": "./overview/<plugin-id>.md"`. Follow these rules:
 
 - UTF-8 text with a maximum of 4000 characters. Aim for 700 to 1800.
 - Headings, paragraphs, emphasis, strong text, strikethrough, inline code,

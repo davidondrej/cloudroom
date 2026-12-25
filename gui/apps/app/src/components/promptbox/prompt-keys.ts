@@ -25,6 +25,7 @@ export interface PromptKeyContext {
     | "selectNext"
     | "selectPrevious"
     | "applySelected"
+    | "pickTyped"
     | "dismiss"
   >;
   history: PromptHistory;
@@ -33,6 +34,8 @@ export interface PromptKeyContext {
   onEscape: (() => void) | undefined;
   /** Runs before Enter submits. Returning true keeps the prompt unsent. */
   onEnterKey: (() => boolean) | undefined;
+  /** Runs on Tab when no menu or grey suggestion takes it. */
+  onTabKey: (() => void) | undefined;
   /** App-wide shortcuts get the key before the prompt does. */
   runAppShortcut: (event: KeyboardEvent) => boolean;
   submit: () => void;
@@ -72,14 +75,17 @@ const typeaheadKeys: PromptKeyHandler = (context) => {
     typeahead.selectPrevious();
   } else if ((event.key === "Enter" || event.key === "Tab") && hasRows) {
     const picked = typeahead.applySelected();
-    // A built-in command such as /compact has no arguments, so Enter also sends it.
+    // A built-in command such as /compact has no arguments, so Enter also sends it. `/swarm <task>` waits for its task.
     if (
       event.key === "Enter" &&
       picked?.kind === "command" &&
-      picked.origin === "builtin"
+      picked.origin === "builtin" &&
+      picked.argumentHint === null
     ) {
       context.submitAfterRender();
     }
+  } else if (event.key === " " && !hasModifier(event) && typeahead.pickTyped()) {
+    // The pick adds its own space.
   } else if (event.key === "Escape") {
     typeahead.dismiss();
   } else {
@@ -100,6 +106,13 @@ const ghostTextKey: PromptKeyHandler = ({
     return false;
   event.preventDefault();
   acceptGhostText();
+  return true;
+};
+
+const tabKey: PromptKeyHandler = ({ event, typeahead, onTabKey }) => {
+  if (!onTabKey || typeahead.isOpen || event.key !== "Tab" || hasModifier(event)) return false;
+  event.preventDefault();
+  onTabKey();
   return true;
 };
 
@@ -166,6 +179,7 @@ const submitKey: PromptKeyHandler = ({
 const HANDLERS: readonly PromptKeyHandler[] = [
   typeaheadKeys,
   ghostTextKey,
+  tabKey,
   escapeKey,
   historyKeys,
   modifierSubmitKey,
@@ -175,8 +189,12 @@ const HANDLERS: readonly PromptKeyHandler[] = [
 
 /** Returns true when the key was handled and the editor must not act on it. */
 export function handlePromptKey(context: PromptKeyContext): boolean {
-  return (
-    context.runAppShortcut(context.event) ||
-    HANDLERS.some((handle) => handle(context))
-  );
+  const { event } = context;
+  if (context.runAppShortcut(event)) return true;
+  // An unavailable or rebound Hard Queue shortcut must never send as plain Enter.
+  if (event.key === "Enter" && event.altKey) {
+    event.preventDefault();
+    return true;
+  }
+  return HANDLERS.some((handle) => handle(context));
 }

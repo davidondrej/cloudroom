@@ -166,7 +166,7 @@ const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 export async function fetchPluginCliContributions(
   baseUrl: string,
   timeoutMs: number = DEFAULT_DISCOVERY_MS,
-  opts: { sleep?: (ms: number) => Promise<void>; lastWindowMs?: number; once?: boolean } = {},
+  opts: { sleep?: (ms: number) => Promise<void>; lastWindowMs?: number; once?: boolean; waitOutRefusals?: boolean } = {},
 ): Promise<DiscoveryOutcome> {
   const wait = opts.sleep ?? pause;
   // Retry discovery with widening timeouts to survive brief server startup or event-loop spikes (#1533).
@@ -214,7 +214,13 @@ export async function fetchPluginCliContributions(
         ),
       };
     } catch (err) {
-      if (i === windows.length - 1 || !inspectNetworkError(err).retryable) {
+      const diag = inspectNetworkError(err);
+      // A command waits out a restarting server's refusals, as built-in commands do: a refusal tries the next
+      // window, and cliFetch's 5 s refused window still bounds the total. Help and listing keep the short window,
+      // and the Linux sandbox, which refuses every connection, never waits (#4495).
+      const again =
+        diag.retryable || (opts.waitOutRefusals === true && diag.refused && linuxSandboxRefusedMessage() === undefined);
+      if (i === windows.length - 1 || !again) {
         return { outcome: "unreachable", cause: err, attempts: i + 1, lastTimeoutMs: win };
       }
       await wait(RETRY_PAUSE_MS[i]!);
@@ -454,7 +460,7 @@ export async function runPluginCliCommand(
     // A wake is created before the plugin answers, so a lost answer may hide a live timer (#3414).
     const lostWake =
       pluginId === "automations" && finalArgv[0] === "wake" && (!payload || res.status >= 500)
-        ? `\nThe wake may already exist. Check room-cli loop list --project <id> for this thread's project before you send it again.`
+        ? `\nThe wake event may already exist. Check room-cli wake list before you send it again.`
         : "";
     await writeFlushed(streams.stderr, msg + lostWake);
     return 1;

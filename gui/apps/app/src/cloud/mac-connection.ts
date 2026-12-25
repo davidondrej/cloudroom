@@ -1,5 +1,5 @@
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { wsManager } from "@/lib/ws";
+import { wsManager } from "@/lib/net/socket";
 
 export const viewingOtherMac = () =>
   getRoomDesktopInfo() !== null && window.location.hostname.endsWith(".cloudroom.run");

@@ -1,0 +1,24 @@
+{
+  "cloud_code": {
+    "setup": ["claude_auth_required", "codex_auth_required", "cursor_auth_required", "antigravity_auth_required", "hermes_auth_required", "harness_not_configured", "hermes_local_provider", "invalid_model", "invalid_provider", "invalid_reasoning_effort", "invalid_service_tier", "plan_credits", "vps_busy", "vps_offline"],
+    "provider": ["codex_usage_limit"],
+    "cloudroom": ["service_stopping", "service_draining", "session_waking", "cloudroom_start_timed_out", "cloudroom_unavailable", "storage_blocked", "storage_unavailable", "moving", "switching"]
+  },
+  "http_status": {
+    "setup": ["401", "403"],
+    "provider": ["402", "429", "500", "502", "503", "504", "529"]
+  },
+  "provider_code": {
+    "setup": ["authentication_failed", "unauthorized", "oauth_org_not_allowed", "codex_helper_missing"],
+    "provider": ["rate_limit", "usageLimitExceeded", "usage_limit_reached", "rateLimitExceeded", "cloud_plan_limit", "billing_error", "modelNotFound", "model_not_found", "internalServerError", "serverOverloaded", "contextWindowExceeded", "sessionBudgetExceeded", "flexUnavailable", "policyCapacityUnavailable", "cyberPolicy", "misalignmentPolicyViolation"],
+    "unknown": ["badRequest", "threadRollbackFailed", "sandboxError", "tooManyDenials", "httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected", "responseTooManyFailedAttempts", "activeTurnNotSteerable"]
+  },
+  "disconnect_kind": {
+    "cloudroom": ["daemon_died", "daemon_replaced"]
+  },
+  "error_category": {
+    "setup": ["unauthorized", "auth-required", "cli-missing", "missing-executable", "provider-cli-unsupported-version", "path-not-found", "thread-provisioning-failed", "worktree-checkout-missing"],
+    "provider": ["rate-limit", "billing", "budget-exceeded", "policy", "context-window-exceeded", "max-output-tokens", "max-turns", "overloaded", "model-rejected", "structured-output-retries"],
+    "cloudroom": ["host-connection-lost", "host-connection-interrupted", "rpc-timeout", "process-lost", "receipt-unknown-after-restart", "prompt-unknown-after-restart", "workspace-type-mismatch"]
+  }
+}

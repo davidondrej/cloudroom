@@ -1,7 +1,7 @@
 import { getProjectSourceByHost } from "@cloudroom/db";
 import type { ProjectWorkspaceRoutingQuery } from "@cloudroom/server-contract";
-import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
+import type { AppDeps } from "../../types.js";
 import {
   assertUsableHostId,
   requirePrimaryHostId,
@@ -11,115 +11,110 @@ import {
   requireReadyEnvironment,
 } from "../lib/entity-lookup.js";
 
-interface ProjectWorkspaceTarget {
-  hostId: string;
-  path: string;
-}
+type RoutingDeps = Pick<AppDeps, "config" | "db" | "hub">;
 
-interface ResolveProjectWorkspaceArgs extends ProjectWorkspaceRoutingQuery {
+interface RoutingRequest extends ProjectWorkspaceRoutingQuery {
   projectId: string;
 }
 
-function requireProjectEnvironment(
-  deps: Pick<AppDeps, "db">,
-  args: { environmentId: string; projectId: string; ready: boolean },
-) {
-  const environment = args.ready
-    ? requireReadyEnvironment(deps.db, args.environmentId)
-    : requireEnvironment(deps.db, args.environmentId);
-  if (environment.projectId !== args.projectId) {
-    throw new ApiError(404, "environment_not_found", "Environment not found");
-  }
-  return environment;
+export interface ProjectCommandWorkspace {
+  cwd: string | null;
+  hostId: string;
 }
 
-function resolveProjectSourceOnHost(
-  deps: Pick<AppDeps, "db">,
-  args: { hostId: string; projectId: string },
-): ProjectWorkspaceTarget | null {
-  const source = getProjectSourceByHost(deps.db, args.projectId, args.hostId);
-  if (!source || source.type !== "local_path") {
-    return null;
+class ProjectWorkspaceRouter {
+  constructor(private readonly deps: RoutingDeps) {}
+
+  private localCheckoutPath(projectId: string, hostId: string): string | null {
+    const row = getProjectSourceByHost(this.deps.db, projectId, hostId);
+    return row?.type === "local_path" ? row.path : null;
   }
-  return { hostId: source.hostId, path: source.path };
+
+  private verifiedHostId(explicitHostId: string | undefined): string {
+    const hostId = explicitHostId ?? requirePrimaryHostId(this.deps);
+    assertUsableHostId(this.deps, { hostId });
+    return hostId;
+  }
+
+  private ownedEnvironment(
+    projectId: string,
+    environmentId: string,
+    mustBeReady: boolean,
+  ) {
+    const row = mustBeReady
+      ? requireReadyEnvironment(this.deps.db, environmentId)
+      : requireEnvironment(this.deps.db, environmentId);
+    if (row.projectId !== projectId) {
+      throw new ApiError(404, "environment_not_found", "Environment not found");
+    }
+    assertUsableHostId(this.deps, { hostId: row.hostId });
+    return row;
+  }
+
+  resolveStrict(req: RoutingRequest): { hostId: string; path: string } {
+    if (req.environmentId !== undefined) {
+      const env = this.ownedEnvironment(req.projectId, req.environmentId, true);
+      if (env.path === null) {
+        throw new ApiError(
+          409,
+          "environment_not_ready",
+          "Environment workspace is not ready",
+        );
+      }
+      return { hostId: env.hostId, path: env.path };
+    }
+
+    const hostId = this.verifiedHostId(req.hostId);
+    const localPath = this.localCheckoutPath(req.projectId, hostId);
+    if (localPath !== null) {
+      return { hostId, path: localPath };
+    }
+    if (req.hostId !== undefined) {
+      throw new ApiError(
+        404,
+        "invalid_request",
+        "Project has no local-path source for host",
+      );
+    }
+    throw new ApiError(
+      409,
+      "invalid_request",
+      "Project has no local-path source for the primary host. Choose its machine or environment (--machine or --environment).",
+    );
+  }
+
+  resolveCommand(req: RoutingRequest): ProjectCommandWorkspace {
+    if (req.environmentId !== undefined) {
+      const env = this.ownedEnvironment(
+        req.projectId,
+        req.environmentId,
+        false,
+      );
+      const readyPath = env.status === "ready" ? env.path : null;
+      return {
+        hostId: env.hostId,
+        cwd: readyPath ?? this.localCheckoutPath(req.projectId, env.hostId),
+      };
+    }
+
+    const hostId = this.verifiedHostId(req.hostId);
+    return {
+      hostId,
+      cwd: this.localCheckoutPath(req.projectId, hostId),
+    };
+  }
 }
 
 export function resolveProjectWorkspaceTarget(
-  deps: Pick<AppDeps, "config" | "db" | "hub">,
-  args: ResolveProjectWorkspaceArgs,
-): ProjectWorkspaceTarget {
-  if (args.environmentId !== undefined) {
-    const environment = requireProjectEnvironment(deps, {
-      environmentId: args.environmentId,
-      projectId: args.projectId,
-      ready: true,
-    });
-    assertUsableHostId(deps, { hostId: environment.hostId });
-    if (environment.path === null) {
-      throw new ApiError(
-        409,
-        "environment_not_ready",
-        "Environment workspace is not ready",
-      );
-    }
-    return { hostId: environment.hostId, path: environment.path };
-  }
-
-  const hostId = args.hostId ?? requirePrimaryHostId(deps);
-  assertUsableHostId(deps, { hostId });
-  const source = resolveProjectSourceOnHost(deps, {
-    hostId,
-    projectId: args.projectId,
-  });
-  if (source) {
-    return source;
-  }
-  throw new ApiError(
-    args.hostId !== undefined ? 404 : 409,
-    "invalid_request",
-    args.hostId !== undefined
-      ? "Project has no local-path source for host"
-      : "Project has no local-path source for the primary host. Choose its machine or environment (--machine or --environment).",
-  );
-}
-
-export interface ProjectCommandWorkspace {
-  hostId: string;
-  cwd: string | null;
+  deps: RoutingDeps,
+  args: RoutingRequest,
+): { hostId: string; path: string } {
+  return new ProjectWorkspaceRouter(deps).resolveStrict(args);
 }
 
 export function resolveProjectCommandWorkspace(
-  deps: Pick<AppDeps, "config" | "db" | "hub">,
-  args: ResolveProjectWorkspaceArgs,
+  deps: RoutingDeps,
+  args: RoutingRequest,
 ): ProjectCommandWorkspace {
-  if (args.environmentId !== undefined) {
-    const environment = requireProjectEnvironment(deps, {
-      environmentId: args.environmentId,
-      projectId: args.projectId,
-      ready: false,
-    });
-    assertUsableHostId(deps, { hostId: environment.hostId });
-    if (environment.status === "ready" && environment.path !== null) {
-      return { hostId: environment.hostId, cwd: environment.path };
-    }
-    return {
-      hostId: environment.hostId,
-      cwd:
-        resolveProjectSourceOnHost(deps, {
-          hostId: environment.hostId,
-          projectId: args.projectId,
-        })?.path ?? null,
-    };
-  }
-
-  const hostId = args.hostId ?? requirePrimaryHostId(deps);
-  assertUsableHostId(deps, { hostId });
-  return {
-    hostId,
-    cwd:
-      resolveProjectSourceOnHost(deps, {
-        hostId,
-        projectId: args.projectId,
-      })?.path ?? null,
-  };
+  return new ProjectWorkspaceRouter(deps).resolveCommand(args);
 }

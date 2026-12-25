@@ -20,7 +20,7 @@ import {
 import { FilePreview } from "@/components/right-panel/tabs/file-preview";
 import { ProvenancePill } from "@/components/tools/ProvenancePill";
 import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing";
-import { useClipboardCopy } from "@/lib/clipboard";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
 
 interface SkillDetailViewProps {
   leading?: ReactNode;

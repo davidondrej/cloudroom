@@ -1,13 +1,23 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { constants, existsSync, statSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, win32 } from "node:path";
 import { promisify } from "node:util";
-import { access, mkdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import {
   bundledWindowsPython,
   gitShell,
   normalizeWindowsEnv,
   terminateWindowsProcessTrees,
+  withoutSecureTransportCurl,
 } from "@cloudroom/process-utils";
 import {
   AUTOMATION_SCRIPT_TIMEOUT_MAX_MS,
@@ -374,7 +384,8 @@ function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
 export interface ScriptRunScope {
   readonly stopped: boolean;
   track(child: ChildProcess): () => void;
-  stop(): void;
+  /** Resolves with how many script process groups were still alive after SIGKILL and a bounded wait. */
+  stop(): Promise<number>;
 }
 
 /** Tracks active script child processes so plugin reload/dispose terminates their process groups cleanly. */
@@ -395,26 +406,171 @@ export function createScriptRunScope(): ScriptRunScope {
         active.delete(child);
       };
     },
-    stop() {
-      if (stopped) return;
+    async stop() {
+      if (stopped) return 0;
       stopped = true;
       const children = [...active];
       active.clear();
+      if (children.length === 0) return 0;
       for (const child of children) {
         signalProcessGroup(child, "SIGTERM");
       }
-      if (children.length > 0) {
-        const force = setTimeout(() => {
-          for (const child of children) {
-            if (child.exitCode === null && child.signalCode === null) {
-              signalProcessGroup(child, "SIGKILL");
-            }
-          }
-        }, 1_000);
-        force.unref();
+      // Wait here: the server exits as soon as plugins stop, so an unref'd kill timer never fired and the script lived on (#4459).
+      await Promise.race([
+        Promise.all(
+          children.map((child) =>
+            child.exitCode !== null || child.signalCode !== null
+              ? undefined
+              : new Promise((resolve) => child.once("exit", resolve)),
+          ),
+        ),
+        new Promise((resolve) => setTimeout(resolve, 1_000)),
+      ]);
+      // Skip scripts that already exited, as before: their group ID may since belong to another process.
+      const running = () =>
+        children.filter(
+          (child) => child.exitCode === null && child.signalCode === null,
+        );
+      for (const child of running()) {
+        signalProcessGroup(child, "SIGKILL");
       }
+      const groups = () =>
+        running().flatMap((child) =>
+          process.platform !== "win32" && child.pid !== undefined
+            ? [child.pid]
+            : [],
+        );
+      return (await waitForGroupsGone(groups, 2_000)).length;
     },
   };
+}
+
+/** Returns the groups still alive after up to `ms`; a group is gone once no process in it is left (ESRCH). */
+async function waitForGroupsGone(
+  pgids: () => number[],
+  ms: number,
+): Promise<number[]> {
+  const alive = () =>
+    pgids().filter((pgid) => {
+      try {
+        process.kill(-pgid, 0);
+        return true;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code !== "ESRCH";
+      }
+    });
+  const deadline = Date.now() + ms;
+  while (alive().length > 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return alive();
+}
+
+const SCRIPT_GROUP_SUFFIX = ".pgid";
+/** Set on each script with a per-run value; `exec` keeps it, so startup can tell our script from a reused PID. */
+const RUN_MARKER_ENV = "CLOUDROOM_LOOP_RUN";
+
+/** Whether a live process's environment holds exactly `marker`; false when it can't be read. */
+async function hasRunMarker(pid: number, marker: string): Promise<boolean> {
+  const entry = `${RUN_MARKER_ENV}=${marker}`;
+  try {
+    if (process.platform === "linux") {
+      return (await readFile(`/proc/${pid}/environ`, "utf8"))
+        .split("\0")
+        .includes(entry);
+    }
+    const { stdout } = await execFileAsync(
+      "ps",
+      ["eww", "-o", "command=", "-p", String(pid)],
+      { timeout: 5_000 },
+    );
+    return stdout.split(/\s+/).includes(entry);
+  } catch {
+    return false;
+  }
+}
+
+/** Parent, group and start time of a live process, or null; the start time tells a reused PID apart. */
+async function processIdentity(
+  pid: number,
+): Promise<{ ppid: number; pgid: number; started: string } | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      "ps",
+      ["-o", "ppid=,pgid=,lstart=", "-p", String(pid)],
+      { timeout: 5_000, env: { ...process.env, LC_ALL: "C" } },
+    );
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S.*?)\s*$/.exec(stdout);
+    return match
+      ? { ppid: Number(match[1]), pgid: Number(match[2]), started: match[3]! }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Records a detached script's group (its leader's PID) and start time, so a later start can stop only that group. */
+export async function recordScriptGroup(
+  file: string,
+  pid: number,
+  marker: string,
+): Promise<void> {
+  const identity = await processIdentity(pid);
+  if (identity === null || identity.pgid !== pid) return;
+  await writeFile(file, `${pid}\n${identity.started}\n${marker}\n`).catch(
+    () => undefined,
+  );
+}
+
+/** Ends loop scripts a crashed or killed server left running, before their run-tmp copies go; returns how many (#4459). */
+export async function stopOrphanedRunScripts(
+  pluginDataDir: string,
+): Promise<number> {
+  if (process.platform === "win32") return 0;
+  const dir = runTempDir(pluginDataDir);
+  const names = await readdir(dir).catch(() => [] as string[]);
+  type Group = { pid: number; started: string; marker: string };
+  const recorded: Group[] = [];
+  for (const name of names) {
+    if (!name.endsWith(SCRIPT_GROUP_SUFFIX)) continue;
+    const [pidText, started, marker] = (
+      await readFile(join(dir, name), "utf8").catch(() => "")
+    ).split("\n");
+    const pid = Number(pidText);
+    if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && marker) {
+      recorded.push({ pid, started: started!, marker });
+    }
+  }
+  // Signal a group only while its leader is still the process recorded at launch: same PID, still leading its group,
+  // same start time and our run marker. Check each group right before each signal. A plugin reload loads while the
+  // old instance still runs its own scripts, so skip this server's children.
+  const signalOwned = async (list: Group[], name: NodeJS.Signals) => {
+    const signalled: Group[] = [];
+    for (const group of list) {
+      const identity = await processIdentity(group.pid);
+      if (
+        identity === null ||
+        identity.pgid !== group.pid ||
+        identity.started !== group.started ||
+        identity.ppid === process.pid ||
+        !(await hasRunMarker(group.pid, group.marker))
+      ) {
+        continue;
+      }
+      try {
+        process.kill(-group.pid, name);
+        signalled.push(group);
+      } catch {}
+    }
+    return signalled;
+  };
+  const groups = await signalOwned(recorded, "SIGTERM");
+  if (groups.length === 0) return 0;
+  const pgids = () => groups.map((group) => group.pid);
+  await waitForGroupsGone(pgids, 1_000);
+  await signalOwned(groups, "SIGKILL");
+  await waitForGroupsGone(pgids, 2_000);
+  return groups.length;
 }
 
 function executeWithProcessGroup(args: {
@@ -441,13 +597,20 @@ function executeWithProcessGroup(args: {
     const stderrChunks: Buffer[] = [];
     let forceKill: NodeJS.Timeout | undefined;
     let timeout: NodeJS.Timeout;
+    const marker = randomUUID();
     const child = spawn(args.command, [args.scriptPath], {
       cwd: args.cwd,
       detached: process.platform !== "win32",
-      env: args.env,
+      env: { ...args.env, [RUN_MARKER_ENV]: marker },
       stdio: ["ignore", "pipe", "pipe"],
     });
     const untrack = args.scriptRuns?.track(child);
+    // Lets the next start stop this group if the server dies before the script ends (#4459).
+    const groupFile = `${args.scriptPath}${SCRIPT_GROUP_SUFFIX}`;
+    const recorded =
+      process.platform !== "win32" && child.pid !== undefined
+        ? recordScriptGroup(groupFile, child.pid, marker)
+        : Promise.resolve();
 
     const terminateGroup = (): void => {
       signalProcessGroup(child, "SIGTERM");
@@ -486,12 +649,16 @@ function executeWithProcessGroup(args: {
       const suffix = outputLimitExceeded ? "\n[output truncated]\n" : "";
       const stdout = Buffer.concat(stdoutChunks).toString("utf8");
       const stderr = Buffer.concat(stderrChunks).toString("utf8");
-      resolve({
+      const result = {
         exitCode: timedOut ? null : outputLimitExceeded ? 1 : code,
         output: `${stdout}${stderr}${suffix}`,
         stderr,
         timedOut,
-      });
+      };
+      void recorded
+        .then(() => rm(groupFile, { force: true }))
+        .catch(() => undefined)
+        .then(() => resolve(result));
     });
     // Count only awake time: with the lid closed a Mac wakes for a few seconds at a time, and a plain timer would
     // count the sleep in between and time the script out (2026-11-18). A tick gap over SLEEP_GAP_MS was sleep.
@@ -550,8 +717,11 @@ export async function executeStoredScript(args: {
   );
   await writeFile(scriptPath, args.scriptSource, { mode: 0o700 });
   const roomPath = await resolveRoomBinary();
-  // The app's own NODE_ENV is not the loop's: npm would skip dev dependencies under production (#2945).
-  const { NODE_ENV: _appNodeEnv, ...appEnv } = process.env;
+  // The app's own NODE_ENV is not the loop's: npm would skip dev dependencies under production (#2945). Nor is its
+  // CURL_SSL_BACKEND (#4556).
+  const { NODE_ENV: _appNodeEnv, ...appEnv } = withoutSecureTransportCurl(
+    process.env,
+  );
   const warning = roomPath === null ? `${ROOM_NOT_INJECTED_WARNING}\n` : "";
   const unavailableDir = join(args.pluginDataDir, "unavailable");
   const unavailableFile = join(unavailableDir, args.runId);

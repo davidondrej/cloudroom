@@ -1,26 +1,21 @@
-import { arrangeByStoredOrder } from "@/lib/stored-order";
+import { arrangeByStoredOrder } from "@/lib/settings/user-order";
 
-interface PluginNavPanelIdentity {
+interface NavPanelRef {
   pluginId: string;
   id: string;
 }
 
 export const BUILT_IN_SIDEBAR_NAVIGATION_PLUGIN_ID = "__room__";
-const LEGACY_BUILT_IN_SIDEBAR_NAVIGATION_PREFIX = "__bb__/";
+
+const RETIRED_BUILTIN_PREFIX = "__bb__/";
 
 export const BUILT_IN_SIDEBAR_NAVIGATION_KEYS = {
-  newThread: "__room__/new-thread",
-  searchThreads: "__room__/search-threads",
-  extensions: "__room__/extensions",
-  skills: "__room__/skills",
-  automations: "__room__/automations",
+  newThread: `${BUILT_IN_SIDEBAR_NAVIGATION_PLUGIN_ID}/new-thread`,
+  searchThreads: `${BUILT_IN_SIDEBAR_NAVIGATION_PLUGIN_ID}/search-threads`,
+  extensions: `${BUILT_IN_SIDEBAR_NAVIGATION_PLUGIN_ID}/extensions`,
+  skills: `${BUILT_IN_SIDEBAR_NAVIGATION_PLUGIN_ID}/skills`,
+  automations: `${BUILT_IN_SIDEBAR_NAVIGATION_PLUGIN_ID}/automations`,
 } as const;
-
-export function normalizeBuiltInSidebarNavigationKey(key: string): string {
-  return key.startsWith(LEGACY_BUILT_IN_SIDEBAR_NAVIGATION_PREFIX)
-    ? `${BUILT_IN_SIDEBAR_NAVIGATION_PLUGIN_ID}/${key.slice(LEGACY_BUILT_IN_SIDEBAR_NAVIGATION_PREFIX.length)}`
-    : key;
-}
 
 export const DEFAULT_HIDDEN_SIDEBAR_NAVIGATION_KEYS: readonly string[] = [];
 
@@ -32,123 +27,138 @@ export const DEFAULT_BUILT_IN_SIDEBAR_NAVIGATION_ORDER = [
   BUILT_IN_SIDEBAR_NAVIGATION_KEYS.automations,
 ] as const;
 
+export function normalizeBuiltInSidebarNavigationKey(rawKey: string): string {
+  if (!rawKey.startsWith(RETIRED_BUILTIN_PREFIX)) return rawKey;
+  const suffix = rawKey.slice(RETIRED_BUILTIN_PREFIX.length);
+  return `${BUILT_IN_SIDEBAR_NAVIGATION_PLUGIN_ID}/${suffix}`;
+}
+
+export function getPluginNavPanelKey(panel: NavPanelRef): string {
+  return `${panel.pluginId}/${panel.id}`;
+}
+
+function insertAfterKey(
+  items: readonly string[],
+  anchor: string,
+  insertion: string,
+): string[] {
+  const copy = [...items];
+  const anchorPos = copy.indexOf(anchor);
+  if (anchorPos !== -1 && !copy.includes(insertion)) {
+    copy.splice(anchorPos + 1, 0, insertion);
+  }
+  return copy;
+}
+
 export function seedSkillsNavigationPreference(
   order: readonly string[],
   visibleKeys: readonly string[] | null,
 ): { order: string[]; visibleKeys: string[] | null } {
   const { extensions, skills } = BUILT_IN_SIDEBAR_NAVIGATION_KEYS;
-  const pluginsIndex = order.indexOf(extensions);
-  const nextOrder = [...order];
-  const nextVisibleKeys = visibleKeys === null ? null : [...visibleKeys];
-  if (pluginsIndex !== -1 && !order.includes(skills)) {
-    nextOrder.splice(pluginsIndex + 1, 0, skills);
-    if (
-      nextVisibleKeys?.includes(extensions) &&
-      !nextVisibleKeys.includes(skills)
-    ) {
-      nextVisibleKeys.splice(
-        nextVisibleKeys.indexOf(extensions) + 1,
-        0,
-        skills,
-      );
-    }
+  const shouldSeed = order.includes(extensions) && !order.includes(skills);
+  if (!shouldSeed) {
+    return {
+      order: [...order],
+      visibleKeys: visibleKeys === null ? null : [...visibleKeys],
+    };
   }
-  return { order: nextOrder, visibleKeys: nextVisibleKeys };
+
+  return {
+    order: insertAfterKey(order, extensions, skills),
+    visibleKeys:
+      visibleKeys === null
+        ? null
+        : insertAfterKey(visibleKeys, extensions, skills),
+  };
 }
 
-export function getPluginNavPanelKey(panel: PluginNavPanelIdentity): string {
-  return `${panel.pluginId}/${panel.id}`;
+function dedupeNonEmptyKeys(
+  rawKeys: readonly string[],
+  normalize: boolean,
+): string[] {
+  const seen = new Set<string>();
+  const output: string[] = [];
+  for (const entry of rawKeys) {
+    if (entry.length === 0) continue;
+    const key = normalize ? normalizeBuiltInSidebarNavigationKey(entry) : entry;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    output.push(key);
+  }
+  return output;
 }
 
-interface ArrangePluginNavPanelsArgs<TPanel extends PluginNavPanelIdentity> {
+export function arrangePluginNavPanels<TPanel extends NavPanelRef>(args: {
   panels: readonly TPanel[];
   storedOrder: readonly string[];
-}
-
-interface ArrangedPluginNavPanels<TPanel extends PluginNavPanelIdentity> {
-  ordered: TPanel[];
-  normalizedOrder: string[];
-}
-
-interface ArrangePluginNavPanelPreferencesArgs<
-  TPanel extends PluginNavPanelIdentity,
-> extends ArrangePluginNavPanelsArgs<TPanel> {
-  storedVisibleKeys: readonly string[] | null;
-  defaultHiddenKeys: readonly string[];
-}
-
-interface ArrangedPluginNavPanelPreferences<
-  TPanel extends PluginNavPanelIdentity,
-> extends ArrangedPluginNavPanels<TPanel> {
-  visible: TPanel[];
-  visibleKeys: string[];
-  normalizedVisibleKeys: string[] | null;
-}
-
-export function arrangePluginNavPanels<TPanel extends PluginNavPanelIdentity>({
-  panels,
-  storedOrder,
-}: ArrangePluginNavPanelsArgs<TPanel>): ArrangedPluginNavPanels<TPanel> {
+}): { ordered: TPanel[]; normalizedOrder: string[] } {
+  const normalizedStored = args.storedOrder.map(
+    normalizeBuiltInSidebarNavigationKey,
+  );
   return arrangeByStoredOrder({
-    items: panels,
+    items: args.panels,
     getId: getPluginNavPanelKey,
-    storedOrder: storedOrder.map(normalizeBuiltInSidebarNavigationKey),
+    storedOrder: normalizedStored,
   });
 }
 
 export function arrangePluginNavPanelPreferences<
-  TPanel extends PluginNavPanelIdentity,
->({
-  panels,
-  storedOrder,
-  storedVisibleKeys,
-  defaultHiddenKeys,
-}: ArrangePluginNavPanelPreferencesArgs<TPanel>): ArrangedPluginNavPanelPreferences<TPanel> {
-  const { ordered, normalizedOrder } = arrangePluginNavPanels({
-    panels,
-    storedOrder,
+  TPanel extends NavPanelRef,
+>(args: {
+  panels: readonly TPanel[];
+  storedOrder: readonly string[];
+  storedVisibleKeys: readonly string[] | null;
+  defaultHiddenKeys: readonly string[];
+}): {
+  ordered: TPanel[];
+  normalizedOrder: string[];
+  visible: TPanel[];
+  visibleKeys: string[];
+  normalizedVisibleKeys: string[] | null;
+} {
+  const arranged = arrangePluginNavPanels({
+    panels: args.panels,
+    storedOrder: args.storedOrder,
   });
   const normalizedVisibleKeys =
-    storedVisibleKeys === null
+    args.storedVisibleKeys === null
       ? null
-      : [
-          ...new Set(
-            storedVisibleKeys
-              .filter((key) => key.length > 0)
-              .map(normalizeBuiltInSidebarNavigationKey),
-          ),
-        ];
-  const defaultHiddenKeySet = new Set(defaultHiddenKeys);
-  const visibleKeys =
+      : dedupeNonEmptyKeys(args.storedVisibleKeys, true);
+
+  const hiddenByDefault = new Set(args.defaultHiddenKeys);
+  const activeKeySet = new Set(
     normalizedVisibleKeys ??
-    ordered
-      .map(getPluginNavPanelKey)
-      .filter((key) => !defaultHiddenKeySet.has(key));
-  const visibleSet = new Set(visibleKeys);
+      arranged.ordered
+        .map(getPluginNavPanelKey)
+        .filter((key) => !hiddenByDefault.has(key)),
+  );
+
+  const visible: TPanel[] = [];
+  const visibleKeys: string[] = [];
+  for (const panel of arranged.ordered) {
+    const key = getPluginNavPanelKey(panel);
+    if (!activeKeySet.has(key)) continue;
+    visible.push(panel);
+    visibleKeys.push(key);
+  }
 
   return {
-    ordered,
-    normalizedOrder,
-    visible: ordered.filter((panel) =>
-      visibleSet.has(getPluginNavPanelKey(panel)),
-    ),
-    visibleKeys: ordered
-      .map(getPluginNavPanelKey)
-      .filter((key) => visibleSet.has(key)),
+    ordered: arranged.ordered,
+    normalizedOrder: arranged.normalizedOrder,
+    visible,
+    visibleKeys,
     normalizedVisibleKeys,
   };
 }
 
 export function togglePluginNavPanelVisibility(
   visibleKeys: readonly string[],
-  key: string,
-  visible: boolean,
+  targetKey: string,
+  shouldBeVisible: boolean,
 ): string[] {
-  const normalized = [
-    ...new Set(visibleKeys.filter((item) => item.length > 0)),
-  ];
-  if (visible) {
-    return normalized.includes(key) ? normalized : [...normalized, key];
+  const cleaned = dedupeNonEmptyKeys(visibleKeys, false);
+  if (shouldBeVisible) {
+    return cleaned.includes(targetKey) ? cleaned : [...cleaned, targetKey];
   }
-  return normalized.filter((item) => item !== key);
+  return cleaned.filter((candidate) => candidate !== targetKey);
 }

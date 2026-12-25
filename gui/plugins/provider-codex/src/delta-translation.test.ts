@@ -16,6 +16,7 @@ import {
 import {
   applyCodexRateLimitUpdate,
   codexMcpStartupReason,
+  codexPluginMcpWarning,
   createCodexEventTranslationState,
 } from "./delta-translation.js";
 import {
@@ -1042,7 +1043,7 @@ describe("codex item translation", () => {
         item: {
           type: "toolCall",
           id: harness.itemId("dyn-bb-1"),
-          server: "bb",
+          server: "room",
           tool: "room_workflow_run",
           arguments: { name: "review" },
           status: "pending",
@@ -2314,6 +2315,27 @@ describe("codex error and warning translation", () => {
     expect(readyEvents).toEqual([]);
   });
 
+  it("names OpenAI plugins with plain ids in one shared MCP warning", () => {
+    expect(
+      codexPluginMcpWarning([
+        "codex-security@openai-curated",
+        "data@openai-curated",
+        "https://user:pw@evil@openai-x",
+      ]),
+    ).toEqual(
+      expect.objectContaining({
+        kind: "provider.warning",
+        summary:
+          "Some OpenAI plugins in Codex (codex-security, data) could not start their tools.",
+      }),
+    );
+    expect(codexPluginMcpWarning(["bad name@openai-x"])).toEqual(
+      expect.objectContaining({
+        summary: "Some OpenAI plugins in Codex could not start their tools.",
+      }),
+    );
+  });
+
   it("tells a missing MCP error from an access-denied or unrecognized one", () => {
     const reason = (error: unknown) =>
       codexMcpStartupReason({ name: "docs", error });
@@ -2370,6 +2392,41 @@ describe("codex error and warning translation", () => {
     expect(reason("weird failure token=SECRET8")).toBe(
       "Codex gave an error that Cloudroom does not show.",
     );
+  });
+
+  it("names a failed MCP OAuth refresh, but not a server named after OAuth", () => {
+    const reason = (name: string, error: string) =>
+      codexMcpStartupReason({ name, error });
+    expect(
+      reason(
+        "docs",
+        "MCP client for `docs` failed to start: failed to refresh OAuth tokens for server docs: OAuth token refresh failed: invalid_grant",
+      ),
+    ).toBe("Its OAuth sign-in failed or expired.");
+    expect(
+      reason(
+        "docs",
+        "MCP client for `docs` failed to start: timed out after 30s refreshing OAuth tokens for server docs",
+      ),
+    ).toBe("It took too long to start.");
+    expect(
+      reason(
+        "docs",
+        'MCP client for `docs` failed to start: handshaking with MCP server failed: unexpected content type text/html: <a href="https://login.example.com/oauth/authorize">',
+      ),
+    ).toBe("It stopped while starting.");
+    expect(
+      reason(
+        "docs",
+        "MCP client for `docs` failed to start: 502 Bad Gateway for url (https://oauth.example.com/mcp)",
+      ),
+    ).toBe("Codex gave an error that Cloudroom does not show.");
+    expect(
+      reason(
+        "oauth-proxy",
+        "MCP client for `oauth-proxy` failed to start: 502 Bad Gateway",
+      ),
+    ).toBe("Codex gave an error that Cloudroom does not show.");
   });
 });
 

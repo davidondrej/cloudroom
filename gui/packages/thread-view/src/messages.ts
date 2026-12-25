@@ -1,4 +1,5 @@
 import {
+  SOFT_REFUSAL_CODE,
   THREAD_ACCOUNT_SWITCH_OPERATION,
   THREAD_CONTEXT_CLEAR_OPERATION,
   THREAD_HARNESS_SWITCH_OPERATION,
@@ -6,13 +7,16 @@ import {
   THREAD_MODEL_SELECTION_OPERATION,
   THREAD_PLAN_EXIT_OPERATION,
   THREAD_TELEPORT_LOCAL_OPERATION,
+  agentSwitchSchema,
   diagnosticShellEnvValue,
   formatGb,
   isApprovalInteractionLifecycle,
   isUserQuestionInteractionLifecycle,
+  neverStopBridgeSchema,
   ownershipChangeOperationMetadataSchema,
   readTerminalOutputLines,
   resolveSystemErrorReconnectProgress,
+  type AgentSwitch,
   type ApprovalInteractionLifecycle,
   type OwnershipChangeOperationMetadata,
   type PromptInput,
@@ -104,6 +108,8 @@ export function splitNoCapacityReply(
   return { model: words.join(" "), rest: rest.join("\n").trim() };
 }
 
+export const fableCreditsTitle = (text: string) =>
+  text.match(/^\s*(?:API Error:\s*)?(Fable \d+(?:\.\d+)* requires usage credits\.)/u)?.[1];
 const CORE_PLAN_LIMIT = "plan limit (not Cloudroom's).";
 /** How Core's error for Antigravity's quota notice starts (core/src/runtime/antigravity.rs `QUOTA_USED_UP`, #2598). */
 export const ANTIGRAVITY_QUOTA_USED_UP =
@@ -116,9 +122,10 @@ const PROVIDER_PLAN_LIMIT_RE =
 const CODEX_POLICY_CODES = new Set([
   "cyberPolicy",
   "misalignmentPolicyViolation",
+  SOFT_REFUSAL_CODE,
 ]);
 const RECONNECT_LINE_RE = /^Reconnecting\.\.\.\s+\d+\/\d+$/u;
-const HIDDEN_OPERATIONS = new Set<string>([
+export const HIDDEN_OPERATIONS: ReadonlySet<string> = new Set<string>([
   "plugin_interaction",
   "edit_message",
   "checkpoint",
@@ -133,7 +140,7 @@ const HIDDEN_OPERATIONS = new Set<string>([
   "storage_recovered",
 ]);
 
-const ERROR_CATEGORY_TITLES: Record<ProviderErrorCategory, string> = {
+export const ERROR_CATEGORY_TITLES: Record<ProviderErrorCategory, string> = {
   "active-turn-not-steerable": "Turn is not steerable",
   "bad-request": "Provider rejected request",
   billing: "Provider billing issue",
@@ -362,6 +369,13 @@ export function buildErrorRow(
   const rawMessage = event.message || "Error event";
   const rawDetail =
     event.detail && event.detail !== event.message ? event.detail : null;
+  // Older Core wrapped Claude's credits-only model errors as plan limits.
+  const providerMessage = (
+    rawMessage.startsWith(`Claude's ${CORE_PLAN_LIMIT}`)
+      ? rawMessage.split("Claude said: ")[1]
+      : rawDetail ?? rawMessage
+  )?.trimStart().replace(/^API Error:\s*/u, "");
+  const creditsTitle = providerMessage && fableCreditsTitle(providerMessage);
   const providerErrorInfo =
     event.type === "provider/error"
       ? event.errorInfo
@@ -417,7 +431,10 @@ export function buildErrorRow(
         title = rawMessage;
         detail = detailBeyondTitle(rawDetail, rawMessage);
       }
-      if (title.length > MAX_ERROR_TITLE_LENGTH) {
+      if (creditsTitle && providerMessage) {
+        title = creditsTitle;
+        detail = detailBeyondTitle(providerMessage, title);
+      } else if (title.length > MAX_ERROR_TITLE_LENGTH) {
         detail = detail === null ? title : `${title}\n\n${detail}`;
         title = event.type === "provider/error" ? "Provider error" : "System error";
       }
@@ -427,6 +444,7 @@ export function buildErrorRow(
   const combinedText = `${rawMessage}\n${rawDetail ?? ""}`;
   const planLimit =
     !isReconnect &&
+    !creditsTitle &&
     (providerErrorInfo?.category === "rate-limit" ||
       combinedText.includes(CORE_PLAN_LIMIT) ||
       // Core's own error, so it stays a limit row after the thread switches away from Antigravity.
@@ -436,6 +454,12 @@ export function buildErrorRow(
       ((!providerErrorInfo || providerErrorInfo.category === "unknown") &&
         PROVIDER_PLAN_LIMIT_RE.test(combinedText)));
   const refusal = !isReconnect && providerErrorInfo?.category === "policy";
+  const code = event.type === "provider/error" ? providerErrorInfo?.providerCode : event.code;
+  if (!isReconnect && !planLimit && !refusal && !creditsTitle &&
+      (code === "model_not_found" || code === "modelNotFound" || code === "model_rejected" || code === "invalid_model")) {
+    title = "Model unavailable";
+    detail = rawDetail ?? rawMessage;
+  }
 
   return {
     id: messageId(event.threadId, "error", `${meta.seq}`),
@@ -451,6 +475,7 @@ export function buildErrorRow(
     detail,
     status: isReconnect ? null : "error",
     ...(planLimit ? { planLimit: true } : {}),
+    ...(!isReconnect && creditsTitle ? { usageCreditsRequired: true } : {}),
     ...(refusal ? { refusal: true } : {}),
   };
 }
@@ -757,6 +782,9 @@ export type ParsedOperationResult =
     }
   | { kind: "question"; row: TimelineQuestionWorkRow };
 
+export const agentSwitchTitle = ({ from, to }: AgentSwitch): string =>
+  `Switched from ${from.model} to ${to.model}`;
+
 export interface ParseOperationOptions {
   includeDiagnosticOperations?: boolean;
   providerDisplayName?: string;
@@ -934,7 +962,54 @@ export function parseOperationEvent(
     }
 
     case "system/operation": {
-      if (HIDDEN_OPERATIONS.has(event.operation)) return null;
+      const agentSwitch = agentSwitchSchema.safeParse(
+        event.metadata?.agentSwitch,
+      ).data;
+      if (agentSwitch) {
+        return {
+          kind: "operation",
+          mode: "plain",
+          row: {
+            ...makeBase("agent-switch"),
+            operationKind: "generic",
+            title: agentSwitchTitle(agentSwitch),
+            detail: null,
+            status: "completed",
+            completedAt: meta.createdAt,
+            agentSwitch,
+          },
+        };
+      }
+      const neverStop = neverStopBridgeSchema.safeParse(
+        event.metadata?.neverStop,
+      ).data;
+      if (neverStop?.kind === "return") {
+        return {
+          kind: "operation",
+          mode: "plain",
+          row: {
+            ...makeBase("never-stop-return"),
+            operationKind: "generic",
+            title: `Limit reset — returned to ${neverStop.toProvider}`,
+            detail: null,
+            status: "completed",
+            completedAt: meta.createdAt,
+            neverStopReturn: {
+              fromProvider: neverStop.fromProvider,
+              toProvider: neverStop.toProvider,
+              toModel: neverStop.toModel,
+            },
+          },
+        };
+      }
+      // A failed Teleport to Local is the user's only sign the move didn't happen (#3565); its handoff seed stays hidden.
+      // A crash notice appends the raw error (paths, stderr), so it shows fixed text; declined, expired, and other
+      // notices are fixed server text and show as written. Raw details stay in the server log.
+      const failedTeleportLocal =
+        event.operation === THREAD_TELEPORT_LOCAL_OPERATION &&
+        event.status === "failed";
+      if (HIDDEN_OPERATIONS.has(event.operation) && !failedTeleportLocal)
+        return null;
       const status = operationRowStatus(event.status);
       const isOwnership = event.operation === "ownership_change";
       const parsedOwner =
@@ -948,13 +1023,19 @@ export function parseOperationEvent(
         : event.operation === THREAD_CONTEXT_CLEAR_OPERATION &&
             event.status === "completed"
           ? "Context cleared"
-          : `${capitalize(event.operation.replace(/_/g, " "))} ${event.status}`;
+          : event.operation === "computer_switched" || event.operation === "deepapi_choice"
+            ? event.message
+            : `${capitalize(event.operation.replace(/_/g, " "))} ${event.status}`;
 
       const branch =
         typeof event.metadata?.branch === "string"
           ? event.metadata.branch
           : undefined;
-      const msg = event.message.trim();
+      const msg =
+        failedTeleportLocal &&
+        event.message.startsWith("Cloudroom couldn't move this thread to Local.")
+          ? "Teleport to Local failed. Try again, or check the app logs."
+          : event.message.trim();
       const parts = [
         msg.length > 0 && msg !== title ? msg : undefined,
         branch ? `Branch: ${branch}` : undefined,

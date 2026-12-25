@@ -17,14 +17,14 @@ import { RouteNavigationProvider } from "@/components/ui/app-route-anchor";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
-import { pluginSdkAppImplementation } from "@/lib/plugin-sdk-app-impl";
+} from "@/lib/plugins/slots";
+import { pluginSdkAppImplementation } from "@/lib/plugins/sdk-app";
 import {
   useRoomContext,
   useRoomNavigate,
   useRpc,
   useSettings,
-} from "@/lib/plugin-sdk-hooks";
+} from "@/lib/plugins/sdk-hooks";
 import { resetAllCrashedPluginSlotsForTest } from "./PluginSlotMount";
 import { PluginAppOverlays } from "./PluginAppOverlays";
 import { makePluginRegistrationSet as registrationSet } from "@/test/fixtures/plugins";

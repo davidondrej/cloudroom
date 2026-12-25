@@ -12,6 +12,7 @@ import {
 } from "./overlay-trigger.js";
 import {
   MobileTrigger,
+  POPUP_SURFACE_CLASS,
   ResponsiveDrawerShell,
   stripRadixContentProps,
   useResponsiveRoot,
@@ -220,6 +221,7 @@ function DialogContent({
         onAfterCloseAutoFocus={onAfterCloseAutoFocus}
         labelledBy={title.id}
         describedBy={description.id}
+        contentClassName={cn(POPUP_SURFACE_CLASS, "bg-background")}
       >
         <div
           ref={ref}
@@ -247,7 +249,8 @@ function DialogContent({
           queueMicrotask(() => onAfterCloseAutoFocus?.());
         }}
         className={cn(
-          "fixed left-[50%] top-[50%] z-50 grid w-full max-w-lg grid-cols-[minmax(0,1fr)] translate-x-[-50%] translate-y-[-50%] gap-4 border bg-background p-6 shadow-sm duration-200 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 sm:rounded-lg",
+          "fixed left-[50%] top-[50%] z-50 grid w-full max-w-lg grid-cols-[minmax(0,1fr)] translate-x-[-50%] translate-y-[-50%] gap-4 border p-6 duration-200 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 sm:rounded-2xl",
+          POPUP_SURFACE_CLASS,
           className,
         )}
         {...props}
@@ -277,7 +280,9 @@ function DialogFooter({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       className={cn(
-        "flex flex-col-reverse sm:flex-row sm:justify-end sm:space-x-2",
+        "flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-end",
+        // Its buttons are pills with a gray focus ring.
+        "[&_button]:rounded-full [&_button]:border-transparent [&_button]:px-4 [&_button]:text-[13px] [&_button]:[--ring:color-mix(in_oklab,var(--ink)_45%,transparent)] sm:[&_button]:h-8",
         className,
       )}
       {...props}
@@ -342,7 +347,7 @@ const DialogTitle = createDialogText(
   "title",
   "h2",
   DialogPrimitive.Title,
-  "text-base font-semibold leading-none tracking-tight",
+  "text-xl font-semibold leading-tight tracking-[-0.025em]",
   "DialogTitle",
 );
 

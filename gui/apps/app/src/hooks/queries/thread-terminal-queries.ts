@@ -1,4 +1,9 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type UseMutationResult,
+} from "@tanstack/react-query";
 import type {
   CloseTerminalRequest,
   CreateTerminalRequest,
@@ -6,70 +11,63 @@ import type {
   TerminalSession,
   UpdateTerminalRequest,
 } from "@cloudroom/server-contract";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import {
   applyTerminalSessionClose,
   applyTerminalSessionUpsert,
 } from "../cache-owners/terminal-cache-owner";
-import { terminalsQueryKey, type TerminalQueryScope } from "./query-keys";
 import { requireEnabledQueryArg, type QueryOptions } from "./query-helpers";
+import { terminalsQueryKey, type TerminalQueryScope } from "./query-keys";
 import { REALTIME_OWNED_NO_FOCUS_QUERY_POLICY } from "./query-policies";
 
-type ScopedCreateTerminalRequest = Omit<CreateTerminalRequest, "target">;
+type CreateBodyWithoutTarget = Omit<CreateTerminalRequest, "target">;
+type RenameArgs = UpdateTerminalRequest & { terminalId: string };
+type CloseArgs = { mode: CloseTerminalRequest["mode"]; terminalId: string };
 
-interface CreateThreadTerminalMutationRequest extends ScopedCreateTerminalRequest {
-  threadId: string;
-}
+const DISABLED_SCOPE: TerminalQueryScope = {
+  hostId: "__disabled__",
+  kind: "host_path",
+};
 
-interface CreateEnvironmentTerminalMutationRequest extends ScopedCreateTerminalRequest {
-  environmentId: string;
-}
-
-interface RenameTerminalMutationRequest extends UpdateTerminalRequest {
-  terminalId: string;
-}
-
-interface RenameThreadTerminalMutationRequest extends RenameTerminalMutationRequest {
-  threadId: string;
-}
-
-interface RenameEnvironmentTerminalMutationRequest extends RenameTerminalMutationRequest {
-  environmentId: string;
-}
-
-interface CloseTerminalMutationRequest {
-  mode: CloseTerminalRequest["mode"];
-  terminalId: string;
-}
-
-interface CloseThreadTerminalMutationRequest extends CloseTerminalMutationRequest {
-  threadId: string;
-}
-
-interface CloseEnvironmentTerminalMutationRequest extends CloseTerminalMutationRequest {
-  environmentId: string;
+function adaptMutationVariables<
+  TData,
+  TError,
+  TBaseVars,
+  TContext,
+  TScopedVars,
+>(
+  mutation: UseMutationResult<TData, TError, TBaseVars, TContext>,
+  mapVars: (input: TScopedVars) => TBaseVars,
+) {
+  return {
+    ...mutation,
+    mutate: (
+      input: TScopedVars,
+      options?: Parameters<typeof mutation.mutate>[1],
+    ) => mutation.mutate(mapVars(input), options),
+    mutateAsync: (input: TScopedVars) => mutation.mutateAsync(mapVars(input)),
+  };
 }
 
 export function useTerminals(
   scope: TerminalQueryScope | null | undefined,
   options?: QueryOptions,
 ) {
+  const isEnabled =
+    (options?.enabled ?? true) && scope !== null && scope !== undefined;
   return useQuery<TerminalListResponse>({
-    queryKey: terminalsQueryKey(
-      scope ?? { kind: "host_path", hostId: "__disabled__" },
-    ),
+    ...REALTIME_OWNED_NO_FOCUS_QUERY_POLICY,
+    enabled: isEnabled,
     queryFn: ({ signal }) =>
       sdk.terminals.list({
         scope: requireEnabledQueryArg({
-          value: scope,
-          hookName: "useTerminals",
           argName: "terminal scope",
+          hookName: "useTerminals",
+          value: scope,
         }),
         signal,
       }),
-    enabled:
-      (options?.enabled ?? true) && scope !== null && scope !== undefined,
-    ...REALTIME_OWNED_NO_FOCUS_QUERY_POLICY,
+    queryKey: terminalsQueryKey(scope ?? DISABLED_SCOPE),
   });
 }
 
@@ -79,21 +77,20 @@ export function useThreadTerminals(id: string, options?: QueryOptions) {
 
 export function useEnvironmentTerminals(id: string, options?: QueryOptions) {
   return useTerminals(
-    id ? { kind: "environment", environmentId: id } : null,
+    id ? { environmentId: id, kind: "environment" } : null,
     options,
   );
 }
 
 export function useCreateTerminal() {
   const queryClient = useQueryClient();
-
   return useMutation({
     meta: {
       errorMessage: "Failed to start terminal.",
       lifecycleOperation: "open_terminal",
     },
-    mutationFn: ({ target, ...request }: CreateTerminalRequest) =>
-      sdk.terminals.create({ ...request, scope: target }),
+    mutationFn: ({ target, ...body }: CreateTerminalRequest) =>
+      sdk.terminals.create({ ...body, scope: target }),
     onSuccess: (session: TerminalSession) => {
       applyTerminalSessionUpsert({ queryClient, session });
     },
@@ -101,68 +98,39 @@ export function useCreateTerminal() {
 }
 
 export function useCreateThreadTerminal() {
-  const createTerminal = useCreateTerminal();
-
-  return {
-    ...createTerminal,
-    mutate: (
-      { threadId, ...request }: CreateThreadTerminalMutationRequest,
-      options?: Parameters<typeof createTerminal.mutate>[1],
-    ) =>
-      createTerminal.mutate(
-        {
-          ...request,
-          target: { kind: "thread", threadId },
-        },
-        options,
-      ),
-    mutateAsync: ({
+  const base = useCreateTerminal();
+  return adaptMutationVariables(
+    base,
+    ({
       threadId,
-      ...request
-    }: CreateThreadTerminalMutationRequest) =>
-      createTerminal.mutateAsync({
-        ...request,
-        target: { kind: "thread", threadId },
-      }),
-  };
+      ...body
+    }: CreateBodyWithoutTarget & { threadId: string }) => ({
+      ...body,
+      target: { kind: "thread" as const, threadId },
+    }),
+  );
 }
 
 export function useCreateEnvironmentTerminal() {
-  const createTerminal = useCreateTerminal();
-
-  return {
-    ...createTerminal,
-    mutate: (
-      { environmentId, ...request }: CreateEnvironmentTerminalMutationRequest,
-      options?: Parameters<typeof createTerminal.mutate>[1],
-    ) =>
-      createTerminal.mutate(
-        {
-          ...request,
-          target: { kind: "environment", environmentId },
-        },
-        options,
-      ),
-    mutateAsync: ({
+  const base = useCreateTerminal();
+  return adaptMutationVariables(
+    base,
+    ({
       environmentId,
-      ...request
-    }: CreateEnvironmentTerminalMutationRequest) =>
-      createTerminal.mutateAsync({
-        ...request,
-        target: { kind: "environment", environmentId },
-      }),
-  };
+      ...body
+    }: CreateBodyWithoutTarget & { environmentId: string }) => ({
+      ...body,
+      target: { environmentId, kind: "environment" as const },
+    }),
+  );
 }
 
 export function useRenameTerminal() {
   const queryClient = useQueryClient();
-
   return useMutation({
-    meta: {
-      errorMessage: "Failed to rename terminal.",
-    },
-    mutationFn: ({ terminalId, ...request }: RenameTerminalMutationRequest) =>
-      sdk.terminals.rename({ terminalId, ...request }),
+    meta: { errorMessage: "Failed to rename terminal." },
+    mutationFn: ({ terminalId, ...body }: RenameArgs) =>
+      sdk.terminals.rename({ ...body, terminalId }),
     onSuccess: (session: TerminalSession) => {
       applyTerminalSessionUpsert({ queryClient, session });
     },
@@ -170,94 +138,56 @@ export function useRenameTerminal() {
 }
 
 export function useRenameThreadTerminal() {
-  const renameTerminal = useRenameTerminal();
-
-  return {
-    ...renameTerminal,
-    mutate: (
-      { threadId: _threadId, ...request }: RenameThreadTerminalMutationRequest,
-      options?: Parameters<typeof renameTerminal.mutate>[1],
-    ) => renameTerminal.mutate(request, options),
-    mutateAsync: ({
-      threadId: _threadId,
-      ...request
-    }: RenameThreadTerminalMutationRequest) =>
-      renameTerminal.mutateAsync(request),
-  };
+  const base = useRenameTerminal();
+  return adaptMutationVariables(
+    base,
+    ({ threadId: _ignored, ...rest }: RenameArgs & { threadId: string }) =>
+      rest,
+  );
 }
 
 export function useRenameEnvironmentTerminal() {
-  const renameTerminal = useRenameTerminal();
-
-  return {
-    ...renameTerminal,
-    mutate: (
-      {
-        environmentId: _environmentId,
-        ...request
-      }: RenameEnvironmentTerminalMutationRequest,
-      options?: Parameters<typeof renameTerminal.mutate>[1],
-    ) => renameTerminal.mutate(request, options),
-    mutateAsync: ({
-      environmentId: _environmentId,
-      ...request
-    }: RenameEnvironmentTerminalMutationRequest) =>
-      renameTerminal.mutateAsync(request),
-  };
+  const base = useRenameTerminal();
+  return adaptMutationVariables(
+    base,
+    ({
+      environmentId: _ignored,
+      ...rest
+    }: RenameArgs & { environmentId: string }) => rest,
+  );
 }
 
 export function useCloseTerminal() {
   const queryClient = useQueryClient();
-
   return useMutation({
-    meta: {
-      errorMessage: "Failed to close terminal.",
-    },
-    mutationFn: ({ mode, terminalId }: CloseTerminalMutationRequest) =>
+    meta: { errorMessage: "Failed to close terminal." },
+    mutationFn: ({ mode, terminalId }: CloseArgs) =>
       sdk.terminals.close({ mode, terminalId }),
-    onSuccess: (session: TerminalSession, variables) => {
+    onSuccess: (session: TerminalSession, vars) => {
       applyTerminalSessionClose({
         queryClient,
         session,
-        terminalId: variables.terminalId,
+        terminalId: vars.terminalId,
       });
     },
   });
 }
 
 export function useCloseThreadTerminal() {
-  const closeTerminal = useCloseTerminal();
-
-  return {
-    ...closeTerminal,
-    mutate: (
-      { threadId: _threadId, ...request }: CloseThreadTerminalMutationRequest,
-      options?: Parameters<typeof closeTerminal.mutate>[1],
-    ) => closeTerminal.mutate(request, options),
-    mutateAsync: ({
-      threadId: _threadId,
-      ...request
-    }: CloseThreadTerminalMutationRequest) =>
-      closeTerminal.mutateAsync(request),
-  };
+  const base = useCloseTerminal();
+  return adaptMutationVariables(
+    base,
+    ({ threadId: _ignored, ...rest }: CloseArgs & { threadId: string }) => rest,
+  );
 }
 
 export function useCloseEnvironmentTerminal() {
-  const closeTerminal = useCloseTerminal();
-
-  return {
-    ...closeTerminal,
-    mutate: (
-      {
-        environmentId: _environmentId,
-        ...request
-      }: CloseEnvironmentTerminalMutationRequest,
-      options?: Parameters<typeof closeTerminal.mutate>[1],
-    ) => closeTerminal.mutate(request, options),
-    mutateAsync: ({
-      environmentId: _environmentId,
-      ...request
-    }: CloseEnvironmentTerminalMutationRequest) =>
-      closeTerminal.mutateAsync(request),
-  };
+  const base = useCloseTerminal();
+  return adaptMutationVariables(
+    base,
+    ({
+      environmentId: _ignored,
+      ...rest
+    }: CloseArgs & { environmentId: string }) => rest,
+  );
 }

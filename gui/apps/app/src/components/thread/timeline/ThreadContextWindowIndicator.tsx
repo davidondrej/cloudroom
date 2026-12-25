@@ -3,9 +3,14 @@ import { Link } from "react-router";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import type { ThreadContextWindowUsage } from "@cloudroom/server-contract";
+import {
+  CODEX_CONTEXT_WINDOW_DEFAULT,
+  CODEX_CONTEXT_WINDOW_PRESETS,
+  CODEX_CONTEXT_WINDOW_USABLE_RATIO,
+} from "@cloudroom/domain";
 import { useHoverPopover } from "../../ui/hooks/use-hover-popover.js";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { getSettingsRoutePath } from "@/lib/route-paths";
+import { getSettingsRoutePath } from "@cloudroom/client-core";
 import {
   calculateContextWindowUsagePercent,
   estimateContextTurnsLeft,
@@ -19,8 +24,20 @@ import {
   ThreadContextWindowDetails,
 } from "./ThreadContextWindowDetails.js";
 
+/** Quick switch for the global Codex context window from Settings → Limits. */
+export interface CodexWindowControl {
+  /** Raw window override, or null for each model's default. */
+  value: number | null;
+  /** Says which threads the choice reaches, and when. */
+  hint: string;
+  disabled?: boolean;
+  onChange: (next: number | null) => void;
+}
+
 /** The two ways out of a full context. A missing handler hides its button. */
 export interface ThreadContextWindowActions {
+  /** Codex threads only. */
+  codexWindow?: CodexWindowControl | undefined;
   onCompact?: (() => void) | undefined;
   onFreshThread?: (() => void) | undefined;
   pending?: "compact" | "fresh" | null;
@@ -187,6 +204,23 @@ export function ThreadContextWindowCard({
     20,
     Math.max(1, Math.floor(usedDots * 0.35)),
   );
+  const codexWindow = actions?.codexWindow;
+  const codexWindowValue = codexWindow?.value ?? null;
+  const codexWindowLabel =
+    codexWindowValue === null
+      ? "Default"
+      : formatCompactTokenCount(
+          codexWindowValue * CODEX_CONTEXT_WINDOW_USABLE_RATIO,
+        );
+  const codexWindowOptions: { raw: number | null; label: string }[] = [
+    { raw: null, label: "Default" },
+    ...CODEX_CONTEXT_WINDOW_PRESETS,
+  ];
+  // A custom size from Settings is its own choice, unless it reads the same
+  // as a preset: "828k" typed there saves 871,579, not the 872,000 preset.
+  if (!codexWindowOptions.some((option) => option.label === codexWindowLabel)) {
+    codexWindowOptions.push({ raw: codexWindowValue, label: codexWindowLabel });
+  }
   const previewAction =
     detailsOpen || pending !== null || usedDots === 0
       ? null
@@ -393,6 +427,54 @@ export function ThreadContextWindowCard({
       {note ? (
         <p className="mt-2 text-xs text-muted-foreground">{note}</p>
       ) : null}
+      {codexWindow && !detailsOpen ? (
+        <div className="mt-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="whitespace-nowrap text-xs font-medium text-foreground">
+              Codex window
+            </span>
+            <div
+              role="radiogroup"
+              aria-label="Codex context window"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-foreground/[0.05] p-0.5"
+            >
+              {codexWindowOptions.map((option) => {
+                const active = option.label === codexWindowLabel;
+                return (
+                  <button
+                    key={option.label}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={codexWindow.disabled}
+                    onClick={() => {
+                      if (!active) codexWindow.onChange(option.raw);
+                    }}
+                    className={cn(
+                      "h-7 cursor-pointer rounded-md px-2 text-xs tabular-nums transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default motion-reduce:transition-none",
+                      active
+                        ? "bg-foreground/[0.14] font-medium text-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <p className="mt-1.5 text-[11px] leading-snug text-muted-foreground">
+            {codexWindow.hint}
+            {codexWindow.value !== null &&
+            codexWindow.value > CODEX_CONTEXT_WINDOW_DEFAULT ? (
+              <span className="text-warning-text">
+                {" "}
+                API keys bill 2x above 272k.
+              </span>
+            ) : null}
+          </p>
+        </div>
+      ) : null}
       {hasActions ? (
         <div
           onMouseLeave={() => setHoveredAction(null)}
@@ -460,13 +542,15 @@ export function ThreadContextWindowIndicator({
   const open = defaultOpen || hoverOpen || pinned;
 
   const usedPercent = calculateContextWindowUsagePercent(usage);
-  const visualPercent = Math.min(Math.max(usedPercent, 0), 100);
-
-  const radius = 6.5;
+  const strokeWidth = 2.7;
+  const radius = 8 - strokeWidth / 2;
   const circumference = 2 * Math.PI * radius;
-  const dashOffset = circumference * (1 - visualPercent / 100);
+  const arcLength = (usedPercent / 100) * circumference;
+  // Round caps add half a stroke at each end. Short arcs become a single dot.
+  const capLength = Math.min(arcLength, strokeWidth);
 
-  const toneClass = warningToneClass(usedPercent) ?? "text-muted-foreground";
+  const toneClass =
+    warningToneClass(usedPercent) ?? "text-muted-foreground/[0.91]";
   const compactions = usage.compactions ?? 0;
 
   return (
@@ -492,13 +576,15 @@ export function ThreadContextWindowIndicator({
             handleOpenChange(false);
           }}
           className={cn(
-            "group -m-1 inline-flex h-8 min-w-8 cursor-pointer items-center justify-center gap-1 rounded-full transition-colors hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            compactions > 0 && "px-2",
+            "group -m-1 inline-flex h-8 min-w-8 cursor-pointer items-center justify-center gap-1 rounded-full border-4 border-transparent bg-clip-padding transition-colors hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            compactions > 0 && "px-1",
           )}
           aria-label={`Context window ${usedPercent}% used${compactions > 0 ? `, compacted ${compactions} times` : ""}`}
         >
           <svg
             viewBox="0 0 16 16"
+            fill="none"
+            strokeWidth={strokeWidth}
             className={cn("size-4", toneClass)}
             aria-hidden="true"
           >
@@ -506,22 +592,24 @@ export function ThreadContextWindowIndicator({
               cx="8"
               cy="8"
               r={radius}
-              fill="none"
-              strokeWidth="3"
-              className="stroke-border-hairline"
+              className="stroke-muted-foreground/35"
             />
-            <circle
-              cx="8"
-              cy="8"
-              r={radius}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="3"
-              strokeLinecap="round"
-              strokeDasharray={circumference}
-              strokeDashoffset={dashOffset}
-              transform="rotate(-90 8 8)"
-            />
+            {usedPercent > 0 && (
+              <circle
+                cx="8"
+                cy="8"
+                r={radius}
+                stroke="currentColor"
+                strokeLinecap="round"
+                strokeDasharray={
+                  usedPercent === 100
+                    ? undefined
+                    : `${arcLength - capLength} ${circumference}`
+                }
+                strokeDashoffset={-capLength / 2}
+                transform="rotate(-90 8 8)"
+              />
+            )}
           </svg>
           {compactions > 0 ? (
             <span className="text-xs tabular-nums text-muted-foreground opacity-40 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 group-data-[state=open]:opacity-100 motion-reduce:transition-none">

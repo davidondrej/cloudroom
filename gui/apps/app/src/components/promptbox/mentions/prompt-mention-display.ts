@@ -1,4 +1,5 @@
 import type { PromptMentionResource } from "@cloudroom/domain";
+import { isCloudroomCommand } from "@cloudroom/server-contract";
 import type { IconName } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 
@@ -22,11 +23,19 @@ export const PROMPT_HARNESS_COMMAND_CLASS =
 
 /** A harness's own command (`/swarm`): teal text, apart from lime skills. */
 export function isHarnessCommand(resource: PromptMentionResource): boolean {
-  return resource.kind === "command" && Boolean(resource.harness);
+  return (
+    resource.kind === "command" &&
+    Boolean(resource.harness) &&
+    !isCloudroomCommand(resource)
+  );
 }
 
+/** Lime `/name` text: a skill, or Cloudroom's own command (`/swarm`). */
 export function isSkillMention(resource: PromptMentionResource): boolean {
-  return resource.kind === "command" && resource.source === "skill";
+  return (
+    resource.kind === "command" &&
+    (resource.source === "skill" || isCloudroomCommand(resource))
+  );
 }
 
 function promptMentionIconLabel(resource: PromptMentionResource): string {

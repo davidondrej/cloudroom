@@ -1,3 +1,4 @@
+import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { describe, expect, it } from "vitest";
 import {
@@ -6,6 +7,7 @@ import {
   getThread,
   listPublicProjects,
   openSession,
+  projects,
   setExperiments,
 } from "@cloudroom/db";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
@@ -313,6 +315,38 @@ describe("public project local host routes", () => {
         project.id,
       );
       expect(await visibleIds()).toContain(project.id);
+    });
+  });
+
+  it("sets a missing Git remote, and refuses to replace a saved one (#4657)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = seedHost(harness.deps, { id: "host-remote-project" });
+      seedPrimaryHost(harness.deps, host.id);
+      const { project } = seedProjectWithSource(harness.deps, { hostId: host.id, path: "/tmp/remote-project" });
+      const patch = (gitRemoteUrl: string) =>
+        harness.app.request(`/api/v1/projects/${project.id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ gitRemoteUrl }),
+        });
+      for (const unsafe of ["-uevil", "ext::sh -c touch% /tmp/x", "/tmp/x", "file:///tmp/x", "https://example.com/acme/widgets.git", `git@gitlab.com:acme/${"a".repeat(1004)}`]) {
+        expect((await patch(unsafe)).status).toBe(400);
+        expect(listPublicProjects(harness.db)[0]?.gitRemoteUrl).toBeNull();
+      }
+      const set = await patch("git@github.com:acme/widgets.git");
+      expect(set.status).toBe(200);
+      expect(projectResponseSchema.parse(await readJson(set)).gitRemoteUrl).toBe("https://github.com/acme/widgets");
+      expect((await patch("https://fake-user:fake-token@github.com/acme/widgets.git")).status).toBe(200);
+      expect((await patch("https://github.com/acme/other.git")).status).toBe(409);
+      expect(listPublicProjects(harness.db)[0]?.gitRemoteUrl).toBe("https://github.com/acme/widgets");
+      harness.db.update(projects).set({ gitRemoteUrl: "git@github.com:Acme/Widgets" }).where(eq(projects.id, project.id)).run();
+      expect((await patch("https://github.com/acme/widgets.git")).status).toBe(200);
+      // A saved remote Cloud can't parse is never the same repo.
+      for (const saved of ["github.com/acme/widgets.git", "https://gist.github.com/acme/widgets.git"]) {
+        harness.db.update(projects).set({ gitRemoteUrl: saved }).where(eq(projects.id, project.id)).run();
+        expect((await patch("https://github.com/acme/widgets.git")).status).toBe(409);
+        expect(listPublicProjects(harness.db)[0]?.gitRemoteUrl).toBe(saved);
+      }
     });
   });
 

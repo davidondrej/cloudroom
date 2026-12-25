@@ -119,6 +119,69 @@ pub(super) fn command(
     Ok((command, id))
 }
 
+/// Claude deletes every session unused for `cleanupPeriodDays` (30 by default) each time it starts, so an idle thread,
+/// like a sleeping shared-sandbox child, lost its conversation to the next start of another (#4148). As Local does, Core
+/// writes 10 years into the user's Claude settings once before it serves, unless they set a period or the file can't be
+/// read; a project's own settings still win (ADR 20261127-220906). It runs as the agent, who owns those files.
+pub async fn keep_sessions(config: Config) {
+    let Some(profile) = config.harnesses.get(&super::Kind::Claude) else {
+        return;
+    };
+    let mut command = Command::new("python3");
+    command
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .current_dir("/")
+        .args(["-I", "-c", KEEP_SESSIONS])
+        .arg(&profile.home)
+        .arg(config.account_home.join(".claude"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let run = async {
+        if let Some(p) = &config.storage {
+            super::linux::as_agent(&mut command, p.agent_uid, p.agent_gid, None, true)?;
+        }
+        command.status().await
+    };
+    if let Err(error) = run.await {
+        eprintln!("Claude's session retention was not set: {error}");
+    }
+}
+
+/// Never blocks on a FIFO: a non-regular file is left alone, as is one over 1 MiB, unreadable, or not a JSON object
+/// strict JSON can write back (`NaN`, `Infinity`, `1e309`), which Local would reject too.
+const KEEP_SESSIONS: &str = r#"
+import json, os, stat, sys
+def reject(constant):
+    raise ValueError(constant)
+def regular(fd):
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError('not a regular file')
+    return fd
+for folder in dict.fromkeys(sys.argv[1:]):
+    path = os.path.join(folder, 'settings.json')
+    try:
+        try:
+            with os.fdopen(regular(os.open(path, os.O_RDONLY | os.O_NONBLOCK)), 'rb') as file:
+                data = file.read((1 << 20) + 1)
+        except FileNotFoundError:
+            if not os.path.isdir(folder):
+                continue
+            data = b'{}'
+        settings = json.loads(data, parse_constant=reject) if len(data) <= 1 << 20 else None
+        if not isinstance(settings, dict) or 'cleanupPeriodDays' in settings:
+            continue
+        settings['cleanupPeriodDays'] = 3650
+        # In place, so a linked file (dotfiles) stays linked, as on Local.
+        with os.fdopen(regular(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK, 0o600)), 'wb') as file:
+            file.write((json.dumps(settings, indent=2, allow_nan=False) + '\n').encode())
+            file.truncate()
+    except (OSError, ValueError):
+        pass
+"#;
+
 /// The one-year token from `claude setup-token` (ADR 0121), then the user's plan on line two.
 /// Only core can read this file.
 pub(super) fn token_path(config: &Config) -> PathBuf {
@@ -171,6 +234,10 @@ pub(super) fn profile_env(
     }
     // Cloudroom matches the Mac's Claude version (ADR 0133); Claude's own updater must not move it.
     command.env("DISABLE_AUTOUPDATER", "1");
+    // Claude's commands run in a non-login bash; Core's hook gives its first one what Codex's `bash -lc` sees (#4247).
+    if !shell {
+        command.env("CLOUDROOM_LOGIN_ENV", "1");
+    }
     // Claude prefers an API key over a subscription token, so pass only one. A key the user saved in Cloud
     // environment settings for their app must not replace the login saved here either (#1340).
     let key = fs::read_to_string(key_path(config)).unwrap_or_default();
@@ -365,7 +432,10 @@ pub(super) fn model_catalog(value: &Value) -> io::Result<Vec<super::Model>> {
                 models.push(super::Model {
                     model: name.into(),
                     reasoning_levels: levels.clone(),
-                    service_tiers: Vec::new(),
+                    hidden: entry["resolvedModel"]
+                        .as_str()
+                        .is_some_and(|exact| exact != name),
+                    ..Default::default()
                 });
             }
         }
@@ -377,15 +447,16 @@ pub(super) async fn start(handle: &Handle) -> io::Result<String> {
     let info = initialize(handle).await?;
     // `none` runs any model without an effort override; a start picks it for a model without effort (#1059).
     if let Some(reasoning) = handle.reasoning.as_deref().filter(|r| *r != "none") {
-        let models = model_catalog(&info)?;
-        let model = &handle.profile.model;
-        let level = match super::supports(super::Kind::Claude, &models, model, reasoning) {
-            Ok(()) => Some(reasoning.to_owned()),
-            Err(error) if handle.resume.is_none() => {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
-            }
-            // A resume never fails on an effort its model doesn't take: it runs the nearest one.
-            Err(_) => super::fit_reasoning(super::Kind::Claude, &models, model, reasoning),
+        // A resume keeps the nearest supported effort. New sessions send the user's exact choice.
+        let level = if handle.resume.is_some() {
+            super::fit_reasoning(
+                super::Kind::Claude,
+                &model_catalog(&info)?,
+                &handle.profile.model,
+                reasoning,
+            )
+        } else {
+            Some(reasoning.to_owned())
         };
         if let Some(level) = level.filter(|level| level != "none") {
             handle
@@ -452,7 +523,7 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
             })?;
         handle.set_live_model(model);
     }
-    let mut settings = json!({"fastMode":false,"effortLevel":null,"autoCompactWindow":null});
+    let mut settings = json!({"fastMode":false,"effortLevel":null});
     if let Some(reasoning) = input["reasoning"].as_str().or(handle.reasoning.as_deref()) {
         settings["effortLevel"] = if reasoning == "none" {
             Value::Null
@@ -460,9 +531,14 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
             json!(reasoning)
         };
     }
-    let auto_compact_window = input["auto_compact_window"].as_u64();
+    let auto_compact_window = input["auto_compact_window"]
+        .as_u64()
+        .filter(|&w| w >= 100_000);
+    // Claude ignores top-level `autoCompactWindow` in `apply_flag_settings`; `env` updates it live.
     if let Some(window) = auto_compact_window {
-        settings["autoCompactWindow"] = json!(window);
+        settings["env"] = json!({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": window.to_string()});
+    } else if handle.auto_compact_window().is_some() {
+        settings["env"] = json!({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": ""});
     }
     handle
         .call("apply_flag_settings", json!({"settings":settings}))
@@ -506,7 +582,7 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
         .process
         .call(
             "prompt",
-            json!({"content":[{"type":"text","text":text}]}),
+            json!({"model":handle.live_model(),"content":[{"type":"text","text":text}]}),
             Some(request),
         )
         .await?;
@@ -523,12 +599,23 @@ pub(super) async fn notice(handle: &Handle, text: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// A message sent mid-turn, which Claude reads at its next step, as Local's Claude steering does.
-pub(super) async fn steer(handle: &Handle, request: &str, text: &str) -> io::Result<()> {
+/// A message sent mid-turn. Human steers (`interrupt: true`) abort the active turn first so Claude
+/// responds immediately; background child notices (`interrupt: false`) keep soft-queuing.
+pub(super) async fn steer(
+    handle: &Handle,
+    request: &str,
+    text: &str,
+    interrupt: bool,
+) -> io::Result<()> {
+    let _control = handle.controls.lock().await;
     handle
         .process
         .control(
-            "steer",
+            if interrupt {
+                "steer_interrupt"
+            } else {
+                "steer"
+            },
             json!({"content":[{"type":"text","text":text}]}),
             request,
         )
@@ -694,6 +781,14 @@ struct ChildCall {
     wire: String,
     rpc: Value,
 }
+struct SteerInterrupt {
+    call_id: u64,
+    ctrl_id: String,
+    wire: String,
+    frame: Value,
+    request: String,
+    aborted_result: bool,
+}
 
 pub(super) struct Protocol {
     profile: HarnessConfig,
@@ -706,6 +801,7 @@ pub(super) struct Protocol {
     children: HashMap<String, ChildCall>,
     reply: Option<(u64, Value, Option<String>)>,
     pending_frames: Vec<Value>,
+    steer_interrupt: Option<SteerInterrupt>,
     interrupting: bool,
     compacted: bool,
     bootstrapped: bool,
@@ -715,6 +811,7 @@ pub(super) struct Protocol {
     last_result_failed: bool,
     // Claude rejected the saved login in this turn.
     login_rejected: bool,
+    credit_error: Option<String>,
     // Claude's plan limit rejected this turn: when it resets, if Claude said (ms), and whether it is the account's
     // (not one model's own window).
     limit: Option<(Option<u64>, bool)>,
@@ -724,6 +821,8 @@ pub(super) struct Protocol {
     // change (2.1.304), so each turn hears that word again (`recheck`).
     overage: Option<Option<u64>>,
     recheck: bool,
+    // Last emitted rate-limit snapshot in this turn, so multi-tool turns don't repeat identical records.
+    last_rate_limits: Option<Value>,
     // Whether this process reported its plan fine since its last credits signal.
     plan_ok_sent: bool,
     message_id: String,
@@ -753,6 +852,7 @@ impl Protocol {
             children: HashMap::new(),
             reply: None,
             pending_frames: Vec::new(),
+            steer_interrupt: None,
             interrupting: false,
             compacted: false,
             bootstrapped: false,
@@ -760,10 +860,12 @@ impl Protocol {
             closing: false,
             last_result_failed: false,
             login_rejected: false,
+            credit_error: None,
             limit: None,
             credits: None,
             overage: None,
             recheck: false,
+            last_rate_limits: None,
             plan_ok_sent: false,
             message_id: String::new(),
             blocks: HashMap::new(),
@@ -778,6 +880,17 @@ impl Protocol {
             self.skills.insert(id.into());
         }
         self.tools.insert(id.into(), name.into());
+    }
+    fn close_open_blocks(&mut self, events: &mut Vec<Event>) {
+        for (_, block) in self.blocks.drain() {
+            if block["item_type"] != "tool_use" {
+                events.push(Event::Record {
+                    kind: "item_completed",
+                    data: block,
+                    native: None,
+                });
+            }
+        }
     }
     fn reply_control(id: &str, response: Value) -> Value {
         json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}})
@@ -848,7 +961,7 @@ impl Protocol {
 
 impl Adapter for Protocol {
     fn validate(&self, method: &str, params: &Value) -> io::Result<()> {
-        if matches!(method, "prompt" | "steer") {
+        if matches!(method, "prompt" | "steer" | "steer_interrupt") {
             let frame = json!({"type":"user","uuid":self.input_namespace,"session_id":self.native,"parent_tool_use_id":null,"message":{"role":"user","content":params["content"]},"isSynthetic":false,"shouldQuery":true});
             if serde_json::to_vec(&frame)?.len() + 1 > MAX_LINE {
                 return Err(io::Error::new(
@@ -865,12 +978,38 @@ impl Adapter for Protocol {
         method: &str,
         params: Value,
         request: Option<&str>,
-        _: &mut Progress,
+        state: &mut Progress,
     ) -> Value {
+        if method == "steer_interrupt" {
+            let wire = format!("{}{:012x}", &self.input_namespace[..24], id);
+            let frame = json!({"type":"user","uuid":wire,"session_id":self.native,"parent_tool_use_id":null,"message":{"role":"user","content":params["content"]},"isSynthetic":false,"shouldQuery":true});
+            let ctrl_id = format!("steer-int-{id}");
+            let active_request = state
+                .request
+                .clone()
+                .or_else(|| self.active.as_ref().map(|(_, r)| r.clone()))
+                .unwrap_or_default();
+            self.steer_interrupt = Some(SteerInterrupt {
+                call_id: id,
+                ctrl_id: ctrl_id.clone(),
+                wire,
+                frame,
+                request: active_request,
+                aborted_result: false,
+            });
+            // Plain interrupt (no cancel_queued): aborts the active turn without dropping queued child notices.
+            return json!({"type":"control_request","request_id":ctrl_id,"request":{"subtype":"interrupt"}});
+        }
         if matches!(
             method,
             "prompt" | "steer" | "bootstrap" | "notice" | "compact"
         ) {
+            // Usage and compaction must follow the model accepted by set_model.
+            if method == "prompt"
+                && let Some(model) = params["model"].as_str()
+            {
+                model.clone_into(&mut self.profile.model);
+            }
             let wire = format!("{}{:012x}", &self.input_namespace[..24], id);
             self.users.insert(
                 wire.clone(),
@@ -883,6 +1022,7 @@ impl Adapter for Protocol {
                 self.active = Some((wire.clone(), request.into()));
                 // Each turn hears about credits again, so a guarded turn is stopped even if an earlier one saw them.
                 self.recheck = true;
+                self.last_rate_limits = None;
                 self.interrupting = false;
                 self.blocks.clear();
                 self.streamed.clear();
@@ -976,6 +1116,46 @@ impl Adapter for Protocol {
         if kind == "control_response" {
             let response = &value["response"];
             if let Some(wire) = response["request_id"].as_str() {
+                if self
+                    .steer_interrupt
+                    .as_ref()
+                    .is_some_and(|pending| pending.ctrl_id == wire)
+                {
+                    let pending = self.steer_interrupt.take().unwrap();
+                    if response["subtype"] == "success" && !self.interrupting {
+                        self.users.insert(
+                            pending.wire.clone(),
+                            UserCall {
+                                id: pending.call_id,
+                                kind: "steer".into(),
+                            },
+                        );
+                        self.active = Some((pending.wire, pending.request));
+                        self.recheck = true;
+                        self.pending_frames.push(pending.frame);
+                    } else {
+                        let error = if self.interrupting {
+                            "turn was interrupted".to_owned()
+                        } else {
+                            response["error"]
+                                .as_str()
+                                .map_or_else(|| response.to_string(), str::to_owned)
+                        };
+                        self.reply =
+                            Some((pending.call_id, response["response"].clone(), Some(error)));
+                        if pending.aborted_result {
+                            let status = if self.interrupting {
+                                "interrupted"
+                            } else {
+                                "completed"
+                            };
+                            events.extend(state.finished(status, None));
+                            self.active = None;
+                            self.children.clear();
+                        }
+                    }
+                    return Ok(events);
+                }
                 let id = wire
                     .parse::<u64>()
                     .ok()
@@ -1034,26 +1214,44 @@ impl Adapter for Protocol {
             && let Some(wire) = value["command_uuid"].as_str()
             && let Some(call) = self.users.get(wire)
         {
+            let lifecycle = value["state"].as_str();
             if call.kind != "bootstrap"
-                && matches!(
-                    value["state"].as_str(),
-                    Some("queued" | "rejected" | "cancelled")
-                )
+                && matches!(lifecycle, Some("queued" | "rejected" | "cancelled"))
             {
                 self.reply = Some((
                     call.id,
                     Value::Null,
-                    (value["state"] != "queued").then(|| format!("command was {}", value["state"])),
+                    (lifecycle != Some("queued"))
+                        .then(|| format!("command was {}", value["state"])),
                 ));
             }
-            if value["state"] == "started" && self.active.as_ref().is_some_and(|(id, _)| id == wire)
-            {
+            let is_active = self.active.as_ref().is_some_and(|(id, _)| id == wire);
+            if lifecycle == Some("started") && is_active {
                 events.extend(state.started());
-                events.push(Event::Record {
-                    kind: "checkpoint",
-                    data: json!({"kind":"message","id":wire,"request_id":state.request}),
-                    native: None,
-                });
+                if call.kind != "steer" {
+                    events.push(Event::Record {
+                        kind: "checkpoint",
+                        data: json!({"kind":"message","id":wire,"request_id":state.request}),
+                        native: None,
+                    });
+                }
+            } else if matches!(lifecycle, Some("rejected" | "cancelled"))
+                && call.kind == "steer"
+                && is_active
+            {
+                // Stop cancelled (or Claude rejected) the active hard-steer before it ran; finish the turn now
+                // because the cut-off turn's result no longer matches `self.active`.
+                self.users.remove(wire);
+                self.close_open_blocks(&mut events);
+                let status = if self.interrupting {
+                    "interrupted"
+                } else {
+                    "failed"
+                };
+                let error = (!self.interrupting).then(|| format!("command was {}", value["state"]));
+                events.extend(state.finished(status, error));
+                self.active = None;
+                self.children.clear();
             }
         }
         // Claude's whole list of background tasks, sent on each change. A count of processes can miss them (#1216).
@@ -1151,7 +1349,7 @@ impl Adapter for Protocol {
             let index = event["index"].as_u64().unwrap_or(0);
             match event["type"].as_str() {
                 Some("message_start") => {
-                    self.blocks.clear();
+                    self.close_open_blocks(&mut events);
                     self.message_id = event["message"]["id"].as_str().unwrap_or("").into();
                     self.streamed.insert(self.message_id.clone());
                     "native_event"
@@ -1270,6 +1468,12 @@ impl Adapter for Protocol {
                 .filter_map(|b| b["text"].as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
+            if value["parent_tool_use_id"].is_null() && value["isReplay"] != true {
+                self.credit_error = ((value["error"] == "rate_limit"
+                    || value["error"] == "billing_error")
+                    && requires_usage_credits(&text))
+                .then(|| text.clone());
+            }
             if !text.is_empty() {
                 state.last_text = text;
             }
@@ -1400,13 +1604,26 @@ impl Adapter for Protocol {
                 events.push(super::plan_ok("claude-code"));
             }
         }
+        if kind == "rate_limit_event"
+            && let Some(snapshot) = rate_limit_snapshot(info)
+            && self.last_rate_limits.as_ref() != Some(&snapshot)
+        {
+            self.last_rate_limits = Some(snapshot.clone());
+            events.push(Event::Record {
+                kind: "rate_limits",
+                data: json!({"harness": "claude-code", "rate_limit_info": snapshot}),
+                native: None,
+            });
+        }
         if kind == "result" {
+            self.close_open_blocks(&mut events);
             // Clear any armed limit on every result so interrupted or unmatched turns never leak into the next turn.
             let mut pending_limit = self.limit.take();
+            let credit_error = self.credit_error.take();
             let rejected = std::mem::take(&mut self.login_rejected);
             // The next turn, prompted or Claude's own, hears about credits again.
             self.recheck = true;
-            self.last_result_failed = value["is_error"] == true;
+            self.last_rate_limits = None;
             let ids: HashSet<&str> = value["user_message_uuids"]
                 .as_array()
                 .into_iter()
@@ -1445,12 +1662,17 @@ impl Adapter for Protocol {
                     }
                 }
             }
-            if auto
+            let matches_active = auto
                 || self
                     .active
                     .as_ref()
-                    .is_some_and(|(id, _)| ids.contains(id.as_str()))
-            {
+                    .is_some_and(|(id, _)| ids.contains(id.as_str()));
+            if let Some(pending) = self.steer_interrupt.as_mut() {
+                if matches_active {
+                    pending.aborted_result = true;
+                }
+            } else if matches_active {
+                self.last_result_failed = value["is_error"] == true;
                 let previous_window = state.last_usage["contextUsage"]["contextWindow"].as_u64();
                 state.last_usage = usage(value, self.context, previous_window, &self.profile.model);
                 data["usage"] = state.last_usage.clone();
@@ -1478,6 +1700,11 @@ impl Adapter for Protocol {
                     } else if rejected {
                         let said = result_error(value);
                         format!("Claude's {} Claude said: {said}", super::LOGIN_REJECTED)
+                    } else if let Some(credit_error) = credit_error
+                        && value["result"].as_str().is_none_or(|s| s.trim().is_empty())
+                        && value["errors"].as_array().is_none_or(Vec::is_empty)
+                    {
+                        credit_error
                     } else {
                         result_error(value)
                     }
@@ -1486,7 +1713,17 @@ impl Adapter for Protocol {
                     pending_limit =
                         merge_limit(pending_limit, &value["api_error_params"]["rate_limit_info"]);
                 }
-                if let (Some((resets, account_wide)), Some(text)) = (pending_limit, &mut error) {
+                // A model needing credits can resume on a new login. No reset means its
+                // resume loop stays paused until a switch, and other threads keep their plan.
+                if error.as_deref().is_some_and(requires_usage_credits) {
+                    events.push(Event::Record {
+                        kind: "usage_limited",
+                        data: json!({"harness":"claude-code","model_only":true,"resets_at_ms":null}),
+                        native: None,
+                    });
+                } else if let (Some((resets, account_wide)), Some(text)) =
+                    (pending_limit, &mut error)
+                {
                     let mut limited = super::plan_limited("claude-code", resets);
                     if let Event::Record { data, .. } = &mut limited
                         && !account_wide
@@ -1576,6 +1813,37 @@ impl Adapter for Protocol {
     }
 }
 
+fn rate_limit_snapshot(info: &Value) -> Option<Value> {
+    let obj = info.as_object()?;
+    let has_usage = obj.get("unifiedWindows").is_some_and(Value::is_object)
+        || obj.get("usageScopes").is_some_and(Value::is_object)
+        || obj.get("usage_scopes").is_some_and(Value::is_object)
+        || obj.get("utilization").is_some_and(Value::is_number);
+    if !has_usage {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    for key in [
+        "status",
+        "rateLimitType",
+        "resetsAt",
+        "utilization",
+        "overageStatus",
+        "overageDisabledReason",
+        "isUsingOverage",
+        "unifiedWindows",
+        "usageScopes",
+        "usage_scopes",
+    ] {
+        if let Some(value) = obj.get(key)
+            && !value.is_null()
+        {
+            out.insert(key.into(), value.clone());
+        }
+    }
+    Some(Value::Object(out))
+}
+
 /// Read `resetsAt` and account-wide scope from a `rate_limit_info` payload, returning `None` when overage covers it.
 /// Only an account-wide window (`five_hour`, `seven_day`, `overage`, or none named) is the account's plan;
 /// a model's own window (such as `seven_day_fable` or `seven_day_opus`) is not.
@@ -1607,6 +1875,18 @@ fn merge_limit(known: Option<(Option<u64>, bool)>, info: &Value) -> Option<(Opti
         resets.or(known_resets),
         if named { account_wide } else { known_wide },
     ))
+}
+
+fn requires_usage_credits(text: &str) -> bool {
+    let text = text.trim_start();
+    let text = text.strip_prefix("API Error:").unwrap_or(text).trim_start();
+    text.strip_prefix("Fable ")
+        .and_then(|s| s.split_once(" requires usage credits."))
+        .is_some_and(|(version, _)| {
+            version
+                .split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 /// Claude's own words for a failed turn, so receipts show the real cause (ADR 0123).
@@ -1661,9 +1941,8 @@ fn large_context_hint(model: &str) -> Option<u64> {
     }
     match strip_model_suffixes(model) {
         "best" | "fable" | "claude-fable-5" | "claude-fable-5-1" | "claude-fable-5-2"
-        | "claude-mythos-5" | "claude-mythos-5-1" | "claude-opus-5-5" | "claude-sonnet-5-5" => {
-            Some(LARGE_CONTEXT_WINDOW)
-        }
+        | "claude-mythos-5" | "claude-mythos-5-1" | "claude-opus-5-5" | "claude-opus-5-6"
+        | "claude-sonnet-5-5" | "claude-sonnet-5-6" => Some(LARGE_CONTEXT_WINDOW),
         _ => None,
     }
 }
@@ -1822,6 +2101,25 @@ pub(super) fn recover(
 mod tests {
     use super::*;
 
+    fn test_config(home: &Path) -> Config {
+        Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: "t".repeat(32),
+            state_dir: home.into(),
+            repository: home.into(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: home.into(),
+            default_harness: super::super::Kind::Claude,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: std::time::Duration::from_secs(1),
+            diagnostic_upload: std::time::Duration::from_secs(1),
+            previous_exit_wait: std::time::Duration::ZERO,
+        }
+    }
+
     #[test]
     fn only_a_probe_skips_the_folders_own_claude_settings() {
         let home = std::env::temp_dir().join("cloudroom-test-1958");
@@ -1831,22 +2129,7 @@ mod tests {
             model: "haiku".into(),
             provider: None,
         };
-        let config = Config {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            token: "t".repeat(32),
-            state_dir: home.clone(),
-            repository: home.clone(),
-            api_url: None,
-            store: "test".into(),
-            instance: None,
-            account_home: home,
-            default_harness: super::super::Kind::Claude,
-            harnesses: Default::default(),
-            storage: None,
-            rpc_timeout: std::time::Duration::from_secs(1),
-            diagnostic_upload: std::time::Duration::from_secs(1),
-            previous_exit_wait: std::time::Duration::ZERO,
-        };
+        let config = test_config(&home);
         let args = |probe| {
             let (command, _) =
                 command(&config, &profile, None, None, (false, false), None, probe).unwrap();
@@ -1855,6 +2138,52 @@ mod tests {
         };
         assert!(args(true));
         assert!(!args(false));
+    }
+
+    #[tokio::test]
+    async fn claude_keeps_idle_sessions_unless_the_user_chose_a_period() {
+        let root = std::env::temp_dir().join(format!("cloudroom-test-4148-{}", std::process::id()));
+        let mut config = test_config(&root);
+        config.harnesses.insert(
+            super::super::Kind::Claude,
+            HarnessConfig {
+                binary: "claude".into(),
+                home: root.join("claude"),
+                model: "haiku".into(),
+                provider: None,
+            },
+        );
+        let file = root.join("claude/settings.json");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // Absent: added. Another key: kept beside it. A period, or a broken file: untouched.
+        for (own, after) in [
+            (None, r#"{"cleanupPeriodDays":3650}"#),
+            (
+                Some(r#"{"model":"opus"}"#),
+                r#"{"cleanupPeriodDays":3650,"model":"opus"}"#,
+            ),
+            (
+                Some(r#"{"cleanupPeriodDays":7}"#),
+                r#"{"cleanupPeriodDays":7}"#,
+            ),
+        ] {
+            let _ = fs::remove_file(&file);
+            if let Some(own) = own {
+                fs::write(&file, own).unwrap();
+            }
+            keep_sessions(config.clone()).await;
+            let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(saved, serde_json::from_str::<Value>(after).unwrap());
+        }
+        for own in ["not json", r#"{"x":NaN}"#, r#"{"x":1e309}"#] {
+            fs::write(&file, own).unwrap();
+            keep_sessions(config.clone()).await;
+            assert_eq!(fs::read_to_string(&file).unwrap(), own);
+        }
+        // ~/.claude is missing here: nothing is created.
+        assert!(!root.join(".claude").exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -2043,6 +2372,19 @@ mod tests {
             assert_eq!(limited["model_only"], json!(true));
             assert_eq!(limited["resets_at_ms"], json!(2_000_000_000_000u64));
         }
+        // A model that needs usage credits waits for a new login, with no reset, even when Claude calls it a
+        // rate limit or returns an empty result.
+        let credits = "API Error: Fable 5.2 requires usage credits. Turn them on in Settings.";
+        for result in [failed(credits), failed("")] {
+            let (limited, error) = turn(
+                &mut claude,
+                vec![assistant(limit.clone(), fable.clone(), credits), result],
+            );
+            let limited = limited.expect("waits for a new login");
+            assert_eq!(limited["model_only"], json!(true));
+            assert_eq!(limited["resets_at_ms"], Value::Null);
+            assert_eq!(error, credits);
+        }
     }
 
     #[test]
@@ -2082,6 +2424,39 @@ mod tests {
                 found,
                 Some((running, ids.into_iter().map(String::from).collect())),
                 "{tasks}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_window_follows_the_prompt_model() {
+        let profile = HarnessConfig {
+            binary: "claude".into(),
+            home: "/nonexistent".into(),
+            model: "claude-opus-5-6".into(),
+            provider: None,
+        };
+        let mut claude = Protocol::new(&profile, "s".into(), None, None).unwrap();
+        for (id, model, expected) in [
+            (1, "claude-opus-5-6", 1_000_000),
+            (2, "claude-haiku-4-5", 200_000),
+            (3, "claude-sonnet-5-6", 1_000_000),
+        ] {
+            let mut state = Progress::default();
+            let params = json!({"model":model,"text":"hi"});
+            let prompt = claude.encode(id, "prompt", params, Some("r"), &mut state);
+            let result = json!({
+                "type":"result", "subtype":"success", "is_error":false,
+                "user_message_uuid":prompt["uuid"],
+                "modelUsage":{(model):{"contextWindow":200_000}}
+            });
+            claude
+                .receive(&result, result.to_string(), &mut state)
+                .unwrap();
+            assert_eq!(
+                state.last_usage["contextUsage"]["contextWindow"],
+                json!(expected),
+                "{model}"
             );
         }
     }
@@ -2159,6 +2534,92 @@ mod tests {
         assert_eq!(
             state.last_usage["contextUsage"]["contextWindow"],
             json!(1_000_000)
+        );
+    }
+
+    #[test]
+    fn rate_limit_event_emits_deduped_usage_snapshot_per_turn() {
+        let profile = HarnessConfig {
+            binary: "claude".into(),
+            home: "/nonexistent".into(),
+            model: "sonnet".into(),
+            provider: None,
+        };
+        let mut claude = Protocol::new(&profile, "s".into(), None, None).unwrap();
+        let mut state = Progress::default();
+        // Sparse frame without utilization produces no rate_limits record.
+        let sparse = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": { "status": "allowed", "rateLimitType": "five_hour" }
+        });
+        let events = claude
+            .receive(&sparse, sparse.to_string(), &mut state)
+            .unwrap();
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            Event::Record {
+                kind: "rate_limits",
+                ..
+            }
+        )));
+
+        // Frame with unifiedWindows emits once, then dedupes within the same turn.
+        let rich = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "rateLimitType": "five_hour",
+                "isUsingOverage": false,
+                "unifiedWindows": {
+                    "five_hour": { "utilization": 0.18, "resetsAt": 1_800_000_000u64, "status": "allowed" },
+                    "seven_day": { "utilization": 0.52, "resetsAt": 1_800_500_000u64, "status": "allowed" }
+                }
+            }
+        });
+        let first = claude.receive(&rich, rich.to_string(), &mut state).unwrap();
+        assert_eq!(
+            first
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Event::Record {
+                        kind: "rate_limits",
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+        let second = claude.receive(&rich, rich.to_string(), &mut state).unwrap();
+        assert_eq!(
+            second
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Event::Record {
+                        kind: "rate_limits",
+                        ..
+                    }
+                ))
+                .count(),
+            0
+        );
+        // After a result ends the turn, the next turn emits again.
+        let done = json!({"type":"result","session_id":"s","subtype":"success","is_error":false});
+        claude.receive(&done, done.to_string(), &mut state).unwrap();
+        let next_turn = claude.receive(&rich, rich.to_string(), &mut state).unwrap();
+        assert_eq!(
+            next_turn
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Event::Record {
+                        kind: "rate_limits",
+                        ..
+                    }
+                ))
+                .count(),
+            1
         );
     }
 }

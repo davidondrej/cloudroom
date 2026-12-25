@@ -1,7 +1,13 @@
+import * as fs from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   appOnOtherVolume,
   IDLE_INSTALL_AFTER_MS,
+  listShipItStaging,
+  removeShipItStaging,
+  shipItGaveUp,
   startIdleInstall,
   type IdleInstallArgs,
 } from "../src/desktop-update-install.js";
@@ -174,5 +180,101 @@ describe("app on another disk (#2511)", () => {
     expect(onOther("/Volumes/T7/Cloudroom.app")).toBe(true);
     expect(onOther("/Volumes/Gone/Cloudroom.app")).toBe(true);
     expect(appOnOtherVolume("/usr/bin/node", stat)).toBe(false);
+  });
+});
+
+describe("Squirrel.Mac's ShipIt folder (#4305)", () => {
+  const since = new Date(2026, 11, 10, 20).getTime();
+  const line = (hour: number, message: string) =>
+    `2026-12-10 ${hour}:28:45.196 ShipIt[19134:8009766] ${message}`;
+
+  it("says ShipIt gave up only when its last outcome since this version first ran was an abort or a cancel", () => {
+    const tooMany = line(21, "Too many attempts to install, aborting update");
+    const gone = line(
+      21,
+      "Update bundle /x/update.Ji0yavW/Cloudroom.app no longer exists, aborting update",
+    );
+    const cancelled = line(
+      21,
+      'Installation cancelled: Error Domain=SQRLInstallerErrorDomain Code=-9 "App Still Running Error"',
+    );
+    expect(
+      shipItGaveUp(
+        `${line(20, "Beginning installation")}\n${tooMany}\nShipIt quitting`,
+        since,
+      ),
+    ).toBe(true);
+    expect(shipItGaveUp(gone, since)).toBe(true);
+    expect(shipItGaveUp(cancelled, since)).toBe(true);
+    expect(
+      shipItGaveUp(
+        `${tooMany}\n${line(22, "Installation completed successfully")}`,
+        since,
+      ),
+    ).toBe(false);
+    expect(
+      shipItGaveUp(
+        line(19, "Too many attempts to install, aborting update"),
+        since,
+      ),
+    ).toBe(false);
+    expect(
+      shipItGaveUp(
+        `${line(21, "Installation error: x")}\n    , aborting update`,
+        since,
+      ),
+    ).toBe(false);
+  });
+
+  it("removes only the listed update.* folders, never the staged one, the running app, or a symlink's target", async () => {
+    // Resolved like process.execPath: macOS temp folders sit behind a symlink.
+    const root = await fs.mkdtemp(join(await fs.realpath(tmpdir()), "shipit-"));
+    const dir = join(root, "dev.cloudroom.gui.ShipIt");
+    for (const name of [
+      "update.Old0001",
+      "update.Staged1",
+      "update.Runs001/Cloudroom.app/Contents/MacOS",
+      "other",
+      "user/keep",
+    ]) {
+      await fs.mkdir(join(dir, name), { recursive: true });
+    }
+    await fs.writeFile(join(dir, "update.file"), "");
+    await fs.symlink(join(dir, "user"), join(dir, "update.link"));
+    await fs.writeFile(
+      join(dir, "ShipItState.plist"),
+      JSON.stringify({
+        updateBundleURL: `file://${dir}/update.Staged1/Cloudroom.app/`,
+      }).replaceAll("/", "\\/"),
+    );
+    const listed = await listShipItStaging(dir, fs);
+    expect(listed.sort()).toEqual([
+      "update.Old0001",
+      "update.Runs001",
+      "update.Staged1",
+    ]);
+    await fs.mkdir(join(dir, "update.NewOne1"));
+    const execPath = join(
+      dir,
+      "update.Runs001/Cloudroom.app/Contents/MacOS/Cloudroom",
+    );
+    expect(await removeShipItStaging(dir, listed, execPath, fs)).toBe(1);
+    expect((await fs.readdir(dir)).sort()).toEqual([
+      "ShipItState.plist",
+      "other",
+      "update.NewOne1",
+      "update.Runs001",
+      "update.Staged1",
+      "update.file",
+      "update.link",
+      "user",
+    ]);
+    expect(await fs.readdir(join(dir, "user"))).toEqual(["keep"]);
+    // A symlinked ShipIt folder is never followed.
+    await fs.symlink(dir, join(root, "linked.ShipIt"));
+    expect(await listShipItStaging(join(root, "linked.ShipIt"), fs)).toEqual(
+      [],
+    );
+    await fs.rm(root, { recursive: true, force: true });
   });
 });

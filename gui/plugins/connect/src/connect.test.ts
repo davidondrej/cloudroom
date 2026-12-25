@@ -38,6 +38,7 @@ function createConnectFakeHost(options?: {
   cloudroom?: {
     connectAccount: () => Promise<{ accountId: string | null }>;
     connectRegister: () => Promise<{ handle: string; credential: string; serverUrl: string; accountId: string }>;
+    phonePush?: (input: unknown) => Promise<unknown>;
   };
 }): FakePluginHost {
   return createFakePluginHost({
@@ -1397,6 +1398,7 @@ describe("connect plugin", () => {
   });
 
   it("registers this Mac with Cloudroom Connect once the user is signed in", async () => {
+    const phonePush = vi.fn(async () => ({ ok: true }));
     const connectRegister = vi.fn(async () => ({
       handle: "k3x9m2p7qa",
       credential: "a".repeat(64),
@@ -1404,7 +1406,7 @@ describe("connect plugin", () => {
       accountId: "acc-1",
     }));
     host = createConnectFakeHost({
-      cloudroom: { connectAccount: async () => ({ accountId: "acc-1" }), connectRegister },
+      cloudroom: { connectAccount: async () => ({ accountId: "acc-1" }), connectRegister, phonePush },
     });
     await plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
     const { bb, harness } = host;
@@ -1441,6 +1443,7 @@ describe("connect plugin", () => {
     controller.abort();
     await done;
     expect(connectRegister).toHaveBeenCalledTimes(1);
+    expect(phonePush).toHaveBeenCalledWith({ action: "forget" });
   });
 
   it("does not register again for the same account, and forgets the Mac when signed out", async () => {

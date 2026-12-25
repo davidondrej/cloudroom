@@ -116,6 +116,13 @@ export interface AutomationRow {
   updatedAt: number;
 }
 
+/** A wake event fires once and continues its own thread: a timer (`room-cli wake`) or a plan-limit retry. Every other
+ *  automation is a loop. The website's isWakeEvent says the same of Cloud ones. */
+export const isWakeEvent = (
+  row: Pick<AutomationRow, "triggerType" | "runMode" | "targetThreadId">,
+): boolean =>
+  row.triggerType === "once" && row.runMode === "agent" && row.targetThreadId !== null;
+
 export interface AutomationRunRow {
   id: string;
   automationId: string;
@@ -805,6 +812,8 @@ export function updateAutomation(
     projectId: string;
     automationId: string;
     patch: UpdateAutomationInput;
+    /** A run's own write (backoff, --if-changed, report) keeps a failure pause's age: its quiet label and legacy retry window (#4147). */
+    keepPauseAge?: boolean;
   },
 ): AutomationRow | null {
   const existing = getAutomationForProject(db, args);
@@ -864,7 +873,10 @@ export function updateAutomation(
          WHEN @updateScript = 1 THEN @scriptAgents
          ELSE script_agents
        END,
-       updated_at = @now
+       updated_at = CASE
+         WHEN @keepPauseAge = 1 AND enabled = 0 AND pause_reason = 'failures' THEN updated_at
+         ELSE @now
+       END
      WHERE id = @automationId AND project_id = @projectId`,
   ).run({
     automationId: updated.id,
@@ -881,6 +893,7 @@ export function updateAutomation(
     updateScript: boolToInt(updateScript),
     scriptSource: stored.scriptSource ?? null,
     scriptAgents: stored.scriptAgentsJson ?? null,
+    keepPauseAge: boolToInt(Boolean(args.keepPauseAge)),
     now: updated.updatedAt,
   });
   return updated;
@@ -1164,7 +1177,7 @@ export function listDueAutomations(
           SELECT 1 FROM automation_runs r
            WHERE r.automation_id = automations.id AND r.status = 'running'
         )
-      ORDER BY MAX(next_run_at, COALESCE(last_finished_at, 0)) < ? ASC,
+      ORDER BY trigger_type != 'once' AND MAX(next_run_at, COALESCE(last_finished_at, 0)) < ? ASC,
                priority ASC, next_run_at ASC, created_at ASC, id ASC
       LIMIT ? OFFSET ?`,
   );
@@ -1402,6 +1415,16 @@ export function closeAutomationRun(
   return db.transaction(() => {
     const existing = getAutomationRun(db, args.runId);
     if (!existing || existing.status !== "running") return null;
+    // Its agent reported it failed (#4299): its turn's end closes it failed, with no retry. A Stop still skips it.
+    const reported =
+      args.status === "succeeded" && existing.failureKind === "reported";
+    if (reported)
+      args = {
+        ...args,
+        status: "failed",
+        error: existing.error,
+        failureKind: "reported",
+      };
     const settled = stmt(
       db,
       `UPDATE automation_runs SET
@@ -1430,7 +1453,7 @@ export function closeAutomationRun(
     if (args.status === "failed") {
       recordAutomationFailure(db, {
         automationId: existing.automationId,
-        retrySchedule: existing.trigger === "schedule",
+        retrySchedule: existing.trigger === "schedule" && !reported,
         error: args.error ?? "Automation run failed",
         failureKind: args.failureKind ?? null,
         now: args.now,
@@ -1467,10 +1490,16 @@ export function closeAutomationRun(
         automation && !args.keepFailureStreak && existing.trigger !== "schedule"
           ? pendingRetrySlot(db, automation, args.now)
           : null;
+      // A Run now on a recurring loop its failures paused leaves the pause, its retry and its count as they were (#4147).
+      // A one-time loop has no later slot, so its success clears them as before: no retry runs it again.
+      const keepFailurePause =
+        automation?.enabled === false &&
+        automation.pauseReason === "failures" &&
+        automation.triggerType !== "once";
       stmt(
         db,
         `UPDATE automations SET
-           consecutive_failures = CASE WHEN @keep THEN consecutive_failures ELSE 0 END,
+           consecutive_failures = CASE WHEN @keep OR @keepFailurePause THEN consecutive_failures ELSE 0 END,
            last_run_status = @status,
            last_finished_at = @now,
            last_run_thread_id = CASE
@@ -1480,29 +1509,29 @@ export function closeAutomationRun(
            next_run_at = COALESCE(@retrySlot, next_run_at, @restoredNextRunAt),
            pause_reason = CASE
              WHEN (enabled = 0 AND pause_reason IN ('archived', 'sign_in'))
-               OR @preserveOutage = 1
+               OR @preserveOutage = 1 OR @keepFailurePause = 1
              THEN pause_reason
              ELSE NULL
            END,
            pause_meta = CASE
              WHEN (enabled = 0 AND pause_reason IN ('archived', 'sign_in'))
-               OR @preserveOutage = 1
+               OR @preserveOutage = 1 OR @keepFailurePause = 1
              THEN pause_meta
              ELSE NULL
            END,
            retry_at = CASE
              WHEN (enabled = 0 AND pause_reason IN ('archived', 'sign_in'))
-               OR @preserveOutage = 1
+               OR @preserveOutage = 1 OR @keepFailurePause = 1
              THEN retry_at
              ELSE NULL
            END,
            last_error = CASE
              WHEN (enabled = 0 AND pause_reason IN ('archived', 'sign_in'))
-               OR @preserveOutage = 1
+               OR @preserveOutage = 1 OR @keepFailurePause = 1
              THEN last_error
              ELSE NULL
            END,
-           updated_at = @now
+           updated_at = CASE WHEN @keepFailurePause THEN updated_at ELSE @now END
          WHERE id = @automationId`,
       ).run({
         automationId: existing.automationId,
@@ -1512,6 +1541,7 @@ export function closeAutomationRun(
         retrySlot,
         preserveOutage: boolToInt(preserveOutage),
         keep: args.keepFailureStreak ? 1 : 0,
+        keepFailurePause: boolToInt(keepFailurePause),
         now: args.now,
       });
     }
@@ -1766,25 +1796,57 @@ export function recoverFailedRun(
   })();
 }
 
-/** A skipped agent run whose thread came back and reported takes the report's outcome (#2763). */
+/** A running run's `loop report` (#4299): `failed` tags it, so its turn's end closes it failed; another outcome clears
+ *  that tag. */
+export function markRunReport(
+  db: Db,
+  runId: string,
+  failure: string | null,
+): void {
+  stmt(
+    db,
+    `UPDATE automation_runs SET failure_kind = @kind, error = @failure
+      WHERE id = @runId AND status = 'running' AND (@kind IS NOT NULL OR failure_kind = 'reported')`,
+  ).run({ runId, failure, kind: failure === null ? null : "reported" });
+}
+
+/** A skipped agent run whose thread came back and reported takes the report's outcome (#2763). As the loop's latest
+ *  run, a failed one counts toward the pause, with no retry: its slot ran (#4299). */
 export function settleSkippedRun(
   db: Db,
   run: AutomationRunRow,
-  status: "succeeded" | "failed",
+  outcome: { status: "succeeded" } | { status: "failed"; error: string },
+  now: number,
 ): boolean {
   if (run.runMode !== "agent") return false;
   return db.transaction(() => {
     const settled = stmt(
       db,
-      `UPDATE automation_runs SET status = ?, skip_reason = NULL WHERE id = ? AND status = 'skipped'`,
-    ).run(status, run.id);
+      `UPDATE automation_runs SET status = @status, skip_reason = NULL, error = @error, failure_kind = @kind
+        WHERE id = @id AND status = 'skipped'`,
+    ).run({
+      status: outcome.status,
+      error: outcome.status === "failed" ? outcome.error : null,
+      kind: outcome.status === "failed" ? "reported" : null,
+      id: run.id,
+    });
     if (settled.changes !== 1) return false;
     if (
       listAutomationRuns(db, { automationId: run.automationId, limit: 1 })[0]
-        ?.id === run.id
+        ?.id !== run.id
     )
+      return true;
+    if (outcome.status === "failed")
+      recordAutomationFailure(db, {
+        automationId: run.automationId,
+        retrySchedule: false,
+        error: outcome.error,
+        failureKind: "reported",
+        now,
+      });
+    else
       stmt(db, `UPDATE automations SET last_run_status = ? WHERE id = ?`).run(
-        status,
+        outcome.status,
         run.automationId,
       );
     return true;
@@ -1940,7 +2002,7 @@ export function isAutomationSpawnedThread(db: Db, threadId: string): boolean {
   );
 }
 
-/** A thread's wakes that have not fired yet: one-time loops it made to re-prompt itself. */
+/** How many wake events a thread set for itself have not fired yet. */
 export function countWaitingWakes(db: Db, threadId: string): number {
   const row = stmt(
     db,
@@ -1951,7 +2013,19 @@ export function countWaitingWakes(db: Db, threadId: string): number {
   return row.waiting;
 }
 
-/** The same wake still waiting: a one-time loop that is on, for the same thread, with everything `createAutomation`
+/** A thread's wake events still waiting, soonest first. */
+export function listWaitingWakes(db: Db, threadId: string): AutomationRow[] {
+  return stmt(
+    db,
+    `SELECT ${AUTOMATION_COLUMNS} FROM automations
+      WHERE target_thread_id = ? AND enabled = 1 ORDER BY next_run_at`,
+  )
+    .all(threadId)
+    .map(requiredAutomationRow)
+    .filter(isWakeEvent);
+}
+
+/** The same wake event still waiting: on, for the same thread, with everything `createAutomation`
  *  would store for `input` the same (#3497). */
 export function findWaitingWake(
   db: Db,
@@ -2121,9 +2195,22 @@ export function getThreadReportRun(
                AND NOT EXISTS (
                  SELECT 1 FROM automation_runs o WHERE o.thread_id = @threadId AND o.id <> r.id)
                AND NOT EXISTS (SELECT 1 FROM automations a WHERE a.target_thread_id = @threadId))
-        ORDER BY r.status = 'running' DESC, r.started_at DESC, r.id DESC
+        ORDER BY r.status = 'running' DESC,
+                 EXISTS (SELECT 1 FROM automations a WHERE a.id = r.automation_id AND a.trigger_type = 'once'),
+                 r.started_at DESC, r.id DESC
         LIMIT 1`,
     ).get({ threadId }),
+  );
+}
+
+/** The loop run that started this thread, which a wake event there continues: the wake has no report of its own. */
+export function getStartingRun(db: Db, threadId: string): AutomationRunRow | null {
+  return optionalRunRow(
+    stmt(
+      db,
+      `SELECT ${AUTOMATION_RUN_COLUMNS} FROM automation_runs
+        WHERE id = (SELECT run_id FROM automation_thread_marks WHERE thread_id = ?)`,
+    ).get(threadId),
   );
 }
 
@@ -2133,6 +2220,7 @@ export function listAutomationRuns(
     automationId: string;
     limit: number;
     cursor?: { startedAt: number; id: string } | null;
+    unskipped?: boolean;
   },
 ): AutomationRunRow[] {
   const rows = args.cursor
@@ -2140,7 +2228,7 @@ export function listAutomationRuns(
         db,
         `SELECT ${AUTOMATION_RUN_COLUMNS}
            FROM automation_runs
-          WHERE automation_id = ?
+          WHERE automation_id = ?${args.unskipped ? " AND status != 'skipped'" : ""}
             AND (started_at < ? OR (started_at = ? AND id < ?))
           ORDER BY started_at DESC, id DESC
           LIMIT ?`,
@@ -2155,7 +2243,7 @@ export function listAutomationRuns(
         db,
         `SELECT ${AUTOMATION_RUN_COLUMNS}
            FROM automation_runs
-          WHERE automation_id = ?
+          WHERE automation_id = ?${args.unskipped ? " AND status != 'skipped'" : ""}
           ORDER BY started_at DESC, id DESC
           LIMIT ?`,
       ).all(args.automationId, args.limit);
@@ -2250,6 +2338,7 @@ export function listReviewRuns(
        a.name, a.project_id AS projectId, a.target_thread_id AS targetThreadId
      FROM automation_runs r JOIN automations a ON a.id = r.automation_id
      WHERE r.started_at >= ? AND r.status != 'skipped'
+       AND NOT (a.trigger_type = 'once' AND a.run_mode = 'agent' AND a.target_thread_id IS NOT NULL)
      ORDER BY r.started_at DESC, r.id DESC
      LIMIT ?`,
   ).all(args.since, args.limit) as ReviewRunRow[];
@@ -2359,4 +2448,26 @@ export function setReviewed(
       else statement.run(itemId);
     }
   })();
+}
+
+/** Returns the automation ID for a fresh-thread Local run, or null if not spawned by a Local loop. */
+export function getAutomationIdForRunThread(db: Db, threadId: string): string | null {
+  const row = stmt(
+    db,
+    `SELECT automation_id AS automationId FROM automation_thread_marks WHERE thread_id = ?`,
+  ).get(threadId) as { automationId: string } | undefined;
+  return row?.automationId ?? null;
+}
+
+/** Thread IDs spawned by other runs of `automationId`, excluding `keepThreadId`. */
+export function listOtherAutomationRunThreadIds(
+  db: Db,
+  automationId: string,
+  keepThreadId: string,
+): Set<string> {
+  const rows = stmt(
+    db,
+    `SELECT thread_id AS threadId FROM automation_thread_marks WHERE automation_id = ? AND thread_id != ?`,
+  ).all(automationId, keepThreadId) as { threadId: string }[];
+  return new Set(rows.map((row) => row.threadId));
 }

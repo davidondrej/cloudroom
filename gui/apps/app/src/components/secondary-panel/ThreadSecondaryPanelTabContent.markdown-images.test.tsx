@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   HostFilePreviewTabContent,
   HostScopedFilePreviewTabContent,
@@ -9,7 +9,7 @@ import {
   ThreadStorageFilePreviewTabContent,
   WorkspaceFilePreviewTabContent,
 } from "@/components/right-panel/shell/file-preview-tabs";
-import { RoomHttpError } from "@/lib/sdk";
+import { RoomHttpError } from "@/lib/net/sdk";
 import type { FilePreview } from "@cloudroom/client-core";
 
 function markdownPreview(path: string, url = `/content/${path}`): FilePreview {
@@ -72,6 +72,12 @@ vi.mock("@/hooks/queries/thread-queries", () => ({
     previewQuery(path),
   useThread: () => ({ data: undefined }),
   useThreadTimeline: () => ({ data: undefined }),
+}));
+
+// An account that can't store files: it keeps the plain download button.
+vi.mock("@/hooks/queries/cloudroom-queries", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useStoringAccount: () => null,
 }));
 
 vi.mock("@/hooks/queries/system-queries", () => ({
@@ -214,5 +220,80 @@ describe("secondary-panel Markdown image routing", () => {
       "/api/v1/threads/thr_preview/thread-storage/files/docs/images/chart.png",
     );
     expect(imageSrc("escape")).toBe("../../outside.png");
+  });
+});
+
+describe("Local file preview downloads (#4074)", () => {
+  it("downloads each file from the route its preview reads, unless the caller passes its own", () => {
+    const saved: string[] = [];
+    const click = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        saved.push(`${this.getAttribute("href")} ${this.download}`);
+      });
+    onTestFinished(() => click.mockRestore());
+    const save = () =>
+      fireEvent.click(
+        screen.getByRole("button", { name: "Save to Downloads" }),
+      );
+    // A kept tab from another worktree than the thread's current one saves its own file.
+    const workspace = (source: "working-tree" | "head") =>
+      render(
+        <WorkspaceFilePreviewTabContent
+          activePath="docs/readme.md"
+          environmentId="env_kept"
+          isPanelOpen
+          lineRange={null}
+          source={{ kind: source }}
+          statusLabel={null}
+          threadId="thr_preview"
+        />,
+      );
+    const host = (onDownload?: (path: string) => void) =>
+      render(
+        <HostFilePreviewTabContent
+          activePath="/workspace/docs/readme.md"
+          copyPath="/workspace/docs/readme.md"
+          environmentId="env_preview"
+          isPanelOpen
+          lineRange={null}
+          onDownload={onDownload}
+          threadId="thr_preview"
+        />,
+      );
+
+    workspace("working-tree");
+    save();
+    cleanup();
+    host();
+    save();
+    cleanup();
+    render(
+      <ThreadStorageFilePreviewTabContent
+        activePath="docs/readme.md"
+        isPanelOpen
+        lineRange={null}
+        threadId="thr_preview"
+      />,
+    );
+    save();
+    expect(saved).toEqual([
+      "/api/v1/projects/proj_preview/files/content?path=docs%2Freadme.md&environmentId=env_kept readme.md",
+      "/api/v1/threads/thr_preview/host-files/content?path=%2Fworkspace%2Fdocs%2Freadme.md readme.md",
+      "/api/v1/threads/thr_preview/thread-storage/files/docs/readme.md readme.md",
+    ]);
+
+    // A Git ref is not the working-tree file, and a Cloud thread keeps its own Save to Downloads.
+    cleanup();
+    workspace("head");
+    expect(
+      screen.queryByRole("button", { name: "Save to Downloads" }),
+    ).toBeNull();
+    cleanup();
+    const cloudDownload = vi.fn();
+    host(cloudDownload);
+    save();
+    expect(cloudDownload).toHaveBeenCalledWith("/workspace/docs/readme.md");
+    expect(saved).toHaveLength(3);
   });
 });

@@ -1,4 +1,9 @@
+import { join } from "node:path";
+import { eq } from "drizzle-orm";
 import {
+  ThreadHistoryStore,
+  events,
+  listStoredEventRows,
   setThreadExecutionOverride,
   updateHost,
   upsertProjectExecutionDefaults,
@@ -369,6 +374,81 @@ describe("machine permission ceiling", () => {
         status: 400,
         body: { code: "invalid_request" },
       });
+    });
+  });
+
+  it("rehydrates a journal-moved parent thread before reading its inherited permission mode (#4149)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, {
+        id: "host-rehydrate-parent-permission",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+      });
+      upsertProjectExecutionDefaults(harness.deps.db, {
+        projectId: project.id,
+        providerId: "claude-code",
+        model: "claude-fable-5-2",
+        reasoningLevel: "medium",
+        permissionMode: "accept-edits",
+        serviceTier: "default",
+      });
+      const parentThread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        providerId: "claude-code",
+      });
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: environment.id,
+        model: "claude-fable-5-2",
+        permissionMode: "full",
+        providerThreadId: "provider-parent-moved",
+        threadId: parentThread.id,
+      });
+      const historyStore = new ThreadHistoryStore({
+        rootDir: join(harness.deps.config.dataDir, "history"),
+      });
+      const depsWithHistory = { ...harness.deps, historyStore };
+      const movedRows = listStoredEventRows(harness.db, {
+        threadId: parentThread.id,
+      });
+      historyStore.writeSnapshotSync(parentThread.id, movedRows);
+      harness.db
+        .delete(events)
+        .where(eq(events.threadId, parentThread.id))
+        .run();
+
+      const childThread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        parentThreadId: parentThread.id,
+        providerId: "claude-code",
+      });
+
+      expect(
+        resolveExistingThreadPermissionMode(depsWithHistory, childThread.id),
+      ).toBe("full");
+
+      // Move parent rows again so resolveExistingThreadExecutionPlan rehydrates them too.
+      historyStore.writeSnapshotSync(parentThread.id, movedRows);
+      harness.db
+        .delete(events)
+        .where(eq(events.threadId, parentThread.id))
+        .run();
+
+      const plan = await resolveExistingThreadExecutionPlan(depsWithHistory, {
+        executionSource: "client/turn/requested",
+        input: {
+          model: { source: "explicit", value: "claude-fable-5-2" },
+        },
+        threadId: childThread.id,
+      });
+
+      expect(plan.resolvedExecution.permissionMode).toBe("full");
     });
   });
 });

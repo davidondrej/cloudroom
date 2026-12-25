@@ -19,6 +19,8 @@ export interface Row {
 
 export interface FocusOptions {
   now: number;
+  /** How often the Director wakes up, in minutes. It sets how long a thread must have been stopped. */
+  minutes: number;
   /** Each thread's last-checked timestamp (or when it was answered in learning mode). */
   seen: Readonly<Record<string, number>>;
   /** When true, only pinned threads are in focus. */
@@ -37,8 +39,8 @@ export interface FocusOptions {
   deprioritizeIds?: ReadonlySet<string> | undefined;
 }
 
-/** A thread must be stopped this long first: the user may still be typing to it. */
-export const QUIET_MS = 3 * 60_000;
+/** A thread must be stopped this long first: the user may still be typing to it. Someone who picks 2 minutes wants speed, so it waits 1 (David, 2026-12-17). */
+const quietMs = (minutes: number) => (minutes <= 2 ? 1 : 3) * 60_000;
 /** Recent tier window: threads stopped within 48h are prioritized first; older open threads (pinned, or unpinned within 7d) backfill remaining slots. */
 export const RECENT_MS = 48 * 60 * 60_000;
 /** Hard age cap for unpinned threads so idle accounts never wake weeks- or months-old threads. Pinned threads stay exempt. */
@@ -59,6 +61,30 @@ export function pruneSeen(seen: Readonly<Record<string, number>>, now: number): 
       .filter(([, at]) => Number.isFinite(at) && at >= cutoff)
       .sort(([, a], [, b]) => b - a)
       .slice(0, MAX_SEEN_ENTRIES),
+  );
+}
+
+/** Preserve newer decisions from other devices. Return the original map if nothing changed. */
+export function mergeSeen(seen: Record<string, number>, checked: Record<string, number>, now: number) {
+  let merged = seen;
+  for (const [id, at] of Object.entries(checked)) {
+    if (at <= (seen[id] ?? 0)) continue;
+    if (merged === seen) merged = { ...seen };
+    merged[id] = at;
+  }
+  return merged === seen ? seen : pruneSeen(merged, now);
+}
+
+/** A ping that lists several threads saves each with the stop it was listed at (#3633). A bare skip marks exactly those,
+ *  so only a newer stop pings them again. */
+export const listedOf = (rows: readonly { id: string; stoppedAt: number }[], ids: readonly string[]): Record<string, number> =>
+  Object.fromEntries(rows.filter((row) => ids.includes(row.id)).slice(0, MAX_FOCUS_THREADS).map((row) => [row.id, row.stoppedAt]));
+
+/** An old pinned stop would be pruned immediately. Use the ping start for expired stops so a new turn
+ *  between the ping and the skip still counts. */
+export function skippedStops(subject: { at: number; listed?: Record<string, number> | undefined }, now: number) {
+  return Object.fromEntries(
+    Object.entries(subject.listed ?? {}).map(([id, stop]) => [id, stop < now - SEEN_TTL_MS ? subject.at : stop]),
   );
 }
 
@@ -126,7 +152,7 @@ function pickFocus(
  */
 export function focusThreads(
   rows: readonly Row[],
-  { now, seen, pinnedOnly, projectIds, directorThreadId, blockedProviders, busyParentIds, excludeIds, deprioritizeIds }: FocusOptions,
+  { now, minutes, seen, pinnedOnly, projectIds, directorThreadId, blockedProviders, busyParentIds, excludeIds, deprioritizeIds }: FocusOptions,
 ): { all: Row[]; unseen: Row[] } {
   const eligible = rows.filter(
     (row) =>
@@ -143,7 +169,7 @@ export function focusThreads(
       (!pinnedOnly || row.pinnedAt != null) &&
       (projectIds === null || projectIds.includes(row.projectId)) &&
       row.latestAttentionAt > 0 &&
-      now - row.latestAttentionAt >= QUIET_MS &&
+      now - row.latestAttentionAt >= quietMs(minutes) &&
       (row.pinnedAt != null || now - row.latestAttentionAt <= MAX_UNPINNED_AGE_MS),
   );
   const all = pickFocus(eligible, now, pinnedOnly, deprioritizeIds);
@@ -154,47 +180,4 @@ export function focusThreads(
     deprioritizeIds,
   );
   return { all, unseen };
-}
-
-const HEREDOC_RE = /<<-?\s*['"]?([A-Za-z0-9_]+)['"]?[^\n]*\n[\s\S]*?\n\s*\1(?=\s|$)/g;
-const TELL_SEGMENT_RE = /\broom-cli\s+thread\s+tell\b[^;&|\n]*/g;
-const READ_CMD_RE = /\broom-cli\b[\s\S]*\bthread\s+(?:output|log|show)\b/;
-const WRITE_TARGET_RE = /\broom-cli\s+thread\s+(?:tell|retry)\b[^;&|\n]*?(?:@thread:)?(thr_[a-zA-Z0-9_-]+)/g;
-const THREAD_TOKEN_RE = /\bthr_[a-zA-Z0-9_-]+\b/g;
-const VERDICT_LINE_RE =
-  /(?:^|\n)\s*(?:[-*•]\s+|\d+[.)]\s+)?(?:\*\*|__)?(?:unblocked|nudged|retried|needs\s+you|left\s+for\s+you|needs\s+user|leave\s+it|finished)\b[^\n]{0,30}?(?:@thread:)?(thr_[a-zA-Z0-9_-]+)|(?:^|\n)\s*(?:[-*•]\s+|\d+[.)]\s+)?@thread:(thr_[a-zA-Z0-9_-]+)\s*[:—–\-·]\s*(?:\*\*|__)?(?:unblocked|nudged|retried|needs\s+you|left\s+for\s+you|needs\s+user|leave\s+it|finished)\b/gi;
-
-/** Thread IDs targeted by `room-cli thread tell|retry` in a shell command (ignoring IDs quoted in message text). */
-export function extractToldThreadIds(raw: string, directorThreadId?: string | null): string[] {
-  if (!raw.includes("room-cli")) return [];
-  const cleaned = raw.replace(HEREDOC_RE, " ");
-  const out = new Set<string>();
-  for (const m of cleaned.matchAll(WRITE_TARGET_RE)) {
-    const id = m[1];
-    if (id && id !== directorThreadId) out.add(id);
-  }
-  return [...out];
-}
-
-/** Thread IDs inspected by `room-cli thread output|log|show` (including shell `for` loops), ignoring `tell` bodies. */
-export function extractInspectedThreadIds(raw: string, directorThreadId?: string | null): string[] {
-  if (!raw.includes("room-cli")) return [];
-  const cleaned = raw.replace(HEREDOC_RE, " ").replace(TELL_SEGMENT_RE, " ");
-  if (!READ_CMD_RE.test(cleaned)) return [];
-  const out = new Set<string>();
-  for (const [id] of cleaned.matchAll(THREAD_TOKEN_RE)) {
-    if (id !== directorThreadId) out.add(id);
-  }
-  return [...out];
-}
-
-/** Thread IDs given an explicit verdict (`Unblocked`, `Needs you`, `Finished`) in a Director reply. */
-export function extractVerdictThreadIds(text: string, directorThreadId?: string | null): string[] {
-  if (!text.includes("thr_")) return [];
-  const out = new Set<string>();
-  for (const m of text.matchAll(VERDICT_LINE_RE)) {
-    const id = m[1] ?? m[2];
-    if (id && id !== directorThreadId) out.add(id);
-  }
-  return [...out];
 }

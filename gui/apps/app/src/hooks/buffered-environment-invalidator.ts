@@ -3,72 +3,82 @@ import {
   type EnvironmentChangeKind,
 } from "@cloudroom/domain";
 
-interface BufferedEnvironmentInvalidatorOptions {
+export interface BufferedEnvironmentChange {
+  changeKinds: EnvironmentChangeKind[];
+  environmentId: string;
+}
+
+interface BufferedEnvironmentInvalidatorConfig {
   debounceMs: number;
   flushChangedEnvironmentIds: (
-    changedEnvironments: Array<{
-      changeKinds: EnvironmentChangeKind[];
-      environmentId: string;
-    }>,
+    changedEnvironments: BufferedEnvironmentChange[],
   ) => void;
   maxWaitMs: number;
 }
 
-interface BufferedEnvironmentInvalidator {
+class EnvironmentInvalidationAccumulator {
+  private readonly byEnvironment = new Map<
+    string,
+    Set<EnvironmentChangeKind>
+  >();
+  private readonly scheduler: ReturnType<
+    typeof createDebouncedCallbackScheduler
+  >;
+
+  constructor(private readonly config: BufferedEnvironmentInvalidatorConfig) {
+    this.scheduler = createDebouncedCallbackScheduler({
+      debounceMs: config.debounceMs,
+      maxWaitMs: config.maxWaitMs,
+      onFlush: () => this.flush(),
+    });
+  }
+
+  markChanged(
+    environmentId: string,
+    changeKinds: readonly EnvironmentChangeKind[],
+  ): void {
+    const existing = this.byEnvironment.get(environmentId);
+    const target = existing ?? new Set<EnvironmentChangeKind>();
+    if (!existing) {
+      this.byEnvironment.set(environmentId, target);
+    }
+    for (const kind of changeKinds) {
+      target.add(kind);
+    }
+    this.scheduler.schedule();
+  }
+
+  dispose(): void {
+    this.scheduler.dispose();
+    this.byEnvironment.clear();
+  }
+
+  private flush(): void {
+    if (this.byEnvironment.size === 0) {
+      return;
+    }
+    const payload = Array.from(this.byEnvironment, ([id, kinds]) => ({
+      changeKinds: Array.from(kinds),
+      environmentId: id,
+    }));
+    this.byEnvironment.clear();
+    this.config.flushChangedEnvironmentIds(payload);
+  }
+}
+
+export function createBufferedEnvironmentInvalidator(
+  config: BufferedEnvironmentInvalidatorConfig,
+): {
   dispose: () => void;
   markChanged: (
     environmentId: string,
     changeKinds: readonly EnvironmentChangeKind[],
   ) => void;
-}
-
-export function createBufferedEnvironmentInvalidator(
-  options: BufferedEnvironmentInvalidatorOptions,
-): BufferedEnvironmentInvalidator {
-  const changedEnvironmentKindsById = new Map<
-    string,
-    Set<EnvironmentChangeKind>
-  >();
-
-  const flush = () => {
-    if (changedEnvironmentKindsById.size === 0) {
-      return;
-    }
-    options.flushChangedEnvironmentIds(
-      Array.from(changedEnvironmentKindsById.entries()).map(
-        ([environmentId, changeKinds]) => ({
-          changeKinds: Array.from(changeKinds),
-          environmentId,
-        }),
-      ),
-    );
-    changedEnvironmentKindsById.clear();
-  };
-
-  const scheduler = createDebouncedCallbackScheduler({
-    debounceMs: options.debounceMs,
-    maxWaitMs: options.maxWaitMs,
-    onFlush: flush,
-  });
-
+} {
+  const accumulator = new EnvironmentInvalidationAccumulator(config);
   return {
-    dispose: () => {
-      scheduler.dispose();
-      changedEnvironmentKindsById.clear();
-    },
-    markChanged: (
-      environmentId: string,
-      changeKinds: readonly EnvironmentChangeKind[],
-    ) => {
-      let entry = changedEnvironmentKindsById.get(environmentId);
-      if (!entry) {
-        entry = new Set<EnvironmentChangeKind>();
-        changedEnvironmentKindsById.set(environmentId, entry);
-      }
-      for (const changeKind of changeKinds) {
-        entry.add(changeKind);
-      }
-      scheduler.schedule();
-    },
+    dispose: () => accumulator.dispose(),
+    markChanged: (environmentId, changeKinds) =>
+      accumulator.markChanged(environmentId, changeKinds),
   };
 }

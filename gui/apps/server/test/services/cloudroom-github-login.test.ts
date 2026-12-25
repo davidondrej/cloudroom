@@ -74,7 +74,7 @@ test("login uses the GitHub App's client ID with no scope, then waits for an ins
   expect(calls[0].body).toEqual({ client_id: "Iv23lilRDA0DFyES7mNr" });
   await until(async () => (await githubAuth(deps)).user_code === null);
   const picking = await githubAuth(deps);
-  expect(picking).toMatchObject({ state: "waiting", user_code: null, login_id: "req1", verification_url: "https://github.com/apps/cloudroom-agents/installations/new" });
+  expect(picking).toMatchObject({ state: "waiting", user_code: null, login_id: "req1", verification_url: "https://github.com/apps/cloudroom-agents/installations/new", message: expect.stringContaining("cancel and connect again") });
   expect(saved).toEqual([]);
   expect(calls.find((c) => c.url.includes("/user/installations"))?.auth).toBe("Bearer ghu_test");
   expect(calls.filter((c) => c.url.endsWith("access_token")).every((c) => c.body.client_id === "Iv23lilRDA0DFyES7mNr")).toBe(true);

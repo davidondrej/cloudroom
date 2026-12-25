@@ -1,14 +1,14 @@
 import type { ExperimentalFileOpenOptions } from "@cloudroom/plugin-sdk";
-import { normalizeExperimentalLiveFileTarget } from "@/lib/live-file-navigation";
+import { normalizeExperimentalLiveFileTarget } from "@cloudroom/plugin-sdk/internal/file-navigation-validation";
 import {
   buildAbsoluteFilePath,
   isAbsoluteFilePathWithinRoot,
   normalizeAbsoluteFilePath,
-} from "@/lib/absolute-file-path";
+} from "@/lib/links/paths";
 import {
   buildThreadStorageRawContentUrl,
   buildThreadWorktreeRawContentUrl,
-} from "@/lib/file-content-urls";
+} from "@/lib/links/content-urls";
 import { buildMarkdownFileImageRouting } from "./markdown-file-image-routing";
 import type { MarkdownLinkRouting } from "./markdown-link-routing";
 

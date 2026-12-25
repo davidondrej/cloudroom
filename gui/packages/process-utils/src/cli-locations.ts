@@ -88,6 +88,7 @@ function windowsFallbackCandidates(
     ...(localAppData && cli === "agy"
       ? [join(localAppData, "agy", "bin", cli)]
       : []),
+    ...(localAppData && cli === "omp" ? [join(localAppData, "omp", cli)] : []),
     ...(cli === "hermes"
       ? [
           ...(hermesHome && isAbsolute(hermesHome)

@@ -1,5 +1,5 @@
 import type { ReasoningLevel } from "@cloudroom/domain";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
+import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
 
 const ULTRA_EFFORTS: readonly ReasoningLevel[] = ["ultracode", "ultra"];
 

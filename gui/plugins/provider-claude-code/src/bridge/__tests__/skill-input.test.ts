@@ -90,6 +90,42 @@ describe("selected Claude skills", () => {
     );
   });
 
+  it("loads a skill added after the session started from the bridge's newer catalog (#4264)", async () => {
+    const wrapper = (name: string, skills: Record<string, string>) => {
+      const path = join(home, "skill-plugins", name);
+      for (const [skill, body] of Object.entries(skills)) {
+        mkdirSync(join(path, "skills", skill), { recursive: true });
+        writeFileSync(join(path, "skills", skill, "SKILL.md"), body);
+      }
+      return path;
+    };
+    const old = wrapper("old", { kept: "Old kept for $ARGUMENTS.\n" });
+    const newer = wrapper("new", {
+      kept: "New kept for $ARGUMENTS.\n",
+      added: "Added for $ARGUMENTS.\n",
+    });
+    const live = {
+      ...options,
+      plugins: [{ type: "local", path: old }],
+    } as SdkSessionOptions;
+    await expect(
+      expandClaudeSkillInput(tagged("/added it", "added"), live),
+    ).rejects.toThrow("is missing on this machine");
+    const added = await expandClaudeSkillInput(
+      tagged("/added it", "added"),
+      live,
+      [old, newer],
+    );
+    expect((added[0] as { text: string }).text).toContain("Added for it.");
+    // The session's own copy still wins, so a skill in both is not ambiguous.
+    const kept = await expandClaudeSkillInput(
+      tagged("/kept it", "kept"),
+      live,
+      [newer],
+    );
+    expect((kept[0] as { text: string }).text).toContain("Old kept for it.");
+  });
+
   it("loads plain skills and refuses settings skills later in the message", async () => {
     const output = await expandClaudeSkillInput(
       tagged("/plain the tests", "plain"),

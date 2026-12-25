@@ -1,17 +1,24 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, it, vi } from "vitest";
 import type { CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { cloudroomCommands, cloudroomThreads, createThread, getProject, replaceProjectGitRemoteUrl, setProjectGithubRepo } from "@cloudroom/db";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
-import { copyProject, envRefusal, githubRepository, gitSaid, ignoredHookScripts, localFiles, localProjectNote, movedRepos, pack, planProjectCopyOrThrow, projectRemote, refreshProjectRemote, repoPlace } from "../../src/services/cloudroom/project-copy.js";
+import { copyProject, envRefusal, githubRepository, gitSaid, ignoredHookScripts, localFiles, localProjectNote, movedRepos, pack, planProjectCopyOrThrow, packSkills, projectRemote, refreshProjectRemote, repoPlace, skillFiles } from "../../src/services/cloudroom/project-copy.js";
 import { parseGhHostsLogin } from "../../src/services/cloudroom/sandboxes.js";
 import { redactSecrets } from "../../src/services/cloudroom/shares.js";
 import { projectCopyProgress, saveProjectCopyProgress } from "../../src/services/cloudroom/store.js";
 import { seedHostSession, seedPrimaryHost, seedProjectWithSource } from "../helpers/seed.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
+
+it("gives a GitHub repo's Cloud clone and loops one URL, whatever the remote's form, without credentials", () => {
+  // The Loops picker shows these as GitHub repos too, so their Cloud loops are not refused as "not on GitHub".
+  const remotes = ["https://github.com/acme/app", "git@github.com:acme/app.git", "ssh://git@github.com/acme/app.git", "https://x-access-token:SECRET@GitHub.com/acme/app/", "http://www.github.com/acme/app"];
+  expect(remotes.map(githubRepository)).toEqual(remotes.map(() => "https://github.com/acme/app"));
+  expect(["https://notgithub.com/acme/app", "https://github.example.com/acme/app", "/Users/me/app", null].map(githubRepository)).toEqual([null, null, null, null]);
+});
 
 it("Teleport to Cloud copies staged, unstaged, and untracked work plus ignored .env files", async () => {
   const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-"));
@@ -154,6 +161,30 @@ it("copies a non-repo-root project's .env files only from its root and the roots
     execFileSync("git", ["init", "-q", join(root, "checkout")]);
     writeFileSync(join(root, "checkout/.gitignore"), ".env*\n");
     expect((await localFiles(inner, "env")).sort()).toEqual([".env"]);
+
+    // An untracked `.env` link that can never work in Cloud stays here: an absolute one, or one out of the checkout, or out
+    // of a folder in none. One to a new untracked file in the checkout still goes, and so does one Git tracks (#1370).
+    symlinkSync("/Users/a/.env", join(root, ".env.local"));
+    symlinkSync("../../.env", join(root, "checkout/.env.up"));
+    symlinkSync("/Users/a/.env", join(root, "checkout/.env.example"));
+    symlinkSync("config/dev.env", join(inner, ".env.dev"));
+    symlinkSync("../../.env", join(inner, ".env.out"));
+    symlinkSync("/Users/a/.env", join(inner, ".env.kept"));
+    writeFileSync(join(inner, "config/dev.env"), "x");
+    execFileSync("git", ["-C", join(root, "checkout"), "add", "-f", ".env.example", "workspace/.env.kept"]);
+    expect((await localFiles(root, "env")).sort()).toEqual([".env", "api/.env.production", "checkout/.env.example", "web/.env"]);
+    expect((await localFiles(inner, "env")).sort()).toEqual([".env", ".env.dev", ".env.kept"]);
+
+    // Git failing in a subfolder opened through a symlink must not drop a loop's link to its parent.
+    const alias = join(root, "alias");
+    symlinkSync(inner, alias, "dir");
+    symlinkSync("../.env.shared", join(inner, ".env.shared"));
+    vi.stubEnv("GIT_DIR", join(root, "missing"));
+    try {
+      expect(await localFiles(alias, "env")).toContain(".env.shared");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -188,6 +219,64 @@ it("sends a Cloud loop run's child no .env files when the run didn't pick them (
     // Without this heartbeat, `room-cli files wait` can't tell that this computer went offline (#2168).
     expect(beats).toContain("w");
   } finally {
+    rmSync(root, { recursive: true, force: true });
+    await harness.cleanup();
+  }
+});
+
+it("a large project Cloud can't clone sends its skills with its .env files, so its slash commands work (#4243)", async () => {
+  const harness = await createTestAppHarness();
+  const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-")), outside = mkdtempSync(join(tmpdir(), "cloudroom-outside-"));
+  try {
+    execFileSync("bash", ["-c", "git init -q && git remote add origin https://git.example.com/acme/app.git"], { cwd: root });
+    for (const path of [".claude/skills/deploy/SKILL.md", ".agents/skills/review/SKILL.md", ".claude/settings.json", "big1.bin", "big2.bin"]) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), "x");
+    }
+    // Over the 50 MB a whole upload allows.
+    for (const path of ["big1.bin", "big2.bin"]) truncateSync(join(root, path), 30 * 1024 * 1024);
+    const { deps } = harness, { host } = seedHostSession(deps, { id: "host_skills" });
+    seedPrimaryHost(deps, host.id);
+    const thread = createThread(deps.db, deps.hub, { executionTarget: "cloud", projectId: seedProjectWithSource(deps, { hostId: host.id, path: root }).project.id, providerId: "claude", status: "idle" });
+    const pieces: Buffer[] = [], skills = [".agents/skills/review/SKILL.md", ".claude/skills/deploy/SKILL.md"];
+    const client = {
+      workspace: async () => ({ path: "/code/app" }),
+      runOnVm: async (_input: unknown, _signal?: AbortSignal, bytes?: Uint8Array) => { if (bytes?.length) pieces.push(Buffer.from(bytes)); return { code: 0, stdout: "", stderr: "" }; },
+    } as unknown as CloudroomClient;
+    // Skills alone are worth a copy, without any .env file.
+    const job = await planProjectCopyOrThrow(deps, client, thread.id, "w", { key: "skills" });
+    expect(job).toMatchObject({ repository: null, clone: false, copyAll: false });
+    writeFileSync(join(root, ".env"), "S=1\n");
+    await new Promise<void>((resolve) => copyProject(deps, client, job!, () => resolve()));
+    // The .env files first, then the skills in their own archive.
+    expect(pieces.map((piece) => execFileSync("tar", ["-tz"], { input: piece }).toString().split("\n").filter(Boolean).sort())).toEqual([[".env"], skills]);
+    // A checkout Git can't list sends none, rather than walk past its ignores.
+    writeFileSync(join(root, ".git/index"), "bad");
+    expect(await skillFiles(root)).toEqual([]);
+    // A folder without Git lists them too, but never through a link out of the project.
+    rmSync(join(root, ".git"), { recursive: true });
+    const paths = async () => (await skillFiles(root)).map((file) => file.path).sort();
+    expect(await paths()).toEqual(skills);
+    // A checkout nested in a skill folder is skipped whole, since its ignores aren't read.
+    mkdirSync(join(root, ".claude/skills/vendored/.git"), { recursive: true });
+    writeFileSync(join(root, ".claude/skills/vendored/SKILL.md"), "x");
+    expect(await paths()).toEqual(skills);
+    // A file that grew since it was listed is left out, so the cap holds.
+    const archive = join(outside, "skills.tgz"), listed = await skillFiles(root);
+    writeFileSync(join(root, ".agents/skills/review/SKILL.md"), "xx");
+    expect(await packSkills(root, archive, listed)).toBe(true);
+    expect(execFileSync("tar", ["-tzf", archive]).toString().trim()).toBe(".claude/skills/deploy/SKILL.md");
+    rmSync(archive);
+    // So is a `.agents` that is its own checkout.
+    mkdirSync(join(root, ".agents/.git"));
+    expect(await paths()).toEqual([".claude/skills/deploy/SKILL.md"]);
+    rmSync(join(root, ".agents/skills"), { recursive: true });
+    mkdirSync(join(outside, "review"), { recursive: true });
+    writeFileSync(join(outside, "review/SKILL.md"), "x");
+    symlinkSync(outside, join(root, ".agents/skills"));
+    expect(await paths()).toEqual([".claude/skills/deploy/SKILL.md"]);
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
     await harness.cleanup();
   }
@@ -308,7 +397,7 @@ it("a project folder on this computer decides its repo: its own checkout's origi
     git(app, "remote", "add", "origin", "git@github.com:example/app.git");
     await refreshProjectRemote(deps, here!.project.id);
     expect(saved(here!.project)).toEqual(["git@github.com:example/app.git", null]);
-    expect(await repository(here!.thread)).toBe("https://github.com/example/app.git");
+    expect(await repository(here!.thread)).toBe("https://github.com/example/app");
     // A rename check that looked up the old repo before the fix can't put it back.
     setProjectGithubRepo(deps.db, deps.hub, here!.project.id, { githubRepoId: 1, gitRemoteUrl: "git@github.com:Example/Outer" }, "git@github.com:Example/Outer");
     expect(saved(here!.project)).toEqual(["git@github.com:example/app.git", null]);
@@ -320,7 +409,7 @@ it("a project folder on this computer decides its repo: its own checkout's origi
     // a warm-up sends it, whatever saved it: here a new thread's copy (#2548).
     movedRepos.clear();
     git(app, "remote", "set-url", "origin", "git@github.com:example/split.git");
-    expect(await repository(here!.thread)).toBe("https://github.com/example/split.git");
+    expect(await repository(here!.thread)).toBe("https://github.com/example/split");
     expect(saved(here!.project)).toEqual(["git@github.com:example/split.git", null]);
     await refreshProjectRemote(deps, here!.project.id);
     expect([...movedRepos]).toEqual([here!.project.id]);

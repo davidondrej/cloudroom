@@ -31,6 +31,7 @@ import {
   type ThreadEventWithMeta,
 } from "../src/index.js";
 import { EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT } from "../src/events.js";
+import { foldEvents } from "../src/fold.js";
 import {
   ANTIGRAVITY_QUOTA_USED_UP,
   parseOperationEvent,
@@ -2369,6 +2370,72 @@ describe("buildThreadTimelineFromEvents", () => {
     },
   );
 
+  it("names the agent on an older plan limit from the switch that followed it", () => {
+    const limit = { category: "rate-limit" as const, providerCode: null, httpStatusCode: null };
+    const inTurn = (turnId: string, e: ThreadEventWithMeta): ThreadEventWithMeta =>
+      ({ ...e, event: { ...e.event, scope: turnScope(turnId) } }) as ThreadEventWithMeta;
+    const rows = collectSystemRows(
+      buildTimelineRows([
+        turnStartedEvent({ seq: 1 }),
+        providerErrorEvent({ errorInfo: limit, seq: 2 }),
+        turnCompletedEvent({ seq: 3, status: "failed" }),
+        inTurn("turn-2", turnStartedEvent({ seq: 4 })),
+        inTurn("turn-2", providerErrorEvent({ errorInfo: limit, seq: 5 })),
+        inTurn("turn-2", turnCompletedEvent({ seq: 6, status: "failed" })),
+        systemOperationEvent({
+          message: "Switched",
+          operation: "harness_switch",
+          metadata: { from: "acp-kimi", to: "codex", resend: true },
+          seq: 7,
+        }),
+        systemOperationEvent({
+          message: "Switched",
+          operation: "harness_switch",
+          metadata: { from: "codex", to: "claude-code", resend: false },
+          seq: 8,
+        }),
+      ]),
+    ).filter((row) => row.systemKind === "error");
+
+    // Both limits were Kimi's; only the last stopped turn gets the takeover note.
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ planLimitProvider: "acp-kimi" });
+    expect(rows[0]).not.toHaveProperty("planLimitSwitch");
+    expect(rows[1]).toMatchObject({
+      planLimitSwitch: { from: "acp-kimi", to: "claude-code" },
+    });
+  });
+
+  it("shows a model's usage credits as its own card, not a plan limit", () => {
+    const said = "API Error: Fable 5.2 requires usage credits. Turn them on in Settings.";
+    const rowsFor = (message: string) => {
+      const event = createTimelineEventFactory({ threadId: "thread-1" });
+      return collectSystemRows(
+        buildTimelineRows(
+          fromRows([
+            event.turnStarted({ turnId: "turn-1" }),
+            event.assistantCompleted({ turnId: "turn-1", text: said }),
+            event.turnCompleted({ turnId: "turn-1", status: "failed" }),
+            event.systemError({ code: "turn_failed", message }),
+          ]),
+        ),
+      );
+    };
+    // New Core sends Claude's words; older Core wrapped them as a plan limit.
+    for (const message of [
+      said,
+      `Claude's plan limit (not Cloudroom's). Switch accounts to keep working. Claude said: ${said}`,
+    ]) {
+      const rows = rowsFor(message);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        title: "Fable 5.2 requires usage credits.",
+        usageCreditsRequired: true,
+      });
+      expect(rows[0]).not.toHaveProperty("planLimit");
+    }
+  });
+
   it("drops only the plan-limit echo and catches every limit wording", () => {
     const said = "You've hit your Fable limit · resets 3pm (UTC)";
     const event = createTimelineEventFactory({ threadId: "thread-1" });
@@ -2451,6 +2518,80 @@ describe("buildThreadTimelineFromEvents", () => {
     expect(quota(true, "codex")).toEqual([
       expect.objectContaining({
         planLimitSwitch: expect.objectContaining({ to: "codex", resend: true }),
+      }),
+    ]);
+
+    // Never Stop auto-bridge annotates planLimitSwitch, while auto-return renders its own seam row.
+    const neverStopRows = collectSystemRows(
+      buildTimelineRows([
+        systemErrorEvent({
+          message: "Turn failed",
+          detail: "You've hit your 5-hour limit",
+          seq: 1,
+        }),
+        systemOperationEvent({
+          seq: 2,
+          operation: "harness_switch",
+          message: "Switched to Cloudroom Agent.",
+          metadata: {
+            from: "claude-code",
+            to: "cloudroom-agent",
+            resend: true,
+            neverStop: {
+              kind: "bridge",
+              auto: true,
+              fromProvider: "claude-code",
+              fromModel: "claude-opus-5-5",
+              fromReasoning: "high",
+              toProvider: "cloudroom-agent",
+              toModel: "cloudroom/deepseek-v4.1-flash-1214",
+              resetsAtMs: 1_800_000_000_000,
+              limitLabel: "5-hour limit",
+              bridgedAt: 1_799_990_000_000,
+            },
+          },
+        }),
+        systemOperationEvent({
+          seq: 3,
+          operation: "harness_switch",
+          message: "Returned to Claude Code.",
+          metadata: {
+            from: "cloudroom-agent",
+            to: "claude-code",
+            resend: false,
+            neverStop: {
+              kind: "return",
+              auto: true,
+              fromProvider: "cloudroom-agent",
+              fromModel: "cloudroom/deepseek-v4.1-flash-1214",
+              fromReasoning: null,
+              toProvider: "claude-code",
+              toModel: "claude-opus-5-5",
+              resetsAtMs: 1_800_000_000_000,
+              limitLabel: "5-hour limit",
+              bridgedAt: 1_800_000_060_000,
+            },
+          },
+        }),
+      ]),
+    );
+    expect(neverStopRows).toEqual([
+      expect.objectContaining({
+        planLimitSwitch: expect.objectContaining({
+          from: "claude-code",
+          to: "cloudroom-agent",
+          auto: true,
+          model: "cloudroom/deepseek-v4.1-flash-1214",
+          limitLabel: "5-hour limit",
+          resetsAtMs: 1_800_000_000_000,
+        }),
+      }),
+      expect.objectContaining({
+        neverStopReturn: {
+          fromProvider: "cloudroom-agent",
+          toProvider: "claude-code",
+          toModel: "claude-opus-5-5",
+        },
       }),
     ]);
     expect(
@@ -3168,6 +3309,102 @@ describe("buildThreadTimelineFromEvents", () => {
     );
   });
 
+  it("replaces a multi-file edit's rows once when other work lands before it completes", () => {
+    const paths = ["src/a.ts", "src/b.ts", "src/c.ts"];
+    const startedEvent = fileChangeItemEvent({
+      changes: paths.map((path) => ({ path, kind: "update" })),
+      seq: 1,
+      type: "item/started",
+    });
+    const events = [turnStartedEvent({ seq: 0 }), startedEvent];
+    const initialRows = collectFileChangeRows(buildTimelineRows(events));
+    const finalRows = collectFileChangeRows(
+      buildTimelineRows([
+        ...events,
+        toolCallItemEvent({ seq: 2, tool: "Read", type: "item/started" }),
+        fileChangeItemEvent({
+          changes: paths.map((path) => ({
+            path,
+            kind: "update",
+            diff: `+${path}`,
+          })),
+          seq: 3,
+          type: "item/completed",
+        }),
+      ]),
+    );
+
+    expect(finalRows.map((row) => [row.id, row.change.diff])).toEqual(
+      initialRows.map((row) => [row.id, `+${row.change.path}`]),
+    );
+  });
+
+  it.each(["patch", "approval"])(
+    "releases replaced nested %s rows while keeping the delegation",
+    (kind) => {
+      const f = createTimelineEventFactory({ threadId: "thread-1" });
+      const edit = { itemId: "patch", turnId: "child" };
+      const a = { path: "a.ts", kind: "update" } as const;
+      const b = { path: "b.ts", kind: "update" } as const;
+      const changes = kind === "patch" ? [b] : [];
+      const events = fromRows([
+        f.turnStarted(),
+        f.toolCallStarted({ itemId: "helper", tool: "spawn_helper" }),
+        f.turnStarted({ turnId: "child", parentToolCallId: "helper" }),
+        f.fileChangeStarted({
+          ...edit,
+          changes: kind === "patch" ? [a, b] : [],
+          approvalStatus: "waiting_for_approval",
+        }),
+        f.fileChangeCompleted({ ...edit, changes }),
+      ]);
+      const { parentByRow } = foldEvents(events, {
+        acceptedClientRequestContext: EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
+        includeActiveThinking: false,
+        includeDiagnosticOperations: false,
+        threadName: "",
+        threadStatus: "active",
+        workspaceRoot: null,
+      });
+
+      expect(parentByRow.size).toBe(changes.length);
+      expect(buildTimelineRows(events, "active")).toMatchObject([
+        {
+          workKind: "delegation",
+          childRows: changes.map((change) => ({ change })),
+        },
+      ]);
+    },
+  );
+
+  it("keeps intervening work when a later approval reuses a multi-file edit's id", () => {
+    const f = createTimelineEventFactory({ threadId: "thread-1" });
+    const itemId = "patch";
+    const a = { path: "a.ts", kind: "update" } as const;
+    const b = { path: "b.ts", kind: "update" } as const;
+    const c = { path: "c.ts", kind: "update" } as const;
+    const events = fromRows([
+      f.turnStarted(),
+      f.fileChangeStarted({ itemId, changes: [a, b, c] }),
+      f.fileReadCompleted({ path: "other.ts" }),
+      f.turnStarted({ turnId: "turn-2" }),
+      f.fileChangeStarted({
+        itemId,
+        turnId: "turn-2",
+        changes: [],
+        approvalStatus: "waiting_for_approval",
+      }),
+      f.fileChangeCompleted({ itemId, changes: [b, a] }),
+    ]);
+
+    expect(buildTimelineRows(events, "active")).toMatchObject([
+      { change: b },
+      { change: a },
+      { workKind: "file-read", path: "other.ts" },
+      { workKind: "approval", turnId: "turn-2" },
+    ]);
+  });
+
   it("drops stale file-change rows that are missing from later provider changes", () => {
     const startedEvent = fileChangeItemEvent({
       changes: [
@@ -3521,4 +3758,144 @@ it("keeps a canonical disclosure ID when completed reasoning gains a delegation 
     operationKind: "reasoning",
   });
   expect(completed?.id).not.toBe(live.activeThinking?.id);
+});
+
+it("flushes buffered command output alongside unclosed tool starts and marks each interrupted turn with its own timestamp", () => {
+  const turn1 = createTimelineEventFactory({
+    threadId: "thread-1",
+    turnId: "turn-1",
+  });
+  const turn2 = createTimelineEventFactory({
+    threadId: "thread-1",
+    turnId: "turn-2",
+  });
+  const rows = buildTimelineRows(
+    fromRows([
+      turn1.turnStarted({ seq: 1, createdAt: 100 }),
+      turn1.toolCallStarted({
+        seq: 2,
+        createdAt: 101,
+        itemId: "tc-unclosed",
+        tool: "Write",
+      }),
+      turn1.commandStarted({
+        seq: 3,
+        createdAt: 102,
+        itemId: "cmd-1",
+        command: "echo hi",
+      }),
+      turn1.commandOutputDelta({
+        seq: 4,
+        createdAt: 103,
+        itemId: "cmd-1",
+        delta: "partial-no-newline",
+      }),
+      turn1.turnCompleted({ seq: 5, createdAt: 150, status: "interrupted" }),
+      turn2.turnStarted({ seq: 6, createdAt: 200 }),
+      turn2.toolCallStarted({
+        seq: 7,
+        createdAt: 201,
+        itemId: "tc-2",
+        tool: "Write",
+      }),
+      turn2.turnCompleted({ seq: 8, createdAt: 250, status: "failed" }),
+    ]),
+    "active",
+  );
+  const workRows = rows.flatMap((row) =>
+    row.kind === "turn" ? (row.children ?? []) : [row],
+  );
+  const cmd = workRows.find(
+    (row) =>
+      row.kind === "work" &&
+      row.workKind === "command" &&
+      row.callId === "cmd-1",
+  );
+  const tc1 = workRows.find(
+    (row) =>
+      row.kind === "work" &&
+      row.workKind === "tool" &&
+      row.callId === "tc-unclosed",
+  );
+  const tc2 = workRows.find(
+    (row) =>
+      row.kind === "work" && row.workKind === "tool" && row.callId === "tc-2",
+  );
+  expect(cmd).toMatchObject({
+    output: "partial-no-newline",
+    status: "interrupted",
+    completedAt: 150,
+  });
+  expect(tc1).toMatchObject({ status: "interrupted", completedAt: 150 });
+  expect(tc2).toMatchObject({ status: "interrupted", completedAt: 250 });
+});
+
+it("splits a spanning turn at external human-user boundaries via sorted binary search", () => {
+  const turn1 = createTimelineEventFactory({
+    threadId: "thread-1",
+    turnId: "turn-1",
+  });
+  const turn2 = createTimelineEventFactory({
+    threadId: "thread-1",
+    turnId: "turn-2",
+  });
+  const rows = buildTimelineRows(
+    fromRows([
+      turn1.turnStarted({ seq: 1, createdAt: 100 }),
+      turn1.toolCallStarted({
+        seq: 2,
+        createdAt: 101,
+        itemId: "tc-1",
+        tool: "Write",
+      }),
+      turn1.assistantCompleted({
+        seq: 3,
+        createdAt: 102,
+        itemId: "msg-1",
+        text: "Before boundary",
+      }),
+      turn2.clientTurnRequested({
+        seq: 4,
+        createdAt: 103,
+        requestId: "creq_23456789ab",
+        text: "Interleaved prompt",
+      }),
+      turn1.toolCallStarted({
+        seq: 5,
+        createdAt: 104,
+        itemId: "tc-2",
+        tool: "Write",
+      }),
+      turn1.assistantCompleted({
+        seq: 6,
+        createdAt: 105,
+        itemId: "msg-2",
+        text: "After boundary",
+      }),
+      turn1.turnCompleted({ seq: 7, createdAt: 106, status: "completed" }),
+      turn2.turnStarted({ seq: 8, createdAt: 107 }),
+      turn2.inputAccepted({
+        seq: 9,
+        createdAt: 108,
+        clientRequestId: "creq_23456789ab",
+      }),
+      turn2.assistantCompleted({
+        seq: 10,
+        createdAt: 109,
+        itemId: "msg-3",
+        text: "Second reply",
+      }),
+      turn2.turnCompleted({ seq: 11, createdAt: 110, status: "completed" }),
+    ]),
+    "idle",
+  );
+  const conversationTexts = rows
+    .filter((row) => row.kind === "conversation")
+    .map((row) => `${row.role}:${row.text}`);
+  expect(conversationTexts).toEqual([
+    "assistant:Before boundary",
+    "user:Interleaved prompt",
+    "assistant:After boundary",
+    "assistant:Second reply",
+  ]);
 });

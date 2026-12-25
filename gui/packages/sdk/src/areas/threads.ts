@@ -33,6 +33,8 @@ import {
   type MoveThreadResponse,
   type MoveThreadToWorktreeRequest,
   type MoveThreadToWorktreeResponse,
+  type PinThreadRequest,
+  type PinThreadResponse,
   type PromptHistoryQuery,
   type PromptHistoryResponse,
   type QueuedMessageListQuery,
@@ -149,6 +151,8 @@ const SERVER_RESTART_RETRY_MS = 1_000;
 
 export interface ThreadListArgs {
   archived?: boolean;
+  /** With `sort: "id"`: only threads whose ID sorts before this one. */
+  beforeId?: string;
   environmentId?: string;
   executionTarget?: ThreadListQuery["executionTarget"];
   sectionId?: string;
@@ -307,6 +311,7 @@ export interface ThreadRetryArgs {
   sendAt?: number;
   reason?: string;
   accountSwitch?: RetryTurnRequest["accountSwitch"];
+  confirmedModel?: string;
   freshSession?: true;
 }
 export interface ThreadActionArgs {
@@ -549,7 +554,7 @@ export interface ThreadsArea {
   output(args: ThreadOutputArgs): Promise<ThreadOutputResponse>;
   move(args: ThreadMoveArgs): Promise<MoveThreadResponse>;
   worktree(args: ThreadWorktreeArgs): Promise<MoveThreadToWorktreeResponse>;
-  pin(args: ThreadActionArgs): Promise<ThreadMutationResult>;
+  pin(args: ThreadActionArgs & PinThreadRequest): Promise<PinThreadResponse>;
   promptHistory(args: ThreadPromptHistoryArgs): Promise<ThreadPromptHistoryResult>;
   queuedMessages: ThreadQueuedMessagesArea;
   reorderPinned(args: ThreadPinOrderArgs): Promise<ThreadPinOrderResult>;
@@ -871,6 +876,7 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
         ...(includeMentionableHidden !== undefined ? { includeMentionableHidden } : {}),
         ...(input?.limit !== undefined ? { limit: String(input.limit) } : {}),
         ...(input?.offset !== undefined ? { offset: String(input.offset) } : {}),
+        ...(input?.beforeId ? { beforeId: input.beforeId } : {}),
         ...(hasParent !== undefined ? { hasParent } : {}),
       };
       return transport.readJson(th().$get({ query }, ...withSignal(input?.signal)));
@@ -896,7 +902,8 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
           json: { carry: carry ?? [], ...(self === undefined ? {} : { self }) },
         }),
       ),
-    pin: async ({ threadId }) => transport.readJson(th()[":id"].pin.$post({ param: { id: threadId } })),
+    pin: async ({ threadId, signal, ...json }) =>
+      transport.readJson(th()[":id"].pin.$post({ param: { id: threadId }, json }, ...withSignal(signal))),
     promptHistory: async ({ threadId, limit, signal }) =>
       transport.readJson(th()[":id"]["prompt-history"].$get({ param: { id: threadId }, query: { limit } }, ...withSignal(signal))),
     reorderPinned: async ({ threadId, previousThreadId, nextThreadId }) =>
@@ -934,7 +941,7 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
           },
         }),
       ),
-    retry: async ({ threadId, turnRequestId, sendAt, reason, accountSwitch, freshSession }) =>
+    retry: async ({ threadId, turnRequestId, sendAt, reason, accountSwitch, confirmedModel, freshSession }) =>
       transport.readJson(
         th()[":id"].retry.$post({
           param: { id: threadId },
@@ -943,6 +950,7 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
             sendAt: sendAt ?? null,
             reason: reason ?? DEFAULT_TURN_RETRY_REASON,
             ...(accountSwitch ? { accountSwitch } : {}),
+            ...(confirmedModel ? { confirmedModel } : {}),
             ...(freshSession ? { freshSession: true } : {}),
           },
         }),
@@ -1054,11 +1062,11 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
         }),
       ),
     unpin: async ({ threadId }) => transport.readJson(th()[":id"].unpin.$post({ param: { id: threadId } })),
-    update: async ({ threadId, title, sectionId, parentThreadId, providerId, model, idleSessionOnly, reasoningLevel, visibility, resend }) =>
+    update: async ({ threadId, title, sectionId, parentThreadId, providerId, model, idleSessionOnly, reasoningLevel, serviceTier, visibility, resend }) =>
       transport.readJson(
         th()[":id"].$patch({
           param: { id: threadId },
-          json: { title, sectionId, parentThreadId, providerId, model, idleSessionOnly, reasoningLevel, visibility, resend },
+          json: { title, sectionId, parentThreadId, providerId, model, idleSessionOnly, reasoningLevel, serviceTier, visibility, resend },
         }),
       ),
     async wait(input) {

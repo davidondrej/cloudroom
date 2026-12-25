@@ -8,10 +8,10 @@ import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   type PluginRegistrationSet,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { ComposerBannersSlot } from "./PluginComposerBanners";
 import { resetAllCrashedPluginSlotsForTest } from "./PluginSlotMount";
-import { useComposerView } from "@/lib/plugin-sdk-hooks";
+import { useComposerView } from "@/lib/plugins/composer";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 
 function composerView(threadId: string, text = "") {

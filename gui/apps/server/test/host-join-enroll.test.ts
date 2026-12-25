@@ -6,7 +6,7 @@ import {
   type HostDaemonEnrollKeyResponse,
 } from "@cloudroom/host-daemon-contract";
 import { Hono } from "hono";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { errorToResponse } from "../src/errors.js";
 import { TRUSTED_REMOTE_ADDRESS_CONTEXT_KEY } from "../src/request-context.js";
 import { registerInternalHostRoutes } from "../src/internal/hosts.js";
@@ -141,6 +141,7 @@ describe("host enroll routes", () => {
 
   it("exchanges enroll-key material for a daemon host key exactly once", async () => {
     await withTestHarness(async (harness) => {
+      const notifyHostSpy = vi.spyOn(harness.deps.hub, "notifyHost");
       const enrollKeyBody = await requestHostEnrollKey(
         harness.deps,
         "host_enroll_once",
@@ -173,6 +174,10 @@ describe("host enroll routes", () => {
         id: enrollKeyBody.hostId,
         name: "real-host-name",
       });
+      expect(notifyHostSpy).toHaveBeenCalledTimes(1);
+      expect(notifyHostSpy).toHaveBeenCalledWith(enrollKeyBody.hostId, [
+        "host-connected",
+      ]);
 
       const replayResponse = await harness.app.request(
         "/internal/hosts/enroll",
@@ -190,6 +195,7 @@ describe("host enroll routes", () => {
       );
 
       expect(replayResponse.status).toBe(401);
+      expect(notifyHostSpy).toHaveBeenCalledTimes(1);
     });
   });
 

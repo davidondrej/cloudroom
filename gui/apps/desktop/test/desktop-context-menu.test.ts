@@ -56,6 +56,7 @@ interface FakeWebContents extends Pick<
   addedDictionaryWords: string[];
   replacedMisspellings: string[];
   spellCheckerEnabledValues: boolean[];
+  spellCheckerLanguageValues: string[][];
 }
 
 function createContextMenuParams(
@@ -92,14 +93,19 @@ function createContextMenuParams(
   };
 }
 
-function createFakeWebContents(): FakeWebContents {
+function createFakeWebContents({
+  spellCheckerEnabled = true,
+  spellCheckerLanguages = ["en-US"],
+} = {}): FakeWebContents {
   const addedDictionaryWords: string[] = [];
   const replacedMisspellings: string[] = [];
   const spellCheckerEnabledValues: boolean[] = [];
+  const spellCheckerLanguageValues: string[][] = [];
   return {
     addedDictionaryWords,
     replacedMisspellings,
     spellCheckerEnabledValues,
+    spellCheckerLanguageValues,
     copyImageAt() {},
     downloadURL() {},
     send() {},
@@ -111,8 +117,14 @@ function createFakeWebContents(): FakeWebContents {
         addedDictionaryWords.push(word);
         return true;
       },
+      availableSpellCheckerLanguages: ["en-US", "pl"],
+      getSpellCheckerLanguages: () => spellCheckerLanguages,
+      isSpellCheckerEnabled: () => spellCheckerEnabled,
       setSpellCheckerEnabled(enabled) {
         spellCheckerEnabledValues.push(enabled);
+      },
+      setSpellCheckerLanguages(languages) {
+        spellCheckerLanguageValues.push(languages);
       },
       once() {},
     },
@@ -121,6 +133,18 @@ function createFakeWebContents(): FakeWebContents {
 
 function clickMenuItem(item: MenuItemConstructorOptions | undefined): void {
   item?.click?.(undefined as never, undefined as never, undefined as never);
+}
+
+// The spelling items depend on the host OS, so each test that expects them picks one and gets the
+// real value back even when an assertion throws.
+function onPlatform(platform: NodeJS.Platform, run: () => void): void {
+  const original = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: platform });
+  try {
+    run();
+  } finally {
+    if (original) Object.defineProperty(process, "platform", original);
+  }
 }
 
 describe("desktop context menu", () => {
@@ -171,31 +195,85 @@ describe("desktop context menu", () => {
   });
 
   it("keeps standard edit actions in editable context menus", () => {
-    const webContents = createFakeWebContents();
-    const template = buildDesktopContextMenuTemplate({
-      webContents,
-      params: createContextMenuParams({
-        isEditable: true,
-        editFlags: {
-          ...DEFAULT_EDIT_FLAGS,
-          canCopy: true,
-          canPaste: true,
-          canSelectAll: true,
-        },
-      }),
-    });
+    onPlatform("linux", () => {
+      const webContents = createFakeWebContents();
+      const template = buildDesktopContextMenuTemplate({
+        webContents,
+        params: createContextMenuParams({
+          isEditable: true,
+          editFlags: {
+            ...DEFAULT_EDIT_FLAGS,
+            canCopy: true,
+            canPaste: true,
+            canSelectAll: true,
+          },
+        }),
+      });
 
-    expect(template).toEqual([
-      { role: "undo", enabled: false },
-      { role: "redo", enabled: false },
-      { type: "separator" },
-      { role: "cut", enabled: false },
-      { role: "copy", enabled: true },
-      { role: "paste", enabled: true },
-      { role: "delete", enabled: false },
-      { type: "separator" },
-      { role: "selectAll", enabled: true },
-    ]);
+      expect(template).toEqual([
+        { role: "undo", enabled: false },
+        { role: "redo", enabled: false },
+        { type: "separator" },
+        { role: "cut", enabled: false },
+        { role: "copy", enabled: true },
+        { role: "paste", enabled: true },
+        { role: "delete", enabled: false },
+        { type: "separator" },
+        { role: "selectAll", enabled: true },
+        { type: "separator" },
+        {
+          label: "Check Spelling",
+          type: "checkbox",
+          checked: true,
+          click: expect.any(Function),
+        },
+        { label: "Spelling Languages", submenu: expect.any(Array) },
+      ]);
+    });
+  });
+
+  it("lets Windows and Linux pick spelling languages and turn spellcheck off", () => {
+    onPlatform("win32", () => {
+      const webContents = createFakeWebContents();
+      const template = buildDesktopContextMenuTemplate({
+        webContents,
+        params: createContextMenuParams({ isEditable: true }),
+      });
+      const languages = template.find(
+        (item) => item.label === "Spelling Languages",
+      )?.submenu as MenuItemConstructorOptions[];
+
+      expect(languages).toMatchObject([
+        { label: "American English", checked: true, enabled: false },
+        { label: "Polish", checked: false, enabled: true },
+      ]);
+      clickMenuItem(languages[1]);
+      clickMenuItem(template.find((item) => item.label === "Check Spelling"));
+
+      expect(webContents.spellCheckerLanguageValues).toEqual([
+        ["en-US", "pl"],
+      ]);
+      expect(webContents.spellCheckerEnabledValues).toEqual([false]);
+
+      const disabled = buildDesktopContextMenuTemplate({
+        webContents: createFakeWebContents({ spellCheckerEnabled: false }),
+        params: createContextMenuParams({ isEditable: true }),
+      });
+      expect(disabled.at(-1)).toMatchObject({
+        label: "Check Spelling",
+        checked: false,
+      });
+    });
+  });
+
+  it("leaves macOS spelling languages to the system", () => {
+    onPlatform("darwin", () => {
+      const template = buildDesktopContextMenuTemplate({
+        webContents: createFakeWebContents(),
+        params: createContextMenuParams({ isEditable: true }),
+      });
+      expect(template.at(-1)).toEqual({ role: "selectAll", enabled: false });
+    });
   });
 
   it("copies a link target", () => {
@@ -280,7 +358,8 @@ describe("desktop context menu", () => {
 
     registerDesktopContextMenu({ webContents });
 
-    expect(webContents.spellCheckerEnabledValues).toEqual([true]);
+    // A user's saved "Check Spelling" choice survives new windows and restarts.
+    expect(webContents.spellCheckerEnabledValues).toEqual([]);
 
     const listener = webContents.on.mock.calls[0]?.[1];
     listener?.(

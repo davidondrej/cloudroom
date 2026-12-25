@@ -1,6 +1,8 @@
+import { and, desc, eq, gt, sql } from "drizzle-orm";
 import {
   appendStoredThreadEventsInTransaction,
   createEventId,
+  events,
   getActiveStoredTurnId,
   getLastStoredProviderThreadId,
   getLastStoredTurnRequestEvent,
@@ -21,8 +23,11 @@ import {
   getThreadEventScopeTurnId,
   isStandaloneBuiltinCompactCommand,
   parseStoredThreadEvent,
+  permissionModeSchema,
   resolveSystemErrorReconnectProgress,
   systemErrorEventDataSchema,
+  THREAD_HARNESS_SWITCH_OPERATION,
+  THREAD_MODEL_SELECTION_OPERATION,
   threadScope,
   turnRequestEventDataSchema,
   turnScope,
@@ -996,7 +1001,125 @@ export function getLastExecutionOptions(
   deps: Pick<AppDeps, "db">,
   threadId: string,
 ): RecordedThreadExecutionOptions | null {
-  const row = getLastStoredTurnRequestEvent(deps.db, threadId);
+  return getLastTurnExecution(deps, threadId)?.execution ?? null;
+}
 
-  return row ? parseStoredTurnRequestEvent(row).execution : null;
+/** The last turn's execution and request sequence, read in one query. */
+export function getLastTurnExecution(
+  deps: Pick<AppDeps, "db">,
+  threadId: string,
+): { execution: RecordedThreadExecutionOptions; sequence: number } | null {
+  const row = getLastStoredTurnRequestEvent(deps.db, threadId);
+  return row
+    ? {
+        execution: parseStoredTurnRequestEvent(row).execution,
+        sequence: row.sequence,
+      }
+    : null;
+}
+
+/**
+ * Whether a turn's model belongs to the agent the thread switched away from after its last turn, while the switch
+ * saved another (#3315): the last turn's model or one the old agent lists, and one the new agent doesn't (a list of
+ * only ACP's acp-default offers nothing). The switch's saved model runs instead. A switch back to the last turn's
+ * agent, or a model both agents offer, keeps the pick. `offers` reads stored catalogs only, never the agent.
+ */
+export function isPreSwitchModel(
+  deps: Pick<AppDeps, "db">,
+  args: {
+    threadId: string;
+    providerId: string;
+    model: string | undefined;
+    savedModel: string | null | undefined;
+    lastTurn: { execution: { model: string }; sequence: number } | null;
+    offers: (providerId: string, model: string) => boolean;
+  },
+): boolean {
+  const { model, lastTurn } = args;
+  if (
+    model === undefined ||
+    args.savedModel == null ||
+    model === args.savedModel ||
+    lastTurn === null ||
+    args.offers(args.providerId, model)
+  )
+    return false;
+  const from = firstProviderSwitch(deps, args.threadId, {
+    sequence: lastTurn.sequence,
+  })?.from;
+  return (
+    from != null &&
+    from !== args.providerId &&
+    (model === lastTurn.execution.model || args.offers(from, model))
+  );
+}
+
+/**
+ * Whether the thread moved to another provider after a request's sequence, or after a time in ms (ADR 0211). An
+ * unstarted side chat's switch writes a model pick naming both providers instead (#4018).
+ */
+export function switchedProviderSince(
+  deps: Pick<AppDeps, "db">,
+  threadId: string,
+  since: { sequence: number } | { at: number },
+): boolean {
+  return firstProviderSwitch(deps, threadId, since) !== undefined;
+}
+
+function providerSwitch(threadId: string) {
+  return and(
+    eq(events.threadId, threadId),
+    eq(events.type, "system/operation"),
+    sql`json_extract(${events.data}, '$.operation') IN (${THREAD_HARNESS_SWITCH_OPERATION}, ${THREAD_MODEL_SELECTION_OPERATION})`,
+    sql`json_extract(${events.data}, '$.metadata.from') IS NOT json_extract(${events.data}, '$.metadata.to')`,
+  );
+}
+
+/** Before the first Local turn, the switch holds the mode the new agent was checked against (#2365). */
+export function initialSwitchPermissionMode(
+  deps: Pick<AppDeps, "db">,
+  thread: Pick<Thread, "id" | "executionTarget" | "providerId" | "status">,
+) {
+  if (thread.executionTarget === "cloud") return undefined;
+  if (thread.status === "pending") return undefined;
+  const row = deps.db
+    .select({
+      mode: sql`json_extract(${events.data}, '$.metadata.permissionMode')`,
+    })
+    .from(events)
+    .where(
+      and(
+        providerSwitch(thread.id),
+        sql`json_extract(${events.data}, '$.status') = 'completed'`,
+        sql`json_type(${events.data}, '$.metadata.from') = 'text'`,
+        sql`json_extract(${events.data}, '$.metadata.to') = ${thread.providerId}`,
+      ),
+    )
+    .orderBy(desc(events.sequence))
+    .limit(1)
+    .get();
+  return permissionModeSchema.safeParse(row?.mode).data;
+}
+
+function firstProviderSwitch(
+  deps: Pick<AppDeps, "db">,
+  threadId: string,
+  since: { sequence: number } | { at: number },
+): { from: string | null } | undefined {
+  return deps.db
+    .select({
+      from: sql<string | null>`json_extract(${events.data}, '$.metadata.from')`,
+    })
+    .from(events)
+    .where(
+      and(
+        providerSwitch(threadId),
+        "sequence" in since
+          ? gt(events.sequence, since.sequence)
+          : gt(events.createdAt, since.at),
+      ),
+    )
+    .orderBy(events.sequence)
+    .limit(1)
+    .get();
 }

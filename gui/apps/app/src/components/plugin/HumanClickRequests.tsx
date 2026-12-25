@@ -2,28 +2,29 @@
 // skill from skills.sh. Only a click here runs it (ADR 0260): the server holds
 // the request until a person answers, and it says what the request would do.
 // This only prints that.
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ComponentProps } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Button } from "@cloudroom/shared-ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@cloudroom/shared-ui/dialog";
+import type { DescribedPlugin, DetailRow } from "@cloudroom/server-contract";
 import { appToast } from "@/components/ui/app-toast.js";
 import { invalidatePluginList } from "@/hooks/cache-owners/plugin-cache-owner";
 import { humanClickRequestsQueryKey } from "@/hooks/queries/query-keys";
-import { FullTrustWarning } from "./management/plugin-ui";
+import { pluginPrint, Print, PrintDialog, PrintRows } from "./PluginPrint";
 
 interface ClickRequest {
   id: string;
   action: string;
   title: string;
-  verb: "Install" | "Update" | "Teleport" | "Apply" | "Allow" | "Save" | "Disconnect";
-  rows: { label: string; value: string }[];
+  verb:
+    | "Install"
+    | "Update"
+    | "Teleport"
+    | "Apply"
+    | "Allow"
+    | "Save"
+    | "Disconnect";
+  rows: DetailRow[];
+  /** Plugin installs and updates only. */
+  plugin?: DescribedPlugin;
   askedBy: string | null;
   response: { status: number; body: unknown } | null;
 }
@@ -179,76 +180,125 @@ export function HumanClickRequests() {
 
   if (request === undefined) return null;
   const shown = request;
+  const running = answer.isPending && answer.variables.approve;
+  const decline = () => answer.mutate({ request: shown, approve: false });
   return (
-    <Dialog
+    <PrintDialog
       open
       onOpenChange={(open) => {
-        if (!open && !answer.isPending) {
-          answer.mutate({ request: shown, approve: false });
-        }
+        if (!open && !answer.isPending) decline();
       }}
+      testId="human-click-request"
     >
-      <DialogContent className="sm:max-w-md" data-testid="human-click-request">
-        <DialogHeader>
-          <DialogTitle>{shown.title}</DialogTitle>
-          <DialogDescription>
-            {isVps(shown)
-              ? `${shown.askedBy === null ? "An agent or room-cli" : `The agent in "${shown.askedBy}"`} wants to ${shown.verb === "Allow" ? "connect a VPS" : shown.verb === "Disconnect" ? "disconnect your VPS" : "update VPS settings"}.`
-              : `${shown.askedBy === null ? "An agent or room-cli" : `The agent in "${shown.askedBy}"`} asked for this. Nothing happens until you click ${shown.verb}.`}
-          </DialogDescription>
-        </DialogHeader>
-        {shown.rows.length > 0 ? (
-          <dl className="space-y-1 rounded-md border border-border bg-muted/30 px-3 py-2">
-            {shown.rows.map((row) => (
-              <div key={row.label} className="flex gap-2">
-                <dt className="w-28 shrink-0 text-2xs text-subtle-foreground">
-                  {row.label}
-                </dt>
-                <dd className="min-w-0 break-all font-mono text-2xs text-foreground">
-                  {row.value}
-                </dd>
-              </div>
-            ))}
-          </dl>
-        ) : null}
-        {isVps(shown) ? null : isTeleport(shown) ? (
-          <p className="text-2xs leading-snug text-subtle-foreground">
-            Moving to Local copies cloud code changes into your project folder.
-            Later turns and loop runs will run directly on this computer with
-            access to your local files and keys.
-          </p>
-        ) : isSkill(shown) ? (
-          <p className="text-2xs leading-snug text-subtle-foreground">
-            Agents follow a skill's instructions in any thread. Only install
-            from sources you trust.
-          </p>
-        ) : isSetupApply(shown) ? (
-          <p className="text-2xs leading-snug text-subtle-foreground">
-            Applying this setup updates your settings, installs the listed
-            plugins and skills, and saves any listed Cloud environment config.
-            Only apply setups from people you trust.
-          </p>
-        ) : (
-          <FullTrustWarning />
-        )}
-        <DialogFooter>
-          <Button
-            variant="outline"
-            disabled={answer.isPending}
-            onClick={() => answer.mutate({ request: shown, approve: false })}
-          >
-            Decline
-          </Button>
-          <Button
-            disabled={answer.isPending || armedId !== shown.id}
-            onClick={() => answer.mutate({ request: shown, approve: true })}
-          >
-            {answer.isPending && answer.variables?.approve
-              ? `${PENDING_VERB[shown.verb]}…`
-              : shown.verb}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+      <Print
+        key={shown.id}
+        {...requestPrint(shown, running)}
+        pending={running ? `${PENDING_VERB[shown.verb]}…` : null}
+        approve={{
+          label: shown.verb,
+          disabled: answer.isPending || armedId !== shown.id,
+          onClick: () => answer.mutate({ request: shown, approve: true }),
+        }}
+        decline={{
+          label: "Decline",
+          disabled: answer.isPending,
+          onClick: decline,
+        }}
+      />
+    </PrintDialog>
   );
+}
+
+/** What the popup prints for each kind of request. The values are the server's own account of it. */
+function requestPrint(
+  request: ClickRequest,
+  running: boolean,
+): Omit<ComponentProps<typeof Print>, "decline"> {
+  const row = (label: string) =>
+    request.rows.find((candidate) => candidate.label === label)?.value;
+  const verb = running ? PENDING_VERB[request.verb] : request.verb;
+  const askedBy = request.askedBy ?? "an agent or room-cli";
+  const asked = {
+    source: `asked by ${askedBy}`,
+    details: [{ label: "asked by", value: askedBy }, ...request.rows],
+  };
+  if (request.plugin !== undefined) {
+    return {
+      ...asked,
+      ...pluginPrint(request.plugin),
+      action: `${verb} plugin`,
+      update: request.verb === "Update",
+    };
+  }
+  if (isSkill(request)) {
+    return {
+      ...asked,
+      source: row("source") ?? asked.source,
+      action: `${verb} skill`,
+      name: row("skill") ?? request.title,
+      what: "Agents can follow its instructions in any thread.",
+      facts: ["Not reviewed."],
+      icon: "Zap",
+    };
+  }
+  if (isTeleport(request)) {
+    const note = row("note");
+    return {
+      ...asked,
+      action: running ? "Moving to Local" : "Move to Local",
+      name: row("thread") ?? request.title,
+      what: "Its code changes are copied into your project folder. From then on, it and its loops run on this computer.",
+      facts: [
+        "It can use your local files and keys.",
+        ...(note === undefined ? [] : [`${note}.`]),
+      ],
+      icon: "Laptop",
+    };
+  }
+  if (isSetupApply(request)) {
+    const author = row("shared by");
+    return {
+      source: asked.source,
+      action: `${verb} setup`,
+      name: author === undefined ? "Shared with you" : `From ${author}`,
+      what: "Changes your settings and installs everything listed here.",
+      facts: ["Only apply setups from people you trust."],
+      icon: "SlidersHorizontal",
+      children: <PrintRows rows={request.rows} />,
+    };
+  }
+  if (isVps(request)) {
+    const replaces = row("replaces");
+    return {
+      source: asked.source,
+      action:
+        request.verb === "Allow"
+          ? running
+            ? "Connecting"
+            : "Connect"
+          : request.verb === "Save"
+            ? running
+              ? "Saving"
+              : "Change"
+            : verb,
+      name: request.verb === "Save" ? "VPS settings" : "Your VPS",
+      what:
+        request.verb === "Allow"
+          ? "Cloud threads can then run on your own server."
+          : request.verb === "Save"
+            ? null
+            : "New Cloud threads go back to Cloudroom Cloud.",
+      facts: replaces === undefined ? [] : [`Replaces ${replaces}.`],
+      removes: request.verb === "Disconnect",
+      icon: "Server",
+      children:
+        request.verb === "Save" ? <PrintRows rows={request.rows} /> : undefined,
+    };
+  }
+  return {
+    source: asked.source,
+    action: verb,
+    name: request.title,
+    children: <PrintRows rows={request.rows} />,
+  };
 }

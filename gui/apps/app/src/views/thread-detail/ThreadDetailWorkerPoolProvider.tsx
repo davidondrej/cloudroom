@@ -3,20 +3,23 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
-import { useResolvedCodeThemePair } from "@/lib/code-theme";
+import { useResolvedCodeThemePair } from "@/lib/theme/code-theme";
 import {
   PierreWorkerPoolGateContext,
   type PierreWorkerPoolGate,
-} from "@/lib/pierre-worker-pool-gate";
-import { createRetryingModuleLoader } from "@/lib/plugin-frontend-lazy";
+} from "@/lib/diffs/worker-gate";
+import { createRetryingModuleLoader } from "@/lib/plugins/boot";
 
-type PierreWorkerPoolModule = typeof import("@/lib/pierre-worker-pool");
+type PierreWorkerPoolModule = typeof import("@/lib/diffs/worker-pool");
+
+const IDLE_RELEASE_MS = 30_000;
 
 const loadPierreWorkerPool = createRetryingModuleLoader<PierreWorkerPoolModule>(
-  () => import("@/lib/pierre-worker-pool"),
+  () => import("@/lib/diffs/worker-pool"),
 );
 
 interface LoadedPool {
@@ -35,9 +38,38 @@ export function ThreadDetailWorkerPoolProvider({
   const [requested, setRequested] = useState(false);
   const [loaded, setLoaded] = useState<LoadedPool | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
-  const request = useCallback(() => {
-    setRequested(true);
+  const activeConsumersRef = useRef(0);
+  const idleTimerRef = useRef<number | null>(null);
+
+  const clearIdleTimer = useCallback(() => {
+    if (idleTimerRef.current !== null) {
+      window.clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = null;
+    }
   }, []);
+
+  const request = useCallback(() => {
+    clearIdleTimer();
+    activeConsumersRef.current += 1;
+    setRequested(true);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      activeConsumersRef.current = Math.max(0, activeConsumersRef.current - 1);
+      if (activeConsumersRef.current === 0) {
+        clearIdleTimer();
+        idleTimerRef.current = window.setTimeout(() => {
+          idleTimerRef.current = null;
+          if (activeConsumersRef.current > 0) return;
+          setRequested(false);
+          setLoaded(null);
+        }, IDLE_RELEASE_MS);
+      }
+    };
+  }, [clearIdleTimer]);
+
+  useEffect(() => clearIdleTimer, [clearIdleTimer]);
 
   useEffect(() => {
     if (!requested || !canUseWorkers) return;

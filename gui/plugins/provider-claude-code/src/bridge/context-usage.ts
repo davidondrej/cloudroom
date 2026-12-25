@@ -1,10 +1,10 @@
-import { z } from "zod";
 import {
   contextSnapshotSchema,
   type ContextCategory,
   type ContextEntry,
   type ContextSnapshot,
 } from "@cloudroom/plugin-sdk/provider-bridge";
+import { z } from "zod";
 import {
   modelMatchesSelection,
   resolveLargeClaudeContextWindow,
@@ -15,168 +15,168 @@ export interface ClaudeSessionModelContext {
   modelContextWindow: number | null;
 }
 
-const tokens = z.number().int().nonnegative();
-const namedTokens = z.object({ name: z.string().min(1), tokens });
-const reportSchema = z.object({
-  categories: z.array(
-    namedTokens.extend({ isDeferred: z.boolean().default(false) }),
-  ),
-  totalTokens: tokens,
-  rawMaxTokens: z.number().int().positive(),
-  model: z.string().min(1),
-  autoCompactThreshold: z.number().int().positive().optional(),
-  isAutoCompactEnabled: z.boolean(),
-  memoryFiles: z
-    .array(z.object({ path: z.string(), type: z.string(), tokens }))
-    .default([]),
-  mcpTools: z
+const nonNegInt = z.number().int().nonnegative();
+const labelAndTokens = z.object({ name: z.string().min(1), tokens: nonNegInt });
+
+const rawUsageReportSchema = z.object({
+  agents: z
     .array(
-      namedTokens.extend({
-        serverName: z.string(),
-        isLoaded: z.boolean().default(true),
+      z.object({
+        agentType: z.string(),
+        source: z.string(),
+        tokens: nonNegInt,
       }),
     )
     .default([]),
+  autoCompactThreshold: z.number().int().positive().optional(),
+  categories: z.array(
+    labelAndTokens.extend({ isDeferred: z.boolean().default(false) }),
+  ),
   deferredBuiltinTools: z
-    .array(namedTokens.extend({ isLoaded: z.boolean() }))
+    .array(labelAndTokens.extend({ isLoaded: z.boolean() }))
     .default([]),
-  systemTools: z.array(namedTokens).default([]),
-  systemPromptSections: z.array(namedTokens).default([]),
-  agents: z
-    .array(z.object({ agentType: z.string(), source: z.string(), tokens }))
+  isAutoCompactEnabled: z.boolean(),
+  mcpTools: z
+    .array(
+      labelAndTokens.extend({
+        isLoaded: z.boolean().default(true),
+        serverName: z.string(),
+      }),
+    )
     .default([]),
-  skills: z
-    .object({
-      skillFrontmatter: z.array(namedTokens.extend({ source: z.string() })),
-    })
-    .optional(),
+  memoryFiles: z
+    .array(z.object({ path: z.string(), tokens: nonNegInt, type: z.string() }))
+    .default([]),
   messageBreakdown: z
     .object({
-      toolCallTokens: tokens,
-      toolResultTokens: tokens,
-      attachmentTokens: tokens,
-      assistantMessageTokens: tokens,
-      userMessageTokens: tokens,
-      redirectedContextTokens: tokens,
-      unattributedTokens: tokens,
+      assistantMessageTokens: nonNegInt,
+      attachmentTokens: nonNegInt,
+      redirectedContextTokens: nonNegInt,
+      toolCallTokens: nonNegInt,
+      toolResultTokens: nonNegInt,
+      unattributedTokens: nonNegInt,
+      userMessageTokens: nonNegInt,
     })
     .optional(),
+  model: z.string().min(1),
+  rawMaxTokens: z.number().int().positive(),
+  skills: z
+    .object({
+      skillFrontmatter: z.array(labelAndTokens.extend({ source: z.string() })),
+    })
+    .optional(),
+  systemPromptSections: z.array(labelAndTokens).default([]),
+  systemTools: z.array(labelAndTokens).default([]),
+  totalTokens: nonNegInt,
 });
 
-type Report = z.infer<typeof reportSchema>;
-type Category = Report["categories"][number];
+type RawReport = z.infer<typeof rawUsageReportSchema>;
+type RawCategory = RawReport["categories"][number];
 
-function categoryKind(category: Category): ContextCategory["kind"] {
-  if (category.isDeferred) return "deferred";
-  switch (category.name.toLowerCase()) {
-    case "free space":
-      return "free";
-    case "autocompact buffer":
-    case "manual compact buffer":
-      return "reserved";
-    default:
-      return "used";
+function classifyCategoryKind(cat: RawCategory): ContextCategory["kind"] {
+  if (cat.isDeferred) return "deferred";
+  const key = cat.name.toLowerCase();
+  if (key === "free space") return "free";
+  if (key === "autocompact buffer" || key === "manual compact buffer") {
+    return "reserved";
   }
+  return "used";
 }
 
-function categoryEntries(report: Report, category: Category): ContextEntry[] {
-  let entries: { name: string; tokens: number }[] = [];
-  switch (category.name.toLowerCase()) {
+function rawEntriesForCategory(
+  report: RawReport,
+  cat: RawCategory,
+): Array<{ name: string; tokens: number }> {
+  switch (cat.name.toLowerCase()) {
     case "system prompt":
-      entries = report.systemPromptSections;
-      break;
+      return report.systemPromptSections;
     case "system tools":
-      entries = report.systemTools;
-      break;
+      return report.systemTools;
     case "system tools (deferred)":
-      entries = report.deferredBuiltinTools.filter((tool) => !tool.isLoaded);
-      break;
+      return report.deferredBuiltinTools.filter((item) => !item.isLoaded);
     case "mcp tools":
     case "mcp tools (deferred)":
-      entries = report.mcpTools
-        .filter((tool) => tool.isLoaded !== category.isDeferred)
-        .map((tool) => ({
-          name: `${tool.serverName}: ${tool.name}`,
-          tokens: tool.tokens,
+      return report.mcpTools
+        .filter((item) => item.isLoaded !== cat.isDeferred)
+        .map((item) => ({
+          name: `${item.serverName}: ${item.name}`,
+          tokens: item.tokens,
         }));
-      break;
     case "memory files":
-      entries = report.memoryFiles.map((file) => ({
+      return report.memoryFiles.map((file) => ({
         name: file.path,
         tokens: file.tokens,
       }));
-      break;
     case "custom agents":
     case "agents":
-      entries = report.agents.map((agent) => ({
+      return report.agents.map((agent) => ({
         name: `${agent.agentType} (${agent.source})`,
         tokens: agent.tokens,
       }));
-      break;
     case "skills":
-      entries = report.skills?.skillFrontmatter ?? [];
-      break;
+      return report.skills?.skillFrontmatter ?? [];
     case "messages": {
-      const breakdown = report.messageBreakdown;
-      if (breakdown) {
-        entries = [
-          { name: "Tool results", tokens: breakdown.toolResultTokens },
-          {
-            name: "Assistant messages",
-            tokens: breakdown.assistantMessageTokens,
-          },
-          { name: "User messages", tokens: breakdown.userMessageTokens },
-          { name: "Tool calls", tokens: breakdown.toolCallTokens },
-          { name: "Attachments", tokens: breakdown.attachmentTokens },
-          {
-            name: "Redirected context",
-            tokens: breakdown.redirectedContextTokens,
-          },
-          { name: "Unattributed", tokens: breakdown.unattributedTokens },
-        ];
-      }
+      const m = report.messageBreakdown;
+      if (!m) return [];
+      return [
+        { name: "Tool results", tokens: m.toolResultTokens },
+        { name: "Assistant messages", tokens: m.assistantMessageTokens },
+        { name: "User messages", tokens: m.userMessageTokens },
+        { name: "Tool calls", tokens: m.toolCallTokens },
+        { name: "Attachments", tokens: m.attachmentTokens },
+        { name: "Redirected context", tokens: m.redirectedContextTokens },
+        { name: "Unattributed", tokens: m.unattributedTokens },
+      ];
     }
+    default:
+      return [];
   }
-  if (entries.reduce((sum, entry) => sum + entry.tokens, 0) > category.tokens)
-    return [];
-  const occurrences = new Map<string, number>();
-  return entries
-    .filter((entry) => entry.tokens > 0)
-    .map((entry) => {
-      const occurrence = occurrences.get(entry.name) ?? 0;
-      occurrences.set(entry.name, occurrence + 1);
-      return {
-        id: JSON.stringify([entry.name, occurrence]),
-        label: entry.name,
-        tokens: entry.tokens,
-      };
-    });
 }
 
-function resolveSnapshotContextWindow(
-  report: Report,
-  sessionModelContext?: ClaudeSessionModelContext,
+function buildCategoryEntries(
+  report: RawReport,
+  cat: RawCategory,
+): ContextEntry[] {
+  const raw = rawEntriesForCategory(report, cat);
+  const sum = raw.reduce((acc, item) => acc + item.tokens, 0);
+  if (sum > cat.tokens) return [];
+
+  const counts = new Map<string, number>();
+  const out: ContextEntry[] = [];
+  for (const item of raw) {
+    if (item.tokens <= 0) continue;
+    const seq = counts.get(item.name) ?? 0;
+    counts.set(item.name, seq + 1);
+    out.push({
+      id: JSON.stringify([item.name, seq]),
+      label: item.name,
+      tokens: item.tokens,
+    });
+  }
+  return out;
+}
+
+function effectiveContextWindow(
+  report: RawReport,
+  sessionCtx: ClaudeSessionModelContext | undefined,
 ): number {
-  // Claude Code v2.1.334+ reports the auto-compact window (e.g. 400k) in rawMaxTokens.
-  // Always keep the model's real context window; autoCompactAtTokens carries the compact limit.
-  let contextWindowTokens = report.rawMaxTokens;
-  const largeModelWindow = resolveLargeClaudeContextWindow(report.model);
-  if (largeModelWindow !== null && largeModelWindow > contextWindowTokens) {
-    contextWindowTokens = largeModelWindow;
+  // Claude Code v2.1.334+ puts the compact threshold in rawMaxTokens;
+  // restore the full model context window here.
+  let size = report.rawMaxTokens;
+  const knownLarge = resolveLargeClaudeContextWindow(report.model);
+  if (knownLarge !== null && knownLarge > size) size = knownLarge;
+
+  const sessionWin = sessionCtx?.modelContextWindow ?? null;
+  const selected = sessionCtx?.selectedModel ?? null;
+  const selectionCompatible =
+    !selected ||
+    selected === "default" ||
+    selected === "best" ||
+    modelMatchesSelection(report.model, selected);
+  if (sessionWin !== null && sessionWin > size && selectionCompatible) {
+    size = sessionWin;
   }
-  const sessionWindow = sessionModelContext?.modelContextWindow ?? null;
-  const selectedModel = sessionModelContext?.selectedModel ?? null;
-  if (
-    sessionWindow !== null &&
-    sessionWindow > contextWindowTokens &&
-    (!selectedModel ||
-      selectedModel === "default" ||
-      selectedModel === "best" ||
-      modelMatchesSelection(report.model, selectedModel))
-  ) {
-    contextWindowTokens = sessionWindow;
-  }
-  return contextWindowTokens;
+  return size;
 }
 
 export function normalizeClaudeContextUsage(
@@ -187,78 +187,82 @@ export function normalizeClaudeContextUsage(
   >,
   sessionModelContext?: ClaudeSessionModelContext,
 ): ContextSnapshot {
-  const report = reportSchema.parse(value);
-  const contextWindowTokens = resolveSnapshotContextWindow(
+  const report = rawUsageReportSchema.parse(value);
+  const contextWindowTokens = effectiveContextWindow(
     report,
     sessionModelContext,
   );
-  const expandedWindow = contextWindowTokens > report.rawMaxTokens;
-  const usedAndReservedTokens = expandedWindow
-    ? report.categories.reduce((sum, category) => {
-        const kind = categoryKind(category);
-        return kind === "used" || kind === "reserved"
-          ? sum + category.tokens
-          : sum;
+  const expanded = contextWindowTokens > report.rawMaxTokens;
+  const occupiedTokens = expanded
+    ? report.categories.reduce((acc, cat) => {
+        const kind = classifyCategoryKind(cat);
+        return kind === "used" || kind === "reserved" ? acc + cat.tokens : acc;
       }, 0)
     : 0;
-  const occurrences = new Map<string, number>();
+
+  const seenNames = new Map<string, number>();
+  const categories = report.categories.map((cat) => {
+    const seq = seenNames.get(cat.name) ?? 0;
+    seenNames.set(cat.name, seq + 1);
+    const kind = classifyCategoryKind(cat);
+    const tokens =
+      expanded && kind === "free"
+        ? Math.max(0, contextWindowTokens - occupiedTokens)
+        : cat.tokens;
+    return {
+      entries: buildCategoryEntries(report, cat),
+      id: JSON.stringify(["claude", cat.name, seq]),
+      kind,
+      label: cat.name,
+      tokens,
+    };
+  });
+
   return contextSnapshotSchema.parse({
     ...metadata,
-    model: report.model,
-    usedTokens: report.totalTokens,
-    contextWindowTokens,
     autoCompactAtTokens: report.isAutoCompactEnabled
       ? (report.autoCompactThreshold ?? null)
       : null,
+    categories,
+    contextWindowTokens,
     estimated: true,
-    categories: report.categories.map((category) => {
-      const occurrence = occurrences.get(category.name) ?? 0;
-      occurrences.set(category.name, occurrence + 1);
-      const kind = categoryKind(category);
-      const categoryTokens =
-        expandedWindow && kind === "free"
-          ? Math.max(0, contextWindowTokens - usedAndReservedTokens)
-          : category.tokens;
-      return {
-        id: JSON.stringify(["claude", category.name, occurrence]),
-        label: category.name,
-        kind,
-        tokens: categoryTokens,
-        entries: categoryEntries(report, category),
-      };
-    }),
+    model: report.model,
+    usedTokens: report.totalTokens,
   });
 }
 
+const CONTEXT_READ_TIMEOUT_MS = 5_000;
+
 export class ClaudeContextUsageCollector {
-  private revision = 0;
+  private generation = 0;
 
   invalidate(): void {
-    this.revision += 1;
+    this.generation += 1;
   }
 
   async capture(args: {
-    read: () => Promise<unknown>;
     isCurrent: () => boolean;
-    publish: (snapshot: ContextSnapshot) => void;
     providerSessionId: string;
+    publish: (snapshot: ContextSnapshot) => void;
+    read: () => Promise<unknown>;
     sessionModelContext?: () => ClaudeSessionModelContext;
   }): Promise<void> {
-    const revision = ++this.revision;
-    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const token = ++this.generation;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const report = await Promise.race([
+      const raw = await Promise.race([
         args.read(),
         new Promise<null>((resolve) => {
-          timeout = setTimeout(() => resolve(null), 5_000);
-          timeout.unref();
+          timer = setTimeout(() => resolve(null), CONTEXT_READ_TIMEOUT_MS);
+          timer.unref();
         }),
       ]);
-      if (report === null || revision !== this.revision || !args.isCurrent())
+      if (raw === null || token !== this.generation || !args.isCurrent()) {
         return;
+      }
       args.publish(
         normalizeClaudeContextUsage(
-          report,
+          raw,
           {
             capturedAt: new Date().toISOString(),
             providerSessionId: args.providerSessionId,
@@ -268,9 +272,9 @@ export class ClaudeContextUsageCollector {
         ),
       );
     } catch {
-      return;
+      // Ignore context-usage probe failures; they are best-effort telemetry.
     } finally {
-      clearTimeout(timeout);
+      clearTimeout(timer);
     }
   }
 }

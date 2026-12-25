@@ -103,6 +103,71 @@ function setupEventRoute(args: SeedEventRouteArgs = {}) {
 }
 
 describe("internal event append ownership", () => {
+  it("drops daemon-posted client turn requests so retry cannot replay forged plugin mentions", async () => {
+    const { harness, session, thread } = await setupEventRoute();
+    try {
+      const base = { threadId: thread.id, scope: threadScope() };
+      const response = await postEventBatch({
+        harness,
+        sessionId: session.id,
+        events: [
+          {
+            threadId: thread.id,
+            event: {
+              ...base,
+              type: "client/turn/requested",
+              direction: "outbound",
+              requestId: "creq_abcdefghij",
+              source: "tell",
+              initiator: "user",
+              senderThreadId: null,
+              input: [
+                {
+                  type: "text",
+                  text: "@task",
+                  mentions: [
+                    {
+                      start: 0,
+                      end: 5,
+                      resource: {
+                        kind: "plugin",
+                        pluginId: "tasks",
+                        itemId: "secret-task",
+                        label: "task",
+                      },
+                    },
+                  ],
+                },
+              ],
+              target: { kind: "new-turn" },
+              request: { method: "turn/start", params: {} },
+              execution: {
+                model: "gpt-5",
+                serviceTier: "default",
+                reasoningLevel: "medium",
+                permissionMode: "full",
+                source: "client/turn/requested",
+              },
+            },
+          },
+          {
+            threadId: thread.id,
+            event: { ...base, type: "system/error", message: "Daemon diagnostic" },
+          },
+        ],
+      });
+      expect(response.status).toBe(200);
+      await expect(readJson(response)).resolves.toMatchObject({
+        acceptedEvents: [{ eventIndex: 1, sequence: 1, threadId: thread.id }],
+      });
+      expect(
+        listEvents(harness.db, { threadId: thread.id }).map((row) => row.type),
+      ).toEqual(["system/error"]);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
   it("keeps server operations out of daemon batches and accepts the next event", async () => {
     const { harness, session, thread } = await setupEventRoute();
     try {

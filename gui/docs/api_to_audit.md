@@ -1,5 +1,17 @@
 # APIs To Audit
 
+## Live provider rate-limit snapshots (`experimental_provider.rateLimits` & `experimental_normalizeClaudeRateLimitInfo`)
+
+`bb.events.on("experimental_provider.rateLimits", handler)` delivers `{ threadId, rateLimits, observedAtMs }` whenever a Local or Cloud provider turn records a `provider/rateLimits/updated` event. `@cloudroom/plugin-sdk/provider-bridge` also exports `experimental_normalizeClaudeRateLimitInfo` so Local Claude translation and Cloud Core projection share one `rate_limit_info` normalizer. Before stabilizing, decide whether to include provider/account attribution on the payload and whether to keep per-window `usedPercent`/`model` on `ProviderRateLimitWindow`.
+
+## Mention providers without a trigger
+
+From SDK 0.6.60, `room.ui.registerMentionProvider({ triggers: [] })` registers a provider that is never searched or listed: the host only calls `resolve`. The Swarm plugin holds `/swarm`'s rules this way ([swarm scope](../../docs/scopes/swarm.md)). Before stabilizing, decide whether plugin slash commands get a registration of their own.
+
+## Loop template connections
+
+`sdk.cloudroom.automations({ action: "experimental_agents" })` lists provider IDs with a saved Cloud login. `experimental_template: true` rechecks the chosen login before saving a project template or repairing a paused loop. A saved login can still expire.
+
 ## Local inference detection (`@cloudroom/plugin-sdk/provider-bridge`)
 
 `experimental_detectLocalInference`, `experimental_isLocalProviderId`, and `experimental_syncHermesLocalProvidersConfig` let provider bridges (such as Pi and ACP/Hermes) probe localhost inference servers (Ollama, LM Studio, llama.cpp, vLLM, MLX) and expose local models without mutating user cloud configs. Audit engine timeouts, custom base URL configuration, and cross-plugin contract before stabilizing.
@@ -1997,7 +2009,7 @@ component end to end. They persist the same tuple and pass it to
 `bb.sdk.threads.spawn`; neither plugin exposes a parallel catalog RPC.
 
 Implementation: `apps/app/src/components/plugin/PluginProviderModelPicker.tsx`,
-bound in `apps/app/src/lib/plugin-sdk-app-impl.tsx`.
+bound in `apps/app/src/lib/plugins/sdk-app.tsx`.
 
 **Audit before stabilizing.**
 
@@ -2041,7 +2053,7 @@ provider directory or implement permission reconciliation. Server-side spawn
 and update validation remains authoritative.
 
 Implementation: `apps/app/src/components/plugin/PluginPermissionModePicker.tsx`,
-bound in `apps/app/src/lib/plugin-sdk-app-impl.tsx`.
+bound in `apps/app/src/lib/plugins/sdk-app.tsx`.
 
 **Audit before stabilizing.**
 
@@ -2108,6 +2120,25 @@ bundle loads in the same deferred boot pass as every other plugin's.
    sufficient for the first-party extension kinds before a third party
    relies on a web-only upgrade.
 
+## `experimental_useThreadVoice` (`@get-bb/plugin-sdk/app`)
+
+**What it does.** `experimental_useThreadVoice({ threadId })` lets a plugin's
+own UI record a voice message for a thread outside that thread's message box.
+It uses the box's recorder, saved audio, live words, and quiet retries. The
+plugin draws the controls; `waveform` is the app's own. `send()` sends the text
+as a new message, or queues it while the thread is busy, and never touches the
+thread's draft. Leaving the page mid-recording saves the text to the thread's
+draft instead. Only one recording can have the mic, so `start()` does nothing
+while a message box records. Requires SDK 0.6.59. The Director's row on the
+phone's home is the only consumer.
+
+**Audit before stabilizing.**
+
+1. **Element in a result.** Decide whether `waveform` should be its own
+   component that takes the stream.
+2. **Mic taken.** `start()` is silent when another box records. Decide whether
+   `canStart` should say so.
+
 ## `experimental_NewThreadComposer` (`@get-bb/plugin-sdk/app`)
 
 **Kept experimental (2026-08-22).** zero consumers; items 1 (a newly required create-thread field going missing silently) and 6 (projectless switching) need a consumer to validate.
@@ -2129,7 +2160,7 @@ rule is: the composer owns user selections; the plugin owns filing
 Implementation: the shared workflow is
 `apps/app/src/components/promptbox/NewThreadComposer.tsx`; the SDK adapter is
 `apps/app/src/components/plugin/PluginNewThreadComposer.tsx`, bound in
-`apps/app/src/lib/plugin-sdk-app-impl.tsx`.
+`apps/app/src/lib/plugins/sdk-app.tsx`.
 
 **Audit before stabilizing.**
 
@@ -2790,6 +2821,13 @@ The unused public process-group kill and platform-check exports were removed.
 
 Before stabilization, audit command cancellation, inherited environment filtering,
 and portable output handling for host-local plugin commands on every supported OS.
+
+`experimental_copyWithoutLinks` (with `ExperimentalCopySkipReason`,
+`ExperimentalCopyWithoutLinksArgs`, and `ExperimentalCopyWithoutLinksResult`)
+copies a file an agent named from one handle that followed no link and holds the
+file's only name. The worktree plugin uses it for `.worktreeinclude`. Before
+stabilization, audit the macOS target steps that still go by path (no `mkdirat`
+or `renameat` in Node) and Windows, where it falls back to `lstat` checks.
 
 - `PluginEnvironmentProviderCreateContext.experimental_claimPath(path)`: durable,
   asynchronous atomic host/path reservation on the launch row before provider

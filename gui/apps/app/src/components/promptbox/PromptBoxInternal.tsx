@@ -33,8 +33,9 @@ import {
 } from "@/components/plugin/plugin-composer-host";
 import { recordFeatureUse } from "@/lib/feature-usage";
 import { flushPromptDraftNotifies } from "@/hooks/usePromptDraftStorage";
-import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
-import { useComposerInputLock } from "@/lib/plugin-sdk-hooks";
+import type { ComposerTextEffectSource } from "@/lib/composer/registry";
+import { useComposerInputLock } from "@/lib/plugins/composer";
+import { nativeHaptic } from "@/lib/native-app";
 import { AttachmentPreview, useUploadingImageCount } from "./AttachmentPreview";
 import { blurPromptEditor, ComposerEditorSlot } from "./ComposerEditorSlot";
 import type {
@@ -49,18 +50,19 @@ import {
 } from "./prompt-box-types";
 import { handlePromptKey } from "./prompt-keys";
 import { ComposerPlusMenuSlot } from "./PromptBoxActionsMenu";
+import { StoredUploadChips, TooBigDialog } from "./TooBigFiles";
 import { canReadClipboardImages, readClipboardImages } from "./prompt-paste";
 import {
   PromptActionRow,
   PromptAttachmentFailures,
   PromptCollapseButton,
   PromptDropOverlay,
-  PromptVoiceRecoveryBar,
   usePromptFileDrop,
   usePromptHeightAnimation,
   usePromptVoiceAction,
   type PromptSubmitState,
 } from "./PromptBoxView";
+import { UnsentVoiceChips } from "./UnsentVoiceChips";
 import {
   focusEditorAtEnd,
   useLatest,
@@ -138,6 +140,7 @@ export function PromptBoxInternal({
   onSubmit,
   onEscape,
   onEnterKey,
+  onTabKey,
   blurOnPointerSubmit = false,
   placeholder = "Ask anything. @ to mention files, folders, or sections",
   placeholderHint,
@@ -183,7 +186,10 @@ export function PromptBoxInternal({
     isAttaching = false,
     onAttachFiles,
     projectId: attachmentProjectId,
+    tooBig,
   } = attachmentConfig;
+  // A message waits for its files. More can still be added while one goes to cloud storage, which can take minutes.
+  const isUploading = isAttaching || tooBig?.waiting === true;
   const attachments = attachmentConfig.items ?? [];
   const isPointerCoarse = usePointerCoarse();
   const focusShortcut = useAppCommandShortcut("composer.focus");
@@ -254,17 +260,21 @@ export function PromptBoxInternal({
   // Submitting.
   const hasInput = value.trim().length > 0 || attachments.length > 0;
   const isBlocked =
-    isAttaching ||
+    isUploading ||
     isSubmitting ||
     submission.disabled === true ||
     isVoiceActive;
   const canSubmit = hasInput && !isBlocked;
   const blurAfterSubmit = useRef(false);
   // A submit asked for mid-keystroke waits one render, so it sends the newest draft.
-  const [submitRequested, setSubmitRequested] = useState(false);
+  const [submitRequested, setSubmitRequested] = useState<"submit" | "hardQueue" | null>(null);
   const submitAfterRender = useCallback(() => {
     flushPromptDraftNotifies();
-    setSubmitRequested(true);
+    setSubmitRequested("submit");
+  }, []);
+  const hardQueueAfterRender = useCallback(() => {
+    flushPromptDraftNotifies();
+    setSubmitRequested("hardQueue");
   }, []);
   const submit = () => {
     const blur = blurAfterSubmit.current;
@@ -272,14 +282,20 @@ export function PromptBoxInternal({
     if (typeahead.guardSubmit(submitAfterRender) || !canSubmit) return;
     onSubmit();
     if (isPointerCoarse) popSentControl(formRef.current);
+    // The native app's tap on Send (phone roadmap Phase 5c); nothing in a browser.
+    nativeHaptic("light");
     if (blur) blurPromptEditor(doc.ref.current);
   };
   const latestSubmit = useLatest(submit);
   useEffect(() => {
     if (!submitRequested) return;
-    setSubmitRequested(false);
+    setSubmitRequested(null);
+    if (submitRequested === "hardQueue") {
+      if (canSubmit) onHardQueueSubmit?.();
+      return;
+    }
     latestSubmit.current();
-  }, [latestSubmit, submitRequested]);
+  }, [canSubmit, latestSubmit, onHardQueueSubmit, submitRequested]);
 
   const composerScopeKey = composerScopeIdentity(composerView.scope);
   const history = usePromptHistory(historyConfig, (draft) => {
@@ -341,6 +357,7 @@ export function PromptBoxInternal({
           acceptGhostText,
           onEscape,
           onEnterKey,
+          onTabKey,
           runAppShortcut,
           submit,
           submitAfterRender,
@@ -350,6 +367,7 @@ export function PromptBoxInternal({
               }
             : undefined,
         }),
+      onEmptySpace: isPointerCoarse && shownGhostText ? acceptGhostText : undefined,
     });
   useAppCommandHandler(
     "composer.hardQueue",
@@ -357,7 +375,7 @@ export function PromptBoxInternal({
       const isInEditor =
         target instanceof Node && doc.ref.current?.view.dom.contains(target);
       if (!isInEditor) return false;
-      if (!typeahead.guardSubmit(submitAfterRender) && canSubmit) onHardQueueSubmit?.();
+      if (!typeahead.guardSubmit(hardQueueAfterRender) && canSubmit) onHardQueueSubmit?.();
       return true;
     },
     0,
@@ -435,27 +453,27 @@ export function PromptBoxInternal({
     isRunning &&
     onStop !== undefined &&
     !hasInput &&
-    !isAttaching &&
+    !isUploading &&
     !isVoiceActive;
   const canStartVoice =
     voice !== undefined && voice.isSupported && !isSubmitting;
   const isVoicePrimary =
-    isPointerCoarse && !isAttaching && !hasInput && canStartVoice;
+    isPointerCoarse && !isUploading && !hasInput && canStartVoice;
   const hasSecondaryMic = !isVoicePrimary || showStop;
   const showCompactMic = isCompact && canStartVoice && hasSecondaryMic;
-  const disabledReason = isAttaching
+  const disabledReason = isUploading
     ? UPLOADING_TITLE
     : submission.disabledReason;
   const submitState: PromptSubmitState = {
     canSubmit,
     icon: submission.icon,
     label: submission.label,
-    title: isAttaching
+    title: isUploading
       ? UPLOADING_TITLE
       : (!canSubmit && submission.disabledReason) ||
         (submission.title ?? "Submit (Enter)"),
     disabledReason: canSubmit ? undefined : disabledReason,
-    isBusy: isSubmitting || isAttaching,
+    isBusy: isSubmitting || isUploading,
     // Pressing send must not take focus from the editor (or open the touch keyboard).
     onPointerDown: (event) => {
       if (event.button !== 0) return;
@@ -501,9 +519,19 @@ export function PromptBoxInternal({
   };
 
   const coveredByVoice = isVoiceActive ? true : undefined;
+  // A thread shows its unsent voice messages in the chat. A new thread has no chat yet, so they wait in the box.
+  const unsentVoiceScope =
+    voice?.draftScope?.kind === "thread" ? undefined : voice?.draftScope;
+  const attachmentThreadId =
+    composerView.scope.kind === "side-chat"
+      ? composerView.scope.parentThreadId
+      : "threadId" in composerView.scope
+        ? composerView.scope.threadId
+        : undefined;
   const attachmentPreviewProps = {
     attachments,
     attachmentProjectId,
+    threadId: attachmentThreadId,
     expandedImageIndex,
     onExpandedImageIndexChange: setExpandedImageIndex,
     onRemoveAttachment: attachmentConfig.onRemove,
@@ -515,10 +543,7 @@ export function PromptBoxInternal({
         ref={formRef}
         data-promptbox=""
         data-composer-key={pluginHost?.textEffectKey}
-        data-composer-thread={
-          composerView.scope.kind === "side-chat" ? composerView.scope.parentThreadId
-            : "threadId" in composerView.scope ? composerView.scope.threadId : ""
-        }
+        data-composer-thread={attachmentThreadId ?? ""}
         data-promptbox-compact={isCompact ? "" : undefined}
         data-promptbox-voice-active={isVoiceActive ? "" : undefined}
         onSubmit={(event) => {
@@ -548,7 +573,6 @@ export function PromptBoxInternal({
           direction={fileDrop.direction}
           isCompact={isCompact}
         />
-        {!isVoiceActive ? <PromptVoiceRecoveryBar /> : null}
         {modeHeader ? (
           <div inert={coveredByVoice} className="px-3 pt-1.5">
             {modeHeader}
@@ -579,8 +603,24 @@ export function PromptBoxInternal({
                 {header}
               </div>
             ) : null}
+            {isCompact && compact.withPlus ? (
+              <div className="shrink-0 pl-1.5">
+                <ComposerPlusMenuSlot
+                  actions={promptActions}
+                  isAttaching={isAttaching}
+                  onAttach={onAttachFiles ? () => fileInputRef.current?.click() : undefined}
+                  onAction={typeahead.insertAction}
+                  includePluginContributions={!suppressPluginComposerCustomizations}
+                />
+              </div>
+            ) : null}
             {isCompact ? (
-              <AttachmentPreview compact {...attachmentPreviewProps} />
+              <>
+                {unsentVoiceScope ? (
+                  <UnsentVoiceChips compact scope={unsentVoiceScope} />
+                ) : null}
+                <AttachmentPreview compact {...attachmentPreviewProps} />
+              </>
             ) : null}
             <div
               data-promptbox-input-region=""
@@ -613,6 +653,7 @@ export function PromptBoxInternal({
               ) : null}
               <ComposerEditorSlot
                 editor={editor}
+                liveText={isVoiceActive ? voice?.liveText : null}
                 scrollContainerRef={doc.scrollContainerRef}
                 inputLocked={inputLocked}
                 isCompactLayout={isCompact}
@@ -622,7 +663,7 @@ export function PromptBoxInternal({
                     ? undefined
                     : shownGhostText
                       ? isPointerCoarse
-                        ? "Tap to use"
+                        ? "Space to accept"
                         : "Tab to accept"
                       : placeholderHint
                 }
@@ -655,10 +696,14 @@ export function PromptBoxInternal({
 
             {isCompact ? null : (
               <div data-promptbox-expanded-only="" inert={coveredByVoice}>
+                {unsentVoiceScope ? (
+                  <UnsentVoiceChips scope={unsentVoiceScope} />
+                ) : null}
                 <AttachmentPreview
                   uploadingImageCount={uploadingImageCount}
                   {...attachmentPreviewProps}
                 />
+                {tooBig ? <StoredUploadChips draft={tooBig.draft} /> : null}
                 <PromptAttachmentFailures
                   failures={attachmentConfig.failures ?? []}
                   onDismiss={attachmentConfig.onDismissFailure}
@@ -718,6 +763,7 @@ export function PromptBoxInternal({
           </div>
         </div>
       </form>
+      {tooBig ? <TooBigDialog file={tooBig.file} agent={tooBig.agent} onAnswer={tooBig.onAnswer} /> : null}
     </OverlayCloseFocusContext.Provider>
   );
 }

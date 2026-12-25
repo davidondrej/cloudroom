@@ -12,7 +12,7 @@ import {
 import { toast } from "@cloudroom/shared-ui/lib/sonner";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { useClipboardCopy } from "@/lib/clipboard";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
 import { draftStorageKey, readDraft, writeDraft } from "@/lib/draft-edits";
 import {
   anchorPointFromMouseEvent,

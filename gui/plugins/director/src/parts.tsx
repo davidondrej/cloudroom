@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { experimental_ProviderIcon as ProviderIcon, experimental_ProviderModelPicker as AgentPicker, experimental_useProviders as useProviders, useRealtime, useRpc, type StandardSchemaV1InferOutput } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
@@ -19,7 +19,8 @@ export const SLOT = "[data-sidebar-top-slot]";
 export const ICONS = ["Rank", "Target", "Zap", "Star", "Brain", "Eye", "Explore", "Workflow", "Terminal", "Globe", "Puzzle", "Coffee", "Play"];
 /** The first is the default; "" is the app's own color. */
 export const COLORS = ["#a78bfa", "", "#7dd3fc", "#fdba74", "#f9a8d4", "#fca5a5", "#ffffff"];
-export const INTERVALS: ReadonlyArray<[label: string, minutes: number]> = [["5 min", 5], ["10 min", 10], ["15 min", 15], ["30 min", 30], ["1 hour", 60], ["2 hours", 120], ["6 hours", 360]];
+/** The slider's stops, in minutes. */
+export const INTERVALS: ReadonlyArray<number> = [2, 5, 10, 15, 30, 60, 120, 360];
 export const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
@@ -60,9 +61,16 @@ export function useDirector(guard?: RefObject<{ version: number; busy: number }>
   const [view, setView] = useState<View | null>(null);
   const refresh = useCallback(() => {
     const start = guard?.current.version;
-    void rpc.call("get", null).then((next) => {
-      if (!guard || (guard.current.busy === 0 && guard.current.version === start)) setView(next);
-    }, () => {});
+    void rpc.call("get", null).then(
+      (next) => {
+        if (!guard || (guard.current.busy === 0 && guard.current.version === start)) setView(next);
+      },
+      (cause: unknown) => {
+        if (cause && typeof cause === "object" && (cause as { code?: unknown }).code === "not_configured") {
+          setView(null);
+        }
+      },
+    );
   }, [rpc, guard]);
   useEffect(refresh, [refresh]);
   useRealtime(CHANGED, refresh);
@@ -84,7 +92,7 @@ export function timeLeft(at: number): string {
 
 const darkness = new Map<string, boolean>();
 /** True when a CSS color is dark, so the icon on it has to be light. */
-function isDark(color: string): boolean {
+export function isDark(color: string): boolean {
   const known = darkness.get(color);
   if (known !== undefined) return known;
   const paint = document.createElement("canvas").getContext("2d");
@@ -325,7 +333,7 @@ export function ModePill({ view, save, className = "" }: { view: View; save(chan
       />
       {MODES.map(([value, label]) => {
         const on = current === value;
-        const disabled = value === "learning" && signedOut;
+        const disabled = value === "learning" && signedOut && !on;
         return (
           <button
             key={value}
@@ -408,6 +416,99 @@ export function WeakModel({ check, onPick }: { check: View["modelCheck"]; onPick
   );
 }
 
+type Handover = NonNullable<View["handover"]>;
+const STARTS_FROM: Record<Exclude<Handover["step"], "summarize">, string> = {
+  summary: "starts from a short summary. Same chat.",
+  recent: "starts from the latest messages. Same chat.",
+  full: "takes over next turn, with the full chat.",
+};
+/** No harness says how far its summary is, so the dots ease toward 15% of the old chat, then land on the real number. */
+const easedPercent = ({ at, percent }: Handover) => Math.round(percent * (0.15 + 0.85 * Math.exp(-Math.max(0, Date.now() - at) / 25_000)));
+
+const Fold = ({ open, children }: { open: boolean; children: ReactNode }) => (
+  <div
+    className={`grid transition-[grid-template-rows,opacity] ${MODE_SLIDE} motion-reduce:transition-none starting:grid-rows-[0fr] starting:opacity-0 ${open ? "grid-rows-[1fr]" : "grid-rows-[0fr] opacity-0"}`}
+  >
+    <div className="min-h-0 overflow-hidden">{children}</div>
+  </div>
+);
+
+/** Under the first agent, once the user picks another model: the old one sums the chat up (one dot is 1% of the context),
+ *  then one line says what the new one starts from (David, 2026-12-16, design 2A of 6). */
+function ModelHandover({ view, switching, className }: { view: View; switching: boolean; className: string }) {
+  const { config, running, switchingAgent } = view;
+  // The view of a phone with the computer off has no handover.
+  const handover = view.handover ?? null;
+  const summing = handover?.step === "summarize";
+  const [eased, setEased] = useState(() => (handover ? easedPercent(handover) : 0));
+  // null: never shown. Once shut they stay folded, so they can close while the line opens.
+  const [dots, setDots] = useState<boolean | null>(summing || null);
+  if (summing && !dots) setDots(true);
+  const { at = 0, percent = 0, left = null } = handover ?? {};
+  useEffect(() => {
+    if (!summing) return;
+    const tick = () => setEased(easedPercent({ step: "summarize", at, percent, left: null }));
+    tick();
+    const timer = window.setInterval(tick, 400);
+    return () => window.clearInterval(timer);
+  }, [summing, at, percent]);
+  // The real number stays for a moment before the dots fold away.
+  useEffect(() => {
+    if (summing || !dots) return;
+    const timer = window.setTimeout(() => setDots(false), left === null ? 0 : 900);
+    return () => window.clearTimeout(timer);
+  }, [summing, dots, left]);
+
+  const tint = config.color || "var(--primary)";
+  const used = summing ? eased : (left ?? eased);
+  const note = switching
+    ? "Switching agent…"
+    : switchingAgent && !handover
+      ? running
+        ? "Will switch once the Director finishes its current turn."
+        : "Will switch before its next ping."
+      : null;
+  if (note === null && handover === null) return null;
+  return (
+    <div className={className} role="status">
+      {note !== null ? <p className="pb-1 pt-0.5 text-xs text-muted-foreground">{note}</p> : null}
+      {note === null && dots !== null ? (
+        <Fold open={dots}>
+          <div className="flex items-center gap-5 py-2.5">
+            <div aria-hidden className="grid grid-flow-col grid-cols-[repeat(20,7px)] grid-rows-5 gap-[3px]">
+              {Array.from({ length: 100 }, (_, dot) => (
+                <span
+                  key={dot}
+                  className={`aspect-square rounded-full transition-[scale,background-color] duration-200 ease-out ${dot < used ? "scale-[0.8]" : "scale-[0.28] bg-foreground/30"}`}
+                  style={dot < used ? { background: tint } : undefined}
+                />
+              ))}
+            </div>
+            <div className="min-w-0">
+              <p className="flex items-baseline gap-1.5">
+                <span className="text-[19px] font-semibold leading-none tracking-[-0.01em] tabular-nums text-foreground">{used}%</span>
+                <span className="text-xs text-muted-foreground">context used</span>
+              </p>
+              <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Icon name="Spinner" className="size-3.5 shrink-0 animate-spin" />
+                Summarizing the chat…
+              </p>
+            </div>
+          </div>
+        </Fold>
+      ) : null}
+      {note === null && !dots && handover && handover.step !== "summarize" ? (
+        <Fold open>
+          <p className="flex min-h-7 items-center gap-1.5 text-xs text-muted-foreground">
+            <Icon name="Check" className="size-3.5 shrink-0" style={{ color: tint }} />
+            {(view.modelCheck?.name ?? config.agent.model).replace(/ \(([^()]+)\)$/, " $1")} {STARTS_FROM[handover.step]}
+          </p>
+        </Fold>
+      ) : null}
+    </div>
+  );
+}
+
 /** Primary agent plus ordered fallback stack (Design 1, ADR 20261206-111342). */
 export function AgentStack({
   view,
@@ -423,6 +524,7 @@ export function AgentStack({
   if (view.resolvingAgent) {
     return <p className="text-xs text-muted-foreground">Finding an authenticated agent…</p>;
   }
+  const { creditOffer } = view;
   const fallbacks = config.fallbacks ?? [];
   const hasFallbacks = fallbacks.length > 0;
   const addFallback = () => {
@@ -452,12 +554,18 @@ export function AgentStack({
 
   return (
     <div className="space-y-1">
+      {creditOffer ? (
+        <button type="button" className="cursor-pointer text-xs text-muted-foreground hover:text-foreground" onClick={() => save({ agent: creditOffer.agent })}>
+          Use {creditOffer.name} with Cloud Credits
+        </button>
+      ) : null}
       <div className="flex min-h-8 items-center gap-2">
         {hasFallbacks ? (
           <span className="w-4 shrink-0 text-center font-mono text-[11px] tabular-nums text-subtle-foreground">1</span>
         ) : null}
         <AgentPicker value={config.agent} onChange={(agent) => save({ agent })} allowProviderChange align="start" />
       </div>
+      <ModelHandover view={view} switching={switching} className={hasFallbacks ? "pl-8" : "pl-2"} />
       {fallbacks.map((fb, idx) => {
         const isActiveFallback = view.activeAgent !== null && sameAgentCore(fb, view.activeAgent);
         return (
@@ -513,10 +621,8 @@ export function AgentStack({
       {hasFallbacks ? (
         <p className="pt-1 text-xs text-muted-foreground">Switches down the list when a model or plan hits a limit.</p>
       ) : null}
-      {switching ? (
-        <p className="pt-1 text-xs text-muted-foreground">Switching agent…</p>
-      ) : view.switchingAgent ? (
-        <p className="pt-1 text-xs text-muted-foreground">Will switch once the Director finishes its current turn.</p>
+      {[config.agent, ...fallbacks].some((a) => a.providerId === "uncensored") ? (
+        <p className="pt-1 text-xs text-muted-foreground">Uncensored uses Cloud Credits for every turn, including scheduled pings.</p>
       ) : null}
       <WeakModel check={view.modelCheck} onPick={(agent) => save({ agent })} />
     </div>

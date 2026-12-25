@@ -470,4 +470,77 @@ describe("timeline interruption projection", () => {
       expect.objectContaining({ systemKind: "error" }),
     ]);
   });
+
+  it("drops stale stall warnings once the turn starts, resumes, or completes", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const timeline = renderIdleTimeline([
+      event.systemError({
+        code: "provider_turn_start_timeout",
+        message: "The provider did not start this turn within 120s.",
+        createdAt: 1_000,
+      }),
+      event.turnStarted({ turnId: "turn-1", createdAt: 2_000 }),
+      // Legacy thread-scoped silence warning (as persisted before turn-scoping)
+      event.systemError({
+        code: "provider_turn_silent",
+        message:
+          "The provider has sent nothing for 10 minutes. It may be stalled.",
+        createdAt: 3_000,
+      }),
+      // Turn-scoped silence warning
+      {
+        ...event.systemError({
+          code: "provider_turn_silent",
+          message:
+            "The provider has sent nothing for 10 minutes. It may be stalled.",
+          createdAt: 4_000,
+        }),
+        scope: { kind: "turn" as const, turnId: "turn-1" },
+      },
+      event.assistantCompleted({
+        turnId: "turn-1",
+        text: "I'd choose B.",
+        createdAt: 5_000,
+      }),
+      event.turnCompleted({ turnId: "turn-1", createdAt: 6_000 }),
+    ]);
+
+    expect(timeline.text).toContain("I'd choose B.");
+    expect(getTopLevelSystemRows(timeline.rows)).toEqual([]);
+  });
+
+  it("keeps stall warnings when a turn is stopped while silent", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const timeline = renderIdleTimeline([
+      event.turnStarted({ turnId: "turn-1", createdAt: 0 }),
+      {
+        ...event.systemError({
+          code: "provider_turn_silent",
+          message:
+            "The provider has sent nothing for 10 minutes. It may be stalled.",
+          createdAt: 1_000,
+        }),
+        scope: { kind: "turn" as const, turnId: "turn-1" },
+      },
+      event.commandCompleted({
+        turnId: "turn-1",
+        command: "sleep 60",
+        status: "interrupted",
+        createdAt: 2_000,
+      }),
+      event.systemThreadInterrupted({
+        reason: "manual-stop",
+        createdAt: 2_000,
+      }),
+      event.turnCompleted({
+        turnId: "turn-1",
+        status: "interrupted",
+        createdAt: 2_000,
+      }),
+    ]);
+
+    expect(getTopLevelSystemRows(timeline.rows)).toContainEqual(
+      expect.objectContaining({ systemKind: "error", turnId: "turn-1" }),
+    );
+  });
 });

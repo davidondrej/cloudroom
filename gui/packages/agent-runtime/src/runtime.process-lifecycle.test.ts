@@ -1101,6 +1101,53 @@ describe("createAgentRuntime process lifecycle", () => {
     }
   });
 
+  it("keeps an idle session a wake will prompt again, until archive's cleanup frees it (#4475)", async () => {
+    const events: ThreadEvent[] = [];
+    const { runtime } = createCodexRuntime({ events });
+    try {
+      await runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t1",
+        projectId: "p1",
+        providerId: "codex",
+        options: fullRuntimeOptions,
+      });
+      await runtime.runTurn({
+        clientRequestId: "creq_2222222265",
+        threadId: "t1",
+        input: [promptTextInput({ text: "set a wake" })],
+        options: fullRuntimeOptions,
+      });
+      await waitForThreadAgentMessageText({
+        events,
+        providerId: "codex",
+        runtime,
+        text: "set a wake",
+        threadId: "t1",
+      });
+      const sweep = {
+        idleForMs: 30 * 60 * 1000,
+        keepsSession: (threadId: string) => threadId === "t1",
+        nowMs: Date.now() + 31 * 60 * 1000,
+      };
+      expect(
+        (await runtime.reapIdleProviderSessions(sweep)).reapedSessions,
+      ).toEqual([]);
+      expect(runtime.hasThread("t1")).toBe(true);
+      const freed = await runtime.reapIdleProviderSessions({
+        ...sweep,
+        endBackgroundWork: true,
+        idleForMs: 0,
+        threadId: "t1",
+      });
+      expect(freed.reapedSessions.map((session) => session.threadId)).toEqual([
+        "t1",
+      ]);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
   it("reaps an idle codex session and resumes it on a new process", async () => {
     const events: ThreadEvent[] = [];
     const { processLog, runtime } = createCodexRuntime({ events });
@@ -1434,6 +1481,8 @@ describe("createAgentRuntime process lifecycle", () => {
     vi.stubEnv("ROOM_SERVER_PORT", "38886");
     vi.stubEnv("NODE_ENV", "development");
     vi.stubEnv("OPENAI_API_KEY", "external-secret");
+    // The macOS app's, inherited and in the login shell's copy (#4556).
+    vi.stubEnv("CURL_SSL_BACKEND", "secure-transport");
     const envScript = join(tmpDir, "env-provider.cjs");
     writeFileSync(
       envScript,
@@ -1442,7 +1491,8 @@ describe("createAgentRuntime process lifecycle", () => {
         process.env.ROOM_SERVER_PORT ?? "missing",
         process.env.NODE_ENV ?? "missing",
         process.env.OPENAI_API_KEY ?? "missing",
-        process.env.ROOM_THREAD_ID ?? "missing"
+        process.env.ROOM_THREAD_ID ?? "missing",
+        process.env.CURL_SSL_BACKEND ?? "missing"
       ];
       process.stderr.write(values.join("|") + "\\n");
       setInterval(() => {}, 1000);`,
@@ -1450,6 +1500,7 @@ describe("createAgentRuntime process lifecycle", () => {
     const stderrLines: string[] = [];
     const manager = createProviderProcessManager({
       env: {
+        CURL_SSL_BACKEND: "secure-transport",
         ROOM_THREAD_ID: "thr_explicit",
       },
       onProcessExit: vi.fn(),
@@ -1458,6 +1509,11 @@ describe("createAgentRuntime process lifecycle", () => {
       },
       rawScriptPath: envScript,
       workspacePath: tmpDir,
+    });
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", {
+      ...platform,
+      value: "darwin",
     });
 
     try {
@@ -1473,11 +1529,12 @@ describe("createAgentRuntime process lifecycle", () => {
         predicate: () => stderrLines.length > 0,
       });
       expect(stderrLines[0]).toBe(
-        "missing|missing|missing|external-secret|thr_explicit",
+        "missing|missing|missing|external-secret|thr_explicit|missing",
       );
       await manager.shutdown();
       await ensure;
     } finally {
+      Object.defineProperty(process, "platform", platform);
       await manager.shutdown();
     }
   });
@@ -1859,6 +1916,24 @@ describe("createAgentRuntime process lifecycle", () => {
     ).toHaveLength(1);
     expect(runtime.listRunningProviders()).toEqual(["fake"]);
     await runtime.shutdown();
+  });
+
+  it("reports a missing workspace folder instead of spawn ENOENT (#391)", async () => {
+    const missingDir = join(tmpDir, "deleted-worktree");
+    const manager = createProviderProcessManager({
+      workspacePath: missingDir,
+      onProcessExit: vi.fn(),
+    });
+
+    await expect(
+      manager.ensureProvider(MANAGER_PROVIDER),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof Error &&
+        (error as { code?: unknown }).code === "path_not_found" &&
+        error.message.includes(missingDir) &&
+        !error.message.includes("ENOENT"),
+    );
   });
 });
 

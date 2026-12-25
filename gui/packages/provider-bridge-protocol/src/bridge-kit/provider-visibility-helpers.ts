@@ -12,25 +12,21 @@ export function getRecordProperty(
   value: StringRecord,
   key: string,
 ): StringRecord | null {
-  const next = value[key];
-  return isRecord(next) ? next : null;
+  const candidate = value[key];
+  return isRecord(candidate) ? candidate : null;
 }
 
 export function getStringProperty(
   value: StringRecord,
   key: string,
 ): string | undefined {
-  const next = value[key];
-  return typeof next === "string" ? next : undefined;
+  const candidate = value[key];
+  return typeof candidate === "string" ? candidate : undefined;
 }
 
 export function getRawSdkMessage(event: JsonRpcMessage): StringRecord | null {
-  if (event.method !== "sdk/message") {
+  if (event.method !== "sdk/message" || !isRecord(event.params)) {
     return null;
   }
-  if (!isRecord(event.params)) {
-    return null;
-  }
-  const message = event.params["message"];
-  return isRecord(message) ? message : null;
+  return getRecordProperty(event.params, "message");
 }

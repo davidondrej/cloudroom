@@ -4,14 +4,18 @@ import {
   getEnvironment,
   getProjectExecutionDefaults,
   getStoredProviderModelCatalog,
+  getStampedPlanTurnId,
   getThread,
   type EnvironmentRow,
 } from "@cloudroom/db";
 import {
+  THREAD_PLAN_EXIT_OPERATION,
   availableModelSchema,
+  permissionModeRank,
   providerModelCatalogDependsOnWorkspace,
   type AvailableModel,
   type CallerExecutionInputSource,
+  permissionModeValues,
   type PermissionMode,
   type ProjectExecutionDefaults,
   type ReasoningLevel,
@@ -33,7 +37,12 @@ import {
   resolveThreadExecutionPermissionMode,
 } from "./thread-default-policy.js";
 import { rehydrateThreadJournalToSqlite } from "./history-timeline.js";
-import { getLastExecutionOptions } from "./thread-events.js";
+import {
+  getLastExecutionOptions,
+  getLastTurnExecution,
+  initialSwitchPermissionMode,
+  isPreSwitchModel,
+} from "./thread-events.js";
 import {
   getSupportedReasoningLevelsForProvider,
   reconcileInheritedReasoningLevel,
@@ -79,49 +88,80 @@ interface ExistingThreadExecutionPlan {
 }
 
 export function resolveExistingThreadPermissionMode(
-  deps: Pick<AppDeps, "db" | "providerRegistry">,
+  deps: Pick<AppDeps, "db" | "providerRegistry"> &
+    Partial<Pick<AppDeps, "historyStore">>,
   threadId: string,
+  options?: { providerId?: string },
 ): PermissionMode {
   const thread = getThread(deps.db, threadId);
   if (!thread) {
     throw new ApiError(404, "thread_not_found", "Thread not found");
   }
+  const effectiveThread =
+    options?.providerId !== undefined &&
+    options.providerId !== thread.providerId
+      ? { ...thread, providerId: options.providerId }
+      : thread;
+  rehydrateThreadJournalToSqlite(deps.db, thread.id, deps.historyStore);
   const projectDefaults = getProjectExecutionDefaults(deps.db, {
     projectId: thread.projectId,
   });
-  const projectExecution =
-    projectDefaults?.providerId === thread.providerId ? projectDefaults : null;
   const parentThread =
     thread.parentThreadId !== null
       ? getThread(deps.db, thread.parentThreadId)
       : null;
-  const lastExecutionPermissionMode = getLastExecutionOptions(
-    deps,
-    thread.id,
-  )?.permissionMode;
+  if (parentThread !== null) {
+    rehydrateThreadJournalToSqlite(deps.db, parentThread.id, deps.historyStore);
+  }
+  const lastExecution = getLastExecutionOptions(deps, thread.id);
+  const policy = {
+    isInPlanMode: lastExecution ? isInPlanMode(deps, thread.id) : () => false,
+    parentThread,
+    parentThreadExecutionPermissionMode:
+      parentThread !== null
+        ? getLastExecutionOptions(deps, parentThread.id)?.permissionMode
+        : undefined,
+    projectExecutionPermissionMode:
+      projectDefaults?.providerId === thread.providerId
+        ? projectDefaults.permissionMode
+        : undefined,
+    thread,
+  };
+  // A switch inherits this thread's access, even before its first turn. The
+  // target's project default could either block Full or silently grant it.
+  const lastExecutionPermissionMode =
+    lastExecution?.permissionMode ??
+    initialSwitchPermissionMode(deps, thread) ??
+    (effectiveThread !== thread
+      ? resolveThreadExecutionPermissionMode(deps.providerRegistry, policy)
+      : undefined);
   const permissionMode = clampPermissionModeToHost(deps, {
     hostId: resolveEnvironmentHostId(deps, thread.environmentId),
     permissionMode: resolveThreadExecutionPermissionMode(
       deps.providerRegistry,
       {
+        ...policy,
         lastExecutionPermissionMode,
-        parentThread,
-        parentThreadExecutionPermissionMode:
-          parentThread !== null
-            ? getLastExecutionOptions(deps, parentThread.id)?.permissionMode
-            : undefined,
-        projectExecutionPermissionMode: projectExecution?.permissionMode,
-        thread,
+        thread: effectiveThread,
       },
     ),
-    providerId: thread.providerId,
+    providerId: effectiveThread.providerId,
   });
   validateProviderPermissionMode(
     deps.providerRegistry,
-    thread.providerId,
+    effectiveThread.providerId,
     permissionMode,
   );
   return permissionMode;
+}
+
+/** Whether a thread is still in Codex's Plan mode (#3077), on whichever agent it runs now. */
+function isInPlanMode(deps: Pick<AppDeps, "db">, threadId: string) {
+  return () =>
+    getStampedPlanTurnId(deps.db, {
+      threadId,
+      exitOperation: THREAD_PLAN_EXIT_OPERATION,
+    }) !== null;
 }
 
 function createMissingThreadExecutionModelError(threadId: string): ApiError {
@@ -208,20 +248,35 @@ export function buildExistingThreadExecutionInput(
   };
 }
 
+/** `saved` is a send naming no mode to an existing thread (#4368). When every mode its agent offers is wider than the
+ *  thread's own, and a send naming the narrowest passes (no parent's or machine's limit lowers it), the error names
+ *  that send: only the user may widen a thread. */
 function validateProviderPermissionMode(
   registry: ProviderRegistryService,
   providerId: string,
   permissionMode: PermissionMode,
+  saved?: { threadId: string; passes: (mode: PermissionMode) => boolean },
 ): void {
   const supported = registry.getSupportedPermissionModes(providerId);
   if (!supported || supported.includes(permissionMode)) {
     return;
   }
 
+  const message = `Provider ${providerId} only supports ${supported.join(", ")} permission mode.`;
+  const narrowest = permissionModeValues.find((mode) =>
+    supported.includes(mode),
+  );
+  const fix =
+    saved !== undefined &&
+    narrowest !== undefined &&
+    permissionModeRank(narrowest) > permissionModeRank(permissionMode) &&
+    saved.passes(narrowest);
   throw new ProviderCapabilityValidationError(
     400,
     "invalid_request",
-    `Provider ${providerId} only supports ${supported.join(", ")} permission mode.`,
+    fix
+      ? `${message} This thread is set to ${permissionMode}, and Cloudroom won't widen its access on its own: the user can send it a message with \`room-cli thread tell ${saved.threadId} --permission-mode ${narrowest}\` on their computer.`
+      : message,
   );
 }
 
@@ -317,7 +372,7 @@ type ExistingThreadExecutionPlanDeps = Pick<
 > &
   Partial<Pick<AppDeps, "historyStore" | "lifecycleDedupers">>;
 
-function findKnownProviderModel(
+export function findKnownProviderModel(
   deps: ExistingThreadExecutionPlanDeps,
   args: {
     getCwd: () => string | null;
@@ -364,7 +419,8 @@ export async function resolveExistingThreadExecutionPlan(
 ): Promise<ExistingThreadExecutionPlan> {
   // A thread v194 moved into `history/` has no saved model in SQLite until it is put back.
   rehydrateThreadJournalToSqlite(deps.db, args.threadId, deps.historyStore);
-  const lastExecution = getLastExecutionOptions(deps, args.threadId);
+  const lastTurn = getLastTurnExecution(deps, args.threadId);
+  const lastExecution = lastTurn?.execution ?? null;
   const thread = getThread(deps.db, args.threadId);
   if (!thread) {
     throw new ApiError(404, "thread_not_found", "Thread not found");
@@ -383,6 +439,9 @@ export async function resolveExistingThreadExecutionPlan(
     thread.parentThreadId !== null
       ? getThread(deps.db, thread.parentThreadId)
       : null;
+  if (parentThread !== null) {
+    rehydrateThreadJournalToSqlite(deps.db, parentThread.id, deps.historyStore);
+  }
   const parentExecution =
     parentThread !== null
       ? getLastExecutionOptions(deps, parentThread.id)
@@ -392,17 +451,6 @@ export async function resolveExistingThreadExecutionPlan(
   const cloudModel = thread.executionTarget === "cloud"
     ? deps.db.select({ model: cloudroomThreads.model }).from(cloudroomThreads).where(eq(cloudroomThreads.threadId, thread.id)).get()?.model
     : undefined;
-  const model = resolveRequiredField<string>([
-    args.input.model?.value,
-    thread.modelOverride ?? undefined,
-    cloudModel,
-    lastExecution?.model,
-    projectExecution?.model,
-  ]);
-  if (!model) {
-    throw createMissingThreadExecutionModelError(args.threadId);
-  }
-
   let loadedEnvironment: EnvironmentRow | null | undefined;
   const readEnvironment = (): EnvironmentRow | null => {
     if (loadedEnvironment === undefined) {
@@ -417,29 +465,87 @@ export async function resolveExistingThreadExecutionPlan(
     args.hostId === undefined
       ? (readEnvironment()?.hostId ?? null)
       : args.hostId;
-  const permissionMode = clampPermissionModeToHost(deps, {
-    hostId,
-    permissionMode: resolveThreadExecutionPermissionMode(
-      deps.providerRegistry,
-      {
-        requestedPermissionMode: args.input.permissionMode?.value,
-        lastExecutionPermissionMode: lastExecution?.permissionMode,
-        parentThread,
-        parentThreadExecutionPermissionMode: parentExecution?.permissionMode,
-        projectExecutionPermissionMode: projectExecution?.permissionMode,
-        thread,
-      },
-    ),
+  // The old agent's model, sent before a turn ran on the one the thread switched to, came with its effort: the
+  // switch's saved ones run instead, at the message's own speed (#3315).
+  const {
+    model: _staleModel,
+    reasoningLevel: _staleEffort,
+    ...kept
+  } = args.input;
+  const input: ExistingThreadExecutionInput = isPreSwitchModel(deps, {
+    threadId: thread.id,
     providerId: thread.providerId,
-  });
+    model: args.input.model?.value,
+    savedModel: thread.modelOverride,
+    lastTurn,
+    offers: (providerId, model) =>
+      findKnownProviderModel(deps, {
+        getCwd: () => readEnvironment()?.path ?? null,
+        hostId,
+        model,
+        providerId,
+      }) !== undefined,
+  })
+    ? kept
+    : args.input;
+  const model = resolveRequiredField<string>([
+    input.model?.value,
+    thread.modelOverride ?? undefined,
+    cloudModel,
+    lastExecution?.model,
+    projectExecution?.model,
+  ]);
+  if (!model) {
+    throw createMissingThreadExecutionModelError(args.threadId);
+  }
+
+  const fromThreadCreate = args.projectDefaults !== undefined;
+  const lastExecutionPermissionMode =
+    lastExecution?.permissionMode ??
+    (fromThreadCreate || input.permissionMode
+      ? undefined
+      : initialSwitchPermissionMode(deps, thread));
+  const resolvePermissionMode = (requested: PermissionMode | undefined) =>
+    clampPermissionModeToHost(deps, {
+      hostId,
+      permissionMode: resolveThreadExecutionPermissionMode(
+        deps.providerRegistry,
+        {
+          requestedPermissionMode: requested,
+          isInPlanMode: lastExecution
+            ? isInPlanMode(deps, thread.id)
+            : () => false,
+          lastExecutionPermissionMode,
+          parentThread,
+          parentThreadExecutionPermissionMode: parentExecution?.permissionMode,
+          projectExecutionPermissionMode: projectExecution?.permissionMode,
+          thread,
+        },
+      ),
+      providerId: thread.providerId,
+    });
+  const permissionMode = resolvePermissionMode(input.permissionMode?.value);
   validateProviderPermissionMode(
     deps.providerRegistry,
     thread.providerId,
     permissionMode,
+    input.permissionMode === undefined && !fromThreadCreate
+      ? {
+          threadId: thread.id,
+          // The named send must pass the same way, not be lowered back.
+          passes: (mode) => {
+            try {
+              return resolvePermissionMode(mode) === mode;
+            } catch (error) {
+              if (isHostPermissionCeilingConflictError(error)) return false;
+              throw error;
+            }
+          },
+        }
+      : undefined,
   );
 
-  const explicitReasoningLevel = args.input.reasoningLevel?.value;
-  const fromThreadCreate = args.projectDefaults !== undefined;
+  const explicitReasoningLevel = input.reasoningLevel?.value;
   let reasoningLevel = resolveFieldWithDefault<ReasoningLevel>(
     [
       explicitReasoningLevel,
@@ -487,7 +593,8 @@ export async function resolveExistingThreadExecutionPlan(
   const serviceTier = resolveFieldWithDefault<ServiceTier>(
     supportsServiceTier
       ? [
-          args.input.serviceTier?.value,
+          input.serviceTier?.value,
+          thread.serviceTierOverride ?? undefined,
           lastExecution?.serviceTier,
           projectExecution?.serviceTier,
         ]

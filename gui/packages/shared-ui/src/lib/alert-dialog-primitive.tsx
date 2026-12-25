@@ -35,6 +35,7 @@
 import * as React from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { createDialogScope } from "@radix-ui/react-dialog";
+import { createContextScope, useComposedRefs } from "./primitive-helpers";
 
 type Scope<C = any> = { [scopeName: string]: React.Context<C>[] } | undefined;
 type ScopeHook = (scope: Scope) => { [__scopeProp: string]: Scope };
@@ -43,7 +44,6 @@ interface CreateScope {
   (): ScopeHook;
 }
 type ScopedProps<P> = P & { __scopeAlertDialog?: Scope };
-type PossibleRef<T> = React.Ref<T> | undefined;
 
 type AlertDialogCancelElement = React.ComponentRef<
   typeof DialogPrimitive.Close
@@ -63,105 +63,12 @@ const DESCRIPTION_NAME = "AlertDialogDescription";
 const ACTION_NAME = "AlertDialogAction";
 const CANCEL_NAME = "AlertDialogCancel";
 
-const AlertDialogContentBaseContext = React.createContext<
-  AlertDialogContentContextValue | undefined
->(undefined);
-AlertDialogContentBaseContext.displayName = `${CONTENT_NAME}Context`;
 const useDialogScope = createDialogScope();
-
-function setRef<T>(ref: PossibleRef<T>, value: T | null) {
-  if (typeof ref === "function") {
-    return ref(value);
-  } else if (ref !== null && ref !== undefined) {
-    ref.current = value;
-  }
-}
-
-function useComposedRefs<T>(first: PossibleRef<T>, second: PossibleRef<T>) {
-  return React.useCallback(
-    (node: T | null) => {
-      const refs: [PossibleRef<T>, PossibleRef<T>] = [first, second];
-      let hasCleanup = false;
-      const cleanups = refs.map((ref) => {
-        const cleanup = setRef(ref, node);
-        if (!hasCleanup && typeof cleanup === "function") {
-          hasCleanup = true;
-        }
-        return cleanup;
-      });
-      if (hasCleanup) {
-        return () => {
-          for (let i = 0; i < cleanups.length; i++) {
-            const cleanup = cleanups[i];
-            if (typeof cleanup === "function") {
-              cleanup();
-            } else {
-              setRef(refs[i], null);
-            }
-          }
-        };
-      }
-    },
-    [first, second],
-  );
-}
-
-const createBaseAlertDialogScope: CreateScope = () => {
-  const scopeContexts = [
-    React.createContext<AlertDialogContentContextValue | undefined>(undefined),
-  ];
-  return function useScope(scope: Scope) {
-    const contexts = scope?.[ROOT_NAME] || scopeContexts;
-    return React.useMemo(
-      () => ({ [`__scope${ROOT_NAME}`]: { ...scope, [ROOT_NAME]: contexts } }),
-      [scope, contexts],
-    );
-  };
-};
-createBaseAlertDialogScope.scopeName = ROOT_NAME;
-
-const createAlertDialogScope: CreateScope = () => {
-  const useAlertDialogScope = createBaseAlertDialogScope();
-  const useScopedDialog = createDialogScope();
-  const dialogScopeName = createDialogScope.scopeName;
-  return function useComposedAlertDialogScope(overrideScopes: Scope) {
-    const alertDialogScope =
-      useAlertDialogScope(overrideScopes)[`__scope${ROOT_NAME}`];
-    const dialogScope =
-      useScopedDialog(overrideScopes)[`__scope${dialogScopeName}`];
-    return React.useMemo(
-      () => ({
-        [`__scope${ROOT_NAME}`]: { ...alertDialogScope, ...dialogScope },
-      }),
-      [alertDialogScope, dialogScope],
-    );
-  };
-};
-createAlertDialogScope.scopeName = ROOT_NAME;
-
-const AlertDialogContentProvider: React.FC<
-  AlertDialogContentContextValue & {
-    scope: Scope<AlertDialogContentContextValue>;
-    children: React.ReactNode;
-  }
-> = ({ scope, cancelRef, children }) => {
-  const Context = scope?.[ROOT_NAME]?.[0] || AlertDialogContentBaseContext;
-  const value = React.useMemo(() => ({ cancelRef }), [cancelRef]);
-  return <Context.Provider value={value}>{children}</Context.Provider>;
-};
-AlertDialogContentProvider.displayName = `${CONTENT_NAME}Provider`;
-
-function useAlertDialogContentContext(
-  consumerName: string,
-  scope: Scope<AlertDialogContentContextValue | undefined>,
-): AlertDialogContentContextValue {
-  const Context = scope?.[ROOT_NAME]?.[0] || AlertDialogContentBaseContext;
-  const context = React.useContext(Context);
-  if (context) return context;
-  throw new Error(
-    `\`${consumerName}\` must be used within \`${CONTENT_NAME}\``,
-  );
-}
+const [createAlertDialogContext, createAlertDialogScopeImpl] =
+  createContextScope(ROOT_NAME, createDialogScope);
+const createAlertDialogScope: CreateScope = createAlertDialogScopeImpl;
+const [AlertDialogContentProvider, useAlertDialogContentContext] =
+  createAlertDialogContext<AlertDialogContentContextValue>(CONTENT_NAME);
 
 type DialogProps = React.ComponentPropsWithoutRef<typeof DialogPrimitive.Root>;
 interface AlertDialogProps extends Omit<DialogProps, "modal"> {}
@@ -259,12 +166,10 @@ const AlertDialogContent = React.forwardRef<
   const contentRef = React.useRef<AlertDialogContentElement>(null);
   const composedRefs = useComposedRefs(forwardedRef, contentRef);
   const cancelRef = React.useRef<AlertDialogCancelElement | null>(null);
+  const contextValue = React.useMemo(() => ({ cancelRef }), []);
 
   return (
-    <AlertDialogContentProvider
-      scope={__scopeAlertDialog}
-      cancelRef={cancelRef}
-    >
+    <AlertDialogContentProvider scope={__scopeAlertDialog} value={contextValue}>
       <DialogPrimitive.Content
         role="alertdialog"
         {...dialogScope}

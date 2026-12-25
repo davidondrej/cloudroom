@@ -105,9 +105,12 @@ def codex():
                     send({"id": message["id"], "error": {"code": -32600, "message": f"no rollout found for thread id {native}"}})
                     continue
                 result = {"thread": {"id": native, "path": str(path)}, "model": params["model"]}
+            elif method == "thread/settings/update":
+                with path.open("a") as file: file.write(json.dumps({"fixture": "settings", "speed": params["serviceTier"]}) + "\n")
+                send({"id": message["id"], "result": {}})
             elif method == "turn/start":
                 with path.open("a") as file:
-                    file.write(json.dumps({"fixture": "turn", "reasoning": params.get("effort"), "text": params["input"][0]["text"]}) + "\n")
+                    file.write(json.dumps({"fixture": "turn", "reasoning": params.get("effort"), "speed": params.get("serviceTierForTurn"), "text": params["input"][0]["text"]}) + "\n")
                 with Path(native + ".requests").open("a") as audit:
                     audit.write(params["clientUserMessageId"] + "\n")
                 text = params["input"][0]["text"]
@@ -115,7 +118,7 @@ def codex():
                     Path("crash-ready").touch()
                     while not Path("release-crash").exists():
                         time.sleep(.01)
-                    os.kill(os.getpid(), signal.SIGSEGV)  # A native crash, like Codex's signal 11 (#2360).
+                    os.kill(os.getpid(), signal.SIGTERM)  # Unexpected signal exit, without triggering macOS CrashReporter (#2360).
                 if text in ("reject", "late-reject"):
                     if text == "late-reject":
                         Path("reject-ready").touch()
@@ -247,6 +250,8 @@ def codex():
                     Path("fork-ready").touch()
                     while not Path("release-fork").exists():
                         time.sleep(.01)
+                if Path("crash-fork").exists():
+                    os.kill(os.getpid(), signal.SIGTERM)  # The harness dies before it answers (#4166).
                 forked = str(uuid.uuid4())
                 forked_path = Path(os.environ["CODEX_HOME"]) / "sessions" / (forked + ".jsonl")
                 forked_path.write_text('{"fixture":"fork"}\n')
@@ -314,7 +319,7 @@ class ReplayTests(unittest.TestCase):
         start = {'request_id': 'auth-gated', 'harness': 'codex', 'model': 'fixture'}
         refused = api('POST', '/v1/sessions', start, 409)
         self.assertEqual(refused['code'], 'codex_auth_required')
-        self.assertIn('this sandbox has no Codex login. Sign in to Codex in', refused['error'])
+        self.assertIn('this sandbox has no Codex login. Signed in can mean your computer only. Use Connect in', refused['error'])
         # The website passes only short plain text on to a parent agent (web/lib/remote.ts plainReason).
         self.assertRegex(refused['error'], re.compile(r"^[\w ,;:'.()-]{1,160}$", re.ASCII))
         first = api('POST', '/v1/accounts/codex/login', {'request_id': 'login-one'}, 202)
@@ -330,7 +335,7 @@ class ReplayTests(unittest.TestCase):
         until(lambda: api('GET', '/v1/accounts/codex')['state'] == 'connected', 'verified cloud login', 6)
         self.assertEqual(api('GET', '/v1/accounts/codex')['email'], 'fixture@example.invalid')
         self.assertIsNone(api('GET', '/v1/accounts/codex')['user_code'])
-        self.assertEqual(list(self.state.glob('*.record')), [], 'Login must not create sessions or conversation records')
+        self.assertEqual(list(self.state.glob('*.record')) + list(self.state.glob('*.wal')), [], 'Login must not create sessions or conversation records')
         for file in self.state.rglob('*.jsonl'):
             self.assertNotIn('TEST-1234', file.read_text())
             self.assertNotIn('PRIVATE-AUTH-ERROR-CANARY', file.read_text())
@@ -505,15 +510,12 @@ class ReplayTests(unittest.TestCase):
             self.service.stop()
             private.chmod(0o700)
 
-    def test_failed_model_discovery_names_a_fixed_reason(self):
-        # #819: the refusal says why discovery failed, never with the agent's own text.
-        (self.repo / 'models-fail').write_text('exit')
-        self.start()
-        start = lambda i: self.service.request('POST', '/v1/sessions', {'request_id': i, 'harness': 'codex', 'model': 'fixture', 'reasoning': 'high'}, 409)
-        self.assertEqual(start('exit'), {'code': 'model_catalog_unavailable', 'error': 'model catalog unavailable (agent exited while starting; try again)'})
+    def test_failed_model_discovery_does_not_block_an_explicit_model(self):
         (self.repo / 'models-fail').write_text('reject')
-        self.assertEqual(start('reject')['error'], 'model catalog unavailable (agent sent an invalid model list)')
-        self.assertNotIn('fixture model listing rejected', (self.root / 'service.log').read_text())
+        self.start()
+        self.service.request('POST', '/v1/sessions', {'request_id': 'new', 'harness': 'codex', 'model': 'unlisted', 'reasoning': 'high'}, 202)
+        until(lambda: self.service.session('cr_new')['state'] == 'idle', 'unlisted model', 10)
+        self.assertEqual(self.service.session('cr_new')['receipts']['new']['model'], 'unlisted')
 
     def test_capabilities_caches_models_and_failures_and_refreshes_on_login_change(self):
         (self.repo / 'count-model-list').touch()
@@ -548,14 +550,37 @@ class ReplayTests(unittest.TestCase):
         self.assertIsNone(codex_models())
         self.assertEqual(calls(), 4)
 
-        # ...but an interactive session start retries live and repopulates the cache.
+        # ...and an explicit session start needs no model probe (an exact ID; a bare family name like `fixture` is resolved).
         (self.repo / 'models-fail').unlink()
         self.assertIsNone(codex_models())
         self.assertEqual(calls(), 4)
-        self.service.request('POST', '/v1/sessions', {'request_id': 'after-fail', 'harness': 'codex', 'model': 'fixture', 'reasoning': 'high'}, 202)
-        self.assertEqual(calls(), 5)
-        self.assertTrue(codex_models())
-        self.assertEqual(calls(), 5)
+        self.service.request('POST', '/v1/sessions', {'request_id': 'after-fail', 'harness': 'codex', 'model': 'fixture-exact', 'reasoning': 'high'}, 202)
+        self.assertEqual(calls(), 4)
+
+    def test_opencode_model_list_uses_standalone_from_2_0_27(self):
+        home = self.root / "home"
+        (home / ".local/share/opencode").mkdir(parents=True)
+        cli = home / ".local/bin/opencode"
+        cli.parent.mkdir()
+        cli.write_text("""#!/bin/sh
+case "$*" in
+  --version) echo "$VERSION" ;;
+  models) echo old/model ;;
+  "models --standalone") echo new/model ;;
+  *) exit 1 ;;
+esac
+""")
+        cli.chmod(0o700)
+        self.start()
+        for version, expected in [
+            ("1.19.6", "old/model"), ("opencode v2.0.22", "old/model"),
+            ("opencode v2.0.26", "old/model"), ("opencode v2.0.27", "new/model"),
+            ("opencode v2.5.0", "new/model"), ("unknown", None),
+        ]:
+            (self.state / "environment").write_text(f"VERSION={version}\n")
+            data = self.service.request("GET", "/v1/capabilities?harness=opencode")
+            models = next(h for h in data["harnesses"] if h["id"] == "opencode")["models"]
+            self.assertEqual(models and models[0]["model"], expected, version)
 
     def test_restart_limits_concurrent_startup_not_loaded_sessions(self):
         total = (os.cpu_count() or 1) + 2
@@ -816,7 +841,7 @@ class RecoveryTests(unittest.TestCase):
             self.wait(lambda: self.service.session("cr_copyfail")["state"] == "closed", "candidate closed after a failed copy")
             self.assertIsNone(self.service.session("cr_next").get("continuing"))
             # An agent that fails to start says why, as one line; the thread stays as it was (#1802).
-            refused = self.service.request("POST", "/v1/sessions", {"request_id": "startfail", "continue_from": "cr_next", "harness": "codex", "model": "start-fails"}, 409)
+            refused = self.service.request("POST", "/v1/sessions", {"request_id": "startfail", "continue_from": "cr_next", "harness": "codex", "model": "start-fails", "reasoning": "high"}, 409)
             self.assertRegex(refused["error"], r"^the new agent couldn't start in Cloud, so this thread wasn't changed: Harness initialization failed\b.*start-fails is unavailable sign in again")
             self.assertIsNone(self.service.session("cr_next").get("continuing"))
             # Two switches in a row: the note's inline tail stays within its 8 KB, the file keeps the long message.
@@ -1054,7 +1079,14 @@ class RecoveryTests(unittest.TestCase):
         self.env.update(CLOUDROOM_PI_HOME=str(home),
                         CLOUDROOM_PI_BINARY=str(Path(__file__).with_name('pi_fixture.py').resolve()),
                         CLOUDROOM_PI_MODEL='changed-model', CLOUDROOM_PI_PROVIDER='changed-provider')
-        sequence = len(list(self.state.glob('*.record'))) + 1
+        import struct
+        last = max((int(p.stem) for p in self.state.glob('*.record')), default=0)
+        for wal in self.state.glob('*.wal'):
+            raw, pos = wal.read_bytes(), 0
+            while pos + 24 <= len(raw):
+                seq, length = struct.unpack_from('<QI', raw, pos + 4)
+                last, pos = max(last, seq), pos + 24 + length
+        sequence = last + 1
         (self.state / f'{sequence:020}.record').write_text(json.dumps({
             'sequence': sequence, 'session_id': 'cr_configured', 'kind': 'receipt', 'data': {
                 'request_id': 'configured', 'command': 'start', 'input': {'harness': 'pi'},
@@ -1087,6 +1119,7 @@ class RecoveryTests(unittest.TestCase):
     def test_journal_failure_is_unhealthy_until_explicit_recovery(self):
         from workspaces import WorkspaceTests
         WorkspaceTests.api(self)
+        self.env['CLOUDROOM_JOURNAL_WAL'] = '0'  # Exercises legacy pending.tmp / .record rename failures.
         self.seed(); self.start(); self.ready()
         self.wait(lambda:self.service.request('GET','/v1/health')['saving']['pending_records']==0,'saved baseline')
         self.assertTrue(self.service.request('GET','/v1/ready')['ready'])
@@ -1124,8 +1157,9 @@ class RecoveryTests(unittest.TestCase):
         self.service.request("POST", "/v1/sessions/cr_seed/prompts", {"request_id": "pending", "text": "different"}, 409)
         self.service.stop()
         # Historical logs with a separate enqueue record must not double-queue.
-        for p in self.state.glob("*.record"):
-            p.unlink()
+        for pattern in ("*.record", "*.wal"):
+            for p in self.state.glob(pattern):
+                p.unlink()
         (self.state / "saved").unlink(missing_ok=True)
         path = Path(self.env["CLOUDROOM_CODEX_HOME"]) / "sessions"
         shutil.rmtree(path)
@@ -1232,13 +1266,14 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(receipt.get("error"), why + " this ran; its result is unknown.")
             sleep = self.status()["receipts"][key + "_sleep"]
             self.assertEqual((sleep["state"], sleep.get("error")), ("completed", None))
-        # A child's cut-off turn keeps main's receipt (no error), so its parent's notice stays neutral.
+        # A child's cut-off turn says why too: its parent hears of it (#4500).
         self.service.request("POST", "/v1/sessions", {"request_id": "kid", "parent_session": "cr_seed", "prompt": "hold"}, 202)
         child = lambda: self.service.session("cr_child_kid")
         self.wait(lambda: child()["state"] == "running", "running child")
         self.service.stop(crash=True); self.env["CLOUDROOM_PREVIOUS_EXIT"] = "137"; self.start(); self.ready()
         self.wait(lambda: child()["receipts"]["task_kid"]["state"] == "unknown_after_restart", "cut child turn")
-        self.assertNotIn("error", child()["receipts"]["task_kid"])
+        self.assertEqual(child()["receipts"]["task_kid"].get("error"), "Cloudroom restarted after signal 9 while this ran; its result is unknown.")
+        self.wait(lambda: "notice_cr_child_kid_task_kid" in self.status()["receipts"], "parent notice for the cut turn")
 
     def test_manual_stop_keeps_queue_paused_across_restart_until_resume(self):
         self.seed(); self.start(); self.ready()
@@ -1577,7 +1612,7 @@ for line in sys.stdin:
         until(lambda: child()["receipts"]["again"]["state"] == "completed", "woken child turn", 10)
         self.wait(lambda: "notice_cr_child_kid_again" in self.status()["receipts"], "second notice")
 
-    def test_parent_hears_nothing_of_a_turn_cut_by_restart_or_a_detached_child(self):
+    def test_parent_hears_once_of_a_turn_cut_by_restart_and_nothing_of_a_detached_child(self):
         self.seed(); self.start(); self.ready()
         self.service.request("POST", "/v1/sessions", {"request_id": "kid", "parent_session": "cr_seed", "prompt": "hold"}, 202)
         child = lambda: self.service.session("cr_child_kid")
@@ -1586,16 +1621,41 @@ for line in sys.stdin:
         self.service.stop(); self.start(); self.ready()
         self.wait(lambda: child()["state"] == "idle", "resumed child")
         self.assertIn(child()["receipts"]["task_kid"]["state"], ["unknown", "unknown_after_restart"])
+        # #4500: a restart stops parent and child at once, so the parent hears of the cut turn, with why, once.
+        self.wait(lambda: receipts().get("notice_cr_child_kid_task_kid", {}).get("state") == "completed", "notice for the cut turn")
+        self.assertIn("Cloudroom restarted", receipts()["notice_cr_child_kid_task_kid"]["input"]["text"])
         self.service.request("POST", "/v1/sessions/cr_child_kid/prompts", {"request_id": "first", "text": "hello"}, 202)
         self.wait(lambda: "notice_cr_child_kid_first" in receipts(), "notice for a turn after the restart")
-        time.sleep(.5)
-        self.assertNotIn("notice_cr_child_kid_task_kid", receipts())
         self.wait(lambda: self.status()["state"] == "idle", "parent idle again")
+        self.service.stop(); self.start(); self.ready()
+        time.sleep(.5)
+        self.assertEqual([r for r in receipts() if r.startswith("notice_cr_child_kid_task_kid")], ["notice_cr_child_kid_task_kid"])
+        self.wait(lambda: self.status()["state"] == "idle", "parent idle after another restart")
         self.service.request("POST", "/v1/sessions/cr_child_kid/detach", {}, 202)
         self.service.request("POST", "/v1/sessions/cr_child_kid/prompts", {"request_id": "again", "text": "hello"}, 202)
         self.wait(lambda: child()["receipts"]["again"]["state"] == "completed", "detached child turn")
         time.sleep(.5)
         self.assertNotIn("notice_cr_child_kid_again", receipts())
+
+    def test_a_childs_turn_lost_before_core_stops_stays_reportable(self):
+        # #4500: systemd signals every agent with Core, so a child's agent may exit before Core knows it is stopping,
+        # and its notice may not go out before Core stops. Its lost turn is marked, so the next Core still reports it.
+        self.seed(); self.start(); self.ready()
+        self.service.request("POST", "/v1/sessions", {"request_id": "kid", "parent_session": "cr_seed", "prompt": "hold"}, 202)
+        child = lambda: self.service.session("cr_child_kid")
+        receipts = lambda: self.status()["receipts"]
+        self.wait(lambda: child()["state"] == "running", "running child")
+        harness = next(r["data"]["pid"] for r in reversed(self.service.records("cr_child_kid")) if r["kind"] == "harness" and r["data"]["pid"])
+        os.kill(harness, signal.SIGTERM)
+        self.wait(lambda: child()["receipts"]["task_kid"]["state"] == "unknown_after_restart", "lost child turn")
+        lost = child()["receipts"]["task_kid"]
+        self.assertIs(lost["input"].get("restart"), True)
+        self.assertFalse(lost.get("error", "").startswith("Cloudroom restarted"))
+        self.wait(lambda: "notice_cr_child_kid_task_kid" in receipts(), "notice for the lost turn")
+        self.wait(lambda: self.status()["state"] == "idle", "parent idle again")
+        self.service.stop(); self.start(); self.ready()
+        time.sleep(.5)
+        self.assertEqual([r for r in receipts() if r.startswith("notice_cr_child_kid_task_kid")], ["notice_cr_child_kid_task_kid"])
 
     def test_codex_goal_turns_are_tracked_paused_by_stop_and_resumed_by_the_user(self):
         self.seed(); self.start(); self.ready()
@@ -1623,7 +1683,7 @@ for line in sys.stdin:
         self.ready()
         self.assertEqual(self.status()["receipts"]["crash"]["state"], "unknown_after_restart")
         # #2360: the lost turn names its agent and the diagnostic that holds its stderr, even after the recovery.
-        self.assertRegex(self.status()["receipts"]["crash"]["error"], r"^Codex: harness \D+ \(signal 11; diagnostic \S+\)$")
+        self.assertRegex(self.status()["receipts"]["crash"]["error"], r"^Codex: harness \D+ \(signal 15; diagnostic \S+\)$")
         (self.repo / "release-crash").unlink(); (self.repo / "crash-ready").unlink()
         self.prompt("crash2", "crash")
         self.wait(lambda: (self.repo / "crash-ready").exists(), "second crash gate")
@@ -1631,7 +1691,7 @@ for line in sys.stdin:
         (self.repo / "reject-resume").touch(); (self.repo / "release-crash").touch()
         self.wait(lambda: self.status()["state"] == "process_lost", "failed resume")
         self.wait(lambda: self.status()["receipts"]["unrun"]["state"] == "failed", "failed pending receipt")
-        self.assertRegex(self.status()["receipts"]["unrun"]["error"], r"^Native resume failed.* \(after Codex: harness \D+ \(signal 11; diagnostic \S+\)\)$")
+        self.assertRegex(self.status()["receipts"]["unrun"]["error"], r"^Native resume failed.* \(after Codex: harness \D+ \(signal 15; diagnostic \S+\)\)$")
         launches = len([r for r in self.service.records("cr_seed") if r["kind"] == "harness" and r["data"]["pid"] is not None])
         time.sleep(.5)
         self.assertEqual(len([r for r in self.service.records("cr_seed") if r["kind"] == "harness" and r["data"]["pid"] is not None]), launches)
@@ -1711,7 +1771,7 @@ for line in sys.stdin:
         self.wait(lambda: self.service.session("cr_wait")["receipts"]["one"]["state"] == "completed", "prompts after setup")
         [text, *rest] = turns()
         self.assertEqual(rest, ["two", "one"])
-        self.assertIn("setup script failed: exit code 1 (try 1 of 3; runs again on next wake). Read", text)
+        self.assertIn("setup script failed: exit code 1 (try 1 of 3; runs again on next wake)\nRead", text)
         # A later agent in this sandbox never waits.
         status.write_text("running (try 2 of 3)\n"); sent, turns = self.setup_agent("later")
         self.wait(lambda: sent() == "completed", "a later agent at once"); self.assertEqual(turns(), ["hello"])
@@ -1826,6 +1886,30 @@ for line in sys.stdin:
         self.assertEqual([(turn["text"],turn["reasoning"]) for turn in turns], [("new","low")])
         self.service.request("POST", "/v1/sessions/cr_seed/edit", {**edit,"request_id":"too-late","expected_revision":2}, 409)
 
+    def test_an_effort_alone_runs_every_later_turn_and_keeps_the_model(self):
+        self.seed([("receipt", {"request_id":"pick", "command":"model", "input":{"model":"fixture", "reasoning":"low"}, "state":"accepted"})])
+        self.start(); self.ready()
+        self.service.request("POST", "/v1/sessions/cr_seed/model", {"request_id":"effort", "reasoning":"max"}, 202)
+        for turn in ("auto_wake", "notice_child"):
+            self.prompt(turn, turn)
+            self.wait(lambda:self.status()["receipts"][turn]["state"] == "completed", turn)
+            self.service.stop(); self.start(); self.ready()
+        turns = [json.loads(line) for line in Path(self.status()["native_path"]).read_text().splitlines()]
+        self.assertEqual([turn["reasoning"] for turn in turns if turn.get("fixture") == "turn"], ["max", "max"])
+        self.assertEqual(self.status()["receipts"]["effort"]["input"], {"model":"fixture", "reasoning":"max"})
+
+    def test_a_speed_pick_runs_every_later_turn_and_reaches_codex(self):
+        self.seed(); self.start(); self.ready()
+        self.service.request("POST", "/v1/sessions/cr_seed/model", {"request_id":"speed", "service_tier":"fast"}, 202)
+        for turn, own in (("auto_wake", {}), ("relay_agent", {"service_tier":"default"}), ("notice_child", {})):
+            self.service.request("POST", "/v1/sessions/cr_seed/prompts", {"request_id":turn, "text":turn, **own}, 202)
+            self.wait(lambda:self.status()["receipts"][turn]["state"] == "completed", turn)
+            self.service.stop(); self.start(); self.ready()
+        lines = [json.loads(line) for line in Path(self.status()["native_path"]).read_text().splitlines()]
+        self.assertEqual([line["speed"] for line in lines if line.get("fixture") == "turn"], ["priority", "default", "priority"])
+        # Codex's own thread has it too, for the goal turns it starts itself.
+        self.assertEqual({line["speed"] for line in lines if line.get("fixture") == "settings"}, {"priority"})
+
     def test_rewind_blocks_dispatch_and_replays_replacement_once(self):
         self.seed(); self.start(); self.ready()
         self.prompt("original", "hello")
@@ -1846,6 +1930,56 @@ for line in sys.stdin:
         self.wait(lambda: self.status()["state"] == "idle", "resumed fork")
         self.assertEqual(self.status()["native_id"], forked)
         self.assertEqual((self.repo / (forked + ".requests")).read_text().splitlines(), ["corrected"])
+
+    def test_the_apps_mark_on_a_first_message_makes_it_the_users_after_a_restart(self):
+        # #5005: an app fork's first message keeps `first_<thread>`; only the app's header says the user typed it.
+        self.seed(); self.start(); self.ready()
+        self.prompt("first_kid", "hello")
+        self.wait(lambda: self.status()["receipts"]["first_kid"]["state"] == "completed", "agent's first turn")
+        self.assertNotIn("had_user_prompt", self.status())
+        body = {"request_id": "fork_thr_x", "before": "first_kid-turn", "replacement": {"request_id": "first_thr_x", "text": "typed"}}
+        self.service.request("POST", "/v1/sessions/cr_seed/rewind", body, 202, headers={"X-Cloudroom-Person": "1"})
+        self.wait(lambda: self.status()["receipts"].get("first_thr_x", {}).get("state") == "completed", "user's first turn")
+        self.service.stop(); self.start()
+        self.wait(lambda: self.status()["state"] == "idle", "resumed")
+        self.assertTrue(self.status()["had_user_prompt"])
+        typed = {"request_id": "first_thr_y", "text": "typed"}
+        self.service.request("POST", "/v1/sessions/cr_seed/prompts", typed, 202, headers={"X-Cloudroom-Person": "1"})
+        self.assertTrue(self.status()["receipts"]["first_thr_y"]["input"]["person"])
+        # The website's or app's mark on a child, launch or fork an unattended loop started.
+        left = {"request_id": "sub_kid_p", "text": "go"}
+        self.service.request("POST", "/v1/sessions/cr_seed/prompts", left, 202, headers={"X-Cloudroom-Unattended": "1"})
+        self.assertTrue(self.status()["receipts"]["sub_kid_p"]["input"]["unattended"])
+
+    def test_a_shared_child_of_an_unprompted_loop_thread_is_marked_at_its_start(self):
+        # #5005: it stays unattended until a person writes to it, whoever they write to after.
+        self.seed(); self.start(); self.ready()
+        left = {"request_id": "sub_x_p", "text": "go"}
+        self.service.request("POST", "/v1/sessions/cr_seed/prompts", left, 202, headers={"X-Cloudroom-Unattended": "1"})
+        self.wait(lambda: self.status()["receipts"]["sub_x_p"]["state"] == "completed", "agent's first turn")
+        for kid, marked in [("left", True), ("seen", None)]:
+            self.service.request("POST", "/v1/sessions", {"request_id": kid, "parent_session": "cr_seed", "prompt": "hello"}, 202)
+            self.assertEqual(self.service.session(f"cr_child_{kid}")["receipts"][f"child_{kid}"]["input"].get("unattended"), marked)
+            self.service.request("POST", "/v1/sessions/cr_seed/prompts", {"request_id": "app_0123456789ab_1", "text": "hi"}, 202)
+
+    def test_rewind_whose_agent_dies_never_blocks_the_thread(self):
+        # #4166: the agent dies before answering the fork; the edit ends unknown and the thread is lost, never idle.
+        self.seed(); self.start(); self.ready()
+        self.prompt("original", "hello")
+        self.wait(lambda: self.status()["receipts"]["original"]["state"] == "completed", "original")
+        (self.repo / "crash-fork").touch()
+        body = {"request_id": "rewind", "before": "original-turn", "replacement": {"request_id": "corrected", "text": "corrected"}}
+        self.service.request("POST", "/v1/sessions/cr_seed/rewind", body, 202)
+        self.wait(lambda: self.status()["receipts"]["rewind"]["state"] == "unknown_after_restart", "rewind ended")
+        self.wait(lambda: self.status()["state"] == "process_lost", "lost")
+        settled = [r["data"].get("state") for r in self.service.records("cr_seed") if r["kind"] == "rewind_failed"]
+        self.assertEqual(settled, ["process_lost"])  # Never idle, even before the exit's own state (#4166).
+        (self.repo / "crash-fork").unlink()
+        self.service.request("POST", "/v1/sessions/cr_seed/resume", {"request_id": "resume"}, 202)
+        self.wait(lambda: self.status()["state"] == "idle", "resumed")
+        self.assertEqual(self.status()["native_id"], self.native)
+        self.prompt("after", "hello again")
+        self.wait(lambda: self.status()["receipts"]["after"]["state"] == "completed", "next turn")
 
     def test_antigravity_lists_models_its_saved_list_lacks(self):
         # #3350: the sign-in sandbox saved only Hydrogen; this login's CLI also offers Neon.
@@ -1869,11 +2003,14 @@ for line in sys.stdin:
         (home / ".gemini" / "antigravity-cli" / "conversations").mkdir(parents=True, exist_ok=True)
         agy = home / ".local" / "bin" / "agy"
         agy.write_text(f"""#!{sys.executable}
-import json, pathlib, sys, uuid
+import json, os, pathlib, sys, time, uuid
 fail = pathlib.Path({str(fail_next)!r})
 if fail.exists():
     fail.unlink()
+    if fail.with_suffix(".kill").exists():  # #4166: the live agent dies while its replacement starts.
+        os.kill(int(fail.with_suffix(".pid").read_text()), 9); time.sleep(1)
     sys.exit(1)
+fail.with_suffix(".pid").write_text(str(os.getpid()))
 sid = str(uuid.uuid4())
 n = 0
 for line in sys.stdin:
@@ -1942,6 +2079,13 @@ for line in sys.stdin:
         self.service.request("POST", f"/v1/sessions/{sid}/prompts", {"request_id": "t3_ok", "text": "still alive"}, 202)
         until(lambda: state()["state"] == "idle" and state()["receipts"]["t3_ok"]["state"] == "completed", "after failed rewind", 20)
         self.assertEqual(state()["native_id"], third_native)
+        # #4166: the agent dies, then its replacement fails: the edit ends and the thread stays lost, not stuck on it.
+        fail_next.write_text("1"); fail_next.with_suffix(".kill").touch()
+        self.service.request("POST", f"/v1/sessions/{sid}/rewind", {"request_id": "rw_lost", "before": "t3_ok", "replacement": {"request_id": "lost_edit", "text": "never sent"}}, 202)
+        until(lambda: state()["receipts"]["rw_lost"]["state"] == "failed", "orphaned rewind", 20)
+        self.assertEqual(state()["state"], "process_lost")
+        refused = self.service.request("POST", f"/v1/sessions/{sid}/resume", {"request_id": "after_lost"}, 409)
+        self.assertIn("saved conversation", refused["error"])  # This fake agent can't resume; no longer the rewind.
 
     def test_reused_pid_never_kills_unrelated_process(self):
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", self.env["CLOUDROOM_CODEX_BINARY"]],

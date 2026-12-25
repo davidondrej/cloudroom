@@ -30,10 +30,10 @@ async function exchange(apiKey: string): Promise<string> {
     body: "{}",
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
-  if (response.status >= 500)
-    throw new Error(`Cursor is unavailable (HTTP ${response.status}).`);
-  if (!response.ok)
+  if (response.status === 401 || response.status === 403)
     throw new SignInAgainError("Cursor rejected this API key. Add a new one.");
+  if (!response.ok)
+    throw new Error(`Cursor is unavailable (HTTP ${response.status}).`);
   return z
     .object({ accessToken: z.string().min(1) })
     .parse(await response.json()).accessToken;

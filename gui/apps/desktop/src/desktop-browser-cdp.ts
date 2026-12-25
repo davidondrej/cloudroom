@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
+import { isAllowedBrowserUrl } from "./desktop-browser-policy.js";
 
 const objectSchema = z.record(z.string(), z.json());
 type CdpObject = z.infer<typeof objectSchema>;
@@ -88,6 +89,8 @@ interface AttachedPage {
   dispose(): void;
 }
 
+// Every method in these domains reaches the native debugger. After an Electron upgrade, check new
+// methods for local file paths or non-web URLs and refuse them in refuseLocalFileAccess.
 const forwardedDomains = new Set([
   "Accessibility",
   "Audits",
@@ -137,6 +140,47 @@ function readString(params: CdpObject, key: string): string {
   return z.string().min(1).parse(params[key]);
 }
 
+// Uploads reach the page as base64, since local file paths are refused, so one command can be
+// large (browser-harness upload_file sends all its files at once). Commands in flight share a cap.
+const MAX_COMMAND_SIZE = 16 * 1024 * 1024;
+const MAX_PENDING_COMMAND_SIZE = 32 * 1024 * 1024;
+
+const dragWithoutFilesSchema = z.object({
+  data: z.object({ files: z.array(z.unknown()).max(0).optional() }).optional(),
+});
+
+/**
+ * The bridge runs outside every agent sandbox, so it never makes the browser read a local file
+ * for a client: a sandboxed agent would get the files its sandbox hides (#2191). The browser
+ * sessions refuse file: loads as well (ensureHardenedSession).
+ */
+function refuseLocalFileAccess(method: string, params: CdpObject): void {
+  if (
+    method === "Page.navigate" &&
+    !(typeof params.url === "string" && isAllowedBrowserUrl(params.url))
+  ) {
+    throw new Error(
+      "Only HTTP, HTTPS, and about:blank URLs can be opened through this connection",
+    );
+  }
+  // Page.handleFileChooser is not in Electron 44's Chromium, but newer protocols list it with paths.
+  if (
+    method === "DOM.setFileInputFiles" ||
+    method === "Page.handleFileChooser"
+  ) {
+    // browser-harness upload_file sends the bytes through the page when it reads "downloads directory".
+    throw new Error(
+      "Local file paths are refused: this browser has no downloads directory to upload from. Send the file's bytes through the page instead",
+    );
+  }
+  if (
+    method === "Input.dispatchDragEvent" &&
+    !dragWithoutFilesSchema.safeParse(params).success
+  ) {
+    throw new Error("Dropping local files is refused through this connection");
+  }
+}
+
 function createConnection(
   socket: WebSocket,
   adapter: DesktopBrowserCdpAdapter,
@@ -147,6 +191,7 @@ function createConnection(
   const attached = new Map<string, AttachedPage>();
   const knownTargets = new Map<string, string>();
   const pending = new Set<number>();
+  let pendingSize = 0;
   const controller = new AbortController();
   const deadlines = new Set<ReturnType<typeof setTimeout>>();
   let discover = false;
@@ -510,6 +555,7 @@ function createConnection(
       if (!forwardedDomains.has(method.split(".")[0])) {
         throw new Error("CDP method is not supported for scoped page sessions");
       }
+      refuseLocalFileAccess(method, params);
       return page.send(
         method,
         params,
@@ -628,10 +674,7 @@ function createConnection(
           );
         }
         const url = z.string().max(4096).parse(params.url);
-        if (
-          url !== "about:blank" &&
-          !["http:", "https:"].includes(new URL(url).protocol)
-        ) {
+        if (!isAllowedBrowserUrl(url)) {
           throw new Error(
             "Only HTTP, HTTPS, and about:blank targets are supported",
           );
@@ -670,19 +713,24 @@ function createConnection(
     }
   });
   socket.on("message", async (data, binary) => {
+    const text = data.toString();
+    // UTF-8 bytes, as maxPayload counts them, checked before the command is parsed.
+    const size = Buffer.byteLength(text);
+    if (pending.size >= 64 || pendingSize + size > MAX_PENDING_COMMAND_SIZE) {
+      socket.close(1008, "CDP request limit exceeded");
+      return;
+    }
     let command: CdpCommand;
     try {
       if (binary) throw new Error("Text CDP messages required");
-      command = commandSchema.parse(JSON.parse(data.toString()));
+      command = commandSchema.parse(JSON.parse(text));
+      if (pending.has(command.id)) throw new Error("CDP command id in use");
     } catch {
       socket.close(1008, "Invalid CDP command");
       return;
     }
-    if (pending.has(command.id) || pending.size >= 64) {
-      socket.close(1008, "CDP request limit exceeded");
-      return;
-    }
     pending.add(command.id);
+    pendingSize += size;
     const envelope = {
       id: command.id,
       ...(command.sessionId === undefined
@@ -706,6 +754,7 @@ function createConnection(
       clearTimeout(timeout);
       deadlines.delete(timeout);
       pending.delete(command.id);
+      pendingSize -= size;
     }
   });
 
@@ -747,7 +796,7 @@ export async function createDesktopBrowserCdpBridge(args: {
   });
   const websocketServer = new WebSocketServer({
     noServer: true,
-    maxPayload: 1024 * 1024,
+    maxPayload: MAX_COMMAND_SIZE,
     perMessageDeflate: false,
   });
   let closed = false;

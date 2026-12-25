@@ -713,6 +713,8 @@ def progress(data):
 
 
 def main(out, days=30, max_repos=60, max_github=10, max_readers=8):
+    if sys.platform == "win32":  # Python writes TLS keys to this file; the app's own Python exits there: "no OPENSSL_Applink" (#3429)
+        os.environ.pop("SSLKEYLOGFILE", None)
     os.makedirs(os.path.join(out, "slices"), exist_ok=True)
     started = time.time()
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
@@ -796,7 +798,7 @@ def main(out, days=30, max_repos=60, max_github=10, max_readers=8):
         per_slice[key] = {str(i): c for i, c in enumerate(r["days"]) if c}
     json.dump({"chats": len(repos), "days": heat, "secrets": sum(len(r["secrets"]) for r in repos), "slices": per_slice},
               open(os.path.join(out, "slices", "progress.json"), "w"))
-    progress({"chats": len(repos), "days": heat, "critical": critical})
+    progress({"chats": len(repos), "days": heat, "critical": critical, "computerChecks": checked["computer"]})
 
     lines = [f"# Cyber scan facts ({time.strftime('%Y-%m-%d %H:%M')}, {round(time.time() - started)}s)", ""]
     if unchecked:
@@ -822,11 +824,14 @@ def main(out, days=30, max_repos=60, max_github=10, max_readers=8):
     lines += [f"- {v['cveID']} {v['vendorProject']} {v['product']} ({v['dateAdded']}): {v['vulnerabilityName']}" for v in recent["kev"]]
     lines += ["GitHub critical advisories:"]
     lines += [f"- {a['id']} ({a['published']}) {', '.join(a['packages'])}: {a['summary']}" for a in recent["github_critical"]]
-    open(os.path.join(out, "summary.md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    path = os.path.join(out, "summary.md")  # last and in one step: report.py takes it as proof the scan finished (#3429)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
     print(f"{len(repos)} repos, {sum(r['package_count'] or 0 for r in repos)} packages, "
           f"{sum(len(r['vulns']) for r in repos)} advisories ({critical} critical), "
           f"{sum(len(r['secrets']) for r in repos)} secret findings, {len(per_slice)} reader slices"
-          + (f", not fully checked: {'; '.join(unchecked)}" if unchecked else ""))
+          + (f", not fully checked: {'; '.join(unchecked)}" if unchecked else ""), flush=True)
+    os.replace(path + ".tmp", path)
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(errors="backslashreplace")  # Windows code pages can't print every repo name or error (#2646)

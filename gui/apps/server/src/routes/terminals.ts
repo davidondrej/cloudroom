@@ -8,72 +8,78 @@ import { ApiError } from "../errors.js";
 import type { AppDeps } from "../types.js";
 
 export function registerTerminalRoutes(app: Hono, deps: AppDeps): void {
-  const { get, patch, post } = typedRoutes<PublicApiSchema>(app, {
-    onValidationError: (msg) => new ApiError(400, "invalid_request", msg),
+  const router = typedRoutes<PublicApiSchema>(app, {
+    onValidationError: (message) =>
+      new ApiError(400, "invalid_request", message),
   });
-  const routes = publicApiRoutes.terminals;
+  const endpoints = publicApiRoutes.terminals;
+  const service = deps.terminalSessions;
 
-  get(routes.list, (context, query) => {
-    const sessions = deps.terminalSessions.listTerminals({ query });
-    return context.json({ sessions });
-  });
+  router.get(endpoints.list, (context, query) =>
+    context.json({ sessions: service.listTerminals({ query }) }),
+  );
 
-  post(routes.create, async (context, payload) => {
-    const session = await deps.terminalSessions.createTerminal({ payload });
-    return context.json(session, 201);
-  });
+  router.post(endpoints.create, async (context, payload) =>
+    context.json(await service.createTerminal({ payload }), 201),
+  );
 
-  get(routes.get, (context) => {
-    const session = deps.terminalSessions.getTerminal({
-      terminalId: context.req.param("terminalId"),
-    });
-    return context.json(session);
-  });
+  router.get(endpoints.get, (context) =>
+    context.json(
+      service.getTerminal({ terminalId: context.req.param("terminalId") }),
+    ),
+  );
 
-  patch(routes.update, (context, payload) => {
-    const session = deps.terminalSessions.renameTerminal({
-      payload,
-      terminalId: context.req.param("terminalId"),
-    });
-    return context.json(session);
-  });
+  router.patch(endpoints.update, (context, payload) =>
+    context.json(
+      service.renameTerminal({
+        payload,
+        terminalId: context.req.param("terminalId"),
+      }),
+    ),
+  );
 
-  post(routes.restart, async (context) => {
-    const session = await deps.terminalSessions.restartTerminal({
-      terminalId: context.req.param("terminalId"),
-    });
-    return context.json(session, 201);
-  });
+  router.post(endpoints.restart, async (context) =>
+    context.json(
+      await service.restartTerminal({
+        terminalId: context.req.param("terminalId"),
+      }),
+      201,
+    ),
+  );
 
-  post(routes.close, async (context, payload) => {
-    const session = await deps.terminalSessions.closeTerminal({
-      payload,
-      terminalId: context.req.param("terminalId"),
-    });
-    return context.json(session);
-  });
+  router.post(endpoints.close, async (context, payload) =>
+    context.json(
+      await service.closeTerminal({
+        payload,
+        terminalId: context.req.param("terminalId"),
+      }),
+    ),
+  );
 
-  post(routes.input, (context, payload) => {
-    const session = deps.terminalSessions.sendTerminalInput({
-      payload,
-      terminalId: context.req.param("terminalId"),
-    });
-    return context.json(session);
-  });
+  router.post(endpoints.input, (context, payload) =>
+    context.json(
+      service.sendTerminalInput({
+        payload,
+        terminalId: context.req.param("terminalId"),
+      }),
+    ),
+  );
 
-  post(routes.resize, (context, payload) => {
-    const session = deps.terminalSessions.resizeTerminal({
-      payload,
-      terminalId: context.req.param("terminalId"),
-    });
-    return context.json(session);
-  });
+  router.post(endpoints.resize, (context, payload) =>
+    context.json(
+      service.resizeTerminal({
+        payload,
+        terminalId: context.req.param("terminalId"),
+      }),
+    ),
+  );
 
-  get(routes.output, async (context, query) => {
-    const output = await deps.terminalSessions.readTerminalOutput({
-      query,
-      terminalId: context.req.param("terminalId"),
-    });
-    return context.json(output);
-  });
+  router.get(endpoints.output, async (context, query) =>
+    context.json(
+      await service.readTerminalOutput({
+        query,
+        terminalId: context.req.param("terminalId"),
+      }),
+    ),
+  );
 }

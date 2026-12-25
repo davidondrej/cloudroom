@@ -33,6 +33,7 @@ export const reasoningLevelSchema = z.enum([
   "ultracode",
   "max",
   "ultra",
+  "persistent",
 ]);
 export type ReasoningLevel = z.infer<typeof reasoningLevelSchema>;
 export const serviceTierSchema = z.enum(["default", "fast", "ultrafast"]);
@@ -111,7 +112,12 @@ export const automationRunStatusSchema = z.enum([
   "skipped",
 ]);
 export type AutomationRunStatus = z.infer<typeof automationRunStatusSchema>;
-export const automationFailureKindSchema = z.enum(["refused", "unavailable"]);
+// "reported": its agent ran `room-cli loop report --outcome failed` (#4299).
+export const automationFailureKindSchema = z.enum([
+  "refused",
+  "unavailable",
+  "reported",
+]);
 export type AutomationFailureKind = z.infer<typeof automationFailureKindSchema>;
 export const automationPauseReasonSchema = z.enum([
   "failures",
@@ -241,6 +247,14 @@ const automationAgentExecutionSchema = z
     targetThreadId: z.string().min(1).optional(),
     /** Two or more agents that take turns; providerId, model and reasoningLevel above are the first's. */
     agents: z.array(loopAgentSchema).min(2).max(MAX_LOOP_AGENTS).optional(),
+    /** Keeps the exact model. Without it each run takes the newest of its family (ADR 20261214-222358). */
+    pinModel: z.literal(true).optional(),
+    /** Keeps at most one pinned thread for this fresh-thread loop (--single-pin). */
+    singlePin: z.literal(true).optional(),
+    /** Off: at its agent's plan limit this loop waits instead of falling back (docs/scopes/loop-fallback.md). */
+    fallback: z.literal(false).optional(),
+    /** While a fallback agent has the loop's own thread: that agent's provider, and the agent the thread goes back to. */
+    moved: z.object({ to: z.string(), from: loopAgentSchema }).strict().optional(),
     ifChanged: loopIfChangedSchema.optional(),
     backoff: loopBackoffSchema.optional(),
   })
@@ -323,6 +337,9 @@ const agentExecutionUpdateSchema = z
     target: agentExecutionTargetSchema.optional(),
     /** A new list of agents that take turns; one agent ends the turns, and so does changing the agent alone. */
     agents: z.array(loopAgentSchema).min(1).max(MAX_LOOP_AGENTS).optional(),
+    pinModel: z.boolean().optional(),
+    singlePin: z.boolean().optional(),
+    fallback: z.boolean().optional(),
     ifChanged: loopIfChangedSchema.nullable().optional(),
     backoff: loopBackoffSchema.nullable().optional(),
   })
@@ -337,6 +354,9 @@ const agentExecutionUpdateSchema = z
       value.serviceTier !== undefined ||
       value.permissionMode !== undefined ||
       value.target !== undefined ||
+      value.pinModel !== undefined ||
+      value.singlePin !== undefined ||
+      value.fallback !== undefined ||
       value.ifChanged !== undefined ||
       value.backoff !== undefined,
     { message: "at least one agent execution field is required" },
@@ -366,6 +386,8 @@ export const automationResponseSchema = z
     lastRunThreadId: z.string().min(1).nullable(),
     lastError: z.string().nullable(),
     pause: automationPauseSchema.nullable().optional(),
+    /** Why a due loop hasn't started yet (#4321): the scheduler's last sweep, never stored. */
+    waitingReason: z.string().optional(),
     createdAt: z.number(),
     updatedAt: z.number(),
     /** A webhook loop's secret URL, only when it is created or replaced: the website keeps just its hash. */

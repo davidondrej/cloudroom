@@ -13,6 +13,7 @@ import { requestThreadId } from "@cloudroom/config/spawn-request";
 import type { DbNotifier } from "@cloudroom/db";
 import type { HostDaemonCommand } from "@cloudroom/host-daemon-contract";
 import {
+  followModel,
   isValidGitBranchName,
   type LocalPathProjectSource,
   type PromptInput,
@@ -168,6 +169,38 @@ export function spawnIntent(
   };
 }
 
+const SPAWN_REQUESTED_FAMILY_LIMIT = 1_000;
+/** Remembers whether a thread created in this process asked for a bare family name (`"sol"`) or an exact ID (`null`). */
+const spawnRequestedFamilyByThread = new Map<string, string | null>();
+
+export function isBareFamilyModel(
+  providerId: string | null | undefined,
+  model: string | null | undefined,
+): model is string {
+  return (
+    typeof model === "string" &&
+    (providerId === "codex" || providerId === "acp-antigravity") &&
+    /^[a-z]+$/u.test(model)
+  );
+}
+
+export function rememberSpawnModelRequest(
+  threadId: string,
+  requestedFamily: string | null,
+): void {
+  spawnRequestedFamilyByThread.delete(threadId);
+  spawnRequestedFamilyByThread.set(threadId, requestedFamily);
+  while (spawnRequestedFamilyByThread.size > SPAWN_REQUESTED_FAMILY_LIMIT) {
+    const oldest = spawnRequestedFamilyByThread.keys().next().value;
+    if (oldest === undefined) break;
+    spawnRequestedFamilyByThread.delete(oldest);
+  }
+}
+
+export function forgetSpawnModelRequest(threadId: string): void {
+  spawnRequestedFamilyByThread.delete(threadId);
+}
+
 /** What the thread saved. A canceled scheduled first message leaves only the thread's own fields. */
 export function savedSpawnIntent(
   deps: Pick<AppDeps, "db">,
@@ -204,10 +237,13 @@ export function savedSpawnIntent(
       : null;
   // A fork's first saved turn may be its source's copied history.
   const fork = thread.originKind !== null;
+  const recordedFamily = spawnRequestedFamilyByThread.get(thread.id);
   return {
     prompt: fork ? undefined : promptKey(first?.input ?? []),
     providerId: thread.providerId,
-    model: fork ? undefined : first?.execution?.model,
+    model: fork
+      ? undefined
+      : (recordedFamily ?? first?.execution?.model),
     reasoningLevel: fork ? undefined : first?.execution?.reasoningLevel,
     hostId:
       thread.environmentId === null
@@ -221,11 +257,29 @@ export function savedSpawnIntent(
 export function spawnConflicts(
   retry: SpawnIntent,
   first: SpawnIntent,
+  options?: { allowRestartedFamilyMatch?: boolean },
 ): boolean {
   return Object.entries(retry).some(([key, value]) => {
     const saved = first[key as keyof SpawnIntent];
-    return value !== undefined && saved !== undefined && value !== saved;
+    if (value === undefined || saved === undefined || value === saved) {
+      return false;
+    }
+    if (
+      key === "model" &&
+      options?.allowRestartedFamilyMatch &&
+      typeof value === "string" &&
+      typeof saved === "string" &&
+      isBareFamilyModel(first.providerId, value) &&
+      followModel(value, [saved]) === saved
+    ) {
+      return false;
+    }
+    return true;
   });
+}
+
+export function hasRecordedSpawnModelRequest(threadId: string): boolean {
+  return spawnRequestedFamilyByThread.has(threadId);
 }
 
 export function requestConflict(message = "with different content"): ApiError {
@@ -270,6 +324,7 @@ export function createThreadRecord(
       originPluginId: args.request.originPluginId ?? null,
       pluginMetadata: args.request.pluginMetadata,
       visibility: args.request.visibility,
+      serviceTierOverride: args.request.serviceTier,
       createdAt: args.createdAt,
       latestAttentionAt: args.latestAttentionAt,
       // Every thread starts `pending`, with no exception to parameterise.

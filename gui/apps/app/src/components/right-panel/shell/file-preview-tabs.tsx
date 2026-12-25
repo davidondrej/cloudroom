@@ -13,6 +13,7 @@ import {
   useAgentFileEdit,
 } from "@/components/right-panel/tabs/agent-file-edit";
 import { SecondaryPanelFilePreview } from "@/components/right-panel/tabs/file-preview";
+import { useSaveTarget } from "@/components/right-panel/tabs/SaveFile";
 import {
   buildMarkdownFileImageRouting,
   buildMarkdownLeaseImageRouting,
@@ -28,15 +29,15 @@ import {
   useThreadHostFilePreview,
   useThreadStorageFilePreview,
 } from "@/hooks/queries/thread-queries";
-import { getAbsoluteDirname } from "@/lib/absolute-file-path";
-import { RoomHttpError } from "@/lib/sdk";
+import { getAbsoluteDirname } from "@/lib/links/paths";
+import { RoomHttpError } from "@/lib/net/sdk";
 import {
   buildProjectFileContentUrl,
   buildRawFilesystemHtmlContentUrl,
   buildThreadHostFileContentUrl,
   buildThreadStorageRawContentUrl,
   buildThreadWorktreeRawContentUrl,
-} from "@/lib/file-content-urls";
+} from "@/lib/links/content-urls";
 
 // The daemon's root check refuses a checkout symlink that points outside it (#3509).
 function isReadRootEscapeError(error: unknown): boolean {
@@ -46,6 +47,16 @@ function isReadRootEscapeError(error: unknown): boolean {
     error.code === "invalid_path" &&
     error.message.endsWith("escapes read root")
   );
+}
+
+// A plain browser download of the route the preview reads, so a phone or another browser can save a Local file (#4074).
+function downloadFrom(url: string, path: string): void {
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = path.split(/[\\/]/).at(-1) ?? "";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
 }
 
 function toPreviewBinding(q: UseQueryResult<FilePreview>) {
@@ -69,6 +80,7 @@ export function WorkspaceFilePreviewTabContent({
   onSelectionAddToChat,
   onOpenInEditor,
   onRevealInFinder,
+  onOpenInBrowser,
   source,
   statusLabel,
   threadId,
@@ -83,6 +95,7 @@ export function WorkspaceFilePreviewTabContent({
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
+  onOpenInBrowser?: (path: string) => void;
   source: EnvironmentFilePreviewSource | null;
   statusLabel: WorkspaceFilePreviewStatusLabel | null;
   threadId?: string | null;
@@ -129,6 +142,17 @@ export function WorkspaceFilePreviewTabContent({
     Boolean(environmentId) &&
     envQuery.isLoading;
 
+  // The tab's own worktree, not the thread's current one: a kept tab can belong to another worktree.
+  const downloadUrl =
+    source?.kind === "working-tree" &&
+    environmentId &&
+    envProjectId !== undefined
+      ? buildProjectFileContentUrl(envProjectId, activePath, { environmentId })
+      : null;
+  const saveTarget = useSaveTarget(
+    source?.kind === "working-tree" ? threadId : null,
+    copyPath,
+  );
   const activeEdit = useAgentFileEdit(threadId, activePath);
   const fileQuery = useEnvironmentFilePreview(
     environmentId,
@@ -207,6 +231,7 @@ export function WorkspaceFilePreviewTabContent({
           onOpenInEditor ? () => onOpenInEditor(activePath) : undefined
         }
         onRevealInFinder={onRevealInFinder}
+        onOpenInBrowser={onOpenInBrowser}
         threadId={threadId}
       />
     );
@@ -228,6 +253,11 @@ export function WorkspaceFilePreviewTabContent({
         onSelectionAddToChat={onSelectionAddToChat}
         onOpenInEditor={onOpenInEditor}
         onRevealInFinder={onRevealInFinder}
+        onOpenInBrowser={onOpenInBrowser}
+        onDownload={
+          downloadUrl ? () => downloadFrom(downloadUrl, activePath) : undefined
+        }
+        saveTarget={saveTarget}
         statusLabel={statusLabel}
       />
     </AgentFileEditContext.Provider>
@@ -324,6 +354,7 @@ export function HostFilePreviewTabContent({
   onSelectionAddToChat,
   onOpenInEditor,
   onRevealInFinder,
+  onOpenInBrowser,
   onDownload,
   threadId,
 }: {
@@ -336,12 +367,15 @@ export function HostFilePreviewTabContent({
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
+  onOpenInBrowser?: (path: string) => void;
+  /** Defaults to a browser download of the file. */
   onDownload?: (path: string) => void;
   threadId: string;
 }) {
   const q = useThreadHostFilePreview(threadId, environmentId, activePath, {
     enabled: isPanelOpen,
   });
+  const saveTarget = useSaveTarget(threadId, activePath);
   const routing = useMemo(
     () =>
       buildMarkdownFileImageRouting({
@@ -367,7 +401,16 @@ export function HostFilePreviewTabContent({
       onSelectionAddToChat={onSelectionAddToChat}
       onOpenInEditor={onOpenInEditor}
       onRevealInFinder={onRevealInFinder}
-      onDownload={onDownload}
+      onOpenInBrowser={onOpenInBrowser}
+      onDownload={
+        onDownload ??
+        (() =>
+          downloadFrom(
+            buildThreadHostFileContentUrl(threadId, activePath),
+            activePath,
+          ))
+      }
+      saveTarget={saveTarget}
       statusLabel={null}
     />
   );
@@ -423,6 +466,7 @@ export function ThreadStorageFilePreviewTabContent({
   onSelectionAddToChat,
   onOpenInEditor,
   onRevealInFinder,
+  onOpenInBrowser,
   threadId,
 }: {
   activePath: string;
@@ -433,11 +477,14 @@ export function ThreadStorageFilePreviewTabContent({
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
+  onOpenInBrowser?: (path: string) => void;
   threadId: string;
 }) {
   const q = useThreadStorageFilePreview(threadId, activePath, {
     enabled: isPanelOpen,
   });
+  const saveTarget = useSaveTarget(threadId, copyPath);
+  const rawUrl = buildThreadStorageRawContentUrl(threadId, activePath);
   const routing = useMemo(
     () =>
       buildMarkdownFileImageRouting({
@@ -455,12 +502,15 @@ export function ThreadStorageFilePreviewTabContent({
       {...toPreviewBinding(q)}
       activePath={activePath}
       copyPath={copyPath}
-      htmlPreviewUrl={buildThreadStorageRawContentUrl(threadId, activePath)}
+      htmlPreviewUrl={rawUrl}
       lineRange={lineRange}
       markdownLinkRouting={routing}
       onSelectionAddToChat={onSelectionAddToChat}
       onOpenInEditor={onOpenInEditor}
       onRevealInFinder={onRevealInFinder}
+      onOpenInBrowser={onOpenInBrowser}
+      onDownload={() => downloadFrom(rawUrl, activePath)}
+      saveTarget={saveTarget}
       statusLabel={null}
     />
   );

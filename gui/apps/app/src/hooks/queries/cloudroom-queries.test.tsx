@@ -4,11 +4,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { isCloudGithubLoginError } from "@cloudroom/domain";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { isCloudGithubLoginMissing } from "@/components/thread/timeline/CloudLoginRow";
-import { clearCloudroomRequestId, cloudReasoningLevels, cloudroomStatusSchema, createCloudroomRequestId, resolveCloudFollowUpReasoningOptions, useCloudroomThreadWorkspace } from "./cloudroom-queries";
+import { createRoomDesktopApi } from "@/test/room-desktop-test-utils";
+import { canCloudChangeModelInSession, clearCloudroomRequestId, cloudReasoningLevels, cloudroomStatusSchema, createCloudroomRequestId, resolveCloudFollowUpReasoningOptions, useCloudroomThreadWorkspace, useSignInLinkOpener } from "./cloudroom-queries";
 
-vi.mock("@/lib/sdk", () => ({ sdk: { cloudroom: { threadWorkspace: vi.fn() } } }));
+vi.mock("@/lib/net/sdk", () => ({ sdk: { cloudroom: { threadWorkspace: vi.fn() } } }));
 const clients: QueryClient[] = [];
 afterEach(() => { cleanup(); clients.forEach(client => client.clear()); clients.length = 0; vi.resetAllMocks(); });
 function mount(enabled = false) {
@@ -97,4 +98,49 @@ it("gives overlapping identical Cloud sends distinct IDs while reusing the ID on
   expect(retry.requestId).toBe(second.requestId);
   first.release();
   clearCloudroomRequestId("thread-1", retry.requestId);
+});
+
+it("keeps only the latest sign-in link the system browser failed to open, and trusts older desktop apps", async () => {
+  const answers: ((opened: boolean) => void)[] = [];
+  const desktop = { ...createRoomDesktopApi({ lastCheckedAt: null, latestVersion: null, pendingVersion: null, platform: "windows", updateAvailable: false, updateDownloaded: false, version: "199.0.0" }), openExternalUrl: (): Promise<boolean> | void => new Promise<boolean>((resolve) => answers.push(resolve)) };
+  window.roomDesktop = desktop;
+  try {
+    const { result } = renderHook(() => useSignInLinkOpener());
+    act(() => result.current.open("https://www.cloudroom.dev/desktop?state=old"));
+    act(() => result.current.open("https://www.cloudroom.dev/desktop?state=new"));
+    await act(async () => { answers[1]!(true); answers[0]!(false); });
+    expect(result.current.unopened).toBeNull();
+    act(() => result.current.open("https://www.cloudroom.dev/desktop?state=new"));
+    await act(async () => answers[2]!(false));
+    expect(result.current.unopened).toBe("https://www.cloudroom.dev/desktop?state=new");
+    desktop.openExternalUrl = () => undefined;
+    await act(async () => result.current.open("https://www.cloudroom.dev/desktop?state=next"));
+    expect(result.current.unopened).toBeNull();
+  } finally {
+    delete window.roomDesktop;
+  }
+});
+
+it("requires set_model on loaded Cloud capabilities for busy in-session model swaps", () => {
+  const status = cloudroomStatusSchema.parse({
+    ready: true,
+    projectId: null,
+    repository: "/code/test",
+    model: "gpt-6-astra",
+    error: null,
+    harnesses: [
+      { id: "claude-code", set_model: false, idle_set_model: true, reasoning_levels: ["medium"] },
+      { id: "hermes", set_model: true, idle_set_model: false, reasoning_levels: ["medium"] },
+      { id: "codex", set_model: false, idle_set_model: false, reasoning_levels: ["medium"] },
+    ],
+  });
+  // Matches server messaging.ts:282-287: idle_set_model alone does not allow live set_model.
+  expect(canCloudChangeModelInSession(status, "claude-code", "sess-1")).toBe(false);
+  expect(canCloudChangeModelInSession(status, "acp-hermes-agent", "sess-1")).toBe(true);
+  expect(canCloudChangeModelInSession(status, "codex", "sess-1")).toBe(false);
+  expect(canCloudChangeModelInSession(status, "acp-hermes-agent", null)).toBe(false);
+  // Before capabilities load, keep Claude/Hermes unblocked without gating on login state.
+  expect(canCloudChangeModelInSession(undefined, "claude-code", "sess-1")).toBe(true);
+  expect(canCloudChangeModelInSession(undefined, "acp-hermes-agent", "sess-1")).toBe(true);
+  expect(canCloudChangeModelInSession(undefined, "codex", "sess-1")).toBe(false);
 });

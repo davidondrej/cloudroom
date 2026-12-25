@@ -1,3 +1,6 @@
+import { reasoningLevelSchema, type AvailableModel, type ReasoningLevel } from "@cloudroom/domain";
+import { formatModelName } from "../../../../plugins/automations/lib/format-schedule";
+import { takeEarlyFetch } from "./cloud-mode";
 import type { CloudRecord } from "./cloud-timeline";
 
 export type CloudTurnState = "working" | "waiting" | "error" | "idle";
@@ -9,6 +12,8 @@ export interface CloudThreadSummary {
   project_name: string | null;
   state: string;
   woke_at: string | null;
+  /** The date of a thread that never woke. */
+  created_at?: string | null;
   /** Missing from older websites and from create replies. */
   parent_thread_id?: string | null;
   harness?: string | null;
@@ -17,6 +22,8 @@ export interface CloudThreadSummary {
   pinned_at?: string | null;
   turn_state?: CloudTurnState | null;
   last_turn_at?: string | null;
+  /** Where it runs; missing from older websites. */
+  machine?: "cloud" | "vps";
 }
 
 export interface CloudProjectSummary {
@@ -28,6 +35,17 @@ export interface CloudProjectSummary {
   default_harness: string | null;
   default_model: string | null;
   default_reasoning: string | null;
+}
+
+/** The account's Cloud Credits, as the website tells the Mac (`planUsage` in web/lib/sandbox/limits.ts). */
+export interface CloudUsage {
+  plan: string | null;
+  credits?: number | null;
+  credits_limit?: number;
+  resets_at?: string | null;
+  extra_credits?: number;
+  extra_credits_total?: number;
+  recheck_seconds?: number;
 }
 
 export interface CloudHistory {
@@ -58,15 +76,79 @@ export interface CloudAttachChunkParams {
   total?: number;
 }
 
+export interface CloudPromptSuggestionInput {
+  userMessage: string;
+  agentReply: string;
+  purpose?: string;
+  instructions?: string;
+  styleSamples?: string[];
+}
+
+/** The first page of open Cloud threads by latest activity, plus every running and pinned one (#5002). `next` loads
+ *  the following page as `threads?before=<next>`; pages can repeat a thread, so merge them by ID. This sidebar shows
+ *  the first page only: paging it needs a load-more hook from the shared sidebar, which it doesn't have yet. */
 export interface CloudBootstrap {
   threads: CloudThreadSummary[];
   projects?: CloudProjectSummary[];
+  next?: string | null;
+}
+
+/** `name` and `hidden` (runs when asked, never offered) come from Core 0.1.174 on. */
+export type CloudModel = { model: string; reasoning_levels: string[]; name?: string; hidden?: boolean };
+export interface CloudUncensoredModel {
+  id: string;
+  name?: string;
+  thinkingLevelMap?: Record<string, string | null>;
+}
+export interface CloudUncensoredCatalog {
+  models: CloudUncensoredModel[];
+  parameterCounts?: Record<string, string>;
+  modelInfo?: Record<string, Record<string, unknown>>;
+}
+export type CloudModels = Partial<Record<"codex" | "claude-code" | "antigravity" | "pi" | "cursor" | "opencode" | "hermes", CloudModel[]>> & {
+  connected?: string[];
+  uncensored?: CloudUncensoredCatalog;
+};
+
+/** Claude's moving names, beside the exact models they mean (ADR 0249), and Codex's internal models. Neither Cores
+ *  before 0.1.174 nor the computer's saved copy mark them `hidden`. */
+const UNLISTED: Record<string, RegExp> = {
+  "claude-code": /^(default|best|opus|fable|sonnet|haiku)(\[1m\])?$/u,
+  codex: /^(gpt-reserve|codex-auto-review)$/u,
+};
+
+export const visibleCloudModels = (core: string, rows: CloudModel[]) =>
+  rows.filter(({ model, hidden }) => !hidden && !UNLISTED[core]?.test(model));
+
+/** The provider stays in front, since several offer the same model: "opencode-go/claude-haiku-5-5" is "opencode-go/Haiku 5.5". */
+export const formatModelId = (model: string) =>
+  model === "default" || model === "acp-default" ? "Agent default" : model.replace(/[^/]+$/u, formatModelName);
+
+/** Supplement a saved picker without losing its labels, default or newer local models. */
+export function cloudModelOptions(rows: CloudModel[], preferred: ReasoningLevel = "high", saved: AvailableModel[] = []): AvailableModel[] {
+  const models = [...saved];
+  const known = new Set(saved.map(m => m.model === "acp-default" ? "default" : m.model));
+  for (const { model, reasoning_levels, name } of rows) {
+    if (known.has(model)) continue;
+    known.add(model);
+    const levels = reasoningLevelSchema.options.filter(level => reasoning_levels.includes(level));
+    if (!levels.length) continue;
+    models.push({
+      id: model, model, displayName: name ?? formatModelId(model), description: "",
+      supportedReasoningEfforts: levels.map(reasoningEffort => ({ reasoningEffort, description: "" })),
+      defaultReasoningEffort: levels.includes(preferred) ? preferred : levels[0]!,
+      isDefault: models.length === 0,
+    });
+  }
+  return models;
 }
 
 export interface CloudApi {
+  models(): Promise<CloudModels>;
   bootstrap(): Promise<CloudBootstrap>;
   threads(): Promise<CloudThreadSummary[]>;
   projects(): Promise<CloudProjectSummary[]>;
+  usage(): Promise<CloudUsage>;
   history(threadId: string, after: number): Promise<CloudHistory>;
   send(
     threadId: string,
@@ -85,14 +167,30 @@ export interface CloudApi {
     threadId: string,
     body: { id: string; values: Record<string, string> | null; reason?: string },
   ): Promise<void>;
+  answerAccessUnlock(
+    threadId: string,
+    body: { request_id: string; allowed: boolean },
+  ): Promise<void>;
   automations<T = Record<string, unknown>>(
     body: Record<string, unknown>,
   ): Promise<T>;
+  director<T = Record<string, unknown>>(
+    body: Record<string, unknown>,
+  ): Promise<T>;
   gpu<T = Record<string, unknown>>(body: Record<string, unknown>): Promise<T>;
+  sandboxResize<T = Record<string, unknown>>(body: Record<string, unknown>): Promise<T>;
   antigravity(
     body: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>>;
+  uncensored(
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>>;
+  promptSuggestion(
+    body: CloudPromptSuggestionInput,
+    signal?: AbortSignal,
+  ): Promise<{ suggestion: string | null }>;
   stop(threadId: string): Promise<void>;
   archive(
     threadId: string,
@@ -106,6 +204,7 @@ export interface CloudApi {
     threadId: string,
     input: { model?: string; reasoning?: string },
   ): Promise<void>;
+  setSpeed(threadId: string, speed: "fast" | "default"): Promise<void>;
   create(body: CloudCreate): Promise<CloudThreadSummary>;
   warm(): Promise<void>;
   listen(
@@ -129,6 +228,8 @@ export interface CloudCreate {
   base_branch?: string;
   defer_prompt?: boolean;
   environment_id?: string;
+  /** Saved with the thread, so the pin never rides a second request a locked phone could drop. */
+  pinned?: boolean;
   /** Set only while usage data is on: the website then counts the message as sent from this surface. */
   surface?: string;
 }
@@ -147,11 +248,7 @@ export class CloudError extends Error {
 
 const HISTORY_TIMEOUT_MS = 120_000;
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/__cloud/${path}`, {
-    cache: "no-store",
-    ...init,
-  });
+async function parseJsonResponse<T>(response: Response): Promise<T> {
   if (response.status === 401) throw new SignedOutError("Sign in again.");
   const value = (await response.json().catch(() => null)) as
     | (T & { error?: string; code?: string })
@@ -165,6 +262,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return value;
 }
 
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`/__cloud/${path}`, {
+    cache: "no-store",
+    ...init,
+  });
+  return parseJsonResponse<T>(response);
+}
+
 const post = (threadId: string, body: unknown) =>
   request<{ ok: true }>(`threads/${threadId}`, {
     method: "POST",
@@ -172,8 +277,21 @@ const post = (threadId: string, body: unknown) =>
     body: JSON.stringify(body),
   });
 
+let catalog: { at: number; value: Promise<CloudModels> } | undefined;
+
 export const cloudApi: CloudApi = {
-  bootstrap: () => request<CloudBootstrap>("threads?include=projects"),
+  // Asked at most once a minute. A failed answer isn't kept, so the next caller asks again.
+  models: () => {
+    if (!catalog || Date.now() - catalog.at >= 60_000) {
+      catalog = { at: Date.now(), value: request<CloudModels>("models", { signal: AbortSignal.timeout(5000) }).catch(() => { catalog = undefined; return {}; }) };
+    }
+    return catalog.value;
+  },
+  bootstrap: async () => {
+    const early = takeEarlyFetch("__roomEarlyCloudBoot");
+    if (early) return parseJsonResponse<CloudBootstrap>(await early);
+    return request<CloudBootstrap>("threads?include=projects");
+  },
   threads: async () =>
     (await request<{ threads: CloudThreadSummary[] }>("threads")).threads,
   projects: async () =>
@@ -182,6 +300,7 @@ export const cloudApi: CloudApi = {
         () => ({ projects: [] }),
       )
     ).projects,
+  usage: () => request<CloudUsage>("usage"),
   history: (threadId, after) =>
     request<CloudHistory>(`threads/${threadId}?after=${after}`, {
       signal: AbortSignal.timeout(HISTORY_TIMEOUT_MS),
@@ -219,8 +338,16 @@ export const cloudApi: CloudApi = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     })),
+  answerAccessUnlock: async (threadId, body) =>
+    void (await post(threadId, { action: "unlock_access", ...body })),
   automations: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
     request<T>("automations", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  director: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
+    request<T>("director", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -231,8 +358,28 @@ export const cloudApi: CloudApi = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     }),
+  sandboxResize: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
+    request<T>("sandbox-resize", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
   antigravity: (body, signal) =>
     request<Record<string, unknown>>("antigravity", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    }),
+  uncensored: (body, signal) =>
+    request<Record<string, unknown>>("uncensored", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    }),
+  promptSuggestion: (body, signal) =>
+    request<{ suggestion: string | null }>("prompt-suggestion", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -259,6 +406,8 @@ export const cloudApi: CloudApi = {
     void (await post(threadId, { action: "delete" })),
   setModel: async (threadId, input) =>
     void (await post(threadId, { action: "set_model", ...input })),
+  setSpeed: async (threadId, speed) =>
+    void (await post(threadId, { action: "set_speed", service_tier: speed })),
   create: async (body) =>
     (
       await request<{ thread: CloudThreadSummary }>("threads", {

@@ -1,6 +1,7 @@
 import {
   findWorktreeForBranch,
   getGitCommonDir,
+  repoConfigSafety,
   runGit,
   type GitCommandResult,
 } from "room-environment-provider-host/git";
@@ -37,6 +38,17 @@ async function exists(target: string): Promise<boolean> {
 async function lowOnDisk(dir: string): Promise<boolean> {
   return fs.statfs(dir).then(
     (disk) => disk.bavail * disk.bsize < LOW_DISK_BYTES,
+    () => false,
+  );
+}
+
+/**
+ * False when Cloudroom turns off a filter from the checkout's own config: `git worktree add` runs it and a spare's
+ * checkout wouldn't, so their files could differ (#3721).
+ */
+function keepsAllFilters(sourcePath: string): Promise<boolean> {
+  return repoConfigSafety(sourcePath, { env: process.env }).then(
+    ({ filtersOff }) => !filtersOff,
     () => false,
   );
 }
@@ -106,6 +118,7 @@ export async function claimSpareWorktree(args: {
   const result = await whileBusy(sparePath, async () => {
     if (
       !(await canRunHooks(sourcePath)) ||
+      !(await keepsAllFilters(sourcePath)) ||
       // Older Git lets `checkout -B` take a branch another worktree is using.
       (!args.branchAlreadyChecked &&
         (await findWorktreeForBranch(sourcePath, args.branchName)) !== null) ||
@@ -182,7 +195,8 @@ async function build(args: BuildSpareArgs): Promise<void> {
       // Git cannot move a worktree that has submodules.
       (await exists(path.join(args.worktreePath, ".gitmodules"))) ||
       (await lowOnDisk(args.worktreesRoot)) ||
-      !(await canRunHooks(sourcePath))
+      !(await canRunHooks(sourcePath)) ||
+      !(await keepsAllFilters(sourcePath))
     )
       return;
     try {

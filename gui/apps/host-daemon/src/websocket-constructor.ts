@@ -1,25 +1,27 @@
-import { WebSocket as NodeWebSocket } from "ws";
-
-interface NodeWebSocketConstructor {
-  new (address: string | URL, protocols?: string | string[]): object;
-}
+import { WebSocket as WsClient } from "ws";
 
 export type NodeWebSocketHeaders =
   | Record<string, string>
   | (() => Record<string, string>);
 
-export function createNodeWebSocketConstructor(
-  headers: NodeWebSocketHeaders | undefined,
-): NodeWebSocketConstructor {
-  if (!headers) {
-    return NodeWebSocket;
-  }
+interface WebSocketCtor {
+  new (url: string | URL, subprotocols?: string | string[]): object;
+}
 
-  return class HeaderAwareWebSocket extends NodeWebSocket {
-    constructor(address: string | URL, protocols?: string | string[]) {
-      super(address, protocols, {
-        headers: typeof headers === "function" ? headers() : headers,
-      });
+export function createNodeWebSocketConstructor(
+  headersOrProvider: NodeWebSocketHeaders | undefined,
+): WebSocketCtor {
+  if (headersOrProvider === undefined) {
+    return WsClient;
+  }
+  const resolveHeaders =
+    typeof headersOrProvider === "function"
+      ? headersOrProvider
+      : () => headersOrProvider;
+
+  return class AuthenticatedWebSocket extends WsClient {
+    constructor(url: string | URL, subprotocols?: string | string[]) {
+      super(url, subprotocols, { headers: resolveHeaders() });
     }
   };
 }

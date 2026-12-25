@@ -5,99 +5,135 @@ import type {
 } from "@cloudroom/plugin-sdk";
 
 export const PLUGIN_SLOT_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
-const PLUGIN_MESSAGE_DIRECTIVE_ID_PATTERN = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
+
+const DIRECTIVE_ID_REGEX = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
+
+const VALID_ROW_TONES = new Set<
+  NonNullable<PluginComposerThreadRowStatus["tone"]>
+>(["default", "running", "success", "error"]);
+
+const VALID_COMPOSER_SCOPES = new Set<PluginComposerScope["kind"]>([
+  "thread",
+  "queued-message",
+  "side-chat",
+  "new-thread",
+]);
+
+const VALID_BANNER_CHROME = new Set<"card" | "bare">(["card", "bare"]);
 
 type RejectionReporter = (reason: string) => void;
+type ComposerMenuEntry = NonNullable<ComposerCustomization["plusMenu"]>[number];
+type ComposerActionEntry = NonNullable<
+  ComposerCustomization["actions"]
+>[number];
+type ComposerBannerEntry = NonNullable<
+  ComposerCustomization["banners"]
+>[number];
+type ComposerPopupEntry = NonNullable<
+  ComposerCustomization["experimental_popups"]
+>[number];
+type ComposerRichTextEffect = NonNullable<
+  NonNullable<ComposerCustomization["richText"]>["effects"]
+>[number];
 
-/**
- * Parse the runtime value handed to
- * `PluginContentScriptContext.experimental_setThreadRowStatus`. `undefined`
- * means the value was rejected; `null` remains the explicit clear operation.
- */
+function assertPatternField(
+  context: string,
+  field: string,
+  pattern: RegExp,
+  candidate: unknown,
+): string {
+  if (typeof candidate !== "string" || !pattern.test(candidate)) {
+    throw new Error(
+      `${context}: "${field}" must match ${String(pattern)}, got ${JSON.stringify(candidate)}`,
+    );
+  }
+  return candidate;
+}
+
+function asNullableRecord(input: unknown): Record<string, unknown> | null {
+  return input as Record<string, unknown> | null;
+}
+
+function assertCallable<T>(
+  context: string,
+  field: string,
+  candidate: unknown,
+): T {
+  if (typeof candidate !== "function") {
+    throw new Error(`${context}: "${field}" must be a function`);
+  }
+  return candidate as T;
+}
+
 export function normalizePluginThreadRowStatus(
   value: unknown,
   onRejected: RejectionReporter,
 ): PluginComposerThreadRowStatus | null | undefined {
-  const kind = "contentScript.experimental_setThreadRowStatus";
-  if (value === null) return null;
+  const scope = "contentScript.experimental_setThreadRowStatus";
+  if (value === null) {
+    return null;
+  }
   if (typeof value !== "object" || Array.isArray(value)) {
-    onRejected(`${kind}: status must be null or a non-array object`);
+    onRejected(`${scope}: status must be null or a non-array object`);
     return undefined;
   }
 
-  const status = value as Record<string, unknown>;
-  const icon = status.icon;
-  if (typeof icon !== "string" || icon.trim() === "") {
-    onRejected(`${kind}: "icon" must be a non-blank string`);
+  const record = value as Record<string, unknown>;
+  if (typeof record.icon !== "string" || record.icon.trim().length === 0) {
+    onRejected(`${scope}: "icon" must be a non-blank string`);
     return undefined;
   }
-  const label = status.label;
-  if (typeof label !== "string" || label.trim() === "") {
-    onRejected(`${kind}: "label" must be a non-blank string`);
+  if (typeof record.label !== "string" || record.label.trim().length === 0) {
+    onRejected(`${scope}: "label" must be a non-blank string`);
     return undefined;
   }
-  const tone = status.tone;
+
+  const tone = record.tone;
   if (
     tone !== undefined &&
-    tone !== "default" &&
-    tone !== "running" &&
-    tone !== "success" &&
-    tone !== "error"
+    (typeof tone !== "string" ||
+      !VALID_ROW_TONES.has(
+        tone as NonNullable<PluginComposerThreadRowStatus["tone"]>,
+      ))
   ) {
     onRejected(
-      `${kind}: "tone" must be "default", "running", "success", or "error" when set`,
+      `${scope}: "tone" must be "default", "running", "success", or "error" when set`,
     );
     return undefined;
   }
 
-  return {
-    icon: icon.trim(),
-    label: label.trim(),
-    ...(tone !== undefined ? { tone } : {}),
+  const normalized: PluginComposerThreadRowStatus = {
+    icon: record.icon.trim(),
+    label: record.label.trim(),
   };
+  if (tone !== undefined) {
+    normalized.tone = tone as NonNullable<
+      PluginComposerThreadRowStatus["tone"]
+    >;
+  }
+  return normalized;
 }
 
 export function requireSlotId(kind: string, value: unknown): string {
-  if (typeof value !== "string" || !PLUGIN_SLOT_ID_PATTERN.test(value)) {
-    throw new Error(
-      `${kind}: "id" must match ${String(PLUGIN_SLOT_ID_PATTERN)}, got ${JSON.stringify(value)}`,
-    );
-  }
-  return value;
+  return assertPatternField(kind, "id", PLUGIN_SLOT_ID_PATTERN, value);
 }
 
 export function requireEnvironmentProviderId(
   kind: string,
   value: unknown,
 ): string {
-  if (typeof value !== "string" || !PLUGIN_SLOT_ID_PATTERN.test(value)) {
-    throw new Error(
-      `${kind}: "environmentProviderId" must match ${String(PLUGIN_SLOT_ID_PATTERN)}, got ${JSON.stringify(value)}`,
-    );
-  }
-  return value;
+  return assertPatternField(
+    kind,
+    "environmentProviderId",
+    PLUGIN_SLOT_ID_PATTERN,
+    value,
+  );
 }
 
-/**
- * Provider ids follow the same character rules as slot ids, but they name a
- * provider the host knows (`codex`, `acp-cursor`), not a per-plugin slot.
- */
 export function requireProviderId(kind: string, value: unknown): string {
-  if (typeof value !== "string" || !PLUGIN_SLOT_ID_PATTERN.test(value)) {
-    throw new Error(
-      `${kind}: "providerId" must match ${String(PLUGIN_SLOT_ID_PATTERN)}, got ${JSON.stringify(value)}`,
-    );
-  }
-  return value;
+  return assertPatternField(kind, "providerId", PLUGIN_SLOT_ID_PATTERN, value);
 }
 
-/**
- * A timeline renderer kind: `"tool"` (the plugin's providers' generic tool
- * items) or a namespaced extension kind `"<pluginId>/<name>"` (lowercase
- * letters, digits and `-` on both sides, the grammar of
- * `extensionKindSchema`). Ownership of the namespace is enforced by the host
- * against the loading plugin's id, which the collector does not know.
- */
 export const PLUGIN_TIMELINE_RENDERER_KIND_PATTERN =
   /^(tool|[a-z0-9-]+\/[a-z0-9-]+)$/u;
 
@@ -120,15 +156,7 @@ export function requireMessageDirectiveId(
   kind: string,
   value: unknown,
 ): string {
-  if (
-    typeof value !== "string" ||
-    !PLUGIN_MESSAGE_DIRECTIVE_ID_PATTERN.test(value)
-  ) {
-    throw new Error(
-      `${kind}: "id" must match ${String(PLUGIN_MESSAGE_DIRECTIVE_ID_PATTERN)}, got ${JSON.stringify(value)}`,
-    );
-  }
-  return value;
+  return assertPatternField(kind, "id", DIRECTIVE_ID_REGEX, value);
 }
 
 export function requireNonEmptyString(
@@ -160,13 +188,6 @@ export function requireComponent<T>(kind: string, value: unknown): T {
   return value as T;
 }
 
-function requireFunction<T>(kind: string, field: string, value: unknown): T {
-  if (typeof value !== "function") {
-    throw new Error(`${kind}: "${field}" must be a function`);
-  }
-  return value as T;
-}
-
 export function requireUniqueId(
   kind: string,
   seen: Set<string>,
@@ -178,240 +199,242 @@ export function requireUniqueId(
   seen.add(id);
 }
 
-function parseContributionArray<T extends { id: string }>(
-  kind: string,
-  value: unknown,
+function collectKeyedEntries<Entry extends { id: string }>(
+  sectionName: string,
+  rawList: unknown,
   onRejected: RejectionReporter,
-  parse: (entryKind: string, value: unknown) => T,
+  decodeEntry: (itemScope: string, item: unknown) => Entry,
   seenIds = new Set<string>(),
-): readonly T[] | undefined {
-  if (value === undefined) return undefined;
-  if (!Array.isArray(value)) {
-    onRejected(`${kind}: must be an array when set`);
+): readonly Entry[] | undefined {
+  if (rawList === undefined) {
     return undefined;
   }
-  const parsed: T[] = [];
-  for (const [index, entry] of value.entries()) {
-    const entryKind = `${kind}[${index}]`;
+  if (!Array.isArray(rawList)) {
+    onRejected(`${sectionName}: must be an array when set`);
+    return undefined;
+  }
+  const accepted: Entry[] = [];
+  for (let idx = 0; idx < rawList.length; idx += 1) {
+    const itemScope = `${sectionName}[${idx}]`;
     try {
-      const parsedEntry = parse(entryKind, entry);
-      requireUniqueId(entryKind, seenIds, parsedEntry.id);
-      parsed.push(parsedEntry);
-    } catch (error) {
-      onRejected(error instanceof Error ? error.message : String(error));
+      const decoded = decodeEntry(itemScope, rawList[idx]);
+      requireUniqueId(itemScope, seenIds, decoded.id);
+      accepted.push(decoded);
+    } catch (err) {
+      onRejected(err instanceof Error ? err.message : String(err));
     }
   }
-  return parsed;
+  return accepted;
 }
 
-type ComposerMenuItem = NonNullable<ComposerCustomization["plusMenu"]>[number];
-
-function parseMenuItem(entryKind: string, value: unknown): ComposerMenuItem {
-  const entry = value as Record<string, unknown> | null;
-  const id = requireSlotId(entryKind, entry?.id);
-  const icon = requireOptionalString(entryKind, "icon", entry?.icon);
+function decodeMenuEntry(scope: string, item: unknown): ComposerMenuEntry {
+  const record = asNullableRecord(item);
+  const id = requireSlotId(scope, record?.id);
+  const icon = requireOptionalString(scope, "icon", record?.icon);
   const description = requireOptionalString(
-    entryKind,
+    scope,
     "description",
-    entry?.description,
+    record?.description,
   );
-  const disabled = entry?.disabled;
+  const disabled = record?.disabled;
   if (
     disabled !== undefined &&
     typeof disabled !== "boolean" &&
     typeof disabled !== "function"
   ) {
     throw new Error(
-      `${entryKind}: "disabled" must be a boolean or function when set`,
+      `${scope}: "disabled" must be a boolean or function when set`,
     );
   }
-  return {
+  const result: ComposerMenuEntry = {
     id,
-    label: requireNonEmptyString(entryKind, "label", entry?.label),
-    ...(icon !== undefined ? { icon } : {}),
-    ...(description !== undefined ? { description } : {}),
-    ...(disabled !== undefined
-      ? { disabled: disabled as NonNullable<ComposerMenuItem["disabled"]> }
-      : {}),
-    run: requireFunction<ComposerMenuItem["run"]>(entryKind, "run", entry?.run),
+    label: requireNonEmptyString(scope, "label", record?.label),
+    run: assertCallable<ComposerMenuEntry["run"]>(scope, "run", record?.run),
+  };
+  if (icon !== undefined) result.icon = icon;
+  if (description !== undefined) result.description = description;
+  if (disabled !== undefined) {
+    result.disabled = disabled as NonNullable<ComposerMenuEntry["disabled"]>;
+  }
+  return result;
+}
+
+function decodeActionEntry(scope: string, item: unknown): ComposerActionEntry {
+  const record = asNullableRecord(item);
+  return {
+    id: requireSlotId(scope, record?.id),
+    component: requireComponent(scope, record?.component),
   };
 }
 
-function parseRegions(
-  kind: string,
-  registration: Record<string, unknown>,
+function decodeBannerEntry(scope: string, item: unknown): ComposerBannerEntry {
+  const record = asNullableRecord(item);
+  const id = requireSlotId(scope, record?.id);
+  const chrome = record?.chrome;
+  if (
+    chrome !== undefined &&
+    (typeof chrome !== "string" ||
+      !VALID_BANNER_CHROME.has(chrome as "card" | "bare"))
+  ) {
+    throw new Error(`${scope}: "chrome" must be "card" or "bare" when set`);
+  }
+  const banner: ComposerBannerEntry = {
+    id,
+    component: requireComponent(scope, record?.component),
+  };
+  if (chrome !== undefined) {
+    banner.chrome = chrome as "card" | "bare";
+  }
+  return banner;
+}
+
+function decodePopupEntry(scope: string, item: unknown): ComposerPopupEntry {
+  const record = asNullableRecord(item);
+  return {
+    id: requireSlotId(scope, record?.id),
+    label: requireNonEmptyString(scope, "label", record?.label),
+    component: requireComponent(scope, record?.component),
+  };
+}
+
+function decodeRichTextEffect(
+  scope: string,
+  item: unknown,
+): ComposerRichTextEffect {
+  const record = asNullableRecord(item);
+  return {
+    id: requireSlotId(scope, record?.id),
+    match: assertCallable<ComposerRichTextEffect["match"]>(
+      scope,
+      "match",
+      record?.match,
+    ),
+    className: requireNonEmptyString(scope, "className", record?.className),
+  };
+}
+
+function decodeRichTextConfig(
+  baseScope: string,
+  raw: unknown,
   onRejected: RejectionReporter,
-  seenPopupIds: Set<string>,
-): Pick<
-  ComposerCustomization,
-  | "actions"
-  | "banners"
-  | "plusMenu"
-  | "sendMenu"
-  | "richText"
-  | "experimental_popups"
-> {
-  const actions = parseContributionArray<
-    NonNullable<ComposerCustomization["actions"]>[number]
-  >(`${kind}.actions`, registration.actions, onRejected, (entryKind, value) => {
-    const entry = value as Record<string, unknown> | null;
-    return {
-      id: requireSlotId(entryKind, entry?.id),
-      component: requireComponent(entryKind, entry?.component),
-    };
-  });
-  const banners = parseContributionArray<
-    NonNullable<ComposerCustomization["banners"]>[number]
-  >(`${kind}.banners`, registration.banners, onRejected, (entryKind, value) => {
-    const entry = value as Record<string, unknown> | null;
-    const id = requireSlotId(entryKind, entry?.id);
-    const chrome = entry?.chrome;
-    if (chrome !== undefined && chrome !== "card" && chrome !== "bare") {
-      throw new Error(
-        `${entryKind}: "chrome" must be "card" or "bare" when set`,
-      );
-    }
-    return {
-      id,
-      ...(chrome !== undefined ? { chrome } : {}),
-      component: requireComponent(entryKind, entry?.component),
-    };
-  });
-  const plusMenu = parseContributionArray<ComposerMenuItem>(
-    `${kind}.plusMenu`,
-    registration.plusMenu,
+): ComposerCustomization["richText"] | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    onRejected(`${baseScope}.richText: must be an object when set`);
+    return undefined;
+  }
+  const record = raw as Record<string, unknown>;
+  const effects = collectKeyedEntries(
+    `${baseScope}.richText.effects`,
+    record.effects,
     onRejected,
-    parseMenuItem,
+    decodeRichTextEffect,
   );
-  const sendMenu = parseContributionArray<ComposerMenuItem>(
-    `${kind}.sendMenu`,
-    registration.sendMenu,
-    onRejected,
-    parseMenuItem,
-  );
+  const onDraftChange = record.onDraftChange;
+  if (onDraftChange !== undefined && typeof onDraftChange !== "function") {
+    onRejected(
+      `${baseScope}.richText: "onDraftChange" must be a function when set`,
+    );
+  }
+  const config: NonNullable<ComposerCustomization["richText"]> = {};
+  if (effects !== undefined) {
+    config.effects = effects;
+  }
+  if (typeof onDraftChange === "function") {
+    config.onDraftChange = onDraftChange as NonNullable<
+      ComposerCustomization["richText"]
+    >["onDraftChange"];
+  }
+  return config;
+}
 
-  const popups = parseContributionArray<
-    NonNullable<ComposerCustomization["experimental_popups"]>[number]
-  >(
-    `${kind}.experimental_popups`,
-    registration.experimental_popups,
-    onRejected,
-    (entryKind, value) => {
-      const entry = value as Record<string, unknown> | null;
-      return {
-        id: requireSlotId(entryKind, entry?.id),
-        label: requireNonEmptyString(entryKind, "label", entry?.label),
-        component: requireComponent(entryKind, entry?.component),
-      };
-    },
-    seenPopupIds,
-  );
-
-  let richText: ComposerCustomization["richText"];
-  if (registration.richText !== undefined) {
-    const raw = registration.richText as Record<string, unknown> | null;
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-      onRejected(`${kind}.richText: must be an object when set`);
-    } else {
-      const effects = parseContributionArray<
-        NonNullable<
-          NonNullable<ComposerCustomization["richText"]>["effects"]
-        >[number]
-      >(
-        `${kind}.richText.effects`,
-        raw.effects,
-        onRejected,
-        (entryKind, value) => {
-          const entry = value as Record<string, unknown> | null;
-          return {
-            id: requireSlotId(entryKind, entry?.id),
-            match: requireFunction<
-              NonNullable<
-                NonNullable<ComposerCustomization["richText"]>["effects"]
-              >[number]["match"]
-            >(entryKind, "match", entry?.match),
-            className: requireNonEmptyString(
-              entryKind,
-              "className",
-              entry?.className,
-            ),
-          };
-        },
-      );
-      const onDraftChange = raw.onDraftChange;
-      if (onDraftChange !== undefined && typeof onDraftChange !== "function") {
-        onRejected(
-          `${kind}.richText: "onDraftChange" must be a function when set`,
-        );
-      }
-      richText = {
-        ...(effects !== undefined ? { effects } : {}),
-        ...(typeof onDraftChange === "function"
-          ? {
-              onDraftChange: onDraftChange as NonNullable<
-                ComposerCustomization["richText"]
-              >["onDraftChange"],
-            }
-          : {}),
-      };
+function decodeScopeList(
+  scope: string,
+  rawScopes: unknown,
+): PluginComposerScope["kind"][] | undefined {
+  if (rawScopes === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(rawScopes)) {
+    throw new Error(`${scope}: "scopes" must be an array when set`);
+  }
+  for (const item of rawScopes) {
+    if (
+      typeof item !== "string" ||
+      !VALID_COMPOSER_SCOPES.has(item as PluginComposerScope["kind"])
+    ) {
+      throw new Error(`${scope}: invalid scope kind ${JSON.stringify(item)}`);
     }
   }
-
-  return {
-    ...(actions !== undefined ? { actions } : {}),
-    ...(banners !== undefined ? { banners } : {}),
-    ...(plusMenu !== undefined ? { plusMenu } : {}),
-    ...(sendMenu !== undefined ? { sendMenu } : {}),
-    ...(richText !== undefined ? { richText } : {}),
-    ...(popups !== undefined ? { experimental_popups: popups } : {}),
-  };
+  // Preserves Cloudroom's side-chat composer scope (ADR 0189).
+  return rawScopes as PluginComposerScope["kind"][];
 }
 
-/**
- * Validate one registration while isolating composer customization failures.
- * The host and test harness inject their own rejection reporters.
- */
 export function collectComposerCustomization(
   registration: unknown,
   seenIds: Set<string>,
   onRejected: RejectionReporter,
   seenPopupIds = new Set<string>(),
 ): ComposerCustomization | null {
-  const kind = "composer.customize";
+  const scope = "composer.customize";
   try {
-    const raw = registration as Record<string, unknown> | null;
-    const id = requireSlotId(kind, raw?.id);
-    const scopes = raw?.scopes;
-    if (scopes !== undefined) {
-      if (!Array.isArray(scopes)) {
-        throw new Error(`${kind}: "scopes" must be an array when set`);
-      }
-      for (const scope of scopes) {
-        if (
-          scope !== "thread" &&
-          scope !== "queued-message" &&
-          scope !== "side-chat" &&
-          scope !== "new-thread"
-        ) {
-          throw new Error(
-            `${kind}: invalid scope kind ${JSON.stringify(scope)}`,
-          );
-        }
-      }
-    }
-    requireUniqueId(kind, seenIds, id);
-    return {
-      id,
-      ...(scopes !== undefined
-        ? {
-            // Cloudroom keeps BB's side-chat composer scope (ADR 0189).
-            scopes: scopes as PluginComposerScope["kind"][],
-          }
-        : {}),
-      ...parseRegions(`${kind}(${id})`, raw ?? {}, onRejected, seenPopupIds),
-    };
-  } catch (error) {
-    onRejected(error instanceof Error ? error.message : String(error));
+    const record = asNullableRecord(registration);
+    const id = requireSlotId(scope, record?.id);
+    const scopes = decodeScopeList(scope, record?.scopes);
+    requireUniqueId(scope, seenIds, id);
+
+    const regionScope = `${scope}(${id})`;
+    const body = record ?? {};
+    const actions = collectKeyedEntries(
+      `${regionScope}.actions`,
+      body.actions,
+      onRejected,
+      decodeActionEntry,
+    );
+    const banners = collectKeyedEntries(
+      `${regionScope}.banners`,
+      body.banners,
+      onRejected,
+      decodeBannerEntry,
+    );
+    const plusMenu = collectKeyedEntries(
+      `${regionScope}.plusMenu`,
+      body.plusMenu,
+      onRejected,
+      decodeMenuEntry,
+    );
+    const sendMenu = collectKeyedEntries(
+      `${regionScope}.sendMenu`,
+      body.sendMenu,
+      onRejected,
+      decodeMenuEntry,
+    );
+    const popups = collectKeyedEntries(
+      `${regionScope}.experimental_popups`,
+      body.experimental_popups,
+      onRejected,
+      decodePopupEntry,
+      seenPopupIds,
+    );
+    const richText = decodeRichTextConfig(
+      regionScope,
+      body.richText,
+      onRejected,
+    );
+
+    const customization: ComposerCustomization = { id };
+    if (scopes !== undefined) customization.scopes = scopes;
+    if (actions !== undefined) customization.actions = actions;
+    if (banners !== undefined) customization.banners = banners;
+    if (plusMenu !== undefined) customization.plusMenu = plusMenu;
+    if (sendMenu !== undefined) customization.sendMenu = sendMenu;
+    if (richText !== undefined) customization.richText = richText;
+    if (popups !== undefined) customization.experimental_popups = popups;
+    return customization;
+  } catch (err) {
+    onRejected(err instanceof Error ? err.message : String(err));
     return null;
   }
 }

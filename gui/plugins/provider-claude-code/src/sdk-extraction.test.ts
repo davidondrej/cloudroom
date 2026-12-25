@@ -13,7 +13,9 @@ describe("resolveClaudeModelContextWindowHint", () => {
     "claude-mythos-5-1",
     "claude-opus-5-5",
     "claude-opus-5-5-20260701",
+    "claude-opus-5-6",
     "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
     "fable",
     "best",
   ])("treats %s as a 1M-context model", (model) => {

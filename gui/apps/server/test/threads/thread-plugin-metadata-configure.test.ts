@@ -16,6 +16,7 @@ import { textInput } from "../helpers/prompt-input.js";
 import {
   seedEnvironment,
   seedHostSession,
+  seedPrimaryHost,
   seedProjectWithSource,
   seedThread,
   seedThreadRuntimeState,
@@ -140,6 +141,7 @@ describe("thread plugin metadata in agent configuration", () => {
       const { host } = seedHostSession(server.deps, {
         id: "host-plugin-metadata-configure",
       });
+      seedPrimaryHost(server.deps, host.id);
       const { project } = seedProjectWithSource(server.deps, {
         hostId: host.id,
       });
@@ -209,6 +211,7 @@ describe("thread plugin metadata in agent configuration", () => {
       const { host } = seedHostSession(server.deps, {
         id: "host-plugin-metadata-spawn",
       });
+      seedPrimaryHost(server.deps, host.id);
       const { project } = seedProjectWithSource(server.deps, {
         hostId: host.id,
         path: workspacePath,

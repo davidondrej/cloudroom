@@ -59,7 +59,7 @@ export function experimental_defineHostEntry(args) {
 `;
 
 const ROOT_SDK_STUB = `
-export const PLUGIN_CLI_OUTPUT_MAX_BYTES = 1024 * 1024;
+export const PLUGIN_CLI_OUTPUT_MAX_BYTES = 8 * 1024 * 1024;
 export function defineRpcContract(contract) { return contract; }
 ${HOST_ENTRY_HELPER}`;
 

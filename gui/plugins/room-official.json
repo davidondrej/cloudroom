@@ -62,6 +62,10 @@
     "category": "agents-and-providers",
     "screenshots": []
   },
+  "provider-a0lite": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
   "provider-acp": {
     "category": "agents-and-providers",
     "screenshots": []
@@ -112,6 +116,18 @@
   },
   "wallpaper": {
     "category": "themes-and-appearance",
+    "screenshots": []
+  },
+  "streamer-mode": {
+    "category": "security",
+    "screenshots": []
+  },
+  "sites": {
+    "category": "cloud-and-remote",
+    "screenshots": []
+  },
+  "swarm": {
+    "category": "agents-and-providers",
     "screenshots": []
   },
   "secrets": {

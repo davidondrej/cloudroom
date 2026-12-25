@@ -1,5 +1,7 @@
-import { COMPUTER } from "@cloudroom/domain";
+import { COMPUTER, DIRECTOR_PLUGIN_ID } from "@cloudroom/domain";
 import type { Hono, MiddlewareHandler } from "hono";
+import { stream } from "hono/streaming";
+import type { NativeSessionBatch } from "@cloudroom/sdk";
 import type { AppDeps } from "../../types.js";
 import type { PluginService } from "../plugins/plugin-service.js";
 import type { PluginCatalogService } from "../plugin-catalog/plugin-catalog-service.js";
@@ -8,10 +10,14 @@ import { assertHumanClick, isHumanClick } from "../../human-click.js";
 import { HUMAN_CLICK_REQUIRED_CODE } from "@cloudroom/config/human-click";
 import { getThread, getThreadSectionById } from "@cloudroom/db";
 import { z } from "zod";
-import { threadGoalSetRequestSchema, updateThreadRequestSchema } from "@cloudroom/server-contract";
+import { piSetupEventSchema, threadGoalSetRequestSchema, updateThreadRequestSchema } from "@cloudroom/server-contract";
 import { cloudGitThreadId } from "@cloudroom/domain";
 import { cloudGitResponse } from "./git.js";
-import { cloudroom, isCloudThread } from "./commands.js";
+import { cloudroom, importedThreadIds, isCloudThread } from "./commands.js";
+import { hostedSiteSchema, openHostedBrowserTab } from "./hosting-tab.js";
+import { publishable, publishSchema, publishState, startPublish } from "./publish-site.js";
+import { movableFile, saveAttachmentsState, savePathSchema, saveState, startSave, startSaveAttachments } from "./save-file.js";
+import { sendStoredFilePart, startStoredFile } from "./stored-files.js";
 import { cloudroomAccount } from "./account.js";
 import { packPlugin } from "./plugin-publish.js";
 import { checkPreviewsNow, macAccess, macAccessLevels, setMacAccess } from "./previews.js";
@@ -20,26 +26,26 @@ import { secondsSinceFirstLaunch } from "./setup-telemetry.js";
 import { teleports } from "./teleport.js";
 import {
   binding,
-  command,
+  isFailedStart,
   sessionThreads,
   teleportBlocked,
   teleportProgress,
 } from "./store.js";
 import { browserRequestProblem } from "../../browser-request-guard.js";
-import { cancelClaudeToken, claudePlan, connectClaude, isClaudeApiKey, withClaudeTokenRun } from "./claude-token.js";
+import { cancelClaudeToken, claudePlan, connectClaude, hasActiveClaudeTokenRun, isClaudeApiKey, submitClaudeTokenCode, withClaudeTokenRun } from "./claude-token.js";
 import { startClaudeVersionSync } from "./harness-versions.js";
 import { macAgentWarnings, macHermesSignIn, macInstalledAgents, macSignedInAgents } from "./mac-agents.js";
 import { disconnectAgent, restoreAgent, signOutMac } from "./agent-logins.js";
 import { autoDeleteDaysSchema, readAutoDelete, saveAutoDelete, startAutoDeleteSync } from "./auto-delete.js";
 import { threadAccessSchema, threadAccessSettingSchema } from "./thread-access.js";
-import { importRoomThreads } from "./bb-import.js";
-import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, type LeftOut } from "./session-import.js";
+import { importRoomThreads, requireThisComputer } from "./bb-import.js";
+import { claudeHome, findSessions, importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, type LeftOut } from "./session-import.js";
 import { conductorAppFound } from "./session-import-more.js";
 import { exportableChats, exportChats } from "./chat-export.js";
 import { copyToMac, openOnMac, teleportingToLocal, teleportToLocal } from "./teleport-local.js";
 import { cancelMacCodexLogin, cloudEnvironmentRequestSchema, macCodexLogin, macMcpServers, macSkills, macVariables, sandboxThread, startMacCodexLogin, type CloudEnvironmentRequest } from "./sandboxes.js";
 import { CloudroomError } from "./client.js";
-import { projectLoopSettings } from "./project-loops.js";
+import { adoptLoops, loopHome, projectLoopSettings, type HomedLoop } from "./project-loops.js";
 import { recentCloudRuns, tokenUsageSince, weightedRun, type CloudRun } from "./loop-usage.js";
 import { macClis } from "./clis.js";
 import { deepSearch } from "./deep-search.js";
@@ -54,10 +60,12 @@ import {
 } from "../threads/thread-teleport.js";
 import { emitPluginThreadUnarchived } from "../plugins/plugin-thread-events.js";
 import { assertValidParentThread } from "../threads/thread-parent.js";
+import { invalidateConnectorNamesCache } from "../threads/thread-connectors.js";
 import { queueChildThreadStuckNotice, queueChildThreadTurnNotificationBestEffort } from "../threads/child-thread-notifications.js";
 import { acceptThreadSendRequest } from "../threads/thread-send-request.js";
 import { reportBug } from "./bug-reports.js";
 import { threadCredits } from "./thread-credits.js";
+import { hostingRequest, publishThreadSite, threadSite } from "./thread-site.js";
 import { continueShare, setShareAutoUpdate, shareClicked, shareThread, stopSharing, threadShare } from "./shares.js";
 import { downloadsFor as localModelDownloads, getLocalModelsSnapshot, removeLocalModelDownloads, startLocalModelDownload, useDetectedLocalModel } from "./local-models.js";
 import { applySetupBundle, exportSetupBundle, setupApplyBodySchema, shareSetupBundle, summarizeSetupBundle } from "./setup-bundle.js";
@@ -65,17 +73,22 @@ import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
 import { starPrompt, starRepo } from "./star-prompt.js";
-import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
+import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, directorTrialOpen, freePlanLoopsReady, inviteTicket, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
+import { quietNudge, quietNudgeOpened } from "./quiet-nudge.js";
 import { activation, noteSkillDone } from "./activation.js";
+import { GHOST_AGENTS, GHOST_ASKS, ghostOffer } from "./ghost-chats.js";
 import { copyMacGithub, disconnectGithub, githubAccount, githubAuth } from "./github-login.js";
 import { addGitlabRepo, addGithubRepo, projectBranches, macRepoSuggestions, repoSuggestions } from "./repo-suggestions.js";
 import { projectSuggestion } from "./project-nudge.js";
-import { promptSuggestion, promptSuggestionEvent } from "../threads/prompt-suggestion.js";
+import { acceptGpuOffer, gpuOffer } from "./gpu-offer.js";
+import { answerLoopOffer, loopOffer } from "./loop-offer.js";
+import { promptSuggestion, promptSuggestionDefaultModel, promptSuggestionEvent } from "../threads/prompt-suggestion.js";
 import { skillSuggestion, skillSuggestionEvent } from "../threads/skill-suggestion.js";
+import { startsAgentsByHand } from "../system/agent-starts.js";
 import { readUiPreferences } from "../system/ui-preferences.js";
 import { readWrapped } from "../system/wrapped.js";
 import { forgetCloudAccountSwitch, noteCloudAccountSwitch } from "./account-switches.js";
-import { ACTIVATION_STEPS, CLOUD_CHOICE_ACTIONS, CLOUD_CHOICE_REASONS, CORNER_ANSWERS, CORNER_CARDS, FEATURE_USAGE_EXECUTIONS, FEATURE_USAGE_KEYS, POPUP_DETAILS, POPUPS, SETUP_ACTIONS, SETUP_AGENTS, SETUP_DETAILS, SETUP_STEPS, SHARE_CLICKS, UPGRADE_PROMPT_DETAILS, UPGRADE_PROMPTS, WRAPPED_ACTIONS } from "../system/telemetry.js";
+import { ACTIVATION_STEPS, CLOUD_CHOICE_ACTIONS, CLOUD_CHOICE_REASONS, CORNER_ANSWERS, CORNER_CARDS, FEATURE_USAGE_EXECUTIONS, FEATURE_USAGE_KEYS, GHOST_ACTIONS, POPUP_DETAILS, POPUPS, SETUP_ACTIONS, SETUP_AGENTS, SETUP_DETAILS, SETUP_STEPS, SHARE_CLICKS, UPGRADE_PROMPT_DETAILS, UPGRADE_PROMPTS, WRAPPED_ACTIONS } from "../system/telemetry.js";
 
 const SAFE_SETTINGS_SEARCH = /^(?=.{2,40}$)\p{L}+(?: \p{L}+){0,3}$/u;
 // A Cloud loop run's request (auto_<loop>_<due>), the website's name for the run that starts its thread.
@@ -86,6 +99,9 @@ function gitlabRouteError(error: unknown): never {
   const status = error.status ?? 503;
   throw new ApiError(status as ConstructorParameters<typeof ApiError>[0], error.code ?? "gitlab_request", error.message);
 }
+
+/** One switch-on at a time, so two reads at once can't start the plugin twice. */
+let directorTrialStarting = false;
 
 export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: PluginService, catalog?: PluginCatalogService): void {
   cloudroom(deps).teleportRecovery = () => teleports(deps).recover();
@@ -107,12 +123,14 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     remove: (thread) => deleteThreadOnMac(deps, thread),
   };
   cloudroom(deps).childTurnEnded = (child, turnStatus, failureReason, turnId) => void queueChildThreadTurnNotificationBestEffort(deps, { childThread: child, parentThreadId: child.parentThreadId, turnStatus, failureReason, cloud: true, ...(turnId ? { turnId } : {}) });
-  cloudroom(deps).childNotStarted = (childThreadId, reason) => queueChildThreadStuckNotice(deps, { childThreadId, kind: "not-started", reason });
+  cloudroom(deps).childNotStarted = (childThreadId, reason, queued) => queueChildThreadStuckNotice(deps, { childThreadId, kind: "not-started", reason, queued });
   cloudroom(deps).childTold = (parent, childId, text, queue) => acceptThreadSendRequest(deps, { thread: parent, payload: { input: [{ type: "text", text, mentions: [] }], mode: queue ? "queue-if-active" : "steer-if-active", senderThreadId: childId } });
   startClaudeVersionSync(deps, () => cloudroom(deps).teleportClient());
   startAutoDeleteSync(deps);
   const localOnly: MiddlewareHandler = async (context, next) => {
-    const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
+    // JSON keeps out another site's plain form post. A PUT can't be one, so a stored file's parts may be plain bytes.
+    const bytes = context.req.method === "PUT" && context.req.path.startsWith("/api/v1/cloudroom/stored-files/");
+    const problem = browserRequestProblem(context, deps, { requireJsonForMutation: !bytes });
     if (problem) return context.json({ message: "Use the local Cloudroom app or CLI." }, problem.status);
     return next();
   };
@@ -167,6 +185,38 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     else await shareClicked(deps, id, body.action);
     return context.json(null);
   });
+  // The Share menu's "The site" (docs/scopes/hosting-offering.md#share-menu).
+  app.get("/api/v1/cloudroom/threads/:id/site", async context => context.json(await threadSite(deps, context.req.param("id"))));
+  app.post("/api/v1/cloudroom/threads/:id/site", async context => {
+    const input = z.object({ name: z.string().min(1).max(63), update: z.boolean() }).strict().parse(await context.req.json());
+    return context.json(await publishThreadSite(deps, context.req.param("id"), input));
+  });
+  // The built-in browser's Publish button (docs/scopes/hosting-offering.md#publish-button).
+  app.get("/api/v1/cloudroom/threads/:id/publish", context => context.json(publishState(deps, context.req.param("id"))));
+  app.get("/api/v1/cloudroom/threads/:id/publishable", async context => context.json(await publishable(deps, context.req.param("id"), z.array(publishSchema.shape.url).min(1).max(10).parse(context.req.queries("url")))));
+  app.post("/api/v1/cloudroom/threads/:id/publish", async context => {
+    const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
+    if (problem) return context.json({ message: "Use the local Cloudroom app or CLI." }, problem.status);
+    return context.json(startPublish(deps, context.req.param("id"), publishSchema.parse(await context.req.json())));
+  });
+  // The file preview's Save card (docs/scopes/storage-offering.md#save-card).
+  app.get("/api/v1/cloudroom/threads/:id/save-file", async context => context.json(await saveState(deps, context.req.param("id"), savePathSchema.parse(context.req.query("path")))));
+  app.post("/api/v1/cloudroom/threads/:id/save-file", async context => {
+    const { path, move } = z.object({ path: savePathSchema, move: z.boolean().optional() }).strict().parse(await context.req.json());
+    return context.json(startSave(deps, context.req.param("id"), path, move));
+  });
+  app.get("/api/v1/cloudroom/threads/:id/movable-file", async context => context.json(await movableFile(deps, context.req.param("id"))));
+  // Auto-saving uploaded chat attachments to Cloud Storage (docs/scopes/storage-offering.md#auto-save-uploads).
+  app.post("/api/v1/cloudroom/save-attachments", async context => context.json(startSaveAttachments(deps, await context.req.json())));
+  app.get("/api/v1/cloudroom/save-attachments/:id", context => context.json(saveAttachmentsState(context.req.param("id"))));
+  // A file too big to attach, on its way to cloud storage (docs/scopes/storage-offering.md#too-big-to-attach).
+  app.post("/api/v1/cloudroom/stored-files", async context => context.json(await startStoredFile(deps, await context.req.json())));
+  app.put("/api/v1/cloudroom/stored-files/:id", async context => {
+    const at = z.coerce.number().int().nonnegative().parse(context.req.query("at")), part = context.req.raw.body;
+    if (!part) return context.json({ message: "This part is empty." }, 400);
+    await sendStoredFilePart(deps, context.req.param("id"), at, part);
+    return context.body(null, 204);
+  });
   // The relay's signal that the account's Cloud threads changed, or the connect plugin after its tunnel came up or went
   // down (#237). The relay strips this header from visitors' requests; a forged one only makes the app list, every 5 s.
   app.post("/api/v1/cloudroom/threads-changed", async context => {
@@ -192,7 +242,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const thread = getThread(deps.db, context.req.param("id"));
     if (!thread) return context.json({ message: "Thread not found" }, 404);
     const cloud = listThreadWithDescendants(deps, thread).filter((item) => item.executionTarget === "cloud" && !item.archivedAt && !item.deletedAt);
-    const signal = AbortSignal.any([context.req.raw.signal, AbortSignal.timeout(5_000)]);
+    const signal = AbortSignal.any([context.req.raw.signal, AbortSignal.timeout(8_000)]);
     return context.json({ running: await cloudroom(deps).runningInCloud(cloud.map(item => item.id), signal) });
   });
   app.get("/api/v1/cloudroom/connect", async context => context.json(await connectAccount(deps)));
@@ -215,6 +265,18 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     return context.json(await importRoomThreads(deps, input.hostId));
   });
   app.get("/api/v1/cloudroom/import/sessions", async context => {
+    if (context.req.header("Accept") === "application/x-ndjson") {
+      context.header("Content-Type", "application/x-ndjson; charset=utf-8");
+      context.header("Cache-Control", "no-store");
+      return stream(context, async output => {
+        const send = (batch: NativeSessionBatch) => output.writeln(JSON.stringify(batch));
+        await findSessions(deps, claudeHome(), {
+          signal: context.req.raw.signal,
+          report: (harness, chats, error) => void send({ harness, sessions: chats.map(({ id, updatedAt }) => ({ id, updatedAt })), error }),
+        });
+        await send({ conductorApp: conductorAppFound() });
+      });
+    }
     const left: LeftOut = { skipped: [], leftOut: [] };
     const sessions = await listNativeSessions(deps, context.req.query("claudeConfigDir") || undefined, left);
     return context.json({ sessions, ...left, conductorApp: conductorAppFound() });
@@ -222,7 +284,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/import/sessions", async context => {
     const input = z.object({
       hostId: z.string().min(1),
-      sessions: z.array(z.object({ harness: z.enum(["claude-code", "codex", "pi", "acp-hermes-agent", "t3code", "conductor"]), id: z.string().min(1) }).strict()).min(1).max(2000),
+      sessions: z.array(z.object({ harness: z.enum(["claude-code", "codex", "pi", "acp-hermes-agent", "acp-antigravity", "acp-opencode", "acp-cursor", "t3code", "conductor"]), id: z.string().min(1) }).strict()).min(1).max(2000),
       claudeConfigDir: z.string().min(1).max(4096).optional(),
       allOrNothing: z.boolean().optional(),
     }).strict().parse(await context.req.json());
@@ -289,6 +351,16 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const hides = parsed.data.action === "hidden" ? await recordChecklistHide(deps).catch(() => null) : null;
     return context.json({ ok: true, hides });
   });
+  app.get("/api/v1/cloudroom/ghost-chats", async (context) => {
+    const { hostId, closed, turn } = z.object({ hostId: z.string().min(1), closed: z.string(), turn: z.enum(["true", "false"]) }).parse(context.req.query());
+    requireThisComputer(deps, hostId);
+    return context.json(await ghostOffer(deps, { hostId, closed: closed.split(","), turn: turn === "true" }));
+  });
+  app.post("/api/v1/cloudroom/ghost-chats", async (context) => {
+    const properties = z.object({ ask: z.enum(GHOST_ASKS), action: z.enum(GHOST_ACTIONS), agent: z.enum(GHOST_AGENTS).optional() }).strict().parse(await context.req.json());
+    deps.telemetry.capture({ name: "ghost_chats", properties });
+    return context.json({ ok: true });
+  });
   app.get("/api/v1/cloudroom/time-in-app", async (context) => {
     return context.json(await timeInApp(deps));
   });
@@ -315,7 +387,17 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // `?fresh=1` reads the website again (at most every 30 s): a strike is saved seconds after the turn that caused it.
   app.get("/api/v1/cloudroom/popups", async (context) => {
     const state = await popupState(deps, context.req.query("fresh") === "1");
-    return context.json(state && { ...state, cardsLeft: cardsLeft(state) });
+    if (!state) return context.json(null);
+    // The Director trial (docs/scopes/director.md#trial): switch it on once, after plugins finished starting (a
+    // switch-on during startup can be lost). Its tour then asks the user to turn it on. A failed try runs again.
+    if (!directorTrialStarting && state.directorTrial && directorTrialOpen(deps)) {
+      directorTrialStarting = true;
+      void deps.providerRegistry.whenRegistrationsSettled().then(() => plugins.setEnabled(DIRECTOR_PLUGIN_ID, true))
+        .catch((error: unknown) => deps.logger.warn({ error }, "Director trial: could not switch the Director on"))
+        .finally(() => { directorTrialStarting = false; });
+    }
+    const hideEarlyFree = state.planLoops?.mode === "free" && state.planLoops.day < 3 && !(await freePlanLoopsReady(deps));
+    return context.json({ ...state, ...(hideEarlyFree ? { planLoops: null } : {}), cardsLeft: cardsLeft(state), byHand: startsAgentsByHand(deps.db, await importedThreadIds(deps)) });
   });
   // "I understand" on the first-strike banner and dismissal of the Cloud-to-Local handoff band (docs/scopes/uncensored.md).
   app.post("/api/v1/cloudroom/strike", async (context) => context.json({ ok: await confirmStrike(deps).catch(() => false) }));
@@ -336,6 +418,13 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
   // The call ticket at the top right (docs/scopes/calls.md#the-ticket-in-the-app): null when the account is owed none.
   app.get("/api/v1/cloudroom/call-ticket", async (context) => context.json({ ticket: await callTicket(deps) }));
+  // The friend invite ticket above the sidebar's credits (docs/scopes/invites.md): what it pays, then the link to copy.
+  app.get("/api/v1/cloudroom/invite", async (context) => context.json({ ticket: await inviteTicket(deps) }));
+  app.post("/api/v1/cloudroom/invite", async (context) => {
+    z.object({}).strict().parse(await context.req.json());
+    try { return context.json({ url: await cloudroom(deps).sandboxes.inviteLink() }); }
+    catch (error) { referralsRouteError(error); }
+  });
   app.get("/api/v1/cloudroom/star-prompt", async (context) => context.json(await starPrompt(deps)));
   app.post("/api/v1/cloudroom/star-prompt", async (context) => {
     z.object({}).strict().parse(await context.req.json());
@@ -364,6 +453,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const { agents, ...step } = parsed.data;
     const choices = step.step === "agent" && step.action === "done" ? { copy_logins: await copyLogins(deps), mac_access: await macAccess(deps) } : {};
     deps.telemetry.capture({ name: "setup_step", properties: { ...step, ...(agents ? { agents: agents.join(",") } : {}), ...choices, seconds_since_first_launch: secondsSinceFirstLaunch() } });
+    return context.json({ ok: true });
+  });
+  app.post("/api/v1/cloudroom/pi-setup", async (context) => {
+    const parsed = piSetupEventSchema.safeParse(await context.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiError(400, "invalid_pi_setup", "Invalid Pi setup event.");
+    deps.telemetry.capture({ name: "pi_setup", properties: parsed.data });
     return context.json({ ok: true });
   });
   app.post("/api/v1/cloudroom/settings-search-miss", async (context) => {
@@ -426,6 +521,15 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     if (!parsed.success) throw new ApiError(400, "invalid_feature_usage", "Invalid feature usage.");
     deps.telemetry.recordFeatureUsage(parsed.data.execution, parsed.data.counts);
     return context.json({ ok: true });
+  });
+  app.post("/api/v1/cloudroom/voice-token", async (context) => {
+    const parsed = z.object({ seconds: z.number().min(0), done: z.boolean(), problem: z.string().max(64).optional() }).safeParse(await context.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiError(400, "invalid_request", "Invalid live voice request.");
+    // No live words is no error for the user: the recording is transcribed as before.
+    return context.json(await cloudroom(deps).sandboxes.voiceToken(parsed.data).catch((error: unknown) => {
+      if (error instanceof CloudroomError) throw new ApiError(502, "voice_token_unavailable", error.message);
+      throw error;
+    }));
   });
   app.post("/api/v1/cloudroom/bug-reports", async (context) => {
     const parsed = z.object({ message: z.string().trim().min(1).max(4000), threadId: z.string().min(1).max(200).optional() }).strict().safeParse(await context.req.json().catch(() => null));
@@ -522,7 +626,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // Cloud automations (ADR 0212): the website stores and runs them, so they keep running while this Mac is off.
   // A child Cloud thread shares its parent's sandbox, so the website gets the parent and the child's own session.
   app.post("/api/v1/cloudroom/account/automations", async (context) => {
-    const input = z.object({ action: z.enum(["list", "create", "update", "run", "runs", "history", "delete", "hook", "unhook", "events", "ack", "settings", "report", "reports", "averages"]), thread: z.string().min(1).max(64).optional(), project: z.string().min(1).max(64).optional() }).passthrough().parse(await context.req.json());
+    const { cached, ...input } = z.object({ action: z.enum(["list", "create", "update", "run", "runs", "history", "delete", "hook", "unhook", "events", "ack", "settings", "report", "reports", "averages", "experimental_agents"]), thread: z.string().min(1).max(64).optional(), project: z.string().min(1).max(64).optional(), cached: z.boolean().optional() }).passthrough().parse(await context.req.json());
     let body: Record<string, unknown> = input;
     // A fresh-thread loop made from a project needs no thread: this Mac sends the project's settings (ADR 20261101-004659).
     // From a Local thread, with no Cloud thread to re-prompt, it is made from that thread's project.
@@ -530,7 +634,8 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const project = input.project ?? (local && !isCloudThread(local) && !local.archivedAt && !local.deletedAt && input.new_thread !== false ? local.projectId : undefined);
     if (input.action === "create" && project && (!input.thread || !input.project && local && !isCloudThread(local))) {
       const { thread: _thread, ...rest } = input;
-      body = { ...rest, project, settings: await projectLoopSettings(deps, project, cloudroom(deps).sandboxes.vpsConnected) };
+      const model = typeof rest.model === "string" ? rest.model : undefined;
+      body = { ...rest, project, settings: await projectLoopSettings(deps, project, cloudroom(deps).sandboxes.vpsConnected, model) };
     } else if (input.action === "reports") {
       // Loops → Review (ADR 0298): a Cloud loop run's report is found by the run's request, which started its thread's session.
       const ids = z.object({ runs: z.array(z.string()).max(300), threads: z.array(z.string()).max(300) }).parse(input);
@@ -543,8 +648,17 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       for (let parent = root.parentThreadId ? getThread(deps.db, root.parentThreadId) : null; parent && isCloudThread(parent); parent = parent.parentThreadId ? getThread(deps.db, parent.parentThreadId) : null) root = parent;
       const session = binding(deps.db, thread.id)?.sessionId;
       body = { ...input, thread: root.id, ...(session ? { session } : {}) };
+    } else if (input.action === "list" && input.thread) {
+      // A shared-sandbox child's are filed under the sandbox's thread.
+      body = { ...input, thread: sandboxThread(binding(deps.db, input.thread)?.coreUrl ?? "") ?? input.thread };
     }
-    const answer = await cloudroom(deps).sandboxes.automations(body).catch((error: unknown) => {
+    const { sandboxes } = cloudroom(deps);
+    const home = input.computer || input.action === "list" || input.action === "create" ? await loopHome(deps, sandboxes) : null;
+    if (input.computer) {
+      if (!home) throw new ApiError(409, "cloud_automation", `Turn on computer access on this ${COMPUTER} first.`);
+      body = { ...body, computer: home };
+    }
+    const answer = await sandboxes.automations(body, { cached: cached === true }).catch((error: unknown) => {
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 404 || status === 429 ? status : status ? 400 : 503, "cloud_automation", error instanceof Error ? error.message : String(error));
     });
@@ -555,14 +669,16 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     }
     // A child's loop names the sandbox's root thread and the child's session; `session_thread_id` is that session's
     // thread here, so the sidebar marks the child (#1136). One read for the whole list.
-    const loops = input.action === "list" ? (answer as { automations?: { session_id?: string | null }[] }).automations : undefined;
+    const { automation, automations: loops } = answer as { automation?: HomedLoop; automations?: HomedLoop[] };
+    if (home) adoptLoops(deps, sandboxes, home, loops ?? (automation ? [automation] : []), input.action === "create");
     if (!loops?.length) return context.json(answer);
     const threads = sessionThreads(deps.db, [...new Set(loops.flatMap((loop) => loop.session_id ?? []))]);
     return context.json({
       ...(answer as object),
       automations: loops.map((loop) => {
         const thread = loop.session_id ? threads.get(loop.session_id) : undefined;
-        return thread ? { ...loop, session_thread_id: thread } : loop;
+        const computer = { name: loop.computer?.name ?? null, here: home && loop.computer?.picker === home.picker };
+        return { ...loop, computer, ...(thread ? { session_thread_id: thread } : {}) };
       }),
     });
   });
@@ -576,7 +692,11 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/account/snippets", async (context) => {
     if (getGateAuthKind(context) !== null) return context.json({ message: "Use the Snippets plugin on this device." }, 403);
     const body = z.record(z.string(), z.unknown()).parse(await context.req.json());
-    return context.json(await cloudroom(deps).sandboxes.snippets(body) as Record<string, unknown>);
+    // The website's 409 (the library changed) and 413 (too big) pass through, not as a 500 (#3791).
+    return context.json(await cloudroom(deps).sandboxes.snippets(body).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      throw new ApiError(status === 403 || status === 409 || status === 413 ? status : status ? 400 : 503, "cloud_snippets", error instanceof Error ? error.message : String(error));
+    }) as Record<string, unknown>);
   });
 
   // Organizations (docs/scopes/organizations.md): the Organization plugin's requests, passed to the website as this account.
@@ -586,6 +706,23 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_org", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>);
+  });
+
+  // Connectors (docs/scopes/connectors.md): cloud-native MCP auth & tool gateway. Tokens never leave the website.
+  app.post("/api/v1/cloudroom/account/connectors", async (context) => {
+    const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
+    if (problem) return context.json({ message: "Use the local Cloudroom app or CLI." }, problem.status);
+    const body = z.object({ action: z.string().min(1).max(40) }).passthrough().parse(await context.req.json());
+    const timeoutMs = body.action === "call" ? 55_000 : 30_000;
+    const reply = await cloudroom(deps).sandboxes.connectors(body, timeoutMs, context.req.raw.signal).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      const mapped = status === 401 || status === 403 || status === 404 || status === 409 || status === 502 ? status : status ? 400 : 503;
+      throw new ApiError(mapped, "cloud_connectors", error instanceof Error ? error.message : String(error));
+    });
+    if (body.action === "add" || body.action === "remove" || body.action === "refresh" || body.action === "startOAuth" || body.action === "list") {
+      invalidateConnectorNamesCache();
+    }
+    return context.json(reply as Record<string, unknown>);
   });
   // Publishing a plugin for everyone (docs/scopes/plugins.md): the folder is packed here, and the website stores it as this account.
   app.post("/api/v1/cloudroom/account/plugins", async (context) => {
@@ -612,6 +749,33 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_project_shares", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>);
   });
+  // Phone push (ADR 20261119-190200): the push-notifications plugin's Local-thread notifications, sent to the website,
+  // whether the account has any (`phones`), and Connect's "Sign out all phones" (`forget`).
+  // Only this computer's own plugin: a remote host or phone must not send the owner's phones words of its own.
+  app.post("/api/v1/cloudroom/account/push", async (context) => {
+    if (getGateAuthKind(context) !== null) return context.json({ message: "Only this computer sends its phone notifications." }, 403);
+    const body = z.union([
+      z.object({ request_id: z.string().min(1).max(64), thread: z.string().min(1).max(64), kind: z.enum(["finished", "error", "question"]), title: z.string().max(200).optional(), text: z.string().max(400).optional() }).strict(),
+      z.object({ action: z.enum(["forget", "phones"]) }).strict(),
+    ]).parse(await context.req.json());
+    // Signed out answers 401 like its sibling routes, not an unhandled 500 in the log (#4582).
+    return context.json(await cloudroom(deps).sandboxes.push(body).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      throw new ApiError(status === 401 || status === 403 ? status : status ? 400 : 503, "cloud_push", error instanceof Error ? error.message : String(error));
+    }) as Record<string, unknown>);
+  });
+
+  // The notification a quiet paying customer gets, for the push-notifications plugin (quiet-nudge.ts), and its click.
+  app.post("/api/v1/cloudroom/account/quiet-nudge", async (context) => {
+    if (getGateAuthKind(context) !== null) return context.json({ message: "Only this computer asks for its notifications." }, 403);
+    const { opened } = z.object({ opened: z.literal(true).optional() }).strict().parse(await context.req.json());
+    const nudge = await (opened ? quietNudgeOpened(deps).then(() => null) : quietNudge(deps, plugins)).catch((error: unknown) => {
+      deps.logger.debug({ error }, "Quiet notification failed");
+      return null;
+    });
+    return context.json({ nudge });
+  });
+
   // The Director's lessons, settings, and Cloud state (docs/scopes/director.md): passed to the website as this account.
   app.post("/api/v1/cloudroom/account/director", async (context) => {
     if (getGateAuthKind(context) !== null) return context.json({ message: "Use the Director plugin on this device." }, 403);
@@ -621,7 +785,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       throw new ApiError(status === 401 || status === 403 ? status : status ? 400 : 503, "cloud_director", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>);
   });
-  // GPUs (docs/scopes/gpus.md): the GPU plugin's `room-cli gpu` steps, passed to the website as this account. Never
+  // GPUs and Macs (docs/scopes/gpus.md): the GPU plugin's `room-cli gpu` and `room-cli macos` steps, passed to the website as this account. Never
   // an approval: this server sends those itself, after a click on the card it shows (services/cloudroom/gpu.ts).
   app.post("/api/v1/cloudroom/account/gpu", async (context) => {
     const body = z.object({ argv: z.array(z.string().max(32_768)).max(200), thread: z.string().max(100).optional() }).strict().parse(await context.req.json());
@@ -632,8 +796,28 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     }) as Record<string, unknown>;
     if (body.thread && reply.approval) service.gpuApprovals.show(body.thread, reply.approval);
     // A stop cancels a request that may still have its card open: close it now, not at the next minute's re-check.
-    else if (body.thread && body.argv[0] === "stop") void service.gpuApprovals.recheck(body.thread);
+    else if (body.thread && body.argv[body.argv[0] === "macos" ? 1 : 0] === "stop") void service.gpuApprovals.recheck(body.thread);
     return context.json(reply);
+  });
+  // `room-cli deploy` (docs/scopes/hosting-offering.md) and `room-cli storage` (docs/scopes/storage-offering.md) from Local threads.
+  for (const product of ["hosting", "storage"] as const) app.post(`/api/v1/cloudroom/account/${product}`, async (context) => {
+    const body = z.object({ action: z.string().min(1).max(40), thread: z.string().max(100).optional() }).passthrough().parse(await context.req.json());
+    const { thread, ...forward } = body;
+    const reply = await hostingRequest<Record<string, unknown>>(deps, forward, product);
+    if (body.action === "deploy-commit" && thread) {
+      const site = hostedSiteSchema.safeParse(reply.site);
+      if (site.success) {
+        try { openHostedBrowserTab(deps.db, (id, revealTabId) => deps.hub.notifyThread(id, ["tabs-changed"], { revealTabId }), thread, site.data); } catch { /* best-effort */ }
+      }
+    }
+    return context.json(reply);
+  });
+  // `room-cli decide` from Local threads and loops (docs/scopes/decide.md): the website checks the files and questions.
+  app.post("/api/v1/cloudroom/account/decide", async (context) => {
+    return context.json(await cloudroom(deps).sandboxes.decide(await context.req.json()).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      throw new ApiError(status === 401 || status === 402 ? status : status ? 400 : 503, "cloud_decide", error instanceof Error ? error.message : String(error));
+    }) as Record<string, unknown>);
   });
   // Cloudroom Agent (docs/scopes/cloudroom-agent.md): its plugin asks for a token that can only buy inference, signed
   // in as this account. The account's own sign-in never leaves this server.
@@ -644,25 +828,16 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     }) as Record<string, unknown>);
   });
   // Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time acceptance, and scoped token.
-  let uncensoredRefreshDepth = 0;
   app.post("/api/v1/cloudroom/account/uncensored", async (context) => {
-    const parsed = z.object({ action: z.enum(["status", "accept", "refresh"]).optional() }).strict().safeParse(await context.req.json().catch(() => ({})));
+    const parsed = z.object({ action: z.enum(["status", "accept", "refresh", "poll"]).optional() }).strict().safeParse(await context.req.json().catch(() => ({})));
     const action = parsed.success ? (parsed.data.action ?? "status") : "status";
-    const result = await cloudroom(deps).sandboxes.uncensored(action).catch((error: unknown) => {
+    const result = await cloudroom(deps).sandboxes.uncensored(action === "poll" ? "status" : action).catch((error: unknown) => {
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 401 || status === 403 ? status : 503, "cloud_uncensored", error instanceof Error ? error.message : String(error));
-    }) as Record<string, unknown>;
-    if (action !== "status" || (uncensoredRefreshDepth === 0 && typeof result?.token === "string")) {
-      const plugin = plugins.list().find((entry) => entry.source === "builtin:provider-uncensored");
-      const handler = plugin ? plugins.getRpcHandler(plugin.id, "refresh") : null;
-      if (plugin && handler?.outcome === "found") {
-        uncensoredRefreshDepth += 1;
-        try {
-          await plugins.invokeRpcHandler(plugin.id, "refresh", handler.value, action !== "status", { kind: "client" });
-        } catch { /* best-effort: background poll still catches up */ } finally {
-          uncensoredRefreshDepth -= 1;
-        }
-      }
+    });
+    if (getGateAuthKind(context) !== null) {
+      const { token: _token, expiresAt: _expiresAt, baseUrl: _baseUrl, ...safe } = result;
+      return context.json(safe);
     }
     return context.json(result);
   });
@@ -744,7 +919,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // `signIn` marks cloud servers that use OAuth: "needed" until the user signs in once for the cloud, then "done".
   app.get("/api/v1/cloudroom/account/mcp", async (context) => {
     const servers = await macMcpServers();
-    const signIns = await cloudroom(deps).sandboxes.mcpSignIns(servers).catch((): Record<string, "needed" | "done"> => ({}));
+    const signIns = await cloudroom(deps).sandboxes.mcpSignIns(servers, context.req.query("envId") || null).catch((): Record<string, "needed" | "done"> => ({}));
     return context.json({ servers: servers.map(({ name, server }) => ({ name, macOnly: !server, ...(signIns[name] ? { signIn: signIns[name] } : {}) })) });
   });
   // The browser sign-in returns to this Mac; the tokens go straight to the website and never reach the app.
@@ -784,7 +959,11 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     if (input.enabled) cloudroom(deps).resetSignInCopy();
     return context.json({ ok: true });
   });
-  // Settings → General → DeepAPI: whether DeepAPI is paid from the account's Cloud Credits (ADR 20261115-235507).
+  app.post("/api/v1/cloudroom/account/deepapi-consent", async (context) => {
+    const { thread, id } = z.object({ thread: z.string().min(1).max(100), id: z.string().uuid() }).strict().parse(await context.req.json());
+    const approved = await cloudroom(deps).deepapiConsent(thread, id, context.req.raw.signal).catch(() => false);
+    return context.json({ approved });
+  });
   app.post("/api/v1/cloudroom/account/deepapi", async (context) => {
     const input = z.object({ enabled: z.boolean() }).strict().parse(await context.req.json());
     await cloudroom(deps).sandboxes.copyDeepapiKey(input.enabled);
@@ -814,12 +993,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
     if (problem) return context.json({ message: "Use the local Cloudroom app." }, problem.status);
     const input = z.object({ requestId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/), token: z.string().regex(/^sk-ant-oat[A-Za-z0-9_-]{20,}$/), plan: z.string().regex(/^[a-z_]{1,32}$/).optional(), follow: z.boolean().optional(), switched: switchedSchema }).strict().parse(await context.req.json());
-    noteCloudAccountSwitch("claude-code", input.switched);
+    const undoSwitch = noteCloudAccountSwitch("claude-code", input.switched);
     const status = await cloudroom(deps).claudeAuth("token", input.requestId, input.token, input.plan, input.follow).catch((error: unknown) => {
-      forgetCloudAccountSwitch("claude-code");
+      undoSwitch?.();
       throw error;
     });
-    if (status.state !== "connected") forgetCloudAccountSwitch("claude-code");
+    if (status.state !== "connected") undoSwitch?.();
     cloudroom(deps).restartAwake("claude-code");
     return context.json(status);
   });
@@ -832,6 +1011,14 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     app.post(`/api/v1/cloudroom/account/claude/${action}`, async context => {
       const input = z.object({ requestId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/), ...(action === "complete" ? { code: z.string().min(1).max(2048), state: z.string().min(1).max(512) } : {}) }).strict().parse(await context.req.json());
       if (action === "cancel" && cancelClaudeToken()) return context.json(await claudeStatus());
+      if (action === "complete" && hasActiveClaudeTokenRun()) {
+        const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
+        if (problem) return context.json({ message: "Use the local Cloudroom app." }, problem.status);
+        const code = String("code" in input ? input.code : "");
+        const state = String("state" in input ? input.state : "");
+        await submitClaudeTokenCode(code.includes("#") || !state ? code : `${code}#${state}`);
+        return context.json(await claudeStatus());
+      }
       return context.json(await cloudroom(deps).claudeAuth(action, input.requestId, "code" in input ? String(input.code) : undefined, "state" in input ? String(input.state) : undefined));
     });
   }
@@ -994,9 +1181,37 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     });
     return context.json({ projectId });
   });
+  app.post("/api/v1/cloudroom/account/gpu-offer", async context => {
+    const input = z.object({ threadId: z.string().min(1).max(200), itemId: z.string().min(1).max(500), early: z.boolean() }).strict().parse(await context.req.json());
+    const offer = await gpuOffer(deps, input).catch((error: unknown) => {
+      deps.logger.debug({ error }, "GPU offer check failed");
+      return null;
+    });
+    return context.json({ offer });
+  });
+  app.post("/api/v1/cloudroom/account/gpu-offer/accept", async context => {
+    await acceptGpuOffer(deps, z.object({ threadId: z.string().min(1).max(200), itemId: z.string().min(1).max(500) }).strict().parse(await context.req.json()));
+    return context.json({ ok: true });
+  });
+  app.post("/api/v1/cloudroom/account/loop-offer", async context => {
+    const { threadId, action } = z.object({ threadId: z.string().min(1).max(200), action: z.enum(["accepted", "dismissed"]).optional() }).strict().parse(await context.req.json());
+    if (action) await answerLoopOffer(deps, threadId, action);
+    return context.json({ offer: action ? null : await loopOffer(deps, plugins, threadId) });
+  });
+  app.post("/api/v1/cloudroom/account/refusal-check", async context => {
+    const input = z.object({ userMessage: z.string().max(20_000), agentReply: z.string().min(1).max(20_000) }).strict().parse(await context.req.json());
+    const refused = await cloudroom(deps).sandboxes.isSoftRefusal(input, context.req.raw.signal).catch((error: unknown) => {
+      deps.logger.debug({ error }, "Soft refusal check failed");
+      return false;
+    });
+    return context.json({ refused });
+  });
   app.post("/api/v1/cloudroom/account/prompt-suggestion", async context => {
     const { threadId } = z.object({ threadId: z.string().min(1).max(200) }).strict().parse(await context.req.json());
-    return context.json({ suggestion: await promptSuggestion(deps, threadId, context.req.raw.signal) });
+    return context.json({ suggestion: await promptSuggestion(deps, threadId, context.req.raw.signal, plugins) });
+  });
+  app.get("/api/v1/cloudroom/account/prompt-suggestion/model", async context => {
+    return context.json({ model: await promptSuggestionDefaultModel(deps, plugins) });
   });
   app.post("/api/v1/cloudroom/account/prompt-suggestion/event", async context => {
     const input = z.object({ threadId: z.string().min(1).max(200), action: z.enum(["shown", "accepted"]) }).strict().parse(await context.req.json());
@@ -1118,11 +1333,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/threads/:id/wake", async (context) => {
     const { reason } = await context.req.json<{ reason?: unknown }>().catch(() => ({ reason: undefined }));
     const id = context.req.param("id");
+    if (reason === "hover") return context.json({ ok: true }, 202);
     if (reason === "retry") {
       void cloudroom(deps).retryReconnect(id).catch(() => {});
       return context.json({ ok: true }, 202);
     }
-    void cloudroom(deps).wakeAhead(id, reason === "typing" ? "thread_typing" : "thread_view", reason !== "hover").catch(() => {});
+    void cloudroom(deps).wakeAhead(id, reason === "typing" ? "thread_typing" : "thread_view", true).catch(() => {});
     return context.json({ ok: true }, 202);
   });
   app.post("/api/v1/cloudroom/preload", async (context) => {
@@ -1154,9 +1370,11 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       const body = await context.req.json<unknown>();
       // A model or harness change switches the thread in place (ADR 0211); a new parent is saved to the website first.
       // Visibility, like the section, is sidebar state on this computer only (#2210).
-      if (body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).every((key) => ["title", "reasoningLevel", "model", "providerId", "parentThreadId", "sectionId", "visibility", "resend", "idleSessionOnly"].includes(key))) {
+      if (body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).every((key) => ["title", "reasoningLevel", "serviceTier", "model", "providerId", "parentThreadId", "sectionId", "visibility", "resend", "idleSessionOnly"].includes(key))) {
         const parentId = (body as { parentThreadId?: unknown }).parentThreadId;
-        if (parentId === undefined || parentId === thread.parentThreadId || thread.deletedAt || (parentId !== null && typeof parentId !== "string") || !updateThreadRequestSchema.safeParse(body).success) return next();
+        // Clearing a shared child's parent again still reaches Core, which may keep an archived parent's link (#4451).
+        const shared = sandboxThread(binding(deps.db, thread.id)?.coreUrl ?? "");
+        if (parentId === undefined || (parentId === thread.parentThreadId && (parentId !== null || !shared || shared === thread.id)) || thread.deletedAt || (parentId !== null && typeof parentId !== "string") || !updateThreadRequestSchema.safeParse(body).success) return next();
         if (["model", "providerId", "reasoningLevel"].some((key) => key in body)) return context.json({ message: "Change a Cloud thread's parent on its own, then change its model.", code: "cloudroom_parent_alone" }, 400);
         const sectionId = (body as { sectionId?: unknown }).sectionId;
         if (typeof sectionId === "string" && !getThreadSectionById(deps.db, sectionId)) throw new ApiError(404, "section_not_found", "Section not found");
@@ -1194,7 +1412,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       // A rejected start, prompt or side chat alike, is the one retryStart() accepts.
       const recovery = thread.deletedAt ? "This Cloud thread has been deleted and cannot be retried."
         : thread.archivedAt ? `Restore it first with \`room-cli thread unarchive ${thread.id}\`.`
-        : !binding(deps.db, thread.id)?.sessionId && command(deps.db, `first_${thread.id}`)?.state === "failed"
+        : isFailedStart(deps.db, thread.id)
           ? `This Cloud start was rejected; retry it with \`room-cli cloud retry-start ${thread.id}\`.`
           : `Check \`room-cli thread show ${thread.id}\` and \`room-cli thread output ${thread.id}\` first, and send a follow-up only if work is really unfinished.`;
       return context.json({ message: `thread retry is for Local threads. ${recovery}`, code: "cloudroom_unsupported" }, 409);

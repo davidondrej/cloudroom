@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useReducer } from "react";
-import { COMPUTER_TITLE, type TeleportLocalStep, type Thread } from "@cloudroom/domain";
+import { COMPUTER_TITLE, isMentionableHiddenThread, type TeleportLocalStep, type Thread } from "@cloudroom/domain";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
@@ -18,9 +18,9 @@ import { useThisComputer } from "@/hooks/useHostDaemon";
 import { RouteAnchor } from "@/components/ui/app-route-anchor";
 import { FixPrompt } from "@/components/ui/fix-prompt";
 import { plainError, projectFilesFixPrompt } from "@/lib/fix-prompts";
-import { withLocalStorage } from "@/lib/browser-storage";
+import { withLocalStorage } from "@/lib/settings/storage";
 import { timeLeft } from "./ProjectCopyNotice";
-import { getThreadRoutePath } from "@/lib/route-paths";
+import { getThreadRoutePath } from "@cloudroom/client-core";
 
 export const teleportLocalSteps = (here: string): [TeleportLocalStep, string][] => [
   ["stopping", "Stop cloud agent"],
@@ -225,7 +225,7 @@ export function TeleportNotice({
               Open parent
             </RouteAnchor>
           )}
-          {owner && failed && !ended && (
+          {owner && failed && !ended && !isMentionableHiddenThread(thread) && (
             <PromptBannerActionButton
               disabled={action.isPending}
               onClick={() => action.mutate("start")}

@@ -1,650 +1,721 @@
 #!/usr/bin/env node
 /**
- * A fake provider child that replays a bridge recording's provider lanes.
+ * Standalone fake provider child that replays recorded provider lanes.
  *
  *   node replay-provider-child.mjs --recording <dir> --dialect <json-rpc|claude-cli|pi-rpc> --state <dir>
  *
- * The bridge under test spawns this instead of the real CLI (`codex
- * app-server`, an ACP agent, the `claude` binary, `pi --mode rpc`). It plays the recorded
- * `provider→bridge` lines back on stdout, gated on the bridge's own writes:
- * the recording's `bridge→provider` entries are *expectations*, and the script
- * does not advance past one until the live bridge has written a matching line
- * (same method or control subtype for requests and notifications, same id for
- * responses). Ids the bridge mints for its requests are mapped to the recorded
- * ones so the recorded responses answer the live requests; ids the provider
- * minted are replayed verbatim, so the bridge's answers match by id. This is
- * what makes the fake generic: the recording IS the script, and the same
- * program serves every JSON-RPC provider and the Claude CLI control protocol.
+ * Stays self-contained (Node built-ins only) because `@cloudroom/plugin-sdk`
+ * copies this file verbatim into `dist/`.
  *
- * One recording can span several children (a new child per session, per
- * resume, per bridge restart). The lanes are cut into segments at each
- * bridge-originated `initialize`, and every spawned child claims the next
- * unclaimed segment through the shared `--state` directory. A child whose
- * first session-level request does not match its segment's (a maintenance
- * child the thread recording never saw, such as codex's unarchive) releases
- * the segment for the next child and answers generically.
- *
- * The harness paces the replay through the `cursor` file in the state
- * directory: provider lines are emitted only up to the recorded position of
- * the next runtime request, so a steer or an interrupt lands between the same
- * two provider lines it did live.
- *
- * Divergence never hangs the bridge: a live request that matches nothing for
- * STALL_MS is answered with a generic success, and a child past the end of its
- * segment answers everything generically. Both are logged on stderr.
+ * Design overview:
+ * - Recorded `bridge→provider` entries act as expectations; `provider→bridge`
+ *   entries play back onto stdout (or the dialect side channel) as expectations
+ *   are satisfied.
+ * - Bridge-minted request IDs are remapped onto the live bridge's IDs;
+ *   provider-minted IDs replay verbatim so bridge replies match by ID.
+ * - Multi-child recordings split into segments at each bridge-originated
+ *   initialize request; each spawned child atomically claims the next segment
+ *   in `--state`. If a child's first session-opening request disagrees with its
+ *   segment (e.g. a maintenance child), it releases the segment and answers
+ *   generically.
+ * - The harness paces playback via `<state>/cursor` (`"<run> <seq>"` or `"end"`).
+ *   Divergence never hangs: unmatched live traffic triggers lookahead after
+ *   LOOKAHEAD_MS and generic fallback after STALL_MS.
  */
-import { createWriteStream, existsSync, mkdirSync, readFileSync, rmdirSync } from "node:fs";
+import {
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmdirSync,
+} from "node:fs";
 import { Socket } from "node:net";
-import { StringDecoder } from "node:string_decoder";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 const STALL_MS = 5_000;
-/**
- * How long an unmatched live line waits for the in-order expectation before
- * the script skips ahead to a later expectation it does match. Long enough
- * for a bridge to send two requests in the other order; short enough that a
- * bridge version which simply never sends a recorded request costs little.
- */
+// Wait long enough for a bridge to reorder two adjacent requests, yet short
+// enough that skipping a request a newer bridge no longer sends stays fast.
 const LOOKAHEAD_MS = 750;
 const CURSOR_POLL_MS = 5;
-/**
- * Gap between two emitted provider lines. A real provider never delivers a
- * response and the notification after it in one read; the bridge's response
- * handlers (which emit the steer's ack, say) must get the event loop between
- * them, or the replay reorders what the recording had in order.
- */
-const EMIT_GAP_MS = 2;
-/**
- * Gap after a response. The bridge continues its request's continuation in
- * a microtask once the line loop yields; a notification read in the same
- * chunk is handled first, so under load two milliseconds let a steer's ack
- * (emitted after `await request("turn/steer")`) land after the next
- * notification instead of before it, as the recording had it. A response
- * is rare, so the longer gap costs nothing measurable.
- */
+// Space out emitted lines so bridge response handlers get an event-loop turn
+// between a response and the following notification.
+const LINE_GAP_MS = 2;
+// Responses trigger async continuations (e.g. emitting a steer ack after
+// `await request("turn/steer")`); a wider gap prevents the next notification
+// from landing in the same read chunk and overtaking the continuation.
 const RESPONSE_GAP_MS = 50;
-/** A request that opens or addresses a provider session; see segment release. */
-const SESSION_DEFINING_KEY =
+
+const SESSION_OP_RE =
   /^(thread|session)\/(start|resume|fork|new|load|archive|unarchive|name\/set)$/;
 
-/**
- * Only the replay flags are read; anything else on argv (the Agent SDK's
- * `--output-format stream-json …` when this plays the Claude CLI) is ignored.
- */
-function parseArgs(argv) {
-  const args = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const key = argv[i];
-    if (key === "--recording" || key === "--dialect" || key === "--state") {
-      args[key.slice(2)] = argv[i + 1];
-      i += 1;
+// ---------------------------------------------------------------------------
+// Framing & JSON helpers
+// ---------------------------------------------------------------------------
+
+/** Linear-cost `\n`-only reader (strips CR; never splits on U+2028/U+2029). */
+function pipeNewlineFrames(stream, handleFrame) {
+  const decoder = new StringDecoder("utf8");
+  const buffered = [];
+  stream.on("data", (raw) => {
+    const chunk = typeof raw === "string" ? raw : decoder.write(raw);
+    let offset = 0;
+    for (;;) {
+      const breakAt = chunk.indexOf("\n", offset);
+      if (breakAt === -1) {
+        if (offset < chunk.length) {
+          buffered.push(offset === 0 ? chunk : chunk.slice(offset));
+        }
+        return;
+      }
+      const tail = chunk.slice(offset, breakAt);
+      const assembled =
+        buffered.length === 0
+          ? tail
+          : (tail.length > 0 && buffered.push(tail), buffered.join(""));
+      buffered.length = 0;
+      offset = breakAt + 1;
+      handleFrame(
+        assembled.endsWith("\r") ? assembled.slice(0, -1) : assembled,
+      );
     }
-  }
-  if (!args.recording || !args.dialect || !args.state) {
-    throw new Error("usage: --recording <dir> --dialect <json-rpc|claude-cli|pi-rpc> --state <dir>");
-  }
-  return args;
+  });
 }
 
-function readLane(dir, direction) {
-  const file = join(dir, `${direction}.ndjson`);
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8")
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line))
-    .map((entry) => ({ ...entry, run: typeof entry.run === "number" ? entry.run : 0 }));
+function decodeJsonObject(line) {
+  try {
+    const parsed = JSON.parse(line);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
-// Dialects: classify a line into request / response / notification
+// Dialect adapters
 // ---------------------------------------------------------------------------
 
-const DIALECTS = {
-  "json-rpc": {
-    classify(message) {
-      const hasId = typeof message.id === "string" || typeof message.id === "number";
-      if (hasId && typeof message.method === "string") {
-        return { kind: "request", id: message.id, key: message.method };
+function makeJsonRpcDialect() {
+  return {
+    channel: null,
+    inspect(msg) {
+      const id =
+        typeof msg.id === "string" || typeof msg.id === "number"
+          ? msg.id
+          : undefined;
+      if (id !== undefined && typeof msg.method === "string") {
+        return { kind: "request", id, key: msg.method };
       }
-      if (hasId) {
-        return { kind: "response", id: message.id, key: "response" };
-      }
-      if (typeof message.method === "string") {
-        return { kind: "notification", key: message.method };
-      }
-      return { kind: "notification", key: "?" };
-    },
-    isInitialize(classified) {
-      return classified.kind === "request" && classified.key === "initialize";
-    },
-    withResponseId(message, id) {
-      return { ...message, id };
-    },
-    genericResponse(id) {
-      return { jsonrpc: "2.0", id, result: {} };
-    },
-  },
-  "claude-cli": {
-    classify(message) {
-      if (message.type === "control_request") {
-        return {
-          kind: "request",
-          id: message.request_id,
-          key: `control_request:${message.request?.subtype ?? "?"}`,
-        };
-      }
-      if (message.type === "control_response") {
-        return { kind: "response", id: message.response?.request_id, key: "control_response" };
+      if (id !== undefined) {
+        return { kind: "response", id, key: "response" };
       }
       return {
         kind: "notification",
-        key: `${message.type ?? "?"}${message.subtype ? `:${message.subtype}` : ""}`,
+        key: typeof msg.method === "string" ? msg.method : "?",
       };
     },
-    isInitialize(classified) {
-      return classified.kind === "request" && classified.key === "control_request:initialize";
+    startsSegment(info) {
+      return info.kind === "request" && info.key === "initialize";
     },
-    withResponseId(message, id) {
-      return { ...message, response: { ...message.response, request_id: id } };
+    withResponseId(msg, liveId) {
+      return { ...msg, id: liveId };
     },
-    genericResponse(id) {
+    genericReply(id) {
+      return { jsonrpc: "2.0", id, result: {} };
+    },
+  };
+}
+
+function makeClaudeCliDialect() {
+  return {
+    channel: null,
+    inspect(msg) {
+      switch (msg.type) {
+        case "control_request":
+          return {
+            kind: "request",
+            id: msg.request_id,
+            key: `control_request:${msg.request?.subtype ?? "?"}`,
+          };
+        case "control_response":
+          return {
+            kind: "response",
+            id: msg.response?.request_id,
+            key: "control_response",
+          };
+        default: {
+          const base = msg.type ?? "?";
+          return {
+            kind: "notification",
+            key: msg.subtype ? `${base}:${msg.subtype}` : base,
+          };
+        }
+      }
+    },
+    startsSegment(info) {
+      return (
+        info.kind === "request" && info.key === "control_request:initialize"
+      );
+    },
+    withResponseId(msg, liveId) {
+      return { ...msg, response: { ...msg.response, request_id: liveId } };
+    },
+    genericReply(id) {
       return {
         type: "control_response",
         response: { subtype: "success", request_id: id, response: {} },
       };
     },
-  },
-  /**
-   * `pi --mode rpc`: commands carry `{ id, type }`, responses are
-   * `{ id, type: "response", command, success }`, and every other line is a
-   * raw AgentSessionEvent (or an `extension_ui_request`). The bb extension's
-   * channel (fd 3 child → bridge, fd 4 bridge → child) is recorded on the
-   * same lanes wrapped as `{ bbChannel: <message> }`; this dialect routes
-   * those back onto the channel fds.
-   */
-  "pi-rpc": {
-    channel: {
-      key: "bbChannel",
-      childToBridgeFd: 3,
-      bridgeToChildFd: 4,
-    },
-    classify(message) {
-      const channel = message.bbChannel;
-      if (typeof channel === "object" && channel !== null) {
-        // The extension mints tool-call ids; the bridge mints request ids
-        // (`cr-N`), disjoint from its stdin ids (`bb-N`).
-        if (channel.kind === "tool-call" || channel.kind === "request") {
+  };
+}
+
+function makePiRpcDialect() {
+  // Pi's extension side channel (fd 3 child→bridge, fd 4 bridge→child) is
+  // recorded on the same lanes wrapped under `{ bbChannel: <payload> }`.
+  return {
+    channel: { wrapperKey: "bbChannel", outFd: 3, inFd: 4 },
+    inspect(msg) {
+      const inner = msg.bbChannel;
+      if (inner && typeof inner === "object") {
+        // Extension mints tool-call IDs; bridge mints `cr-N` request IDs.
+        if (inner.kind === "tool-call" || inner.kind === "request") {
           return {
             kind: "request",
-            id: channel.id,
-            key: `channel:${channel.kind}${channel.method ? `:${channel.method}` : ""}`,
+            id: inner.id,
+            key: `channel:${inner.kind}${inner.method ? `:${inner.method}` : ""}`,
             channel: true,
           };
         }
-        if (channel.kind === "tool-result" || channel.kind === "reply") {
-          return { kind: "response", id: channel.id, key: "channel:response", channel: true };
+        if (inner.kind === "tool-result" || inner.kind === "reply") {
+          return {
+            kind: "response",
+            id: inner.id,
+            key: "channel:response",
+            channel: true,
+          };
         }
-        return { kind: "notification", key: `channel:${channel.kind ?? "?"}`, channel: true };
+        return {
+          kind: "notification",
+          key: `channel:${inner.kind ?? "?"}`,
+          channel: true,
+        };
       }
-      if (message.type === "response") {
-        return { kind: "response", id: message.id, key: "response" };
+      if (msg.type === "response") {
+        return { kind: "response", id: msg.id, key: "response" };
       }
-      if (typeof message.type === "string" && typeof message.id === "string") {
-        return { kind: "request", id: message.id, key: message.type };
+      if (typeof msg.type === "string" && typeof msg.id === "string") {
+        return { kind: "request", id: msg.id, key: msg.type };
       }
-      return { kind: "notification", key: `event:${message.type ?? "?"}` };
+      return { kind: "notification", key: `event:${msg.type ?? "?"}` };
     },
-    isInitialize(classified) {
-      // Every pi child the bridge spawns (session, catalog, fork helper)
-      // opens with `get_state`, and the bridge numbers its requests per
-      // child from `bb-1`; later `get_state` probes (compaction guard, steer
-      // settlement) carry higher ids and do not start a segment.
+    startsSegment(info) {
+      // Every spawned Pi child begins with `get_state` id `bb-1`; later
+      // `get_state` probes carry higher IDs and stay within the same segment.
       return (
-        classified.kind === "request" &&
-        classified.key === "get_state" &&
-        classified.id === "bb-1"
+        info.kind === "request" &&
+        info.key === "get_state" &&
+        info.id === "bb-1"
       );
     },
-    withResponseId(message, id) {
-      if (typeof message.bbChannel === "object" && message.bbChannel !== null) {
-        return { ...message, bbChannel: { ...message.bbChannel, id } };
+    withResponseId(msg, liveId) {
+      if (msg.bbChannel && typeof msg.bbChannel === "object") {
+        return { ...msg, bbChannel: { ...msg.bbChannel, id: liveId } };
       }
-      return { ...message, id };
+      return { ...msg, id: liveId };
     },
-    genericResponse(id, classified) {
-      if (classified?.channel) {
+    genericReply(id, info) {
+      if (info?.channel) {
         return { bbChannel: { kind: "reply", id, result: {} } };
       }
       return { id, type: "response", command: "?", success: true, data: {} };
     },
-  },
-};
+  };
+}
+
+const DIALECTS = new Map([
+  ["json-rpc", makeJsonRpcDialect()],
+  ["claude-cli", makeClaudeCliDialect()],
+  ["pi-rpc", makePiRpcDialect()],
+]);
 
 // ---------------------------------------------------------------------------
-// Segments: one per spawned child, cut at each bridge-originated initialize
+// State directory coordination (segment claiming + harness pacing cursor)
 // ---------------------------------------------------------------------------
 
-function parseLine(line) {
-  try {
-    const parsed = JSON.parse(line);
-    return typeof parsed === "object" && parsed !== null ? parsed : null;
-  } catch {
-    return null;
+class StateCoordinator {
+  constructor(stateDir) {
+    this.dir = stateDir;
+  }
+
+  claimSegment() {
+    mkdirSync(this.dir, { recursive: true });
+    for (let index = 0; index < 10_000; index += 1) {
+      try {
+        mkdirSync(join(this.dir, `segment-${index}`));
+        return index;
+      } catch (err) {
+        if (err?.code === "EEXIST") continue;
+        throw err;
+      }
+    }
+    throw new Error("too many replay children");
+  }
+
+  releaseSegment(index) {
+    try {
+      rmdirSync(join(this.dir, `segment-${index}`));
+    } catch {
+      // Already released or cleaned up.
+    }
+  }
+
+  allowsEntry(entry) {
+    let raw;
+    try {
+      raw = readFileSync(join(this.dir, "cursor"), "utf8").trim();
+    } catch {
+      return true;
+    }
+    if (!raw || raw === "end") return true;
+    const [runStr, seqStr] = raw.split(" ");
+    const limitRun = Number(runStr);
+    const limitSeq = Number(seqStr);
+    return (
+      entry.run < limitRun || (entry.run === limitRun && entry.seq < limitSeq)
+    );
   }
 }
 
-function buildSegments(entries, dialect) {
-  const segments = [];
-  let current = null;
-  for (const entry of entries) {
-    const message = parseLine(entry.line);
-    const classified = message === null ? { kind: "raw", key: "raw" } : dialect.classify(message);
-    const startsSegment = entry.dir === "bridge→provider" && message !== null && dialect.isInitialize(classified);
-    if (current === null || startsSegment) {
-      current = [];
-      segments.push(current);
+// ---------------------------------------------------------------------------
+// Recording loader & Claude hook-callback alignment
+// ---------------------------------------------------------------------------
+
+function readCombinedProviderScript(recordingDir, dialect) {
+  const combined = [];
+  for (const lane of ["provider→bridge", "bridge→provider"]) {
+    const file = join(recordingDir, `${lane}.ndjson`);
+    if (!existsSync(file)) continue;
+    for (const rawLine of readFileSync(file, "utf8").split("\n")) {
+      if (!rawLine) continue;
+      const item = JSON.parse(rawLine);
+      combined.push({
+        ...item,
+        run: typeof item.run === "number" ? item.run : 0,
+      });
     }
-    current.push({ ...entry, message, classified });
+  }
+  combined.sort((a, b) => a.run - b.run || a.seq - b.seq);
+
+  const segments = [];
+  let bucket = null;
+  for (const entry of combined) {
+    const message = decodeJsonObject(entry.line);
+    const info = message
+      ? dialect.inspect(message)
+      : { kind: "raw", key: "raw" };
+    const isSplitPoint =
+      entry.dir === "bridge→provider" &&
+      message !== null &&
+      dialect.startsSegment(info);
+    if (!bucket || isSplitPoint) {
+      bucket = [];
+      segments.push(bucket);
+    }
+    bucket.push({ ...entry, message, info });
   }
   return segments;
 }
 
-function claimSegmentIndex(stateDir) {
-  mkdirSync(stateDir, { recursive: true });
-  for (let index = 0; index < 10_000; index += 1) {
-    try {
-      mkdirSync(join(stateDir, `segment-${index}`));
-      return index;
-    } catch (error) {
-      if (error && error.code === "EEXIST") continue;
-      throw error;
+function alignClaudeHookCallbacks(recordedInit, liveInit) {
+  const mapping = new Map();
+  const recHooks = recordedInit?.request?.hooks ?? {};
+  const liveHooks = liveInit?.request?.hooks ?? {};
+  for (const [eventName, recMatchers] of Object.entries(recHooks)) {
+    const liveMatchers = liveHooks[eventName] ?? [];
+    for (let i = 0; i < recMatchers.length; i += 1) {
+      const recIds = recMatchers[i]?.hookCallbackIds ?? [];
+      const liveIds = liveMatchers[i]?.hookCallbackIds ?? [];
+      for (let j = 0; j < recIds.length; j += 1) {
+        if (liveIds[j] !== undefined) mapping.set(recIds[j], liveIds[j]);
+      }
     }
   }
-  throw new Error("too many replay children");
+  return mapping;
 }
 
-function releaseSegmentIndex(stateDir, index) {
-  try {
-    rmdirSync(join(stateDir, `segment-${index}`));
-  } catch {
-    // Already gone; nothing to release.
+function isMatchingFrame(expectedInfo, liveInfo) {
+  if (expectedInfo.kind !== liveInfo.kind) return false;
+  return expectedInfo.kind === "response"
+    ? String(expectedInfo.id) === String(liveInfo.id)
+    : expectedInfo.key === liveInfo.key;
+}
+
+// ---------------------------------------------------------------------------
+// Replay engine
+// ---------------------------------------------------------------------------
+
+class ReplayPlayer {
+  constructor({ dialectName, dialect, coordinator, segmentIndex, steps }) {
+    this.dialectName = dialectName;
+    this.dialect = dialect;
+    this.coordinator = coordinator;
+    this.segmentIndex = segmentIndex;
+    this.steps = steps;
+    this.cursor = 0;
+    this.expectedSessionOp = this.#findFirstSessionOp(steps);
+    this.checkedSessionOp = false;
+
+    this.inbox = [];
+    this.idTranslation = new Map();
+    this.omittedRequestIds = new Set();
+    this.claudeHookIds = new Map();
+
+    this.timers = {
+      emit: null,
+      cursor: null,
+      stall: null,
+      lookahead: null,
+    };
+
+    this.channelOut = dialect.channel
+      ? createWriteStream(null, { fd: dialect.channel.outFd })
+      : null;
+
+    if (this.steps.length === 0) {
+      this.#log("empty segment; answering all live traffic generically");
+    }
   }
-}
 
-/**
- * The harness's pacing cursor: `"<run> <seq>"` (play recorded lines up to and
- * excluding that position), `"end"` (play everything), or absent (play
- * everything — a harness that does not pace).
- */
-function readCursor(stateDir) {
-  let text;
-  try {
-    text = readFileSync(join(stateDir, "cursor"), "utf8").trim();
-  } catch {
-    return null;
+  start() {
+    this.#pump();
   }
-  if (text === "end" || text === "") return null;
-  const [run, seq] = text.split(" ").map(Number);
-  return { run, seq };
-}
 
-function cursorAllows(cursor, entry) {
-  if (cursor === null) return true;
-  return entry.run < cursor.run || (entry.run === cursor.run && entry.seq < cursor.seq);
-}
+  receive(message) {
+    const live = { message, info: this.dialect.inspect(message) };
 
-function firstSessionDefiningKey(script) {
-  for (const step of script) {
     if (
-      step.dir === "bridge→provider" &&
-      step.classified.kind === "request" &&
-      SESSION_DEFINING_KEY.test(step.classified.key)
+      !this.checkedSessionOp &&
+      live.info.kind === "request" &&
+      SESSION_OP_RE.test(live.info.key)
     ) {
-      return step.classified.key;
+      this.checkedSessionOp = true;
+      if (
+        this.expectedSessionOp !== null &&
+        live.info.key !== this.expectedSessionOp
+      ) {
+        this.#releaseMismatchSegment(live.info.key);
+      }
+    }
+
+    if (this.cursor >= this.steps.length) {
+      this.#sendGeneric(live, "past end of segment");
+      return;
+    }
+
+    this.inbox.push(live);
+    this.#pump();
+    this.#resetWatchdogs();
+  }
+
+  #findFirstSessionOp(steps) {
+    const hit = steps.find(
+      (s) =>
+        s.dir === "bridge→provider" &&
+        s.info.kind === "request" &&
+        SESSION_OP_RE.test(s.info.key),
+    );
+    return hit ? hit.info.key : null;
+  }
+
+  #log(text) {
+    process.stderr.write(`[replay-child #${this.segmentIndex}] ${text}\n`);
+  }
+
+  #sendObject(payload) {
+    const spec = this.dialect.channel;
+    if (
+      spec &&
+      payload[spec.wrapperKey] &&
+      typeof payload[spec.wrapperKey] === "object"
+    ) {
+      this.channelOut.write(`${JSON.stringify(payload[spec.wrapperKey])}\n`);
+      return;
+    }
+    process.stdout.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  #emitRecordedStep(step) {
+    if (step.message === null) {
+      process.stdout.write(`${step.line}\n`);
+      return;
+    }
+
+    const { message, info } = step;
+    if (info.kind === "response") {
+      const mapped = this.idTranslation.get(String(info.id));
+      const targetId = mapped !== undefined ? mapped : info.id;
+      this.#sendObject(this.dialect.withResponseId(message, targetId));
+      return;
+    }
+
+    if (
+      info.kind === "request" &&
+      info.key === "control_request:hook_callback" &&
+      message.request &&
+      this.claudeHookIds.has(message.request.callback_id)
+    ) {
+      this.#sendObject({
+        ...message,
+        request: {
+          ...message.request,
+          callback_id: this.claudeHookIds.get(message.request.callback_id),
+        },
+      });
+      return;
+    }
+
+    this.#sendObject(message);
+  }
+
+  #sendGeneric(live, context) {
+    if (live.info.kind === "request") {
+      this.#log(
+        `${context}: answering ${live.info.key} (${String(live.info.id)}) generically`,
+      );
+      this.#sendObject(this.dialect.genericReply(live.info.id, live.info));
+    } else {
+      this.#log(
+        `${context}: dropping unmatched ${live.info.kind} ${live.info.key}`,
+      );
     }
   }
-  return null;
-}
 
-// ---------------------------------------------------------------------------
-// Claude hook callback ids: the SDK numbers hooks per process; align the
-// recorded registration with the live one by event name and position.
-// ---------------------------------------------------------------------------
-
-function hookCallbackIdMap(recordedInitialize, liveInitialize) {
-  const map = new Map();
-  const recordedHooks = recordedInitialize?.request?.hooks ?? {};
-  const liveHooks = liveInitialize?.request?.hooks ?? {};
-  for (const [event, recordedMatchers] of Object.entries(recordedHooks)) {
-    const liveMatchers = liveHooks[event] ?? [];
-    recordedMatchers.forEach((recordedMatcher, matcherIndex) => {
-      const liveMatcher = liveMatchers[matcherIndex];
-      (recordedMatcher.hookCallbackIds ?? []).forEach((recordedId, idIndex) => {
-        const liveId = liveMatcher?.hookCallbackIds?.[idIndex];
-        if (liveId !== undefined) map.set(recordedId, liveId);
-      });
-    });
+  #scheduleNextPump(delayMs) {
+    if (this.timers.emit !== null) return;
+    this.timers.emit = setTimeout(() => {
+      this.timers.emit = null;
+      this.#pump();
+    }, delayMs);
   }
-  return map;
-}
 
-/** `\n`-terminated lines (CR stripped); never readline, which also splits on U+2028/U+2029. */
-function readNewlineDelimitedLines(input, onLine) {
-  const decoder = new StringDecoder("utf8");
-  let pending = "";
-  input.on("data", (chunk) => {
-    const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
-    let start = 0;
-    for (;;) {
-      const index = text.indexOf("\n", start);
-      if (index === -1) {
-        pending += text.slice(start);
+  #waitForCursor() {
+    if (this.timers.cursor !== null) return;
+    this.timers.cursor = setTimeout(() => {
+      this.timers.cursor = null;
+      this.#pump();
+    }, CURSOR_POLL_MS);
+  }
+
+  #pump() {
+    if (this.timers.emit !== null) return;
+
+    while (this.cursor < this.steps.length) {
+      const step = this.steps[this.cursor];
+
+      if (step.dir === "provider→bridge") {
+        // Only spontaneous lines wait on the harness pacing cursor; responses
+        // answer requests the live bridge already sent, and holding them would
+        // deadlock a later-segment child such as Codex's maintenance child.
+        if (
+          step.info.kind !== "response" &&
+          !this.coordinator.allowsEntry(step)
+        ) {
+          this.#waitForCursor();
+          return;
+        }
+
+        if (step.message !== null && step.info.kind === "response") {
+          const recKey = String(step.info.id);
+          if (this.omittedRequestIds.has(recKey)) {
+            this.cursor += 1;
+            continue;
+          }
+          if (!this.idTranslation.has(recKey)) return;
+        }
+
+        this.#emitRecordedStep(step);
+        this.cursor += 1;
+        this.#scheduleNextPump(
+          step.info.kind === "response" ? RESPONSE_GAP_MS : LINE_GAP_MS,
+        );
         return;
       }
-      const line = pending + text.slice(start, index);
-      pending = "";
-      start = index + 1;
-      onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
+
+      const matchIdx = this.inbox.findIndex((live) =>
+        isMatchingFrame(step.info, live.info),
+      );
+      if (matchIdx === -1) return;
+
+      const [matched] = this.inbox.splice(matchIdx, 1);
+      if (step.info.kind === "request") {
+        this.idTranslation.set(String(step.info.id), matched.info.id);
+        if (
+          this.dialectName === "claude-cli" &&
+          this.dialect.startsSegment(step.info)
+        ) {
+          this.claudeHookIds = alignClaudeHookCallbacks(
+            step.message,
+            matched.message,
+          );
+        }
+      }
+      this.cursor += 1;
     }
-  });
+  }
+
+  #attemptLookahead = () => {
+    this.timers.lookahead = null;
+    for (const live of this.inbox) {
+      const targetIdx = this.steps.findIndex(
+        (candidate, idx) =>
+          idx > this.cursor &&
+          candidate.dir === "bridge→provider" &&
+          isMatchingFrame(candidate.info, live.info),
+      );
+      if (targetIdx === -1) continue;
+
+      const skipped = [];
+      for (let i = this.cursor; i < targetIdx; i += 1) {
+        const between = this.steps[i];
+        if (between.dir === "bridge→provider") {
+          if (between.info.kind === "request") {
+            this.omittedRequestIds.add(String(between.info.id));
+          }
+          skipped.push(between.info.key);
+        } else if (
+          between.message === null ||
+          between.info.kind !== "response" ||
+          this.idTranslation.has(String(between.info.id))
+        ) {
+          this.#emitRecordedStep(between);
+        }
+      }
+
+      this.#log(
+        `bridge skipped recorded ${skipped.join(", ")}; resuming at ${live.info.key}`,
+      );
+      this.cursor = targetIdx;
+      this.#pump();
+      this.#resetWatchdogs();
+      return;
+    }
+  };
+
+  #onStall = () => {
+    this.timers.stall = null;
+    if (this.inbox.length === 0) return;
+    const expected = this.steps[this.cursor];
+    const hint = expected
+      ? ` (expecting ${expected.dir} ${expected.info.key})`
+      : "";
+    this.#log(
+      `stalled for ${STALL_MS}ms at step ${this.cursor}/${this.steps.length}${hint}`,
+    );
+    for (const pending of this.inbox.splice(0)) {
+      this.#sendGeneric(pending, "stall");
+    }
+    this.#pump();
+  };
+
+  #resetWatchdogs() {
+    if (this.timers.stall !== null) clearTimeout(this.timers.stall);
+    if (this.timers.lookahead !== null) clearTimeout(this.timers.lookahead);
+    if (this.inbox.length === 0) {
+      this.timers.stall = null;
+      this.timers.lookahead = null;
+      return;
+    }
+    this.timers.stall = setTimeout(this.#onStall, STALL_MS);
+    this.timers.lookahead = setTimeout(this.#attemptLookahead, LOOKAHEAD_MS);
+  }
+
+  #releaseMismatchSegment(actualKey) {
+    this.#log(
+      `first session request ${actualKey} does not match the segment's ${this.expectedSessionOp}; releasing segment ${this.segmentIndex}`,
+    );
+    this.coordinator.releaseSegment(this.segmentIndex);
+    this.steps = [];
+    this.cursor = 0;
+    for (const pending of this.inbox.splice(0)) {
+      this.#sendGeneric(pending, "released segment");
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
-// Player
+// Entrypoint
 // ---------------------------------------------------------------------------
 
+function parseCliFlags(argv) {
+  // Ignore unrelated CLI flags (e.g. Claude SDK's `--output-format stream-json`).
+  const found = new Map();
+  const known = new Set(["--recording", "--dialect", "--state"]);
+  for (let i = 0; i < argv.length; i += 1) {
+    const flag = argv[i];
+    if (known.has(flag)) {
+      found.set(flag.slice(2), argv[i + 1]);
+      i += 1;
+    }
+  }
+  const recording = found.get("recording");
+  const dialect = found.get("dialect");
+  const state = found.get("state");
+  if (!recording || !dialect || !state) {
+    throw new Error(
+      "usage: --recording <dir> --dialect <json-rpc|claude-cli|pi-rpc> --state <dir>",
+    );
+  }
+  return { recording, dialect, state };
+}
+
 function main() {
-  // A bridge's install gate may probe `<cli> --version` through the replay
-  // command; answer like a CLI instead of claiming a segment and waiting.
+  // Bridge install probes may invoke `<cli> --version`; answer directly so no
+  // replay segment is consumed.
   if (process.argv.includes("--version")) {
     process.stdout.write("0.0.0-replay\n");
     return;
   }
-  const args = parseArgs(process.argv.slice(2));
-  const dialect = DIALECTS[args.dialect];
-  if (!dialect) throw new Error(`unknown dialect ${args.dialect}`);
 
-  const entries = [
-    ...readLane(args.recording, "provider→bridge"),
-    ...readLane(args.recording, "bridge→provider"),
-  ].sort((left, right) => left.run - right.run || left.seq - right.seq);
-  const segments = buildSegments(entries, dialect);
-  const segmentIndex = claimSegmentIndex(args.state);
-  let script = segments[segmentIndex] ?? [];
-  const log = (text) => process.stderr.write(`[replay-child #${segmentIndex}] ${text}\n`);
-  if (script.length === 0) {
-    log(`no recorded segment ${segmentIndex} (recording has ${segments.length}); answering generically`);
-  }
-  const segmentSessionKey = firstSessionDefiningKey(script);
-  let sawSessionDefiningRequest = false;
-  let cursorWait = null;
-
-  let position = 0;
-  const pendingLive = [];
-  /** recorded bridge request id → live bridge request id */
-  const liveIdByRecordedId = new Map();
-  /** recorded bridge request ids this bridge never sent; their responses are dropped */
-  const skippedRecordedIds = new Set();
-  let hookIds = new Map();
-  let stallTimer = null;
-  let lookaheadTimer = null;
-  let emitTimer = null;
-
-  const channel = dialect.channel ?? null;
-  const channelOut = channel ? createWriteStream(null, { fd: channel.childToBridgeFd }) : null;
-  function emit(message) {
-    if (channel && typeof message[channel.key] === "object" && message[channel.key] !== null) {
-      channelOut.write(`${JSON.stringify(message[channel.key])}\n`);
-      return;
-    }
-    process.stdout.write(`${JSON.stringify(message)}\n`);
+  const options = parseCliFlags(process.argv.slice(2));
+  const dialect = DIALECTS.get(options.dialect);
+  if (!dialect) {
+    throw new Error(`unknown dialect ${options.dialect}`);
   }
 
-  function emitRecorded(step) {
-    const { message, classified } = step;
-    if (classified.kind === "response") {
-      const liveId = liveIdByRecordedId.get(String(classified.id));
-      emit(dialect.withResponseId(message, liveId === undefined ? classified.id : liveId));
-      return;
-    }
-    if (
-      classified.kind === "request" &&
-      classified.key === "control_request:hook_callback" &&
-      message.request &&
-      hookIds.has(message.request.callback_id)
-    ) {
-      emit({
-        ...message,
-        request: { ...message.request, callback_id: hookIds.get(message.request.callback_id) },
-      });
-      return;
-    }
-    emit(message);
-  }
-
-  function takeMatchingLive(expected) {
-    for (let index = 0; index < pendingLive.length; index += 1) {
-      const live = pendingLive[index];
-      const { classified } = live;
-      if (classified.kind !== expected.classified.kind) continue;
-      const matches =
-        classified.kind === "response"
-          ? String(classified.id) === String(expected.classified.id)
-          : classified.key === expected.classified.key;
-      if (matches) {
-        pendingLive.splice(index, 1);
-        return live;
-      }
-    }
-    return null;
-  }
-
-  function scheduleAdvance(gapMs = EMIT_GAP_MS) {
-    if (emitTimer !== null) return;
-    emitTimer = setTimeout(() => {
-      emitTimer = null;
-      advance();
-    }, gapMs);
-  }
-
-  function advance() {
-    if (emitTimer !== null) {
-      // A line just went out; the next one waits its gap.
-      return;
-    }
-    while (position < script.length) {
-      const step = script[position];
-      if (step.dir === "provider→bridge") {
-        if (
-          step.classified.kind !== "response" &&
-          !cursorAllows(readCursor(args.state), step)
-        ) {
-          // Paced by the harness: the next runtime request comes first. Only
-          // spontaneous lines wait; a response answers a request the bridge
-          // already made, and holding it would deadlock a child that is
-          // replaying a later segment (codex's maintenance child).
-          if (cursorWait === null) {
-            cursorWait = setTimeout(() => {
-              cursorWait = null;
-              advance();
-            }, CURSOR_POLL_MS);
-          }
-          return;
-        }
-        if (step.message === null) {
-          process.stdout.write(`${step.line}\n`);
-          position += 1;
-          scheduleAdvance();
-          return;
-        }
-        if (step.classified.kind === "response") {
-          if (skippedRecordedIds.has(String(step.classified.id))) {
-            position += 1;
-            continue;
-          }
-          if (!liveIdByRecordedId.has(String(step.classified.id))) {
-            // The response to a bridge request the live bridge has not sent yet.
-            return;
-          }
-        }
-        emitRecorded(step);
-        position += 1;
-        scheduleAdvance(
-          step.classified.kind === "response" ? RESPONSE_GAP_MS : EMIT_GAP_MS,
-        );
-        return;
-      }
-      // An expectation of what the bridge writes.
-      const live = takeMatchingLive(step);
-      if (live === null) {
-        return;
-      }
-      if (step.classified.kind === "request") {
-        liveIdByRecordedId.set(String(step.classified.id), live.classified.id);
-        if (dialect.isInitialize(step.classified) && args.dialect === "claude-cli") {
-          hookIds = hookCallbackIdMap(step.message, live.message);
-        }
-      }
-      position += 1;
-    }
-  }
-
-  /**
-   * A live line that matches no current expectation but does match a later
-   * one: this bridge version skipped what the recording has in between. Drop
-   * those expectations (and the responses to skipped requests), keep emitting
-   * the provider lines in between, and resume at the match.
-   */
-  function lookAhead() {
-    lookaheadTimer = null;
-    for (const live of pendingLive) {
-      for (let index = position + 1; index < script.length; index += 1) {
-        const step = script[index];
-        if (step.dir !== "bridge→provider") continue;
-        const same =
-          step.classified.kind === live.classified.kind &&
-          (step.classified.kind === "response"
-            ? String(step.classified.id) === String(live.classified.id)
-            : step.classified.key === live.classified.key);
-        if (!same) continue;
-        const skipped = [];
-        for (let cursor = position; cursor < index; cursor += 1) {
-          const between = script[cursor];
-          if (between.dir === "bridge→provider") {
-            if (between.classified.kind === "request") {
-              skippedRecordedIds.add(String(between.classified.id));
-            }
-            skipped.push(between.classified.key);
-          } else if (between.message === null) {
-            process.stdout.write(`${between.line}\n`);
-          } else if (
-            between.classified.kind !== "response" ||
-            liveIdByRecordedId.has(String(between.classified.id))
-          ) {
-            emitRecorded(between);
-          }
-        }
-        log(`bridge skipped recorded ${skipped.join(", ")}; resuming at ${live.classified.key}`);
-        position = index;
-        advance();
-        armStall();
-        return;
-      }
-    }
-  }
-
-  function answerGenerically(live, reason) {
-    if (live.classified.kind === "request") {
-      log(`${reason}: answering ${live.classified.key} (${String(live.classified.id)}) generically`);
-      emit(dialect.genericResponse(live.classified.id, live.classified));
-    } else {
-      log(`${reason}: dropping unmatched ${live.classified.kind} ${live.classified.key}`);
-    }
-  }
-
-  function onStall() {
-    stallTimer = null;
-    if (pendingLive.length === 0) return;
-    const expected = script[position];
-    log(
-      `stalled for ${STALL_MS}ms at step ${position}/${script.length}` +
-        (expected ? ` (expecting ${expected.dir} ${expected.classified.key})` : ""),
-    );
-    for (const live of pendingLive.splice(0)) {
-      answerGenerically(live, "stall");
-    }
-    advance();
-  }
-
-  function armStall() {
-    if (stallTimer !== null) clearTimeout(stallTimer);
-    if (lookaheadTimer !== null) clearTimeout(lookaheadTimer);
-    stallTimer = pendingLive.length > 0 ? setTimeout(onStall, STALL_MS) : null;
-    lookaheadTimer = pendingLive.length > 0 ? setTimeout(lookAhead, LOOKAHEAD_MS) : null;
-  }
-
-  /**
-   * This child is not the one the segment was recorded from: hand the
-   * segment back for the next spawn and serve this bridge generically.
-   */
-  function releaseSegment(live) {
-    log(
-      `first session request ${live.classified.key} does not match the segment's ${segmentSessionKey}; releasing segment ${segmentIndex}`,
-    );
-    releaseSegmentIndex(args.state, segmentIndex);
-    script = [];
-    position = 0;
-    for (const pending of pendingLive.splice(0)) {
-      answerGenerically(pending, "released segment");
-    }
-  }
-
-  function onLiveMessage(message) {
-    const live = { message, classified: dialect.classify(message) };
-    if (
-      !sawSessionDefiningRequest &&
-      live.classified.kind === "request" &&
-      SESSION_DEFINING_KEY.test(live.classified.key)
-    ) {
-      sawSessionDefiningRequest = true;
-      if (segmentSessionKey !== null && live.classified.key !== segmentSessionKey) {
-        releaseSegment(live);
-      }
-    }
-    if (position >= script.length) {
-      answerGenerically(live, "past end of segment");
-      return;
-    }
-    pendingLive.push(live);
-    advance();
-    armStall();
-  }
-
-  // Newline-only framing, like the bridges' own readers: a recorded line
-  // with U+2028/U+2029 inside a JSON string must replay as one line.
-  readNewlineDelimitedLines(process.stdin, (line) => {
-    const message = parseLine(line);
-    if (message !== null) onLiveMessage(message);
+  const segments = readCombinedProviderScript(options.recording, dialect);
+  const coordinator = new StateCoordinator(options.state);
+  const segmentIndex = coordinator.claimSegment();
+  const player = new ReplayPlayer({
+    dialectName: options.dialect,
+    dialect,
+    coordinator,
+    segmentIndex,
+    steps: segments[segmentIndex] ?? [],
   });
-  process.stdin.on("end", () => {
-    process.exit(0);
+
+  // Newline-only framing matches the bridges' readers so U+2028/U+2029 inside
+  // JSON strings never split a line.
+  pipeNewlineFrames(process.stdin, (line) => {
+    const parsed = decodeJsonObject(line);
+    if (parsed !== null) player.receive(parsed);
   });
-  if (channel) {
-    // The bridge's channel writes (tool results, fork requests) arrive on
-    // their own fd; wrap them the way the recorder did so they match. A
-    // net.Socket reads the pipe non-blockingly, as the real extension does.
-    const channelIn = new Socket({ fd: channel.bridgeToChildFd, readable: true, writable: false });
-    channelIn.on("error", () => {});
-    channelIn.unref();
-    readNewlineDelimitedLines(channelIn, (line) => {
-      const message = parseLine(line);
-      if (message !== null) onLiveMessage({ [channel.key]: message });
+  process.stdin.on("end", () => process.exit(0));
+
+  if (dialect.channel) {
+    // Wrap extension side-channel writes like the recorder did; Socket reads
+    // the pipe non-blockingly, matching the real Pi extension.
+    const { inFd, wrapperKey } = dialect.channel;
+    const pipe = new Socket({ fd: inFd, readable: true, writable: false });
+    pipe.on("error", () => {});
+    pipe.unref();
+    pipeNewlineFrames(pipe, (line) => {
+      const parsed = decodeJsonObject(line);
+      if (parsed !== null) player.receive({ [wrapperKey]: parsed });
     });
   }
-  process.on("SIGTERM", () => process.exit(0));
 
-  advance();
+  process.on("SIGTERM", () => process.exit(0));
+  player.start();
 }
 
 main();

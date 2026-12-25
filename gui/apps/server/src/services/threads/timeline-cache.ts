@@ -5,10 +5,12 @@ import type { ThreadTimelinePageRequest } from "./timeline-pagination.js";
 
 const DEFAULT_MAX_ENTRIES = 128;
 const DEFAULT_MAX_CACHEABLE_ROWS = 200;
+const DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
 
 interface ThreadTimelineCacheOptions {
   maxEntries?: number;
   maxCacheableRows?: number;
+  maxBytes?: number;
 }
 
 interface ThreadTimelineCache {
@@ -22,8 +24,40 @@ interface ThreadTimelineCache {
 }
 
 interface ThreadTimelineCacheEntry {
+  bytes: number;
   response: ThreadTimelineResponse;
   threadId: string;
+}
+
+export function estimateTimelinePayloadBytes(
+  value: unknown,
+  budget: { remaining: number } = { remaining: 50_000 },
+): number {
+  if (budget.remaining <= 0 || value === null || value === undefined) return 0;
+  budget.remaining -= 1;
+  switch (typeof value) {
+    case "string":
+      return value.length * 2 + 16;
+    case "number":
+    case "boolean":
+      return 8;
+    case "object": {
+      let bytes = 32;
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length && budget.remaining > 0; i += 1) {
+          bytes += estimateTimelinePayloadBytes(value[i], budget);
+        }
+        return bytes;
+      }
+      for (const [k, v] of Object.entries(value)) {
+        if (budget.remaining <= 0) break;
+        bytes += k.length * 2 + 16 + estimateTimelinePayloadBytes(v, budget);
+      }
+      return bytes;
+    }
+    default:
+      return 0;
+  }
 }
 
 export function createThreadTimelineCache(
@@ -32,7 +66,17 @@ export function createThreadTimelineCache(
   const maxEntries = options.maxEntries ?? DEFAULT_MAX_ENTRIES;
   const maxCacheableRows =
     options.maxCacheableRows ?? DEFAULT_MAX_CACHEABLE_ROWS;
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
   const entries = new Map<string, ThreadTimelineCacheEntry>();
+  let totalBytes = 0;
+  let invalidationEpoch = 0;
+
+  function removeEntry(key: string): void {
+    const existing = entries.get(key);
+    if (existing === undefined) return;
+    entries.delete(key);
+    totalBytes = Math.max(0, totalBytes - existing.bytes);
+  }
 
   return {
     getOrBuild(threadId, key, build) {
@@ -43,23 +87,33 @@ export function createThreadTimelineCache(
         return cached.response;
       }
 
+      const buildEpoch = invalidationEpoch;
       const value = build();
-      if (value.rows.length <= maxCacheableRows) {
-        entries.set(key, { response: value, threadId });
-        while (entries.size > maxEntries) {
-          const oldest = entries.keys().next().value;
-          if (oldest === undefined) {
-            break;
+      if (
+        buildEpoch === invalidationEpoch &&
+        value.rows.length <= maxCacheableRows
+      ) {
+        const bytes = estimateTimelinePayloadBytes(value);
+        if (bytes <= maxBytes) {
+          removeEntry(key);
+          entries.set(key, { bytes, response: value, threadId });
+          totalBytes += bytes;
+          while (entries.size > maxEntries || totalBytes > maxBytes) {
+            const oldest = entries.keys().next().value;
+            if (oldest === undefined) {
+              break;
+            }
+            removeEntry(oldest);
           }
-          entries.delete(oldest);
         }
       }
       return value;
     },
     invalidateThread(threadId) {
+      invalidationEpoch += 1;
       for (const [key, entry] of entries) {
         if (entry.threadId === threadId) {
-          entries.delete(key);
+          removeEntry(key);
         }
       }
     },

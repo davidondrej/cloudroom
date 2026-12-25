@@ -6,7 +6,15 @@ import {
   WORKTREE_CHECKOUT_MISSING,
 } from "../environments/environment-engine.js";
 import { getPreparingEnvironment } from "@cloudroom/db";
-import { getThread, type DbTransaction, type EnvironmentRow } from "@cloudroom/db";
+import {
+  environments,
+  getThread,
+  threads,
+  type DbTransaction,
+  type EnvironmentRow,
+} from "@cloudroom/db";
+import { and, eq, sql } from "drizzle-orm";
+import { DAEMON_SETUP_DISCONNECT_GRACE_MS } from "../../constants.js";
 import {
   type EnvironmentProviderSelection,
   type PromptInput,
@@ -423,6 +431,7 @@ async function advanceThreadProvisioningOnce(
   }
   let context = loadActiveThreadProvisionContext(deps, thread.id);
   if (!context) {
+    if (isAwaitingHostReportOfSentStart(deps, thread.id)) return;
     failThreadProvisioning(deps, {
       thread,
       environmentId: thread.environmentId,
@@ -463,6 +472,52 @@ async function advanceThreadProvisioningOnce(
       detail,
     });
   }
+}
+
+/** Sent starts waiting, once, for their host's report after a server restart (#4445). */
+const sentStartHostReportWaits = new Map<string, "waiting" | "waited">();
+
+/**
+ * A restart drops a sent start's live call, and its daemon reports the threads
+ * it runs only once it reconnects, after the startup sweep. So a sent start
+ * whose host has no daemon waits for it once, up to the setup grace: its
+ * session open marks a running thread active, and the advance after the wait
+ * fails one still starting (#4445).
+ */
+function isAwaitingHostReportOfSentStart(
+  deps: ThreadProvisioningDeps,
+  threadId: string,
+): boolean {
+  const wait = sentStartHostReportWaits.get(threadId);
+  if (wait !== undefined) return wait === "waiting";
+  const sent = deps.db
+    .select({ hostId: environments.hostId })
+    .from(threads)
+    .innerJoin(environments, eq(threads.environmentId, environments.id))
+    .where(
+      and(
+        eq(threads.id, threadId),
+        sql`json_extract(${threads.startupContext}, '$.kind') = 'dispatched'`,
+      ),
+    )
+    .get();
+  if (sent === undefined || deps.hub.hasDaemonForHost(sent.hostId))
+    return false;
+  sentStartHostReportWaits.set(threadId, "waiting");
+  void deps.hub
+    .waitForDaemonForHost(sent.hostId, DAEMON_SETUP_DISCONNECT_GRACE_MS)
+    .then(() => {
+      sentStartHostReportWaits.set(threadId, "waited");
+      return advanceThreadProvisioning(deps, { threadId });
+    })
+    .catch((error: unknown) => {
+      deps.logger.warn(
+        { threadId, ...runtimeErrorLogFields(deps.config, error) },
+        "Failed to advance thread provisioning",
+      );
+    })
+    .finally(() => sentStartHostReportWaits.delete(threadId));
+  return true;
 }
 
 export async function advanceThreadProvisioning(

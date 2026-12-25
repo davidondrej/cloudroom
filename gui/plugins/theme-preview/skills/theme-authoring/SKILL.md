@@ -36,4 +36,6 @@ Define light tokens in `:root, .light` and dark overrides in `.dark`:
 }
 ```
 
+To ship a theme in a plugin, read references/plugin-themes.md.
+
 Open **Theme Preview** in a split pane while editing. Every save reloads automatically and updates the WCAG contrast badges.

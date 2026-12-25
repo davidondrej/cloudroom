@@ -43,7 +43,8 @@ export interface ProviderInstallationProcessSpawner {
   }): ProviderInstallationProcess;
 }
 
-let activeProviderId: string | null = null;
+const activeProviders = new Set<string>();
+const PROVIDER_INSTALLATION_TIMEOUT_MS = 10 * 60_000;
 
 export class ProviderInstallationInProgressError extends Error {
   readonly providerId: string;
@@ -161,15 +162,21 @@ export function streamProviderInstallation(args: {
   plan: ProviderInstallationCommand;
   env?: NodeJS.ProcessEnv;
   processSpawner?: ProviderInstallationProcessSpawner;
+  timeoutMs?: number;
 }): ReadableStream<Uint8Array> {
-  if (activeProviderId !== null) {
-    throw new ProviderInstallationInProgressError(activeProviderId);
+  if (activeProviders.has(args.providerId)) {
+    throw new ProviderInstallationInProgressError(args.providerId);
   }
-  activeProviderId = args.providerId;
+  activeProviders.add(args.providerId);
   let closed = false;
   let child: ProviderInstallationProcess | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const release = () => {
-    if (activeProviderId === args.providerId) activeProviderId = null;
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    activeProviders.delete(args.providerId);
   };
 
   return new ReadableStream<Uint8Array>({
@@ -208,6 +215,18 @@ export function streamProviderInstallation(args: {
         close();
         return;
       }
+      const timeoutMs = args.timeoutMs ?? PROVIDER_INSTALLATION_TIMEOUT_MS;
+      timer = setTimeout(() => {
+        if (closed) return;
+        write({
+          type: "error",
+          provider: args.providerId,
+          message: "Provider installation timed out.",
+        });
+        child?.kill("SIGTERM");
+        close();
+      }, timeoutMs);
+      timer.unref?.();
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (text: string) =>
         write({

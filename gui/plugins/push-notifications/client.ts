@@ -78,7 +78,11 @@ function focusWindowsBridge(): void {
   }
 }
 
-export function createClientDelivery(navigate: (threadId: string) => void) {
+/** `onQuiet` also runs after a click on a quiet customer's notification. */
+export function createClientDelivery(
+  navigate: (threadId: string) => void,
+  onQuiet?: (threadId: string, say: string | null) => void,
+) {
   const active = new Map<string, Notification>();
   const memorySeen = new Set<string>();
   let disposed = false;
@@ -122,7 +126,10 @@ export function createClientDelivery(navigate: (threadId: string) => void) {
       if (disposed) return;
       window.focus();
       focusWindowsBridge();
-      if (message.threadId !== null) navigate(message.threadId);
+      if (message.threadId !== null) {
+        navigate(message.threadId);
+        if (message.quiet) onQuiet?.(message.threadId, message.quiet.say);
+      }
       notification.close();
       forget();
     };
@@ -165,4 +172,210 @@ export function createClientDelivery(navigate: (threadId: string) => void) {
       closeAll();
     },
   };
+}
+
+// Phone notifications when the app is closed (ADR 20261119-190200): Web Push through the website, on the phone app
+// only, since only its relay passes `/__cloud/*` to the website.
+const PUSH_PATH = "/__cloud/push";
+const FRONT_EVERY_MS = 90_000;
+
+export type PhonePush = "unsupported" | "home-screen" | "off" | "on";
+
+const onPhoneRelay = () => window.location.hostname.endsWith(".cloudroom.run");
+
+async function pushRegistration(): Promise<ServiceWorkerRegistration | null> {
+  if (
+    !onPhoneRelay() ||
+    !("serviceWorker" in navigator) ||
+    !("PushManager" in window)
+  )
+    return null;
+  return (await navigator.serviceWorker.getRegistration()) ?? null;
+}
+
+async function post(
+  body: object,
+  keepalive = false,
+): Promise<{ known?: boolean }> {
+  const response = await fetch(PUSH_PATH, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    keepalive,
+  });
+  if (!response.ok) {
+    const answer = (await response.json().catch(() => null)) as {
+      error?: unknown;
+    } | null;
+    throw new Error(
+      typeof answer?.error === "string"
+        ? answer.error
+        : "Cloudroom could not save that. Try again.",
+    );
+  }
+  return ((await response.json().catch(() => null)) ?? {}) as {
+    known?: boolean;
+  };
+}
+
+/** The iOS app's push (phone roadmap 5b): the phone's own APNs token, which the app registers itself. */
+type NativePush = {
+  state(): Promise<string>;
+  enable(): Promise<string>;
+  disable?(): Promise<string>;
+};
+const nativePush = () =>
+  (window as { cloudroomNative?: { push?: NativePush } }).cloudroomNative
+    ?.push;
+
+/** Whether this phone gets notifications with the app closed. iOS Safari outside the home-screen app can't. */
+export async function phonePushState(): Promise<PhonePush> {
+  // The iOS app has no Web Push, and the "add to the Home Screen" tip would be wrong there. Its switch shows once the
+  // app can push (a store or TestFlight build) and the website has the APNs keys.
+  if (!onPhoneRelay()) return "unsupported";
+  if ("cloudroomNative" in window) {
+    const native = nativePush();
+    const state = native?.disable ? await native.state() : "unsupported";
+    if (state === "unsupported") return "unsupported";
+    const { apns } = (await (await fetch(PUSH_PATH)).json()) as {
+      apns?: boolean;
+    };
+    return !apns ? "unsupported" : state === "on" ? "on" : "off";
+  }
+  const registration = await pushRegistration().catch(() => null);
+  if (!registration)
+    return "PushManager" in window ? "unsupported" : "home-screen";
+  // No key: push isn't set up on the website yet, so no switch shows.
+  const key = await websiteKey().catch(() => undefined);
+  if (key === null) return "unsupported";
+  const subscription = await registration.pushManager.getSubscription();
+  if (!subscription) return "off";
+  // Off here too when the website dropped it (a newer phone pushed it out, or Sign out all phones), or when it was
+  // made with a key the website no longer signs with.
+  const { known } = await post({
+    action: "check",
+    endpoint: subscription.endpoint,
+  }).catch(() => ({ known: true }));
+  const ours = subscription.options.applicationServerKey;
+  const rotated =
+    key !== undefined &&
+    ours !== null &&
+    toBase64Url(ours) !== key.replace(/=+$/, "");
+  if (known !== false && !rotated) return "on";
+  await subscription.unsubscribe().catch(() => undefined);
+  return "off";
+}
+
+const websiteKey = async () =>
+  ((await (await fetch(PUSH_PATH)).json()) as { key: string | null }).key;
+const toBase64Url = (key: ArrayBuffer) =>
+  btoa(String.fromCharCode(...new Uint8Array(key)))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+/** Asks permission, subscribes with the website's key, and saves the subscription there. */
+export async function turnOnPhonePush(): Promise<void> {
+  const native = nativePush();
+  if ("cloudroomNative" in window && native) {
+    // The app asks iOS, then saves its token with the website; a refusal rejects with what to do.
+    if ((await native.enable()) !== "on") throw new Error(PERMISSION_DENIED);
+    return;
+  }
+  // Permission is asked before anything else, while the tap still counts as one: Safari asks only from a tap.
+  const asked = Notification.requestPermission();
+  const registration = await pushRegistration();
+  if (!registration)
+    throw new Error("Notifications with the app closed aren't available here.");
+  const key = await websiteKey();
+  if ((await asked) !== "granted") throw new Error(PERMISSION_DENIED);
+  if (!key)
+    throw new Error("Phone notifications aren't turned on for Cloudroom yet.");
+  // One made with an older key, or one the website forgot, can't be reused.
+  await (await registration.pushManager.getSubscription())?.unsubscribe();
+  const subscription = await registration.pushManager.subscribe({
+    userVisibleOnly: true,
+    applicationServerKey: Uint8Array.from(
+      atob(key.replace(/-/g, "+").replace(/_/g, "/")),
+      (c) => c.charCodeAt(0),
+    ),
+  });
+  // A subscription the website refused would look on here while nothing arrives.
+  await post({
+    action: "subscribe",
+    subscription: subscription.toJSON(),
+  }).catch(async (error: unknown) => {
+    await subscription.unsubscribe().catch(() => undefined);
+    throw error;
+  });
+}
+
+export async function turnOffPhonePush(): Promise<void> {
+  if ("cloudroomNative" in window) {
+    await nativePush()?.disable?.();
+    return;
+  }
+  const subscription = await (
+    await pushRegistration()
+  )?.pushManager.getSubscription();
+  if (!subscription) return;
+  await post({ action: "unsubscribe", endpoint: subscription.endpoint });
+  await subscription.unsubscribe();
+}
+
+const PERMISSION_DENIED =
+  "Notifications are blocked. Allow them for Cloudroom in your phone's settings, then try again.";
+
+/** While this phone is subscribed, tells the website when the app is on screen, so it doesn't buzz then. On screen
+ *  counts for 2 minutes, renewed every 90 s. Leaving ends it at once, and its call starts with no wait first, so the
+ *  phone sends it before it suspends the app. Returns the cleanup. */
+export function reportPhoneFront(): () => void {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let endpoint: string | null = null;
+  // The website no longer knows this phone (`known: false`): no pings until it next comes on screen, which asks once.
+  let unknown = false;
+  const tell = async (front: boolean) => {
+    if (!front) {
+      if (endpoint) await post({ action: "front", endpoint, front }, true);
+      return;
+    }
+    const subscription = await (
+      await pushRegistration().catch(() => null)
+    )?.pushManager.getSubscription();
+    endpoint = subscription?.endpoint ?? null;
+    if (!endpoint || unknown) return;
+    if ((await post({ action: "front", endpoint, front })).known === false) {
+      unknown = true;
+      clearInterval(timer);
+    }
+  };
+  const changed = () => {
+    clearInterval(timer);
+    unknown = false;
+    const front = document.visibilityState === "visible";
+    void tell(front).catch(() => undefined);
+    if (front)
+      timer = setInterval(
+        () => void tell(true).catch(() => undefined),
+        FRONT_EVERY_MS,
+      );
+  };
+  if (!onPhoneRelay()) return () => undefined;
+  changed();
+  document.addEventListener("visibilitychange", changed);
+  return () => {
+    clearInterval(timer);
+    document.removeEventListener("visibilitychange", changed);
+  };
+}
+
+/** A tapped push names its thread; the service worker hands it to the open app. */
+export function onPushOpen(open: (threadId: string) => void): () => void {
+  const listen = (event: MessageEvent) => {
+    const data = event.data as { type?: unknown; thread?: unknown } | null;
+    if (data?.type === "open-thread" && typeof data.thread === "string")
+      open(data.thread);
+  };
+  navigator.serviceWorker?.addEventListener("message", listen);
+  return () => navigator.serviceWorker?.removeEventListener("message", listen);
 }

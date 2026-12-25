@@ -66,7 +66,10 @@ it finishes. When a running agent moves itself, Cloudroom resumes it in the new
 worktree automatically once the move completes (unless you stopped the thread or
 queued a message). Uncommitted files stay behind unless the agent names them with
 `--carry`, since other agents may share the checkout. Carried files land before
-`.bb-env-setup.sh` runs, so it can read them. The hooks themselves come from
+`.bb-env-setup.sh` runs, so it can read them. A carried symlink stays a
+symlink. A carried file with more than one name (a hard link), or one reached
+through a symlinked folder, fails the move with a message, and the thread stays
+where it was. The hooks themselves come from
 where the thread branched off its base branch, not from its commits or carried
 files (see below). It works for every agent. Claude Code and Codex keep their
 native session. Any other agent starts a fresh session in the worktree and gets
@@ -106,7 +109,10 @@ Contract:
 - bb never replaces anything the worktree already has. If the branch tracks a
   file at that path, the tracked file wins and bb reports the skip.
 - bb skips symlinks in the source checkout rather than copying their targets,
-  and it never writes through a symlink in the worktree.
+  including files under a symlinked folder, and it never writes through a
+  symlink in the worktree. It also skips a file with more than one name (a
+  hard link) and anything that isn't a regular file, like a FIFO. An agent can
+  write the checkout, so a link could otherwise copy a file its sandbox hides.
 - A pattern that matches nothing, an unreadable file, or a failed copy is
   reported in the provisioning transcript. Provisioning continues.
 - Large directories such as `node_modules` are copied file by file, which is
@@ -177,7 +183,13 @@ worktree it made and removes the ones nothing is using:
   checked again every hour. So does a worktree with more than 200 MB of its
   own ignored files (below), rather than lose them. `room-cli environment
   show` and the thread's Environment row say why it was kept. Deleting the
-  thread then removes it.
+  thread then removes it. A submodule's own uncommitted changes can't be
+  saved to the worktree's branch, so they keep the folder too. Before you
+  archive, copy any submodule work you need to a folder outside the
+  worktree. In a folder already kept for this, copy it out before you commit
+  in the submodule. The worktree's branch records only the submodule's
+  commit hash, so a submodule commit that exists only in this worktree can
+  disappear when the folder is cleaned up.
 - Unarchiving the thread or sending it a message rebuilds the worktree at the
   same path from that branch. Saved changes come back uncommitted, `private/`
   comes back, and `.worktreeinclude` files are copied again. Other ignored

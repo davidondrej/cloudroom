@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Button } from "@cloudroom/shared-ui/button";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Skeleton } from "@cloudroom/shared-ui/skeleton";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 export const CHANGELOG_PAGE_URL = "https://www.cloudroom.dev/changelog";
 const CHANGELOG_JSON_FEED_URL = "https://www.cloudroom.dev/changelog/feed.json";

@@ -29,113 +29,120 @@ export const BRIDGE_REQUEST_METHODS = {
   skillsConfigure: "skills/configure",
 } as const;
 
-const sessionConstructionFields = {
-  threadId: z.string().min(1),
-  cwd: z.string().min(1),
+const nonEmptyText = () => z.string().min(1);
+
+const baseSessionShape = {
+  threadId: nonEmptyText(),
+  cwd: nonEmptyText(),
   options: bridgeExecutionOptionsSchema,
   dynamicTools: z.array(dynamicToolSchema).optional(),
-  disallowedTools: z.array(z.string().min(1)).optional(),
+  disallowedTools: z.array(nonEmptyText()).optional(),
   instructionMode: instructionModeSchema,
 };
 
-export const modelListParamsSchema = z
-  .object({ cwd: z.string().min(1).optional() })
-  .passthrough();
-
-export const threadStartParamsSchema = z
+const baseThreadRefSchema = z
   .object({
-    ...sessionConstructionFields,
-    input: z.array(promptInputSchema).optional(),
-    /** A message edit's start replaces this native session of the same thread. */
-    replacesProviderThreadId: z.string().min(1).optional(),
+    threadId: nonEmptyText(),
+    providerThreadId: nonEmptyText(),
   })
   .passthrough();
 
-export const threadResumeParamsSchema = z
-  .object({
-    ...sessionConstructionFields,
-    providerThreadId: z.string().min(1),
-  })
-  .passthrough();
-
-export const threadForkParamsSchema = z
-  .object({
-    ...sessionConstructionFields,
-    sourceProviderThreadId: z.string().min(1),
-    sourceProviderCheckpointId: z.string().min(1).optional(),
-    /** A message edit's fork replaces this native session of the same thread. */
-    replacesProviderThreadId: z.string().min(1).optional(),
-  })
-  .passthrough();
-
-export const threadStopParamsSchema = z
-  .object({
-    threadId: z.string().min(1),
-    providerThreadId: z.string().min(1),
-    intent: z.enum(["interrupt", "release"]),
-    activeTurnId: z.string().min(1).nullable(),
-    /**
-     * The provider may stay alive when nothing of this thread still runs. A
-     * bridge that keeps it answers `sessionKept: true`.
-     */
-    keepSession: z.boolean().optional(),
-  })
-  .passthrough();
-
-const threadRefParams = z
-  .object({
-    threadId: z.string().min(1),
-    providerThreadId: z.string().min(1),
-  })
-  .passthrough();
-
-export const threadDiscardParamsSchema = threadRefParams;
-export const threadArchiveParamsSchema = threadRefParams;
-export const threadUnarchiveParamsSchema = threadRefParams;
-export const threadGoalClearParamsSchema = threadRefParams;
-/** Pauses, resumes, or replaces the provider's durable goal. At least one field is set. */
-export const threadGoalSetParamsSchema = threadRefParams.extend({
-  status: z.enum(["active", "paused"]).optional(),
-  objective: z.string().min(1).optional(),
-});
-
-export const threadNameSetParamsSchema = z
-  .object({
-    threadId: z.string().min(1),
-    providerThreadId: z.string().min(1),
-    title: z.string().min(1),
-  })
-  .passthrough();
-
-const turnInputFields = {
-  threadId: z.string().min(1),
-  providerThreadId: z.string().min(1),
+const baseTurnInputShape = {
+  threadId: nonEmptyText(),
+  providerThreadId: nonEmptyText(),
   input: z.array(promptInputSchema),
   clientRequestId: clientTurnRequestIdSchema,
   options: bridgeExecutionOptionsSchema,
 };
 
-export const turnStartParamsSchema = z.object(turnInputFields).passthrough();
+export const modelListParamsSchema = z
+  .object({
+    cwd: nonEmptyText().optional(),
+    /** Bypasses any cached model catalog inside the bridge. */
+    fresh: z.boolean().optional(),
+    /** Environment overrides for model discovery; an empty string unsets the variable. */
+    env: z.record(z.string(), z.string()).optional(),
+  })
+  .passthrough();
+
+export const threadStartParamsSchema = z
+  .object({
+    ...baseSessionShape,
+    input: z.array(promptInputSchema).optional(),
+    /** Native session replaced when starting a fresh session for an edited message. */
+    replacesProviderThreadId: nonEmptyText().optional(),
+  })
+  .passthrough();
+
+export const threadResumeParamsSchema = z
+  .object({
+    ...baseSessionShape,
+    providerThreadId: nonEmptyText(),
+  })
+  .passthrough();
+
+export const threadForkParamsSchema = z
+  .object({
+    ...baseSessionShape,
+    sourceProviderThreadId: nonEmptyText(),
+    sourceProviderCheckpointId: nonEmptyText().optional(),
+    /** Native session replaced when forking for an edited message. */
+    replacesProviderThreadId: nonEmptyText().optional(),
+  })
+  .passthrough();
+
+export const threadStopParamsSchema = z
+  .object({
+    threadId: nonEmptyText(),
+    providerThreadId: nonEmptyText(),
+    intent: z.enum(["interrupt", "release"]),
+    activeTurnId: nonEmptyText().nullable(),
+    /** Allows the bridge to keep an idle provider session warm and reply with `sessionKept: true`. */
+    keepSession: z.boolean().optional(),
+  })
+  .passthrough();
+
+export const threadDiscardParamsSchema = baseThreadRefSchema;
+export const threadArchiveParamsSchema = baseThreadRefSchema;
+export const threadUnarchiveParamsSchema = baseThreadRefSchema;
+export const threadGoalClearParamsSchema = baseThreadRefSchema;
+
+/** Updates or toggles the provider's durable goal state; callers supply at least one field. */
+export const threadGoalSetParamsSchema = baseThreadRefSchema.extend({
+  status: z.enum(["active", "paused"]).optional(),
+  objective: nonEmptyText().optional(),
+});
+
+export const threadNameSetParamsSchema = z
+  .object({
+    threadId: nonEmptyText(),
+    providerThreadId: nonEmptyText(),
+    title: nonEmptyText(),
+  })
+  .passthrough();
+
+export const turnStartParamsSchema = z.object(baseTurnInputShape).passthrough();
 
 export const turnSteerParamsSchema = z
   .object({
-    ...turnInputFields,
-    expectedTurnId: z.string().min(1),
+    ...baseTurnInputShape,
+    expectedTurnId: nonEmptyText(),
+    interrupt: z.boolean().optional(),
+  })
+  .passthrough();
+
+const configuredSkillEntrySchema = z
+  .object({
+    name: nonEmptyText(),
+    description: z.string(),
   })
   .passthrough();
 
 export const skillsConfigureRootSchema = z
   .object({
-    id: z.string().min(1),
-    path: z.string().min(1),
-    skills: z.array(
-      z
-        .object({
-          name: z.string().min(1),
-          description: z.string(),
-        })
-        .passthrough(),
-    ),
+    id: nonEmptyText(),
+    path: nonEmptyText(),
+    skills: z.array(configuredSkillEntrySchema),
   })
   .passthrough();
 
@@ -149,7 +156,7 @@ export const skillsConfigureParamsSchema = z
 
 export const threadIdentityResultSchema = z
   .object({
-    providerThreadId: z.string().min(1),
+    providerThreadId: nonEmptyText(),
     sessionRestorable: z.boolean().optional(),
   })
   .passthrough();

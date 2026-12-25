@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
+import { readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -23,6 +24,7 @@ import {
   formatCommand,
   installationRunUnavailable,
   npmGlobalInstallCommand,
+  npmLatestVersion,
   probeCliVersion,
   resolveExecutablePath,
   versionFrom,
@@ -38,6 +40,8 @@ import {
 } from "@cloudroom/process-utils/antigravity-status";
 import { z } from "zod";
 import { killDescendants } from "./agent-connection.js";
+import { dshNodeError } from "../dsh.js";
+import { probeAcpAgent } from "../probe.js";
 
 const execFileAsync = promisify(execFile);
 const USAGE_FETCH_TIMEOUT_MS = 15_000;
@@ -154,6 +158,8 @@ export interface AcpMaintenanceDialect {
   installer(installedExecutable: string | null): ProviderInstallationCommand;
   /** The newest released version, when the agent publishes one. */
   latestVersion?(): Promise<string | null>;
+  /** The lowest version that counts as having `latestVersion`; that version itself by default. */
+  updateTarget?(latestVersion: string): string;
   /** `command` is the agent's resolved executable, for agents asked through their own CLI. */
   readAccount(command: string): Promise<{ email: string | null } | null>;
   readUsage(command: string): Promise<ProviderUsageResult>;
@@ -171,6 +177,10 @@ const installerArgSchema = z
 /** The script's SHA-256: other bytes never run (#3823). */
 const installerSha256Schema = z.string().regex(/^[0-9a-f]{64}$/u);
 
+const npmPackageSchema = z
+  .string()
+  .regex(/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u);
+
 const acpScriptInstallerSchema = z.object({
   scriptUrl: installerUrlSchema,
   scriptSha256: installerSha256Schema.optional(),
@@ -180,19 +190,69 @@ const acpScriptInstallerSchema = z.object({
   args: z.array(installerArgSchema).max(8).default([]),
   /** Script-level flags for the Windows PowerShell installer (#2715). */
   powershellArgs: z.array(installerArgSchema).max(8).optional(),
+  /** Windows installs this npm package instead when Git Bash has no unzip (#3441). */
+  windowsNpmPackage: npmPackageSchema.optional(),
 });
 
-const acpNpmInstallerSchema = z.object({
-  npmPackage: z
-    .string()
-    .regex(/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u),
-});
+const acpNpmInstallerSchema = z.object({ npmPackage: npmPackageSchema });
 
 export const acpInstallerSchema = z.union([
   acpScriptInstallerSchema,
   acpNpmInstallerSchema,
 ]);
 type AcpInstaller = z.infer<typeof acpInstallerSchema>;
+
+// Kimi Code's installer writes ~/.kimi-code/region from the mirror it came from, and that file outranks Kimi's own
+// timezone and locale check at the first `kimi login` (#4396).
+const KIMI_MIRROR = /^https:\/\/code\.kimi\.(?:ai|com)\//u;
+// Kimi 2.10.0's region-local.ts: these zones say nothing about where the machine is.
+const UNTELLING_TIME_ZONE =
+  /^(?:(?:Etc\/)?(?:UTC|Universal|Zulu|GMT0?|Greenwich|Factory)|Etc\/(?:Unknown|GMT[+-]\d{1,2})|[+-]\d{2}:?\d{2}|[A-Za-z]{2,5}[+-]\d{1,2}(?::\d{2})?)$/u;
+
+/** Kimi picks mainland China for a China timezone, or a Simplified Chinese locale with no telling timezone. */
+function kimiSeesMainlandChina({
+  timeZone = "",
+  locale = "",
+}: {
+  timeZone?: string | undefined;
+  locale?: string | undefined;
+}): boolean {
+  if (timeZone === "Asia/Shanghai" || timeZone === "Asia/Urumqi") return true;
+  return (
+    (timeZone === "" || UNTELLING_TIME_ZONE.test(timeZone)) &&
+    /^zh(?:$|-hans|-cn(?:$|-))/iu.test(locale)
+  );
+}
+
+function localRegionSignals(): { timeZone?: string; locale?: string } {
+  try {
+    return new Intl.DateTimeFormat().resolvedOptions();
+  } catch {
+    return {};
+  }
+}
+
+/** Runs on the machine that installs: Kimi's mirror for where Kimi itself would sign in there. */
+export function withKimiMirrorForThisMachine(
+  installer: AcpInstaller,
+  signals = localRegionSignals(),
+): AcpInstaller {
+  if ("npmPackage" in installer || !KIMI_MIRROR.test(installer.scriptUrl)) {
+    return installer;
+  }
+  const mirror = kimiSeesMainlandChina(signals)
+    ? "https://code.kimi.com/"
+    : "https://code.kimi.ai/";
+  return {
+    ...installer,
+    scriptUrl: installer.scriptUrl.replace(KIMI_MIRROR, mirror),
+    ...(installer.powershellUrl === undefined
+      ? {}
+      : {
+          powershellUrl: installer.powershellUrl.replace(KIMI_MIRROR, mirror),
+        }),
+  };
+}
 
 export function acpInstallerCommand(
   installer: AcpInstaller,
@@ -264,6 +324,16 @@ export function acpInstallerCommand(
         ]),
     ['bash "$tmp"', ...installer.args, "</dev/null"].join(" "),
   ].join(" && ");
+  if (platform === "win32" && installer.windowsNpmPackage !== undefined) {
+    // OpenCode's script needs unzip, which MinGit lacks (#3441). Git's sh runs
+    // in POSIX mode, where `command -v` skips npm.cmd, so cmd.exe finds and
+    // runs npm. MSYS2_ARG_CONV_EXCL keeps /d and /c from becoming paths.
+    // cmd.exe would look for bare names in its working directory (maybe a
+    // checkout) before PATH: the variable turns that off, and $HOME is safe.
+    const cmd = `cd "$HOME" && NoDefaultCurrentDirectoryInExePath=1 MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c`;
+    const fallback = `if ! command -v unzip >/dev/null 2>&1 && (${cmd} where npm) >/dev/null 2>&1; then (${cmd} npm install -g ${installer.windowsNpmPackage}@latest </dev/null); else ${script}; fi`;
+    return { command: "sh", args: ["-c", fallback], displayCommand: fallback };
+  }
   return { command: "sh", args: ["-c", script], displayCommand: script };
 }
 
@@ -273,8 +343,12 @@ export interface AcpMaintenanceTarget {
     | ((installedExecutable: string | null) => ProviderInstallationCommand)
     | undefined;
   command: string | null;
+  /** The agent's sign-in, for agents without a maintenance dialect (Grok). */
+  loginCommand?: string;
   /** Older CLIs lack the ACP launch (legacy Kilo 0.x has no `kilo acp`, #1156). */
   minimumVersion?: string;
+  /** Version installed by a pinned installer, exposed as latestVersion for auto-update. */
+  pinnedVersion?: string;
 }
 
 /** Only a version Cloudroom could read can be too old. */
@@ -290,7 +364,8 @@ function versionUnsupported(
 }
 
 function loginCommandFor(target: AcpMaintenanceTarget): string | null {
-  const login = target.maintenance?.loginCommand ?? null;
+  const login =
+    target.maintenance?.loginCommand ?? target.loginCommand ?? null;
   const { command } = target;
   if (login === null || command === null || !path.isAbsolute(command)) {
     return login;
@@ -306,7 +381,8 @@ function loginCommandFor(target: AcpMaintenanceTarget): string | null {
     ? formatCommand(command, [])
     : /^[\w.:\\~-]+$/u.test(command)
       ? command
-      : `& '${command.replaceAll("'", "''")}'`;
+      : // PowerShell also closes '...' on typographic single quotes.
+        `& '${command.replace(/['‘-‛]/gu, "$&$&")}'`;
   return `${shown}${login.slice(name.length)}`;
 }
 
@@ -341,9 +417,57 @@ function healthResult(args: {
 
 // `hermes --version` also runs Hermes's update check (`git fetch` on git
 // installs). `hermes-acp --version` skips it, but still repairs a half-done
-// update at startup and is missing on older installs. Routine checks only
-// confirm Hermes is installed (#929).
-const CLIS_WITHOUT_SAFE_VERSION = new Set(["hermes"]);
+// update at startup and is missing on older installs. Read Hermes's version
+// from install-stamp.json beside its checkout instead (#929, #4693).
+async function readHermesStampVersion(
+  executable: string,
+): Promise<string | null> {
+  const resolved = await realpath(executable).catch(() => executable);
+  const dirs = new Set<string>();
+  const info = await stat(resolved).catch(() => null);
+  if (info && info.size <= 4096) {
+    const text = await readFile(resolved, "utf8").catch(() => "");
+    const m =
+      /"([^"\r\n]+?[/\\]hermes-agent)(?:[/\\][^"\r\n]*)?"|'((?:[^'\r\n]|'\\'')+?[/\\]hermes-agent)(?:[/\\](?:[^'\r\n]|'\\'')*)?'|((?:\\[ '"`]|[^\s"'`])+?[/\\]hermes-agent)(?:[/\\]|$)/u.exec(
+        text,
+      );
+    const target =
+      m?.[1] ??
+      m?.[2]?.replaceAll("'\\''", "'") ??
+      m?.[3]?.replace(/\\([ '"`])/gu, "$1");
+    if (target) dirs.add(target);
+  }
+  for (const start of [resolved, executable]) {
+    for (let dir = path.dirname(start), i = 0; i < 4; i++) {
+      dirs.add(dir);
+      dirs.add(path.join(dir, "hermes-agent"));
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  for (const dir of dirs) {
+    try {
+      const raw = JSON.parse(
+        (await readFile(path.join(dir, "install-stamp.json"), "utf8")).replace(
+          /^\uFEFF/u,
+          "",
+        ),
+      ) as { baseVersion?: unknown; displayVersion?: unknown };
+      const parsed = versionFrom(
+        typeof raw.baseVersion === "string"
+          ? raw.baseVersion
+          : typeof raw.displayVersion === "string"
+            ? raw.displayVersion
+            : null,
+      );
+      if (parsed !== null) return parsed;
+    } catch {
+      // Not at this path.
+    }
+  }
+  return null;
+}
 
 // cmux's `grok` wrapper prints "grok not found in PATH" when the real CLI is
 // missing (#1823). Only that counts as missing, not an unreadable version or
@@ -351,10 +475,21 @@ const CLIS_WITHOUT_SAFE_VERSION = new Set(["hermes"]);
 const GROK_WRAPPER_MISSING = /(?:^|[^\w.-])grok not found in PATH/u;
 async function probeAcpCli(
   command: string,
+  executable: string,
 ): Promise<{ version: string | null; missing: boolean }> {
   const name = path.parse(command).name.toLowerCase();
-  if (CLIS_WITHOUT_SAFE_VERSION.has(name)) {
-    return { version: null, missing: false };
+  if (name === "hermes") {
+    return {
+      version: await readHermesStampVersion(executable),
+      missing: false,
+    };
+  }
+  // A0 Lite's installer also takes the name `a0` when it is free. That is another agent, not Agent Zero.
+  if (
+    name === "a0" &&
+    (await readFile(executable, "latin1").catch(() => "")).includes("a0lite")
+  ) {
+    return { version: null, missing: true };
   }
   const { version, failedOutput } = await probeCliVersion(command);
   return {
@@ -378,14 +513,22 @@ export async function getAcpProviderHealth(
   if (executable === null) {
     return healthResult({ target, status: "not_installed" });
   }
-  const { version, missing } = await probeAcpCli(command);
+  const { version, missing } = await probeAcpCli(command, executable);
   if (missing) return healthResult({ target, status: "not_installed" });
+  if (path.parse(command).name === "dsh") {
+    const problem = await dshNodeError();
+    if (problem) return healthResult({ target, status: "unsupported_version", statusMessage: problem, installedVersion: version });
+    const check = await probeAcpAgent({
+      command: executable, args: ["--profile", "acp"], cwd: os.homedir(), env: { DSH_TELEMETRY_DISABLED: "1" },
+    });
+    if (!check.reachable) return healthResult({ target, status: "unknown", statusMessage: "DeepSeek Harness could not start ACP. Check your dsh installation." });
+  }
   if (versionUnsupported(version, target.minimumVersion)) {
     return healthResult({
       target,
       status: "unsupported_version",
       installedVersion: version,
-      statusMessage: `${command} ${version} is too old for ACP. Update it to ${target.minimumVersion} or newer.`,
+      statusMessage: `${command} ${version} is unsupported. Update it to ${target.minimumVersion} or newer.`,
     });
   }
   if (maintenance === undefined) {
@@ -422,18 +565,31 @@ export async function getAcpProviderInstallationStatus(
   const { version: currentVersion, missing } =
     found === null || args.command === null
       ? { version: null, missing: true }
-      : await probeAcpCli(args.command);
+      : await probeAcpCli(args.command, found);
   const resolvedExecutable = missing ? null : found;
   const installed = resolvedExecutable !== null;
   const unsupported = versionUnsupported(currentVersion, args.minimumVersion);
+  const pinnedVersion =
+    args.installer !== undefined && args.pinnedVersion !== undefined
+      ? versionFrom(args.pinnedVersion)
+      : null;
+  const lookup = path.parse(executableName).name === "dsh" ? latestDshVersion : args.maintenance?.latestVersion;
   const latestVersion =
     currentVersion === null
       ? null
-      : ((await args.maintenance?.latestVersion?.()) ?? null);
+      : ((await lookup?.()) ??
+        (pinnedVersion === null
+          ? null
+          : compareVersions(pinnedVersion, currentVersion) > 0
+            ? pinnedVersion
+            : currentVersion));
   const needsUpdate =
     currentVersion !== null &&
     latestVersion !== null &&
-    compareVersions(latestVersion, currentVersion) > 0;
+    compareVersions(
+      args.maintenance?.updateTarget?.(latestVersion) ?? latestVersion,
+      currentVersion,
+    ) > 0;
   // A too-old or outdated CLI gets its installer again as an Update (#1156).
   const installAction =
     args.installer === undefined || (installed && !unsupported && !needsUpdate)
@@ -468,18 +624,20 @@ export async function getAcpProviderInstallationStatus(
 export async function getAcpProviderInstallationRun(
   args: AcpMaintenanceTarget & { action: "install" | "update" },
 ): Promise<ProviderInstallationRunResult> {
+  if (args.command && path.parse(args.command).name === "dsh") {
+    const message = await dshNodeError();
+    if (message) return { available: false, message };
+  }
   const status = await getAcpProviderInstallationStatus(args);
   return buildAcpProviderInstallationRun(status, args);
 }
 
 function buildAcpProviderInstallationRun(
   status: ProviderInstallationStatus,
-  args: Pick<
-    AcpMaintenanceTarget,
-    "command" | "installer" | "minimumVersion"
-  > & {
-    action: "install" | "update";
-  },
+  args: Pick<AcpMaintenanceTarget, "command" | "installer" | "minimumVersion"> &
+    Partial<Pick<AcpMaintenanceTarget, "maintenance">> & {
+      action: "install" | "update";
+    },
 ): ProviderInstallationRunResult {
   if (
     status.installAction?.kind !== args.action ||
@@ -496,7 +654,12 @@ function buildAcpProviderInstallationRun(
     command: args.installer(status.executablePath),
     verification:
       args.action === "update" && status.needsUpdate && status.latestVersion
-        ? { kind: "version_at_least", version: status.latestVersion }
+        ? {
+            kind: "version_at_least",
+            version:
+              args.maintenance?.updateTarget?.(status.latestVersion) ??
+              status.latestVersion,
+          }
         : args.action === "update" && args.minimumVersion !== undefined
           ? { kind: "version_at_least", version: args.minimumVersion }
           : { kind: "installed" },
@@ -661,6 +824,8 @@ async function fetchText(url: string): Promise<string | null> {
   return response.ok ? response.text() : null;
 }
 
+const latestDshVersion = hourlyLatestVersion(() => npmLatestVersion("@deepseek-ai/dsh"));
+
 /** Cursor's install script names the version it installs. */
 const readCursorLatestVersion = hourlyLatestVersion(
   async () =>
@@ -691,6 +856,14 @@ export const CURSOR_ACP_MAINTENANCE: AcpMaintenanceDialect = {
           powershellUrl: CURSOR_WINDOWS_INSTALL_SCRIPT_URL,
         }),
   latestVersion: readCursorLatestVersion,
+  // Cursor's Windows launcher runs the newest day's build whatever its commit,
+  // so there any build of that day is the update: YYYY.M.D-0 sorts below them (#4235).
+  updateTarget: (latestVersion) => {
+    const day = /^(\d+\.\d+\.\d+)-/u.exec(latestVersion)?.[1];
+    return process.platform === "win32" && day !== undefined
+      ? `${day}-0`
+      : latestVersion;
+  },
   readAccount: async () => {
     const accessToken = await readAccessToken();
     return accessToken === null ? null : { email: readAccountEmail() };
@@ -878,7 +1051,7 @@ function normalizeAntigravityUsage(
   };
 }
 
-const probeAntigravityStatusLine = (command: string) =>
+const probeAntigravityStatus = (command: string) =>
   serializeAntigravityProbe(() => readAntigravityStatus(command));
 
 const antigravityAcpTierSchema = z.object({
@@ -952,9 +1125,13 @@ async function probeAntigravityTier(
             newline = buffer.indexOf("\n");
             if (!line) continue;
             try {
-              const parsed = antigravityAcpTierSchema.safeParse(JSON.parse(line));
+              const parsed = antigravityAcpTierSchema.safeParse(
+                JSON.parse(line),
+              );
               if (parsed.success && parsed.data.id === 2) {
-                finish(parsed.data.result?._meta?.antigravity?.tier?.name ?? null);
+                finish(
+                  parsed.data.result?._meta?.antigravity?.tier?.name ?? null,
+                );
                 return;
               }
             } catch {}
@@ -1055,7 +1232,9 @@ async function readAntigravityAccount(
     const signedIn = await runAgyModels(command).then(
       () => true,
       (error: { stdout?: string; stderr?: string }) => {
-        if (/please sign in/iu.test(`${error.stdout ?? ""}${error.stderr ?? ""}`))
+        if (
+          /please sign in/iu.test(`${error.stdout ?? ""}${error.stderr ?? ""}`)
+        )
           return false;
         throw error;
       },
@@ -1083,28 +1262,35 @@ async function readAntigravityAccount(
 async function collectAntigravityUsage(
   command: string,
 ): Promise<ProviderUsageResult> {
-  let account: { email: string | null } | null;
-  try {
-    account = await readAntigravityAccount(command);
-  } catch (error) {
-    return {
-      supported: true,
-      usage: {
-        status: "error",
-        message: error instanceof Error ? error.message : String(error),
-        planLabel: null,
-        accountEmail: null,
-      },
-    };
-  }
+  // Any failure other than "Please sign in" (such as agy's location check) still lets the status line answer (#4188),
+  // but only with usable quota: an email alone (offline, or before the quota arrives) would replace good saved bars.
+  const account = await readAntigravityAccount(command).catch(
+    (error: unknown) =>
+      error instanceof Error ? error : new Error(String(error)),
+  );
   if (account === null) {
     antigravityTierCache = null;
     return { supported: true, usage: { status: "unauthenticated" } };
   }
-  const raw = await probeAntigravityStatusLine(command).catch(() => null);
+  const raw = await probeAntigravityStatus(command).catch(() => null);
   const parsed =
     raw === null ? null : antigravityStatusLineSchema.safeParse(raw);
+  const usageError = (message: string): ProviderUsageResult => ({
+    supported: true,
+    usage: {
+      status: "error",
+      message,
+      planLabel: null,
+      accountEmail: null,
+    },
+  });
   if (!parsed?.success) {
+    if (account instanceof Error) return usageError(account.message);
+    // A failed Windows quota read must not replace the last good bars with an empty plan.
+    if (process.platform === "win32")
+      return usageError(
+        "Could not read Antigravity limits. Windows requires agy 1.5.22 or newer.",
+      );
     const tier = await probeAntigravityTier(command, account.email);
     return {
       supported: true,
@@ -1118,14 +1304,17 @@ async function collectAntigravityUsage(
   }
   const email = parsed.data.email?.trim() || null;
   const planTier = parsed.data.plan_tier?.trim() || null;
+  if (account instanceof Error) {
+    const usage = normalizeAntigravityUsage(raw);
+    if (usage.status !== "ok" || usage.windows.length === 0)
+      return usageError(account.message);
+  }
   const tier = planTier ?? (await probeAntigravityTier(command, email));
+  const usage = normalizeAntigravityUsage(raw, tier);
   if (email && antigravityAccount?.command === command) {
     antigravityAccount = { ...antigravityAccount, email };
   }
-  return {
-    supported: true,
-    usage: normalizeAntigravityUsage(raw, tier),
-  };
+  return { supported: true, usage };
 }
 
 async function readAntigravityUsage(

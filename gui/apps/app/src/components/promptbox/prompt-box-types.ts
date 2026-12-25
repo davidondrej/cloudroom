@@ -15,14 +15,17 @@ import type { IconName } from "@cloudroom/shared-ui/icon";
 import { appToast } from "@/components/ui/app-toast";
 import type { ComposerView } from "@cloudroom/plugin-sdk";
 import type { ComponentType, ReactNode, Ref } from "react";
+import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
 import type { VoiceUnsupportedReason } from "@/hooks/voice-input-support";
 import type { FeatureUsageExecution } from "@/lib/feature-usage";
-import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
+import type { ComposerTextEffectSource } from "@/lib/composer/registry";
+import type { LiveText } from "@/lib/live-voice";
 import type { ComposerEditorLayout } from "./ComposerEditorSlot";
 import type { PromptMentionLinkResolver } from "./editor/prompt-mention-link";
 import type { ExecutionControlsProps } from "./ExecutionControls";
 import type { LocationCommandSuggestion } from "./mentions/typeahead-types";
 import type { PromptBoxAction } from "./PromptBoxActionsMenu";
+import type { TooBigFilesConfig } from "./TooBigFiles";
 
 export type { PromptBoxAction };
 
@@ -82,7 +85,7 @@ export interface LiveTypeaheadConfig {
   projectId: string | undefined;
   mentionsProjectId: string | undefined;
   providerId: string | undefined;
-  commandScope: "new-thread" | "thread";
+  commandScope: "new-thread" | "thread" | "director";
   environmentId: string | null;
   hostId?: string | null;
   currentThreadId?: string;
@@ -112,6 +115,8 @@ export const INERT_TYPEAHEAD_COMMAND_CONFIG: TypeaheadCommandConfig = {
 export interface AttachmentFailure {
   name: string;
   reason: string;
+  /** What can be done about it. */
+  action?: { label: string; run: () => void };
 }
 
 export interface AttachmentsConfig {
@@ -123,6 +128,8 @@ export interface AttachmentsConfig {
   onAttachFiles?: (files: File[]) => void | Promise<void>;
   onRemove?: (path: string) => void;
   projectId?: string;
+  /** Files too big to attach, for chat boxes that offer to store them. */
+  tooBig?: TooBigFilesConfig;
 }
 
 export interface HistoryConfig {
@@ -137,6 +144,9 @@ export interface PromptVoiceConfig {
   isSupported: boolean;
   unsupportedReason?: VoiceUnsupportedReason | null;
   stream: MediaStream | null;
+  liveText?: LiveText | null;
+  /** The chat its recordings belong to, so a new thread's box can show the ones that failed. */
+  draftScope?: PromptDraftScope;
   start: () => void | Promise<void>;
   stop: () => void;
   stopAndSend?: () => void;
@@ -187,6 +197,8 @@ export interface PromptBoxProps {
   onEscape?: () => void;
   /** Runs on the Enter key only, before it submits. Return true to skip the submit. */
   onEnterKey?: () => boolean;
+  /** Runs on Tab when no menu or grey suggestion takes it. */
+  onTabKey?: () => void;
   blurOnPointerSubmit?: boolean;
   placeholder?: string;
   placeholderHint?: string;
@@ -212,7 +224,8 @@ export interface PromptBoxProps {
   suppressPluginComposerCustomizations?: boolean;
   editorLayout?: ComposerEditorLayout;
   onCollapse?: () => void;
-  compact?: { isCompact: boolean; placeholder?: string };
+  /** `withPlus`: the compact row keeps the + menu at its start (the phone home's slim composer). */
+  compact?: { isCompact: boolean; placeholder?: string; withPlus?: boolean };
   containerCompactPlaceholder?: string;
   heightAnimationKey?: string | number;
   history?: HistoryConfig;

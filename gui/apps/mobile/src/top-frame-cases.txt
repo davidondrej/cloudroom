@@ -1,0 +1,37 @@
+# What Android's native check (CloudroomTopFrame) does with a navigation, and what src/rules.ts agrees with.
+# Read by scripts/TopFrameTest.java and src/rules.test.ts. `app <origin>` sets the app's origin for the lines below.
+# <main|frame> <verdict> <url>. ASK_JS: may start, the JS check still decides. HAND_TO_JS: kept out, the JS opens it
+# outside. ALLOW: a frame's navigation, never asked. BLOCK: dropped, never asked (stricter than the JS is fine).
+app https://app.cloudroom.run
+main ASK_JS https://app.cloudroom.run/
+main ASK_JS https://app.cloudroom.run/threads/thr_1?x=1#y
+main HAND_TO_JS https://app.cloudroom.run.evil.test/
+main HAND_TO_JS https://app.cloudroom.run@evil.test/
+main HAND_TO_JS https://abc123.cloudroom.run/
+main HAND_TO_JS https://abc123--3000.cloudroom.run/__pair?code=X
+main HAND_TO_JS http://app.cloudroom.run/
+main HAND_TO_JS https://app.cloudroom.run:8443/
+main HAND_TO_JS https://www.cloudroom.dev/m
+main HAND_TO_JS https://www.cloudroom.dev/billing
+main HAND_TO_JS https://github.com/x/y
+main HAND_TO_JS mailto:a@b.c
+main HAND_TO_JS javascript:alert(1)
+main HAND_TO_JS data:text/html,x
+main HAND_TO_JS blob:https://app.cloudroom.run/1
+main HAND_TO_JS cloudroom://signin?code=aaaa
+main HAND_TO_JS intent://x#Intent;scheme=https;end
+main BLOCK about:blank
+main BLOCK About:srcdoc
+frame ALLOW https://abc--5173.cloudroom.run/
+frame ALLOW https://app.cloudroom.run/__share
+frame ALLOW about:srcdoc
+frame ALLOW data:text/html,x
+frame BLOCK javascript:alert(1)
+frame BLOCK cloudroom://signin?code=aaaa
+frame BLOCK intent://x#Intent;scheme=https;end
+frame BLOCK mailto:a@b.c
+app https://mac.tail1.ts.net:10000
+main ASK_JS https://mac.tail1.ts.net:10000/m
+main HAND_TO_JS https://mac.tail1.ts.net/
+main HAND_TO_JS https://mac.tail1.ts.net:100001/
+main HAND_TO_JS https://mac.tail1.ts.net:10000.evil.test/

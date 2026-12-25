@@ -1,5 +1,6 @@
 import { CLOUD_NATIVE_FORK_PROVIDERS as FORK_HARNESSES, COMPUTER, ENV_GUARD, findLocalPathProjectSourceForHost, PERSONAL_PROJECT_ID, stripGitUrlCredentials, type GitBranchSelection, type PromptInput } from "@cloudroom/domain";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import { basename, isAbsolute } from "node:path";
@@ -7,7 +8,7 @@ import { promisify } from "node:util";
 import { and, asc, eq, gt, isNull, sql } from "drizzle-orm";
 import { events, findLastCompletedRootStoredTurn, findLastRootStoredTurnStarted, getEnvironment, getThread, listProjectSourcesByProjectIds, listStoredTurnCompletedRowsByTurnIds, type DbConnection, type EnvironmentRow } from "@cloudroom/db";
 import type { Thread, ThreadCreateOrigin } from "@cloudroom/domain";
-import { gitSafetyArgs } from "@cloudroom/host-workspace";
+import { gitSafetyArgs, withConfigHooksOff } from "@cloudroom/host-workspace";
 import { restoreParkedWorktree } from "../environments/environment-engine.js";
 import { gitShell, msysPathToWindows } from "@cloudroom/process-utils";
 import { z } from "zod";
@@ -27,7 +28,10 @@ import {
 import { workspaceContextFromPath } from "../environments/workspace-command-target.js";
 import { CloudroomError, UPLOAD_PART, type CloudroomClient, type Harness, type TeleportManifest } from "./client.js";
 import { cloudroom } from "./commands.js";
-import { PIECE_TIMEOUT, retry, SKIPPED } from "./project-copy.js";
+import { PACK_TIMEOUT, PIECE_TIMEOUT, retry, SKIPPED } from "./project-copy.js";
+import { staleSandboxAddress } from "./protocol.js";
+import type { CloudRuntime } from "./runtime.js";
+import { sandboxThread } from "./sandboxes.js";
 import { binding, isDead } from "./store.js";
 import { allowance, codexLineage, conversationParser, download, findNative, vm } from "./teleport-local.js";
 
@@ -260,17 +264,75 @@ export async function startCloudFork(
   return { sessionId, transfer, code };
 }
 
+export const isPermanentForkError = (error: ApiError) =>
+  error.status === 409 && !error.body.retryable && error.body.code.startsWith("fork_");
+
+const forkSandbox = (rt: CloudRuntime, sourceId: string) =>
+  sandboxThread(binding(rt.host.db, sourceId)?.coreUrl ?? "") ?? sourceId;
+
+export function releaseForkSource(rt: CloudRuntime, sourceId: string, excludeThreadId?: string): void {
+  const sandbox = forkSandbox(rt, sourceId);
+  if (!rt.archiveDeferred(sandbox, excludeThreadId)) void rt.sync.flushPendingArchive(sandbox);
+}
+
+export function releaseForkThread(rt: CloudRuntime, threadId: string): void {
+  const thread = rt.host.getThread(threadId);
+  if (thread?.originKind === "fork" && thread.sourceThreadId) releaseForkSource(rt, thread.sourceThreadId, threadId);
+}
+
+export function holdForkSource(rt: CloudRuntime, sourceId: string): () => void {
+  const sandbox = forkSandbox(rt, sourceId);
+  const entry = rt.state(sandbox);
+  entry.forkReads = (entry.forkReads ?? 0) + 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const current = rt.peek(sandbox);
+    if (current?.forkReads) current.forkReads -= 1;
+    releaseForkSource(rt, sourceId);
+  };
+}
+
+function wrapForkSourceLookup(error: unknown, codeOnly = false): never {
+  if (error instanceof CloudroomError && error.code === "sandbox_archived")
+    throw new ApiError(409, "fork_source_unavailable", codeOnly ? "The source thread is archived, so its code could not be copied." : "The source thread is archived. Restore it, then retry this fork.");
+  if (error instanceof CloudroomError && error.status === 410)
+    throw new ApiError(409, "fork_source_unavailable", codeOnly ? "The source thread was deleted, so its code could not be copied." : "The source thread was deleted, so this fork can't copy its conversation.");
+  throw error;
+}
+
+/** Runs `read` against a Cloud source thread's sandbox. Translates website archived/deleted refusals cleanly, and
+ *  forgets a stale cached Core address (404/410/401) once so a sleeping source wakes instead of looking deleted. */
+async function withSourceClient<T>(
+  deps: Parameters<typeof cloudroom>[0],
+  sourceId: string,
+  read: (client: CloudroomClient) => Promise<T>,
+  codeOnly = false,
+): Promise<T> {
+  const service = cloudroom(deps);
+  const sandbox = sandboxThread(binding(deps.db, sourceId)?.coreUrl ?? "");
+  for (let retried = false; ; retried = true) {
+    const client = await service.threadClient(sourceId).catch((error) => wrapForkSourceLookup(error, codeOnly));
+    try {
+      return await read(client);
+    } catch (error) {
+      if (retried || !sandbox || !staleSandboxAddress(error)) throw error;
+      service.sandboxes.forget(sandbox);
+    }
+  }
+}
+
 async function cloudForkSource(deps: Parameters<typeof cloudroom>[0], sourceId: string, harness: string): Promise<ForkSource> {
   const source = binding(deps.db, sourceId);
   if (!source?.sessionId || !source.nativeId || !/^[A-Za-z0-9_-]+$/.test(source.nativeId))
     throw new ApiError(409, "fork_source_unavailable", "The source Cloud thread has no saved conversation to fork.");
   const { sessionId, nativeId } = source;
-  const from = await cloudroom(deps).threadClient(sourceId);
-  const workspace = (await from.sessionWorkspace(sessionId)).path;
+  const workspace = await withSourceClient(deps, sourceId, async (from) => (await from.sessionWorkspace(sessionId)).path);
   return {
     nativeId,
-    code: (id) => sourceCode(from, workspace, id),
-    files: async () => {
+    code: (id) => withSourceClient(deps, sourceId, (from) => sourceCode(from, workspace, id), true),
+    files: () => withSourceClient(deps, sourceId, async (from) => {
       const path = (await vm(from, findNative(harness as "codex" | "claude-code", nativeId))).toString().trim();
       if (!path) throw new ApiError(409, "fork_source_unavailable", "The source conversation file was not found in its sandbox.");
       // The conversation and its parents are all held at once, so they share one allowance.
@@ -282,7 +344,7 @@ async function cloudForkSource(deps: Parameters<typeof cloudroom>[0], sourceId: 
       for (const parent of harness === "codex" ? await codexLineage(from, path) : [])
         files.push({ path: basename(parent), kind: "lineage", data: await download(from, parent, allowed) });
       return files;
-    },
+    }),
   };
 }
 
@@ -482,8 +544,7 @@ async function parentCode(deps: Parameters<typeof cloudroom>[0], threadId: strin
       await restoreParkedWorktree(deps, threadId, environment.id);
       return await localCode(environment.path, id);
     }
-    const from = await cloudroom(deps).threadClient(threadId);
-    return await sourceCode(from, (await from.sessionWorkspace(source.sessionId)).path, id);
+    return await withSourceClient(deps, threadId, async (from) => sourceCode(from, (await from.sessionWorkspace(source.sessionId!)).path, id), true);
   } catch (error) { return error instanceof Error ? error : new Error(String(error)); }
 }
 
@@ -502,7 +563,7 @@ async function idle(client: CloudroomClient, sessionId: string): Promise<void> {
  *  history (a project not on GitHub) goes as its files instead, without dependencies or build output. The source is untouched. */
 export async function sourceCode(from: CloudroomClient, workspace: string, id: string): Promise<Code | null> {
   return packCode({
-    run: async (script, signal = AbortSignal.timeout(PIECE_TIMEOUT)) => (await vm(from, script, signal)).toString(),
+    run: async (script, signal = AbortSignal.timeout(PACK_TIMEOUT)) => (await vm(from, script, signal)).toString(),
     read: (path) => download(from, path, MAX_PACK_MB, (command) => retry(() => vm(from, command, AbortSignal.timeout(PIECE_TIMEOUT)))).catch((error: unknown) => {
       if (!(error instanceof ApiError) || error.body.code !== "cloud_file_too_large") throw error;
       throw new ApiError(413, "cloud_file_too_large", `The code is over ${MAX_PACK_MB} MB, usually from large untracked files. Commit and push the source thread's branch, then fetch it`);
@@ -511,24 +572,26 @@ export async function sourceCode(from: CloudroomClient, workspace: string, id: s
   }, workspace, id);
 }
 
-/** Runs a script on this computer, every `git` in it with `gitSafetyArgs` (#2189). Windows uses Git for Windows' shell,
- *  which prints MSYS paths such as `/c/Users/…`. */
-async function localShell(script: string): Promise<string> {
+/** Runs a script on this computer, every `git` in it with `gitSafetyArgs` (#2189) and without `workspace`'s config hooks,
+ *  which those can't name. Windows uses Git for Windows' shell, which prints MSYS paths such as `/c/Users/…`. */
+async function localShell(script: string, workspace: string): Promise<string> {
   const settings = gitSafetyArgs().filter((arg) => arg !== "-c");
   const git = Object.fromEntries([["GIT_CONFIG_COUNT", String(settings.length)], ...settings.flatMap((setting, index) => {
     const at = setting.indexOf("=");
     return [[`GIT_CONFIG_KEY_${index}`, setting.slice(0, at)], [`GIT_CONFIG_VALUE_${index}`, setting.slice(at + 1)]];
   })]);
-  if (process.platform !== "win32") return (await exec("sh", ["-c", script], { env: { ...process.env, ...git }, maxBuffer: 1024 * 1024 })).stdout;
+  // A folder that is gone runs no Git: the script's `cd` into it exits first.
+  const hooksOff = async (env: NodeJS.ProcessEnv) => existsSync(workspace) ? withConfigHooksOff(workspace, env) : env;
+  if (process.platform !== "win32") return (await exec("sh", ["-c", script], { env: await hooksOff({ ...process.env, ...git }), maxBuffer: 1024 * 1024 })).stdout;
   const shell = await gitShell();
-  return (await exec(shell.command, ["-c", script], { env: { ...shell.env, ...git }, maxBuffer: 1024 * 1024, windowsHide: true })).stdout;
+  return (await exec(shell.command, ["-c", script], { env: await hooksOff({ ...shell.env, ...git }), maxBuffer: 1024 * 1024, windowsHide: true })).stdout;
 }
 
 async function localCode(workspace: string, id: string): Promise<Code | null> {
   if (await exec("git", [...gitSafetyArgs(), "-C", workspace, "rev-parse", "-q", "--verify", "HEAD"], { windowsHide: true }).then(() => false, () => true)) return null;
   const windows = process.platform === "win32";
   return packCode({
-    run: localShell,
+    run: (script) => localShell(script, workspace),
     read: async (path) => windows ? readFile(msysPathToWindows(path)) : (await exec("cat", [path], { encoding: "buffer", maxBuffer: 1024 * 1024 * 1024 })).stdout,
     remove: (path) => windows ? rm(msysPathToWindows(path), { force: true }) : exec("rm", ["-f", path]),
   }, workspace, id);
@@ -649,7 +712,7 @@ export async function localForkBranch(workspace: string, checkout: string): Prom
       `[ "${repo(workspace)}" = "${repo(checkout)}" ] 2>/dev/null || exit 0`,
       ...snapshotScript(`refs/heads/${branch}`, true),
       "echo ok",
-    ].join("\n"));
+    ].join("\n"), workspace);
     return out.trim() === "ok" ? branch : null;
   } catch (error) {
     const reason = error instanceof Error && "stderr" in error ? String(error.stderr).trim() : "";
@@ -688,12 +751,26 @@ async function packCode(at: { run: (script: string, signal?: AbortSignal) => Pro
  *  files in folders named in `skip` stay out; tracked changes there still count. */
 function snapshotScript(ref: string, keep: boolean, skip: readonly string[] = []): string[] {
   const add = skip.length
-    ? `git add -u -- :/ >/dev/null 2>&1 && GIT_INDEX_FILE="$index" git add -A -- :/ ${skip.map((name) => quote(`:(top,exclude,glob)**/${name}/**`)).join(" ")}`
-    : "git add -A";
+    ? `add -u >/dev/null 2>&1 && add -A ${skip.map((name) => quote(`:(top,exclude,glob)**/${name}/**`)).join(" ")}`
+    : "add -A";
   return [
-    `index=$(mktemp) && rm -f "$index" && trap 'rm -f "$index"${keep ? "" : `; git update-ref -d ${ref} 2>/dev/null`}' EXIT`,
+    `tmp=$(mktemp -d) || exit 1`,
+    `index="$tmp/index"; paths="$tmp/paths"; subs="$tmp/subs"`,
+    `trap 'rm -f "$index" "$index.lock" "$paths" "$subs"; rmdir "$tmp"${keep ? "" : `; git update-ref -d ${ref} 2>/dev/null`}' EXIT`,
     `cp "$(git rev-parse --git-path index)" "$index" 2>/dev/null`,
-    `GIT_INDEX_FILE="$index" ${add} >/dev/null 2>&1 && tree=$(GIT_INDEX_FILE="$index" git write-tree) || exit 1`,
+    // A submodule's own Git config can run outside the agent sandbox. Exclude gitlinks from add and stage their
+    // HEADs with update-index. Refresh before each pass because add -u can turn a tracked file into a gitlink.
+    `add() {
+      flag=$1; shift
+      GIT_INDEX_FILE="$index" git ls-files -s --full-name -- :/ > "$paths" &&
+      LC_ALL=C sed -n 's/^160000 [^\t]*\t//p' "$paths" > "$subs" &&
+      printf '%s\\n' :/ "$@" > "$paths" &&
+      LC_ALL=C sed 's/^"\\{0,1\\}/&:(top,exclude,literal)/' "$subs" >> "$paths" &&
+      GIT_INDEX_FILE="$index" git add "$flag" --pathspec-from-file="$paths"
+    }`,
+    `${add} >/dev/null 2>&1 || exit 1`,
+    `[ ! -s "$subs" ] || (cd -P "./$(git rev-parse --show-cdup)" && GIT_INDEX_FILE="$index" git update-index --add --remove --ignore-skip-worktree-entries --stdin < "$subs") || exit 1`,
+    `tree=$(GIT_INDEX_FILE="$index" git write-tree) || exit 1`,
     `commit=$(git -c user.name=Cloudroom -c user.email=cloudroom@localhost commit-tree "$tree" -p HEAD -m 'Cloudroom fork: uncommitted changes') || exit 1`,
     `git update-ref ${ref} "$commit" || exit 1`,
   ];

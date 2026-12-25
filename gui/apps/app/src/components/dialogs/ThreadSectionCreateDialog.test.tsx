@@ -34,7 +34,7 @@ describe("ThreadSectionRenameDialog", () => {
     const onRename = vi.fn();
     render(<RenameDialogHarness onRename={onRename} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Rename section" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     expect(onRename).toHaveBeenCalledTimes(1);
     expect(screen.getByText(DUPLICATE_NAME_MESSAGE)).not.toBeNull();
@@ -45,7 +45,7 @@ describe("ThreadSectionRenameDialog", () => {
 
     expect(screen.queryByText(DUPLICATE_NAME_MESSAGE)).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Rename section" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     expect(onRename).toHaveBeenCalledTimes(2);
     expect(screen.getByText(DUPLICATE_NAME_MESSAGE)).not.toBeNull();
@@ -64,7 +64,7 @@ describe("ThreadSectionRenameDialog", () => {
 
     const input = screen.getByRole("textbox", { name: "Section name" });
     fireEvent.change(input, { target: { value: "   " } });
-    fireEvent.click(screen.getByRole("button", { name: "Rename section" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     expect(screen.getByText("Section name cannot be empty.")).not.toBeNull();
     expect(onRename).not.toHaveBeenCalled();
@@ -72,7 +72,7 @@ describe("ThreadSectionRenameDialog", () => {
     fireEvent.change(input, { target: { value: "  Beta  " } });
     expect(screen.queryByText("Section name cannot be empty.")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Rename section" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(onRename).toHaveBeenCalledWith("sec_alpha", "Beta");
   });
 });

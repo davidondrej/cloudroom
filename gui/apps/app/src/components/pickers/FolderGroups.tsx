@@ -1,7 +1,7 @@
 import { getHostPathBasename } from "@cloudroom/domain";
 import { CommandGroup, CommandItem } from "@cloudroom/shared-ui/command";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { formatRelativeTime } from "@/lib/relative-time";
+import { formatRelativeTime } from "@/lib/threads/time";
 import { folderValue, tildePath } from "./folder-path";
 import type { useFolderPicker } from "./useFolderPicker";
 

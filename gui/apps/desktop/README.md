@@ -46,7 +46,7 @@ Node runtime:
 pnpm exec turbo run start --filter=@cloudroom/desktop
 ```
 
-Electron is pinned to `44.11.5`. macOS builds require macOS 13 (Ventura) or
+Electron is pinned to `44.13.3`. macOS builds require macOS 13 (Ventura) or
 newer. The bundled `room-runtime` runtime uses `better-sqlite3@13.0.3`, whose N-API
 binaries work with Electron without an ABI-specific rebuild. The packaging
 hook opens an in-memory database with Electron before accepting the packaged
@@ -343,7 +343,10 @@ When the desktop app spawns `room-runtime`, server and daemon logs land under
 `~/.bb/logs/` or `$ROOM_DATA_DIR/logs/` when `ROOM_DATA_DIR` is set.
 
 To verify attach-if-found manually, start a compatible bb first, then launch the
-desktop app:
+desktop app. The app attaches only to a server that signs its replies with the
+key in the app's own data folder (`caller-proofs/server-key`), so both must use
+the same `ROOM_DATA_DIR`. Any other program on the port gets "Could not verify
+Cloudroom":
 
 ```bash
 npx room-runtime@latest

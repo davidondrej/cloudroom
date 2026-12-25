@@ -48,6 +48,7 @@ const USAGE: Partial<Record<IconName, string>> = {
   CornerDownLeft: "Mod+Enter submit hint in prompt footer",
   CornerDownRight:
     "Queued message indicator, steer/edit request label marker in conversation",
+  AppleLogo: "Waiting cloud Mac: sidebar row, phone approve button",
   DiscordLogo: "Join Discord link in Settings → Community",
   GithubLogo: "View on GitHub link in Settings → Community",
   Edit: "Rename project, edit queued message, edit project source",

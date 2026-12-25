@@ -12,114 +12,150 @@ import {
   ensureStoredSkillTree,
   hashInstalledSkillDirectory,
 } from "../injected-skills.js";
+import { safeRemoveInsideRoot } from "../safe-fs-remove.js";
 import type { FetchSkillTree } from "../skill-trees.js";
 
-const GLOBAL_SKILL_ROOT_SEGMENTS: readonly (readonly string[])[] = [
-  [".agents", "skills"],
-  [".claude", "skills"],
-];
+const TARGET_RELATIVE_ROOTS = [
+  path.join(".agents", "skills"),
+  path.join(".claude", "skills"),
+] as const;
 
-interface InstallGlobalSkillsOptions {
-  dataDir: string;
-  fetchSkillTree?: FetchSkillTree;
-  homeDir?: string;
+const FORBIDDEN_SKILL_NAME_CHARS = /[/\\\0]/u;
+
+function assertSafeSkillName(name: string): void {
+  const invalid =
+    name.trim().length === 0 ||
+    name === "." ||
+    name === ".." ||
+    FORBIDDEN_SKILL_NAME_CHARS.test(name) ||
+    path.basename(name) !== name;
+  if (invalid) {
+    throw new CommandDispatchError(
+      "invalid_path",
+      `Invalid skill name: "${name}"`,
+    );
+  }
 }
 
-interface GlobalSkillsStatusOptions {
-  homeDir?: string;
+function resolveValidatedEntryPath(
+  treeRoot: string,
+  relativeEntry: string,
+): string {
+  const candidate = path.resolve(treeRoot, relativeEntry);
+  const rel = path.relative(treeRoot, candidate);
+  const escapes =
+    rel.length === 0 ||
+    rel === ".." ||
+    rel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(rel);
+  if (escapes) {
+    throw new CommandDispatchError(
+      "invalid_path",
+      `Skill entry path escapes its tree: ${relativeEntry}`,
+    );
+  }
+  return candidate;
 }
 
-function globalSkillPaths(homeDir: string, name: string): string[] {
-  return GLOBAL_SKILL_ROOT_SEGMENTS.map((segments) =>
-    path.join(homeDir, ...segments, name),
+function enumerateGlobalRoots(homeDir: string): readonly string[] {
+  return TARGET_RELATIVE_ROOTS.map((rel) => path.join(homeDir, rel));
+}
+
+async function replaceSkillAtomically(
+  rootDir: string,
+  skillName: string,
+  sourceRootPath: string,
+  skillFilePath: string,
+): Promise<string> {
+  await fs.mkdir(rootDir, { recursive: true });
+  const destination = path.join(rootDir, skillName);
+  const staged = path.join(
+    rootDir,
+    `.room-tmp-${skillName}-${process.pid}-${randomUUID()}`,
   );
+  try {
+    await copyInjectedSkillSource({
+      destinationPath: staged,
+      name: skillName,
+      skillFilePath,
+      sourceRootPath,
+    });
+    await safeRemoveInsideRoot({
+      rootDir,
+      targetPath: destination,
+      allowSymlinkLeaf: true,
+      force: true,
+    });
+    await fs.rename(staged, destination);
+    return destination;
+  } finally {
+    await safeRemoveInsideRoot({
+      rootDir,
+      targetPath: staged,
+      force: true,
+    });
+  }
 }
 
 export async function readGlobalSkillsStatus(
   command: CommandOf<"host.global_skills_status">,
-  options: GlobalSkillsStatusOptions,
+  options: { homeDir?: string },
 ): Promise<HostDaemonOnlineRpcResult<"host.global_skills_status">> {
-  const homeDir = options.homeDir ?? os.homedir();
-  const entries = await Promise.all(
-    command.names.flatMap((name) =>
-      globalSkillPaths(homeDir, name).map(async (skillDirectoryPath) => ({
-        name,
-        path: skillDirectoryPath,
-        treeHash: await hashInstalledSkillDirectory({
-          name,
-          skillDirectoryPath,
-        }),
-      })),
-    ),
-  );
-  return { entries };
-}
+  const roots = enumerateGlobalRoots(options.homeDir ?? os.homedir());
+  const tasks: Array<
+    Promise<{ name: string; path: string; treeHash: string | null }>
+  > = [];
 
-async function replaceSkillDirectory(args: {
-  destinationPath: string;
-  name: string;
-  skillFilePath: string;
-  sourceRootPath: string;
-}): Promise<void> {
-  const parentPath = path.dirname(args.destinationPath);
-  await fs.mkdir(parentPath, { recursive: true });
-  const stagingPath = path.join(
-    parentPath,
-    `.bb-tmp-${args.name}-${process.pid}-${randomUUID()}`,
-  );
-  try {
-    await copyInjectedSkillSource({
-      destinationPath: stagingPath,
-      name: args.name,
-      skillFilePath: args.skillFilePath,
-      sourceRootPath: args.sourceRootPath,
-    });
-    await fs.rm(args.destinationPath, { force: true, recursive: true });
-    await fs.rename(stagingPath, args.destinationPath);
-  } finally {
-    await fs.rm(stagingPath, { force: true, recursive: true });
+  for (const name of command.names) {
+    for (const rootDir of roots) {
+      const skillDirectoryPath = path.join(rootDir, name);
+      tasks.push(
+        hashInstalledSkillDirectory({ name, skillDirectoryPath }).then(
+          (treeHash) => ({ name, path: skillDirectoryPath, treeHash }),
+        ),
+      );
+    }
   }
+  return { entries: await Promise.all(tasks) };
 }
 
 export async function installGlobalSkills(
   command: CommandOf<"host.install_global_skills">,
-  options: InstallGlobalSkillsOptions,
+  options: {
+    dataDir: string;
+    fetchSkillTree?: FetchSkillTree;
+    homeDir?: string;
+  },
 ): Promise<HostDaemonOnlineRpcResult<"host.install_global_skills">> {
-  const { fetchSkillTree } = options;
-  if (fetchSkillTree === undefined) {
+  if (options.fetchSkillTree === undefined) {
     throw new CommandDispatchError(
       "skill_tree_transport_unavailable",
       "Skill tree fetch transport is unavailable",
     );
   }
-  const homeDir = options.homeDir ?? os.homedir();
-  const installations: { name: string; path: string }[] = [];
 
-  for (const skill of command.skills) {
-    const sourceRootPath = await ensureStoredSkillTree({
+  const fetchSkillTree = options.fetchSkillTree;
+  const globalRoots = enumerateGlobalRoots(options.homeDir ?? os.homedir());
+  const installations: Array<{ name: string; path: string }> = [];
+
+  for (const spec of command.skills) {
+    assertSafeSkillName(spec.name);
+    const cachedRoot = await ensureStoredSkillTree({
       dataDir: options.dataDir,
       fetchSkillTree,
-      name: skill.name,
-      treeHash: skill.treeHash,
+      name: spec.name,
+      treeHash: spec.treeHash,
     });
-    const skillFilePath = path.resolve(sourceRootPath, skill.entryPath);
-    if (
-      path.relative(sourceRootPath, skillFilePath).startsWith("..") ||
-      path.isAbsolute(path.relative(sourceRootPath, skillFilePath))
-    ) {
-      throw new CommandDispatchError(
-        "invalid_path",
-        `Skill entry path escapes its tree: ${skill.entryPath}`,
+    const entryPath = resolveValidatedEntryPath(cachedRoot, spec.entryPath);
+
+    for (const rootDir of globalRoots) {
+      const installedPath = await replaceSkillAtomically(
+        rootDir,
+        spec.name,
+        cachedRoot,
+        entryPath,
       );
-    }
-    for (const destinationPath of globalSkillPaths(homeDir, skill.name)) {
-      await replaceSkillDirectory({
-        destinationPath,
-        name: skill.name,
-        skillFilePath,
-        sourceRootPath,
-      });
-      installations.push({ name: skill.name, path: destinationPath });
+      installations.push({ name: spec.name, path: installedPath });
     }
   }
 

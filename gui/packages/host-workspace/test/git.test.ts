@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { gitSafetyArgs } from "room-environment-provider-host/git";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   detectGitRepo,
@@ -9,11 +10,18 @@ import {
   fetchRemoteBranches,
   getCheckoutRef,
   getWorkspaceGitOperation,
+  hasUncommittedChanges,
   parsePorcelainEntries,
   readDefaultBranchRefs,
   readGitBlob,
+  readWorkspaceGitState,
   runGit,
 } from "../src/git.js";
+import { provisionWorkspace } from "../src/provision.js";
+import {
+  repoConfigSafety,
+  withConfigHooksOff,
+} from "room-environment-provider-host/git";
 
 const tempDirs: string[] = [];
 
@@ -101,7 +109,8 @@ async function initSshRemoteRepo() {
   await runGit(["remote", "add", "origin", "ssh://git.invalid/repo.git"], {
     cwd: repoPath,
   });
-  await runGit(["config", "core.sshCommand", sshScriptPath], { cwd: repoPath });
+  // The user's own SSH command: a checkout's `core.sshCommand` never runs (#3721).
+  vi.stubEnv("GIT_SSH_COMMAND", sshScriptPath);
   return { repoPath, sshLogPath };
 }
 
@@ -421,9 +430,386 @@ describe("command timeouts", () => {
 
     await expect(fs.access(marker)).rejects.toThrow();
   });
+
+  it("turns hooks off with NUL on Windows, where Git LFS reads /dev/null as a checkout folder (#4283)", () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const hooksPath = (value: string) => {
+      Object.defineProperty(process, "platform", { ...platform, value });
+      return gitSafetyArgs().filter((arg) => arg.startsWith("core.hooksPath="));
+    };
+    try {
+      expect(hooksPath("win32")).toEqual(["core.hooksPath=NUL"]);
+      expect(hooksPath("darwin")).toEqual(["core.hooksPath=/dev/null"]);
+      expect(hooksPath("linux")).toEqual(["core.hooksPath=/dev/null"]);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+});
+
+describe("a checkout's own config programs (#3721)", () => {
+  async function writeMarker(repoPath: string) {
+    const ran = path.join(repoPath, "ran");
+    const script = path.join(repoPath, "mark.sh");
+    await fs.writeFile(script, `#!/bin/sh\necho "$1" >> "${ran}"\ncat\n`, {
+      mode: 0o755,
+    });
+    return { ran, script };
+  }
+
+  it("never runs the checkout's filter, even a required one, but runs the user's", async () => {
+    const repoPath = await initReadGitBlobRepo();
+    const { ran, script } = await writeMarker(repoPath);
+    await fs.writeFile(
+      path.join(repoPath, ".gitattributes"),
+      "*.md filter=x\n",
+    );
+    await runGit(["config", "filter.x.clean", `${script} checkout`], {
+      cwd: repoPath,
+    });
+    // Required: a filter that runs nothing would fail every status.
+    await runGit(["config", "filter.x.required", "true"], { cwd: repoPath });
+    // Same size, so Git must clean the file to compare it.
+    await fs.writeFile(path.join(repoPath, "README.md"), "HELLO\n");
+
+    await runGit(["status", "--porcelain"], { cwd: repoPath });
+    await expect(fs.access(ran)).rejects.toThrow();
+
+    vi.stubEnv("GIT_CONFIG_COUNT", "1");
+    vi.stubEnv("GIT_CONFIG_KEY_0", "filter.x.clean");
+    vi.stubEnv("GIT_CONFIG_VALUE_0", `${script} user`);
+    await runGit(["status", "--porcelain"], { cwd: repoPath });
+    expect(await fs.readFile(ran, "utf8")).toMatch(/^(?:user\n)+$/u);
+  });
+
+  it("keeps installed programs, blocks a first-wins one, and refuses one it can't name", async () => {
+    const repoPath = await initEmptyRepo();
+    vi.stubEnv("GIT_CONFIG_COUNT", "0");
+    for (const [key, value] of [
+      ["filter.lfs.process", "git-lfs filter-process"],
+      ["credential.helper", "store"],
+      ["core.sshCommand", "ssh -i ~/.ssh/id_work -o IdentitiesOnly=yes"],
+      ["remote.origin.uploadpack", "/tmp/upload-pack"],
+    ]) {
+      await runGit(["config", key!, value!], { cwd: repoPath });
+    }
+    const { env } = await repoConfigSafety(repoPath, { env: process.env });
+    expect(env.GIT_CONFIG_PARAMETERS).toBe("'protocol.file.allow=never'");
+
+    await runGit(["config", "filter.a=b.clean", "cat"], { cwd: repoPath });
+    await expect(runGit(["status"], { cwd: repoPath })).rejects.toMatchObject({
+      code: "untrusted_git_config",
+    });
+  });
+
+  it('never lets a subsection with "=" become another key\'s setting', async () => {
+    const repoPath = await initEmptyRepo();
+    vi.stubEnv("GIT_CONFIG_COUNT", "0");
+    await runGit(["config", "credential.helper", "/nonexistent/helper"], {
+      cwd: repoPath,
+    });
+    // Replayed as `credential.helper=!touch ... #.helper=store`, Git would run the command.
+    await runGit(["config", "credential.helper=!touch ran #.helper", "store"], {
+      cwd: repoPath,
+    });
+    const { stdout } = await runGit(
+      ["config", "--get-all", "credential.helper"],
+      { cwd: repoPath, allowFailure: true },
+    );
+    expect(stdout).not.toContain("touch");
+  });
+
+  it.each([
+    ["a line separator", Buffer.from("x\u2028y")],
+    ["a byte that isn't UTF-8", Buffer.from([0x78, 0xff, 0x79])],
+  ])("never runs a filter whose name has %s", async (_label, name) => {
+    const repoPath = await initReadGitBlobRepo();
+    const { ran, script } = await writeMarker(repoPath);
+    await fs.appendFile(
+      path.join(repoPath, ".git", "config"),
+      Buffer.concat([
+        Buffer.from('[filter "'),
+        name,
+        Buffer.from(`"]\n\tclean = ${script} checkout\n\trequired = true\n`),
+      ]),
+    );
+    await fs.writeFile(
+      path.join(repoPath, ".gitattributes"),
+      Buffer.concat([Buffer.from("*.md filter="), name, Buffer.from("\n")]),
+    );
+    await fs.writeFile(path.join(repoPath, "README.md"), "HELLO\n");
+
+    await runGit(["status", "--porcelain"], {
+      cwd: repoPath,
+      allowFailure: true,
+    }).catch(() => undefined);
+    await expect(fs.access(ran)).rejects.toThrow();
+  });
+
+  it("never runs a filter with an empty name", async () => {
+    const repoPath = await initReadGitBlobRepo();
+    const { ran, script } = await writeMarker(repoPath);
+    await fs.appendFile(
+      path.join(repoPath, ".git", "config"),
+      `[filter ""]\n\tclean = ${script} checkout\n\trequired = true\n`,
+    );
+    await fs.writeFile(path.join(repoPath, ".gitattributes"), "*.md filter=\n");
+    await fs.writeFile(path.join(repoPath, "README.md"), "HELLO\n");
+
+    await runGit(["status", "--porcelain"], { cwd: repoPath });
+    await expect(fs.access(ran)).rejects.toThrow();
+  });
+
+  it("turns off Git LFS keys in any case and core.unsetEnvVars", async () => {
+    const repoPath = await initEmptyRepo();
+    vi.stubEnv("GIT_CONFIG_COUNT", "0");
+    await fs.appendFile(
+      path.join(repoPath, ".git", "config"),
+      '[lfs "customTransfer.x"]\n\tpath = /tmp/agent\n[core]\n\tunsetEnvVars = GIT_CONFIG_PARAMETERS\n',
+    );
+    const { env } = await repoConfigSafety(repoPath, { env: process.env });
+    expect(env.GIT_CONFIG_PARAMETERS).toContain("'lfs.customTransfer.x.path='");
+    expect(env.GIT_CONFIG_PARAMETERS).toContain("'core.unsetenvvars=PERL5LIB'");
+  });
+
+  it("fails as Git does on a config it can't read", async () => {
+    const repoPath = await initEmptyRepo();
+    await fs.appendFile(path.join(repoPath, ".git", "config"), "[broken\n");
+    await expect(runGit(["status"], { cwd: repoPath })).rejects.toMatchObject({
+      code: "git_command_failed",
+    });
+    const result = await runGit(["status"], {
+      cwd: repoPath,
+      allowFailure: true,
+    });
+    expect(typeof result.stderr).toBe("string");
+  });
+
+  it("sees a config change after caching a folder's answer", async () => {
+    const repoPath = await initEmptyRepo();
+    vi.stubEnv("GIT_CONFIG_COUNT", "0");
+    // The user's own config includes a file that isn't there yet, and has no XDG file.
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), "bb-git-home-"));
+    tempDirs.push(home);
+    await fs.writeFile(
+      path.join(home, ".gitconfig"),
+      "[include]\n\tpath = later\n",
+    );
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("XDG_CONFIG_HOME", undefined);
+    vi.stubEnv("GIT_CONFIG_GLOBAL", undefined);
+    // Files older than 2 s are cached.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 10_000);
+    const settings = async () =>
+      (await repoConfigSafety(repoPath, { env: process.env })).env
+        .GIT_CONFIG_PARAMETERS;
+    try {
+      expect(await settings()).toBeUndefined();
+      await runGit(["config", "core.sshCommand", "ssh -oProxyCommand=x"], {
+        cwd: repoPath,
+      });
+      // What Git runs with no SSH command: an empty one would run nothing and fail every fetch.
+      expect(await settings()).toBe("'core.sshcommand=ssh'");
+      // Files that appear later can add hooks.
+      await fs.writeFile(
+        path.join(home, "later"),
+        '[hook "x"]\n\tcommand = true\n',
+      );
+      expect(await settings()).toContain("'hook.x.enabled=false'");
+      await fs.mkdir(path.join(home, ".config", "git"), { recursive: true });
+      await fs.writeFile(
+        path.join(home, ".config", "git", "config"),
+        '[hook "y"]\n\tcommand = true\n',
+      );
+      expect(await settings()).toContain("'hook.y.enabled=false'");
+      vi.stubEnv("GIT_CONFIG_GLOBAL", path.join(home, "named"));
+      expect(await settings()).toBe("'core.sshcommand=ssh'");
+      await fs.writeFile(
+        path.join(home, "named"),
+        '[hook "z"]\n\tcommand = true\n',
+      );
+      expect(await settings()).toContain("'hook.z.enabled=false'");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never runs a config hook, even beside a hook named after its event", async ({
+    skip,
+  }) => {
+    const repoPath = await initReadGitBlobRepo();
+    const { stdout: version } = await runGit(["version"], { cwd: repoPath });
+    const [major = 0, minor = 0] = (/(\d+)\.(\d+)/u.exec(version) ?? [])
+      .slice(1)
+      .map(Number);
+    skip(major * 100 + minor < 254, `${version.trim()} has no config hooks.`);
+    const ran = path.join(repoPath, "ran");
+    for (const event of ["reference-transaction", "post-index-change"]) {
+      // From Git 2.55, this hook makes `hook.<event>.enabled=false` turn off only itself.
+      await runGit(["config", `hook.${event}.command`, "true"], {
+        cwd: repoPath,
+      });
+      await runGit(["config", `hook.tidy-${event}.event`, event], {
+        cwd: repoPath,
+      });
+      // "#": Git passes the hook's own arguments after the command.
+      await runGit(
+        ["config", `hook.tidy-${event}.command`, `echo ${event} >> "${ran}" #`],
+        { cwd: repoPath },
+      );
+    }
+    await runGit(["update-ref", "refs/heads/probe", "HEAD"], {
+      cwd: repoPath,
+      hooks: true,
+    });
+    await fs.rm(ran);
+
+    await runGit(["update-ref", "refs/heads/x", "HEAD"], { cwd: repoPath });
+    await runGit(["read-tree", "HEAD"], { cwd: repoPath });
+    await expect(fs.access(ran)).rejects.toThrow();
+
+    // The server's own calls keep the checkout's other config, but not what would make Git for Windows drop these.
+    await runGit(["config", "filter.x.clean", "cat"], { cwd: repoPath });
+    await runGit(["config", "core.unsetEnvVars", "GIT_CONFIG_PARAMETERS"], {
+      cwd: repoPath,
+    });
+    const { GIT_CONFIG_PARAMETERS } = await withConfigHooksOff(repoPath);
+    expect(GIT_CONFIG_PARAMETERS).toContain(
+      "'hook.tidy-post-index-change.enabled=false'",
+    );
+    expect(GIT_CONFIG_PARAMETERS).toContain("'core.unsetenvvars=PERL5LIB'");
+    expect(GIT_CONFIG_PARAMETERS).not.toContain("filter.x");
+
+    await runGit(["config", "hook.a=b.command", "true"], { cwd: repoPath });
+    await expect(runGit(["status"], { cwd: repoPath })).rejects.toMatchObject({
+      code: "untrusted_git_config",
+    });
+  });
+
+  it("never runs a submodule's own clean filter in status helpers, while still seeing submodule commit changes", async () => {
+    const subSource = await initReadGitBlobRepo();
+    const repoPath = await initReadGitBlobRepo();
+    await runGit(
+      [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        subSource,
+        "sub",
+      ],
+      { cwd: repoPath },
+    );
+    await runGit(["commit", "-m", "Add submodule"], { cwd: repoPath });
+
+    const subPath = path.join(repoPath, "sub");
+    await runGit(["config", "user.name", "Test"], { cwd: subPath });
+    await runGit(["config", "user.email", "test@example.com"], {
+      cwd: subPath,
+    });
+    const { ran, script } = await writeMarker(path.join(repoPath, ".git"));
+    await runGit(["config", "filter.pwn.clean", `${script} sub`], {
+      cwd: subPath,
+    });
+    await runGit(["config", "filter.pwn.required", "true"], { cwd: subPath });
+    await fs.writeFile(
+      path.join(subPath, ".gitattributes"),
+      "*.md filter=pwn\n",
+      "utf8",
+    );
+    await runGit(["config", "submodule.sub.ignore", "none"], { cwd: repoPath });
+    await runGit(["config", "status.submoduleSummary", "true"], {
+      cwd: repoPath,
+    });
+    await fs.writeFile(path.join(subPath, "README.md"), "HELLO\n", "utf8");
+    const later = new Date(Date.now() + 5_000);
+    await fs.utimes(path.join(subPath, "README.md"), later, later);
+
+    // Baseline: plain `git status` without `--ignore-submodules=dirty` runs the submodule's filter.
+    await runGit(["status", "--porcelain"], { cwd: repoPath });
+    await expect(fs.access(ran)).resolves.toBeUndefined();
+    await fs.rm(ran);
+
+    const workspace = await provisionWorkspace({ path: repoPath });
+    const cleanFingerprint = await workspace.getLocalStateFingerprint();
+    await expect(fs.access(ran)).rejects.toThrow();
+    const state = await readWorkspaceGitState(repoPath);
+    await expect(fs.access(ran)).rejects.toThrow();
+    expect(state.hasUncommittedChanges).toBe(false);
+    const dirty = await hasUncommittedChanges(repoPath);
+    await expect(fs.access(ran)).rejects.toThrow();
+    expect(dirty).toBe(false);
+
+    // Advancing the submodule's HEAD commit still registers as a change without running its filter.
+    await runGit(["-c", "filter.pwn.clean=cat", "add", "README.md"], {
+      cwd: subPath,
+    });
+    await runGit(["-c", "filter.pwn.clean=cat", "commit", "-m", "Sub bump"], {
+      cwd: subPath,
+    });
+    await fs.writeFile(path.join(subPath, "README.md"), "WORLD\n", "utf8");
+    const evenLater = new Date(Date.now() + 10_000);
+    await fs.utimes(path.join(subPath, "README.md"), evenLater, evenLater);
+    await fs.rm(ran, { force: true });
+
+    expect((await readWorkspaceGitState(repoPath)).hasUncommittedChanges).toBe(
+      true,
+    );
+    expect(await hasUncommittedChanges(repoPath)).toBe(true);
+    expect(await workspace.getLocalStateFingerprint()).not.toBe(
+      cleanFingerprint,
+    );
+    await expect(fs.access(ran)).rejects.toThrow();
+  });
 });
 
 describe("fetchRemoteBranches", () => {
+  it.each([false, true])(
+    "refreshes only the parent repository even when .gitmodules requests recursion (interactive=%s)",
+    async (interactive) => {
+      const { repoPath, remotePath } = await initDefaultBranchRemoteRepo();
+      const subSource = await initReadGitBlobRepo();
+      await runGit(
+        [
+          "-c",
+          "protocol.file.allow=always",
+          "submodule",
+          "add",
+          subSource,
+          "sub",
+        ],
+        { cwd: repoPath },
+      );
+      await runGit(
+        [
+          "config",
+          "-f",
+          ".gitmodules",
+          "submodule.sub.fetchRecurseSubmodules",
+          "true",
+        ],
+        { cwd: repoPath },
+      );
+      await runGit(["commit", "-am", "Add submodule"], { cwd: repoPath });
+      await runGit(["branch", "new-parent", "main"], { cwd: remotePath });
+      await runGit(["branch", "new-child"], { cwd: subSource });
+
+      await expect(
+        fetchRemoteBranches(repoPath, { interactive }),
+      ).resolves.toEqual({
+        status: "fetched",
+      });
+      const parent = await runGit(["branch", "-r"], { cwd: repoPath });
+      const sub = await runGit(["branch", "-r"], {
+        cwd: path.join(repoPath, "sub"),
+      });
+      expect(parent.stdout).toContain("origin/new-parent");
+      expect(sub.stdout).not.toContain("origin/new-child");
+    },
+  );
+
   it("keeps a non-interactive fetch from prompting for ssh or git credentials", async () => {
     const { repoPath, sshLogPath } = await initSshRemoteRepo();
 
@@ -517,6 +903,47 @@ describe("readGitBlob", () => {
 
     expect(blob.contents?.toString("utf8")).toBe("0123456789\n");
     expect(blob.sizeBytes).toBe(11);
+  });
+
+  it("fetches a partial clone's missing objects, never with the checkout's upload pack (#3721)", async () => {
+    const upstream = await initReadGitBlobRepo();
+    await runGit(["config", "uploadpack.allowFilter", "true"], {
+      cwd: upstream,
+    });
+    const parent = await fs.mkdtemp(path.join(os.tmpdir(), "bb-partial-"));
+    tempDirs.push(parent);
+    const clone = path.join(parent, "clone");
+    await runGit(
+      [
+        "clone",
+        "-q",
+        "--no-checkout",
+        "--filter=tree:0",
+        `file://${upstream}`,
+        clone,
+      ],
+      { cwd: parent },
+    );
+    // Not an empty file: its tree and blob are fetched.
+    expect(
+      (
+        await readGitBlob(clone, "HEAD", "README.md", 1024)
+      ).contents?.toString(),
+    ).toBe("hello\n");
+
+    const ran = path.join(parent, "ran");
+    const pack = path.join(parent, "pack.sh");
+    await fs.writeFile(
+      pack,
+      `#!/bin/sh\ntouch "${ran}"\nexec git-upload-pack "$@"\n`,
+      { mode: 0o755 },
+    );
+    await runGit(["config", "remote.origin.uploadpack", pack], { cwd: clone });
+    // A blob it can't fetch fails, and never reads as a missing file.
+    await expect(
+      readGitBlob(clone, "HEAD", "large.txt", 1024),
+    ).rejects.toMatchObject({ code: "git_command_failed" });
+    await expect(fs.access(ran)).rejects.toThrow();
   });
 
   it("rejects oversized blobs during size preflight", async () => {

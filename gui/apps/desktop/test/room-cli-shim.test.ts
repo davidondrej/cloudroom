@@ -11,12 +11,14 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   appImageRoomCliShim,
   ensureRoomCliShim,
+  ensureWindowsRoomCliShims,
   resolveBundledRoomCliPath,
+  windowsRoomCliShims,
 } from "../src/room-cli-shim.js";
 
 let root: string;
@@ -187,6 +189,93 @@ describe("room-cli shim", () => {
       });
       expect([run.stdout, run.status]).toEqual([stdout, status]);
     }
+  });
+
+  it("writes Windows shims that reach a non-ASCII user folder through %~dp0", () => {
+    const home = "C:\\Users\\Дмитрий";
+    const dist =
+      "AppData\\Local\\Programs\\Cloudroom\\resources\\app.asar.unpacked\\node_modules\\room-runtime\\host-daemon\\dist";
+    const note =
+      "Managed by Cloudroom, which rewrites it on launch. Delete this line to keep your own edits.";
+    expect(
+      windowsRoomCliShims(
+        win32.join(home, ".local", "bin"),
+        win32.join(home, dist, "room-cli"),
+      ),
+    ).toEqual({
+      cmd: `@echo off\r\nrem ${note}\r\n"%~dp0..\\..\\${dist}\\room-cli.cmd" %*\r\n`,
+      sh: `#!/bin/sh\n# ${note}\nexec 'C:/Users/Дмитрий/${dist.replaceAll("\\", "/")}/room-cli' "$@"\n`,
+    });
+    expect(
+      windowsRoomCliShims("C:\\Users\\a\\.local\\bin", "D:\\100%\\room-cli")
+        .cmd,
+    ).toContain('\r\n"D:\\100%%\\room-cli.cmd" %*\r\n');
+  });
+
+  it("keeps Windows shims and the user Path up to date, never a user's own file", async () => {
+    const cliPath = await installApp("Cloud'room", "resources");
+    await writeFile(cliPath, "#!/bin/sh\nprintf '%s|' \"$@\"\n");
+    await writeFile(`${cliPath}.cmd`, "");
+    const cmdPath = `${shimPath}.cmd`;
+    const dir = dirname(shimPath);
+    let added = 0;
+    const ensure = (path = "C:\\Windows") =>
+      ensureWindowsRoomCliShims({
+        addToUserPath: async () => {
+          added += 1;
+          return "added\r\n";
+        },
+        cliPath,
+        homeDir,
+        path,
+      });
+
+    await expect(ensure()).resolves.toMatchObject([
+      { kind: "created", shimPath: cmdPath },
+      { kind: "created", shimPath },
+      { kind: "added-to-path", shimPath: dir },
+    ]);
+    await expect(ensure(`C:\\Windows;${dir}\\`)).resolves.toMatchObject([
+      { kind: "unchanged" },
+      { kind: "unchanged" },
+    ]);
+    expect(added).toBe(1);
+    expect(
+      execFileSync(shimPath, ["thread", "show", "Ada's thread"], {
+        encoding: "utf8",
+      }),
+    ).toBe("thread|show|Ada's thread|");
+    // Windows reports no execute bit, so that alone must not rewrite a shim on every start.
+    await chmod(cmdPath, 0o644);
+    await expect(ensure(dir)).resolves.toMatchObject([
+      { kind: "unchanged" },
+      { kind: "unchanged" },
+    ]);
+
+    const ours = await readFile(shimPath, "utf8");
+    await writeFile(shimPath, ours.replace("exec ", "exec env OLD=1 "));
+    await writeFile(cmdPath, "@echo off\r\nmine.exe %*\r\n");
+    await expect(ensure(dir)).resolves.toMatchObject([
+      { kind: "skipped", reason: "user-owned" },
+      { kind: "repaired" },
+    ]);
+    expect(await readFile(shimPath, "utf8")).toBe(ours);
+    expect(await readFile(cmdPath, "utf8")).toBe(
+      "@echo off\r\nmine.exe %*\r\n",
+    );
+
+    // With neither shim ours, or no bundled launcher, the user Path is left alone.
+    await writeFile(shimPath, "#!/bin/sh\necho mine\n");
+    await expect(ensure()).resolves.toMatchObject([
+      { reason: "user-owned" },
+      { reason: "user-owned" },
+    ]);
+    await rm(`${cliPath}.cmd`);
+    await expect(ensure()).resolves.toMatchObject([
+      { reason: "missing-cli" },
+      { reason: "missing-cli" },
+    ]);
+    expect(added).toBe(1);
   });
 
   it("does not link to a missing or translocated app", async () => {

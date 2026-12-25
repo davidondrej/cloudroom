@@ -117,10 +117,57 @@ describe("machine bootstrap", () => {
       // gone afterwards.
       const installer = readFileSync(join(dir, "installer-path"), "utf8");
       expect(dirname(installer)).toBe(userInfo().homedir);
-      expect(basename(installer)).toMatch(/^\.bb-machine-install\./u);
+      expect(basename(installer)).toMatch(/^\.room-machine-install\./u);
       expect(existsSync(installer)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["0 https://server.example/install.sh", ""],
+    [
+      "1 https://login.example/sso?token=private-redirect-token",
+      " after a redirect to https://login.example",
+    ],
+    [
+      "1 https://server.example/login?token=private-redirect-token",
+      " after a redirect to https://server.example",
+    ],
+    // Longer than one command argument may be on Linux: the exit code must stay 1.
+    [
+      `3 https://server.example/${"a".repeat(200_000)}`,
+      " after a redirect to https://server.example",
+    ],
+  ])("reports a refused installer download by origin only (#4541) %#", async (written, via) => {
+    const h = harness();
+    await h.api.bootstrap({
+      key: "key",
+      executor: { exec: h.exec },
+      report: h.report,
+      signal: new AbortController().signal,
+    });
+    const { command, stdin } = vi.mocked(h.exec).mock.calls[0]![0];
+    const bin = mkdtempSync(join(tmpdir(), "bb-machine-bootstrap-"));
+    try {
+      writeFileSync(join(bin, "sleep"), "#!/bin/sh\n");
+      // What real curl does with --fail, --location and --write-out on a 401.
+      writeFileSync(join(bin, "curl"), `#!/bin/sh\ncat >/dev/null\necho 'curl: (22) The requested URL returned error: 401' >&2\nprintf '401 ${written}'\nexit 22\n`);
+      chmodSync(join(bin, "sleep"), 0o755);
+      chmodSync(join(bin, "curl"), 0o755);
+      const result = spawnSync(command[0]!, command.slice(1), {
+        input: stdin,
+        env: { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: bin },
+        encoding: "utf8",
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr.match(/error: 401/gu)).toHaveLength(4);
+      expect(result.stderr).toContain(
+        `The installer download from https://server.example/install.sh was refused with HTTP 401${via}.`,
+      );
+      expect(result.stderr).not.toMatch(/private-(credential|redirect-token)/u);
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
     }
   });
 

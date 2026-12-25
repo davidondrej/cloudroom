@@ -2,7 +2,7 @@ import {
   ActionMenuItem,
   ActionMenuSeparator,
 } from "@/components/ui/action-menu-items";
-import { isMentionableHiddenThread, type Thread } from "@cloudroom/domain";
+import { DIRECTOR_PLUGIN_ID, isMentionableHiddenThread, type Thread } from "@cloudroom/domain";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   ContextMenu,
@@ -32,15 +32,15 @@ import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-vie
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { CompactLongPressMenu } from "@/components/ui/compact-long-press-menu";
 import { isThreadRead } from "@cloudroom/client-core";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import { promptMentionClipboardHtml } from "@/components/promptbox/mentions/prompt-mention-clipboard";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import { useThreadActions } from "./ThreadActionsProvider";
 import { useThreadSectionMove } from "./ThreadSectionMoveProvider";
-import { sdk } from "@/lib/sdk";
-import { openTeleportLogin } from "@/components/CodexConnectionPanel";
-import { showMutationErrorToast } from "@/lib/mutation-errors";
-import { useTeleportLocal, useTeleportThread } from "@/hooks/queries/cloudroom-queries";
+import { sdk } from "@/lib/net/sdk";
+import { openTeleportLogin } from "@/lib/cloud-reconnect";
+import { showMutationErrorToast } from "@/lib/display/errors";
+import { useTeleportDirection, useTeleportLocal, useTeleportThread } from "@/hooks/queries/cloudroom-queries";
 import { showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";
 import { appToast } from "@/components/ui/app-toast";
 import { useSidebarProjects } from "@/hooks/queries/sidebar-navigation-query";
@@ -80,7 +80,7 @@ interface ThreadActionsMenuItemsProps extends ThreadActionsMenuBaseProps {
 }
 
 export function canTeleportLocalThread(thread: Thread): boolean {
-  return thread.executionTarget === "cloud" && !thread.parentThreadId && thread.archivedAt == null && ["codex", "pi", "uncensored", "claude-code", "acp-cursor", "acp-opencode", "acp-antigravity"].includes(thread.providerId) && (!thread.teleport || ["complete", "cancelled", "error"].includes(thread.teleport.phase));
+  return thread.executionTarget === "cloud" && !thread.parentThreadId && thread.originPluginId !== DIRECTOR_PLUGIN_ID && thread.archivedAt == null && ["codex", "pi", "uncensored", "cloudroom-agent", "claude-code", "acp-cursor", "acp-opencode", "acp-antigravity"].includes(thread.providerId) && (!thread.teleport || ["complete", "cancelled", "error"].includes(thread.teleport.phase));
 }
 
 /** Each cloud thread works on its own branch; the user decides how the work comes back (docs/scopes/sandboxes.md). */
@@ -89,8 +89,17 @@ export function canReturnCloudWork(thread: Thread): boolean {
 }
 const RETURN_PR_PROMPT = "Commit all your work on this thread's branch, push the branch to origin, and open a pull request into the default branch with gh. Reply with the pull request link.";
 
+/** Cursor goes to Local but can't come back to Cloud yet (ADR 0260), so each way to start that move says so first (#4395). */
+export const CURSOR_ONE_WAY = "Cursor threads can't Teleport back to Cloud yet.";
+export function oneWayToLocal(thread: Pick<Thread, "providerId">): boolean {
+  return thread.providerId === "acp-cursor";
+}
+export function teleportLocalLabel(thread: Pick<Thread, "providerId">): string {
+  return oneWayToLocal(thread) ? "Teleport to Local (one way)" : "Teleport to Local";
+}
+
 export function canTeleportThread(thread: Thread): boolean {
-  return thread.executionTarget !== "cloud" && !thread.parentThreadId && thread.archivedAt == null && ["codex", "pi", "claude-code", "acp-opencode", "acp-antigravity"].includes(thread.providerId) && (!thread.teleport || ["cancelled", "error"].includes(thread.teleport.phase));
+  return thread.executionTarget !== "cloud" && !thread.parentThreadId && thread.originPluginId !== DIRECTOR_PLUGIN_ID && thread.archivedAt == null && ["codex", "pi", "claude-code", "acp-opencode", "acp-antigravity"].includes(thread.providerId) && (!thread.teleport || ["cancelled", "error"].includes(thread.teleport.phase));
 }
 
 function ThreadSectionMoveMenu({
@@ -356,6 +365,7 @@ function ThreadActionsMenuItems({
   };
   const canTeleport = canTeleportThread(thread);
   const teleportLocal = useTeleportLocal(thread.id);
+  const movingToLocal = useTeleportDirection(thread) === "local";
   const askAgent = async (text: string) => {
     try { await sdk.threads.send({ threadId: thread.id, mode: "auto", input: [{ type: "text", text, mentions: [] }] }); }
     catch (error) { showMutationErrorToast({ error, fallbackMessage: "Could not send the request" }); }
@@ -388,7 +398,7 @@ function ThreadActionsMenuItems({
   return (
     <>
       {canTeleport && <ActionMenuItem surface={surface} icon="Cloud" disabled={teleport.isPending} onSelect={() => void startTeleport()}>Teleport to Cloud</ActionMenuItem>}
-      {canTeleportLocalThread(thread) && <ActionMenuItem surface={surface} icon="Laptop" disabled={teleportLocal.isPending} onSelect={() => teleportLocal.mutate()}>Teleport to Local</ActionMenuItem>}
+      {canTeleportLocalThread(thread) && <ActionMenuItem surface={surface} icon="Laptop" disabled={movingToLocal} onSelect={() => teleportLocal.mutate()}>{teleportLocalLabel(thread)}</ActionMenuItem>}
       {canReturnCloudWork(thread) && <ActionMenuItem surface={surface} icon="GitPullRequestArrow" onSelect={() => void askAgent(RETURN_PR_PROMPT)}>Open pull request</ActionMenuItem>}
       {responsiveActions.length > 0 ? (
         <>

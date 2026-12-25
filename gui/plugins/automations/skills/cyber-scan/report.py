@@ -11,7 +11,9 @@ report.json:
 "id" is optional: only use IDs from findings.json, never invent them.
 "score" is 0.1-10.0 (from findings.json when it matches real risk, otherwise estimated for its severity); missing scores default to the tier midpoint.
 """
-import html, json, math, os, sys, time
+import html, json, math, os, subprocess, sys, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "workflow-scan"))
+from readers import cli  # room-cli that also starts on Windows (room-cli.cmd, arguments in ROOM_CLI_ARGV)
 
 COLOR = {"CRITICAL": "var(--destructive-text)", "HIGH": "var(--warning-text)", "MEDIUM": "var(--attention, var(--foreground))",
          "LOW": "var(--muted-foreground)"}
@@ -81,7 +83,9 @@ def render(data):
 
 def main(d):
     data = json.load(open(os.path.join(d, "report.json"), encoding="utf-8"))
+    data["checked"] = {"computer": False, "repos": 0}  # unless collect.py finished (#3429)
     try:  # what collect.py actually checked, so an empty scan never reads as clean (#3144)
+        os.stat(os.path.join(d, "summary.md"))  # collect.py writes it last: missing means it crashed, even with a findings.json
         data["checked"] = json.load(open(os.path.join(d, "findings.json"), encoding="utf-8"))["checked"]
         readers = json.load(open(os.path.join(d, "readers.json"), encoding="utf-8"))["readers"]  # none: no GitHub-only repo read
         data["checked"]["repos"] += sum(1 for n, r in readers.items() if r.get("ok") is True and "Local copy: no"
@@ -94,6 +98,11 @@ def main(d):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     open(path, "w", encoding="utf-8").write(render(data))
     print(f'::inline-vis{{source="thread-storage" file="{name}"}}' if storage else f"Saved {path} (no thread storage here)")
+    if os.environ.get("ROOM_THREAD_ID"):  # the report is posted: the progress card stays Done in later turns (#4220)
+        try:
+            cli("loop", "scan-progress", '--data={"stage": "done"}', timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass  # the card misses it; the report still shows
 
 
 if __name__ == "__main__":

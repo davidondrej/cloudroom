@@ -130,6 +130,8 @@ interface BuildCommandListResponseArgs {
   sandboxCommands?: readonly HostProviderCommand[];
   /** Adds this harness's own commands. */
   providerId?: string;
+  /** Cloudroom's own commands whose plugin is on. They win a name over the harness's own. */
+  cloudroomCommands?: readonly ProviderCommand[];
 }
 
 export function buildCommandListResponse(
@@ -156,9 +158,10 @@ export function buildCommandListResponse(
   ]);
   // Every skill, command and built-in keeps its name: a harness command never replaces one.
   const taken = new Set(listed.map((command) => command.name));
-  const harness = (HARNESS_COMMANDS[args.providerId ?? ""] ?? []).filter(
-    (command) => !taken.has(command.name),
-  );
+  const harness = [
+    ...(args.cloudroomCommands ?? []),
+    ...(HARNESS_COMMANDS[args.providerId ?? ""] ?? []),
+  ].filter((command) => !taken.has(command.name) && taken.add(command.name));
   return {
     commands: [...listed, ...harness].sort(compareCommands).map((command) => {
       const usage = args.commandUsage?.get(command.name);

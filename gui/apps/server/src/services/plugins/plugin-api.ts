@@ -1,121 +1,8 @@
 import { CALLER_TOKEN_HEADER } from "@cloudroom/config/caller-proof";
-import {
-  environmentCompositionSchema,
-  validateServerAccessProviderDeclaration,
-  type NormalizedPluginEnvironmentComposition,
-} from "@cloudroom/plugin-sdk/internal/host-policy";
-import { createMachineBootstrapApi } from "../machines/bootstrap.js";
-import type { MachineEnrollments } from "../machines/enrollments.js";
-import { listServerAccessProviders } from "./plugin-server-access-registry.js";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
-import Database from "better-sqlite3";
-import { CronExpressionParser } from "cron-parser";
-import {
-  deletePluginKvValue,
-  getPluginKvValue,
-  getHost,
-  listPluginKvKeys,
-  setPluginKvValue,
-  threads as threadsTable,
-  type DbConnection,
-} from "@cloudroom/db";
-import { and, inArray, isNull, sql } from "drizzle-orm";
+import * as Db from "@cloudroom/db";
 import type { JsonValue } from "@cloudroom/domain";
-import type {
-  RoomPluginApi,
-  PluginAgentConfiguration,
-  PluginAgentConfigurationContext,
-  PluginAgentToolContext,
-  PluginAgentToolPresentation,
-  PluginRoomSdk,
-  PluginAgentToolResult,
-  PluginAgents,
-  PluginBackground,
-  PluginCli,
-  PluginCliCommandInfo,
-  PluginCliContext,
-  PluginCliResult,
-  PluginEnvironments,
-  PluginHooks,
-  PluginHookHandler,
-  PluginHookName,
-  PluginEvents,
-  PluginHttp,
-  PluginHttpAuthMode,
-  PluginHttpHandler,
-  PluginHosts,
-  PluginKvStorage,
-  PluginLogger,
-  PluginMentionItem,
-  PluginMentionProviderRegistration,
-  PluginMentionSearchContext,
-  PluginMentionTrigger,
-  PluginMachines,
-  PluginAiServiceDeclaration,
-  PluginAiServices,
-  PluginTelemetry,
-  PluginTelemetryValue,
-  PluginProviderDeclaration,
-  ExperimentalPluginProviderEnvContext,
-  ExperimentalPluginProviderEnvEntry,
-  ExperimentalPluginProviderEnvHealth,
-  ExperimentalPluginProviderEnvHealthContext,
-  ExperimentalPluginWebSocket,
-  ExperimentalPluginWebSocketHandler,
-  PluginProviders,
-  PluginRealtime,
-  PluginRpc,
-  PluginClaudeSetupTokenRun,
-  PluginServerApi,
-  PluginSettingDescriptors,
-  PluginSettingValue,
-  PluginSettings,
-  PluginSettingsValues,
-  PluginStatusApi,
-  PluginStorage,
-  PluginThreadEventHandler,
-  PluginThreadEventName,
-  PluginUi,
-  StandardSchemaV1,
-  PluginRpcContract,
-} from "@cloudroom/plugin-sdk";
-import {
-  KV_VALUE_MAX_BYTES,
-  normalizeAgentToolRegistration,
-  normalizeCliRegistration,
-  normalizeHttpRouteRegistration,
-  normalizeInteractionRequest,
-  normalizeMentionProviderRegistration,
-  normalizeRealtimePayload,
-  normalizeRpcRegistration,
-  publishRpcMethod,
-  normalizeWebSocketRouteRegistration,
-  pluginCliCollisionWarning,
-  registerSettingDescriptors,
-  runPluginStorageMigrations,
-  isStandardSchema,
-  aiServiceAlreadyRegisteredMessage,
-  pluginHookAlreadyRegisteredMessage,
-  storePluginHook,
-  validateBackgroundServiceRegistration,
-  validatePluginEnvironmentProviderDeclaration,
-  validatePluginMachineProviderDeclaration,
-  providerAlreadyRegisteredMessage,
-  providerIconRefusalMessage,
-  undeclaredIconProblem,
-  validateProviderEnvContribution,
-  validateScheduleRegistration,
-  validateSettingsUpdate,
-  validatePluginAiServiceDeclaration,
-  validatePluginProviderDeclaration,
-} from "@cloudroom/plugin-sdk/internal/host-policy";
-import type {
-  AiServiceHostBinding,
-  NormalizedPluginEnvironmentProvider,
-  NormalizedPluginMachineProvider,
-  NormalizedPluginProviderDeclaration,
-} from "@cloudroom/plugin-sdk/internal/host-policy";
+import type * as Sdk from "@cloudroom/plugin-sdk";
+import * as HostPolicy from "@cloudroom/plugin-sdk/internal/host-policy";
 import type {
   RoomSdk,
   ThreadForkArgs,
@@ -123,15 +10,26 @@ import type {
   ThreadPluginMetadataUpdateArgs,
   ThreadSpawnArgs,
 } from "@cloudroom/sdk";
+import Database from "better-sqlite3";
+import { CronExpressionParser } from "cron-parser";
+import { and, inArray, isNull, sql } from "drizzle-orm";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import type { ServerLogger } from "../../types.js";
+import type { PluginInteractionResult } from "../interactions/pending-interactions.js";
+import { errorMessage } from "../lib/error-log-fields.js";
+import { createMachineBootstrapApi } from "../machines/bootstrap.js";
+import type { MachineEnrollments } from "../machines/enrollments.js";
+import { requestEnvironmentProviderRecheck } from "./plugin-environment-provider-registry.js";
+import { appendPluginLogLine } from "./plugin-log.js";
 import {
   createPluginRpcCallerSdk,
   type PluginRpcCallerCredential,
 } from "./plugin-rpc-caller.js";
-import { requestEnvironmentProviderRecheck } from "./plugin-environment-provider-registry.js";
-import { requestServerAccessRecheck } from "./plugin-server-access-registry.js";
-import type { ServerLogger } from "../../types.js";
-import type { PluginInteractionResult } from "../interactions/pending-interactions.js";
-import { appendPluginLogLine } from "./plugin-log.js";
+import {
+  listServerAccessProviders,
+  requestServerAccessRecheck,
+} from "./plugin-server-access-registry.js";
 import type { PluginHostArtifactSnapshot } from "./plugin-service-internal.js";
 import {
   readPluginSettingsValues,
@@ -139,7 +37,6 @@ import {
 } from "./plugin-settings.js";
 
 export type {
-  RoomPluginApi,
   PluginAgentConfigurationContext,
   PluginAgentToolContext,
   PluginCliCommandInfo,
@@ -147,13 +44,13 @@ export type {
   PluginMentionTrigger,
   PluginThreadEventName,
   PluginThreadEventPayloads,
+  RoomPluginApi,
 } from "@cloudroom/plugin-sdk";
 
 export class PluginContextStaleError extends Error {
   constructor(readonly pluginId: string) {
     super(
-      `plugin "${pluginId}" used a stale API handle — it was reloaded or disabled; ` +
-        `re-entry happens via a fresh factory call`,
+      `plugin "${pluginId}" used a stale API handle — it was reloaded or disabled; re-entry happens via a fresh factory call`,
     );
     this.name = "PluginContextStaleError";
   }
@@ -163,50 +60,43 @@ export function isNeedsConfigurationError(error: unknown): error is Error {
   return error instanceof Error && error.name === "NeedsConfigurationError";
 }
 
-/**
- * The handler this plugin registered per hook, or null where it registered
- * none. A mapped type over the hook-name union rather than a loose map: a hook
- * added to the contract without an entry here fails to compile, which is what
- * keeps the registry and the contract from drifting.
- */
 export type PluginHookRecords = {
-  [K in PluginHookName]: PluginHookHandler<K> | null;
+  [K in Sdk.PluginHookName]: Sdk.PluginHookHandler<K> | null;
 };
 
-/** Per-event handler lists recorded by `bb.events.on`; dropped with the handle. */
 type PluginThreadEventHandlers = {
-  [E in PluginThreadEventName]: Array<PluginThreadEventHandler<E>>;
+  [E in Sdk.PluginThreadEventName]: Array<Sdk.PluginThreadEventHandler<E>>;
 };
 
 export interface PluginHttpRouteRecord {
   method: string;
   path: string;
-  auth: PluginHttpAuthMode;
-  handler: PluginHttpHandler;
+  auth: Sdk.PluginHttpAuthMode;
+  handler: Sdk.PluginHttpHandler;
 }
 
 export interface PluginWebSocketRouteRecord {
   path: string;
-  auth: PluginHttpAuthMode;
-  handler: ExperimentalPluginWebSocketHandler;
+  auth: Sdk.PluginHttpAuthMode;
+  handler: Sdk.ExperimentalPluginWebSocketHandler;
   active: boolean;
-  sockets: Set<ExperimentalPluginWebSocket>;
+  sockets: Set<Sdk.ExperimentalPluginWebSocket>;
 }
 
 export interface PluginRpcHandler {
-  publication: ReturnType<typeof publishRpcMethod>;
-  inputSchema: StandardSchemaV1;
-  outputSchema: StandardSchemaV1;
+  publication: ReturnType<typeof HostPolicy.publishRpcMethod>;
+  inputSchema: Sdk.StandardSchemaV1;
+  outputSchema: Sdk.StandardSchemaV1;
   handler: (
     input: unknown,
-    context: import("@cloudroom/plugin-sdk").ExperimentalPluginRpcHandlerContext,
+    context: Sdk.ExperimentalPluginRpcHandlerContext,
   ) => unknown;
 }
 
 export interface PluginAgentToolRecord {
   name: string;
   description: string;
-  presentation: PluginAgentToolPresentation | null;
+  presentation: Sdk.PluginAgentToolPresentation | null;
   instructions: string | null;
   inputSchema: unknown;
   parse(
@@ -214,18 +104,18 @@ export interface PluginAgentToolRecord {
   ): { ok: true; value: unknown } | { ok: false; error: string };
   execute(
     params: unknown,
-    ctx: PluginAgentToolContext,
-  ): PluginAgentToolResult | Promise<PluginAgentToolResult>;
+    ctx: Sdk.PluginAgentToolContext,
+  ): Sdk.PluginAgentToolResult | Promise<Sdk.PluginAgentToolResult>;
 }
 
 interface PluginMentionProviderRecord {
   id: string;
   label: string;
-  triggers: readonly PluginMentionTrigger[];
+  triggers: readonly Sdk.PluginMentionTrigger[];
   search: (
-    ctx: PluginMentionSearchContext,
-  ) => PluginMentionItem[] | Promise<PluginMentionItem[]>;
-  resolve: PluginMentionProviderRegistration["resolve"];
+    ctx: Sdk.PluginMentionSearchContext,
+  ) => Sdk.PluginMentionItem[] | Promise<Sdk.PluginMentionItem[]>;
+  resolve: Sdk.PluginMentionProviderRegistration["resolve"];
 }
 
 export interface PluginBackgroundServiceRecord {
@@ -242,40 +132,72 @@ interface PluginScheduleRecord {
 interface PluginCliRegistrationRecord {
   name: string;
   summary: string;
-  commands: PluginCliCommandInfo[];
+  commands: Sdk.PluginCliCommandInfo[];
   rendersHelp: boolean;
   run: (
     argv: string[],
-    ctx: PluginCliContext,
-  ) => PluginCliResult | Promise<PluginCliResult>;
+    ctx: Sdk.PluginCliContext,
+  ) => Sdk.PluginCliResult | Promise<Sdk.PluginCliResult>;
 }
 
 type PluginSettingsListener = (
-  next: Record<string, PluginSettingValue | undefined>,
-  prev: Record<string, PluginSettingValue | undefined>,
+  next: Record<string, Sdk.PluginSettingValue | undefined>,
+  prev: Record<string, Sdk.PluginSettingValue | undefined>,
 ) => void;
 
-export interface PluginApiHandle {
-  api: RoomPluginApi;
+type PluginHostWorkerExitHandler = (event: {
+  hostId: string;
+}) => void | Promise<void>;
+
+interface PluginHostSignalHandler {
+  signal: string;
+  payloadSchema: Sdk.StandardSchemaV1;
+  handler: (event: {
+    hostId: string;
+    payload: unknown;
+  }) => void | Promise<void>;
+}
+
+type PluginInstructionProvider = Parameters<
+  Sdk.PluginAgents["contributeInstructions"]
+>[0];
+type PluginAgentConfigurationProvider = (
+  context: Sdk.PluginAgentConfigurationContext,
+) => Sdk.PluginAgentConfiguration;
+
+export type PluginProviderEnvResolver = (
+  context: Sdk.ExperimentalPluginProviderEnvContext,
+) =>
+  | readonly Sdk.ExperimentalPluginProviderEnvEntry[]
+  | Promise<readonly Sdk.ExperimentalPluginProviderEnvEntry[]>;
+
+export type PluginProviderEnvHealthResolver = (
+  context: Sdk.ExperimentalPluginProviderEnvHealthContext,
+) =>
+  | Sdk.ExperimentalPluginProviderEnvHealth
+  | null
+  | Promise<Sdk.ExperimentalPluginProviderEnvHealth | null>;
+
+interface ApiCollections {
   disposeHooks: Array<() => void | Promise<void>>;
-  /** Handlers recorded by `bb.onInstall`; run once after a fresh install. */
   installHandlers: Array<() => void | Promise<void>>;
   settings: {
-    descriptors: PluginSettingDescriptors;
+    descriptors: Sdk.PluginSettingDescriptors;
     listeners: PluginSettingsListener[];
   };
   databaseHandles: Database.Database[];
   threadEventHandlers: PluginThreadEventHandlers;
-  /** Hook handlers recorded by `bb.experimental_hooks.on`. */
   hooks: PluginHookRecords;
-  environmentCompositions: Map<string, NormalizedPluginEnvironmentComposition>;
-  environmentProviders: Map<string, NormalizedPluginEnvironmentProvider>;
-  machineProviders: Map<string, NormalizedPluginMachineProvider>;
-  serverAccessProviders: Map<
+  environmentCompositions: Map<
     string,
-    import("@cloudroom/plugin-sdk").ServerAccessProviderDeclaration
+    HostPolicy.NormalizedPluginEnvironmentComposition
   >;
-  /** HTTP routes recorded by `bb.http.route`; dropped with the handle. */
+  environmentProviders: Map<
+    string,
+    HostPolicy.NormalizedPluginEnvironmentProvider
+  >;
+  machineProviders: Map<string, HostPolicy.NormalizedPluginMachineProvider>;
+  serverAccessProviders: Map<string, Sdk.ServerAccessProviderDeclaration>;
   httpRoutes: PluginHttpRouteRecord[];
   websocketRoutes: PluginWebSocketRouteRecord[];
   rpcHandlers: Map<string, PluginRpcHandler>;
@@ -285,93 +207,187 @@ export interface PluginApiHandle {
   schedules: PluginScheduleRecord[];
   cli: { registration: PluginCliRegistrationRecord | null };
   agentTools: PluginAgentToolRecord[];
-  listProviderDeclarations(): NormalizedPluginProviderDeclaration[];
-  providerEnvResolvers: ReadonlyMap<string, PluginProviderEnvResolver>;
-  providerEnvHealthResolvers: ReadonlyMap<
-    string,
-    PluginProviderEnvHealthResolver
-  >;
-  agentConfigurationProvider: PluginAgentConfigurationProvider | null;
-  instructionProvider: PluginInstructionProvider | null;
   mentionProviders: PluginMentionProviderRecord[];
-  activate(): void;
-  closeWebSockets(): void;
-  invalidate(): void;
+  providerEnvResolvers: Map<string, PluginProviderEnvResolver>;
+  providerEnvHealthResolvers: Map<string, PluginProviderEnvHealthResolver>;
 }
 
-type PluginHostWorkerExitHandler = (event: {
-  hostId: string;
-}) => void | Promise<void>;
+interface ApiPendingState {
+  toolProblems: string[];
+  sharedPorts: Map<string, readonly number[]>;
+  needsConfig: string | null;
+  agentConfigProvider: PluginAgentConfigurationProvider | null;
+  instructionProvider: PluginInstructionProvider | null;
+}
 
-interface PluginHostSignalHandler {
-  signal: string;
-  payloadSchema: StandardSchemaV1;
-  handler: (event: {
+export interface CreatePluginApiOptions {
+  pluginId: string;
+  logger: ServerLogger;
+  db: Db.DbConnection;
+  dataDir: string;
+  getSdk: () => RoomSdk | undefined;
+  getMachineEnrollments: () => MachineEnrollments;
+  getAppUrl: () => string | null;
+  getLoopbackBaseUrl: () => string | undefined;
+  getCallerToken: () => string | undefined;
+  claudeSetupToken?: () => Sdk.PluginClaudeSetupTokenRun;
+  completeInference?: Sdk.PluginAiServices["complete"] | undefined;
+  rpcCaller: PluginRpcCallerCredential;
+  publishSignal: (channel: string, payload: unknown) => void;
+  settingsChanged: () => void;
+  reportNeedsConfiguration: (message: string) => void;
+  isAgentToolNameTaken: (name: string) => string | undefined;
+  isEnvironmentProviderIdTaken: (id: string) => string | undefined;
+  isMachineProviderIdTaken: (id: string) => string | undefined;
+  reportAgentToolProblem: (message: string) => void;
+  requestQueueDrain: () => void;
+  declaredIconNames: ReadonlySet<string>;
+  captureTelemetry?: (
+    name: string,
+    properties: Record<string, Sdk.PluginTelemetryValue>,
+  ) => void;
+  requestInteraction: (args: {
+    threadId: string;
+    rendererId: string;
+    title: string;
+    payload: JsonValue;
+    timeoutMs: number;
+    signal?: AbortSignal;
+  }) => Promise<PluginInteractionResult>;
+  ensureSharedPortTunnel: Sdk.PluginHosts["ensureSharedPortTunnel"];
+  validateSharedPortDeclaration: (
+    hostId: string,
+    ports: readonly number[],
+  ) => readonly number[];
+  declareSharedPorts: Sdk.PluginHosts["declareSharedPorts"];
+  replaceDeclaredSharedPorts: (
+    declarations: readonly { hostId: string; ports: readonly number[] }[],
+  ) => void;
+  callPluginHost: (args: {
+    contract: Sdk.PluginRpcContract;
+    method: string;
+    input: unknown;
     hostId: string;
-    payload: unknown;
-  }) => void | Promise<void>;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }) => Promise<unknown>;
+  registerProvider: (
+    declaration: HostPolicy.NormalizedPluginProviderDeclaration,
+  ) => { dispose(): void };
+  registerAiService: (
+    declaration: Sdk.PluginAiServiceDeclaration,
+    binding: HostPolicy.AiServiceHostBinding<PluginHostArtifactSnapshot>,
+  ) => { dispose(): void };
+  isProviderIdTaken: (providerId: string) => boolean;
+  isAiServiceIdTaken: (serviceId: string) => boolean;
+  assertAiServiceRegistrable: (
+    serviceId: string,
+  ) => HostPolicy.AiServiceHostBinding<PluginHostArtifactSnapshot>;
+  assertProviderRegistrable: (providerId: string) => void;
 }
 
-type PluginInstructionProvider = Parameters<PluginAgents["contributeInstructions"]>[0];
+const HOST_CALL_TIMEOUT_CEILING_MS = 30 * 60_000;
+const TELEMETRY_EVENT_RE = /^[a-z][a-z0-9_]{0,63}$/;
+const DEFAULT_INFERENCE_TIMEOUT_MS = 30_000;
+const MAX_INFERENCE_TIMEOUT_MS = 120_000;
 
-type PluginAgentConfigurationProvider = (
-  context: PluginAgentConfigurationContext,
-) => PluginAgentConfiguration;
-
-export type PluginProviderEnvResolver = (
-  context: ExperimentalPluginProviderEnvContext,
-) =>
-  | readonly ExperimentalPluginProviderEnvEntry[]
-  | Promise<readonly ExperimentalPluginProviderEnvEntry[]>;
-
-export type PluginProviderEnvHealthResolver = (
-  context: ExperimentalPluginProviderEnvHealthContext,
-) =>
-  | ExperimentalPluginProviderEnvHealth
-  | null
-  | Promise<ExperimentalPluginProviderEnvHealth | null>;
-
-function withPluginThreadAttribution<
-  TArgs extends ThreadForkArgs | ThreadSpawnArgs,
->(args: TArgs, pluginId: string): TArgs {
-  const attribution: Pick<ThreadSpawnArgs, "origin" | "originPluginId"> =
-    args.pluginMetadata !== undefined
-      ? { origin: "plugin", originPluginId: pluginId }
-      : args.origin === undefined || args.origin === "plugin"
-        ? { origin: "plugin", originPluginId: args.originPluginId ?? pluginId }
-        : { origin: args.origin };
-  return { ...args, ...attribution };
+interface ApiLifecycleControl {
+  assertLive(): void;
+  isActivated(): boolean;
+  emitLog(level: "debug" | "info" | "warn" | "error", message: string): void;
 }
 
-/**
- * BB's `threads.experimental_listDescendants`. One recursive query reads the
- * forest under the distinct live roots, each thread once; each root's
- * descendants are then listed children first from memory.
- */
-function listThreadDescendants(
-  db: DbConnection,
-  args: Parameters<PluginRoomSdk["threads"]["experimental_listDescendants"]>[0],
+function createApiCollections(): ApiCollections {
+  return {
+    disposeHooks: [],
+    installHandlers: [],
+    settings: { descriptors: {}, listeners: [] },
+    databaseHandles: [],
+    threadEventHandlers: {
+      "experimental_thread.events": [],
+      "experimental_thread.parentChanged": [],
+      "experimental_environment.removed": [],
+      "experimental_host.deleted": [],
+      "experimental_terminal.input": [],
+      "experimental_provider.rateLimits": [],
+      "thread.created": [],
+      "thread.active": [],
+      "thread.idle": [],
+      "thread.failed": [],
+      "thread.archived": [],
+      "thread.deleted": [],
+      "interaction.pending": [],
+      "message.queued": [],
+      "message.dispatched": [],
+      "turn.failed": [],
+      "message.cancelled": [],
+      "thread.unarchived": [],
+    },
+    hooks: { "message.dispatch": null },
+    environmentCompositions: new Map(),
+    environmentProviders: new Map(),
+    machineProviders: new Map(),
+    serverAccessProviders: new Map(),
+    httpRoutes: [],
+    websocketRoutes: [],
+    rpcHandlers: new Map(),
+    hostWorkerExitHandlers: [],
+    hostSignalHandlers: [],
+    backgroundServices: [],
+    schedules: [],
+    agentTools: [],
+    mentionProviders: [],
+    cli: { registration: null },
+    providerEnvResolvers: new Map(),
+    providerEnvHealthResolvers: new Map(),
+  };
+}
+
+function applyPluginOrigin<TArgs extends ThreadForkArgs | ThreadSpawnArgs>(
+  args: TArgs,
+  pluginId: string,
+): TArgs {
+  if (args.pluginMetadata !== undefined) {
+    return { ...args, origin: "plugin", originPluginId: pluginId };
+  }
+  if (args.origin === undefined || args.origin === "plugin") {
+    return {
+      ...args,
+      origin: "plugin",
+      originPluginId: args.originPluginId ?? pluginId,
+    };
+  }
+  return { ...args, origin: args.origin };
+}
+
+function queryThreadDescendants(
+  db: Db.DbConnection,
+  args: Parameters<
+    Sdk.PluginRoomSdk["threads"]["experimental_listDescendants"]
+  >[0],
 ) {
   if (args.threadIds.length < 1 || args.threadIds.length > 200) {
     throw new Error("threadIds must list 1 to 200 thread ids");
   }
   args.signal?.throwIfAborted();
-  const live = new Set(
+  const existingIds = new Set(
     db
-      .select({ id: threadsTable.id })
-      .from(threadsTable)
+      .select({ id: Db.threads.id })
+      .from(Db.threads)
       .where(
         and(
-          inArray(threadsTable.id, [...args.threadIds]),
-          isNull(threadsTable.deletedAt),
+          inArray(Db.threads.id, [...args.threadIds]),
+          isNull(Db.threads.deletedAt),
         ),
       )
       .all()
       .map((row) => row.id),
   );
-  const roots = [...new Set(args.threadIds)].filter((id) => live.has(id));
+  const roots = [...new Set(args.threadIds)].filter((id) =>
+    existingIds.has(id),
+  );
   if (roots.length === 0) return { threads: [] };
-  const rows = db.all<{
+  const edges = db.all<{
     id: string;
     parentThreadId: string;
     archivedAt: number | null;
@@ -389,50 +405,51 @@ function listThreadDescendants(
     )
     SELECT id, parent_thread_id AS parentThreadId, archived_at AS archivedAt, visibility FROM tree
   `);
-  const childrenOf = new Map<string, typeof rows>();
-  for (const row of rows) {
-    const siblings = childrenOf.get(row.parentThreadId);
-    if (siblings) siblings.push(row);
-    else childrenOf.set(row.parentThreadId, [row]);
+  const byParent = new Map<string, typeof edges>();
+  for (const row of edges) {
+    const list = byParent.get(row.parentThreadId);
+    if (list) list.push(row);
+    else byParent.set(row.parentThreadId, [row]);
   }
   return {
     threads: roots.map((threadId) => {
-      const seen = new Set([threadId]);
+      const visited = new Set([threadId]);
       const descendantIds: string[] = [];
-      for (let level = [threadId]; level.length > 0;) {
+      let frontier = [threadId];
+      while (frontier.length > 0) {
         const next: string[] = [];
-        for (const child of level.flatMap((id) => childrenOf.get(id) ?? [])) {
-          if (seen.has(child.id)) continue;
-          seen.add(child.id);
-          next.push(child.id);
-          if (child.archivedAt !== null && !args.includeArchived) continue;
-          if (child.visibility === "hidden" && !args.includeHidden) continue;
-          descendantIds.push(child.id);
+        for (const parentId of frontier) {
+          for (const child of byParent.get(parentId) ?? []) {
+            if (visited.has(child.id)) continue;
+            visited.add(child.id);
+            next.push(child.id);
+            if (child.archivedAt !== null && !args.includeArchived) continue;
+            if (child.visibility === "hidden" && !args.includeHidden) continue;
+            descendantIds.push(child.id);
+          }
         }
-        level = next;
+        frontier = next;
       }
       return { threadId, descendantIds };
     }),
   };
 }
 
-function wrapSdkForPlugin(
+function buildPluginSdkProxy(
   sdk: RoomSdk,
   pluginId: string,
   rpcCallerSdk: RoomSdk,
-  db: DbConnection,
-): PluginRoomSdk {
+  db: Db.DbConnection,
+): Sdk.PluginRoomSdk {
   return {
     ...sdk,
     plugins: {
       ...sdk.plugins,
-      callRpc(args) {
-        return rpcCallerSdk.plugins.callRpc(args);
-      },
+      callRpc: (args) => rpcCallerSdk.plugins.callRpc(args),
     },
     threads: {
       ...sdk.threads,
-      async getPluginMetadata(
+      getPluginMetadata(
         args: Omit<ThreadPluginMetadataArgs, "pluginId"> & {
           pluginId?: string;
         },
@@ -447,22 +464,22 @@ function wrapSdkForPlugin(
         pluginId?: string;
         signal?: AbortSignal;
       }) {
+        const targetPlugin = args.pluginId ?? pluginId;
         const threads = await Promise.all(
           args.threadIds.map(async (threadId) => ({
             threadId,
             metadata: await sdk.threads.getPluginMetadata({
               threadId,
-              pluginId: args.pluginId ?? pluginId,
-              ...(args.signal === undefined ? {} : { signal: args.signal }),
+              pluginId: targetPlugin,
+              ...(args.signal !== undefined && { signal: args.signal }),
             }),
           })),
         );
         return { threads };
       },
-      async experimental_listDescendants(args) {
-        return listThreadDescendants(db, args);
-      },
-      async updatePluginMetadata(
+      experimental_listDescendants: async (args) =>
+        queryThreadDescendants(db, args),
+      updatePluginMetadata(
         args: Omit<ThreadPluginMetadataUpdateArgs, "pluginId"> & {
           pluginId?: string;
         },
@@ -472,659 +489,224 @@ function wrapSdkForPlugin(
           pluginId: args.pluginId ?? pluginId,
         });
       },
-      fork(args: ThreadForkArgs) {
-        return sdk.threads.fork(withPluginThreadAttribution(args, pluginId));
-      },
-      spawn(args: ThreadSpawnArgs) {
-        return sdk.threads.spawn(withPluginThreadAttribution(args, pluginId));
-      },
+      fork: (args: ThreadForkArgs) =>
+        sdk.threads.fork(applyPluginOrigin(args, pluginId)),
+      spawn: (args: ThreadSpawnArgs) =>
+        sdk.threads.spawn(applyPluginOrigin(args, pluginId)),
     },
   };
 }
 
-function createStagedRegistrations<
-  TDeclaration,
-  TNormalized extends { id: string },
-  TBinding,
->(options: {
-  validate: (declaration: TDeclaration) => TNormalized;
-  bind: (id: string) => TBinding;
+function createDeferredRegistry<
+  TDecl,
+  TNorm extends { id: string },
+  TBind,
+>(cfg: {
+  validate: (declaration: TDecl) => TNorm;
+  bind: (id: string) => TBind;
   isTaken: (id: string) => boolean;
-  registerLive: (
-    declaration: TNormalized,
-    binding: TBinding,
-  ) => { dispose(): void };
+  registerLive: (declaration: TNorm, binding: TBind) => { dispose(): void };
   alreadyRegisteredMessage: (id: string) => string;
   assertLive: () => void;
   isActivated: () => boolean;
   disposeHooks: Array<() => void | Promise<void>>;
-}): {
-  register(declaration: TDeclaration): { dispose(): void };
-  flush(): void;
-  values(): TNormalized[];
-} {
-  const entries = new Map<
+}) {
+  const active = new Map<
     string,
     {
-      declaration: TNormalized;
-      binding: TBinding;
+      declaration: TNorm;
+      binding: TBind;
       disposer: { dispose(): void } | null;
       disposed: boolean;
     }
   >();
   return {
-    register(declaration) {
-      options.assertLive();
-      const normalized = options.validate(declaration);
-      const binding = options.bind(normalized.id);
-      if (entries.has(normalized.id)) {
-        throw new Error(options.alreadyRegisteredMessage(normalized.id));
+    register(declaration: TDecl): { dispose(): void } {
+      cfg.assertLive();
+      const normalized = cfg.validate(declaration);
+      const binding = cfg.bind(normalized.id);
+      if (active.has(normalized.id)) {
+        throw new Error(cfg.alreadyRegisteredMessage(normalized.id));
       }
-      const entry = {
+      let disposer: { dispose(): void } | null = null;
+      if (cfg.isActivated()) disposer = cfg.registerLive(normalized, binding);
+      else if (cfg.isTaken(normalized.id)) {
+        throw new Error(cfg.alreadyRegisteredMessage(normalized.id));
+      }
+      const slot = {
         declaration: normalized,
         binding,
-        disposer: null as { dispose(): void } | null,
+        disposer,
         disposed: false,
       };
-      if (options.isActivated()) {
-        entry.disposer = options.registerLive(normalized, binding);
-      } else if (options.isTaken(normalized.id)) {
-        throw new Error(options.alreadyRegisteredMessage(normalized.id));
-      }
-      entries.set(normalized.id, entry);
-      const dispose = (): void => {
-        if (entry.disposed) return;
-        entry.disposed = true;
-        entry.disposer?.dispose();
-        if (entries.get(normalized.id) === entry) {
-          entries.delete(normalized.id);
-        }
+      active.set(normalized.id, slot);
+      const dispose = () => {
+        if (slot.disposed) return;
+        slot.disposed = true;
+        slot.disposer?.dispose();
+        if (active.get(normalized.id) === slot) active.delete(normalized.id);
       };
-      options.disposeHooks.push(dispose);
+      cfg.disposeHooks.push(dispose);
       return { dispose };
     },
     flush() {
-      for (const entry of entries.values()) {
-        if (!entry.disposed && entry.disposer === null) {
-          entry.disposer = options.registerLive(
-            entry.declaration,
-            entry.binding,
-          );
+      for (const slot of active.values()) {
+        if (!slot.disposed && slot.disposer === null) {
+          slot.disposer = cfg.registerLive(slot.declaration, slot.binding);
         }
       }
     },
-    values() {
-      return [...entries.values()].map((entry) => entry.declaration);
+    values: (): TNorm[] => [...active.values()].map((slot) => slot.declaration),
+  };
+}
+
+function buildStorageSurface(
+  options: CreatePluginApiOptions,
+  ctrl: ApiLifecycleControl,
+  databaseHandles: Database.Database[],
+): Sdk.PluginStorage {
+  const { db, dataDir, pluginId } = options;
+  let openDb: Database.Database | undefined;
+  return {
+    kv: {
+      async get(key) {
+        ctrl.assertLive();
+        const raw = Db.getPluginKvValue(db, pluginId, key);
+        return raw === undefined ? undefined : JSON.parse(raw);
+      },
+      async set(key, value) {
+        ctrl.assertLive();
+        const serialized = JSON.stringify(value);
+        if (serialized === undefined) {
+          throw new Error(`kv value for "${key}" is not JSON-serializable`);
+        }
+        const byteLength = Buffer.byteLength(serialized, "utf8");
+        if (byteLength > HostPolicy.KV_VALUE_MAX_BYTES) {
+          throw new Error(
+            `kv value for "${key}" is ${byteLength} bytes; the limit is ${HostPolicy.KV_VALUE_MAX_BYTES} (256KB). Store large data in storage.database() instead.`,
+          );
+        }
+        Db.setPluginKvValue(db, pluginId, key, serialized);
+      },
+      async delete(key) {
+        ctrl.assertLive();
+        Db.deletePluginKvValue(db, pluginId, key);
+      },
+      async list(prefix) {
+        ctrl.assertLive();
+        return Db.listPluginKvKeys(db, pluginId, prefix);
+      },
+    },
+    database() {
+      ctrl.assertLive();
+      if (openDb?.open) return openDb;
+      if (openDb) {
+        const idx = databaseHandles.indexOf(openDb);
+        if (idx !== -1) databaseHandles.splice(idx, 1);
+      }
+      const dir = join(dataDir, "plugins", pluginId);
+      mkdirSync(dir, { recursive: true });
+      const handle = new Database(join(dir, "data.db"));
+      handle.pragma("journal_mode = WAL");
+      handle.pragma("busy_timeout = 5000");
+      openDb = handle;
+      databaseHandles.push(handle);
+      return handle;
+    },
+    migrate(database, statements) {
+      ctrl.assertLive();
+      HostPolicy.runPluginStorageMigrations(database, statements);
     },
   };
 }
 
-const PLUGIN_HOST_CALL_MAX_TIMEOUT_MS = 30 * 60_000;
-
-export function createPluginApi(options: {
-  pluginId: string;
-  logger: ServerLogger;
-  db: DbConnection;
-  dataDir: string;
-  getSdk: () => RoomSdk | undefined;
-  getMachineEnrollments: () => MachineEnrollments;
-  getAppUrl: () => string | null;
-  getLoopbackBaseUrl: () => string | undefined;
-  getCallerToken: () => string | undefined;
-  claudeSetupToken?: () => PluginClaudeSetupTokenRun;
-  completeInference?: PluginAiServices["complete"] | undefined;
-  rpcCaller: PluginRpcCallerCredential;
-  publishSignal: (channel: string, payload: unknown) => void;
-  settingsChanged: () => void;
-  reportNeedsConfiguration: (message: string) => void;
-  isAgentToolNameTaken: (name: string) => string | undefined;
-  isEnvironmentProviderIdTaken: (id: string) => string | undefined;
-  isMachineProviderIdTaken: (id: string) => string | undefined;
-  reportAgentToolProblem: (message: string) => void;
-  /**
-   * Schedules a re-attempt of every plugin-queued row
-   * (`bb.experimental_hooks.recheck`). Coalescing, pacing and the walk
-   * itself belong to the queue; this only asks for it.
-   */
-  requestQueueDrain: () => void;
-  /**
-   * The names this plugin's manifest declares under
-   * `bb.branding.experimental_icons`: what a namespaced glyph
-   * (`"<pluginId>/<name>"`) in a tool presentation or a provider icon must
-   * name. Empty when the manifest declares none.
-   */
-  declaredIconNames: ReadonlySet<string>;
-  /** Present only for built-in plugins. */
-  captureTelemetry?: (name: string, properties: Record<string, PluginTelemetryValue>) => void;
-  requestInteraction: (args: {
-    threadId: string;
-    rendererId: string;
-    title: string;
-    payload: JsonValue;
-    timeoutMs: number;
-    signal?: AbortSignal;
-  }) => Promise<PluginInteractionResult>;
-  ensureSharedPortTunnel: PluginHosts["ensureSharedPortTunnel"];
-  validateSharedPortDeclaration: (
-    hostId: string,
-    ports: readonly number[],
-  ) => readonly number[];
-  declareSharedPorts: PluginHosts["declareSharedPorts"];
-  replaceDeclaredSharedPorts: (
-    declarations: readonly {
-      hostId: string;
-      ports: readonly number[];
-    }[],
-  ) => void;
-  callPluginHost: (args: {
-    contract: PluginRpcContract;
-    method: string;
-    input: unknown;
-    hostId: string;
-    signal?: AbortSignal;
-    timeoutMs?: number;
-  }) => Promise<unknown>;
-  registerProvider: (declaration: NormalizedPluginProviderDeclaration) => {
-    dispose(): void;
-  };
-  registerAiService: (
-    declaration: PluginAiServiceDeclaration,
-    binding: AiServiceHostBinding<PluginHostArtifactSnapshot>,
-  ) => {
-    dispose(): void;
-  };
-  isProviderIdTaken: (providerId: string) => boolean;
-  isAiServiceIdTaken: (serviceId: string) => boolean;
-  assertAiServiceRegistrable: (
-    serviceId: string,
-  ) => AiServiceHostBinding<PluginHostArtifactSnapshot>;
-  assertProviderRegistrable: (providerId: string) => void;
-}): PluginApiHandle {
-  const {
-    pluginId,
-    logger,
-    db,
-    dataDir,
-    getSdk,
-    getAppUrl,
-    getLoopbackBaseUrl,
-    getCallerToken,
-    claudeSetupToken,
-    rpcCaller,
-    publishSignal,
-    settingsChanged,
-    reportNeedsConfiguration,
-    isAgentToolNameTaken,
-    reportAgentToolProblem,
-    requestQueueDrain,
-    declaredIconNames,
-    requestInteraction,
-    ensureSharedPortTunnel,
-    validateSharedPortDeclaration,
-    declareSharedPorts,
-    replaceDeclaredSharedPorts,
-    callPluginHost,
-    registerProvider,
-    registerAiService,
-    isProviderIdTaken,
-    assertProviderRegistrable,
-    isAiServiceIdTaken,
-    assertAiServiceRegistrable,
-  } = options;
-  let invalidated = false;
-  let activated = false;
-  let wrappedSdk: PluginRoomSdk | undefined;
-  let pendingNeedsConfiguration: string | null = null;
-  const pendingAgentToolProblems: string[] = [];
-  const pendingSharedPorts = new Map<string, readonly number[]>();
-  const disposeHooks: Array<() => void | Promise<void>> = [];
-  const installHandlers: Array<() => void | Promise<void>> = [];
-  const settingsRecord: PluginApiHandle["settings"] = {
-    descriptors: {},
-    listeners: [],
-  };
-  const databaseHandles: Database.Database[] = [];
-  const threadEventHandlers: PluginThreadEventHandlers = {
-    "experimental_thread.events": [],
-    "experimental_thread.parentChanged": [],
-    "experimental_environment.removed": [],
-    "experimental_host.deleted": [],
-    "experimental_terminal.input": [],
-    "thread.created": [],
-    "thread.active": [],
-    "thread.idle": [],
-    "thread.failed": [],
-    "thread.archived": [],
-    "thread.deleted": [],
-    "interaction.pending": [],
-    "message.queued": [],
-    "message.dispatched": [],
-    "turn.failed": [],
-    "message.cancelled": [],
-    "thread.unarchived": [],
-  };
-  const hooks: PluginHookRecords = {
-    "message.dispatch": null,
-  };
-  const environmentCompositions = new Map<
-    string,
-    NormalizedPluginEnvironmentComposition
-  >();
-  const environmentProviders = new Map<
-    string,
-    NormalizedPluginEnvironmentProvider
-  >();
-  const machineProviders = new Map<string, NormalizedPluginMachineProvider>();
-  const serverAccessProviders = new Map<
-    string,
-    import("@cloudroom/plugin-sdk").ServerAccessProviderDeclaration
-  >();
-  const httpRoutes: PluginHttpRouteRecord[] = [];
-  const websocketRoutes: PluginWebSocketRouteRecord[] = [];
-  const rpcHandlers = new Map<string, PluginRpcHandler>();
-  const hostWorkerExitHandlers: PluginHostWorkerExitHandler[] = [];
-  const hostSignalHandlers: PluginHostSignalHandler[] = [];
-  const backgroundServices: PluginBackgroundServiceRecord[] = [];
-  const schedules: PluginScheduleRecord[] = [];
-
-  function assertLive(): void {
-    if (invalidated) throw new PluginContextStaleError(pluginId);
-  }
-
-  const prefix = `[plugin:${pluginId}]`;
-  function emitLog(
-    level: "debug" | "info" | "warn" | "error",
-    message: string,
-  ): void {
-    logger[level](`${prefix} ${message}`);
-    appendPluginLogLine(dataDir, pluginId, level, message);
-  }
-  const log: PluginLogger = {
-    debug: (message) => emitLog("debug", message),
-    info: (message) => emitLog("info", message),
-    warn: (message) => emitLog("warn", message),
-    error: (message) => emitLog("error", message),
-  };
-
-  async function requestInput(
-    request: Parameters<PluginUi["requestInput"]>[0],
-    requestOptions?: Parameters<PluginUi["requestInput"]>[1],
-  ) {
-    assertLive();
-    return requestInteraction({
-      ...normalizeInteractionRequest(request),
-      signal: requestOptions?.signal,
-    });
-  }
-
-  const kv: PluginKvStorage = {
-    async get(key) {
-      assertLive();
-      const raw = getPluginKvValue(db, pluginId, key);
-      if (raw === undefined) return undefined;
-      return JSON.parse(raw);
-    },
-    async set(key, value) {
-      assertLive();
-      const json = JSON.stringify(value);
-      if (json === undefined) {
-        throw new Error(`kv value for "${key}" is not JSON-serializable`);
-      }
-      const bytes = Buffer.byteLength(json, "utf8");
-      if (bytes > KV_VALUE_MAX_BYTES) {
-        throw new Error(
-          `kv value for "${key}" is ${bytes} bytes; the limit is ${KV_VALUE_MAX_BYTES} (256KB). ` +
-            `Store large data in storage.database() instead.`,
-        );
-      }
-      setPluginKvValue(db, pluginId, key, json);
-    },
-    async delete(key) {
-      assertLive();
-      deletePluginKvValue(db, pluginId, key);
-    },
-    async list(kvPrefix) {
-      assertLive();
-      return listPluginKvKeys(db, pluginId, kvPrefix);
-    },
-  };
-
-  let databaseHandle: Database.Database | undefined;
-  const storage: PluginStorage = {
-    kv,
-    database() {
-      assertLive();
-      if (databaseHandle?.open) return databaseHandle;
-      if (databaseHandle) {
-        const index = databaseHandles.indexOf(databaseHandle);
-        if (index !== -1) databaseHandles.splice(index, 1);
-      }
-      const dir = join(dataDir, "plugins", pluginId);
-      mkdirSync(dir, { recursive: true });
-      const database = new Database(join(dir, "data.db"));
-      database.pragma("journal_mode = WAL");
-      database.pragma("busy_timeout = 5000");
-      databaseHandle = database;
-      databaseHandles.push(database);
-      return database;
-    },
-    migrate(database, statements) {
-      assertLive();
-      runPluginStorageMigrations(database, statements);
-    },
-  };
-
-  const settings: PluginSettings = {
+function buildSettingsSurface(
+  options: CreatePluginApiOptions,
+  ctrl: ApiLifecycleControl,
+  record: ApiCollections["settings"],
+): Sdk.PluginSettings {
+  const { db, dataDir, pluginId, settingsChanged } = options;
+  return {
     define(descriptors) {
-      assertLive();
-      const validated = registerSettingDescriptors(
-        settingsRecord.descriptors,
+      ctrl.assertLive();
+      const validated = HostPolicy.registerSettingDescriptors(
+        record.descriptors,
         descriptors as Record<string, unknown>,
       );
-      type Values = PluginSettingsValues<typeof descriptors>;
+      type TypedValues = Sdk.PluginSettingsValues<typeof descriptors>;
+      const readValidated = async () =>
+        (await readPluginSettingsValues({
+          db,
+          dataDir,
+          pluginId,
+          descriptors: validated,
+        })) as TypedValues;
       return {
         async get() {
-          assertLive();
-          return (await readPluginSettingsValues({
-            db,
-            dataDir,
-            pluginId,
-            descriptors: validated,
-          })) as Values;
+          ctrl.assertLive();
+          return readValidated();
         },
         async experimental_set(values) {
-          assertLive();
-          const rawValues: Record<string, unknown> = {};
-          for (const [key, value] of Object.entries(values)) {
-            rawValues[key] = value;
-          }
-          const errors = validateSettingsUpdate(validated, rawValues);
-          if (errors.length > 0) {
-            throw new Error(errors.join("; "));
-          }
+          ctrl.assertLive();
+          const patch: Record<string, unknown> = { ...values };
+          const issues = HostPolicy.validateSettingsUpdate(validated, patch);
+          if (issues.length > 0) throw new Error(issues.join("; "));
           const storeArgs = {
             db,
             dataDir,
             pluginId,
-            descriptors: settingsRecord.descriptors,
+            descriptors: record.descriptors,
           };
-          const prev = await readPluginSettingsValues(storeArgs);
-          await writePluginSettingsUpdate({ ...storeArgs, values: rawValues });
-          const next = await readPluginSettingsValues(storeArgs);
-          if (JSON.stringify(next) !== JSON.stringify(prev)) {
-            for (const listener of settingsRecord.listeners) {
+          const before = await readPluginSettingsValues(storeArgs);
+          await writePluginSettingsUpdate({ ...storeArgs, values: patch });
+          const after = await readPluginSettingsValues(storeArgs);
+          if (JSON.stringify(after) !== JSON.stringify(before)) {
+            for (const listener of record.listeners) {
               try {
-                listener(next, prev);
-              } catch (error) {
-                emitLog(
+                listener(after, before);
+              } catch (err) {
+                ctrl.emitLog(
                   "warn",
-                  `settings onChange listener failed: ${error instanceof Error ? error.message : String(error)}`,
+                  `settings onChange listener failed: ${errorMessage(err)}`,
                 );
               }
             }
-            if (activated) settingsChanged();
+            if (ctrl.isActivated()) settingsChanged();
           }
-          return (await readPluginSettingsValues({
-            db,
-            dataDir,
-            pluginId,
-            descriptors: validated,
-          })) as Values;
+          return readValidated();
         },
         onChange(listener) {
-          assertLive();
-          settingsRecord.listeners.push(listener as PluginSettingsListener);
+          ctrl.assertLive();
+          record.listeners.push(listener as PluginSettingsListener);
         },
       };
     },
   };
+}
 
-  const http: PluginHttp = {
-    route(method, path, handler, opts) {
-      assertLive();
-      const route = normalizeHttpRouteRegistration(
-        method,
-        path,
-        handler,
-        opts,
-        httpRoutes,
-      );
-      httpRoutes.push({ ...route, handler });
-    },
-    experimental_websocket(path, handler, opts) {
-      assertLive();
-      const route = normalizeWebSocketRouteRegistration(
-        path,
-        handler,
-        opts,
-        websocketRoutes,
-      );
-      websocketRoutes.push({
-        ...route,
-        handler,
-        active: true,
-        sockets: new Set(),
-      });
-    },
+function buildHostsSurface(
+  options: CreatePluginApiOptions,
+  ctrl: ApiLifecycleControl,
+  bag: ApiCollections,
+  pending: ApiPendingState,
+): Sdk.PluginHosts {
+  const addSub = <T>(list: T[], item: T) => {
+    list.push(item);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      const idx = list.indexOf(item);
+      if (idx >= 0) list.splice(idx, 1);
+    };
   };
-
-  const rpc: PluginRpc = {
-    register(contract, handlers, options) {
-      assertLive();
-      for (const [name, record] of normalizeRpcRegistration(
-        contract,
-        handlers,
-        rpcHandlers,
-        options,
-      )) {
-        rpcHandlers.set(name, record);
-      }
-    },
-  };
-
-  const realtime: PluginRealtime = {
-    publish(channel, payload) {
-      assertLive();
-      publishSignal(channel, normalizeRealtimePayload(channel, payload));
-    },
-  };
-
-  const background: PluginBackground = {
-    service(name, service) {
-      assertLive();
-      backgroundServices.push(
-        validateBackgroundServiceRegistration(
-          name,
-          service,
-          backgroundServices,
-        ),
-      );
-    },
-    schedule(name, cron, fn) {
-      assertLive();
-      schedules.push(
-        validateScheduleRegistration(
-          name,
-          cron,
-          fn,
-          schedules,
-          (expression) => {
-            CronExpressionParser.parse(expression);
-          },
-        ),
-      );
-    },
-  };
-
-  const agentTools: PluginAgentToolRecord[] = [];
-  const providerRegistrations = createStagedRegistrations({
-    validate: (declaration: PluginProviderDeclaration) => {
-      const normalized = validatePluginProviderDeclaration(declaration);
-      const problem =
-        normalized.icon === undefined
-          ? null
-          : undeclaredIconProblem(pluginId, declaredIconNames, normalized.icon);
-      if (problem !== null) {
-        throw new Error(providerIconRefusalMessage(normalized.id, problem));
-      }
-      return normalized;
-    },
-    bind: assertProviderRegistrable,
-    isTaken: isProviderIdTaken,
-    registerLive: registerProvider,
-    alreadyRegisteredMessage: providerAlreadyRegisteredMessage,
-    assertLive,
-    isActivated: () => activated,
-    disposeHooks,
-  });
-  const providerEnvResolvers = new Map<string, PluginProviderEnvResolver>();
-  const providerEnvHealthResolvers = new Map<
-    string,
-    PluginProviderEnvHealthResolver
-  >();
-  let agentConfigurationProvider: PluginAgentConfigurationProvider | null =
-    null;
-  let instructionProvider: PluginInstructionProvider | null = null;
-
-  const agents: PluginAgents = {
-    configure(provider) {
-      assertLive();
-      if (agentConfigurationProvider !== null) {
-        throw new Error("agent configuration is already registered");
-      }
-      if (typeof provider !== "function") {
-        throw new Error(
-          "configure requires a provider function (context) => ({ tools, skills, instructions? })",
-        );
-      }
-      agentConfigurationProvider = provider;
-    },
-    contributeInstructions(provider) {
-      assertLive();
-      if (instructionProvider !== null) {
-        throw new Error("agent instructions are already registered");
-      }
-      if (typeof provider !== "function") {
-        throw new Error(
-          "contributeInstructions requires a provider function (ctx) => string | null",
-        );
-      }
-      instructionProvider = provider;
-    },
-    registerTool(tool: {
-      name: string;
-      description: string;
-      instructions?: string;
-      presentation?: PluginAgentToolPresentation;
-      parameters: unknown;
-      execute(
-        params: never,
-        ctx: PluginAgentToolContext,
-      ): PluginAgentToolResult | Promise<PluginAgentToolResult>;
-    }) {
-      assertLive();
-      const record = normalizeAgentToolRegistration({
-        pluginId,
-        declaredIconNames,
-        tool,
-      });
-      const owner = isAgentToolNameTaken(record.name);
-      if (owner !== undefined) {
-        const problem = `tool "${record.name}" is already registered by plugin "${owner}" — not registered`;
-        if (activated) reportAgentToolProblem(problem);
-        else pendingAgentToolProblems.push(problem);
-        return;
-      }
-      if (agentTools.some((existing) => existing.name === record.name)) {
-        throw new Error(`tool "${record.name}" is already registered`);
-      }
-      agentTools.push(record);
-    },
-  };
-  Object.defineProperty(agents, "experimental_registerProvider", {
-    enumerable: false,
-    configurable: false,
-    get(): never {
-      throw new Error(
-        "bb.agents.experimental_registerProvider was removed in SDK 0.4.16; use bb.providers.register",
-      );
-    },
-  });
-
-  const mentionProviders: PluginMentionProviderRecord[] = [];
-  const ui: PluginUi = {
-    requestInput,
-    registerMentionProvider(provider) {
-      assertLive();
-      mentionProviders.push(
-        normalizeMentionProviderRegistration(provider, mentionProviders),
-      );
-    },
-  };
-
-  const cliRecord: PluginApiHandle["cli"] = { registration: null };
-  const cli: PluginCli = {
-    register(registration) {
-      assertLive();
-      cliRecord.registration = normalizeCliRegistration(
-        registration,
-        cliRecord.registration !== null,
-      );
-    },
-  };
-
-  const status: PluginStatusApi = {
-    needsConfiguration(message) {
-      assertLive();
-      const normalized =
-        typeof message === "string" && message.length > 0
-          ? message
-          : "needs configuration";
-      if (activated) reportNeedsConfiguration(normalized);
-      else pendingNeedsConfiguration = normalized;
-    },
-  };
-
-  const server: PluginServerApi = {
-    get experimental_appUrl(): string | null {
-      assertLive();
-      return getAppUrl();
-    },
-    get loopbackBaseUrl(): string {
-      assertLive();
-      const baseUrl = getLoopbackBaseUrl();
-      if (baseUrl === undefined) {
-        throw new Error(
-          "bb.server.loopbackBaseUrl is not available until the server is listening — " +
-            "use it inside handlers, services, or timers, not at factory load time",
-        );
-      }
-      return baseUrl;
-    },
-    get experimental_loopbackHeaders(): Readonly<Record<string, string>> {
-      assertLive();
-      const token = getCallerToken();
-      return token === undefined ? {} : { [CALLER_TOKEN_HEADER]: token };
-    },
-    get experimental_dataDir(): string {
-      assertLive();
-      return dataDir;
-    },
-    ...(claudeSetupToken && {
-      experimental_claudeSetupToken: () => {
-        assertLive();
-        return claudeSetupToken();
-      },
-    }),
-  };
-
-  const hosts: PluginHosts = {
+  return {
     experimental_client({ contract, experimental_signals }) {
-      assertLive();
+      ctrl.assertLive();
       return {
         async call(method, input, callOptions) {
-          assertLive();
-          if (!activated) {
+          ctrl.assertLive();
+          if (!ctrl.isActivated()) {
             throw new Error(
               "host plugin calls are unavailable during factory registration; call from a handler, service, or timer",
             );
@@ -1140,440 +722,753 @@ export function createPluginApi(options: {
           ) {
             throw new Error(`host rpc method "${method}" requires a host id`);
           }
-          return callPluginHost({
+          const clampedTimeout =
+            callOptions.timeoutMs === undefined
+              ? undefined
+              : Math.min(
+                  Math.max(1_000, Math.floor(callOptions.timeoutMs)),
+                  HOST_CALL_TIMEOUT_CEILING_MS,
+                );
+          return options.callPluginHost({
             contract,
             method,
             input,
             hostId: callOptions.hostId,
-            ...(callOptions.signal === undefined
-              ? {}
-              : { signal: callOptions.signal }),
-            ...(callOptions.timeoutMs === undefined
-              ? {}
-              : {
-                  timeoutMs: Math.min(
-                    Math.max(1_000, Math.floor(callOptions.timeoutMs)),
-                    PLUGIN_HOST_CALL_MAX_TIMEOUT_MS,
-                  ),
-                }),
+            ...(callOptions.signal !== undefined && {
+              signal: callOptions.signal,
+            }),
+            ...(clampedTimeout !== undefined && { timeoutMs: clampedTimeout }),
           });
         },
         experimental_onWorkerExit(handler) {
-          assertLive();
+          ctrl.assertLive();
           if (typeof handler !== "function") {
             throw new Error("host worker exit subscription requires a handler");
           }
-          hostWorkerExitHandlers.push(handler);
-          let subscribed = true;
-          return () => {
-            if (!subscribed) return;
-            subscribed = false;
-            const index = hostWorkerExitHandlers.indexOf(handler);
-            if (index >= 0) hostWorkerExitHandlers.splice(index, 1);
-          };
+          return addSub(bag.hostWorkerExitHandlers, handler);
         },
         experimental_onSignal(signal, handler) {
-          assertLive();
+          ctrl.assertLive();
           const descriptor = experimental_signals?.[signal];
           if (
             typeof signal !== "string" ||
             signal.length === 0 ||
             typeof descriptor !== "object" ||
             descriptor === null ||
-            !isStandardSchema(descriptor.payload)
+            !HostPolicy.isStandardSchema(descriptor.payload)
           ) {
             throw new Error(`unknown host signal "${String(signal)}"`);
           }
           if (typeof handler !== "function") {
             throw new Error("host signal subscription requires a handler");
           }
-          const record: PluginHostSignalHandler = {
+          return addSub(bag.hostSignalHandlers, {
             signal,
             payloadSchema: descriptor.payload,
             handler,
-          };
-          hostSignalHandlers.push(record);
-          let subscribed = true;
-          return () => {
-            if (!subscribed) return;
-            subscribed = false;
-            const index = hostSignalHandlers.indexOf(record);
-            if (index >= 0) hostSignalHandlers.splice(index, 1);
-          };
+          });
         },
       };
     },
     ensureSharedPortTunnel(hostId) {
-      assertLive();
-      return ensureSharedPortTunnel(hostId);
+      ctrl.assertLive();
+      return options.ensureSharedPortTunnel(hostId);
     },
     declareSharedPorts(hostId, ports) {
-      assertLive();
-      if (activated) declareSharedPorts(hostId, ports);
+      ctrl.assertLive();
+      if (ctrl.isActivated()) options.declareSharedPorts(hostId, ports);
       else {
-        pendingSharedPorts.set(
+        pending.sharedPorts.set(
           hostId,
-          validateSharedPortDeclaration(hostId, ports),
+          options.validateSharedPortDeclaration(hostId, ports),
         );
       }
     },
   };
-  const events: PluginEvents = {
-    on(event, handler) {
-      assertLive();
-      const handlers = threadEventHandlers[event];
-      if (handlers === undefined) {
-        throw new Error(
-          `unknown event "${String(event)}" — supported events: ${Object.keys(
-            threadEventHandlers,
-          ).join(", ")}`,
-        );
-      }
-      handlers.push(handler);
-    },
-  };
+}
 
-  const experimental_hooks: PluginHooks = {
-    on(hook, handler) {
-      assertLive();
-      if (hooks[hook] !== null) {
-        // Two handlers from one plugin for one hook would make the order
-        // within the plugin invisible. Say so at registration rather than
-        // silently keeping one.
-        throw new Error(pluginHookAlreadyRegisteredMessage(hook));
-      }
-      storePluginHook(hooks, hook, handler);
-    },
-    async recheck(hook) {
-      assertLive();
-      // One hook key exists; the parameter selects which question to re-pose
-      // and widens additively when a second key ever ships.
-      void hook;
-      // Resolves on SCHEDULING. The walk runs on a later macrotask, and the
-      // caller is not the one it reports to — a failed re-attempt lands on the
-      // row it failed, like every other background drain.
-      requestQueueDrain();
-    },
+function buildEnvironmentsAndMachines(
+  options: CreatePluginApiOptions,
+  ctrl: ApiLifecycleControl,
+  bag: ApiCollections,
+) {
+  const { pluginId, declaredIconNames, db } = options;
+  const assertIcon = (id: string, icon: string | null) => {
+    if (icon === null) return;
+    const problem = HostPolicy.undeclaredIconProblem(
+      pluginId,
+      declaredIconNames,
+      icon,
+    );
+    if (problem !== null) {
+      throw new Error(HostPolicy.providerIconRefusalMessage(id, problem));
+    }
   };
-
-  const providers: PluginProviders = {
-    register: providerRegistrations.register,
-    experimental_contributeEnv(providerId, resolve) {
-      assertLive();
-      validateProviderEnvContribution(
-        "provider environment contribution",
-        providerId,
-        resolve,
-        providerEnvResolvers,
+  const assertUnowned = (
+    kind: string,
+    id: string,
+    owner: string | undefined,
+  ) => {
+    if (owner !== undefined) {
+      throw new Error(
+        `${kind} provider "${id}" is already registered by plugin "${owner}"`,
       );
-      providerEnvResolvers.set(providerId, resolve);
-    },
-    experimental_contributeEnvHealth(providerId, resolve) {
-      assertLive();
-      validateProviderEnvContribution(
-        "provider environment health contribution",
-        providerId,
-        resolve,
-        providerEnvHealthResolvers,
-      );
-      providerEnvHealthResolvers.set(providerId, resolve);
-    },
+    }
   };
-
-  const experimental_environments: PluginEnvironments = {
+  const experimental_environments: Sdk.PluginEnvironments = {
     register(
       declaration:
-        | import("@cloudroom/plugin-sdk").PluginEnvironmentProviderDeclaration
-        | NormalizedPluginEnvironmentComposition,
+        | Sdk.PluginEnvironmentProviderDeclaration
+        | HostPolicy.NormalizedPluginEnvironmentComposition,
     ) {
-      assertLive();
+      ctrl.assertLive();
       if ("machineProviderId" in declaration) {
-        const composition = environmentCompositionSchema.parse(declaration);
-        const problem =
-          composition.icon === null
-            ? null
-            : undeclaredIconProblem(
-                pluginId,
-                declaredIconNames,
-                composition.icon,
-              );
-        if (problem !== null)
-          throw new Error(providerIconRefusalMessage(composition.id, problem));
-        const owner = options.isEnvironmentProviderIdTaken(composition.id);
-        if (owner !== undefined)
-          throw new Error(
-            `environment provider "${composition.id}" is already registered by plugin "${owner}"`,
-          );
-        if (environmentProviders.has(composition.id))
+        const comp = HostPolicy.environmentCompositionSchema.parse(declaration);
+        assertIcon(comp.id, comp.icon);
+        assertUnowned(
+          "environment",
+          comp.id,
+          options.isEnvironmentProviderIdTaken(comp.id),
+        );
+        if (bag.environmentProviders.has(comp.id)) {
           throw new Error(
             "Environment ID is already registered as a concrete provider",
           );
-        environmentCompositions.set(composition.id, composition);
+        }
+        bag.environmentCompositions.set(comp.id, comp);
         return;
       }
-      if (environmentCompositions.has(declaration.id))
+      if (bag.environmentCompositions.has(declaration.id)) {
         throw new Error(
           "Environment ID is already registered as a composition",
         );
-      const provider =
-        validatePluginEnvironmentProviderDeclaration(declaration);
-      const problem =
-        provider.icon === null
-          ? null
-          : undeclaredIconProblem(pluginId, declaredIconNames, provider.icon);
-      if (problem !== null)
-        throw new Error(providerIconRefusalMessage(provider.id, problem));
-      const owner = options.isEnvironmentProviderIdTaken(provider.id);
-      if (owner !== undefined) {
-        throw new Error(
-          `environment provider "${provider.id}" is already registered by plugin "${owner}"`,
-        );
       }
-      environmentProviders.set(provider.id, provider);
+      const provider =
+        HostPolicy.validatePluginEnvironmentProviderDeclaration(declaration);
+      assertIcon(provider.id, provider.icon);
+      assertUnowned(
+        "environment",
+        provider.id,
+        options.isEnvironmentProviderIdTaken(provider.id),
+      );
+      bag.environmentProviders.set(provider.id, provider);
     },
     async recheck() {
-      assertLive();
-      requestEnvironmentProviderRecheck(options.pluginId);
+      ctrl.assertLive();
+      requestEnvironmentProviderRecheck(pluginId);
     },
   };
-
-  const experimental_serverAccess: import("@cloudroom/plugin-sdk").PluginServerAccess =
-    {
-      register(declaration) {
-        assertLive();
-        validateServerAccessProviderDeclaration(declaration);
-        if (
-          serverAccessProviders.has(declaration.id) ||
-          listServerAccessProviders().some(
-            (entry) =>
-              entry.provider.id === declaration.id &&
-              entry.pluginId !== pluginId,
-          )
-        ) {
-          throw new Error(
-            `Server access provider "${declaration.id}" is already registered`,
-          );
-        }
-        serverAccessProviders.set(declaration.id, declaration);
-      },
-      recheck() {
-        assertLive();
-        requestServerAccessRecheck(options.pluginId);
-      },
-    };
-
-  const enrollmentApi: MachineEnrollments = {
-    clearPending(key) {
-      assertLive();
-      options.getMachineEnrollments().clearPending(key);
-    },
-    prepare(request) {
-      assertLive();
-      return options.getMachineEnrollments().prepare(request);
-    },
-    waitForConnection(request) {
-      assertLive();
-      return options.getMachineEnrollments().waitForConnection(request);
-    },
-  };
-  const experimental_machines: PluginMachines = {
-    ...createMachineBootstrapApi(enrollmentApi),
-    async getResource(hostId) {
-      assertLive();
-      return getHost(db, hostId)?.resource ?? null;
-    },
+  const experimental_serverAccess: Sdk.PluginServerAccess = {
     register(declaration) {
-      assertLive();
-      const provider = validatePluginMachineProviderDeclaration(declaration);
-      const problem = undeclaredIconProblem(
-        pluginId,
-        declaredIconNames,
-        provider.icon,
-      );
-      if (problem !== null) {
-        throw new Error(providerIconRefusalMessage(provider.id, problem));
-      }
-      const owner = options.isMachineProviderIdTaken(provider.id);
-      if (owner !== undefined) {
+      ctrl.assertLive();
+      HostPolicy.validateServerAccessProviderDeclaration(declaration);
+      const taken =
+        bag.serverAccessProviders.has(declaration.id) ||
+        listServerAccessProviders().some(
+          (e) => e.provider.id === declaration.id && e.pluginId !== pluginId,
+        );
+      if (taken) {
         throw new Error(
-          `machine provider "${provider.id}" is already registered by plugin "${owner}"`,
+          `Server access provider "${declaration.id}" is already registered`,
         );
       }
-      machineProviders.set(provider.id, provider);
+      bag.serverAccessProviders.set(declaration.id, declaration);
+    },
+    recheck() {
+      ctrl.assertLive();
+      requestServerAccessRecheck(pluginId);
     },
   };
+  const enrollments: MachineEnrollments = {
+    clearPending(key) {
+      ctrl.assertLive();
+      options.getMachineEnrollments().clearPending(key);
+    },
+    prepare(req) {
+      ctrl.assertLive();
+      return options.getMachineEnrollments().prepare(req);
+    },
+    waitForConnection(req) {
+      ctrl.assertLive();
+      return options.getMachineEnrollments().waitForConnection(req);
+    },
+  };
+  const experimental_machines: Sdk.PluginMachines = {
+    ...createMachineBootstrapApi(enrollments),
+    async getResource(hostId) {
+      ctrl.assertLive();
+      return Db.getHost(db, hostId)?.resource ?? null;
+    },
+    register(declaration) {
+      ctrl.assertLive();
+      const provider =
+        HostPolicy.validatePluginMachineProviderDeclaration(declaration);
+      assertIcon(provider.id, provider.icon);
+      assertUnowned(
+        "machine",
+        provider.id,
+        options.isMachineProviderIdTaken(provider.id),
+      );
+      bag.machineProviders.set(provider.id, provider);
+    },
+  };
+  return {
+    experimental_environments,
+    experimental_machines,
+    experimental_serverAccess,
+  };
+}
 
-  const aiServiceRegistrations = createStagedRegistrations({
-    validate: validatePluginAiServiceDeclaration,
-    bind: assertAiServiceRegistrable,
-    isTaken: isAiServiceIdTaken,
-    registerLive: registerAiService,
-    alreadyRegisteredMessage: aiServiceAlreadyRegisteredMessage,
-    assertLive,
-    isActivated: () => activated,
-    disposeHooks,
+function buildTelemetrySurface(
+  options: CreatePluginApiOptions,
+  ctrl: ApiLifecycleControl,
+): Sdk.PluginTelemetry {
+  return {
+    capture(name, properties = {}) {
+      ctrl.assertLive();
+      if (!options.captureTelemetry) return;
+      if (!TELEMETRY_EVENT_RE.test(name)) {
+        throw new Error(`Invalid telemetry event name "${name}"`);
+      }
+      const pairs = Object.entries(properties);
+      if (pairs.length > 32) {
+        throw new Error("Telemetry events take at most 32 properties");
+      }
+      const sanitized: Record<string, Sdk.PluginTelemetryValue> = {};
+      for (const [key, val] of pairs) {
+        if (
+          val !== null &&
+          typeof val !== "string" &&
+          typeof val !== "number" &&
+          typeof val !== "boolean"
+        ) {
+          throw new Error(
+            `Telemetry property "${key}" must be a string, number, boolean, or null`,
+          );
+        }
+        sanitized[key] = typeof val === "string" ? val.slice(0, 200) : val;
+      }
+      options.captureTelemetry(name, sanitized);
+    },
+  };
+}
+
+function buildAgentsSurface(
+  options: CreatePluginApiOptions,
+  ctrl: ApiLifecycleControl,
+  bag: ApiCollections,
+  pending: ApiPendingState,
+): Sdk.PluginAgents {
+  const agents: Sdk.PluginAgents = {
+    configure(provider) {
+      ctrl.assertLive();
+      if (pending.agentConfigProvider !== null) {
+        throw new Error("agent configuration is already registered");
+      }
+      if (typeof provider !== "function") {
+        throw new Error(
+          "configure requires a provider function (context) => ({ tools, skills, instructions? })",
+        );
+      }
+      pending.agentConfigProvider = provider;
+    },
+    contributeInstructions(provider) {
+      ctrl.assertLive();
+      if (pending.instructionProvider !== null) {
+        throw new Error("agent instructions are already registered");
+      }
+      if (typeof provider !== "function") {
+        throw new Error(
+          "contributeInstructions requires a provider function (ctx) => string | null",
+        );
+      }
+      pending.instructionProvider = provider;
+    },
+    registerTool(tool: {
+      name: string;
+      description: string;
+      instructions?: string;
+      presentation?: Sdk.PluginAgentToolPresentation;
+      parameters: unknown;
+      execute(
+        params: never,
+        ctx: Sdk.PluginAgentToolContext,
+      ): Sdk.PluginAgentToolResult | Promise<Sdk.PluginAgentToolResult>;
+    }) {
+      ctrl.assertLive();
+      const record = HostPolicy.normalizeAgentToolRegistration({
+        pluginId: options.pluginId,
+        declaredIconNames: options.declaredIconNames,
+        tool,
+      });
+      const existingOwner = options.isAgentToolNameTaken(record.name);
+      if (existingOwner !== undefined) {
+        const problem = `tool "${record.name}" is already registered by plugin "${existingOwner}" — not registered`;
+        if (ctrl.isActivated()) options.reportAgentToolProblem(problem);
+        else pending.toolProblems.push(problem);
+        return;
+      }
+      if (bag.agentTools.some((item) => item.name === record.name)) {
+        throw new Error(`tool "${record.name}" is already registered`);
+      }
+      bag.agentTools.push(record);
+    },
+  };
+  Object.defineProperty(agents, "experimental_registerProvider", {
+    enumerable: false,
+    configurable: false,
+    get(): never {
+      throw new Error(
+        "bb.agents.experimental_registerProvider was removed in SDK 0.4.16; use bb.providers.register",
+      );
+    },
   });
-  const experimental_aiServices: PluginAiServices = {
-    register: aiServiceRegistrations.register,
-    async complete({ prompt, outputSchema, model, reasoningEffort, timeoutMs }) {
-      assertLive();
+  return agents;
+}
+
+function buildCoreRuntimeSurfaces(
+  options: CreatePluginApiOptions,
+  ctrl: ApiLifecycleControl,
+  bag: ApiCollections,
+  pending: ApiPendingState,
+) {
+  const http: Sdk.PluginHttp = {
+    route(method, path, handler, opts) {
+      ctrl.assertLive();
+      bag.httpRoutes.push({
+        ...HostPolicy.normalizeHttpRouteRegistration(
+          method,
+          path,
+          handler,
+          opts,
+          bag.httpRoutes,
+        ),
+        handler,
+      });
+    },
+    experimental_websocket(path, handler, opts) {
+      ctrl.assertLive();
+      bag.websocketRoutes.push({
+        ...HostPolicy.normalizeWebSocketRouteRegistration(
+          path,
+          handler,
+          opts,
+          bag.websocketRoutes,
+        ),
+        handler,
+        active: true,
+        sockets: new Set(),
+      });
+    },
+  };
+  const rpc: Sdk.PluginRpc = {
+    register(contract, handlers, opts) {
+      ctrl.assertLive();
+      for (const [name, entry] of HostPolicy.normalizeRpcRegistration(
+        contract,
+        handlers,
+        bag.rpcHandlers,
+        opts,
+      )) {
+        bag.rpcHandlers.set(name, entry);
+      }
+    },
+  };
+  const realtime: Sdk.PluginRealtime = {
+    publish(channel, payload) {
+      ctrl.assertLive();
+      options.publishSignal(
+        channel,
+        HostPolicy.normalizeRealtimePayload(channel, payload),
+      );
+    },
+  };
+  const background: Sdk.PluginBackground = {
+    service(name, svc) {
+      ctrl.assertLive();
+      bag.backgroundServices.push(
+        HostPolicy.validateBackgroundServiceRegistration(
+          name,
+          svc,
+          bag.backgroundServices,
+        ),
+      );
+    },
+    schedule(name, cron, fn) {
+      ctrl.assertLive();
+      bag.schedules.push(
+        HostPolicy.validateScheduleRegistration(
+          name,
+          cron,
+          fn,
+          bag.schedules,
+          (expr) => {
+            CronExpressionParser.parse(expr);
+          },
+        ),
+      );
+    },
+  };
+  const ui: Sdk.PluginUi = {
+    async requestInput(request, requestOptions) {
+      ctrl.assertLive();
+      return options.requestInteraction({
+        ...HostPolicy.normalizeInteractionRequest(request),
+        signal: requestOptions?.signal,
+      });
+    },
+    registerMentionProvider(provider) {
+      ctrl.assertLive();
+      bag.mentionProviders.push(
+        HostPolicy.normalizeMentionProviderRegistration(
+          provider,
+          bag.mentionProviders,
+        ),
+      );
+    },
+  };
+  const cli: Sdk.PluginCli = {
+    register(registration) {
+      ctrl.assertLive();
+      bag.cli.registration = HostPolicy.normalizeCliRegistration(
+        registration,
+        bag.cli.registration !== null,
+      );
+    },
+  };
+  const status: Sdk.PluginStatusApi = {
+    needsConfiguration(message) {
+      ctrl.assertLive();
+      const text =
+        typeof message === "string" && message.length > 0
+          ? message
+          : "needs configuration";
+      if (ctrl.isActivated()) options.reportNeedsConfiguration(text);
+      else pending.needsConfig = text;
+    },
+  };
+  return { http, rpc, realtime, background, ui, cli, status };
+}
+
+function buildServerAndEventSurfaces(
+  options: CreatePluginApiOptions,
+  ctrl: ApiLifecycleControl,
+  bag: ApiCollections,
+) {
+  const server: Sdk.PluginServerApi = {
+    get experimental_appUrl(): string | null {
+      ctrl.assertLive();
+      return options.getAppUrl();
+    },
+    get loopbackBaseUrl(): string {
+      ctrl.assertLive();
+      const url = options.getLoopbackBaseUrl();
+      if (url === undefined) {
+        throw new Error(
+          "bb.server.loopbackBaseUrl is not available until the server is listening — use it inside handlers, services, or timers, not at factory load time",
+        );
+      }
+      return url;
+    },
+    get experimental_loopbackHeaders(): Readonly<Record<string, string>> {
+      ctrl.assertLive();
+      const token = options.getCallerToken();
+      return token === undefined ? {} : { [CALLER_TOKEN_HEADER]: token };
+    },
+    get experimental_dataDir(): string {
+      ctrl.assertLive();
+      return options.dataDir;
+    },
+    ...(options.claudeSetupToken && {
+      experimental_claudeSetupToken: () => {
+        ctrl.assertLive();
+        return options.claudeSetupToken!();
+      },
+    }),
+  };
+  const events: Sdk.PluginEvents = {
+    on(event, handler) {
+      ctrl.assertLive();
+      const bucket = bag.threadEventHandlers[event];
+      if (!bucket) {
+        throw new Error(
+          `unknown event "${String(event)}" — supported events: ${Object.keys(bag.threadEventHandlers).join(", ")}`,
+        );
+      }
+      bucket.push(handler);
+    },
+  };
+  const experimental_hooks: Sdk.PluginHooks = {
+    on(hook, handler) {
+      ctrl.assertLive();
+      if (bag.hooks[hook] !== null) {
+        throw new Error(HostPolicy.pluginHookAlreadyRegisteredMessage(hook));
+      }
+      HostPolicy.storePluginHook(bag.hooks, hook, handler);
+    },
+    async recheck(hook) {
+      ctrl.assertLive();
+      void hook;
+      options.requestQueueDrain();
+    },
+  };
+  return { server, events, experimental_hooks };
+}
+
+function buildProviderAndAiSurfaces(
+  options: CreatePluginApiOptions,
+  ctrl: ApiLifecycleControl,
+  bag: ApiCollections,
+) {
+  const providerRegistry = createDeferredRegistry({
+    validate: (declaration: Sdk.PluginProviderDeclaration) => {
+      const normalized =
+        HostPolicy.validatePluginProviderDeclaration(declaration);
+      if (normalized.icon !== undefined) {
+        const problem = HostPolicy.undeclaredIconProblem(
+          options.pluginId,
+          options.declaredIconNames,
+          normalized.icon,
+        );
+        if (problem !== null) {
+          throw new Error(
+            HostPolicy.providerIconRefusalMessage(normalized.id, problem),
+          );
+        }
+      }
+      return normalized;
+    },
+    bind: options.assertProviderRegistrable,
+    isTaken: options.isProviderIdTaken,
+    registerLive: options.registerProvider,
+    alreadyRegisteredMessage: HostPolicy.providerAlreadyRegisteredMessage,
+    assertLive: ctrl.assertLive,
+    isActivated: ctrl.isActivated,
+    disposeHooks: bag.disposeHooks,
+  });
+  const aiServiceRegistry = createDeferredRegistry({
+    validate: HostPolicy.validatePluginAiServiceDeclaration,
+    bind: options.assertAiServiceRegistrable,
+    isTaken: options.isAiServiceIdTaken,
+    registerLive: options.registerAiService,
+    alreadyRegisteredMessage: HostPolicy.aiServiceAlreadyRegisteredMessage,
+    assertLive: ctrl.assertLive,
+    isActivated: ctrl.isActivated,
+    disposeHooks: bag.disposeHooks,
+  });
+  const providers: Sdk.PluginProviders = {
+    register: providerRegistry.register,
+    experimental_contributeEnv(providerId, resolve) {
+      ctrl.assertLive();
+      HostPolicy.validateProviderEnvContribution(
+        "provider environment contribution",
+        providerId,
+        resolve,
+        bag.providerEnvResolvers,
+      );
+      bag.providerEnvResolvers.set(providerId, resolve);
+    },
+    experimental_contributeEnvHealth(providerId, resolve) {
+      ctrl.assertLive();
+      HostPolicy.validateProviderEnvContribution(
+        "provider environment health contribution",
+        providerId,
+        resolve,
+        bag.providerEnvHealthResolvers,
+      );
+      bag.providerEnvHealthResolvers.set(providerId, resolve);
+    },
+  };
+  const experimental_aiServices: Sdk.PluginAiServices = {
+    register: aiServiceRegistry.register,
+    async complete({
+      prompt,
+      outputSchema,
+      model,
+      reasoningEffort,
+      timeoutMs,
+    }) {
+      ctrl.assertLive();
       if (!options.completeInference) {
         throw new Error("AI completions are unavailable in this plugin host");
       }
-      // Picked one by one: a plugin bundle can skip the types, and an extra `folder` would add file tools.
+      const boundedTimeout =
+        typeof timeoutMs === "number" &&
+        Number.isFinite(timeoutMs) &&
+        timeoutMs > 0
+          ? Math.ceil(Math.min(timeoutMs, MAX_INFERENCE_TIMEOUT_MS))
+          : DEFAULT_INFERENCE_TIMEOUT_MS;
       return options.completeInference({
         prompt,
         outputSchema,
         ...(model !== undefined && { model }),
         ...(reasoningEffort !== undefined && { reasoningEffort }),
-        // Always a sane deadline: server-direct models have none without one, and 0 or NaN would disable it.
-        timeoutMs:
-          typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
-            ? Math.ceil(Math.min(timeoutMs, 120_000))
-            : 30_000,
+        timeoutMs: boundedTimeout,
       });
     },
   };
+  return {
+    providerRegistry,
+    aiServiceRegistry,
+    providers,
+    experimental_aiServices,
+  };
+}
 
-  const experimental_telemetry: PluginTelemetry = {
-    capture(name, properties = {}) {
-      assertLive();
-      if (!options.captureTelemetry) return;
-      if (!/^[a-z][a-z0-9_]{0,63}$/.test(name)) throw new Error(`Invalid telemetry event name "${name}"`);
-      const entries = Object.entries(properties);
-      if (entries.length > 32) throw new Error("Telemetry events take at most 32 properties");
-      const clean: Record<string, PluginTelemetryValue> = {};
-      for (const [key, value] of entries) {
-        if (value !== null && !["string", "number", "boolean"].includes(typeof value))
-          throw new Error(`Telemetry property "${key}" must be a string, number, boolean, or null`);
-        clean[key] = typeof value === "string" ? value.slice(0, 200) : value;
-      }
-      options.captureTelemetry(name, clean);
+function activatePluginCollections(
+  options: CreatePluginApiOptions,
+  ctrl: ApiLifecycleControl,
+  bag: ApiCollections,
+  pending: ApiPendingState,
+  providerRegistry: { flush: () => void },
+  aiServiceRegistry: { flush: () => void },
+  markActivated: () => void,
+): void {
+  ctrl.assertLive();
+  options.replaceDeclaredSharedPorts(
+    [...pending.sharedPorts].map(([hostId, ports]) => ({ hostId, ports })),
+  );
+  providerRegistry.flush();
+  aiServiceRegistry.flush();
+  markActivated();
+  const collisionWarning = bag.cli.registration
+    ? HostPolicy.pluginCliCollisionWarning(
+        options.pluginId,
+        bag.cli.registration.name,
+      )
+    : null;
+  if (collisionWarning) ctrl.emitLog("warn", collisionWarning);
+  pending.sharedPorts.clear();
+  for (const problem of pending.toolProblems) {
+    options.reportAgentToolProblem(problem);
+  }
+  pending.toolProblems.length = 0;
+  if (pending.needsConfig !== null) {
+    options.reportNeedsConfiguration(pending.needsConfig);
+    pending.needsConfig = null;
+  }
+}
+
+function resolveLivePluginSdk(
+  options: CreatePluginApiOptions,
+): Sdk.PluginRoomSdk {
+  const baseSdk = options.getSdk();
+  const loopbackBaseUrl = options.getLoopbackBaseUrl();
+  if (!baseSdk || loopbackBaseUrl === undefined) {
+    throw new Error(
+      "bb.sdk is not available until the server is listening — use it inside handlers, services, or timers, not at factory load time",
+    );
+  }
+  return buildPluginSdkProxy(
+    baseSdk,
+    options.pluginId,
+    createPluginRpcCallerSdk({
+      baseUrl: loopbackBaseUrl,
+      callerToken: options.getCallerToken(),
+      token: options.rpcCaller.token,
+    }),
+    options.db,
+  );
+}
+
+export function createPluginApi(options: CreatePluginApiOptions) {
+  const { pluginId, logger, dataDir } = options;
+  let invalidated = false;
+  let activated = false;
+  let cachedSdk: Sdk.PluginRoomSdk | undefined;
+  const bag = createApiCollections();
+  const pending: ApiPendingState = {
+    toolProblems: [],
+    sharedPorts: new Map(),
+    needsConfig: null,
+    agentConfigProvider: null,
+    instructionProvider: null,
+  };
+  const ctrl: ApiLifecycleControl = {
+    assertLive() {
+      if (invalidated) throw new PluginContextStaleError(pluginId);
+    },
+    isActivated: () => activated,
+    emitLog(level, message) {
+      logger[level](`[plugin:${pluginId}] ${message}`);
+      appendPluginLogLine(dataDir, pluginId, level, message);
     },
   };
-
-  const api: RoomPluginApi = {
-    pluginId,
-    log,
-    settings,
-    storage,
-    http,
-    rpc,
-    realtime,
-    background,
-    cli,
-    agents,
+  const {
+    providerRegistry,
+    aiServiceRegistry,
     providers,
-    ui,
-    events,
-    experimental_hooks,
-    experimental_environments,
-    experimental_machines,
-    experimental_serverAccess,
-    status,
-    server,
-    hosts,
     experimental_aiServices,
-    experimental_telemetry,
-    get sdk(): PluginRoomSdk {
-      assertLive();
-      const sdk = getSdk();
-      const loopbackBaseUrl = getLoopbackBaseUrl();
-      if (!sdk || loopbackBaseUrl === undefined) {
-        throw new Error(
-          "bb.sdk is not available until the server is listening — " +
-            "use it inside handlers, services, or timers, not at factory load time",
-        );
-      }
-      wrappedSdk ??= wrapSdkForPlugin(
-        sdk,
-        pluginId,
-        createPluginRpcCallerSdk({
-          baseUrl: loopbackBaseUrl,
-          callerToken: getCallerToken(),
-          token: rpcCaller.token,
-        }),
-        db,
-      );
-      return wrappedSdk;
+  } = buildProviderAndAiSurfaces(options, ctrl, bag);
+  const api: Sdk.RoomPluginApi = {
+    pluginId,
+    log: {
+      debug: (m) => ctrl.emitLog("debug", m),
+      info: (m) => ctrl.emitLog("info", m),
+      warn: (m) => ctrl.emitLog("warn", m),
+      error: (m) => ctrl.emitLog("error", m),
+    },
+    settings: buildSettingsSurface(options, ctrl, bag.settings),
+    storage: buildStorageSurface(options, ctrl, bag.databaseHandles),
+    hosts: buildHostsSurface(options, ctrl, bag, pending),
+    agents: buildAgentsSurface(options, ctrl, bag, pending),
+    providers,
+    experimental_aiServices,
+    experimental_telemetry: buildTelemetrySurface(options, ctrl),
+    ...buildCoreRuntimeSurfaces(options, ctrl, bag, pending),
+    ...buildServerAndEventSurfaces(options, ctrl, bag),
+    ...buildEnvironmentsAndMachines(options, ctrl, bag),
+    get sdk(): Sdk.PluginRoomSdk {
+      ctrl.assertLive();
+      cachedSdk ??= resolveLivePluginSdk(options);
+      return cachedSdk;
     },
     onDispose(hook) {
-      assertLive();
-      disposeHooks.push(hook);
+      ctrl.assertLive();
+      bag.disposeHooks.push(hook);
     },
     onInstall(handler) {
-      assertLive();
+      ctrl.assertLive();
       if (typeof handler !== "function") {
         throw new Error("onInstall expects a function");
       }
-      installHandlers.push(handler);
+      bag.installHandlers.push(handler);
     },
   };
-
   return {
     api,
-    disposeHooks,
-    installHandlers,
-    settings: settingsRecord,
-    databaseHandles,
-    threadEventHandlers,
-    hooks,
-    environmentCompositions,
-    environmentProviders,
-    machineProviders,
-    serverAccessProviders,
-    httpRoutes,
-    websocketRoutes,
-    rpcHandlers,
-    hostWorkerExitHandlers,
-    hostSignalHandlers,
-    backgroundServices,
-    schedules,
-    cli: cliRecord,
-    agentTools,
-    listProviderDeclarations: providerRegistrations.values,
-    providerEnvResolvers,
-    providerEnvHealthResolvers,
+    ...bag,
+    listProviderDeclarations: providerRegistry.values,
     get agentConfigurationProvider() {
-      return agentConfigurationProvider;
+      return pending.agentConfigProvider;
     },
     get instructionProvider() {
-      return instructionProvider;
+      return pending.instructionProvider;
     },
-    mentionProviders,
     activate() {
       if (activated) return;
-      assertLive();
-      replaceDeclaredSharedPorts(
-        [...pendingSharedPorts].map(([hostId, ports]) => ({ hostId, ports })),
+      activatePluginCollections(
+        options,
+        ctrl,
+        bag,
+        pending,
+        providerRegistry,
+        aiServiceRegistry,
+        () => {
+          activated = true;
+        },
       );
-      providerRegistrations.flush();
-      aiServiceRegistrations.flush();
-      activated = true;
-      const cliWarning = cliRecord.registration
-        ? pluginCliCollisionWarning(pluginId, cliRecord.registration.name)
-        : null;
-      if (cliWarning) emitLog("warn", cliWarning);
-      pendingSharedPorts.clear();
-      for (const problem of pendingAgentToolProblems) {
-        reportAgentToolProblem(problem);
-      }
-      pendingAgentToolProblems.length = 0;
-      if (pendingNeedsConfiguration !== null) {
-        reportNeedsConfiguration(pendingNeedsConfiguration);
-        pendingNeedsConfiguration = null;
-      }
     },
     closeWebSockets() {
-      for (const route of websocketRoutes) {
+      for (const route of bag.websocketRoutes) {
         route.active = false;
-        for (const socket of route.sockets) {
+        for (const ws of route.sockets) {
           try {
-            socket.close(1012, "Plugin reloaded or disabled");
-          } catch (error) {
-            emitLog(
+            ws.close(1012, "Plugin reloaded or disabled");
+          } catch (err) {
+            ctrl.emitLog(
               "warn",
-              `websocket ${route.path} close failed: ${error instanceof Error ? error.message : String(error)}`,
+              `websocket ${route.path} close failed: ${errorMessage(err)}`,
             );
           }
         }
@@ -1581,7 +1476,9 @@ export function createPluginApi(options: {
     },
     invalidate() {
       invalidated = true;
-      rpcCaller.revoke();
+      options.rpcCaller.revoke();
     },
   };
 }
+
+export type PluginApiHandle = ReturnType<typeof createPluginApi>;

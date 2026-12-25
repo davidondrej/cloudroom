@@ -6,64 +6,38 @@ export interface RuntimeProviderIdentityState {
   threadIds: Set<string>;
 }
 
-interface CreateRuntimeProviderIdentityStateArgs {
-  providerId: string;
-}
-
-interface RegisterThreadProviderArgs {
-  providerId: string;
-  providerState: RuntimeProviderIdentityState;
-  threadId: string;
-}
-
-interface RecordProviderThreadIdentityArgs {
-  providerState: RuntimeProviderIdentityState;
-  providerThreadId: string;
-  threadId: string;
-}
-
-interface ResolveRoomThreadIdForProviderThreadArgs {
-  providerState: RuntimeProviderIdentityState;
-  providerThreadId: string | undefined;
-}
-
-interface ForgetThreadArgs {
-  providerState: RuntimeProviderIdentityState;
-  threadId: string;
-}
-
-interface ResolveProviderEventThreadIdArgs {
-  eventThreadId: string | undefined;
-  providerState: RuntimeProviderIdentityState;
-  sourceThreadId: string | undefined;
-}
-
-interface StampThreadEventScopeArgs {
-  event: ThreadEvent;
-  providerThreadId: string | undefined;
-  threadId: string;
+interface ThreadBinding {
+  providerId?: string;
+  providerThreadId?: string;
 }
 
 export class RuntimeThreadIdentityRegistry {
-  private readonly threadToProvider = new Map<string, string>();
-  private readonly threadToProviderThread = new Map<string, string>();
+  private readonly bindings = new Map<string, ThreadBinding>();
 
-  createProviderState(
-    args: CreateRuntimeProviderIdentityStateArgs,
-  ): RuntimeProviderIdentityState {
-    return {
-      providerId: args.providerId,
-      threadIds: new Set(),
-    };
+  createProviderState({
+    providerId,
+  }: {
+    providerId: string;
+  }): RuntimeProviderIdentityState {
+    return { providerId, threadIds: new Set() };
   }
 
-  registerThreadProvider(args: RegisterThreadProviderArgs): void {
-    this.threadToProvider.set(args.threadId, args.providerId);
-    args.providerState.threadIds.add(args.threadId);
+  registerThreadProvider({
+    providerId,
+    providerState,
+    threadId,
+  }: {
+    providerId: string;
+    providerState: RuntimeProviderIdentityState;
+    threadId: string;
+  }): void {
+    const entry = this.touchBinding(threadId);
+    entry.providerId = providerId;
+    providerState.threadIds.add(threadId);
   }
 
   resolveProviderForThread(threadId: string): string {
-    const providerId = this.threadToProvider.get(threadId);
+    const providerId = this.bindings.get(threadId)?.providerId;
     if (!providerId) {
       throw new Error(`No provider associated with thread "${threadId}"`);
     }
@@ -71,138 +45,142 @@ export class RuntimeThreadIdentityRegistry {
   }
 
   getProviderThreadId(threadId: string): string | undefined {
-    return this.threadToProviderThread.get(threadId);
+    return this.bindings.get(threadId)?.providerThreadId;
   }
 
   getProviderSession(threadId: string): AgentRuntimeProviderSession | null {
-    const providerId = this.threadToProvider.get(threadId);
-    const providerThreadId = this.threadToProviderThread.get(threadId);
-    if (!providerId || !providerThreadId) {
-      return null;
-    }
-    return { providerId, providerThreadId };
-  }
-
-  recordProviderThreadIdentity(args: RecordProviderThreadIdentityArgs): void {
-    if (!args.providerState.threadIds.has(args.threadId)) {
-      throw new Error(`No provider associated with thread "${args.threadId}"`);
-    }
-    this.threadToProviderThread.set(args.threadId, args.providerThreadId);
-  }
-
-  resolveBbThreadIdForProviderThread(
-    args: ResolveRoomThreadIdForProviderThreadArgs,
-  ): string | undefined {
-    if (!args.providerThreadId) {
-      return undefined;
-    }
-
-    for (const [bbThreadId, mappedProviderThreadId] of this
-      .threadToProviderThread) {
-      if (
-        mappedProviderThreadId === args.providerThreadId &&
-        args.providerState.threadIds.has(bbThreadId)
-      ) {
-        return bbThreadId;
-      }
-    }
-
-    return undefined;
-  }
-
-  resolveProviderIdentityThreadId(
-    args: ResolveProviderEventThreadIdArgs,
-  ): string | undefined {
-    if (
-      args.sourceThreadId &&
-      args.providerState.threadIds.has(args.sourceThreadId)
-    ) {
-      return args.sourceThreadId;
-    }
-
-    if (
-      args.eventThreadId &&
-      args.providerState.threadIds.has(args.eventThreadId)
-    ) {
-      return args.eventThreadId;
-    }
-
-    const lookupId = args.sourceThreadId || args.eventThreadId;
-    if (lookupId) {
-      for (const [bbThreadId, providerThreadId] of this
-        .threadToProviderThread) {
-        if (
-          providerThreadId === lookupId &&
-          args.providerState.threadIds.has(bbThreadId)
-        ) {
-          return bbThreadId;
+    const entry = this.bindings.get(threadId);
+    return entry?.providerId && entry.providerThreadId
+      ? {
+          providerId: entry.providerId,
+          providerThreadId: entry.providerThreadId,
         }
-      }
-    }
-
-    return undefined;
+      : null;
   }
 
-  resolveProviderEventThreadId(
-    args: ResolveProviderEventThreadIdArgs,
-  ): string | undefined {
-    const explicitThreadId = this.resolveProviderIdentityThreadId(args);
-    if (explicitThreadId !== undefined) {
-      return explicitThreadId;
+  recordProviderThreadIdentity({
+    providerState,
+    providerThreadId,
+    threadId,
+  }: {
+    providerState: RuntimeProviderIdentityState;
+    providerThreadId: string;
+    threadId: string;
+  }): void {
+    if (!providerState.threadIds.has(threadId)) {
+      throw new Error(`No provider associated with thread "${threadId}"`);
     }
-
-    if (
-      args.providerState.threadIds.size === 1 &&
-      !this.namesForeignThread(args.providerState, args.eventThreadId) &&
-      !this.namesForeignThread(args.providerState, args.sourceThreadId)
-    ) {
-      return [...args.providerState.threadIds][0];
-    }
-
-    return undefined;
+    // Never fabricate providerId on a thread whose provider binding was already cleared.
+    this.touchBinding(threadId).providerThreadId = providerThreadId;
   }
 
-  private namesForeignThread(
-    providerState: RuntimeProviderIdentityState,
-    threadId: string | undefined,
-  ): boolean {
-    if (threadId === undefined) {
-      return false;
-    }
-    return (
-      this.threadToProvider.has(threadId) &&
-      !providerState.threadIds.has(threadId)
+  resolveBbThreadIdForProviderThread({
+    providerState,
+    providerThreadId,
+  }: {
+    providerState: RuntimeProviderIdentityState;
+    providerThreadId: string | undefined;
+  }): string | undefined {
+    return providerThreadId
+      ? this.matchHostedByExternalId(providerState, providerThreadId)
+      : undefined;
+  }
+
+  resolveProviderIdentityThreadId({
+    eventThreadId,
+    providerState,
+    sourceThreadId,
+  }: {
+    eventThreadId: string | undefined;
+    providerState: RuntimeProviderIdentityState;
+    sourceThreadId: string | undefined;
+  }): string | undefined {
+    const directCandidates = [sourceThreadId, eventThreadId];
+    const hostedDirect = directCandidates.find(
+      (id): id is string => Boolean(id) && providerState.threadIds.has(id!),
     );
+    if (hostedDirect) return hostedDirect;
+    const externalCandidate = sourceThreadId || eventThreadId;
+    return externalCandidate
+      ? this.matchHostedByExternalId(providerState, externalCandidate)
+      : undefined;
+  }
+
+  resolveProviderEventThreadId(params: {
+    eventThreadId: string | undefined;
+    providerState: RuntimeProviderIdentityState;
+    sourceThreadId: string | undefined;
+  }): string | undefined {
+    const matched = this.resolveProviderIdentityThreadId(params);
+    if (matched !== undefined) return matched;
+    const { eventThreadId, providerState, sourceThreadId } = params;
+    const canInferSoleThread =
+      providerState.threadIds.size === 1 &&
+      ![eventThreadId, sourceThreadId].some((id) =>
+        this.isOwnedByDifferentProvider(providerState, id),
+      );
+    return canInferSoleThread
+      ? providerState.threadIds.values().next().value
+      : undefined;
   }
 
   clearThread(threadId: string): void {
-    this.threadToProvider.delete(threadId);
-    this.threadToProviderThread.delete(threadId);
+    this.bindings.delete(threadId);
   }
 
-  forgetThread(args: ForgetThreadArgs): void {
-    args.providerState.threadIds.delete(args.threadId);
-    this.clearThread(args.threadId);
+  forgetThread({
+    providerState,
+    threadId,
+  }: {
+    providerState: RuntimeProviderIdentityState;
+    threadId: string;
+  }): void {
+    providerState.threadIds.delete(threadId);
+    this.bindings.delete(threadId);
+  }
+
+  private touchBinding(threadId: string): ThreadBinding {
+    let entry = this.bindings.get(threadId);
+    if (!entry) {
+      entry = {};
+      this.bindings.set(threadId, entry);
+    }
+    return entry;
+  }
+
+  private matchHostedByExternalId(
+    providerState: RuntimeProviderIdentityState,
+    externalId: string,
+  ): string | undefined {
+    for (const threadId of providerState.threadIds) {
+      if (this.bindings.get(threadId)?.providerThreadId === externalId) {
+        return threadId;
+      }
+    }
+    return undefined;
+  }
+
+  private isOwnedByDifferentProvider(
+    providerState: RuntimeProviderIdentityState,
+    threadId: string | undefined,
+  ): boolean {
+    if (!threadId || providerState.threadIds.has(threadId)) return false;
+    return this.bindings.get(threadId)?.providerId !== undefined;
   }
 }
 
-export function stampThreadEventScope(
-  args: StampThreadEventScopeArgs,
-): ThreadEvent {
-  if (
-    "providerThreadId" in args.event &&
-    !args.event.providerThreadId &&
-    args.providerThreadId
-  ) {
-    return {
-      ...args.event,
-      providerThreadId: args.providerThreadId,
-      threadId: args.threadId,
-    };
-  }
-
-  return {
-    ...args.event,
-    threadId: args.threadId,
-  };
+export function stampThreadEventScope({
+  event,
+  providerThreadId,
+  threadId,
+}: {
+  event: ThreadEvent;
+  providerThreadId: string | undefined;
+  threadId: string;
+}): ThreadEvent {
+  return providerThreadId &&
+    "providerThreadId" in event &&
+    !event.providerThreadId
+    ? { ...event, providerThreadId, threadId }
+    : { ...event, threadId };
 }

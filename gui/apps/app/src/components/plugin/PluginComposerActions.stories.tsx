@@ -27,8 +27,8 @@ import {
   removePluginSlotRegistrations,
   setPluginSlotRegistrations,
   type PluginRegistrationSet,
-} from "@/lib/plugin-slots";
-import { setPluginThreadRowStatus } from "@/lib/plugin-thread-row-status";
+} from "@/lib/plugins/slots";
+import { setPluginThreadRowStatus } from "@/lib/plugins/row-status";
 import type { PromptDraftState } from "@cloudroom/client-core";
 import {
   ThreadRow,

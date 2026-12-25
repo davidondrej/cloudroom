@@ -1,129 +1,147 @@
 import { ReconnectingWebSocket } from "@cloudroom/domain/reconnecting-websocket";
-import {
-  type HostDaemonActiveThread,
-  type HostDaemonLoadedEnvironment,
-  type HostDaemonConnectSharesReplaceMessage,
-  type HostDaemonOnlineRpcRequestMessage,
-  type HostDaemonServerWsMessage,
-  type HostDaemonSessionOpenResponse,
-  type HostDaemonWatchSetReplaceMessage,
+import type {
+  HostDaemonActiveThread,
+  HostDaemonConnectSharesReplaceMessage,
+  HostDaemonLoadedEnvironment,
+  HostDaemonOnlineRpcRequestMessage,
+  HostDaemonServerWsMessage,
+  HostDaemonSessionOpenResponse,
+  HostDaemonWatchSetReplaceMessage,
 } from "@cloudroom/host-daemon-contract";
 import type { HostDaemonLogger } from "./logger.js";
-import type { ServerClient } from "./server-client.js";
 import type { ProtocolSelfUpdater } from "./protocol-self-update.js";
+import type { ServerClient } from "./server-client.js";
 import {
   createNodeWebSocketConstructor,
   type NodeWebSocketHeaders,
 } from "./websocket-constructor.js";
 
-export interface ReconnectingWebSocketLike {
+const SOCKET_DEFAULTS = {
+  minReconnectMs: 1_000,
+  maxReconnectMs: 30_000,
+  growthFactor: 2,
+  connectTimeoutMs: 10_000,
+  startupTimeoutMs: 60_000,
+  openState: 1,
+} as const;
+
+export const DEFAULT_MIN_RECONNECTION_DELAY = SOCKET_DEFAULTS.minReconnectMs;
+export const DEFAULT_MAX_RECONNECTION_DELAY = SOCKET_DEFAULTS.maxReconnectMs;
+export const DEFAULT_RECONNECTION_DELAY_GROW_FACTOR =
+  SOCKET_DEFAULTS.growthFactor;
+export const DEFAULT_CONNECTION_TIMEOUT_MS = SOCKET_DEFAULTS.connectTimeoutMs;
+export const DEFAULT_STARTUP_TIMEOUT_MS = SOCKET_DEFAULTS.startupTimeoutMs;
+export const OPEN_READY_STATE = SOCKET_DEFAULTS.openState;
+
+export type ReconnectingWebSocketLike = {
   readonly bufferedAmount?: number;
   readonly readyState: number;
   onopen: ((event: any) => void) | null;
   onmessage: ((event: any) => void) | null;
   onclose: ((event: any) => void) | null;
   onerror: ((event: any) => void) | null;
-  send(data: string): void;
-  close(code?: number, reason?: string): void;
-  reconnect(code?: number, reason?: string): void;
-}
+  send: (data: string) => void;
+  close: (code?: number, reason?: string) => void;
+  reconnect: (code?: number, reason?: string) => void;
+};
 
-interface ReconnectingWebSocketOptions {
-  minReconnectionDelay: number;
-  maxReconnectionDelay: number;
-  reconnectionDelayGrowFactor: number;
-  connectionTimeout: number;
-  headers?: NodeWebSocketHeaders;
-  maxRetries: number;
-  protocols?: string[];
-}
+export type ReconnectingWebSocketConfig = {
+  readonly connectionTimeout: number;
+  readonly headers?: NodeWebSocketHeaders;
+  readonly maxReconnectionDelay: number;
+  readonly maxRetries: number;
+  readonly minReconnectionDelay: number;
+  readonly protocols?: string[];
+  readonly reconnectionDelayGrowFactor: number;
+};
 
 export type CreateReconnectingWebSocket = (
   urlProvider: () => Promise<string>,
-  options: ReconnectingWebSocketOptions,
+  options: ReconnectingWebSocketConfig,
 ) => ReconnectingWebSocketLike;
+
+type NonTerminalServerMessage =
+  | { type: "heartbeat-ack" }
+  | { type: "machine-environment.replace" }
+  | { type: "machine.shutdown" }
+  | { type: "session-close" }
+  | HostDaemonConnectSharesReplaceMessage
+  | HostDaemonOnlineRpcRequestMessage
+  | HostDaemonWatchSetReplaceMessage;
 
 export type HostDaemonServerTerminalMessage = Exclude<
   HostDaemonServerWsMessage,
-  | { type: "machine.shutdown" }
-  | { type: "session-close" }
-  | { type: "heartbeat-ack" }
-  | { type: "machine-environment.replace" }
-  | HostDaemonOnlineRpcRequestMessage
-  | HostDaemonWatchSetReplaceMessage
-  | HostDaemonConnectSharesReplaceMessage
+  NonTerminalServerMessage
 >;
 
-export interface ServerConnectionOptions {
-  serverUrl: string;
-  hostKey: string;
-  logger: HostDaemonLogger;
-  serverHeaders?: Record<string, string>;
-  serverClient: ServerClient;
-  protocolSelfUpdater?: ProtocolSelfUpdater;
-  onSelfUpdateInstalled?: () => void | Promise<void>;
-  hostId: string;
-  hostName: string;
-  dataDir: string;
-  instanceId: string;
-  localApiPort: number | null;
-  setSession?: (session: HostDaemonSessionOpenResponse | null) => void;
-  getActiveThreads?: () =>
+export type ServerConnectionOptions = {
+  readonly createWebSocket?: CreateReconnectingWebSocket;
+  readonly dataDir: string;
+  readonly getActiveThreads?: () =>
     | HostDaemonActiveThread[]
     | Promise<HostDaemonActiveThread[]>;
-  getLoadedEnvironments?: () =>
+  readonly getLoadedEnvironments?: () =>
     | HostDaemonLoadedEnvironment[]
     | Promise<HostDaemonLoadedEnvironment[]>;
-  onTerminalMessage?: (
-    message: HostDaemonServerTerminalMessage,
-  ) => void | Promise<void>;
-  onHostRpcRequest?: (
-    message: HostDaemonOnlineRpcRequestMessage,
-  ) => void | Promise<void>;
-  onWatchSetReplace?: (
-    message: HostDaemonWatchSetReplaceMessage,
-  ) => void | Promise<void>;
-  onConnectSharesReplace?: (
+  readonly hostId: string;
+  readonly hostKey: string;
+  readonly hostName: string;
+  readonly instanceId: string;
+  readonly localApiPort: number | null;
+  readonly logger: HostDaemonLogger;
+  readonly onConnectSharesReplace?: (
     message: HostDaemonConnectSharesReplaceMessage,
   ) => void | Promise<void>;
-  onSessionOpened?: (
-    session: HostDaemonSessionOpenResponse,
+  readonly onHostRpcRequest?: (
+    message: HostDaemonOnlineRpcRequestMessage,
   ) => void | Promise<void>;
-  onMachineEnvironment?: (
+  readonly onMachineEnvironment?: (
     environment: HostDaemonSessionOpenResponse["machineEnvironment"],
   ) => void;
-  onMachineShutdown?: () => void | Promise<void>;
-  createWebSocket?: CreateReconnectingWebSocket;
-  startupTimeoutMs?: number;
-}
-
-export const DEFAULT_MIN_RECONNECTION_DELAY = 1_000;
-export const DEFAULT_MAX_RECONNECTION_DELAY = 30_000;
-export const DEFAULT_RECONNECTION_DELAY_GROW_FACTOR = 2;
-export const DEFAULT_CONNECTION_TIMEOUT_MS = 10_000;
-export const DEFAULT_STARTUP_TIMEOUT_MS = 60_000;
-export const OPEN_READY_STATE = 1;
+  readonly onMachineShutdown?: () => void | Promise<void>;
+  readonly onSelfUpdateInstalled?: () => void | Promise<void>;
+  readonly onSessionOpened?: (
+    session: HostDaemonSessionOpenResponse,
+  ) => void | Promise<void>;
+  readonly onTerminalMessage?: (
+    message: HostDaemonServerTerminalMessage,
+  ) => void | Promise<void>;
+  readonly onWatchSetReplace?: (
+    message: HostDaemonWatchSetReplaceMessage,
+  ) => void | Promise<void>;
+  readonly protocolSelfUpdater?: ProtocolSelfUpdater;
+  readonly serverClient: ServerClient;
+  readonly serverHeaders?: Record<string, string>;
+  readonly serverUrl: string;
+  readonly setSession?: (session: HostDaemonSessionOpenResponse | null) => void;
+  readonly startupTimeoutMs?: number;
+};
 
 export function createDefaultReconnectingWebSocket(
   urlProvider: () => Promise<string>,
-  options: ReconnectingWebSocketOptions,
+  options: ReconnectingWebSocketConfig,
 ): ReconnectingWebSocketLike {
-  const { headers, protocols, ...reconnectionOptions } = options;
-  return new ReconnectingWebSocket(urlProvider, protocols ?? [], {
-    ...reconnectionOptions,
-    WebSocket: createNodeWebSocketConstructor(headers),
+  const ctor = createNodeWebSocketConstructor(options.headers);
+  return new ReconnectingWebSocket(urlProvider, options.protocols ?? [], {
+    WebSocket: ctor,
+    connectionTimeout: options.connectionTimeout,
+    maxReconnectionDelay: options.maxReconnectionDelay,
+    maxRetries: options.maxRetries,
+    minReconnectionDelay: options.minReconnectionDelay,
+    reconnectionDelayGrowFactor: options.reconnectionDelayGrowFactor,
   });
 }
 
-export function decodeWebSocketMessageData(data: unknown): string {
-  if (typeof data === "string") {
-    return data;
+export function decodeWebSocketMessageData(payload: unknown): string {
+  switch (typeof payload) {
+    case "string":
+      return payload;
+    case "object":
+      if (Buffer.isBuffer(payload)) return payload.toString("utf8");
+      if (Array.isArray(payload))
+        return Buffer.concat(payload).toString("utf8");
+      return String(payload);
+    default:
+      return String(payload);
   }
-  if (Array.isArray(data)) {
-    return Buffer.concat(data).toString("utf8");
-  }
-  if (Buffer.isBuffer(data)) {
-    return data.toString("utf8");
-  }
-  return String(data);
 }

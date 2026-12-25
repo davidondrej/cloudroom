@@ -1,160 +1,158 @@
 import { describe, expect, it } from "vitest";
-import type { Paragraph, PhrasingContent, Root } from "mdast";
-import type { PromptMentionResource } from "@cloudroom/domain";
+import { normalizePromptBlockquoteBoundaries } from "./markdown-prompt-blockquote-boundaries";
+import { normalizeLocalFileMarkdownLinks } from "./markdown-local-file-link-normalize";
+import { normalizeMathFences } from "./markdown-math-fences";
 import {
-  remarkPromptMentions,
-  substitutePromptMentions,
+  indexPromptMentions,
+  markdownNormalizationOffsets,
 } from "./markdown-prompt-mentions";
 
-const THREAD_RESOURCE: PromptMentionResource = {
-  kind: "thread",
-  threadId: "thr_child",
-  projectId: "proj_demo",
-  label: "Rebuild comments",
-};
+const FRONTMATTER_RE = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
 
-const PATH_RESOURCE: PromptMentionResource = {
-  kind: "path",
-  source: "workspace",
-  entryKind: "file",
-  path: "src/foo_bar.ts",
-  label: "foo_bar.ts",
-};
-
-const COMMAND_RESOURCE: PromptMentionResource = {
-  kind: "command",
-  trigger: "/",
-  name: "deploy",
-  source: "command",
-  origin: "user",
-  label: "deploy",
-  argumentHint: null,
-};
-
-function spanAt(text: string, token: string, resource: PromptMentionResource) {
-  const start = text.indexOf(token);
-  if (start < 0) {
-    throw new Error(`token ${token} not found in ${text}`);
-  }
-  return { start, end: start + token.length, resource };
+function normalizeMarkdown(source: string): string {
+  const bounded = normalizePromptBlockquoteBoundaries(
+    normalizeLocalFileMarkdownLinks(source),
+  );
+  const frontmatter = FRONTMATTER_RE.exec(bounded);
+  return normalizeMathFences(
+    frontmatter ? bounded.slice(frontmatter[0].length) : bounded,
+  );
 }
 
-describe("substitutePromptMentions", () => {
-  it("returns the text unchanged with no mentions", () => {
-    const result = substitutePromptMentions("plain body", []);
-    expect(result.content).toBe("plain body");
-    expect(result.mentions).toEqual([]);
-  });
+const resource = {
+  kind: "thread",
+  threadId: "thr_child",
+  label: "Rebuild comments",
+} as const;
+const token = "@thread:thr_child";
 
-  it("replaces a mention span with a sentinel and records its resource", () => {
-    const text = "See @thread:thr_child here.";
-    const result = substitutePromptMentions(text, [
-      spanAt(text, "@thread:thr_child", THREAD_RESOURCE),
-    ]);
-
-    expect(result.content).not.toContain("@thread:thr_child");
-    expect(result.content.startsWith("See ")).toBe(true);
-    expect(result.content.endsWith(" here.")).toBe(true);
-    expect(result.mentions).toEqual([
-      { resource: THREAD_RESOURCE, serializedText: "@thread:thr_child" },
-    ]);
-  });
-
-  it("substitutes every mention kind in source order", () => {
-    const text = "Ask @thread:thr_child about @src/foo_bar.ts then /deploy.";
-    const result = substitutePromptMentions(text, [
-      spanAt(text, "@thread:thr_child", THREAD_RESOURCE),
-      spanAt(text, "@src/foo_bar.ts", PATH_RESOURCE),
-      spanAt(text, "/deploy", COMMAND_RESOURCE),
-    ]);
-
-    expect(result.mentions.map((mention) => mention.serializedText)).toEqual([
-      "@thread:thr_child",
-      "@src/foo_bar.ts",
-      "/deploy",
-    ]);
-    expect(result.mentions.map((mention) => mention.resource.kind)).toEqual([
-      "thread",
-      "path",
-      "command",
-    ]);
-    expect(result.content).not.toContain("@thread:thr_child");
-    expect(result.content).not.toContain("@src/foo_bar.ts");
-  });
-
-  it("preserves the index ordering even when mentions arrive unsorted", () => {
-    const text = "Ask @thread:thr_child about @src/foo_bar.ts.";
-    const result = substitutePromptMentions(text, [
-      spanAt(text, "@src/foo_bar.ts", PATH_RESOURCE),
-      spanAt(text, "@thread:thr_child", THREAD_RESOURCE),
-    ]);
-    expect(result.mentions.map((mention) => mention.resource.kind)).toEqual([
-      "thread",
-      "path",
-    ]);
-  });
-
-  it("drops an overlapping mention so each sentinel maps to one resource", () => {
-    const text = "@src/foo_bar.ts";
-    const result = substitutePromptMentions(text, [
-      spanAt(text, "@src/foo_bar.ts", PATH_RESOURCE),
-      { start: 1, end: 5, resource: THREAD_RESOURCE },
-    ]);
-    expect(result.mentions).toHaveLength(1);
-    expect(result.mentions[0]?.resource.kind).toBe("path");
-  });
-
-  it("drops a mention whose range falls outside the text", () => {
-    const text = "short";
-    const result = substitutePromptMentions(text, [
-      { start: 0, end: 99, resource: THREAD_RESOURCE },
-    ]);
-    expect(result.content).toBe("short");
-    expect(result.mentions).toEqual([]);
-  });
-});
-
-describe("remarkPromptMentions", () => {
-  function mentionNodes(children: readonly PhrasingContent[]) {
-    return children.filter(
-      (child) => child.data?.hName === "room-prompt-mention",
-    );
-  }
-
-  it("rewrites each sentinel into an indexed mention node", () => {
-    const text = "Ask @thread:thr_child and @src/foo_bar.ts.";
-    const { content } = substitutePromptMentions(text, [
-      spanAt(text, "@thread:thr_child", THREAD_RESOURCE),
-      spanAt(text, "@src/foo_bar.ts", PATH_RESOURCE),
-    ]);
-    const paragraph: Paragraph = {
-      type: "paragraph",
-      children: [{ type: "text", value: content }],
-    };
-    const tree: Root = { type: "root", children: [paragraph] };
-
-    remarkPromptMentions()(tree);
-
-    const mentions = mentionNodes(paragraph.children);
-    expect(mentions).toHaveLength(2);
+describe("indexPromptMentions", () => {
+  it("uses the saved occurrence when a blockquote changes offsets", () => {
+    const text = `> ${token}\n${token} and ${token}`;
+    const start = text.lastIndexOf(token);
+    const body = normalizePromptBlockquoteBoundaries(text);
     expect(
-      mentions.map((node) => node.data?.hProperties?.dataMentionIndex),
-    ).toEqual([0, 1]);
+      indexPromptMentions(
+        text,
+        [{ start, end: start + token.length, resource }],
+        body,
+        () => markdownNormalizationOffsets(text, false, true),
+      ),
+    ).toEqual(
+      new Map([[body.lastIndexOf(token), { resource, serializedText: token }]]),
+    );
   });
 
-  it("leaves a sentinel-free body untouched", () => {
-    const paragraph: Paragraph = {
-      type: "paragraph",
-      children: [{ type: "text", value: "no mentions here" }],
-    };
-    const tree: Root = { type: "root", children: [paragraph] };
+  it("orders mentions and skips overlapping and invalid ranges", () => {
+    const text = `${token} ${token}`;
+    const start = token.length + 1;
+    const ranges = [
+      { start, end: text.length, resource },
+      { start: 1, end: 3, resource },
+      { start: 0, end: token.length, resource },
+      { start: 0, end: text.length + 1, resource },
+      { start: -1, end: 1, resource },
+    ];
+    expect(
+      indexPromptMentions(text, ranges, text, () =>
+        markdownNormalizationOffsets(text, false, true),
+      ),
+    ).toEqual(
+      new Map([
+        [0, { resource, serializedText: token }],
+        [start, { resource, serializedText: token }],
+      ]),
+    );
+  });
 
-    remarkPromptMentions()(tree);
+  it("indexes many normalized mentions without rescanning every prefix", () => {
+    const text = `${Array.from(
+      { length: 1000 },
+      () => `> quoted\n${token}`,
+    ).join("\n")}\n[doc](https://example.com)`;
+    const mentions = Array.from(
+      text.matchAll(/@thread:thr_child/g),
+      (match) => ({
+        start: match.index,
+        end: match.index + token.length,
+        resource,
+      }),
+    );
+    const body = normalizeMarkdown(text);
+    const normalizedOffsets = () =>
+      markdownNormalizationOffsets(text, true, true);
+    const indexed = indexPromptMentions(
+      text,
+      mentions,
+      body,
+      normalizedOffsets,
+    );
 
-    expect(paragraph.children).toHaveLength(1);
-    expect(paragraph.children[0]).toMatchObject({
-      type: "text",
-      value: "no mentions here",
-    });
+    expect(indexed.size).toBe(mentions.length);
+  });
+
+  it("keeps queued text offsets without stripping frontmatter", () => {
+    const text = "---\na: 1\n---\n/deploy      /deploy";
+    const start = text.lastIndexOf("/deploy");
+    const offsets = () =>
+      markdownNormalizationOffsets(text, false, true, false);
+    const indexed = indexPromptMentions(
+      text,
+      [{ start, end: text.length, resource }],
+      text,
+      offsets,
+    );
+
+    expect([...indexed.keys()]).toEqual([26]);
+  });
+
+  it("maps unchanged text through every normalization", () => {
+    const text = [
+      "---",
+      "title: demo",
+      "---",
+      "> quoted",
+      "[C:\\tmp\\a](C:\\tmp\\a)",
+      "$$expr",
+      "text",
+      "expr$$",
+      "@thread:thr_child",
+      "```",
+      "> fenced",
+      "```",
+      "> quoted",
+      "plain",
+    ].join("\n");
+    const offsets = markdownNormalizationOffsets(text, true, true);
+    const body = normalizeMarkdown(text);
+
+    for (let start = 0; start < text.length; start++) {
+      const mapped = offsets.characters[start]!;
+      if (mapped >= 0) {
+        expect(body[mapped], `character ${start}`).toBe(text[start]);
+      }
+    }
+    const mentionStart = text.lastIndexOf(token);
+    for (let offset = 0; offset < token.length; offset++) {
+      expect(offsets.characters[mentionStart + offset]).toBe(
+        body.lastIndexOf(token) + offset,
+      );
+    }
+  });
+
+  it("builds no offset map when there are no mentions", () => {
+    const text = "> quoted\nplain";
+    let built = false;
+    const indexed = indexPromptMentions(
+      text,
+      [],
+      normalizePromptBlockquoteBoundaries(text),
+      () => {
+        built = true;
+        return markdownNormalizationOffsets(text, false, true);
+      },
+    );
+    expect(indexed.size).toBe(0);
+    expect(built).toBe(false);
   });
 });

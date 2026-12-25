@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 
 export interface DesktopPathContext {
   appPath: string;
@@ -53,4 +54,28 @@ export function assertPathExists(args: AssertPathExistsArgs): void {
   if (!existsSync(args.path)) {
     throw new Error(`Missing ${args.label}: ${args.path}`);
   }
+}
+
+interface ResolveDataDirFromEnvArgs {
+  env: NodeJS.ProcessEnv;
+  homeDir: string;
+}
+
+export function resolveDataDirFromEnv(args: ResolveDataDirFromEnvArgs): string {
+  const rawDataDir = args.env.ROOM_DATA_DIR?.trim();
+  if (rawDataDir === undefined || rawDataDir.length === 0) {
+    return join(args.homeDir, ".gui-cloudroom");
+  }
+  if (rawDataDir === "~") {
+    return args.homeDir;
+  }
+  if (rawDataDir.startsWith("~/")) {
+    return resolve(args.homeDir, rawDataDir.slice(2));
+  }
+  return resolve(rawDataDir);
+}
+
+/** This app's own data folder. The local server's replies must carry the proof made with the key there. */
+export function appDataDir(): string {
+  return resolveDataDirFromEnv({ env: process.env, homeDir: homedir() });
 }

@@ -1,12 +1,11 @@
 import { createContext, useContext } from "react";
 import type { SectionThreadDndState } from "./useSectionThreadDnd";
 
-const SectionThreadDndContext = createContext<SectionThreadDndState | null>(
-  null,
-);
+const SectionThreadDragStateContext =
+  createContext<SectionThreadDndState | null>(null);
 
-export const SectionThreadDndProvider = SectionThreadDndContext.Provider;
+export const SectionThreadDndProvider = SectionThreadDragStateContext.Provider;
 
 export function useChronologicalSectionThreadDnd(): SectionThreadDndState | null {
-  return useContext(SectionThreadDndContext);
+  return useContext(SectionThreadDragStateContext);
 }

@@ -62,6 +62,10 @@ describe("PDF file opener", () => {
     expect(frame.getAttribute("title")).toBe("reports/quarter one.pdf");
     expect(frame.hasAttribute("sandbox")).toBe(false);
     expect(URL.createObjectURL).toHaveBeenCalledOnce();
+    // Saves the copy already loaded, without a second request (#4074).
+    const download = slot.getByRole("link", { name: "Download" });
+    expect(download.getAttribute("href")).toBe("blob:pdf-preview");
+    expect(download.getAttribute("download")).toBe("quarter one.pdf");
 
     fireEvent.load(frame);
     await waitFor(() =>

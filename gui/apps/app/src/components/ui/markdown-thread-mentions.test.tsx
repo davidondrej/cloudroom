@@ -28,14 +28,14 @@ import {
 import { MarkdownPreview } from "@/components/ui/markdown-preview";
 import { remarkThreadMentions } from "@/components/ui/markdown-thread-mentions";
 import { threadQueryKey } from "@/hooks/queries/query-keys";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { setPreferredTheme } from "@/hooks/useTheme";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeThreadListEntry } from "@cloudroom/test-helpers/domain-fixtures";
 import { makeThreadResponse } from "@/test/fixtures/thread-responses";
 
-vi.mock("@/lib/sdk", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/sdk")>();
+vi.mock("@/lib/net/sdk", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/net/sdk")>();
   return {
     ...actual,
     sdk: {

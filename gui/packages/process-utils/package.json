@@ -27,6 +27,16 @@
       "source": "./src/local-models.ts",
       "types": "./src/local-models.ts",
       "default": "./src/local-models.ts"
+    },
+    "./cloudroom-inference": {
+      "source": "./src/cloudroom-inference.ts",
+      "types": "./src/cloudroom-inference.ts",
+      "default": "./src/cloudroom-inference.ts"
+    },
+    "./windows": {
+      "source": "./src/windows.ts",
+      "types": "./src/windows.ts",
+      "default": "./src/windows.ts"
     }
   },
   "types": "./src/index.ts",

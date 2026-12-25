@@ -173,7 +173,8 @@ const notFirstAgent = (deps: AppDeps) => {
   return id ? ne(threads.id, id) : undefined;
 };
 
-async function startedThreads(deps: AppDeps): Promise<number> {
+/** Threads the user started here, archived ones too. Not subagents, loop runs, or imported chats. */
+export async function startedThreads(deps: AppDeps): Promise<number> {
   const imported = await importedThreadIds(deps);
   const [row] = deps.db.select({ n: sql<number>`count(*)` }).from(threads)
     .where(and(isNull(threads.parentThreadId), isNull(threads.originPluginId), notFirstAgent(deps), imported.length ? notInArray(threads.id, imported) : undefined)).all();
@@ -208,7 +209,7 @@ export async function activation(deps: AppDeps, plugins: PluginService): Promise
     if (run) found.push("loop");
     else if (Date.now() - state.loopCheckedAt >= CHECK_MS) {
       state.loopCheckedAt = Date.now();
-      void cloudroom(deps).sandboxes.automations({ action: "list" })
+      void cloudroom(deps).sandboxes.automations({ action: "list" }, { cached: true })
         .then((listed) => (listed as { automations?: unknown[] } | null)?.automations?.length ? markDone(deps, state, ["loop"]) : undefined)
         .catch(() => {});
     }

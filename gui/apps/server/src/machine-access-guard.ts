@@ -1,9 +1,16 @@
 import {
   getEnvironment,
+  getProjectSourceByHost,
   getThread,
+  listEnvironments,
   listHosts,
   type DbConnection,
 } from "@cloudroom/db";
+import {
+  DIRECTOR_PLUGIN_ID,
+  environmentStatusValues,
+  type PromptInput,
+} from "@cloudroom/domain";
 import type {
   CreateThreadEnvironmentArgs,
   CreateThreadRequest,
@@ -53,6 +60,7 @@ const MACHINE_ALLOWED_API_GET = new Set([
   "/api/v1/plugins",
   "/api/v1/plugins/contributions",
   "/api/v1/threads",
+  "/api/v1/threads/by-request-id",
   "/api/v1/threads/count",
   "/api/v1/threads/running",
   "/api/v1/threads/search",
@@ -95,11 +103,17 @@ const MACHINE_ALLOWED_ENVIRONMENT_PROVIDERS = new Set<string>([
   DEFAULT_ENVIRONMENT_PROVIDER_ID.personalWorkspace,
 ]);
 
+const NON_DESTROYED_ENVIRONMENT_STATUSES = environmentStatusValues.filter(
+  (status) => status !== "destroyed",
+);
+
+export const ASK_USER_QUESTION_PLUGIN_ID = "ask-user-question";
+export const ASK_USER_QUESTION_TOOL_NAME = "AskUserQuestion";
+
 export const MACHINE_ALLOWED_PLUGIN_RPCS: Readonly<
   Record<string, ReadonlySet<string>>
 > = {
   connect: new Set(["status", "listShares", "expose", "unexpose"]),
-  director: new Set(["get", "logs"]),
 };
 
 export const MACHINE_ALLOWED_PLUGIN_CLI_SUBCOMMANDS: Readonly<
@@ -115,6 +129,22 @@ export const MACHINE_ALLOWED_PLUGIN_CLI_SUBCOMMANDS: Readonly<
     "shares",
   ]),
 };
+
+export const MACHINE_ALLOWED_PLUGIN_AGENT_TOOLS: Readonly<
+  Record<string, ReadonlySet<string>>
+> = {
+  [ASK_USER_QUESTION_PLUGIN_ID]: new Set([ASK_USER_QUESTION_TOOL_NAME]),
+};
+
+export function isMachineAllowedPluginAgentTool(
+  pluginId: string,
+  toolName: string,
+): boolean {
+  return (
+    Object.hasOwn(MACHINE_ALLOWED_PLUGIN_AGENT_TOOLS, pluginId) &&
+    MACHINE_ALLOWED_PLUGIN_AGENT_TOOLS[pluginId]!.has(toolName)
+  );
+}
 
 export function canonicalMachinePath(rawPathname: string): string | null {
   if (!rawPathname.startsWith("/") || /\\|\0|%2f|%5c|%00/iu.test(rawPathname)) {
@@ -244,6 +274,10 @@ export function requireCallerMachineHostId(
   const matches = listHosts(deps.db).filter(
     (host) =>
       host.destroyedAt === null &&
+      // A machine being removed is locked out even if its relay credential
+      // could not be revoked yet (#4434).
+      host.phase !== "removing" &&
+      host.phase !== "destroyed" &&
       host.connectMachineId === gateMachineId &&
       host.id !== configuredPrimaryHostId,
   );
@@ -257,12 +291,28 @@ export function requireCallerMachineHostId(
   return matches[0]!.id;
 }
 
-function threadBelongsToHost(
+export function getCallerMachineHostId(
+  deps: MachineGuardDeps,
+  context: GateAuthHeaderReader,
+): string | null {
+  if (getGateAuthKind(context) !== "machine") return null;
+  return requireCallerMachineHostId(deps, context);
+}
+
+export function threadBelongsToHost(
   db: DbConnection,
-  thread: { executionTarget: string; environmentId: string | null },
+  thread: {
+    executionTarget?: string;
+    environmentId: string | null;
+    originPluginId?: string | null;
+  },
   hostId: string,
 ): boolean {
-  if (thread.executionTarget === "cloud" || thread.environmentId === null) {
+  if (
+    thread.executionTarget === "cloud" ||
+    thread.environmentId === null ||
+    thread.originPluginId === DIRECTOR_PLUGIN_ID
+  ) {
     return false;
   }
   const environment = getEnvironment(db, thread.environmentId);
@@ -282,7 +332,7 @@ export function assertMachineThreadAllowed(
     throw new ApiError(
       403,
       "machine_host_scope_forbidden",
-      "Remote hosts can only modify threads on their own host",
+      "Remote hosts can only access threads on their own host",
     );
   }
   if (options?.includeDescendants) {
@@ -291,9 +341,62 @@ export function assertMachineThreadAllowed(
         throw new ApiError(
           403,
           "machine_host_scope_forbidden",
-          "Remote hosts can only modify threads on their own host",
+          "Remote hosts can only access threads on their own host",
         );
       }
+    }
+  }
+}
+
+function assertMachineProjectAllowed(
+  deps: MachineGuardDeps,
+  callerHostId: string,
+  projectId: string,
+  message: string,
+): void {
+  if (getProjectSourceByHost(deps.db, projectId, callerHostId) !== null) {
+    return;
+  }
+  const hostEnvironments = listEnvironments(deps.db, {
+    hostId: callerHostId,
+    limit: 1,
+    projectId,
+    statuses: NON_DESTROYED_ENVIRONMENT_STATUSES,
+  });
+  if (hostEnvironments.length > 0) {
+    return;
+  }
+  throw new ApiError(403, "machine_host_scope_forbidden", message);
+}
+
+function assertMachineProjectAttachmentAllowed(
+  deps: MachineGuardDeps,
+  callerHostId: string,
+  projectId: string,
+): void {
+  assertMachineProjectAllowed(
+    deps,
+    callerHostId,
+    projectId,
+    "Remote hosts can only upload attachments to projects on their own host",
+  );
+}
+
+export function assertMachinePromptInputAllowed(
+  context: GateAuthHeaderReader,
+  input: readonly PromptInput[] | undefined,
+): void {
+  if (getGateAuthKind(context) !== "machine" || input === undefined) return;
+  for (const item of input) {
+    if (
+      item.type === "text" &&
+      item.mentions.some((mention) => mention.resource.kind === "plugin")
+    ) {
+      throw new ApiError(
+        403,
+        "machine_host_scope_forbidden",
+        "Remote hosts cannot resolve plugin mentions",
+      );
     }
   }
 }
@@ -383,6 +486,13 @@ export function assertMachineThreadCreateAllowed(
       "Remote hosts cannot create Cloud threads",
     );
   }
+  assertMachineProjectAllowed(
+    deps,
+    callerHostId,
+    payload.projectId,
+    "Remote hosts can only create threads in projects on their own host",
+  );
+  assertMachinePromptInputAllowed(context, payload.input);
   assertMachineEnvironmentAllowed(deps, callerHostId, payload.environment, {
     projectId: payload.projectId,
     ...(payload.parentThreadId !== undefined
@@ -414,6 +524,8 @@ export function assertMachineThreadForkAllowed(
       "Remote hosts cannot create Cloud threads",
     );
   }
+  assertMachinePromptInputAllowed(context, payload.input);
+  assertMachinePromptInputAllowed(context, payload.agentContextSeed);
   assertMachineThreadAllowed(deps, context, payload.sourceThreadId);
   if (payload.environment !== undefined) {
     assertMachineEnvironmentAllowed(deps, callerHostId, payload.environment);
@@ -594,23 +706,58 @@ export function enforceMachineAccessGuard(
       "Remote hosts are not allowed to access this endpoint",
     );
   }
-  if (
-    method !== "GET" &&
-    !(
-      method === "POST" &&
-      (path === "/api/v1/threads/resolve-mentions" ||
-        path === "/api/v1/threads/fork")
-    )
-  ) {
-    const threadMutation = /^\/api\/v1\/threads\/([^/]+)(?:\/(.+))?$/u.exec(
+  if (!path.startsWith("/api/v1/")) return;
+
+  // Verify the calling machine still matches an active, non-destroyed remote host
+  // on every /api/v1/* request so host removal takes effect locally immediately (#4434).
+  const callerHostId = requireCallerMachineHostId(deps, context);
+
+  if (method === "POST") {
+    const projectAttachment = /^\/api\/v1\/projects\/([^/]+)\/attachments$/u.exec(
       path,
     );
-    if (threadMutation) {
-      const threadId = threadMutation[1]!;
-      const subPath = threadMutation[2];
+    if (projectAttachment) {
+      assertMachineProjectAttachmentAllowed(
+        deps,
+        callerHostId,
+        projectAttachment[1]!,
+      );
+      return;
+    }
+  }
+
+  const isThreadCollectionRoute =
+    (method === "GET" && MACHINE_ALLOWED_API_GET.has(path)) ||
+    (method === "POST" &&
+      (path === "/api/v1/threads" ||
+        path === "/api/v1/threads/resolve-mentions" ||
+        path === "/api/v1/threads/fork"));
+
+  if (!isThreadCollectionRoute) {
+    const threadRoute = /^\/api\/v1\/threads\/([^/]+)(?:\/(.+))?$/u.exec(path);
+    if (threadRoute) {
+      const threadId = threadRoute[1]!;
+      const subPath = threadRoute[2];
       assertMachineThreadAllowed(deps, context, threadId, {
-        includeDescendants: subPath === "archive-all" || subPath === "unarchive",
+        includeDescendants:
+          method !== "GET" &&
+          (subPath === "archive-all" || subPath === "unarchive"),
       });
+      return;
+    }
+  }
+
+  if (method === "GET") {
+    const environmentRoute = /^\/api\/v1\/environments\/([^/]+)$/u.exec(path);
+    if (environmentRoute) {
+      const environment = getEnvironment(deps.db, environmentRoute[1]!);
+      if (!environment || environment.hostId !== callerHostId) {
+        throw new ApiError(
+          403,
+          "machine_host_scope_forbidden",
+          "Remote hosts can only access environments on their own host",
+        );
+      }
     }
   }
 }

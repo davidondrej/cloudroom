@@ -9,6 +9,7 @@ import {
   createCallerProofIssuer,
   MACHINE_PROXY_URL_FILE_NAME,
   SERVER_CALLER_PROOF_PATH,
+  SERVER_READ_PROOF_PATH,
 } from "@cloudroom/config/caller-proof";
 import { randomUUID } from "node:crypto";
 import { rename, rm, writeFile } from "node:fs/promises";
@@ -26,6 +27,7 @@ const LOOPBACK_HOST = "127.0.0.1";
 const LOOPBACK_ORIGIN = `http://${LOOPBACK_HOST}`;
 const MAX_PROOF_BODY_BYTES = 1024;
 const FINISH_PROOF_PATH = /^\/api\/v1\/caller-proofs\/([^/]+)$/u;
+const FINISH_READ_PROOF_PATH = /^\/api\/v1\/caller-proofs\/reads\/([^/]+)$/u;
 
 interface StartMachineAuthProxyOptions {
   // The remote daemon's data folder. Agents prove they can write it, like
@@ -54,8 +56,8 @@ type RejectedSocketStatus = keyof typeof REJECTED_SOCKET_MESSAGES;
 
 type ProxyDecision =
   | { action: "reject"; status: 400 | 403 }
-  | { action: "start-proof" }
-  | { action: "finish-proof"; id: string }
+  | { action: "start-proof"; read: boolean }
+  | { action: "finish-proof"; id: string; read: boolean }
   | {
       action: "require-proof";
       busy: boolean;
@@ -176,25 +178,36 @@ async function decide(
     return { action: "reject", status: 400 };
   }
   const method = (request.method ?? "GET").toUpperCase();
-  if (method === "POST" && url.pathname === SERVER_CALLER_PROOF_PATH) {
-    return { action: "start-proof" };
-  }
-  const finishId =
-    method === "POST" ? FINISH_PROOF_PATH.exec(url.pathname)?.[1] : undefined;
-  if (finishId !== undefined) {
-    return { action: "finish-proof", id: finishId };
+  if (method === "POST") {
+    const read = url.pathname === SERVER_READ_PROOF_PATH;
+    if (read || url.pathname === SERVER_CALLER_PROOF_PATH) {
+      return { action: "start-proof", read };
+    }
+    const readId = FINISH_READ_PROOF_PATH.exec(url.pathname)?.[1];
+    const id = readId ?? FINISH_PROOF_PATH.exec(url.pathname)?.[1];
+    if (id !== undefined) {
+      return { action: "finish-proof", id, read: readId !== undefined };
+    }
   }
   const header = request.headers[CALLER_TOKEN_HEADER];
   const token = Array.isArray(header) ? header.join(", ") : header;
-  const access = callerProofs.verify(token)
+  const trusted = callerProofs.verify(token);
+  // A read token opens only the open reads (checkOpenWithoutCallerProof).
+  const readProven = trusted || callerProofs.verifyRead(token);
+  const access = trusted
     ? "open"
-    : await checkOpenWithoutCallerProof(method, url.pathname, request.socket);
+    : await checkOpenWithoutCallerProof(
+        method,
+        url.pathname,
+        request.socket,
+        readProven,
+      );
   if (access !== "open") {
     return {
       action: "require-proof",
       // No answer from the OS user check: busy, not sandboxed (#2435).
       busy: access === "unanswered",
-      proofStatus: token === undefined ? "required" : "invalid",
+      proofStatus: token === undefined || readProven ? "required" : "invalid",
     };
   }
   return { action: "forward", path: `${url.pathname}${url.search}` };
@@ -211,7 +224,11 @@ function writeJson(
     .end(JSON.stringify(body));
 }
 
-function readProofClaim(request: IncomingMessage): Promise<string | null> {
+// A write proof's `claim`, or a read proof's `secret`.
+function readProofField(
+  request: IncomingMessage,
+  field: "claim" | "secret",
+): Promise<string | null> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -227,11 +244,11 @@ function readProofClaim(request: IncomingMessage): Promise<string | null> {
     request.on("end", () => {
       try {
         const body: unknown = JSON.parse(Buffer.concat(chunks).toString());
-        const claim =
+        const value =
           typeof body === "object" && body !== null
-            ? (body as { claim?: unknown }).claim
+            ? (body as Record<string, unknown>)[field]
             : undefined;
-        resolve(typeof claim === "string" ? claim : null);
+        resolve(typeof value === "string" ? value : null);
       } catch {
         resolve(null);
       }
@@ -244,9 +261,15 @@ async function finishProof(
   response: ServerResponse,
   callerProofs: CallerProofIssuer,
   id: string,
+  read: boolean,
 ): Promise<void> {
-  const claim = await readProofClaim(request);
-  const token = claim === null ? null : await callerProofs.finish(id, claim);
+  const value = await readProofField(request, read ? "secret" : "claim");
+  const token =
+    value === null
+      ? null
+      : read
+        ? callerProofs.finishRead(id, value)
+        : await callerProofs.finish(id, value);
   if (token === null) {
     writeJson(
       response,
@@ -300,15 +323,27 @@ async function proxyRequest(args: {
     case "reject":
       args.response.writeHead(decision.status).end();
       return;
-    case "start-proof":
-      writeJson(args.response, 200, args.callerProofs.start());
+    case "start-proof": {
+      const started = decision.read
+        ? args.callerProofs.startRead()
+        : args.callerProofs.start();
+      if (started === null) {
+        writeJson(args.response, 503, {
+          code: "caller_proof_unavailable",
+          message: "Cloudroom could not write its read proof. Try again.",
+        });
+        return;
+      }
+      writeJson(args.response, 200, started);
       return;
+    }
     case "finish-proof":
       void finishProof(
         args.request,
         args.response,
         args.callerProofs,
         decision.id,
+        decision.read,
       ).catch(() => {
         if (!args.response.headersSent) args.response.writeHead(500);
         args.response.end();

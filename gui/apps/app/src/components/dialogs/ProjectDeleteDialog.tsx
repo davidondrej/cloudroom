@@ -1,8 +1,8 @@
 import { useThreads } from "@/hooks/queries/thread-queries";
 import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "./ConfirmDeleteDialog";
+  ConfirmDialog,
+  ConfirmDialogContent,
+} from "@cloudroom/shared-ui/confirm-dialog";
 
 export interface ProjectDeleteDialogTarget {
   id: string;
@@ -23,16 +23,15 @@ export function ProjectDeleteDialog({
   onDelete,
 }: ProjectDeleteDialogProps) {
   return (
-    <ConfirmDeleteDialog open={target !== null} onOpenChange={onOpenChange}>
+    <ConfirmDialog open={target !== null} onOpenChange={onOpenChange}>
       {target ? (
         <ProjectDeleteDialogContent
           target={target}
           pending={pending}
           onDelete={onDelete}
-          onCancel={() => onOpenChange(false)}
         />
       ) : null}
-    </ConfirmDeleteDialog>
+    </ConfirmDialog>
   );
 }
 
@@ -40,14 +39,12 @@ interface ProjectDeleteDialogContentProps {
   target: ProjectDeleteDialogTarget;
   pending: boolean;
   onDelete: (projectId: string) => void;
-  onCancel?: () => void;
 }
 
 export function ProjectDeleteDialogContent({
   target,
   pending,
   onDelete,
-  onCancel,
 }: ProjectDeleteDialogContentProps) {
   // Every computer follows a Cloud thread (#237): deleting the project here archives its Cloud threads everywhere.
   // The warning is static so it shows even before (or without) the count, which skips hidden threads.
@@ -59,13 +56,12 @@ export function ProjectDeleteDialogContent({
     ? ` Archives ${cloud} Cloud thread${cloud === 1 ? "" : "s"} on every computer and stops their running work.`
     : " Any Cloud threads in it are archived on every computer, and their running work stops.";
   return (
-    <ConfirmDeleteDialogContent
-      title="Delete project?"
-      description={`Delete "${target.name}" and all of its threads, including archived ones? Your project folder on disk is not touched.${everywhere} This cannot be undone.`}
+    <ConfirmDialogContent
+      title={`Delete ${target.name}?`}
+      description={`Its threads go too, even archived ones. Your folder on disk stays.${everywhere} You can't undo this.`}
       confirmLabel="Delete project"
       pending={pending}
       onConfirm={() => onDelete(target.id)}
-      onCancel={onCancel}
     />
   );
 }
@@ -84,17 +80,17 @@ export function ProjectHideDialog({
   onHide,
 }: ProjectHideDialogProps) {
   return (
-    <ConfirmDeleteDialog open={target !== null} onOpenChange={onOpenChange}>
+    <ConfirmDialog open={target !== null} onOpenChange={onOpenChange}>
       {target ? (
-        <ConfirmDeleteDialogContent
-          title="Hide project?"
-          description={`Hide "${target.name}" from the sidebar? Its threads and loops keep running. To bring it back, add its folder again or use Settings → Projects.`}
+        <ConfirmDialogContent
+          title={`Hide ${target.name}?`}
+          description="It leaves the sidebar, but its threads and loops keep running. To bring it back, add its folder again or use Settings → Projects."
           confirmLabel="Hide project"
           confirmVariant="default"
           pending={pending}
           onConfirm={() => onHide(target.id)}
         />
       ) : null}
-    </ConfirmDeleteDialog>
+    </ConfirmDialog>
   );
 }

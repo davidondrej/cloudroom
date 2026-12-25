@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { createInterface } from "node:readline";
 import { foldFileName, isAgentProtectedPath } from "@cloudroom/domain";
 import type { RoomPluginApi, PluginCliContext, PluginCliResult } from "@cloudroom/plugin-sdk";
-import { replySchema } from "./contract.js";
+import { type Reply, replySchema } from "./contract.js";
 
 // `room-cli gpu` in Local threads (ADR 0333, docs/scopes/gpus.md). The website runs the whole tool (web/lib/gpu.ts);
 // this only passes the words on, prints the answers, and copies files. The app's server shows the approval card and
@@ -581,7 +581,7 @@ function run(command: string, args: string[], cwd: string, stdin: "ignore" | "pi
   return { child, done };
 }
 
-async function upload(src: string, url: string, cwd: string, dataDir: string | undefined, rootReal?: string, signal?: AbortSignal) {
+async function upload({ path: src, url, method }: NonNullable<Reply["upload"]>, cwd: string, dataDir: string | undefined, rootReal?: string, signal?: AbortSignal) {
   const { dir, member } = await resolveUploadSource(src, cwd, rootReal);
   const tempBase = await ensurePrivateTempBase(dataDir);
   const stageDir = await mkdtemp(join(tempBase, "gpu-upload-"));
@@ -603,7 +603,7 @@ async function upload(src: string, url: string, cwd: string, dataDir: string | u
       }
     }
     // Only the name: curl reads `,` and `;` in a `-F` path as options.
-    await run("curl", [...CURL, "-X", "POST", "-F", `file=@${name}`, "--", url], stageDir, "ignore", "ignore", signal).done;
+    await run("curl", [...CURL, ...(method === "PUT" ? ["-T", name] : ["-X", "POST", "-F", `file=@${name}`]), "--", url], stageDir, "ignore", "ignore", signal).done;
   } finally {
     await rm(stageDir, { recursive: true, force: true });
   }
@@ -698,7 +698,7 @@ export default async function gpuPlugin(room: RoomPluginApi) {
         if (reply.upload) {
           const root = await copyRoot();
           const cwd = root !== undefined ? (ctx.cwd && isAbsolute(ctx.cwd) ? ctx.cwd : root) : (ctx.cwd ?? process.cwd());
-          await upload(reply.upload.path, reply.upload.url, cwd, dataDir(), root, ctx.signal);
+          await upload(reply.upload, cwd, dataDir(), root, ctx.signal);
         }
         if (reply.download) {
           const root = await copyRoot();
@@ -711,22 +711,24 @@ export default async function gpuPlugin(room: RoomPluginApi) {
       }
       if (!reply.next) return { exitCode: reply.exit_code, stdout: stdout + note };
       if (ctx.signal?.aborted) return { exitCode: 130, stdout };
-      if (Date.now() - started > MAX_RUN_MS && reply.next.argv[0] === "logs") {
-        const [, id, command] = reply.next.argv;
-        return { exitCode: 0, stdout: `${stdout}\n(Still running. Keep following with: room-cli gpu logs ${id} ${command} --follow)\n` };
+      // A Mac's words are the same, after `macos`.
+      const mac = reply.next.argv[0] === "macos", [step, id, command] = mac ? reply.next.argv.slice(1) : reply.next.argv;
+      if (Date.now() - started > MAX_RUN_MS && step === "logs") {
+        return { exitCode: 0, stdout: `${stdout}\n(Still running. Keep following with: room-cli ${mac ? "macos" : "gpu"} logs ${id} ${command} --follow)\n` };
       }
       await sleep(reply.next.after_ms, ctx.signal);
       reply = replySchema.parse(await website({ argv: reply.next.argv, thread: ctx.threadId }));
     }
   }
 
-  room.agents.configure(() => ({ tools: [], skills: ["gpu"] }));
+  room.agents.configure(() => ({ tools: [], skills: ["gpu", "macos"] }));
   room.cli.register({
     name: "gpu",
-    summary: "Rent a GPU box for heavy GPU work, after the user approves its Cloud Credits (beta)",
+    summary: "Rent a GPU box for heavy GPU work, after the user approves its Cloud Credits (beta). For a Mac: room-cli macos",
     commands: [
       { name: "list", summary: "GPU types, Cloud Credits per hour, and how many are free", usage: "room-cli gpu list" },
-      { name: "start", summary: "Ask the user to approve a GPU session, then start it", usage: "room-cli gpu start --gpu TYPE --purpose TEXT [--count N] [--hours H]" },
+      { name: "start", summary: "Ask the user to approve a GPU session, then start it", usage: "room-cli gpu start --gpu TYPE --purpose TEXT [--on-demand] [--count N] [--hours H] [--volume NAME]" },
+      { name: "volume", summary: "Manage persistent GPU storage", usage: "room-cli gpu volume list [NAME] | usage | link NAME FILE | delete NAME" },
       { name: "run", summary: "Run a shell command on the GPU box", usage: "room-cli gpu run ID [--cwd DIR] [--detach] -- COMMAND" },
       { name: "push", summary: "Copy a file or folder to the GPU box", usage: "room-cli gpu push ID LOCAL_PATH [REMOTE_DIR]" },
       { name: "pull", summary: "Copy a file or folder from the GPU box", usage: "room-cli gpu pull ID REMOTE_PATH [LOCAL_DIR]" },

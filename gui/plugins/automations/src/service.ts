@@ -14,13 +14,16 @@ import {
   getAutomationRun,
   getAutomationScriptSource,
   getSentRun,
+  getStartingRun,
   getThreadReportRun,
   isAutomationSpawnedThread,
   linkRunThread,
   listAllAutomations,
   listAutomationRuns,
+  isWakeEvent,
   listAutomationsForProject,
   listWebhookAttempts,
+  markRunReport,
   parseCachedScriptAgents,
   recoverFailedRun,
   setAutomationEnabled,
@@ -34,10 +37,12 @@ import {
   type Db,
 } from "./data.js";
 import { createAutomationId } from "./ids.js";
+import { clearHolds } from "./fallback.js";
 import {
   providerRoutingForEnvironment,
   requireOfferedModel,
   type OfferedModelsRead,
+  requireKeptReasoningLevel,
   requireReasoningLevel,
   requireServiceTier,
   resolvePermissionMode,
@@ -78,7 +83,7 @@ import {
   validateOnceDefinition,
   validateScheduleDefinition,
 } from "./schedule-helpers.js";
-import { listLiveProjects } from "./scheduler.js";
+import { listLiveProjects, loopWaitingReason } from "./scheduler.js";
 import type { ScriptRunScope } from "./script-runner.js";
 
 type ServiceApi = Pick<RoomPluginApi, "realtime" | "log"> & {
@@ -91,7 +96,7 @@ type ServiceApi = Pick<RoomPluginApi, "realtime" | "log"> & {
       "config" | "executionOptions" | "providerStates" | "usageLimits"
     >;
     threads: Pick<RoomPluginApi["sdk"]["threads"], "get" | "send" | "spawn"> &
-      Partial<Pick<RoomPluginApi["sdk"]["threads"], "output">>;
+      Partial<Pick<RoomPluginApi["sdk"]["threads"], "output" | "update">>;
     // Webhook loops' URLs live on the website (ADR 0262).
     cloudroom?: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations"> &
       Partial<Pick<RoomPluginApi["sdk"]["cloudroom"], "status">>;
@@ -100,7 +105,8 @@ type ServiceApi = Pick<RoomPluginApi, "realtime" | "log"> & {
 
 export interface AutomationService {
   overview(): Promise<AutomationsOverviewResponse>;
-  list(input: { projectId: string }): AutomationReadResult[];
+  /** `wakes`: only wake events, or only loops. Without it, both. */
+  list(input: { projectId: string; wakes?: boolean }): AutomationReadResult[];
   get(input: {
     projectId: string;
     automationId: string;
@@ -111,9 +117,11 @@ export interface AutomationService {
     models?: OfferedModelsRead | null,
   ): Promise<AutomationResponse>;
   update(input: UpdateAutomationInput): Promise<AutomationResponse>;
+  /** `wake`: only if it is a wake event (`room-cli wake cancel`). */
   delete(input: {
     projectId: string;
     automationId: string;
+    wake?: boolean;
   }): Promise<{ ok: true }>;
   pause(input: { projectId: string; automationId: string }): AutomationResponse;
   resume(input: {
@@ -159,6 +167,9 @@ function validateLoopControls(
   execution: AutomationExecution,
 ): void {
   if (execution.mode !== "agent") return;
+  if (execution.singlePin && execution.targetThreadId !== undefined) {
+    throw new Error("--single-pin only applies to loops that start a new thread each run.");
+  }
   if (execution.ifChanged && trigger.triggerType !== "schedule") {
     throw new Error("--if-changed only applies to scheduled (--cron) loops.");
   }
@@ -244,7 +255,7 @@ function assertNotRecursiveCreation(
   if (!wake) throw new Error("Loop-spawned threads cannot create loops");
   if (countWaitingWakes(db, threadId) >= MAX_WAITING_WAKES) {
     throw new Error(
-      `This thread already has ${MAX_WAITING_WAKES} wakes waiting. Wait for one to fire, or delete one with room-cli loop delete.`,
+      `This thread already has ${MAX_WAITING_WAKES} wake events waiting. Wait for one to fire, or cancel one with room-cli wake cancel.`,
     );
   }
 }
@@ -321,10 +332,16 @@ function requireCanonicalAutomationForWrite(
 
 function toStoredAutomationReadResult(
   room: Pick<ServiceApi, "log">,
+  db: Db,
   row: AutomationRow,
 ): AutomationReadResult {
   const decoded = decodeAutomationRow(row);
-  if (!("error" in decoded)) return decoded.automation;
+  if (!("error" in decoded)) {
+    const waitingReason = loopWaitingReason(db, row);
+    return waitingReason === undefined
+      ? decoded.automation
+      : { ...decoded.automation, waitingReason };
+  }
   if (decoded.automation.problem === "invalid-stored-data") {
     room.log.warn(
       `Malformed stored automation ${row.id}: ${decoded.error.message}`,
@@ -338,7 +355,7 @@ function toEditableAutomationReadResult(
   db: Db,
   row: AutomationRow,
 ): AutomationReadResult {
-  const automation = toStoredAutomationReadResult(room, row);
+  const automation = toStoredAutomationReadResult(room, db, row);
   if ("problem" in automation || automation.execution.mode !== "script") {
     return automation;
   }
@@ -463,6 +480,12 @@ function applyAgentExecutionUpdate(
   } else if (update.serviceTier !== undefined) {
     next.serviceTier = update.serviceTier;
   }
+  if (update.pinModel) next.pinModel = true;
+  else if (update.pinModel === false) delete next.pinModel;
+  if (update.singlePin) next.singlePin = true;
+  else if (update.singlePin === false) delete next.singlePin;
+  if (update.fallback) delete next.fallback;
+  else if (update.fallback === false) next.fallback = false;
   if (update.ifChanged === null) {
     delete next.ifChanged;
   } else if (update.ifChanged !== undefined) {
@@ -502,7 +525,9 @@ function applyAgentExecutionUpdate(
   )
     delete next.agents;
   if (update.target === undefined) return next;
+  delete next.moved;
   if (update.target.type === "target-thread") {
+    if (update.singlePin === undefined) delete next.singlePin;
     return { ...next, targetThreadId: update.target.threadId };
   }
   const { targetThreadId: _targetThreadId, ...withoutTargetThread } = next;
@@ -681,9 +706,10 @@ export function createAutomationService(args: {
       };
       const automations: AutomationsOverviewResponse["automations"] = [];
       for (const row of listAllAutomations(db)) {
+        if (isWakeEvent(row)) continue;
         const projectName = projects.get(row.projectId);
         if (projects.size > 0 && projectName === undefined) continue;
-        const automation = toStoredAutomationReadResult(bb, row);
+        const automation = toStoredAutomationReadResult(bb, db, row);
         const agents = await resolveOverviewScriptAgents(
           row,
           automation,
@@ -702,9 +728,9 @@ export function createAutomationService(args: {
     },
 
     list(input) {
-      return listAutomationsForProject(db, input.projectId).map((row) =>
-        toStoredAutomationReadResult(bb, row),
-      );
+      return listAutomationsForProject(db, input.projectId)
+        .filter((row) => input.wakes === undefined || isWakeEvent(row) === input.wakes)
+        .map((row) => toStoredAutomationReadResult(bb, db, row));
     },
 
     async get(input) {
@@ -895,25 +921,79 @@ export function createAutomationService(args: {
             providerRoutingForEnvironment(updatedExecution.environment),
           );
         }
-        if (input.agent.agents !== undefined)
+        if (input.agent.agents !== undefined) {
+          if (updatedExecution.targetThreadId !== undefined && input.agent.agents.length > 1) {
+            throw new Error(
+              "A same-thread loop runs in one thread and can't take turns across agents.",
+            );
+          }
           await checkLoopAgents(bb, {
             ...updatedExecution,
             agents: input.agent.agents,
           });
+        }
         await checkLoopModels(
           bb,
           input.projectId,
           updatedExecution,
           currentExecution,
         );
+        // A new model keeps the loop's reasoning level only if it offers it (#4498). A same-thread loop's model never runs.
+        const checkedLevel =
+          input.agent.reasoningLevel === undefined &&
+          input.agent.agents === undefined &&
+          updatedExecution.targetThreadId === undefined &&
+          currentExecution.mode === "agent" &&
+          (updatedExecution.providerId !== currentExecution.providerId ||
+            updatedExecution.model !== currentExecution.model) &&
+          (await requireKeptReasoningLevel(
+            bb,
+            updatedExecution,
+            updatedExecution.environment,
+            input.projectId,
+          ));
         // A run may have saved a newer commit or streak during the checks, so the edit goes onto the row as it is now.
         const latest = decodeAutomationRow(
           requireProjectAutomation(db, input),
         ).automation;
-        patch.execution =
+        // An agent changed during a check that ran is refused, never saved unchecked. A skipped check saves as before.
+        if (
+          checkedLevel &&
+          currentExecution.mode === "agent" &&
+          (!("execution" in latest) ||
+            latest.execution.mode !== "agent" ||
+            latest.execution.providerId !== currentExecution.providerId ||
+            latest.execution.model !== currentExecution.model ||
+            latest.execution.reasoningLevel !== currentExecution.reasoningLevel)
+        )
+          throw new Error(
+            "The loop changed while checking its model. Run the update again.",
+          );
+        const nextExecution =
           "execution" in latest
             ? applyAgentExecutionUpdate(latest.execution, input.agent)
             : updatedExecution;
+        // Updating a same-thread loop's agent switches its target thread directly and clears any fallback move state.
+        if (
+          nextExecution.mode === "agent" &&
+          nextExecution.targetThreadId !== undefined &&
+          (input.agent.providerId !== undefined ||
+            input.agent.model !== undefined ||
+            input.agent.reasoningLevel !== undefined ||
+            input.agent.serviceTier !== undefined)
+        ) {
+          await bb.sdk.threads.update?.({
+            threadId: nextExecution.targetThreadId,
+            providerId: nextExecution.providerId,
+            model: nextExecution.model,
+            reasoningLevel: nextExecution.reasoningLevel,
+          });
+          patch.execution = nextExecution.moved
+            ? { ...nextExecution, moved: undefined }
+            : nextExecution;
+        } else {
+          patch.execution = nextExecution;
+        }
       }
       if (patch.execution !== undefined)
         assertLoopWorkspace(project, patch.execution);
@@ -992,6 +1072,15 @@ export function createAutomationService(args: {
             lastError: null,
           }) ?? updated;
       }
+      if (
+        input.execution !== undefined ||
+        (input.agent !== undefined &&
+          (input.agent.providerId !== undefined ||
+            input.agent.model !== undefined ||
+            input.agent.agents !== undefined))
+      ) {
+        clearHolds(current.id);
+      }
       if (updated.enabled && patch.trigger !== undefined) onScheduleChange?.();
       publishAutomationChange(bb, input.projectId, "automations-changed");
       return toAutomationResponse(updated);
@@ -999,6 +1088,10 @@ export function createAutomationService(args: {
 
     async delete(input) {
       const automation = requireProjectAutomation(db, input);
+      if (input.wake && !isWakeEvent(automation))
+        throw new Error(
+          `${automation.id} is a loop, not a wake event. Nothing was deleted. To delete it, run room-cli loop delete ${automation.id} --project ${automation.projectId} --yes.`,
+        );
       deleteAutomation(db, input);
       // Its URL and waiting events go too; the website expires them in 7 days if this fails.
       if (automation.triggerType === "webhook") {
@@ -1092,6 +1185,7 @@ export function createAutomationService(args: {
           projectId: automation.projectId,
           automationId: automation.id,
           patch: { execution: runExecution },
+          keepPauseAge: true,
         });
       }
       const { run, deduped } = createManualRun(db, {
@@ -1174,14 +1268,17 @@ export function createAutomationService(args: {
     },
 
     async report(input) {
-      const run =
+      const turn =
         getThreadReportRun(db, input.threadId) ??
         getSentRun(
           db,
           input.threadId,
           await currentTurnSentIds(bb, input.threadId),
         );
-      const automation = run ? getAutomation(db, run.automationId) : null;
+      const due = turn ? getAutomation(db, turn.automationId) : null;
+      const wake = due !== null && isWakeEvent(due);
+      let run = wake ? getStartingRun(db, input.threadId) : turn;
+      let automation = wake ? run && getAutomation(db, run.automationId) : due;
       if (!run || !automation) {
         // A Cloud loop run's thread that Teleport to Local moved here (#3566): the website, which knows the move,
         // saves its report and applies --next as from its Cloud agent. Any other thread still has nothing to report.
@@ -1226,10 +1323,14 @@ export function createAutomationService(args: {
             threads: [],
           }),
         );
-        if (saved.reports.some((row) => row.thread_id === input.threadId))
+        const before = saved.reports.find((row) => row.thread_id === input.threadId);
+        if (before && !wake)
           throw new Error(
             "This loop run already reported from this thread and has finished, so its report stays.",
           );
+        // A wake event's "done" never hides its loop's "needs you": it stays on the wake event's own run.
+        if (before?.outcome === "needs_you" && ["done", "acted"].includes(input.outcome))
+          [run, automation] = [turn!, due!];
       }
       if (input.nextMs !== undefined) {
         if (automation.triggerType !== "schedule") {
@@ -1317,14 +1418,20 @@ export function createAutomationService(args: {
               ...(nextExec ? { execution: nextExec } : {}),
               ...(pacedNextRunAt !== undefined ? { nextRunAt: pacedNextRunAt } : {}),
             },
+            keepPauseAge: true,
           });
           if (pacedNextRunAt !== undefined) onScheduleChange?.();
           publishAutomationChange(bb, automation.projectId, "automations-changed");
         }
       }
+      // A running run its agent reports failed stays running, tagged, so its turn's end closes it failed and it
+      // counts toward the pause (#4299). Not a one-time loop's: it has no streak, and only a success cleans it up.
       // A failed run's thread that came back to report did the run's work, so the run gets no retry, unless it
       // reports that it failed (#1443). A skipped agent run, such as a plan limit's that a retry resumed, takes its
       // report's outcome, so Review shows it (#2763).
+      const failure = `Reported failed: ${input.reason.trim()}`.slice(0, 500);
+      if (!upload.overlapped && automation.triggerType !== "once")
+        markRunReport(db, run.id, input.outcome === "failed" ? failure : null);
       if (
         // Its current status: the run can fail, as on thread.start, while the report uploads.
         (input.outcome !== "failed" &&
@@ -1336,7 +1443,10 @@ export function createAutomationService(args: {
           settleSkippedRun(
             db,
             run,
-            input.outcome === "failed" ? "failed" : "succeeded",
+            input.outcome === "failed"
+              ? { status: "failed", error: failure }
+              : { status: "succeeded" },
+            Date.now(),
           ))
       ) {
         onScheduleChange?.();
@@ -1344,6 +1454,12 @@ export function createAutomationService(args: {
           "automations-changed",
           "automation-runs-changed",
         ]);
+        // A failure that paused the loop drops its --next.
+        if (
+          pacedNextRunAt !== undefined &&
+          !getAutomation(db, automation.id)?.enabled
+        )
+          pacedNextRunAt = undefined;
       }
       if (run.status !== "running")
         publishAutomationChange(

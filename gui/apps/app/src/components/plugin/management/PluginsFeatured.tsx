@@ -1,9 +1,19 @@
+import type { ReactNode } from "react";
 import { ResourceInstallControl } from "@cloudroom/shared-ui/resource-list";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import {
-  addPluginInitialFromEntry,
-  type AddPluginInitial,
-} from "./AddPluginDialog";
+  BLUE,
+  ORANGE,
+  PAPER,
+  PAPER_GRAIN,
+  PINK,
+  RED,
+  TEAL,
+  YELLOW,
+  type PrintArt,
+} from "../PluginPrint";
+import type { AddPluginInitial } from "./AddPluginDialog";
 import { usePluginEnabledToggle } from "./InstalledPluginsTab";
 import type { PluginListRow } from "./plugin-browse-discovery";
 
@@ -18,17 +28,9 @@ type Glyph =
   | "team"
   | "target"
   | "swap"
-  | "archive"
-  | "github"
-  | "merge";
-
-const PAPER = "#eee6d4";
-const BLUE = "#2f4bff";
-const PINK = "#ff4f9a";
-const TEAL = "#00957f";
-const YELLOW = "#ffc21a";
-const RED = "#ef3b2d";
-const ORANGE = "#ff5a1f";
+  | "crowd"
+  | "mask"
+  | "globe";
 
 /** Director card's periodic purple border comet (David, 2026-12-03): fires 5s after opening Plugins, then every 60s. */
 const DIRECTOR_ORBIT_CSS = `@property --director-orbit-angle {
@@ -68,7 +70,7 @@ const OURS: {
   text: string;
   glyph: Glyph;
   inks: [string, string];
-  label?: string;
+  label?: ReactNode;
 }[] = [
   {
     id: "director",
@@ -102,25 +104,46 @@ const OURS: {
     glyph: "swap",
     inks: [ORANGE, PINK],
   },
+  // Takes Skill Cleanup's place. David's pick of eight robot swarms (2026-12-20).
   {
-    id: "skill-cleanup",
-    text: "Archives skills you never\u00a0use.",
-    glyph: "archive",
-    inks: [TEAL, BLUE],
+    id: "swarm",
+    text: "Type /swarm, get a\u00a0team of\u00a0agents.",
+    glyph: "crowd",
+    inks: [TEAL, PINK],
   },
+  // David's pick of six (2026-12-17): the mask in a camera frame, with a recording light.
   {
-    id: "github",
-    text: "Send issues and PRs\u00a0to\u00a0agents.",
-    glyph: "github",
-    inks: [PINK, YELLOW],
+    id: "streamer-mode",
+    text: "Hides secrets while\u00a0you\u00a0record.",
+    glyph: "mask",
+    inks: [RED, YELLOW],
+    label: (
+      <>
+        <span className="mr-1.5 inline-block size-[7px] rounded-full bg-current align-[-0.5px]" />
+        REC
+      </>
+    ),
   },
+  // Takes RepoSync's place (David, 2026-12-19).
   {
-    id: "repo-sync",
-    text: "Cloud work lands\u00a0on\u00a0main.",
-    glyph: "merge",
-    inks: [RED, TEAL],
+    id: "sites",
+    text: "Your sites and big\u00a0files.",
+    glyph: "globe",
+    inks: [BLUE, TEAL],
   },
 ];
+
+/** Swarm's crowd: about 200 of the app's Bot icon, in rows that get 12% bigger toward the front. It is wider than the
+ *  canvas: beside the card's text its left edge is steep, under it the crowd spreads out. */
+const CROWD = Array.from({ length: 15 }, (_, row) => {
+  const scale = 1.03 * 1.12 ** row;
+  const y = 21.7 * scale - 20.5;
+  const left = y < 45 ? -0.4 * y : 34.5 - 1.45 * y;
+  const xs: number[] = [];
+  for (let x = row % 2 ? -2 : 0; 110 + (x - 2) * scale > left; x -= 4)
+    xs.push(x);
+  return { transform: `translate(110 ${y}) scale(${scale})`, xs };
+});
 
 /** One drawing per plugin on a 100 x 100 canvas, in a single ink. `knockout` is the color of the cloud's face.
  *  A new card needs one more case here, no image file. */
@@ -215,46 +238,61 @@ function Drawing({
           strokeWidth={10}
         />
       );
-    case "archive":
-      // Skill Cleanup's ArchiveRestore icon.
+    case "crowd":
+      return CROWD.map(({ transform, xs }) => {
+        const heads = xs
+          .map(
+            (x) =>
+              `M${x} 0h.65a1.05 1.05 0 0 1 0 2.1h-1.3a1.05 1.05 0 0 1 0-2.1h.65v-.65`,
+          )
+          .join("");
+        const dots = xs.map((x) => `M${x}-.65h0m-.72 1.7h0m1.44 0h0`).join("");
+        return (
+          <g key={transform} transform={transform} {...line}>
+            {/* Covers the row behind, with a thin gap around each robot. */}
+            <path
+              d={heads}
+              fill={knockout}
+              stroke={knockout}
+              strokeWidth={knockout === ink ? 0.4 : 0.8}
+            />
+            <path d={heads} strokeWidth={0.4} />
+            {/* The eyes and the tip of the antenna. */}
+            <path d={dots} strokeWidth={0.6} />
+          </g>
+        );
+      });
+    case "mask":
+      // Streamer mode's icon in a camera frame.
       return (
         <>
-          <rect
-            x={10}
-            y={16}
-            width={80}
-            height={20}
-            rx={6}
+          <path
+            d="M5 30V21A9 9 0 0 1 14 12H23M67 12H76A9 9 0 0 1 85 21V30M85 62V71A9 9 0 0 1 76 80H67M23 80H14A9 9 0 0 1 5 71V62"
             {...line}
-            strokeWidth={9}
+            strokeWidth={8}
           />
           <path
-            d="M18 38V76A8 8 0 0 0 26 84H74A8 8 0 0 0 82 76V38"
-            {...line}
-            strokeWidth={9}
+            transform="translate(7.8 8.8) scale(3.1)"
+            fill={ink}
+            fillRule="evenodd"
+            d="M12 8.8C9.6 7.2 6.3 6.6 3.2 7.2C2.5 7.35 2.1 7.95 2.15 8.6C2.5 13.3 4.4 17.2 7.9 17.2C10.1 17.2 10.8 14.8 12 14.8C13.2 14.8 13.9 17.2 16.1 17.2C19.6 17.2 21.5 13.3 21.85 8.6C21.9 7.95 21.5 7.35 20.8 7.2C17.7 6.6 14.4 7.2 12 8.8ZM5.4 11.2C6.4 10 8.8 10.1 9.8 11.9C8.8 13.3 6.3 13.2 5.4 11.2ZM18.6 11.2C17.6 10 15.2 10.1 14.2 11.9C15.2 13.3 17.7 13.2 18.6 11.2Z"
           />
-          <path d="M50 74V52M39 61L50 50L61 61" {...line} strokeWidth={8} />
         </>
       );
-    case "github":
-      // GitHub's mark, the plugin's Github icon.
-      return (
-        <g transform="translate(8 8) scale(3.5)" fill={ink}>
-          <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
-        </g>
-      );
-    case "merge":
-      // RepoSync's GitMerge icon.
+    case "globe":
+      // The plugin's Globe icon.
       return (
         <>
-          <path
-            d="M30 26V74M70 32C70 56 30 46 30 66"
+          <circle cx={50} cy={50} r={38} {...line} strokeWidth={9} />
+          <ellipse
+            cx={50}
+            cy={50}
+            rx={16}
+            ry={38}
             {...line}
-            strokeWidth={10}
+            strokeWidth={8}
           />
-          <circle cx={30} cy={18} r={8} {...shape} />
-          <circle cx={30} cy={82} r={8} {...shape} />
-          <circle cx={70} cy={24} r={8} {...shape} />
+          <path d="M14 38H86M14 62H86" {...line} strokeWidth={8} />
         </>
       );
     case "target":
@@ -273,7 +311,8 @@ const HALFTONE_FADE =
   "radial-gradient(circle at 80% 62%, black 0%, black calc(var(--bloom, 44%) * 0.41), transparent var(--bloom, 44%))";
 
 /** Ink bloom on hover (David's pick, 2026-12-04): the halftone spreads out and its dots swell, the drawing springs up
- *  and turns, and the second ink slips a little further off register. */
+ *  and turns, and the second ink slips a little further off register. Swarm's crowd steps closer from its horizon
+ *  instead, clear of the text and the number. */
 const INK_BLOOM_CSS = `@property --bloom {
   syntax: "<percentage>";
   inherits: true;
@@ -291,25 +330,27 @@ const INK_BLOOM_CSS = `@property --bloom {
   [data-plugin-card]:is(:hover, :has(:focus-visible)) [data-print-dots] { --bloom: 70%; --dot: 1.5px; }
   [data-plugin-card]:is(:hover, :has(:focus-visible)) [data-print-art] { transform: scale(1.16) rotate(-7deg); }
   [data-plugin-card]:is(:hover, :has(:focus-visible)) [data-print-plate] { transform: translate(3px, 2px); }
+  [data-plugin-card] [data-print-art=crowd] { transform-origin: 100% 2%; }
+  [data-plugin-card]:is(:hover, :has(:focus-visible)) [data-print-art=crowd] { transform: scale(1.08); }
 }`;
-const PAPER_GRAIN = `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.95' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 0.2  0 0 0 0 0.15  0 0 0 0 0.1  0 0 0 0.5 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>")`;
 
 /** The print behind a card's text: halftone dots in the second ink, the drawing in both inks with the second pass a
  *  little off register (multiply makes the overlap the dark third tone), its number or label, and paper grain on top. */
 function Print({
   glyph,
   inks: [first, second],
-  number,
   label,
 }: {
   glyph: Glyph;
   inks: [string, string];
-  number: number;
-  label?: string;
+  label: ReactNode;
 }) {
+  // Its robots are small: no dots behind them, and the second ink stays close. The white between them never prints.
+  const crowd = glyph === "crowd";
   return (
     <div aria-hidden className="pointer-events-none absolute inset-0">
       <div
+        hidden={crowd}
         data-print-dots
         className="absolute inset-0"
         style={{
@@ -320,24 +361,35 @@ function Print({
         }}
       />
       <svg
-        data-print-art
+        data-print-art={glyph}
         viewBox="0 0 100 100"
-        className="absolute -bottom-3 -right-1 size-[6.4rem]"
+        preserveAspectRatio="xMaxYMax"
+        className={cn(
+          "absolute -bottom-3 -right-1 size-[6.4rem]",
+          crowd && "max-w-[44%] overflow-visible mix-blend-multiply",
+        )}
       >
-        <g transform="translate(6 5)" style={{ mixBlendMode: "multiply" }}>
-          <g data-print-plate>
+        <g
+          transform={crowd ? "translate(1 .8)" : "translate(6 5)"}
+          style={{ mixBlendMode: "multiply" }}
+        >
+          <g data-print-plate={crowd ? undefined : ""}>
             <Drawing glyph={glyph} ink={second} knockout={second} />
           </g>
         </g>
         <g style={{ mixBlendMode: "multiply" }}>
-          <Drawing glyph={glyph} ink={first} knockout={PAPER} />
+          <Drawing
+            glyph={glyph}
+            ink={first}
+            knockout={crowd ? "#fff" : PAPER}
+          />
         </g>
       </svg>
       <span
         className="absolute right-3 top-3 font-mono text-[9px] font-bold tracking-[0.18em]"
         style={{ color: first }}
       >
-        {label ?? `N°${String(number).padStart(2, "0")}`}
+        {label}
       </span>
       <div
         className="absolute inset-0 opacity-70 mix-blend-multiply"
@@ -380,9 +432,26 @@ function Control({
     <ResourceInstallControl
       accessibleLabel={`Install ${row.title}`}
       className="h-7 border-[#1b1a17]/50 bg-transparent px-2.5 text-xs text-[#1b1a17] hover:bg-[#1b1a17]/10 hover:text-[#1b1a17]"
-      onAction={() => onInstall(addPluginInitialFromEntry(entry))}
+      onAction={() => onInstall(entry)}
     />
   );
+}
+
+const cardLabel = ({ label }: { label?: ReactNode }, number: number) =>
+  label ?? `N°${String(number).padStart(2, "0")}`;
+
+/** The print on a plugin's card, for the popup that installs it. Null for a plugin without a card. */
+export function cardArt(pluginId: string): PrintArt | null {
+  const index = OURS.findIndex((spec) => spec.id === pluginId);
+  const spec = OURS[index];
+  if (spec === undefined) return null;
+  return {
+    inks: spec.inks,
+    label: cardLabel(spec, index + 1),
+    draw: (ink, knockout) => (
+      <Drawing glyph={spec.glyph} ink={ink} knockout={knockout} />
+    ),
+  };
 }
 
 /** The plugins with a card, so the list under the cards can leave them out. */
@@ -399,7 +468,7 @@ export function PluginsFeatured({
 }: { rows: readonly PluginListRow[] } & Actions) {
   const ours = OURS.flatMap((spec, index) => {
     const row = rows.find((candidate) => candidate.pluginId === spec.id);
-    return row ? [{ ...spec, row, number: index + 1 }] : [];
+    return row ? [{ ...spec, row, label: cardLabel(spec, index + 1) }] : [];
   });
   if (ours.length === 0) return null;
   const hasDirector = ours.some(({ row }) => row.pluginId === "director");
@@ -408,7 +477,7 @@ export function PluginsFeatured({
       <style>{INK_BLOOM_CSS}</style>
       {hasDirector ? <style>{DIRECTOR_ORBIT_CSS}</style> : null}
       <div className="grid grid-cols-2 gap-2.5 @3xl:grid-cols-4">
-        {ours.map(({ row, text, glyph, inks, number, label }) => {
+        {ours.map(({ row, text, glyph, inks, label }) => {
           const isDirector = row.pluginId === "director";
           const card = (
             <div
@@ -421,7 +490,7 @@ export function PluginsFeatured({
               }`}
               style={{ background: PAPER }}
             >
-              <Print glyph={glyph} inks={inks} number={number} label={label} />
+              <Print glyph={glyph} inks={inks} label={label} />
               <button
                 type="button"
                 aria-label={`Open ${row.title} details`}

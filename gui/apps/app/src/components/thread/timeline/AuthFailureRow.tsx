@@ -4,7 +4,7 @@ import { z } from "zod";
 import { PROVIDER_AUTH_FAILED_TITLE, type ThreadTimelineViewRow } from "@cloudroom/thread-view";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { hideEmail, usePrivacyMode } from "@cloudroom/shared-ui/lib/privacy-mode";
+import { hideEmail, useStreamerMode } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   ClaudeInlineSignIn,
@@ -17,11 +17,15 @@ import { useCloudroomThread, useRetryCloudStart } from "@/hooks/queries/cloudroo
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
-import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
+import { isLoopbackHostname } from "@/lib/links/addresses";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
+import {
+  getProviderIconInfo,
+  getProviderIconTintStyle,
+} from "@/lib/display/provider-icons";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import {
   nextAccount,
   switchAccount,
@@ -30,7 +34,9 @@ import {
 } from "./plan-limit-accounts";
 import { isGoogleVerifyRow } from "./GoogleVerifyRow";
 import { hermesLoginRow } from "./CloudLoginRow";
+import { FallbackAgentActions, useFallbackSwitch } from "./ErrorRecoveryRow";
 import { MenuRow, SplitButton } from "./PlanLimitRow";
+import { lastRowBeforeWarnings } from "./plan-limit-agents";
 
 /** The latest auth-failure or Hermes-login error row at the tail of a stopped thread. */
 export const LatestAuthFailureRowIdContext = createContext<string | null>(null);
@@ -61,7 +67,7 @@ export function findLatestAuthFailureRowId(
   if (running) return null;
   let candidates = rows;
   for (;;) {
-    const last = candidates[candidates.length - 1];
+    const last = lastRowBeforeWarnings(candidates);
     if (last?.kind === "turn" && last.children) {
       candidates = last.children;
       continue;
@@ -212,12 +218,17 @@ function CodexInlineSignIn({
   );
 }
 
-const claudeStartSchema = z.object({ sessionId: z.string(), authorizeUrl: z.string() });
+const claudeStartSchema = z.object({ sessionId: z.string(), authorizeUrl: z.string().nullable() });
 const claudePollSchema = z.object({
   status: z.enum(["pending", "complete", "error"]),
   message: z.string().nullable(),
   authorizeUrl: z.string().nullish(),
 });
+const isRemoteBrowser = () =>
+  typeof window !== "undefined" &&
+  window.location.protocol !== "file:" &&
+  Boolean(window.location.hostname) &&
+  !isLoopbackHostname(window.location.hostname);
 const maskEmails = (text: string, privacy: boolean) =>
   text.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, (email) => hideEmail(email, privacy));
 
@@ -235,8 +246,9 @@ function AddedClaudeInlineSignIn({
   onContinue: () => void;
   continuing: boolean;
 }) {
-  const [privacy] = usePrivacyMode();
-  const [step, setStep] = useState<{ sessionId: string; url: string; second: boolean } | null>(null);
+  const [privacy] = useStreamerMode();
+  const remote = isRemoteBrowser();
+  const [step, setStep] = useState<{ sessionId: string; url: string | null; second: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const onContinueRef = useRef(onContinue);
   useEffect(() => {
@@ -252,7 +264,7 @@ function AddedClaudeInlineSignIn({
     onMutate: () => setError(null),
     onSuccess: (started) => {
       setStep({ sessionId: started.sessionId, url: started.authorizeUrl, second: false });
-      openUrlInExternalBrowser(started.authorizeUrl);
+      if (started.authorizeUrl) openUrlInExternalBrowser(started.authorizeUrl);
     },
     onError: (cause) => setError(cause instanceof Error ? cause.message : String(cause)),
   });
@@ -269,30 +281,33 @@ function AddedClaudeInlineSignIn({
     if (!step) return;
     let cancelled = false;
     let inFlight = false;
-    const timer = window.setInterval(() => {
-      if (cancelled || inFlight) return;
-      inFlight = true;
-      void callPluginRpc(fetch, "accounts", "claude.poll", { sessionId: step.sessionId })
-        .then((raw) => {
-          if (cancelled) return;
-          const result = claudePollSchema.parse(raw);
-          if (result.status === "complete") {
-            setStep(null);
-            onContinueRef.current();
-          } else if (result.status === "error") {
-            setStep(null);
-            setError(result.message ?? "Claude sign-in failed.");
-          } else if (result.authorizeUrl && result.authorizeUrl !== step.url) {
-            setStep({ ...step, url: result.authorizeUrl, second: true });
-            openUrlInExternalBrowser(result.authorizeUrl);
-          }
-        })
-        // A failed call keeps polling, as in Settings: the server ends an expired sign-in with `error`.
-        .catch(() => {})
-        .finally(() => {
-          inFlight = false;
-        });
-    }, 2000);
+    const timer = window.setInterval(
+      () => {
+        if (cancelled || inFlight) return;
+        inFlight = true;
+        void callPluginRpc(fetch, "accounts", "claude.poll", { sessionId: step.sessionId })
+          .then((raw) => {
+            if (cancelled) return;
+            const result = claudePollSchema.parse(raw);
+            if (result.status === "complete") {
+              setStep(null);
+              onContinueRef.current();
+            } else if (result.status === "error") {
+              setStep(null);
+              setError(result.message ?? "Claude sign-in failed.");
+            } else if (result.authorizeUrl && result.authorizeUrl !== step.url) {
+              setStep({ ...step, url: result.authorizeUrl, second: step.url !== null });
+              openUrlInExternalBrowser(result.authorizeUrl);
+            }
+          })
+          // A failed call keeps polling, as in Settings: the server ends an expired sign-in with `error`.
+          .catch(() => {})
+          .finally(() => {
+            inFlight = false;
+          });
+      },
+      step.url === null ? 500 : 2000,
+    );
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -304,49 +319,67 @@ function AddedClaudeInlineSignIn({
   return (
     <div className="flex flex-col gap-2">
       {step ? (
-        <div className="flex flex-col gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <Button type="button" variant="outline" size="sm" onClick={() => openUrlInExternalBrowser(step.url)}>
-              <Icon name="ExternalLink" className="size-3.5" aria-hidden />
-              Open sign-in page
-            </Button>
+        step.url === null ? (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <Icon name="Spinner" className="size-3.5 animate-spin text-primary" aria-hidden />
+            <span>Starting sign-in…</span>
             <Button type="button" variant="ghost" size="sm" className="text-muted-foreground" onClick={() => setStep(null)}>
               Cancel
             </Button>
           </div>
-          <p className="text-muted-foreground">
-            {(() => {
-              const target = account.email ? maskEmails(account.email, privacy) : null;
-              return step.second
-                ? target
-                  ? `Approve ${target} once more in your browser for Cloud (2 of 2).`
-                  : "Approve once more in your browser for Cloud (2 of 2)."
-                : target
-                  ? `Approve ${target} in your browser (1 of 2). This updates automatically.`
-                  : "Approve in your browser (1 of 2). This updates automatically.";
-            })()}
-          </p>
-          <div className="max-w-sm rounded-md border border-input px-2 py-1">
-            <CopyableInlineLabel text={step.url} label="Copy sign-in link" successMessage="Sign-in link copied." />
+        ) : (
+          <div className="flex flex-col gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => openUrlInExternalBrowser(step.url!)}>
+                <Icon name="ExternalLink" className="size-3.5" aria-hidden />
+                Open sign-in page
+              </Button>
+              <Button type="button" variant="ghost" size="sm" className="text-muted-foreground" onClick={() => setStep(null)}>
+                Cancel
+              </Button>
+            </div>
+            <p className="text-muted-foreground">
+              {(() => {
+                const target = account.email ? maskEmails(account.email, privacy) : null;
+                return step.second
+                  ? target
+                    ? `Approve ${target} once more in your browser for Cloud (2 of 2).`
+                    : "Approve once more in your browser for Cloud (2 of 2)."
+                  : target
+                    ? `Approve ${target} in your browser (1 of 2). This updates automatically.`
+                    : "Approve in your browser (1 of 2). This updates automatically.";
+              })()}
+            </p>
+            <div className="max-w-sm rounded-md border border-input px-2 py-1">
+              <CopyableInlineLabel text={step.url} label="Copy sign-in link" successMessage="Sign-in link copied." />
+            </div>
           </div>
-        </div>
+        )
       ) : !account.localSignedOut ? (
         <div className="flex flex-wrap items-center gap-2">
           <Button type="button" size="sm" variant="outline" disabled={continuing || busy} onClick={onContinue}>
             <Icon name="RotateCcw" className="size-3.5" aria-hidden />
             {continuing ? "Starting…" : "Continue"}
           </Button>
-          <Button type="button" size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => start.mutate()}>
-            {start.isPending ? "Opening sign-in…" : "Sign in again"}
-          </Button>
+          {remote ? (
+            <span className="text-xs text-muted-foreground">Sign in again on your computer.</span>
+          ) : (
+            <Button type="button" size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => start.mutate()}>
+              {start.isPending ? "Opening sign-in…" : "Sign in again"}
+            </Button>
+          )}
         </div>
       ) : (
         // The plan-limit row's layout (David, 2026-12-03): one button signs in, the other switches, its arrow lists accounts.
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => start.mutate()}>
-            <Icon name={start.isPending ? "Spinner" : "RotateCcw"} className={cn("size-3.5", start.isPending && "animate-spin")} aria-hidden />
-            {start.isPending ? "Opening sign-in…" : "Sign in again"}
-          </Button>
+          {remote ? (
+            <span className="text-xs text-muted-foreground">Sign in to this Claude account on your computer.</span>
+          ) : (
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => start.mutate()}>
+              <Icon name={start.isPending ? "Spinner" : "RotateCcw"} className={cn("size-3.5", start.isPending && "animate-spin")} aria-hidden />
+              {start.isPending ? "Opening sign-in…" : "Sign in again"}
+            </Button>
+          )}
           {pickOther.isPending ? (
             <Button type="button" size="sm" variant="outline" disabled>
               <Icon name="Spinner" className="size-3.5 animate-spin" aria-hidden />
@@ -420,9 +453,13 @@ export function AuthFailureRow({
     meta: { showErrorToast: false },
   });
   const [showDetail, setShowDetail] = useState(false);
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
 
-  const providerId = thread?.providerId ?? "claude-code";
+  const rowProvider =
+    row.kind === "system" && row.systemKind === "error"
+      ? row.errorProvider
+      : undefined;
+  const providerId = rowProvider ?? thread?.providerId ?? "claude-code";
   const provider = providers?.find((entry) => entry.id === providerId) ?? null;
   const name = SHORT_NAMES[providerId] ?? provider?.displayName ?? providerId;
   const Logo = getProviderIconInfo("agent", providerId, provider).icon;
@@ -437,6 +474,7 @@ export function AuthFailureRow({
   const stopped =
     !thread || thread.status === "idle" || thread.status === "error";
   const active = latest && stopped;
+  const sw = useFallbackSwitch(row.threadId, active);
   const checkAdded = active && isClaude && !isCloud;
   const claudeAccounts = usePlanLimitAccounts("claude-code", true, {
     enabled: checkAdded,
@@ -475,6 +513,10 @@ export function AuthFailureRow({
     (addedAccount
       ? !addedAccount.localSignedOut
       : claudeAuth.data?.state === "connected");
+
+  if (sw.switchingChecklist) {
+    return sw.switchingChecklist(`${name} login expired`, className);
+  }
 
   if (!active) {
     return (
@@ -519,52 +561,58 @@ export function AuthFailureRow({
         ) : null}
       </p>
       <div className="pl-7">
-        {isClaude && !remoteAccount ? (
-          addedAccount ? (
-            <AddedClaudeInlineSignIn
-              key={addedAccount.id}
-              account={addedAccount}
-              others={claudeAccounts.others}
-              threadId={row.threadId}
-              onContinue={onContinue}
-              continuing={continuing}
-            />
-          ) : isCloud || accountsReady ? (
-            <ClaudeInlineSignIn
-              target={claudeTarget}
-              onContinue={onContinue}
-              continuing={continuing}
-              fresh
-              rejected={isCloud}
-            />
-          ) : null
-        ) : providerId === "codex" && !isCloud ? (
-          <CodexInlineSignIn onSignedIn={onContinue} continuing={continuing} />
-        ) : (
-          <div className="flex flex-col gap-2">
-            {remoteAccount ? (
-              <p className="text-xs text-muted-foreground">
-                If Continue fails, sign in again in Settings → Agents → Accounts.
-              </p>
-            ) : command ? (
-              <p className="text-xs text-muted-foreground">
-                Run <code className="font-mono text-foreground">{command}</code> in your terminal, then continue.
-              </p>
-            ) : null}
-            <div>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={continuing}
-                onClick={onContinue}
-              >
-                <Icon name="RotateCcw" className="size-3.5" aria-hidden />
-                {continuing ? "Retrying…" : "Continue"}
-              </Button>
+        <div className="flex flex-wrap items-start gap-2">
+          {isClaude && !remoteAccount ? (
+            addedAccount ? (
+              <AddedClaudeInlineSignIn
+                key={addedAccount.id}
+                account={addedAccount}
+                others={claudeAccounts.others}
+                threadId={row.threadId}
+                onContinue={onContinue}
+                continuing={continuing}
+              />
+            ) : isCloud || accountsReady ? (
+              <ClaudeInlineSignIn
+                target={claudeTarget}
+                onContinue={onContinue}
+                continuing={continuing}
+                fresh
+                rejected={isCloud}
+              />
+            ) : null
+          ) : providerId === "codex" && !isCloud ? (
+            <CodexInlineSignIn onSignedIn={onContinue} continuing={continuing} />
+          ) : (
+            <div className="flex flex-col gap-2">
+              {remoteAccount ? (
+                <p className="text-xs text-muted-foreground">
+                  If Continue fails, sign in again in Settings → Agents → Accounts.
+                </p>
+              ) : command ? (
+                <p className="text-xs text-muted-foreground">
+                  Run <code className="font-mono text-foreground">{command}</code> in your terminal, then continue.
+                </p>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={continuing || sw.busy}
+                  onClick={onContinue}
+                >
+                  <Icon name="RotateCcw" className="size-3.5" aria-hidden />
+                  {continuing ? "Retrying…" : "Continue"}
+                </Button>
+                <FallbackAgentActions sw={sw} disabled={continuing} />
+              </div>
             </div>
-          </div>
-        )}
+          )}
+          {(isClaude && !remoteAccount) || (providerId === "codex" && !isCloud) ? (
+            <FallbackAgentActions sw={sw} disabled={continuing} />
+          ) : null}
+        </div>
         {retryError ? (
           <p role="alert" className="mt-2 text-xs text-destructive">
             {retryError.message.replace(/^HTTP \d+: /, "")}

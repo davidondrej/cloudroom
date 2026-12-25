@@ -10,6 +10,7 @@ import type { HostDaemonInjectedSkillSource } from "@cloudroom/host-daemon-contr
 import type { HostWatcher } from "@cloudroom/host-watcher";
 import {
   provisionWorkspace,
+  WorkspaceError,
   type HostWorkspace,
   type ProvisionWorkspaceArgs,
 } from "@cloudroom/host-workspace";
@@ -21,6 +22,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   RuntimeManager,
+  type ProviderMaintenanceProviderTarget,
   SkillCatalogConflictError,
 } from "./runtime-manager.js";
 
@@ -525,13 +527,13 @@ describe("RuntimeManager", () => {
     expect(entry.skillCatalogHash).toMatch(/^[a-f0-9]{64}$/u);
     expect(runtimeOptions.current?.skillRoots).toEqual([
       {
-        id: `global-skills:${entry.skillCatalogHash}`,
+        id: `project-skills:${entry.skillCatalogHash}`,
         path: path.join(
           dataDir,
           "runtime",
           "global-skills",
           entry.skillCatalogHash ?? "",
-          "skills",
+          "project-skills",
         ),
         skills: [
           {
@@ -700,6 +702,139 @@ describe("RuntimeManager", () => {
     expect(firstEntry.runtime.shutdown).toHaveBeenCalledTimes(1);
   });
 
+  it("sends a busy runtime a newer skill catalog, retries a failed send, and keeps every stage while it runs (#4264)", async () => {
+    const dataDir = await makeTempDir("bb-runtime-manager-skills-resend-");
+    const source = await writeInjectedSkillSource({
+      dataDir,
+      name: "release-notes",
+      token: "first-token",
+    });
+    const runtime = {
+      ...createFakeRuntime(),
+      configureSkillRoots: vi
+        .fn<NonNullable<AgentRuntime["configureSkillRoots"]>>()
+        .mockRejectedValueOnce(new Error("bridge refused"))
+        .mockRejectedValueOnce(new Error("bridge refused"))
+        .mockResolvedValue(undefined),
+    };
+    const createRuntime = vi
+      .fn<() => AgentRuntime>(() => createFakeRuntime())
+      .mockReturnValueOnce(runtime);
+    const logger = { debug: vi.fn(), warn: vi.fn() };
+    const manager = new RuntimeManager({
+      dataDir,
+      provisionWorkspace: createProvisionWorkspaceMock("/tmp/env-1"),
+      createRuntime,
+      logger,
+    });
+    const request = {
+      environmentId: "env-skills",
+      injectedSkillSources: [source],
+      providerId: "claude-code",
+      targetThreadId: "thread-1",
+      workspacePath: "/tmp/env-1",
+    };
+    const entry = await manager.ensureEnvironment(request);
+    runtime.setActiveTurn("thread-1", "turn-1");
+    await writeInjectedSkillSource({
+      dataDir,
+      name: "release-notes",
+      token: "second-token",
+    });
+
+    for (let turn = 0; turn < 4; turn += 1) {
+      expect(await manager.ensureEnvironment(request)).toBe(entry);
+    }
+    // Failed twice (warned once), sent on the third turn, then not again.
+    expect(runtime.configureSkillRoots).toHaveBeenCalledTimes(3);
+    expect(runtime.configureSkillRoots).toHaveBeenLastCalledWith(
+      expect.objectContaining({ providerId: "claude-code" }),
+    );
+    expect(
+      logger.warn.mock.calls.filter(
+        ([, message]) =>
+          message ===
+          "Failed to send a newer injected skill catalog to a busy runtime",
+      ),
+    ).toEqual([
+      [
+        expect.objectContaining({ reason: "bridge refused" }),
+        expect.any(String),
+      ],
+    ]);
+
+    // Both catalogs outlive a cleanup, even retired for over a week.
+    const stagingRoot = path.join(dataDir, "runtime", "global-skills");
+    const stages = (await fs.readdir(stagingRoot)).sort();
+    expect(stages).toHaveLength(2);
+    const weekAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    for (const stage of stages) {
+      await fs.utimes(
+        path.join(stagingRoot, stage, "catalog.json"),
+        weekAgo,
+        weekAgo,
+      );
+    }
+    await manager.ensureEnvironment({
+      environmentId: "env-other",
+      workspacePath: "/tmp/env-1",
+    });
+    await manager.forgetEnvironment("env-other");
+    expect((await fs.readdir(stagingRoot)).sort()).toEqual(stages);
+
+    // Once idle, the runtime is still replaced as before.
+    runtime.endActiveTurn("thread-1");
+    expect(await manager.ensureEnvironment(request)).not.toBe(entry);
+    expect(runtime.shutdown).toHaveBeenCalledTimes(1);
+    expect(runtime.configureSkillRoots).toHaveBeenCalledTimes(3);
+  });
+
+  it("sends a busy runtime's catalog change only to that provider, once (#4264)", async () => {
+    const dataDir = await makeTempDir("bb-runtime-manager-skills-provider-");
+    const shared = await writeInjectedSkillSource({
+      dataDir,
+      name: "release-notes",
+      token: "shared",
+    });
+    const codexOnly = await writeInjectedSkillSource({
+      dataDir,
+      name: "codex-provider",
+      token: "codex",
+    });
+    const runtime = {
+      ...createFakeRuntime(),
+      configureSkillRoots: vi.fn<
+        NonNullable<AgentRuntime["configureSkillRoots"]>
+      >(async () => undefined),
+    };
+    const manager = new RuntimeManager({
+      dataDir,
+      provisionWorkspace: createProvisionWorkspaceMock("/tmp/env-1"),
+      createRuntime: vi.fn(() => runtime),
+    });
+    const turn = (providerId: string, threadId: string) =>
+      manager.ensureEnvironment({
+        environmentId: "env-skills",
+        injectedSkillSources:
+          providerId === "codex" ? [shared, codexOnly] : [shared],
+        providerId,
+        targetThreadId: threadId,
+        workspacePath: "/tmp/env-1",
+      });
+    const entry = await turn("codex", "codex-thread");
+    runtime.setActiveTurn("codex-thread", "turn-1");
+
+    // Alternating threads: Claude's own catalog goes to Claude's bridges once; Codex keeps its own.
+    for (let round = 0; round < 3; round += 1) {
+      expect(await turn("claude-code", "claude-thread")).toBe(entry);
+      expect(await turn("codex", "codex-thread")).toBe(entry);
+    }
+    expect(runtime.configureSkillRoots).toHaveBeenCalledTimes(1);
+    expect(runtime.configureSkillRoots).toHaveBeenCalledWith(
+      expect.objectContaining({ providerId: "claude-code" }),
+    );
+  });
+
   it("replaces an idle runtime that hosts the target thread and keeps the new staged catalog", async () => {
     const dataDir = await makeTempDir("bb-runtime-manager-skills-idle-host-");
     const source = await writeInjectedSkillSource({
@@ -745,9 +880,11 @@ describe("RuntimeManager", () => {
       path.join(stagingRoot, secondEntry.skillCatalogHash ?? ""),
     );
     expect(newCatalogStat.isDirectory()).toBe(true);
-    await expect(
-      fs.stat(path.join(stagingRoot, firstEntry.skillCatalogHash ?? "")),
-    ).rejects.toThrow();
+    // Its chats may still run a script from the old catalog's paths (#4187).
+    const oldCatalogStat = await fs.stat(
+      path.join(stagingRoot, firstEntry.skillCatalogHash ?? ""),
+    );
+    expect(oldCatalogStat.isDirectory()).toBe(true);
   });
 
   it("keeps the staged catalog of an environment still being created while another environment swaps catalogs", async () => {
@@ -797,6 +934,13 @@ describe("RuntimeManager", () => {
       name: "other-notes",
       token: "env-b-second",
     });
+    // A week unused (#4187): only the keep list holds a stage now.
+    const stagingRoot = path.join(dataDir, "runtime", "global-skills");
+    const weekAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    for (const hash of await fs.readdir(stagingRoot)) {
+      const catalogPath = path.join(stagingRoot, hash, "catalog.json");
+      await fs.utimes(catalogPath, weekAgo, weekAgo);
+    }
     const secondB = await manager.ensureEnvironment({
       environmentId: "env-b",
       injectedSkillSources: [sourceB],
@@ -808,7 +952,6 @@ describe("RuntimeManager", () => {
     releaseProvision.resolve();
     const entryA = await envA;
     expect(entryA.skillCatalogHash).toMatch(/^[a-f0-9]{64}$/u);
-    const stagingRoot = path.join(dataDir, "runtime", "global-skills");
     const catalogAStat = await fs.stat(
       path.join(stagingRoot, entryA.skillCatalogHash ?? ""),
     );
@@ -971,7 +1114,7 @@ describe("RuntimeManager", () => {
     ]);
   });
 
-  it("passes thread storage root to created runtimes as a workspace-write root", async () => {
+  it("never makes the shared thread storage root a workspace-write root", async () => {
     const provisionWorkspace = createProvisionWorkspaceMock("/tmp/env-1");
     const runtimeOptions: RuntimeOptionsRef = { current: null };
     const manager = new RuntimeManager({
@@ -988,9 +1131,10 @@ describe("RuntimeManager", () => {
       workspacePath: "/tmp/env-1",
     });
 
-    expect(runtimeOptions.current?.additionalWorkspaceWriteRoots).toEqual([
+    expect(runtimeOptions.current?.additionalWorkspaceWriteRoots).toEqual([]);
+    expect(runtimeOptions.current?.threadStorageRootPath).toBe(
       "/tmp/bb-thread-storage",
-    ]);
+    );
   });
 
   it("passes shell env through to created runtimes", async () => {
@@ -1173,6 +1317,53 @@ describe("RuntimeManager", () => {
       expect(runtime.shutdown).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
       expect(runtime.shutdown).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("releases one provider's maintenance bridge after its own short idle window", async () => {
+    vi.useFakeTimers();
+    try {
+      const dataDir = await makeTempDir("bb-provider-maintenance-bridge-idle-");
+      const runtime = {
+        ...createFakeRuntime(),
+        shutdownProvider: vi.fn(async () => undefined),
+      };
+      const manager = new RuntimeManager({
+        createRuntime: () => runtime,
+        providerMaintenanceIdleTimeoutMs: 60_000,
+        providerMaintenanceProviderIdleTimeoutMs: 100,
+      });
+      const provider = {
+        providerId: "codex",
+        bridgeLaunch: {
+          pluginId: "codex",
+          dataDir,
+          source: { kind: "artifact" as const, digest: "a".repeat(64), artifactPath: "/x/host.js" },
+          capabilities: {
+            providerInstallation: false,
+            supportsServiceTier: false,
+            permissionModes: [],
+            supportsThreadArchive: false,
+            supportsThreadRename: false,
+            fork: { kind: "unsupported" },
+          },
+          providerOptions: {},
+          envPassthrough: [],
+        },
+      } as unknown as ProviderMaintenanceProviderTarget;
+
+      await manager.withProviderMaintenanceRuntime({ dataDir, provider }, async () => undefined);
+      await vi.advanceTimersByTimeAsync(60);
+      // A second probe inside the window keeps the bridge and restarts its timer.
+      await manager.withProviderMaintenanceRuntime({ dataDir, provider }, async () => undefined);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(runtime.shutdownProvider).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(runtime.shutdownProvider).toHaveBeenCalledOnce();
+      expect(runtime.shutdownProvider).toHaveBeenCalledWith(provider);
+      expect(runtime.shutdown).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
@@ -2027,5 +2218,107 @@ describe("RuntimeManager", () => {
 
     expect(runtimeA.shutdown).toHaveBeenCalledTimes(1);
     expect(runtimeB.shutdown).toHaveBeenCalledTimes(1);
+  });
+
+  it("evicts a cached environment and throws path_not_found when its folder is deleted (#391)", async () => {
+    const workspaceDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "bb-deleted-env-"),
+    );
+    const runtime = createFakeRuntime();
+    const manager = new RuntimeManager({
+      createRuntime: vi.fn().mockReturnValue(runtime),
+    });
+
+    await manager.ensureEnvironment({
+      environmentId: "env-deleted",
+      workspacePath: workspaceDir,
+    });
+    expect(manager.get("env-deleted")).toBeDefined();
+
+    await fs.rm(workspaceDir, { recursive: true, force: true });
+
+    await expect(
+      manager.ensureEnvironment({
+        environmentId: "env-deleted",
+        workspacePath: workspaceDir,
+      }),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof WorkspaceError &&
+        error.code === "path_not_found" &&
+        error.message.includes(workspaceDir) &&
+        !error.message.includes("ENOENT"),
+    );
+    expect(manager.get("env-deleted")).toBeUndefined();
+    expect(runtime.shutdown).toHaveBeenCalledTimes(1);
+  });
+
+  it("evicts a pending environment and throws path_not_found if its folder disappears before reuse (#391)", async () => {
+    const workspaceDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "bb-pending-deleted-env-"),
+    );
+    const runtime = createFakeRuntime();
+    let releaseProvision!: (workspace: HostWorkspace) => void;
+    const provisionPromise = new Promise<HostWorkspace>((resolve) => {
+      releaseProvision = resolve;
+    });
+    let exists = true;
+    const manager = new RuntimeManager({
+      provisionWorkspace: vi.fn(() => provisionPromise),
+      workspacePathExists: async () => exists,
+      createRuntime: vi.fn().mockReturnValue(runtime),
+    });
+
+    const first = manager.ensureEnvironment({
+      environmentId: "env-pending-deleted",
+      workspacePath: workspaceDir,
+    });
+    const second = manager.ensureEnvironment({
+      environmentId: "env-pending-deleted",
+      workspacePath: workspaceDir,
+    });
+
+    exists = false;
+    await fs.rm(workspaceDir, { recursive: true, force: true });
+    releaseProvision(createFakeWorkspace(workspaceDir));
+
+    await first;
+    await expect(second).rejects.toMatchObject({
+      code: "path_not_found",
+      message: expect.stringContaining(workspaceDir),
+    });
+    expect(manager.get("env-pending-deleted")).toBeUndefined();
+    expect(runtime.shutdown).toHaveBeenCalledTimes(1);
+  });
+
+  it("throws path_not_found without shutting down a busy runtime when its folder disappears (#391, #912)", async () => {
+    const workspaceDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "bb-busy-deleted-env-"),
+    );
+    const runtime = createFakeRuntime();
+    runtime.setActiveTurn("thr_live", "turn-1");
+    const manager = new RuntimeManager({
+      createRuntime: vi.fn().mockReturnValue(runtime),
+    });
+
+    await manager.ensureEnvironment({
+      environmentId: "env-busy-deleted",
+      workspacePath: workspaceDir,
+    });
+    await fs.rm(workspaceDir, { recursive: true, force: true });
+
+    await expect(
+      manager.ensureEnvironment({
+        environmentId: "env-busy-deleted",
+        workspacePath: workspaceDir,
+      }),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof WorkspaceError &&
+        error.code === "path_not_found" &&
+        error.message.includes(workspaceDir),
+    );
+    expect(manager.get("env-busy-deleted")).toBeDefined();
+    expect(runtime.shutdown).not.toHaveBeenCalled();
   });
 });

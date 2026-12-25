@@ -12,11 +12,11 @@ import type { PluginPendingInteractionProps } from "@cloudroom/plugin-sdk";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   resetPluginLogoStoreForTest,
   setPluginLogoUrls,
-} from "@/lib/plugin-logos";
+} from "@/lib/plugins/branding";
 import { resetAllCrashedPluginSlotsForTest } from "../../plugin/PluginSlotMount";
 import { ThreadPendingInteractionBanner } from "./ThreadPendingInteractionBanner";
 import { makePluginRegistrationSet as registrationSet } from "@/test/fixtures/plugins";
@@ -48,7 +48,7 @@ vi.mock("@/hooks/mutations/thread-interaction-mutations", () => ({
   }),
 }));
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: { threads: { interactions: { respond: vi.fn(), cancel: vi.fn() } } },
 }));
 
@@ -106,7 +106,7 @@ const providerPluginRequest: PendingInteraction = {
   providerId: "acp-cursor",
   resolution: null,
   payload: {
-    kind: "secrets/secret-request",
+    kind: "demo/demo-form",
     title: "Add a token",
     data: { fields: ["TOKEN"] },
   },
@@ -350,17 +350,17 @@ describe("ThreadPendingInteractionBanner request family", () => {
   });
 
   it("renders a provider's plugin-defined request through the same slot, with the form's data", () => {
-    function SecretForm({ interaction }: PluginPendingInteractionProps) {
+    function DemoForm({ interaction }: PluginPendingInteractionProps) {
       return (
-        <div data-testid="secret-form">
+        <div data-testid="demo-form">
           {interaction.title}:{JSON.stringify(interaction.payload)}
         </div>
       );
     }
     setPluginSlotRegistrations(
-      "secrets",
+      "demo",
       registrationSet({
-        pendingInteractions: [{ id: "secret-request", component: SecretForm }],
+        pendingInteractions: [{ id: "demo-form", component: DemoForm }],
       }),
     );
     renderBanner(providerPluginRequest);
@@ -368,8 +368,8 @@ describe("ThreadPendingInteractionBanner request family", () => {
       screen
         .getByTestId("plugin-request-banner")
         .getAttribute("data-request-kind"),
-    ).toBe("secrets/secret-request");
-    expect(screen.getByTestId("secret-form").textContent).toBe(
+    ).toBe("demo/demo-form");
+    expect(screen.getByTestId("demo-form").textContent).toBe(
       'Add a token:{"fields":["TOKEN"]}',
     );
     expect(screen.getByText(/The agent asks through/)).toBeTruthy();

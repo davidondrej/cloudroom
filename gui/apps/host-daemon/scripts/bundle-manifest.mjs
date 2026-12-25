@@ -38,6 +38,7 @@ const APP_DIR = '"%~dp0..\\..\\..\\..\\..\\..\\';
 export const ROOM_CLI_CMD = [
   "@echo off",
   "setlocal",
+  "set NoDefaultCurrentDirectoryInExePath=1",
   'set "ROOM_CLI_APP="',
   `for %%e in (${APP_DIR}Cloudroom.exe" ${APP_DIR}Cloudroom Nightly.exe") do if not defined ROOM_CLI_APP if exist %%e set "ROOM_CLI_APP=%%~fe"`,
   "if defined ROOM_CLI_APP goto app",

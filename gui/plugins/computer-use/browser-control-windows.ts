@@ -28,6 +28,11 @@ const WINDOWS_BROWSERS: Record<string, { progId: string; profile: string; exe: s
     profile: join("Chromium", "User Data"),
     exe: join("Chromium", "Application", "chrome.exe"),
   },
+  "com.vivaldi.vivaldi": {
+    progId: "vivaldihtm",
+    profile: join("Vivaldi", "User Data"),
+    exe: join("Vivaldi", "Application", "vivaldi.exe"),
+  },
 };
 
 export function windowsProfilePath(bundleId: string, localAppData: string): string | null {
@@ -50,28 +55,68 @@ export async function detectWindowsDefaultBrowser(): Promise<{
   executablePath: string | null;
 } | null> {
   const base = "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\";
-  for (const suffix of ["UserChoiceLatest\\ProgId", "UserChoiceLatest", "UserChoice"]) {
-    try {
-      const { stdout } = await run("reg", ["query", `${base}${suffix}`, "/v", "ProgId"], {
+  const [latestKey, latest, legacy] = await Promise.all(
+    ["UserChoiceLatest\\ProgId", "UserChoiceLatest", "UserChoice"].map((key) =>
+      readRegistry(base + key, "ProgId"),
+    ),
+  );
+  const newer = latestKey ?? latest;
+  let progId = legacy ?? newer;
+  // Newer Windows 11 keeps the choice in UserChoiceLatest\ProgId, but uses it only once it sets HashVersion;
+  // until then, or after rolling the feature back, UserChoice counts and UserChoiceLatest is a leftover (#4204).
+  if (newer && legacy && newer.toLowerCase() !== legacy.toLowerCase()) {
+    const sid = await run(
+      join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"),
+      ["/user", "/fo", "csv", "/nh"],
+      {
         timeout: 5_000,
         windowsHide: true,
-      });
-      const progId = /ProgId\s+REG_\w+\s+(.+)/i.exec(stdout)?.[1]?.trim();
-      if (!progId) continue;
-      const lower = progId.toLowerCase();
-      const name = lower.startsWith("firefox")
-        ? "Firefox"
-        : lower.startsWith("opera")
-          ? "Opera"
-          : lower.startsWith("vivaldi")
-            ? "Vivaldi"
-            : progId.split(".", 1)[0] || null;
-      return { bundleId: matchWindowsBundleId(progId) ?? progId, name, executablePath: null };
-    } catch {
-      continue;
-    }
+      },
+    ).then(
+      ({ stdout }) => /"(S-1-[\d-]+)"/.exec(stdout)?.[1],
+      () => undefined,
+    );
+    const hashVersion = sid
+      ? await readRegistry(
+          `HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SystemProtectedUserData\\${sid}\\AnyoneRead\\AppDefaults`,
+          "HashVersion",
+        )
+      : null;
+    if (Number(hashVersion) > 0) progId = newer;
   }
-  return null;
+  if (!progId) return null;
+  const lower = progId.toLowerCase();
+  const name = lower.startsWith("firefox")
+    ? "Firefox"
+    : lower.startsWith("opera")
+      ? "Opera"
+      : lower.startsWith("vivaldi")
+        ? "Vivaldi"
+        : progId.split(".", 1)[0] || null;
+  return {
+    bundleId: matchWindowsBundleId(progId) ?? progId,
+    name,
+    executablePath: null,
+  };
+}
+
+async function readRegistry(
+  key: string,
+  value: string,
+): Promise<string | null> {
+  try {
+    const { stdout } = await run("reg", ["query", key, "/v", value], {
+      timeout: 5_000,
+      windowsHide: true,
+    });
+    return (
+      new RegExp(`${value}\\s+REG_\\w+\\s+(.+)`, "i")
+        .exec(stdout)?.[1]
+        ?.trim() || null
+    );
+  } catch {
+    return null;
+  }
 }
 
 // The browser's installed executable, or null. Reads process.env itself: on Windows only it matches the real

@@ -1,4 +1,5 @@
-import { RoomHttpError } from "@/lib/sdk";
+import { RoomHttpError } from "@/lib/net/sdk";
+import { macIsOff } from "@/cloud/cloud-mode";
 import {
   useCallback,
   useEffect,
@@ -9,18 +10,17 @@ import {
 } from "react";
 import { randomId } from "@/lib/random-id";
 import { useCommittedRef } from "@/hooks/useLatestRef";
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 import { useQueryClient } from "@tanstack/react-query";
 import { invalidateEnvironmentWorkspaceStateQueries } from "@/hooks/cache-owners/environment-cache-effects";
 import { moveThreadDetailBootstrap } from "@/hooks/cache-owners/thread-detail-cache-owner";
-import { useMediaQuery } from "@cloudroom/shared-ui/hooks/use-media-query";
 import { useSystemProviderInfo } from "@/hooks/queries/system-queries";
-import { useCloudroomConnection, cloudFeatureSupported, useOpenCloudFile, useCloudroomThread, useCloudroomThreadWorkspace } from "@/hooks/queries/cloudroom-queries";
+import { useCloudLock, useCloudroomConnection, cloudFeatureSupported, useOpenCloudFile, useCloudroomThread, useCloudroomThreadWorkspace } from "@/hooks/queries/cloudroom-queries";
 import { useNavigate } from "react-router";
 import { useAtom, useAtomValue, useSetAtom } from "jotai";
-import { findPane, replacePaneContent } from "@/lib/split-layout";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import { useDesktopBrowserReveal } from "@/lib/use-desktop-browser-reveal";
+import { findPane, replacePaneContent } from "@/lib/split/layout";
+import { splitLayoutAtom } from "@/lib/split/state";
+import { useDesktopBrowserReveal } from "@/lib/shell/desktop-browser";
 import { atomWithStorage } from "jotai/utils";
 import {
   isRunningThreadRuntimeDisplayStatus,
@@ -35,7 +35,7 @@ import {
   type TimelineTitleActionResolver,
   useThreadTimelineController,
 } from "@/components/thread/timeline";
-import { serializePluginPanelParams } from "@/lib/plugin-json-value";
+import { serializePluginPanelParams } from "@/lib/plugins/panel-params";
 import { ThreadProviderContext } from "@/components/thread/thread-provider-context";
 import {
   cloudGitEnvironmentId,
@@ -48,6 +48,7 @@ import {
   type PromptInput,
   type ThreadListEntry,
   type ThreadWithRuntime,
+  SIDE_CHAT_PLUGIN_ID,
 } from "@cloudroom/domain";
 import type {
   PullRequestMergeMethod,
@@ -57,7 +58,7 @@ import type {
 } from "@cloudroom/server-contract";
 import type { WorkspaceOpenTarget } from "@cloudroom/host-daemon-contract";
 import { appToast } from "@/components/ui/app-toast";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import {
   setPerfUiState,
   useSlowRenderSpan,
@@ -68,14 +69,20 @@ import type {
   ThreadSecondaryPanel as ThreadSecondaryPanelTab,
 } from "@/components/right-panel/store/tab-model";
 import { useForkThreadFromMessage } from "@/hooks/useForkThreadFromMessage";
-import { isThreadForkable } from "@cloudroom/client-core";
+import {
+  isThreadForkable,
+  getProjectComposeRoutePath,
+  getRootComposeRoutePath,
+  getThreadRoutePath,
+  type ThreadRoutePathArgs,
+} from "@cloudroom/client-core";
 import { useRequestEnvironmentAction } from "../../hooks/mutations/environment-mutations";
 import {
   useArchiveThreadAndChildren,
   useMarkThreadRead,
   useUpdateThread,
 } from "../../hooks/mutations/thread-state-mutations";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
 import {
   useCreateThreadQueuedMessage,
   useEditThreadMessage,
@@ -106,7 +113,7 @@ import {
 } from "../../hooks/queries/thread-queries";
 import { isTransientReadError } from "@/hooks/queries/query-helpers";
 import { getPromptDraftAccessor } from "@/hooks/usePromptDraftStorage";
-import { subscribeComposerFocusRequests } from "@/lib/composer-focus-requests";
+import { subscribeComposerFocusRequests } from "@/lib/composer/registry";
 import { ThreadGitActionDialog } from "@/components/dialogs/ThreadGitActionDialog";
 import { PageShell } from "@/components/ui/page-shell.js";
 import { RouteLoadingSkeleton } from "@/components/ui/route-loading-skeleton";
@@ -126,6 +133,7 @@ import { useCreateThreadInEnvironment } from "@/hooks/useCreateThreadInEnvironme
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
 import { selectHosts, useHosts } from "@/hooks/queries/host-queries";
+import { openHostFileInBrowser } from "@/hooks/queries/host-file-preview-query";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useConnectionAwareQueryState } from "@/hooks/queries/connection-aware-query-state";
 import {
@@ -137,41 +145,40 @@ import {
   findEnvironmentDisplayProvider,
   getEnvironmentSummaryChrome,
   isHostAmbiguous,
-} from "@/lib/environment-workspace-display";
+  formatWorkspaceCheckoutDisplay,
+} from "@/lib/display/workspaces";
 import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provider-queries";
 import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
-import { formatWorkspaceCheckoutDisplay } from "@/lib/workspace-checkout-display";
 import {
   getAbsoluteDirname,
   isAbsoluteFilePathWithinRoot,
   resolveAbsoluteFilePath,
-} from "@/lib/absolute-file-path";
+} from "@/lib/links/paths";
 import { getGitStatusDisplay } from "@/components/workspace/workspace-status";
 import {
   selectWorkspaceChangedFilesSection,
   type WorkspaceChangedFileSelection,
 } from "@/components/workspace/workspace-change-summary";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
-import { hasThreadProvisioningFailure } from "@/lib/thread-provisioning-failure";
+import {
+  getThreadDisplayTitle,
+  hasThreadProvisioningFailure,
+} from "@/lib/threads/threads";
 import { hasThreadAuthFailure } from "@/lib/thread-auth-failure";
 import { hasMissingSession } from "@/components/MissingSessionNotice";
 import {
   getMutationErrorMessage,
   showMutationErrorToast,
-} from "@/lib/mutation-errors";
+} from "@/lib/display/errors";
 import {
   isPromptDraftEmpty,
   promptInputToDraft,
   type PromptDraftState,
 } from "@cloudroom/client-core";
-import { createLocalStorageEnumStorage } from "@/lib/browser-storage";
 import {
-  getProjectComposeRoutePath,
-  getRootComposeRoutePath,
-  getThreadRoutePath,
-  isRoutePath,
-  type ThreadRoutePathArgs,
-} from "@/lib/route-paths";
+  createJsonLocalStorage,
+  createLocalStorageEnumStorage,
+} from "@/lib/settings/storage";
+import { isRoutePath } from "@/lib/links/routes";
 import {
   useEnvironmentMergeBase,
   useGitDiffPanel,
@@ -186,6 +193,7 @@ import {
   THREAD_INFO_FIXED_TAB_REFERENCE,
 } from "@/components/right-panel/tabs/thread-info";
 import { ThreadDetailHeader } from "./ThreadDetailHeader";
+import { NeverStopHeaderPill } from "@/components/thread/NeverStopHeaderPill";
 import { SubagentBar } from "./SubagentBar";
 import { showSubagentBarAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
 import {
@@ -222,10 +230,7 @@ import {
   LazyWorkspaceFilePreviewTabContent,
 } from "@/components/right-panel/shell/lazy-chunks";
 import type { BrowserAddressFocusRequest } from "@/components/right-panel/tabs/browser-tab";
-import {
-  SIDE_CHAT_PLUGIN_ID,
-  SIDE_CHAT_PLUGIN_PANEL_ACTION_ID,
-} from "@/lib/side-chat-plugin";
+import { SIDE_CHAT_PLUGIN_PANEL_ACTION_ID } from "@/lib/composer/inputs";
 import { buildSecondaryPanelTabs } from "@/components/right-panel/shell/buildSecondaryPanelTabs";
 import { WorkspaceFileTabIcon } from "@/components/right-panel/tabs/agent-file-edit";
 import {
@@ -238,9 +243,13 @@ import {
   usePublishThreadPanelOpener,
 } from "@/components/plugin/plugin-thread-panel-navigation";
 import { ThreadTimelineNavigationProvider } from "@/components/thread/timeline/ThreadTimelineNavigationContext";
-import { usePluginSlots } from "@/lib/plugin-slots";
-import { getFileExtension, isChatCardPluginInteraction } from "@/lib/plugin-slot-resolvers";
+import { usePluginSlots } from "@/lib/plugins/slots";
+import {
+  getFileExtension,
+  isChatCardPluginInteraction,
+} from "@/lib/plugins/resolvers";
 import { ThreadPendingInteractionBanner } from "@/components/thread/pending-interactions/ThreadPendingInteractionBanner";
+import { CloudDiskNotice } from "@/components/CloudDiskNotice";
 import { CloudUsageLimitNotice } from "@/components/CloudUsageLimitNotice";
 import { PendingClaudeSignInRow } from "@/components/thread/timeline/AuthFailureRow";
 import { BackgroundCommandBubbles } from "@/components/thread/timeline/BackgroundCommandBubble";
@@ -253,24 +262,24 @@ import {
   isDesktopBrowserAvailable,
 } from "@/lib/room-desktop";
 import {
-  openUrlByPreference,
   useOpenLinksInAppBrowserPreference,
-} from "@/lib/in-app-browser-link-preference";
+} from "@/lib/links/link-target";
 import {
+  openUrlByPreference,
   openUrlInExternalBrowser,
   UrlOpenRoutingProvider,
-} from "@/lib/url-open-routing";
+} from "@/lib/links/open-url";
 import {
   AppNavigationHostProvider,
   type AppFilePreviewIntent,
   type AppFixedTabOpenIntent,
-} from "@/lib/app-navigation-host";
-import { openAppFixedTabFromDestinations } from "@/lib/app-fixed-tab-navigation";
+  openAppFixedTabFromDestinations,
+} from "@/lib/shell/navigation";
 import {
   getFileBasename,
-  normalizeExperimentalFileOpenOptions,
   toFilePreviewLineRange,
-} from "@/lib/live-file-navigation";
+} from "@/lib/links/plugin-files";
+import { normalizeExperimentalFileOpenOptions } from "@cloudroom/plugin-sdk/internal/file-navigation-validation";
 import { getFilePreviewLineRangeStart } from "@cloudroom/client-core";
 import {
   useThreadStorageBrowser,
@@ -301,9 +310,12 @@ import {
   resolveThreadWorkspaceOpenPath,
 } from "./threadWorkspaceOpenPath";
 import {
+  asksHostIfFolder,
+  isThreadHostFolder,
+  readRowFilePath,
   resolveThreadLocalFileLink,
   type ThreadLocalFileLinkResolution,
-} from "@/lib/thread-local-file-links";
+} from "@/lib/links/file-links";
 import {
   MarkdownLocalFileContextMenuContext,
   type MarkdownLocalFileContextMenuItem,
@@ -348,6 +360,9 @@ const EMPTY_PROJECT_THREAD_SUBSET_FILTERS =
 const EMPTY_TERMINAL_SESSIONS: readonly TerminalSession[] = [];
 const DEFAULT_PULL_REQUEST_MERGE_METHOD: PullRequestMergeMethod = "merge";
 const PULL_REQUEST_MERGE_METHOD_STORAGE_KEY = "room.pullRequest.mergeMethod";
+const DISMISSED_PULL_REQUEST_BANNERS_STORAGE_KEY =
+  "room.pullRequest.dismissedBanners";
+const MAX_DISMISSED_PULL_REQUEST_BANNERS = 200;
 const REPORT_BUG_PROMPT =
   "Using the 'feedback' tool you have, report the following thing to David, the founder of Cloudroom... ";
 
@@ -357,12 +372,25 @@ function isPullRequestMergeMethod(
   return value === "merge" || value === "squash" || value === "rebase";
 }
 
+function isStringArray(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((entry) => typeof entry === "string")
+  );
+}
+
 const pullRequestMergeMethodAtom = atomWithStorage<PullRequestMergeMethod>(
   PULL_REQUEST_MERGE_METHOD_STORAGE_KEY,
   DEFAULT_PULL_REQUEST_MERGE_METHOD,
   createLocalStorageEnumStorage<PullRequestMergeMethod>(
     isPullRequestMergeMethod,
   ),
+  { getOnInit: true },
+);
+
+const dismissedPullRequestBannersAtom = atomWithStorage<string[]>(
+  DISMISSED_PULL_REQUEST_BANNERS_STORAGE_KEY,
+  [],
+  createJsonLocalStorage<string[]>(isStringArray),
   { getOnInit: true },
 );
 
@@ -619,6 +647,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     staleTime: 5_000,
   });
   const environment = environmentQuery.data;
+  const lock = useCloudLock(thread?.executionTarget);
   const isCloudGit = !thread?.environmentId && thread?.executionTarget === "cloud";
   const gitEnvironmentId = isCloudGit
     ? cloudGitEnvironmentId(thread.id)
@@ -866,6 +895,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
           environmentId={browserDeckEnvironmentId}
           canShowNativeBrowserView={canShowNativeBrowserView}
           canHandleBrowserCommands={canHandleBrowserCommands}
+          canPublish
           onNativeFocus={onNativeFocus}
           threadId={browserDeckThreadId}
           onUpdate={updateBrowserTab}
@@ -988,6 +1018,9 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   const requestEnvironmentAction = useRequestEnvironmentAction();
   const [pullRequestMergeMethod, setPullRequestMergeMethod] = useAtom(
     pullRequestMergeMethodAtom,
+  );
+  const [dismissedPullRequestBanners, setDismissedPullRequestBanners] = useAtom(
+    dismissedPullRequestBannersAtom,
   );
   const markThreadRead = useMarkThreadRead();
   const updateEnvironment = useUpdateEnvironment();
@@ -1133,7 +1166,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   // Feedback #116: users could not find how to report bugs. Fill this composer when empty, else a new thread.
   const reportBug = useCallback(() => {
     void fetchWithAppSurface("/api/v1/cloudroom/bug-report-clicked", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
-    if (isPromptDraftEmpty(selectionPromptDraft.getCurrent())) {
+    if (!lock && isPromptDraftEmpty(selectionPromptDraft.getCurrent())) {
       selectionPromptDraft.setDraft({ text: REPORT_BUG_PROMPT, mentions: [], attachments: [] });
       setComposerFocusRequestNonce((nonce) => nonce + 1);
       return;
@@ -1141,10 +1174,8 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     void navigate(getRootComposeRoutePath(), {
       state: { focusPrompt: true, initialPrompt: REPORT_BUG_PROMPT, replaceInitialPrompt: true },
     });
-  }, [navigate, selectionPromptDraft]);
+  }, [lock, navigate, selectionPromptDraft]);
   // Mobile PWA header is tight; show only the bug icon so the title keeps its room.
-  const isStandaloneApp = useMediaQuery("(display-mode: standalone)");
-  const showReportBugIconOnly = renderSecondaryPanelAsDrawer && isStandaloneApp;
   const [sentMessageEditSession, setSentMessageEditSession] =
     useState<SentMessageEditSession | null>(null);
   const [sentMessageEditHostElement, setSentMessageEditHostElement] =
@@ -1445,6 +1476,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   // thread, and this empty Cloud thread is archived so the message can't also run here at the reset. Stop can't cancel
   // a first message whose start Cloud refuses, so archiving is the guard; Unarchive brings it back.
   const waitsToStart = isCloudThread && !cloudThreadState.data?.sessionId && (cloudThreadState.data?.pendingDelivery ?? 0) > 0;
+  const fullDisk = isCloudThread && thread?.archivedAt === null && !cloudThreadState.data?.usageLimit && cloudThreadState.data?.disk?.paused ? cloudThreadState.data.disk : null;
   const runFirstMessageLocally = useCallback(() => {
     if (!thread) return;
     const text = displayedTimelineRows.find((row) => row.kind === "conversation" && row.role === "user")?.text ?? "";
@@ -1457,7 +1489,9 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   }, [archiveThread, displayedTimelineRows, navigate, setRootComposeProjectId, thread]);
   const cloudWorkspace = useCloudroomThreadWorkspace(
     threadId,
-    isCloudThread && isPaneVisible && Boolean(cloudThreadState.data?.sessionId),
+    isCloudThread &&
+      isPaneVisible &&
+      (Boolean(cloudThreadState.data?.sessionId) || macIsOff()),
   );
   const timelineWorkspaceRootPath =
     environment?.path ?? cloudWorkspace.data?.path ?? undefined;
@@ -1689,10 +1723,14 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     );
   const openBrowserTabAndReveal = useCallback(
     (url?: string) => {
-      openBrowserTab(url);
+      // A link clicked again goes back to its tab.
+      const href = url && URL.canParse(url) ? new URL(url).href : null;
+      const shown = browserTabs.find((tab) => tab.url === href);
+      if (shown) activateTab(shown.id);
+      else openBrowserTab(url);
       openCompactDrawer();
     },
-    [openBrowserTab, openCompactDrawer],
+    [activateTab, browserTabs, openBrowserTab, openCompactDrawer],
   );
   const handleOpenUrlByPreference = useCallback(
     (url: string) =>
@@ -2096,6 +2134,28 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   const pullRequest = getEnvironmentPullRequestFromResponse(
     pullRequestQuery.data,
   );
+  const dismissedPullRequestKey =
+    thread && pullRequest ? `${thread.id}:${pullRequest.url}` : null;
+  const visibleBannerPullRequest =
+    pullRequest &&
+    dismissedPullRequestKey !== null &&
+    dismissedPullRequestBanners.includes(dismissedPullRequestKey)
+      ? null
+      : pullRequest;
+  const handleDismissPullRequestBanner = useCallback(() => {
+    if (!dismissedPullRequestKey) {
+      return;
+    }
+    setDismissedPullRequestBanners((current) => {
+      if (current.includes(dismissedPullRequestKey)) {
+        return current;
+      }
+      const next = [...current, dismissedPullRequestKey];
+      return next.length > MAX_DISMISSED_PULL_REQUEST_BANNERS
+        ? next.slice(-MAX_DISMISSED_PULL_REQUEST_BANNERS)
+        : next;
+    });
+  }, [dismissedPullRequestKey, setDismissedPullRequestBanners]);
   const threadEnvironmentId = thread?.environmentId;
   const handlePullRequestReady = useCallback(async () => {
     if (!threadEnvironmentId) {
@@ -2441,7 +2501,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       openWorkspaceFile,
     ],
   );
-  const handleOpenTimelineLocalFileLink = useCallback(
+  const openTimelineLocalFileLink = useCallback(
     (
       link: ThreadTimelineLocalFileLink,
       options?: ThreadSecondaryPanelFileOpenOptions,
@@ -2497,6 +2557,39 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       workspacePreviewRootPath,
     ],
   );
+  // A click on an extensionless file:// link previews the file, unless this Local thread's host says
+  // it's a folder: then it reveals it (#4190).
+  const handleOpenTimelineLocalFileLink = useCallback(
+    (
+      link: ThreadTimelineLocalFileLink,
+      options?: ThreadSecondaryPanelFileOpenOptions,
+    ) => {
+      if (
+        !asksHostIfFolder({
+          cloud: isCloudThread,
+          hostFileLinksAvailable,
+          link,
+          threadStorageRootPath,
+          viewerChosen: options !== undefined,
+          workspaceRootPath: workspacePreviewRootPath,
+        })
+      ) {
+        return openTimelineLocalFileLink(link, options);
+      }
+      void isThreadHostFolder(threadId, link.path).then((folder) =>
+        openTimelineLocalFileLink(folder ? { ...link, folder: true } : link),
+      );
+      return true;
+    },
+    [
+      hostFileLinksAvailable,
+      isCloudThread,
+      openTimelineLocalFileLink,
+      threadId,
+      threadStorageRootPath,
+      workspacePreviewRootPath,
+    ],
+  );
   const handleAutoOpenImage = useCallback(
     (link: ThreadTimelineLocalFileLink): boolean => {
       const { kind } = resolveThreadLocalFileLink({
@@ -2545,6 +2638,12 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
           return () => {
             openSecondaryPanelDiffFile(action.path);
           };
+        case "open-file": {
+          const path = readRowFilePath(action.path, action.cwd || timelineWorkspaceRootPath);
+          return path
+            ? () => void handleOpenTimelineLocalFileLink({ lineRange: null, path })
+            : null;
+        }
         case "open-plugin-side-chat":
           return () => {
             handleOpenTimelinePluginPanel({
@@ -2557,7 +2656,13 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
           return assertNever(action);
       }
     },
-    [openSecondaryPanelDiffFile, handleOpenTimelinePluginPanel, threadId],
+    [
+      handleOpenTimelineLocalFileLink,
+      handleOpenTimelinePluginPanel,
+      openSecondaryPanelDiffFile,
+      threadId,
+      timelineWorkspaceRootPath,
+    ],
   );
   const metadataStorage = useMemo(
     () =>
@@ -2625,6 +2730,11 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   const handleRevealInFinder =
     !isCloudThread && canRevealInFinder
       ? (path: string) => void revealPathInFinder({ lineNumber: null, path })
+      : undefined;
+  const browserHostId = environment?.hostId ?? null;
+  const handleOpenInBrowser =
+    !isCloudThread && browserHostId !== null
+      ? (path: string) => void openHostFileInBrowser(browserHostId, path)
       : undefined;
   const workspaceOpenPath = resolveThreadWorkspaceOpenPath({
     canOpenWorkspace: canOpenPreferredDirectoryTarget,
@@ -2933,10 +3043,19 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
         gitActions.threadGitActionDialog.onOpen(action.target);
       },
     }));
+  // A phone's header keeps its room for the title: Report a bug moves into the ⋯ menu.
   const responsiveHeaderActions = [
     ...responsiveWorkspaceActions,
     ...responsiveGitActions,
+    ...(renderSecondaryPanelAsDrawer
+      ? [{ icon: "Bug" as const, label: "Report a bug", onSelect: reportBug }]
+      : []),
   ];
+  // On a phone it would cover the messages. Each message has its own side chat button there.
+  const startSideChat =
+    isSideChatThread || renderSecondaryPanelAsDrawer || lock
+      ? undefined
+      : sideChatAction?.onSelect;
   const timelineHeader = (
     <ThreadDetailHeader
       actionsMenu={
@@ -2952,7 +3071,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       isSecondaryPanelOpen={isSecondaryPanelOpen}
       onClosePane={onRequestClose ?? undefined}
       onToggleSecondaryPanel={toggleSecondaryPanel}
-      onStartSideChat={isSideChatThread ? undefined : sideChatAction?.onSelect}
+      onStartSideChat={startSideChat}
       pluginActions={
         <PluginThreadHeaderActions
           threadId={thread.id}
@@ -2961,18 +3080,20 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       }
       shareButton={
         <>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-7 gap-1.5 px-2 text-xs text-muted-foreground opacity-35 transition-[color,background-color,opacity] hover:text-foreground hover:opacity-100 focus-visible:opacity-100"
-            onClick={reportBug}
-            aria-label={showReportBugIconOnly ? "Report a bug" : undefined}
-          >
-            <Icon name="Bug" className="size-3.5" />
-            {showReportBugIconOnly ? null : "Report a bug"}
-          </Button>
-          <ThreadShareButton threadId={thread.id} />
+          <NeverStopHeaderPill thread={thread} />
+          {renderSecondaryPanelAsDrawer ? null : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 gap-1.5 px-2 text-xs text-muted-foreground opacity-35 transition-[color,background-color,opacity] hover:text-foreground hover:opacity-100 focus-visible:opacity-100"
+              onClick={reportBug}
+            >
+              <Icon name="Bug" className="size-3.5" />
+              Report a bug
+            </Button>
+          )}
+          {lock ? null : <ThreadShareButton key={thread.id} threadId={thread.id} />}
         </>
       }
       threadId={thread.id}
@@ -2999,6 +3120,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       onPullRequestMerge={handlePullRequestMerge}
       onPullRequestDraft={handlePullRequestDraft}
       onPullRequestReady={handlePullRequestReady}
+      onDismissPullRequest={handleDismissPullRequestBanner}
       pullRequestMergeMethod={pullRequestMergeMethod}
       onChangedFileClick={handleChangedFileClick}
       projectId={projectId}
@@ -3042,7 +3164,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       activeWorkflows={activeWorkflows}
       activeBackgroundCommands={activeBackgroundCommands}
       childPendingInteractions={childPendingInteractions}
-      pullRequest={pullRequest}
+      pullRequest={visibleBannerPullRequest}
       promptSuggestionTurnKey={
         timelineLoading && timelineRows.length === 0
           ? null
@@ -3131,6 +3253,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             })}
             onOpenInEditor={handleOpenFileInEditor}
             onRevealInFinder={handleRevealInFinder}
+            onOpenInBrowser={handleOpenInBrowser}
             onSelectionAddToChat={handleSelectionAddToChat}
             source={tab.source}
             statusLabel={tab.statusLabel}
@@ -3160,6 +3283,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             })}
             onOpenInEditor={handleOpenHostFileInEditor}
             onRevealInFinder={handleRevealInFinder}
+            onOpenInBrowser={handleOpenInBrowser}
             onDownload={isCloudThread ? openCloudFile : undefined}
             onSelectionAddToChat={handleSelectionAddToChat}
             threadId={thread.id}
@@ -3187,6 +3311,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             })}
             onOpenInEditor={handleOpenStorageFileInEditor}
             onRevealInFinder={handleRevealInFinder}
+            onOpenInBrowser={handleOpenInBrowser}
             onSelectionAddToChat={handleSelectionAddToChat}
             threadId={thread.id}
           />
@@ -3252,7 +3377,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
                 {showSubagentBar ? (
                   <SubagentBar
                     childThreads={childThreadSubsetQuery.data ?? []}
-                    reserveRight={!isSideChatThread && sideChatAction != null}
+                    reserveRight={startSideChat != null}
                   />
                 ) : null}
               </>
@@ -3261,6 +3386,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             isSecondaryPanelOpen={isSecondaryPanelOpen}
             isConversationCollapsed={isConversationCollapsed}
             isBoundedPane={isBoundedPane}
+            lock={lock}
             onToggleSecondaryPanel={toggleSecondaryPanel}
             onToggleConversationCollapse={toggleConversationCollapse}
             renderHostedPanel={(panel) => (
@@ -3360,6 +3486,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
                 waitingCommands.length > 0 ||
                 chatCardInteraction ||
                 cloudThreadState.data?.usageLimit ||
+                fullDisk ||
                 (isCloudThread &&
                   thread.archivedAt === null &&
                   !thread.teleport &&
@@ -3381,6 +3508,17 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
                         launchCap={cloudThreadState.data.launchCap}
                         onRunLocal={waitsToStart ? runFirstMessageLocally : undefined}
                         className="mt-1 px-2"
+                      />
+                    )}
+                    {fullDisk && (
+                      <CloudDiskNotice
+                        key={thread.id}
+                        chat
+                        threadId={thread.id}
+                        disk={fullDisk}
+                        awake={cloudThreadState.data?.awake}
+                        vps={cloudThreadState.data?.vps}
+                        messageWaits={(cloudThreadState.data?.pendingDelivery ?? 0) > 0}
                       />
                     )}
                     {isCloudThread &&
@@ -3449,6 +3587,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
                     isRunningThreadRuntimeDisplayStatus(
                       thread.runtime.displayStatus,
                     ))) &&
+                !fullDisk &&
                 !isThreadTimelinePending,
               ongoingIndicatorLabel:
                 thread.runtime.displayStatus === "host-reconnecting"

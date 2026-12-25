@@ -939,6 +939,58 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     );
   });
 
+  it("repairs a stalled legacy machine found by its host ID and restarts its daemon (#3421)", () => {
+    const home = createFixture();
+    const dataDir = join(
+      home.homeDir,
+      ".cloudroom-machines/machine.cloudroom.dev",
+    );
+    const legacy = join(dataDir, "npm/lib/node_modules/bb-app");
+    for (const module of ["node-pty", "@parcel/watcher"]) {
+      mkdirSync(join(legacy, "node_modules", module), { recursive: true });
+      writeFileSync(join(legacy, "node_modules", module, "index.js"), "");
+    }
+    mkdirSync(join(dataDir, "npm/bin"));
+    symlinkSync(
+      "../lib/node_modules/bb-app/dist/room-cli.js",
+      join(dataDir, "npm/bin/room-cli"),
+    );
+    const fixture = { ...home, dataDir: realpathSync(dataDir) };
+    writeServerInstallTools(fixture, 200);
+    const pidPath = join(fixture.dataDir, "install-daemon.pid");
+    const pids: number[] = [];
+    try {
+      const installed = runScript(JOIN_ARGS, fixture, {
+        ROOM_INSTALL_SKIP_SERVICE: "1",
+      });
+      expect(installed.status, installed.stderr).toBe(0);
+      pids.push(Number(readFileSync(pidPath, "utf8")));
+
+      const repaired = runScript(
+        ["--repair", "--host-id", "host-test"],
+        fixture,
+        { ROOM_DATA_DIR: undefined },
+      );
+      expect(repaired.status, repaired.stderr).toBe(0);
+      pids.push(Number(readFileSync(pidPath, "utf8")));
+      expect(repaired.stdout).toContain("Installing the server's bb-app build");
+      expect(repaired.stdout).toContain("already joined");
+      expect(
+        readFileSync(join(fixture.dataDir, "curl.log"), "utf8").match(
+          /\/install\/bb-app\.tgz/gu,
+        ),
+      ).toHaveLength(2);
+      expect(() => process.kill(pids[0]!, 0)).toThrow();
+      expect(() => process.kill(pids[1]!, 0)).not.toThrow();
+    } finally {
+      for (const pid of pids) {
+        try {
+          process.kill(pid, "SIGTERM");
+        } catch {}
+      }
+    }
+  });
+
   it("rejects a server host artifact whose digest does not match", () => {
     const fixture = createFixture();
     writeServerInstallTools(fixture, 200, "a".repeat(64));

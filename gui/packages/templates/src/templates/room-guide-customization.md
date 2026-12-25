@@ -107,10 +107,12 @@ reversed. Shift+Enter inserts a newline. On coarse-pointer touch devices, the
 software-keyboard Return path inserts a newline. iPadOS WebKit preserves these
 Enter shortcuts for a connected Magic Keyboard.
 
-Settings → General also includes `streamerMode`, which defaults to false. Turn
-it on to hide every `customModels` entry from `~/.bb/config.json` in all model
-lists (pickers, `room-cli provider models`, and the SDK) during a screen share. The
-entries stay in the config file.
+The `streamerMode` setting defaults to false. Turn it on to cover API keys, emails,
+IP addresses, and the user's own "Also hide" list on screen during a recording or
+a screen share. It belongs to the optional Streamer mode plugin: turning it on
+installs the plugin if needed, and disabling or removing the plugin turns it off.
+Early-access models and `customModels` entries stay in every model list; on
+screen, only the first letter of their names shows.
 
 Settings → General includes `managedBranchPrefix`, which defaults to
 `cloudroom/`. Cloudroom puts it in front of every branch name it creates for a worktree, so
@@ -122,7 +124,7 @@ branches cloudroom creates after the change.
   room-cli settings show
   room-cli settings ai-services
   room-cli settings general <key> <value>
-  room-cli settings completed-turns [provider-id] [collapse|flat|default]
+  room-cli settings completed-turns [collapse|flat|default]
   room-cli settings experiment <key> <value>
   room-cli settings usage [--machine <id-or-name>]
   room-cli settings version [--force]
@@ -137,13 +139,10 @@ settings (`ROOM_INFERENCE`, `ROOM_INFERENCE_FALLBACK`, `ROOM_TRANSCRIPTION`, set
 `room-cli settings show`. Boolean preferences take `true`, `false`, `on`, or `off`,
 and `null` clears a preference that can be unset.
 
-`room-cli settings completed-turns` lists how each provider shows a finished turn:
-`collapse` folds the turn's work into one "Worked for" row and keeps the final
-answer visible, and `flat` keeps every step visible. Each provider has a
-default (Claude Code is `flat`, the other first-party providers `collapse`).
-`room-cli settings completed-turns <provider-id> <collapse|flat>` overrides it for
-that provider, and `default` removes the override. Settings → Agents → Harness has
-the same per-provider switch.
+`room-cli settings completed-turns` shows or sets how finished turns render across
+all harnesses: `collapse` (the default) folds a turn's work into one "Worked for"
+row and keeps the final answer visible, and `flat` keeps every step visible.
+Settings → General → Threads & editing has the same switch.
 
 The default-off `changelogPreview` experiment shows the latest release notes
 as a compact, dismissible card on Settings → Updates.
@@ -268,6 +267,9 @@ once on a conflict. `reset` writes the default. The SDK offers
 
 By project (`project`) is the default for `sidebar.organizationMode` when no
 value is saved. Existing server and legacy browser choices are preserved.
+In By project view, `room-cli settings ui set sidebar.autoLiftActiveProjects true`
+moves a project to the top when you start a thread or send a message in it.
+This is off by default (Settings → Appearance → Auto-lift active projects).
 
 Every thread-list header's actions menu offers New project, Organize, and Sort by.
 There is no New section button; create one with `room-cli thread section create <name>`.

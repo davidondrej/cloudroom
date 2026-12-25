@@ -11,7 +11,7 @@ import { threadsQueryKey } from "@/hooks/queries/query-keys";
 import { makeThreadListEntry } from "@cloudroom/test-helpers/domain-fixtures";
 import { conversationRow } from "@/test/fixtures/thread-timeline-rows";
 import { ThreadTimelineRows } from "./ThreadTimelineRows";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 function flushCacheNotifications(): Promise<void> {
   return act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));

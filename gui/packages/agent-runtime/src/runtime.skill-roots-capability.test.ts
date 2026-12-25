@@ -123,6 +123,44 @@ describe("skills/configure handshake capability", () => {
     );
   });
 
+  it("re-sends a provider's newer catalog to its running bridge only (#4264)", async () => {
+    const record = createScriptedEchoRequestRecord();
+    const runtime = withBridgeLaunch(
+      createAgentRuntime({
+        workspacePath,
+        env: record.env,
+        skillRoots: [
+          { id: "global-skills:old", path: stageSkillRoot(), skills: [] },
+        ],
+        onEvent: () => {},
+        onToolCall: async () => ({ contentItems: [], success: true }),
+      }),
+      createScriptedEchoLaunch(),
+    );
+    runtimes.push(runtime);
+    await runtime.startThread({
+      environmentId: "env-1",
+      projectId: "p1",
+      providerId: "fake",
+      threadId: "t1",
+      options: fullRuntimeOptions,
+    });
+    const newer = { id: "global-skills:new", path: workspacePath, skills: [] };
+    // Another provider's catalog never reaches this bridge.
+    await runtime.configureSkillRoots?.({
+      providerId: "codex",
+      roots: [{ ...newer, id: "global-skills:codex" }],
+    });
+    await runtime.configureSkillRoots?.({ providerId: "fake", roots: [newer] });
+    const sent = record
+      .read()
+      .filter((entry) => entry.method === "skills/configure");
+    expect(sent.map((entry) => entry.params?.roots)).toEqual([
+      [expect.objectContaining({ id: "global-skills:old" })],
+      [newer],
+    ]);
+  });
+
   it("rejects a relative skill root path", () => {
     expect(() =>
       createAgentRuntime({

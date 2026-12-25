@@ -17,11 +17,18 @@
 #
 # Installed to ~/.deepapi/deepapi (on PATH) by update-skill.sh (run by install.sh).
 set -u
+# Never trace or echo: the key would show up in the trace (#4052).
+{ set +xv; } 2>/dev/null
 # Bash 5.2+ treats \ and & in ${var//pat/rep} replacements specially;
 # json_string relies on the classic behavior. No-op on older bash.
 shopt -u patsub_replacement 2>/dev/null || true
 
-CLI_VERSION=3
+CLI_VERSION=4
+# Check the host once per command, before parallel searches fork.
+inline_consent=0
+if [ -n "${ROOM_THREAD_ID:-}${ROOM_PROJECT_ID:-}" ] && room-cli deepapi-consent supported >/dev/null 2>&1; then
+  inline_consent=1
+fi
 if [ -z "${DEEPAPI_API_KEY:-}" ] && [ -f "$HOME/.deepapi/env" ]; then
   . "$HOME/.deepapi/env"
 fi
@@ -92,7 +99,7 @@ url_encode() {
 
 # request METHOD PATH BODY ACCEPT [extra curl args...]: one call with the
 # standard headers. Only /v1 paths, so the key can never leave BASE_URL; the
-# body goes through stdin, so a body starting with @ is never read as a file.
+# body goes in a file, so a body starting with @ is never read as a file name.
 check_path() {
   case "$1" in
     /v1|/v1/*|/v1\?*) ;;
@@ -103,29 +110,57 @@ check_path() {
   esac
 }
 
+# curl BODY [curl args...]: the key goes in a config on curl's stdin, never in its
+# arguments or on disk. A body goes in a private temp file, removed when curl ends.
+curl_with_key() {
+  local body=$1
+  shift
+  if [ -z "$body" ]; then
+    printf 'header = %s\n' "$(json_string "Authorization: Bearer $DEEPAPI_API_KEY")" | curl -K - "$@"
+    return
+  fi
+  (
+    umask 077
+    f=$(mktemp "${TMPDIR:-/tmp}/deepapi.XXXXXX" 2>/dev/null || mktemp /tmp/deepapi.XXXXXX) || { echo "deepapi: could not create a temp file for the request body" >&2; exit 2; }
+    trap 'rm -f "$f"' EXIT
+    trap 'exit 130' HUP INT TERM
+    printf '%s' "$body" > "$f" || { echo "deepapi: could not write request body to a temp file" >&2; exit 2; }
+    curl_with_key "" "$@" -H "Content-Type: application/json" --data-binary "@$f"
+  )
+}
+
 request() {
   local method=$1 path=$2 body=${3:-} accept=$4
   shift 4
   check_path "$path"
   local args=(-sS --max-time 300 -X "$method" "$BASE_URL$path"
-    -H "Authorization: Bearer $DEEPAPI_API_KEY"
     -H "Accept: $accept"
     -H "X-DeepAPI-Client: cli/$CLI_VERSION")
   [ -z "$SKILL_VERSION" ] || args+=(-H "X-DeepAPI-Skill-Version: $SKILL_VERSION")
-  if [ "$method" = "GET" ] || [ "$method" = "DELETE" ]; then
-    if [ -n "$body" ]; then
-      printf '%s' "$body" | curl "${args[@]}" "$@" \
-        -H "Content-Type: application/json" --data-binary @-
-    else
-      curl "${args[@]}" "$@"
-    fi
-  else
+  if [ "$method" != "GET" ] && [ "$method" != "DELETE" ]; then
     [ -n "$body" ] || body="{}"
-    printf '%s' "$body" | curl "${args[@]}" "$@" \
-      -H "Content-Type: application/json" \
-      -H "Idempotency-Key: cli-$(new_key)" \
-      --data-binary @-
+    args+=(-H "Idempotency-Key: cli-$(new_key)")
   fi
+  if [ "$method" != POST ] || [ "$inline_consent" != 1 ]; then
+    curl_with_key "$body" "${args[@]}" "$@"
+    return
+  fi
+  args+=(-H "X-Cloudroom-Consent: inline")
+  # Only an actual challenge can open the card. Retry once with the same idempotency key.
+  (
+    local headers result card
+    headers=$(mktemp "${TMPDIR:-/tmp}/deepapi.XXXXXX") || exit 1
+    trap 'rm -f "$headers"' EXIT
+    result=$(curl_with_key "$body" "${args[@]}" "$@" --dump-header "$headers") || exit 1
+    card=$(awk 'tolower($1)=="x-cloudroom-consent:" {sub(/\r$/, "", $2); print $2}' "$headers")
+    if [[ "$card" =~ ^[0-9a-f-]{36}$ ]] && grep -q '^HTTP/[^ ]* 403' "$headers" &&
+       room-cli deepapi-consent "$card" >/dev/null 2>&1; then
+      curl_with_key "$body" "${args[@]}" "$@"
+    else
+      [ "$accept" != application/json ] || cat "$headers"
+      printf '%s' "$result"
+    fi
+  )
 }
 
 # Value of key=value in a [deepapi] header line, or nothing.

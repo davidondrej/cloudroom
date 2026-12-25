@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { COMPUTER } from "@cloudroom/domain";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
-import { withLocalStorage } from "@/lib/browser-storage";
+import { withLocalStorage } from "@/lib/settings/storage";
 import { LAPTOP_HINT_PROMPT, useLaptopHint, type LaptopHint } from "@/lib/laptop-hints";
 import { reportUpgradePromptClick, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
 

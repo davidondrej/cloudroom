@@ -1,6 +1,10 @@
+import {
+  experimental_copyWithoutLinks as copyWithoutLinks,
+  type ExperimentalCopySkipReason as CopySkipReason,
+} from "@cloudroom/plugin-sdk/host";
 import { runGit } from "room-environment-provider-host/git";
 import { constants as fsConstants } from "node:fs";
-import fs from "node:fs/promises";
+import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { throwIfProvisionAborted } from "room-environment-provider-host/transcript";
 
@@ -39,17 +43,28 @@ function isMissingFileError(error: unknown): boolean {
   );
 }
 
+// The text only becomes Git patterns, so a linked `.worktreeinclude` still counts. O_NONBLOCK keeps a FIFO an agent
+// left in its place from hanging the open.
 async function readIncludeFile(sourcePath: string): Promise<string | null> {
+  let handle: FileHandle;
   try {
-    return await fs.readFile(
+    handle = await fs.open(
       path.join(sourcePath, WORKTREE_INCLUDE_FILE_NAME),
-      "utf8",
+      fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0),
     );
   } catch (error) {
     if (isMissingFileError(error)) {
       return null;
     }
     throw error;
+  }
+  try {
+    if (!(await handle.stat()).isFile()) {
+      throw new Error("not a regular file");
+    }
+    return await handle.readFile("utf8");
+  } finally {
+    await handle.close();
   }
 }
 
@@ -97,25 +112,15 @@ async function listMatchingFiles(
   return result.stdout.split("\0").filter(Boolean);
 }
 
-async function pathPresent(targetPath: string): Promise<boolean> {
-  try {
-    await fs.lstat(targetPath);
-    return true;
-  } catch (error) {
-    if (isMissingFileError(error)) {
-      return false;
-    }
-    throw error;
-  }
-}
-
-function isInside(parentRealPath: string, childRealPath: string): boolean {
-  const relative = path.relative(parentRealPath, childRealPath);
-  return (
-    relative === "" ||
-    (!relative.startsWith("..") && !path.isAbsolute(relative))
-  );
-}
+const SKIPPED: Record<CopySkipReason, string> = {
+  link: "symlink",
+  link_in_path: "a folder in its path is a symlink",
+  many_names: "has more than one name (a hard link)",
+  not_a_file: "not a regular file",
+  exists: "already exists in the worktree",
+  outside: "destination escapes the worktree",
+  missing: "no longer exists",
+};
 
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -124,13 +129,25 @@ function describeError(error: unknown): string {
 export async function copyWorktreeIncludeFiles(
   args: CopyWorktreeIncludeFilesArgs,
 ): Promise<CopyWorktreeIncludeFilesResult> {
-  const contents = await readIncludeFile(args.sourcePath);
+  // An agent can write the checkout, so each listed file is read once, from a handle no link led to, and only if it
+  // is a regular file with one name (docs/scopes/security.md). The checkout is resolved once, before Git lists
+  // anything, so a link of the user's own above it still works and one swapped in later fails the checks.
+  let sourceRoot: string;
+  try {
+    sourceRoot = await fs.realpath(args.sourcePath);
+  } catch (error) {
+    if (isMissingFileError(error)) {
+      return EMPTY_RESULT;
+    }
+    throw error;
+  }
+  const contents = await readIncludeFile(sourceRoot);
   if (contents === null || !hasPattern(contents)) {
     return EMPTY_RESULT;
   }
 
   const relativePaths = await listMatchingFiles(
-    args.sourcePath,
+    sourceRoot,
     rootedPathspecs(contents),
     args.signal,
   );
@@ -138,9 +155,9 @@ export async function copyWorktreeIncludeFiles(
     return { ran: true, copied: [], skipped: [] };
   }
 
-  let targetRealPath: string;
+  let targetRoot: string;
   try {
-    targetRealPath = await fs.realpath(args.targetPath);
+    targetRoot = await fs.realpath(args.targetPath);
   } catch (error) {
     return {
       ran: true,
@@ -153,26 +170,20 @@ export async function copyWorktreeIncludeFiles(
   const skipped: string[] = [];
   for (const relativePath of relativePaths) {
     throwIfProvisionAborted(args.signal);
-    const sourceFile = path.join(args.sourcePath, relativePath);
-    const targetFile = path.join(targetRealPath, relativePath);
     try {
-      const stats = await fs.lstat(sourceFile);
-      if (stats.isSymbolicLink()) {
-        skipped.push(`${relativePath}: symlink`);
-        continue;
+      const result = await copyWithoutLinks({
+        sourceRoot,
+        sourcePath: relativePath,
+        targetRoot,
+        targetPath: relativePath,
+        mode: "add",
+      });
+      if (result.copied.length > 0) {
+        copied.push(relativePath);
       }
-      if (await pathPresent(targetFile)) {
-        skipped.push(`${relativePath}: already exists in the worktree`);
-        continue;
+      for (const skip of result.skipped) {
+        skipped.push(`${relativePath}: ${SKIPPED[skip.reason]}`);
       }
-      await fs.mkdir(path.dirname(targetFile), { recursive: true });
-      const parentRealPath = await fs.realpath(path.dirname(targetFile));
-      if (!isInside(targetRealPath, parentRealPath)) {
-        skipped.push(`${relativePath}: destination escapes the worktree`);
-        continue;
-      }
-      await fs.copyFile(sourceFile, targetFile, fsConstants.COPYFILE_EXCL);
-      copied.push(relativePath);
     } catch (error) {
       skipped.push(`${relativePath}: ${describeError(error)}`);
     }

@@ -24,10 +24,12 @@ import {
   type CommandOf,
 } from "../command-dispatch-support.js";
 import {
+  ensureContainedRealDirectory,
   requireContainedPath,
   stagePromptAttachmentGroups,
   stagePromptAttachments,
 } from "./prompt-attachments.js";
+import { teleportStagingPath } from "./teleport.js";
 import {
   providerInstallationGateKey,
   untilAborted,
@@ -81,6 +83,11 @@ export async function deleteThreadStorage(
   );
   await fs.rm(storagePath, { recursive: true, force: true });
   await deleteChatFileCopies(options.dataDir, command.threadId);
+  if (/^[a-zA-Z0-9_-]+$/.test(command.threadId))
+    await fs.rm(teleportStagingPath(options.dataDir, command.threadId), {
+      recursive: true,
+      force: true,
+    });
 }
 
 type ThreadStartRuntimeCommand =
@@ -232,6 +239,7 @@ async function resolveThreadStartRuntime(
   const entry = await requireResolvedWorkspaceForCommand({
     environmentId: command.environmentId,
     injectedSkillSources: command.injectedSkillSources,
+    providerId: command.providerId,
     runtimeManager: options.runtimeManager,
     targetThreadId: command.threadId,
     workspaceContext: command.workspaceContext,
@@ -318,6 +326,8 @@ async function resumeBeforeTurn(
   const retryUntil = Date.now() + RESUME_RETRY_FOR_MS;
   const stopped = () =>
     options.isThreadStopPending?.(threadId) === true ||
+    (command.resumeContext.providerId === "pi" &&
+      options.isThreadEnded?.(threadId)) ||
     options.sessionSignal?.aborted === true;
   const stoppedBeforeSend = (cause?: unknown) =>
     options.sessionSignal?.aborted === true
@@ -412,12 +422,11 @@ export async function startThread(
 ): Promise<HostDaemonCommandResult<"thread.start">> {
   await requireSupportedProviderCliForThreadStart({ command, options });
   if (command.threadStoragePath) {
-    const confined = requireContainedPath(
+    await ensureContainedRealDirectory(
       options.threadStorageRootPath,
       command.threadStoragePath,
       "Thread storage path escapes the storage root",
     );
-    await fs.mkdir(confined, { recursive: true });
   }
   const staged = await stageThreadCommandInput({
     command,
@@ -559,6 +568,7 @@ export async function ensureThreadRuntime(
   const entry = await requireResolvedWorkspaceForCommand({
     environmentId: command.environmentId,
     injectedSkillSources: resumeContext.injectedSkillSources,
+    providerId: resumeContext.providerId,
     runtimeManager: options.runtimeManager,
     targetThreadId: command.threadId,
     workspaceContext: resumeContext.workspaceContext,
@@ -665,6 +675,9 @@ async function steerSubmittedTurn(
       options: command.options,
       contributedEnv: command.resumeContext.contributedEnv,
       instructions: command.resumeContext.instructions,
+      ...(command.target.mode !== "start" && command.target.interrupt
+        ? { interrupt: true }
+        : {}),
     });
 
     if (result.status === "steered") {

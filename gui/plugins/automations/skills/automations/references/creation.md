@@ -13,8 +13,10 @@ Agent mode flags:
 ```text
 --prompt <prompt>              Prompt to run when due
 --provider <id>                Provider ID
---model <model>                Model ID
---reasoning <level>            none, low, medium, high, xhigh, ultracode, max, or ultra
+--model <model>                Model ID, or its family alone (astra, opus): a loop runs the newest of its family
+--pin-model                    Keep the exact model (--no-pin-model follows again)
+--fallback off                 At its agent's plan limit, wait for the reset instead of running on a fallback agent
+--reasoning <level>            none, low, medium, high, xhigh, ultracode, max, ultra, or persistent
 --agent <provider,model[,level]> Repeat 2-8 times: agents that take turns, one per run, in
                                order; one that can't run is skipped. Replaces the three above
 --service-tier <tier>          default or fast (update also accepts none to clear)
@@ -43,6 +45,6 @@ Script mode flags:
 --script-file <path>           Copy script content from a file on a host
 --host <name-or-id>            Host that owns --script-file (default: thread host or server)
 --interpreter <name>           bash, sh, node, or python3
---timeout <ms>                 Timeout in milliseconds, default 120000, max 900000
+--timeout <duration>           Like 30s or 5m, or plain milliseconds; 1s to 15m, default 2m
 --env-json <json>              Script variables as a string-to-string JSON object
 ```

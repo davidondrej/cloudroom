@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import type { CachedItem, IssueDetail, PullDetail } from "./contract.js";
+import { parseGithubRemote } from "@cloudroom/domain/github-remote";
 
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 
@@ -36,13 +37,7 @@ export const defaultCommandRunner: CommandRunner = (cmd, args, opts) =>
     );
   });
 
-export function parseGithubRemote(url: string): string | null {
-  const cleaned = url.trim().replace(/\.git$/, "");
-  const ssh = /^git@github\.com:([\w.-]+\/[\w.-]+)$/i.exec(cleaned);
-  if (ssh) return ssh[1]!;
-  const https = /^(?:https?|ssh):\/\/(?:[^@]+@)?github\.com\/([\w.-]+\/[\w.-]+)$/i.exec(cleaned);
-  return https ? https[1]! : null;
-}
+export { parseGithubRemote };
 
 export function parsePullUrl(url: string): { repo: string; number: number } | null {
   const m = /^https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)(?:[/?#].*)?$/i.exec(url.trim());
@@ -151,17 +146,18 @@ export class GhClient {
     }
   }
 
-  async fetchRepoItems(repo: string): Promise<CachedItem[]> {
+  async fetchRepoItems(repo: string): Promise<RepoItem[]> {
     const [owner, name] = repo.split("/");
     if (!owner || !name) throw new Error(`Invalid repository slug: ${repo}`);
     const nodeFields = `number title state author { login } authorAssociation labels(first: 100) { nodes { name } } assignees(first: 100) { nodes { login } } url body updatedAt`;
+    const pullFields = `${nodeFields} headRefName isCrossRepository createdAt`;
     const query = [
       `query($owner: String!, $name: String!) {`,
       `  repository(owner: $owner, name: $name) {`,
       `    openIssues: issues(first: 100, states: OPEN, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { ${nodeFields} } }`,
       `    closedIssues: issues(first: 50, states: CLOSED, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { ${nodeFields} } }`,
-      `    openPrs: pullRequests(first: 50, states: OPEN, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { ${nodeFields} } }`,
-      `    closedPrs: pullRequests(first: 30, states: [CLOSED, MERGED], orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { ${nodeFields} } }`,
+      `    openPrs: pullRequests(first: 50, states: OPEN, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { ${pullFields} } }`,
+      `    closedPrs: pullRequests(first: 30, states: [CLOSED, MERGED], orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { ${pullFields} } }`,
       `  }`,
       `}`,
     ].join("\n");
@@ -184,7 +180,7 @@ export class GhClient {
     const r = res.data?.repository;
     if (!r) return [];
 
-    const mapNode = (kind: "issue" | "pr") => (n: RawGqlNode): CachedItem => ({
+    const mapNode = (kind: "issue" | "pr") => (n: RawGqlNode): RepoItem => ({
       repo,
       number: n.number,
       kind,
@@ -197,6 +193,8 @@ export class GhClient {
       url: n.url ?? "",
       body: n.body ?? "",
       updatedAt: n.updatedAt ?? "",
+      headRefName: n.isCrossRepository === false ? n.headRefName : undefined,
+      createdAt: n.createdAt,
     });
     return [
       ...(r.openIssues?.nodes ?? []).map(mapNode("issue")),
@@ -403,7 +401,12 @@ export function buildAgentPrompt(kind: "issue" | "pr", repo: string, num: number
   ].join("\n\n");
 }
 
+export type RepoItem = CachedItem & { headRefName?: string; createdAt?: string };
+
 interface RawGqlNode {
+  headRefName?: string;
+  isCrossRepository?: boolean;
+  createdAt?: string;
   number: number;
   title?: string;
   state?: string;

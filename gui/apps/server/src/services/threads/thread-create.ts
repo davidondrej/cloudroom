@@ -1,5 +1,6 @@
 import {
   CLOUD_NATIVE_FORK_PROVIDERS,
+  followModel,
   usesTextFork,
   personalProjectAllowsEnvironment,
   reasoningLevelSchema,
@@ -69,7 +70,11 @@ import { setThreadStartupContext } from "@cloudroom/db";
 import { emitPluginThreadDeleted } from "../plugins/plugin-thread-events.js";
 import {
   createThreadRecord,
+  forgetSpawnModelRequest,
   getThreadSafe,
+  hasRecordedSpawnModelRequest,
+  isBareFamilyModel,
+  rememberSpawnModelRequest,
   requestConflict,
   requirePublicProjectForThreadCreate,
   savedSpawnIntent,
@@ -828,6 +833,7 @@ export async function createThreadFromRequest(
       requested.status === "pending" &&
       requested.startupContext === null
     ) {
+      forgetSpawnModelRequest(requested.id);
       emitPluginThreadDeleted({ ...requested, deletedAt: Date.now() });
       deleteThread(deps.db, deps.hub, requested.id);
     } else {
@@ -835,6 +841,11 @@ export async function createThreadFromRequest(
         spawnConflicts(
           spawnIntent(rawRequestInput),
           savedSpawnIntent(deps, requested),
+          {
+            allowRestartedFamilyMatch: !hasRecordedSpawnModelRequest(
+              requested.id,
+            ),
+          },
         )
       )
         throw requestConflict();
@@ -851,24 +862,23 @@ export async function createThreadFromRequest(
   // A model the provider doesn't offer fails every turn, so a create refuses it before anything is saved (#3815).
   // Plugin runs (loops, workflows, tasks) start the models their config stored, and a fork that keeps its source's
   // model carries what already ran, so neither is checked.
-  let modelCheckedOn: string | null = null;
+  let modelCheckedKey: string | null = null;
+  let resolvedBareModel: string | null = null;
+  let requestedBareFamily: string | null = null;
   const checkModel = async (
     hostId: string | null,
     cwd: string | undefined,
     // The create's own resolution; only the fork's snapshot step reads it here.
     resolved?: { providerId: string; requestedModel: string | null },
   ) => {
-    if (
-      importsChat ||
-      rawRequestInput.origin === "plugin" ||
-      hostId === null ||
-      hostId === modelCheckedOn
-    )
+    if (importsChat || rawRequestInput.origin === "plugin" || hostId === null)
       return;
-    modelCheckedOn = hostId;
     const { providerId, requestedModel } =
       resolved ??
       resolveProjectExecutionDefaultsForCreate(deps, rawRequestInput);
+    const checkKey = `${hostId}:${providerId}`;
+    if (checkKey === modelCheckedKey) return;
+    modelCheckedKey = checkKey;
     if (
       requestedModel === null ||
       (rawRequestInput.sourceThreadId !== undefined &&
@@ -876,6 +886,47 @@ export async function createThreadFromRequest(
         requestedModel === forkModel(deps, source.id))
     )
       return;
+    if (isBareFamilyModel(providerId, requestedModel)) {
+      const catalog = await resolveSystemProviderModels(deps, {
+        ...(cwd !== undefined ? { cwd } : {}),
+        hostId,
+        providerId,
+        requiredModel: requestedModel,
+      });
+      if (catalog.modelLoadError !== null) {
+        const setup = providerSetupError(deps, catalog.modelLoadError);
+        if (setup !== null) throw setup;
+        throw new ApiError(
+          503,
+          "model_catalog_unavailable",
+          `Unable to load ${providerId} models to resolve "${requestedModel}". Try again once the host is connected and the provider is ready.`,
+          { details: catalog.modelLoadError, retryable: true },
+        );
+      }
+      const offered = catalog.models.map((entry) => entry.model);
+      const next = followModel(requestedModel, offered);
+      if (next !== requestedModel) {
+        resolvedBareModel = next;
+        requestedBareFamily = requestedModel;
+        return;
+      }
+      if (offered.every((id) => id === "acp-default")) {
+        throw new ApiError(
+          503,
+          "model_catalog_unavailable",
+          `Unable to load ${providerId} models to resolve "${requestedModel}". Try again once the host is connected and the provider is ready.`,
+          true,
+        );
+      }
+      const unoffered = await unofferedModelMessage(
+        providerId,
+        requestedModel,
+        async () => catalog,
+      );
+      if (unoffered !== null)
+        throw new ApiError(400, "invalid_request", unoffered);
+      return;
+    }
     const unoffered = await unofferedModelMessage(
       providerId,
       requestedModel,
@@ -1240,19 +1291,33 @@ export async function createThreadFromRequest(
     providerId,
     requestedModel,
   });
-  const resolvedExecutionDefaults = await resolveCatalogExecutionDefaults(
-    deps,
-    {
-      ...(modelCatalogCwd !== undefined ? { cwd: modelCatalogCwd } : {}),
-      executionDefaults,
-      hostId: childHostId,
-      providerId,
-      providerFallbackCandidates,
-      remembersStart: shouldRememberProjectExecutionDefaults(request),
-      requestedModel,
-      requestedReasoningLevel,
-    },
-  );
+  const effectiveRequestedModel = resolvedBareModel ?? requestedModel;
+  if (resolvedBareModel !== null) {
+    request.model = resolvedBareModel;
+  }
+  // Imported chats carry their own turn history and start no CLI, so skip live model/list.
+  const importedHistory =
+    options.importedFork?.history ?? options.importedText?.history;
+  const skipCatalogDefaults =
+    importsChat &&
+    (effectiveRequestedModel !== null ||
+      executionDefaults !== null ||
+      (importedHistory?.kind === "rows" &&
+        importedHistory.rows.some(
+          (row) => row.type === "client/turn/requested",
+        )));
+  const resolvedExecutionDefaults = skipCatalogDefaults
+    ? executionDefaults
+    : await resolveCatalogExecutionDefaults(deps, {
+        ...(modelCatalogCwd !== undefined ? { cwd: modelCatalogCwd } : {}),
+        executionDefaults,
+        hostId: childHostId,
+        providerId,
+        providerFallbackCandidates,
+        remembersStart: shouldRememberProjectExecutionDefaults(request),
+        requestedModel: effectiveRequestedModel,
+        requestedReasoningLevel,
+      });
   if (
     resolvedExecutionDefaults !== null &&
     resolvedExecutionDefaults.providerId !== request.providerId
@@ -1314,6 +1379,9 @@ export async function createThreadFromRequest(
     ...createArgs,
     sendAt: request.sendAt,
   });
+  if (request.requestId !== undefined) {
+    rememberSpawnModelRequest(thread.id, requestedBareFamily);
+  }
   // Imported chats are old work, and hidden threads are background workers, not visible agents.
   if (createArgs.deferFork) return thread;
   // The first agent (ADR 20261203-150007) is started by Cloudroom, not the user: no thread, prompt, or active day is

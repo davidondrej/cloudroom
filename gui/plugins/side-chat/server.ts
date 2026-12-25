@@ -18,6 +18,7 @@ const reasoningLevels = z.enum([
   "xhigh",
   "max",
   "ultra",
+  "persistent",
   "ultracode",
 ]);
 

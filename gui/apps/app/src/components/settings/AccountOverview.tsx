@@ -5,7 +5,7 @@ import { useNavigate } from "react-router";
 import type { CloudroomStatus } from "@cloudroom/sdk/browser";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
-import { hideEmail, usePrivacyMode } from "@cloudroom/shared-ui/lib/privacy-mode";
+import { hideEmail, useStreamerMode } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { useClaudeConnection } from "@/components/ClaudeConnection";
 import { useCloudLogin } from "@/components/CodexConnectionPanel";
@@ -16,11 +16,16 @@ import { RoomLogo } from "@/components/ui/cloudroom-logo";
 import { SETTINGS_CARD_CLASS, SETTINGS_CARD_ROW_CLASS } from "@/components/ui/settings-section";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { useSystemProviders } from "@/hooks/queries/system-queries";
-import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
-import { CLOUD_CREDITS_SETTINGS_PATH } from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
+import {
+  getProviderIconInfo,
+  getProviderIconTintStyle,
+} from "@/lib/display/provider-icons";
+import { CLOUD_CREDITS_SETTINGS_PATH } from "@/lib/links/routes";
+import { sdk } from "@/lib/net/sdk";
 import { openUpgrade } from "@/lib/upgrade-prompt";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
+import { inNativeApp } from "@/lib/upgrade-prompt";
+import { nativeApp } from "@/lib/native-app";
 import { getSettingsSectionRoutePath } from "./settings-sections";
 
 type PlanUsage = NonNullable<CloudroomStatus["planUsage"]>;
@@ -28,6 +33,8 @@ const TILE_CLASS = "grid size-8 shrink-0 place-items-center rounded-lg bg-foregr
 const openBilling = () => openUpgrade("settings_account");
 /** The one booking page for paying customers (docs/scopes/calls.md#one-booking-page). The website picks the calendar. */
 const CALL_URL = "https://www.cloudroom.dev/call?from=app";
+/** The website's Settings at Delete account, also the Play Console's deletion link (#4748). A sign-in returns there. */
+export const DELETE_ACCOUNT_URL = "https://www.cloudroom.dev/settings?from=delete#delete-account";
 /** The cheque's paper, like the invite tickets'. */
 const PAPER: CSSProperties = { backgroundColor: "#f3ecdb", backgroundImage: "repeating-linear-gradient(90deg, transparent 0 22px, rgba(120,100,60,.05) 22px 23px)" };
 const count = (value: number) => Math.floor(value).toLocaleString("en-US");
@@ -40,7 +47,7 @@ export function StatusPill({ ok, title, children }: { ok: boolean; title?: strin
 }
 
 export function AccountOverview({ email: real, onSignOut }: { email: string; onSignOut: () => void }) {
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
   const email = hideEmail(real, privacy);
   const status = useCloudroomAccount().data;
   const accountId = status?.account?.id;
@@ -55,13 +62,18 @@ export function AccountOverview({ email: real, onSignOut }: { email: string; onS
     <div className="grid gap-4 sm:grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]">
       <MembershipCard email={email} plan={status?.plan ?? null} login={githubUser?.login ?? null} usage={status?.planUsage ?? null} />
       <div className={cn(SETTINGS_CARD_CLASS, "flex flex-col")}>
-        {paid
-          ? <ActionRow icon="CreditCard" title="Manage plan" detail="Upgrade, change, or cancel" external onClick={openBilling} />
-          : <ActionRow icon="Zap" title="Upgrade to Pro" detail="55,000 Cloud Credits every month" external onClick={openBilling} />}
-        <ActionRow icon="Plus" title="Buy credits" detail="From $10 · $1 = 1,000 credits" external onClick={openBilling} />
-        <ActionRow icon="FileText" title="Invoices" detail="Receipts for every payment" external onClick={openBilling} />
+        {/* The native app shows no plans, prices or billing (App Review 3.1.3(f)). */}
+        {!inNativeApp() && <>
+          {paid
+            ? <ActionRow icon="CreditCard" title="Manage plan" detail="Upgrade, change, or cancel" external onClick={openBilling} />
+            : <ActionRow icon="Zap" title="Upgrade to Pro" detail="55,000 Cloud Credits every month" external onClick={openBilling} />}
+          <ActionRow icon="Plus" title="Buy credits" detail="From $10 · $1 = 1,000 credits" external onClick={openBilling} />
+          <ActionRow icon="FileText" title="Invoices" detail="Receipts for every payment" external onClick={openBilling} />
+        </>}
         {callEligible && <ActionRow icon="Calendar" title="Book a 1:1 call" detail="+20,000 credits if you show up" external onClick={() => openUrlInExternalBrowser(CALL_URL)} />}
         <ActionRow icon="LogOut" title="Sign out" detail="Cloud agents keep running" onClick={onSignOut} />
+        {/* The stores want deletion inside the app: it opens the website's in the system browser (#4748). */}
+        {inNativeApp() && <ActionRow icon="Trash2" title="Delete account" detail="On cloudroom.dev, in your browser" external onClick={() => nativeApp()?.openExternal(DELETE_ACCOUNT_URL)} />}
       </div>
     </div>
     <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.45fr)]">
@@ -103,7 +115,7 @@ function MembershipCard({ email, plan, login, usage }: { email: string; plan: st
       <p className="mt-1.5 flex items-center justify-between gap-3 text-2xs tabular-nums">
         {extra > 0
           ? <><span className="font-semibold">{count(extra)} extra · used last</span><span className="ml-auto font-semibold opacity-65">{count(left)} of {count(usage.creditsLimit)} plan</span></>
-          : <span className="opacity-65">{refillText(usage.resetsAt)}</span>}
+          : <span className="opacity-65">{plan === "free" && usage.creditsLimit === 0 ? !inNativeApp() && "Add credits or upgrade for Cloud." : refillText(usage.resetsAt, undefined, plan)}</span>}
         <SeeUsage />
       </p>
     </div>}

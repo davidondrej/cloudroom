@@ -15,12 +15,15 @@ import { getAppSettings, getInstalledPlugin, latestContextResetSequence, listThr
 import { renderTemplate } from "@cloudroom/templates";
 import { ApiError } from "../../errors.js";
 import { listPluginInstructionContributions } from "../plugins/plugin-agent-contributions.js";
+import { appendTargetedSystemPromptRules } from "./targeted-system-prompts.js";
 
 export const CUSTOM_INSTRUCTIONS_PLUGIN_ID = "custom-instructions";
+const ORGANIZATION_PLUGIN_ID = "organization";
+export const ORGANIZATION_PLUGIN_INSTRUCTIONS_HEADER = `The following instructions come from the Cloudroom plugin "${ORGANIZATION_PLUGIN_ID}":\n`;
 export const PLUGIN_INSTRUCTION_MAX_CHARS = 4096;
 /** The Organization plugin carries the team rules and one repo's rules, up to 4,000 characters each (ADR 0277). */
 const ORG_INSTRUCTION_MAX_CHARS = 8_600;
-export const pluginInstructionMaxChars = (pluginId: string) => (pluginId === "organization" ? ORG_INSTRUCTION_MAX_CHARS : PLUGIN_INSTRUCTION_MAX_CHARS);
+export const pluginInstructionMaxChars = (pluginId: string) => (pluginId === ORGANIZATION_PLUGIN_ID ? ORG_INSTRUCTION_MAX_CHARS : PLUGIN_INSTRUCTION_MAX_CHARS);
 
 type Context = import("@cloudroom/plugin-sdk").PluginInstructionContext;
 
@@ -29,23 +32,30 @@ type Context = import("@cloudroom/plugin-sdk").PluginInstructionContext;
  * `vps`: the account has its own VPS connected (ADR 0319), so its Cloud threads may run there.
  * `uncensored`: the thread runs the Uncensored harness, which bills Cloud Credits (docs/scopes/uncensored.md).
  */
-export function cloudroomSystemPrompt(db: DbConnection, kind: "local" | "cloud", options: { vps?: boolean; ownCore?: boolean; uncensored?: boolean } = {}): string | undefined {
+export function cloudroomSystemPrompt(
+  db: DbConnection,
+  kind: "local" | "cloud",
+  options: { vps?: boolean; ownCore?: boolean; uncensored?: boolean; harness?: string; model?: string } = {},
+): string | undefined {
   const settings = getAppSettings(db);
-  return settings.systemPromptEnabled
-    ? renderTemplate("standardAgentAppendInstructions", {
-        local: kind === "local" ? "on" : "",
-        cloud: kind === "cloud" ? "on" : "",
-        // A Cloud thread runs in a Cloudroom sandbox unless it runs on the user's own Core server (#3106).
-        sandbox: kind === "cloud" && !options.ownCore ? "on" : "",
-        ownCore: kind === "cloud" && options.ownCore ? "on" : "",
-        bugReports: settings.bugReportsEnabled ? "on" : "",
-        mac: process.platform === "win32" ? "" : "on",
-        windows: process.platform === "win32" ? "on" : "",
-        vps: options.vps ? "on" : "",
-        director: getInstalledPlugin(db, DIRECTOR_PLUGIN_ID)?.enabled ? "on" : "",
-        uncensored: options.uncensored ? "on" : "",
-      })
-    : undefined;
+  if (!settings.systemPromptEnabled) return undefined;
+  const base = renderTemplate("standardAgentAppendInstructions", {
+    local: kind === "local" ? "on" : "",
+    cloud: kind === "cloud" ? "on" : "",
+    // A Cloud thread runs in a Cloudroom sandbox unless it runs on the user's own Core server (#3106).
+    sandbox: kind === "cloud" && !options.ownCore ? "on" : "",
+    ownCore: kind === "cloud" && options.ownCore ? "on" : "",
+    bugReports: settings.bugReportsEnabled ? "on" : "",
+    mac: process.platform === "win32" ? "" : "on",
+    windows: process.platform === "win32" ? "on" : "",
+    vps: options.vps ? "on" : "",
+    director: getInstalledPlugin(db, DIRECTOR_PLUGIN_ID)?.enabled ? "on" : "",
+    uncensored: options.uncensored ? "on" : "",
+  });
+  // Cloud applies targeted rules in Core at spawn time so loops, snapshots, and cross-harness children stay exact.
+  return kind === "local"
+    ? appendTargetedSystemPromptRules(base, options.harness, options.model)
+    : base;
 }
 type Input = { input: PromptInput[]; inputGroups?: PromptInput[][] };
 
@@ -68,10 +78,15 @@ export function pluginInstructionMetadata(
 
 /** Plugins whose instructions also reach Cloud threads, in their system prompt. Local threads get every plugin's
  *  (thread-runtime-config.ts); others, like Connect's remote-viewing hint, only fit Local threads. */
-const CLOUD_INSTRUCTION_PLUGINS = new Set(["organization", DIRECTOR_PLUGIN_ID]);
-export function cloudPluginInstructions(db: DbQueryConnection, context: Context): string | undefined {
-  const contributions = listPluginInstructionContributions()
-    .filter(({ pluginId }) => CLOUD_INSTRUCTION_PLUGINS.has(pluginId));
+export function cloudPluginInstructions(
+  db: DbQueryConnection,
+  context: Context,
+  { organization }: { organization: "include" | "exclude" | "only" },
+): string | undefined {
+  const contributions = listPluginInstructionContributions().filter(({ pluginId }) => {
+    if (pluginId === ORGANIZATION_PLUGIN_ID) return organization !== "exclude";
+    return organization !== "only" && pluginId === DIRECTOR_PLUGIN_ID;
+  });
   const metadataByPlugin = pluginInstructionMetadata(db, context.threadId, contributions.map(({ pluginId }) => pluginId));
   const sections = contributions.flatMap(({ pluginId, provider }) => {
     let text: string | null = null;
@@ -177,6 +192,11 @@ export function prepareCustomInstructionInput(
   const input = takes
     ? appendCustomInstructions(original.input, dueCustomInstructions(db, context, fresh))
     : original.input;
+  return withInstructionInput(original, input);
+}
+
+/** Keep the flattened input and the last queued message in sync. */
+export function withInstructionInput(original: Input, input: PromptInput[]): Input {
   const groups = original.inputGroups;
   if (input === original.input) {
     return { input, ...(groups === undefined ? {} : { inputGroups: groups }) };

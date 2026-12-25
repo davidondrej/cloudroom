@@ -122,7 +122,8 @@
       "summary": "optional",
       "details": "optional",
       "category": "optional",
-      "vouchedTurn": "optional"
+      "vouchedTurn": "optional",
+      "providerTurnId": "optional"
     },
     "session.ended": {
       "kind": "required"

@@ -1,10 +1,10 @@
 # Frontend registration and major surfaces
 
-## Frontend (`bb.app` entry)
+## Frontend (`room.app` entry)
 
-`app.tsx` default-exports `definePluginApp` from `@get-bb/plugin-sdk/app`.
+`app.tsx` default-exports `definePluginApp` from `@cloudroom-dev/plugin-sdk/app`.
 React and the SDK are **never bundled** — `room-cli plugin build` shims them to
-the host's shared runtime, so the bundle only works inside bb.
+the host's shared runtime, so the bundle only works inside Cloudroom.
 
 ```tsx
 import {
@@ -13,13 +13,12 @@ import {
   useRealtime,
   useRealtimeConnectionState,
   useSettings,
-  useBbContext,
-  useBbNavigate,
+  useRoomContext,
+  useRoomNavigate,
   experimental_FileLink as FileLink,
   UrlLink as UrlLink,
   useComposer,
-  useComposerView,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom-dev/plugin-sdk/app";
 import { toast } from "sonner"; // shimmed to the host toaster
 import { Button } from "@/components/ui/button"; // vendored source YOU own
 import { Dialog, DialogContent } from "@/components/ui/dialog";
@@ -92,9 +91,10 @@ export default definePluginApp((app) => {
         id: "append-checklist",
         label: "Append checklist",
         run: ({ composer }) =>
-          composer.updateText(
-            (current) => `${current}\n\n- Verify behavior\n- Run checks`,
-          ),
+          composer.insert("- Verify behavior\n- Run checks", {
+            at: "end",
+            block: true,
+          }),
       },
     ],
     banners: [{ id: "workflow", component: WorkflowBanner }],
@@ -234,7 +234,7 @@ the search action, the plugin nav rows, and the footer stay host-rendered —
 other plugins live in two of those, so a replaced list must not remove them.
 Put your own controls at the top of your scroll area instead.
 
-If the chosen plugin is disabled, uninstalled, or its component throws, bb
+If the chosen plugin is disabled, uninstalled, or its component throws, Cloudroom
 renders its own list again (plus a toast on a crash), so the sidebar is never
 empty.
 
@@ -256,11 +256,10 @@ interface PluginThreadListProps {
 }
 ```
 
-**Reading and acting on threads.** Two hooks back a replaced list:
+**Reading and acting on threads.**
 
 ```tsx
 const { status, threads, projects } = experimental_useSidebarThreads();
-const actions = experimental_useSidebarThreadActions();
 
 // threads: PluginSidebarThread[] — id, projectId, title, titleFallback,
 // parentThreadId, sectionId, originKind, originPluginId, providerId,
@@ -269,30 +268,24 @@ const actions = experimental_useSidebarThreadActions();
 // where workspaceDisplayKind is deprecated compatibility data; host { id, name },
 // createdAt, updatedAt, lastReadAt, latestAttentionAt, and
 // `indicator` (Cloudroom's resolved status kind) + `indicatorLabel` (its a11y string).
-// Draw your own glyph for `indicator`; the SDK ships no status component.
 // Treat an unknown indicator value as "none" — cloudroom adds kinds over time.
 
 // Pull requests are per row and opt-in — a lookup hits the git host, so it is
 // deliberately NOT on the thread payload every sidebar loads:
 const { pullRequest } = experimental_useSidebarThreadPullRequest(thread.id);
 // → { isLoading, pullRequest: { number, title, url, state, attention } | null }
-
-actions.open(id, { split: true }); // Cloudroom's split placement rules
-actions.openNewThread({ projectId, focusPrompt: true });
-actions.setPinned(id, true);
-actions.setRead(id, false);
-actions.rename(id, "New title"); // silent; for inline editing
-actions.archive(id); // archives children too, closes their panes
-actions.requestDelete(id); // opens Cloudroom's delete confirmation
 ```
 
-Destructive actions deliberately route through the host's own flow, so there
-is no silent `delete`: deletion is recursive, and only cloudroom can show the
-confirmation that counts the child threads.
+Draw a row's status with `experimental_ThreadStatusGlyph`, open threads with
+`useRoomNavigate()`, and write through `useSdk().threads`. For the thread menu,
+wrap the row in `experimental_ThreadActionsContextMenu`, or open it from your own
+button with `experimental_ThreadActionsMenu`. Both show Cloudroom's own items,
+delete confirmation included. `experimental_useThreadActions(thread)` returns the
+same actions for a menu you draw yourself.
 
-Unit-test a list with `renderSlot(...)` from `@get-bb/plugin-sdk/testing/app`:
+Unit-test a list with `renderSlot(...)` from `@cloudroom-dev/plugin-sdk/testing/app`:
 seed rows with the `sidebarThreads` option and assert against
-`inspection.sidebarActionCalls`.
+`inspection.sdkCalls` and `inspection.navigateCalls`.
 
 **Splits.** Rows can drag out to the split area:
 
@@ -309,10 +302,6 @@ const { splitProps, isAvailable, layout } =
 The host owns the gesture rules, including the one that matters if your list
 has its own drag-to-reorder: a split drag engages only once the pointer leaves
 the sidebar.
-
-**Your row, your menu.** This API ships no components. Build your own context
-menu from `experimental_useSidebarThreadActions` — it exposes everything Cloudroom's
-own menu does, including `requestDelete`, which opens Cloudroom's confirmation.
 
 **Keyboard support is a DOM contract.** Cloudroom's thread shortcuts find rows by
 query selector, not by React state. Put both attributes on each row's anchor or
@@ -343,6 +332,6 @@ const name =
 
 `status` is `"loading"` until the roster arrives and `"error"` when the request
 failed; `providers` is empty in both cases, so fall back to the id. The
-backend counterpart is `bb.sdk.providers.list()`. Keep the hook in the plugin
+backend counterpart is `room.sdk.providers.list()`. Keep the hook in the plugin
 entry (`app.tsx`) and pass names down as props, so view components stay pure
 and testable outside the plugin runtime.

@@ -1,89 +1,91 @@
 import { validatePluginMachineProviderDeclaration } from "@cloudroom/plugin-sdk/internal/host-policy";
-import type { MachineEnrollments } from "./enrollments.js";
-import type { MachineEnrollmentService } from "./machine-services.js";
-import { manualEnrollmentCommand } from "./manual-enrollment-command.js";
+import { invokePluginInline } from "../plugins/plugin-hook-registry.js";
 import type {
   PluginMachineProviderBridge,
   PluginMachineProviderRecord,
 } from "../plugins/plugin-machine-provider-registry.js";
-import { invokePluginInline } from "../plugins/plugin-hook-registry.js";
+import type { MachineEnrollments } from "./enrollments.js";
+import type { MachineEnrollmentService } from "./machine-services.js";
+import { manualEnrollmentCommand } from "./manual-enrollment-command.js";
 
-const MANUAL_PROVIDER_OWNER = "core";
+const CORE_OWNER_ID = "core";
+const CONNECTION_WINDOW_MS = 15 * 60_000;
+
+function formatManualHostName(hostId: string): string {
+  return `Manual machine ${hostId.replace(/[^a-z0-9]/giu, "").slice(-6)}`;
+}
 
 export function createManualMachineProviderRecord(
   enrollments: MachineEnrollments,
 ): PluginMachineProviderRecord {
-  return {
-    pluginId: MANUAL_PROVIDER_OWNER,
-    provider: validatePluginMachineProviderDeclaration({
-      id: "manual",
-      displayName: "Manual machine setup",
-      description:
-        "Run one command on a machine you already have to connect it to this server.",
-      icon: "Terminal",
-      async create(context) {
-        context.signal.throwIfAborted();
-        const resource = { key: context.key };
-        await context.checkpoint(resource);
-        context.report.step("Preparing machine enrollment");
-        let hostId: string;
-        try {
-          const enrollment = await enrollments.prepare({
-            key: context.key,
-            signal: context.signal,
-          });
-          context.report.step("Run the enrollment command shown below");
-          ({ hostId } = await enrollments.waitForConnection({
-            enrollmentId: enrollment.id,
-            timeoutMs: 15 * 60_000,
-            signal: context.signal,
-          }));
-        } catch (error) {
-          enrollments.clearPending(context.key);
-          throw error;
-        }
-        context.report.step("Machine connected");
+  const provider = validatePluginMachineProviderDeclaration({
+    id: "manual",
+    displayName: "Manual machine setup",
+    description:
+      "Run one command on a machine you already have to connect it to this server.",
+    icon: "Terminal",
+    create: async ({ checkpoint, key, report, signal }) => {
+      signal.throwIfAborted();
+      const resource = { key };
+      await checkpoint(resource);
+      report.step("Preparing machine enrollment");
+
+      try {
+        const prepared = await enrollments.prepare({ key, signal });
+        report.step("Run the enrollment command shown below");
+        const connected = await enrollments.waitForConnection({
+          enrollmentId: prepared.id,
+          signal,
+          timeoutMs: CONNECTION_WINDOW_MS,
+        });
+        report.step("Machine connected");
         return {
           status: "created",
-          name: `Manual machine ${hostId.replace(/[^a-z0-9]/giu, "").slice(-6)}`,
+          name: formatManualHostName(connected.hostId),
           resource,
         };
-      },
-      async reconcileCleanup() {
-        return { status: "removed" };
-      },
-      async remove(context) {
-        context.report.step(
-          `Uninstall the machine service with its original installer: install-machine.sh --uninstall --host-id ${context.hostId}`,
-        );
-        return { status: "removed" };
-      },
-    }),
-  };
+      } catch (err) {
+        enrollments.clearPending(key);
+        throw err;
+      }
+    },
+    reconcileCleanup: async () => ({ status: "removed" }),
+    remove: async ({ hostId, report }) => {
+      report.step(
+        `Uninstall the machine service with its original installer: install-machine.sh --uninstall --host-id ${hostId}`,
+      );
+      return { status: "removed" };
+    },
+  });
+
+  return { pluginId: CORE_OWNER_ID, provider };
 }
 
 export function withManualMachineProvider(
-  bridge: PluginMachineProviderBridge,
+  upstream: PluginMachineProviderBridge,
   enrollments: MachineEnrollmentService,
 ): PluginMachineProviderBridge {
-  const manual = createManualMachineProviderRecord(
-    enrollments.forOwner(MANUAL_PROVIDER_OWNER),
+  const builtin = createManualMachineProviderRecord(
+    enrollments.forOwner(CORE_OWNER_ID),
   );
+  const builtinId = builtin.provider.id;
+
   return {
-    decisionTimeoutMs: bridge.decisionTimeoutMs,
+    decisionTimeoutMs: upstream.decisionTimeoutMs,
     listMachineProviders: () => [
-      manual,
-      ...bridge
+      builtin,
+      ...upstream
         .listMachineProviders()
-        .filter((record) => record.provider.id !== manual.provider.id),
+        .filter((rec) => rec.provider.id !== builtinId),
     ],
-    getMachineProvider: (id) =>
-      id === manual.provider.id ? manual : bridge.getMachineProvider(id),
-    async invokeProvider(pluginId, label, run) {
-      if (pluginId !== MANUAL_PROVIDER_OWNER)
-        return bridge.invokeProvider(pluginId, label, run);
-      return invokePluginInline(run);
-    },
+    getMachineProvider: (providerId) =>
+      providerId === builtinId
+        ? builtin
+        : upstream.getMachineProvider(providerId),
+    invokeProvider: (pluginId, label, fn) =>
+      pluginId === CORE_OWNER_ID
+        ? invokePluginInline(fn)
+        : upstream.invokeProvider(pluginId, label, fn),
   };
 }
 
@@ -93,12 +95,13 @@ export async function manualHostCommand(
 ): Promise<{ command: string; expiresAt: number } | null> {
   const bootstrap = await enrollments.pendingBootstrapForHost({
     hostId,
-    owner: MANUAL_PROVIDER_OWNER,
+    owner: CORE_OWNER_ID,
   });
-  return bootstrap === null
-    ? null
-    : {
-        command: manualEnrollmentCommand(bootstrap),
-        expiresAt: bootstrap.expiresAt,
-      };
+  if (!bootstrap) {
+    return null;
+  }
+  return {
+    command: manualEnrollmentCommand(bootstrap),
+    expiresAt: bootstrap.expiresAt,
+  };
 }

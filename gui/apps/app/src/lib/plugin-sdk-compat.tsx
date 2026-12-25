@@ -7,8 +7,8 @@ import { experimental_THREAD_ACTION_GROUPS } from "@cloudroom/plugin-sdk/app";
 import { useMemo } from "react";
 import { usePluginId } from "@/components/plugin/plugin-context";
 import { useListedPluginComposers } from "@/components/plugin/plugin-composer-host";
-import { listedComposerHandle } from "./plugin-sdk-hooks";
-import { useSidebarThreads } from "./plugin-sidebar-hooks";
+import { listedComposerHandle } from "@/lib/plugins/composer";
+import { useSidebarThreads } from "@/lib/plugins/sidebar";
 
 type Compat = Pick<
   PluginSdkApp,

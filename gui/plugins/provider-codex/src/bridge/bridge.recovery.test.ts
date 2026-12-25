@@ -3,10 +3,11 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { BRIDGE_NOTIFICATION_METHODS } from "@cloudroom/provider-bridge-protocol";
 import { experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness } from "@cloudroom/plugin-sdk/provider-bridge/testing";
@@ -192,6 +193,111 @@ it("raises authRequired on a terminal 401 and rebuilds the child before the next
     notifications(BRIDGE_NOTIFICATION_METHODS.providerRecovery),
   ).toHaveLength(1);
 }, 30_000);
+
+it.each([
+  {
+    name: "restarts Codex once before the next turn when its code-mode host is missing (#4331)",
+    lone: false,
+    outcomes: ["completed", "failed", "completed"],
+    fix: "Reinstall Codex, then retry.",
+  },
+  {
+    name: "fails the first turn when the installed codex has no code-mode host at all",
+    lone: true,
+    outcomes: ["failed", "failed", "completed"],
+    fix: "Update Codex, then retry.",
+  },
+])(
+  "$name",
+  async ({ lone, outcomes, fix }) => {
+    // The codex Cloudroom would start: npm's small launcher, or a bare download of the big program.
+    const codex = join(
+      workspaceDir,
+      process.platform === "win32" ? "codex.exe" : "codex",
+    );
+    writeFileSync(codex, "#!/bin/sh\n", { mode: 0o755 });
+    if (lone) truncateSync(codex, 20_000_000);
+    vi.stubEnv("CODEX_HOME", workspaceDir);
+    vi.stubEnv("PATH", `${workspaceDir}${delimiter}${process.env.PATH ?? ""}`);
+    const missingHostTurn = (id: string) => [
+      {
+        method: "turn/started",
+        params: { threadId: "x", turn: { id, status: "inProgress" } },
+      },
+      {
+        method: "warning",
+        params: {
+          threadId: "x",
+          message:
+            "Code Mode is unavailable because failed to spawn code-mode host /opt/homebrew/Caskroom/codex/0.177.1/bin/codex-code-mode-host: host executable was not found. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`.",
+        },
+      },
+      {
+        method: "turn/completed",
+        params: { threadId: "x", turn: { id, status: "completed" } },
+      },
+    ];
+    stubFakeAppServer({
+      turns: [missingHostTurn("turn-1"), missingHostTurn("turn-2"), OK_TURN],
+      turnCursorPath: join(workspaceDir, "turn-cursor"),
+    });
+    harness = createBridgeJsonRpcTestHarness(handleLine);
+    harness.sendRequest(1, "thread/resume", {
+      threadId: THREAD_ID,
+      providerThreadId: PROVIDER_THREAD_ID,
+      cwd: workspaceDir,
+      instructionMode: "append",
+      options: { ...FULL_ACCESS_SESSION_OPTIONS },
+    });
+    expect((await harness.waitForResponse(1)).error).toBeUndefined();
+    const turnOutcomes = () =>
+      threadDeltas()
+        .filter(
+          (delta) => (delta as { kind?: string }).kind === "turn.boundary",
+        )
+        .map((delta) => (delta as { status?: string }).status);
+    for (const [id, turn] of [2, 3, 4].entries()) {
+      harness.sendRequest(turn, "turn/start", {
+        threadId: THREAD_ID,
+        providerThreadId: PROVIDER_THREAD_ID,
+        clientRequestId: `creq_cdxhstmis${turn}`,
+        input: [{ type: "text", text: "pwd", mentions: [] }],
+        options: { ...FULL_ACCESS_SESSION_OPTIONS },
+      });
+      expect((await harness.waitForResponse(turn)).error).toBeUndefined();
+      await vi.waitFor(() => expect(turnOutcomes()).toHaveLength(id + 1), {
+        timeout: 10_000,
+      });
+    }
+
+    expect(turnOutcomes()).toEqual(outcomes);
+    // Each broken turn gets a fresh Codex next, so a repaired install works at once.
+    expect(notifications(BRIDGE_NOTIFICATION_METHODS.sessionReplaced)).toEqual(
+      Array(2).fill(
+        expect.objectContaining({
+          threadId: THREAD_ID,
+          reason: expect.stringContaining("code-mode host"),
+        }),
+      ),
+    );
+    const summaries = (kind: string) =>
+      threadDeltas()
+        .filter((delta) => (delta as { kind?: string }).kind === kind)
+        .map((delta) => {
+          const { summary, message } = delta as Record<string, string>;
+          return summary ?? message;
+        });
+    expect(summaries("provider.warning")[0]).toMatch(
+      lone ? /^Code Mode is unavailable/u : /Cloudroom starts a fresh Codex/u,
+    );
+    expect(summaries("provider.error")).toEqual(
+      Array(lone ? 2 : 1).fill(
+        `Codex can't run commands on this machine: its helper program is missing. ${fix}`,
+      ),
+    );
+  },
+  30_000,
+);
 
 it("retries a resume on the same app-server while another Codex app holds the thread", async () => {
   const processLogPath = join(workspaceDir, "app-server-processes.log");

@@ -38,7 +38,7 @@ export function ThreadGitActionDialog({
 }: ThreadGitActionDialogProps) {
   return (
     <Dialog open={target !== null} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-[34rem] gap-0 overflow-hidden border-border bg-background p-0 shadow-sm">
+      <DialogContent className="max-w-[34rem] gap-0 overflow-hidden p-0">
         {target ? (
           <ThreadGitActionDialogContent
             key={target.kind}
@@ -133,10 +133,8 @@ export function ThreadGitActionDialogContent({
             ) : null}
           </DetailCard>
         ) : null}
-        <DialogFooter className="flex-row flex-wrap items-center justify-end gap-x-2 gap-y-1 sm:space-x-0">
-          <Button type="submit" size="sm" className="shrink-0">
-            Commit changes
-          </Button>
+        <DialogFooter>
+          <Button type="submit">Commit changes</Button>
         </DialogFooter>
       </form>
     </>

@@ -11,6 +11,7 @@ import type {
 } from "@cloudroom/server-contract";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { attemptDispatch } from "./dispatch-attempt.js";
+import { maybeReturnNeverStopBridge } from "./never-stop.js";
 import { requireThreadCommandEnvironment } from "./thread-command-environment.js";
 import { requireOfferedMessageModel } from "./thread-execution-override.js";
 import { captureUserMessageSentTelemetry, sendThreadMessage } from "./thread-send.js";
@@ -65,6 +66,15 @@ export async function acceptThreadSendRequest(
       "Agent message sent to an archived thread",
     );
   }
+  // Auto-return a Never Stop bridged thread once its original plan limit has reset.
+  const returned = await maybeReturnNeverStopBridge(
+    deps,
+    args.thread,
+    args.payload,
+  );
+  if (returned.returned) {
+    args = { ...args, thread: returned.thread, payload: returned.payload };
+  }
   if (isCloudThread(args.thread)) {
     const sentAt = Date.now();
     const response = await cloudroom(deps).send(args.thread, args.payload);
@@ -97,7 +107,10 @@ export async function acceptThreadSendRequest(
     return { ok: true, delivery: "sent" };
   }
 
-  await requireOfferedMessageModel(deps, args.thread, args.payload);
+  args = {
+    ...args,
+    payload: await requireOfferedMessageModel(deps, args.thread, args.payload),
+  };
   // The last attempt's request: a rolled-back one never reaches a turn.
   let requestId: string | undefined;
   const outcome = await attemptDispatch(deps, {

@@ -17,7 +17,7 @@ import {
   flushPromptDraftNotifies,
   hasPendingPromptDraftNotifies,
 } from "@/hooks/usePromptDraftStorage";
-import { useRichTextEditingPreference } from "@/lib/rich-text-editing-preference";
+import { useRichTextEditingPreference } from "@/lib/settings/preferences";
 import { recordEditorCreate, recordSlowWork } from "@/lib/perf";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { blurPromptEditor } from "./ComposerEditorSlot";
@@ -266,6 +266,8 @@ export interface PromptEditorOptions {
   onBlur: () => void;
   /** Returns true when it handled the key. */
   onKeyDown: (event: KeyboardEvent, isIPadHardwareEnter: boolean) => boolean;
+  /** Phones: Space in an empty box takes the suggestion. */
+  onEmptySpace: (() => void) | undefined;
   onCaretMove: (editor: Editor) => void;
   onEdit: (transaction: Transaction) => void;
   /** The parent replaced the draft with a value the editor did not produce. */
@@ -359,6 +361,14 @@ export function usePromptEditor(
                 removeEmptyBlockquotes(current);
             });
             return false;
+          },
+          // Not a key handler: Android keyboards send no Space key.
+          beforeinput: (_view, event) => {
+            const { onEmptySpace } = latest.current;
+            if (!onEmptySpace || event.data !== " " || !doc.ref.current?.isEmpty) return false;
+            event.preventDefault();
+            onEmptySpace();
+            return true;
           },
           compositionend: (view, event) => {
             if (view.composing) imeConfirmedAt.current = event.timeStamp;

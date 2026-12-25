@@ -309,6 +309,7 @@ describe("known agent declarations", () => {
         acpProviderDeclaration(agent).experimental_resolvesNativeRoots === true,
     ).map((agent) => agent.id);
     expect(resolving).toEqual([
+      "acp-antigravity",
       "acp-cursor",
       "acp-opencode",
       "acp-omp",

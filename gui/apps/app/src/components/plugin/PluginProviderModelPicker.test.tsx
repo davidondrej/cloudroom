@@ -17,21 +17,19 @@ import { systemExecutionOptionsQueryKey } from "@/hooks/queries/query-keys";
 import {
   modelCatalogCacheKey,
   writeCachedModelCatalog,
-} from "@/lib/model-catalog-cache";
-import {
   providerListCacheKey,
   writeCachedProviderList,
-} from "@/lib/provider-list-cache";
-import { sdk } from "@/lib/sdk";
+} from "@/lib/settings/caches";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { PluginProviderModelPicker } from "./PluginProviderModelPicker";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     hosts: { list: vi.fn().mockResolvedValue([]) },
     system: {
       config: vi.fn().mockResolvedValue({ primaryHostId: null }),
-      executionOptions: vi.fn(),
+      executionOptions: vi.fn(async () => ({ providers: [], models: [], selectedOnlyModels: [] })),
     },
   },
 }));
@@ -276,7 +274,7 @@ describe("PluginProviderModelPicker", () => {
     );
   });
 
-  it("normalizes a stale controlled selection after the catalog is verified", async () => {
+  it("preserves a stale controlled selection on mount without calling onChange, even when disabled", async () => {
     const { queryClient, wrapper } = createQueryClientTestHarness();
     cacheCatalog(
       queryClient,
@@ -287,7 +285,25 @@ describe("PluginProviderModelPicker", () => {
     );
     const onChange = vi.fn();
 
-    render(
+    const { rerender } = render(
+      <PluginProviderModelPicker
+        value={{
+          providerId: "codex",
+          model: "gpt-removed",
+          reasoningLevel: "ultra",
+          serviceTier: "fast",
+        }}
+        disabled
+        onChange={onChange}
+      />,
+      { wrapper },
+    );
+
+    const trigger = screen.getByRole("button", { name: "Provider and model" });
+    expect(trigger.textContent).toContain("GPT-Removed");
+    expect(onChange).not.toHaveBeenCalled();
+
+    rerender(
       <PluginProviderModelPicker
         value={{
           providerId: "codex",
@@ -297,9 +313,11 @@ describe("PluginProviderModelPicker", () => {
         }}
         onChange={onChange}
       />,
-      { wrapper },
     );
+    expect(onChange).not.toHaveBeenCalled();
 
+    fireEvent.click(screen.getByRole("button", { name: "Provider and model" }));
+    fireEvent.click(screen.getByRole("button", { name: "GPT Current" }));
     await waitFor(() =>
       expect(onChange).toHaveBeenCalledWith({
         providerId: "codex",
@@ -428,12 +446,12 @@ describe("PluginProviderModelPicker", () => {
     cacheCatalog(
       queryClient,
       "codex",
-      executionOptions([model("gpt-5.5", "OpenAI GPT-5.5", ["medium"], true)]),
+      executionOptions([model("gpt-5.5", "OpenAI GPT-5.5", ["medium", "low"], true)]),
     );
     cacheCatalog(
       queryClient,
       "cursor",
-      executionOptions([model("cursor-agent", "Cursor Agent", ["high"], true)]),
+      executionOptions([model("cursor-agent", "Cursor Agent", ["high", "low"], true)]),
     );
     const onChange = vi.fn();
 

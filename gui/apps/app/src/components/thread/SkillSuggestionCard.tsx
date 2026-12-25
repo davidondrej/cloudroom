@@ -3,7 +3,7 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { PROMPT_STACK_ON_INPUT_CLASS, PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
 import { useCard, useCardBudget } from "@/lib/popups";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 type Suggestion = { name: string; what: string; count: number; prompt: string };
 const report = (threadId: string, action: "shown" | "accepted" | "dismissed") => void sdk.cloudroom.skillSuggestionEvent({ threadId, action }).catch(() => {});

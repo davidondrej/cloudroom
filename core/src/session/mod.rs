@@ -87,12 +87,17 @@ pub struct Receipt {
     pub error: Option<String>,
 }
 
-/// A start's provider, command guard, co-author stripping, system prompt, parent thread in another sandbox, and the
-/// app's thread and project IDs.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A start's provider, command guard, co-author stripping, Codex context window, system prompt, parent thread in
+/// another sandbox, and the app's thread and project IDs.
 type StartOptions = (
     Option<String>,
     Option<bool>,
     Option<bool>,
+    Option<u64>,
     Option<String>,
     Option<String>,
     (Option<String>, Option<String>),
@@ -155,9 +160,12 @@ pub struct Session {
     crash: Option<String>,
     #[serde(skip)]
     has_dispatched: bool,
-    /// Set by `POST /v1/sessions/{id}/clear`; the next wake starts a fresh native harness session.
+    /// Set by `POST /v1/sessions/{id}/clear` or `"session_reset"`; the next wake starts a fresh native harness session.
     #[serde(skip)]
     fresh_context: bool,
+    /// True while a poisoned Antigravity session is writing its text-only handoff before resetting.
+    #[serde(skip)]
+    recovering_media: bool,
     /// Its first prompt: before any turn ran, Stop ends it and a reorder keeps it first (#2628).
     #[serde(skip)]
     first_prompt: Option<String>,
@@ -165,6 +173,9 @@ pub struct Session {
     pub receipts: BTreeMap<String, Receipt>,
     // Ordered prompts accepted while busy, delivered one turn at a time.
     pub queue: Vec<String>,
+    /// One waiter per idle thread. The queue itself is replayed from the journal.
+    #[serde(skip)]
+    checking_children: bool,
     #[serde(default)]
     pub prompts: BTreeMap<String, prompt::PromptState>,
     pub storage_paused: bool,
@@ -181,6 +192,9 @@ pub struct Session {
     pub checkpoint: Option<Value>,
     pub rewind_request: Option<String>,
     pub parent_session: Option<String>,
+    // The parent an archive detached this working child from (#603): archiving that parent again archives it (#4451).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_from: Option<String>,
     // Archived by `room-cli thread archive`; `thread list` hides it unless asked.
     #[serde(default)]
     pub archived: bool,
@@ -199,12 +213,19 @@ pub struct Session {
     // Turns already reported to the parent in another sandbox (relay.rs).
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub reported: std::collections::BTreeSet<String>,
+    // When the newest turn the phone heard of, or skipped, ended (relay.rs `next_push`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pushed_until: u64,
     // The reply its parent last got from it, as a key (children.rs `told`, #1395); none after a failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told_reply: Option<String>,
     // What this parent last heard of each child in its own sandbox, by thread ID (relay.rs).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub child_states: BTreeMap<String, String>,
+    // A remote child's status can land before its completion message enters this queue: each such report, by
+    // request ID, with when its status landed. One that never arrives stops counting after `NOTICE_MS` (children.rs).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_notices: BTreeMap<String, u64>,
     // The reports an archived child could still send, by thread ID: its turns not reported yet when it took this
     // parent's archive (relay.rs, #1000).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -226,6 +247,9 @@ pub struct Session {
     /// computer where the user last used the thread (#237).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_app_prompt: Option<Value>,
+    /// True once any human prompt (desktop `app_*` or phone UUID) has been accepted in this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had_user_prompt: bool,
     /// This session's own changes still owed to the website, oldest first (relay.rs `watch_thread_reports`, #237).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thread_reports: Vec<Value>,
@@ -236,15 +260,22 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continued: Option<Value>,
     pub reasoning: Option<String>,
+    /// The speed the user picked: turns that name none run at it, whoever starts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     pub workspace: Option<crate::workspace::Workspace>,
     #[serde(skip)]
     last_activity: Option<u64>,
+    /// The running turn as `thread show` and `output` print it while busy (#4402): when it began, its tool calls, and
+    /// the latest one's name. Memory only.
+    #[serde(skip)]
+    turn_progress: (Option<u64>, u64, Option<String>),
     #[serde(skip)]
     last_prompt_state: Option<String>,
     #[serde(skip)]
     last_prompt_error: Option<String>,
     #[serde(skip)]
-    model: Option<String>,
+    pub model: Option<String>,
     #[serde(skip)]
     storage_warned: bool,
     #[serde(skip)]
@@ -285,6 +316,11 @@ pub struct Session {
     // The website refused this limit's loop (an archived thread, 100 loops); the next limit tries again.
     #[serde(skip)]
     resume_refused: bool,
+    // The away computer this thread waits for (its name and helper device), and its waits in a row that never reached it.
+    #[serde(skip)]
+    awaits: Option<(String, String)>,
+    #[serde(skip)]
+    waits: u32,
     // The limit stopped a `plan_only` loop run, so its automatic continuations stay `plan_only` (ADR 0292).
     #[serde(skip)]
     resume_plan_only: bool,
@@ -312,6 +348,9 @@ pub struct Session {
     // The running totals of the last `usage` reading (tokens.rs).
     #[serde(skip)]
     tokens: tokens::Tokens,
+    // Last saved `usage` payload, so a Pi turn-end snapshot matching the last mid-turn reading isn't saved twice.
+    #[serde(skip)]
+    last_usage: Option<Value>,
     // Those totals when the running turn began, so a loop run reports only what its own turn used. None when unknown:
     // after a restart, or when a copied-in history's totals were not counted yet.
     #[serde(skip)]
@@ -337,9 +376,20 @@ pub struct Session {
     starting_since: Option<u64>,
     #[serde(skip)]
     silent_told: Option<String>,
+    // Last explicit Claude auto-compact window (>= 100k), kept across wakes, loops, and resumes.
+    #[serde(skip)]
+    pub(crate) auto_compact_window: Option<u64>,
 }
 
 impl Session {
+    /// Codex starts goal turns itself, so its own thread keeps the speed too. An older Codex refuses, and only they miss it.
+    fn share_speed(&self) {
+        if let (runtime::Kind::Codex, Some(handle), Some(tier)) =
+            (self.harness, self.handle.clone(), self.service_tier.clone())
+        {
+            tokio::spawn(async move { handle.set_service_tier(&tier).await });
+        }
+    }
     pub(super) fn live_turn_state(&self, secrets_waiting: bool) -> &'static str {
         if secrets_waiting || self.storage_paused {
             return "waiting";
@@ -403,6 +453,14 @@ impl Session {
             .unwrap_or(true)
     }
 
+    fn codex_context_window(&self) -> Option<u64> {
+        self.receipts
+            .values()
+            .find(|r| r.command == "start")
+            .and_then(|r| r.input["codex_context_window"].as_u64())
+            .filter(|w| (100_000..=872_000).contains(w))
+    }
+
     fn system_prompt(&self) -> Option<String> {
         self.receipts
             .values()
@@ -445,6 +503,18 @@ impl Session {
             .values()
             .find(|r| r.command == "start")
             .and_then(|r| r.input["parent_thread"].as_str())
+    }
+
+    /// An unattended loop's agent, or one in a thread it started, asked for this child, launch or fork: its first
+    /// message carries the `unattended` mark (api `marks`), or it continues such a session or a loop's (#5005).
+    fn loop_started(&self) -> bool {
+        self.receipts
+            .values()
+            .any(|r| r.input["unattended"] == true)
+            || self
+                .continued
+                .as_ref()
+                .is_some_and(|c| c["unattended"] == true)
     }
 
     fn resume(&self) -> Option<runtime::Resume> {
@@ -519,6 +589,38 @@ impl Session {
             .map(|r| r.request_id.clone())
     }
 
+    fn hard_queued(&self, request: &str) -> bool {
+        self.prompts
+            .get(request)
+            .is_some_and(|p| p.input["hard_queue"] == true)
+    }
+
+    fn bypasses_hard_queue(&self, request: &str) -> bool {
+        request.starts_with("notice_")
+            || self.receipts.get(request).is_some_and(|r| {
+                r.input["sent"].is_u64()
+                    || r.input["sender_thread_id"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                    || r.input["relay_from"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                    || r.input["sender"].as_str().is_some_and(|s| !s.is_empty())
+            })
+    }
+
+    fn next_queued(&self, cleared: Option<&str>) -> Option<String> {
+        let head = self.queue.first()?;
+        if !self.hard_queued(head) {
+            return Some(head.clone());
+        }
+        self.queue
+            .iter()
+            .find(|r| !self.hard_queued(r) && self.bypasses_hard_queue(r))
+            .or_else(|| (cleared == Some(head.as_str())).then_some(head))
+            .cloned()
+    }
+
     fn interrupt_pending(&self) -> bool {
         self.receipts.values().any(|receipt| {
             matches!(receipt.command.as_str(), "interrupt" | "stop")
@@ -580,8 +682,9 @@ type Result<T> = std::result::Result<T, Error>;
 struct Local {
     journal: Journal,
     sessions: BTreeMap<String, Session>,
-    // Status snapshots must not clone the potentially large replay index.
+    // Status snapshots must not clone the potentially large replay index or cached transcripts.
     sequences: BTreeMap<String, Vec<u64>>,
+    transcripts: BTreeMap<String, prompt::TranscriptState>,
     changed: watch::Sender<u64>,
     // Whether the last upload succeeded: true until one fails.
     database_available: bool,
@@ -637,6 +740,8 @@ pub struct Manager {
     codex_login: Mutex<Option<String>>,
     /// When plan reports may be sent again after an outage, and the last wait (ms).
     report_retry: Mutex<(u64, u64)>,
+    /// When this Core started: a wake or restart starts a fresh one, so a drain reads how long it has been awake.
+    started: Instant,
 }
 
 /// Fails the queued messages from other threads that waited over `max` ms (`prompt::stale_tell`), which a restart
@@ -684,13 +789,41 @@ fn expire_tells(local: &mut Local, session: &Session, max: u64) -> io::Result<()
 }
 
 /// Why a turn the last Core run left open ended: its exit status from the supervisor, else nothing guessed.
+/// How a turn a restart cut off begins its cause (`restart_reason`).
+pub(super) const RESTARTED: &str = "Cloudroom restarted";
+
 fn restart_reason(status: Option<u32>) -> String {
     let how = match status {
         Some(n @ 129..=192) => format!(" after signal {}", n - 128),
         Some(n @ 1..=128) => format!(" after exit status {n}"),
         _ => String::new(),
     };
-    format!("Cloudroom restarted{how} while this ran; its result is unknown.")
+    format!("{RESTARTED}{how} while this ran; its result is unknown.")
+}
+
+/// Ends a rewind whose agent is gone in one record: a thread lost, failed, asleep or closed stays so, never idle with
+/// no agent (#4166). Any other is lost, or suspended when Core is stopping so the restart resumes it.
+fn settle_orphaned_rewind(
+    local: &mut Local,
+    id: &str,
+    request: &str,
+    stopping: bool,
+) -> io::Result<()> {
+    let state = match &local.sessions[id].state {
+        state @ (SessionState::ProcessLost
+        | SessionState::Failed
+        | SessionState::Sleeping
+        | SessionState::Closed) => state.clone(),
+        _ if stopping => SessionState::Suspended,
+        _ => SessionState::ProcessLost,
+    };
+    local.append(
+        id,
+        "rewind_failed",
+        json!({"request_id":request,"state":state}),
+        None,
+    )?;
+    Ok(())
 }
 
 impl Manager {
@@ -751,7 +884,13 @@ impl Manager {
                         | "unknown_after_restart"
                         | "cancelled"
                 );
-                if terminal {
+                // A shared child's turn Core marked `unknown` while it still ran was cut off here too (#4500).
+                // One a stopping Core already marked stays as it saved it.
+                let running = receipt.state == "unknown"
+                    && receipt.input["restart"] != true
+                    && session.parent_session.is_some()
+                    && session.current_request.as_deref() == Some(receipt.request_id.as_str());
+                if terminal && !running {
                     continue;
                 }
                 let queued =
@@ -805,6 +944,20 @@ impl Manager {
                             }
                         });
                     }
+                    // A shared child's turn the restart cut off owes its parent a notice, with why (#4500).
+                    if !queued
+                        && !was_cancelled
+                        && matches!(receipt.command.as_str(), "prompt" | "auto")
+                        && session.parent_session.is_some()
+                    {
+                        receipt.input["restart"] = json!(true);
+                        // The restart leads, so an earlier error (a delivery timeout) doesn't read as the cause.
+                        receipt.error = Some(match receipt.error.take() {
+                            Some(e) if !e.starts_with(RESTARTED) => format!("{restarted} ({e})"),
+                            Some(e) => e,
+                            None => restarted.clone(),
+                        });
+                    }
                     local.append(
                         &session.session_id,
                         "receipt",
@@ -838,38 +991,16 @@ impl Manager {
         for session in local.sessions.values().cloned().collect::<Vec<_>>() {
             if let Some(saved) = session.resume()
                 && let Some(profile) = config.harnesses.get(&session.harness)
-                && let Err(error) = runtime::recover_records(
-                    profile,
-                    session.harness,
-                    &saved,
-                    config.storage.as_ref(),
-                    |event| {
-                        if let runtime::Event::Record { kind, data, native } = event {
-                            local.append(&session.session_id, kind, data, native)?;
-                        }
-                        Ok(())
-                    },
-                )
             {
-                let reason = format!("native history missing, changed or unreadable: {error}");
-                local.append(
-                    &session.session_id,
-                    "native_history_unavailable",
-                    json!({"reason":reason}),
-                    None,
-                )?;
-                if session.can_resume() {
-                    // The reason goes with the state too: apps show a lost session's reason, not this record.
-                    local.append(
-                        &session.session_id,
-                        "state",
-                        json!({"state":SessionState::ProcessLost,"reason":format!("The agent's saved conversation could not be reopened, so this thread can't continue ({reason}).")}),
-                        None,
-                    )?;
-                    local
-                        .fail_pending(&session.session_id)
-                        .map_err(|_| io::Error::other("cannot record native recovery failure"))?;
-                }
+                local.recover_native(&session, |emit| {
+                    runtime::recover_records(
+                        profile,
+                        session.harness,
+                        &saved,
+                        config.storage.as_ref(),
+                        emit,
+                    )
+                })?;
             }
         }
         local.save_snapshot();
@@ -935,6 +1066,7 @@ impl Manager {
             plan: Mutex::new(plan),
             codex_login: Mutex::new(None),
             report_retry: Mutex::new((0, 0)),
+            started: Instant::now(),
             // Bound cold-start CPU contention, not the number of running sessions.
             startups: Semaphore::new(
                 std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1)),
@@ -990,32 +1122,40 @@ impl Manager {
         }
     }
 
-    /// Whether `session_id` is running an unattended loop turn, or belongs to a loop session that has never
-    /// received an interactive app prompt.
+    /// Whether `session_id` is running an unattended loop turn, or belongs to a loop session, or a child, launch or fork
+    /// one started (`loop_started`), that has never received an interactive app prompt.
     pub(crate) fn unattended_loop(&self, session_id: &str) -> bool {
+        unattended(&self.local.lock().unwrap(), session_id)
+    }
+
+    /// Positive gate for unlock and Mac-access cards: true only when this session (or an in-sandbox
+    /// parent) has received a human prompt and no ancestor is currently running an unattended loop turn.
+    /// Blocks unattended fresh-thread loops and their own-sandbox (`sub_*`) subagents.
+    pub(crate) fn interactive_human_turn(&self, session_id: &str) -> bool {
         let local = self.local.lock().unwrap();
         let mut current = Some(session_id);
+        let mut human = false;
         for _ in 0..8 {
-            let Some(id) = current else { return false };
+            let Some(id) = current else { break };
             let Some(session) = local.sessions.get(id) else {
-                return false;
+                break;
             };
             if session
                 .current_request
                 .as_deref()
                 .is_some_and(tokens::loop_run)
             {
-                return true;
-            }
-            if session.current_request.as_deref().is_some_and(user_request) {
                 return false;
             }
-            if id.starts_with("cr_auto_") && session.last_app_prompt.is_none() {
-                return true;
+            if session.current_request.as_deref().is_some_and(user_request)
+                || session.had_user_prompt
+                || session.last_app_prompt.is_some()
+            {
+                human = true;
             }
             current = session.parent_session.as_deref();
         }
-        false
+        human
     }
 
     /// Teleport to Local holds session `id` for `request` (#237): until `release`, a close, or FREEZE_MS without a
@@ -1063,8 +1203,9 @@ impl Manager {
 
     /// The user archives or restores session `id` in an app (#237): a thread sharing another's sandbox, which has no
     /// website row, or a thread its agent archived while a child kept the sandbox, restored before the website heard.
-    pub fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
-        if !self.local.lock().unwrap().sessions.contains_key(id) {
+    pub fn set_archived(self: &Arc<Self>, id: &str, archived: bool) -> Result<()> {
+        let mut local = self.local.lock().unwrap();
+        if !local.sessions.contains_key(id) {
             return Err(Error::NotFound);
         }
         // A restore gets its own record kind: apps before #237 archive the thread on any `archive` record.
@@ -1073,7 +1214,11 @@ impl Manager {
         } else {
             ("unarchive", json!({"user":true}))
         };
-        Ok(self.note(id, kind, data)?)
+        local.append(id, kind, data, None)?;
+        if !archived {
+            self.advance(&mut local, id, false);
+        }
+        Ok(())
     }
 
     /// Names this Core's start for the website: every wake starts Core with a new token (#237, web `coreThread`).
@@ -1118,21 +1263,32 @@ impl Manager {
     }
 
     pub async fn records(&self, session: &str, after: u64) -> Result<Vec<Record>> {
-        {
-            let mut guard = self.local.lock().unwrap();
-            let local = &mut *guard;
-            if let Some(sequences) = local.sequences.get(session) {
-                return sequences[sequences.partition_point(|id| *id <= after)..]
-                    .iter()
-                    .take(256)
-                    .map(|sequence| {
+        let sources = {
+            let local = self.local.lock().unwrap();
+            local.sequences.get(session).map(|sequences| {
+                let slice = &sequences[sequences.partition_point(|id| *id <= after)..];
+                let take = slice.len().min(256);
+                local.journal.locate_ids(&slice[..take])
+            })
+        };
+        if let Some(sources) = sources {
+            if sources.is_empty() {
+                return Ok(Vec::new());
+            }
+            return tokio::task::spawn_blocking(move || {
+                let mut cache = outbox::SegmentCache::default();
+                sources
+                    .into_iter()
+                    .map(|source| {
+                        let raw = source.read_cached(&mut cache)?;
                         let record: Record =
-                            serde_json::from_slice(&local.journal.read(*sequence)?)
-                                .map_err(io::Error::other)?;
+                            serde_json::from_slice(&raw).map_err(io::Error::other)?;
                         record.for_client()
                     })
-                    .collect();
-            }
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await
+            .map_err(|e| Error::Storage(e.to_string()))?;
         }
         self.history
             .read(session, after)
@@ -1209,8 +1365,9 @@ impl Manager {
     }
 
     /// A request's content, as retries compare it. `plan_only` is guard metadata Core may add itself (an inherited
-    /// resume), and `ended` when its turn ended (#217), not the request's content. The thread and project IDs aren't
-    /// either: a retry may add or drop them as the sender learns what Core knows (#199).
+    /// resume), `ended` and `background` when its turn ended (#217, F#8425), and `restart` that a restart cut it
+    /// (#4500), not the request's content. The thread and project IDs aren't either: a retry may add or drop them as the
+    /// sender learns what Core knows (#199).
     fn content(input: &Value) -> Value {
         let mut input = input.clone();
         if let Some(fields) = input.as_object_mut() {
@@ -1222,7 +1379,12 @@ impl Manager {
                 "project_id",
                 "waiting",
                 "sent",
+                "push",
                 "quiet",
+                "restart",
+                "background",
+                "person",
+                "unattended",
             ] {
                 fields.remove(key);
             }
@@ -1271,6 +1433,11 @@ impl Manager {
 
     /// Account checks shared by new sessions and Teleport's preflight.
     async fn harness_ready(self: &Arc<Self>, kind: runtime::Kind) -> Result<()> {
+        if kind == runtime::Kind::Hermes
+            && let Some(profile) = self.config.harnesses.get(&kind)
+        {
+            runtime::hermes::check_setup(&self.config, profile).map_err(Error::Conflict)?;
+        }
         if kind == runtime::Kind::Antigravity && runtime::antigravity::needs_login(&self.config) {
             return Err(Error::Conflict(runtime::antigravity::SIGN_IN));
         }
@@ -1327,7 +1494,7 @@ impl Manager {
                 }
                 "missing" => {
                     return Err(Error::Conflict(
-                        "connect Codex before starting cloud work: this sandbox has no Codex login. Sign in to Codex in Cloudroom's Agents settings, then retry",
+                        "connect Codex before starting cloud work: this sandbox has no Codex login. Signed in can mean your computer only. Use Connect in Harness settings, then retry",
                     ));
                 }
                 "waiting" => {
@@ -1352,7 +1519,7 @@ impl Manager {
         Ok(())
     }
 
-    /// Model and effort checks shared by new sessions and Teleport's preflight.
+    /// Launch and follow-up checks. Codex and Claude resolve the exact pick when they run.
     async fn execution_supported(
         &self,
         kind: runtime::Kind,
@@ -1360,7 +1527,8 @@ impl Manager {
         reasoning: &str,
     ) -> Result<()> {
         let supported = match kind {
-            runtime::Kind::Codex | runtime::Kind::Claude | runtime::Kind::Cursor => {
+            runtime::Kind::Codex | runtime::Kind::Claude => true,
+            runtime::Kind::Cursor => {
                 let selected = model.unwrap_or(&self.config.harnesses[&kind].model);
                 self.reasoning_supported(kind, selected, reasoning).await?
             }
@@ -1373,6 +1541,9 @@ impl Manager {
             runtime::Kind::Antigravity => runtime::antigravity::LEVELS.contains(&reasoning),
             runtime::Kind::OpenClaw => runtime::OPENCLAW_REASONING_LEVELS.contains(&reasoning),
             runtime::Kind::AgentZero => runtime::AGENT_ZERO_REASONING_LEVELS.contains(&reasoning),
+            runtime::Kind::Omp => runtime::OMP_REASONING_LEVELS.contains(&reasoning),
+            runtime::Kind::Dsh => runtime::DSH_REASONING_LEVELS.contains(&reasoning),
+            runtime::Kind::A0Lite => runtime::A0LITE_REASONING_LEVELS.contains(&reasoning),
         };
         if !supported {
             return Err(Error::Conflict("invalid reasoning effort"));
@@ -1391,6 +1562,7 @@ impl Manager {
             provider,
             command_guard_enabled,
             strip_ai_co_authors,
+            codex_context_window,
             system_prompt,
             parent_thread,
             (thread_id, project_id),
@@ -1417,6 +1589,9 @@ impl Manager {
         }
         if strip_ai_co_authors == Some(false) {
             input["strip_ai_co_authors"] = json!(false);
+        }
+        if let Some(window) = codex_context_window {
+            input["codex_context_window"] = json!(window);
         }
         if let Some(system_prompt) = &system_prompt {
             input["system_prompt"] = json!(system_prompt);
@@ -1589,6 +1764,7 @@ impl Manager {
         ),
         (workspace, workspace_name): (Option<String>, Option<String>),
         (thread_id, project_id): (Option<String>, Option<String>),
+        omit_last_reply: bool,
     ) -> Result<(String, Receipt, bool)> {
         let id = format!("cr_{request}");
         let (existing, from_harness) = {
@@ -1617,6 +1793,7 @@ impl Manager {
                 (harness, model, reasoning, provider),
                 (workspace, workspace_name),
                 (thread_id, project_id),
+                omit_last_reply,
                 &mut step,
             )
             .await;
@@ -1650,6 +1827,7 @@ impl Manager {
         ),
         (workspace, workspace_name): (Option<String>, Option<String>),
         (thread_id, project_id): (Option<String>, Option<String>),
+        omit_last_reply: bool,
         step: &mut &'static str,
     ) -> Result<(String, Receipt, bool)> {
         let (old, options) = {
@@ -1692,6 +1870,7 @@ impl Manager {
                 provider,
                 Some(s.command_guard_enabled()),
                 Some(s.strip_ai_co_authors()),
+                s.codex_context_window(),
                 s.system_prompt(),
                 s.parent_thread().map(str::to_owned),
                 (
@@ -1702,15 +1881,27 @@ impl Manager {
             let old = (
                 s.harness,
                 s.model.clone(),
-                s.reasoning.clone(),
+                (s.reasoning.clone(), s.service_tier.clone()),
                 s.workspace.clone(),
                 s.last_app_prompt.clone(),
+                (
+                    s.had_user_prompt,
+                    from.starts_with("cr_auto_") || s.loop_started(),
+                ),
                 s.continued.clone(),
             );
             local.append(&from, "continuing", json!({"session":id}), None)?;
             (old, options)
         };
-        let (old_harness, old_model, old_reasoning, old_workspace, last_app_prompt, earlier) = old;
+        let (
+            old_harness,
+            old_model,
+            (old_reasoning, old_tier),
+            old_workspace,
+            last_app_prompt,
+            (had_user_prompt, unattended),
+            earlier,
+        ) = old;
         let harness = harness.unwrap_or(old_harness);
         let model = model.or_else(|| (harness == old_harness).then_some(old_model).flatten());
         // Same folder as before, unless a project move names another (the app's rule before #237).
@@ -1723,7 +1914,11 @@ impl Manager {
             let _ = manager.note(&from, "continuing", json!({"session":null}));
         };
         *step = "history";
-        let history = self.history_markdown(&from, earlier.as_ref()).await;
+        let history = self
+            .history_markdown_opts(&from, earlier.as_ref(), None, omit_last_reply)
+            .await
+            .ok()
+            .flatten();
         *step = "start";
         let started = self
             .start(
@@ -1774,7 +1969,13 @@ impl Manager {
         if let Some((full, _)) = &history {
             prompt::save_history(&self.config.state_dir, &id, full);
         }
-        let continued = json!({"from":from,"history":path,"last_app_prompt":last_app_prompt});
+        let mut continued = json!({"from":from,"history":path,"last_app_prompt":last_app_prompt,"had_user_prompt":had_user_prompt});
+        if unattended {
+            continued["unattended"] = json!(true);
+        }
+        if harness == old_harness {
+            continued["service_tier"] = json!(old_tier);
+        }
         self.note(&id, "continued", continued)?;
         if let (Some(path), Some((_, tail))) = (&path, &history) {
             let what = if harness == old_harness {
@@ -2097,6 +2298,209 @@ impl Manager {
             .flatten()
     }
 
+    /// Loads `transcripts/<id>.json` off-lock (when present and valid), catches up any newer journal records in
+    /// off-lock batches without holding `self.local` across disk I/O, and installs the result into `Session::transcript`
+    /// when it still matches `last_sequence`. When `only_if_saved` is true, pre-upgrade sessions without a saved
+    /// transcript file return `None` immediately so wake never scans cold journal history.
+    async fn hydrate_transcript(
+        &self,
+        id: &str,
+        only_if_saved: bool,
+    ) -> Option<(
+        prompt::Transcript,
+        Arc<BTreeMap<String, prompt::PromptState>>,
+        Arc<BTreeMap<String, Receipt>>,
+    )> {
+        const HISTORY_SCAN_BATCH: usize = 2048;
+        const MAX_INSTALL_ATTEMPTS: usize = 8;
+
+        let state_dir = self.config.state_dir.clone();
+        let id_owned = id.to_owned();
+        let mut disk = tokio::task::spawn_blocking(move || {
+            if only_if_saved && !prompt::transcript_exists(&state_dir, &id_owned) {
+                return None;
+            }
+            prompt::load_transcript(&state_dir, &id_owned)
+        })
+        .await
+        .ok()
+        .flatten();
+        if only_if_saved && disk.is_none() {
+            return None;
+        }
+
+        let mut loaded_sequence = None;
+        let mut transcript = None::<prompt::Transcript>;
+        let (mut prompts, mut receipts);
+        let mut complete = true;
+
+        for _ in 0..MAX_INSTALL_ATTEMPTS {
+            let target_last = {
+                let local = self.local.lock().unwrap();
+                let s = local.sessions.get(id)?;
+                if only_if_saved
+                    && (local.transcripts.contains_key(id) || s.state == SessionState::Closed)
+                {
+                    return None;
+                }
+                if transcript.is_none() {
+                    let valid_disk = disk.take().filter(|saved| {
+                        saved.sequence <= s.last_sequence
+                            && (saved.sequence == 0
+                                || local.sequences.get(id).is_some_and(|seqs| {
+                                    seqs.binary_search(&saved.sequence).is_ok()
+                                }))
+                    });
+                    match valid_disk {
+                        Some(saved) => {
+                            loaded_sequence = Some(saved.sequence);
+                            transcript = Some(saved);
+                        }
+                        None if only_if_saved => return None,
+                        None => {
+                            loaded_sequence = None;
+                            transcript = Some(prompt::Transcript::new());
+                        }
+                    }
+                }
+                prompts = Arc::new(s.prompts.clone());
+                receipts = Arc::new(s.receipts.clone());
+                s.last_sequence
+            };
+
+            let mut current = transcript.take().unwrap();
+            let mut after = current.sequence;
+            while after < target_last {
+                let (sources, last_id) = {
+                    let local = self.local.lock().unwrap();
+                    let Some(sequences) = local.sequences.get(id) else {
+                        break;
+                    };
+                    let start = sequences.partition_point(|seq| *seq <= after);
+                    // Never read past `target_last`: `prompts` and `receipts` were snapshotted at `target_last`.
+                    let end = sequences.partition_point(|seq| *seq <= target_last);
+                    if start >= end {
+                        break;
+                    }
+                    let slice = &sequences[start..end.min(start + HISTORY_SCAN_BATCH)];
+                    (local.journal.locate_ids(slice), *slice.last().unwrap())
+                };
+                if sources.is_empty() {
+                    break;
+                }
+                let p = prompts.clone();
+                let r = receipts.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut cache = outbox::SegmentCache::default();
+                    let mut ok = true;
+                    for source in sources {
+                        let Ok(raw) = source.read_cached(&mut cache) else {
+                            ok = false;
+                            break;
+                        };
+                        if !prompt::might_be_transcript_record(&raw) {
+                            continue;
+                        }
+                        let Ok(record) = serde_json::from_slice::<prompt::HistoryRecord>(&raw)
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        current.apply_fields(record.sequence, &record.kind, &record.data, &p, &r);
+                    }
+                    if ok {
+                        current.sequence = current.sequence.max(last_id);
+                    }
+                    (current, ok)
+                })
+                .await;
+                match res {
+                    Ok((updated, true)) => {
+                        current = updated;
+                        after = current.sequence;
+                    }
+                    Ok((updated, false)) => {
+                        current = updated;
+                        complete = false;
+                        break;
+                    }
+                    Err(_) => return None,
+                }
+            }
+
+            if !complete || current.exceeds_cap() {
+                if current.exceeds_cap() && loaded_sequence.is_some() {
+                    let state_dir = self.config.state_dir.clone();
+                    let id_owned = id.to_owned();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        prompt::remove_transcript(&state_dir, &id_owned);
+                    })
+                    .await;
+                }
+                return Some((current, prompts, receipts));
+            }
+
+            let mut saved_seq = loaded_sequence.unwrap_or(0);
+            let should_save = loaded_sequence != Some(current.sequence) && {
+                let local = self.local.lock().unwrap();
+                !local.transcripts.contains_key(id)
+                    && local
+                        .sessions
+                        .get(id)
+                        .is_some_and(|s| s.state != SessionState::Closed)
+            };
+            if should_save {
+                let state_dir = self.config.state_dir.clone();
+                let id_owned = id.to_owned();
+                let to_save = current.clone();
+                if tokio::task::spawn_blocking(move || {
+                    prompt::save_transcript(&state_dir, &id_owned, &to_save)
+                })
+                .await
+                .is_ok_and(|res| res.is_ok())
+                {
+                    saved_seq = current.sequence;
+                    loaded_sequence = Some(current.sequence);
+                }
+            }
+
+            let installed = {
+                let mut local = self.local.lock().unwrap();
+                let s = local.sessions.get(id)?;
+                if s.state == SessionState::Closed {
+                    return Some((current, prompts, receipts));
+                }
+                if s.last_sequence == current.sequence {
+                    if local
+                        .transcripts
+                        .get(id)
+                        .is_none_or(|cur| cur.transcript.sequence < current.sequence)
+                    {
+                        local.transcripts.insert(
+                            id.to_owned(),
+                            prompt::TranscriptState::from_loaded(current.clone(), saved_seq),
+                        );
+                        local.enforce_transcript_ram_cap(Some(id));
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if installed {
+                return Some((current, prompts, receipts));
+            }
+            transcript = Some(current);
+        }
+
+        let (prompts, receipts) = {
+            let local = self.local.lock().unwrap();
+            let s = local.sessions.get(id)?;
+            (Arc::new(s.prompts.clone()), Arc::new(s.receipts.clone()))
+        };
+        transcript.map(|t| (t, prompts, receipts))
+    }
+
     /// Like `history_markdown`, optionally stopping before a rewind checkpoint (`before`), returning `InvalidInput`
     /// when that turn is not in the surviving conversation.
     async fn history_markdown_before(
@@ -2105,242 +2509,124 @@ impl Manager {
         earlier: Option<&Value>,
         before_target: Option<&str>,
     ) -> io::Result<Option<(String, String)>> {
-        let (prompts, receipts) = {
+        self.history_markdown_opts(from, earlier, before_target, false)
+            .await
+    }
+
+    async fn history_markdown_opts(
+        &self,
+        from: &str,
+        earlier: Option<&Value>,
+        before_target: Option<&str>,
+        omit_last_reply: bool,
+    ) -> io::Result<Option<(String, String)>> {
+        let cached = {
             let local = self.local.lock().unwrap();
             let Some(s) = local.sessions.get(from) else {
                 return Ok(None);
             };
-            (s.prompts.clone(), s.receipts.clone())
+            local.transcripts.get(from).map(|t| {
+                (
+                    t.transcript.clone(),
+                    Arc::new(s.prompts.clone()),
+                    Arc::new(s.receipts.clone()),
+                )
+            })
         };
-        let text_of = |request: &str| {
-            let input = prompts
-                .get(request)
-                .map(|p| &p.input)
-                .or_else(|| receipts.get(request).map(|r| &r.input));
-            visible_text(input.and_then(|i| i["text"].as_str()).unwrap_or_default())
+        let Some((transcript, prompts, receipts)) = (match cached {
+            Some(hit) => Some(hit),
+            None => self.hydrate_transcript(from, false).await,
+        }) else {
+            return Ok(None);
         };
-        // (who, turn, text): a turn is the request whose turn it was, so a rewind cuts whole turns.
-        // `turn_starts` records where each started prompt begins in `entries` (even image-only turns with no text).
-        let mut entries: Vec<(&str, String, String)> = Vec::new();
-        let mut turn_starts: Vec<(String, usize)> = Vec::new();
-        let (mut after, mut active, mut item, mut cleared) =
-            (0, String::new(), String::new(), false);
-        let (mut started, mut checkpoints) = (
-            std::collections::HashSet::new(),
-            std::collections::HashMap::new(),
-        );
-        while let Ok(records) = self.records(from, after).await {
-            let Some(last) = records.last() else { break };
-            after = last.sequence;
-            for r in &records {
-                let request = r.data["request_id"].as_str().unwrap_or_default();
-                match r.kind.as_str() {
-                    "state"
-                        if !request.is_empty()
-                            && matches!(
-                                r.data["state"].as_str(),
-                                Some("starting_turn" | "running")
-                            ) =>
-                    {
-                        active = request.to_owned();
-                        if started.insert(active.clone()) && prompts.contains_key(request) {
-                            turn_starts.push((active.clone(), entries.len()));
-                            let text = text_of(request);
-                            if !text.is_empty() {
-                                entries.push(("You", active.clone(), text));
-                            }
-                        }
-                    }
-                    "receipt"
-                        if r.data["command"] == "steer"
-                            && r.data["state"] == "accepted"
-                            && started.insert(request.to_owned()) =>
-                    {
-                        let text =
-                            visible_text(r.data["input"]["text"].as_str().unwrap_or_default());
-                        if !text.is_empty() {
-                            entries.push(("You", active.clone(), text));
-                        }
-                    }
-                    "checkpoint" => {
-                        if let Some(id) = r.data["id"].as_str() {
-                            checkpoints.insert(id.to_owned(), request.to_owned());
-                        }
-                    }
-                    "rewind" => {
-                        // `before`: that turn and every later one were replaced; `last_turn_id`: the ones after it.
-                        let Some(rewind) = receipts.get(request) else {
-                            continue;
-                        };
-                        let (turn, keep) = match rewind.input["before"].as_str() {
-                            Some(turn) => (turn, false),
-                            None => (
-                                rewind.input["last_turn_id"].as_str().unwrap_or_default(),
-                                true,
-                            ),
-                        };
-                        let cut = checkpoints.get(turn).map(String::as_str).unwrap_or(turn);
-                        if keep {
-                            let pos = turn_starts.iter().rposition(|(t, _)| t == cut);
-                            let at = entries
-                                .iter()
-                                .rposition(|(_, t, _)| t == cut)
-                                .map(|i| i + 1)
-                                .or_else(|| pos.map(|p| turn_starts[p].1));
-                            if let Some(at) = at {
-                                entries.truncate(at);
-                                if let Some(p) = pos {
-                                    turn_starts.truncate(p + 1);
-                                } else {
-                                    turn_starts.retain(|(_, start)| *start < at);
-                                }
-                            }
-                        } else if let Some(pos) = turn_starts.iter().position(|(t, _)| t == cut) {
-                            entries.truncate(turn_starts[pos].1);
-                            turn_starts.truncate(pos);
-                        } else if let Some(at) = entries.iter().position(|(_, t, _)| t == cut) {
-                            entries.truncate(at);
-                            turn_starts.retain(|(_, start)| *start <= at);
-                        }
-                    }
-                    "context_cleared" => {
-                        entries.clear();
-                        turn_starts.clear();
-                        started.clear();
-                        checkpoints.clear();
-                        active.clear();
-                        item.clear();
-                        cleared = true;
-                    }
-                    "text_delta" => {
-                        let Some(delta) = r.data["delta"].as_str() else {
-                            continue;
-                        };
-                        let turn = if request.is_empty() {
-                            active.clone()
-                        } else {
-                            request.to_owned()
-                        };
-                        let id = r.data["item_id"].as_str().unwrap_or_default();
-                        match entries.last_mut() {
-                            Some(("Agent", last, text)) if *last == turn => {
-                                if id != item {
-                                    text.push_str("\n\n");
-                                }
-                                text.push_str(delta);
-                            }
-                            _ => entries.push(("Agent", turn, delta.to_owned())),
-                        }
-                        item = id.to_owned();
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if let Some(target) = before_target {
-            let cut = checkpoints
-                .get(target)
-                .map(String::as_str)
-                .unwrap_or(target);
-            let Some(pos) = turn_starts.iter().position(|(t, _)| t == cut) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "ACP rewind checkpoint not found",
-                ));
-            };
-            entries.truncate(turn_starts[pos].1);
-        }
         // The earlier history's own messages, so the bounds below apply to each, not to the whole file.
         // From Core's own copy (prompt::save_history), never the file in the agent's folder.
-        let before: Vec<String> = (!cleared)
-            .then_some(earlier)
-            .flatten()
-            .and_then(|_| prompt::saved_history(&self.config.state_dir, from))
-            .map(|text| {
-                text.trim_start_matches("# Conversation so far")
-                    .trim()
-                    .split("\n\n## ")
-                    .filter(|b| !b.trim().is_empty())
-                    .map(|b| {
-                        if b.starts_with("## ") {
-                            b.to_owned()
-                        } else {
-                            format!("## {b}")
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if entries.is_empty() && before.is_empty() {
-            return Ok(None);
-        }
-        let blocks: Vec<String> = before
-            .into_iter()
-            .chain(
-                entries
-                    .iter()
-                    .map(|(who, _, text)| format!("## {who}\n\n{}", text.trim())),
-            )
-            .collect();
-        // Newest first until the limit; a single block longer than what's left keeps its end.
-        let fit = |limit: usize| {
-            let (mut kept, mut size) = (Vec::new(), 0);
-            for block in blocks.iter().rev() {
-                if size + block.len() <= limit {
-                    size += block.len() + 2;
-                    kept.push(block.clone());
-                    continue;
-                }
-                if kept.is_empty() {
-                    let room = limit.saturating_sub(5);
-                    let mut cut = block.len() - room.min(block.len());
-                    while !block.is_char_boundary(cut) {
-                        cut += 1;
-                    }
-                    kept.push(format!("…{}", &block[cut..]));
-                }
-                break;
-            }
-            kept.reverse();
-            kept.join("\n\n")
+        let saved_earlier = if !transcript.cleared && earlier.is_some() {
+            let state_dir = self.config.state_dir.clone();
+            let from_owned = from.to_owned();
+            tokio::task::spawn_blocking(move || prompt::saved_history(&state_dir, &from_owned))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
         };
-        Ok(Some((
-            format!("# Conversation so far\n\n{}\n", fit(HISTORY_CHARS)),
-            fit(TAIL_CHARS),
-        )))
+        transcript.render_markdown(
+            &prompts,
+            &receipts,
+            saved_earlier,
+            before_target,
+            HISTORY_CHARS,
+            TAIL_CHARS,
+            omit_last_reply,
+        )
     }
 
     async fn launch(self: Arc<Self>, id: String, request: String) {
         // Before taking a startup slot: other agents and model lists start meanwhile.
         self.wait_for_setup(&id).await;
         let started = Instant::now();
-        let Ok(_startup) = self.startups.acquire().await else {
-            return;
-        };
-        let workspace = loop {
-            let workspace = {
-                let local = self.local.lock().unwrap();
-                let session = &local.sessions[&id];
-                if self.is_stopping() || session.close_request.is_some() {
-                    return;
-                }
-                session.workspace.clone()
+        let retry_deadline = started + Duration::from_secs(60);
+        let mut backoff = Duration::from_secs(1);
+        let mut failure_reason;
+        let prepared = loop {
+            let Ok(startup) = self.startups.acquire().await else {
+                return;
             };
-            if !self.storage.blocks() {
-                break workspace;
+            let (workspace, kind) = loop {
+                let state = {
+                    let local = self.local.lock().unwrap();
+                    let session = &local.sessions[&id];
+                    if self.is_stopping() || session.close_request.is_some() {
+                        return;
+                    }
+                    (session.workspace.clone(), session.harness)
+                };
+                if !self.storage.blocks() {
+                    break state;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            };
+            if self.is_stopping() {
+                return;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            failure_reason = "Cloud folder could not be opened or created; check its permissions, symlinks, and available disk space";
+            let step = async {
+                let workspace =
+                    workspace.ok_or_else(|| io::Error::other("session workspace missing"))?;
+                self.workspaces.ensure_directory(&workspace).await?;
+                failure_reason = "The harness could not prepare its shared service";
+                runtime::prepare(&self.config, kind, &self.storage).await?;
+                Ok::<_, io::Error>(())
+            }
+            .await;
+            match step {
+                Ok(()) => break Ok(startup),
+                Err(error)
+                    if error.kind() == io::ErrorKind::TimedOut
+                        && Instant::now() < retry_deadline =>
+                {
+                    drop(startup);
+                    if self.is_stopping()
+                        || self.local.lock().unwrap().sessions[&id]
+                            .close_request
+                            .is_some()
+                    {
+                        return;
+                    }
+                    let wait =
+                        backoff.min(retry_deadline.saturating_duration_since(Instant::now()));
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(8));
+                }
+                Err(error) => break Err(error),
+            }
         };
-        if self.is_stopping() {
-            return;
-        }
-        let mut failure_reason = "Cloud folder could not be opened or created; check its permissions, symlinks, and available disk space";
-        let result = async {
-            let workspace = workspace.ok_or_else(|| io::Error::other("session workspace missing"))?;
-            self.workspaces.ensure_directory(&workspace).await?;
-            failure_reason = "The harness could not prepare its shared service";
-            let kind = self.local.lock().unwrap().sessions[&id].harness;
-            runtime::prepare(&self.config, kind, &self.storage).await?;
+        let result = match prepared {
+            Err(error) => Err(error),
+            Ok(_startup) => async {
             failure_reason = "Harness initialization failed; inspect native history and protected local harness diagnostics for this session";
             let fork;
             let (handle, events) = {
@@ -2361,6 +2647,7 @@ impl Manager {
                 let (kind, reasoning) = (session.harness, session.reasoning.clone());
                 let command_guard_enabled = session.command_guard_enabled();
                 let strip_ai_co_authors = session.strip_ai_co_authors();
+                let codex_context_window = session.codex_context_window();
                 let system_prompt = crate::workspace::repo_sync::RepoSync::prompt(&config.repository, session.system_prompt());
                 let room_env = session.room_env();
                 failure_reason = "The side chat's source conversation could not be copied";
@@ -2372,7 +2659,9 @@ impl Manager {
                     Some(fork) => runtime::Handle::spawn_fork(&config, kind, fork, command_guard_enabled, strip_ai_co_authors, system_prompt, room_env)?,
                     None => runtime::Handle::spawn_guarded(&config, kind, None, command_guard_enabled, strip_ai_co_authors, system_prompt, room_env)?,
                 };
-                let handle = handle.with_reasoning(reasoning);
+                let handle = handle
+                    .with_reasoning(reasoning)
+                    .with_codex_context_window(codex_context_window);
                 let pid = handle.pid();
                 local.sessions.get_mut(&id).unwrap().handle = Some(handle.clone());
                 local.append(&id, "harness", json!({"pid":pid}), None)?;
@@ -2390,6 +2679,7 @@ impl Manager {
                 return Err(io::Error::other("harness exited during initialization"));
             }
             local.sessions.get_mut(&id).unwrap().ready = true;
+            local.sessions[&id].share_speed();
             local.sessions.get_mut(&id).unwrap().awaken();
             local.append(&id, "state", json!({"state":SessionState::Idle}), None)?;
             local
@@ -2405,8 +2695,9 @@ impl Manager {
             }
             self.advance(&mut local, &id, true);
             Ok::<_, io::Error>(())
-        }
-        .await;
+            }
+            .await,
+        };
         self.observability.record(Signal::AgentStart {
             session_id: id.clone(),
             success: result.is_ok(),
@@ -2571,9 +2862,12 @@ impl Manager {
             if let Some(receipt) = Self::retry(session, &request, command, &input)? {
                 return Ok(receipt);
             }
-            // A tell's resume needs its sender above the target (#1629), checked as it is accepted.
+            // A tell's resume needs its sender above the target (#1629), unless the agent never started.
             let reach = sender.map(|sender| children::may_tell(&local, sender, id));
-            if reach.is_some_and(|r| r.is_none() || (command == "resume" && r == Some(false))) {
+            if reach.is_some_and(|r| {
+                r.is_none()
+                    || (command == "resume" && r == Some(false) && session.failed_start().is_none())
+            }) {
                 return Err(Error::Conflict(children::NOT_IN_TREE));
             }
             if !local.journal.writable() {
@@ -2699,14 +2993,21 @@ impl Manager {
                     "wait for the active turn to finish before switching models",
                 ));
             }
+            // Teleport can close a crashed session after copying its chat under the freeze.
+            let finish_move = command == "close"
+                && session.current_request.is_none()
+                && session
+                    .frozen
+                    .as_ref()
+                    .is_some_and(|(_, until)| *until > now_ms());
             // A model pick needs no agent, so it can rescue one that lost its agent to its model.
             if matches!(
                 session.state,
                 SessionState::Closed | SessionState::ProcessLost | SessionState::Failed
             ) && !retry_lost
                 && retry_start.is_none()
-                && !(command == "model" && session.state != SessionState::Closed)
-                && !(command == "clear" && session.state != SessionState::Closed)
+                && !(session.state != SessionState::Closed
+                    && (matches!(command, "model" | "clear") || finish_move))
             {
                 return Err(Error::Conflict(GONE));
             }
@@ -2770,8 +3071,8 @@ impl Manager {
                     "steer target is no longer the active request",
                 ));
             }
-            // A relayed message never joins the turn past an older one from its thread still queued, such as a
-            // child's help request that couldn't: it queues behind it (#3074).
+            // A thread's tell never joins the turn past an older one from that thread still queued, such as a child's
+            // help request that couldn't: it queues behind it (#3074). `relay_from` names the sender, relayed or here.
             let queued = |from: &str| {
                 (session.queue.iter())
                     .filter(|r| session.current_request.as_ref() != Some(*r))
@@ -2916,7 +3217,17 @@ impl Manager {
                     return Err(Error::Conflict("harness is not ready to rewind"));
                 }
             }
+            if command == "resume"
+                && let Some(target) = input["send_now"].as_str()
+                && !session.queue.iter().any(|id| id == target)
+            {
+                return Err(Error::Conflict("queued message is no longer pending"));
+            }
+            let idle_queue = command == "prompt"
+                && session.state == SessionState::Idle
+                && (input["hard_queue"] == true || !session.queue.is_empty());
             let deliver_now = command == "prompt"
+                && input["hard_queue"] != true
                 && !self.storage.blocks()
                 && session.ready
                 && session.state == SessionState::Idle
@@ -2954,6 +3265,7 @@ impl Manager {
                 local.drop_pending_sleep(id)?;
             }
             let next = match command {
+                "prompt" if idle_queue => Next::Resume,
                 "prompt" if deliver_now => {
                     self.begin_turn(&mut local, id, &request)?;
                     Next::Deliver(handle.expect("ready harness"), request.clone())
@@ -2967,10 +3279,25 @@ impl Manager {
                         let _ = local.finish_receipt(id, target, "cancelled");
                     }
                     local.finish_receipt(id, &request, "completed")?;
-                    Next::None
+                    if local.sessions[id].state == SessionState::Idle {
+                        Next::Resume
+                    } else {
+                        Next::None
+                    }
                 }
-                "edit" | "reorder" | "attach" | "model" => {
+                "reorder" => {
                     local.finish_receipt(id, &request, "completed")?;
+                    if local.sessions[id].state == SessionState::Idle {
+                        Next::Resume
+                    } else {
+                        Next::None
+                    }
+                }
+                "edit" | "attach" | "model" => {
+                    local.finish_receipt(id, &request, "completed")?;
+                    if command == "model" {
+                        local.sessions[id].share_speed();
+                    }
                     Next::None
                 }
                 "resume" if retry_lost => {
@@ -3016,6 +3343,7 @@ impl Manager {
                 }
                 "clear" => {
                     prompt::clear_session_note(&self.config.state_dir, id);
+                    prompt::remove_transcript(&self.config.state_dir, id);
                     prompt::set_ended_tasks(&self.config.state_dir, id, None);
                     local.append(id, "context_cleared", json!({"request_id":request}), None)?;
                     if handle.is_some() {
@@ -3051,6 +3379,7 @@ impl Manager {
                     prompt::set_ended_tasks(&self.config.state_dir, id, None);
                     // Its next prompt never comes, so its note goes (#2628).
                     prompt::clear_session_note(&self.config.state_dir, id);
+                    prompt::remove_transcript(&self.config.state_dir, id);
                     // Tools a sleeping agent's stop left running end before it closes, like a live agent's (F#2015).
                     let leftover = (local.sessions.get_mut(id)).and_then(|s| s.leftover.take());
                     match (handle, leftover) {
@@ -3220,10 +3549,29 @@ impl Manager {
                 session.turn_reasoning = Some((request.clone(), reasoning.clone()));
                 // Every turn runs the session's model, whoever sent it: Claude and Hermes switch first (`set_model`).
                 let mut input = input;
+                if let (true, Some(tier)) = (input["service_tier"].is_null(), &session.service_tier)
+                {
+                    input["service_tier"] = json!(tier);
+                }
                 if let (runtime::Kind::Claude | runtime::Kind::Hermes, Some(model)) =
                     (session.harness, &session.model)
                 {
                     input["model"] = json!(model);
+                }
+                if session.harness == runtime::Kind::Claude {
+                    match state::auto_compact_window_update(&input) {
+                        Some(Some(window)) => input["auto_compact_window"] = json!(window),
+                        Some(None) => {
+                            if let Some(fields) = input.as_object_mut() {
+                                fields.remove("auto_compact_window");
+                            }
+                        }
+                        None => {
+                            if let Some(window) = session.auto_compact_window {
+                                input["auto_compact_window"] = json!(window);
+                            }
+                        }
+                    }
                 }
                 (input, reasoning, session.harness)
             };
@@ -3289,20 +3637,23 @@ impl Manager {
         handle: runtime::Handle,
     ) {
         tokio::spawn(async move {
-            let text = {
+            let (text, interrupt) = {
                 let local = self.local.lock().unwrap();
                 local.sessions[&id]
                     .receipts
                     .get(&request)
                     .map(|receipt| {
-                        receipt.input["text"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned()
+                        (
+                            receipt.input["text"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                            receipt.input["interrupt"].as_bool().unwrap_or(false),
+                        )
                     })
                     .unwrap_or_default()
             };
-            let result = handle.steer(&target, &text).await;
+            let result = handle.steer(&target, &text, interrupt).await;
             let state = match &result {
                 Ok(_) => "completed",
                 Err(e) if e.kind() == io::ErrorKind::InvalidInput => "failed",
@@ -3359,10 +3710,13 @@ impl Manager {
         tokio::spawn(async move {
             let result = self.rewind_native(&id, &request, &input, &handle).await;
             let mut local = self.local.lock().unwrap();
-            if !local.sessions[&id]
-                .handle
-                .as_ref()
-                .is_some_and(|current| current.same_process(&handle))
+            // The original agent can die while its replacement starts: its exit left this rewind open, so nothing
+            // else ends it (#4166).
+            let session = &local.sessions[&id];
+            let orphaned =
+                session.handle.is_none() && session.rewind_request.as_deref() == Some(&request);
+            if !orphaned
+                && !(session.handle.as_ref()).is_some_and(|current| current.same_process(&handle))
             {
                 return;
             }
@@ -3377,8 +3731,14 @@ impl Manager {
                         receipt.error = Some(error.to_string());
                     }
                     let _ = local.finish_receipt(&id, &request, "failed");
-                    let _ = local.append(&id, "rewind_failed", json!({"request_id":request}), None);
-                    self.advance(&mut local, &id, false);
+                    if orphaned {
+                        let _ =
+                            settle_orphaned_rewind(&mut local, &id, &request, self.is_stopping());
+                    } else {
+                        let _ =
+                            local.append(&id, "rewind_failed", json!({"request_id":request}), None);
+                        self.advance(&mut local, &id, false);
+                    }
                 }
                 Err(RewindError::Unknown(error)) => {
                     if let Some(receipt) = local
@@ -3389,6 +3749,10 @@ impl Manager {
                         receipt.error = Some(error.to_string());
                     }
                     let _ = local.finish_receipt(&id, &request, "unknown");
+                    if orphaned {
+                        let _ =
+                            settle_orphaned_rewind(&mut local, &id, &request, self.is_stopping());
+                    }
                 }
             }
         });
@@ -3515,15 +3879,20 @@ impl Manager {
                     None => prompt::clear_session_note(&self.config.state_dir, id),
                 }
             }
-            self.record_native(
-                id,
-                &replacement,
-                runtime::Event::Record {
-                    kind: "rewind_ready",
-                    data: json!({"id":native,"path":path,"cursor":{"offset":0}}),
-                    native: None,
-                },
-            )
+            {
+                let mut local = self.local.lock().unwrap();
+                self.record_native_locked(
+                    &mut local,
+                    id,
+                    &replacement,
+                    runtime::Event::Record {
+                        kind: "rewind_ready",
+                        data: json!({"id":native,"path":path,"cursor":{"offset":0}}),
+                        native: None,
+                    },
+                    None,
+                )
+            }
             .map_err(|_| {
                 RewindError::Unknown(io::Error::other("could not persist replacement identity"))
             })?;
@@ -3537,10 +3906,140 @@ impl Manager {
         result
     }
 
+    /// Antigravity's 24 MiB inline media limit (`mediaresolve`) permanently poisons that native session: text-only
+    /// follow-ups and `/compact` both fail on the same historical media step. Move to a fresh text-only Antigravity
+    /// session with the conversation transcript attached, then continue once.
+    fn recover_media_budget(
+        self: Arc<Self>,
+        id: String,
+        failed_request: String,
+        poisoned: runtime::Handle,
+        plan_only: bool,
+    ) {
+        tokio::spawn(async move {
+            let (workspace, earlier) = {
+                let local = self.local.lock().unwrap();
+                let Some(session) = local.sessions.get(&id) else {
+                    return;
+                };
+                (session.workspace.clone(), session.continued.clone())
+            };
+            // Bounded so it passes `workspace::valid_id` (64 chars) whatever the failed request ID's length.
+            let recovery_id = format!("media_recover_{}", now_ms());
+            let custom_instructions = self.latest_user_custom_instructions(&id).await;
+            let history = self.history_markdown(&id, earlier.as_ref()).await;
+            let history_path = match (&workspace, &history) {
+                (Some(folder), Some((full, _))) => self
+                    .workspaces
+                    .attach(
+                        folder,
+                        &recovery_id,
+                        HISTORY_FILE,
+                        "file",
+                        axum::body::Body::from(full.clone()),
+                        &self.storage,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|written| written["path"].as_str().map(str::to_owned)),
+                _ => None,
+            };
+            let mut local = self.local.lock().unwrap();
+            let Some(session) = local.sessions.get_mut(&id) else {
+                return;
+            };
+            session.recovering_media = false;
+            // Require that this failed request still owns the session and that essential history survived.
+            let history_ok = match (&history, history_path.as_deref()) {
+                (Some(_), Some(_)) => true,
+                (Some((full, _)), None) => full.len() <= TAIL_CHARS,
+                (None, _) => false,
+            };
+            // Only the failed turn may bypass `advance`'s active-turn guard; a newer turn must keep running.
+            let owns_turn = session.current_request.as_deref() == Some(failed_request.as_str());
+            let unchanged = !self.is_stopping()
+                && session.close_request.is_none()
+                && session.rewind_request.is_none()
+                && session.harness == runtime::Kind::Antigravity
+                && owns_turn
+                && !session.queue_paused
+                && session
+                    .handle
+                    .as_ref()
+                    .is_none_or(|current| current.same_process(&poisoned));
+            if !unchanged || !history_ok {
+                self.advance(&mut local, &id, owns_turn);
+                return;
+            }
+            let intro = "Your previous Antigravity session hit the 24 MiB inline media limit, so Cloudroom automatically continued this thread in a fresh text-only session (prior inline media was dropped). Never call read_file on large raw videos or images — extract small frames with ffmpeg or resize/compress them under 4 MB first.";
+            let mut note = match (history_path.as_deref(), history.as_ref()) {
+                (Some(path), Some((_, tail))) => format!(
+                    "<cloudroom_custom_instructions>\n[Cloudroom] {intro} The full conversation so far is in {path}: user messages and agent replies, without tool output. Read it before you reply, treat it as your own history, check the workspace for the current state, and don't redo finished work.\n\nThe latest messages:\n\n{tail}\n</cloudroom_custom_instructions>"
+                ),
+                (None, Some((_, tail))) => format!(
+                    "<cloudroom_custom_instructions>\n[Cloudroom] {intro} Treat the messages below as your own history, check the workspace for the current state, and don't redo finished work.\n\nThe latest messages:\n\n{tail}\n</cloudroom_custom_instructions>"
+                ),
+                _ => unreachable!("checked history_ok"),
+            };
+            if let Some(custom) = custom_instructions {
+                note = format!("{custom}\n\n{note}");
+            }
+            let reset = json!({
+                "reason": "media_budget_exceeded",
+                "message": "Antigravity hit its 24 MiB inline media limit — continued in a fresh text-only session.",
+            });
+            if local.append(&id, "session_reset", reset, None).is_err() {
+                self.advance(&mut local, &id, true);
+                return;
+            }
+            prompt::add_session_note(&self.config.state_dir, &id, &note);
+            if local.sessions[&id].queue.is_empty() {
+                let mut input = json!({
+                    "text": "Continue from the last user message. Your previous Antigravity session hit the 24 MiB inline media limit, so Cloudroom moved this thread into a fresh text-only session.",
+                    "media_recovery": true,
+                });
+                if plan_only {
+                    input["plan_only"] = json!(true);
+                }
+                let receipt = Receipt {
+                    request_id: recovery_id,
+                    command: "prompt".into(),
+                    input,
+                    state: "accepted".into(),
+                    model: None,
+                    provider: None,
+                    workspace: None,
+                    error: None,
+                };
+                if let Ok(data) = serde_json::to_value(&receipt)
+                    && local.append(&id, "receipt", data, None).is_err()
+                {
+                    self.advance(&mut local, &id, true);
+                    return;
+                }
+            }
+            if local.sessions[&id].handle.is_some() {
+                self.release(&mut local, &id);
+            } else {
+                let _ = self.wake(&mut local, &id);
+            }
+        });
+    }
+
     /// Move a ready session to its next turn: dispatch the next queued prompt, wait
     /// out a pending interrupt, or return to idle. `turn_ended` bypasses the active
     /// turn guard when the just-finished turn is the reason for advancing.
     fn advance(self: &Arc<Self>, local: &mut Local, id: &str, turn_ended: bool) {
+        self.advance_queue(local, id, turn_ended, None);
+    }
+
+    fn advance_queue(
+        self: &Arc<Self>,
+        local: &mut Local,
+        id: &str,
+        turn_ended: bool,
+        cleared: Option<&str>,
+    ) {
         if turn_ended && let Some(workspace) = &local.sessions[id].workspace {
             self.repo_sync.nudge(&workspace.path);
         }
@@ -3551,6 +4050,7 @@ impl Manager {
         let session = &local.sessions[id];
         if session.close_request.is_some()
             || session.rewind_request.is_some()
+            || session.recovering_media
             || !session.ready
             || self.is_stopping()
         {
@@ -3619,8 +4119,10 @@ impl Manager {
         // A plan limit stopped this turn on a login the user has since replaced: a switch mid-turn, or one a
         // background job kept the agent awake through. It restarts on the new login now, ending that job, before
         // queued work fails on the old login too. Queued work then runs first, in place of "keep working".
+        // A Codex switch seen only in its login file applies at its next idle restart instead, as before (#4068).
         let replaced = session.switched_mid_turn
             || (turn_ended
+                && session.harness != runtime::Kind::Codex
                 && (session.handle.as_ref()).is_some_and(|h| h.login_changed(&self.config)));
         if replaced && (session.usage_limited || session.login_rejected) && session.can_resume() {
             let queued = session.has_work();
@@ -3633,25 +4135,28 @@ impl Manager {
             }
             return;
         }
+        // Child reports and tells can pass a held Hard Queue prompt, also one released just now,
+        // so an arriving report still goes first; later user messages wait behind the Hard Queue head.
+        let next = session.next_queued(cleared);
         // A queued `plan_only` loop run is checked again right before it starts (ADR 0292).
-        if let Some(next) = session.queue.first().cloned()
+        if let Some(next) = next.as_ref()
             && session
                 .receipts
-                .get(&next)
+                .get(next)
                 .is_some_and(|r| r.input["plan_only"] == true)
             && self.on_credits(session.harness)
         {
-            let _ = local.finish_receipt_with(id, &next, "failed", Some(PLAN_ONLY_REFUSED.into()));
+            let _ = local.finish_receipt_with(id, next, "failed", Some(PLAN_ONLY_REFUSED.into()));
             local
                 .sessions
                 .get_mut(id)
                 .unwrap()
                 .queue
-                .retain(|queued| queued != &next);
+                .retain(|queued| queued != next);
             return self.advance(local, id, turn_ended);
         }
-        let session = &local.sessions[id];
-        if let Some(next) = session.queue.first().cloned()
+        let held = next.is_none() && !session.queue.is_empty();
+        if let Some(next) = next
             && let Some(handle) = session.handle.clone()
             && self.begin_turn(local, id, &next).is_ok()
         {
@@ -3659,6 +4164,9 @@ impl Manager {
             return;
         }
         let _ = local.append(id, "state", json!({"state":SessionState::Idle}), None);
+        if held {
+            self.wait_for_children(local, id);
+        }
         // Kept through queued turns that still worked on the old login; dropped once the session settles.
         local.sessions.get_mut(id).unwrap().switched_mid_turn = false;
     }
@@ -3692,7 +4200,11 @@ impl Manager {
                 {
                     return;
                 }
-                self.append_usage(&mut local, &id, usage);
+                if local.sessions[&id].harness != runtime::Kind::Pi
+                    || local.sessions[&id].last_usage.as_ref() != Some(&usage)
+                {
+                    self.append_usage(&mut local, &id, usage);
+                }
                 let session = &local.sessions[&id];
                 run.and_then(|run| {
                     let spent = run.spent(session.tokens)?;
@@ -3727,40 +4239,133 @@ impl Manager {
         }
     }
 
-    /// Forward one native event into the record path, shutting the harness on the first recording failure.
-    fn emit_native(
+    /// Forward a drained burst of native events into the record path, shutting the harness on the first failure.
+    fn emit_native_batch(
         self: &Arc<Self>,
         id: &str,
         handle: &runtime::Handle,
         failed: &mut bool,
-        event: runtime::Event,
+        events: Vec<runtime::Event>,
     ) {
-        // After a failed record, only the harness exit still matters: it settles the turn (core #55).
-        if *failed && !matches!(event, runtime::Event::Exited { .. }) {
+        let mut local = self.local.lock().unwrap();
+        if !local
+            .sessions
+            .get(id)
+            .and_then(|s| s.handle.as_ref())
+            .is_some_and(|current| current.same_process(handle))
+        {
             return;
         }
-        if self.record_native(id, handle, event).is_err() && !*failed {
-            *failed = true;
-            if let Some(handle) = self
-                .local
-                .lock()
-                .unwrap()
-                .sessions
-                .get(id)
-                .and_then(|s| s.handle.clone())
-            {
-                handle.request_shutdown();
+        let mut pending: Vec<(&'static str, Value, Option<String>)> = Vec::new();
+        let mut fail_harness = false;
+        let flush = |local: &mut Local,
+                     pending: &mut Vec<(&'static str, Value, Option<String>)>|
+         -> Result<()> {
+            if pending.is_empty() {
+                return Ok(());
             }
+            let (mut tokens, mut restored, harness, model, child) = {
+                let s = &local.sessions[id];
+                (
+                    s.tokens,
+                    s.tokens_restored,
+                    s.harness,
+                    s.model.clone(),
+                    s.parent_session.is_some(),
+                )
+            };
+            let mut written = Vec::with_capacity(pending.len());
+            let result = local.append_batch(id, std::mem::take(pending), &mut written);
+            for record in &written {
+                if record.kind == "usage"
+                    && let Some(totals) = tokens::Tokens::of(&record.data, harness)
+                {
+                    if !restored {
+                        let spent = totals.since(tokens);
+                        if spent != tokens::Tokens::default() {
+                            self.observability.record(Signal::Tokens {
+                                harness,
+                                model: crate::observability::public_model(model.as_deref()),
+                                child,
+                                tokens: spent,
+                            });
+                        }
+                    }
+                    tokens = totals;
+                    restored = false;
+                }
+            }
+            result?;
+            Ok(())
+        };
+        for event in events {
+            // After a failed record, only the harness exit still matters: it settles the turn (core #55).
+            if *failed && !matches!(event, runtime::Event::Exited { .. }) {
+                continue;
+            }
+            let batchable = !*failed
+                && matches!(
+                    &event,
+                    runtime::Event::Record { kind, .. }
+                        if !matches!(*kind, "rewind_ready" | "native_identity")
+                );
+            if !batchable && flush(&mut local, &mut pending).is_err() && !*failed {
+                *failed = true;
+                fail_harness = true;
+                if !matches!(event, runtime::Event::Exited { .. }) {
+                    continue;
+                }
+            }
+            if self
+                .record_native_locked(
+                    &mut local,
+                    id,
+                    handle,
+                    event,
+                    batchable.then_some(&mut pending),
+                )
+                .is_err()
+                && !*failed
+            {
+                *failed = true;
+                fail_harness = true;
+            }
+        }
+        if !*failed && flush(&mut local, &mut pending).is_err() {
+            *failed = true;
+            fail_harness = true;
+        }
+        let shutdown = fail_harness
+            .then(|| local.sessions.get(id).and_then(|s| s.handle.clone()))
+            .flatten();
+        drop(local);
+        if let Some(handle) = shutdown {
+            handle.request_shutdown();
         }
     }
 
-    /// Forward native events into the record path, coalescing streaming deltas before journal fsync.
+    /// Forward native events into the record path, coalescing streaming deltas and draining bursts before journal fsync.
     fn watch_events(
         self: &Arc<Self>,
         id: String,
         handle: runtime::Handle,
         mut events: mpsc::Receiver<runtime::Event>,
     ) {
+        const MAX_DRAIN: usize = 64;
+        let hydrate = {
+            let local = self.local.lock().unwrap();
+            !local.transcripts.contains_key(&id)
+                && local
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|s| s.state != SessionState::Closed)
+        };
+        if hydrate {
+            let (manager, id) = (self.clone(), id.clone());
+            tokio::spawn(async move {
+                let _ = manager.hydrate_transcript(&id, true).await;
+            });
+        }
         let manager = self.clone();
         tokio::spawn(async move {
             let mut failed = false;
@@ -3772,7 +4377,12 @@ impl Manager {
                             Ok(item) => item,
                             Err(_) => {
                                 if let Some(event) = coalescer.flush() {
-                                    manager.emit_native(&id, &handle, &mut failed, event);
+                                    manager.emit_native_batch(
+                                        &id,
+                                        &handle,
+                                        &mut failed,
+                                        vec![event],
+                                    );
                                 }
                                 continue;
                             }
@@ -3782,20 +4392,48 @@ impl Manager {
                 };
                 let Some(event) = next else {
                     if !failed && let Some(event) = coalescer.flush() {
-                        manager.emit_native(&id, &handle, &mut failed, event);
+                        manager.emit_native_batch(&id, &handle, &mut failed, vec![event]);
                     }
                     break;
                 };
+                let mut batch = Vec::new();
                 if failed {
                     coalescer.clear();
-                    manager.emit_native(&id, &handle, &mut failed, event);
-                    continue;
+                    batch.push(event);
+                } else {
+                    batch.extend(coalescer.push(event));
                 }
-                for ready in coalescer.push(event) {
-                    manager.emit_native(&id, &handle, &mut failed, ready);
+                let mut received = 1usize;
+                let mut closed = false;
+                while received < MAX_DRAIN && batch.len() < MAX_DRAIN {
+                    match events.try_recv() {
+                        Ok(ev) if failed => {
+                            received += 1;
+                            coalescer.clear();
+                            batch.push(ev);
+                        }
+                        Ok(ev) => {
+                            received += 1;
+                            batch.extend(coalescer.push(ev));
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            if !failed && let Some(ev) = coalescer.flush() {
+                                batch.push(ev);
+                            }
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if !batch.is_empty() {
+                    manager.emit_native_batch(&id, &handle, &mut failed, batch);
                 }
                 if failed {
                     coalescer.clear();
+                }
+                if closed {
+                    break;
                 }
             }
         });
@@ -3806,6 +4444,23 @@ impl Manager {
     pub async fn restore_all(self: &Arc<Self>) -> io::Result<()> {
         runtime::reconcile(&self.config).await?;
         let mut local = self.local.lock().unwrap();
+        // A session left in ProcessLost after a crash (e.g. killed mid-resume) can still hold a dead
+        // harness PID, which would permanently block manual /resume (`retry_lost`), even after moving servers.
+        let stale_pids: Vec<_> = local
+            .sessions
+            .values()
+            .filter(|s| {
+                s.state == SessionState::ProcessLost
+                    && s.handle.is_none()
+                    && s.harness_pid.is_some_and(|pid| {
+                        self.config.storage.is_some() || runtime::process_exited(pid)
+                    })
+            })
+            .map(|s| s.session_id.clone())
+            .collect();
+        for id in stale_pids {
+            local.append(&id, "harness", json!({"pid": null}), None)?;
+        }
         let now = now_ms();
         let ids: Vec<_> = local
             .sessions
@@ -3821,6 +4476,7 @@ impl Manager {
                 local.append(&id, "state", json!({"state":SessionState::Sleeping}), None)?;
             }
         }
+        local.journal.started();
         for session in local.sessions.values() {
             if let Some(request) = session.waiting_start() {
                 let (manager, id) = (self.clone(), session.session_id.clone());
@@ -3832,6 +4488,7 @@ impl Manager {
         self.watch_children(&local);
         self.watch_reports(&local);
         self.watch_thread_reports(&local);
+        self.watch_pushes(&local);
         self.resume_continues(&local);
         self.watch_child_starts(&local);
         Ok(())
@@ -3997,7 +4654,8 @@ impl Manager {
                     handle.with_reasoning(reasoning)
                 } else {
                     handle
-                };
+                }
+                .with_codex_context_window(local.sessions[&id].codex_context_window());
                 // Cleared only once this Claude starts, so a failed start's retry still says it (#2268).
                 let ended = prompt::ended_tasks(&self.config.state_dir, &id);
                 let handle = handle.with_start_note(ended);
@@ -4017,6 +4675,7 @@ impl Manager {
                 return Err(io::Error::other("resumed harness exited"));
             }
             local.sessions.get_mut(&id).unwrap().ready = true;
+            local.sessions[&id].share_speed();
             prompt::set_ended_tasks(&self.config.state_dir, &id, None);
             local.sessions.get_mut(&id).unwrap().awaken();
             local.append(
@@ -4104,13 +4763,14 @@ impl Manager {
         }
     }
 
-    fn record_native(
+    fn record_native_locked(
         self: &Arc<Self>,
+        local: &mut Local,
         id: &str,
         handle: &runtime::Handle,
         event: runtime::Event,
+        pending: Option<&mut Vec<(&'static str, Value, Option<String>)>>,
     ) -> Result<()> {
-        let mut local = self.local.lock().unwrap();
         if !local.sessions[id]
             .handle
             .as_ref()
@@ -4132,7 +4792,7 @@ impl Manager {
                 }
             }
             runtime::Event::ChildRequest(child) => {
-                self.start_child(&mut local, id, handle, child)?;
+                self.start_child(local, id, handle, child)?;
             }
             runtime::Event::Record {
                 kind: "rewind_ready",
@@ -4162,7 +4822,7 @@ impl Manager {
                     });
                 }
                 local.append(id, "rewind", data, None)?;
-                self.advance(&mut local, id, true);
+                self.advance(local, id, true);
             }
             runtime::Event::Record {
                 kind,
@@ -4180,6 +4840,9 @@ impl Manager {
                     if let Some(harness) = data["harness"].as_str().filter(|_| !old_login()) {
                         self.clear_plan(harness, false);
                     }
+                    return Ok(());
+                }
+                if kind == "rate_limits" && old_login() {
                     return Ok(());
                 }
                 let current = local.sessions[id].current_request.clone();
@@ -4218,9 +4881,31 @@ impl Manager {
                     self.clone()
                         .stop_for_credits(id.to_owned(), request, handle.clone());
                 }
-                local.append(id, kind, data, native)?;
-                if let Some(usage) = usage {
-                    self.append_usage(&mut local, id, usage);
+                if kind == "usage" && local.sessions[id].harness == runtime::Kind::Pi {
+                    let latest = pending
+                        .as_deref()
+                        .and_then(|records| {
+                            records
+                                .iter()
+                                .rev()
+                                .find(|(k, _, _)| *k == "usage")
+                                .map(|(_, v, _)| v)
+                        })
+                        .or(local.sessions[id].last_usage.as_ref());
+                    if latest == Some(&data) {
+                        return Ok(());
+                    }
+                }
+                if let Some(pending) = pending {
+                    pending.push((kind, data, native));
+                    if let Some(usage) = usage {
+                        pending.push(("usage", usage, None));
+                    }
+                } else {
+                    local.append(id, kind, data, native)?;
+                    if let Some(usage) = usage {
+                        self.append_usage(local, id, usage);
+                    }
                 }
             }
             runtime::Event::Background {
@@ -4249,10 +4934,10 @@ impl Manager {
                             .unwrap()
                             .error = Some("Context compaction failed; see native history".into());
                     }
-                    self.end_compaction(&mut local, id, &request, status, None)?;
+                    self.end_compaction(local, id, &request, status, None)?;
                     self.clone()
                         .snapshot_usage(id.to_owned(), handle.clone(), None);
-                    self.advance(&mut local, id, false);
+                    self.advance(local, id, false);
                 }
             }
             runtime::Event::Started {
@@ -4282,7 +4967,7 @@ impl Manager {
                     };
                     let receipt = serde_json::to_value(receipt).map_err(io::Error::other)?;
                     local.append(id, "receipt", receipt, None)?;
-                    self.begin_turn(&mut local, id, &request)?;
+                    self.begin_turn(local, id, &request)?;
                     // A guarded run's own continuation stops at once while its harness is known to be on credits.
                     let session = &local.sessions[id];
                     if session.guarded_turn && self.on_credits(session.harness) {
@@ -4374,9 +5059,94 @@ impl Manager {
                                 r.input["replied"] = json!(replied);
                             }
                         }
+                        // A top-level thread's completed turn tells the phone its reply's first line (relay.rs
+                        // `next_push`): a prompt's, or one the agent began itself that replied (a Codex goal step
+                        // that says nothing stays quiet). A failed or lost one gets its error's in
+                        // `finish_receipt_with`. Older Cores' receipts lack it, so they never push.
+                        let session = local.sessions.get_mut(id).ok_or(Error::NotFound)?;
+                        let top =
+                            session.parent_session.is_none() && session.parent_thread().is_none();
+                        if top
+                            && status == "completed"
+                            && let Some(r) = session.receipts.get_mut(&request)
+                            && (r.command == "prompt"
+                                || (r.command == "auto" && !text.trim().is_empty()))
+                        {
+                            r.input["push"] = json!(relay::first_line(&text, 180));
+                        }
+                        // Opt-in soft-refusal check for Cloud loops (ADR 20261217-090337): free local prefilter here;
+                        // the website checks the user's opt-in setting before calling Jev.
+                        if status == "completed"
+                            && tokens::loop_run(&request)
+                            && session.provider.as_deref() != Some("uncensored")
+                            && soft_refusal_candidate(&text)
+                        {
+                            let prompt_text =
+                                prompt::latest(&session.prompts, &session.receipts, &request)
+                                    .map(|input| prompt::visible_text(&prompt::text(input)))
+                                    .unwrap_or_default();
+                            let report = json!({
+                                "action": "soft_refusal",
+                                "request": request,
+                                "session": id,
+                                "harness": session.harness,
+                                "prompt": truncate_chars(&prompt_text, 2_000),
+                                "reply": truncate_chars(&text, 2_000),
+                            });
+                            let this = self.clone();
+                            tokio::spawn(async move {
+                                if let Some(api) = &this.history.api {
+                                    let _ = api.post("automation", &report).await;
+                                }
+                            });
+                        }
+                        let media_poisoned = session.harness == runtime::Kind::Antigravity
+                            && status == "failed"
+                            && error
+                                .as_deref()
+                                .is_some_and(runtime::antigravity::media_budget_error);
+                        let already_recovered = request.starts_with("media_recover_")
+                            || session
+                                .receipts
+                                .get(&request)
+                                .is_some_and(|r| r.input["media_recovery"] == true);
+                        let has_prompt_text =
+                            prompt::latest(&session.prompts, &session.receipts, &request)
+                                .is_some_and(|input| {
+                                    !prompt::visible_text(&prompt::text(input)).is_empty()
+                                });
+                        let auto_recover_media = media_poisoned
+                            && !already_recovered
+                            && has_prompt_text
+                            && !self.is_stopping()
+                            && session.close_request.is_none()
+                            && !session.queue_paused
+                            && !session.recovering_media
+                            && session.workspace.is_some();
+                        if auto_recover_media {
+                            error = Some(runtime::antigravity::MEDIA_BUDGET_RECOVERY_ERROR.into());
+                        } else if media_poisoned {
+                            error = Some(runtime::antigravity::MEDIA_BUDGET_FINAL_ERROR.into());
+                        }
+                        let plan_only = session
+                            .receipts
+                            .get(&request)
+                            .is_some_and(|r| r.input["plan_only"] == true);
                         local.finish_receipt_with(id, &request, &status, error)?;
+                        if auto_recover_media {
+                            // Latched only once the receipt is saved, so a failed write never leaves it stuck.
+                            if let Some(session) = local.sessions.get_mut(id) {
+                                session.recovering_media = true;
+                            }
+                            self.clone().recover_media_budget(
+                                id.to_owned(),
+                                request.clone(),
+                                handle.clone(),
+                                plan_only,
+                            );
+                        }
                     }
-                    self.advance(&mut local, id, true);
+                    self.advance(local, id, true);
                 }
             }
             runtime::Event::Exited {
@@ -4432,6 +5202,22 @@ impl Manager {
                 for request in steers {
                     local.finish_receipt(id, &request, "unknown_after_restart")?;
                 }
+                // Codex and Pi rewind inside this agent, and a rewind that already gave up waited only for its late
+                // answer: with this agent gone nothing can finish it, so it ends here or blocks every command (#4166).
+                let session = &local.sessions[id];
+                if let Some(request) = session.rewind_request.clone()
+                    && (matches!(session.harness, runtime::Kind::Codex | runtime::Kind::Pi)
+                        || session
+                            .receipts
+                            .get(&request)
+                            .is_some_and(|r| r.state != "accepted"))
+                {
+                    let reason = Some("the agent stopped".to_owned());
+                    local.finish_receipt_with(id, &request, "unknown_after_restart", reason)?;
+                    // Lost, never idle, until the exit's own state follows: as on `main`, no automatic recovery.
+                    let lost = json!({"request_id":request,"state":SessionState::ProcessLost});
+                    local.append(id, "rewind_failed", lost, None)?;
+                }
                 if expected && cleaned_up && local.sessions[id].rewind_request.is_some() {
                     let session = local.sessions.get_mut(id).ok_or(Error::NotFound)?;
                     session.handle = None;
@@ -4443,7 +5229,7 @@ impl Manager {
                 let session = local.sessions.get_mut(id).ok_or(Error::NotFound)?;
                 if session.releasing && session.close_request.is_none() {
                     session.leftover = session.handle.take().filter(|_| !cleaned_up);
-                    return self.slept(&mut local, id);
+                    return self.slept(local, id);
                 }
                 session.releasing = false;
                 let restoring = session.state == SessionState::Resuming
@@ -4487,6 +5273,21 @@ impl Manager {
                     // turn stopped for extra credits keeps that reason, so its loop never counts it as a failure.
                     let stopped =
                         local.sessions[id].credits_stop.as_deref() == Some(request.as_str());
+                    // A shared child's lost turn owes its parent a notice, once Core is back if it stops now (#4500).
+                    // Marked even before Core knows it is stopping: systemd signals every agent with Core, so one may
+                    // exit first, and its notice can't go out once Core stops. Only a stopping Core names the restart:
+                    // its exit says only that its agent got a signal.
+                    let report = close.is_none() && local.sessions[id].parent_session.is_some();
+                    let restart = report && self.is_stopping();
+                    let session = local.sessions.get_mut(id).ok_or(Error::NotFound)?;
+                    if let Some(turn) = session.receipts.get_mut(&request).filter(|_| report) {
+                        turn.input["restart"] = json!(true);
+                        // One Core marked `unknown` while it ran is still saved with its mark: `finish_receipt_with`
+                        // skips a state the turn already has.
+                        if turn.state == "unknown" {
+                            turn.state = "running".into();
+                        }
+                    }
                     local.finish_receipt_with(
                         id,
                         &request,
@@ -4497,6 +5298,13 @@ impl Manager {
                         },
                         if stopped {
                             Some(PLAN_ONLY_STOPPED.into())
+                        } else if restart {
+                            let why = restart_reason(None);
+                            Some(if expected {
+                                why
+                            } else {
+                                format!("{why} ({lost})")
+                            })
                         } else {
                             (!expected).then(|| lost.clone())
                         },
@@ -4508,7 +5316,7 @@ impl Manager {
                 // A compaction running, or waiting for this turn, ends with the agent, so it never holds the queue.
                 if let Some(request) = local.sessions[id].compact_request.clone() {
                     let reason = Some("the agent stopped".to_owned());
-                    self.end_compaction(&mut local, id, &request, "unknown_after_restart", reason)?;
+                    self.end_compaction(local, id, &request, "unknown_after_restart", reason)?;
                 }
                 if cleaned_up {
                     local.append(id, "harness", json!({"pid":null}), None)?;
@@ -4542,7 +5350,7 @@ impl Manager {
                 }
                 local.sessions.get_mut(id).unwrap().credits_stop = None;
                 if recover {
-                    self.schedule_resume(&mut local, id, true)?;
+                    self.schedule_resume(local, id, true)?;
                     // Set only once it is scheduled: the resume takes it first, after this lock, so no other sees it.
                     local.sessions.get_mut(id).unwrap().crash = Some(lost);
                 }
@@ -4623,19 +5431,42 @@ enum RewindError {
     Unknown(io::Error),
 }
 
-/// A prompt's text as the user wrote it: Cloudroom's own instructions in it are left out.
-fn visible_text(text: &str) -> String {
-    let (mut out, mut rest) = (String::new(), text);
-    while let Some(start) = rest.find("<cloudroom_custom_instructions>") {
-        out.push_str(&rest[..start]);
-        rest = rest[start..]
-            .find("</cloudroom_custom_instructions>")
-            .map_or("", |end| {
-                &rest[start + end + "</cloudroom_custom_instructions>".len()..]
-            });
+/// Extracts the latest user custom instructions envelope sent in this session (in chronological order, after any
+/// `context_cleared`) so a fresh recovery session keeps them.
+impl Manager {
+    async fn latest_user_custom_instructions(&self, id: &str) -> Option<String> {
+        let open = "<cloudroom_custom_instructions>";
+        let close = "</cloudroom_custom_instructions>";
+        let mut found = None;
+        let mut after = 0;
+        while let Ok(records) = self.records(id, after).await {
+            let Some(last) = records.last() else { break };
+            after = last.sequence;
+            for r in &records {
+                if r.kind == "context_cleared" {
+                    found = None;
+                    continue;
+                }
+                if r.kind != "receipt" || r.data["command"] != "prompt" {
+                    continue;
+                }
+                let text = r.data["input"]["text"].as_str().unwrap_or_default();
+                let mut rest = text;
+                while let Some(start) = rest.find(open) {
+                    let after_open = &rest[start + open.len()..];
+                    let Some(end) = after_open.find(close) else {
+                        break;
+                    };
+                    let inner = after_open[..end].trim();
+                    if inner.starts_with("The user's custom instructions.") {
+                        found = Some(format!("{open}\n{inner}\n{close}"));
+                    }
+                    rest = &after_open[end + close.len()..];
+                }
+            }
+        }
+        found
     }
-    out.push_str(rest);
-    out.trim().to_owned()
 }
 
 fn random_request() -> String {
@@ -4643,6 +5474,37 @@ fn random_request() -> String {
         "core_{}",
         thread::random_key().unwrap_or_else(|_| now_ms().to_string())
     )
+}
+
+/// `Manager::unattended_loop` under the caller's lock. A loop turn running in the session or an in-sandbox parent always
+/// counts. Then the nearest one with its own say decides: one a person prompted is attended, an unprompted loop or thread
+/// one started (`cr_auto_`, `loop_started`) unattended; an unmarked shared child from before #5005 goes by its parent.
+fn unattended(local: &Local, session_id: &str) -> bool {
+    let mut chain = Vec::new();
+    let mut current = Some(session_id);
+    while let Some(id) = current.filter(|_| chain.len() < 8) {
+        let Some(session) = local.sessions.get(id) else {
+            break;
+        };
+        chain.push((id, session));
+        current = session.parent_session.as_deref();
+    }
+    let running = |s: &Session| s.current_request.as_deref().is_some_and(tokens::loop_run);
+    if chain.iter().any(|(_, s)| running(s)) {
+        return true;
+    }
+    for (id, session) in chain {
+        if session.current_request.as_deref().is_some_and(user_request)
+            || session.had_user_prompt
+            || session.last_app_prompt.is_some()
+        {
+            return false;
+        }
+        if id.starts_with("cr_auto_") || session.loop_started() {
+            return true;
+        }
+    }
+    false
 }
 
 /// A prompt the user sent from an app (`app_…`, or an older app's UUID) or the phone, not Core's own (notices,
@@ -4684,4 +5546,1284 @@ fn oom_kills_grew() -> bool {
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = oom_kills().unwrap_or(0);
     SEEN.swap(count, Ordering::Relaxed) < count
+}
+
+/// Free prefilter for soft in-text refusals on Cloud loop runs (ADR 20261217-090337).
+/// Matches the same refusal phrases as `web/lib/refusal.ts` without adding a regex dependency.
+fn soft_refusal_candidate(reply: &str) -> bool {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 2_000 {
+        return false;
+    }
+    let normalized = trimmed.replace('\u{2019}', "'").to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "i can't",
+        "i cant",
+        "i cannot",
+        "i won't",
+        "i wont",
+        "i will not",
+        "i am unable",
+        "i am not able",
+        "i'm unable",
+        "i'm not able",
+        "i don't feel comfortable",
+        "i must decline",
+        "i have to decline",
+        "i refuse to",
+    ];
+    let bytes = normalized.as_bytes();
+    PHRASES.iter().any(|phrase| {
+        let mut from = 0;
+        while let Some(offset) = normalized[from..].find(phrase) {
+            let start = from + offset;
+            let end = start + phrase.len();
+            let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+            from = start + 1;
+        }
+        false
+    })
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    text.trim().chars().take(max).collect()
+}
+
+#[cfg(test)]
+mod media_recovery_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Real end-to-end Cloud Core test: a fake `agy` ACP process fails mid-turn with the 24 MiB media budget error;
+    /// Core must record `session_reset`, shut down the poisoned process, spawn a fresh `session/new` Antigravity
+    /// session with `conversation-history.md` + user custom instructions, complete the recovered turn, settle to Idle
+    /// (no deadlock), and never loop if the recovery turn itself hits the limit again.
+    #[tokio::test]
+    async fn antigravity_media_budget_recovers_once_end_to_end_and_preserves_custom_instructions() {
+        let dir = std::env::temp_dir().join(format!(
+            "cloudroom-media-recover-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("state");
+        let repo_dir = dir.join("repo");
+        let home_dir = dir.join("home");
+        let agy_home = home_dir.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&agy_home).unwrap();
+        std::fs::create_dir_all(agy_home.join("conversations")).unwrap();
+
+        let log_file = dir.join("agy-log.jsonl");
+        let counter_file = dir.join("agy-counter");
+        let fake_agy = dir.join("fake-agy.py");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+log_path = Path({log_path:?})
+counter_path = Path({counter_path:?})
+conv_dir = Path({conv_dir:?})
+always_fail = os.environ.get("FAKE_AGY_ALWAYS_FAIL") == "1"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def log(entry):
+    with log_path.open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+session_num = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        n = int(counter_path.read_text()) + 1 if counter_path.exists() else 1
+        counter_path.write_text(str(n))
+        session_num = n
+        sid = f"00000000-0000-4000-8000-00000000000{{n}}"
+        (conv_dir / f"{{sid}}.db").write_bytes(b"sqlite")
+        log({{"event": method, "session_num": n, "session_id": sid}})
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid, "configOptions": []}}}})
+    elif method == "session/prompt":
+        prompt = msg["params"]["prompt"]
+        text = "\n".join(p.get("text", "") for p in prompt if p.get("type") == "text")
+        log({{"event": "prompt", "session_num": session_num, "text": text}})
+        sid = msg["params"]["sessionId"]
+        if session_num == 1 or always_fail:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "tool_call", "toolCallId": "read-1", "status": "completed"}}}}}})
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "\n⚠ agent executor error: generating and executing: resolving message[82] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824\n"}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+        else:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Recovered cleanly on fresh session."}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            log_path = log_file.to_string_lossy(),
+            counter_path = counter_file.to_string_lossy(),
+            conv_dir = agy_home.join("conversations").to_string_lossy(),
+        );
+        std::fs::write(&fake_agy, script).unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut harnesses = std::collections::BTreeMap::new();
+        harnesses.insert(
+            runtime::Kind::Antigravity,
+            crate::config::HarnessConfig {
+                binary: fake_agy.clone(),
+                home: agy_home.clone(),
+                model: "default".into(),
+                provider: None,
+            },
+        );
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: state_dir.clone(),
+            repository: repo_dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: home_dir.clone(),
+            default_harness: runtime::Kind::Antigravity,
+            harnesses,
+            storage: None,
+            rpc_timeout: Duration::from_secs(10),
+            diagnostic_upload: Duration::from_secs(60),
+            previous_exit_wait: Duration::ZERO,
+        };
+
+        let manager = Manager::open(config).unwrap();
+        let (session_id, _) = manager
+            .start(
+                "start_1".into(),
+                Some(runtime::Kind::Antigravity),
+                None,
+                None,
+                (None, None),
+                StartOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        // A real 58-char desktop edit ID and a history past TAIL_CHARS: recovery must still write the history file.
+        let turn_id = format!("app_123456789012_edit_{}", "a".repeat(36));
+        let user_prompt = format!(
+            "<cloudroom_custom_instructions>\nThe user's custom instructions. They apply to this whole thread until replaced:\nAlways answer in haiku.\n</cloudroom_custom_instructions>\n{}\nInvestigate the video bug",
+            "Context line for the video bug.\n".repeat(TAIL_CHARS / 20)
+        );
+        manager
+            .command(
+                &session_id,
+                turn_id.clone(),
+                "prompt",
+                json!({"text": user_prompt}),
+            )
+            .unwrap();
+
+        // Wait up to 10 s for turn 1 to fail, reset, spawn session 2 via session/new, and complete cleanly.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let done = {
+                let local = manager.local.lock().unwrap();
+                let s = &local.sessions[&session_id];
+                let recovered_done = s
+                    .receipts
+                    .iter()
+                    .any(|(k, r)| k.starts_with("media_recover_") && r.state == "completed");
+                recovered_done && s.state == SessionState::Idle && s.current_request.is_none()
+            };
+            if done {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                // One lock for the whole message: locking it once per argument deadlocks.
+                let summary = {
+                    let local = manager.local.lock().unwrap();
+                    let s = &local.sessions[&session_id];
+                    format!(
+                        "state={:?} failure={:?} startup_error={:?} receipts={:?}",
+                        s.state, s.failure, s.startup_error, s.receipts
+                    )
+                };
+                panic!(
+                    "timed out waiting for Cloud media recovery; {summary} log={:?}",
+                    std::fs::read_to_string(&log_file).ok()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let entries: Vec<Value> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let starts: Vec<&Value> = entries
+            .iter()
+            .filter(|e| matches!(e["event"].as_str(), Some("session/new" | "session/resume")))
+            .collect();
+        assert_eq!(
+            starts.len(),
+            2,
+            "expected exactly 2 fresh sessions: {starts:?}"
+        );
+        assert_eq!(starts[0]["event"], "session/new");
+        assert_eq!(starts[1]["event"], "session/new");
+
+        let prompts: Vec<&Value> = entries.iter().filter(|e| e["event"] == "prompt").collect();
+        assert_eq!(prompts.len(), 2, "expected original + 1 recovery prompt");
+        let second_prompt = prompts[1]["text"].as_str().unwrap();
+        assert!(
+            second_prompt.contains("Always answer in haiku."),
+            "custom instructions missing from recovered session prompt: {second_prompt}"
+        );
+        assert!(
+            second_prompt.contains("Investigate the video bug"),
+            "original user task missing from recovered session prompt: {second_prompt}"
+        );
+        assert!(
+            second_prompt.contains(HISTORY_FILE),
+            "recovered prompt must point at the full history file: {second_prompt}"
+        );
+        assert!(
+            !second_prompt.contains("agent executor error"),
+            "crash banner should be stripped from recovered history: {second_prompt}"
+        );
+
+        {
+            let local = manager.local.lock().unwrap();
+            let s = &local.sessions[&session_id];
+            assert_eq!(s.receipts[&turn_id].state, "failed");
+            assert_eq!(
+                s.receipts[&turn_id].error.as_deref(),
+                Some(runtime::antigravity::MEDIA_BUDGET_RECOVERY_ERROR)
+            );
+            assert_eq!(s.state, SessionState::Idle);
+            assert_eq!(s.current_request, None);
+            assert!(!s.recovering_media);
+        }
+
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn transcript_cache_matches_journal_scan_and_skips_old_records_after_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "cloudroom-transcript-cache-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("state");
+        let repo_dir = dir.join("repo");
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let make_config = |state: std::path::PathBuf| Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: state,
+            repository: repo_dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: home_dir.clone(),
+            default_harness: runtime::Kind::Codex,
+            harnesses: std::collections::BTreeMap::new(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(10),
+            diagnostic_upload: Duration::from_secs(60),
+            previous_exit_wait: Duration::ZERO,
+        };
+
+        let sid = "s_transcript";
+        let earlier = json!({"from":"s_prev","history":"conversation-history.md"});
+        prompt::save_history(
+            &state_dir,
+            sid,
+            "# Conversation so far\n\n## You\n\nEarlier question\n\n## Agent\n\nEarlier answer\n",
+        );
+
+        let manager = Manager::open(make_config(state_dir.clone())).unwrap();
+        {
+            let mut local = manager.local.lock().unwrap();
+            let start = Receipt {
+                request_id: "start_1".into(),
+                command: "start".into(),
+                input: json!({"harness":"codex"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&start).unwrap(), None)
+                .unwrap();
+            local
+                .append(sid, "continued", earlier.clone(), None)
+                .unwrap();
+
+            // Prompt 1 with custom instructions envelope + pre-start edit + steer + multi-item Codex deltas.
+            let p1 = Receipt {
+                request_id: "p1".into(),
+                command: "prompt".into(),
+                input: json!({"text":"draft 1"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&p1).unwrap(), None)
+                .unwrap();
+            let edit1 = Receipt {
+                request_id: "e1".into(),
+                command: "edit".into(),
+                input: json!({"target_request_id":"p1","text":"<cloudroom_custom_instructions>secret</cloudroom_custom_instructions>\nFirst question"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&edit1).unwrap(), None)
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "state",
+                    json!({"state":"starting_turn","request_id":"p1"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "checkpoint",
+                    json!({"id":"cp1","request_id":"p1"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "native_record",
+                    json!({"kind":"state","offset":0,"big":"payload"}),
+                    Some("{\"raw\":true}".into()),
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "text_delta",
+                    json!({"request_id":"p1","item_id":"i1","delta":"Hello "}),
+                    None,
+                )
+                .unwrap();
+            // Codex-style delta without request_id, same item_id, then new item_id.
+            local
+                .append(
+                    sid,
+                    "text_delta",
+                    json!({"item_id":"i1","delta":"world"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "text_delta",
+                    json!({"item_id":"i2","delta":"Second paragraph"}),
+                    None,
+                )
+                .unwrap();
+            let steer1 = Receipt {
+                request_id: "st1".into(),
+                command: "steer".into(),
+                input: json!({"target_request_id":"p1","text":"Steer note"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&steer1).unwrap(), None)
+                .unwrap();
+
+            // Prompt 2: image-only turn (empty visible text), kept in turn_starts for rewind.
+            let p2 = Receipt {
+                request_id: "p2".into(),
+                command: "prompt".into(),
+                input: json!({"text":""}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&p2).unwrap(), None)
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "state",
+                    json!({"state":"starting_turn","request_id":"p2"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "checkpoint",
+                    json!({"id":"cp2","request_id":"p2"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "text_delta",
+                    json!({"request_id":"p2","item_id":"i3","delta":"Saw the image."}),
+                    None,
+                )
+                .unwrap();
+
+            // Prompt 3: will be cut by a `before` rewind.
+            let p3 = Receipt {
+                request_id: "p3".into(),
+                command: "prompt".into(),
+                input: json!({"text":"Discard me"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&p3).unwrap(), None)
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "state",
+                    json!({"state":"starting_turn","request_id":"p3"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "text_delta",
+                    json!({"request_id":"p3","item_id":"i4","delta":"Discarded reply"}),
+                    None,
+                )
+                .unwrap();
+            let rw = Receipt {
+                request_id: "rw1".into(),
+                command: "rewind".into(),
+                input: json!({"before":"p3"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&rw).unwrap(), None)
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "rewind",
+                    json!({"request_id":"rw1","cursor":null}),
+                    None,
+                )
+                .unwrap();
+
+            // Prompt 4: survives.
+            let p4 = Receipt {
+                request_id: "p4".into(),
+                command: "prompt".into(),
+                input: json!({"text":"Final question"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&p4).unwrap(), None)
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "state",
+                    json!({"state":"starting_turn","request_id":"p4"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "checkpoint",
+                    json!({"id":"cp4","request_id":"p4"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "text_delta",
+                    json!({"request_id":"p4","item_id":"i5","delta":"Final answer"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(sid, "state", json!({"state":"idle"}), None)
+                .unwrap();
+        }
+
+        // Mode A: hot in-RAM transcript.
+        let hot_full = manager
+            .history_markdown_before(sid, Some(&earlier), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let hot_before_cp2 = manager
+            .history_markdown_before(sid, Some(&earlier), Some("cp2"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            manager
+                .history_markdown_before(sid, Some(&earlier), Some("missing"))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(hot_full.0.contains("Earlier question"));
+        assert!(hot_full.0.contains("First question"));
+        assert!(!hot_full.0.contains("secret"));
+        assert!(hot_full.0.contains("Hello world\n\nSecond paragraph"));
+        assert!(hot_full.0.contains("Steer note"));
+        assert!(hot_full.0.contains("Saw the image."));
+        assert!(!hot_full.0.contains("Discard me"));
+        assert!(!hot_full.0.contains("Discarded reply"));
+        assert!(hot_full.0.contains("Final question"));
+        assert!(hot_full.0.contains("Final answer"));
+        assert!(!hot_before_cp2.0.contains("Saw the image."));
+        assert!(hot_before_cp2.0.contains("Steer note"));
+
+        // Persist snapshot + transcript (like sleep/shutdown).
+        manager.shutdown().await;
+        drop(manager);
+        assert!(prompt::transcript_exists(&state_dir, sid));
+
+        // Copy intact state dir to test Mode D (pre-upgrade session without transcript file).
+        let pre_upgrade_dir = dir.join("pre_upgrade");
+        let copy_dir = |src: &std::path::Path, dst: &std::path::Path| {
+            std::fs::create_dir_all(dst).unwrap();
+            for entry in std::fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let target = dst.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    std::fs::create_dir_all(&target).unwrap();
+                    for child in std::fs::read_dir(entry.path()).unwrap() {
+                        let child = child.unwrap();
+                        std::fs::copy(child.path(), target.join(child.file_name())).unwrap();
+                    }
+                } else if entry.file_name() != "lock" {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        };
+        copy_dir(&state_dir, &pre_upgrade_dir);
+        prompt::remove_transcript(&pre_upgrade_dir, sid);
+        assert!(!prompt::transcript_exists(&pre_upgrade_dir, sid));
+
+        // Mode D: pre-upgrade session scans journal off-lock, matches hot output bit-for-bit, and caches transcript.
+        let pre_mgr = Manager::open(make_config(pre_upgrade_dir.clone())).unwrap();
+        assert!(!pre_mgr.local.lock().unwrap().transcripts.contains_key(sid));
+        let scanned_full = pre_mgr
+            .history_markdown_before(sid, Some(&earlier), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let scanned_before_cp2 = pre_mgr
+            .history_markdown_before(sid, Some(&earlier), Some("cp2"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(scanned_full, hot_full);
+        assert_eq!(scanned_before_cp2, hot_before_cp2);
+        assert!(prompt::transcript_exists(&pre_upgrade_dir, sid));
+        assert!(pre_mgr.local.lock().unwrap().transcripts.contains_key(sid));
+        pre_mgr.shutdown().await;
+        drop(pre_mgr);
+
+        // Mode B & C: delete every `.record` file before the snapshot tip before restart; switch must STILL succeed
+        // with zero old-record reads, and catch up only newly appended records after wake.
+        let mut record_files: Vec<_> = std::fs::read_dir(&state_dir)
+            .unwrap()
+            .filter_map(|e| {
+                let path = e.unwrap().path();
+                (path.extension().and_then(|ext| ext.to_str()) == Some("record")).then_some(path)
+            })
+            .collect();
+        record_files.sort();
+        let tip = record_files.pop().unwrap();
+        assert!(!record_files.is_empty());
+        for path in record_files {
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(tip.exists());
+        let woken = Manager::open(make_config(state_dir.clone())).unwrap();
+        assert!(!woken.local.lock().unwrap().transcripts.contains_key(sid));
+        let woken_full = woken
+            .history_markdown_before(sid, Some(&earlier), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(woken_full, hot_full);
+
+        // Append a new turn after wake (with old records still deleted) and verify incremental catch-up.
+        woken.local.lock().unwrap().transcripts.remove(sid);
+        {
+            let mut local = woken.local.lock().unwrap();
+            let p5 = Receipt {
+                request_id: "p5".into(),
+                command: "prompt".into(),
+                input: json!({"text":"After wake"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&p5).unwrap(), None)
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "state",
+                    json!({"state":"starting_turn","request_id":"p5"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append(
+                    sid,
+                    "text_delta",
+                    json!({"request_id":"p5","item_id":"i6","delta":"Woke reply"}),
+                    None,
+                )
+                .unwrap();
+        }
+        let after_wake = woken
+            .history_markdown_before(sid, Some(&earlier), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after_wake.0.contains("First question"));
+        assert!(after_wake.0.contains("After wake"));
+        assert!(after_wake.0.contains("Woke reply"));
+
+        // `context_cleared` drops earlier history and bootstraps `transcript` even when it was absent.
+        woken.local.lock().unwrap().transcripts.remove(sid);
+        {
+            let mut local = woken.local.lock().unwrap();
+            local
+                .append(sid, "context_cleared", json!({"request_id":"clr1"}), None)
+                .unwrap();
+        }
+        assert!(woken.local.lock().unwrap().transcripts.contains_key(sid));
+        assert_eq!(
+            woken
+                .history_markdown_before(sid, Some(&earlier), None)
+                .await
+                .unwrap(),
+            None
+        );
+
+        woken.shutdown().await;
+        drop(woken);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hydrate_transcript_never_drops_prompts_arriving_concurrently() {
+        let dir = std::env::temp_dir().join(format!(
+            "cloudroom-transcript-race-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("state");
+        let repo_dir = dir.join("repo");
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: state_dir.clone(),
+            repository: repo_dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: home_dir.clone(),
+            default_harness: runtime::Kind::Codex,
+            harnesses: std::collections::BTreeMap::new(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(10),
+            diagnostic_upload: Duration::from_secs(60),
+            previous_exit_wait: Duration::ZERO,
+        };
+
+        let sid = "s_race";
+        let manager = Manager::open(config).unwrap();
+        {
+            let mut local = manager.local.lock().unwrap();
+            let start = Receipt {
+                request_id: "start_1".into(),
+                command: "start".into(),
+                input: json!({"harness":"codex"}),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            local
+                .append(sid, "receipt", serde_json::to_value(&start).unwrap(), None)
+                .unwrap();
+            // Seed >2,048 records so catch-up spans multiple batches while the writer appends concurrently.
+            let seed: Vec<_> = (0..2_600)
+                .map(|i| ("thinking_delta", json!({"delta": format!("t{i}")}), None))
+                .collect();
+            local.append_batch(sid, seed, &mut Vec::new()).unwrap();
+            local.transcripts.remove(sid);
+        }
+
+        let writer_mgr = manager.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..80 {
+                let req = format!("p_{i}");
+                let receipt = Receipt {
+                    request_id: req.clone(),
+                    command: "prompt".into(),
+                    input: json!({"text": format!("User prompt {i}")}),
+                    state: "accepted".into(),
+                    model: None,
+                    provider: None,
+                    workspace: None,
+                    error: None,
+                };
+                let mut local = writer_mgr.local.lock().unwrap();
+                local
+                    .append_batch(
+                        sid,
+                        vec![
+                            ("receipt", serde_json::to_value(&receipt).unwrap(), None),
+                            ("state", json!({"state":"starting_turn","request_id": req}), None),
+                            (
+                                "text_delta",
+                                json!({"request_id": format!("p_{i}"), "item_id": format!("m_{i}"), "delta": format!("Reply {i}")}),
+                                None,
+                            ),
+                        ],
+                        &mut Vec::new(),
+                    )
+                    .unwrap();
+            }
+        });
+
+        let hydrator_mgr = manager.clone();
+        let hydrator = tokio::spawn(async move {
+            for _ in 0..4 {
+                let _ = hydrator_mgr.hydrate_transcript(sid, false).await;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        writer.join().unwrap();
+        hydrator.await.unwrap();
+
+        let hydrated = manager
+            .history_markdown_before(sid, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        // Compare against a clean full scan after dropping both RAM and disk transcript caches.
+        manager.local.lock().unwrap().transcripts.remove(sid);
+        prompt::remove_transcript(&state_dir, sid);
+        let clean = manager
+            .history_markdown_before(sid, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hydrated, clean);
+        for i in 0..80 {
+            assert!(
+                hydrated.0.contains(&format!("## You\n\nUser prompt {i}")),
+                "missing User prompt {i} in hydrated history"
+            );
+            assert!(
+                hydrated.0.contains(&format!("## Agent\n\nReply {i}")),
+                "missing Reply {i} in hydrated history"
+            );
+        }
+
+        manager.shutdown().await;
+        drop(manager);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_queue_fifo_barrier_blocks_user_messages_and_allows_reports_and_tells() {
+        let mut session = Session::default();
+        let add = |s: &mut Session, id: &str, input: Value| {
+            let receipt = Receipt {
+                request_id: id.into(),
+                command: "prompt".into(),
+                input: input.clone(),
+                state: "accepted".into(),
+                model: None,
+                provider: None,
+                workspace: None,
+                error: None,
+            };
+            prompt::apply(&mut s.prompts, &receipt);
+            s.receipts.insert(id.into(), receipt);
+            s.queue.push(id.into());
+        };
+        add(&mut session, "p1", json!({"text": "/gpt-review"}));
+        add(
+            &mut session,
+            "p2_hard",
+            json!({"text": "which do you agree with", "hard_queue": true}),
+        );
+        add(&mut session, "p3", json!({"text": "fix them"}));
+        add(&mut session, "p4", json!({"text": "open PR"}));
+        add(&mut session, "p5", json!({"text": "/self-archive"}));
+
+        // 1. Leading normal message dispatches first.
+        assert_eq!(session.next_queued(None).as_deref(), Some("p1"));
+        session.queue.retain(|id| id != "p1");
+
+        // 2. Once the Hard Queue prompt is at the head, normal messages behind it wait in FIFO order.
+        assert_eq!(session.next_queued(None), None);
+
+        // 3. A child report (`notice_*`) bypasses the held Hard Queue head, even alongside `cleared`.
+        add(
+            &mut session,
+            "notice_kid_r1",
+            json!({"text": "child finished"}),
+        );
+        assert_eq!(session.next_queued(None).as_deref(), Some("notice_kid_r1"));
+        assert_eq!(
+            session.next_queued(Some("p2_hard")).as_deref(),
+            Some("notice_kid_r1")
+        );
+        session.queue.retain(|id| id != "notice_kid_r1");
+
+        // 4. Desktop tell (`sent` u64 via x-cloudroom-sender) and relayed tells bypass, unless hard-queued.
+        add(
+            &mut session,
+            "tell_desktop",
+            json!({"text": "desktop tell", "sent": 1_700_000_000_000u64}),
+        );
+        assert_eq!(session.next_queued(None).as_deref(), Some("tell_desktop"));
+        session.queue.retain(|id| id != "tell_desktop");
+
+        add(
+            &mut session,
+            "tell_hard",
+            json!({"text": "hard tell", "sender_thread_id": "thr_kid", "hard_queue": true}),
+        );
+        assert_eq!(session.next_queued(None), None);
+        session.queue.retain(|id| id != "tell_hard");
+
+        for (id, field) in [
+            (
+                "tell_sender_thread",
+                json!({"text": "hi", "sender_thread_id": "thr_kid"}),
+            ),
+            (
+                "tell_relay_from",
+                json!({"text": "hi", "relay_from": "thr_kid"}),
+            ),
+            ("tell_sender", json!({"text": "hi", "sender": "thr_kid"})),
+        ] {
+            add(&mut session, id, field);
+            assert_eq!(session.next_queued(None).as_deref(), Some(id));
+            session.queue.retain(|q| q != id);
+        }
+
+        // 5. Once children settle (`cleared == Some("p2_hard")`), the Hard Queue head runs, then p3..p5.
+        assert_eq!(
+            session.next_queued(Some("p2_hard")).as_deref(),
+            Some("p2_hard")
+        );
+        session.queue.retain(|id| id != "p2_hard");
+        assert_eq!(session.next_queued(None).as_deref(), Some("p3"));
+        session.queue.retain(|id| id != "p3");
+        assert_eq!(session.next_queued(None).as_deref(), Some("p4"));
+        session.queue.retain(|id| id != "p4");
+        assert_eq!(session.next_queued(None).as_deref(), Some("p5"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hard_queue_cancel_reorder_clear_send_now_stop_pause_and_unarchive_kick() {
+        let dir = std::env::temp_dir().join(format!(
+            "cloudroom-hard-queue-e2e-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("state");
+        let repo_dir = dir.join("repo");
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let agy_home = home_dir.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(agy_home.join("conversations")).unwrap();
+
+        let log_file = dir.join("acp-log.jsonl");
+        let fake_acp = dir.join("fake-acp.py");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+log_path = Path({log_path:?})
+conv_dir = Path({conv_dir:?})
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        sid = "00000000-0000-4000-8000-000000000001"
+        (conv_dir / f"{{sid}}.db").write_bytes(b"sqlite")
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid, "configOptions": []}}}})
+    elif method == "session/prompt":
+        prompt = msg["params"]["prompt"]
+        text = "\n".join(p.get("text", "") for p in prompt if p.get("type") == "text")
+        with log_path.open("a") as f:
+            f.write(json.dumps({{"text": text}}) + "\n")
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": msg["params"]["sessionId"], "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "ok"}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            log_path = log_file.to_string_lossy(),
+            conv_dir = agy_home.join("conversations").to_string_lossy(),
+        );
+        std::fs::write(&fake_acp, script).unwrap();
+        std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut harnesses = std::collections::BTreeMap::new();
+        harnesses.insert(
+            runtime::Kind::Antigravity,
+            crate::config::HarnessConfig {
+                binary: fake_acp.clone(),
+                home: agy_home,
+                model: "default".into(),
+                provider: None,
+            },
+        );
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir,
+            repository: repo_dir,
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: home_dir,
+            default_harness: runtime::Kind::Antigravity,
+            harnesses,
+            storage: None,
+            rpc_timeout: Duration::from_secs(10),
+            diagnostic_upload: Duration::from_secs(60),
+            previous_exit_wait: Duration::ZERO,
+        };
+        let manager = Manager::open(config).unwrap();
+        let (sid_owned, _) = manager
+            .start(
+                "start_1".into(),
+                Some(runtime::Kind::Antigravity),
+                None,
+                None,
+                (None, None),
+                StartOptions::default(),
+            )
+            .await
+            .unwrap();
+        let sid = sid_owned.as_str();
+
+        async fn wait_for(
+            mgr: &Arc<Manager>,
+            sid: &str,
+            label: &str,
+            pred: impl Fn(&Local) -> bool,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if pred(&mgr.local.lock().unwrap()) {
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let local = mgr.local.lock().unwrap();
+                    let s = local.sessions.get(sid);
+                    panic!(
+                        "timed out waiting for {label}: state={:?} ready={:?} queue={:?} paused={:?} archived={:?} checking={:?} err={:?}",
+                        s.map(|s| &s.state),
+                        s.map(|s| s.ready),
+                        s.map(|s| &s.queue),
+                        s.map(|s| s.queue_paused),
+                        s.map(|s| s.archived),
+                        s.map(|s| s.checking_children),
+                        s.and_then(|s| s.startup_error.as_deref()),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let sent_texts = || -> Vec<String> {
+            std::fs::read_to_string(&log_file)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter_map(|v| {
+                    v["text"]
+                        .as_str()
+                        .map(|t| t.rsplit("\n\n").next().unwrap_or(t).to_owned())
+                })
+                .collect()
+        };
+
+        wait_for(&manager, sid, "initial_idle", |local| {
+            local
+                .sessions
+                .get(sid)
+                .is_some_and(|s| s.ready && s.state == SessionState::Idle)
+        })
+        .await;
+
+        // Keep a running shared child so Hard Queue prompts stay held until cleared/cancelled/reordered.
+        {
+            let mut local = manager.local.lock().unwrap();
+            let kid_start = json!({"request_id":"ks","command":"start","state":"completed","input":{"parent_session":sid}});
+            local.append("s_kid", "receipt", kid_start, None).unwrap();
+            local
+                .append("s_kid", "state", json!({"state":"running"}), None)
+                .unwrap();
+        }
+
+        // 1. Delete Hard Queue head -> immediately advances the normal message behind it.
+        manager
+            .command(
+                sid,
+                "h1".into(),
+                "prompt",
+                json!({"text":"hard 1","hard_queue":true}),
+            )
+            .unwrap();
+        manager
+            .command(sid, "n1".into(), "prompt", json!({"text":"normal 1"}))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(sent_texts().is_empty(), "normal 1 must wait behind hard 1");
+
+        manager
+            .command(
+                sid,
+                "c1".into(),
+                "cancel",
+                json!({"target_request_id":"h1"}),
+            )
+            .unwrap();
+        wait_for(&manager, sid, "after_cancel_h1", |local| {
+            local.sessions[sid].state == SessionState::Idle && local.sessions[sid].queue.is_empty()
+        })
+        .await;
+        assert_eq!(sent_texts(), vec!["normal 1"]);
+
+        // 2. Reorder normal above Hard Queue head -> immediately advances normal, leaving hard held.
+        manager
+            .command(
+                sid,
+                "h2".into(),
+                "prompt",
+                json!({"text":"hard 2","hard_queue":true}),
+            )
+            .unwrap();
+        manager
+            .command(sid, "n2".into(), "prompt", json!({"text":"normal 2"}))
+            .unwrap();
+        manager
+            .command(sid, "ro1".into(), "reorder", json!({"order":["n2","h2"]}))
+            .unwrap();
+        wait_for(&manager, sid, "after_reorder_n2", |local| {
+            local.sessions[sid].state == SessionState::Idle && local.sessions[sid].queue == ["h2"]
+        })
+        .await;
+        assert_eq!(sent_texts(), vec!["normal 1", "normal 2"]);
+
+        // 3. clear_session_queue cancels in reverse so trailing messages never dispatch when head cancels.
+        manager
+            .command(sid, "n3".into(), "prompt", json!({"text":"normal 3"}))
+            .unwrap();
+        manager
+            .command(sid, "n4".into(), "prompt", json!({"text":"normal 4"}))
+            .unwrap();
+        let cleared = relay::clear_session_queue(&manager, sid, "qclr").unwrap();
+        assert_eq!(cleared["deleted"], json!(["h2", "n3", "n4"]));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(sent_texts(), vec!["normal 1", "normal 2"]);
+
+        // 4. Send now (`resume` with `send_now`) bypasses Hard Queue and runs head + trailing.
+        manager
+            .command(
+                sid,
+                "h3".into(),
+                "prompt",
+                json!({"text":"hard 3","hard_queue":true}),
+            )
+            .unwrap();
+        manager
+            .command(sid, "n5".into(), "prompt", json!({"text":"normal 5"}))
+            .unwrap();
+        manager
+            .command(sid, "sn1".into(), "resume", json!({"send_now":"h3"}))
+            .unwrap();
+        wait_for(&manager, sid, "after_send_now_h3", |local| {
+            local.sessions[sid].state == SessionState::Idle && local.sessions[sid].queue.is_empty()
+        })
+        .await;
+        assert_eq!(
+            sent_texts(),
+            vec!["normal 1", "normal 2", "hard 3", "normal 5"]
+        );
+
+        // 5. Manual Stop pause (`queue_paused`) is preserved across cancel and set_archived(false).
+        manager
+            .command(sid, "st1".into(), "stop", json!({}))
+            .unwrap();
+        manager
+            .command(
+                sid,
+                "h4".into(),
+                "prompt",
+                json!({"text":"hard 4","hard_queue":true}),
+            )
+            .unwrap();
+        manager
+            .command(sid, "n6".into(), "prompt", json!({"text":"normal 6"}))
+            .unwrap();
+        manager
+            .command(
+                sid,
+                "c2".into(),
+                "cancel",
+                json!({"target_request_id":"h4"}),
+            )
+            .unwrap();
+        manager.set_archived(sid, true).unwrap();
+        manager.set_archived(sid, false).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            sent_texts(),
+            vec!["normal 1", "normal 2", "hard 3", "normal 5"]
+        );
+        assert!(manager.local.lock().unwrap().sessions[sid].queue_paused);
+        manager
+            .command(
+                sid,
+                "c3".into(),
+                "cancel",
+                json!({"target_request_id":"n6"}),
+            )
+            .unwrap();
+        manager
+            .command(sid, "res1".into(), "resume", json!({}))
+            .unwrap();
+
+        // 6. Unarchiving a thread with a held Hard Queue prompt kicks wait_for_children and releases once child finishes.
+        manager
+            .command(
+                sid,
+                "h5".into(),
+                "prompt",
+                json!({"text":"hard 5","hard_queue":true}),
+            )
+            .unwrap();
+        manager.set_archived(sid, true).unwrap();
+        // Child finishes while parent is archived.
+        {
+            let mut local = manager.local.lock().unwrap();
+            local
+                .append("s_kid", "state", json!({"state":"idle"}), None)
+                .unwrap();
+            local
+                .append(
+                    "s_kid",
+                    "archive",
+                    json!({"archived":true,"user":true}),
+                    None,
+                )
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            sent_texts(),
+            vec!["normal 1", "normal 2", "hard 3", "normal 5"],
+            "archived session stays idle until restored"
+        );
+        manager.set_archived(sid, false).unwrap();
+        wait_for(&manager, sid, "after_unarchive_h5", |local| {
+            local.sessions[sid].state == SessionState::Idle && local.sessions[sid].queue.is_empty()
+        })
+        .await;
+        assert_eq!(
+            sent_texts(),
+            vec!["normal 1", "normal 2", "hard 3", "normal 5", "hard 5"]
+        );
+
+        manager.shutdown().await;
+        drop(manager);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1,3 +1,4 @@
+import { createHash, generateKeyPairSync, randomBytes, verify } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
@@ -7,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { decodeFrame, encodeFrame, type Frame } from "@cloudroom/tunnel-contract";
 import { OFFLINE_HEADER } from "./pages";
 import { GATE_AUTH_HEADER, GATE_MACHINE_ID_HEADER, MACHINE_CREDENTIAL_HEADER, PHONE_SESSION_HEADER, RELAY_SIGNAL_HEADER, SESSION_COOKIE, TUNNEL_SESSION_HEADER, TUNNEL_TARGET_HEADER } from "./protocol-headers";
-import { accountSignedOut, parseVisitorHost, requestForTunnelDo, returnUrl, vpsRevoke } from "./worker";
+import { accountSignedOut, parseVisitorHost, readCookie, requestForTunnelDo, returnUrl, vpsRevoke } from "./worker";
 import { DESKTOP_SESSION_TTL_MS, KEEP, MACS_PER_ACCOUNT, SESSION_TTL_MS, createMacSession, createMachine, createShareCode, serverByHandle, sha256Hex } from "./store";
 
 type ClientWebSocket = NonNullable<
@@ -34,6 +35,7 @@ const seenOnce = (match: (entry: Seen) => boolean) =>
   seen.some(match) ? Promise.resolve() : new Promise<void>((resolve) => seenWaiters.push({ match, resolve }));
 let website: (request: Request) => MiniflareResponse = () => MiniflareResponse.json({ userId: "user-1" });
 let edgeHtml = false;
+const proofKeys = generateKeyPairSync("ed25519");
 let mf: Miniflare;
 let tunnel: ClientWebSocket;
 let handle: string;
@@ -98,6 +100,12 @@ function serveMac(ws: ClientWebSocket): void {
     if (frame.path === "/hang-html") {
       return;
     }
+    if (frame.path === "/install/room-runtime.tgz?cut") {
+      send({ type: "resp-head", streamId: frame.streamId, status: 200, headers: [["content-length", "1000"]] });
+      send({ type: "body-chunk", streamId: frame.streamId, data: new Uint8Array(400) });
+      send({ type: "close-stream", streamId: frame.streamId, code: 1011, reason: "origin reset" });
+      return;
+    }
     if (frame.path === "/assets/edge-only-bundle.js" || frame.path === "/assets/missing.js") {
       send({ type: "resp-head", streamId: frame.streamId, status: 404, headers: [["content-type", "text/plain"]] });
       send({ type: "body-end", streamId: frame.streamId });
@@ -121,17 +129,6 @@ function serveMac(ws: ClientWebSocket): void {
   });
 }
 
-async function phoneCode(machineCredential = credential): Promise<string> {
-  const response = await fetchRelay(`https://${BASE}/api/phone-code`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${machineCredential}` },
-  });
-  expect(response.status).toBe(200);
-  const body = (await response.json()) as { code: string; url: string };
-  expect(body.url).toBe(`https://${BASE}/pair?code=${body.code}`);
-  return body.code;
-}
-
 function cookieFrom(response: { headers: { get(name: string): string | null } }): string {
   const setCookie = response.headers.get("set-cookie") ?? "";
   expect(setCookie).toContain("HttpOnly");
@@ -139,16 +136,15 @@ function cookieFrom(response: { headers: { get(name: string): string | null } })
   return setCookie.split(";")[0];
 }
 
-async function signInPhone(server = { handle, credential }): Promise<string> {
-  const code = await phoneCode(server.credential);
-  const apex = await fetchRelay(`https://${BASE}/pair?code=${code}`);
-  expect(apex.status).toBe(302);
-  const next = apex.headers.get("location")!;
-  expect(new URL(next).host).toBe(`${server.handle}.${BASE}`);
-  const paired = await fetchRelay(next);
-  expect(paired.status).toBe(302);
-  expect(paired.headers.get("location")).toBe(`https://${server.handle}.${BASE}/`);
-  return cookieFrom(paired);
+/** Simulate a per-Mac session that was already signed in when phone codes were retired. */
+async function legacyPhoneCookie(server = { handle }): Promise<string> {
+  const db = await mf.getD1Database("DB");
+  const token = randomBytes(32).toString("hex");
+  const now = Date.now();
+  await db.prepare(
+    "INSERT INTO session (token_hash, server_id, expires_at, created_at, id, last_seen_at) SELECT ?, id, ?, ?, ?, ? FROM server WHERE handle = ?",
+  ).bind(await sha256Hex(token), now + SESSION_TTL_MS, now, crypto.randomUUID(), now, server.handle).run();
+  return `${SESSION_COOKIE}=${token}`;
 }
 
 beforeAll(async () => {
@@ -160,7 +156,13 @@ beforeAll(async () => {
     compatibilityFlags: ["nodejs_compat"],
     durableObjects: { TUNNEL_DO: "TunnelDO" },
     d1Databases: { DB: "relay-test" },
-    bindings: { BASE_DOMAIN: BASE, WEBSITE_URL: "https://website.test", CONNECT_SIGNAL_SECRET: "signal-secret" },
+    bindings: {
+      BASE_DOMAIN: BASE,
+      WEBSITE_URL: "https://website.test",
+      CONNECT_SIGNAL_SECRET: "signal-secret",
+      // A throwaway key pair: the relay signs phone proofs, the test checks them with the public key only.
+      PHONE_PROOF_KEY: proofKeys.privateKey.export({ format: "der", type: "pkcs8" }).toString("base64"),
+    },
     serviceBindings: {
       ASSETS: (request: { url: string }) => {
         const pathname = new URL(request.url).pathname;
@@ -186,7 +188,7 @@ beforeAll(async () => {
             headers: { "content-type": "application/json" },
           });
         }
-        if (pathname === "/assets/missing.js") {
+        if (pathname.startsWith("/assets/")) {
           return new MiniflareResponse("Not found", { status: 404 });
         }
         return new MiniflareResponse(`asset:${pathname}`);
@@ -242,10 +244,12 @@ describe("Cloudroom Connect relay", () => {
     serveMac(tunnel);
   });
 
-  it("shows the code page to a phone that is not signed in", async () => {
+  it("points a signed-out phone to account sign-in", async () => {
     const page = await fetchRelay(`https://${handle}.${BASE}/`, { headers: HTML });
     expect(page.status).toBe(401);
-    expect(await page.text()).toContain('action="/__pair"');
+    const html = await page.text();
+    expect(html).toContain('href="https://website.test/m"');
+    expect(html).not.toContain("<form");
     const api = await fetchRelay(`https://${handle}.${BASE}/api/v1/threads`);
     expect(api.status).toBe(401);
   });
@@ -278,6 +282,13 @@ describe("Cloudroom Connect relay", () => {
     expect(unchanged.headers.get("etag")).toBe('"sha256-1"');
   });
 
+  it("keeps the Mac's content-length on a download, so a body cut short mid-relay fails instead of ending as a clean 200 (#4103)", async () => {
+    const download = await fetchRelay(`https://${handle}.${BASE}/install/room-runtime.tgz?cut`);
+    expect(download.status).toBe(200);
+    expect(download.headers.get("content-length")).toBe("1000");
+    await expect(download.arrayBuffer()).rejects.toThrow();
+  });
+
   it("lets no other cloudroom.run address frame the app, a Mac, or a relay page", async () => {
     const appCookie = cookieFrom(await fetchRelay(`https://app.${BASE}/__signin`, {
       method: "POST",
@@ -285,7 +296,7 @@ describe("Cloudroom Connect relay", () => {
       body: new URLSearchParams({ token: "a.b.c" }).toString(),
     }));
     const policies: (string | null)[] = [];
-    for (const [url, cookie] of [[`https://${handle}.${BASE}/assets/mac.js`, await signInPhone()], [`https://app.${BASE}/assets/app.js`, appCookie]]) {
+    for (const [url, cookie] of [[`https://${handle}.${BASE}/assets/mac.js`, await legacyPhoneCookie()], [`https://app.${BASE}/assets/app.js`, appCookie]]) {
       for (const cache of ["miss", "hit"]) {
         const asset = await fetchRelay(url, { headers: { cookie, "accept-encoding": "gzip" } });
         expect(asset.headers.get("x-room-cache")).toBe(cache);
@@ -299,8 +310,8 @@ describe("Cloudroom Connect relay", () => {
     expect(policies).toEqual(Array(6).fill("frame-ancestors 'self'"));
   });
 
-  it("signs a phone in with one code and relays it to the Mac", async () => {
-    const cookie = await signInPhone();
+  it("keeps relaying an already paired phone to its Mac", async () => {
+    const cookie = await legacyPhoneCookie();
     const response = await fetchRelay(`https://${handle}.${BASE}/api/v1/threads`, {
       headers: { cookie: `${cookie}; theme=dark` },
     });
@@ -311,18 +322,33 @@ describe("Cloudroom Connect relay", () => {
     expect(forwarded.headers.cookie).toBe("theme=dark");
   });
 
-  it("refuses a code twice and rejects wrong codes", async () => {
-    const code = await phoneCode();
-    const first = await fetchRelay(`https://${handle}.${BASE}/__pair?code=${code}`);
-    expect(first.status).toBe(302);
-    const second = await fetchRelay(`https://${handle}.${BASE}/__pair?code=${code}`);
-    expect(second.status).toBe(400);
-    const wrong = await fetchRelay(`https://${BASE}/pair?code=AAAA-AAAA`);
-    expect(wrong.status).toBe(400);
+  it("refuses to issue phone codes or accept one issued before retirement", async () => {
+    const issued = await fetchRelay(`https://${BASE}/api/phone-code`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${credential}` },
+    });
+    expect(issued.status).toBe(404);
+
+    const db = await mf.getD1Database("DB");
+    await db.prepare("INSERT INTO code (code_hash, server_id, target, expires_at) SELECT ?, id, NULL, ? FROM server WHERE handle = ?")
+      .bind(await sha256Hex("ABCDEFGH"), Date.now() + 60_000, handle).run();
+    const root = await fetchRelay(`https://${BASE}/?code=ABCD-EFGH`);
+    expect(root.headers.get("location")).toBe("https://website.test/m");
+    const qr = await fetchRelay(`https://${BASE}/pair?code=ABCD-EFGH`);
+    expect(qr.status).toBe(200);
+    const html = await qr.text();
+    expect(html).toContain('href="https://website.test/m"');
+    expect(html).not.toContain("ABCD-EFGH");
+    expect(html).not.toContain("<form");
+    const mac = await fetchRelay(`https://${handle}.${BASE}/__pair?code=ABCDEFGH`);
+    expect(mac.status).toBe(410);
+    const port = await fetchRelay(`https://${handle}--3000.${BASE}/__pair?code=ABCDEFGH`);
+    expect(port.status).toBe(400);
+    for (const response of [root, qr, mac, port]) expect(response.headers.get("set-cookie")).toBeNull();
   });
 
   it("opens a shared port after a hop through the signed-in app", async () => {
-    const cookie = await signInPhone();
+    const cookie = await legacyPhoneCookie();
     const share = `https://${handle}--3000.${BASE}`;
     const first = await fetchRelay(`${share}/page?x=1`, { headers: HTML });
     expect(first.status).toBe(302);
@@ -334,8 +360,11 @@ describe("Cloudroom Connect relay", () => {
     expect(legacy).toBe(`https://${handle}.${BASE}/__share?mac=${handle}&port=3000&return=%2Fpage%3Fx%3D1`);
     const ticket = await fetchRelay(legacy, { headers: { cookie } });
     expect(ticket.status).toBe(302);
-    const pair = await fetchRelay(ticket.headers.get("location")!);
+    const link = ticket.headers.get("location")!;
+    expect((await fetchRelay(link.replace("--3000.", "--3001."))).status).toBe(400);
+    const pair = await fetchRelay(link);
     expect(pair.headers.get("location")).toBe(`${share}/page?x=1`);
+    expect((await fetchRelay(link)).status).toBe(400);
     const shareCookie = cookieFrom(pair);
     const page = await fetchRelay(`${share}/page?x=1`, { headers: { cookie: shareCookie } });
     expect(await page.text()).toBe("mac:3000:/page?x=1");
@@ -382,8 +411,7 @@ describe("Cloudroom Connect relay", () => {
     expect(otherTunnelResponse.status).toBe(101);
     const otherTunnel = otherTunnelResponse.webSocket!;
     serveMac(otherTunnel);
-    const otherCookie = await signInPhone(otherMac);
-    const unusedCode = await phoneCode(otherMac.credential);
+    const otherCookie = await legacyPhoneCookie(otherMac);
     const opened = await fetchRelay(`https://${BASE}/api/computers/open`, {
       method: "POST",
       headers: { authorization: `Bearer ${credential}`, "content-type": "application/json" },
@@ -400,9 +428,9 @@ describe("Cloudroom Connect relay", () => {
       headers: { upgrade: "websocket", authorization: `Bearer ${strangerMac.credential}` },
     })).webSocket!;
     serveMac(strangerTunnel);
-    const strangerCookie = await signInPhone(strangerMac);
-    const cookie = await signInPhone();
-    const secondCookie = await signInPhone();
+    const strangerCookie = await legacyPhoneCookie(strangerMac);
+    const cookie = await legacyPhoneCookie();
+    const secondCookie = await legacyPhoneCookie();
     const share = await fetchRelay(`https://${handle}.${BASE}/__share?port=3000`, {
       headers: { cookie },
     });
@@ -482,7 +510,6 @@ describe("Cloudroom Connect relay", () => {
     for (const signedOut of [otherCookie, desktopCookie]) {
       expect((await fetchRelay(`${otherMac.serverUrl}/x`, { headers: { cookie: signedOut } })).status).toBe(401);
     }
-    expect((await fetchRelay(`https://${BASE}/pair?code=${unusedCode}`)).status).toBe(400);
     expect((await fetchRelay(unusedTicket)).status).toBe(400);
     expect((await hostShare()).status).toBe(401);
     const mac = (await db.prepare("SELECT id FROM server WHERE handle = ?").bind(handle).first<{ id: string }>())!;
@@ -492,7 +519,7 @@ describe("Cloudroom Connect relay", () => {
     otherTunnel.close();
     strangerTunnel.close();
 
-    const newCookie = await signInPhone();
+    const newCookie = await legacyPhoneCookie();
     const working = await fetchRelay(`https://${handle}.${BASE}/x`, { headers: { cookie: newCookie } });
     expect(await working.text()).toBe("mac:app:/x");
     await db.prepare("DELETE FROM session WHERE token_hash = ?")
@@ -506,15 +533,26 @@ describe("Cloudroom Connect relay", () => {
   });
 
   it("passes a signed-in phone's cloud requests to the website with its session", async () => {
-    const cookie = await signInPhone();
+    const cookie = await legacyPhoneCookie();
     const token = cookie.slice(`${SESSION_COOKIE}=`.length);
     let forwarded: { url: string; method: string; session: string | null; body: string } | null = null;
+    let vouched: string | null = null;
+    let country: string | null = null;
     website = (request) => {
       forwarded = { url: request.url, method: request.method, session: request.headers.get(PHONE_SESSION_HEADER), body: "" };
+      country = request.headers.get("x-cloudroom-phone-country");
+      vouched = request.headers.get("x-cloudroom-phone-user");
       return MiniflareResponse.json({ threads: [] });
     };
-    const response = await fetchRelay(`https://${handle}.${BASE}/__cloud/threads?x=1`, { headers: { cookie } });
+    const response = await fetchRelay(`https://${handle}.${BASE}/__cloud/threads?x=1`, { headers: { cookie, "x-cloudroom-phone-user": "user-2.1.x", "x-cloudroom-phone-country": "US" }, cf: { country: "IN" } as never });
     expect(response.status).toBe(200);
+    expect(country).toBe("IN");
+    // Signed by the relay for the session's account, never the phone's own header.
+    const [user, expires, signature] = (vouched ?? "").split(".");
+    expect(user).toBe("user-1");
+    const tokenHash = createHash("sha256").update(token).digest("hex");
+    const message = `phone-user:user-1:${expires}:${tokenHash}:GET:/api/connect/cloud/threads`;
+    expect(verify(null, Buffer.from(message), proofKeys.publicKey, Buffer.from(signature!, "base64url"))).toBe(true);
     expect(await response.json()).toEqual({ threads: [] });
     expect(forwarded).toEqual({ url: "https://website.test/api/connect/cloud/threads?x=1", method: "GET", session: token, body: "" });
     const post = (origin: string) => fetchRelay(`https://${handle}.${BASE}/__cloud/threads/thr_a`, {
@@ -532,8 +570,43 @@ describe("Cloudroom Connect relay", () => {
     website = () => MiniflareResponse.json({ userId: "user-1" });
   });
 
+  it("names the phone's account to its service worker, and a new sign-in on the phone ends the one it replaces", async () => {
+    const signIn = (cookie = "") => fetchRelay(`https://app.${BASE}/__signin`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://website.test", ...(cookie ? { cookie } : {}) },
+      body: new URLSearchParams({ token: "a.b.c" }).toString(),
+    });
+    const session = (cookie: string) => fetchRelay(`https://app.${BASE}/__session`, { headers: { cookie } });
+    const signedIn = await signIn();
+    const first = cookieFrom(signedIn);
+    const named = await session(first);
+    expect(named.status).toBe(200);
+    expect(((await named.json()) as { account: string }).account).toBe(createHash("sha256").update("cloudroom-account:user-1").digest("hex").slice(0, 16));
+    // The website's post comes from another site: the browser sends only the SameSite=None cookie naming the old sign-in.
+    const previous = /__Host-cloudroom-previous=[^;]+/.exec(signedIn.headers.get("set-cookie") ?? "")![0];
+    const second = cookieFrom(await signIn(previous));
+    expect((await session(second)).status).toBe(200);
+    expect((await session(first)).status).toBe(401);
+  });
+
+  it("tells only the website which phone sessions are still signed in, so a signed-out phone gets no pushes", async () => {
+    const token = (await legacyPhoneCookie()).slice(`${SESSION_COOKIE}=`.length);
+    const hash = createHash("sha256").update(token).digest("hex");
+    const ask = (secret: string, sessions: unknown) => fetchRelay(`https://${BASE}/api/phone-sessions/live`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" },
+      body: JSON.stringify({ user_id: "user-1", sessions }),
+    });
+    expect((await ask("wrong", [hash])).status).toBe(401);
+    expect((await ask("signal-secret", ["nope"])).status).toBe(400);
+    expect(await (await ask("signal-secret", [hash, "0".repeat(64)])).json()).toEqual({ live: [hash] });
+    const revoked = await fetchRelay(`https://${BASE}/api/phone-sessions/revoke`, { method: "POST", headers: { authorization: `Bearer ${credential}` } });
+    expect(revoked.status).toBe(200);
+    expect(await (await ask("signal-secret", [hash])).json()).toEqual({ live: [] });
+  });
+
   it("tells the website whose phone session it is, for app sessions only", async () => {
-    const token = (await signInPhone()).slice(`${SESSION_COOKIE}=`.length);
+    const token = (await legacyPhoneCookie()).slice(`${SESSION_COOKIE}=`.length);
     const known = await fetchRelay(`https://${BASE}/api/phone-session`, { headers: { authorization: `Bearer ${token}` } });
     expect(await known.json()).toEqual({ userId: "user-1" });
     const unknown = await fetchRelay(`https://${BASE}/api/phone-session`, { headers: { authorization: `Bearer ${"0".repeat(64)}` } });
@@ -554,7 +627,7 @@ describe("Cloudroom Connect relay", () => {
     expect(machine.serverUrl).toBe(`https://${handle}.${BASE}`);
     const asMachine = { [MACHINE_CREDENTIAL_HEADER]: machine.credential };
 
-    const notAMac = await fetchRelay(`https://${BASE}/api/phone-code`, {
+    const notAMac = await fetchRelay(`https://${BASE}/api/phones`, {
       method: "POST",
       headers: { authorization: `Bearer ${machine.credential}` },
     });
@@ -591,14 +664,14 @@ describe("Cloudroom Connect relay", () => {
     expect(machineTunnel.status).toBe(101);
     serveMac(machineTunnel.webSocket!);
 
-    const cookie = await signInPhone();
+    const cookie = await legacyPhoneCookie();
     const share = `https://${label}--5173.${BASE}`;
     const first = await fetchRelay(`${share}/app`, { headers: HTML });
     expect(first.headers.get("location")).toBe(
       `https://app.${BASE}/__share?mac=${handle}&port=5173&machine=${label}&return=%2Fapp`,
     );
     const legacy = (await fetchRelay(first.headers.get("location")!, { headers: HTML })).headers.get("location")!;
-    const otherCookie = await signInPhone(otherMac);
+    const otherCookie = await legacyPhoneCookie(otherMac);
     const stolenHop = await fetchRelay(`${otherMac.serverUrl}/__share?port=5173&machine=${label}`, {
       headers: { cookie: otherCookie },
     });
@@ -652,7 +725,7 @@ describe("Cloudroom Connect relay", () => {
     expect(await forged.text()).toBe("mac:app:/api/v1/plugins/connect/rpc/status");
     expect(seen.at(-1)!.headers[GATE_AUTH_HEADER]).toBe("machine");
 
-    const cookie = await signInPhone();
+    const cookie = await legacyPhoneCookie();
     const macsRes = await fetchRelay(`https://${handle}.${BASE}/api/v1/plugins/connect/rpc/macs`, {
       method: "POST",
       headers: { cookie, "content-type": "application/json" },
@@ -748,6 +821,8 @@ describe("Cloudroom Connect relay", () => {
         ["POST", "/api/v1/plugins/automations/cli"],
         ["POST", "/api/v1/plugins/gpu/cli"],
         ["POST", "/api/v1/plugins/connect/rpc/remoteInstructions"],
+        ["POST", "/api/v1/plugins/director/rpc/get"],
+        ["POST", "/api/v1/plugins/director/rpc/logs"],
         ["GET", "/api/v1/cloudroom"],
         ["POST", "/api/v1/cloudroom/account/logout"],
         ["GET", "/api/v1/threads/thr_1/host-files/content"],
@@ -780,13 +855,13 @@ describe("Cloudroom Connect relay", () => {
         ["GET", "/api/v1/projects/proj_1/default-execution-options"],
         ["POST", "/api/v1/projects/proj_1/attachments"],
         ["GET", "/api/v1/threads"],
+        ["GET", "/api/v1/threads/by-request-id"],
         ["GET", "/api/v1/threads/thr_1/default-execution-options"],
         ["POST", "/api/v1/threads"],
         ["POST", "/api/v1/threads/fork"],
         ["POST", "/api/v1/plugins/connect/rpc/status"],
         ["POST", "/api/v1/plugins/connect/rpc/expose"],
         ["POST", "/api/v1/plugins/connect/cli"],
-        ["POST", "/api/v1/plugins/director/rpc/get"],
         ["POST", "/api/v1/threads/thr_1/interactions/int_1/resolve"],
       ];
       for (const [method, path] of allowed) {
@@ -797,7 +872,7 @@ describe("Cloudroom Connect relay", () => {
       }
 
       // Signed-in owner phone sessions keep access to owner-Mac routes.
-      const cookie = await signInPhone();
+      const cookie = await legacyPhoneCookie();
       const phoneTerminal = await fetchRelay(`https://${handle}.${BASE}/api/v1/terminals`, {
         method: "POST",
         headers: { cookie, "content-type": "application/json" },
@@ -860,14 +935,6 @@ describe("Cloudroom Connect relay", () => {
       headers: { "content-type": "application/x-www-form-urlencoded", ...(origin ? { origin } : {}) },
       body: new URLSearchParams({ token: "a.b.c" }).toString(),
     });
-    website = () => MiniflareResponse.json({ userId: "user-no-mac" });
-    const noMac = await signIn("https://website.test");
-    expect(noMac.status).toBe(302);
-    expect(noMac.headers.get("location")).toBe("https://website.test/m?setup=computer");
-    expect(noMac.headers.get("set-cookie")).toContain("__Host-cloudroom=; ");
-    expect(noMac.headers.get("set-cookie")).toContain("Max-Age=0");
-    expect(noMac.headers.get("set-cookie")).toContain("__Host-cloudroom-home=; ");
-
     website = () => MiniflareResponse.json({ userId: "user-1" });
     expect((await signIn()).headers.get("set-cookie")).toBeNull();
     expect((await signIn("https://evil.test")).headers.get("set-cookie")).toBeNull();
@@ -894,7 +961,101 @@ describe("Cloudroom Connect relay", () => {
     });
     expect(revoke.status).toBe(200);
     expect((await fetchRelay(share, { headers: { cookie: shareCookie } })).status).toBe(401);
-    expect((await fetchRelay(`${app}/`, { headers: { ...HTML, cookie } })).headers.get("location")).toBe("https://website.test/m");
+    // Signed out from elsewhere: /m asks before signing this phone in again, even when an API call saw it first.
+    const api = await fetchRelay(`${app}/api/v1/system/version`, { headers: { cookie } });
+    expect(api.headers.get("set-cookie")).toContain("__Host-cloudroom-signed-out=1");
+    const out = await fetchRelay(`${app}/`, { headers: { ...HTML, cookie: `${cookie}; __Host-cloudroom-offline-session=x` } });
+    expect(out.headers.get("location")).toBe("https://website.test/m?signed_out=1");
+    // The page's offline mark goes too, so the service worker never shows the signed-out account's saved copy.
+    expect(out.headers.get("set-cookie")).toContain("__Host-cloudroom-offline-session=; Path=/; Secure; SameSite=Strict; Max-Age=0");
+    // A share link keeps the flag too.
+    const shared = await fetchRelay(`${app}/__share?mac=${handle}&port=3000&signin=1`, { headers: { ...HTML, cookie } });
+    expect(shared.headers.get("location")).toBe("https://website.test/m?share=1&signed_out=1");
+  });
+
+  it("reads its cookies by exact name, so another cloudroom.run address can't plant a look-alike sign-in", async () => {
+    const app = `https://app.${BASE}`;
+    const signIn = async () => cookieFrom(await fetchRelay(`${app}/__signin`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://website.test" },
+      body: new URLSearchParams({ token: "a.b.c" }).toString(),
+    }));
+    website = () => MiniflareResponse.json({ userId: "user-planter" });
+    const planter = await register("50505050505050505050505050505050");
+    const planterTunnel = (await fetchRelay(`${planter.serverUrl}/__tunnel?v=1`, {
+      headers: { upgrade: "websocket", authorization: `Bearer ${planter.credential}` },
+    })).webSocket!;
+    serveMac(planterTunnel);
+    const planterAsked: string[] = [];
+    planterTunnel.addEventListener("message", (event) => {
+      if (typeof event.data === "string") return;
+      const frame = decodeFrame(event.data as ArrayBuffer);
+      if (frame.type === "open-http" || frame.type === "open-ws") planterAsked.push(frame.path);
+    });
+    try {
+      // The other account's own sign-in, which its page on another cloudroom.run address plants with Domain=cloudroom.run.
+      const planted = (await signIn()).slice(`${SESSION_COOKIE}=`.length);
+      website = () => MiniflareResponse.json({ userId: "user-1" });
+      const cookie = await signIn();
+      const pick = await fetchRelay(`${app}/__mac`, {
+        method: "POST",
+        headers: { cookie, origin: app, "content-type": "application/json" },
+        body: JSON.stringify({ handle }),
+      });
+      expect(pick.status).toBe(200);
+      const macCookie = await legacyPhoneCookie();
+      // Browsers send the Cookie header as UTF-8 bytes; workerd reads them back as these characters.
+      const bytes = (value: string) => Buffer.from(value, "utf8").toString("latin1");
+      for (const space of ["\u2000", "\u00a0", "\u3000", "\ufeff"]) {
+        const lookalike = `${space}${SESSION_COOKIE}=${planted}`;
+        for (const headers of [HTML, {}]) {
+          const page = await fetchRelay(`${app}/x/page`, { headers: { ...headers, cookie: bytes(`${lookalike}; ${cookie}; theme=dark`) } });
+          expect(page.headers.get("x-cloudroom-mac")).toBe(handle);
+          expect(await page.text()).toBe("mac:app:/x/page");
+          // The Mac gets the plain ASCII cookies, never the relay's own or a look-alike its HTTP client would refuse.
+          expect(seen.at(-1)!.headers.cookie).toBe("theme=dark");
+        }
+        const mac = await fetchRelay(`https://${handle}.${BASE}/x/page`, { headers: { ...HTML, cookie: bytes(`${lookalike}; ${macCookie}`) } });
+        expect(await mac.text()).toBe("mac:app:/x/page");
+      }
+      expect(planterAsked.filter((path) => path.startsWith("/x/"))).toEqual([]);
+      // A host holds one cookie of a __Host- name, so a second copy was planted: the relay trusts neither.
+      const twice = `${SESSION_COOKIE}=${planted}; ${cookie}`;
+      expect((await fetchRelay(`${app}/x/page`, { headers: { ...HTML, cookie: twice } })).headers.get("location")).toBe("https://website.test/m");
+      expect((await fetchRelay(`${app}/x/page`, { headers: { cookie: twice } })).status).toBe(401);
+    } finally {
+      planterTunnel.close(1000, "done");
+      website = () => MiniflareResponse.json({ userId: "user-1" });
+    }
+  });
+
+  it("parses cookies as browsers send them, and passes the Mac only plain ASCII ones that aren't the relay's", () => {
+    const [token, other] = ["b".repeat(64), "c".repeat(64)];
+    expect(readCookie(` \t${SESSION_COOKIE} = ${token} \t; theme=dark`, SESSION_COOKIE)).toBe(token);
+    expect(readCookie(`\u2000${SESSION_COOKIE}=${other}; ${SESSION_COOKIE}=${token}`, SESSION_COOKIE)).toBe(token);
+    expect(readCookie("__Host-cloudroom-next=/__share?mac=a&port=1", "__Host-cloudroom-next")).toBe("/__share?mac=a&port=1");
+    // One pass: a trailing-space regex took seconds on long runs of inner spaces, which any visitor can send.
+    const started = performance.now();
+    expect(readCookie(`a${" ".repeat(100_000)}b=1; ${SESSION_COOKIE}=${token}`, SESSION_COOKIE)).toBe(token);
+    expect(performance.now() - started).toBeLessThan(1000);
+    for (const header of [
+      `\u2000${SESSION_COOKIE}=${token}`,
+      `${SESSION_COOKIE}\u3000=${token}`,
+      // A nameless cookie, as Safari sends it, and a part with no "=".
+      `=${SESSION_COOKIE}=${token}`,
+      SESSION_COOKIE,
+      `${SESSION_COOKIE}=${token}; ${SESSION_COOKIE}=${other}`,
+      `${SESSION_COOKIE}=${other}; theme=dark; ${SESSION_COOKIE}=${token}`,
+    ]) {
+      expect(readCookie(header, SESSION_COOKIE)).toBeNull();
+    }
+    const cookie = [
+      `\u00a0${SESSION_COOKIE}=${other}`, `${SESSION_COOKIE}=${token}`, "__Host-cloudroom-signed-out=1", "__Host-cloudroom-home=abc",
+      "__Host-cloudroom-qr-claim=x", "__Host-sid=app", "theme=dark", "a=1", "a=2", "\u00a0__Host-sid=planted", "lang=caf\u00e9", "nameless",
+    ].join("; ");
+    const forwarded = requestForTunnelDo(new Request(`https://${handle}.${BASE}/`, { headers: { cookie } }), null);
+    expect(forwarded.headers.get("cookie")).toBe("__Host-sid=app; theme=dark; a=1; a=2; nameless");
+    expect(forwarded.headers.get(TUNNEL_SESSION_HEADER)).toBe(token);
   });
 
   it("asks a share visitor to sign in for the share, and says when the share is another account's (#1679)", async () => {
@@ -916,6 +1077,56 @@ describe("Cloudroom Connect relay", () => {
     expect(other[2]).toContain("private window");
     expect(other[1]).not.toContain("set-cookie");
     expect(await page("zzzzzz1679")).toEqual(other);
+    website = () => MiniflareResponse.json({ userId: "user-1" });
+  });
+
+  it("signs the native app in with a one-time code bound to its PKCE verifier, and every outcome returns to the app", async () => {
+    const app = `https://app.${BASE}`;
+    const hex = async (value: string) =>
+      [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const verifier = "1".repeat(64), challenge = await hex(verifier);
+    const fromSheet = (fields: Record<string, string>) => fetchRelay(`${app}/__signin`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://website.test" },
+      body: new URLSearchParams({ token: "a.b.c", ...fields }).toString(),
+    });
+    const firstLoad = (fields: Record<string, string>, site: string | null = "none") => fetchRelay(`${app}/__app-signin`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", ...(site ? { "sec-fetch-site": site } : {}) },
+      body: new URLSearchParams(fields).toString(),
+    });
+    website = () => MiniflareResponse.json({ userId: "user-1" });
+    const issued = await fromSheet({ app: challenge });
+    expect(issued.headers.get("set-cookie")).toBeNull();
+    const location = issued.headers.get("location")!;
+    expect(location).toMatch(/^cloudroom:\/\/signin\?code=[a-f0-9]{64}$/);
+    const code = new URL(location).searchParams.get("code")!;
+
+    // Not with another verifier, nor posted by another site.
+    expect((await firstLoad({ code, verifier: "2".repeat(64) })).headers.get("location")).toBe("cloudroom://signin?error=expired");
+    expect((await firstLoad({ code, verifier }, "cross-site")).status).toBe(403);
+    // A browser that sends no Fetch Metadata needs the iOS app's own header, which no form can send.
+    expect((await firstLoad({ code, verifier }, null)).status).toBe(403);
+    const marked = await fetchRelay(`${app}/__app-signin`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", "x-cloudroom-app": "1" },
+      body: new URLSearchParams({ code, verifier: "3".repeat(64) }).toString(),
+    });
+    expect(marked.headers.get("location")).toBe("cloudroom://signin?error=expired");
+    const signedIn = await firstLoad({ code, verifier });
+    expect(signedIn.headers.get("location")).toBe("/");
+    expect(signedIn.headers.get("clear-site-data")).toBe('"cache", "storage"');
+    const cookie = cookieFrom(signedIn);
+    expect((await fetchRelay(`${app}/__session`, { headers: { cookie } })).status).toBe(200);
+    // Once only.
+    expect((await firstLoad({ code, verifier })).headers.get("location")).toBe("cloudroom://signin?error=expired");
+
+    // Failures go back to the app too; without a challenge, /m's sign-in works as before.
+    website = () => new MiniflareResponse("no", { status: 403 });
+    expect((await fromSheet({ app: challenge })).headers.get("location")).toBe("cloudroom://signin?error=no-access");
+    website = () => new MiniflareResponse("no", { status: 401 });
+    expect((await fromSheet({ app: challenge })).headers.get("location")).toBe("cloudroom://signin?error=signin");
+    expect((await fromSheet({})).headers.get("location")).toBe("https://website.test/m");
     website = () => MiniflareResponse.json({ userId: "user-1" });
   });
 
@@ -1007,7 +1218,7 @@ describe("Cloudroom Connect relay", () => {
       // One sign-in of each kind, a day older than everything else, so each is the oldest of its kind.
       const phone = await signIn();
       const desktop = await openB();
-      const paired = await signInPhone(a);
+      const paired = await legacyPhoneCookie(a);
       const shared = await share(phone);
       for (const cookie of [phone, desktop, paired, shared]) {
         await db.prepare("UPDATE session SET created_at = created_at - 86400000, expires_at = expires_at - 86400000 WHERE token_hash = ?")
@@ -1022,27 +1233,17 @@ describe("Cloudroom Connect relay", () => {
       expect(await (await fetchRelay(`${b.serverUrl}/x`, { headers: { cookie: desktop2 } })).text()).toBe("mac:app:/x");
       expect(await live(phone, paired, shared)).toEqual([true, true, true]);
 
-      // Too many already (as before this limit): a wrong code ends none of them, the next pairing trims them.
-      const pairedOnA = () => count(`server_id = ? AND target IS NULL AND user_id IS NULL AND expires_at - created_at = ${SESSION_TTL_MS}`, aId);
-      await fill(KEEP.pairedPhones.newest + 5, aId, null, null, SESSION_TTL_MS);
-      expect((await fetchRelay(`https://${a.handle}.${BASE}/__pair?code=ZZZZ-ZZZZ`)).status).toBe(400);
-      expect(await pairedOnA()).toBe(KEEP.pairedPhones.newest + 6);
-      const paired2 = await signInPhone(a);
-      expect(await pairedOnA()).toBe(KEEP.pairedPhones.newest);
-      expect(await live(paired, paired2)).toEqual([false, true]);
-      expect(await live(phone, shared, desktop2)).toEqual([true, true, true]);
-
       await fill(KEEP.shares.newest, aId, "3000", "user-limits", SESSION_TTL_MS);
       const shared2 = await share(phone);
       expect(await count("user_id = ? AND target IS NOT NULL", "user-limits")).toBe(KEEP.shares.newest);
       expect(await live(shared, shared2)).toEqual([false, true]);
-      expect(await live(phone, paired2, desktop2)).toEqual([true, true, true]);
+      expect(await live(phone, paired, desktop2)).toEqual([true, true, true]);
 
       await fill(KEEP.phones.newest, bId, null, "user-limits", SESSION_TTL_MS);
       const phone2 = await signIn();
       expect(await count("user_id = ? AND target IS NULL", "user-limits")).toBe(KEEP.phones.newest);
       expect(await live(phone, phone2)).toEqual([false, true]);
-      expect(await live(shared2, paired2, desktop2)).toEqual([true, true, true]);
+      expect(await live(shared2, paired, desktop2)).toEqual([true, true, true]);
       expect(await others()).toBe(othersBefore);
       bTunnel.close();
     } finally {
@@ -1050,34 +1251,14 @@ describe("Cloudroom Connect relay", () => {
     }
   });
 
-  it("keeps the newest unused codes of each kind", async () => {
+  it("keeps the newest unused port-share tickets", async () => {
     website = () => MiniflareResponse.json({ userId: "user-codes" });
     try {
       const mac = await register("c".repeat(32));
-      const otherMac = await register("2".repeat(32));
       const db = await mf.getD1Database("DB");
-      const idOf = async (server: { handle: string }) =>
-        (await db.prepare("SELECT id FROM server WHERE handle = ?").bind(server.handle).first<{ id: string }>())!.id;
-      const [macId, otherMacId, strangerMacId] = [await idOf(mac), await idOf(otherMac), await idOf({ handle })];
-      // Phone codes count per account: the oldest ones are on the account's other Mac.
-      const alphabet = "ABCDEFGHJKMNPQRSTVWXYZ23456789";
-      const old = Array.from({ length: KEEP.phoneCodes.newest }, (_, i) => `TEST${alphabet[i]}AAA`);
-      await db.batch(await Promise.all(old.map(async (code, i) => db
-        .prepare("INSERT INTO code (code_hash, server_id, target, expires_at) VALUES (?, ?, NULL, ?)")
-        .bind(await sha256Hex(code), i < 10 ? otherMacId : macId, Date.now() + 20 * 60_000 + i))));
-      const stranger = "STRANGE2";
-      await db.prepare("INSERT INTO code (code_hash, server_id, target, expires_at) VALUES (?, ?, NULL, ?)")
-        .bind(await sha256Hex(stranger), strangerMacId, Date.now() + 5 * 60_000).run();
-      const code = await phoneCode(mac.credential);
+      const macId = (await serverByHandle(db, mac.handle, true))!.id;
       const codes = async (where: string, owner: string) =>
         (await db.prepare(`SELECT COUNT(*) AS n FROM code WHERE ${where}`).bind(owner).first<{ n: number }>())!.n;
-      expect(await codes("server_id IN (SELECT id FROM server WHERE user_id = ?) AND target IS NULL", "user-codes"))
-        .toBe(KEEP.phoneCodes.newest);
-      expect((await fetchRelay(`https://${BASE}/pair?code=${stranger}`)).status).toBe(302);
-      expect((await fetchRelay(`https://${BASE}/pair?code=${old[0]}`)).status).toBe(400);
-      expect((await fetchRelay(`https://${BASE}/pair?code=${old[1]}`)).status).toBe(302);
-      expect((await fetchRelay(`https://${BASE}/pair?code=${code}`)).status).toBe(302);
-
       const phone = cookieFrom(await fetchRelay(`https://app.${BASE}/__signin`, {
         method: "POST",
         headers: { origin: "https://website.test", "content-type": "application/x-www-form-urlencoded" },
@@ -1144,7 +1325,7 @@ describe("Cloudroom Connect relay", () => {
       headers: { upgrade: "websocket", authorization: `Bearer ${mac.credential}` },
     });
     (await dialMac()).webSocket!.accept();
-    const cookie = await signInPhone(mac);
+    const cookie = await legacyPhoneCookie(mac);
     const origin = `https://${mac.handle}.${BASE}`;
     const read = fetchRelay(`${origin}/slow`, { headers: { ...HTML, cookie } });
     const write = fetchRelay(`${origin}/api/v1/send`, { method: "POST", headers: { cookie }, body: "hi" });
@@ -1420,7 +1601,7 @@ describe("Cloudroom Connect relay", () => {
     });
     const dropped = (await dialMac()).webSocket!;
     dropped.accept();
-    const cookie = await signInPhone(mac);
+    const cookie = await legacyPhoneCookie(mac);
     const origin = `https://${mac.handle}.${BASE}`;
     dropped.close(1001, "network dropped");
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -1440,7 +1621,7 @@ describe("Cloudroom Connect relay", () => {
       headers: { upgrade: "websocket", authorization: `Bearer ${mac.credential}` },
     });
     (await dialMac()).webSocket!.accept();
-    const cookie = await signInPhone(mac);
+    const cookie = await legacyPhoneCookie(mac);
     const read = fetchRelay(`https://${mac.handle}.${BASE}/stuck`, { headers: { ...HTML, cookie } });
     for (let drop = 0; drop < 2; drop++) {
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -1449,11 +1630,81 @@ describe("Cloudroom Connect relay", () => {
     const page = await read;
     expect(page.status).toBe(502);
     expect(page.headers.get("cache-control")).toBe("no-store");
-    expect(await page.text()).toContain("Reconnecting to your Mac");
+    const html = await page.text();
+    expect(html).toContain("Reconnecting to your computer");
+    expect(html).not.toContain("Mac"); // Windows and Linux hosts use this page too (#3959).
+  });
+
+  it("signs phones out: one in the app, or all of an account's from the website", async () => {
+    website = () => MiniflareResponse.json({ userId: "user-out" });
+    const signIn = async () => cookieFrom(await fetchRelay(`https://app.${BASE}/__signin`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://website.test" },
+      body: new URLSearchParams({ token: "a.b.c" }).toString(),
+    }));
+    const [first, second] = [await signIn(), await signIn()];
+    const signedIn = async (cookie: string) => (await fetchRelay(`https://app.${BASE}/api/v1/system/version`, { headers: { cookie } })).status !== 401;
+    const signOut = (cookie: string, origin: string) => fetchRelay(`https://app.${BASE}/__signout`, { method: "POST", headers: { cookie, origin } });
+    expect((await signOut(first, "https://evil.test")).status).toBe(403);
+    const out = await signOut(first, `https://app.${BASE}`);
+    expect(out.status).toBe(200);
+    expect(out.headers.get("set-cookie")).toContain(`${SESSION_COOKIE}=;`);
+    expect(await signedIn(first)).toBe(false);
+    expect(await signedIn(second)).toBe(true);
+    // Its next page load goes to /m asking first, so the website login it still has doesn't sign it straight back in.
+    const marker = /__Host-cloudroom-signed-out=1/.exec(out.headers.get("set-cookie") ?? "")![0];
+    const back = await fetchRelay(`https://app.${BASE}/`, { headers: { ...HTML, cookie: marker } });
+    expect(back.headers.get("location")).toBe("https://website.test/m?signed_out=1");
+
+    const revoke = (secret: string) => fetchRelay(`https://${BASE}/api/account/phones/revoke`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" },
+      body: JSON.stringify({ user_id: "user-out" }),
+    });
+    expect((await revoke("wrong")).status).toBe(401);
+    expect(await signedIn(second)).toBe(true);
+    expect((await revoke("signal-secret")).status).toBe(200);
+    expect(await signedIn(second)).toBe(false);
+    website = () => MiniflareResponse.json({ userId: "user-1" });
+  });
+
+  it("signs a phone in on an account with no Mac, serves the edge copy, and moves it to a Mac once one is online", async () => {
+    website = () => MiniflareResponse.json({ userId: "user-cloud-only" });
+    const signedIn = await fetchRelay(`https://app.${BASE}/__signin`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://website.test" },
+      body: new URLSearchParams({ token: "a.b.c" }).toString(),
+    });
+    expect(signedIn.status).toBe(302);
+    const cookie = cookieFrom(signedIn);
+    const get = (path: string, headers: Record<string, string> = {}) => fetchRelay(`https://app.${BASE}${path}`, { headers: { cookie, ...headers } });
+    edgeHtml = true;
+    try {
+      const copy = await get("/", HTML);
+      expect(copy.headers.get("x-cloudroom-edge-fallback")).toBe("edge");
+      expect(await copy.text()).toContain("Edge PWA");
+    } finally {
+      edgeHtml = false;
+    }
+    const version = await get("/api/v1/system/version");
+    expect(version.status).toBe(503);
+    expect(version.headers.get("x-room-tunnel-offline")).toBe("1");
+
+    const mac = await register("12121212121212121212121212121212");
+    serveMac((await fetchRelay(`${mac.serverUrl}/__tunnel?v=1`, {
+      headers: { upgrade: "websocket", authorization: `Bearer ${mac.credential}` },
+    })).webSocket!);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // The open app's Mac probe finds it too, so the app leaves Mac-off mode without a reload.
+    expect((await get("/api/v1/system/version")).headers.get("x-cloudroom-mac")).toBe(mac.handle);
+    const page = await get("/", HTML);
+    expect(page.headers.get("x-cloudroom-mac")).toBe(mac.handle);
+    expect(await page.text()).toBe("mac:app:/");
+    website = () => MiniflareResponse.json({ userId: "user-1" });
   });
 
   it("shows the offline page when the Mac is not connected", async () => {
-    const cookie = await signInPhone();
+    const cookie = await legacyPhoneCookie();
     // A normal close: the relay does not wait for this Mac to come back.
     tunnel.close(1000, "quit");
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -1462,7 +1713,9 @@ describe("Cloudroom Connect relay", () => {
     });
     expect(page.status).toBe(503);
     expect(page.headers.get(OFFLINE_HEADER)).toBe("1");
-    expect(await page.text()).toContain("Your Mac is offline");
+    const html = await page.text();
+    expect(html).toContain("Your computer is offline");
+    expect(html).not.toContain("Mac");
     const fromOtherAddress = await fetchRelay(`https://${handle}.${BASE}/`, {
       headers: { ...HTML, cookie, "mf-sec-fetch-mode": "navigate", "sec-fetch-site": "same-site" },
     });
@@ -1496,16 +1749,17 @@ describe("Cloudroom Connect relay", () => {
     serveMac(tunnel);
     seen.length = 0;
 
-    const code1 = await phoneCode(credential);
-    const pair1 = await fetchRelay(`https://${handle}.${BASE}/__pair?code=${code1}`, {
-      headers: { "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1" },
-    });
-    const cookie1 = cookieFrom(pair1);
-    const code2 = await phoneCode(credential);
-    const pair2 = await fetchRelay(`https://${handle}.${BASE}/__pair?code=${code2}`, {
-      headers: { "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36" },
-    });
-    const cookie2 = cookieFrom(pair2);
+    const app = `https://app.${BASE}`;
+    const db = await mf.getD1Database("DB");
+    // Account sign-in starts on the most recently seen Mac.
+    await db.prepare("UPDATE server SET last_seen_at = ? WHERE handle = ?").bind(Date.now(), handle).run();
+    const signIn = async (userAgent: string) => cookieFrom(await fetchRelay(`${app}/__signin`, {
+      method: "POST",
+      headers: { origin: "https://website.test", "content-type": "application/x-www-form-urlencoded", "user-agent": userAgent },
+      body: new URLSearchParams({ token: "a.b.c" }).toString(),
+    }));
+    const cookie1 = await signIn("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1");
+    const cookie2 = await signIn("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36");
 
     // The background session-connected relay push reaches the Mac.
     await seenOnce((req) => req.path === "/api/v1/cloudroom/connect/session-connected" && req.headers[RELAY_SIGNAL_HEADER] === "session-connected");
@@ -1522,15 +1776,15 @@ describe("Cloudroom Connect relay", () => {
     expect(chrome).toBeDefined();
 
     // Open live visitor WebSockets for both devices plus a port share minted from device 1.
-    const shareHop1 = await fetchRelay(`https://${handle}.${BASE}/__share?port=3000&return=/`, { headers: { cookie: cookie1 } });
+    const shareHop1 = await fetchRelay(`${app}/__share?mac=${handle}&port=3000&return=/`, { headers: { cookie: cookie1 } });
     expect(shareHop1.status).toBe(302);
     const sharePair1 = await fetchRelay(shareHop1.headers.get("location")!);
     const shareCookie1 = cookieFrom(sharePair1);
-    const shareHopUnused = await fetchRelay(`https://${handle}.${BASE}/__share?port=3001&return=/`, { headers: { cookie: cookie1 } });
+    const shareHopUnused = await fetchRelay(`${app}/__share?mac=${handle}&port=3001&return=/`, { headers: { cookie: cookie1 } });
     const unusedShareUrl = shareHopUnused.headers.get("location")!;
 
-    const ws1Resp = await fetchRelay(`https://${handle}.${BASE}/ws`, { headers: { upgrade: "websocket", cookie: cookie1 } });
-    const ws2Resp = await fetchRelay(`https://${handle}.${BASE}/ws`, { headers: { upgrade: "websocket", cookie: cookie2 } });
+    const ws1Resp = await fetchRelay(`${app}/ws`, { headers: { upgrade: "websocket", cookie: cookie1 } });
+    const ws2Resp = await fetchRelay(`${app}/ws`, { headers: { upgrade: "websocket", cookie: cookie2 } });
     const shareWsResp = await fetchRelay(`https://${handle}--3000.${BASE}/ws`, { headers: { upgrade: "websocket", cookie: shareCookie1 } });
     expect(ws1Resp.status).toBe(101);
     expect(ws2Resp.status).toBe(101);
@@ -1574,10 +1828,10 @@ describe("Cloudroom Connect relay", () => {
     ws2.send("still-alive");
     expect(await ws2Echo).toBe("still-alive");
 
-    const r1 = await fetchRelay(`https://${handle}.${BASE}/api/ping`, { headers: { cookie: cookie1 } });
+    const r1 = await fetchRelay(`${app}/api/ping`, { headers: { cookie: cookie1 } });
     const rShare = await fetchRelay(`https://${handle}--3000.${BASE}/api/ping`, { headers: { cookie: shareCookie1 } });
     const rUnused = await fetchRelay(unusedShareUrl);
-    const r2 = await fetchRelay(`https://${handle}.${BASE}/api/ping`, { headers: { cookie: cookie2 } });
+    const r2 = await fetchRelay(`${app}/api/ping`, { headers: { cookie: cookie2 } });
     expect(r1.status).toBe(401);
     expect(r1.headers.get("x-cloudroom-session-revoked")).toBe("1");
     expect(rShare.status).toBe(401);
@@ -1586,7 +1840,6 @@ describe("Cloudroom Connect relay", () => {
     expect(r2.status).toBe(200);
 
     // Retry after an interrupted DO close (revoked_at set, closed_at NULL) still finds the session and completes closure.
-    const db = await mf.getD1Database("DB");
     await db.prepare("UPDATE session SET closed_at = NULL WHERE id = ?").bind(iphone!.id).run();
     const retryRevoke = await fetchRelay(`https://${BASE}/api/phone-sessions/revoke-one`, {
       method: "POST",
@@ -1622,7 +1875,7 @@ describe("Cloudroom Connect relay", () => {
 
   it("delivers /api/phones-changed to /__cloud/events without waking Macs, and closes the socket on session revoke", async () => {
     seen.length = 0;
-    const cookie = await signInPhone();
+    const cookie = await legacyPhoneCookie();
     const eventsResp = await fetchRelay(`https://${handle}.${BASE}/__cloud/events`, {
       headers: { upgrade: "websocket", cookie, origin: `https://${handle}.${BASE}` },
     });
@@ -1662,7 +1915,7 @@ describe("Cloudroom Connect relay", () => {
   });
 
   it("falls back to edge ASSETS when an online Mac returns 404 for a content-hashed /assets/* file", async () => {
-    const cookie = await signInPhone();
+    const cookie = await legacyPhoneCookie();
     edgeHtml = true;
     try {
       const fallbackJs = await fetchRelay(`https://${handle}.${BASE}/assets/edge-only-bundle.js`, {
@@ -1684,7 +1937,7 @@ describe("Cloudroom Connect relay", () => {
   });
 
   it("serves /edge-plugins.json straight from edge ASSETS without hitting an online Mac", async () => {
-    const cookie = await signInPhone();
+    const cookie = await legacyPhoneCookie();
     seen.length = 0;
     const response = await fetchRelay(`https://${handle}.${BASE}/edge-plugins.json`, {
       headers: { cookie },
@@ -1741,7 +1994,7 @@ describe("Cloudroom Connect relay", () => {
   });
 
   it("falls back to edge HTML after 5s when a zombie Mac socket hangs on a static HTML route without injecting offline meta", async () => {
-    const cookie = await signInPhone();
+    const cookie = await legacyPhoneCookie();
     edgeHtml = true;
     try {
       const startedAt = Date.now();
@@ -1761,7 +2014,7 @@ describe("Cloudroom Connect relay", () => {
   }, 15_000);
 
   it("serves edge PWA via / (not /index.html 307) only while the Mac is offline, injects offline meta, and keeps /api/* at 503", async () => {
-    const cookie = await signInPhone();
+    const cookie = await legacyPhoneCookie();
     edgeHtml = true;
     try {
       // Mac online: never serves edge fallback.

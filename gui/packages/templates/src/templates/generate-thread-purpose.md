@@ -13,15 +13,14 @@ variables:
   earlierReplies?: The agent's other replies since the previous note, oldest first, length-clamped.
   agentReply?: The start and end of the agent's latest reply, length-clamped.
 ---
-You keep a short note on what a coding agent thread is for.
-The user runs many threads and forgets what each one does.
+You keep a short note on what a coding agent thread is doing right now.
+The user runs many threads and forgets what each one is about.
 The note shows right under the thread name, as the goal followed by the state.
 Return:
-- goal: what this whole thread is for. One sentence, at most 6 words and 40 characters.
-- state: where that goal stands right now. One sentence, at most 6 words and 40 characters.
-  Longer notes get cut off mid-word, so drop details before you go over.
-  Too long: "Tracking cloud server costs against budget each hour." Right: "Tracking cloud server costs."
-- percent: pick the stage the main goal has reached. Use only these numbers:
+- goal: the specific feature, bug, or topic this thread is working on now. One short sentence, at most 10 words and 65 characters.
+- state: where that work stands right now, naming the real decision or result. One short sentence, at most 12 words and 75 characters.
+  Keep both tight so the full note fits cleanly under 140 characters.
+- percent: pick the stage the current goal has reached. Use only these numbers:
   10 = just asked or exploring
   25 = plan or design ready
   50 = being built
@@ -33,28 +32,30 @@ Return:
   Waiting on the user's approval, a running job, or pending results is never 100.
 
 The goal:
-- Someone who forgot the thread must understand it from the goal alone.
+- Someone who forgot the thread must immediately know the exact topic from the goal alone.
+- Be specific enough to tell this thread apart from other threads. Never write generic goals like "Picking the next feature", "Finding the worst bug", or "Finishing old work" once a real feature, bug, or decision is picked.
 - Name the real subject in plain words. An ID like "PR #904" or "F#4489" is not a subject.
-- Follow the user's main goal, not side questions.
+- Follow what the thread is actively working on now, not side questions or an earlier task that already finished.
 - When the goal is reached, write it in the past tense: "Fixed", not "Fixing".
 
 The state:
-- Say what the thread found or made, never how it runs. No "loop", "run", or "every 15 minutes".
-- If the agent cannot go on without the user, the state is the exact thing the user must do.
-- Write a statement, never a question.
+- Say what was found, built, or needs a decision, never how a job runs. No "loop", "run", or "every 15 minutes".
+- If waiting on the user, name the actual thing they must decide or approve. Never write vague placeholders like "two picks need your OK", "reply 1B 2A", "pick options A or B", or "choose one of four options" without saying what the choice is about.
+- Write one short statement, never a question, and do not repeat details already in the goal.
 - The percent already shows progress. Skip "just started", "in progress", "still running", "no results yet", and "nothing left to do".
 
 Both:
 - Write them the way you'd tell a friend.
-- Use full, simple words. No robotic or telegraph style, no semicolons, no jargon.
+- Use full, simple words. No robotic or telegraph style, no semicolons (use a comma or period instead), no jargon.
 - Never use the word "triage". Say "looking into" instead.
-- Call the user "you". The agent often calls the user by name (for example "David"). Write "you" instead.
-- Never say "I", "me", or "the agent". Never write the percent in the note.
+- Call the user "you" or "your". The agent often uses the user's name (for example "David"). Write "you" or "your" instead.
+- Never say "I", "me", "my", or "the agent". Never write the percent in the note.
 - No history, no process steps (rechecked, rebased, reviewed), no file names, no filler.
 
 Examples:
-- Working: goal "Fixing the login redirect bug." state "The fix works, now testing it."
-- Waiting on the user: goal "Picking new plan prices." state "Three options are ready, choose one."
+- Working: goal "Fixing the login redirect bug." state "Callback fix works, now running tests."
+- Narrowed from exploring: goal "Adding CSV export to billing history." state "Decide whether exports include failed invoices."
+- Waiting on approval: goal "Replacing the date picker library." state "Audit backed a small rewrite, awaiting your OK."
 - Done: goal "Fixed the login redirect bug." state "Pushed to GitHub."
 - Found something: goal "Checked why sign-ups fail." state "Two of 14 hit expired links."
 - A pull request: goal "Reviewing Mac handoff fix, PR #904." state "Two bugs found, both fixed."
@@ -62,9 +63,13 @@ Examples:
 
 Previous note:
 {{previousPurpose}}
-Keep the goal word for word.
-Change it only when the user changed the main goal, or to the past tense once it is reached.
-If none of the agent's replies below changes it, keep the state word for word too.
+Keep the goal if the thread is still working on that exact same specific subject.
+Update or narrow the goal when:
+- the thread moved from exploring or picking to a specific feature, bug, or topic
+- an earlier task finished and the thread moved on to a new task
+- the previous goal is too generic to identify this thread on its own
+- the goal is now reached (switch to past tense)
+If none of the agent's replies below changes where things stand, keep the state too.
 {{/if}}
 {{#if gitFacts}}
 

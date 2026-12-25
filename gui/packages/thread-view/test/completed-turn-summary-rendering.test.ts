@@ -1,6 +1,9 @@
 import type { TimelineRow } from "@cloudroom/server-contract";
 import { describe, expect, it } from "vitest";
-import { buildThreadTimelineTurnDetailsFromEvents } from "../src/index.js";
+import {
+  buildThreadTimelineFromEvents,
+  buildThreadTimelineTurnDetailsFromEvents,
+} from "../src/index.js";
 import {
   createTimelineEventFactory,
   fromRows,
@@ -874,5 +877,166 @@ describe("flat completed turn display", () => {
     expect(
       collapsed.kind === "matched" ? rowSignatures(collapsed.rows) : [],
     ).toEqual(["conversation:assistant", "work:command"]);
+  });
+
+  it("keeps planLimitAccountSwitch on nested rate-limit errors loaded via turn details (#4181)", () => {
+    const limitMessage = "You've hit your limit · resets 3pm (UTC)";
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const rows = [
+      event.turnStarted({ turnId: "turn-1" }),
+      event.fileReadCompleted({ path: "README.md", turnId: "turn-1" }),
+      event.providerError({
+        detail: limitMessage,
+        message: "Provider error",
+        turnId: "turn-1",
+      }),
+      event.assistantCompleted({ text: limitMessage, turnId: "turn-1" }),
+      event.turnCompleted({ status: "failed", turnId: "turn-1" }),
+      event.systemOperation({
+        message: "Continued on Work.",
+        metadata: {
+          from: "Personal",
+          provider: "claude-code",
+          to: "Work",
+        },
+        operation: "account_switch",
+        status: "completed",
+      }),
+    ];
+    const events = fromRows(rows).map((entry) =>
+      entry.event.type === "provider/error"
+        ? {
+            ...entry,
+            event: {
+              ...entry.event,
+              errorInfo: {
+                category: "rate-limit" as const,
+                httpStatusCode: 429,
+                providerCode: "rate_limit",
+              },
+            },
+          }
+        : entry,
+    );
+
+    const full = buildThreadTimelineFromEvents({
+      acceptedClientRequestContext: {
+        acceptedClientRequestEvents: [],
+        rejectedClientRequestEvents: [],
+      },
+      contextWindowEvents: [],
+      events,
+      options: {
+        completedTurnDisplay: "collapse",
+        includeDiagnosticOperations: false,
+        includeNestedRows: true,
+        isLatestPage: true,
+        providerId: "claude-code",
+        threadName: "",
+        threadStatus: "idle",
+        turnMessageDetail: "full",
+        workspaceRoot: null,
+      },
+    });
+    const turn = full.rows.find(
+      (row): row is TimelineTurnRow => row.kind === "turn",
+    );
+    expect(turn).toBeDefined();
+    const expectedSwitch = {
+      from: "Personal",
+      provider: "claude-code",
+      to: "Work",
+    };
+    const fullError = turn?.children?.find(
+      (row) => row.kind === "system" && row.systemKind === "error",
+    );
+    expect(fullError).toMatchObject({
+      planLimit: true,
+      planLimitAccountSwitch: expectedSwitch,
+    });
+
+    const details = buildThreadTimelineTurnDetailsFromEvents({
+      events,
+      options: {
+        completedTurnDisplay: "collapse",
+        includeDiagnosticOperations: false,
+        sourceSeqEnd: turn!.sourceSeqEnd,
+        sourceSeqStart: turn!.sourceSeqStart,
+        threadName: "",
+        threadStatus: "idle",
+        workspaceRoot: null,
+      },
+    });
+    expect(details.kind).toBe("matched");
+    expect(details.kind === "matched" ? details.rows : []).toEqual(
+      turn!.children,
+    );
+  });
+
+  it("keeps the turn wrapper matchable when echo removal leaves only the switched error row", () => {
+    const limitMessage = "You've hit your limit · resets 3pm (UTC)";
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const rows = [
+      event.turnStarted({ turnId: "turn-1" }),
+      event.assistantCompleted({ text: limitMessage, turnId: "turn-1" }),
+      event.providerError({
+        detail: limitMessage,
+        message: "Provider error",
+        turnId: "turn-1",
+      }),
+      event.assistantCompleted({ text: "Stopped.", turnId: "turn-1" }),
+      event.turnCompleted({ status: "failed", turnId: "turn-1" }),
+      event.systemOperation({
+        message: "Continued on Work.",
+        metadata: {
+          from: "Personal",
+          provider: "claude-code",
+          to: "Work",
+        },
+        operation: "account_switch",
+        status: "completed",
+      }),
+      event.turnStarted({ turnId: "turn-2" }),
+      event.fileReadCompleted({ path: "a.ts", turnId: "turn-2" }),
+      event.assistantCompleted({ text: "Done.", turnId: "turn-2" }),
+      event.turnCompleted({ status: "completed", turnId: "turn-2" }),
+    ];
+    const collapsed = renderTimelineFixture({
+      completedTurnDisplay: "collapse",
+      events: rows,
+      includeNestedRows: false,
+      projectionOptions: { threadStatus: "idle", turnMessageDetail: "summary" },
+    });
+    const turn = collapsed.rows.find(
+      (row): row is TimelineTurnRow =>
+        row.kind === "turn" && row.turnId === "turn-1",
+    );
+    expect(turn).toBeDefined();
+
+    const details = buildThreadTimelineTurnDetailsFromEvents({
+      events: fromRows(rows),
+      options: {
+        completedTurnDisplay: "collapse",
+        includeDiagnosticOperations: false,
+        sourceSeqEnd: turn!.sourceSeqEnd,
+        sourceSeqStart: turn!.sourceSeqStart,
+        threadName: "",
+        threadStatus: "idle",
+        workspaceRoot: null,
+      },
+    });
+    expect(details.kind).toBe("matched");
+    expect(details.kind === "matched" ? details.rows : []).toEqual([
+      expect.objectContaining({
+        kind: "system",
+        planLimit: true,
+        planLimitAccountSwitch: {
+          from: "Personal",
+          provider: "claude-code",
+          to: "Work",
+        },
+        systemKind: "error",
+      }),
+    ]);
   });
 });

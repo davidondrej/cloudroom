@@ -1,43 +1,269 @@
 import { useCallback, useContext, useMemo, type ReactNode } from "react";
 import { useNavigate } from "react-router";
+import { formatEnvironmentDisplay } from "@cloudroom/core-ui";
 import type {
   ThreadChatMessageAction,
   ThreadChatProps,
 } from "@cloudroom/plugin-sdk";
-import {
-  formatEnvironmentDisplay,
-  type EnvironmentDisplayHostContext,
-} from "@cloudroom/core-ui";
 import { EmptyStatePanel } from "@cloudroom/shared-ui/empty-state";
-import { Skeleton } from "@cloudroom/shared-ui/skeleton";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { Skeleton } from "@cloudroom/shared-ui/skeleton";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import { ThreadEnvironmentSummary } from "@/components/promptbox/ThreadEnvironmentSummary";
 import { EmbeddedThreadChat } from "@/components/thread/embedded-chat";
+import { ThreadProviderContext } from "@/components/thread/thread-provider-context";
 import {
   ThreadTimelinePanelContent,
   type ThreadTimelineConsumerMessageAction,
 } from "@/components/thread/timeline";
 import { useThreadTimelineNavigation } from "@/components/thread/timeline/ThreadTimelineNavigationContext";
-import { PluginContext } from "@/components/plugin/plugin-context";
-import { ThreadProviderContext } from "@/components/thread/thread-provider-context";
+import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provider-queries";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
+import { useHosts } from "@/hooks/queries/host-queries";
+import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
 import { useSystemProviderInfo } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
-import { useHosts } from "@/hooks/queries/host-queries";
 import {
   findEnvironmentDisplayProvider,
   getEnvironmentSummaryChrome,
-} from "@/lib/environment-workspace-display";
-import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provider-queries";
-import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
-import { formatWorkspaceCheckoutDisplay } from "@/lib/workspace-checkout-display";
-import { RoomHttpError } from "@/lib/sdk";
+  formatWorkspaceCheckoutDisplay,
+} from "@/lib/display/workspaces";
 import {
   getProjectComposeRoutePath,
   getThreadRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
+import { RoomHttpError } from "@/lib/net/sdk";
+import { PluginContext } from "./plugin-context";
+
+const SKELETON_WIDTHS = ["w-3/4", "w-2/3", "w-1/2"] as const;
+
+function useThreadEnvironmentBadge(environmentId: string | null) {
+  const { isLocalDaemonHost } = useHostDaemon();
+  const environment = useEnvironment(environmentId).data ?? null;
+  const { data: hosts } = useHosts({ enabled: environment !== null });
+  const { providers: envProviders } = useSystemEnvironmentProviders();
+  const { providers: machineProviders } = useSystemMachineProviders();
+
+  const badge = useMemo(() => {
+    if (environment === null) return null;
+
+    const host = hosts?.find((item) => item.id === environment.hostId) ?? null;
+    const providerLookup = findEnvironmentDisplayProvider(
+      envProviders,
+      environment.environmentProviderId,
+    );
+    const display = formatEnvironmentDisplay({
+      environment,
+      host: {
+        identity: null,
+        locality: isLocalDaemonHost(environment.hostId) ? "local" : "remote",
+      },
+      providerLookup,
+    });
+    const chrome = getEnvironmentSummaryChrome({
+      display,
+      environmentName: environment.name,
+      hasMultipleMachines: (hosts?.length ?? 0) > 1,
+      host,
+      isWorktree: environment.isWorktree,
+      machineProviders,
+      providerLookup,
+    });
+    const checkout = environment.branchName
+      ? formatWorkspaceCheckoutDisplay({
+          checkout: {
+            branchName: environment.branchName,
+            headSha: null,
+            kind: "branch",
+          },
+        })
+      : undefined;
+
+    return (
+      <ThreadEnvironmentSummary
+        environmentCheckout={checkout}
+        environmentCompactLabel={chrome.environmentCompactLabel}
+        environmentHost={chrome.environmentHost}
+        environmentIcon={chrome.environmentIcon}
+        environmentLabel={chrome.environmentLabel}
+        environmentMachineProvider={chrome.environmentMachineProvider}
+        environmentProviderName={chrome.environmentProviderName}
+      />
+    );
+  }, [environment, envProviders, hosts, isLocalDaemonHost, machineProviders]);
+
+  return { badge, environment };
+}
+
+function usePluginChatRouting({
+  environmentId,
+  environmentPath,
+  projectId,
+}: {
+  environmentId: string | null | undefined;
+  environmentPath: string | null | undefined;
+  projectId: string | undefined;
+}) {
+  const navigate = useNavigate();
+  const timelineNav = useThreadTimelineNavigation();
+  const sameEnvironment =
+    environmentId !== undefined &&
+    timelineNav !== null &&
+    environmentId === timelineNav.environmentId;
+
+  const parentMentionResolver = sameEnvironment
+    ? timelineNav.resolveMentionLink
+    : undefined;
+
+  const resolveMentionLink = useCallback<PromptMentionLinkResolver>(
+    (target) => {
+      switch (target.kind) {
+        case "project":
+          return () => navigate(getProjectComposeRoutePath(target.projectId));
+        case "thread": {
+          const targetProject = target.projectId ?? projectId;
+          if (targetProject === undefined) return null;
+          return () =>
+            navigate(
+              getThreadRoutePath({
+                projectId: targetProject,
+                threadId: target.threadId,
+              }),
+            );
+        }
+        case "path":
+          if (target.entryKind === "file" && target.source === "workspace") {
+            return parentMentionResolver?.(target) ?? null;
+          }
+          return null;
+        default:
+          return null;
+      }
+    },
+    [navigate, parentMentionResolver, projectId],
+  );
+
+  return {
+    onOpenLink: timelineNav?.onOpenLink,
+    onOpenLocalFileLink: sameEnvironment
+      ? timelineNav.onOpenLocalFileLink
+      : undefined,
+    resolveMentionLink,
+    workspaceRootPath:
+      environmentPath ??
+      (sameEnvironment ? timelineNav.workspaceRootPath : undefined),
+  };
+}
+
+function mapPluginMessageActions(
+  actions: readonly ThreadChatMessageAction[] | undefined,
+  pluginId: string | null,
+): readonly ThreadTimelineConsumerMessageAction[] | undefined {
+  if (!actions?.length) return undefined;
+  return actions.map((item) => ({
+    icon: item.icon ?? null,
+    id: item.id,
+    label: item.title,
+    pluginId: item.icon === undefined ? pluginId : null,
+    run: item.run,
+    ...(item.roles === undefined ? {} : { roles: item.roles }),
+  }));
+}
+
+function LoadedThreadChatBody({
+  thread,
+  variant,
+  layout,
+  focusRequest,
+  permissionPolicy,
+  leadingContent,
+  consumerMessageActions,
+  environmentBadge,
+  environmentHostId,
+  routing,
+}: {
+  thread: {
+    id: string;
+    projectId: string;
+    providerId: string;
+    environmentId: string | null;
+  };
+  variant: "full" | "compact" | "timeline";
+  layout: "contained" | "document";
+  focusRequest: number | undefined;
+  permissionPolicy: "inherit" | "editable";
+  leadingContent: ReactNode;
+  consumerMessageActions:
+    | readonly ThreadTimelineConsumerMessageAction[]
+    | undefined;
+  environmentBadge: ReactNode;
+  environmentHostId: string | undefined;
+  routing: ReturnType<typeof usePluginChatRouting>;
+}) {
+  const surfaceKey = `plugin-thread-chat:${thread.id}`;
+
+  if (variant === "timeline") {
+    return (
+      <div
+        className={cn(
+          "bg-background px-2 pb-3 pt-3",
+          layout === "contained" && "min-h-0 flex-1 overflow-y-auto",
+        )}
+      >
+        <ThreadTimelinePanelContent
+          consumerMessageActions={consumerMessageActions}
+          includePluginMessageActions={false}
+          leadingContent={leadingContent}
+          onOpenLink={routing.onOpenLink}
+          onOpenLocalFileLink={routing.onOpenLocalFileLink}
+          projectId={thread.projectId}
+          resolveMentionLink={routing.resolveMentionLink}
+          surfaceKey={surfaceKey}
+          threadId={thread.id}
+          workspaceRootPath={routing.workspaceRootPath}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <EmbeddedThreadChat
+      consumerMessageActions={consumerMessageActions}
+      includePluginMessageActions={false}
+      layout={layout}
+      leadingContent={leadingContent}
+      measure={variant === "full" ? "page" : "panel"}
+      onOpenLink={routing.onOpenLink}
+      onOpenLocalFileLink={routing.onOpenLocalFileLink}
+      projectId={thread.projectId}
+      promptContextEnvironmentId={thread.environmentId}
+      providerId={thread.providerId}
+      resolveMentionLink={routing.resolveMentionLink}
+      surfaceTone={variant === "compact" ? "sidebar" : "background"}
+      threadId={thread.id}
+      variant="compact"
+      workspaceRootPath={routing.workspaceRootPath}
+      composer={{
+        composerIdentity: surfaceKey,
+        draftScope: {
+          kind: "thread",
+          projectId: thread.projectId,
+          threadId: thread.id,
+        },
+        environmentSummary: environmentBadge,
+        executionDefaultsThreadId: thread.id,
+        executionEnvironmentHostId: environmentHostId,
+        executionEnvironmentId: thread.environmentId ?? undefined,
+        executionResetKey: thread.id,
+        focusRequestKey: focusRequest,
+        permissionPolicy:
+          permissionPolicy === "editable" ? "editable" : "snapshot",
+        pluginComposerBottomScope: { kind: "thread", threadId: thread.id },
+      }}
+    />
+  );
+}
 
 export function PluginThreadChat({
   threadId,
@@ -49,47 +275,11 @@ export function PluginThreadChat({
   leadingContent,
   messageActions,
 }: ThreadChatProps) {
-  const containerClassName = cn(
-    layout === "contained" ? "flex h-full min-h-0 flex-col" : "flex flex-col",
-    className,
-  );
-  return (
-    <div className={containerClassName}>
-      <PluginThreadChatBody
-        threadId={threadId}
-        variant={variant}
-        layout={layout}
-        focusRequest={focusRequest}
-        permissionPolicy={permissionPolicy}
-        leadingContent={leadingContent}
-        messageActions={messageActions}
-      />
-    </div>
-  );
-}
-
-interface PluginThreadChatBodyProps {
-  threadId: string;
-  variant: "full" | "compact" | "timeline";
-  layout: "contained" | "document";
-  focusRequest: number | undefined;
-  permissionPolicy: "inherit" | "editable";
-  leadingContent: ReactNode;
-  messageActions: readonly ThreadChatMessageAction[] | undefined;
-}
-
-function PluginThreadChatBody({
-  threadId,
-  variant,
-  layout,
-  focusRequest,
-  permissionPolicy,
-  leadingContent,
-  messageActions,
-}: PluginThreadChatBodyProps) {
+  const pluginId = useContext(PluginContext);
   const threadQuery = useThread(threadId, { enabled: threadId.length > 0 });
   const thread = threadQuery.data;
-  const threadProviderInfo = useSystemProviderInfo(
+
+  const providerInfo = useSystemProviderInfo(
     thread?.environmentId
       ? {
           enabled: true,
@@ -101,227 +291,74 @@ function PluginThreadChatBody({
           providerId: thread?.providerId,
         },
   );
-  const threadProviderPluginId = threadProviderInfo?.pluginId ?? null;
-  const threadProviderContextValue = useMemo(
+  const providerContext = useMemo(
     () => ({
+      pluginId: providerInfo?.pluginId ?? null,
       providerId: thread?.providerId ?? null,
-      pluginId: threadProviderPluginId,
     }),
-    [thread?.providerId, threadProviderPluginId],
+    [providerInfo?.pluginId, thread?.providerId],
   );
-  const navigate = useNavigate();
-  const { isLocalDaemonHost } = useHostDaemon();
-  const environmentQuery = useEnvironment(thread?.environmentId ?? null);
-  const environment = environmentQuery.data ?? null;
-  const hostsQuery = useHosts({ enabled: environment !== null });
-  const environmentHost = environment
-    ? (hostsQuery.data?.find((host) => host.id === environment.hostId) ?? null)
-    : null;
-  const hasMultipleMachines = (hostsQuery.data?.length ?? 0) > 1;
-  const { providers: environmentProviders } = useSystemEnvironmentProviders();
-  const { providers: machineProviders } = useSystemMachineProviders();
-  const timelineNavigation = useThreadTimelineNavigation();
-  const canUseHostFileNavigation =
-    thread !== undefined &&
-    thread.environmentId === timelineNavigation?.environmentId;
-  const onOpenLink = timelineNavigation?.onOpenLink;
-  const onOpenLocalFileLink = canUseHostFileNavigation
-    ? timelineNavigation.onOpenLocalFileLink
-    : undefined;
-  const resolveHostMentionLink = canUseHostFileNavigation
-    ? timelineNavigation.resolveMentionLink
-    : undefined;
-  const workspaceRootPath =
-    environment?.path ??
-    (canUseHostFileNavigation
-      ? timelineNavigation.workspaceRootPath
-      : undefined);
-  const pluginId = useContext(PluginContext);
-  const consumerMessageActions = useMemo<
-    readonly ThreadTimelineConsumerMessageAction[] | undefined
-  >(
-    () =>
-      messageActions === undefined || messageActions.length === 0
-        ? undefined
-        : messageActions.map((action) => ({
-            id: action.id,
-            pluginId: action.icon !== undefined ? null : pluginId,
-            icon: action.icon ?? null,
-            label: action.title,
-            ...(action.roles !== undefined ? { roles: action.roles } : {}),
-            run: action.run,
-          })),
+
+  const { badge: environmentBadge, environment } = useThreadEnvironmentBadge(
+    thread?.environmentId ?? null,
+  );
+  const routing = usePluginChatRouting({
+    environmentId: thread?.environmentId,
+    environmentPath: environment?.path,
+    projectId: thread?.projectId,
+  });
+  const consumerMessageActions = useMemo(
+    () => mapPluginMessageActions(messageActions, pluginId),
     [messageActions, pluginId],
   );
 
-  const resolveMentionLink = useCallback<PromptMentionLinkResolver>(
-    (resource) => {
-      if (resource.kind === "thread") {
-        const targetProjectId = resource.projectId ?? thread?.projectId;
-        if (targetProjectId === undefined) return null;
-        return () =>
-          navigate(
-            getThreadRoutePath({
-              projectId: targetProjectId,
-              threadId: resource.threadId,
-            }),
-          );
-      }
-      if (resource.kind === "project") {
-        return () => navigate(getProjectComposeRoutePath(resource.projectId));
-      }
-      if (
-        resource.kind === "path" &&
-        resource.entryKind === "file" &&
-        resource.source === "workspace"
-      ) {
-        return resolveHostMentionLink?.(resource) ?? null;
-      }
-      return null;
-    },
-    [navigate, resolveHostMentionLink, thread?.projectId],
-  );
-
-  const environmentSummary = useMemo(() => {
-    if (environment === null) {
-      return null;
-    }
-    const host: EnvironmentDisplayHostContext = {
-      locality: isLocalDaemonHost(environment.hostId) ? "local" : "remote",
-      identity: null,
-    };
-    const providerLookup = findEnvironmentDisplayProvider(
-      environmentProviders,
-      environment.environmentProviderId,
-    );
-    const display = formatEnvironmentDisplay({
-      environment,
-      host,
-      providerLookup,
-    });
-    const chrome = getEnvironmentSummaryChrome({
-      display,
-      providerLookup,
-      environmentName: environment.name,
-      hasMultipleMachines,
-      host: environmentHost,
-      machineProviders,
-      isWorktree: environment.isWorktree,
-    });
-    return (
-      <ThreadEnvironmentSummary
-        environmentLabel={chrome.environmentLabel}
-        environmentCompactLabel={chrome.environmentCompactLabel}
-        environmentHost={chrome.environmentHost}
-        environmentIcon={chrome.environmentIcon}
-        environmentMachineProvider={chrome.environmentMachineProvider}
-        environmentProviderName={chrome.environmentProviderName}
-        environmentCheckout={
-          environment.branchName
-            ? formatWorkspaceCheckoutDisplay({
-                checkout: {
-                  kind: "branch",
-                  branchName: environment.branchName,
-                  headSha: null,
-                },
-              })
-            : undefined
-        }
-      />
-    );
-  }, [
-    environment,
-    environmentHost,
-    environmentProviders,
-    hasMultipleMachines,
-    isLocalDaemonHost,
-    machineProviders,
-  ]);
-
-  const isThreadMissing =
+  const isMissing =
     threadQuery.error instanceof RoomHttpError &&
     threadQuery.error.status === 404;
-  if (isThreadMissing) {
-    return (
+
+  let body: ReactNode;
+  if (isMissing) {
+    body = (
       <EmptyStatePanel className="m-2 rounded-lg">
         This thread is no longer available.
       </EmptyStatePanel>
     );
-  }
-  if (thread === undefined) {
-    return (
+  } else if (thread === undefined) {
+    body = (
       <div className="space-y-2 px-4 pt-4">
-        <Skeleton className="h-4 w-3/4 rounded-sm" />
-        <Skeleton className="h-4 w-2/3 rounded-sm" />
-        <Skeleton className="h-4 w-1/2 rounded-sm" />
+        {SKELETON_WIDTHS.map((width) => (
+          <Skeleton key={width} className={cn("h-4 rounded-sm", width)} />
+        ))}
       </div>
     );
-  }
-
-  if (variant === "timeline") {
-    const transcript = (
-      <ThreadTimelinePanelContent
-        leadingContent={leadingContent}
-        consumerMessageActions={consumerMessageActions}
-        includePluginMessageActions={false}
-        onOpenLink={onOpenLink}
-        onOpenLocalFileLink={onOpenLocalFileLink}
-        projectId={thread.projectId}
-        resolveMentionLink={resolveMentionLink}
-        surfaceKey={`plugin-thread-chat:${threadId}`}
-        threadId={threadId}
-        workspaceRootPath={workspaceRootPath}
-      />
-    );
-    return (
-      <ThreadProviderContext.Provider value={threadProviderContextValue}>
-        {layout === "contained" ? (
-          <div className="min-h-0 flex-1 overflow-y-auto bg-background px-2 pb-3 pt-3">
-            {transcript}
-          </div>
-        ) : (
-          <div className="bg-background px-2 pb-3 pt-3">{transcript}</div>
-        )}
+  } else {
+    body = (
+      <ThreadProviderContext.Provider value={providerContext}>
+        <LoadedThreadChatBody
+          thread={thread}
+          variant={variant}
+          layout={layout}
+          focusRequest={focusRequest}
+          permissionPolicy={permissionPolicy}
+          leadingContent={leadingContent}
+          consumerMessageActions={consumerMessageActions}
+          environmentBadge={environmentBadge}
+          environmentHostId={environment?.hostId}
+          routing={routing}
+        />
       </ThreadProviderContext.Provider>
     );
   }
 
   return (
-    <ThreadProviderContext.Provider value={threadProviderContextValue}>
-      <EmbeddedThreadChat
-        variant="compact"
-        layout={layout}
-        measure={variant === "full" ? "page" : "panel"}
-        surfaceTone={variant === "compact" ? "sidebar" : "background"}
-        threadId={threadId}
-        projectId={thread.projectId}
-        providerId={thread.providerId}
-        promptContextEnvironmentId={thread.environmentId}
-        resolveMentionLink={resolveMentionLink}
-        leadingContent={leadingContent}
-        consumerMessageActions={consumerMessageActions}
-        includePluginMessageActions={false}
-        onOpenLink={onOpenLink}
-        onOpenLocalFileLink={onOpenLocalFileLink}
-        workspaceRootPath={workspaceRootPath}
-        composer={{
-          draftScope: {
-            kind: "thread",
-            projectId: thread.projectId,
-            threadId,
-          },
-          executionDefaultsThreadId: threadId,
-          executionResetKey: threadId,
-          executionEnvironmentId: thread.environmentId ?? undefined,
-          executionEnvironmentHostId: environment?.hostId,
-          permissionPolicy:
-            permissionPolicy === "editable" ? "editable" : "snapshot",
-          environmentSummary,
-          pluginComposerBottomScope: { kind: "thread", threadId },
-          composerIdentity: `plugin-thread-chat:${threadId}`,
-          focusRequestKey: focusRequest,
-        }}
-      />
-    </ThreadProviderContext.Provider>
+    <div
+      className={cn(
+        "flex flex-col",
+        layout === "contained" && "h-full min-h-0",
+        className,
+      )}
+    >
+      {body}
+    </div>
   );
 }

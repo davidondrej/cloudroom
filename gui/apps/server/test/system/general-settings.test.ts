@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { getAppSettings } from "@cloudroom/db";
-import { appSettingsSchema, defaultAppSettings } from "@cloudroom/domain";
+import {
+  appSettingsSchema,
+  completedTurnDisplaySchema,
+  defaultAppSettings,
+} from "@cloudroom/domain";
 import { systemConfigResponseSchema } from "@cloudroom/server-contract";
 import { z } from "zod";
 import { readJson } from "../helpers/json.js";
@@ -15,6 +19,7 @@ describe("general settings", () => {
       expect(body.generalSettings).toEqual({
         ...defaultAppSettings,
         showUnhandledProviderEvents: false,
+        providerCompletedTurnDisplay: {},
         providerOrder: [],
       });
       expect(body.generalSettings.steerActiveThreadOnEnter).toBe(false);
@@ -31,7 +36,8 @@ describe("general settings", () => {
           ...defaultAppSettings,
           showKeyboardHints: false,
           steerActiveThreadOnEnter: true,
-          // Older apps still send the retired manual order; it is ignored.
+          // Older apps still send retired settings; they are ignored.
+          providerCompletedTurnDisplay: { codex: "flat" },
           providerOrder: ["pi", "codex"],
           defaultProviderId: "pi",
         }),
@@ -42,6 +48,10 @@ describe("general settings", () => {
           .extend({
             showUnhandledProviderEvents:
               appSettingsSchema.shape.showDiagnosticEvents,
+            providerCompletedTurnDisplay: z.record(
+              z.string().min(1),
+              completedTurnDisplaySchema,
+            ),
             providerOrder: z.array(z.string()),
           })
           .parse(await readJson(put)),
@@ -51,6 +61,7 @@ describe("general settings", () => {
         steerActiveThreadOnEnter: true,
         defaultProviderId: "pi",
         showUnhandledProviderEvents: false,
+        providerCompletedTurnDisplay: {},
         providerOrder: [],
       });
       expect(getAppSettings(harness.db)).toEqual({
@@ -70,6 +81,7 @@ describe("general settings", () => {
         showKeyboardHints: false,
         steerActiveThreadOnEnter: true,
         defaultProviderId: "pi",
+        providerCompletedTurnDisplay: {},
         providerOrder: [],
       });
     });
@@ -116,6 +128,10 @@ it("accepts old SDK payloads and round-trips edits through either setting name",
         .extend({
           showUnhandledProviderEvents:
             appSettingsSchema.shape.showDiagnosticEvents,
+          providerCompletedTurnDisplay: z.record(
+            z.string().min(1),
+            completedTurnDisplaySchema,
+          ),
           providerOrder: z.array(z.string()),
         })
         .parse(await readJson(response));

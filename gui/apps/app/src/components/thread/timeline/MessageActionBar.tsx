@@ -15,7 +15,7 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { preventOverlayTriggerSelection } from "@cloudroom/shared-ui/overlay-trigger";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -30,7 +30,7 @@ import {
 } from "@cloudroom/shared-ui/tooltip";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import type { PromptDraftAttachment } from "@cloudroom/client-core";
-import { usePortalScopeProps } from "@/lib/portal-scope";
+import { usePortalScopeProps } from "@/lib/shell/overlay-scope";
 import { PluginActionIcon } from "@/components/plugin/PluginIcon";
 import type { ThreadTimelinePluginMessageAction } from "./types.js";
 
@@ -48,12 +48,14 @@ interface MessageActionBarProps {
   onEdit?: () => void;
   onFork?: () => void;
   onSendToMain?: () => void;
+  /** Reports this AI reply to the Cloudroom team (#4747). */
+  onReport?: () => void;
   disabled?: boolean;
   pluginActions?: readonly ThreadTimelinePluginMessageAction[];
 }
 
 interface MessageOverflowAction {
-  icon: "Copy" | "Edit" | "ArrowTurnDown" | "Fork" | "ArrowTurnBackward";
+  icon: "Copy" | "Edit" | "ArrowTurnDown" | "Fork" | "ArrowTurnBackward" | "AlertTriangle";
   plugin?: { pluginId: string | null; icon: string | null };
   key?: string;
   label: string;
@@ -468,6 +470,7 @@ export function MessageActionBar({
   onEdit,
   onFork,
   onSendToMain,
+  onReport,
   disabled,
   pluginActions = [],
 }: MessageActionBarProps) {
@@ -613,6 +616,9 @@ export function MessageActionBar({
       label: action.label,
       onSelect: action.onSelect,
     })),
+    ...(onReport
+      ? [{ icon: "AlertTriangle" as const, label: "Report", onSelect: onReport }]
+      : []),
   ];
 
   if (actions.length === 0) {

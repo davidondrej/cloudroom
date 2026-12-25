@@ -226,6 +226,7 @@ function createThreadListEntry(
     purpose: args.thread.purpose ?? null,
     modelOverride: null,
     reasoningLevelOverride: null,
+    serviceTierOverride: null,
     lastActivityAt: null,
     lastTurnModel: null,
     lastTurnReasoningLevel: null,

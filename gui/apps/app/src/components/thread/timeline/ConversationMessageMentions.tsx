@@ -5,7 +5,7 @@ import { RouteAnchor } from "@/components/ui/app-route-anchor.js";
 import {
   getProjectComposeRoutePath,
   getThreadRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   isHarnessCommand,

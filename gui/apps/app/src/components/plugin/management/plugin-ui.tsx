@@ -2,17 +2,68 @@ import { useState, type CSSProperties, type ReactNode } from "react";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { ResourceIconFrame } from "@cloudroom/shared-ui/resource-list";
+import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
+import { usePreferredTheme } from "@/hooks/useTheme";
 import {
   PluginCompactIconMask,
   PluginIcon,
   pluginIconName,
-} from "@/components/plugin/PluginIcon";
-import { usePreferredTheme } from "@/hooks/useTheme";
-import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
+} from "../PluginIcon";
 
 export const UPDATE_ICON_STYLE = {
   color: "color-mix(in oklab, var(--success) 72%, var(--ink))",
 } as const;
+
+const COMPACT_NUMBER_FORMATTER = new Intl.NumberFormat(undefined, {
+  maximumFractionDigits: 1,
+  notation: "compact",
+});
+
+const CATEGORY_TOKEN_GROUPS: ReadonlyArray<
+  readonly [cssToken: string, categoryIds: readonly string[]]
+> = [
+  [
+    "--file-accent",
+    ["themes-and-appearance", "thread-management", "thread-content"],
+  ],
+  [
+    "--success",
+    ["memory-and-context", "agents-and-providers", "tasks-and-workflows"],
+  ],
+  ["--warning", ["security", "token-usage-and-limits", "notifications"]],
+  [
+    "--attention",
+    ["environments", "cloud-and-remote", "command-line", "utilities"],
+  ],
+  [
+    "--pr-merged",
+    ["code-and-reviews", "file-viewers-and-editors", "plugin-development"],
+  ],
+];
+
+const CATEGORY_COLOR_MAP = new Map<string, string>(
+  CATEGORY_TOKEN_GROUPS.flatMap(([token, ids]) =>
+    ids.map((id) => [id, token] as const),
+  ),
+);
+
+function oklchMix(left: string, pct: number, right: string): string {
+  return `color-mix(in oklch, var(${left}) ${pct}%, var(${right}))`;
+}
+
+const ICON_CHIP_FRAME_STYLE: CSSProperties = {
+  background: oklchMix("--ink", 5, "--canvas"),
+  borderColor: oklchMix("--ink", 14, "--canvas"),
+  color: oklchMix("--ink", 55, "--canvas"),
+};
+
+function useImageFallback(url: string | null) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  return {
+    canRenderImage: url !== null && url !== failedUrl,
+    markFailed: () => setFailedUrl(url),
+  };
+}
 
 export function isReadablePluginVersion(version: string): boolean {
   return /^v?\d+\.\d+/u.test(version);
@@ -22,89 +73,75 @@ export function displayPluginVersion(version: string): string {
   return /^[0-9a-f]{12,}$/iu.test(version) ? version.slice(0, 7) : version;
 }
 
-export const SUCCESS_TEXT_STYLE = {
-  color: "color-mix(in oklab, var(--success) 80%, var(--ink))",
-} as const;
-
-const PLUGIN_INSTALL_COUNT_FORMATTER = new Intl.NumberFormat(undefined, {
-  notation: "compact",
-  maximumFractionDigits: 1,
-});
-
 export function pluginInstallCountPresentation(
   installs: number | null,
 ): { display: string; accessibleLabel: string } | undefined {
   if (installs === null) return undefined;
   return {
-    display: PLUGIN_INSTALL_COUNT_FORMATTER.format(installs),
     accessibleLabel: `${installs.toLocaleString()} ${installs === 1 ? "install" : "installs"}`,
+    display: COMPACT_NUMBER_FORMATTER.format(installs),
   };
 }
 
-const PLUGIN_CATEGORY_ACCENT_TOKENS: Record<string, string> = {
-  "themes-and-appearance": "--file-accent",
-  "thread-management": "--file-accent",
-  "thread-content": "--file-accent",
-  "memory-and-context": "--success",
-  security: "--warning",
-  "agents-and-providers": "--success",
-  environments: "--attention",
-  "token-usage-and-limits": "--warning",
-  notifications: "--warning",
-  "code-and-reviews": "--pr-merged",
-  "file-viewers-and-editors": "--pr-merged",
-  "cloud-and-remote": "--attention",
-  "command-line": "--attention",
-  utilities: "--attention",
-  "plugin-development": "--pr-merged",
-  "tasks-and-workflows": "--success",
-};
-
-function neutral(percent: number): string {
-  return `color-mix(in oklch, var(--ink) ${percent}%, var(--canvas))`;
+export function formatAbsoluteDate(epochMs: number): string {
+  return new Date(epochMs).toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
 }
 
-function accentTint(token: string, percent: number): string {
-  return `color-mix(in oklch, var(${token}) ${percent}%, var(--canvas))`;
-}
-
-function accentInk(token: string, percent: number): string {
-  return `color-mix(in oklch, var(${token}) ${percent}%, var(--ink))`;
-}
-
-function pluginCatalogCategoryAccentToken(
-  categoryId: string | undefined,
-): string | undefined {
-  return categoryId === undefined
-    ? undefined
-    : PLUGIN_CATEGORY_ACCENT_TOKENS[categoryId];
+export function formatUrlLabel(url: string): string {
+  return url.replace(/^https?:\/\//u, "").replace(/\/+$/u, "");
 }
 
 export function pluginCatalogCategoryPillStyle(
   categoryId: string | undefined,
 ): CSSProperties {
-  const accentToken = pluginCatalogCategoryAccentToken(categoryId);
-  return accentToken === undefined
-    ? {
-        background: neutral(8),
-        borderColor: neutral(16),
-        color: neutral(55),
-      }
-    : {
-        background: accentTint(accentToken, 16),
-        borderColor: accentTint(accentToken, 24),
-        color: accentInk(accentToken, 52),
-      };
+  const token =
+    categoryId === undefined ? undefined : CATEGORY_COLOR_MAP.get(categoryId);
+  if (token === undefined) {
+    return {
+      background: oklchMix("--ink", 8, "--canvas"),
+      borderColor: oklchMix("--ink", 16, "--canvas"),
+      color: oklchMix("--ink", 55, "--canvas"),
+    };
+  }
+  return {
+    background: oklchMix(token, 16, "--canvas"),
+    borderColor: oklchMix(token, 24, "--canvas"),
+    color: oklchMix(token, 52, "--ink"),
+  };
 }
 
 export function pluginCatalogCategoryMutedAccentStyle(
   categoryId: string | undefined,
 ): CSSProperties {
-  const accentToken = pluginCatalogCategoryAccentToken(categoryId);
+  const token =
+    categoryId === undefined ? undefined : CATEGORY_COLOR_MAP.get(categoryId);
   return {
     background:
-      accentToken === undefined ? neutral(36) : accentTint(accentToken, 55),
+      token === undefined
+        ? oklchMix("--ink", 36, "--canvas")
+        : oklchMix(token, 55, "--canvas"),
   };
+}
+
+function FramedIconChip({
+  className,
+  renderIcon,
+}: {
+  className?: string;
+  renderIcon: () => ReactNode;
+}) {
+  return (
+    <ResourceIconFrame
+      className={cn("size-10 rounded-md border", className)}
+      style={ICON_CHIP_FRAME_STYLE}
+    >
+      {renderIcon}
+    </ResourceIconFrame>
+  );
 }
 
 export function PluginLogo({
@@ -119,69 +156,119 @@ export function PluginLogo({
     theme === "dark" && plugin.logoDarkUrl !== null
       ? plugin.logoDarkUrl
       : plugin.logoUrl;
-  const [failedLogoUrl, setFailedLogoUrl] = useState<string | null>(null);
-  if (logoUrl === null || logoUrl === failedLogoUrl) {
+  const { canRenderImage, markFailed } = useImageFallback(logoUrl);
+
+  if (canRenderImage && logoUrl !== null) {
     return (
-      <span
+      <img
+        alt=""
         aria-hidden="true"
-        className={cn(
-          "grid shrink-0 place-items-center text-muted-foreground",
-          className,
-        )}
-      >
-        <PluginIcon
-          pluginId={plugin.id}
-          icon={plugin.icon}
-          compactIconUrl={plugin.compactIconUrl}
-          className="size-full"
-        />
-      </span>
+        className={cn("rounded-sm object-contain", className)}
+        data-testid={`plugin-settings-logo-${plugin.id}`}
+        onError={markFailed}
+        src={logoUrl}
+      />
     );
   }
+
   return (
-    <img
-      src={logoUrl}
-      alt=""
+    <span
       aria-hidden="true"
-      data-testid={`plugin-settings-logo-${plugin.id}`}
-      className={cn("rounded-sm object-contain", className)}
-      onError={() => setFailedLogoUrl(logoUrl)}
-    />
+      className={cn(
+        "grid shrink-0 place-items-center text-muted-foreground",
+        className,
+      )}
+    >
+      <PluginIcon
+        className="size-full"
+        compactIconUrl={plugin.compactIconUrl}
+        icon={plugin.icon}
+        pluginId={plugin.id}
+      />
+    </span>
   );
+}
+
+interface CatalogIconSpec {
+  displayName: string;
+  icon: string | null;
+  iconUrl: string | null;
+  iconTinted: boolean;
 }
 
 export function CatalogEntryIcon({
   entry,
   className,
 }: {
-  entry: {
-    displayName: string;
-    icon: string | null;
-    iconUrl: string | null;
-    iconTinted: boolean;
-  };
+  entry: CatalogIconSpec;
   className: string;
 }) {
-  const [failedIconUrl, setFailedIconUrl] = useState<string | null>(null);
+  const { canRenderImage, markFailed } = useImageFallback(entry.iconUrl);
+
+  let visual: ReactNode;
+  if (entry.iconUrl !== null && entry.iconTinted) {
+    visual = (
+      <PluginCompactIconMask className="size-full" url={entry.iconUrl} />
+    );
+  } else if (canRenderImage && entry.iconUrl !== null) {
+    visual = (
+      <img
+        alt=""
+        className="size-full rounded-sm object-contain"
+        onError={markFailed}
+        src={entry.iconUrl}
+      />
+    );
+  } else {
+    visual = <Icon className="size-full" name={pluginIconName(entry.icon)} />;
+  }
+
   return (
     <span
       aria-hidden="true"
-      data-catalog-entry-icon-glyph=""
       className={cn("grid shrink-0 place-items-center", className)}
+      data-catalog-entry-icon-glyph=""
     >
-      {entry.iconUrl !== null && entry.iconTinted ? (
-        <PluginCompactIconMask url={entry.iconUrl} className="size-full" />
-      ) : entry.iconUrl === null || entry.iconUrl === failedIconUrl ? (
-        <Icon name={pluginIconName(entry.icon)} className="size-full" />
-      ) : (
-        <img
-          src={entry.iconUrl}
-          alt=""
-          className="size-full rounded-sm object-contain"
-          onError={() => setFailedIconUrl(entry.iconUrl)}
-        />
-      )}
+      {visual}
     </span>
+  );
+}
+
+export function CatalogEntryIconChip({
+  entry,
+  className,
+  iconClassName = "size-6",
+}: {
+  entry: CatalogIconSpec;
+  className?: string;
+  iconClassName?: string;
+}) {
+  return (
+    <FramedIconChip
+      className={className}
+      renderIcon={() => (
+        <CatalogEntryIcon className={iconClassName} entry={entry} />
+      )}
+    />
+  );
+}
+
+export function PluginLogoChip({
+  plugin,
+  className,
+  iconClassName,
+}: {
+  plugin: PluginListItem;
+  className?: string;
+  iconClassName: string;
+}) {
+  return (
+    <FramedIconChip
+      className={className}
+      renderIcon={() => (
+        <PluginLogo className={iconClassName} plugin={plugin} />
+      )}
+    />
   );
 }
 
@@ -202,81 +289,19 @@ export function PluginCategoryLabel({
   );
 }
 
-const ICON_CHIP_STYLE: CSSProperties = {
-  background: neutral(5),
-  borderColor: neutral(14),
-  color: neutral(55),
-};
-
-export function CatalogEntryIconChip({
-  entry,
-  className,
-  iconClassName = "size-6",
-}: {
-  entry: {
-    displayName: string;
-    icon: string | null;
-    iconUrl: string | null;
-    iconTinted: boolean;
-  };
-  className?: string;
-  iconClassName?: string;
-}) {
-  return (
-    <ResourceIconFrame
-      className={cn("size-10 rounded-md border", className)}
-      style={ICON_CHIP_STYLE}
-    >
-      {() => <CatalogEntryIcon entry={entry} className={iconClassName} />}
-    </ResourceIconFrame>
-  );
-}
-
-export function PluginLogoChip({
-  plugin,
-  className,
-  iconClassName,
-}: {
-  plugin: PluginListItem;
-  className?: string;
-  iconClassName: string;
-}) {
-  return (
-    <ResourceIconFrame
-      className={cn("size-10 rounded-md border", className)}
-      style={ICON_CHIP_STYLE}
-    >
-      {() => <PluginLogo plugin={plugin} className={iconClassName} />}
-    </ResourceIconFrame>
-  );
-}
-
-export function formatAbsoluteDate(epochMs: number): string {
-  return new Date(epochMs).toLocaleDateString(undefined, {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
-}
-
-export function formatUrlLabel(url: string): string {
-  return url.replace(/^https?:\/\//u, "").replace(/\/+$/u, "");
-}
-
-interface DetailsDisclosureProps {
-  summary: string;
-  children: ReactNode;
-  defaultExpanded?: boolean;
-  className?: string;
-}
-
 export function DetailsDisclosure({
   summary,
   children,
   defaultExpanded = false,
   className,
-}: DetailsDisclosureProps) {
+}: {
+  summary: string;
+  children: ReactNode;
+  defaultExpanded?: boolean;
+  className?: string;
+}) {
   const [expanded, setExpanded] = useState(defaultExpanded);
+
   return (
     <div
       className={cn(
@@ -285,15 +310,15 @@ export function DetailsDisclosure({
       )}
     >
       <button
-        type="button"
-        className="flex w-full items-center justify-between gap-2 bg-muted/40 px-3 py-2 text-left text-muted-foreground hover:text-foreground"
         aria-expanded={expanded}
-        onClick={() => setExpanded((current) => !current)}
+        className="flex w-full items-center justify-between gap-2 bg-muted/40 px-3 py-2 text-left text-muted-foreground hover:text-foreground"
+        onClick={() => setExpanded((open) => !open)}
+        type="button"
       >
         <span className="min-w-0 truncate">{summary}</span>
         <Icon
-          name="ChevronDown"
           className={cn("size-3.5 shrink-0", expanded && "rotate-180")}
+          name="ChevronDown"
         />
       </button>
       {expanded ? (
@@ -301,61 +326,6 @@ export function DetailsDisclosure({
           {children}
         </div>
       ) : null}
-    </div>
-  );
-}
-
-export function KeyValueGrid({
-  entries,
-}: {
-  entries: { key: string; value: ReactNode }[];
-}) {
-  return (
-    <dl className="grid grid-cols-[8rem_1fr] gap-x-3 gap-y-1.5 text-xs">
-      {entries.map((entry) => (
-        <div key={entry.key} className="contents">
-          <dt className="text-muted-foreground">{entry.key}</dt>
-          <dd className="min-w-0 break-words text-foreground font-mono">
-            {entry.value}
-          </dd>
-        </div>
-      ))}
-    </dl>
-  );
-}
-
-export function FullTrustWarning() {
-  return (
-    <p
-      className="flex items-start gap-1.5 text-2xs leading-snug text-subtle-foreground"
-      data-testid="full-trust-warning"
-    >
-      <Icon name="Lock" className="mt-0.5 size-3 shrink-0" />
-      <span>
-        Plugins run as full-trust code with access to your computer. Only
-        install from sources you trust.
-      </span>
-    </p>
-  );
-}
-
-export function RollbackNote({
-  fromVersion,
-  toVersion,
-}: {
-  fromVersion: string;
-  toVersion: string;
-}) {
-  return (
-    <div
-      className="flex gap-2.5 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs text-muted-foreground"
-      data-testid="rollback-note"
-    >
-      <Icon name="RotateCcw" className="mt-0.5 size-3.5 shrink-0" />
-      <span>
-        Your plugin data is snapshotted first — if {toVersion} fails to start,
-        Cloudroom restores {fromVersion} and its data automatically.
-      </span>
     </div>
   );
 }

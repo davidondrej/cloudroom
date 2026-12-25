@@ -10,8 +10,8 @@ import { setPreferredTheme } from "../src/hooks/useTheme";
 import {
   createDiffWorker,
   getDiffWorkerPoolSize,
-} from "../src/lib/diff-worker-pool";
-import { createAppQueryClient } from "../src/lib/query-client";
+} from "@/lib/diffs/worker-pool";
+import { createAppQueryClient } from "@/lib/net/query";
 import "./ladle.css";
 
 function syncThemeQueryParam(): void {

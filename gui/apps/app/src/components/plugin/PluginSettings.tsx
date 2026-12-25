@@ -1,542 +1,76 @@
-import { useSetPluginEnabled } from "@/components/plugin/useSetPluginEnabled";
-import {
-  useEffect,
-  useId,
-  useState,
-  type FocusEvent,
-  type ReactNode,
-} from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { appToast } from "@/components/ui/app-toast.js";
-import { PluginSettingsSections } from "@/components/plugin/PluginSettingsSections";
+import type { ReactNode } from "react";
+import { RoomHttpError } from "@cloudroom/sdk/browser";
 import { Button } from "@cloudroom/shared-ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@cloudroom/shared-ui/dropdown-menu";
-import { Icon } from "@cloudroom/shared-ui/icon";
-import { Input } from "@cloudroom/shared-ui/input";
-import { Textarea } from "@cloudroom/shared-ui/textarea";
-import { AgentTip } from "@/components/settings/AgentTip";
-import { ScopedInstructionRules } from "@/components/settings/ScopedInstructionRules";
-import {
-  SettingsSection,
-  SettingsWithControl,
-} from "@/components/ui/settings-section.js";
-import { Skeleton } from "@cloudroom/shared-ui/skeleton";
-import { Switch } from "@cloudroom/shared-ui/switch";
 import {
   ResourceDetailConfigurationSection,
   ResourceDetailOverviewSection,
   ResourceDetailPanel,
   ResourceDetailStack,
 } from "@cloudroom/shared-ui/resource-list";
-import { PluginIcon } from "@/components/plugin/PluginIcon";
+import { Skeleton } from "@cloudroom/shared-ui/skeleton";
+import { Switch } from "@cloudroom/shared-ui/switch";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { PluginMachineServerAccessNotice } from "@/components/machines/MachineServerAccessNotice";
+import { AgentTip } from "@/components/settings/AgentTip";
+import { ScopedInstructionRules } from "@/components/settings/ScopedInstructionRules";
+import { appToast } from "@/components/ui/app-toast.js";
+import { invalidatePluginList } from "@/hooks/cache-owners/plugin-cache-owner";
+import { invalidateMachineProviders } from "@/hooks/cache-owners/system-cache-effects";
 import {
-  applyPluginSettingsView,
-  invalidatePluginList,
-} from "@/hooks/cache-owners/plugin-cache-owner";
-import {
-  updatePluginSettings,
   usePluginList,
   usePluginSettingsView,
   type PluginListItem,
-  type PluginSettingFieldDescriptor,
 } from "@/hooks/queries/plugin-settings-queries";
-import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
-import { usePluginSlots } from "@/lib/plugin-slots";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { RoomHttpError } from "@cloudroom/sdk/browser";
-import { PluginMachineServerAccessNotice } from "@/components/machines/MachineServerAccessNotice";
-import { invalidateMachineProviders } from "@/hooks/cache-owners/system-cache-effects";
-import {
-  SETTINGS_DROPDOWN_CONTENT_CLASS,
-  SETTINGS_DROPDOWN_TRIGGER_CLASS,
-} from "@/components/settings/settings-dropdown";
+import { getMutationErrorMessage } from "@/lib/display/errors";
+import { usePluginSlots } from "@/lib/plugins/slots";
+import { PluginIcon } from "./PluginIcon";
+import { PluginSettingsSections } from "./PluginSettingsSections";
+import { formatPluginError } from "./plugin-runtime-helpers";
+import { AutosavingPluginSetting } from "./settings/AutosavingPluginSetting";
+import { useSetPluginEnabled } from "./useSetPluginEnabled";
 
-const MULTILINE_MIN_ROWS = 6;
-const MULTILINE_MAX_ROWS = 24;
-const INVALID_NUMBER_DRAFT = Symbol();
-const MULTILINE_TEXTAREA_CLASS =
-  "max-h-96 min-h-32 w-full resize-y overflow-y-auto font-mono text-xs field-sizing-content";
-function multilineRows(value: string): number {
-  const lines = value.split("\n").length;
-  return Math.min(MULTILINE_MAX_ROWS, Math.max(MULTILINE_MIN_ROWS, lines + 1));
-}
+const SPECIAL_PLUGIN_IDS = {
+  accounts: "accounts",
+  connect: "connect",
+  customInstructions: "custom-instructions",
+} as const;
 
-function isMultilineSetting(descriptor: PluginSettingFieldDescriptor): boolean {
-  return (
-    descriptor.type === "string" &&
-    descriptor.experimental_multiline === true &&
-    descriptor.secret !== true
-  );
-}
-
-interface SettingOptionPickerProps {
-  ariaDescribedBy: string | undefined;
-  ariaInvalid: boolean;
-  ariaLabel: string;
-  onSelect: (value: string) => void;
-  options: readonly { label: string; value: string }[];
-  valueLabel: string;
-}
-
-function SettingOptionPicker({
-  ariaDescribedBy,
-  ariaInvalid,
-  ariaLabel,
-  onSelect,
-  options,
-  valueLabel,
-}: SettingOptionPickerProps) {
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button
-          variant="outline"
-          size="sm"
-          className={SETTINGS_DROPDOWN_TRIGGER_CLASS}
-          aria-label={ariaLabel}
-          aria-describedby={ariaDescribedBy}
-          aria-invalid={ariaInvalid}
-        >
-          <span className="min-w-0 truncate">{valueLabel}</span>
-          <Icon name="ChevronDown" className="size-3.5 text-muted-foreground" />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent
-        align="end"
-        className={SETTINGS_DROPDOWN_CONTENT_CLASS}
-      >
-        {options.map((option) => (
-          <DropdownMenuItem
-            key={option.value}
-            onSelect={() => onSelect(option.value)}
-          >
-            {option.label}
-          </DropdownMenuItem>
-        ))}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
-}
-
-interface PluginSettingFieldProps {
-  ariaDescribedBy: string | undefined;
-  ariaInvalid: boolean;
-  descriptor: PluginSettingFieldDescriptor;
-  draft: string | boolean;
-  onBlur: (event: FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
-  onChange: (value: string | boolean) => void;
-  storedValue: unknown;
-}
-
-function PluginSettingField({
-  ariaDescribedBy,
-  ariaInvalid,
-  descriptor,
-  draft,
-  onBlur,
-  onChange,
-  storedValue,
-}: PluginSettingFieldProps) {
-  const projects = useSidebarNavigation({
-    enabled: descriptor.type === "project",
-  });
-
-  if (descriptor.type === "boolean") {
-    const checked =
-      typeof draft === "boolean"
-        ? draft
-        : typeof storedValue === "boolean"
-          ? storedValue
-          : false;
-    return (
-      <Switch
-        checked={checked}
-        onCheckedChange={onChange}
-        aria-label={descriptor.label}
-        aria-describedby={ariaDescribedBy}
-        aria-invalid={ariaInvalid}
-      />
-    );
-  }
-
-  if (descriptor.type === "select") {
-    const value =
-      typeof draft === "string"
-        ? draft
-        : typeof storedValue === "string"
-          ? storedValue
-          : "";
-    const labels = descriptor.experimental_optionLabels ?? {};
-    const optionLabel = (option: string) =>
-      Object.hasOwn(labels, option) ? labels[option] : option;
-    return (
-      <SettingOptionPicker
-        ariaDescribedBy={ariaDescribedBy}
-        ariaInvalid={ariaInvalid}
-        ariaLabel={descriptor.label}
-        valueLabel={value.length > 0 ? optionLabel(value) : "Select…"}
-        options={descriptor.options.map((option) => ({
-          label: optionLabel(option),
-          value: option,
-        }))}
-        onSelect={onChange}
-      />
-    );
-  }
-
-  if (descriptor.type === "project") {
-    const value =
-      typeof draft === "string"
-        ? draft
-        : typeof storedValue === "string"
-          ? storedValue
-          : "";
-    const navigation = projects.data;
-    const options = navigation
-      ? [
-          {
-            label: navigation.personalProject.name,
-            value: navigation.personalProject.id,
-          },
-          ...navigation.projects.map((project) => ({
-            label: project.name,
-            value: project.id,
-          })),
-        ]
-      : [];
-    const valueLabel =
-      options.find((option) => option.value === value)?.label ??
-      (value.length > 0 ? value : "Select a project…");
-    return (
-      <SettingOptionPicker
-        ariaDescribedBy={ariaDescribedBy}
-        ariaInvalid={ariaInvalid}
-        ariaLabel={descriptor.label}
-        valueLabel={valueLabel}
-        options={options}
-        onSelect={onChange}
-      />
-    );
-  }
-
-  if (descriptor.type === "number") {
-    const value =
-      typeof draft === "string"
-        ? draft
-        : typeof storedValue === "number"
-          ? String(storedValue)
-          : "";
-    return (
-      <Input
-        type="number"
-        inputMode="decimal"
-        step="any"
-        value={value}
-        aria-label={descriptor.label}
-        aria-describedby={ariaDescribedBy}
-        aria-invalid={ariaInvalid}
-        onChange={(event) => onChange(event.target.value)}
-        onBlur={onBlur}
-        className="h-7 w-full text-xs sm:w-64"
-      />
-    );
-  }
-
-  const isSecret = descriptor.secret === true;
-  const secretIsSet =
-    isSecret &&
-    typeof storedValue === "object" &&
-    storedValue !== null &&
-    "set" in storedValue &&
-    storedValue.set === true;
-  const value =
-    typeof draft === "string"
-      ? draft
-      : !isSecret && typeof storedValue === "string"
-        ? storedValue
-        : "";
-  if (isMultilineSetting(descriptor)) {
-    return (
-      <Textarea
-        value={value}
-        aria-label={descriptor.label}
-        aria-describedby={ariaDescribedBy}
-        aria-invalid={ariaInvalid}
-        rows={multilineRows(value)}
-        spellCheck={false}
-        autoCapitalize="off"
-        autoCorrect="off"
-        onChange={(event) => onChange(event.target.value)}
-        onBlur={onBlur}
-        className={MULTILINE_TEXTAREA_CLASS}
-      />
-    );
-  }
-  return (
-    <Input
-      type={isSecret ? "password" : "text"}
-      value={value}
-      aria-label={descriptor.label}
-      aria-describedby={ariaDescribedBy}
-      aria-invalid={ariaInvalid}
-      placeholder={isSecret ? (secretIsSet ? "[set]" : "[not set]") : undefined}
-      onChange={(event) => onChange(event.target.value)}
-      onBlur={onBlur}
-      className="h-7 w-full text-xs sm:w-64"
-    />
-  );
-}
-
-function initialSettingDraft(
-  descriptor: PluginSettingFieldDescriptor,
-  storedValue: unknown,
-): string | boolean {
-  if (descriptor.type === "boolean") {
-    return typeof storedValue === "boolean" ? storedValue : false;
-  }
-  if (descriptor.type === "number") {
-    return typeof storedValue === "number" ? String(storedValue) : "";
-  }
-  if (descriptor.type === "string" && descriptor.secret === true) return "";
-  return typeof storedValue === "string" ? storedValue : "";
-}
-
-interface AutosavingPluginSettingProps {
-  descriptor: PluginSettingFieldDescriptor;
-  pluginId: string;
-  settingKey: string;
-  storedValue: unknown;
-}
-
-function AutosavingPluginSetting({
-  descriptor,
-  pluginId,
-  settingKey,
-  storedValue,
-}: AutosavingPluginSettingProps) {
-  const globalInstructions =
-    pluginId === "custom-instructions" && settingKey === "instructions";
-  const queryClient = useQueryClient();
-  const messageId = useId();
-  const initialDraft = initialSettingDraft(descriptor, storedValue);
-  const [draftState, setDraftState] = useState({
-    value: initialDraft,
-    hasNewerDraft: false,
-  });
-  const draft = draftState.value;
-  const save = useMutation({
-    scope: { id: `plugin-setting:${pluginId}:${settingKey}` },
-    mutationFn: (value: string | boolean | typeof INVALID_NUMBER_DRAFT) => {
-      if (value === INVALID_NUMBER_DRAFT)
-        throw new Error("Enter a finite number");
-      let settingValue: string | number | boolean | null = value;
-      if (descriptor.type === "number") {
-        const trimmed = typeof value === "string" ? value.trim() : "";
-        const parsed = Number(trimmed);
-        if (trimmed.length > 0 && !Number.isFinite(parsed)) {
-          throw new Error("Enter a finite number");
-        }
-        settingValue = trimmed.length === 0 ? null : parsed;
-      }
-      return updatePluginSettings(fetch, pluginId, {
-        [settingKey]: settingValue,
-      });
-    },
-    onSuccess: (view) => {
-      applyPluginSettingsView({ queryClient, pluginId, view });
-      void invalidateMachineProviders({ queryClient });
-    },
-  });
-
-  useEffect(() => {
-    if (!draftState.hasNewerDraft && !save.isPending && !save.isError) {
-      setDraftState({ value: initialDraft, hasNewerDraft: false });
-    }
-  }, [draftState.hasNewerDraft, initialDraft, save.isError, save.isPending]);
-
-  function changeDraft(value: string | boolean): void {
-    setDraftState({
-      value,
-      hasNewerDraft:
-        descriptor.type === "string" || descriptor.type === "number",
-    });
-    if (!save.isPending) save.reset();
-    if (descriptor.type !== "string" && descriptor.type !== "number") {
-      save.mutate(value);
-    }
-  }
-
-  function saveDraft(
-    event: FocusEvent<HTMLInputElement | HTMLTextAreaElement>,
-  ): void {
-    if (globalInstructions) return;
-    if (descriptor.type !== "string" && descriptor.type !== "number") return;
-    if (descriptor.type === "number" && event.currentTarget.validity.badInput) {
-      setDraftState({ value: initialDraft, hasNewerDraft: false });
-      save.mutate(INVALID_NUMBER_DRAFT);
-      return;
-    }
-    if (descriptor.type === "number") {
-      const trimmed = typeof draft === "string" ? draft.trim() : "";
-      const parsed = Number(trimmed);
-      if (
-        (trimmed.length === 0 && storedValue === undefined) ||
-        (trimmed.length > 0 && parsed === storedValue && !save.isPending)
-      ) {
-        setDraftState({ value: draft, hasNewerDraft: false });
-        return;
-      }
-    }
-    if (
-      (draft === storedValue && !save.isPending) ||
-      (descriptor.type === "string" &&
-        descriptor.secret === true &&
-        draft === "")
-    ) {
-      setDraftState({ value: draft, hasNewerDraft: false });
-      return;
-    }
-    setDraftState({ value: draft, hasNewerDraft: false });
-    save.mutate(draft);
-  }
-
-  function saveMultiline(): void {
-    setDraftState({ value: draft, hasNewerDraft: false });
-    save.mutate(draft);
-  }
-
-  const saveError = save.isError
-    ? getMutationErrorMessage({
-        error: save.error,
-        fallbackMessage: "Could not save this setting",
-      })
-    : null;
-  const isDirty = draft !== storedValue || save.isError;
-  const control = (
-    <div className="space-y-1">
-      <PluginSettingField
-        ariaDescribedBy={saveError !== null ? messageId : undefined}
-        ariaInvalid={saveError !== null}
-        descriptor={
-          globalInstructions
-            ? { ...descriptor, label: "Global default" }
-            : descriptor
-        }
-        storedValue={storedValue}
-        draft={draft}
-        onBlur={saveDraft}
-        onChange={changeDraft}
-      />
-      {saveError !== null ? (
-        <p id={messageId} className="text-xs text-destructive" role="alert">
-          {saveError}
-        </p>
-      ) : null}
-      {isMultilineSetting(descriptor) ? (
-        <div className="flex justify-end">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={!isDirty || save.isPending}
-            onClick={saveMultiline}
-          >
-            {save.isPending ? "Saving…" : isDirty ? "Save" : "Saved"}
-          </Button>
-        </div>
-      ) : null}
-    </div>
-  );
-  if (globalInstructions) {
-    return (
-      <SettingsSection
-        title="Global default"
-        description="Applies to every harness and model on this host."
-      >
-        {control}
-      </SettingsSection>
-    );
-  }
-  return (
-    <SettingsWithControl
-      label={descriptor.label}
-      labelBadge={
-        descriptor.type === "string" && descriptor.secret === true
-          ? "secret"
-          : undefined
-      }
-      controlPlacement={isMultilineSetting(descriptor) ? "below" : "inline"}
-      {...(descriptor.description !== undefined
-        ? { description: descriptor.description }
-        : {})}
-    >
-      {control}
-    </SettingsWithControl>
-  );
-}
-
-const SETTINGS_LOAD_FAILED = "Could not load this plugin's settings.";
-
-export function PluginSettingsForm({ pluginId }: { pluginId: string }) {
-  const viewQuery = usePluginSettingsView(pluginId, { enabled: true });
-  const view = viewQuery.data;
-  if (view === undefined && viewQuery.isError) {
-    return (
-      <div className="flex items-center justify-between gap-3" role="alert">
-        <p className="min-w-0 break-words text-xs text-destructive">
-          {viewQuery.error instanceof RoomHttpError
-            ? getMutationErrorMessage({
-                error: viewQuery.error,
-                fallbackMessage: SETTINGS_LOAD_FAILED,
-              }).slice(0, 300)
-            : SETTINGS_LOAD_FAILED}
-        </p>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={viewQuery.isFetching}
-          onClick={() => void viewQuery.refetch()}
-        >
-          Retry
-        </Button>
-      </div>
-    );
-  }
-  if (view === undefined) return <PluginSettingsFieldSkeleton />;
-  if (Object.keys(view.schema).length === 0) return null;
-
-  return (
-    <div className="space-y-4">
-      {Object.entries(view.schema).map(([key, descriptor]) => (
-        <AutosavingPluginSetting
-          key={key}
-          descriptor={descriptor}
-          pluginId={pluginId}
-          settingKey={key}
-          storedValue={view.values[key]}
-        />
-      ))}
-    </div>
-  );
-}
-
-// Connect renders its whole settings page, its one setting included, in tabs.
-const CONNECT_PLUGIN_ID = "connect";
-
-// Accounts is always on and its tab already names the page, so it shows only its own content.
-const ACCOUNTS_PLUGIN_ID = "accounts";
-
-const PLUGIN_STATUSES_WITH_SETTINGS = [
-  "running",
-  "needs-configuration",
+const EDITABLE_STATUSES = new Set([
   "degraded",
-];
+  "needs-configuration",
+  "running",
+]);
 
-function PluginSettingsFieldSkeleton() {
+const RECESSED_SETTINGS_PANEL_CLASS = "border-0 bg-surface-recessed px-3 py-3";
+const FETCH_SETTINGS_ERROR_FALLBACK = "Could not load this plugin's settings.";
+
+function isPluginSettingsEditable(plugin: PluginListItem): boolean {
+  return plugin.enabled && EDITABLE_STATUSES.has(plugin.status);
+}
+
+function useTogglePluginEnabled(pluginId: string) {
+  const queryClient = useQueryClient();
+  const setPluginEnabled = useSetPluginEnabled();
+
+  return useMutation({
+    meta: { showErrorToast: false },
+    mutationFn: (enabled: boolean) => setPluginEnabled(pluginId, enabled),
+    onError: (failure, enabled) => {
+      appToast.error(
+        `${enabled ? "Enabling" : "Disabling"} ${pluginId} failed`,
+        {
+          description: formatPluginError(failure),
+        },
+      );
+    },
+    onSettled: async () => {
+      await invalidatePluginList({ queryClient });
+      await invalidateMachineProviders({ queryClient });
+    },
+  });
+}
+
+function FieldSkeletonRow() {
   return (
     <div className="min-w-0 space-y-2">
       <div className="flex h-5 items-center">
@@ -549,13 +83,13 @@ function PluginSettingsFieldSkeleton() {
   );
 }
 
-function PluginSettingsPageSkeleton() {
+function SettingsLoadingSkeleton() {
   return (
     <div
+      aria-busy="true"
       className="mx-auto w-full max-w-5xl"
       data-testid="plugin-settings-skeleton"
       role="status"
-      aria-busy="true"
     >
       <span className="sr-only">Loading plugin settings…</span>
       <div aria-hidden>
@@ -578,12 +112,12 @@ function PluginSettingsPageSkeleton() {
             label={<Skeleton className="h-3.5 w-24" />}
           >
             <ResourceDetailPanel
+              className={RECESSED_SETTINGS_PANEL_CLASS}
               surface="recessed"
-              className="border-0 bg-surface-recessed px-3 py-3"
             >
               <div className="space-y-4">
-                <PluginSettingsFieldSkeleton />
-                <PluginSettingsFieldSkeleton />
+                <FieldSkeletonRow />
+                <FieldSkeletonRow />
               </div>
             </ResourceDetailPanel>
           </ResourceDetailConfigurationSection>
@@ -600,7 +134,164 @@ function PluginSettingsPageSkeleton() {
   );
 }
 
-/** Loads a plugin by id and shows its settings, with a skeleton while the list loads. */
+function SettingsErrorBanner({
+  error,
+  retrying,
+  onRetry,
+}: {
+  error: unknown;
+  retrying: boolean;
+  onRetry: () => void;
+}) {
+  const message =
+    error instanceof RoomHttpError
+      ? getMutationErrorMessage({
+          error,
+          fallbackMessage: FETCH_SETTINGS_ERROR_FALLBACK,
+        }).slice(0, 300)
+      : FETCH_SETTINGS_ERROR_FALLBACK;
+
+  return (
+    <div className="flex items-center justify-between gap-3" role="alert">
+      <p className="min-w-0 break-words text-xs text-destructive">{message}</p>
+      <Button disabled={retrying} onClick={onRetry} size="sm" variant="outline">
+        Retry
+      </Button>
+    </div>
+  );
+}
+
+function PluginSettingsHeader({
+  plugin,
+  checked,
+  togglePending,
+  onToggle,
+  headerActions,
+}: {
+  plugin: PluginListItem;
+  checked: boolean;
+  togglePending: boolean;
+  onToggle: (next: boolean) => void;
+  headerActions?: ReactNode;
+}) {
+  return (
+    <header className="flex items-center justify-between gap-4">
+      <div className="flex min-w-0 items-center gap-3">
+        <div className="size-9 shrink-0">
+          <PluginIcon
+            className="size-full"
+            compactIconUrl={plugin.compactIconUrl}
+            icon={plugin.icon}
+            pluginId={plugin.id}
+          />
+        </div>
+        <div className="min-w-0">
+          <h1 className="truncate text-lg font-semibold text-foreground">
+            {plugin.name ?? plugin.id}
+          </h1>
+          {plugin.description ? (
+            <p className="text-xs text-subtle-foreground">
+              {plugin.description}
+            </p>
+          ) : null}
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        {plugin.alwaysEnabled ? (
+          <span className="rounded-full bg-surface-recessed px-2.5 py-1 text-xs font-medium text-muted-foreground">
+            Built in · Always on
+          </span>
+        ) : (
+          <Switch
+            aria-label={`${checked ? "Disable" : "Enable"} ${plugin.id}`}
+            checked={checked}
+            disabled={togglePending}
+            onCheckedChange={onToggle}
+          />
+        )}
+        {headerActions}
+      </div>
+    </header>
+  );
+}
+
+function resolveConfigurationSection({
+  plugin,
+  isEnabled,
+  hasAnySettings,
+}: {
+  plugin: PluginListItem;
+  isEnabled: boolean;
+  hasAnySettings: boolean;
+}): ReactNode {
+  const active = isEnabled && plugin.enabled;
+
+  if (plugin.id === SPECIAL_PLUGIN_IDS.customInstructions) {
+    if (active) return <PluginSettingsDetail plugin={plugin} />;
+    if (!isEnabled) {
+      return (
+        <p className="text-sm text-subtle-foreground">
+          Custom instructions are off. Turn them on to use your saved
+          instructions.
+        </p>
+      );
+    }
+    return null;
+  }
+
+  if (!active) return null;
+
+  if (
+    plugin.id === SPECIAL_PLUGIN_IDS.connect &&
+    EDITABLE_STATUSES.has(plugin.status)
+  ) {
+    return <PluginSettingsSections pluginId={plugin.id} />;
+  }
+
+  if (!hasAnySettings) return null;
+
+  return (
+    <ResourceDetailConfigurationSection label="Configuration">
+      <PluginSettingsDetail plugin={plugin} />
+    </ResourceDetailConfigurationSection>
+  );
+}
+
+export function PluginSettingsForm({ pluginId }: { pluginId: string }) {
+  const query = usePluginSettingsView(pluginId, { enabled: true });
+  const view = query.data;
+
+  if (view === undefined) {
+    return query.isError ? (
+      <SettingsErrorBanner
+        error={query.error}
+        onRetry={() => void query.refetch()}
+        retrying={query.isFetching}
+      />
+    ) : (
+      <FieldSkeletonRow />
+    );
+  }
+
+  const fields = Object.entries(view.schema);
+  if (fields.length === 0) return null;
+
+  return (
+    <div className="space-y-4">
+      {fields.map(([settingKey, descriptor]) => (
+        <AutosavingPluginSetting
+          descriptor={descriptor}
+          key={settingKey}
+          pluginId={pluginId}
+          settingKey={settingKey}
+          storedValue={view.values[settingKey]}
+          valuesVersion={view.values}
+        />
+      ))}
+    </div>
+  );
+}
+
 export function PluginSettingsPage({
   children,
   pluginId,
@@ -609,23 +300,23 @@ export function PluginSettingsPage({
   pluginId: string;
 }) {
   const listQuery = usePluginList({ enabled: true });
+
+  if (listQuery.data === undefined) {
+    if (listQuery.isError) {
+      return (
+        <p className="text-sm text-muted-foreground" role="status">
+          Could not load plugin settings.
+        </p>
+      );
+    }
+    return pluginId === SPECIAL_PLUGIN_IDS.accounts ? null : (
+      <SettingsLoadingSkeleton />
+    );
+  }
+
   const plugin =
-    listQuery.data?.plugins.find(
-      (entry: PluginListItem) => entry.id === pluginId,
-    ) ?? null;
-  if (listQuery.data === undefined && !listQuery.isError) {
-    // Accounts has no header, so its skeleton would flash one.
-    return pluginId === ACCOUNTS_PLUGIN_ID ? null : (
-      <PluginSettingsPageSkeleton />
-    );
-  }
-  if (listQuery.data === undefined && listQuery.isError) {
-    return (
-      <p className="text-sm text-muted-foreground" role="status">
-        Could not load plugin settings.
-      </p>
-    );
-  }
+    listQuery.data.plugins.find((entry) => entry.id === pluginId) ?? null;
+
   if (plugin === null) {
     return (
       <p className="text-sm text-muted-foreground" role="status">
@@ -633,6 +324,7 @@ export function PluginSettingsPage({
       </p>
     );
   }
+
   return (
     <PluginSettingsContent key={plugin.id} plugin={plugin}>
       {children}
@@ -640,7 +332,6 @@ export function PluginSettingsPage({
   );
 }
 
-/** An installed plugin's page: header and switch, its settings, then `detailSections`. */
 export function PluginSettingsContent({
   children,
   plugin,
@@ -649,39 +340,22 @@ export function PluginSettingsContent({
 }: {
   children?: ReactNode;
   plugin: PluginListItem;
-  /** Drawn next to the on/off switch. */
   headerActions?: ReactNode;
-  /** Release, capabilities and the rest, drawn under the settings. */
   detailSections?: ReactNode;
 }) {
-  const queryClient = useQueryClient();
   const { settingsSections } = usePluginSlots();
-  const setEnabled = useSetPluginEnabled();
-  const toggle = useMutation({
-    meta: { showErrorToast: false },
-    mutationFn: (enabled: boolean) => setEnabled(plugin.id, enabled),
-    onError: (error, enabled) => {
-      appToast.error(
-        `${enabled ? "Enabling" : "Disabling"} ${plugin.id} failed`,
-        {
-          description: error instanceof Error ? error.message : String(error),
-        },
-      );
-    },
-    onSettled: async () => {
-      await invalidatePluginList({ queryClient });
-      await invalidateMachineProviders({ queryClient });
-    },
-  });
-  const enabled = toggle.isPending ? toggle.variables : plugin.enabled;
-  const hasAvailableSettings =
+  const toggleMutation = useTogglePluginEnabled(plugin.id);
+
+  const isEnabled = toggleMutation.isPending
+    ? toggleMutation.variables
+    : plugin.enabled;
+  const hasAnySettings =
     plugin.hasSettings ||
     settingsSections.some((section) => section.pluginId === plugin.id);
-  // The Accounts page is one list with no header or details (ADR 20261110-120732).
+
   if (
-    plugin.id === ACCOUNTS_PLUGIN_ID &&
-    plugin.enabled &&
-    PLUGIN_STATUSES_WITH_SETTINGS.includes(plugin.status)
+    plugin.id === SPECIAL_PLUGIN_IDS.accounts &&
+    isPluginSettingsEditable(plugin)
   ) {
     return (
       <div className="mx-auto w-full max-w-5xl">
@@ -689,67 +363,28 @@ export function PluginSettingsContent({
       </div>
     );
   }
+
+  const showActiveExtras = isEnabled && plugin.enabled;
+
   return (
     <div className="mx-auto w-full max-w-5xl">
-      <header className="flex items-center justify-between gap-4">
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="size-9 shrink-0">
-            <PluginIcon
-              pluginId={plugin.id}
-              icon={plugin.icon}
-              compactIconUrl={plugin.compactIconUrl}
-              className="size-full"
-            />
-          </div>
-          <div className="min-w-0">
-            <h1 className="truncate text-lg font-semibold text-foreground">
-              {plugin.name ?? plugin.id}
-            </h1>
-            {plugin.description ? (
-              <p className="text-xs text-subtle-foreground">
-                {plugin.description}
-              </p>
-            ) : null}
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          {plugin.alwaysEnabled ? (
-            <span className="rounded-full bg-surface-recessed px-2.5 py-1 text-xs font-medium text-muted-foreground">
-              Built in · Always on
-            </span>
-          ) : (
-            <Switch
-              checked={enabled}
-              disabled={toggle.isPending}
-              onCheckedChange={(next) => toggle.mutate(next)}
-              aria-label={`${enabled ? "Disable" : "Enable"} ${plugin.id}`}
-            />
-          )}
-          {headerActions}
-        </div>
-      </header>
+      <PluginSettingsHeader
+        checked={isEnabled}
+        headerActions={headerActions}
+        onToggle={(next) => toggleMutation.mutate(next)}
+        plugin={plugin}
+        togglePending={toggleMutation.isPending}
+      />
       <ResourceDetailStack className="mt-6">
-        {enabled && plugin.enabled ? (
+        {showActiveExtras ? (
           <PluginMachineServerAccessNotice pluginId={plugin.id} />
         ) : null}
-        {enabled &&
-        plugin.enabled &&
-        plugin.id === CONNECT_PLUGIN_ID &&
-        PLUGIN_STATUSES_WITH_SETTINGS.includes(plugin.status) ? (
-          <PluginSettingsSections pluginId={plugin.id} />
-        ) : plugin.id === "custom-instructions" && enabled && plugin.enabled ? (
-          <PluginSettingsDetail plugin={plugin} />
-        ) : plugin.id === "custom-instructions" && !enabled ? (
-          <p className="text-sm text-subtle-foreground">
-            Custom instructions are off. Turn them on to use your saved
-            instructions.
-          </p>
-        ) : enabled && plugin.enabled && hasAvailableSettings ? (
-          <ResourceDetailConfigurationSection label="Configuration">
-            <PluginSettingsDetail plugin={plugin} />
-          </ResourceDetailConfigurationSection>
-        ) : null}
-        {enabled && plugin.enabled ? children : null}
+        {resolveConfigurationSection({
+          hasAnySettings,
+          isEnabled,
+          plugin,
+        })}
+        {showActiveExtras ? children : null}
         {detailSections}
       </ResourceDetailStack>
     </div>
@@ -758,18 +393,19 @@ export function PluginSettingsContent({
 
 export function PluginSettingsDetail({ plugin }: { plugin: PluginListItem }) {
   const { settingsSections } = usePluginSlots();
-  const hasSettingsSections = settingsSections.some(
-    (section) => section.pluginId === plugin.id,
+  const hasSlotSections = settingsSections.some(
+    (entry) => entry.pluginId === plugin.id,
   );
-  const settingsAvailable =
-    plugin.enabled && PLUGIN_STATUSES_WITH_SETTINGS.includes(plugin.status);
-  if (!plugin.hasSettings && !hasSettingsSections) return null;
-  if (plugin.id === "custom-instructions" && settingsAvailable) {
+  const editable = isPluginSettingsEditable(plugin);
+
+  if (!plugin.hasSettings && !hasSlotSections) return null;
+
+  if (plugin.id === SPECIAL_PLUGIN_IDS.customInstructions && editable) {
     return (
       <div className="space-y-6">
         <AgentTip
-          title="Your agent can change these settings too."
           prompt="Add to my custom instructions: use pnpm, never npm"
+          title="Your agent can change these settings too."
         />
         <PluginSettingsForm pluginId={plugin.id} />
         <ScopedInstructionRules />
@@ -777,27 +413,27 @@ export function PluginSettingsDetail({ plugin }: { plugin: PluginListItem }) {
     );
   }
 
+  const unavailableMessage = plugin.enabled
+    ? `Settings are unavailable while the plugin is ${plugin.status}.`
+    : "Enable this plugin to edit its settings.";
+
   return (
     <div className="space-y-6" data-testid={`plugin-detail-${plugin.id}`}>
-      {plugin.hasSettings || !settingsAvailable ? (
+      {plugin.hasSettings || !editable ? (
         <ResourceDetailPanel
+          className={RECESSED_SETTINGS_PANEL_CLASS}
           surface="recessed"
-          className="border-0 bg-surface-recessed px-3 py-3"
         >
-          {settingsAvailable ? (
+          {editable ? (
             <PluginSettingsForm key={plugin.id} pluginId={plugin.id} />
           ) : (
             <p className="text-xs text-muted-foreground">
-              {plugin.enabled
-                ? `Settings are unavailable while the plugin is ${plugin.status}.`
-                : "Enable this plugin to edit its settings."}
+              {unavailableMessage}
             </p>
           )}
         </ResourceDetailPanel>
       ) : null}
-      {settingsAvailable ? (
-        <PluginSettingsSections pluginId={plugin.id} />
-      ) : null}
+      {editable ? <PluginSettingsSections pluginId={plugin.id} /> : null}
     </div>
   );
 }

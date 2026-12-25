@@ -12,16 +12,17 @@ import type { ReactNode, RefObject } from "react";
 import { useStore } from "jotai";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
-import { supportsScrollAnchoring } from "@/lib/scroll-anchoring-support";
+import { supportsScrollAnchoring } from "@/lib/shell/dom";
 import {
   formatRecentScrollWrites,
+  hasRecentVirtualizerScrollWrite,
   noteScrollWrite,
   recordThreadScrollJump,
 } from "@/lib/perf";
 import {
   threadTimelineScrollAnchorAtomFamily,
   type ScrollAnchor,
-} from "@/lib/thread-timeline-scroll-anchor.js";
+} from "@/lib/threads/threads";
 
 export interface BottomAnchorContextValue {
   getScrollElement: () => HTMLElement | null;
@@ -378,9 +379,11 @@ function ThreadScrollThumb({
         if (Math.abs(scrollArea.scrollTop - drag.lastScrollTop) > 1) {
           resetDragOrigin();
         }
-        scrollArea.scrollTop =
+        const nextTop =
           drag.originScrollTop +
           (event.clientY - drag.originY) * drag.scrollPerPx;
+        noteScrollWrite(scrollArea, "scrollThumbDrag", nextTop);
+        scrollArea.scrollTop = nextTop;
         drag.lastY = event.clientY;
         drag.lastScrollTop = scrollArea.scrollTop;
       }
@@ -423,7 +426,9 @@ function ThreadScrollThumb({
     // The thumb sits outside the scroll area, so pass wheel scrolls through.
     const handleWheel = (event: WheelEvent) => {
       onWheel(event);
-      scrollArea.scrollTop += event.deltaY;
+      const nextTop = scrollArea.scrollTop + event.deltaY;
+      noteScrollWrite(scrollArea, "scrollThumbWheel", nextTop);
+      scrollArea.scrollTop = nextTop;
     };
 
     const handleScroll = () => {
@@ -539,6 +544,11 @@ export function BottomAnchoredScrollBody({
     trailingTimeout: number | null;
   }>({ lastWriteAt: 0, trailingTimeout: null });
   const lastCapturedAnchorScrollTopRef = useRef<number | null>(null);
+  const lastCapturedAnchorRef = useRef<{
+    rowId: string;
+    offsetWithinRow: number;
+    scrollTop: number;
+  } | null>(null);
   const userDetachedFromBottomRef = useRef(false);
   const maxScrollOffsetRef = useRef(0);
   const resizeObserverHasDeliveredRef = useRef(false);
@@ -766,11 +776,18 @@ export function BottomAnchoredScrollBody({
       if (scrollAnchorThreadId === undefined) return;
       const scrollArea = scrollAreaOverride ?? scrollAreaRef.current;
       if (!scrollArea) return;
+      const cachedMax = readMaxScrollOffset(scrollArea);
       let atBottomByGeometry = isScrolledNearBottom(
-        readMaxScrollOffset(scrollArea),
+        cachedMax,
         scrollArea.scrollTop,
       );
-      if (!atBottomByGeometry && shouldStickToBottomRef.current) {
+      if (
+        (!atBottomByGeometry && shouldStickToBottomRef.current) ||
+        (atBottomByGeometry &&
+          !shouldStickToBottomRef.current &&
+          (scrollArea.scrollTop > cachedMax ||
+            hasRecentVirtualizerScrollWrite(scrollArea)))
+      ) {
         atBottomByGeometry = isScrolledNearBottom(
           refreshMaxScrollOffset(scrollArea),
           scrollArea.scrollTop,
@@ -815,6 +832,11 @@ export function BottomAnchoredScrollBody({
         atBottom: false,
       });
       lastCapturedAnchorScrollTopRef.current = scrollArea.scrollTop;
+      lastCapturedAnchorRef.current = {
+        rowId: topMostRow.rowId,
+        offsetWithinRow: topMostRow.offsetWithinRow,
+        scrollTop: scrollArea.scrollTop,
+      };
     },
     [
       getScrollAnchorRowsCached,
@@ -946,7 +968,9 @@ export function BottomAnchoredScrollBody({
   const attachToBottom = useCallback(() => {
     userDetachedFromBottomRef.current = false;
     shouldStickToBottomRef.current = true;
-    userScrollIntentUntilRef.current = 0;
+    // A scrollbar press keeps its post-release window: a smooth arrow or track
+    // scroll can take its first 1-3 px steps inside the bottom threshold.
+    if (!scrollbarPressRef.current) userScrollIntentUntilRef.current = 0;
     setIsAtBottom(true);
     pendingScrollRestoreRef.current = null;
   }, []);
@@ -986,12 +1010,22 @@ export function BottomAnchoredScrollBody({
 
     // While bottom-anchored, read live maxScrollOffset on user scroll so a
     // stale smaller cache during row growth can't mistake upward ticks for
-    // "still at bottom". Detached scrolling stays cache-only (no layout reads).
+    // "still at bottom". Detached scrolling stays cache-only unless scrollTop
+    // outruns the cached max or follows a virtualizer resize write.
     const maxScrollOffset =
       shouldStickToBottomRef.current && recentUserIntent
         ? refreshMaxScrollOffset(scrollArea)
         : readMaxScrollOffset(scrollArea);
-    if (isScrolledNearBottom(maxScrollOffset, scrollArea.scrollTop)) {
+    if (
+      isScrolledNearBottom(maxScrollOffset, scrollArea.scrollTop) &&
+      (shouldStickToBottomRef.current ||
+        (scrollArea.scrollTop <= maxScrollOffset &&
+          !hasRecentVirtualizerScrollWrite(scrollArea)) ||
+        isScrolledNearBottom(
+          refreshMaxScrollOffset(scrollArea),
+          scrollArea.scrollTop,
+        ))
+    ) {
       attachToBottom();
       return;
     }
@@ -1040,9 +1074,35 @@ export function BottomAnchoredScrollBody({
     const cachedMax = resizeObserverHasDeliveredRef.current
       ? maxScrollOffsetRef.current
       : -1;
+    let visDetail = "";
+    let measuredVisShift: number | null = null;
+    const anchor = lastCapturedAnchorRef.current;
+    if (anchor !== null) {
+      const rowEl = findTimelineRowElement(scrollArea, anchor.rowId);
+      if (rowEl !== null) {
+        const currentOffset =
+          scrollArea.getBoundingClientRect().top -
+          rowEl.getBoundingClientRect().top;
+        const anchorLag = Math.round(prevTop - anchor.scrollTop);
+        measuredVisShift = Math.round(
+          currentOffset - anchor.offsetWithinRow - (prevTop - anchor.scrollTop),
+        );
+        visDetail = ` vis=${measuredVisShift >= 0 ? "+" : ""}${measuredVisShift}(lag=${anchorLag})`;
+      }
+    }
+    const jumpPx = oppositeWheel
+      ? measuredVisShift !== null
+        ? Math.abs(measuredVisShift) >= SCROLL_JUMP_LOG_MIN_PX
+          ? Math.abs(measuredVisShift)
+          : undefined
+        : !hasRecentVirtualizerScrollWrite(scrollArea)
+          ? Math.round(Math.abs(delta))
+          : undefined
+      : undefined;
     recordThreadScrollJump({
       threadId: scrollAnchorThreadId,
-      detail: `${oppositeWheel ? "reverse" : "no_intent"} from=${Math.round(prevTop)} to=${Math.round(currentTop)} d=${delta > 0 ? "+" : ""}${Math.round(delta)} max=${Math.round(liveMax)} cachedMax=${Math.round(cachedMax)} stick=${shouldStickToBottomRef.current ? 1 : 0} intent=${recentIntent ? 1 : 0} writes=${formatRecentScrollWrites(scrollArea, now)}`,
+      detail: `${oppositeWheel ? "reverse" : "no_intent"} from=${Math.round(prevTop)} to=${Math.round(currentTop)} d=${delta > 0 ? "+" : ""}${Math.round(delta)} max=${Math.round(liveMax)} cachedMax=${Math.round(cachedMax)} stick=${shouldStickToBottomRef.current ? 1 : 0} intent=${recentIntent ? 1 : 0}${visDetail} writes=${formatRecentScrollWrites(scrollArea, now)}`,
+      ...(jumpPx !== undefined ? { jumpPx } : {}),
     });
   }, [hasRecentUserScrollIntent, scrollAnchorThreadId]);
 
@@ -1137,6 +1197,7 @@ export function BottomAnchoredScrollBody({
 
   useLayoutEffect(() => {
     lastCapturedAnchorScrollTopRef.current = null;
+    lastCapturedAnchorRef.current = null;
     if (scrollAnchorThreadId === undefined) return;
     const anchor = store.get(
       threadTimelineScrollAnchorAtomFamily(scrollAnchorThreadId),

@@ -2,6 +2,7 @@ import {
   createContext,
   useEffect,
   useRef,
+  useState,
   type CSSProperties,
   type ReactNode,
 } from "react";
@@ -64,11 +65,18 @@ function TimelineWindowedItemsControl({
 // Static, not React.lazy: a Suspense fallback mounted every row of a long
 // thread on the first open per session (#3253).
 export function TimelineWindowedItemsLoader(props: TimelineWindowedItemsProps) {
+  const minCount = props.minItemCount ?? DEFAULT_WINDOWING_MIN_ITEM_COUNT;
+  const offCount = Math.max(1, Math.floor(minCount * 0.6));
+  const [latched, setLatched] = useState(false);
+  const canWindow = props.enabled && props.getScrollElement !== null;
   const configured =
-    props.enabled &&
-    props.getScrollElement !== null &&
-    props.itemKeys.length >=
-      (props.minItemCount ?? DEFAULT_WINDOWING_MIN_ITEM_COUNT);
+    canWindow &&
+    (latched
+      ? props.itemKeys.length >= offCount
+      : props.itemKeys.length >= minCount);
+  if (configured !== latched) {
+    setLatched(configured);
+  }
   const prevConfiguredRef = useRef<boolean | null>(null);
   const { getScrollElement, itemKeys, measurements, scrollLogThreadId } = props;
   useEffect(() => {

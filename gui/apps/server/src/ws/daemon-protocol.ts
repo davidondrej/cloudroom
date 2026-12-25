@@ -1,60 +1,42 @@
-import { reportEnvironmentHookProgress } from "../services/environments/environment-hooks.js";
-import { syncDesktopBrowserTabs } from "../services/desktop-browsers.js";
-import { heartbeatSession } from "@cloudroom/db";
 import {
   hasHostDaemonWebSocketProtocol,
   hostDaemonDaemonWsMessageSchema,
 } from "@cloudroom/host-daemon-contract";
 import { ApiError } from "../errors.js";
 import { verifyAuthenticatedDaemon } from "../internal/auth.js";
+import { handleDaemonSocketClosed } from "../internal/session-owner-side-effects.js";
+import { requireAuthorizedOpenSession } from "../internal/session-state.js";
+import { resumeEnvironmentProvisioningForHost } from "../services/environments/environment-engine.js";
+import { runEventLoopWorkSync } from "../services/system/event-loop-work.js";
+import { requestQueuedMessageDispatch } from "../services/threads/queued-message-dispatch.js";
+import { stopArchivedThreadsStillRunning } from "../services/threads/thread-lifecycle.js";
 import type {
   AppDeps,
   LoggedPendingInteractionWorkSessionDeps,
 } from "../types.js";
-import { runtimeErrorLogFields } from "../services/lib/error-log-fields.js";
 import {
-  getInactiveSessionLogFields,
-  requireAuthorizedOpenSession,
-} from "../internal/session-state.js";
-import { handleDaemonSocketClosed } from "../internal/session-owner-side-effects.js";
-import {
-  notifyDaemonEnvironmentChange,
-  recordDaemonEnvironmentMetadataChange,
-} from "../internal/environment-changes.js";
-import { requestQueuedMessageDispatch } from "../services/threads/queued-message-dispatch.js";
-import { stopArchivedThreadsStillRunning } from "../services/threads/thread-lifecycle.js";
-import { runEventLoopWorkSync } from "../services/system/event-loop-work.js";
+  closeDaemonSocketOnFrameError,
+  dispatchDaemonFrame,
+  renewDaemonSessionLease,
+  type DaemonFrameDeps,
+  type DaemonPluginCallbacks,
+  type DaemonSessionEnvelope,
+  type DaemonTransportSocket,
+} from "./daemon/frame-dispatch.js";
 import { parseSocketMessage } from "./decode-payload.js";
-import type { PluginService } from "../services/plugins/plugin-service.js";
-import { resumeEnvironmentProvisioningForHost } from "../services/environments/environment-engine.js";
-
-const DAEMON_HEARTBEAT_DB_WRITE_INTERVAL_MS = 3_000;
-
-interface DaemonSocket {
-  close(code?: number, reason?: string): void;
-  send(data: string): void;
-}
-
-interface DaemonSocketMessageArgs {
-  hostId: string;
-  raw: unknown;
-  sessionId: string;
-  socket: DaemonSocket;
-}
 
 export async function validateDaemonWebSocket(
   deps: Pick<AppDeps, "db" | "machineAuth">,
-  args: {
+  handshake: {
     authorizationHeader: string | undefined;
     protocolHeader: string | undefined;
     sessionId: string | null;
   },
 ): Promise<{ hostId: string; sessionId: string }> {
-  const sessionId = args.sessionId;
-  if (!sessionId) {
+  if (!handshake.sessionId) {
     throw new ApiError(401, "unauthorized", "Unauthorized");
   }
-  if (!hasHostDaemonWebSocketProtocol(args.protocolHeader)) {
+  if (!hasHostDaemonWebSocketProtocol(handshake.protocolHeader)) {
     throw new ApiError(
       400,
       "invalid_request",
@@ -62,252 +44,80 @@ export async function validateDaemonWebSocket(
     );
   }
 
-  const verified = await verifyAuthenticatedDaemon(
+  const identity = await verifyAuthenticatedDaemon(
     deps,
-    args.authorizationHeader,
+    handshake.authorizationHeader,
   );
   const session = requireAuthorizedOpenSession(deps.db, {
-    hostId: verified.hostId,
-    sessionId,
+    hostId: identity.hostId,
+    sessionId: handshake.sessionId,
   });
-
-  return {
-    sessionId: session.id,
-    hostId: session.hostId,
-  };
+  return { hostId: session.hostId, sessionId: session.id };
 }
 
 export function onDaemonSocketOpen(
   deps: LoggedPendingInteractionWorkSessionDeps &
-    Pick<AppDeps, "hub" | "logger" | "sharedPorts" | "terminalSessions">,
-  args: { hostId: string; sessionId: string; socket: DaemonSocket },
+    Pick<AppDeps, "hub" | "logger" | "sharedPorts" | "terminalSessions"> &
+    Partial<Pick<AppDeps, "watchInterests">>,
+  connection: {
+    hostId: string;
+    sessionId: string;
+    socket: DaemonTransportSocket;
+  },
 ): void {
-  deps.logger.info(
-    { sessionId: args.sessionId, hostId: args.hostId },
-    "Daemon WebSocket opened",
-  );
-  deps.hub.registerDaemon(args.sessionId, args.hostId, args.socket);
-  stopArchivedThreadsStillRunning(deps, args.hostId, args.sessionId);
-  deps.sharedPorts.pushCurrentSharedPortsForHost(args.hostId);
+  const { hostId, sessionId, socket } = connection;
+  deps.logger.info({ hostId, sessionId }, "Daemon WebSocket opened");
+  deps.hub.registerDaemon(sessionId, hostId, socket);
+  stopArchivedThreadsStillRunning(deps, hostId, sessionId);
+  deps.sharedPorts.pushCurrentSharedPortsForHost(hostId);
+  deps.watchInterests?.syncWatchSetForConnectedHost(hostId);
   deps.terminalSessions.expireDisconnectedHostTerminals({
-    daemonSessionId: args.sessionId,
-    hostId: args.hostId,
+    daemonSessionId: sessionId,
+    hostId,
   });
-  // A dispatch that arrived while this machine was away parked its row on a
-  // `host-offline` wait with no schedule, so no sweep can see it — the
-  // machine coming back is that wait's release signal, and this socket
-  // opening is where core hears it.
-  requestQueuedMessageDispatch(deps, {
-    hostId: args.hostId,
-    kind: "host-connected",
-  });
-  void resumeEnvironmentProvisioningForHost(deps, {
-    hostId: args.hostId,
-  }).catch((error) => {
+  // Queued dispatches parked on `host-offline` have no timer; daemon attach wakes them.
+  requestQueuedMessageDispatch(deps, { hostId, kind: "host-connected" });
+  void resumeEnvironmentProvisioningForHost(deps, { hostId }).catch((error) => {
     deps.logger.warn(
-      {
-        err: error,
-        hostId: args.hostId,
-        sessionId: args.sessionId,
-      },
+      { err: error, hostId, sessionId },
       "Environment provisioning reconnect resume failed",
     );
   });
 }
 
 export function onDaemonSocketMessage(
-  deps: Pick<
-    AppDeps,
-    "config" | "db" | "hub" | "logger" | "sharedPorts" | "terminalSessions"
-  >,
-  args: DaemonSocketMessageArgs,
-  plugins?: Pick<PluginService, "handleHostSignal" | "handleHostWorkerExit">,
+  deps: DaemonFrameDeps,
+  incoming: {
+    hostId: string;
+    raw: unknown;
+    sessionId: string;
+    socket: DaemonTransportSocket;
+  },
+  plugins?: DaemonPluginCallbacks,
 ): void {
-  const message = parseSocketMessage(
-    args.socket,
-    args.raw,
+  const frame = parseSocketMessage(
+    incoming.socket,
+    incoming.raw,
     hostDaemonDaemonWsMessageSchema,
   );
-  if (message === null) {
+  if (frame === null) {
     return;
   }
 
+  const envelope: DaemonSessionEnvelope = {
+    deps,
+    hostId: incoming.hostId,
+    plugins,
+    sessionId: incoming.sessionId,
+    socket: incoming.socket,
+  };
   try {
-    runEventLoopWorkSync(`ws:daemon ${message.type}`, () => {
-      const now = Date.now();
-      const cached = deps.hub.getDaemonHeartbeat(args.sessionId, args.hostId);
-      const persistIntervalMs = cached
-        ? Math.min(
-            DAEMON_HEARTBEAT_DB_WRITE_INTERVAL_MS,
-            Math.max(250, Math.floor(cached.leaseTimeoutMs / 4)),
-          )
-        : 0;
-      if (
-        cached !== null &&
-        message.type !== "heartbeat" &&
-        now - cached.persistedAt < persistIntervalMs
-      ) {
-        deps.hub.recordDaemonHeartbeat(args.sessionId, {
-          ...cached,
-          leaseExpiresAt: Math.max(
-            now + cached.leaseTimeoutMs,
-            cached.leaseExpiresAt + 1,
-          ),
-        });
-      } else {
-        const session = requireAuthorizedOpenSession(deps.db, {
-          hostId: args.hostId,
-          sessionId: args.sessionId,
-        });
-        const leaseExpiresAt = Math.max(
-          now + session.leaseTimeoutMs,
-          Math.max(session.leaseExpiresAt, cached?.leaseExpiresAt ?? 0) + 1,
-        );
-        heartbeatSession(deps.db, session.id, leaseExpiresAt);
-        deps.hub.recordDaemonHeartbeat(session.id, {
-          leaseExpiresAt,
-          leaseTimeoutMs: session.leaseTimeoutMs,
-          persistedAt: now,
-        });
-      }
-      if (message.type === "environment-change") {
-        notifyDaemonEnvironmentChange(deps, {
-          hostId: args.hostId,
-          environmentId: message.environmentId,
-          change: message.change,
-        });
-        return;
-      }
-      if (message.type === "environment-metadata-change") {
-        recordDaemonEnvironmentMetadataChange(deps, {
-          hostId: args.hostId,
-          environmentId: message.environmentId,
-          workspace: message.workspace,
-        });
-        return;
-      }
-      if (message.type === "host-rpc.response") {
-        const disposition = deps.hub.recordHostOnlineRpcResponse({
-          message,
-          sessionId: args.sessionId,
-        });
-        if (!disposition.handled && disposition.reason === "session_mismatch") {
-          deps.logger.warn(
-            {
-              commandType: message.commandType,
-              expectedSessionId: disposition.expectedSessionId,
-              requestId: message.requestId,
-              sessionId: args.sessionId,
-            },
-            "Ignoring host RPC response from mismatched daemon session",
-          );
-        } else if (!disposition.handled) {
-          deps.logger.debug(
-            {
-              commandType: message.commandType,
-              requestId: message.requestId,
-              sessionId: args.sessionId,
-            },
-            "Ignoring stale host RPC response",
-          );
-        }
-        return;
-      }
-      if (message.type === "connect-tunnel.identity") {
-        deps.sharedPorts.recordTunnelIdentity(args.hostId, message.identity);
-        return;
-      }
-      if (message.type === "desktop-browser.changed") {
-        const scope = {
-          hostId: args.hostId,
-          instanceId: message.instanceId,
-          generation: message.generation,
-          threadId: message.threadId,
-        };
-        try {
-          syncDesktopBrowserTabs(deps, scope, message.tabs);
-        } catch (error) {
-          deps.logger.warn(
-            {
-              sessionId: args.sessionId,
-              ...scope,
-              ...runtimeErrorLogFields(deps.config, error),
-            },
-            "Dropping desktop browser snapshot the server cannot apply",
-          );
-        }
-        return;
-      }
-      if (message.type === "plugin-host.worker-exited") {
-        plugins?.handleHostWorkerExit({
-          authenticatedHostId: args.hostId,
-          pluginId: message.pluginId,
-          generation: message.generation,
-        });
-        return;
-      }
-      if (message.type === "environment.hook.progress") {
-        reportEnvironmentHookProgress(deps, args.hostId, message);
-        return;
-      }
-      if (message.type === "plugin-host.signal") {
-        plugins?.handleHostSignal({
-          authenticatedHostId: args.hostId,
-          pluginId: message.pluginId,
-          generation: message.generation,
-          signal: message.signal,
-          payload: message.payload,
-        });
-        return;
-      }
-      if (message.type === "heartbeat") {
-        args.socket.send(JSON.stringify({ type: "heartbeat-ack" }));
-        return;
-      }
-      if (message.type === "machine.shutdown-ack") {
-        return;
-      }
-      deps.terminalSessions.handleDaemonTerminalMessage({
-        hostId: args.hostId,
-        message,
-        sessionId: args.sessionId,
-      });
+    runEventLoopWorkSync(`ws:daemon ${frame.type}`, () => {
+      renewDaemonSessionLease(envelope, frame.type === "heartbeat");
+      dispatchDaemonFrame(envelope, frame);
     });
   } catch (error) {
-    if (error instanceof ApiError && error.body.code === "inactive_session") {
-      deps.logger.info(
-        getInactiveSessionLogFields(deps.db, {
-          authenticatedHostId: args.hostId,
-          now: Date.now(),
-          sessionId: args.sessionId,
-        }),
-        "Daemon heartbeat for inactive session, closing socket",
-      );
-      args.socket.close(1008, "inactive-session");
-      return;
-    }
-
-    if (error instanceof ApiError && error.status === 403) {
-      deps.logger.warn(
-        {
-          sessionId: args.sessionId,
-          ...runtimeErrorLogFields(deps.config, error),
-        },
-        "Daemon heartbeat for unauthorized session, closing socket",
-      );
-      args.socket.close(1008, "unauthorized-session");
-      return;
-    }
-
-    deps.logger.warn(
-      {
-        sessionId: args.sessionId,
-        messageType: message.type,
-        ...runtimeErrorLogFields(deps.config, error),
-      },
-      "Daemon message rejected, closing socket",
-    );
-    args.socket.close(1008, "inactive-session");
+    closeDaemonSocketOnFrameError(envelope, frame.type, error);
   }
 }
 
@@ -315,9 +125,13 @@ export function onDaemonSocketClose(
   deps: LoggedPendingInteractionWorkSessionDeps & Pick<AppDeps, "sharedPorts">,
   sessionId: string,
   code?: number,
+  socket?: DaemonTransportSocket,
 ): void {
-  handleDaemonSocketClosed(deps, {
-    sessionId,
-    code,
-  });
+  if (
+    socket !== undefined &&
+    !deps.hub.isActiveDaemonSocket(sessionId, socket)
+  ) {
+    return;
+  }
+  handleDaemonSocketClosed(deps, { code, sessionId });
 }

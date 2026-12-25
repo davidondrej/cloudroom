@@ -1,12 +1,69 @@
-import { useBackgroundLocalDownload } from "@/components/pickers/LocalModelInstaller";
+import { useEffect } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import type { LocalModelDownloadSnapshot } from "@cloudroom/sdk";
 import { RoomLogo } from "@/components/ui/cloudroom-logo";
+import {
+  LOCAL_MODEL_DOWNLOADS_QUERY_KEY,
+  SYSTEM_EXECUTION_OPTIONS_QUERY_KEY,
+} from "@/hooks/queries/query-keys";
+import { refreshPiHealth } from "@/hooks/queries/system-queries";
 import { useBrandMark } from "@/hooks/useBrandMark";
 import {
   CHROME_ROW_CLASS,
   MACOS_CHROME_CONTROL_AXIS_CLASS,
 } from "@/lib/room-desktop";
+import { sdk } from "@/lib/net/sdk";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+
+const NO_DOWNLOADS: LocalModelDownloadSnapshot[] = [];
+const LOCAL_CAPABLE_PROVIDERS = new Set(["pi", "acp-hermes-agent"]);
+
+function isPendingDownload(item: LocalModelDownloadSnapshot): boolean {
+  return item.status !== "done" && item.status !== "error";
+}
+
+function useBackgroundLocalDownload(): LocalModelDownloadSnapshot | undefined {
+  const queryClient = useQueryClient();
+  const { data = NO_DOWNLOADS } = useQuery({
+    queryKey: LOCAL_MODEL_DOWNLOADS_QUERY_KEY,
+    queryFn: ({ signal }) =>
+      typeof sdk.cloudroom?.localModelDownloads === "function"
+        ? sdk.cloudroom.localModelDownloads(signal)
+        : NO_DOWNLOADS,
+    refetchInterval: (query) =>
+      query.state.data?.some(isPendingDownload) ? 1_000 : false,
+  });
+  const finishedId = data.find((item) => item.status === "done")?.modelId;
+
+  useEffect(() => {
+    if (!finishedId) return;
+    void refreshPiHealth(queryClient, undefined, true);
+    void queryClient.invalidateQueries({
+      predicate: ({ queryKey }) =>
+        queryKey[0] === SYSTEM_EXECUTION_OPTIONS_QUERY_KEY &&
+        LOCAL_CAPABLE_PROVIDERS.has(String(queryKey[3])),
+    });
+    const timer = setTimeout(() => {
+      void sdk.cloudroom
+        .ackLocalModelDownload(finishedId)
+        .then((next) =>
+          queryClient.setQueryData(LOCAL_MODEL_DOWNLOADS_QUERY_KEY, next),
+        )
+        .catch(() => {});
+    }, 4_000);
+    return () => clearTimeout(timer);
+  }, [finishedId, queryClient]);
+
+  return (
+    data.find(
+      (item) =>
+        item.status === "starting_engine" || item.status === "downloading",
+    ) ??
+    data.find((item) => item.status === "error") ??
+    data.find((item) => item.status === "done")
+  );
+}
 
 /**
  * The Cloudroom logo and name, shown in the top bar (Settings > Appearance).

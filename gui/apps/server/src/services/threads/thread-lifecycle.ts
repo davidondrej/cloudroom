@@ -16,6 +16,7 @@ import {
   notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import {
   deleteThread,
@@ -36,7 +37,6 @@ import {
   type DbQueryConnection,
   type DbTransaction,
 } from "@cloudroom/db";
-import { assertNever } from "@cloudroom/core-ui";
 import {
   isStandaloneBuiltinCompactCommand,
   type ProvisioningTranscriptEntry,
@@ -115,6 +115,7 @@ import {
   runLiveHostCommand,
 } from "../hosts/live-command.js";
 import { createAsyncDeduper } from "../lib/async-deduper.js";
+import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import { requestQueuedMessageDispatch } from "./queued-message-dispatch.js";
 import {
   isSuspendedHostUnavailableError,
@@ -122,6 +123,7 @@ import {
 } from "../lib/lifecycle-api-errors.js";
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import {
+  discardHeldChildThreadReport,
   queueChildThreadTurnNotificationBestEffort,
   releaseHeldChildThreadReport,
 } from "./child-thread-notifications.js";
@@ -131,7 +133,7 @@ import {
   clearThreadProvisionSchedule,
   getThreadProvisionContext,
 } from "./thread-startup-store.js";
-import { MISSING_SESSION_ERROR } from "./thread-transcript.js";
+import { lostSession } from "./thread-transcript.js";
 import { cancelAbandonedProviderCreations } from "./thread-environment-providers.js";
 import {
   emitPluginMessageQueued,
@@ -235,12 +237,6 @@ interface ThreadStartSuccessActivationArgs {
 
 interface HasThreadInterruptedEventAtOrAfterArgs {
   createdAt: number;
-  threadId: string;
-}
-
-interface HasProviderTurnCompletedEventAtOrAfterArgs {
-  createdAt: number;
-  providerThreadId: string;
   threadId: string;
 }
 
@@ -389,76 +385,55 @@ type RuntimeThreadInterruptionReason =
   | SystemThreadInterruptedReason
   | "host-connection-lost";
 
-function lifecycleEventForInterruptedThread(
-  reason: RuntimeThreadInterruptionReason,
-): ThreadLifecycleEvent {
-  switch (reason) {
-    case "manual-stop":
-    case "memory-limit":
-      return { type: "stop.settled" };
-    case "host-daemon-restarted":
-    case "host-connection-lost":
-    case "provider-turn-idle":
-      return { type: "run.failed" };
-    default:
-      return assertNever(reason);
-  }
+interface RuntimeThreadInterruptionPolicy {
+  readonly lifecycleEvent: ThreadLifecycleEvent;
+  readonly pendingInteractionStopReason: string;
+  readonly commandFailureMessage: string | null;
+  readonly commandFailureDetail: string;
 }
 
-function pendingInteractionStopReason(
-  reason: RuntimeThreadInterruptionReason,
-): string {
-  switch (reason) {
-    case "manual-stop":
-      return "Thread stopped by user request";
-    case "memory-limit":
-      return MEMORY_LIMIT_STOP_DETAIL;
-    case "host-daemon-restarted":
-      return "Host daemon restarted while awaiting user interaction";
-    case "host-connection-lost":
-      return "Connection to host was lost while awaiting user interaction";
-    case "provider-turn-idle":
-      return "Thread stopped after the provider stopped sending progress";
-    default:
-      return assertNever(reason);
-  }
-}
-
-function threadCommandFailureMessageForInterruption(
-  reason: RuntimeThreadInterruptionReason,
-): string | null {
-  switch (reason) {
-    case "manual-stop":
-    case "memory-limit":
-      return null;
-    case "host-daemon-restarted":
-      return "Thread interrupted because the host daemon disconnected";
-    case "host-connection-lost":
-      return "Thread interrupted because the connection to the host was lost";
-    case "provider-turn-idle":
-      return "Live runtime work failed because the provider stopped sending progress";
-    default:
-      return assertNever(reason);
-  }
-}
-
-function threadCommandFailureDetailForInterruption(
-  reason: RuntimeThreadInterruptionReason,
-): string {
-  switch (reason) {
-    case "manual-stop":
-      return "Thread stopped by user request";
-    case "memory-limit":
-      return MEMORY_LIMIT_STOP_DETAIL;
-    case "host-daemon-restarted":
-    case "host-connection-lost":
-      return "Please retry the thread to continue.";
-    case "provider-turn-idle":
-      return "Provider stopped sending progress while the thread was running";
-    default:
-      return assertNever(reason);
-  }
-}
+const INTERRUPTION_POLICY: Record<
+  RuntimeThreadInterruptionReason,
+  RuntimeThreadInterruptionPolicy
+> = {
+  "manual-stop": {
+    lifecycleEvent: { type: "stop.settled" },
+    pendingInteractionStopReason: "Thread stopped by user request",
+    commandFailureMessage: null,
+    commandFailureDetail: "Thread stopped by user request",
+  },
+  "memory-limit": {
+    lifecycleEvent: { type: "stop.settled" },
+    pendingInteractionStopReason: MEMORY_LIMIT_STOP_DETAIL,
+    commandFailureMessage: null,
+    commandFailureDetail: MEMORY_LIMIT_STOP_DETAIL,
+  },
+  "host-daemon-restarted": {
+    lifecycleEvent: { type: "run.failed" },
+    pendingInteractionStopReason:
+      "Host daemon restarted while awaiting user interaction",
+    commandFailureMessage:
+      "Thread interrupted because the host daemon disconnected",
+    commandFailureDetail: "Please retry the thread to continue.",
+  },
+  "host-connection-lost": {
+    lifecycleEvent: { type: "run.failed" },
+    pendingInteractionStopReason:
+      "Connection to host was lost while awaiting user interaction",
+    commandFailureMessage:
+      "Thread interrupted because the connection to the host was lost",
+    commandFailureDetail: "Please retry the thread to continue.",
+  },
+  "provider-turn-idle": {
+    lifecycleEvent: { type: "run.failed" },
+    pendingInteractionStopReason:
+      "Thread stopped after the provider stopped sending progress",
+    commandFailureMessage:
+      "Live runtime work failed because the provider stopped sending progress",
+    commandFailureDetail:
+      "Provider stopped sending progress while the thread was running",
+  },
+};
 
 interface DispatchThreadStartFromRequestArgs {
   command: ThreadStartCommand;
@@ -513,22 +488,18 @@ function hasActiveThreadProvisioningContext(
   return getThreadProvisionContext(deps.db, threadId) !== null;
 }
 
-function hasThreadInterruptedEvent(
-  deps: ThreadLifecycleReadDeps,
-  threadId: string,
+function hasStoredEvent(
+  db: DbQueryConnection,
+  ...conditions: (SQL | undefined)[]
 ): boolean {
-  const row = deps.db
-    .select({ id: events.id })
-    .from(events)
-    .where(
-      and(
-        eq(events.threadId, threadId),
-        eq(events.type, "system/thread/interrupted"),
-      ),
-    )
-    .limit(1)
-    .get();
-  return row !== undefined;
+  return (
+    db
+      .select({ id: events.id })
+      .from(events)
+      .where(and(...conditions))
+      .limit(1)
+      .get() !== undefined
+  );
 }
 
 function buildProvisioningStoppedEntry(): ProvisioningTranscriptEntry {
@@ -571,7 +542,13 @@ function appendThreadInterruptedEventIfMissingInTransaction(
   deps: ThreadLifecycleTransactionDeps,
   args: MarkThreadStopRequestedWithEventArgs,
 ): boolean {
-  if (hasThreadInterruptedEvent(deps, args.threadId)) {
+  if (
+    hasStoredEvent(
+      deps.db,
+      eq(events.threadId, args.threadId),
+      eq(events.type, "system/thread/interrupted"),
+    )
+  ) {
     return false;
   }
   appendThreadInterruptedEventInTransaction(deps.db, {
@@ -633,7 +610,7 @@ function applyActiveTurnInterruptionInTransaction(
   const appendedThreadInterruptedEvent =
     appendThreadInterruptedEventIfMissingInTransaction(deps, args);
   applyLoggedThreadLifecycleEventInTransaction(deps, {
-    event: lifecycleEventForInterruptedThread(args.reason),
+    event: INTERRUPTION_POLICY[args.reason].lifecycleEvent,
     threadId: args.threadId,
   });
   return appendedThreadInterruptedEvent;
@@ -680,19 +657,11 @@ function hasExpectedTurnCompletedEvent(
     return false;
   }
 
-  return (
-    deps.db
-      .select({ id: events.id })
-      .from(events)
-      .where(
-        and(
-          eq(events.threadId, command.threadId),
-          eq(events.turnId, turnId),
-          eq(events.type, "turn/completed"),
-        ),
-      )
-      .limit(1)
-      .get() !== undefined
+  return hasStoredEvent(
+    deps.db,
+    eq(events.threadId, command.threadId),
+    eq(events.turnId, turnId),
+    eq(events.type, "turn/completed"),
   );
 }
 
@@ -704,27 +673,19 @@ function hasTerminalClientTurnRequestEvent(
     return false;
   }
 
-  return (
-    deps.db
-      .select({ id: events.id })
-      .from(events)
-      .where(
-        and(
-          eq(events.threadId, command.threadId),
-          or(
-            and(
-              eq(events.type, "turn/input/accepted"),
-              sql`json_extract(${events.data}, '$.clientRequestId') = ${command.requestId}`,
-            ),
-            and(
-              eq(events.type, "client/turn/rejected"),
-              sql`json_extract(${events.data}, '$.requestId') = ${command.requestId}`,
-            ),
-          ),
-        ),
-      )
-      .limit(1)
-      .get() !== undefined
+  return hasStoredEvent(
+    deps.db,
+    eq(events.threadId, command.threadId),
+    or(
+      and(
+        eq(events.type, "turn/input/accepted"),
+        sql`json_extract(${events.data}, '$.clientRequestId') = ${command.requestId}`,
+      ),
+      and(
+        eq(events.type, "client/turn/rejected"),
+        sql`json_extract(${events.data}, '$.requestId') = ${command.requestId}`,
+      ),
+    ),
   );
 }
 
@@ -751,40 +712,11 @@ function hasThreadInterruptedEventAtOrAfter(
   deps: ThreadLifecycleReadDeps,
   args: HasThreadInterruptedEventAtOrAfterArgs,
 ): boolean {
-  return (
-    deps.db
-      .select({ id: events.id })
-      .from(events)
-      .where(
-        and(
-          eq(events.threadId, args.threadId),
-          eq(events.type, "system/thread/interrupted"),
-          gte(events.createdAt, args.createdAt),
-        ),
-      )
-      .limit(1)
-      .get() !== undefined
-  );
-}
-
-function hasProviderTurnCompletedEventAtOrAfter(
-  deps: ThreadLifecycleReadDeps,
-  args: HasProviderTurnCompletedEventAtOrAfterArgs,
-): boolean {
-  return (
-    deps.db
-      .select({ id: events.id })
-      .from(events)
-      .where(
-        and(
-          eq(events.threadId, args.threadId),
-          eq(events.providerThreadId, args.providerThreadId),
-          eq(events.type, "turn/completed"),
-          gte(events.createdAt, args.createdAt),
-        ),
-      )
-      .limit(1)
-      .get() !== undefined
+  return hasStoredEvent(
+    deps.db,
+    eq(events.threadId, args.threadId),
+    eq(events.type, "system/thread/interrupted"),
+    gte(events.createdAt, args.createdAt),
   );
 }
 
@@ -797,11 +729,13 @@ function isThreadStartActivationStale(
       createdAt: args.commandStartedAt,
       threadId: args.threadId,
     }) ||
-    hasProviderTurnCompletedEventAtOrAfter(deps, {
-      createdAt: args.commandStartedAt,
-      providerThreadId: args.providerThreadId,
-      threadId: args.threadId,
-    })
+    hasStoredEvent(
+      deps.db,
+      eq(events.threadId, args.threadId),
+      eq(events.providerThreadId, args.providerThreadId),
+      eq(events.type, "turn/completed"),
+      gte(events.createdAt, args.commandStartedAt),
+    )
   );
 }
 
@@ -894,14 +828,55 @@ function vanishedWorktreeMessage(
   return `This thread's worktree folder is missing or can't be reached: ${row.path}. Its committed work is on branch ${row.branchName}. If the folder was moved, put it back; if it was deleted, its uncommitted changes are gone. To continue in a new thread, use New Thread → Worktree → Branch from ${row.branchName}.`;
 }
 
+/**
+ * An ACP agent refused the model it listed, so its list changed: list the
+ * thread's folder again now, past every cache. The push makes the picker drop
+ * the model (#1236).
+ */
+function refreshRejectedModelCatalog(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  args: { environmentId: string; providerId: string; model: string | null },
+): void {
+  const environment = getEnvironment(deps.db, args.environmentId);
+  const provider = deps.providerRegistry.get(args.providerId)?.info;
+  if (environment === null || provider === undefined) return;
+  const { hostId } = environment;
+  void deps.lifecycleDedupers.providerModelCatalogs
+    .refreshRefusedModel(deps, {
+      hostId,
+      provider,
+      model: args.model,
+      cwd: environment.path,
+      fresh: true,
+    })
+    .catch((error: unknown) =>
+      deps.logger.warn(
+        { hostId, ...runtimeErrorLogFields(deps.config, error) },
+        "Provider model catalog refresh after a rejected model failed",
+      ),
+    );
+}
+
 function settleThreadCommandFailure(
   args: SettleThreadCommandFailureArgs,
 ): CommandResultSideEffectsResult {
-  const postCommitActions: CommandResultPostCommitAction[] = [];
   const thread = getThread(args.deps.db, args.command.threadId);
   if (!thread || thread.deletedAt !== null) {
     return emptyCommandResultSideEffects();
   }
+  // Runs on every return below, so an early one never drops the refresh.
+  const modelRefresh: CommandResultPostCommitAction[] = [];
+  if (args.report.errorCode === "model_rejected") {
+    const rejected = {
+      environmentId: args.command.environmentId,
+      providerId: thread.providerId,
+      model: args.command.options.model ?? null,
+    };
+    modelRefresh.push({
+      run: (deps) => refreshRejectedModelCatalog(deps, rejected),
+    });
+  }
+  const postCommitActions: CommandResultPostCommitAction[] = [...modelRefresh];
   const vanished =
     args.report.errorCode === "path_not_found"
       ? vanishedWorktreeMessage(args.deps, thread.environmentId)
@@ -917,10 +892,10 @@ function settleThreadCommandFailure(
     args.command.type === "turn.submit" &&
     args.report.errorCode === "command_timeout"
   ) {
-    return emptyCommandResultSideEffects();
+    return { postCommitActions: modelRefresh };
   }
   if (hasTerminalClientTurnRequestEvent(args.deps, args.command)) {
-    return emptyCommandResultSideEffects();
+    return { postCommitActions: modelRefresh };
   }
   if (args.command.type === "turn.submit") {
     appendThreadEventInTransaction(args.deps.db, {
@@ -943,7 +918,7 @@ function settleThreadCommandFailure(
     }
   }
   if (hasExpectedTurnCompletedEvent(args.deps, args.command)) {
-    return emptyCommandResultSideEffects();
+    return { postCommitActions: modelRefresh };
   }
   appendSystemErrorEventInTransaction(args.deps, {
     threadId: thread.id,
@@ -1168,9 +1143,7 @@ export function settleTurnSubmitCommandResult(
       deps: args.deps,
       report: args.report,
     });
-    // Codex can't resume a session it never saved (#335). When the thread can't continue by itself, the error stays,
-    // with its "Start fresh with the history" action.
-    if (MISSING_SESSION_ERROR.test(args.report.errorMessage)) {
+    if (lostSession(args.command.resumeContext.providerId, args.report.errorMessage)) {
       const { requestId, resumeContext, threadId } = args.command;
       result.postCommitActions.push({
         run: async (deps) => {
@@ -1368,7 +1341,10 @@ export function requestThreadStorageDeletion(
 
 export function deleteThreadOnMac(deps: AppDeps, thread: Thread): void {
   const deleted = markThreadDeleted(deps.db, deps.hub, { threadId: thread.id });
-  if (deleted) emitPluginThreadDeleted(deleted);
+  if (deleted) {
+    discardHeldChildThreadReport(deps, thread.id);
+    emitPluginThreadDeleted(deleted);
+  }
   void stopSharingDeleted(deps);
   cancelAbandonedProviderCreations(deps, thread.id);
   deps.terminalSessions.closeDeletedThreadTerminals({ threadId: thread.id });
@@ -1615,6 +1591,21 @@ function requestThreadStop(
   if (!markThreadStopRequested(deps, args)) {
     return;
   }
+  if (args.archived) {
+    // Nobody presses Stop on an archived thread, so its stop is confirmed as Stop's is: an interrupt the host fails
+    // or doesn't answer in 60 s becomes an immediate stop. Otherwise it stays stopping for hours, blocking a loop (#4186).
+    void runAwaitedThreadStopCommand(deps, {
+      command: buildThreadStopCommand({ ...args, intent: "interrupt" }),
+      hostId: args.hostId,
+      threadId: args.threadId,
+    }).catch((error: unknown) =>
+      deps.logger.warn(
+        { err: error, threadId: args.threadId },
+        "Archived thread stop failed",
+      ),
+    );
+    return;
+  }
   if (!inFlightThreadRpcGuard.claim(args.threadId, "thread.stop")) {
     return;
   }
@@ -1652,7 +1643,8 @@ function markThreadStopRequested(
     return false;
   }
   deps.pendingInteractions.cancelInFlightResolutionsForThread({
-    reason: pendingInteractionStopReason(args.interruptionReason),
+    reason:
+      INTERRUPTION_POLICY[args.interruptionReason].pendingInteractionStopReason,
     threadId: args.threadId,
   });
   return true;
@@ -1775,7 +1767,7 @@ function requestPreStartThreadStop(
   notificationBuffer.flushInto(deps.hub);
   if (!result.finalized) {
     deps.pendingInteractions.cancelInFlightResolutionsForThread({
-      reason: pendingInteractionStopReason("manual-stop"),
+      reason: INTERRUPTION_POLICY["manual-stop"].pendingInteractionStopReason,
       threadId: thread.id,
     });
   }
@@ -2201,8 +2193,7 @@ function interruptActiveThreads(
 
   const results: InterruptedActiveThreadResult[] = [];
   const threadIds = args.threads.map((thread) => thread.threadId);
-  const effectiveReason = args.cause ?? args.reason;
-  const lifecycleEvent = lifecycleEventForInterruptedThread(effectiveReason);
+  const policy = INTERRUPTION_POLICY[args.cause ?? args.reason];
   const answered = new Set<string>();
   const settled: Thread[] = [];
 
@@ -2227,8 +2218,7 @@ function interruptActiveThreads(
           continue;
         }
         const providerThreadId = state?.latestProviderThreadId ?? null;
-        const failureMessage =
-          threadCommandFailureMessageForInterruption(effectiveReason);
+        const failureMessage = policy.commandFailureMessage;
 
         if (deps.liveStreamBuffer) {
           materializeBufferedLiveDeltasInTransaction(tx, deps.liveStreamBuffer, {
@@ -2267,8 +2257,7 @@ function interruptActiveThreads(
             data: buildSystemErrorEventData({
               code: "thread_command_failed",
               message: failureMessage,
-              detail:
-                threadCommandFailureDetailForInterruption(effectiveReason),
+              detail: policy.commandFailureDetail,
             }),
           });
         }
@@ -2296,7 +2285,7 @@ function interruptActiveThreads(
           {
             event: answered.has(thread.threadId)
               ? { type: "run.succeeded" }
-              : lifecycleEvent,
+              : policy.lifecycleEvent,
             threadId: thread.threadId,
           },
         );
@@ -2315,7 +2304,7 @@ function interruptActiveThreads(
 
   deps.pendingInteractions.interruptPendingInteractionsForThreadIds({
     threadIds: results.map((result) => result.threadId),
-    reason: pendingInteractionStopReason(effectiveReason),
+    reason: policy.pendingInteractionStopReason,
   });
 
   for (const result of results) {
@@ -2506,11 +2495,11 @@ export function finalizeStoppedThreadInTransaction(
     getLatestThreadInterruptedReason(deps.db, {
       threadId: currentThread.id,
     }) ?? "manual-stop";
+  const policy = INTERRUPTION_POLICY[interruptionReason];
   let appendedThreadInterruptedEvent = false;
-  if (
-    currentThread.status === "active" ||
-    currentThread.status === "stopping"
-  ) {
+  const isActiveOrStopping =
+    currentThread.status === "active" || currentThread.status === "stopping";
+  if (isActiveOrStopping) {
     appendedThreadInterruptedEvent = interruptActiveTurnForThreadInTransaction(
       deps,
       {
@@ -2522,18 +2511,13 @@ export function finalizeStoppedThreadInTransaction(
         reason: interruptionReason,
       },
     );
-    if (!appendedThreadInterruptedEvent) {
-      const outcome = applyLoggedThreadLifecycleEventInTransaction(deps, {
-        event: lifecycleEventForInterruptedThread(interruptionReason),
-        threadId: currentThread.id,
-      });
-      if (outcome.applied) {
-        deps.hub.notifyThread(currentThread.id, ["status-changed"]);
-      }
-    }
-  } else if (isPreStartThreadStatus(currentThread.status)) {
+  }
+  if (
+    (isActiveOrStopping && !appendedThreadInterruptedEvent) ||
+    isPreStartThreadStatus(currentThread.status)
+  ) {
     const outcome = applyLoggedThreadLifecycleEventInTransaction(deps, {
-      event: lifecycleEventForInterruptedThread(interruptionReason),
+      event: policy.lifecycleEvent,
       threadId: currentThread.id,
     });
     if (outcome.applied) {
@@ -2546,42 +2530,36 @@ export function finalizeStoppedThreadInTransaction(
     return;
   }
 
+  deps.pendingInteractions.interruptPendingInteractionsForThreadIdsInTransaction(
+    deps,
+    {
+      threadIds: [finalizedThread.id],
+      reason:
+        finalizedThread.deletedAt === null
+          ? policy.pendingInteractionStopReason
+          : "thread-deleted",
+    },
+  );
   if (finalizedThread.deletedAt === null) {
-    deps.pendingInteractions.interruptPendingInteractionsForThreadIdsInTransaction(
-      deps,
-      {
-        threadIds: [finalizedThread.id],
-        reason: pendingInteractionStopReason(interruptionReason),
-      },
-    );
     if (!appendedThreadInterruptedEvent) {
       appendThreadInterruptedEventIfMissingInTransaction(deps, {
         reason: interruptionReason,
         threadId: finalizedThread.id,
       });
     }
+    return;
   }
 
-  if (finalizedThread.deletedAt !== null) {
-    deps.pendingInteractions.interruptPendingInteractionsForThreadIdsInTransaction(
-      deps,
-      {
-        threadIds: [finalizedThread.id],
-        reason: "thread-deleted",
-      },
-    );
-
-    clearThreadProvisionSchedule(finalizedThread.id);
-    if (
-      finalizedThread.environmentId !== null &&
-      finalizedThread.storageDeletedAt === null
-    )
-      return;
-    if (providerEnvironmentHasPendingWork(deps.db, finalizedThread.id)) return;
-    deleteThread(deps.db, deps.hub, finalizedThread.id);
-    if (finalizedThread.environmentId !== null)
-      refreshProviderRetirement(deps, finalizedThread.environmentId);
-  }
+  clearThreadProvisionSchedule(finalizedThread.id);
+  if (
+    finalizedThread.environmentId !== null &&
+    finalizedThread.storageDeletedAt === null
+  )
+    return;
+  if (providerEnvironmentHasPendingWork(deps.db, finalizedThread.id)) return;
+  deleteThread(deps.db, deps.hub, finalizedThread.id);
+  if (finalizedThread.environmentId !== null)
+    refreshProviderRetirement(deps, finalizedThread.environmentId);
 }
 
 /** The threads each host's daemon session reported running at its open, until its socket registers (#2880). */

@@ -1,13 +1,14 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   definePluginApp,
   type PluginPendingInteractionProps,
 } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
-import { Input } from "@cloudroom/shared-ui/input";
+import { POINTER_COARSE_QUERY } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { Label } from "@cloudroom/shared-ui/label";
 import {
   DashedLineCircleIcon,
+  SquareLock02Icon,
   ViewIcon,
   ViewOffSlashIcon,
 } from "@hugeicons/core-free-icons";
@@ -23,6 +24,45 @@ import { reconcileDotenv } from "./src/dotenv.js";
 // Strip only those; never change anything inside the value.
 const EDGE_JUNK = /^[\s\u200B-\u200D\u2060\uFEFF]+|[\s\u200B-\u200D\u2060\uFEFF]+$/gu;
 
+/**
+ * A chat's message box holds the cursor by default, so a quick paste would land in the chat. Keeps the cursor in the
+ * form's first field until the user's first click or key, unless they are typing a message, and gives it back at the end.
+ */
+function useCursorFromMessageBox() {
+  const formRef = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    // On a touch screen, focus would open the keyboard.
+    if (window.matchMedia(POINTER_COARSE_QUERY).matches) return;
+    let messageBox: HTMLElement | null = null;
+    const takeCursor = () => {
+      const form = formRef.current;
+      const active = document.activeElement;
+      if (!form || !(active instanceof HTMLElement) || form.contains(active))
+        return;
+      if (active !== document.body) {
+        const chat = active.closest("[data-scroll-footer]")?.parentElement;
+        const isTyping = active.textContent?.trim() !== "";
+        if (!chat?.contains(form) || isTyping) return;
+        messageBox = active;
+      }
+      form.querySelector("input")?.focus();
+    };
+    // Opening a thread focuses its message box too, often after this form shows.
+    const settled = new AbortController();
+    const { signal } = settled;
+    const settle = () => settled.abort();
+    document.addEventListener("focusin", takeCursor, { signal });
+    window.addEventListener("pointerdown", settle, { capture: true, signal });
+    window.addEventListener("keydown", settle, { capture: true, signal });
+    takeCursor();
+    return () => {
+      settle();
+      if (document.activeElement === document.body) messageBox?.focus();
+    };
+  }, []);
+  return formRef;
+}
+
 function SecretRequestInteraction({
   interaction,
   submit,
@@ -36,6 +76,7 @@ function SecretRequestInteraction({
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const formRef = useCursorFromMessageBox();
 
   if (!parsed.success) {
     return (
@@ -96,129 +137,128 @@ function SecretRequestInteraction({
 
   return (
     <form
-      className="space-y-4"
+      ref={formRef}
+      // Contained: the app's slot is a fieldset, which would otherwise widen to fit the row on a phone.
+      className="relative isolate my-3 px-2 py-5 [contain:inline-size]"
       onSubmit={(event) => {
         event.preventDefault();
         void submitValues();
       }}
     >
-      <p className="min-w-0 text-xs text-muted-foreground">
-        Writes to{" "}
-        <code className="break-all font-mono text-foreground" translate="no">
-          {payload.destination.path}
-        </code>
-      </p>
-      <div className="space-y-2 font-mono text-sm">
-        {payload.purpose ? (
-          <p className="text-pretty text-subtle-foreground">
-            # {payload.purpose}
-          </p>
-        ) : null}
-        {payload.fields.map((field) => {
+      {/* Runs from edge to edge of the chat, so it reads as a private zone and not as a message. */}
+      <div
+        aria-hidden="true"
+        className="absolute inset-y-0 left-1/2 -z-10 w-[100cqw] -translate-x-1/2 border-y border-border bg-[color:light-dark(var(--composer),black)]"
+      />
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <HugeiconsIcon
+          icon={SquareLock02Icon}
+          className="size-[18px] shrink-0 text-foreground"
+          aria-hidden="true"
+        />
+        <p className="text-base font-semibold text-foreground">Secure input</p>
+        {/* Not "can't see": an agent can still open the file it is saved to. */}
+        <p className="ml-auto text-[13px] text-muted-foreground">
+          Never sent to the agent.
+        </p>
+      </div>
+      <div className="mt-4 space-y-2">
+        {payload.fields.map((field, index) => {
           const inputId = `secret-${interaction.id}-${field.name}`;
           const isRevealed = revealed[field.name] ?? false;
           return (
-            <div key={field.name} className="min-w-0 space-y-2">
-              {field.description ? (
-                <p className="text-pretty text-subtle-foreground">
-                  # {field.description}
-                </p>
-              ) : null}
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
-                <span className="flex min-w-0 items-center gap-2">
-                  <Label
-                    htmlFor={inputId}
-                    className="break-all font-mono font-normal leading-normal text-[color:light-dark(var(--foreground),var(--primary-text))]"
-                    translate="no"
-                  >
-                    {field.name}
-                  </Label>
-                  <span aria-hidden="true" className="text-muted-foreground">
-                    =
-                  </span>
-                </span>
-                <div className="relative min-w-48 flex-1">
-                  <Input
-                    id={inputId}
-                    name={field.name}
-                    type={isRevealed ? "text" : "password"}
-                    placeholder="paste value"
-                    autoComplete="off"
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    required
-                    value={values[field.name] ?? ""}
-                    onChange={(event) =>
-                      setValues((current) => ({
-                        ...current,
-                        [field.name]: event.target.value,
-                      }))
-                    }
-                    disabled={busy}
-                    className="h-9 border-border bg-[color:light-dark(var(--composer),black)] pr-10 font-mono text-sm placeholder:text-subtle-foreground"
+            <div
+              key={field.name}
+              className="flex flex-wrap items-center gap-x-4 gap-y-1"
+            >
+              <Label
+                htmlFor={inputId}
+                title={[
+                  payload.purpose,
+                  field.description,
+                  `Saves to ${payload.destination.path}`,
+                ]
+                  .filter(Boolean)
+                  .join("\n")}
+                className="min-w-0 break-all font-mono text-[13px] font-normal leading-normal text-foreground"
+                translate="no"
+              >
+                {field.name}
+              </Label>
+              {/* Too narrow for one line, like a phone: the name moves above the field. */}
+              <div className="flex min-w-64 flex-1 items-center gap-1">
+                <input
+                  id={inputId}
+                  name={field.name}
+                  type={isRevealed ? "text" : "password"}
+                  placeholder="Paste here"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  required
+                  value={values[field.name] ?? ""}
+                  onChange={(event) =>
+                    setValues((current) => ({
+                      ...current,
+                      [field.name]: event.target.value,
+                    }))
+                  }
+                  className="h-9 min-w-0 flex-1 bg-transparent font-mono text-sm text-foreground outline-none placeholder:font-sans placeholder:text-subtle-foreground disabled:opacity-50 pointer-coarse:text-base"
+                />
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  className="size-8 shrink-0 text-muted-foreground"
+                  aria-label={`${isRevealed ? "Hide" : "Show"} ${field.name}`}
+                  aria-pressed={isRevealed}
+                  onClick={() =>
+                    setRevealed((current) => ({
+                      ...current,
+                      [field.name]: !current[field.name],
+                    }))
+                  }
+                >
+                  <HugeiconsIcon
+                    icon={isRevealed ? ViewOffSlashIcon : ViewIcon}
+                    className="size-4"
+                    aria-hidden="true"
                   />
-                  <Button
-                    type="button"
-                    size="icon"
-                    variant="ghost"
-                    className="absolute right-1 top-1/2 size-7 -translate-y-1/2 text-muted-foreground"
-                    aria-label={`${isRevealed ? "Hide" : "Show"} ${field.name}`}
-                    aria-pressed={isRevealed}
-                    onClick={() =>
-                      setRevealed((current) => ({
-                        ...current,
-                        [field.name]: !current[field.name],
-                      }))
-                    }
-                    disabled={busy}
-                  >
-                    <HugeiconsIcon
-                      icon={isRevealed ? ViewOffSlashIcon : ViewIcon}
-                      className="size-4"
-                      aria-hidden="true"
-                    />
-                  </Button>
-                </div>
+                </Button>
+                {index === payload.fields.length - 1 ? (
+                  <>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="font-normal text-muted-foreground"
+                      onClick={() => void cancelRequest()}
+                    >
+                      Cancel
+                    </Button>
+                    <Button type="submit" size="sm">
+                      {busy ? (
+                        <HugeiconsIcon
+                          icon={DashedLineCircleIcon}
+                          className="size-3 animate-spin"
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                      Save
+                    </Button>
+                  </>
+                ) : null}
               </div>
             </div>
           );
         })}
       </div>
-
       {formError ? (
-        <p
-          className="rounded-md border border-surface-destructive-border bg-surface-destructive px-2 py-1 text-xs text-destructive-text"
-          aria-live="polite"
-        >
+        <p role="alert" className="mt-2 text-[13px] text-destructive-text">
           {formError}
         </p>
       ) : null}
-
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3">
-        <p className="text-xs text-subtle-foreground">Never shown in chat.</p>
-        <div className="flex gap-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            disabled={busy}
-            onClick={() => void cancelRequest()}
-          >
-            Cancel
-          </Button>
-          <Button type="submit" size="sm" disabled={busy}>
-            {busy ? (
-              <HugeiconsIcon
-                icon={DashedLineCircleIcon}
-                className="size-3 animate-spin"
-                aria-hidden="true"
-              />
-            ) : null}
-            Save
-          </Button>
-        </div>
-      </div>
     </form>
   );
 }

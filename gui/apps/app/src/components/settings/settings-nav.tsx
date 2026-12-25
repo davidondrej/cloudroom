@@ -1,14 +1,15 @@
 import { useMemo } from "react";
+import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { matchPath, useLocation } from "react-router";
 import { useHostDaemon, useLocalHostDaemonAccess } from "@/hooks/useHostDaemon";
-import { usePluginSlots, type PluginFileOpenerSlot } from "@/lib/plugin-slots";
+import { usePluginSlots, type PluginFileOpenerSlot } from "@/lib/plugins/slots";
 import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
 import {
   SETTINGS_MACHINE_ROUTE_PATH,
   SETTINGS_PLUGIN_ROUTE_PATH,
   SETTINGS_PROJECT_ROUTE_PATH,
   SETTINGS_SECTION_ROUTE_PATH,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import {
   isSettingsSectionId,
   pluginHasSettingsTab,
@@ -20,6 +21,8 @@ import {
   buildPluginSettingsEntries,
   type PluginSettingsEntry,
 } from "./plugin-settings-entries";
+
+const MAC_ONLY_PLUGIN_SETTINGS = new Set(["keep-awake"]);
 
 export interface SettingsNavState {
   activeSection: SettingsSectionId | null;
@@ -34,17 +37,20 @@ export function useSettingsNavSections(
 ): readonly SettingsNavSection[] {
   const { hasDaemon } = useHostDaemon();
   const { accessState } = useLocalHostDaemonAccess();
+  const isCompactViewport = useIsCompactViewport();
 
   return useMemo(
     () =>
       SETTINGS_NAV_SECTIONS.filter(
         (section) =>
-          section.id !== "files" ||
+          // The in-app browser lives on the Mac's screen, not a phone's.
+          !(isCompactViewport && section.id === "browser") &&
+          (section.id !== "files" ||
           hasDaemon ||
           accessState !== "unavailable" ||
-          fileOpeners.length > 0,
+          fileOpeners.length > 0),
       ),
-    [accessState, fileOpeners.length, hasDaemon],
+    [accessState, fileOpeners.length, hasDaemon, isCompactViewport],
   );
 }
 
@@ -96,10 +102,12 @@ export function useSettingsNavState(): SettingsNavState {
               : "general";
 
   const installedPlugins = pluginListQuery.data?.plugins ?? [];
+  const isCompactViewport = useIsCompactViewport();
+  // Keep Awake keeps the Mac awake: a phone has nothing to set there.
   const pluginEntries = buildPluginSettingsEntries({
     installedPlugins,
     settingsSections,
-  });
+  }).filter((entry) => !(isCompactViewport && MAC_ONLY_PLUGIN_SETTINGS.has(entry.id)));
 
   return {
     activePluginId,

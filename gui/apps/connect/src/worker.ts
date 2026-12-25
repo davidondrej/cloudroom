@@ -1,5 +1,5 @@
 import { serveWithCache } from "./cache.js";
-import { OFFLINE_HEADER, codePage, messagePage, offlinePage, reconnectingPage } from "./pages.js";
+import { OFFLINE_HEADER, messagePage, offlinePage, phoneSignInPage, reconnectingPage } from "./pages.js";
 import {
   GATE_AUTH_HEADER,
   GATE_MACHINE_ID_HEADER,
@@ -9,7 +9,9 @@ import {
   LEGACY_TUNNEL_SESSION_HEADER,
   LEGACY_TUNNEL_TARGET_HEADER,
   MACHINE_CREDENTIAL_HEADER,
+  PHONE_COUNTRY_HEADER,
   PHONE_SESSION_HEADER,
+  PHONE_USER_HEADER,
   RELAY_SIGNAL_HEADER,
   SESSION_COOKIE,
   SESSION_REVOKED_HEADER,
@@ -24,13 +26,14 @@ import {
   SESSION_TTL_MS,
   accountHandles,
   accountServers,
+  cloudServer,
   beginRevokeAllSessions,
   beginRevokeSession,
-  codeHandle,
+  sessionByToken,
   completeRevokeSessions,
+  createAppCode,
   createMacSession,
   createMachine,
-  createPhoneCode,
   createPhoneSession,
   createShareCode,
   deleteAccountServers,
@@ -39,16 +42,17 @@ import {
   deleteServerByCredential,
   deviceLabelFromUserAgent,
   endSession,
-  formatCode,
   hasPhone,
+  dropAppCode,
+  redeemAppCode,
+  liveSessions,
   listSessions,
   machineByCredential,
   markSessionSeenByHash,
   newHandle,
-  normalizeCode,
   phoneUser,
   pickServer,
-  redeemCode,
+  redeemShareCode,
   registerServer,
   registerVps,
   retireAccountMacs,
@@ -60,6 +64,7 @@ import {
   serverByHandle,
   serverById,
   sessionLookup,
+  sessionWithServerLookup,
   setServerName,
   sha256Hex,
   type Server,
@@ -70,7 +75,6 @@ import { RelayTimeout, timedDb, withTimeout } from "./timeout.js";
 
 export { TunnelDO };
 
-const WRONG_CODE = "That code is wrong or expired. Get a new one in the Cloudroom desktop app.";
 const PORT = /^[1-9][0-9]{0,4}$/;
 const CLOUD_PATH = /^\/__cloud\/([a-z0-9_/-]{1,200})$/;
 const TOKEN = /^[a-f0-9]{64}$/;
@@ -87,7 +91,6 @@ const INSTALL_FILES = new Map([
 /** The only Mac headers a download keeps, so no Mac can answer it with a web page or a cookie for cloudroom.run. */
 const INSTALL_HEADERS = new Set(["cache-control", "content-encoding", "content-length", "etag", "vary", "x-room-artifact-sha256", "x-bb-artifact-sha256"]);
 const MACHINE_ALLOWED_CONNECT_RPCS = new Set(["status", "listShares", "expose", "unexpose"]);
-const MACHINE_ALLOWED_DIRECTOR_RPCS = new Set(["get", "logs"]);
 const MACHINE_ALLOWED_CLI_PLUGINS = new Set(["connect"]);
 const MACHINE_ALLOWED_INTERNAL_GET = new Set(["/internal/ws", "/internal/session/project-attachment-content"]);
 const MACHINE_ALLOWED_INTERNAL_POST = new Set([
@@ -111,6 +114,7 @@ const MACHINE_ALLOWED_API_GET = new Set([
   "/api/v1/plugins",
   "/api/v1/plugins/contributions",
   "/api/v1/threads",
+  "/api/v1/threads/by-request-id",
   "/api/v1/threads/count",
   "/api/v1/threads/running",
   "/api/v1/threads/search",
@@ -147,17 +151,29 @@ const MACHINE_ALLOWED_THREAD_POST_SUFFIXES = new Set([
 /** Phones never run Mac-to-Mac host setup jobs; only the desktop app's Mac-to-Mac session calls them. */
 const PHONE_REFUSED_CONNECT_RPCS = new Set(["runSetupJob", "setupJobStatus"]);
 const SESSION_ID = /^[a-f0-9-]{16,64}$/;
+// The phone sign-in this browser holds, so the next sign-in from the website can end it. Its own token, not its id:
+// only the browser that holds a sign-in can end it. Read by `/__signin` only, and never sent on to a Mac.
+const PREVIOUS_COOKIE = "__Host-cloudroom-previous";
 const APP_HANDLE = "app";
 const LOGIN_TOKEN = /^[\w-]+\.[\w-]+\.[\w-]+$/;
+/** The native app's PKCE challenge and verifier (phone roadmap Phase 5): 32 random bytes and their SHA-256, as hex. */
+const PKCE = /^[a-f0-9]{64}$/;
+/** Where the native app's sign-in ends: the system browser sheet closes on this scheme, and so does the app's WebView. */
+/** The iOS app's marker on its sign-in load (`/__app-signin`): a header no browser form can send. */
+const APP_HEADER = "x-cloudroom-app";
+const appReturn = (params: Record<string, string>) => `cloudroom://signin?${new URLSearchParams(params)}`;
 const MAC_HEADER = "x-cloudroom-mac";
 const EDGE_FALLBACK_HEADER = "x-cloudroom-edge-fallback";
 const PHONE_SESSION_ID_HEADER = "x-cloudroom-phone-session-id";
 const EDGE_STATIC_PATHS = /^\/(?:assets\/.+|edge-plugins\/.+|edge-plugins\.json|sw\.js|app-files\.json|gitlab\.svg)$/;
+const EDGE_HASHED_ASSET = /^\/assets\/[^/]+$/;
 const EDGE_ONLY_PATHS = /^\/(?:edge-plugins\/.+|edge-plugins\.json)$/;
-const EDGE_PLUGIN_ASSET = /^\/api\/v1\/plugins\/(automations|secrets|gpu)\/assets\/(app\.js|app\.css)$/;
+const EDGE_PLUGIN_ASSET = /^\/api\/v1\/plugins\/(automations|director|secrets|gpu|push-notifications|streamer-mode)\/assets\/(app\.js|app\.css)$/;
 // Non-secret browser marker for the offline snippet library. It grants no server access.
 const OFFLINE_COOKIE = "__Host-cloudroom-offline-session";
 const NEXT_COOKIE = "__Host-cloudroom-next";
+/** Set when the phone signs itself out: its next visit to /m asks before signing in again. */
+const SIGNED_OUT_COOKIE = "__Host-cloudroom-signed-out";
 /** The Mac a phone picked, kept while the relay shows it another Mac because that one is offline. */
 const HOME_COOKIE = "__Host-cloudroom-home";
 
@@ -278,7 +294,7 @@ async function openComputer(request: Request, env: Env, ctx: ExecutionContext, s
   const handle = (await readJson(request)).handle;
   const target = typeof handle === "string" && HANDLE.test(handle) ? await serverByHandle(env.DB, handle, true) : null;
   // Only Macs: a remote host's or VPS's address serves no app, so a sign-in there would only add a row.
-  if (!target || target.userId !== self.userId || target.id === self.id || target.ownerServerId !== null || target.vps) {
+  if (!target || target.userId !== self.userId || target.id === self.id || target.ownerServerId !== null || target.vps || target.cloud) {
     return json({ error: "That Mac is not on your account." }, 404);
   }
   if (!(await isOnline(env, target.handle))) return json({ error: "That Mac is offline.", offline: true }, 409);
@@ -317,14 +333,34 @@ export function parseVisitorHost(host: string, baseDomain: string): Visitor | nu
   return PORT.test(target) && Number(target) <= 65535 ? { handle, target } : null;
 }
 
-export function readCookie(header: string | null, name: string): string | null {
-  for (const part of (header ?? "").split(";")) {
+/**
+ * A request's cookies, as the browser sent them. Only ASCII spaces and tabs are trimmed, as browsers trim cookie names
+ * (RFC 6265). Never `trim()`: it also strips Unicode spaces, so a page on another cloudroom.run address could set
+ * `\u2000__Host-cloudroom` for the whole domain, and the relay would read it as this host's own `__Host-` cookie.
+ * A part with no "=", or with "=" first, has no name and matches no cookie.
+ */
+function cookieParts(header: string | null): { name: string; value: string; part: string }[] {
+  // One pass from each end. A regex like /[ \t]+$/ rescans long runs of inner spaces: seconds of CPU on a 128 KB header.
+  const trimmed = (text: string) => {
+    let start = 0;
+    let end = text.length;
+    while (start < end && (text[start] === " " || text[start] === "\t")) start++;
+    while (end > start && (text[end - 1] === " " || text[end - 1] === "\t")) end--;
+    return text.slice(start, end);
+  };
+  return (header ?? "").split(";").map(trimmed).filter(Boolean).map((part) => {
     const index = part.indexOf("=");
-    if (index !== -1 && part.slice(0, index).trim() === name) {
-      return part.slice(index + 1).trim();
-    }
-  }
-  return null;
+    return index === -1
+      ? { name: "", value: part, part }
+      : { name: trimmed(part.slice(0, index)), value: trimmed(part.slice(index + 1)), part };
+  });
+}
+
+/** This host's cookie `name`. Relay cookies are `__Host-` cookies, which a browser keeps once per host: a second copy was
+ *  planted (a browser bug), so neither counts. */
+export function readCookie(header: string | null, name: string): string | null {
+  const found = cookieParts(header).filter((cookie) => cookie.name === name);
+  return found.length === 1 ? found[0]!.value : null;
 }
 
 export function requestForTunnelDo(
@@ -350,10 +386,12 @@ export function requestForTunnelDo(
   ]) {
     headers.delete(name);
   }
-  const cookie = (headers.get("cookie") ?? "")
-    .split(";")
-    .map((part) => part.trim())
-    .filter((part) => part && !part.startsWith(`${SESSION_COOKIE}=`) && !part.startsWith(`${HOME_COOKIE}=`) && !part.startsWith(`${OFFLINE_COOKIE}=`))
+  // The relay's own cookies (`__Host-cloudroom` and `__Host-cloudroom-*`) stay here. The Mac and its port shares get the
+  // others unchanged, but only plain ASCII ones, as RFC 6265 defines cookies: the Mac's HTTP client refuses characters
+  // past U+00FF and would fail the request, and a look-alike name must not reach an app that trims it.
+  const cookie = cookieParts(headers.get("cookie"))
+    .filter(({ name, part }) => name !== SESSION_COOKIE && !name.startsWith(`${SESSION_COOKIE}-`) && /^[\t\x20-\x7e]*$/.test(part))
+    .map(({ part }) => part)
     .join("; ");
   if (cookie) headers.set("cookie", cookie);
   else headers.delete("cookie");
@@ -368,7 +406,8 @@ export function requestForTunnelDo(
     return new Request(request, { headers });
   }
   const token = readCookie(request.headers.get("cookie"), SESSION_COOKIE);
-  if (upgrade && token) headers.set(TUNNEL_SESSION_HEADER, token);
+  // HTTP too, so revoking a sign-in can end its open streams. The tunnel never passes it on to the Mac.
+  if (token) headers.set(TUNNEL_SESSION_HEADER, token);
   headers.set(GATE_AUTH_HEADER, "session");
   headers.set(LEGACY_GATE_AUTH_HEADER, "session");
   return new Request(request, { headers });
@@ -453,7 +492,6 @@ function isMachineAllowedRoute(rawMethod: string, rawPathname: string): boolean 
     if (pluginRpc) {
       const [, pluginId, rpcMethod] = pluginRpc;
       if (pluginId === "connect") return MACHINE_ALLOWED_CONNECT_RPCS.has(rpcMethod!);
-      if (pluginId === "director") return MACHINE_ALLOWED_DIRECTOR_RPCS.has(rpcMethod!);
       return false;
     }
     const pluginCli = /^\/api\/v1\/plugins\/([^/]+)\/cli$/u.exec(path)?.[1];
@@ -496,6 +534,8 @@ function withRevokedSession(response: Response): Response {
   const marked = new Response(response.body, response);
   marked.headers.set(SESSION_REVOKED_HEADER, "1");
   marked.headers.append("set-cookie", clearSessionCookie());
+  // Signed out from elsewhere: /m then asks before it signs in again, rather than using the website login by itself.
+  marked.headers.append("set-cookie", `${SIGNED_OUT_COOKIE}=1; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${30 * 86_400}`);
   return marked;
 }
 
@@ -524,6 +564,8 @@ async function websiteUser(env: Env, path: string, authorization: string): Promi
     method: "POST",
     headers: { authorization },
     redirect: "manual",
+    // A website that doesn't answer is "try again", never a hang: the app's sign-in sheet waits on this.
+    signal: AbortSignal.timeout(10_000),
   }).catch(() => null);
   if (verified?.status === 401) return 401;
   if (verified?.status === 403) return 403;
@@ -560,8 +602,37 @@ async function register(request: Request, env: Env): Promise<Response> {
   return json({ handle, credential, serverUrl: `https://${handle}.${env.BASE_DOMAIN}` });
 }
 
-async function cloud(request: Request, path: string, url: URL, env: Env, token: string): Promise<Response> {
-  const headers = new Headers({ [PHONE_SESSION_HEADER]: token });
+/**
+ * The relay vouches for the phone's account to the website, which then needn't call back on reads (ADR
+ * 20261119-190100): `<user>.<expiry ms>.<Ed25519 signature, base64url>`, good for a minute. It covers the session
+ * token's hash, the method and the website path, so it proves only this request. The relay signs with a private key
+ * only it holds (`PHONE_PROOF_KEY`); the website checks with the public one, so it can't make a proof. The relay
+ * checked the session just before. Off without the key.
+ */
+let proofKey: { source: string; key: CryptoKey } | null = null;
+async function vouch(env: Env, userId: string, token: string, method: string, path: string): Promise<string | null> {
+  const source = env.PHONE_PROOF_KEY?.trim();
+  if (!source) return null;
+  // A malformed key gives no proof, so the website checks the session with the relay as before, instead of a 500.
+  try {
+    if (proofKey?.source !== source) {
+      const der = Uint8Array.from(atob(source), (char) => char.charCodeAt(0));
+      proofKey = { source, key: await crypto.subtle.importKey("pkcs8", der, { name: "Ed25519" }, false, ["sign"]) };
+    }
+    const expires = Date.now() + 60_000;
+    const message = `phone-user:${userId}:${expires}:${await sha256Hex(token)}:${method}:${path}`;
+    const signature = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, proofKey.key, new TextEncoder().encode(message)));
+    const base64url = btoa(String.fromCharCode(...signature)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return `${userId}.${expires}.${base64url}`;
+  } catch {
+    return null;
+  }
+}
+
+async function cloud(request: Request, path: string, url: URL, env: Env, token: string, userId: string): Promise<Response> {
+  const headers = new Headers({ [PHONE_SESSION_HEADER]: token, [PHONE_COUNTRY_HEADER]: String(request.cf?.country ?? "") });
+  const vouched = await vouch(env, userId, token, request.method, `/api/connect/cloud/${path}`);
+  if (vouched) headers.set(PHONE_USER_HEADER, vouched);
   for (const name of ["accept", "content-type"]) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
@@ -749,6 +820,17 @@ export async function accountSignedOut(request: Request, env: Env): Promise<Resp
   return json({ revoked });
 }
 
+/** The website, before a push: which of the account's phone sessions (token hashes, at most 10) are still signed in. */
+async function phoneSessionsLive(request: Request, env: Env): Promise<Response> {
+  const verified = await websiteCall(request, env);
+  if (verified instanceof Response) return verified;
+  const hashes = verified.body.sessions;
+  if (!Array.isArray(hashes) || hashes.length > 10 || !hashes.every((hash) => typeof hash === "string" && TOKEN.test(hash))) {
+    return json({ error: "Invalid sessions." }, 400);
+  }
+  return json({ live: await liveSessions(env.DB, verified.userId, hashes as string[]) });
+}
+
 /** Apps seen in this window get "threads changed"; older installs that never come back don't. */
 const SIGNAL_SEEN_MS = 30 * 86_400_000;
 /** The website says an account's Cloud threads changed (#237): notifies connected Mac-off PWAs and (unless
@@ -785,10 +867,81 @@ async function phonesChanged(request: Request, env: Env, ctx: ExecutionContext):
   return json({ ok: true }, 202);
 }
 
+/** Ends one sign-in and the ones made from it (its port shares), and closes their open connections on every Mac. The
+ *  Mac's per-phone sign-out and the phone's own Sign out both use it. */
+async function revokeOne(env: Env, userId: string, sessionId: string): Promise<Response> {
+  const { sessionIds, tokenHashes } = await beginRevokeSession(env.DB, userId, sessionId);
+  if (sessionIds.length > 0) {
+    const revokeBody = JSON.stringify({ sessionIds, tokenHashes });
+    const closed = await Promise.all([
+      ...(await accountHandles(env.DB, userId)).map((handle) =>
+        env.TUNNEL_DO.get(env.TUNNEL_DO.idFromName(handle))
+          .fetch(
+            new Request(`https://${handle}.${env.BASE_DOMAIN}/__control/revoke-session`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: revokeBody,
+            }),
+          )
+          .then((response) => response.ok, () => false),
+      ),
+      phoneEventsStub(env, userId)
+        .fetch(
+          new Request(`https://phone.${env.BASE_DOMAIN}/__control/revoke-session`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: revokeBody,
+          }),
+        )
+        .then((response) => response.ok, () => false),
+    ]);
+    if (closed.includes(false)) {
+      return json({ error: "Could not close that session's connections. Try again." }, 503);
+    }
+    await completeRevokeSessions(env.DB, tokenHashes);
+  }
+  return json({ revoked: sessionIds.length > 0 });
+}
+
+/** The phone's own Sign out, with its Mac on or off: never the Mac's desktop sign-out. Clears the phone's cookies. */
+async function signOutHere(request: Request, url: URL, env: Env, userId: string, session: Session): Promise<Response> {
+  if (request.headers.get("origin") !== url.origin) return json({ error: "Wrong origin." }, 403);
+  const done = await revokeOne(env, userId, session.id);
+  if (!done.ok) return done;
+  const out = json({ ok: true });
+  out.headers.append("set-cookie", `${SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`);
+  out.headers.append("set-cookie", homeCookie(null));
+  out.headers.append("set-cookie", `${SIGNED_OUT_COOKIE}=1; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${30 * 86_400}`);
+  return out;
+}
+
+/** Sign out all phones (the Mac, or the website for an account with or without a Mac): ends every relay sign-in of
+ *  the account and closes its phones' open connections. */
+async function signOutPhones(env: Env, userId: string): Promise<Response> {
+  const { revoked, tokenHashes } = await beginRevokeAllSessions(env.DB, userId);
+  const closed = await Promise.all([
+    controlAll(env, await accountHandles(env.DB, userId), "revoke-visitors"),
+    phoneEventsStub(env, userId)
+      .fetch(new Request(`https://phone.${env.BASE_DOMAIN}/__control/revoke-visitors`, { method: "POST" }))
+      .then((response) => response.ok, () => false),
+  ]);
+  if (!closed.every(Boolean)) {
+    return json({ error: "Could not close phone connections. Try again." }, 503);
+  }
+  await completeRevokeSessions(env.DB, tokenHashes);
+  return json({ revoked });
+}
+
 async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (request.method === "POST" && url.pathname === "/api/threads-changed") return threadsChanged(request, env, ctx);
   if (request.method === "POST" && url.pathname === "/api/phones-changed") return phonesChanged(request, env, ctx);
   if (request.method === "POST" && url.pathname === "/api/account-signed-out") return accountSignedOut(request, env);
+  // The website's Settings > Phones > Sign out all phones: an account with no Mac has no other way to end them.
+  if (request.method === "POST" && url.pathname === "/api/account/phones/revoke") {
+    const verified = await websiteCall(request, env);
+    return verified instanceof Response ? verified : signOutPhones(env, verified.userId);
+  }
+  if (request.method === "POST" && url.pathname === "/api/phone-sessions/live") return phoneSessionsLive(request, env);
   if (request.method === "POST" && url.pathname === "/api/register") {
     return register(request, env);
   }
@@ -820,37 +973,7 @@ async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext)
       if (typeof sessionId !== "string" || !SESSION_ID.test(sessionId)) {
         return json({ error: "Invalid sessionId." }, 400);
       }
-      const { sessionIds, tokenHashes } = await beginRevokeSession(env.DB, server.userId, sessionId);
-      if (sessionIds.length > 0) {
-        const revokeBody = JSON.stringify({ sessionIds });
-        const closed = await Promise.all([
-          ...(await accountHandles(env.DB, server.userId)).map((handle) =>
-            env.TUNNEL_DO.get(env.TUNNEL_DO.idFromName(handle))
-              .fetch(
-                new Request(`https://${handle}.${env.BASE_DOMAIN}/__control/revoke-session`, {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: revokeBody,
-                }),
-              )
-              .then((response) => response.ok, () => false),
-          ),
-          phoneEventsStub(env, server.userId)
-            .fetch(
-              new Request(`https://phone.${env.BASE_DOMAIN}/__control/revoke-session`, {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: revokeBody,
-              }),
-            )
-            .then((response) => response.ok, () => false),
-        ]);
-        if (closed.includes(false)) {
-          return json({ error: "Could not close that session's connections. Try again." }, 503);
-        }
-        await completeRevokeSessions(env.DB, tokenHashes);
-      }
-      return json({ revoked: sessionIds.length > 0 });
+      return revokeOne(env, server.userId, sessionId);
     }
     if (url.pathname === "/api/machines") return addMachine(request, env, server);
     if (url.pathname === "/api/machines/revoke") return removeMachine(request, env, server);
@@ -858,41 +981,13 @@ async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext)
       await retireServer(env.DB, server.id);
       return json({ ok: true });
     }
-    if (url.pathname === "/api/phone-code") {
-      const created = await createPhoneCode(env.DB, server);
-      if (!created) return json({ error: "Unknown Mac." }, 401);
-      const { code, expiresAt } = created;
-      const formatted = formatCode(code);
-      return json({
-        code: formatted,
-        expiresAt,
-        url: `https://${env.BASE_DOMAIN}/pair?code=${formatted}`,
-      });
-    }
     if (url.pathname === "/api/phone-sessions/revoke") {
-      const { revoked, tokenHashes } = await beginRevokeAllSessions(env.DB, server.userId);
-      const closed = await Promise.all([
-        controlAll(env, await accountHandles(env.DB, server.userId), "revoke-visitors"),
-        phoneEventsStub(env, server.userId)
-          .fetch(new Request(`https://phone.${env.BASE_DOMAIN}/__control/revoke-visitors`, { method: "POST" }))
-          .then((response) => response.ok, () => false),
-      ]);
-      if (!closed.every(Boolean)) {
-        return json({ error: "Could not close phone connections. Try again." }, 503);
-      }
-      await completeRevokeSessions(env.DB, tokenHashes);
-      return json({ revoked });
+      return signOutPhones(env, server.userId);
     }
   }
-  if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/pair")) {
-    const raw = url.searchParams.get("code");
-    if (raw === null && url.pathname === "/") return redirect(`${new URL(env.WEBSITE_URL).origin}/m`);
-    if (raw === null) return codePage("/pair", undefined, 200);
-    const code = normalizeCode(raw);
-    const handle = code === null ? null : await codeHandle(env.DB, code);
-    if (code === null || handle === null) return codePage("/pair", WRONG_CODE);
-    return redirect(`https://${handle}.${env.BASE_DOMAIN}/__pair?code=${code}`);
-  }
+  if (request.method === "GET" && url.pathname === "/") return redirect(new URL("/m", env.WEBSITE_URL).href);
+  // Old QR links and the release health check still open /pair.
+  if (request.method === "GET" && url.pathname === "/pair") return phoneSignInPage(env.WEBSITE_URL, 200);
   return text("Not found\n", 404);
 }
 
@@ -920,6 +1015,23 @@ function publicAppFile(request: Request, url: URL, env: Env): Promise<Response> 
   return env.ASSETS && request.method === "GET" && PUBLIC_APP_FILES.test(url.pathname) ? env.ASSETS.fetch(request) : null;
 }
 
+/** Exact content-hashed Vite bundles from our own trusted deployment serve straight from edge before D1/DO/Mac.
+ *  Older/dev builds whose hash isn't in ASSETS miss (404) and fall through to the authenticated per-Mac path. */
+async function edgeHashedAsset(request: Request, url: URL, env: Env): Promise<Response | null> {
+  if (!env.ASSETS || (request.method !== "GET" && request.method !== "HEAD")) return null;
+  if (!EDGE_HASHED_ASSET.test(url.pathname)) return null;
+  const asset = await env.ASSETS.fetch(request).catch(() => null);
+  if (!asset?.ok || (asset.headers.get("content-type") ?? "").startsWith("text/html")) {
+    void asset?.body?.cancel().catch(() => {});
+    return null;
+  }
+  if (request.method === "HEAD") void asset.body?.cancel().catch(() => {});
+  const response = new Response(request.method === "HEAD" ? null : asset.body, asset);
+  response.headers.set(EDGE_FALLBACK_HEADER, "edge");
+  response.headers.set("cache-control", "public, max-age=31536000, immutable");
+  return response;
+}
+
 /** A browser can only save an install download, never open it as a page on cloudroom.run. */
 function installFile(response: Response, contentType: string): Response {
   const download = new Response(response.body, response);
@@ -944,7 +1056,8 @@ async function visitor(
   trace.stage = "server lookup";
   const server = await serverByHandle(env.DB, handle, isTunnel);
   trace.stage = "mac";
-  if (!server) {
+  // A no-Mac account's stand-in has no address of its own: phones use it only through app.cloudroom.run.
+  if (!server || server.cloud) {
     return wantsHtml(request)
       ? messagePage("Not found", "This Cloudroom address does not exist.", 404)
       : text("Not found\n", 404);
@@ -970,6 +1083,8 @@ async function visitor(
   if (server.vps) return target === null || url.pathname.startsWith("/__") ? text("Not found\n", 404) : vpsForward(request, env, server, target);
 
   if (server.ownerServerId === null && target === null) {
+    const hashed = await edgeHashedAsset(request, url, env);
+    if (hashed) return hashed;
     const installType = request.method === "GET" ? INSTALL_FILES.get(url.pathname) : undefined;
     if (installType !== undefined) {
       return installFile(await callMac(stub, requestForTunnelDo(request, null)), installType);
@@ -999,17 +1114,9 @@ async function visitor(
   }
 
   if (url.pathname === "/__pair") {
-    const code = normalizeCode(url.searchParams.get("code") ?? "");
-    const label = target === null ? deviceLabelFromUserAgent(request.headers.get("user-agent"), "Phone") : null;
-    const token = code === null ? null : await redeemCode(env.DB, code, server, target, label);
-    if (token === null) {
-      return target === null
-        ? codePage("/__pair", WRONG_CODE)
-        : messagePage("Link expired", "Open the link again.", 400);
-    }
-    if (target === null && label !== null) {
-      notifySessionConnected(env, ctx, server.handle, { label, kind: "phone", at: Date.now() });
-    }
+    if (target === null) return phoneSignInPage(env.WEBSITE_URL, 410);
+    const token = await redeemShareCode(env.DB, url.searchParams.get("code") ?? "", server, target);
+    if (token === null) return messagePage("Link expired", "Open the link again.", 400);
     return redirect(returnUrl(serverOrigin(server, target, env), url.searchParams.get("return")), sessionCookie(token));
   }
 
@@ -1049,7 +1156,11 @@ async function visitor(
     if (cloudPath === "events") {
       return phoneEventsSocket(request, url, env, session?.userId ?? server.userId, session?.id);
     }
-    return cloud(request, cloudPath, url, env, token);
+    return cloud(request, cloudPath, url, env, token, server.userId);
+  }
+  // A phone on a Mac's own address (an older install) signs out the same way.
+  if (request.method === "POST" && url.pathname === "/__signout" && signedIn && session?.isPhone && target === null) {
+    return signOutHere(request, url, env, server.userId, session);
   }
 
   if (url.pathname === "/__share") {
@@ -1073,7 +1184,7 @@ async function visitor(
       return sessionRevoked ? withRevokedSession(denied) : denied;
     }
     if (target === null) {
-      const denied = codePage("/__pair");
+      const denied = phoneSignInPage(env.WEBSITE_URL, 401);
       return sessionRevoked ? withRevokedSession(denied) : denied;
     }
     const hop = redirect(shareHop(server, target, url.pathname + url.search, env));
@@ -1163,6 +1274,14 @@ async function forward(
   knownOffline = false,
 ): Promise<Response> {
   const pathname = new URL(request.url).pathname;
+  // A no-Mac stand-in has no tunnel: the phone gets the edge copy of the app, which runs on Cloud threads alone.
+  if (server.cloud) {
+    const edge = target === null ? await edgeAppFallback(request, pathname, env, server, true) : null;
+    if (edge) return edge;
+    return wantsHtml(request)
+      ? offlinePage(null)
+      : new Response("cloudroom: no Mac on this account\n", { status: 503, headers: { [TUNNEL_OFFLINE_HEADER]: "1" } });
+  }
   if (isPhone && target === null && isPhoneRefused(request.method, pathname)) {
     return text("Phones cannot run Mac setup jobs\n", 403);
   }
@@ -1241,33 +1360,117 @@ async function forward(
   return response;
 }
 
+/** Ends a phone sign-in by its token, with its port shares and open connections. False: its connections didn't close. */
+async function endPhoneSession(env: Env, token: string): Promise<boolean> {
+  const session = await sessionByToken(env.DB, token);
+  if (!session) return true;
+  const owner = session.userId ?? (await serverById(env.DB, session.serverId))?.userId;
+  if (!owner) {
+    await endSession(env.DB, token);
+    return true;
+  }
+  return (await revokeOne(env, owner, session.id)).ok;
+}
 async function signIn(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const website = new URL(env.WEBSITE_URL);
   const setup = `${website.origin}/m`;
   if (request.headers.get("origin") !== website.origin) return redirect(setup);
-  const login = (await request.formData().catch(() => null))?.get("token");
-  if (typeof login !== "string" || login.length > 8192 || !LOGIN_TOKEN.test(login)) return redirect(setup);
-  const verify = () => websiteUser(env, "/api/connect/phone-sign-in", `Bearer ${login}`);
-  const userId = await verify();
-  if (userId === 401) return redirect(setup);
-  if (userId === 403) return messagePage("No access yet", "This Cloudroom account can't use the app yet.", 403);
-  if (userId === null) return messagePage("Try again", "Cloudroom could not check your sign-in. Try again soon.", 503);
-  const [mac] = (await accountServers(env.DB, userId)).sort((a, b) => (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0));
-  if (!mac) return redirect(`${setup}?setup=computer`, clearSessionCookie(), homeCookie(null));
-  const label = deviceLabelFromUserAgent(request.headers.get("user-agent"), "Phone");
-  const token = await createPhoneSession(env.DB, mac.id, userId, label);
-  // A login signed out while this ran (password reset, #1920) must not leave a session, so it is checked again.
-  if (token === null || (await verify()) !== userId) {
-    if (token !== null) await endSession(env.DB, token);
-    return redirect(setup);
+  const form = await request.formData().catch(() => null);
+  const login = form?.get("token");
+  // The native app's sign-in sends its PKCE challenge: every outcome then goes back to the app, never to a page in the
+  // browser sheet, and success is a one-time code for the app's WebView instead of a cookie here (phone roadmap Phase 5).
+  const challenge = form?.get("app");
+  const app = typeof challenge === "string" && PKCE.test(challenge) ? challenge : null;
+  const fail = (error: string, page: () => Response) => (app ? redirect(appReturn({ error })) : page());
+  // Anything that fails while the app waits (a lookup that times out) still goes back to the app, never a bare error page.
+  const run = async (): Promise<Response> => {
+    if (typeof login !== "string" || login.length > 8192 || !LOGIN_TOKEN.test(login)) return fail("signin", () => redirect(setup));
+    const verify = () => websiteUser(env, "/api/connect/phone-sign-in", `Bearer ${login}`);
+    const userId = await verify();
+    if (userId === 401) return fail("signin", () => redirect(setup));
+    if (userId === 403) return fail("no-access", () => messagePage("No access yet", "This Cloudroom account can't use the app yet.", 403));
+    if (userId === null) return fail("unavailable", () => messagePage("Try again", "Cloudroom could not check your sign-in. Try again soon.", 503));
+    // An account with no Mac gets its stand-in, so the phone runs Cloud threads from the edge copy (phone roadmap, Phase 4).
+    const [mac = await cloudServer(env.DB, userId)] = (await accountServers(env.DB, userId)).sort(
+      (a, b) => (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0),
+    );
+    if (app) {
+      const code = await createAppCode(env.DB, mac, userId, app).catch(() => null);
+      if (code === null) return fail("unavailable", () => redirect(setup));
+      // Checked again after the code exists, like a session below: a login signed out meanwhile gets nothing.
+      if ((await verify()) !== userId) {
+        await dropAppCode(env.DB, code, app).catch(() => {});
+        return fail("signin", () => redirect(setup));
+      }
+      return redirect(appReturn({ code }));
+    }
+    const label = deviceLabelFromUserAgent(request.headers.get("user-agent"), "Phone");
+    const token = await createPhoneSession(env.DB, mac.id, userId, label);
+    // A login signed out while this ran (password reset, #1920) must not leave a session, so it is checked again.
+    if (token === null || (await verify()) !== userId) {
+      if (token !== null) await endSession(env.DB, token);
+      return redirect(setup);
+    }
+    // The sign-in it replaces ends, another account's included: its pushes, shares and connections stop with it. The
+    // website posts here from another site, so the browser leaves out the Lax session cookie: the None cookie holds it.
+    // A sign-in that can't end the old one doesn't happen.
+    const cookies = request.headers.get("cookie");
+    for (const replaced of new Set([sessionToken(request), readCookie(cookies, PREVIOUS_COOKIE)])) {
+      if (replaced && replaced !== token && !(await endPhoneSession(env, replaced).catch(() => false))) {
+        await endSession(env.DB, token);
+        return messagePage("Try again", "Cloudroom could not sign out this phone's last sign-in. Try again soon.", 503);
+      }
+    }
+    // The stand-in has no Mac to tell.
+    if (!mac.cloud) notifySessionConnected(env, ctx, mac.handle, { label, kind: "phone", at: Date.now() });
+    return redirect(
+      shareReturn(readCookie(cookies, NEXT_COOKIE)),
+      sessionCookie(token),
+      `${PREVIOUS_COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=${SESSION_TTL_MS / 1000}`,
+      homeCookie(null),
+      `${SIGNED_OUT_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`,
+      `${NEXT_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=0`,
+    );
+  };
+  return app ? run().catch(() => redirect(appReturn({ error: "unavailable" }))) : run();
+}
+
+/**
+ * The native app's first WebView load spends the one-time code from `/__signin` with its PKCE verifier, and gets an
+ * account session like a phone signed in at /m. Only a load the app itself made: a page on another site must not post
+ * an attacker's code here and sign this browser in as the attacker (login CSRF). The iOS app sends `x-cloudroom-app`,
+ * which no form can; Android's WebView can't add headers to a POST, but sends `Sec-Fetch-Site: none`, which no other
+ * site's form can either. A browser that sends neither is refused.
+ */
+async function appSignIn(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const site = request.headers.get("sec-fetch-site");
+  const native = request.headers.get(APP_HEADER) === "1" ? site === null || site === "none" : site === "none";
+  if (!native) return text("Forbidden\n", 403);
+  const form = await request.formData().catch(() => null);
+  const code = form?.get("code"), verifier = form?.get("verifier");
+  if (typeof code !== "string" || !TOKEN.test(code) || typeof verifier !== "string" || !PKCE.test(verifier)) {
+    return redirect(appReturn({ error: "expired" }));
   }
-  notifySessionConnected(env, ctx, mac.handle, { label, kind: "phone", at: Date.now() });
-  return redirect(
-    shareReturn(readCookie(request.headers.get("cookie"), NEXT_COOKIE)),
-    sessionCookie(token),
-    homeCookie(null),
-    `${NEXT_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=0`,
-  );
+  const label = deviceLabelFromUserAgent(request.headers.get("user-agent"), "Phone");
+  let spent: Awaited<ReturnType<typeof redeemAppCode>>;
+  try {
+    spent = await redeemAppCode(env.DB, code, verifier, label);
+  } catch {
+    return redirect(appReturn({ error: "unavailable" }));
+  }
+  if (!spent) return redirect(appReturn({ error: "expired" }));
+  // The sign-in it replaces ends with its port shares and connections, as on the website's sign-in, or this one doesn't happen.
+  const replaced = sessionToken(request);
+  if (replaced && replaced !== spent.token && !(await endPhoneSession(env, replaced).catch(() => false))) {
+    await endSession(env.DB, spent.token).catch(() => {});
+    return redirect(appReturn({ error: "unavailable" }));
+  }
+  const mac = await serverById(env.DB, spent.serverId).catch(() => null);
+  if (mac && !mac.cloud) notifySessionConnected(env, ctx, mac.handle, { label, kind: "phone", at: Date.now() });
+  const signedIn = redirect("/", sessionCookie(spent.token), homeCookie(null), `${SIGNED_OUT_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`);
+  // A new sign-in, maybe another account: the last one's service worker and saved copies go (iOS 17+, Android).
+  signedIn.headers.set("clear-site-data", '"cache", "storage"');
+  return signedIn;
 }
 
 function shareReturn(value: string | null): string {
@@ -1289,7 +1492,7 @@ async function switchMac(request: Request, url: URL, env: Env, token: string, us
   if (request.headers.get("origin") !== url.origin) return json({ error: "Wrong origin." }, 403);
   const handle = (await readJson(request)).handle;
   const mac = typeof handle === "string" && HANDLE.test(handle) ? await serverByHandle(env.DB, handle, true) : null;
-  if (!mac || mac.userId !== userId || mac.ownerServerId !== null || mac.vps || !(await pickServer(env.DB, token, mac))) {
+  if (!mac || mac.userId !== userId || mac.ownerServerId !== null || mac.vps || mac.cloud || !(await pickServer(env.DB, token, mac))) {
     return json({ error: "That Mac is not on your account." }, 404);
   }
   const switched = json({ ok: true });
@@ -1319,7 +1522,8 @@ async function pageMac(
   const kept = readCookie(request.headers.get("cookie"), HOME_COOKIE);
   const home = kept === null ? null : ((await accountServers(env.DB, picked.userId)).find((mac) => mac.handle === kept && mac.id !== picked.id) ?? null);
   if (home && (await isOnline(env, home.handle)) && (await pickServer(env.DB, token, home))) return { server: home, home: null };
-  const status = await macStatus(env, picked.handle);
+  // The stand-in never connects: it is always offline.
+  const status = picked.cloud ? "offline" : await macStatus(env, picked.handle);
   if (status !== "online") {
     const other = await onlineMac(env, picked);
     if (other && (await pickServer(env.DB, token, other))) return { server: other, ...(home ? {} : { home: picked.handle }) };
@@ -1330,11 +1534,14 @@ async function pageMac(
 
 async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (request.method === "POST" && url.pathname === "/__signin") return signIn(request, env, ctx);
+  if (request.method === "POST" && url.pathname === "/__app-signin") return appSignIn(request, env, ctx);
+  const hashed = await edgeHashedAsset(request, url, env);
+  if (hashed) return hashed;
   const token = sessionToken(request);
-  const lookup = token ? await sessionLookup(env.DB, token) : { status: "missing" as const };
+  const lookup = token ? await sessionWithServerLookup(env.DB, token) : { status: "missing" as const };
   const session = lookup.status === "active" ? lookup.session : null;
   const sessionRevoked = lookup.status === "revoked";
-  // `/__cloud/*` talks to the cloud backend by `session.userId` and never needs the picked Mac row from D1.
+  // `/__cloud/*` talks to the cloud backend by `session.userId` and never needs the picked Mac row.
   const cloudPath = CLOUD_PATH.exec(url.pathname)?.[1];
   if (cloudPath !== undefined) {
     if (!token || !session?.userId || session.target !== null) {
@@ -1345,9 +1552,9 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
     if (cloudPath === "events") {
       return phoneEventsSocket(request, url, env, session.userId, session.id);
     }
-    return cloud(request, cloudPath, url, env, token);
+    return cloud(request, cloudPath, url, env, token, session.userId);
   }
-  const picked = session?.userId && session.target === null ? await serverById(env.DB, session.serverId) : null;
+  const picked = lookup.status === "active" && session?.userId && session.target === null ? lookup.server : null;
   if (!token || !session?.userId || !picked || picked.userId !== session.userId) {
     const mac = url.searchParams.get("mac") ?? "";
     if (url.pathname === "/__share" && HANDLE.test(mac)) {
@@ -1356,8 +1563,10 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
         return sessionRevoked ? withRevokedSession(hop) : hop;
       }
       url.searchParams.delete("signin");
+      // A signed-out phone keeps its flag here too: /m asks before it signs the phone in again.
+      const out = sessionRevoked || readCookie(request.headers.get("cookie"), SIGNED_OUT_COOKIE) !== null;
       const hop = redirect(
-        `${new URL(env.WEBSITE_URL).origin}/m?share=1`,
+        `${new URL(env.WEBSITE_URL).origin}/m?share=1${out ? "&signed_out=1" : ""}`,
         `${NEXT_COOKIE}=${encodeURIComponent(url.pathname + url.search)}; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=900`,
       );
       return sessionRevoked ? withRevokedSession(hop) : hop;
@@ -1368,17 +1577,26 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
       const denied = text("Sign in required\n", 401);
       return sessionRevoked ? withRevokedSession(denied) : denied;
     }
-    const hop = redirect(`${new URL(env.WEBSITE_URL).origin}/m`);
+    // Signed out here, or ended from elsewhere: /m asks before it signs this phone in again, rather than doing it by
+    // itself with the website login the phone still has.
+    const out = sessionRevoked || readCookie(request.headers.get("cookie"), SIGNED_OUT_COOKIE) !== null;
+    const hop = redirect(`${new URL(env.WEBSITE_URL).origin}/m${out ? "?signed_out=1" : ""}`);
     return sessionRevoked ? withRevokedSession(hop) : hop;
   }
   ctx.waitUntil(markSessionSeenByHash(env.DB, session.tokenHash).catch(() => {}));
+  // The service worker asks before it shows a push's text: still signed in, and to which account (a hash).
+  if (request.method === "GET" && url.pathname === "/__session") {
+    return json({ account: (await sha256Hex(`cloudroom-account:${session.userId}`)).slice(0, 16) });
+  }
   if (request.method === "POST" && url.pathname === "/__mac") {
     return switchMac(request, url, env, token, session.userId);
   }
+  // Sign out in the app: ends this phone's session only.
+  if (request.method === "POST" && url.pathname === "/__signout") return signOutHere(request, url, env, session.userId, session);
   if (url.pathname === "/__share") {
     const handle = url.searchParams.get("mac") ?? "";
     const mac = HANDLE.test(handle) ? await serverByHandle(env.DB, handle, true) : null;
-    if (!mac || mac.userId !== session.userId || mac.ownerServerId !== null || mac.vps) {
+    if (!mac || mac.userId !== session.userId || mac.ownerServerId !== null || mac.vps || mac.cloud) {
       // Unknown and other accounts' handles get the same page, so it never confirms a handle exists (#1679).
       // Signing out of the website keeps this relay session, so a private window is the way in.
       if (mac?.userId === session.userId || !wantsHtml(request)) return text("Not found\n", 404);
@@ -1391,10 +1609,14 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
     return shareRedirect(env, mac, url, token);
   }
   if (url.pathname.startsWith("/__")) return text("Not found\n", 404);
+  // A phone on the no-Mac stand-in polls the version: the account's first Mac coming online moves it there.
+  const firstMac = picked.cloud && url.pathname === "/api/v1/system/version" ? await onlineMac(env, picked) : null;
   const { server, home, offline } =
     request.method === "GET" && wantsHtml(request)
       ? await pageMac(request, env, token, picked)
-      : { server: picked, offline: false };
+      : firstMac && token && (await pickServer(env.DB, token, firstMac))
+        ? { server: firstMac, offline: false }
+        : { server: picked, offline: false };
   const proxied =
     request.headers.get("origin") === url.origin ? withOrigin(request, serverOrigin(server, null, env)) : request;
   const response = await forward(proxied, env, ctx, server, null, true, offline === true);
@@ -1417,7 +1639,7 @@ function guardFromOtherAddresses(request: Request, response: Response): Response
   const previous = readCookie(request.headers.get("cookie"), OFFLINE_COOKIE);
   const snippets = new URL(request.url).pathname === "/__cloud/snippets";
   const signingIn = previous && response.headers.getAll("Set-Cookie").some(cookie => cookie.startsWith(SESSION_COOKIE + "="));
-  const loginPage = wantsHtml(request) && (/\/m(\?(?:share=1|setup=computer))?$/.test(response.headers.get("location") ?? "") || !sessionToken(request));
+  const loginPage = wantsHtml(request) && (/\/m(\?(?:share=1|setup=computer|signed_out=1|share=1&signed_out=1))?$/.test(response.headers.get("location") ?? "") || !sessionToken(request));
   if (previous && (signingIn || loginPage || (response.status === 401 && (snippets || wantsHtml(request))))) {
     guarded.headers.append("set-cookie", clearOfflineCookie());
   } else if (!previous && response.ok && snippets) {

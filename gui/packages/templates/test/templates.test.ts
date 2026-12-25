@@ -40,6 +40,9 @@ describe("@cloudroom/templates", () => {
 
     expect(guide).toContain("@thread:thr_abc123");
     expect(guide).toContain("do not construct thread URLs manually");
+    expect(guide).toContain("Idle burn");
+    expect(guide).toContain("No command running");
+    expect(guide).toContain("usage --threads --json");
   });
 
   it("renders agent thread messages without inline reply guidance", () => {
@@ -85,6 +88,13 @@ describe("@cloudroom/templates", () => {
       expect(rendered).not.toMatch(/\{\{|\n\n\n/u);
       // #2257: the "Built with Cloudroom" line goes on new PR and issue descriptions, never on reviews.
       expect(rendered).toContain("(the description only, never reviews or comments)");
+      // #4540: a bare `git pull --rebase` on a pushed branch tracking main rewrote pushed commits; pull the push branch, merge main.
+      expect(rendered).toContain(
+        "run `git pull --rebase <remote> <branch>` for the branch you push to",
+      );
+      expect(rendered).toContain(
+        "To bring main into another branch, merge it: `git pull --no-rebase origin main`. Never rebase commits you already pushed.",
+      );
     }
     // Each kind of thread gets only its own lines.
     const local = systemPrompt("local");
@@ -129,6 +139,14 @@ describe("@cloudroom/templates", () => {
     expect(cloud).toContain("a quiet wait (polling, `sleep`, a background watcher) stops after 10 minutes.");
     expect(cloud).toContain("Wait for GitHub CI with `room-cli wait ci");
     expect(cloud).not.toContain("awake for 2 hours, then stop");
+    // #4443: only Cloud threads have an MCP Sign in button; Local ones sign in with `/mcp` in that account's `claude`,
+    // started in the thread's folder (project-scoped servers) on the machine it runs on (SSH, paired).
+    expect(cloud).toContain("click Sign in above the message box.");
+    expect(local).not.toContain("above the message box");
+    expect(local).toContain(
+      "run `claude` in this thread's folder on the computer it runs on, with this thread's exact `CLAUDE_CONFIG_DIR` (if set), then `/mcp` and send the next message.",
+    );
+    expect(cloud).not.toContain("then `/mcp`");
   });
 
   it("offers Mac access and Local computer use on every platform", () => {
@@ -238,9 +256,13 @@ describe("@cloudroom/templates", () => {
         "Previous note:",
         "Goal: Fixing login.",
         "Percent: 50",
-        "Keep the goal word for word.",
-        "Change it only when the user changed the main goal, or to the past tense once it is reached.",
-        "If none of the agent's replies below changes it, keep the state word for word too.",
+        "Keep the goal if the thread is still working on that exact same specific subject.",
+        "Update or narrow the goal when:",
+        "- the thread moved from exploring or picking to a specific feature, bug, or topic",
+        "- an earlier task finished and the thread moved on to a new task",
+        "- the previous goal is too generic to identify this thread on its own",
+        "- the goal is now reached (switch to past tense)",
+        "If none of the agent's replies below changes where things stand, keep the state too.",
         "",
         "Thread name: Fix login",
         "",

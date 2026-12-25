@@ -9,15 +9,15 @@ import {
 } from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { Card, errorText } from "./CloudEnvironmentSettingsSection";
 import { SETTINGS_DROPDOWN_CONTENT_CLASS, SETTINGS_DROPDOWN_TRIGGER_CLASS } from "./settings-dropdown";
 
 const KEY = ["cloudroom-thread-access"];
 const LEVELS: { id: ThreadAccessLevel; label: string; description: string; icon: string }[] = [
-  { id: "off", label: "Off", description: "Agents can't read or message other threads.", icon: "Unavailable" },
+  { id: "off", label: "Off", description: "Agents can't read, message, or stop other threads.", icon: "Unavailable" },
   { id: "read", label: "Read", description: "Read other threads' chats. No messages.", icon: "Eye" },
-  { id: "full", label: "Full", description: "Read and message other threads.", icon: "Zap" },
+  { id: "full", label: "Full", description: "Read, message, and stop other threads.", icon: "Zap" },
 ];
 
 export function ThreadAccessSettingsSection() {

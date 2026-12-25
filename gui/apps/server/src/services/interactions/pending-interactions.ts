@@ -33,7 +33,6 @@ import {
   type PendingInteractionCreate,
   type PendingInteractionResolution,
   type Thread,
-  type ThreadChangeMetadata,
 } from "@cloudroom/domain";
 import type { HostDaemonCommand } from "@cloudroom/host-daemon-contract";
 import {
@@ -92,11 +91,6 @@ interface ResolvePendingInteractionArgs {
   interactionId: string;
   resolution: PendingInteractionResolution;
   threadId: string;
-}
-
-interface QueueInteractionResolutionCommandArgs {
-  interaction: PendingInteraction;
-  resolution: PendingInteractionResolution;
 }
 
 interface CompleteResolvingInteractionArgs {
@@ -177,12 +171,6 @@ interface PendingInteractionTransactionDeps {
   hub: DbNotifier;
 }
 
-interface BuildInteractionChangeMetadataArgs {
-  db: AppDeps["db"] | DbTransaction;
-  hasPendingInteraction: boolean;
-  threadId: string;
-}
-
 interface InteractionChangeNotificationDeps {
   db: AppDeps["db"] | DbTransaction;
   hub: DbNotifier;
@@ -260,19 +248,55 @@ function hostDisconnectGraceDeadlineAt(
   );
 }
 
+const THREAD_DELETED_STOP_REASON = "thread-deleted";
+const THREAD_ARCHIVED_STOP_REASON =
+  "Thread archived while awaiting user interaction";
+const THREAD_STOPPED_STOP_REASON = "Thread stopped by user request";
+
 function interactionStopReasonForThread(
   thread: Pick<Thread, "archivedAt" | "deletedAt" | "status"> | null,
 ): string | null {
   if (!thread || thread.deletedAt !== null) {
-    return "thread-deleted";
+    return THREAD_DELETED_STOP_REASON;
   }
   if (thread.archivedAt !== null) {
-    return "Thread archived while awaiting user interaction";
+    return THREAD_ARCHIVED_STOP_REASON;
   }
   if (thread.status === "stopping") {
-    return "Thread stopped by user request";
+    return THREAD_STOPPED_STOP_REASON;
   }
   return null;
+}
+
+function interactionStopReasonForChangedMessage(
+  message: Extract<ServerChangedMessage, { entity: "thread" }>,
+): string | null {
+  if (
+    message.changes.includes("archived-changed") &&
+    message.metadata?.archived === true
+  ) {
+    return THREAD_ARCHIVED_STOP_REASON;
+  }
+  if (message.changes.includes("thread-deleted")) {
+    return THREAD_DELETED_STOP_REASON;
+  }
+  if (
+    message.changes.includes("status-changed") &&
+    message.metadata?.statusChange?.status === "stopping"
+  ) {
+    return THREAD_STOPPED_STOP_REASON;
+  }
+  return null;
+}
+
+function isIdempotentResolutionMatch(
+  interaction: PendingInteraction,
+  resolution: PendingInteractionResolution,
+): boolean {
+  return (
+    (interaction.status === "resolving" || interaction.status === "resolved") &&
+    pendingInteractionResolutionEquals(interaction.resolution, resolution)
+  );
 }
 
 function buildInteractiveResolveCommand(
@@ -297,34 +321,16 @@ type PendingInteractionLifecycleArgs = CreateLifecycleDeps;
 
 export type ThreadInteractionSettledListener = (threadId: string) => void;
 
-function buildInteractionChangeMetadata({
-  db,
-  hasPendingInteraction,
-  threadId,
-}: BuildInteractionChangeMetadataArgs): ThreadChangeMetadata | undefined {
-  const thread = getThread(db, threadId);
-  if (!thread) {
-    return undefined;
-  }
-  return {
-    hasPendingInteraction,
-    projectId: thread.projectId,
-  };
-}
-
 function notifyInteractionChanged({
   deps,
   hasPendingInteraction,
   threadId,
 }: NotifyInteractionChangedArgs): void {
+  const thread = getThread(deps.db, threadId);
   deps.hub.notifyThread(
     threadId,
     ["interactions-changed"],
-    buildInteractionChangeMetadata({
-      db: deps.db,
-      hasPendingInteraction,
-      threadId,
-    }),
+    thread ? { hasPendingInteraction, projectId: thread.projectId } : undefined,
   );
 }
 
@@ -575,6 +581,16 @@ export class PendingInteractionLifecycle {
         tx,
         interaction.threadId,
       );
+      if (pendingForThread?.status === "resolving") {
+        // Answered, and the answer is still reaching the host: a provider's
+        // queued next request (#4192) can register once it lands.
+        throw new ApiError(
+          503,
+          "interaction_resolution_pending",
+          `Thread ${interaction.threadId}'s answered interaction is still being delivered; retry interactive request registration`,
+          true,
+        );
+      }
       if (pendingForThread) {
         return {
           outcome: "rejected" as const,
@@ -604,13 +620,7 @@ export class PendingInteractionLifecycle {
     const pendingInteraction = toPendingInteraction(registered.row);
 
     if (registered.outcome === "created") {
-      appendPendingInteractionTimelineEvent(this.deps, pendingInteraction);
-      notifyInteractionChanged({
-        deps: this.deps,
-        hasPendingInteraction: true,
-        threadId: pendingInteraction.threadId,
-      });
-      emitPluginInteractionPending(thread, pendingInteraction);
+      this.publishCreatedInteraction(thread, pendingInteraction);
     }
 
     return {
@@ -688,13 +698,7 @@ export class PendingInteractionLifecycle {
       return pending;
     }
     try {
-      appendPendingInteractionTimelineEvent(this.deps, interaction);
-      notifyInteractionChanged({
-        deps: this.deps,
-        hasPendingInteraction: true,
-        threadId: interaction.threadId,
-      });
-      emitPluginInteractionPending(thread, interaction);
+      this.publishCreatedInteraction(thread, interaction);
     } catch (error) {
       try {
         setPendingInteractionInterrupted(this.deps.db, {
@@ -813,20 +817,9 @@ export class PendingInteractionLifecycle {
   resolvePendingInteraction(
     args: ResolvePendingInteractionArgs,
   ): PendingInteraction {
-    const currentRow = this.requireInteractionRow(args.interactionId);
-    const current = toPendingInteraction(currentRow);
-    if (current.threadId !== args.threadId) {
-      throw new ApiError(
-        404,
-        "invalid_request",
-        "Pending interaction not found",
-      );
-    }
+    const current = this.getThreadInteraction(args);
     if (current.status !== "pending") {
-      if (
-        (current.status === "resolving" || current.status === "resolved") &&
-        pendingInteractionResolutionEquals(current.resolution, args.resolution)
-      ) {
+      if (isIdempotentResolutionMatch(current, args.resolution)) {
         if (
           current.status === "resolving" &&
           !isPluginPendingInteraction(current) &&
@@ -841,19 +834,13 @@ export class PendingInteractionLifecycle {
     }
     validatePendingInteractionResolution(current, args.resolution);
 
-    const updated = this.queueInteractionResolutionCommand({
-      interaction: current,
-      resolution: args.resolution,
-    });
+    const updated = this.queueInteractionResolutionCommand(
+      current,
+      args.resolution,
+    );
     if (!updated) {
-      const latest = this.getThreadInteraction({
-        threadId: args.threadId,
-        interactionId: args.interactionId,
-      });
-      if (
-        (latest.status === "resolving" || latest.status === "resolved") &&
-        pendingInteractionResolutionEquals(latest.resolution, args.resolution)
-      ) {
+      const latest = this.getThreadInteraction(args);
+      if (isIdempotentResolutionMatch(latest, args.resolution)) {
         return latest;
       }
 
@@ -879,7 +866,7 @@ export class PendingInteractionLifecycle {
 
     this.cancelInFlightResolution(args.interactionId);
     const interaction = toPendingInteraction(updated);
-    this.settleInteractionTerminalStateInTransaction(deps, interaction);
+    this.settleInteractionTerminalState(interaction, deps);
     return interaction;
   }
 
@@ -887,18 +874,7 @@ export class PendingInteractionLifecycle {
     deps: PendingInteractionTransactionDeps,
     args: InterruptPendingInteractionArgs,
   ): PendingInteraction | null {
-    this.cancelInFlightResolution(args.interactionId);
-    const updated = setPendingInteractionInterrupted(deps.db, {
-      id: args.interactionId,
-      statusReason: args.reason,
-    });
-    if (!updated) {
-      return null;
-    }
-
-    const interaction = toPendingInteraction(updated);
-    this.settleInteractionTerminalStateInTransaction(deps, interaction);
-    return interaction;
+    return this.interruptPendingInteractionById(args, deps);
   }
 
   settleInteractiveResolveCommandResultInTransaction(
@@ -958,59 +934,62 @@ export class PendingInteractionLifecycle {
     deps: PendingInteractionTransactionDeps,
     args: InterruptPendingInteractionsForThreadIdsLifecycleArgs,
   ): PendingInteraction[] {
-    return this.settleInterruptedRowsInTransaction(
-      deps,
+    return this.settleInterruptedRows(
       interruptPendingInteractionsForThreadIds(deps.db, {
         threadIds: args.threadIds,
         statusReason: args.reason,
       }),
+      deps,
     );
   }
 
   private settleInterruptedRows(
     rows: PendingInteractionRow[],
+    txDeps?: PendingInteractionTransactionDeps,
   ): PendingInteraction[] {
     for (const row of rows) {
       this.cancelInFlightResolution(row.id);
     }
     const interactions = rows.map(toPendingInteraction);
-    for (const interaction of interactions) {
-      this.settleInterruptedPluginWaiter(interaction);
-    }
-    for (const interaction of interactions) {
-      this.settleInteractionTerminalState(interaction);
-    }
-    return interactions;
-  }
-
-  private settleInterruptedRowsInTransaction(
-    deps: PendingInteractionTransactionDeps,
-    rows: PendingInteractionRow[],
-  ): PendingInteraction[] {
-    for (const row of rows) {
-      this.cancelInFlightResolution(row.id);
-    }
-    const interactions = rows.map(toPendingInteraction);
-    for (const interaction of interactions) {
-      this.settleInteractionTerminalStateInTransaction(deps, interaction);
-    }
-    for (const interaction of interactions) {
-      this.settleInterruptedPluginWaiterAfterTransaction(interaction);
+    if (txDeps) {
+      for (const interaction of interactions) {
+        this.settleInteractionTerminalState(interaction, txDeps);
+      }
+      for (const interaction of interactions) {
+        this.settleInterruptedPluginWaiterAfterTransaction(interaction);
+      }
+    } else {
+      for (const interaction of interactions) {
+        this.settleInterruptedPluginWaiter(interaction);
+      }
+      for (const interaction of interactions) {
+        this.settleInteractionTerminalState(interaction);
+      }
     }
     return interactions;
   }
 
-  private queueInteractionResolutionCommand(
-    args: QueueInteractionResolutionCommandArgs,
-  ): PendingInteractionRow | null {
-    const thread = getThread(this.deps.db, args.interaction.threadId);
+  private prepareInteractiveResolveDelivery(
+    interaction: PendingInteraction,
+    resolution: PendingInteractionResolution,
+  ):
+    | { kind: "interrupted"; interaction: PendingInteraction | null }
+    | {
+        kind: "ready";
+        command: InteractiveResolveCommand;
+        hostId: string;
+        thread: NonNullable<ReturnType<typeof getThread>>;
+      } {
+    const thread = getThread(this.deps.db, interaction.threadId);
     const stopReason = interactionStopReasonForThread(thread);
     if (stopReason !== null) {
-      this.interruptPendingInteractionById({
-        interactionId: args.interaction.id,
-        reason: stopReason,
-      });
-      return null;
+      return {
+        kind: "interrupted",
+        interaction: this.interruptPendingInteractionById({
+          interactionId: interaction.id,
+          reason: stopReason,
+        }),
+      };
     }
     if (!thread?.environmentId) {
       throwThreadEnvironmentUnavailable(
@@ -1025,25 +1004,44 @@ export class PendingInteractionLifecycle {
       );
     }
 
-    const command = buildInteractiveResolveCommand({
-      environmentId: environment.id,
-      interaction: args.interaction,
-      resolution: args.resolution,
-    });
-    const resolutionJson = JSON.stringify(args.resolution);
+    return {
+      kind: "ready",
+      command: buildInteractiveResolveCommand({
+        environmentId: environment.id,
+        interaction,
+        resolution,
+      }),
+      hostId: environment.hostId,
+      thread,
+    };
+  }
+
+  private queueInteractionResolutionCommand(
+    interaction: PendingInteraction,
+    resolution: PendingInteractionResolution,
+  ): PendingInteractionRow | null {
+    const prepared = this.prepareInteractiveResolveDelivery(
+      interaction,
+      resolution,
+    );
+    if (prepared.kind === "interrupted") {
+      return null;
+    }
+
+    const resolutionJson = JSON.stringify(resolution);
     const updated = this.deps.db.transaction((tx) =>
       setPendingInteractionResolving(tx, {
-        id: args.interaction.id,
+        id: interaction.id,
         resolution: resolutionJson,
       }),
     );
 
     if (updated) {
       this.startInteractiveResolveDelivery({
-        command,
-        hostId: environment.hostId,
-        initialThread: thread,
-        interactionId: args.interaction.id,
+        command: prepared.command,
+        hostId: prepared.hostId,
+        initialThread: prepared.thread,
+        interactionId: interaction.id,
       });
     }
 
@@ -1054,34 +1052,17 @@ export class PendingInteractionLifecycle {
     interaction: PendingInteraction,
     resolution: PendingInteractionResolution,
   ): void {
-    const thread = getThread(this.deps.db, interaction.threadId);
-    const stopReason = interactionStopReasonForThread(thread);
-    if (stopReason !== null) {
-      const interrupted = this.interruptPendingInteractionById({
-        interactionId: interaction.id,
-        reason: stopReason,
-      });
-      throw buildResolveConflictError(interrupted ?? interaction);
-    }
-    if (!thread?.environmentId) {
-      throwThreadEnvironmentUnavailable(
-        threadEnvironmentUnavailableDetails("never_attached", null),
-      );
-    }
-    const environment = getEnvironment(this.deps.db, thread.environmentId);
-    if (!environment) {
-      throwThreadEnvironmentUnavailable(
-        threadEnvironmentUnavailableDetails("destroyed", null),
-      );
+    const prepared = this.prepareInteractiveResolveDelivery(
+      interaction,
+      resolution,
+    );
+    if (prepared.kind === "interrupted") {
+      throw buildResolveConflictError(prepared.interaction ?? interaction);
     }
     this.startInteractiveResolveDelivery({
-      command: buildInteractiveResolveCommand({
-        environmentId: environment.id,
-        interaction,
-        resolution,
-      }),
-      hostId: environment.hostId,
-      initialThread: thread,
+      command: prepared.command,
+      hostId: prepared.hostId,
+      initialThread: prepared.thread,
       interactionId: interaction.id,
     });
   }
@@ -1168,65 +1149,39 @@ export class PendingInteractionLifecycle {
     return interactionIds;
   }
 
-  private hasInFlightResolutionForThread(threadId: string): boolean {
-    for (const entry of this.inFlightResolutions.values()) {
-      if (entry.threadId === threadId && !entry.controller.signal.aborted) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   private handleChangedMessage(message: ServerChangedMessage): void {
-    if (
-      message.entity !== "thread" ||
-      !this.hasInFlightResolutionForThread(message.id)
-    ) {
+    if (message.entity !== "thread" || this.inFlightResolutions.size === 0) {
       return;
     }
-    if (
-      message.changes.includes("archived-changed") &&
-      message.metadata?.archived === true
-    ) {
+    const reason = interactionStopReasonForChangedMessage(message);
+    if (reason !== null) {
       this.cancelInFlightResolutionsForThread({
         threadId: message.id,
-        reason: "Thread archived while awaiting user interaction",
-      });
-      return;
-    }
-    if (message.changes.includes("thread-deleted")) {
-      this.cancelInFlightResolutionsForThread({
-        threadId: message.id,
-        reason: "thread-deleted",
-      });
-      return;
-    }
-    if (
-      message.changes.includes("status-changed") &&
-      message.metadata?.statusChange?.status === "stopping"
-    ) {
-      this.cancelInFlightResolutionsForThread({
-        threadId: message.id,
-        reason: "Thread stopped by user request",
+        reason,
       });
     }
   }
 
-  private interruptPendingInteractionById(args: {
-    interactionId: string;
-    reason: string;
-  }): PendingInteraction | null {
+  private interruptPendingInteractionById(
+    args: InterruptPendingInteractionArgs,
+    txDeps?: PendingInteractionTransactionDeps,
+  ): PendingInteraction | null {
     this.cancelInFlightResolution(args.interactionId);
-    const updated = setPendingInteractionInterrupted(this.deps.db, {
-      id: args.interactionId,
-      statusReason: args.reason,
-    });
+    const updated = setPendingInteractionInterrupted(
+      txDeps ? txDeps.db : this.deps.db,
+      {
+        id: args.interactionId,
+        statusReason: args.reason,
+      },
+    );
     if (!updated) {
       return null;
     }
     const interaction = toPendingInteraction(updated);
-    this.settleInterruptedPluginWaiter(interaction);
-    this.settleInteractionTerminalState(interaction);
+    if (!txDeps) {
+      this.settleInterruptedPluginWaiter(interaction);
+    }
+    this.settleInteractionTerminalState(interaction, txDeps);
     return interaction;
   }
 
@@ -1264,6 +1219,15 @@ export class PendingInteractionLifecycle {
   }): Promise<void> {
     const commandDeps = { ...this.deps, pendingInteractions: this };
     const execution = createLiveHostCommandExecution(args.hostId);
+    const settleFailure = (error: Error) =>
+      this.settleInteractiveResolveFailureReport({
+        command: args.command,
+        commandDeps,
+        error,
+        execution,
+      });
+    const hostUnavailableError = () =>
+      new ApiError(502, "host_unavailable", "Host is not connected", false);
     const { signal } = args.inFlight.controller;
     let graceDeadlineAt = args.graceDeadlineAt ?? null;
     let cachedThread = args.initialThread;
@@ -1328,17 +1292,7 @@ export class PendingInteractionLifecycle {
         const remainingGraceMs =
           graceDeadlineAt === null ? null : graceDeadlineAt - Date.now();
         if (remainingGraceMs !== null && remainingGraceMs <= 0) {
-          await this.settleInteractiveResolveFailureReport({
-            command: args.command,
-            commandDeps,
-            error: new ApiError(
-              502,
-              "host_unavailable",
-              "Host is not connected",
-              false,
-            ),
-            execution,
-          });
+          await settleFailure(hostUnavailableError());
           return;
         }
 
@@ -1396,17 +1350,7 @@ export class PendingInteractionLifecycle {
             error instanceof Error ? error : new Error(String(error));
           if (isHostOnlineRpcCancelledError(normalized)) {
             if (graceDeadlineExpired && !signal.aborted) {
-              await this.settleInteractiveResolveFailureReport({
-                command: args.command,
-                commandDeps,
-                error: new ApiError(
-                  502,
-                  "host_unavailable",
-                  "Host is not connected",
-                  false,
-                ),
-                execution,
-              });
+              await settleFailure(hostUnavailableError());
             }
             return;
           }
@@ -1418,12 +1362,7 @@ export class PendingInteractionLifecycle {
                   reason: args.inFlight.cancelReason,
                 });
               } else {
-                await this.settleInteractiveResolveFailureReport({
-                  command: args.command,
-                  commandDeps,
-                  error: normalized,
-                  execution,
-                });
+                await settleFailure(normalized);
               }
               return;
             }
@@ -1452,12 +1391,7 @@ export class PendingInteractionLifecycle {
                 continue;
               }
             }
-            await this.settleInteractiveResolveFailureReport({
-              command: args.command,
-              commandDeps,
-              error: normalized,
-              execution,
-            });
+            await settleFailure(normalized);
           }
           if (!signal.aborted) {
             this.deps.logger.warn(
@@ -1519,25 +1453,30 @@ export class PendingInteractionLifecycle {
     return interaction;
   }
 
-  private settleInteractionTerminalState(
+  private publishCreatedInteraction(
+    thread: Thread,
     interaction: PendingInteraction,
   ): void {
     appendPendingInteractionTimelineEvent(this.deps, interaction);
     notifyInteractionChanged({
       deps: this.deps,
-      hasPendingInteraction: false,
+      hasPendingInteraction: true,
       threadId: interaction.threadId,
     });
-    this.notifyInteractionSettled(interaction.threadId);
+    emitPluginInteractionPending(thread, interaction);
   }
 
-  private settleInteractionTerminalStateInTransaction(
-    deps: PendingInteractionTransactionDeps,
+  private settleInteractionTerminalState(
     interaction: PendingInteraction,
+    txDeps?: PendingInteractionTransactionDeps,
   ): void {
-    appendPendingInteractionTimelineEventInTransaction(deps, interaction);
+    if (txDeps) {
+      appendPendingInteractionTimelineEventInTransaction(txDeps, interaction);
+    } else {
+      appendPendingInteractionTimelineEvent(this.deps, interaction);
+    }
     notifyInteractionChanged({
-      deps,
+      deps: txDeps ?? this.deps,
       hasPendingInteraction: false,
       threadId: interaction.threadId,
     });

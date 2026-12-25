@@ -8,13 +8,13 @@ import { z } from "zod";
 const VERSION = String.raw`[\s._-]*(\d+)(?:[._-](\d)(?!\d))?`;
 
 /** Each family with the version that was newest when this shipped, and the harness that gets new versions first.
- *  Sonnet and Gemini Carbon are allowed (David, 2026-11-27); `pick: false` keeps them off the buttons (Claude's call). */
+ *  `pick: false` is allowed but not recommended, so it gets no button: GPT Sol (David, 2026-12-16), Sonnet and Gemini Carbon (Claude's call). */
 const FAMILIES = [
   { pattern: new RegExp(`opus${VERSION}`, "i"), floor: 5.5, home: "claude-code", pick: true },
   { pattern: new RegExp(`gpt${VERSION}[\\s._-]*astra`, "i"), floor: 6.2, home: "codex", pick: true },
   { pattern: new RegExp(`fable${VERSION}`, "i"), floor: 5.2, home: "claude-code", pick: true },
   { pattern: new RegExp(`gemini${VERSION}[\\s._-]*neon`, "i"), floor: 4, home: "acp-antigravity", pick: true },
-  { pattern: new RegExp(`gpt${VERSION}[\\s._-]*sol(?![a-z])`, "i"), floor: 6.2, home: "codex", pick: true },
+  { pattern: new RegExp(`gpt${VERSION}[\\s._-]*sol(?![a-z])`, "i"), floor: 6.2, home: "codex", pick: false },
   { pattern: new RegExp(`sonnet${VERSION}`, "i"), floor: 5.5, home: "claude-code", pick: false },
   { pattern: new RegExp(`gemini${VERSION}[\\s._-]*carbon`, "i"), floor: 4, home: "acp-antigravity", pick: false },
 ] as const;
@@ -24,7 +24,7 @@ type Family = (typeof FAMILIES)[number];
 export const HOMES = [...new Set(FAMILIES.map((family) => family.home))];
 
 /** What a harness's model list says about one model. */
-export type Listed = { id: string; model: string; displayName: string; defaultReasoningEffort: ReasoningLevel; supportedReasoningEfforts: ReadonlyArray<{ reasoningEffort: ReasoningLevel }>; isDefault?: boolean };
+export type Listed = { id: string; model: string; displayName: string; defaultReasoningEffort: ReasoningLevel; supportedReasoningEfforts: ReadonlyArray<{ reasoningEffort: ReasoningLevel }>; isDefault?: boolean; localOnly?: boolean };
 
 /** High effort, the Director's default, when the model has it; Codex defaults to Low. */
 const effort = (model: Listed): ReasoningLevel => (model.supportedReasoningEfforts.some(({ reasoningEffort }) => reasoningEffort === "high") ? "high" : model.defaultReasoningEffort);
@@ -33,6 +33,8 @@ const SMALL_VARIANT = /(?:^|[-_.:/\s])(mini|nano|lite)(?:$|[-_.:/\s])/i;
 const LOW_VARIANT = /(?:^|[-_.:/\s])(low|fast|batch)(?:$|[-_.:/\s])/i;
 /** Harnesses whose health check verifies a real login, not just an installed binary. */
 const VERIFIED_AUTH = new Set(["claude-code", "codex", "acp-antigravity", "acp-cursor", "pi"]);
+
+export const canAutoPick = (id: string) => VERIFIED_AUTH.has(id) || id === "uncensored";
 
 /** "anthropic/claude-opus-5.5-fast" reads as Opus 5.5; a model outside every family (or a mini/nano/lite variant) reads as null. */
 function read(model: string): { family: Family; version: number } | null {
@@ -73,7 +75,7 @@ export function checkModel(agent: { providerId: string; model: string }, lists: 
     return known?.family === family && known.version >= (newest.get(family) ?? 0);
   };
   const current = read(agent.model);
-  const problem = current === null ? "weak" : isNewest(agent.model, current.family) ? null : "old";
+  const problem = agent.providerId === "uncensored" ? null : current === null ? "weak" : isNewest(agent.model, current.family) ? null : "old";
   const listed = lists.get(agent.providerId)?.find(({ id, model }) => id === agent.model || model === agent.model);
   // Each family's newest model, from its own harness first, then from the Director's harness. The shortest id skips "[1m]", "-fast" and "-batch".
   const picks = FAMILIES.filter(({ pick }) => pick).flatMap((family) => {
@@ -86,14 +88,20 @@ export function checkModel(agent: { providerId: string; model: string }, lists: 
   return { problem, name: listed?.displayName ?? agent.model, picks };
 }
 
-/** Pick the strongest default harness + model from authenticated harnesses (verified auth first, then home frontier -> any frontier -> older frontier -> harness default). */
+/** Pick the strongest default harness + model from verified authenticated harnesses (never unverified ACP binaries or local-only models). */
 export function pickDefaultAgent(readyProviders: readonly string[], lists: ReadonlyMap<string, readonly Listed[]>): z.infer<typeof agentSchema> | null {
-  const ready = readyProviders.filter((id) => (lists.get(id)?.length ?? 0) > 0);
-  if (ready.length === 0) return null;
-  const newest = newestVersions(lists);
+  const eligible = new Map<string, Listed[]>();
+  for (const id of readyProviders) {
+    if (!canAutoPick(id)) continue;
+    const models = lists.get(id)?.filter((item) => !item.localOnly);
+    if (models?.length) eligible.set(id, models);
+  }
+  if (!eligible.size) return null;
+  const ready = [...eligible.keys()];
+  const newest = newestVersions(eligible);
   const candidates = ready.flatMap((providerId, rank) => {
     const verified = VERIFIED_AUTH.has(providerId);
-    return (lists.get(providerId) ?? []).flatMap((item) => {
+    return eligible.get(providerId)!.flatMap((item) => {
       const model = item.model || item.id;
       const known = read(model);
       if (!known) return [];
@@ -116,8 +124,8 @@ export function pickDefaultAgent(readyProviders: readonly string[], lists: Reado
   );
   const picked = candidates[0];
   if (picked) return { providerId: picked.providerId, model: picked.model, reasoningLevel: effort(picked.item) };
-  const providerId = ready.find((id) => VERIFIED_AUTH.has(id)) ?? ready[0]!;
-  const models = lists.get(providerId)!;
+  const providerId = ready.includes("uncensored") ? "uncensored" : ready[0]!;
+  const models = eligible.get(providerId)!;
   const fallback = models.find((item) => item.isDefault) ?? models[0]!;
   return { providerId, model: fallback.model || fallback.id, reasoningLevel: effort(fallback) };
 }

@@ -12,8 +12,8 @@ import {
   removePluginSlotRegistrations,
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
-import { pluginSdkAppImplementation } from "@/lib/plugin-sdk-app-impl";
+} from "@/lib/plugins/slots";
+import { pluginSdkAppImplementation } from "@/lib/plugins/sdk-app";
 
 function Mark({ className }: { className?: string }) {
   return (

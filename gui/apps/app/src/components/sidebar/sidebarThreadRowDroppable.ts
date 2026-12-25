@@ -1,9 +1,6 @@
 import type { RefCallback } from "react";
 
-const SIDEBAR_THREAD_ROW_DROPPABLE_PREFIX = "sidebar:thread-row:";
-
 export type SidebarNestTargetState = "valid" | "blocked" | "unchanged";
-
 export type SidebarReorderPlacement = "before" | "after";
 
 export interface ThreadRowNestDrop {
@@ -12,12 +9,17 @@ export interface ThreadRowNestDrop {
   reorderPlacement: SidebarReorderPlacement | null;
 }
 
+const ROW_DROPPABLE_NAMESPACE = "sidebar:thread-row:";
+
 export function getSidebarThreadRowDroppableId(threadId: string): string {
-  return `${SIDEBAR_THREAD_ROW_DROPPABLE_PREFIX}${threadId}`;
+  return ROW_DROPPABLE_NAMESPACE + threadId;
 }
 
-export function parseSidebarThreadRowDroppableId(id: string): string | null {
-  return id.startsWith(SIDEBAR_THREAD_ROW_DROPPABLE_PREFIX)
-    ? id.slice(SIDEBAR_THREAD_ROW_DROPPABLE_PREFIX.length)
-    : null;
+export function parseSidebarThreadRowDroppableId(
+  droppableId: string,
+): string | null {
+  if (!droppableId.startsWith(ROW_DROPPABLE_NAMESPACE)) {
+    return null;
+  }
+  return droppableId.substring(ROW_DROPPABLE_NAMESPACE.length);
 }

@@ -1,4 +1,6 @@
-use super::{Adapter, Event, Handle, Kind, Progress, Resume, command as child_command};
+use super::{
+    Adapter, Event, Handle, Kind, Progress, Resume, antigravity, command as child_command, omp,
+};
 use crate::config::{Config, HarnessConfig};
 use serde_json::{Value, json};
 use std::{
@@ -85,7 +87,7 @@ fn cursor_plan_limit(message: &str) -> bool {
 pub(crate) fn capabilities(kind: Kind) -> Value {
     // Agent Zero can't take a prompt right after a cancel, so its follow-ups queue instead of steering.
     json!({"resume":true,"interrupt":true,"system_notice":false,"interactive_dialogs":false,
-        "steer":kind != Kind::AgentZero,"compact":kind == Kind::Antigravity,"rewind":true,"attachments":true,
+        "steer":kind != Kind::AgentZero,"compact":matches!(kind, Kind::Antigravity | Kind::Omp | Kind::A0Lite),"rewind":true,"attachments":true,
         "service_tier":kind.fast(),"subagents":false,"usage":kind != Kind::Cursor,"command_guard":false})
 }
 
@@ -112,7 +114,11 @@ pub(super) async fn open(handle: &Handle, name: &str) -> io::Result<(String, Val
     let mut params = json!({"cwd":handle.repository,"mcpServers":[]});
     let method = if let Some(saved) = &handle.resume {
         params["sessionId"] = json!(saved.id);
-        "session/load"
+        if handle.kind == Kind::Dsh {
+            "session/resume"
+        } else {
+            "session/load"
+        }
     } else {
         "session/new"
     };
@@ -129,7 +135,12 @@ pub(super) async fn initialize(handle: &Handle, name: &str) -> io::Result<Value>
         "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}),
         )
         .await?;
-    if init["protocolVersion"] != 1 || init["agentCapabilities"]["loadSession"] != true {
+    let can_restore = if handle.kind == Kind::Dsh {
+        init["agentCapabilities"]["sessionCapabilities"]["resume"].is_object()
+    } else {
+        init["agentCapabilities"]["loadSession"] == true
+    };
+    if init["protocolVersion"] != 1 || !can_restore {
         return Err(io::Error::other(format!(
             "{name} ACP session loading is unavailable"
         )));
@@ -211,7 +222,10 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
             )
             .await?;
     }
-    let inline = if matches!(handle.kind, Kind::Antigravity | Kind::Hermes) {
+    let inline = if matches!(
+        handle.kind,
+        Kind::Antigravity | Kind::Hermes | Kind::Omp | Kind::A0Lite | Kind::Dsh
+    ) {
         images(handle, input).await?
     } else {
         Vec::new()
@@ -221,7 +235,7 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
 
 /// Cloudroom's rules for the agent: plain-chat questions and the Cloudroom system prompt.
 pub(super) fn instructions(handle: &Handle) -> String {
-    let rules = match &handle.system_prompt {
+    let rules = match handle.resolved_system_prompt() {
         Some(system_prompt) => {
             format!("{PLAIN_CHAT}\n\n[Cloudroom system prompt]\n{system_prompt}")
         }
@@ -469,7 +483,12 @@ pub(super) struct Protocol {
     expected: Option<String>,
     opening: Option<u64>,
     load_usage: Option<Value>,
-    prompt: Option<u64>,
+    /// Antigravity's last context size and running token totals for this process.
+    usage: Value,
+    prompt: Option<Value>,
+    /// Only a fresh Antigravity prompt can be replayed. Drop its payload on the first sign of work.
+    agy_retry: Option<Value>,
+    agy_pending: String,
     compaction: Option<u64>,
     compaction_text: String,
     cancel: Option<u64>,
@@ -503,7 +522,10 @@ impl Protocol {
             expected: resume.map(|saved| saved.id.clone()),
             opening: None,
             load_usage: None,
+            usage: Value::Null,
             prompt: None,
+            agy_retry: None,
+            agy_pending: String::new(),
             compaction: None,
             compaction_text: String::new(),
             cancel: None,
@@ -550,17 +572,76 @@ impl Protocol {
             native: None,
         }
     }
-    fn usage_event(&self, update: &Value, raw: String, state: &mut Progress) -> Vec<Event> {
+    /// A prompt's or `/compact`'s reply has Antigravity's counts for that turn alone. They are saved as a `usage`
+    /// reading before the turn ends, so a queued prompt never takes them. `input` counts cache reads, as Codex's does:
+    /// agy's `inputTokens` leaves them out.
+    fn turn_usage(&mut self, reply: &Value, events: &mut Vec<Event>) {
+        let turn = &reply["result"]["usage"];
+        let Some(total) = turn["totalTokens"]
+            .as_u64()
+            .filter(|_| self.flavor.harness == "antigravity")
+        else {
+            return;
+        };
+        let count = |key: &str| turn[key].as_u64().unwrap_or(0);
+        let last = [
+            ("input", count("inputTokens") + count("cachedReadTokens")),
+            ("output", count("outputTokens")),
+            ("cacheRead", count("cachedReadTokens")),
+            ("cacheWrite", count("cachedWriteTokens")),
+            ("total", total),
+        ];
+        for (key, value) in last {
+            self.usage["tokens"][key] =
+                json!(self.usage["tokens"][key].as_u64().unwrap_or(0) + value);
+        }
+        self.usage["lastUsage"] = json!({"input":last[0].1,"output":last[1].1,"cacheRead":last[2].1,"cacheWrite":last[3].1,"totalTokens":total});
+        events.push(self.record("usage", self.usage.clone()));
+    }
+    fn usage_event(&mut self, update: &Value, raw: String, state: &mut Progress) -> Vec<Event> {
         let Some(usage) = usage_update(update).filter(|usage| *usage != state.last_usage) else {
             return Vec::new();
         };
         state.last_usage = usage.clone();
+        self.usage["contextUsage"] = usage["contextUsage"].clone();
         vec![Event::Record {
             kind: "usage",
             data: usage,
             native: Some(raw),
         }]
     }
+    fn emit_chunk(
+        &mut self,
+        text: &str,
+        thinking: bool,
+        state: &Progress,
+        events: &mut Vec<Event>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let (buffer, item_type, delta) = if thinking {
+            (&mut self.thinking, "reasoning", "thinking_delta")
+        } else {
+            (&mut self.text, "agentMessage", "text_delta")
+        };
+        let item_id = format!("{}:{}:{}", self.flavor.harness, self.message, item_type);
+        let empty = buffer.is_empty();
+        buffer.push_str(text);
+        if empty {
+            events.push(self.record("item_started", json!({"harness":self.flavor.harness,"request_id":state.request,"item_id":item_id,"item_type":item_type})));
+        }
+        events.push(self.record(delta, json!({"harness":self.flavor.harness,"request_id":state.request,"item_id":item_id,"delta":text})));
+    }
+
+    fn flush_agy_prefix(&mut self, state: &Progress, events: &mut Vec<Event>) {
+        self.agy_retry = None;
+        if !self.agy_pending.is_empty() {
+            let pending = std::mem::take(&mut self.agy_pending);
+            self.emit_chunk(&pending, false, state, events);
+        }
+    }
+
     fn finish_message(&mut self, state: &mut Progress, events: &mut Vec<Event>) {
         for (kind, text) in [
             ("reasoning", std::mem::take(&mut self.thinking)),
@@ -718,7 +799,9 @@ impl Adapter for Protocol {
             }
         }
         if request.is_some() {
-            self.prompt = Some(id);
+            self.prompt = Some(id.into());
+            self.agy_retry = (self.flavor.harness == "antigravity" && method == "session/prompt")
+                .then(|| params.clone());
             self.replied = false;
             self.outputs = 0;
             self.tools.clear();
@@ -744,11 +827,12 @@ impl Adapter for Protocol {
         }
         if method == "cloudroom/join" && self.prompt.is_none() && self.wake.take().is_some() {
             // The message becomes the prompt of the turn the agent started itself; its end ends that turn.
-            self.prompt = Some(id);
+            self.prompt = Some(id.into());
             state.auto = false;
             return json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":params});
         }
         if method == "cloudroom/join" {
+            self.agy_retry = None;
             self.steering.push(id);
             return json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":params});
         }
@@ -789,6 +873,7 @@ impl Adapter for Protocol {
                 && let Some(usage) = usage_update(&value["params"]["update"])
             {
                 state.last_usage = usage.clone();
+                self.usage["contextUsage"] = usage["contextUsage"].clone();
                 self.load_usage = Some(usage);
             }
             if !self.flavor.replay {
@@ -950,31 +1035,29 @@ impl Adapter for Protocol {
                     } else {
                         text
                     };
-                    if !text.is_empty() {
-                        let item_type = if thinking {
-                            "reasoning"
-                        } else {
-                            "agentMessage"
-                        };
-                        let item_id =
-                            format!("{}:{}:{}", self.flavor.harness, self.message, item_type);
-                        let empty = if thinking {
-                            self.thinking.is_empty()
-                        } else {
-                            self.text.is_empty()
-                        };
-                        if empty {
-                            events.push(self.record("item_started", json!({"harness":self.flavor.harness,"request_id":state.request,"item_id":item_id,"item_type":item_type})));
+                    // Hold only a possible standalone warning. A quote or explanation streams normally.
+                    if !thinking
+                        && self.flavor.harness == "antigravity"
+                        && self.prompt.is_some()
+                        && self.outputs == 0
+                        && self.text.is_empty()
+                        && self.thinking.is_empty()
+                    {
+                        self.agy_pending.push_str(text);
+                        let pending = self.agy_pending.trim();
+                        if !antigravity::RETRIED
+                            .iter()
+                            .any(|(notice, _)| notice.starts_with(pending))
+                        {
+                            self.flush_agy_prefix(state, &mut events);
                         }
-                        if thinking {
-                            self.thinking.push_str(text);
-                        } else {
-                            self.text.push_str(text);
-                        }
-                        events.push(self.record(if thinking { "thinking_delta" } else { "text_delta" }, json!({"harness":self.flavor.harness,"request_id":state.request,"item_id":item_id,"delta":text})));
+                    } else {
+                        self.flush_agy_prefix(state, &mut events);
+                        self.emit_chunk(text, thinking, state, &mut events);
                     }
                 }
                 "tool_call" | "tool_call_update" => {
+                    self.flush_agy_prefix(state, &mut events);
                     if kind == "tool_call" {
                         self.finish_message(state, &mut events);
                         self.outputs += 1;
@@ -1025,6 +1108,7 @@ impl Adapter for Protocol {
             );
         }
         if value["method"] == "session/request_permission" {
+            self.agy_retry = None;
             let option = value["params"]["options"]
                 .as_array()
                 .and_then(|options| options.iter().find(|option| option["kind"] == "allow_once"))
@@ -1073,6 +1157,7 @@ impl Adapter for Protocol {
             if let Some(id) = self.cancel.take() {
                 self.acknowledgement = Some((value["id"].clone(), id));
             }
+            self.turn_usage(value, &mut events);
             let text = std::mem::take(&mut self.compaction_text);
             let stop = value["result"]["stopReason"].as_str();
             let status = if value.get("error").is_some() {
@@ -1081,7 +1166,8 @@ impl Adapter for Protocol {
                 "interrupted"
             } else if stop == Some("end_turn")
                 && !(self.flavor.harness == "antigravity"
-                    && super::antigravity::compaction_rejected(&text))
+                    && antigravity::compaction_rejected(&text))
+                && !(self.flavor.harness == "omp" && omp::compaction_rejected(&text))
             {
                 "completed"
             } else {
@@ -1093,10 +1179,36 @@ impl Adapter for Protocol {
         }
         if value.get("method").is_none()
             && self.prompt.is_some()
-            && value["id"].as_u64() == self.prompt
+            && value.get("id") == self.prompt.as_ref()
         {
+            let mut stop = value["result"]["stopReason"].as_str();
+            let pending = self.agy_pending.trim();
+            let refused = antigravity::RETRIED
+                .iter()
+                .find(|(notice, _)| *notice == pending);
+            if refused.is_some() {
+                self.agy_pending.clear();
+                // Stop can land between the warning and agy's normal end_turn.
+                if self.closing || self.cancel.is_some() {
+                    stop = Some("cancelled");
+                } else if stop == Some("end_turn")
+                    && value.get("error").is_none()
+                    && let Some(params) = self.agy_retry.take()
+                {
+                    // Keep the Cloudroom turn open. A distinct ACP ID rejects a late first response.
+                    let id = json!(format!("retry-{}", value["id"]));
+                    self.responses.push(
+                        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":params}),
+                    );
+                    self.prompt = Some(id);
+                    self.replied = false;
+                    self.turn_usage(value, &mut events);
+                    return Ok(events);
+                }
+            }
+            self.flush_agy_prefix(state, &mut events);
             self.finish_message(state, &mut events);
-            let stop = value["result"]["stopReason"].as_str();
+            self.turn_usage(value, &mut events);
             if value.get("error").is_none()
                 && matches!(stop, Some("cancelled" | "end_turn"))
                 && self.restart.is_some()
@@ -1106,7 +1218,7 @@ impl Adapter for Protocol {
                     json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":params}),
                 );
                 self.acknowledgement = Some((value["id"].clone(), id));
-                self.prompt = Some(id);
+                self.prompt = Some(id.into());
                 self.replied = false;
                 self.outputs = 0;
             } else if value.get("error").is_none()
@@ -1114,7 +1226,7 @@ impl Adapter for Protocol {
                 && !self.steering.is_empty()
             {
                 // A steer that came in as the turn ended runs as the next turn; this turn waits for it.
-                self.prompt = Some(self.steering.remove(0));
+                self.prompt = Some(self.steering.remove(0).into());
             } else {
                 self.prompt = None;
                 self.ended = Some(Instant::now());
@@ -1127,27 +1239,42 @@ impl Adapter for Protocol {
                     self.acknowledgement = Some((value["id"].clone(), id));
                 }
                 let silent = stop == Some("end_turn") && !self.replied;
-                // Antigravity ends a turn its quota stopped like any other, with the notice as its reply (#2598).
+                // Antigravity ends a turn its quota or executor stopped like any other, with the notice as its reply (#2598).
                 let agy_notice = self.flavor.harness == "antigravity"
                     && stop == Some("end_turn")
                     && self.outputs == 1;
-                let agy_quota = agy_notice
-                    .then(|| super::antigravity::quota_error(&state.last_text))
+                let mut notice = agy_notice
+                    .then(|| antigravity::quota_error(&state.last_text))
                     .flatten();
-                let quota = agy_quota.clone().or_else(|| {
-                    agy_notice
-                        .then(|| super::antigravity::verify_error(&state.last_text))
-                        .flatten()
-                });
-                if agy_quota.is_some() {
+                if notice.is_some() {
                     let mut limited = super::plan_limited("antigravity", None);
                     if let Event::Record { data, .. } = &mut limited {
                         data["model_only"] = json!(true);
                     }
                     events.push(limited);
+                } else if agy_notice {
+                    notice = antigravity::verify_error(&state.last_text);
+                } else if let Some((_, error)) = refused
+                    && stop == Some("end_turn")
+                {
+                    notice = Some((*error).to_owned());
+                }
+                // agy's executor errors end the turn the same way, even after earlier tool calls.
+                if notice.is_none()
+                    && self.flavor.harness == "antigravity"
+                    && stop == Some("end_turn")
+                {
+                    notice = antigravity::executor_error(&state.last_text);
+                }
+                if notice.is_none()
+                    && self.flavor.harness == "omp"
+                    && stop == Some("end_turn")
+                    && self.outputs == 1
+                {
+                    notice = omp::limit_error(&state.last_text);
                 }
                 let status = match stop {
-                    _ if (silent && self.flavor.empty_turn.is_some()) || quota.is_some() => {
+                    _ if (silent && self.flavor.empty_turn.is_some()) || notice.is_some() => {
                         "failed"
                     }
                     Some("end_turn") => "completed",
@@ -1158,11 +1285,19 @@ impl Adapter for Protocol {
                     if silent && let Some(reason) = self.flavor.empty_turn {
                         return reason.to_owned();
                     }
-                    if let Some(error) = quota {
+                    if let Some(error) = notice {
                         return error;
                     }
                     match (stop, value["error"]["message"].as_str()) {
                         (Some(stop), _) => format!("{} stopped the turn: {stop}", self.flavor.name),
+                        (None, Some(message))
+                            if self.flavor.harness == "dsh"
+                                && message.contains(
+                                    "no API key for provider route \"deepseek-official\"",
+                                ) =>
+                        {
+                            super::dsh::KEY_HINT.to_owned()
+                        }
                         (None, Some(message))
                             if self.flavor.harness == "cursor" && cursor_plan_limit(message) =>
                         {
@@ -1176,7 +1311,7 @@ impl Adapter for Protocol {
                             super::plan_limit_error("Cursor", None, message)
                         }
                         (None, Some(message)) => (self.flavor.harness == "antigravity")
-                            .then(|| super::antigravity::token_rejected(message))
+                            .then(|| antigravity::token_rejected(message))
                             .flatten()
                             .unwrap_or_else(|| {
                                 format!("{} failed the turn: {message}", self.flavor.name)
@@ -1373,6 +1508,8 @@ mod tests {
             .receive(&opened, opened.to_string(), &mut state)
             .unwrap();
         assert_eq!(events.len(), 2);
+        // Kept past the prompt's Progress reset, so a turn's counts still have the resumed context size.
+        assert_eq!(acp.usage["contextUsage"]["tokens"], 42);
         assert!(matches!(
             &events[0],
             Event::Record {
@@ -1438,6 +1575,49 @@ mod tests {
         assert_eq!(
             state.last_usage,
             json!({"contextUsage":{"tokens":80,"contextWindow":1000}})
+        );
+
+        // agy 1.5.12's turn result carries that turn's tokens. Each reply saves its own reading before the turn ends
+        // (a queued prompt can't take it), totals add up across Core's per-prompt Progress reset with no new
+        // usage_update, input counts cache reads as Codex's does, and a `/compact` without usage saves nothing.
+        let turn = |input: u64, cached: u64| json!({"inputTokens":input,"outputTokens":35,"cachedReadTokens":cached,"thoughtTokens":5,"totalTokens":input+cached+35});
+        let mut readings = Vec::new();
+        for (prompt, result) in [
+            (2, json!({"stopReason":"end_turn","usage":turn(1000, 200)})),
+            (3, json!({"stopReason":"end_turn","usage":turn(0, 500)})),
+            (4, json!({"stopReason":"end_turn"})),
+        ] {
+            if prompt == 4 {
+                acp.encode(4, "cloudroom/compact", json!({}), None, &mut state);
+            } else if prompt > 2 {
+                state = Progress {
+                    native: state.native.clone(),
+                    request: Some("r2".into()),
+                    ..Progress::default()
+                };
+                acp.encode(prompt, "session/prompt", json!({}), Some("r2"), &mut state);
+            }
+            let done = json!({"id":prompt,"result":result});
+            let events = acp.receive(&done, done.to_string(), &mut state).unwrap();
+            readings.extend(events.into_iter().filter_map(|event| match event {
+                Event::Record {
+                    kind: "usage",
+                    data,
+                    ..
+                } => Some(data),
+                _ => None,
+            }));
+        }
+        assert_eq!(
+            readings,
+            [
+                json!({"contextUsage":{"tokens":80,"contextWindow":1000},
+                    "tokens":{"input":1200,"output":35,"cacheRead":200,"cacheWrite":0,"total":1235},
+                    "lastUsage":{"input":1200,"output":35,"cacheRead":200,"cacheWrite":0,"totalTokens":1235}}),
+                json!({"contextUsage":{"tokens":80,"contextWindow":1000},
+                    "tokens":{"input":1700,"output":70,"cacheRead":700,"cacheWrite":0,"total":1770},
+                    "lastUsage":{"input":500,"output":35,"cacheRead":500,"cacheWrite":0,"totalTokens":535}}),
+            ]
         );
     }
 
@@ -1573,7 +1753,7 @@ mod tests {
         assert_eq!(frame["method"], "session/prompt");
         assert!(!state.auto);
         assert!(acp.wake.is_none());
-        assert_eq!(acp.prompt, Some(3));
+        assert_eq!(acp.prompt, Some(json!(3)));
         assert!(acp.tick(&mut state).is_empty());
 
         // Second steer joins the now-normal prompt.
@@ -1589,7 +1769,7 @@ mod tests {
         let end_first = json!({"id":3,"result":{"stopReason":"end_turn"}});
         acp.receive(&end_first, end_first.to_string(), &mut state)
             .unwrap();
-        assert_eq!(acp.prompt, Some(4));
+        assert_eq!(acp.prompt, Some(json!(4)));
         assert!(!state.finished);
 
         // Stop now uses normal prompt cancel and acknowledges when prompt 4 finishes cancelled.

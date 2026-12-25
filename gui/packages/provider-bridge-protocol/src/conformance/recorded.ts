@@ -1,4 +1,4 @@
-import { threadEventSchema, type ThreadEvent } from "@cloudroom/domain";
+import { type ThreadEvent, threadEventSchema } from "@cloudroom/domain";
 import { ThreadEventGrammar } from "../thread-event-grammar.js";
 import type { ConformanceCheckResult } from "./types.js";
 
@@ -24,16 +24,6 @@ export interface RecordedCellReplay {
   stalls: readonly string[];
 }
 
-function result(
-  id: string,
-  title: string,
-  detail: string | null,
-): ConformanceCheckResult {
-  return detail === null
-    ? { id, title, status: "pass", detail: "" }
-    : { id, title, status: "fail", detail };
-}
-
 export function countTurns(events: readonly ThreadEvent[]): {
   started: number;
   completed: number;
@@ -42,82 +32,86 @@ export function countTurns(events: readonly ThreadEvent[]): {
   let completed = 0;
   for (const event of events) {
     if (event.type === "turn/started") started += 1;
-    if (event.type === "turn/completed") completed += 1;
+    else if (event.type === "turn/completed") completed += 1;
   }
   return { started, completed };
+}
+
+function makeCheck(
+  id: string,
+  title: string,
+  failureDetail: string | null,
+): ConformanceCheckResult {
+  return failureDetail === null
+    ? { id, title, status: "pass", detail: "" }
+    : { id, title, status: "fail", detail: failureDetail };
+}
+
+function findFirstSchemaFailure(events: readonly ThreadEvent[]): string | null {
+  for (let i = 0; i < events.length; i += 1) {
+    const event = events[i]!;
+    const parsed = threadEventSchema.safeParse(event);
+    if (!parsed.success) {
+      const msg = parsed.error.issues[0]?.message ?? "invalid";
+      return `event ${i} (${event.type}) failed: ${msg}`;
+    }
+  }
+  return null;
+}
+
+function findFirstGrammarViolation(
+  events: readonly ThreadEvent[],
+): string | null {
+  const grammar = new ThreadEventGrammar();
+  for (const event of events) {
+    const verdict = grammar.observe(event);
+    if (verdict.kind === "violation") {
+      return `${verdict.rule} on ${event.type}: ${verdict.reason}`;
+    }
+  }
+  return null;
 }
 
 export function checkRecordedCellReplay(
   replay: RecordedCellReplay,
 ): ConformanceCheckResult[] {
   const prefix = `recorded/${replay.cell}`;
-  const results: ConformanceCheckResult[] = [];
+  const expectedTurns = countTurns(replay.recordedEvents);
+  const actualTurns = countTurns(replay.events);
+  const turnsMatch =
+    actualTurns.started === expectedTurns.started &&
+    actualTurns.completed === expectedTurns.completed &&
+    actualTurns.started === actualTurns.completed;
 
-  const recordedTurns = countTurns(replay.recordedEvents);
-  const liveTurns = countTurns(replay.events);
-
-  results.push(
-    result(
+  return [
+    makeCheck(
       `${prefix}/replays`,
       "the bridge answers every recorded runtime request and the replay needs no help",
       replay.stalls.length === 0 ? null : replay.stalls.join("; "),
     ),
-  );
-
-  results.push(
-    result(
+    makeCheck(
       `${prefix}/events-schema-valid`,
       "every assembled event is a valid ThreadEvent",
-      (() => {
-        for (const [index, event] of replay.events.entries()) {
-          const parsed = threadEventSchema.safeParse(event);
-          if (!parsed.success) {
-            return `event ${index} (${event.type}) failed: ${parsed.error.issues[0]?.message ?? "invalid"}`;
-          }
-        }
-        return null;
-      })(),
+      findFirstSchemaFailure(replay.events),
     ),
-  );
-
-  results.push(
-    result(
+    makeCheck(
       `${prefix}/grammar`,
       "the event stream breaks no thread-event grammar rule",
-      (() => {
-        const grammar = new ThreadEventGrammar();
-        for (const event of replay.events) {
-          const verdict = grammar.observe(event);
-          if (verdict.kind === "violation") {
-            return `${verdict.rule} on ${event.type}: ${verdict.reason}`;
-          }
-        }
-        return null;
-      })(),
+      findFirstGrammarViolation(replay.events),
     ),
-  );
-
-  results.push(
-    result(
+    makeCheck(
       `${prefix}/turn-lifecycle`,
       "the replay opens and settles as many turns as the recording did",
-      liveTurns.started === recordedTurns.started &&
-        liveTurns.completed === recordedTurns.completed &&
-        liveTurns.started === liveTurns.completed
+      turnsMatch
         ? null
-        : `replay ${liveTurns.started} started/${liveTurns.completed} completed, recording ${recordedTurns.started}/${recordedTurns.completed}`,
+        : `replay ${actualTurns.started} started/${actualTurns.completed} completed, recording ${expectedTurns.started}/${expectedTurns.completed}`,
     ),
-  );
-
-  results.push(
-    result(
+    makeCheck(
       `${prefix}/not-empty`,
       "a recorded session that produced events still does",
       replay.recordedEvents.length === 0 || replay.events.length > 0
         ? null
         : `the recording assembled ${replay.recordedEvents.length} events, the replay none`,
     ),
-  );
-
-  return results;
+  ];
 }

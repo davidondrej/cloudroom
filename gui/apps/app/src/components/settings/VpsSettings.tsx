@@ -11,8 +11,8 @@ import { MachineStatusDot } from "@/components/machines/MachineStatusDot";
 import { SETTINGS_CARD_CLASS, SETTINGS_CARD_ROW_CLASS } from "@/components/ui/settings-section";
 import { OsTile, PlaceChip, osFromName, shortOsName } from "@/components/machines/OsTile";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { sdk } from "@/lib/sdk";
+import { getMutationErrorMessage } from "@/lib/display/errors";
+import { sdk } from "@/lib/net/sdk";
 
 const KEY = ["cloudroom-vps"];
 const GB = 1024 ** 3;
@@ -126,10 +126,20 @@ export function ConnectVpsDialog({ open, onOpenChange }: { open: boolean; onOpen
   );
 }
 
-function Step({ n, title, detail, children }: { n: number; title: string; detail?: string; children?: ReactNode }) {
+export function Step({
+  n,
+  title,
+  detail,
+  children,
+}: {
+  n: number;
+  title: string;
+  detail?: string;
+  children?: ReactNode;
+}) {
   return (
     <li className="flex items-start gap-3">
-      <span className="mt-px grid size-5.5 shrink-0 place-items-center rounded-full bg-primary text-xs font-semibold text-primary-foreground">{n}</span>
+      <span className="mt-px grid size-5.5 shrink-0 place-items-center rounded-full bg-foreground/10 text-xs font-semibold text-foreground">{n}</span>
       <div className="flex min-w-0 flex-1 flex-col gap-2">
         <div>
           <p className="text-sm text-foreground">{title}</p>

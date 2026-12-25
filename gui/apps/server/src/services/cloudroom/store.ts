@@ -1,5 +1,5 @@
-import { and, desc, eq, getTableColumns, gt, inArray, isNull, like, or, sql } from "drizzle-orm";
-import { cloudroomCommands, cloudroomThreads, statusTransitionNeedsAttention, threads, threadPluginMetadata, type DbQueryConnection } from "@cloudroom/db";
+import { and, desc, eq, getTableColumns, gt, inArray, isNull, like, ne, or, sql } from "drizzle-orm";
+import { cloudroomCommands, cloudroomThreads, events, statusTransitionNeedsAttention, threads, threadPluginMetadata, type DbQueryConnection } from "@cloudroom/db";
 import type { ProjectCopyProgress, TeleportLocalStep } from "@cloudroom/domain";
 import { cloudTurnsElsewhere, emitPluginThreadStatusEntered } from "../plugins/plugin-thread-events.js";
 import { noteTurnFailed, type CloudFailure } from "../system/auth-failure-telemetry.js";
@@ -66,6 +66,25 @@ export function projectCopyProgress(db: DbQueryConnection, threadId: string): Pr
 export function saveProjectCopyProgress(db: DbQueryConnection, threadId: string, value: ProjectCopyProgress): void {
   db.insert(threadPluginMetadata).values({ threadId, pluginId: projectCopyNamespace, metadataJson: JSON.stringify(value) })
     .onConflictDoUpdate({ target: [threadPluginMetadata.threadId, threadPluginMetadata.pluginId], set: { metadataJson: JSON.stringify(value) } }).run();
+}
+
+/** A Local parent already heard its Cloud child hasn't started after 10 minutes. Saved once the notice is queued, so an
+ *  app restart doesn't tell it again; it holds only for the same start attempt and parent. A start that goes through, a
+ *  retry, an archive or a removal clears it (#3574, ADR 20261128-121637). */
+const slowStartNamespace = "cloudroom.slow-start-told";
+type SlowStart = { startRequestId: string | null; parentThreadId: string };
+export function slowStartTold(db: DbQueryConnection, threadId: string, attempt: SlowStart): boolean {
+  const row = db.select({ value: threadPluginMetadata.metadataJson }).from(threadPluginMetadata)
+    .where(and(eq(threadPluginMetadata.threadId, threadId), eq(threadPluginMetadata.pluginId, slowStartNamespace))).get();
+  let saved: Partial<SlowStart> | null = null;
+  try { saved = row ? JSON.parse(row.value) as Partial<SlowStart> : null; } catch { return false; } // unreadable: tell, as before
+  return saved?.startRequestId === attempt.startRequestId && saved.parentThreadId === attempt.parentThreadId;
+}
+export function saveSlowStartTold(db: DbQueryConnection, threadId: string, attempt: SlowStart | null): void {
+  if (!attempt) { db.delete(threadPluginMetadata).where(and(eq(threadPluginMetadata.threadId, threadId), eq(threadPluginMetadata.pluginId, slowStartNamespace))).run(); return; }
+  const metadataJson = JSON.stringify(attempt);
+  db.insert(threadPluginMetadata).values({ threadId, pluginId: slowStartNamespace, metadataJson })
+    .onConflictDoUpdate({ target: [threadPluginMetadata.threadId, threadPluginMetadata.pluginId], set: { metadataJson } }).run();
 }
 
 const TRANSFER_PROGRESS_BATCH_SIZE = 900;
@@ -135,12 +154,14 @@ export function bindings(db: DbQueryConnection): Binding[] {
 }
 
 export type OpenBinding = ReturnType<typeof openBindings>[number];
+// A waiting model or effort pick isn't work: it goes out once its sandbox is awake.
+const hasWork = sql<number>`exists (select 1 from ${cloudroomCommands} where ${cloudroomCommands.threadId} = ${cloudroomThreads.threadId} and ${cloudroomCommands.state} = 'sending' and ${cloudroomCommands.command} <> 'model')`;
 
 export function openBindings(db: DbQueryConnection) {
   return db.select({
     threadId: cloudroomThreads.threadId, sessionId: cloudroomThreads.sessionId, coreUrl: cloudroomThreads.coreUrl,
     status: threads.status, parentThreadId: threads.parentThreadId,
-    sending: sql<number>`exists (select 1 from ${cloudroomCommands} where ${cloudroomCommands.threadId} = ${cloudroomThreads.threadId} and ${cloudroomCommands.state} = 'sending')`,
+    sending: hasWork,
   }).from(cloudroomThreads).innerJoin(threads, eq(threads.id, cloudroomThreads.threadId))
     .where(and(isNull(threads.archivedAt), isNull(threads.deletedAt))).all();
 }
@@ -165,7 +186,7 @@ export function openBinding(db: DbQueryConnection, threadId: string): OpenBindin
   return db.select({
     threadId: cloudroomThreads.threadId, sessionId: cloudroomThreads.sessionId, coreUrl: cloudroomThreads.coreUrl,
     status: threads.status, parentThreadId: threads.parentThreadId,
-    sending: sql<number>`exists (select 1 from ${cloudroomCommands} where ${cloudroomCommands.threadId} = ${cloudroomThreads.threadId} and ${cloudroomCommands.state} = 'sending')`,
+    sending: hasWork,
   }).from(cloudroomThreads).innerJoin(threads, eq(threads.id, cloudroomThreads.threadId))
     .where(and(eq(cloudroomThreads.threadId, threadId), isNull(threads.archivedAt), isNull(threads.deletedAt))).get() ?? null;
 }
@@ -182,6 +203,23 @@ export function coreInUse(db: DbQueryConnection, coreUrl: string): boolean {
     .where(and(eq(cloudroomThreads.coreUrl, coreUrl), counts, isNull(threads.archivedAt), isNull(threads.deletedAt))).get());
 }
 
+/** Whether an unstarted Cloud fork still needs this sandbox to copy its source conversation and code. */
+export function hasPendingForkFrom(db: DbQueryConnection, sandboxId: string, excludeThreadId?: string): boolean {
+  const coreUrl = SANDBOX_PREFIX + sandboxId;
+  return Boolean(db.select({ id: threads.id }).from(threads)
+    .innerJoin(cloudroomThreads, eq(cloudroomThreads.threadId, threads.id))
+    .innerJoin(cloudroomCommands, eq(cloudroomCommands.id, sql`'first_' || ${threads.id}`))
+    .where(and(
+      excludeThreadId ? ne(threads.id, excludeThreadId) : undefined,
+      eq(threads.originKind, "fork"),
+      isNull(threads.archivedAt),
+      isNull(threads.deletedAt),
+      isNull(cloudroomThreads.sessionId),
+      eq(cloudroomCommands.state, "sending"),
+      sql`exists (select 1 from ${cloudroomThreads} src where src.thread_id = ${threads.sourceThreadId} and src.core_url = ${coreUrl})`,
+    )).get());
+}
+
 /** Unstamped cloud threads belong to the signed-in account. Before another account signs in, they are stamped with the old one. */
 export function stampBindings(db: DbQueryConnection, accountId: string): void {
   db.update(cloudroomThreads).set({ accountId }).where(isNull(cloudroomThreads.accountId)).run();
@@ -195,13 +233,12 @@ export function commands(db: DbQueryConnection, threadId: string, state?: Comman
   return db.select().from(cloudroomCommands).where(and(eq(cloudroomCommands.threadId, threadId), state === undefined ? undefined : eq(cloudroomCommands.state, state))).orderBy(cloudroomCommands.createdAt, cloudroomCommands.id).all();
 }
 
-export function queuedPrompts(db: DbQueryConnection, threadId: string): Command[] {
-  const all = commands(db, threadId);
+export function queuedPrompts(db: DbQueryConnection, threadId: string, all = commands(db, threadId)): Command[] {
   const status = db.select({ status: threads.status }).from(threads).where(eq(threads.id, threadId)).get()?.status;
   const active = status === "active" || status === "pending" || status === "starting";
   const turnId = binding(db, threadId)?.turnId;
   const cancelling = new Set(all.filter(item => item.command === "cancel" && ["sending", "accepted", "completed"].includes(item.state)).map(item => JSON.parse(item.input).target_request_id));
-  const queued = all.filter(item => item.command === "prompt" && item.id !== `first_${threadId}` && item.id !== turnId && (item.state === "accepted" || (active && item.state === "sending")) && !cancelling.has(item.id) && !JSON.parse(item.input).teleport_handoff);
+  const queued = all.filter(item => item.command === "prompt" && item.id !== `first_${threadId}` && item.id !== turnId && (item.state === "accepted" || (item.state === "sending" && (active || JSON.parse(item.input).hard_queue))) && !cancelling.has(item.id) && !JSON.parse(item.input).teleport_handoff && !isRetryOfFirst(item.input));
   // Mirror the core: the latest reorder puts its listed prompts first; newer prompts follow in send order.
   const reorder = [...all].reverse().find(item => item.command === "reorder" && ["sending", "accepted", "completed"].includes(item.state));
   if (!reorder) return queued;
@@ -225,16 +262,54 @@ export function command(db: DbQueryConnection, id: string): Command | null {
   return db.select().from(cloudroomCommands).where(eq(cloudroomCommands.id, id)).get() ?? null;
 }
 
+/** A thread the user made in the app (not an agent's child or fork): its first message, `first_<id>`, is the user's
+ *  own, so Core may show it the full-access card on turn 1 (#5005). Saved with that message. */
+export const personal = (request: { origin?: string }): { person?: true } => request.origin === "app" ? { person: true } : {};
+
+export function isRetryOfFirst(input: string): boolean {
+  try { return JSON.parse(input).retry_of_first === true; } catch { return false; }
+}
+
+/** The active initial prompt command: `first_<id>` or its latest retry after a failed Core launch. */
+export function initialPromptCommand(db: DbQueryConnection, threadId: string, preloaded?: Command[]): Command | null {
+  const all = preloaded ?? commands(db, threadId);
+  let found: Command | null = null;
+  for (const item of all) {
+    if (item.id === `first_${threadId}` || (item.command === "prompt" && isRetryOfFirst(item.input))) found = item;
+  }
+  return found;
+}
+
+/** Whether a Cloud start failed before any agent ever ran — either before Core returned a session ID, or inside
+ *  Core's async launch before `native_identity` was recorded (excluding native forks, which start via rewind). */
+export function isFailedStart(db: DbQueryConnection, threadId: string, saved = binding(db, threadId), preloaded?: Command[]): boolean {
+  if (!saved) return false;
+  const all = preloaded ?? commands(db, threadId);
+  const first = all.find((item) => item.id === `first_${threadId}`);
+  if (!saved.sessionId) return first?.state === "failed";
+  if (saved.nativeId) return false;
+  const latest = initialPromptCommand(db, threadId, all);
+  if (!latest || latest.command !== "prompt" || latest.state !== "failed") return false;
+  // A /clear, harness switch, move or reset also drops the native ID: only a thread still in error whose agent never
+  // started a turn failed to start.
+  if (db.select({ status: threads.status }).from(threads).where(eq(threads.id, threadId)).get()?.status !== "error") return false;
+  if (db.select({ sequence: events.sequence }).from(events).where(and(eq(events.threadId, threadId), eq(events.type, "turn/started"))).limit(1).get()) return false;
+  try { return !JSON.parse(first?.input ?? "{}").fork; } catch { return true; }
+}
+
+/** The message or /compact the thread shows as running, while its agent hasn't started it. */
 export function unstartedTurn(db: DbQueryConnection, threadId: string): Command | null {
-  const turn = command(db, binding(db, threadId)?.turnId ?? `first_${threadId}`);
-  return turn?.command === "prompt" && (turn.state === "sending" || turn.state === "accepted") ? turn : null;
+  const turn = command(db, binding(db, threadId)?.turnId ?? initialPromptCommand(db, threadId)?.id ?? `first_${threadId}`);
+  return (turn?.command === "prompt" || turn?.command === "compact") && (turn.state === "sending" || turn.state === "accepted") ? turn : null;
 }
 
 /** `refusal`: why Cloud refused a failed prompt, and at which step, for its `turn_failed` event. */
 export function saveCommandState(db: DbQueryConnection, threadId: string, id: string, state: string, refusal?: Omit<CloudFailure, "category">): boolean {
-  const unstarted = unstartedTurn(db, threadId)?.id === id;
+  const unstarted = unstartedTurn(db, threadId);
   db.update(cloudroomCommands).set({ state }).where(and(eq(cloudroomCommands.id, id), eq(cloudroomCommands.threadId, threadId))).run();
-  if (unstarted && !["sending", "accepted", "running", "delivered"].includes(state)) {
+  if (unstarted?.id === id && !["sending", "accepted", "running", "delivered"].includes(state)) {
+    // A compaction that never ran changed nothing. As news, it would make the Director's auto-compact try again and again.
+    if (unstarted.command === "compact") { saveStatus(db, threadId, "idle", undefined, undefined, true); return false; }
     const next = ["failed", "unknown", "unknown_after_restart"].includes(state) ? "error" : "idle";
     return saveStatus(db, threadId, next, { category: `prompt-${state.replaceAll("_", "-")}`, ...refusal }) && next === "error";
   }
@@ -268,15 +343,15 @@ const CORE_HISTORY_LOST = "saved conversation could not be reopened";
 
 /** A status change is new activity only as on Local: a turn ended, or anything failed (a start that never ran needs the user too).
  *  A wake (starting, then idle) or a stop moves nothing in the sidebar and shows no unread dot. `at`: Core's time for the
- *  change, which may be long before the app saw it (the Mac slept). */
-export function saveStatus(db: DbQueryConnection, threadId: string, status: typeof threads.$inferSelect["status"], cloud?: CloudFailure, at?: number): boolean {
+ *  change, which may be long before the app saw it (the Mac slept). `quiet`: never new activity. */
+export function saveStatus(db: DbQueryConnection, threadId: string, status: typeof threads.$inferSelect["status"], cloud?: CloudFailure, at?: number, quiet = false): boolean {
   const before = db.select({ status: threads.status }).from(threads).where(eq(threads.id, threadId)).get();
   if (!before || before.status === status) return false;
   // A Core restart that finds an idle thread's saved conversation gone (#3399): the error shows once it's opened, but it's no news.
   // Only when every prompt completed or was cancelled (a restart never cancels): one that waits, failed or was cut off fails with it, so that is news.
   const lostIdle = before.status === "idle" && cloud?.message?.includes(CORE_HISTORY_LOST) === true
     && commands(db, threadId).every((item) => item.command !== "prompt" || item.state === "completed" || item.state === "cancelled");
-  const now = Date.now(), attention = (status === "error" && !lostIdle) || statusTransitionNeedsAttention({ currentStatus: before.status, newStatus: status });
+  const now = Date.now(), attention = !quiet && ((status === "error" && !lostIdle) || statusTransitionNeedsAttention({ currentStatus: before.status, newStatus: status }));
   const thread = db.update(threads).set({ status, updatedAt: now, ...(attention ? { latestAttentionAt: now } : {}) })
     .where(and(eq(threads.id, threadId), eq(threads.status, before.status))).returning().get();
   if (!thread || showingEarlier.has(thread.id)) return false;

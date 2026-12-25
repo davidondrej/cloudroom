@@ -1,7 +1,7 @@
-import { createCallerProofFetch } from "@cloudroom/config/caller-proof";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
+import { createCallerProofFetch } from "@cloudroom/config/caller-proof";
 import { loadHostDaemonStartConfig } from "@cloudroom/config/host-daemon";
 import {
   createHostWatcher,
@@ -10,241 +10,282 @@ import {
 } from "@cloudroom/host-watcher";
 import { createLogger } from "@cloudroom/logger";
 import { createHostDaemonApp } from "./app.js";
-import { createBrowserHarnessShimInstaller } from "./browser-harness.js";
 import {
   readHostAuthState,
   resolveServerUrl,
   writeHostAuthState,
 } from "./auth-state.js";
+import { createBrowserHarnessShimInstaller } from "./browser-harness.js";
 import type { HostDaemon } from "./daemon.js";
 import { enrollDaemonHost } from "./enroll.js";
-import { assertSecureServerUrl } from "./server-client.js";
 import { loadHostIdentity, persistHostId } from "./identity.js";
-import { acquireDaemonLock } from "./lock.js";
 import { resolveHostDaemonLocalApiConfig } from "./local-api-config.js";
-import {
-  createOldGitNotice,
-  createUserShellEnvResolver,
-  prepareRuntimeShellEnv,
-  providerEnvFromUserShell,
-  resolvePowerShellExecutionPolicyDefault,
-  resolveRoomExecutablePathInDirectory,
-  resolveLocalRoomExecutablePath,
-} from "./runtime-shell-env.js";
+import { acquireDaemonLock } from "./lock.js";
 import type { HostDaemonLogger } from "./logger.js";
 import {
   startMachineAuthProxy,
   type MachineAuthProxy,
 } from "./machine-auth-proxy.js";
+import {
+  createOldGitNotice,
+  createUserShellEnvResolver,
+  prepareRuntimeShellEnv,
+  providerEnvFromUserShell,
+  resolveLocalRoomExecutablePath,
+  resolvePowerShellExecutionPolicyDefault,
+  resolveRoomExecutablePathInDirectory,
+} from "./runtime-shell-env.js";
+import { assertSecureServerUrl, type FetchFn } from "./server-client.js";
 
-interface StartHostDaemonOptions {
+type StartHostDaemonOptions = {
+  autoUpdate?: boolean;
+  bbExecutableDirectory?: string;
+  bridgeBundleDir?: string;
   enrollKey?: string;
   hostId?: string;
   hostName?: string;
-  bbExecutableDirectory?: string;
-  bridgeBundleDir?: string;
   serverHeaders?: Record<string, string>;
-  autoUpdate?: boolean;
+};
+
+class RuntimeShellEnvBuilder {
+  private readonly installBrowserShim: () => Promise<string | undefined>;
+  private readonly loadUserShellEnv = createUserShellEnvResolver();
+  private readonly deepapiBinDir = join(homedir(), ".deepapi");
+  private readonly roomBinDir: string;
+  private psExecutionPolicy: string | null = null;
+  private providerEnv: Record<string, string> = {};
+  readonly gitNotice = createOldGitNotice();
+
+  constructor(
+    private readonly cfg: {
+      readonly dataDir: string;
+      readonly effectiveServerUrl: string;
+      readonly hostDaemonPort: number;
+      readonly logger: HostDaemonLogger;
+      readonly roomExecutablePath: string;
+    },
+  ) {
+    this.roomBinDir = dirname(cfg.roomExecutablePath);
+    this.installBrowserShim = createBrowserHarnessShimInstaller(
+      cfg.dataDir,
+      (error) =>
+        cfg.logger.warn({ error }, "Could not write the browser-harness shim"),
+    );
+    void resolvePowerShellExecutionPolicyDefault().then(
+      (policy) => {
+        this.psExecutionPolicy = policy;
+      },
+      () => undefined,
+    );
+  }
+
+  getProviderUserEnv(): Record<string, string> {
+    return this.providerEnv;
+  }
+
+  async resolve(): Promise<Record<string, string>> {
+    const shell = await this.loadUserShellEnv();
+    if (shell !== null) {
+      this.providerEnv = providerEnvFromUserShell(shell);
+    }
+    void this.gitNotice.check(shell?.PATH);
+
+    const rawPath = shell?.PATH ?? process.env.PATH ?? "";
+    const inheritedPath = rawPath.split(delimiter).includes(this.deepapiBinDir)
+      ? rawPath
+      : rawPath
+        ? `${rawPath}${delimiter}${this.deepapiBinDir}`
+        : this.deepapiBinDir;
+
+    return prepareRuntimeShellEnv({
+      bbExecutableDirectory: this.roomBinDir,
+      bbExecutablePath: this.cfg.roomExecutablePath,
+      dataDir: this.cfg.dataDir,
+      hostDaemonPort: this.cfg.hostDaemonPort,
+      inheritedPath,
+      powershellExecutionPolicy: this.psExecutionPolicy,
+      serverUrl: this.cfg.effectiveServerUrl,
+      toolsDirectory: await this.installBrowserShim(),
+    });
+  }
+}
+
+async function ensureHostCredentials(args: {
+  readonly dataDir: string;
+  readonly enrollKey?: string;
+  readonly hostId: string;
+  readonly hostName: string;
+  readonly serverFetch: FetchFn;
+  readonly serverHeaders?: Record<string, string>;
+  readonly serverUrl: string;
+}): Promise<string> {
+  const persisted = await readHostAuthState(args.dataDir);
+  if (persisted !== null) {
+    if (persisted.hostId !== args.hostId) {
+      throw new Error(
+        `Resolved host ID ${args.hostId} does not match persisted auth state ${persisted.hostId}`,
+      );
+    }
+    return persisted.hostKey;
+  }
+
+  if (args.enrollKey === undefined) {
+    throw new Error(
+      `Missing host bootstrap material. Provide ROOM_HOST_ENROLL_KEY or populate ${args.dataDir}/auth.json first.`,
+    );
+  }
+
+  const enrolled = await enrollDaemonHost({
+    fetchFn: args.serverFetch,
+    hostId: args.hostId,
+    hostName: args.hostName,
+    serverHeaders: args.serverHeaders,
+    serverUrl: args.serverUrl,
+    token: args.enrollKey,
+  });
+  await persistHostId({ dataDir: args.dataDir, hostId: args.hostId });
+  await writeHostAuthState(args.dataDir, {
+    hostId: args.hostId,
+    hostKey: enrolled.hostKey,
+  });
+  return enrolled.hostKey;
 }
 
 export async function startHostDaemon(
   options: StartHostDaemonOptions = {},
 ): Promise<HostDaemon> {
-  const resolvedConfig = loadHostDaemonStartConfig({});
-  const dataDir = resolvedConfig.dataDir;
-  const hostDaemonConfig = resolvedConfig.connectionConfig;
-  let lockDiagnosticsLogger: HostDaemonLogger | null = null;
-  let handleDaemonLockLost: () => void = () => process.exit(1);
+  const { connectionConfig, dataDir } = loadHostDaemonStartConfig({});
+  let activeLogger: HostDaemonLogger | null = null;
+  let onLockLost: () => void = () => process.exit(1);
+
   const releaseLock = await acquireDaemonLock(dataDir, {
     logger: {
-      warn: (fields, message) => {
-        if (lockDiagnosticsLogger) {
-          lockDiagnosticsLogger.warn(fields, message);
-        } else {
-          console.warn(message, fields);
-        }
-      },
       error: (fields, message) => {
-        if (lockDiagnosticsLogger) {
-          lockDiagnosticsLogger.error(fields, message);
-        } else {
-          console.error(message, fields);
-        }
+        if (activeLogger) activeLogger.error(fields, message);
+        else console.error(message, fields);
+      },
+      warn: (fields, message) => {
+        if (activeLogger) activeLogger.warn(fields, message);
+        else console.warn(message, fields);
       },
     },
-    onLockLost: () => handleDaemonLockLost(),
+    onLockLost: () => onLockLost(),
   });
 
-  let app: Awaited<ReturnType<typeof createHostDaemonApp>> | undefined;
-  let machineAuthProxy: MachineAuthProxy | undefined;
+  let createdApp: Awaited<ReturnType<typeof createHostDaemonApp>> | null = null;
+  let authProxy: MachineAuthProxy | null = null;
+
   try {
-    const persistedAuth = await readHostAuthState(dataDir);
     const identity = await loadHostIdentity({
       dataDir,
       providedHostId: options.hostId,
       providedHostName: options.hostName,
     });
-    const instanceId = randomUUID();
-    // A redirect could carry the key or session bodies to another origin or to plain HTTP (#2194).
+
+    // Refuse redirects so host credentials and session payloads never leave the configured origin (#2194).
     const serverFetch = createCallerProofFetch((input, init) =>
       fetch(input, { ...init, redirect: "error" }),
     );
     const serverUrl = resolveServerUrl({
-      providedServerUrl: hostDaemonConfig.ROOM_SERVER_URL,
+      providedServerUrl: connectionConfig.ROOM_SERVER_URL,
     });
-    if (!serverUrl) {
-      throw new Error("Host daemon server URL is required");
-    }
+    if (!serverUrl) throw new Error("Host daemon server URL is required");
     assertSecureServerUrl(serverUrl);
 
-    if (persistedAuth && persistedAuth.hostId !== identity.hostId) {
-      throw new Error(
-        `Resolved host ID ${identity.hostId} does not match persisted auth state ${persistedAuth.hostId}`,
-      );
-    }
-
-    const hostKey =
-      persistedAuth?.hostKey ??
-      (
-        await enrollDaemonHost({
-          fetchFn: serverFetch,
-          hostId: identity.hostId,
-          hostName: identity.hostName,
-          serverUrl,
-          serverHeaders: options.serverHeaders,
-          token:
-            options.enrollKey ??
-            (() => {
-              throw new Error(
-                `Missing host bootstrap material. Provide ROOM_HOST_ENROLL_KEY or populate ${dataDir}/auth.json first.`,
-              );
-            })(),
-        })
-      ).hostKey;
-
-    if (!persistedAuth) {
-      await persistHostId({ dataDir, hostId: identity.hostId });
-      await writeHostAuthState(dataDir, {
-        hostId: identity.hostId,
-        hostKey,
-      });
-    }
+    const hostKey = await ensureHostCredentials({
+      dataDir,
+      enrollKey: options.enrollKey,
+      hostId: identity.hostId,
+      hostName: identity.hostName,
+      serverFetch,
+      serverHeaders: options.serverHeaders,
+      serverUrl,
+    });
 
     const localApiConfig = resolveHostDaemonLocalApiConfig({
-      hostDaemonPort: hostDaemonConfig.ROOM_HOST_DAEMON_PORT,
+      hostDaemonPort: connectionConfig.ROOM_HOST_DAEMON_PORT,
     });
     const roomExecutablePath =
       options.bbExecutableDirectory !== undefined
         ? resolveRoomExecutablePathInDirectory(options.bbExecutableDirectory)
         : await resolveLocalRoomExecutablePath();
-    const roomExecutableDirectory = dirname(roomExecutablePath);
+
     const logger = createLogger({
-      component: "host-daemon",
       base: { serverUrl },
+      component: "host-daemon",
       dataDir,
     });
-    lockDiagnosticsLogger = logger;
+    activeLogger = logger;
+
     if (options.serverHeaders !== undefined) {
-      machineAuthProxy = await startMachineAuthProxy({
+      authProxy = await startMachineAuthProxy({
         dataDir,
         serverHeaders: options.serverHeaders,
         serverUrl,
       });
     }
+
     setParcelWatcherBackend(
       createSubprocessParcelWatcherBackend({
         log: (level, message, fields) => {
-          if (level === "error") {
-            logger.error(fields ?? {}, message);
-          } else if (level === "warn") {
-            logger.warn(fields ?? {}, message);
-          } else {
-            logger.info(fields ?? {}, message);
-          }
+          const logData = fields ?? {};
+          if (level === "error") logger.error(logData, message);
+          else if (level === "warn") logger.warn(logData, message);
+          else logger.info(logData, message);
         },
       }),
     );
-    const hostWatcher = createHostWatcher({ dataDir });
-    const installShim = createBrowserHarnessShimInstaller(dataDir, (error) =>
-      logger.warn({ error }, "Could not write the browser-harness shim"),
-    );
-    const resolveUserShellEnv = createUserShellEnvResolver();
-    const oldGitNotice = createOldGitNotice();
-    let powershellExecutionPolicy: string | null = null;
-    void resolvePowerShellExecutionPolicyDefault().then(
-      (policy) => {
-        powershellExecutionPolicy = policy;
-      },
-      () => undefined,
-    );
-    let providerUserEnv: Record<string, string> = {};
-    const resolveRuntimeShellEnv = async () => {
-      const userShellEnv = await resolveUserShellEnv();
-      if (userShellEnv !== null) {
-        providerUserEnv = providerEnvFromUserShell(userShellEnv);
-      }
-      void oldGitNotice.check(userShellEnv?.PATH);
-      const deepapiDir = join(homedir(), ".deepapi");
-      const basePath = userShellEnv?.PATH ?? process.env.PATH ?? "";
-      const inheritedPath = basePath.split(delimiter).includes(deepapiDir)
-        ? basePath
-        : basePath
-          ? `${basePath}${delimiter}${deepapiDir}`
-          : deepapiDir;
-      return prepareRuntimeShellEnv({
-        bbExecutableDirectory: roomExecutableDirectory,
-        bbExecutablePath: roomExecutablePath,
-        dataDir,
-        hostDaemonPort: localApiConfig.port,
-        inheritedPath,
-        powershellExecutionPolicy,
-        serverUrl: machineAuthProxy?.serverUrl ?? serverUrl,
-        toolsDirectory: await installShim(),
-      });
-    };
-    const runtimeShellEnv = await resolveRuntimeShellEnv();
-    const runtimeShellEnvResolvedAtMs = Date.now();
-    app = await createHostDaemonApp({
+
+    const shellBuilder = new RuntimeShellEnvBuilder({
       dataDir,
-      fetchFn: serverFetch,
-      serverUrl,
-      hostKey,
-      serverHeaders: options.serverHeaders,
+      effectiveServerUrl: authProxy?.serverUrl ?? serverUrl,
+      hostDaemonPort: localApiConfig.port,
+      logger,
+      roomExecutablePath,
+    });
+    const runtimeShellEnv = await shellBuilder.resolve();
+    const runtimeShellEnvResolvedAtMs = Date.now();
+
+    createdApp = await createHostDaemonApp({
+      appUrl: connectionConfig.ROOM_APP_URL || undefined,
       autoUpdate: options.autoUpdate,
       bridgeBundleDir: options.bridgeBundleDir,
+      closeMachineAuthProxy: authProxy?.close,
+      dataDir,
+      devAppPort: connectionConfig.ROOM_DEV_APP_PORT,
+      exitProcess: (code) => process.exit(code),
+      fetchFn: serverFetch,
       hostId: identity.hostId,
+      hostKey,
       hostName: identity.hostName,
-      instanceId,
-      appUrl:
-        hostDaemonConfig.ROOM_APP_URL === ""
-          ? undefined
-          : hostDaemonConfig.ROOM_APP_URL,
-      devAppPort: hostDaemonConfig.ROOM_DEV_APP_PORT,
-      logger,
-      releaseLock,
+      hostWatcher: createHostWatcher({ dataDir }),
+      instanceId: randomUUID(),
       localApiConfig,
+      logger,
+      providerUserEnv: () => shellBuilder.getProviderUserEnv(),
+      releaseLock,
+      resolveRuntimeShellEnv: () => shellBuilder.resolve(),
       runtimeShellEnv,
       runtimeShellEnvResolvedAtMs,
-      resolveRuntimeShellEnv,
-      providerUserEnv: () => providerUserEnv,
-      sessionWarning: oldGitNotice.sessionWarning,
-      hostWatcher,
-      closeMachineAuthProxy: machineAuthProxy?.close,
-      exitProcess: (code) => process.exit(code),
+      serverHeaders: options.serverHeaders,
+      serverUrl,
+      sessionWarning: shellBuilder.gitNotice.sessionWarning,
     });
-    const startedApp = app;
-    handleDaemonLockLost = () => {
-      void startedApp.daemon
+
+    const appRef = createdApp;
+    onLockLost = () => {
+      void appRef.daemon
         .shutdown("daemon-lock-lost", 1)
         .catch(() => process.exit(1));
     };
-    await app.daemon.start();
-    return app.daemon;
-  } catch (error) {
-    if (!app) {
-      await machineAuthProxy?.close().catch(() => undefined);
+
+    await createdApp.daemon.start();
+    return createdApp.daemon;
+  } catch (caught) {
+    if (createdApp === null) {
+      await authProxy?.close().catch(() => undefined);
       await releaseLock().catch(() => undefined);
     }
-    throw error;
+    throw caught;
   }
 }

@@ -23,7 +23,7 @@ import {
 import {
   removePluginSlotRegistrations,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   CatalogPluginDetail,
   CatalogPluginDetailBanner,
@@ -624,17 +624,7 @@ function CatalogPlugin({
       </div>
       <AddPluginDialog
         open={installOpen}
-        initial={{
-          entryId: entry.entryId,
-          pluginId: entry.pluginId,
-          marketplace: "room-official",
-          publisherLabel: "Cloudroom Official",
-          displayName: entry.displayName,
-          icon: entry.icon,
-          iconUrl: entry.iconUrl,
-          iconTinted: entry.iconTinted,
-          source: entry.source,
-        }}
+        initial={entry}
         onOpenChange={setInstallOpen}
       />
     </>

@@ -1,23 +1,24 @@
 import { COMPUTER, ENV_GUARD, gitlabRepository, isCloudGithubLoginError, PERSONAL_PROJECT_ID, stripGitUrlCredentials } from "@cloudroom/domain";
+import { parseGithubRemote } from "@cloudroom/domain/github-remote";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { createWriteStream, existsSync, realpathSync } from "node:fs";
-import { lstat, mkdtemp, open, readdir, readFile, readlink, rm, stat } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { constants, createWriteStream, existsSync, realpathSync, type Stats } from "node:fs";
+import { lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, parse, posix, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { createGzip } from "node:zlib";
 import { z } from "zod";
 import { getProject, getThread, listProjectSourcesByProjectIds, replaceProjectGitRemoteUrl, setProjectGitRemoteUrlIfMissing } from "@cloudroom/db";
-import { gitSafetyArgs } from "@cloudroom/host-workspace";
-import { tarCommand } from "@cloudroom/process-utils";
+import { GIT_NO_FETCH_ENV, gitSafetyArgs, repoConfigSafety } from "@cloudroom/host-workspace";
+import { ensureDataTempDir, tarCommand } from "@cloudroom/process-utils";
 import type { ProjectCopyProgress } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { resolvePrimaryHostId } from "../hosts/primary-host.js";
 import { CloudroomError, UPLOAD_PART, type CloudroomClient } from "./client.js";
-import { sandboxThread } from "./sandboxes.js";
+import { sandboxThread, waitWithAbort } from "./sandboxes.js";
 import { redactSecrets } from "./shares.js";
 import { binding, command, projectCopyProgress, saveProjectCopyProgress } from "./store.js";
 
@@ -35,7 +36,7 @@ export type ProjectCopyJob = { threadId: string; workspace: string; key: string;
 const exec = promisify(execFile);
 // A stalled piece counts as dropped, so the retry sends it again.
 export const PIECE_TIMEOUT = 120_000;
-const PACK_TIMEOUT = 5 * 60_000;
+export const PACK_TIMEOUT = 5 * 60_000;
 const CLONE_TIMEOUT = 15 * 60_000;
 const MAX_FILE = 50 * 1024 * 1024;
 const MAX_TOTAL = 1024 * 1024 * 1024;
@@ -57,9 +58,11 @@ const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 export const workspaceId = (projectId: string) => `bb_${projectId}`;
 export const workspaceName = (name: string) => name.replace(/[^a-zA-Z0-9_.-]/g, "-").replace(/^\.+/, "").slice(0, 80) || "project";
 
+/** The project's GitHub repo as `https://github.com/owner/name`, with no credentials or `.git`, which Cloud clones use and
+ *  the website accepts. */
 export function githubRepository(remote: string | null): string | null {
-  const repository = remote?.match(/^(?:https:\/\/github\.com\/|git@github\.com:)([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+)\/?$/)?.[1];
-  return repository ? `https://github.com/${repository}` : null;
+  const repo = parseGithubRemote(remote);
+  return repo ? `https://github.com/${repo}` : null;
 }
 
 export function cloudRepository(remote: string | null): string | null {
@@ -128,7 +131,8 @@ export async function localProjectNote(deps: Deps, projectId: string): Promise<s
   const remote = await projectRemote(deps, project, path);
   if (cloudRepository(remote) || (await smallProject(path))) return undefined;
   const rest = `The rest is on the user's ${COMPUTER} at \`${bashPath(path)}\`. Pull only what the task needs with \`room-cli mac pull\`.`;
-  return `This project has no supported Git remote and is too large to copy, so only its \`.env\` files are here. ${rest}`;
+  // A new thread's `.env`-only copy writes no status (#337, #3505), so `files wait` can't wait for it. It only adds missing files.
+  return `This project has no supported Git remote and is too large to copy whole, so its project copy brings at most its \`.env\` files and small skill folders. They can arrive after \`room-cli files wait\` says no project copy is running, even in new folders. They never replace a file already here. ${rest}`;
 }
 
 /** What the agent does when a failed copy left the project on the user's computer. */
@@ -208,13 +212,13 @@ export async function planProjectCopyOrThrow(deps: Deps, client: CloudroomClient
   const clone = (empty || resumed) && Boolean(repository);
   // A home folder is never uploaded whole, since it holds other projects and logins (#1120).
   const copyAll = empty && !repository && !teleport && path !== null && !envRefusal(path, repository) && await smallProject(path);
-  // A Cloud loop's run that didn't pick `.env` files passes none to its children and forks (keyFields in commands.ts).
+  // A Cloud loop's run that didn't pick `.env` files passes none to its children and forks (keyFields in session-controls.ts).
   const noEnv = z.object({ no_env: z.boolean().optional() }).safeParse(JSON.parse(command(deps.db, `first_${threadId}`)?.input ?? "{}")).data?.no_env === true;
   // Only a clone holds the whole repo, so only a clone's folder takes the Mac folder's place in it (#626).
   const prefix = (clone || existing?.holds === "git") && project.id !== PERSONAL_PROJECT_ID ? (await clonePlace(path, repository))?.prefix : "";
   const job = { threadId, workspace, key, localPath: path, repository, clone, copyAll, teleport, ...(branch ? { branch } : {}), ...(noEnv ? { noEnv } : {}), ...(resumed ? { resumed } : {}), ...(prefix ? { prefix } : {}) };
   // A Mac folder that can't be read has no `.env` files to send, so it reads as nothing left, never as a reason to wait.
-  return clone || copyAll || teleport || (path !== null && !noEnv && (await localFiles(path, "env").catch(() => [])).length) ? job : null;
+  return clone || copyAll || teleport || (path !== null && ((!noEnv && (await localFiles(path, "env").catch(() => [])).length) || (!repository && (await skillFiles(path)).length))) ? job : null;
 }
 
 /** Whether a copy fills this folder (copy key) in this app. */
@@ -318,7 +322,7 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
   const prefix = cloneError ? "" : job.prefix ?? "";
   let partial: string | undefined, late: string | undefined, sent = false;
   if (job.localPath) {
-    const folder = await mkdtemp(join(tmpdir(), "cloudroom-copy-"));
+    const folder = await mkdtemp(join(ensureDataTempDir(deps.config.dataDir), "cloudroom-copy-"));
     const archive = join(folder, "project.tgz");
     try {
       const packed = await packProject(job.localPath, scope, archive, job.noEnv, job.repository);
@@ -331,6 +335,10 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
       sent = packed.files.length > 0;
       if (packed.files.length && !(await send(client, archive, target, report, packed.files.filter(isEnv), edits, prefix)) && edits)
         late = `The uncommitted edits and \`.env\` files from the ${COMPUTER} arrived after you may have started working here${job.resumed ? " (the copy was cut off and resumed)" : ""}, so they replaced no file: they are in \`${edits.aside}\`${prefix ? `, with paths from \`${prefix}\`` : ""}, and only \`.env\` files missing here were added. Compare them with the checkout and apply what still fits.${partial ? ` ${partial}` : ""}`;
+      // A project Cloud can't clone gets its skills after its `.env` files, so those come no later. A failure loses only the skills (#4243).
+      const skills = join(folder, "skills.tgz");
+      if (scope === "env" && !job.repository && await packSkills(job.localPath, skills).catch(() => false))
+        await send(client, skills, target, report, [], undefined, prefix).catch(() => {});
     } finally {
       await rm(folder, { recursive: true, force: true });
     }
@@ -381,19 +389,25 @@ async function vm(client: CloudroomClient, command: string, bytes?: Buffer<Array
 }
 
 /** Retries dropped connections and busy clouds for about 90 seconds, so a network blip doesn't end the copy. */
-export async function retry<T>(attempt: () => Promise<T>): Promise<T> {
+export async function retry<T>(attempt: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   for (let tries = 1; ; tries++) {
     try {
+      signal?.throwIfAborted();
       return await attempt();
     } catch (error) {
       if (tries === 7 || !(error instanceof CloudroomError && error.retryable)) throw error;
-      await new Promise((resolve) => setTimeout(resolve, Math.min(2_000 * 2 ** (tries - 1), 30_000)));
+      const ms = Math.min(2_000 * 2 ** (tries - 1), 30_000);
+      if (signal) await waitWithAbort(ms, signal);
+      else await new Promise((resolve) => setTimeout(resolve, ms));
     }
   }
 }
 
 async function git(cwd: string, args: string[], timeout = 0): Promise<string | null> {
-  return await exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { maxBuffer: 256 * 1024 * 1024, windowsHide: true, timeout }).then((result) => result.stdout, () => null);
+  // Never run programs the checkout's own config names, and never lazy-fetch missing objects.
+  return await repoConfigSafety(cwd, { env: { ...process.env, ...GIT_NO_FETCH_ENV } })
+    .then(({ env }) => exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { env, maxBuffer: 256 * 1024 * 1024, windowsHide: true, timeout }))
+    .then((result) => result.stdout, () => null);
 }
 
 /** A folder's repo top and its path in it (`gems/pkg/`, or "" at the top). A Cloud clone holds the whole repo, so a
@@ -560,18 +574,19 @@ async function listFiles(root: string, scope: "all" | "changed" | "env", limit: 
   const listed = await git(root, ["ls-files", "-z", scope === "all" ? "--cached" : "--modified", "--others", "--exclude-standard"]);
   // `--modified` skips staged edits and staged new files, so add what the index changed since the last commit, in this folder
   // and relative to it like `ls-files` (#626).
-  const staged = listed === null || scope === "all" ? "" : await git(root, ["diff", "-z", "--name-only", "--cached", "--relative"]) ?? "";
+  const staged = listed === null || scope === "all" ? "" : await git(root, ["diff", "-z", "--name-only", "--cached", "--relative", "--ignore-submodules=dirty"]) ?? "";
   const ignored = listed === null ? "" : await git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]) ?? "";
   // A repo root keeps ignored `.env` files at any depth, since monorepo apps need theirs. Any other folder (a workspace, or a
   // folder inside a checkout) keeps them only at its root and nested repo roots, so it doesn't send every secret under it (#140).
-  const repoRoot = listed !== null && (await git(root, ["rev-parse", "--show-prefix"]))?.trim() === "";
+  const place = listed === null ? null : (await git(root, ["rev-parse", "--show-prefix"]))?.trim() ?? null;
+  const repoRoot = place === "";
   const envAt = (path: string) => repoRoot || dirname(path) === "." || existsSync(join(root, dirname(path), ".git"));
   const env = ignored.split("\0").filter((path) => path && !path.endsWith("/") && isEnv(path) && envAt(path));
   // Unignored `.env` files follow the same rule, unless Git tracks them (a committed `.env.example` is project code).
   const tracked = (repoRoot && scope !== "env") || listed === null ? null : new Set((await git(root, ["ls-files", "-z", "--cached"]) ?? "").split("\0"));
   const committed = scope !== "env" || listed === null ? null : new Set((await git(root, ["ls-tree", "-r", "-z", "--name-only", "HEAD"]) ?? "").split("\0"));
   const found = listed === null ? walk(root, "") : [...new Set([...listed.split("\0"), ...staged.split("\0"), ...env].filter(Boolean))];
-  const files: string[] = [];
+  const files: string[] = [], links: string[] = [];
   let total = 0;
   for await (const path of found) {
     if (scope === "env" && !isEnv(path)) continue;
@@ -582,8 +597,38 @@ async function listFiles(root: string, scope: "all" | "changed" | "env", limit: 
     total += info.size;
     if (total > limit) throw new Error("This project is over 1 GB without ignored and large files.");
     files.push(path);
+    if (isEnv(path) && info.isSymbolicLink()) links.push(path);
   }
-  return files;
+  if (!links.length) return files;
+  // Git can fail inside a checkout, including one opened through a symlink to a subfolder.
+  const inGit = (path: string): boolean => existsSync(join(path, ".git")) || (dirname(path) !== path && inGit(dirname(path)));
+  const top = listed !== null ? place : inGit(resolvedPath(root)) ? null : "";
+  return top === null ? files : withoutStrayLinks(root, files, links, top, listed !== null);
+}
+
+/** Leaves out the untracked `.env` links that can never work in Cloud, on any branch, fork or copy (F#4170, F#4230): an
+ *  absolute target, or a relative one leading out of the checkout (`prefix` is the folder's path in it, "" outside one).
+ *  Every other link goes as before, and so does each one Git tracks or can't say it doesn't. Only link texts are read (#1370). */
+async function withoutStrayLinks(root: string, files: string[], links: string[], prefix: string, checkout: boolean): Promise<string[]> {
+  const stray = new Set<string>();
+  const byRepo = new Map<string, string[]>();
+  for (const path of links) {
+    const to = (await readlink(join(root, path)).catch(() => "")).replaceAll(sep, "/");
+    const target = posix.join(prefix, posix.dirname(path), to);
+    if (!to || !(isAbsolute(to) || target === ".." || target.startsWith("../"))) continue;
+    stray.add(path);
+    // Outside Git, envAt only admits nested links at the root of their own repo. Check that index too.
+    const folder = checkout ? "." : posix.dirname(path);
+    if (!checkout && folder === ".") continue;
+    const names = byRepo.get(folder) ?? [];
+    names.push(checkout ? path : posix.basename(path));
+    byRepo.set(folder, names);
+  }
+  for (const [folder, names] of byRepo) {
+    const tracked = await git(join(root, folder), ["ls-files", "-z", "--cached", "--", ...names.map((name) => `:(literal)${name}`)]);
+    for (const name of tracked === null ? names : tracked.split("\0")) stray.delete(posix.join(folder, name));
+  }
+  return stray.size ? files.filter((path) => !stray.has(path)) : files;
 }
 
 /** The scripts inside `root` that its `.claude/settings*.json` hooks run and Git ignores, like
@@ -631,7 +676,8 @@ export async function ignoredHookScripts(root: string): Promise<string[]> {
     const paths = [...new Set([...scripts.values()].flat())].slice(0, 200);
     if (!paths.length) return [];
     // One Git call for the settings files and scripts together; it exits 1 when none is ignored.
-    const check = exec("git", [...gitSafetyArgs(), "-C", root, "check-ignore", "-z", "--stdin"], { timeout: 10_000, windowsHide: true });
+    const { env } = await repoConfigSafety(root, { env: { ...process.env, ...GIT_NO_FETCH_ENV } });
+    const check = exec("git", [...gitSafetyArgs(), "-C", root, "check-ignore", "-z", "--stdin"], { env, timeout: 10_000, windowsHide: true });
     check.child.stdin?.on("error", () => {}).end([...scripts.keys(), ...paths].map((path) => `${path}\0`).join(""));
     const ignored = new Set((await check.then((result) => result.stdout, () => "")).split("\0").filter(Boolean));
     return [...new Set([...scripts].filter(([settings]) => !ignored.has(settings)).flatMap(([, list]) => list))].filter((path) => ignored.has(path));
@@ -640,14 +686,53 @@ export async function ignoredHookScripts(root: string): Promise<string[]> {
   }
 }
 
-// A generator, so a size check can stop early in a huge folder. An unreadable subfolder is skipped, not fatal.
-async function* walk(root: string, folder: string): AsyncGenerator<string> {
+// A generator, so a size check can stop early in a huge folder. An unreadable subfolder is skipped, not fatal. With
+// `checkouts`, a folder holding `.git` is skipped whole, since its ignored files can't be told apart (#4243).
+async function* walk(root: string, folder: string, checkouts = false): AsyncGenerator<string> {
   const entries = await readdir(join(root, folder), { withFileTypes: true }).catch((error: unknown) => { if (!folder) throw error; return []; });
+  if (checkouts && entries.some((entry) => entry.name === ".git")) return;
   for (const entry of entries) {
     if (SKIPPED.has(entry.name)) continue;
     const path = folder ? `${folder}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) yield* walk(root, path);
+    if (entry.isDirectory()) yield* walk(root, path, checkouts);
     else yield path;
+  }
+}
+
+// Project skills Claude Code and Codex read, sent with a project's `.env` files when nothing else brings them (#4243).
+const SKILL_FOLDERS = [".claude/skills", ".agents/skills"];
+const SKILLS_LIMIT = 10 * 1024 * 1024;
+
+type SkillFile = { path: string; dev: number; ino: number; size: number };
+
+/** The files in the project's skill folders that Git doesn't ignore, but none over 10 MB in all, in a home folder (its
+ *  skills are the user's own), or on any error, so a copy never waits or fails on them. Links are never followed, so
+ *  each file is in the project itself, and a Git checkout Git can't list sends none, since a walk would send ignored files. */
+export async function skillFiles(root: string): Promise<SkillFile[]> {
+  try {
+    if (homeFolder(root)) return [];
+    const top = await realpath(root);
+    const own = async (path: string) => (await realpath(join(top, path)).catch(() => null)) === join(top, path);
+    const folders: string[] = [];
+    // `.claude`, `.agents` or a skills folder that is its own checkout is skipped, since its ignored files can't be told apart.
+    const nested = (folder: string) => folder.split("/").some((_, index, parts) => existsSync(join(top, ...parts.slice(0, index + 1), ".git")));
+    for (const folder of SKILL_FOLDERS) if (await own(folder) && !nested(folder)) folders.push(folder);
+    const checkout = (path: string): boolean => existsSync(join(path, ".git")) || (dirname(path) !== path && checkout(dirname(path)));
+    const listed = folders.length && checkout(top) ? await git(top, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...folders]) : null;
+    if (listed === null && checkout(top)) return [];
+    const found = listed?.split("\0").filter(Boolean) ?? (async function* () { for (const folder of folders) yield* walk(top, folder, true); })();
+    const files: SkillFile[] = [];
+    let total = 0;
+    for await (const path of found) {
+      if (isEnv(path)) continue;
+      const info = await lstat(join(top, path)).catch(() => null);
+      if (!info?.isFile() || !(await own(path))) continue;
+      if ((total += info.size) > SKILLS_LIMIT) return [];
+      files.push({ path, dev: info.dev, ino: info.ino, size: info.size });
+    }
+    return files;
+  } catch {
+    return [];
   }
 }
 
@@ -683,13 +768,13 @@ export async function pack(root: string, files: string[], archive: string, platf
 
 /** Windows' tar.exe reads the file list in the ANSI code page, so it can't find a UTF-8 name like `Financiën.md` and the
  *  full copy fails (#2224). There, Node writes the archive, with each name in a PAX header. */
-async function packInNode(root: string, files: string[], archive: string): Promise<void> {
+async function packInNode(root: string, files: string[], archive: string, read: (path: string) => Promise<Packed | null> = (path) => byName(root, path)): Promise<void> {
   const pad = (size: number) => Buffer.alloc(-size & 511);
   async function* blocks() {
     for (const path of files) {
-      const info = await lstat(join(root, path));
-      const link = info.isSymbolicLink() ? (await readlink(join(root, path))).replaceAll("\\", "/") : "";
-      const body = link ? Buffer.alloc(0) : await readFile(join(root, path));
+      const entry = await read(path);
+      if (!entry) continue;
+      const { info, link, body } = entry;
       const pax = Buffer.from(paxRecord("path", path) + (link ? paxRecord("linkpath", link) : ""));
       yield Buffer.concat([tarHeader("PaxHeader", "x", pax.length, 0o644, 0), pax, pad(pax.length)]);
       yield tarHeader(path, link ? "2" : "0", body.length, info.mode & 0o777, Math.max(0, Math.floor(info.mtimeMs / 1000)));
@@ -702,6 +787,40 @@ async function packInNode(root: string, files: string[], archive: string): Promi
   await pipeline(Readable.from(blocks()), createGzip(), createWriteStream(archive), { signal }).catch((error: unknown) => {
     throw new Error(`Could not pack the project files${signal.aborted ? ` within ${PACK_TIMEOUT / 60_000} minutes` : ""}. ${error instanceof Error ? error.message : String(error)}`);
   });
+}
+
+type Packed = { info: Stats; link: string; body: Buffer };
+
+async function byName(root: string, path: string): Promise<Packed> {
+  const info = await lstat(join(root, path));
+  const link = info.isSymbolicLink() ? (await readlink(join(root, path))).replaceAll("\\", "/") : "";
+  return { info, link, body: link ? Buffer.alloc(0) : await readFile(join(root, path)) };
+}
+
+/** Packs the project's skills, each read through a handle that never follows a link and only if it is still the file
+ *  listed and inside the project, so a folder swapped for a link mid-copy sends nothing from outside (#4243). `tar`
+ *  reopens names, so the `.env` files it packs get no such check, as before. False when there are none. */
+export async function packSkills(root: string, archive: string, files?: SkillFile[]): Promise<boolean> {
+  files ??= await skillFiles(root);
+  if (!files.length) return false;
+  const top = await realpath(root), listed = new Map(files.map((file) => [file.path, file]));
+  await packInNode(top, [...listed.keys()], archive, async (path) => {
+    const file = listed.get(path)!, full = join(top, path);
+    const handle = await open(full, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(() => null);
+    if (!handle) return null;
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.dev !== file.dev || info.ino !== file.ino || (await realpath(full).catch(() => null)) !== full) return null;
+      // At most one byte past the listed size, so a file that changed since it was listed is skipped and the 10 MB cap holds.
+      const body = Buffer.alloc(file.size + 1);
+      let read = 0, bytes = 1;
+      while (bytes && read < body.length) read += bytes = (await handle.read(body, read, body.length - read, read)).bytesRead;
+      return read === file.size ? { info, link: "", body: body.subarray(0, read) } : null;
+    } finally {
+      await handle.close();
+    }
+  });
+  return true;
 }
 
 /** A PAX record starts with its own length, digits included. */

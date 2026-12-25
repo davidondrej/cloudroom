@@ -4,7 +4,6 @@ import {
   ThreadRenameDialogContent,
   type ThreadRenameDialogTarget,
 } from "./ThreadRenameDialog";
-import { RENAME_DIALOG_DARK_SHELL_CLASS } from "./RenameDialog";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 import { DialogStage } from "../../../.ladle/story-dialog-stage";
 
@@ -119,9 +118,7 @@ export function Overview() {
 export function EmojiPicker() {
   return (
     <div className="flex justify-center px-10 pt-10">
-      <DialogStage
-        className={`${THREAD_RENAME_DIALOG_SHELL_CLASS} ${RENAME_DIALOG_DARK_SHELL_CLASS}`}
-      >
+      <DialogStage className={THREAD_RENAME_DIALOG_SHELL_CLASS}>
         <ThreadRenameDialogContent
           target={{ id: "thr_emoji", currentTitle: "windows signature" }}
           pending={false}

@@ -49,9 +49,35 @@ export function registerLocalProviders(
           models: provider.models.map((model: unknown) => {
             if (!model || typeof model !== "object") return model;
             const own = (model as { compat?: unknown }).compat;
+            // Ollama reads reasoning_effort "none" as think=false (#4111). Compaction skips before_provider_request,
+            // so Pi itself must send it right. With "baseten", Pi 0.84 and 1.x send the off value for None, and a
+            // level mapped to false stays selectable but sends nothing, keeping the model's default (#5151).
+            const ollamaThinking =
+              provider.id === "ollama" &&
+              (model as { reasoning?: unknown }).reasoning === true;
             return {
               ...model,
-              compat: { ...defaultCompat, ...(own && typeof own === "object" ? own : {}) },
+              ...(ollamaThinking
+                ? {
+                    thinkingLevelMap: {
+                      off: "none",
+                      minimal: false,
+                      low: false,
+                      medium: false,
+                      high: false,
+                    },
+                  }
+                : {}),
+              compat: {
+                ...defaultCompat,
+                ...(ollamaThinking
+                  ? {
+                      supportsReasoningEffort: true,
+                      thinkingFormat: "baseten",
+                    }
+                  : {}),
+                ...(own && typeof own === "object" ? own : {}),
+              },
             };
           }),
         });
@@ -59,6 +85,35 @@ export function registerLocalProviders(
     }
   } catch {
     // Malformed local provider env: ignore rather than failing Pi startup.
+  }
+}
+
+/** Registers Cloudroom Inference in Pi when Cloudroom passes ROOM_PI_CLOUDROOM_PROVIDER. */
+export function registerCloudroomProvider(
+  pi: { registerProvider?: (name: string, config: Record<string, unknown>) => void },
+  rawCloudroomProvider: string | undefined,
+): void {
+  if (!rawCloudroomProvider || typeof pi.registerProvider !== "function") return;
+  try {
+    const provider = JSON.parse(rawCloudroomProvider);
+    if (
+      provider &&
+      typeof provider === "object" &&
+      typeof provider.id === "string" &&
+      typeof provider.baseUrl === "string" &&
+      typeof provider.apiKey === "string" &&
+      Array.isArray(provider.models) &&
+      provider.models.length > 0
+    ) {
+      pi.registerProvider(provider.id, {
+        baseUrl: provider.baseUrl,
+        apiKey: provider.apiKey,
+        api: typeof provider.api === "string" ? provider.api : "anthropic-messages",
+        models: provider.models,
+      });
+    }
+  } catch {
+    // Malformed Cloudroom provider env: ignore rather than failing Pi startup.
   }
 }
 
@@ -84,52 +139,181 @@ export function isLocalPiModel(model: unknown): boolean {
   return false;
 }
 
-export function stripLocalReasoningEffort(payload: unknown): void {
+/** Drops reasoning_effort for local servers, whose templates reject values like "medium"; Ollama keeps "none" (think=false). */
+export function stripLocalReasoningEffort(
+  payload: unknown,
+  model: unknown,
+): void {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;
-  delete (payload as Record<string, unknown>).reasoning_effort;
+  const body = payload as Record<string, unknown>;
+  if (
+    body.reasoning_effort === "none" &&
+    (model as { provider?: unknown } | null)?.provider === "ollama"
+  )
+    return;
+  delete body.reasoning_effort;
 }
 
 /** Pi keeps 4,096 tokens free for the reply, so a local server with an 8k context got max_tokens 1 (#3978).
  *  llama.cpp, LM Studio and Ollama stop or shift at their own context, so they get the model's cap back.
- *  vLLM fills exactly what is left when max_tokens is unset. MLX and custom servers keep Pi's value. */
+ *  vLLM fills exactly what is left when max_tokens is unset. MLX and custom servers keep Pi's value.
+ *  For llama.cpp reasoning models, also cap thinking at ~45% of max_tokens so tool calls and answers fit. */
 export function fitLocalMaxTokens(payload: unknown, model: unknown): void {
-  const body = payload as { max_tokens?: unknown } | null;
-  const { provider, maxTokens } = (model ?? {}) as {
+  const body = payload as Record<string, unknown> | null;
+  if (!body || typeof body !== "object" || Array.isArray(body)) return;
+  const { provider, maxTokens, reasoning } = (model ?? {}) as {
     provider?: unknown;
     maxTokens?: unknown;
+    reasoning?: unknown;
   };
   if (
-    typeof body?.max_tokens !== "number" ||
-    typeof maxTokens !== "number" ||
-    body.max_tokens >= maxTokens
+    typeof body.max_tokens === "number" &&
+    typeof maxTokens === "number" &&
+    body.max_tokens < maxTokens
   ) {
-    return;
+    if (provider === "vllm") {
+      delete body.max_tokens;
+    } else if (["llamacpp", "lmstudio", "ollama"].includes(String(provider))) {
+      body.max_tokens = maxTokens;
+    }
   }
-  if (provider === "vllm") {
-    delete body.max_tokens;
-  } else if (["llamacpp", "lmstudio", "ollama"].includes(String(provider))) {
-    body.max_tokens = maxTokens;
+  if (
+    provider === "llamacpp" &&
+    reasoning === true &&
+    body.reasoning_budget_tokens === undefined
+  ) {
+    const cap =
+      typeof body.max_tokens === "number"
+        ? body.max_tokens
+        : typeof maxTokens === "number"
+          ? maxTokens
+          : 0;
+    if (cap >= 512) {
+      body.reasoning_budget_tokens = Math.floor(cap * 0.45);
+      body.reasoning_budget_message ??= "\n\nI have enough to act now.\n";
+    }
   }
+}
+
+export const MAX_LOCAL_LENGTH_CONTINUES = 2;
+export const LOCAL_LENGTH_CONTINUE_PROMPT =
+  "Your previous response hit the output token limit. Continue right where you stopped, keep each step short, and split large file writes into smaller tool calls.";
+
+/** Auto-continue a genuine local output-limit cutoff when the model made visible progress.
+ *  Skips context-clamped stops (Pi compacts those itself). "answer": it only thought, so it gets one try without thinking. */
+export function shouldContinueLocalLength(
+  messages: unknown,
+  model: unknown,
+  continuesSoFar: number,
+  hasPendingMessages: boolean,
+): boolean | "answer" {
+  if (continuesSoFar >= MAX_LOCAL_LENGTH_CONTINUES || hasPendingMessages) {
+    return false;
+  }
+  if (!isLocalPiModel(model) || !Array.isArray(messages)) return false;
+  let last: Record<string, unknown> | undefined;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (
+      msg &&
+      typeof msg === "object" &&
+      (msg as { role?: unknown }).role === "assistant"
+    ) {
+      last = msg as Record<string, unknown>;
+      break;
+    }
+  }
+  if (!last || last.stopReason !== "length") return false;
+  const maxTokens = (model as { maxTokens?: unknown }).maxTokens;
+  const output = (last.usage as { output?: unknown } | undefined)?.output;
+  if (
+    typeof maxTokens === "number" &&
+    maxTokens > 0 &&
+    typeof output === "number" &&
+    output < maxTokens
+  ) {
+    return false;
+  }
+  const content = Array.isArray(last.content) ? last.content : [];
+  return content.some((part) => {
+    if (!part || typeof part !== "object") return false;
+    const block = part as { type?: unknown; text?: unknown };
+    return (
+      (block.type === "text" &&
+        typeof block.text === "string" &&
+        block.text.trim().length > 0) ||
+      block.type === "toolCall"
+    );
+  }) || (continuesSoFar === 0 && "answer");
 }
 
 /** Small-context local models (e.g. 32k llama.cpp/Ollama) can overflow on turn 1 when a user has
  *  many skills or symlink-duplicated AGENTS.md files. Deduplicates identical context files and
- *  trims the skill list to keep the system prompt under ~45% of the model's context window. */
-export function fitLocalSystemPrompt(systemPromptOptions: unknown, model: unknown): void {
+ *  trims visible skills to keep the serialized system prompt under ~45% of the model's context
+ *  window. Avoids inner named functions because this function is embedded via `.toString()` into
+ *  `ROOM_PI_EXTENSION_SOURCE` (esbuild `keepNames` / `tsx` would otherwise emit `__name(...)`). */
+export function fitLocalSystemPrompt(
+  systemPromptOptions: unknown,
+  model: unknown,
+  event?: unknown,
+): { systemPrompt: string } | undefined {
   if (!systemPromptOptions || typeof systemPromptOptions !== "object") return;
   const opts = systemPromptOptions as {
     cwd?: unknown;
+    customPrompt?: unknown;
+    forceSystemPrompt?: unknown;
     appendSystemPrompt?: unknown;
+    sections?: unknown;
     contextFiles?: unknown;
     skills?: unknown;
   };
-  const contextWindow = (model as { contextWindow?: unknown } | null)?.contextWindow;
-  if (typeof contextWindow !== "number" || !Number.isFinite(contextWindow) || contextWindow <= 0) {
+  const contextWindow = (model as { contextWindow?: unknown } | null)
+    ?.contextWindow;
+  if (
+    typeof contextWindow !== "number" ||
+    !Number.isFinite(contextWindow) ||
+    contextWindow <= 0
+  ) {
     return;
   }
-  if (Array.isArray(opts.contextFiles) && opts.contextFiles.length > 1) {
+
+  // Pi 0.86+ exposes a live `event.systemPrompt` getter backed by a cloned `event.systemPromptOptions`
+  // whose mutations rebuild structured sections cleanly unless an earlier handler set `forceSystemPrompt`.
+  // Pi 0.84-0.85 passes a static `event.systemPrompt` string alongside the shared `_baseSystemPromptOptions`
+  // and only honors a returned `{ systemPrompt }`.
+  let hasLivePrompt = false;
+  if (event && typeof event === "object") {
+    let cursor: object | null = event;
+    while (cursor) {
+      const desc = Object.getOwnPropertyDescriptor(cursor, "systemPrompt");
+      if (desc) {
+        hasLivePrompt = typeof desc.get === "function";
+        break;
+      }
+      cursor = Object.getPrototypeOf(cursor);
+    }
+  }
+  const forcedPrompt =
+    typeof opts.forceSystemPrompt === "string" ? opts.forceSystemPrompt : null;
+  const staticPrompt =
+    forcedPrompt === null &&
+    !hasLivePrompt &&
+    event &&
+    typeof event === "object" &&
+    typeof (event as { systemPrompt?: unknown }).systemPrompt === "string"
+      ? (event as { systemPrompt: string }).systemPrompt
+      : null;
+  const stringPrompt = forcedPrompt ?? staticPrompt;
+  const canMutateOpts = staticPrompt === null;
+  let prompt = stringPrompt ?? "";
+
+  const origContextFiles = Array.isArray(opts.contextFiles)
+    ? opts.contextFiles
+    : null;
+  let dedupedContextFiles = origContextFiles;
+  if (origContextFiles && origContextFiles.length > 1) {
     const seen = new Set<string>();
-    opts.contextFiles = opts.contextFiles.filter((file) => {
+    dedupedContextFiles = origContextFiles.filter((file) => {
       const content =
         typeof (file as { content?: unknown } | null)?.content === "string"
           ? (file as { content: string }).content.trim()
@@ -139,72 +323,372 @@ export function fitLocalSystemPrompt(systemPromptOptions: unknown, model: unknow
       seen.add(content);
       return true;
     });
-  }
-  if (!Array.isArray(opts.skills) || opts.skills.length === 0) return;
-
-  const skillChars = (skill: unknown): number => {
-    const s = skill as { name?: unknown; description?: unknown; filePath?: unknown } | null;
-    const nameLen = typeof s?.name === "string" ? s.name.length : 0;
-    const descLen = typeof s?.description === "string" ? s.description.length : 0;
-    const pathLen = typeof s?.filePath === "string" ? s.filePath.length : 0;
-    return nameLen + descLen + pathLen + 100;
-  };
-  const maxSystemChars = Math.floor(contextWindow * 1.8);
-  let nonSkillChars = 3_000 + (typeof opts.appendSystemPrompt === "string" ? opts.appendSystemPrompt.length : 0);
-  if (Array.isArray(opts.contextFiles)) {
-    for (const file of opts.contextFiles) {
-      const f = file as { path?: unknown; content?: unknown } | null;
-      nonSkillChars +=
-        (typeof f?.path === "string" ? f.path.length : 0) +
-        (typeof f?.content === "string" ? f.content.length : 0) +
-        60;
+    if (dedupedContextFiles.length < origContextFiles.length) {
+      if (stringPrompt === null) {
+        opts.contextFiles = dedupedContextFiles;
+      } else {
+        for (const [prefix, sep, suffix] of [
+          [
+            "<project_context>\nProject-specific instructions and guidelines:\n\n",
+            "\n\n",
+            "\n</project_context>",
+          ],
+          [
+            "\n\n<project_context>\n\nProject-specific instructions and guidelines:\n\n",
+            "\n\n",
+            "\n\n</project_context>\n",
+          ],
+        ] as const) {
+          const [origCtxBlock, nextCtxBlock] = [
+            origContextFiles,
+            dedupedContextFiles,
+          ].map(
+            (files) =>
+              prefix +
+              files
+                .map((file) => {
+                  const f = file as {
+                    path?: unknown;
+                    content?: unknown;
+                  } | null;
+                  return `<project_instructions path="${String(f?.path ?? "")}">\n${String(f?.content ?? "")}\n</project_instructions>`;
+                })
+                .join(sep) +
+              suffix,
+          );
+          const ctxIdx =
+            origCtxBlock === undefined ? -1 : prompt.lastIndexOf(origCtxBlock);
+          if (
+            ctxIdx !== -1 &&
+            origCtxBlock !== undefined &&
+            nextCtxBlock !== undefined
+          ) {
+            prompt =
+              prompt.slice(0, ctxIdx) +
+              nextCtxBlock +
+              prompt.slice(ctxIdx + origCtxBlock.length);
+            if (canMutateOpts) opts.contextFiles = dedupedContextFiles;
+            break;
+          }
+        }
+      }
     }
   }
-  const skillBudgetChars = Math.max(0, maxSystemChars - nonSkillChars);
-  let totalSkillChars = 0;
-  for (const skill of opts.skills) totalSkillChars += skillChars(skill);
-  if (totalSkillChars <= skillBudgetChars) return;
+
+  if (!Array.isArray(opts.skills) || opts.skills.length === 0) {
+    if (stringPrompt !== null && prompt !== stringPrompt) {
+      if (forcedPrompt !== null) opts.forceSystemPrompt = prompt;
+      return { systemPrompt: prompt };
+    }
+    return;
+  }
+
+  const maxSystemChars = Math.floor(contextWindow * 1.8);
+  let livePromptLen = 0;
+  if (stringPrompt !== null) {
+    if (prompt.length <= maxSystemChars) {
+      if (prompt !== stringPrompt) {
+        if (forcedPrompt !== null) opts.forceSystemPrompt = prompt;
+        return { systemPrompt: prompt };
+      }
+      return;
+    }
+  } else if (hasLivePrompt) {
+    const currentPrompt = (event as { systemPrompt?: unknown }).systemPrompt;
+    if (
+      typeof currentPrompt !== "string" ||
+      currentPrompt.length <= maxSystemChars
+    ) {
+      return;
+    }
+    livePromptLen = currentPrompt.length;
+  }
+
+  // Skills with `disableModelInvocation` are omitted from Pi's system prompt (0 chars serialized).
+  const visibleSkills: unknown[] = [];
+  const hiddenSkills: unknown[] = [];
+  for (const skill of opts.skills) {
+    if (
+      (skill as { disableModelInvocation?: unknown } | null)
+        ?.disableModelInvocation
+    ) {
+      hiddenSkills.push(skill);
+    } else {
+      visibleSkills.push(skill);
+    }
+  }
+  if (visibleSkills.length === 0) {
+    if (stringPrompt !== null && prompt !== stringPrompt) {
+      if (forcedPrompt !== null) opts.forceSystemPrompt = prompt;
+      return { systemPrompt: prompt };
+    }
+    return;
+  }
+
+  let liveNonSkillLen = 0;
+  let liveSkillsSectionLen = 0;
+  let fallbackNonSkillLen = 0;
+  if (stringPrompt === null && hasLivePrompt) {
+    const originalSkills = opts.skills;
+    liveNonSkillLen = livePromptLen;
+    try {
+      opts.skills = [];
+      const withoutSkills = (event as { systemPrompt?: unknown }).systemPrompt;
+      if (typeof withoutSkills === "string")
+        liveNonSkillLen = withoutSkills.length;
+    } finally {
+      opts.skills = originalSkills;
+    }
+    liveSkillsSectionLen = livePromptLen - liveNonSkillLen;
+    if (liveSkillsSectionLen <= 0) return;
+    if (liveNonSkillLen >= maxSystemChars) {
+      opts.skills = [...hiddenSkills];
+      return;
+    }
+  } else if (stringPrompt === null) {
+    fallbackNonSkillLen =
+      typeof opts.customPrompt === "string" && opts.customPrompt.length > 0
+        ? opts.customPrompt.length + 100
+        : 3_000;
+    if (typeof opts.appendSystemPrompt === "string") {
+      fallbackNonSkillLen += opts.appendSystemPrompt.length;
+    }
+    if (
+      opts.sections &&
+      typeof opts.sections === "object" &&
+      !Array.isArray(opts.sections)
+    ) {
+      for (const [key, value] of Object.entries(
+        opts.sections as Record<string, unknown>,
+      )) {
+        if (typeof value === "string" && value.length > 0) {
+          fallbackNonSkillLen += value.length + key.length * 2 + 10;
+        }
+      }
+    }
+    if (dedupedContextFiles && dedupedContextFiles.length > 0) {
+      fallbackNonSkillLen += 80;
+      for (const file of dedupedContextFiles) {
+        const f = file as { path?: unknown; content?: unknown } | null;
+        fallbackNonSkillLen +=
+          (typeof f?.path === "string" ? f.path.length : 0) +
+          (typeof f?.content === "string" ? f.content.length : 0) +
+          60;
+      }
+    }
+    if (fallbackNonSkillLen + 340 >= maxSystemChars) {
+      opts.skills = [...hiddenSkills];
+      return;
+    }
+  }
+
+  const xmlEntries: { skill: unknown; size: number; xml: string }[] = [];
+  let totalVisibleEntriesChars = 0;
+  for (const skill of visibleSkills) {
+    const s = skill as {
+      name?: unknown;
+      description?: unknown;
+      filePath?: unknown;
+    } | null;
+    const [escName, escDesc, escPath] = [
+      typeof s?.name === "string" ? s.name : "",
+      typeof s?.description === "string" ? s.description : "",
+      typeof s?.filePath === "string" ? s.filePath : "",
+    ].map((value) =>
+      value
+        .replace(/&/gu, "&amp;")
+        .replace(/</gu, "&lt;")
+        .replace(/>/gu, "&gt;")
+        .replace(/"/gu, "&quot;")
+        .replace(/'/gu, "&apos;"),
+    );
+    const xml = `  <skill>\n    <name>${escName}</name>\n    <description>${escDesc}</description>\n    <location>${escPath}</location>\n  </skill>`;
+    const size = xml.length + 1;
+    xmlEntries.push({ skill, size, xml });
+    totalVisibleEntriesChars += size;
+  }
+
+  let skillBudgetChars = 0;
+  let blockStart = -1;
+  let blockEnd = -1;
+  let xmlIdx = -1;
+  let xmlEnd = -1;
+  let hasSkillsWrapper = false;
+
+  if (stringPrompt === null && hasLivePrompt) {
+    const wrapperChars = Math.max(
+      0,
+      liveSkillsSectionLen - totalVisibleEntriesChars,
+    );
+    skillBudgetChars = Math.max(
+      0,
+      maxSystemChars - liveNonSkillLen - wrapperChars,
+    );
+  } else if (stringPrompt !== null) {
+    const origSkillsXml = `<available_skills>\n${xmlEntries.map((entry) => entry.xml).join("\n")}\n</available_skills>`;
+    xmlIdx = prompt.lastIndexOf(origSkillsXml);
+    if (xmlIdx === -1) {
+      if (prompt !== stringPrompt) {
+        if (forcedPrompt !== null) opts.forceSystemPrompt = prompt;
+        return { systemPrompt: prompt };
+      }
+      return;
+    }
+    xmlEnd = xmlIdx + origSkillsXml.length;
+    blockStart = xmlIdx;
+    blockEnd = xmlEnd;
+    const skillsOpen = "<skills>\n";
+    const skillsClose = "\n</skills>";
+    const introHead =
+      "The following skills provide specialized instructions for specific tasks.\n";
+    const introIdx = prompt.lastIndexOf(introHead, xmlIdx);
+    if (introIdx !== -1 && xmlIdx - introIdx <= 500) {
+      const introBody = prompt.slice(introIdx, xmlIdx);
+      if (
+        introBody.endsWith("\n\n") &&
+        !introBody.includes("<") &&
+        !introBody.slice(0, -2).includes("\n\n") &&
+        introBody.toLowerCase().includes("load a skill's file")
+      ) {
+        if (
+          prompt.startsWith(skillsClose, xmlEnd) &&
+          introIdx >= skillsOpen.length &&
+          prompt.slice(introIdx - skillsOpen.length, introIdx) === skillsOpen
+        ) {
+          blockStart = introIdx - skillsOpen.length;
+          blockEnd = xmlEnd + skillsClose.length;
+          hasSkillsWrapper = true;
+        } else if (
+          introIdx >= 2 &&
+          prompt.slice(introIdx - 2, introIdx) === "\n\n"
+        ) {
+          blockStart = introIdx - 2;
+        } else if (introIdx === 0) {
+          blockStart = 0;
+        }
+      }
+    }
+    if (
+      !hasSkillsWrapper &&
+      blockStart === xmlIdx &&
+      prompt.startsWith(skillsClose, xmlEnd) &&
+      xmlIdx >= skillsOpen.length &&
+      prompt.slice(xmlIdx - skillsOpen.length, xmlIdx) === skillsOpen
+    ) {
+      blockStart = xmlIdx - skillsOpen.length;
+      blockEnd = xmlEnd + skillsClose.length;
+      hasSkillsWrapper = true;
+    }
+    const actualSkillsSectionLen = blockEnd - blockStart;
+    const nonSkillLen = prompt.length - actualSkillsSectionLen;
+    const wrapperChars = Math.max(
+      0,
+      actualSkillsSectionLen - totalVisibleEntriesChars,
+    );
+    skillBudgetChars = Math.max(0, maxSystemChars - nonSkillLen - wrapperChars);
+  } else {
+    const wrapperChars = 340;
+    if (
+      fallbackNonSkillLen + wrapperChars + totalVisibleEntriesChars <=
+      maxSystemChars
+    ) {
+      return;
+    }
+    skillBudgetChars = Math.max(
+      0,
+      maxSystemChars - fallbackNonSkillLen - wrapperChars,
+    );
+  }
 
   const cwdPrefix =
     typeof opts.cwd === "string" && opts.cwd.length > 0
       ? opts.cwd.replace(/[\\/]+$/u, "").replace(/\\/gu, "/") + "/"
       : "";
-  const priority = (skill: unknown): number => {
-    const raw = (skill as { filePath?: unknown } | null)?.filePath;
-    if (typeof raw !== "string") return 2;
-    const norm = raw.replace(/\\/gu, "/");
-    if (norm.includes("/global-skills/") || norm.includes("/shared-skills/")) return 0;
-    if (cwdPrefix && norm.startsWith(cwdPrefix)) return 1;
-    return 2;
-  };
-  const ordered = [
-    ...opts.skills.filter((s) => priority(s) === 0),
-    ...opts.skills.filter((s) => priority(s) === 1),
-    ...opts.skills.filter((s) => priority(s) === 2),
+  const buckets: [typeof xmlEntries, typeof xmlEntries, typeof xmlEntries] = [
+    [],
+    [],
+    [],
   ];
-  const kept: unknown[] = [];
-  let used = 0;
-  for (const skill of ordered) {
-    const size = skillChars(skill);
-    if (used + size > skillBudgetChars) continue;
-    kept.push(skill);
-    used += size;
+  for (const entry of xmlEntries) {
+    const raw = (entry.skill as { filePath?: unknown } | null)?.filePath;
+    let rank: 0 | 1 | 2 = 2;
+    if (typeof raw === "string") {
+      const norm = raw.replace(/\\/gu, "/");
+      if (
+        norm.includes("/global-skills/") ||
+        norm.includes("/shared-skills/")
+      ) {
+        rank = 0;
+      } else if (cwdPrefix && norm.startsWith(cwdPrefix)) {
+        rank = 1;
+      }
+    }
+    buckets[rank].push(entry);
   }
-  opts.skills = kept;
+  const keptEntries: typeof xmlEntries = [];
+  let used = 0;
+  for (const bucket of buckets) {
+    for (const entry of bucket) {
+      if (used + entry.size > skillBudgetChars) continue;
+      keptEntries.push(entry);
+      used += entry.size;
+    }
+  }
+
+  if (stringPrompt !== null) {
+    if (keptEntries.length > 0) {
+      prompt =
+        prompt.slice(0, xmlIdx) +
+        `<available_skills>\n${keptEntries.map((entry) => entry.xml).join("\n")}\n</available_skills>` +
+        prompt.slice(xmlEnd);
+    } else {
+      let dropStart = blockStart;
+      let dropEnd = blockEnd;
+      if (hasSkillsWrapper) {
+        if (
+          dropStart >= 2 &&
+          prompt.slice(dropStart - 2, dropStart) === "\n\n"
+        ) {
+          dropStart -= 2;
+        } else if (dropStart === 0 && prompt.startsWith("\n\n", dropEnd)) {
+          dropEnd += 2;
+        }
+      }
+      prompt = prompt.slice(0, dropStart) + prompt.slice(dropEnd);
+    }
+    if (canMutateOpts) {
+      opts.skills = [
+        ...keptEntries.map((entry) => entry.skill),
+        ...hiddenSkills,
+      ];
+    }
+    if (prompt !== stringPrompt) {
+      if (forcedPrompt !== null) opts.forceSystemPrompt = prompt;
+      return { systemPrompt: prompt };
+    }
+    return;
+  }
+  opts.skills = [...keptEntries.map((entry) => entry.skill), ...hiddenSkills];
+  return;
 }
 
 export const ROOM_PI_EXTENSION_SOURCE = String.raw`
 const inspectCloudroomCommand = (${checkCommand.toString()});
 const fitUncensoredRequest = (${fitUncensoredRequest.toString()});
 const registerLocalProviders = (${registerLocalProviders.toString()});
+const registerCloudroomProvider = (${registerCloudroomProvider.toString()});
 const isLocalPiModel = (${isLocalPiModel.toString()});
 const stripLocalReasoningEffort = (${stripLocalReasoningEffort.toString()});
+const MAX_LOCAL_LENGTH_CONTINUES = ${MAX_LOCAL_LENGTH_CONTINUES};
+const LOCAL_LENGTH_CONTINUE_PROMPT = ${JSON.stringify(LOCAL_LENGTH_CONTINUE_PROMPT)};
 const fitLocalMaxTokens = (${fitLocalMaxTokens.toString()});
+const shouldContinueLocalLength = (${shouldContinueLocalLength.toString()});
 const fitLocalSystemPrompt = (${fitLocalSystemPrompt.toString()});
 import { readFileSync, renameSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { StringDecoder } from "node:string_decoder";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
+import { SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 const CHILD_TO_BRIDGE_FD = 3;
@@ -369,30 +853,140 @@ function buildParameters(inputSchema) {
 
 export default function bbExtension(pi) {
   registerLocalProviders(pi, process.env.ROOM_PI_LOCAL_PROVIDERS);
+  registerCloudroomProvider(pi, process.env.ROOM_PI_CLOUDROOM_PROVIDER);
   const toolsFile = process.env.PI_BB_TOOLS_FILE;
   const config = toolsFile ? JSON.parse(readFileSync(toolsFile, "utf8")) : { tools: [], commandGuardEnabled: true };
   const tools = config.tools;
   const guardEnabled = config.commandGuardEnabled !== false;
-  if (guardEnabled) pi.on("tool_call", event => {
-    if (event.toolName !== "bash") return;
+  // Pi repairs partial JSON as it streams. Never execute a local tool on a guessed argument.
+  const argumentsByIndex = new Map();
+  const incompleteCalls = new Set();
+  let consecutiveLengthContinues = 0;
+  let thinkingOff = false;
+  let brokenToolCalls = 0;
+  pi.on("input", () => {
+    consecutiveLengthContinues = 0;
+    thinkingOff = false;
+    brokenToolCalls = 0;
+  });
+  pi.on("message_start", ({ message }) => {
+    if (message.role === "assistant") {
+      argumentsByIndex.clear();
+      incompleteCalls.clear();
+    }
+  });
+  pi.on("message_update", ({ assistantMessageEvent: part }, ctx) => {
+    if (part.type !== "toolcall_delta" && part.type !== "toolcall_end") return;
+    if (!isLocalPiModel(ctx.model)) return;
+    if (part.type === "toolcall_delta") {
+      argumentsByIndex.set(part.contentIndex, (argumentsByIndex.get(part.contentIndex) ?? "") + part.delta);
+    } else {
+      const raw = argumentsByIndex.get(part.contentIndex);
+      argumentsByIndex.delete(part.contentIndex);
+      if (!raw) return;
+      try {
+        const args = JSON.parse(raw);
+        if (!args || typeof args !== "object" || Array.isArray(args)) incompleteCalls.add(part.toolCall.id);
+      } catch {
+        incompleteCalls.add(part.toolCall.id);
+      }
+    }
+  });
+  pi.on("tool_call", event => {
+    if (incompleteCalls.has(event.toolCallId)) {
+      return { block: true, reason: "The tool arguments were incomplete. This call did not run. Send a smaller, complete JSON object." };
+    }
+    if (!guardEnabled || event.toolName !== "bash") return;
     const reason = inspectCloudroomCommand(event.input.command);
     if (reason) return { block: true, reason };
   });
+  // Pi decides whether to retry from the final error text. Classify permanent
+  // local failures before the generic HTTP 500 retry policy sees them.
+  pi.on("message_end", ({ message }, ctx) => {
+    if (message.role === "assistant" && message.stopReason !== "error") brokenToolCalls = 0;
+    if (message.role !== "assistant" || message.stopReason !== "error" || !isLocalPiModel(ctx.model)) return;
+    const error = message.errorMessage ?? "";
+    let errorMessage;
+    const overflow = /request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)/i.exec(error);
+    if (overflow) {
+      // Preserve Pi's overflow marker so it can still compact and retry once.
+      errorMessage = "The input (" + overflow[1] + " tokens) exceeds the available context size (" + overflow[2] + " tokens). Shorten the message or remove large attachments.";
+    } else if (/invalid tool call arguments|error parsing tool call|failed to parse tool call/i.test(error)) {
+      // The call never ran, so Pi asks the model again, once. Pi retries on the words "ended without".
+      errorMessage = brokenToolCalls++
+        ? "The local model returned invalid tool call arguments. Try a smaller operation or a different model."
+        : "The tool call ended without valid arguments. Trying again…";
+    } else if (/out of (?:device )?memory|outofdevicememory|cannot allocate memory|bad allocation|requires more system memory|insufficient memory/i.test(error)) {
+      errorMessage = "The local model ran out of memory. Close other models or choose a smaller model.";
+    } else if (/model name=.* failed to load|(?:failed|unable) to load (?:the )?model/i.test(error)) {
+      errorMessage = "The local model failed to load. Check the model file and available memory.";
+    } else if (/runner process has terminated|signal: killed/i.test(error)) {
+      errorMessage = "The local model process stopped. Check available memory or choose a smaller model.";
+    } else if (message.content?.length && isRetryableAssistantError(message) && !isContextOverflow(message, ctx.model.contextWindow)) {
+      errorMessage = "The local model stopped mid-reply. Check the partial output before continuing.";
+    }
+    if (errorMessage) return { message: { ...message, errorMessage } };
+  });
   pi.on("before_agent_start", (event, ctx) => {
     if (isLocalPiModel(ctx?.model)) {
-      fitLocalSystemPrompt(event?.systemPromptOptions, ctx.model);
+      if (ctx.model.tools === false) return { systemPrompt: "You are a helpful assistant. You have no tools here: you can't read files or run commands." };
+      return fitLocalSystemPrompt(event?.systemPromptOptions, ctx.model, event);
     }
   });
   pi.on("before_provider_request", (event, ctx) => {
     if (ctx?.model?.provider === "uncensored") fitUncensoredRequest(event.payload);
     if (isLocalPiModel(ctx?.model)) {
-      stripLocalReasoningEffort(event.payload);
+      stripLocalReasoningEffort(event.payload, ctx.model);
       fitLocalMaxTokens(event.payload, ctx.model);
+      if (ctx.model.tools === false) {
+        delete event.payload.tools;
+        delete event.payload.tool_choice;
+      }
+      if (thinkingOff) Object.assign(event.payload, ["ollama", "lmstudio", "lm-studio"].includes(ctx.model.provider) ? { reasoning_effort: "none" } : { chat_template_kwargs: { enable_thinking: false } });
+      // Strict chat templates (Gemma 3) refuse two user messages in a row. Pi sends those after a failed reply or a shortened chat.
+      event.payload.messages = event.payload.messages?.reduce((all, message) => {
+        if (message.role !== "user" || all.at(-1)?.role !== "user") return [...all, message];
+        const parts = [all.pop(), message].flatMap(({ content }) => (typeof content === "string" ? { type: "text", text: content } : content));
+        const text = parts.flatMap((part) => part.text ?? []).join("\n\n");
+        return [...all, { role: "user", content: [...parts.filter((part) => part.type !== "text"), { type: "text", text }] }];
+      }, []);
     }
   });
   const pendingToolCalls = new Map();
   let nextId = 0;
   let sessionContext = null;
+
+  // Pi shortens a chat to its last 20,000 tokens and keeps 16,384 free. A small local model holds less, so a full chat
+  // never recovered (#4322). Under 64k both sizes follow the model, unless the user set them. Pi reads the sizes only
+  // from settings files, so wrap its reader, never an older wrapper: that one holds a closed session.
+  const settings = SettingsManager.prototype;
+  const readSizes = settings.getCompactionSettings.roomOriginal ?? settings.getCompactionSettings;
+  settings.getCompactionSettings = function (active) {
+    const sizes = readSizes.call(this, active);
+    const model = active ?? sessionContext?.model;
+    if (!isLocalPiModel(model) || !(model.contextWindow < 65536)) return sizes;
+    const set = this.settings?.compaction;
+    const own = { ...set, ...set?.modelOverrides?.[model.provider + "/" + model.id] };
+    return {
+      ...sizes,
+      reserveTokens: own.reserveTokens ?? model.contextWindow / 4,
+      keepRecentTokens: own.keepRecentTokens ?? model.contextWindow / 8,
+    };
+  };
+  settings.getCompactionSettings.roomOriginal = readSizes;
+
+  // Pi may cut right after messages the model never answered, such as a big paste, and summarize them unread. Cut before
+  // them, or not at all. A failed or stopped reply is no answer, nor is a cut-off one Pi is about to retry.
+  pi.on("session_before_compact", ({ preparation, branchEntries, willRetry }, ctx) => {
+    const messages = branchEntries.filter(({ type, message }) => type === "message" && !["error", "aborted"].includes(message.stopReason));
+    if (willRetry && messages.at(-1)?.message.role === "assistant") messages.pop();
+    const first = messages[messages.findLastIndex(({ message }) => message.role !== "user") + 1];
+    const summarized = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
+    const at = summarized.indexOf(first?.message);
+    if (at < 0 || !isLocalPiModel(ctx.model)) return;
+    if (at === 0) return { cancel: true };
+    Object.assign(preparation, { firstKeptEntryId: first.id, messagesToSummarize: summarized.slice(0, at), turnPrefixMessages: [], isSplitTurn: false });
+  });
 
   const onBridgeLine = (line) => {
     const trimmed = line.trim();
@@ -579,9 +1173,49 @@ export default function bbExtension(pi) {
   // The run's checkpoint, read in-process the moment the run ends: pi emits
   // this to extensions before it writes its own agent_end to stdout, and
   // before any continuation or compaction can move the leaf.
-  pi.on("agent_end", async (_event, ctx) => {
+  pi.on("agent_end", async (event, ctx) => {
     sessionContext = ctx ?? sessionContext;
-    writeLine(CHILD_TO_BRIDGE_FD, { kind: "agent-end-leaf", leafId: currentLeafId() });
+    let continuing = false;
+    const next = shouldContinueLocalLength(
+      event?.messages,
+      ctx?.model,
+      consecutiveLengthContinues,
+      ctx?.hasPendingMessages?.() === true,
+    );
+    thinkingOff = next === "answer";
+    if (typeof pi.sendMessage === "function" && next) {
+      try {
+        await pi.sendMessage(
+          {
+            customType: "length-continue",
+            content: LOCAL_LENGTH_CONTINUE_PROMPT,
+            display: false,
+          },
+          { deliverAs: "followUp" },
+        );
+        consecutiveLengthContinues += 1;
+        continuing = true;
+      } catch {
+        continuing = false;
+      }
+    } else {
+      const messages = Array.isArray(event?.messages) ? event.messages : [];
+      let lastStopReason;
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if (messages[i]?.role === "assistant") {
+          lastStopReason = messages[i].stopReason;
+          break;
+        }
+      }
+      if (lastStopReason === "stop") {
+        consecutiveLengthContinues = 0;
+      }
+    }
+    writeLine(CHILD_TO_BRIDGE_FD, {
+      kind: "agent-end-leaf",
+      leafId: currentLeafId(),
+      ...(continuing ? { continuing: true } : {}),
+    });
   });
 }
 

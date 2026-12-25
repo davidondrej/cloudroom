@@ -563,6 +563,31 @@ describe("desktop auto-update service", () => {
     });
   });
 
+  it("after ShipIt gave up, says so once the next check names the update", () => {
+    const updater = new DesktopAutoUpdaterAdapterStub();
+    const service = createDesktopAutoUpdateService({
+      currentVersion: "0.0.1",
+      enabled: true,
+      forceDevUpdateConfig: false,
+      logger: createLogger(createLoggerMessages()),
+      now: () => Date.parse(checkedAt),
+      platform: "macos",
+      updater,
+    });
+    service.markInstallFailed();
+    expect(service.getInfo()).toMatchObject({
+      installFailed: true,
+      latestVersion: null,
+      updateAvailable: false,
+    });
+    updater.emitUpdateAvailable(createUpdateInfo("0.0.2"));
+    expect(service.getInfo()).toMatchObject({
+      installFailed: true,
+      latestVersion: "0.0.2",
+      updateAvailable: true,
+    });
+  });
+
   it("does not initialize electron-updater in dev mode without the override", async () => {
     const updater = new DesktopAutoUpdaterAdapterStub();
     const enabled = shouldEnableDesktopAutoUpdate({

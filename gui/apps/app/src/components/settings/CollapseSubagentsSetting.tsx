@@ -1,6 +1,7 @@
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { useAtom } from "jotai";
 import {
+  autoLiftActiveProjectsAtom,
   collapseChildThreadsAtom,
   showLoopMarkAtom,
   showSidebarArchivedAtom,
@@ -10,6 +11,23 @@ import { SettingsWithControl } from "@/components/ui/settings-section";
 
 export const COLLAPSE_SUBAGENTS_SETTING_LABEL = "Collapse subagents";
 const SUBAGENT_BAR_SETTING_LABEL = "Subagent bar";
+
+export function AutoLiftActiveProjectsSetting() {
+  const [enabled, setEnabled] = useAtom(autoLiftActiveProjectsAtom);
+
+  return (
+    <SettingsWithControl
+      label="Auto-lift active projects"
+      description="When you start a thread or send a message, its project moves to the top of the project list."
+    >
+      <Switch
+        checked={enabled}
+        onCheckedChange={setEnabled}
+        aria-label="Auto-lift active projects"
+      />
+    </SettingsWithControl>
+  );
+}
 
 export function CollapseSubagentsSetting() {
   const [collapsed, setCollapsed] = useAtom(collapseChildThreadsAtom);

@@ -1,4 +1,5 @@
 // The prompt box's buttons and visual behaviours: transitions, drag and drop, press handling. No editor logic.
+import { nativeHaptic } from "@/lib/native-app";
 import { Button } from "@cloudroom/shared-ui/button";
 import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import {
@@ -31,9 +32,6 @@ import {
   type RefObject,
 } from "react";
 import { ComposerActionsSlot } from "@/components/plugin/PluginComposerActions";
-import {
-  useDismissedVoiceRecordings,
-} from "@/hooks/useVoiceInput";
 import { voiceUnsupportedMessage } from "@/hooks/voice-input-support";
 import { PROMPT_STACK_EDGE_CARET_BUTTON_WIDTH_CLASS } from "./banner/PromptStackCard";
 import type { AttachmentFailure, PromptVoiceConfig } from "./prompt-box-types";
@@ -216,7 +214,8 @@ export function usePromptHeightAnimation(
     Object.assign(style, {
       overflow: "hidden",
       willChange: "height",
-      transition: "height 240ms cubic-bezier(0.22, 1, 0.36, 1)",
+      // Phones open and close the one-line composer quicker (Doop vwxL6aQxdm feedback).
+      transition: `height ${window.matchMedia?.("(max-width: 767px)").matches ? 150 : 240}ms cubic-bezier(0.22, 1, 0.36, 1)`,
       height: `${to}px`,
     });
 
@@ -324,7 +323,7 @@ export function PromptDropOverlay({
       data-promptbox-drop-overlay=""
       aria-hidden
       className={cn(
-        "absolute z-40 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary bg-composer text-sm text-muted-foreground shadow-message transition-[top,bottom,left,right,opacity] duration-150 ease-out motion-reduce:transition-none",
+        "absolute z-40 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-foreground/40 bg-composer text-sm text-muted-foreground shadow-message transition-[top,bottom,left,right,opacity] duration-150 ease-out motion-reduce:transition-none",
         direction === null
           ? "pointer-events-none inset-0 opacity-0"
           : isCompact
@@ -342,47 +341,6 @@ export function PromptDropOverlay({
 
 // --- Attachments that failed ------------------------------------------------
 
-export function PromptVoiceRecoveryBar() {
-  const { recordings, transcribe, download, discard } =
-    useDismissedVoiceRecordings();
-  if (recordings.length === 0) return null;
-  const latest = recordings[recordings.length - 1]!;
-  return (
-    <div
-      data-promptbox-voice-recovery=""
-      className="mx-3 mb-1 mt-1 flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 text-xs"
-    >
-      <Icon name="Mic" className="size-3.5 shrink-0 text-muted-foreground" />
-      <span className="min-w-0 flex-1 truncate text-foreground">
-        {recordings.length > 1
-          ? `${recordings.length} unsent voice recordings saved`
-          : "Unsent voice recording saved"}
-      </span>
-      <button
-        type="button"
-        onClick={() => transcribe(latest.id)}
-        className="rounded px-1.5 py-0.5 font-medium text-foreground hover:bg-state-hover"
-      >
-        Transcribe
-      </button>
-      <button
-        type="button"
-        onClick={() => download(latest.id)}
-        className="rounded px-1.5 py-0.5 text-muted-foreground hover:bg-state-hover hover:text-foreground"
-      >
-        Download
-      </button>
-      <button
-        type="button"
-        onClick={() => discard(latest.id)}
-        className="rounded px-1.5 py-0.5 text-muted-foreground hover:bg-state-hover hover:text-destructive"
-      >
-        Discard
-      </button>
-    </div>
-  );
-}
-
 export function PromptAttachmentFailures({
   failures,
   onDismiss,
@@ -393,7 +351,7 @@ export function PromptAttachmentFailures({
   if (failures.length === 0) return null;
   return (
     <div className="mx-3 mb-1 mt-1 flex flex-wrap gap-1.5">
-      {failures.map(({ name, reason }, index) => (
+      {failures.map(({ name, reason, action }, index) => (
         <div
           key={`${name}-${index}`}
           title={`${name}: ${reason}`}
@@ -404,6 +362,15 @@ export function PromptAttachmentFailures({
             {name}
           </span>
           <span className="truncate text-destructive">{reason}</span>
+          {action ? (
+            <button
+              type="button"
+              onClick={action.run}
+              className="shrink-0 cursor-pointer rounded font-medium text-foreground underline underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {action.label}
+            </button>
+          ) : null}
           {onDismiss ? (
             <button
               type="button"
@@ -615,11 +582,18 @@ export function PromptActionRow({
   onStop: (() => void) | undefined;
   submit: PromptSubmitState;
 }) {
-  const stopPress = useOwnPress(() => onStop?.());
+  // The native app's taps (phone roadmap Phase 5): a firmer one for Stop, a light one as the mic starts.
+  const stopPress = useOwnPress(() => {
+    nativeHaptic("medium");
+    onStop?.();
+  });
   // On touch, keep the press from moving focus: pointerdown stops the press
   // itself, and mousedown stops iOS from blurring the editor and dropping click.
   const voicePress = {
-    ...useOwnPress(onStartVoice, (event) => {
+    ...useOwnPress(() => {
+      nativeHaptic("light");
+      onStartVoice();
+    }, (event) => {
       if (isPointerCoarse) event.preventDefault();
     }),
     onMouseDown: isPointerCoarse

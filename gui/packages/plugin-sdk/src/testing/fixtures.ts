@@ -1,8 +1,8 @@
 import type {
-  RoomPluginApi,
   MessageDispatchHookContext,
   PluginAgentConfigurationContext,
   PluginThreadEventPayloads,
+  RoomPluginApi,
 } from "@cloudroom/plugin-sdk";
 
 type HostResponse = Awaited<
@@ -11,6 +11,7 @@ type HostResponse = Awaited<
 type ThreadResponse = PluginThreadEventPayloads["thread.created"]["thread"];
 type QueueEntry = PluginThreadEventPayloads["message.queued"]["entry"];
 type TurnFailedEvent = PluginThreadEventPayloads["turn.failed"];
+
 type PluginAgentConfigurationContextOverrides = {
   pluginMetadata?: PluginAgentConfigurationContext["pluginMetadata"];
   thread?: Partial<PluginAgentConfigurationContext["thread"]>;
@@ -27,6 +28,7 @@ type PluginAgentConfigurationContextOverrides = {
   };
   origin?: Partial<PluginAgentConfigurationContext["origin"]>;
 };
+
 type MessageDispatchHookContextOverrides = Omit<
   Partial<MessageDispatchHookContext>,
   | "thread"
@@ -58,11 +60,47 @@ type MessageDispatchHookContextOverrides = Omit<
   >[];
 };
 
+function createDefaultEnvironment(
+  projectId: string,
+  hostId: string,
+): NonNullable<MessageDispatchHookContext["environment"]> {
+  return {
+    id: "environment-1",
+    name: null,
+    projectId,
+    hostId,
+    path: "/tmp/test",
+    isGitRepo: true,
+    isWorktree: false,
+    branchName: "main",
+    baseBranch: null,
+    defaultBranch: "main",
+    mergeBaseBranch: null,
+    environmentProviderId: null,
+    environmentProviderSelection: null,
+    environmentProviderInstanceKey: null,
+    lifecycle: { phase: "active", retireAt: null, teardown: null },
+    managed: false,
+    workspaceProvisionType: null,
+    status: "ready",
+    createdAt: 0,
+    updatedAt: 0,
+  };
+}
+
+function createEmptyExecutionSettings(): MessageDispatchHookContext["executionSources"] {
+  return {
+    providerId: null,
+    model: null,
+    reasoningLevel: null,
+    serviceTier: null,
+    permissionMode: null,
+  };
+}
+
 /**
- * A complete, deterministic host response for faking `bb.sdk.hosts.list()`
- * and environment-provider contexts. Override only the fields the test cares
- * about. If the contract grows a required field, this builder fails
- * typecheck — update the default here.
+ * Deterministic host record fixture for `sdk.hosts.list()` and environment
+ * provider contexts. Override only the fields under test.
  */
 export function makeHostResponse(
   overrides: Partial<HostResponse> = {},
@@ -90,10 +128,8 @@ export function makeHostResponse(
 }
 
 /**
- * A complete, deterministic `ThreadResponse` for thread lifecycle event
- * payloads (`harness.emitThreadEvent`). Defaults are the minimal idle
- * thread; override the fields the test cares about. If the contract grows a
- * required field, this builder fails typecheck — update the default here.
+ * Deterministic idle thread record fixture for thread lifecycle events.
+ * Override only the fields under test.
  */
 export function makeThreadResponse(
   overrides: Partial<ThreadResponse> = {},
@@ -128,27 +164,28 @@ export function makeThreadResponse(
 }
 
 /**
- * A complete, deterministic context for conditional agent configuration.
- * Defaults describe a standard project on an unmanaged local environment;
- * override the fields the test cares about. If the contract grows a required
- * field, this builder fails typecheck — update the default here.
+ * Deterministic context fixture for `agents.configure()` callbacks.
+ * Defaults represent a standard local project with no plugin metadata.
  */
 export function makePluginAgentConfigurationContext(
   overrides: PluginAgentConfigurationContextOverrides = {},
 ): PluginAgentConfigurationContext {
-  const context: PluginAgentConfigurationContext = {
-    pluginMetadata: {},
+  const defaultCapabilities = { supportsNativeUserQuestion: false };
+  return {
+    pluginMetadata: overrides.pluginMetadata ?? {},
     thread: {
       id: "thread-test",
       title: null,
       parentThreadId: null,
       sourceThreadId: null,
+      ...overrides.thread,
     },
     project: {
       id: "project-test",
       kind: "standard",
       name: "Test project",
       gitRemoteUrl: null,
+      ...overrides.project,
     },
     environment: {
       id: "environment-test",
@@ -156,168 +193,111 @@ export function makePluginAgentConfigurationContext(
       path: "/tmp/test",
       branchName: null,
       workspaceProvisionType: null,
+      ...overrides.environment,
     },
-    host: { id: "host-test", name: "Test host" },
+    host: {
+      id: "host-test",
+      name: "Test host",
+      ...overrides.host,
+    },
     provider: {
       id: "test-provider",
       model: "test-model",
-      capabilities: { supportsNativeUserQuestion: false },
-    },
-    origin: { kind: null, pluginId: null },
-  };
-  return {
-    pluginMetadata: overrides.pluginMetadata ?? context.pluginMetadata,
-    thread: { ...context.thread, ...overrides.thread },
-    project: { ...context.project, ...overrides.project },
-    environment: { ...context.environment, ...overrides.environment },
-    host: { ...context.host, ...overrides.host },
-    provider: {
-      ...context.provider,
       ...overrides.provider,
       capabilities: {
-        ...context.provider.capabilities,
+        ...defaultCapabilities,
         ...overrides.provider?.capabilities,
       },
     },
-    origin: { ...context.origin, ...overrides.origin },
+    origin: {
+      kind: null,
+      pluginId: null,
+      ...overrides.origin,
+    },
   };
 }
 
 /**
- * A complete, deterministic context for the `message.dispatch` hook. Defaults
- * describe a first inline dispatch before an environment or host is selected;
- * override the fields the test cares about. If the contract grows a required
- * field, this builder fails typecheck — update the default here.
+ * Deterministic context fixture for the `message.dispatch` plugin hook.
+ * Linked ids (project, host, environment, thread) propagate automatically when
+ * overridden.
  */
 export function makeMessageDispatchHookContext(
   overrides: MessageDispatchHookContextOverrides = {},
 ): MessageDispatchHookContext {
-  const context: MessageDispatchHookContext = {
-    thread: makeThreadResponse({ status: "pending" }),
-    project: {
-      id: "project-1",
-      kind: "standard",
-      name: "Test project",
-      gitRemoteUrl: null,
-      createdAt: 0,
-      updatedAt: 0,
-    },
-    environment: null,
-    host: null,
-    input: { blocks: [], text: "Test message" },
-    requestedExecution: {
-      providerId: "test-provider",
-      model: null,
-      reasoningLevel: null,
-      serviceTier: null,
-      permissionMode: null,
-    },
-    executionSources: {
-      providerId: null,
-      model: null,
-      reasoningLevel: null,
-      serviceTier: null,
-      permissionMode: null,
-    },
+  const project: MessageDispatchHookContext["project"] = {
+    id: "project-1",
+    kind: "standard",
+    name: "Test project",
+    gitRemoteUrl: null,
+    createdAt: 0,
+    updatedAt: 0,
+    ...overrides.project,
+  };
+  const host: MessageDispatchHookContext["host"] =
+    overrides.host == null ? null : makeHostResponse(overrides.host);
+  const environment: MessageDispatchHookContext["environment"] =
+    overrides.environment == null
+      ? null
+      : {
+          ...createDefaultEnvironment(project.id, host?.id ?? "host-1"),
+          ...overrides.environment,
+        };
+  const thread = makeThreadResponse({
+    status: "pending",
+    projectId: project.id,
+    environmentId: environment?.id ?? null,
+    ...overrides.thread,
+  });
+  const queuedMessage: MessageDispatchHookContext["queuedMessage"] =
+    overrides.queuedMessage == null
+      ? null
+      : makeQueueEntry({ threadId: thread.id, ...overrides.queuedMessage });
+  const queuedMessages = (overrides.queuedMessages ?? []).map((entry) =>
+    makeQueueEntry({ threadId: thread.id, ...entry }),
+  );
+
+  return {
     attempt: "start-turn",
     initiator: "user",
     senderThreadId: null,
     fromComposer: false,
-    queuedMessages: [],
-    queuedMessage: null,
     experimental_submission: null,
     origin: null,
     originPluginId: null,
     startedOnBehalfOf: null,
     parentThreadId: null,
     environmentIntent: null,
-  };
-  const environmentDefaults: NonNullable<
-    MessageDispatchHookContext["environment"]
-  > = {
-    id: "environment-1",
-    name: null,
-    projectId: "project-1",
-    hostId: "host-1",
-    path: "/tmp/test",
-    isGitRepo: true,
-    isWorktree: false,
-    branchName: "main",
-    baseBranch: null,
-    defaultBranch: "main",
-    mergeBaseBranch: null,
-    environmentProviderId: null,
-    environmentProviderSelection: null,
-    environmentProviderInstanceKey: null,
-    lifecycle: { phase: "active", retireAt: null, teardown: null },
-    managed: false,
-    workspaceProvisionType: null,
-    status: "ready",
-    createdAt: 0,
-    updatedAt: 0,
-  };
-  const hostDefaults = makeHostResponse();
-  const project = { ...context.project, ...overrides.project };
-  const host =
-    overrides.host === undefined
-      ? context.host
-      : overrides.host === null
-        ? null
-        : { ...hostDefaults, ...overrides.host };
-  const environment =
-    overrides.environment === undefined
-      ? context.environment
-      : overrides.environment === null
-        ? null
-        : {
-            ...environmentDefaults,
-            projectId: project.id,
-            hostId: host?.id ?? environmentDefaults.hostId,
-            ...overrides.environment,
-          };
-  const thread = {
-    ...context.thread,
-    projectId: project.id,
-    environmentId: environment?.id ?? null,
-    ...overrides.thread,
-  };
-  return {
-    ...context,
     ...overrides,
     thread,
     project,
     environment,
     host,
-    input: { ...context.input, ...overrides.input },
+    input: {
+      blocks: [],
+      text: "Test message",
+      ...overrides.input,
+    },
     requestedExecution: {
-      ...context.requestedExecution,
+      providerId: "test-provider",
+      model: null,
+      reasoningLevel: null,
+      serviceTier: null,
+      permissionMode: null,
       ...overrides.requestedExecution,
     },
     executionSources: {
-      ...context.executionSources,
+      ...createEmptyExecutionSettings(),
       ...overrides.executionSources,
     },
-    queuedMessage:
-      overrides.queuedMessage === undefined
-        ? context.queuedMessage
-        : overrides.queuedMessage === null
-          ? null
-          : makeQueueEntry({
-              threadId: thread.id,
-              ...overrides.queuedMessage,
-            }),
-    queuedMessages: (overrides.queuedMessages ?? context.queuedMessages).map(
-      (message) => makeQueueEntry({ threadId: thread.id, ...message }),
-    ),
+    queuedMessage,
+    queuedMessages,
   };
 }
 
 /**
- * A complete, deterministic queued row for the `message.*` event payloads
- * and for faking `sdk.threads.queuedMessages.list`. Defaults are a live inline
- * row on this plugin's wait; override what the test is about. If the
- * contract grows a required field, this builder fails typecheck — update the
- * default here.
+ * Deterministic queued message fixture for `message.*` events and queued
+ * message list stubs.
  */
 export function makeQueueEntry(
   overrides: Partial<QueueEntry> = {},
@@ -348,11 +328,8 @@ export function makeQueueEntry(
 }
 
 /**
- * A complete, deterministic `turn.failed` payload. Defaults are a first attempt
- * that failed inside a provider turn with neither structured error info nor
- * rate limits — the shape a retry policy must handle before it handles the
- * interesting ones. If the contract grows a required field, this builder fails
- * typecheck — update the default here.
+ * Deterministic `turn.failed` event payload fixture representing a first
+ * failed provider attempt without structured error or rate-limit metadata.
  */
 export function makeTurnFailedEvent(
   overrides: Partial<TurnFailedEvent> = {},

@@ -5,7 +5,7 @@ export type Json =
   | string
   | Json[]
   | { [key: string]: Json };
-export type Harness = "codex" | "pi" | "cursor" | "claude-code" | "fx" | "opencode" | "hermes" | "devin" | "droid" | "kimi" | "antigravity" | "openclaw" | "agent-zero";
+export type Harness = "codex" | "pi" | "cursor" | "claude-code" | "fx" | "opencode" | "hermes" | "devin" | "droid" | "kimi" | "antigravity" | "openclaw" | "agent-zero" | "omp" | "dsh" | "a0lite";
 export type CodexAuthStatus = {
   state: "missing" | "waiting" | "connected" | "limited" | "unavailable" | "error" | "expired";
   email: string | null; plan: string | null; message: string | null;
@@ -15,7 +15,7 @@ export type TeleportFile = { path: string; size: number; sha256: string; kind: "
 export type TeleportManifest = {
   request_id: string; harness: Harness; native_id: string; model: string; provider: string | null; reasoning: string | null;
   workspace: string; workspace_name: string; files: TeleportFile[]; handoff: string;
-  service_tier?: string | null; command_guard_enabled?: boolean; strip_ai_co_authors?: boolean; system_prompt?: string;
+  service_tier?: string | null; command_guard_enabled?: boolean; strip_ai_co_authors?: boolean; codex_context_window?: number; system_prompt?: string;
   thread_id?: string; project_id?: string;
   queued: (string | { text: string; reasoning?: string; service_tier?: string })[];
   /** A fork starts idle with no handoff; its first message is a `rewind` with `fork`. */
@@ -26,7 +26,7 @@ export type TeleportStatus = {
   output_started: boolean; error: string | null; error_detail?: string | null; workspace: string;
   files: { index: number; offset: number; complete: boolean; path: string | null }[];
 };
-export type TeleportCheck = { harness: Harness; model: string; reasoning: string | null; service_tier: string | null };
+export type TeleportCheck = { harness: Harness; model: string; provider?: string; reasoning: string | null; service_tier: string | null };
 export type TeleportCheckResult = { ok: true } | {
   ok: false; code: "harness_not_configured" | "login_required" | "models_unavailable" | "model_unavailable" | "setting_unavailable" | "probe_failed";
   error: string; models: { model: string; reasoning_levels: string[] }[] | null;
@@ -92,9 +92,12 @@ export type SessionSummary = {
   last_app_prompt?: { request_id: string; sequence: number } | null;
 };
 
-export const antigravitySignInRequired = "Sign in with Google or enter a Gemini API key to use Antigravity in Cloud. Your prompt is saved.";
+const legacyAntigravitySignInRequired = "Sign in with Google or enter a Gemini API key to use Antigravity in Cloud. Your prompt is saved.";
+export const antigravitySignInRequired = "Sign in with Google or enter a Gemini API key to use Antigravity in Cloud (Settings → Agents → Harness → Antigravity, or run `room-cli cloud antigravity` on the computer running the Cloudroom app). Local `agy` logins do not sync to Cloud automatically. Your prompt is saved.";
 const rejectionMessages: Record<string, string> = {
   antigravity_auth_required: antigravitySignInRequired,
+  hermes_auth_required: "Hermes has no API key or login in Cloud. Sign in to Hermes or add a provider API key in Settings → Cloud environment. Your prompt is saved.",
+  hermes_local_provider: "Cloud cannot reach your local Hermes provider. Start a Local thread or switch Hermes to a cloud provider and retry. Your prompt is saved.",
   cursor_auth_required: "Connect your Cursor account to use Cursor in Cloud. Your prompt is saved.",
   cursor_auth_unavailable: "Cursor in Cloud didn't answer the login check. Cloudroom tries again by itself.",
   cursor_auth_busy: "Close Cursor sessions before changing the cloud login. Existing threads were not changed.",
@@ -127,7 +130,7 @@ const rejectionMessages: Record<string, string> = {
   switching: "This thread is switching agents. Send it again in a moment.",
 };
 // Thread errors with these messages ask the user to connect an account, not retry blindly.
-export const authRequiredMessages = new Set([rejectionMessages.antigravity_auth_required, rejectionMessages.codex_auth_required, rejectionMessages.cursor_auth_required, rejectionMessages.claude_auth_required]);
+export const authRequiredMessages = new Set([rejectionMessages.antigravity_auth_required, legacyAntigravitySignInRequired, rejectionMessages.codex_auth_required, rejectionMessages.cursor_auth_required, rejectionMessages.claude_auth_required]);
 // Why Core could not check the Claude login (core/src/session/mod.rs, #1222). Only these exact causes are shown.
 const claudeCheckCauses = ["the login check timed out", "the Claude CLI could not run", "the Claude CLI exited with an error", "the Claude CLI gave an unreadable answer"];
 const transientRejections = new Set(["storage_blocked", "service_stopping", "service_draining", "session_waking", "model_catalog_unavailable", "codex_auth_unavailable", "claude_auth_unavailable", "cursor_auth_unavailable"]);
@@ -142,9 +145,11 @@ export class CloudroomError extends Error {
     this.name = "CloudroomError";
     this.status = status;
     this.code = code;
-    this.retryable = code && Object.hasOwn(rejectionMessages, code)
-      ? transientRejections.has(code)
-      : status === null || status >= 500 || [408, 409, 429].includes(status);
+    this.retryable = code === "vps_missing" || code === "sandbox_archived"
+      ? false
+      : code && Object.hasOwn(rejectionMessages, code)
+        ? transientRejections.has(code)
+        : status === null || status >= 500 || [408, 409, 429].includes(status);
   }
 }
 
@@ -339,6 +344,13 @@ function requestId(value: string): string {
   return value;
 }
 
+/** The first message of a thread the user made in the app, such as a fork, keeps its `first_` request ID: Core still
+ *  counts it as the user's own. One of a fork an unattended loop's agent asked for shows no computer pick until the
+ *  user writes (#5005). Headers, as older Cores refuse unknown body fields. */
+function marks(person: boolean | undefined, unattended?: boolean): Record<string, string> {
+  return { ...(person ? { "X-Cloudroom-Person": "1" } : {}), ...(unattended ? { "X-Cloudroom-Unattended": "1" } : {}) };
+}
+
 function sessionPath(id: string): string {
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id))
     throw new CloudroomError("A valid Cloudroom session ID is required", 400);
@@ -364,6 +376,8 @@ export class CloudroomClient {
   /** This Mac's helper device, sent with commands to Cores with `mac_device`: a sleeping Mac's pairing moves only to
    *  the Mac using the thread (#608). */
   macDevice?: string;
+  /** This computer's name, so a thread can say which one it waits for. */
+  macName?: string;
   #base: string;
   #token: string;
   #gateToken?: string;
@@ -485,7 +499,7 @@ export class CloudroomClient {
   }
 
   /** True when an agent there couldn't reach this Mac, so the app should check its connection now (#608). */
-  async reportMac(report: { access: string; problem: string | null; unsupported?: boolean }): Promise<boolean> {
+  async reportMac(report: { access: string; problem: string | null; unsupported?: boolean; device?: string }): Promise<boolean> {
     return (await this.#json("/v1/mac/helper", report)).check === true;
   }
 
@@ -604,7 +618,7 @@ export class CloudroomClient {
     signal?: AbortSignal,
   ): Promise<Acceptance> {
     requestId(body.request_id);
-    const value = await this.#json(path, body, signal, undefined, undefined, { ...(this.macDevice ? { "X-Cloudroom-Mac-Device": this.macDevice } : {}), ...headers });
+    const value = await this.#json(path, body, signal, undefined, undefined, { ...(this.macDevice ? { "X-Cloudroom-Mac-Device": this.macDevice } : {}), ...(this.macName ? { "X-Cloudroom-Mac-Name": this.macName } : {}), ...headers });
     const accepted = {
       session_id: text(value.session_id),
       receipt: receipt(value.receipt),
@@ -708,15 +722,15 @@ export class CloudroomClient {
     await this.#json(`/v1/workspaces/${id}/alive`, {}, signal);
   }
 
-  start(id: string, harness: Harness = "codex", options: { model?: string; reasoning?: string; workspace?: string; workspace_name?: string; provider?: string; command_guard_enabled?: boolean; strip_ai_co_authors?: boolean; system_prompt?: string; parent_session?: string; parent_thread?: string; thread_id?: string; project_id?: string; prompt?: string; title?: string; fork?: { session: string; fresh?: boolean; before?: string; through?: string; last_turn_id?: string }; continue_from?: string } = {}, signal?: AbortSignal) {
-    if (harness !== "codex" && harness !== "pi" && harness !== "cursor" && harness !== "claude-code" && harness !== "fx" && harness !== "opencode" && harness !== "hermes" && harness !== "devin" && harness !== "droid" && harness !== "kimi" && harness !== "antigravity" && harness !== "openclaw" && harness !== "agent-zero")
+  start(id: string, harness: Harness = "codex", options: { model?: string; reasoning?: string; workspace?: string; workspace_name?: string; provider?: string; command_guard_enabled?: boolean; strip_ai_co_authors?: boolean; codex_context_window?: number; system_prompt?: string; parent_session?: string; parent_thread?: string; thread_id?: string; project_id?: string; prompt?: string; title?: string; fork?: { session: string; fresh?: boolean; before?: string; through?: string; last_turn_id?: string }; continue_from?: string } = {}, signal?: AbortSignal) {
+    if (harness !== "codex" && harness !== "pi" && harness !== "cursor" && harness !== "claude-code" && harness !== "fx" && harness !== "opencode" && harness !== "hermes" && harness !== "devin" && harness !== "droid" && harness !== "kimi" && harness !== "antigravity" && harness !== "openclaw" && harness !== "agent-zero" && harness !== "omp" && harness !== "dsh" && harness !== "a0lite")
       throw new CloudroomError("Unsupported Cloudroom harness");
     return withoutIds({ request_id: id, harness, ...options }, body => this.#command("/v1/sessions", "start", body, undefined, {}, signal));
   }
 
   /** An agent switch or project move through Core (`cloud_threads`, #237): a new session that continues `from` with Core's
    *  own history. `pending`: the website hasn't confirmed it yet; Core keeps trying. */
-  async continueSession(id: string, harness: Harness, from: string, options: { model?: string; reasoning?: string; workspace?: string; workspace_name?: string; provider?: string; thread_id?: string; project_id?: string } = {}): Promise<Acceptance & { pending: boolean }> {
+  async continueSession(id: string, harness: Harness, from: string, options: { model?: string; reasoning?: string; workspace?: string; workspace_name?: string; provider?: string; thread_id?: string; project_id?: string; omit_last_reply?: boolean } = {}): Promise<Acceptance & { pending: boolean }> {
     requestId(id);
     // Core answers within about 2 minutes: up to 60 s for the new agent to start, then 60 s for the website.
     const value = await withoutIds({ request_id: id, harness, continue_from: from, ...options }, body => this.#json("/v1/sessions", body, undefined, undefined, 150_000));
@@ -730,7 +744,7 @@ export class CloudroomClient {
     id: string,
     prompt: string,
     reasoning?: string,
-    extra: { content?: Json; attachments?: Json; service_tier?: string; sender?: string; auto_compact_window?: number } = {},
+    extra: { content?: Json; attachments?: Json; service_tier?: string; hard_queue?: boolean; sender?: string; auto_compact_window?: number; person?: boolean; unattended?: boolean } = {},
     signal?: AbortSignal,
   ) {
     if ((!prompt.trim() && extra.attachments === undefined) || new TextEncoder().encode(prompt).length > 256 * 1024) {
@@ -746,12 +760,13 @@ export class CloudroomClient {
         ...(extra.content === undefined ? {} : { content: extra.content }),
         ...(extra.attachments === undefined ? {} : { attachments: extra.attachments }),
         ...(extra.service_tier ? { service_tier: extra.service_tier } : {}),
+        ...(extra.hard_queue ? { hard_queue: true } : {}),
         ...(extra.auto_compact_window === undefined ? {} : { auto_compact_window: extra.auto_compact_window }),
       },
       sessionId,
       // Another thread's tell: Core notes when it took it (#2633). A header, as older Cores refuse unknown body fields.
       // Only a thread ID, so the header can never fail the send.
-      extra.sender && /^thr_[\w-]{1,60}$/.test(extra.sender) ? { "X-Cloudroom-Sender": extra.sender } : {},
+      { ...(extra.sender && /^thr_[\w-]{1,60}$/.test(extra.sender) ? { "X-Cloudroom-Sender": extra.sender } : {}), ...marks(extra.person, extra.unattended) },
       signal,
     );
   }
@@ -796,24 +811,24 @@ export class CloudroomClient {
     );
   }
 
-  /** The user's model pick (`set_model`): the session runs it, with this effort, from its next turn. */
-  setModel(sessionId: string, id: string, model: string, reasoning?: string, idleOnly = false) {
+  /** The user's model pick (`set_model`), or an effort alone (`set_effort`): the session runs it from its next turn. */
+  setModel(sessionId: string, id: string, model: string | undefined, reasoning?: string, idleOnly = false, speed?: string) {
     return this.#command(
       `${sessionPath(sessionId)}/model`,
       "model",
-      { request_id: id, model, ...(reasoning ? { reasoning } : {}), ...(idleOnly ? { idle_only: true } : {}) },
+      { request_id: id, ...(model ? { model } : {}), ...(reasoning ? { reasoning } : {}), ...(idleOnly ? { idle_only: true } : {}), ...(speed ? { service_tier: speed } : {}) },
       sessionId,
     );
   }
 
-  steer(sessionId: string, id: string, targetRequestId: string, text: string, signal?: AbortSignal) {
+  steer(sessionId: string, id: string, targetRequestId: string, text: string, signal?: AbortSignal, interrupt?: boolean) {
     if (!text.trim() || new TextEncoder().encode(text).length > 256 * 1024) {
       throw new CloudroomError("Prompt must contain 1–262144 bytes of text", 400);
     }
     return this.#command(
       `${sessionPath(sessionId)}/steer`,
       "steer",
-      { request_id: id, target_request_id: requestId(targetRequestId), text },
+      { request_id: id, target_request_id: requestId(targetRequestId), text, ...(interrupt ? { interrupt: true } : {}) },
       sessionId,
       {},
       signal,
@@ -836,7 +851,7 @@ export class CloudroomClient {
   }
 
   /** `fork` also gives a whole-conversation copy its own native identity, with no checkpoint. */
-  rewind(sessionId: string, id: string, before?: string, lastTurnId?: string, replacement?: { request_id: string; text: string; content?: Json; attachments?: Json; reasoning?: string; service_tier?: string }, fork = false) {
+  rewind(sessionId: string, id: string, before?: string, lastTurnId?: string, replacement?: { request_id: string; text: string; content?: Json; attachments?: Json; reasoning?: string; service_tier?: string; auto_compact_window?: number }, fork = false, isPerson = false, unattended = false) {
     return this.#command(
       `${sessionPath(sessionId)}/rewind`,
       "rewind",
@@ -848,6 +863,7 @@ export class CloudroomClient {
         ...(fork ? { fork: true } : {}),
       },
       sessionId,
+      marks(isPerson, unattended),
     );
   }
 
@@ -949,8 +965,8 @@ export class CloudroomClient {
     return archived;
   }
 
-  resume(sessionId: string, id: string, keepPaused = false, signal?: AbortSignal) {
-    return this.#command(`${sessionPath(sessionId)}/resume`, "resume", { request_id: id, ...(keepPaused ? { keep_paused: true } : {}) }, sessionId, {}, signal);
+  resume(sessionId: string, id: string, keepPaused = false, signal?: AbortSignal, sendNow?: string) {
+    return this.#command(`${sessionPath(sessionId)}/resume`, "resume", { request_id: id, ...(keepPaused ? { keep_paused: true } : {}), ...(sendNow ? { send_now: sendNow } : {}) }, sessionId, {}, signal);
   }
 
   sleep(sessionId: string, id: string, signal?: AbortSignal) {
@@ -962,9 +978,10 @@ export class CloudroomClient {
     return (await this.#json(`${sessionPath(sessionId)}/wake`, {}, signal)).waking === true;
   }
 
-  /** Makes a child session top-level, so its parent hears no more about it. */
-  async detach(sessionId: string): Promise<void> {
-    await this.#json(`${sessionPath(sessionId)}/detach`, {});
+  /** Makes a child session top-level, so its parent hears no more about it. `afterArchive`: the app only follows its
+   *  parent's archive, so that parent's next archive still reaches it (#4451). Older Cores ignore it. */
+  async detach(sessionId: string, afterArchive = false): Promise<void> {
+    await this.#json(`${sessionPath(sessionId)}/detach`, afterArchive ? { after_archive: true } : {});
   }
 
   /** Answers an agent's secret request. `null` cancels it, and `reason` tells the agent why. */
@@ -985,6 +1002,16 @@ export class CloudroomClient {
    *  Don't run. `remember` keeps that computer for the rest of the sandbox's commands. */
   async answerComputerPick(sessionId: string, id: string, computer: string | null, remember: boolean): Promise<void> {
     await this.#json(`${sessionPath(sessionId)}/computer/${encodeURIComponent(id)}`, { computer, remember });
+  }
+
+  /** Answers the card that asks to allow Mac access for one restricted Cloud loop thread. */
+  async answerMacAccess(sessionId: string, id: string, allowed: boolean): Promise<void> {
+    await this.#json(`${sessionPath(sessionId)}/mac-access/${encodeURIComponent(id)}`, { allowed });
+  }
+
+  /** Answers the card that asks to unlock full Cloud thread access for one restricted Cloud loop thread. */
+  async answerAccessUnlock(sessionId: string, id: string, allowed: boolean): Promise<void> {
+    await this.#json(`${sessionPath(sessionId)}/access-unlock/${encodeURIComponent(id)}`, { allowed });
   }
 
   /** Answers an agent's request for a child in its own sandbox: the child thread started, or why it could not. A
@@ -1018,7 +1045,7 @@ export class CloudroomClient {
     );
     if (
       value.session_id !== sessionId ||
-      (value.harness !== "codex" && value.harness !== "pi" && value.harness !== "cursor" && value.harness !== "claude-code" && value.harness !== "fx" && value.harness !== "opencode" && value.harness !== "hermes" && value.harness !== "devin" && value.harness !== "droid" && value.harness !== "kimi" && value.harness !== "antigravity" && value.harness !== "openclaw" && value.harness !== "agent-zero")
+      (value.harness !== "codex" && value.harness !== "pi" && value.harness !== "cursor" && value.harness !== "claude-code" && value.harness !== "fx" && value.harness !== "opencode" && value.harness !== "hermes" && value.harness !== "devin" && value.harness !== "droid" && value.harness !== "kimi" && value.harness !== "antigravity" && value.harness !== "openclaw" && value.harness !== "agent-zero" && value.harness !== "omp" && value.harness !== "dsh" && value.harness !== "a0lite")
     ) {
       throw new CloudroomError(
         "Cloudroom session mismatch or unsupported harness",
@@ -1108,8 +1135,10 @@ export class CloudroomClient {
       undefined,
       options.signal,
       undefined,
-      // Apps that show forms also show the card that asks which computer runs a Mac command (core/src/mac/pick.rs).
-      options.noForms ? { "X-Cloudroom-No-Forms": "1" } : { "X-Cloudroom-Computer-Pick": "1" },
+      // Apps that show forms also show computer-pick, legacy Mac-access, and full-access unlock cards (core/src/mac/pick.rs).
+      options.noForms
+        ? { "X-Cloudroom-No-Forms": "1" }
+        : { "X-Cloudroom-Computer-Pick": "1", "X-Cloudroom-Mac-Access-Ask": "1", "X-Cloudroom-Access-Unlock": "1" },
     );
     if (!response.headers.get("content-type")?.includes("text/event-stream")) {
       await response.body?.cancel();

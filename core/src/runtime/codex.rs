@@ -20,6 +20,63 @@ pub(super) fn command(config: &Config, profile: &HarnessConfig) -> Command {
     command
 }
 
+/// Fingerprint of the Codex account (ChatGPT workspace and user, or API key). `codex app-server` reloads a refreshed login on
+/// its own but skips another account's, so only an account switch restarts an idle agent (#4068). A missing or
+/// unreadable login is unknown (`None`), never a switch: a file briefly gone mid-write restarts nothing.
+pub(super) fn login(config: &Config) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::os::unix::fs::OpenOptionsExt;
+    // The agent owns this file and Core reads it under the session lock: never wait on a FIFO or read a device or
+    // a huge file.
+    #[cfg(target_os = "macos")]
+    const NONBLOCK: i32 = 0x4;
+    #[cfg(not(target_os = "macos"))]
+    const NONBLOCK: i32 = 0x800;
+    let home = &config.harnesses.get(&super::Kind::Codex)?.home;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(NONBLOCK)
+        .open(home.join("auth.json"))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(65_537).read_to_end(&mut bytes).ok()?;
+    let auth: Value = serde_json::from_slice(&bytes).ok()?;
+    let known = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let account = (
+        known(&auth["tokens"]["account_id"]),
+        known(&auth["OPENAI_API_KEY"]),
+    );
+    if account == (None, None) {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    account.hash(&mut hasher);
+    // Every seat of a ChatGPT Business workspace shares its `account_id`: only who signed in tells them apart (#4109).
+    user(&auth["tokens"]["id_token"]).hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Match the website's order of preference for identifying a seat, including email-only logins.
+fn user(id_token: &Value) -> Option<String> {
+    let payload = id_token.as_str()?.split('.').nth(1)?;
+    let claims: Value = serde_json::from_slice(&crate::fs::unbase64(payload)).ok()?;
+    let auth = &claims["https://api.openai.com/auth"];
+    let id = [&auth["chatgpt_user_id"], &auth["user_id"], &claims["sub"]]
+        .into_iter()
+        .find_map(|value| value.as_str().filter(|s| !s.is_empty()));
+    if let Some(id) = id {
+        return Some(id.to_owned());
+    }
+    let profile = &claims["https://api.openai.com/profile"];
+    [&claims["email"], &profile["email"]]
+        .into_iter()
+        .find_map(|value| value.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_lowercase)
+}
+
 pub(super) async fn initialize(handle: &Handle) -> io::Result<()> {
     handle.call("initialize",json!({"clientInfo":{"name":"cloudroom","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
     handle.process.notify("initialized").await
@@ -65,8 +122,10 @@ pub(super) async fn models(handle: &Handle) -> io::Result<Vec<super::Model>> {
                 .collect();
             models.push(super::Model {
                 model: model.into(),
+                name: entry["displayName"].as_str().map(str::to_owned),
                 reasoning_levels,
                 service_tiers,
+                hidden: entry["hidden"] == true,
             });
         }
         let next = page["nextCursor"].clone();
@@ -80,6 +139,10 @@ pub(super) async fn models(handle: &Handle) -> io::Result<Vec<super::Model>> {
     }
 }
 
+/// The signed-in ChatGPT account can't use the picked model. Codex is given any model (new ones work on day one), so
+/// this shows only when a turn runs, and another sandbox's login may still offer it (#4566, as the GUI's #2009 note).
+const UNSUPPORTED_MODEL: &str = "model is not supported when using Codex with a ChatGPT account";
+const UNSUPPORTED_MODEL_NOTE: &str = "This sandbox's Codex login can't use this model. `room-cli provider models codex` lists the models it offers: start a new thread or child with one of them (--model).";
 const PLAIN_CHAT: &str = "request_user_input and request_user_input_async don't reach the user; ask in plain chat instead.";
 
 /// Plain-chat questions (ADR 0108) for every thread Codex builds: start, resume, fork, rewind.
@@ -89,7 +152,7 @@ const PLAIN_CHAT: &str = "request_user_input and request_user_input_async don't 
 fn plain_chat(handle: &Handle, params: &mut Value) {
     params["config"]["features.default_mode_request_user_input"] = json!(false);
     params["config"]["tools.experimental_request_user_input.enabled"] = json!(false);
-    params["developerInstructions"] = json!(match &handle.system_prompt {
+    params["developerInstructions"] = json!(match handle.resolved_system_prompt() {
         Some(system_prompt) => format!("{PLAIN_CHAT}\n\n{system_prompt}"),
         None => PLAIN_CHAT.to_owned(),
     });
@@ -103,6 +166,9 @@ pub(super) async fn start(handle: &Handle, fork: Option<&super::Fork>) -> io::Re
         params["config"] = json!({"model_reasoning_effort":reasoning});
     }
     plain_chat(handle, &mut params);
+    if let Some(window) = handle.codex_context_window {
+        params["config"]["model_context_window"] = json!(window);
+    }
     if let Some(turn) = fork.and_then(|f| f.last_turn_id.as_ref()) {
         params["lastTurnId"] = json!(turn);
     }
@@ -189,7 +255,7 @@ fn prompt_items(input: &Value) -> Vec<Value> {
 }
 
 // serviceTierForTurn takes Codex's own tier id: it drops "fast" and samples at the default tier (#1851).
-fn service_tier_for_turn(input: &Value) -> &'static str {
+pub(super) fn service_tier_for_turn(input: &Value) -> &'static str {
     match input["service_tier"].as_str() {
         Some("fast") => "priority",
         Some("ultrafast") => "ultrafast",
@@ -253,6 +319,9 @@ pub(super) async fn rewind(handle: &Handle, input: &Value) -> io::Result<Value> 
     // Without these, the fork falls back to Codex's own sandbox, which cannot run in Cloud sandboxes.
     let mut params = json!({"threadId":handle.native()?,"approvalPolicy":"never","sandbox":"danger-full-access"});
     plain_chat(handle, &mut params);
+    if let Some(window) = handle.codex_context_window {
+        params["config"]["model_context_window"] = json!(window);
+    }
     if let Some(id) = input["last_turn_id"]
         .as_str()
         .or_else(|| input["lastTurnId"].as_str())
@@ -495,11 +564,16 @@ impl Adapter for Protocol {
         {
             state.last_text = text.to_owned();
         }
-        let mut events = vec![Event::Record {
-            kind: if root { kind } else { "native_event" },
-            data: json!({"method":method,"item_id":params["itemId"].as_str().or_else(||params.pointer("/item/id").and_then(Value::as_str)),"request_id":params["item"]["clientId"],"delta":params["delta"],"text":params["item"]["text"],"tool_name":params["item"]["command"],"output":params["item"]["aggregatedOutput"],"status":params["item"]["status"],"usage":usage}),
-            native: Some(raw),
-        }];
+        let mut events = Vec::new();
+        // Codex resends the whole turn's diff after every edit, megabytes each, and no app shows it: kept, it
+        // filled a sandbox's disk (#4392). Each edit's own change still comes with its `item/completed`.
+        if method != "turn/diff/updated" {
+            events.push(Event::Record {
+                kind: if root { kind } else { "native_event" },
+                data: json!({"method":method,"item_id":params["itemId"].as_str().or_else(||params.pointer("/item/id").and_then(Value::as_str)),"request_id":params["item"]["clientId"],"delta":params["delta"],"text":params["item"]["text"],"tool_name":params["item"]["command"],"output":params["item"]["aggregatedOutput"],"status":params["item"]["status"],"usage":usage}),
+                native: Some(raw),
+            });
+        }
         if let Some((id, turn)) = &mut self.compaction {
             if value["id"].as_u64() == Some(*id) && value.get("error").is_some() {
                 self.compaction = None;
@@ -685,6 +759,13 @@ impl Adapter for Protocol {
                         data: json!({"harness":"codex"}),
                         native: None,
                     });
+                }
+                if let Some(said) = error
+                    .as_mut()
+                    .filter(|said| said.contains(UNSUPPORTED_MODEL))
+                {
+                    said.push(' ');
+                    said.push_str(UNSUPPORTED_MODEL_NOTE);
                 }
                 if std::mem::take(&mut self.limited) {
                     let resets = self.resets();
@@ -900,6 +981,52 @@ mod tests {
         assert!(ended("cyberPolicy"));
         assert!(ended("misalignmentPolicyViolation"));
         assert!(!ended("serverOverloaded"));
+    }
+
+    #[test]
+    fn a_model_the_account_cant_use_says_how_to_pick_another() {
+        let profile = HarnessConfig {
+            binary: "codex".into(),
+            home: "/nonexistent".into(),
+            model: "gpt-6.3-astra".into(),
+            provider: None,
+        };
+        let mut codex = Protocol::new(&profile, None, None);
+        let mut ended = |message: &str| {
+            let mut state = Progress {
+                native_turn: Some("t".into()),
+                request: Some("r".into()),
+                ..Default::default()
+            };
+            let frame = json!({"method":"turn/completed","params":{"turn":{"id":"t","status":"failed","error":{"message":message}}}});
+            match codex
+                .receive(&frame, frame.to_string(), &mut state)
+                .unwrap()
+                .pop()
+            {
+                Some(Event::Finished { error, .. }) => error.unwrap(),
+                _ => panic!("turn did not finish"),
+            }
+        };
+        let said = r#"{"detail":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}"#;
+        assert_eq!(ended(said), format!("{said} {UNSUPPORTED_MODEL_NOTE}"));
+        assert_eq!(ended("stream disconnected"), "stream disconnected");
+    }
+
+    #[test]
+    fn a_turns_running_diff_is_not_kept_in_history() {
+        let profile = HarnessConfig {
+            binary: "codex".into(),
+            home: "/nonexistent".into(),
+            model: "gpt-6.2-astra".into(),
+            provider: None,
+        };
+        let mut codex = Protocol::new(&profile, None, None);
+        let frame = json!({"method":"turn/diff/updated","params":{"threadId":"x","turnId":"t","diff":"+".repeat(1 << 20)}});
+        let events = codex
+            .receive(&frame, frame.to_string(), &mut Progress::default())
+            .unwrap();
+        assert!(events.is_empty());
     }
 
     #[test]

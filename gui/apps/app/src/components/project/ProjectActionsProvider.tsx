@@ -1,5 +1,7 @@
 import {
   createContext,
+  lazy,
+  Suspense,
   useCallback,
   useContext,
   useMemo,
@@ -20,7 +22,6 @@ import {
   useLocalPathPicker,
   type LocalPathSubmitParams,
 } from "@/hooks/useLocalPathPicker";
-import { ProjectPathDialog } from "@/components/dialogs/ProjectPathDialog";
 import {
   ProjectDeleteDialog,
   ProjectHideDialog,
@@ -31,7 +32,13 @@ import {
   type ProjectRenameDialogTarget,
 } from "@/components/dialogs/ProjectRenameDialog";
 import { collapsedProjectIdsAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
-import { getRootComposeRoutePath } from "@/lib/route-paths";
+import { getRootComposeRoutePath } from "@cloudroom/client-core";
+
+const LazyProjectPathDialog = lazy(() =>
+  import("@/components/dialogs/ProjectPathDialog").then((m) => ({
+    default: m.ProjectPathDialog,
+  })),
+);
 
 interface ProjectActionsContextValue {
   requestRename: (project: ProjectResponse) => void;
@@ -214,15 +221,19 @@ export function ProjectActionsProvider({
         }}
         onDelete={confirmDelete}
       />
-      <ProjectPathDialog
-        target={addLocalSourcePicker.projectPathDialog.target}
-        pending={addLocalSource.isPending}
-        platform={addLocalSourcePicker.platform}
-        hostId={addLocalSourcePicker.hostId}
-        hostName={addLocalSourcePicker.hostName}
-        onOpenChange={addLocalSourcePicker.projectPathDialog.onOpenChange}
-        onSubmit={addLocalSourcePicker.submitProjectPath}
-      />
+      {addLocalSourcePicker.projectPathDialog.target !== null ? (
+        <Suspense fallback={null}>
+          <LazyProjectPathDialog
+            target={addLocalSourcePicker.projectPathDialog.target}
+            pending={addLocalSource.isPending}
+            platform={addLocalSourcePicker.platform}
+            hostId={addLocalSourcePicker.hostId}
+            hostName={addLocalSourcePicker.hostName}
+            onOpenChange={addLocalSourcePicker.projectPathDialog.onOpenChange}
+            onSubmit={addLocalSourcePicker.submitProjectPath}
+          />
+        </Suspense>
+      ) : null}
     </ProjectActionsContext.Provider>
   );
 }

@@ -1,5 +1,5 @@
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import type { AppShortcutPresentation } from "@/lib/app-keybindings";
+import type { AppShortcutPresentation } from "@/lib/settings/shortcuts";
 import { useIsAppCommandModifierHeld } from "./AppCommandProvider";
 
 interface AppCommandShortcutHintProps {

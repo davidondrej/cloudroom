@@ -2,15 +2,23 @@
 #[cfg(unix)]
 pub mod api;
 #[cfg(unix)]
+pub mod compute;
+#[cfg(unix)]
 pub mod computer_use;
 #[cfg(unix)]
 pub mod config;
+#[cfg(unix)]
+pub mod connectors;
+#[cfg(unix)]
+pub mod decide;
 pub mod fs;
 pub mod git;
 #[cfg(unix)]
 pub mod gpu;
 #[cfg(unix)]
 pub mod helper;
+#[cfg(unix)]
+pub mod hosting;
 #[cfg(unix)]
 pub mod mac;
 #[cfg(unix)]
@@ -19,6 +27,8 @@ mod observability;
 pub mod preview;
 #[cfg(unix)]
 pub mod runtime;
+#[cfg(unix)]
+pub mod sandbox;
 #[cfg(unix)]
 pub mod secrets;
 #[cfg(unix)]
@@ -42,6 +52,8 @@ pub const FEATURES: &[&str] = &[
     "resume",
     "launch_settings",
     "prompt_reasoning",
+    // `POST /v1/sessions/{id}/model` takes an effort without a model, for every agent that takes one per turn.
+    "set_effort",
     "workspaces",
     "sync",
     "mcp_sync",
@@ -54,6 +66,9 @@ pub const FEATURES: &[&str] = &[
     "system_prompt",
     "computer_use",
     "gpu",
+    // `room-cli macos` and its skill: a cloud Mac through the GPU tool.
+    "macos",
+    "hosting",
     "codex_auth",
     "codex_auth_import",
     "cursor_auth",
@@ -64,8 +79,10 @@ pub const FEATURES: &[&str] = &[
     "queue_edit",
     "queue_cancel",
     "queue_reorder",
+    "hard_queue",
     "resume_keep_paused",
     "steer",
+    "steer_interrupt",
     "rewind",
     "fork",
     "side_chat",
@@ -78,6 +95,7 @@ pub const FEATURES: &[&str] = &[
     "compact_after_turn",
     "clear_context",
     "auto_compact_window",
+    "codex_context_window",
     "goal",
     "usage",
     "subagents",
@@ -95,6 +113,10 @@ pub const FEATURES: &[&str] = &[
     "loop_runs",
     // `room-cli loop report --next` and `--if-changed`/`--backoff` (ADR 20261203-111112).
     "loop_pacing",
+    // `room-cli wake list` and `wake cancel ID`: the website then names them, not the loop commands.
+    "wake_events",
+    // A start's `follow_model`, and a family name (`astra`) as its model (ADR 20261214-222358).
+    "follow_model",
     "mac_device",
     "credits_usage",
     "room_ids",
@@ -103,6 +125,14 @@ pub const FEATURES: &[&str] = &[
     "fs",
     "local_terminal",
     "director_scan",
+    // A running `/v1/vm/run` keeps the sandbox awake (dashboard `vm`, drain): the Compute API's exec needs it.
+    "vm_busy",
+    // Native Compute API data-plane routes (`POST /v1/exec`, `GET`/`PUT /v1/files`).
+    "compute",
+    // Elastic Machines V1 (`room-cli sandbox status|resize`, ADR 20261215-164307).
+    "sandbox_resize",
+    // `continue_from` accepts `omit_last_reply` to strip a soft-refused assistant turn (ADR 20261216-203801).
+    "continue_omit_last_reply",
 ];
 
 /// The harness binary Core starts, resolved once here. A wake can switch OpenCode 1 to 2, another package behind the
@@ -177,6 +207,16 @@ pub async fn serve(mut config: config::Config) -> Result<(), Box<dyn std::error:
     };
     let listener = listener.expect("bound before the state directory opened");
     manager.check_storage().await;
+    // Awaited, so no restored Claude start can sweep idle sessions first (#4148).
+    if tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime::keep_claude_sessions(config.clone()),
+    )
+    .await
+    .is_err()
+    {
+        eprintln!("Claude's session retention was not set: timed out");
+    }
     runtime::warm_codex(&config).await;
     // Reconcile previous workloads before the API or storage guard can start work.
     manager.restore_all().await?;

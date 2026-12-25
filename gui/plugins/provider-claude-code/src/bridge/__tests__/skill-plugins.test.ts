@@ -147,6 +147,16 @@ describe("claude skill plugins", () => {
     });
     expect(nameOf(a)).toBe(CLAUDE_SKILL_PLUGIN_NAME);
     expect(nameOf(b)).toMatch(/^cloudroom-[0-9a-f]{8}$/u);
+    // A repo's own skills (#4258) keep a stable name beside them.
+    expect(
+      nameOf(
+        ensureClaudeSkillPlugin({
+          pluginsRoot,
+          root: { id: "project-skills:aaaa", path: second },
+          takenNames,
+        }),
+      ),
+    ).toBe("cloudroom-project");
   });
 
   it("keeps skill base folders across a bridge restart and removes only wrappers whose skills are gone (#3975)", () => {

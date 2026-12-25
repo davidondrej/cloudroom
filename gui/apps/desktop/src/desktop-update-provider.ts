@@ -11,6 +11,8 @@ export const CLOUDROOM_UPDATE_BASE_URL =
   "https://github.com/davidondrej/cloudroom/releases/latest/download/";
 
 interface DesktopReleaseInfo {
+  /** The macOS bundle id (desktop-release-channel.mjs). Squirrel.Mac names its folders after it. */
+  appId: "dev.cloudroom.gui" | "dev.cloudroom.gui.nightly";
   applicationName: "Cloudroom" | "Cloudroom Nightly";
   channel: DesktopReleaseChannel;
   iconFileName: "icon.png" | "icon-nightly.png";
@@ -25,6 +27,7 @@ export function createDesktopReleaseInfo(
   const releaseTag = nightly ? "desktop-nightly" : "desktop-latest";
 
   return {
+    appId: nightly ? "dev.cloudroom.gui.nightly" : "dev.cloudroom.gui",
     applicationName: nightly ? "Cloudroom Nightly" : "Cloudroom",
     channel,
     iconFileName: nightly ? "icon-nightly.png" : "icon.png",

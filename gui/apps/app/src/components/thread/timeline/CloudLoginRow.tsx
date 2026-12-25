@@ -23,21 +23,45 @@ import {
 } from "@/hooks/queries/cloudroom-queries";
 import { useSystemProviders } from "@/hooks/queries/system-queries";
 import { useThisComputer } from "@/hooks/useHostDaemon";
+import { useThread } from "@/hooks/queries/thread-queries";
 import { ClaudeInlineSignIn, useClaudeConnection } from "@/components/ClaudeConnection";
 import { cancelCloudReconnect, connectCursorKey, reconnectCloud, useCloudReconnect } from "@/lib/cloud-reconnect";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { withLocalStorage } from "@/lib/browser-storage";
-import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
+import { withLocalStorage } from "@/lib/settings/storage";
+import {
+  getProviderIconInfo,
+  getProviderIconTintStyle,
+} from "@/lib/display/provider-icons";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import type { ThreadTimelineViewRow } from "@cloudroom/thread-view";
+import { FallbackAgentActions, useFallbackSwitch } from "./ErrorRecoveryRow";
+import { LogoIcon } from "./PlanLimitRow";
 
 /** The last failed Cloud start that Cloud refused for an agent's login. It replaces the "Provisioning thread failed" log. */
 export const LatestCloudLoginRowIdContext = createContext<string | null>(null);
 
+/** The thread is running again (a retry or a new send is starting it). An older failed start then isn't news: it would
+ *  sit open at the bottom and read as the current state for the ~20 s a start takes, so it waits until the run ends. */
+export const ThreadRunningContext = createContext(false);
+
 // A failed Cloud start: its provisioning operation (or an error row with the same title), with the start's log as detail.
-const failedStart = (row: ThreadTimelineViewRow) =>
+export const failedStart = (row: ThreadTimelineViewRow) =>
   row.kind === "system" && (row.systemKind === "operation" || row.systemKind === "error") && row.title === "Provisioning thread failed";
+
+/** A newer start is under way: its newest provisioning row still says "Provisioning thread". A Retry leaves the thread
+ *  pending, not running, so an older failed start hides on this too. */
+export const NewerStartContext = createContext(false);
+export function hasNewerStart(rows: readonly ThreadTimelineViewRow[]): boolean | undefined {
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index]!;
+    const nested = row.kind === "turn" && row.children ? hasNewerStart(row.children) : undefined;
+    if (nested !== undefined) return nested;
+    if (row.kind === "system" && row.systemKind === "operation" && typeof row.title === "string" && /^Provision(?:ing|ed) thread/.test(row.title))
+      return row.title === "Provisioning thread";
+  }
+  return undefined;
+}
 
 export function cloudLoginRowProvider(row: ThreadTimelineViewRow): CloudLoginProvider | null {
   return failedStart(row) && row.kind === "system" ? cloudLoginProvider(row.detail) : null;
@@ -89,15 +113,31 @@ export function CloudLoginRow({ row, provider, latest, className }: { row: Threa
   const agent = useSystemProviders().data?.find((entry) => entry.id === provider) ?? null;
   const Logo = getProviderIconInfo("agent", provider, agent).icon;
   const claudeAuth = useClaudeConnection({ target: "cloud" }, latest && provider === "claude-code" && !status?.sessionId);
-  const copyOffCandidate = provider === "codex" && Boolean(account?.account) && account?.copyLogins !== true;
+  const copyOffCandidate = provider === "codex" && Boolean(account?.account) && Boolean(account?.localLogins?.codex) && account?.copyLogins !== true;
   const codexAccounts = useQuery({
     queryKey: ["cloudroom-codex-accounts"],
     queryFn: ({ signal }) => sdk.cloudroom.codexAccounts({ action: "list" }, signal),
     enabled: latest && copyOffCandidate && Boolean(status?.authRequired) && !status?.sessionId,
     retry: false,
   });
+  const thread = useThread(row.threadId).data;
+  const canFallback = latest && Boolean(status?.authRequired) && !status?.sessionId && !enabling && !state.waiting;
+  const sw = useFallbackSwitch(row.threadId, canFallback);
+  if (sw.switchingChecklist) return sw.switchingChecklist(cloudLoginTitle(provider), className);
   if (!latest || !status) return null;
   if (status.sessionId) {
+    if (thread?.providerId && thread.providerId !== provider) {
+      const to = sw.agentOf(thread.providerId);
+      return (
+        <p className={cn("flex flex-wrap items-center gap-2 py-1 text-sm text-muted-foreground", className)}>
+          <LogoIcon logo={sw.agentOf(provider)} className="size-3.5" />
+          {cloudLoginName(provider)} wasn&apos;t connected in Cloud
+          <Icon name="ArrowRight" className="size-3.5" aria-hidden />
+          <LogoIcon logo={to} className="size-3.5" />
+          {to.name} took over
+        </p>
+      );
+    }
     return (
       <p className={cn("flex items-center gap-2 py-1 text-sm text-muted-foreground", className)}>
         <Icon name="Check" className="size-3.5 text-success" aria-hidden />
@@ -153,11 +193,14 @@ export function CloudLoginRow({ row, provider, latest, className }: { row: Threa
       ) : null}
       {provider === "claude-code" && !busy ? (
         <div className="pl-7">
-          <ClaudeInlineSignIn
-            target={{ target: "cloud" }}
-            onContinue={() => retryCloudStart.mutate()}
-            continuing={retryCloudStart.isPending}
-          />
+          <div className="flex flex-wrap items-start gap-2">
+            <ClaudeInlineSignIn
+              target={{ target: "cloud" }}
+              onContinue={() => retryCloudStart.mutate()}
+              continuing={retryCloudStart.isPending}
+            />
+            <FallbackAgentActions sw={sw} disabled={retryCloudStart.isPending} />
+          </div>
           {retryCloudStart.error ? (
             <p role="alert" className="mt-2 text-xs text-destructive">
               {retryCloudStart.error.message}
@@ -173,17 +216,21 @@ export function CloudLoginRow({ row, provider, latest, className }: { row: Threa
             </Button>
           ) : copyOff ? (
             <>
-              <Button type="button" size="sm" variant="default" onClick={() => void handleCopyAndRetry()}>
+              <Button type="button" size="sm" variant="default" disabled={sw.busy} onClick={() => void handleCopyAndRetry()}>
                 Copy {computerTitle} logins &amp; retry
               </Button>
+              <FallbackAgentActions sw={sw} />
               <Button type="button" size="sm" variant="ghost" onClick={() => navigate("/settings/cloud-environment")}>
                 Cloud settings
               </Button>
             </>
           ) : (
-            <Button type="button" size="sm" variant="outline" onClick={() => reconnectCloud(provider, () => navigate(`/settings/providers/${provider}`))}>
-              Reconnect
-            </Button>
+            <>
+              <Button type="button" size="sm" variant="outline" disabled={sw.busy} onClick={() => reconnectCloud(provider, () => navigate(`/settings/providers/${provider}`))}>
+                Reconnect
+              </Button>
+              <FallbackAgentActions sw={sw} />
+            </>
           )}
           {state.waiting && state.code ? <DeviceCode code={state.code} /> : null}
           {state.waiting && state.url ? (
@@ -288,11 +335,15 @@ export function HermesLoginRow({ row, reason, latest, className }: { row: Thread
     healedThreads.add(row.threadId);
     startRetry(false);
   }, [heal, row.threadId, failedAt, startRetry]);
+  const sw = useFallbackSwitch(row.threadId, latest);
   const logo = (size: string) => (
     <span className="inline-flex shrink-0" style={agent ? getProviderIconTintStyle(agent) : undefined}>
       <Logo className={cn(size, "text-muted-foreground")} />
     </span>
   );
+  if (sw.switchingChecklist) {
+    return sw.switchingChecklist(`Hermes isn't signed in${cloud ? " in Cloud" : " for this model"}`, className);
+  }
   if (!latest) {
     return (
       <p className={cn("flex items-center gap-2 py-1 text-sm text-muted-foreground", className)}>
@@ -349,7 +400,8 @@ export function HermesLoginRow({ row, reason, latest, className }: { row: Thread
           {!found && (!provider || provider === "nous") ? (
             <Button type="button" size="sm" variant={cloud ? "outline" : "default"} onClick={() => signIn.mutate(undefined)}>Sign in with Nous Portal</Button>
           ) : null}
-          <Button type="button" size="sm" variant="ghost" onClick={() => retry.mutate(false)}>
+          <FallbackAgentActions sw={sw} />
+          <Button type="button" size="sm" variant="ghost" disabled={sw.busy} onClick={() => retry.mutate(false)}>
             <Icon name="RotateCcw" className="size-3.5" aria-hidden />
             Retry
           </Button>

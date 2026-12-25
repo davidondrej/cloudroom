@@ -2,7 +2,7 @@ import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react
 import { Button } from "@cloudroom/shared-ui/button";
 import { useMediaQuery } from "@cloudroom/shared-ui/hooks/use-media-query";
 import { RoomLogo } from "@/components/ui/cloudroom-logo";
-import { getAppSurface } from "@/lib/app-surface";
+import { getAppSurface } from "@/lib/shell/surface";
 import { usePopup } from "@/lib/popups";
 
 type InstallPromptEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: "accepted" | "dismissed" }> };
@@ -74,7 +74,7 @@ export function InstallAppSheet() {
     <div role="dialog" aria-modal="true" aria-label="Add Cloudroom to your home screen" data-testid="install-app-sheet"
       className="fixed inset-0 z-50 flex items-end bg-black/40 duration-200 animate-in fade-in-0" onClick={close}>
       <div onClick={(event) => event.stopPropagation()}
-        className="w-full rounded-t-xl border-t bg-background px-5 pt-5 pb-[calc(env(safe-area-inset-bottom)+20px)] duration-300 animate-in slide-in-from-bottom">
+        className="w-full rounded-t-xl border-t border-menu-border bg-background px-5 pt-5 pb-[calc(env(safe-area-inset-bottom)+20px)] duration-300 animate-in slide-in-from-bottom">
         <div className="flex items-center gap-3">
           <RoomLogo className="size-10 shrink-0" />
           <div>

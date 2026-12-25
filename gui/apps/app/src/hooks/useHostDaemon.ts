@@ -8,8 +8,8 @@ import {
   localHostIdAtom,
   localHostStatusAtom,
   requestLocalHostDaemonAccessAtom,
-} from "@/lib/system-config-atoms";
-import { useAsyncAtomValue } from "@/lib/use-async-atom-value";
+} from "@/lib/settings/system-config";
+import { useAsyncAtomValue } from "@/lib/settings/async-atom";
 
 export function useHostDaemon() {
   const localHostDaemonReachable = useAsyncAtomValue(
@@ -46,6 +46,13 @@ export function useHostDaemon() {
 export function useThisComputer(): string {
   const status = useAsyncAtomValue(localHostStatusAtom, null);
   return status?.platform === "win32" ? "this PC" : `this ${COMPUTER}`;
+}
+
+// The app that "Open in ..." reveals local paths in: Finder until the platform is known.
+export function useFileManagerName(): string {
+  const platform = useAsyncAtomValue(localHostStatusAtom, null)?.platform;
+  if (platform === "win32") return "File Explorer";
+  return platform === "linux" || platform === "wsl" ? "File Manager" : "Finder";
 }
 
 export function useLocalHostDaemonAccess() {

@@ -10,60 +10,67 @@ import {
   type PublicApiSchema,
 } from "@cloudroom/server-contract";
 import type { Hono } from "hono";
-import type { AppDeps } from "../types.js";
 import { ApiError } from "../errors.js";
+import type { AppDeps } from "../types.js";
 
-function requireSectionName(name: string): string {
-  const normalized = normalizeThreadSectionName(name);
-  if (!normalized) {
-    throw new ApiError(400, "invalid_request", "Section name cannot be empty");
-  }
-  return normalized;
+const SECTION_ERROR_SPECS = {
+  duplicate: {
+    code: "section_name_conflict",
+    message: "Section name already exists",
+    status: 409,
+  },
+  empty_name: {
+    code: "invalid_request",
+    message: "Section name cannot be empty",
+    status: 400,
+  },
+  not_found: {
+    code: "section_not_found",
+    message: "Section not found",
+    status: 404,
+  },
+} as const;
+
+function failSection(reason: keyof typeof SECTION_ERROR_SPECS): never {
+  const spec = SECTION_ERROR_SPECS[reason];
+  throw new ApiError(spec.status, spec.code, spec.message);
 }
 
-function throwDuplicateSectionName(): never {
-  throw new ApiError(
-    409,
-    "section_name_conflict",
-    "Section name already exists",
-  );
+function normalizeRequiredSectionName(raw: string): string {
+  const normalized = normalizeThreadSectionName(raw);
+  return normalized ? normalized : failSection("empty_name");
 }
 
 export function registerThreadSectionRoutes(app: Hono, deps: AppDeps): void {
-  const { del, patch, post } = typedRoutes<PublicApiSchema>(app, {
-    onValidationError: (msg) => new ApiError(400, "invalid_request", msg),
+  const router = typedRoutes<PublicApiSchema>(app, {
+    onValidationError: (message) =>
+      new ApiError(400, "invalid_request", message),
   });
-  const routes = publicApiRoutes.threadSections;
+  const { create, delete: remove, update } = publicApiRoutes.threadSections;
 
-  post(routes.create, (context, payload) => {
+  router.post(create, (context, payload) => {
     const result = createThreadSection(deps.db, deps.hub, {
-      name: requireSectionName(payload.name),
+      name: normalizeRequiredSectionName(payload.name),
     });
-    if (result.status === "duplicate") {
-      throwDuplicateSectionName();
+    if (result.status !== "created") {
+      failSection(result.status);
     }
     return context.json(result.section, 201);
   });
 
-  patch(routes.update, (context, payload) => {
+  router.patch(update, (context, payload) => {
     const result = renameThreadSection(deps.db, deps.hub, {
       id: payload.id,
-      name: requireSectionName(payload.name),
+      name: normalizeRequiredSectionName(payload.name),
     });
-    if (result.status === "not_found") {
-      throw new ApiError(404, "section_not_found", "Section not found");
-    }
-    if (result.status === "duplicate") {
-      throwDuplicateSectionName();
+    if (result.status !== "renamed") {
+      failSection(result.status);
     }
     return context.json(result.result);
   });
 
-  del(routes.delete, (context, payload) => {
-    const result = deleteThreadSection(deps.db, deps.hub, { id: payload.id });
-    if (!result) {
-      throw new ApiError(404, "section_not_found", "Section not found");
-    }
-    return context.json(result);
+  router.del(remove, (context, payload) => {
+    const deleted = deleteThreadSection(deps.db, deps.hub, { id: payload.id });
+    return deleted ? context.json(deleted) : failSection("not_found");
   });
 }

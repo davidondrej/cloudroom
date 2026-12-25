@@ -2,7 +2,7 @@
 
 ### Machine providers: core-owned machines
 
-Register machine resource operations with `bb.experimental_machines.register`.
+Register machine resource operations with `room.experimental_machines.register`.
 An explicit environment composition first
 creates the machine, then asks its named environment provider for a workspace
 on that machine. After a new machine connects, core sets up the project's Git
@@ -12,7 +12,7 @@ Set up on machine; machine plugins do not clone projects. An existing source is
 reused. Core shares concurrent setup per project/host and recovers a completed
 clone at its stable project-ID target after a crash by verifying the remote and
 registering its source. Providers without that requirement, including personal workspace, do not
-trigger source setup. The Machines page and `bb.sdk.hosts.experimental_create` can instead create
+trigger source setup. The Machines page and `room.sdk.hosts.experimental_create` can instead create
 a standalone machine without project context. Project source setup happens later when an environment needs it.
 
 `description` and `icon` are required. The icon supplies the normal provider glyph or plugin-relative SVG; a React icon slot can customize its presentation.
@@ -27,11 +27,11 @@ attached environment's retirement policy. The default is false, so manually enro
 and provider-managed machines intended to persist are never removed automatically.
 
 ```ts
-import type { BbPluginApi, MachineExecutor } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi, MachineExecutor } from "@cloudroom-dev/plugin-sdk";
 import { z } from "zod";
 
 export function registerMachine(
-  bb: BbPluginApi,
+  room: RoomPluginApi,
   targets: {
     allocate(request: {
       target: string;
@@ -42,7 +42,7 @@ export function registerMachine(
     removeByKey(key: string, signal: AbortSignal): Promise<void>;
   },
 ) {
-  bb.experimental_machines.register({
+  room.experimental_machines.register({
     id: "custom-machine",
     displayName: "Custom machine",
     description: "Create a machine with custom compute.",
@@ -57,7 +57,7 @@ export function registerMachine(
       });
       const resource = { target: target.id };
       await checkpoint(resource);
-      const { hostId } = await bb.experimental_machines.bootstrap({
+      const { hostId } = await room.experimental_machines.bootstrap({
         key,
         executor: target.executor,
         report,
@@ -130,7 +130,7 @@ Allocation checkpoints are recovery records, not filesystem saves: providers
 must create any filesystem snapshot themselves. Daemon-connected is not
 agent-ready; checkout setup and provider authentication still need to complete.
 
-Standalone `room-cli machine create` and `bb.sdk.hosts.experimental_create` create a
+Standalone `room-cli machine create` and `room.sdk.hosts.experimental_create` create a
 durable host and follow its progress. `create --no-wait` returns the creating
 host ID; `machine show` / `hosts.get` poll it. `machine remove` / `hosts.delete`
 cancel creation; closing a client or aborting its signal only stops following.
@@ -143,7 +143,7 @@ attached environment destroyed with teardown removed as read-only history.
 
 ## Server access
 
-`bb.experimental_serverAccess.register` declares id, displayName, description,
+`room.experimental_serverAccess.register` declares id, displayName, description,
 availability, acquire({ key, hostId, signal }) returning a ServerAccessGrant or
 `{ status: "failed", message }`, and release({ key, hostId, grantId }). Acquire
 is idempotent by key. Return `{ id, serverUrl, headers?: Record<string, string> }`; the grant serves runtime requests as well
@@ -173,7 +173,7 @@ configuration never acquires access; the grant's URL is the one used by machines
 
 ### Machine enrollment and bootstrap
 
-`bb.experimental_machines` implements `MachineBootstrapApi` alongside register:
+`room.experimental_machines` implements `MachineBootstrapApi` alongside register:
 
 - `bootstrap({ key, executor, report, signal })` prepares or recovers enrollment,
   installs or starts the daemon, waits for its connection, and returns `{ hostId }`.
@@ -202,7 +202,7 @@ For example, extend the deadline for starting threads before environment attachm
 matching the thread to its machine launch key, and for starting and active threads
 after attachment through the environment host.
 
-Call `bb.sdk.hosts.experimental_suspend({hostId})` for coordinated suspension. Core accepts follow-ups into the host-wait queue
+Call `room.sdk.hosts.experimental_suspend({hostId})` for coordinated suspension. Core accepts follow-ups into the host-wait queue
 and drains active turns, setup hooks and terminals with a five-minute bound before
 calling your suspend callback. Persisted live thread launches, provisioning environments,
 and project checkout setup on the host reject the request with `machine_busy`; an idle
@@ -213,11 +213,11 @@ host lifecycle when completion matters. Core serializes resource transitions and
 identity without rerunning checkout setup.
 
 Your plugin owns vendor observations, expiry scheduling, snapshot identifiers,
-cleanup and explicit recovery from loss. Use `bb.background.schedule` plus startup
+cleanup and explicit recovery from loss. Use `room.background.schedule` plus startup
 reconciliation; allow the full core drain bound, snapshot time and scheduler jitter.
 Refuse unsafe recovery or preservation after a missed deadline. A dispatch hook can
 help communicate status but is bypassable and does not protect terminal/file RPCs.
 Expose vendor-specific snapshots and loss information through the plugin’s own RPC and CLI.
 
-The host DTO returned by `bb.sdk.hosts.get({hostId})` shows generic maintenance
+The host DTO returned by `room.sdk.hosts.get({hostId})` shows generic maintenance
 state through lifecycle phase and progress. Core does not provide retention or keep controls.

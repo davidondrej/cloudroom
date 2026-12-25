@@ -1,58 +1,9 @@
-import type { RoomPluginApi, JsonValue } from "@cloudroom/plugin-sdk";
-
-// Uncensored harness (docs/scopes/uncensored.md, ADR 20261205-173332): Pi routed through Cloudroom to Venice AI
-// Private zero-data-retention models, billed from Cloud Credits at 1,850 credits / $1. This side registers the harness
-// and caches the scoped token from server memory (the server asks the website at most once a day per sign-in).
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 
 export const PROVIDER_ID = "uncensored";
-const CHECK_MS = 1_000;
 
-type ModelDef = { id: string } & Record<string, JsonValue>;
-type Grant = { token: string; expiresAt: number; baseUrl: string; models: ModelDef[] };
-type Status = Partial<Grant> & { eligible?: boolean; accepted?: boolean };
-
-function parseGrant(value: unknown): { grant: Grant | null; problem: string } {
-  const status = value as Status | null;
-  if (!status || typeof status !== "object") {
-    return { grant: null, problem: "Uncensored is still starting. Try again in a moment." };
-  }
-  if (status.eligible === false) {
-    return { grant: null, problem: "Uncensored requires a paid Cloudroom plan or at least $10 in bought Cloud Credits." };
-  }
-  if (status.accepted === false) {
-    return { grant: null, problem: "Confirm the one-time Uncensored notice in the harness picker before sending a message." };
-  }
-  if (typeof status.token !== "string" || typeof status.expiresAt !== "number" || typeof status.baseUrl !== "string" || !Array.isArray(status.models) || !status.models.length) {
-    return { grant: null, problem: "Uncensored sent no token. Sign in again and retry." };
-  }
-  return {
-    grant: { token: status.token, expiresAt: status.expiresAt, baseUrl: status.baseUrl, models: status.models },
-    problem: "",
-  };
-}
-
+// The server supplies the current sign-in's grant on each local turn.
 export default function plugin(room: RoomPluginApi): void {
-  let grant: Grant | null = null;
-  let problem = "Uncensored is still starting. Try again in a moment.";
-  let checking = false;
-  const check = async () => {
-    if (checking) return;
-    checking = true;
-    try {
-      const next = parseGrant(await room.sdk.cloudroom.uncensored());
-      grant = next.grant;
-      if (next.problem) problem = next.problem;
-    } catch (error) {
-      grant = null;
-      problem = `Uncensored isn't ready: ${error instanceof Error ? error.message : String(error)}`;
-    } finally {
-      checking = false;
-    }
-  };
-  void check();
-  const timer = setInterval(() => void check(), CHECK_MS);
-  timer.unref?.();
-
   const registered = room.providers.register({
     id: PROVIDER_ID,
     displayName: "Uncensored",
@@ -69,9 +20,84 @@ export default function plugin(room: RoomPluginApi): void {
       scope: "host",
       fallback: [
         {
-          id: "uncensored/deepseek-v4-1-flash-1017-uncensored",
-          displayName: "DeepSeek V4.1 Flash Uncensored",
-          description: "Fast uncensored coding & reasoning (private ZDR)",
+          id: "uncensored/kimi-k3-1-pro-abliterated",
+          displayName: "Kimi K3.1 Pro Abliterated",
+          parameterCount: "2.8T",
+          modelInfo: {
+            creator: "Moonshot AI",
+            parameters: "2.8T",
+            contextWindow: 256_000,
+            vision: true,
+            zeroDataRetention: true,
+            creditsPer1M: { input: 4_700, output: 23_500, cachedInput: 470 },
+          },
+          description: "Frontier 2.8T abliterated coding & reasoning model (256k ctx, vision, ZDR)",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "none", description: "Off" },
+            { reasoningEffort: "low", description: "Fast" },
+            { reasoningEffort: "high", description: "Thorough" },
+            { reasoningEffort: "max", description: "Maximum" },
+          ],
+          defaultReasoningEffort: "high",
+          isDefault: false,
+        },
+        {
+          id: "uncensored/amazon-ergo-abliterated",
+          displayName: "Amazon Ergo Abliterated",
+          parameterCount: "1.1T",
+          modelInfo: {
+            creator: "Amazon",
+            parameters: "1.1T",
+            contextWindow: 256_000,
+            vision: true,
+            zeroDataRetention: true,
+            creditsPer1M: { input: 2_252, output: 6_757, cachedInput: 68 },
+          },
+          description: "1.1T model for security & agentic coding (256k ctx, vision, ZDR)",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "none", description: "Off" },
+            { reasoningEffort: "low", description: "Fast" },
+            { reasoningEffort: "high", description: "Thorough" },
+            { reasoningEffort: "max", description: "Maximum" },
+          ],
+          defaultReasoningEffort: "high",
+          isDefault: false,
+        },
+        {
+          id: "uncensored/glm-5-3-abliterated",
+          displayName: "GLM 5.3 Abliterated",
+          parameterCount: "744B",
+          modelInfo: {
+            creator: "Z.ai (Zhipu)",
+            parameters: "744B",
+            contextWindow: 256_000,
+            vision: false,
+            zeroDataRetention: true,
+            creditsPer1M: { input: 2_960, output: 5_919, cachedInput: 592 },
+          },
+          description: "744B flagship abliterated coding & reasoning model (256k ctx, ZDR)",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "none", description: "Off" },
+            { reasoningEffort: "low", description: "Fast" },
+            { reasoningEffort: "high", description: "Thorough" },
+            { reasoningEffort: "max", description: "Maximum" },
+          ],
+          defaultReasoningEffort: "high",
+          isDefault: false,
+        },
+        {
+          id: "uncensored/deepseek-v4-1-flash-1214-uncensored",
+          displayName: "DeepSeek V4.1 Flash 1214 Uncensored",
+          parameterCount: "552B",
+          modelInfo: {
+            creator: "DeepSeek",
+            parameters: "552B",
+            contextWindow: 256_000,
+            vision: true,
+            zeroDataRetention: true,
+            creditsPer1M: { input: 234, output: 877, cachedInput: 37 },
+          },
+          description: "Coding and reasoning with parallel tool calls (256k ctx, vision, ZDR)",
           supportedReasoningEfforts: [
             { reasoningEffort: "none", description: "Off" },
             { reasoningEffort: "low", description: "Fast" },
@@ -84,37 +110,22 @@ export default function plugin(room: RoomPluginApi): void {
         {
           id: "uncensored/glm-5-3-flash-uncensored",
           displayName: "GLM 5.3 Flash Uncensored",
-          description: "Low-cost uncensored coding & agentic work (private ZDR)",
+          parameterCount: "320B",
+          modelInfo: {
+            creator: "Z.ai (Zhipu)",
+            parameters: "320B",
+            contextWindow: 256_000,
+            vision: true,
+            zeroDataRetention: true,
+            creditsPer1M: { input: 325, output: 1_082, cachedInput: 65 },
+          },
+          description: "Low-cost uncensored coding & agentic work (256k ctx, vision, private ZDR)",
           supportedReasoningEfforts: [
             { reasoningEffort: "low", description: "Fast" },
             { reasoningEffort: "high", description: "Thorough" },
             { reasoningEffort: "max", description: "Maximum" },
           ],
           defaultReasoningEffort: "high",
-          isDefault: false,
-        },
-        {
-          id: "uncensored/e2ee-deepseek-v4-1-flash-1017-abliterated",
-          displayName: "DeepSeek V4.1 Flash Abliterated",
-          description: "Private TEE enclave, abliterated coding & reasoning",
-          supportedReasoningEfforts: [{ reasoningEffort: "none", description: "Off" }],
-          defaultReasoningEffort: "none",
-          isDefault: false,
-        },
-        {
-          id: "uncensored/kimi-k3-1-pro-abliterated",
-          displayName: "Kimi K3.1 Pro Abliterated",
-          description: "Frontier 2.8T abliterated coding & reasoning model (vision, ZDR)",
-          supportedReasoningEfforts: [{ reasoningEffort: "none", description: "Off" }],
-          defaultReasoningEffort: "none",
-          isDefault: false,
-        },
-        {
-          id: "uncensored/amazon-ergo-abliterated",
-          displayName: "Amazon Ergo Abliterated",
-          description: "1.1T abliterated model for security & agentic coding",
-          supportedReasoningEfforts: [{ reasoningEffort: "none", description: "Off" }],
-          defaultReasoningEffort: "none",
           isDefault: false,
         },
       ],
@@ -136,16 +147,6 @@ export default function plugin(room: RoomPluginApi): void {
       { id: "max", label: "Max" },
     ],
     composerActions: [],
-    deriveProviderOptions: () => {
-      if (!grant || grant.expiresAt <= Date.now()) {
-        void check();
-        throw new Error(problem);
-      }
-      return { uncensored: grant };
-    },
   });
-  room.onDispose(() => {
-    clearInterval(timer);
-    registered.dispose();
-  });
+  room.onDispose(() => registered.dispose());
 }

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -12,10 +12,12 @@ import {
   fetchStarterLocalModels,
   LocalModelLoadError,
   findDetectedStarterModel,
+  isLocalBaseUrl,
   isLocalProviderId,
   isValidStarterLocalModel,
   listOllamaManifestModels,
   localEngineForModel,
+  managedLlamaContextWindow,
   parseLmStudioRuntimes,
   startLocalEngine,
   stopManagedLlamaServer,
@@ -344,6 +346,35 @@ describe("local-models", () => {
     expect(synced).not.toContain("providers: {}");
   });
 
+  it("matches a 4-space Hermes providers block and keeps the user's own lmstudio", async () => {
+    const file = join(makeTmpDir(), "config.yaml");
+    const user =
+      "providers:\n    lmstudio:\n        base_url: http://127.0.0.1:1234/v1\n";
+    writeFileSync(file, user);
+    const detection = sampleDetection();
+    detection.models.push({
+      ...detection.models[0]!,
+      id: "qwen3-8b",
+      engine: "lmstudio",
+      baseUrl: "http://127.0.0.1:1234/v1",
+    });
+
+    await syncHermesLocalProvidersConfig(detection, file);
+    const synced = readFileSync(file, "utf8");
+    expect(synced).toBe(
+      `${user}    # cloudroom-local-start\n    ollama:\n        name: ollama\n        base_url: http://127.0.0.1:11434/v1\n        api_key: ollama\n        discover_models: true\n        models:\n            - qwen3:8b\n    # cloudroom-local-end\n`,
+    );
+    expect(stripLocalHermesConfigYaml(synced)).toBe("providers:\n");
+  });
+
+  it("treats a quoted Hermes provider key as the user's own", async () => {
+    const file = join(makeTmpDir(), "config.yaml");
+    writeFileSync(file, "providers:\n  'ollama':\n    base_url: http://x/v1\n");
+    expect(await syncHermesLocalProvidersConfig(sampleDetection(), file)).toBe(
+      false,
+    );
+  });
+
   it("strips local providers and localhost defaults for Cloud Hermes sync", () => {
     const yaml = [
       "model:",
@@ -512,6 +543,7 @@ describe("local-models", () => {
         onShow?.();
         return Response.json(show);
       }
+      if (path === "/api/generate") return Response.json({ done: true, done_reason: "load" });
       if (path === "/api/create") return Response.json({ status: "success" });
       return new Response("not found", { status: 404 });
     });
@@ -710,8 +742,47 @@ describe("local-models", () => {
     const state = await detectLocalInference();
     expect(state.models.find((m) => m.id === "gemma4:e4b")?.contextWindow).toBe(32768);
     expect(state.models.find((m) => m.id === "tiny:4k")?.contextWindow).toBe(4096);
+    // Ollama's output cap is half the context up to 16k, not a quarter of it (#4111, #4372).
+    expect(state.models.find((m) => m.id === "gemma4:e4b")?.maxTokens).toBe(
+      16384,
+    );
+    expect(state.models.find((m) => m.id === "tiny:4k")?.maxTokens).toBe(2048);
   });
 
+  it("leaves room for Pi's prompt in small local windows (#4372)", async () => {
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    const data = [2048, 4096, 8191, 8192, 16384, 32768, 131072].map((n_ctx) => ({
+      id: `model-${n_ctx}`,
+      meta: { n_ctx },
+    }));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      String(input).endsWith(":9931/v1/models")
+        ? Response.json({ data })
+        : new Response(null, { status: 404 }),
+    );
+    const { models } = await detectLocalInference();
+    const llama = models.filter((m) => m.engine === "llamacpp");
+    expect(llama.map((m) => m.maxTokens)).toEqual([
+      1024, 2048, 4095, 4096, 8192, 16384, 16384,
+    ]);
+  });
+
+  it("uses localModelMaxTokens in the LM Studio OpenAI-compatible fallback", async () => {
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.port === "1234" && url.pathname === "/v1/models") {
+        return Response.json({ data: [{ id: "qwen3-32b" }] });
+      }
+      return new Response(null, { status: 404 });
+    });
+    const { models } = await detectLocalInference();
+    const lm = models.find((m) => m.engine === "lmstudio" && m.id === "qwen3-32b");
+    expect(lm?.contextWindow).toBe(32768);
+    expect(lm?.maxTokens).toBe(16384);
+  });
+
+  const managedCtx = managedLlamaContextWindow();
   it("reports the context a local server runs with, not the model's trained size", async () => {
     vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
     const urls: string[] = [];
@@ -724,20 +795,42 @@ describe("local-models", () => {
         return Response.json({
           data: [
             { id: "new.gguf", meta: { n_ctx: 32768, n_ctx_train: 262144 } },
+            { id: "max.gguf", meta: { n_ctx: 0 }, max_model_len: 65536 },
+            { id: "mlx-model", owned_by: "mlx_lm", context_length: 1048576 },
+            { id: "vllm-8080", owned_by: "vllm", context_length: 65536 },
+            {
+              id: "vllm-zero",
+              owned_by: "vllm",
+              meta: { n_ctx: 0 },
+              context_length: 65536,
+            },
+            { id: "nomic-embed-text" },
+            { id: " " },
           ],
         });
       }
-      // An older llama-server: no meta.n_ctx, its -c size only in /props.
+      // Unloaded siblings need /props even when the loaded model lists a size.
       if (route === "9931/v1/models") {
         return Response.json({
-          data: [{ id: "old.gguf", meta: { n_ctx_train: 262144 } }],
+          data: [
+            { id: "loaded.gguf", meta: {}, max_model_len: 131072 },
+            { id: "unloaded.gguf", meta: null },
+            { id: "no-meta.gguf" },
+            { id: "other-mlx", owned_by: "MLX-community", meta: { n_ctx: 0 } },
+          ],
         });
       }
       if (route === "9931/props")
-        return Response.json({ default_generation_settings: { n_ctx: 8192 } });
+        return Response.json({ default_generation_settings: { n_ctx: 65536 } });
       if (route === "8000/v1/models") {
         return Response.json({
-          data: [{ id: "vllm-model", max_model_len: 16384 }],
+          data: [
+            { id: "vllm-model", max_model_len: 16384 },
+            { id: "vllm-2", context_length: 65536 },
+            { id: "vllm-3", max_model_len: 0, context_length: 65536 },
+            { id: "vllm-8000", owned_by: "vllm", context_length: 65536 },
+            { id: "mlx-8000", owned_by: "mlx_lm", context_length: 1048576 },
+          ],
         });
       }
       if (route === "1234/api/v1/models") {
@@ -761,11 +854,153 @@ describe("local-models", () => {
       state.models.find((m) => m.id === id)?.contextWindow;
     expect([
       ctx("new.gguf"),
-      ctx("old.gguf"),
+      ctx("max.gguf"),
+      ctx("loaded.gguf"),
+      ctx("unloaded.gguf"),
+      ctx("no-meta.gguf"),
       ctx("vllm-model"),
       ctx("lms-loaded"),
-    ]).toEqual([32768, 8192, 16384, 4096]);
-    expect(urls).not.toContain("8080/props");
+    ]).toEqual([32768, 65536, 131072, 65536, 65536, 16384, 4096]);
+    expect(urls.filter((url) => url.endsWith("/props"))).toEqual([
+      "9931/props",
+    ]);
+    expect(ctx("mlx-model")).toBe(262144);
+    expect(ctx("mlx-8000")).toBe(262144);
+    expect(ctx("vllm-8080")).toBe(65536);
+    expect(ctx("vllm-8000")).toBe(65536);
+    expect(ctx("vllm-zero")).toBe(managedCtx);
+    expect(ctx("other-mlx")).toBe(managedCtx);
+    expect(ctx("vllm-2")).toBe(65536);
+    expect(ctx("vllm-3")).toBe(managedCtx);
+    // LM Studio reloads at another size, so only servers fixed at start mark their window.
+    const marked = state.models.filter((m) => m.runtimeContext).map((m) => m.id);
+    expect(marked.sort()).toEqual([
+      "loaded.gguf",
+      "max.gguf",
+      "new.gguf",
+      "no-meta.gguf",
+      "unloaded.gguf",
+      "vllm-model",
+    ]);
+  });
+
+  it.each([
+    ["9931", 65536, 0, 65536, true],
+    ["9931", 0, 131072, 131072, true],
+    ["8080", undefined, 0, managedCtx, undefined],
+    ["8080", 0, 0, managedCtx, undefined],
+    ["8080", 0, 65536.5, 4096, undefined, 4096],
+    ["9931", undefined, 131072, 131072, true],
+    ["9931", undefined, 0, managedCtx, undefined],
+    ["9931", 65536.5, 0, managedCtx, undefined],
+  ])(
+    "discovers llama.cpp on %s with meta.n_ctx %s and /props n_ctx %s",
+    async (serverPort, n_ctx, props, expected, runtime, train = 1048576) => {
+      vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const { port, pathname } = new URL(String(input));
+        if (port === serverPort && pathname === "/v1/models") {
+          return Response.json({
+            data: [{ id: "test.gguf", meta: { n_ctx, n_ctx_train: train } }],
+          });
+        }
+        if (port === serverPort && pathname === "/props")
+          return Response.json({
+            default_generation_settings: { n_ctx: props },
+          });
+        return new Response(null, { status: 404 });
+      });
+      const { models } = await detectLocalInference();
+      const model = models.find((m) => m.id === "test.gguf");
+      expect(model?.contextWindow).toBe(expected);
+      expect(model?.runtimeContext).toBe(runtime);
+    },
+  );
+
+  it("gives Hermes the llama.cpp window it runs with, but no guess and none it refuses on ours (#4279)", async () => {
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const route = `${url.port}${url.pathname}`;
+      // Cloudroom's router (--ctx-size 32768) with nothing loaded reports no window.
+      if (route === "9931/v1/models") return Response.json({ data: [{ id: "managed.gguf" }] });
+      // A user's router reports only the trained size, and 0 in /props.
+      if (route === "8080/v1/models") {
+        return Response.json({
+          data: [{ id: "user.gguf", context_length: 1048576, meta: { n_ctx_train: 1048576 } }],
+        });
+      }
+      if (route === "8080/props")
+        return Response.json({ default_generation_settings: { n_ctx: 0 } });
+      return new Response("not found", { status: 404 });
+    });
+    const file = join(makeTmpDir(), "config.yaml");
+    const state = await detectLocalInference();
+    await syncHermesLocalProvidersConfig(state, file);
+    // Hermes refuses windows under 64K, and the user can't restart our server with a bigger one.
+    expect(readFileSync(file, "utf8")).toContain(
+      "    models:\n      - managed.gguf\n      - user.gguf\n",
+    );
+
+    // The user restarts theirs with -c 32768 (Hermes then says how to fix it) and ours gets 64K+.
+    state.models = state.models.map((m) => ({
+      ...m,
+      contextWindow: m.id === "user.gguf" ? 32768 : 65536,
+      runtimeContext: true,
+    }));
+    await syncHermesLocalProvidersConfig(state, file);
+    expect(readFileSync(file, "utf8")).toContain(
+      "      - id: managed.gguf\n        context_length: 65536\n      - id: user.gguf\n        context_length: 32768\n",
+    );
+  });
+
+  it("tells apart models that share a name within one engine (#4054)", async () => {
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const route = `${url.port}${url.pathname}`;
+      const lms = (key: string, display_name: string) => ({
+        key,
+        display_name,
+        loaded_instances: [{}],
+      });
+      if (route === "1234/api/v1/models") {
+        return Response.json({
+          models: [
+            lms("qwen/qwen3-coder-30b@4bit", "Qwen3 Coder 30B"),
+            lms("qwen/qwen3-coder-30b@8bit", "Qwen3 Coder 30B"),
+            lms("mlx/qwen3-coder-30b@8bit", "Qwen3 Coder 30B"),
+            lms("qwen/qwen3-coder-30b", "Qwen3 Coder 30B"),
+            lms("google/gemma-3-12b", "Gemma 3 12B"),
+          ],
+        });
+      }
+      if (route === "8000/v1/models")
+        return Response.json({ data: [{ id: "Gemma 3 12B" }] });
+      return new Response("not found", { status: 404 });
+    });
+
+    const state = await detectLocalInference();
+    const names = state.models.map((m) => [`${m.engine}:${m.id}`, m.name]);
+    expect(Object.fromEntries(names)).toMatchObject({
+      "lmstudio:qwen/qwen3-coder-30b@4bit": "Qwen3 Coder 30B @4bit",
+      "lmstudio:qwen/qwen3-coder-30b@8bit":
+        "Qwen3 Coder 30B (qwen/qwen3-coder-30b@8bit)",
+      "lmstudio:mlx/qwen3-coder-30b@8bit":
+        "Qwen3 Coder 30B (mlx/qwen3-coder-30b@8bit)",
+      "lmstudio:qwen/qwen3-coder-30b": "Qwen3 Coder 30B (qwen/qwen3-coder-30b)",
+      "lmstudio:google/gemma-3-12b": "Gemma 3 12B",
+      "vllm:Gemma 3 12B": "Gemma 3 12B",
+    });
+  });
+
+  it("recognizes LAN endpoints without treating numeric hostname prefixes as IP addresses", () => {
+    for (const host of ["gpu.local", "host.docker.internal", "10.1.2.3", "172.31.0.1", "[::ffff:127.0.0.1]", "[fd00::1]"]) {
+      expect(isLocalBaseUrl(`http://${host}/v1`), host).toBe(true);
+    }
+    for (const host of ["10.api.example.org", "127.api.example.org", "172.32.0.1"]) {
+      expect(isLocalBaseUrl(`https://${host}/v1`), host).toBe(false);
+    }
   });
 
   it("identifies local provider IDs accurately", () => {
@@ -950,6 +1185,118 @@ describe("local-models", () => {
     ]);
     expect(models.every((m) => m.engine === "ollama" && m.baseUrl === "http://127.0.0.1:11434/v1")).toBe(true);
   });
+
+  /** A stopped Ollama on this computer with `llama3.2:3b` on disk. Returns its folder. */
+  function stoppedLocalOllama(): string {
+    const root = makeTmpDir();
+    // Windows finds commands only by their PATHEXT extension.
+    if (process.platform === "win32") {
+      writeFileSync(join(root, "ollama.cmd"), '@type nul > "%~dp0ollama.ran"\r\n');
+    } else {
+      writeFileSync(join(root, "ollama"), '#!/bin/sh\ntouch "$0.ran"\n', {
+        mode: 0o755,
+      });
+    }
+    const library = join(root, "manifests", "registry.ollama.ai", "library");
+    mkdirSync(join(library, "llama3.2"), { recursive: true });
+    writeFileSync(join(library, "llama3.2", "3b"), "{}");
+    vi.stubEnv("PATH", `${root}${delimiter}${process.env.PATH ?? ""}`);
+    vi.stubEnv("OLLAMA_MODELS", root);
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    return root;
+  }
+  const ollamaModels = async () =>
+    (await detectLocalInference()).models.filter((m) => m.engine === "ollama");
+  const ollamaIds = async () => (await ollamaModels()).map((m) => m.id);
+
+  it("waits longer for a remote Ollama, keeps its last list when it misses, and never lists this disk", async () => {
+    const root = stoppedLocalOllama();
+    vi.stubEnv("OLLAMA_HOST", "10.20.30.40:11434");
+    const down = async (): Promise<string[]> => {
+      throw new Error("ECONNREFUSED");
+    };
+    // Slower than the 450 ms a local probe waits, and the 800 ms a local start waits, as over a VPN.
+    const slow = (ms: number, names: string[]) => () =>
+      new Promise<string[]>((resolve) => setTimeout(resolve, ms, names));
+    let tags = down;
+    let stall = false;
+    const requests: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.host !== "10.20.30.40:11434") throw new Error("ECONNREFUSED");
+      requests.push(url.pathname);
+      if (url.pathname === "/api/tags") {
+        const names = await tags();
+        init?.signal?.throwIfAborted();
+        return Response.json({ models: names.map((name) => ({ name })) });
+      }
+      if (stall) {
+        init?.signal?.throwIfAborted();
+        return new Promise((_, reject) =>
+          init?.signal?.addEventListener("abort", () =>
+            reject(init.signal?.reason),
+          ),
+        );
+      }
+      return Response.json({
+        capabilities: ["completion"],
+        model_info: { "x.context_length": 8192 },
+      });
+    });
+
+    expect(await ollamaIds()).toEqual([]);
+    tags = slow(600, ["qwen3:32b"]);
+    expect(await ollamaIds()).toEqual(["qwen3:32b"]);
+    tags = down;
+    expect(await ollamaIds()).toEqual(["qwen3:32b"]);
+    // Callers at the same time share one probe.
+    tags = slow(600, ["qwen3:8b"]);
+    requests.length = 0;
+    const both = await Promise.all([ollamaIds(), ollamaIds()]);
+    expect(both).toEqual([["qwen3:8b"], ["qwen3:8b"]]);
+    expect(requests.filter((path) => path === "/api/tags")).toHaveLength(1);
+    // A stalled /api/ps and /api/show end at one deadline, and the model keeps its details.
+    tags = async () => ["qwen3:8b"];
+    stall = true;
+    const startedAt = Date.now();
+    const stalled = await ollamaModels();
+    const stalledAt = Date.now();
+    expect(stalledAt - startedAt).toBeLessThan(4_500);
+    expect(stalled.map((m) => [m.id, m.contextWindow])).toEqual([
+      ["qwen3:8b", 8192],
+    ]);
+    // After a missed deadline, probes answer from the list without waiting, until the window ends.
+    requests.length = 0;
+    expect(await ollamaIds()).toEqual(["qwen3:8b"]);
+    expect(requests).toEqual([]);
+    vi.spyOn(Date, "now").mockReturnValue(stalledAt + 31_000);
+    tags = down;
+    expect(await ollamaIds()).toEqual(["qwen3:8b"]);
+    expect(requests).toContain("/api/tags");
+    vi.mocked(Date.now).mockRestore();
+    // Sending a prompt checks the remote Ollama answers, and never starts one here.
+    stall = false;
+    tags = slow(900, []);
+    await expect(startLocalEngine("ollama")).resolves.toBe(true);
+    expect(existsSync(join(root, "ollama.ran"))).toBe(false);
+    vi.stubEnv("OLLAMA_HOST", "http://10.20.30.41:11434");
+    expect(await ollamaIds()).toEqual([]);
+  }, 15_000);
+
+  const lanAddress = Object.values(networkInterfaces())
+    .flat()
+    .find((a) => a?.family === "IPv4" && !a.internal)?.address;
+  it.skipIf(!lanAddress)(
+    "treats an OLLAMA_HOST on this computer's own address as local",
+    async () => {
+      stoppedLocalOllama();
+      vi.stubEnv("OLLAMA_HOST", `${lanAddress}:11434`);
+      vi.spyOn(globalThis, "fetch").mockRejectedValue(
+        new Error("ECONNREFUSED"),
+      );
+      expect(await ollamaIds()).toEqual(["llama3.2:3b"]);
+    },
+  );
 
   it.skipIf(process.platform === "win32")(
     "spawns one llama-server when starts overlap",

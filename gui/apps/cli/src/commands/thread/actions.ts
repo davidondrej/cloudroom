@@ -299,7 +299,7 @@ export function describeThreadTellOutcome(
     return `${prefix}; it dispatches on its own when that clears, so don't resend it. Run ${sendCmd} only if \`room-cli thread queue list ${threadId}\` shows it paused by Stop.`;
   }
   // Clarify that delivery succeeded at the server, not yet confirmed by the agent runtime (#1536).
-  return `Thread ${threadId} message sent; the agent has not confirmed it yet. If it fails, \`room-cli thread show ${threadId}\` shows status error and why.`;
+  return `Thread ${threadId} message sent; the agent has not confirmed it yet. Don't resend it: a sleeping sandbox can take a minute to wake. If it fails, \`room-cli thread show ${threadId}\` shows status error and why.`;
 }
 
 function formatRetrySummary(threadId: string, res: ThreadRetryResult): string {
@@ -353,8 +353,9 @@ export function registerActionsCommands(
     )
     .option(
       "--reasoning-level <level>",
-      "Set the sticky reasoning level applied on the thread's next turn: low, medium, high, xhigh, max (provider-dependent)",
+      "Set the sticky reasoning level applied on the thread's next turn: low, medium, high, xhigh, max, ultra, persistent (model-dependent)",
     )
+    .option("--service-tier <tier>", "Set the thread's speed: fast or default")
     .option("--visibility <visibility>", "Thread visibility: visible or hidden")
     .option(
       "--resend",
@@ -375,6 +376,7 @@ export function registerActionsCommands(
             resend?: boolean;
             section?: string;
             self?: boolean;
+            serviceTier?: string;
             title?: string;
             visibility?: string;
           },
@@ -388,6 +390,7 @@ export function registerActionsCommands(
             throw new Error("Cannot combine --section with --clear-section.");
           }
           const reasoningLevel = parseReasoningLevel(opts.reasoningLevel);
+          const serviceTier = parseServiceTier(opts.serviceTier);
           const visibility: ThreadVisibility | undefined =
             opts.visibility !== undefined
               ? threadVisibilitySchema.parse(opts.visibility)
@@ -406,10 +409,11 @@ export function registerActionsCommands(
             !opts.title &&
             !opts.model &&
             !reasoningLevel &&
+            !serviceTier &&
             !visibility
           ) {
             throw new Error(
-              "No changes requested. Provide --title, --parent-thread, --clear-parent-thread, --section, --clear-section, --model, --reasoning-level, or --visibility.",
+              "No changes requested. Provide --title, --parent-thread, --clear-parent-thread, --section, --clear-section, --model, --reasoning-level, --service-tier, or --visibility.",
             );
           }
 
@@ -441,6 +445,7 @@ export function registerActionsCommands(
             ...(opts.provider ? { providerId: opts.provider } : {}),
             ...(opts.model ? { model: opts.model } : {}),
             ...(reasoningLevel ? { reasoningLevel } : {}),
+            ...(serviceTier ? { serviceTier } : {}),
             ...(visibility ? { visibility } : {}),
             ...(opts.resend ? { resend: true } : {}),
           });
@@ -463,6 +468,7 @@ export function registerActionsCommands(
           if (opts.provider) console.log(`Provider: ${updated.providerId}`);
           if (opts.model) console.log(`Model: ${opts.model}`);
           if (reasoningLevel) console.log(`Reasoning level: ${reasoningLevel}`);
+          if (serviceTier) console.log(`Speed: ${serviceTier}`);
           if (visibility) console.log(`Visibility: ${visibility}`);
           if (updated.resend) {
             const resendNotes = {
@@ -746,7 +752,7 @@ export function registerActionsCommands(
     .option("--service-tier <tier>", "Service tier: fast or default")
     .option(
       "--reasoning-level <level>",
-      "Reasoning level: low, medium, high, xhigh, max (provider-dependent)",
+      "Reasoning level: low, medium, high, xhigh, max, ultra, persistent (model-dependent)",
     )
     .option("--permission-mode <mode>", PERMISSION_MODE_HELP)
     .option(

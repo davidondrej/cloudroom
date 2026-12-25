@@ -1,5 +1,5 @@
 import { COMPUTER } from "@cloudroom/domain/computer-name";
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import {
   DropdownMenu,
@@ -21,6 +21,7 @@ import {
   LoopGroupDivider,
   shareLabel,
   templateAction,
+  useTemplatePreview,
   type LoopTarget,
   type LoopTemplatesState,
   type TemplateProject,
@@ -67,7 +68,7 @@ function StarterCard({
       className={cn(
         "relative flex min-w-0 flex-col rounded-xl border bg-surface-raised px-4 pt-3.5 pb-3 transition-colors",
         highlight
-          ? "border-primary/45 hover:border-primary/70"
+          ? "border-foreground/25 hover:border-foreground/40"
           : "border-foreground/10 hover:border-foreground/20",
       )}
     >
@@ -89,7 +90,7 @@ function StarterCard({
                 className={cn(
                   "inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium",
                   badge.tone === "lime"
-                    ? "border-primary/35 bg-primary/10 text-primary-text"
+                    ? "border-foreground/15 bg-primary/10 text-primary-text"
                     : "border-[#5297ff]/35 bg-[#5297ff]/12 text-[#5297ff]",
                 )}
               >
@@ -291,9 +292,20 @@ export function EmptyLoopsOverview({
     pickedTarget ?? (templates.freePlan ? "local" : "cloud");
 
   const catalog = templates.catalog ?? BUNDLED_LOOP_TEMPLATES_CATALOG;
-  const featured = pickTemplates(catalog, catalog.collections.featured);
-  const starter = pickTemplates(catalog, catalog.collections.starter);
-  const essential = pickTemplates(catalog, catalog.collections.essential);
+  const { featured, starter, essential, visible } = useMemo(() => {
+    const featured = pickTemplates(catalog, catalog.collections.featured);
+    const starter = pickTemplates(catalog, catalog.collections.starter);
+    const essential = pickTemplates(catalog, catalog.collections.essential);
+    return { featured, starter, essential, visible: [...new Set([...featured, ...starter, ...essential])] };
+  }, [catalog]);
+  const projectId = selectedProject?.id;
+  const ids = useMemo(() => projectId ? [projectId] : [], [projectId]);
+  const { choices, error } = useTemplatePreview(templates, visible, ids, target);
+  const card = (template: LoopTemplate) => {
+    const agent = choices && projectId ? choices(template, projectId).agent : template;
+    const usage = agent.providerId === template.providerId ? templates.usage?.[template.id] : undefined;
+    return { template: { ...template, ...agent }, usage, target, disabled: busyKey !== null || !!error || projects === null };
+  };
   const busy = busyKey !== null;
 
   const enableOne = (template: LoopTemplate) => {
@@ -305,7 +317,7 @@ export function EmptyLoopsOverview({
     setBusyKey(template.id);
     const effectiveTarget: LoopTarget = template.localOnly ? "local" : target;
     void templates
-      .onAdd(template, [selectedProject.id], effectiveTarget)
+      .onAdd(template, [selectedProject.id], effectiveTarget, choices)
       .finally(() => setBusyKey(null));
   };
 
@@ -317,7 +329,7 @@ export function EmptyLoopsOverview({
     }
     setBusyKey("starter");
     const run = templates.onAddMany
-      ? templates.onAddMany(starter, selectedProject.id, target)
+      ? templates.onAddMany(starter, selectedProject.id, target, choices)
       : Promise.all(
           starter.map((template) =>
             templates.onAdd(
@@ -361,7 +373,7 @@ export function EmptyLoopsOverview({
             ) : selectedProject && starter.length > 0 ? (
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || !!error}
                 onClick={enableStarter}
                 className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg bg-primary px-3.5 text-[13px] font-semibold text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
               >
@@ -399,9 +411,10 @@ export function EmptyLoopsOverview({
               Scan my chats
             </button>
           </div>
+          {error && <p role="status" className="mt-2 text-xs text-muted-foreground">{error}</p>}
           {templates.freePlan && target === "cloud" && selectedProject ? (
             <p className="mt-2.5 text-[11.5px] text-subtle-foreground">
-              Cloud runs count toward your 10 free Cloud threads/month.
+              Cloud runs count toward your 10 free Cloud threads.
             </p>
           ) : null}
         </div>
@@ -420,9 +433,7 @@ export function EmptyLoopsOverview({
             {featured.map((template, index) => (
               <StarterCard
                 key={template.id}
-                template={template}
-                target={target}
-                usage={templates.usage?.[template.id]}
+                {...card(template)}
                 highlight={index === 0}
                 badge={
                   index === 0
@@ -432,7 +443,6 @@ export function EmptyLoopsOverview({
                       : null
                 }
                 pending={busyKey === template.id}
-                disabled={busy || projects === null}
                 renderAgent={renderAgent}
                 onTurnOn={() => enableOne(template)}
               />
@@ -460,12 +470,9 @@ export function EmptyLoopsOverview({
               return (
                 <StarterCard
                   key={template.id}
-                  template={template}
-                  target={target}
-                  usage={templates.usage?.[template.id]}
+                  {...card(template)}
                   badge={action ? { label: action, tone: "lime" } : null}
                   pending={busyKey === template.id}
-                  disabled={busy || projects === null}
                   renderAgent={renderAgent}
                   onTurnOn={() => enableOne(template)}
                 />

@@ -20,7 +20,7 @@ Spawning:
     --parent-self                  Parent to the current Local thread (ROOM_THREAD_ID)
     --provider <id>                Provider override
     --model <model>                Model override
-    --reasoning-level <level>      Reasoning level: low, medium, high, xhigh, max (provider-dependent)
+    --reasoning-level <level>      Reasoning level: low, medium, high, xhigh, max, ultra, persistent (model-dependent)
     --environment <id-or-path>     Attach to an existing environment (ID or workspace path)
     --new-environment <kind>       Create a fresh personal workspace or managed worktree
     --base-branch <branch>         Exact Git ref for a new managed worktree
@@ -172,6 +172,7 @@ Listing:
     --fields <keys>                        Print only these comma-separated JSON keys, one thread per line
     --environment <id>                     Filter by environment
     --parent-thread <id>                   Filter by parent thread
+    --source-thread <id>                   Show threads forked from this thread, hidden side chats included
     --archived                             Show only archived threads
     --include-archived                     Include archived threads with open ones
     --section <id>                         Filter by section
@@ -235,6 +236,16 @@ Inspecting:
     --diff-merge-base <branch>             Override merge-base branch for diff
 
   Shows pull request status for the attached environment branch when available.
+
+  room-cli usage [thread-id]                     Show account Cloud Credits (--days, --threads, or one thread's 7-day hours; --json)
+
+  Cloud Credits terms:
+  - Idle burn (`room-cli usage`; per thread in `usage --threads --json`): estimated
+    sandbox CPU credits spent while no agent turn was working (leftover background
+    jobs, strays, or services); already included in sandbox totals, not added on top.
+  - No command running (`room-cli thread show --credits`): credits from CPU minutes
+    that did not overlap any recorded shell command span (agent thinking, non-shell
+    tools, or background jobs running after their turn ended).
 
   room-cli thread log [id]                       Show thread event log
     --self                                 Target current thread
@@ -420,12 +431,13 @@ Interactions:
 Queued messages:
 
   room-cli thread queue list [<thread-id>] [--wait-holder plugin:<plugin-id>]
-  room-cli thread queue create <thread-id> <message>
+  room-cli thread queue create <thread-id> <message> [--hard]
   room-cli thread queue update <thread-id> <message-id> <message> [--file <path>] [--image <path>]
   room-cli thread queue send <thread-id> <message-id> [--mode auto|steer]
   room-cli thread queue reorder <thread-id> <message-id> [--after <id>] [--before <id>]
   room-cli thread queue delete <thread-id> <message-id>
 
+  On Local and Cloud threads, `--hard` waits for child threads and their completion messages.
   The `Sender` column identifies agent threads and system notices; user messages
   leave it blank. The SDK and `--json` include `initiator` and `senderThreadId`.
 

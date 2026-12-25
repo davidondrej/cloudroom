@@ -1,8 +1,9 @@
 import type { Thread } from "@cloudroom/domain";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "./ConfirmDeleteDialog";
+  ConfirmDialog,
+  ConfirmDialogContent,
+} from "@cloudroom/shared-ui/confirm-dialog";
 
 export interface ThreadDeleteDialogTarget {
   thread: Thread;
@@ -23,44 +24,36 @@ export function ThreadDeleteDialog({
   onDelete,
 }: ThreadDeleteDialogProps) {
   return (
-    <ConfirmDeleteDialog open={target !== null} onOpenChange={onOpenChange}>
+    <ConfirmDialog open={target !== null} onOpenChange={onOpenChange}>
       {target ? (
         <ThreadDeleteDialogContent
           target={target}
           pending={pending}
-          onOpenChange={onOpenChange}
           onDelete={onDelete}
         />
       ) : null}
-    </ConfirmDeleteDialog>
+    </ConfirmDialog>
   );
 }
 
 interface ThreadDeleteDialogContentProps {
   target: ThreadDeleteDialogTarget;
   pending: boolean;
-  onOpenChange: (open: boolean) => void;
   onDelete: (target: ThreadDeleteDialogTarget) => void;
 }
 
 export function ThreadDeleteDialogContent({
   target,
   pending,
-  onOpenChange,
   onDelete,
 }: ThreadDeleteDialogContentProps) {
   return (
-    <ConfirmDeleteDialogContent
+    <ConfirmDialogContent
       title="Delete thread?"
-      description={
-        target.childThreadCount
-          ? "Child threads will be deleted. This action cannot be undone."
-          : "This action cannot be undone."
-      }
+      description={`“${getThreadDisplayTitle(target.thread)}”${target.childThreadCount ? " and its child threads are" : " is"} gone for good.`}
       confirmLabel="Delete thread"
       pending={pending}
       onConfirm={() => onDelete(target)}
-      onCancel={() => onOpenChange(false)}
     />
   );
 }

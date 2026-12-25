@@ -28,6 +28,17 @@ export BH_TELEMETRY=0 BH_UPDATE_CHECK=0 BROWSER_USE_OFFLINE BH_TAB_MARKER
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 # .ready stays when antivirus or a cleanup tool removes an executable (or the Python it links to), so reinstall then too (#3606).
 ready() { [ -f "$venv/.ready" ] && [ -x "$venv/bin/browser-harness" ] && [ -x "$venv/bin/python" ]; }
+# A daemon outlives the removal of the venv that started it, and 0.1.13's never exit on their own (#4496). Stop each one
+# another version here started: its command is exactly that venv's Python as browser-harness starts its daemon, so no
+# other program and no browser-harness outside this folder matches. Its folder may be gone already.
+stop_old_daemons() {
+  ps -axww -o pid= -o command= 2>/dev/null | while read -r pid cmd; do
+    case "$cmd" in
+      "$venv/bin/python -m browser_harness.daemon" | "$home"/0.*/*"/bin/python -m browser_harness.daemon") ;;
+      "$home"/0.*"/bin/python -m browser_harness.daemon") kill "$pid" 2>/dev/null || true ;;
+    esac
+  done
+}
 
 if ! ready; then
   case "$(uname -s)-$(uname -m)" in
@@ -54,12 +65,66 @@ if ! ready; then
     export UV_PYTHON_INSTALL_DIR="$home/python" UV_CACHE_DIR="$home/cache" UV_PYTHON_PREFERENCE=only-managed UV_NO_CONFIG=1
     rm -rf "$venv"
     "$tmp/uv-$target/uv" venv --quiet --python 3.12 "$venv"
-    "$tmp/uv-$target/uv" pip install --quiet --python "$venv/bin/python" "browser-harness==$version"
+    if ! "$tmp/uv-$target/uv" pip install --quiet --python "$venv/bin/python" "browser-harness==$version"; then
+      # uv's own connection can fail where curl's works (#4330): uv also reads the proxy set in macOS System Settings,
+      # and a firewall can hold a new program. Retry with every PyPI download through curl: uv still resolves and checks
+      # hashes, against a mirror on loopback that this Python serves only while uv runs.
+      echo 'browser-harness: uv could not install from PyPI directly; retrying with downloads through curl...' >&2
+      "$venv/bin/python" -I - "$tmp/uv-$target/uv" "$venv/bin/python" "browser-harness==$version" <<'PY'
+import os, subprocess, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+uv, python, spec = sys.argv[1:4]
+nl, errors = chr(10), []
+class Mirror(BaseHTTPRequestHandler):
+    def do_GET(self):
+        simple = self.path.startswith("/simple/")
+        if not simple and not self.path.startswith("/files/"):
+            return self.send_error(404)
+        url = "https://pypi.org" + self.path if simple else "https://files.pythonhosted.org" + self.path[6:]
+        accept = ["-H", "Accept: " + self.headers["Accept"]] if self.headers["Accept"] else []
+        run = subprocess.run(["curl", "-sSL", "--globoff", "--proto", "=https", "--connect-timeout", "15", "--speed-limit", "1",
+                              "--speed-time", "60", *accept, "-w", "%{stderr}" + nl + "mirror %{http_code} %{content_type}" + nl, url],
+                             stdin=subprocess.DEVNULL, capture_output=True)
+        lines = run.stderr.decode(errors="replace").splitlines()
+        code, _, kind = next((l[7:] for l in lines if l.startswith("mirror ")), "000 ").partition(" ")
+        if run.returncode or code == "000":
+            errors.append(next((l for l in lines if l.startswith("curl:")), "curl exit code %d" % run.returncode))
+            return self.send_error(502)
+        body = run.stdout.replace(b"https://files.pythonhosted.org/", base + b"/files/") if simple else run.stdout
+        self.send_response(int(code))
+        self.send_header("Content-Type", kind or "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+server = ThreadingHTTPServer(("127.0.0.1", 0), Mirror)
+# uv drops its other downloads when one fails; a reply that then meets a closed socket is no error worth a traceback.
+server.handle_error = lambda request, address, show=server.handle_error: isinstance(sys.exc_info()[1], ConnectionError) or show(request, address)
+base = b"http://127.0.0.1:%d" % server.server_port
+threading.Thread(target=server.serve_forever, daemon=True).start()
+# A proxy uv reads must not carry the loopback mirror. uv waits while curl fetches a whole file before answering.
+no_proxy = ",".join(filter(None, ("127.0.0.1", os.environ.get("NO_PROXY") or os.environ.get("no_proxy"))))
+env = dict(os.environ, NO_PROXY=no_proxy, no_proxy=no_proxy, UV_HTTP_TIMEOUT="300")
+code = subprocess.run([uv, "pip", "install", "--quiet", "--python", python, "--index-url", base.decode() + "/simple/", spec],
+                      env=env, stdin=subprocess.DEVNULL).returncode
+if code and errors:
+    print(f"browser-harness: installing {spec} failed: uv could not download it, and curl could not either ({errors[0]}). "
+          "Check that this computer can open https://pypi.org and https://files.pythonhosted.org, then retry.", file=sys.stderr)
+elif code:
+    print(f"browser-harness: installing {spec} failed, directly and with downloads through curl; uv's error is above.", file=sys.stderr)
+sys.exit(code)
+PY
+    fi
+    stop_old_daemons
     for old in "$home"/0.*; do [ "$old" = "$venv" ] || rm -rf "$old"; done
     touch "$venv/.ready"
   fi
   rm -rf "$tmp"; rmdir "$home/install.lock"; trap - EXIT HUP INT TERM
 fi
+# Upgrades before #4496 left them running, and 0.1.13's per-thread daemons never exit. Their markers' folder (until
+# 2026-11-30) says this computer may still run some: stop them once.
+if [ -d "$home/active" ]; then stop_old_daemons; rm -rf "$home/active" 2>/dev/null || true; fi
 
 # 0.1.16 misses Brave's Linux folders (upstream PRs 650 and 843). Drop once a release has them.
 py="$venv/lib/python3.12/site-packages/browser_harness/daemon.py"
@@ -232,6 +297,28 @@ named = '''    try:
 '''
 if src.count(ret) == 1:
     open(path + ".tmp%d" % os.getpid(), "w").write(src.replace(ret, named))
+    os.replace(path + ".tmp%d" % os.getpid(), path)
+PY
+fi
+# A <select> menu clicked open in a background Mac browser stalled every later mouse event into these timeouts (#3763).
+# A mouse timeout with no dialog now names that case and select_option. It sends nothing more. Swapped in by rename.
+if [ -f "$helpers" ] && ! grep -qsF 'Cloudroom (#3763 timeout)' "$helpers"; then
+  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
+import os, sys
+path = sys.argv[1]
+src = open(path).read()
+old = '''(accept=False stays)") from None
+        raise
+'''
+new = '''(accept=False stays)") from None
+        # Cloudroom (#3763 timeout): a hint, not a check: a page call would outlive this timeout in the daemon and could
+        # take the one-time tab-closed warning meant for the next command.
+        if method == "Input.dispatchMouseEvent":
+            raise _IPCResponseTimeout(f"{e}. If a native <select> menu is open on this tab, it can hold mouse input: choose with select_option(selector, value) instead of clicking it, and if clicks keep timing out, ask the user to close that menu") from None
+        raise
+'''
+if src.count(old) == 1:
+    open(path + ".tmp%d" % os.getpid(), "w").write(src.replace(old, new))
     os.replace(path + ".tmp%d" % os.getpid(), path)
 PY
 fi
@@ -414,10 +501,16 @@ new='                    "On a Cloudroom browser lease (ws://127.0.0.1:PORT/cdp/
 if grep -qs "$old" "$py"; then
   sed "s|$old|$new|" "$py" > "$py.$$" 2>/dev/null && mv -f "$py.$$" "$py" 2>/dev/null || rm -f "$py.$$"
 fi
+# Commands that never attach to a browser. Every other one may start the shared daemon, so it gets the default
+# browser too: only bare runs and -c did, so a daemon started by another command kept driving Chrome (#4281).
+case "$1" in
+  skill | --help | -h | --version | -V | --reload | --doctor | doctor | stop | auth | telemetry | recordings | video | --update | feedback | mac-approve) browser_cmd= ;;
+  *) browser_cmd=1 ;;
+esac
 # Use the user's default browser: tell the daemon its profile folder, so it wins over other open
 # browsers, and when it is Chromium-based and closed, open it in the background. Prints
 # "profile|bundle id to open". Safari and Firefox have no DevTools protocol.
-if [ "$(uname -s)" = Darwin ] && { [ $# -eq 0 ] || [ "$1" = -c ]; } && [ -z "$BU_CDP_WS$BU_CDP_URL$BU_NAME" ]; then
+if [ "$(uname -s)" = Darwin ] && [ -n "$browser_cmd" ] && [ -z "$BU_CDP_WS$BU_CDP_URL$BU_NAME" ]; then
   browser=$(osascript -l JavaScript -e '
     ObjC.import("AppKit");
     const url = $.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL($.NSURL.URLWithString("https://example.com"));
@@ -430,7 +523,7 @@ if [ "$(uname -s)" = Darwin ] && { [ $# -eq 0 ] || [ "$1" = -c ]; } && [ -z "$BU
   [ -z "$app" ] || open -g -b "$app" 2>/dev/null || true
   BH_CLOUDROOM_PREFER_PROFILE=$(printf %s "$browser" | cut -s -d'|' -f1)
   export BH_CLOUDROOM_PREFER_PROFILE
-elif [ "$(uname -s)" = Linux ] && { [ $# -eq 0 ] || [ "$1" = -c ]; } && [ -z "$BU_CDP_WS$BU_CDP_URL$BU_NAME" ]; then
+elif [ "$(uname -s)" = Linux ] && [ -n "$browser_cmd" ] && [ -z "$BU_CDP_WS$BU_CDP_URL$BU_NAME" ]; then
   # Prefer the browser the setup card names (browser-control.ts): the xdg default when the card knows it, else the
   # first one installed in the card's order (#3130). Each of its folders (native, Flatpak, Snap) ends in this name.
   case $(timeout 5 xdg-settings get default-web-browser 2>/dev/null | tr A-Z a-z) in
@@ -468,8 +561,8 @@ if [ -n "$ROOM_THREAD_ID" ]; then
 fi
 # Light up this thread's blue computer-use indicator in Cloudroom's sidebar without delaying or holding pipes open.
 if [ -n "$ROOM_THREAD_ID" ] && [ -n "$ROOM_SERVER_URL" ]; then
-  case "$1" in
-    skill | --help | -h | --version | -V | --reload | --doctor | doctor | stop | auth | telemetry | recordings | video | --update) ;;
+  case "$browser_cmd" in
+    "") ;;
     *)
       bh_endpoint=$BU_CDP_WS; [ -n "$bh_endpoint" ] || bh_endpoint=$BU_CDP_URL
       case "$bh_endpoint" in

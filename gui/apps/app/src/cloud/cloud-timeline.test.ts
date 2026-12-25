@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { cloudApi } from "./cloud-api";
+import { CloudInteractions } from "./cloud-interactions";
 import {
   CloudThreadEvents,
   cloudPromptHistory,
@@ -52,7 +54,7 @@ describe("Cloud thread items on the phone", () => {
       { kind: "item_started", data: { ...base, item_id: "search", item_type: "server_tool_use", tool_name: "web_search" } },
       { kind: "item_completed", data: { ...base, item_id: "bad", item_type: "tool_use", is_error: true } },
     ])).toEqual([
-      "item/started toolCall t1:tool pending Bash",
+      "item/started commandExecution t1:tool pending",
       "item/completed toolCall t1:tool completed Bash",
       "item/completed toolCall t1:bad failed Claude tool",
     ]);
@@ -84,6 +86,12 @@ describe("Cloud thread items on the phone", () => {
       "item/completed agentMessage t1:pi:3 Hello",
       "item/started toolCall t1:tool pending bash",
     ]);
+  });
+
+  it("shows an agent's computer switch as the desktop does", () => {
+    const feed = new CloudThreadEvents("thr_test");
+    feed.add([{ kind: "computer_switched", data: { text: "Switched to Windows PC" }, sequence: 1, timestamp_ms: 1 }]);
+    expect(feed.events.map(({ event }) => event)).toMatchObject([{ type: "system/operation", operation: "computer_switched", message: "Switched to Windows PC" }]);
   });
 
   it("builds newest-first prompt history from cloud events and queued prompts", () => {
@@ -155,5 +163,56 @@ describe("Cloud thread items on the phone", () => {
       [{ type: "text", text: "Second prompt", mentions: [] }],
       [{ type: "text", text: "First prompt", mentions: [] }],
     ]);
+  });
+
+  it("sends the displayed GPU volume price on phone approval and keeps failed cards open", async () => {
+    const id = "11111111-1111-4111-8111-111111111111", volume = { name: "models", credits_per_gb_month: 80 };
+    const cards = new CloudInteractions(() => {});
+    const gpu = vi.spyOn(cloudApi, "gpu").mockResolvedValueOnce({
+      approval: { id, title: "GPU", payload: { max_credits: 500, volume } },
+    }).mockRejectedValueOnce(new Error("Retry")).mockResolvedValue({});
+    try {
+      cards.follow("thr_cloud", [{ sequence: 1, timestamp_ms: Date.now(), kind: "gpu_request", data: { id } }]);
+      await vi.waitFor(() => expect(cards.hasPending("thr_cloud")).toBe(true));
+      const approve = () => cards.respond("thr_cloud", cards.list("thr_cloud")[0]!.id, { approve: true, volume });
+      await expect(approve()).rejects.toThrow("Retry");
+      await approve();
+      expect(gpu).toHaveBeenLastCalledWith({ decide: { id, approve: true, max_credits: 500, volume } });
+      expect(cards.hasPending("thr_cloud")).toBe(false);
+    } finally {
+      gpu.mockRestore();
+    }
+  });
+
+  it("tracks access_unlock_request cards in Mac-off mode and answers through cloudApi", async () => {
+    const changes: string[] = [];
+    const interactions = new CloudInteractions((id) => changes.push(id));
+    const spy = vi.spyOn(cloudApi, "answerAccessUnlock").mockResolvedValue();
+    try {
+      interactions.follow("thr_loop", [{
+        sequence: 1,
+        kind: "access_unlock_request",
+        timestamp_ms: Date.now(),
+        data: { id: "unlock-1", state: "open", action: "read another thread", detail: "thr_other" },
+      }]);
+      const [card] = interactions.list("thr_loop");
+      expect(card?.origin).toEqual({ kind: "plugin", pluginId: "connect", rendererId: "access-unlock" });
+      await interactions.respond("thr_loop", card!.id, { allowed: true });
+      expect(spy).toHaveBeenCalledWith("thr_loop", { request_id: "unlock-1", allowed: true });
+      expect(interactions.list("thr_loop")).toEqual([]);
+      // Closing or sleeping dismisses open unlock cards.
+      interactions.follow("thr_loop", [{
+        sequence: 2,
+        kind: "access_unlock_request",
+        timestamp_ms: Date.now(),
+        data: { id: "unlock-2", state: "open", action: "list your projects", detail: null },
+      }]);
+      expect(interactions.list("thr_loop")).toHaveLength(1);
+      interactions.clearSecrets("thr_loop");
+      expect(interactions.list("thr_loop")).toEqual([]);
+      expect(changes.length).toBeGreaterThanOrEqual(3);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

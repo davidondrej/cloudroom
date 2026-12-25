@@ -1,6 +1,9 @@
 """Shared Rust HTTP lifecycle with mixed Codex/Pi protocol fixtures and no database."""
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import time
 import unittest
 
@@ -289,7 +292,7 @@ class MixedHarnessTests(unittest.TestCase):
         for kind in ['codex', 'pi']:
             until(lambda kind=kind: self.service.session('cr_'+kind)['state'] == 'idle' and self.service.session('cr_'+kind)['reasoning'] == 'high', 'launch '+kind, 10)
         before = {kind: (self.service.session('cr_'+kind)['session_id'], self.service.session('cr_'+kind)['native_id']) for kind in ['codex', 'pi']}
-        self.prompt('codex', 'bad', 'no', 'ultra', 409)
+        self.prompt('codex', 'bad', 'no', 'bad-level', 409)
         self.prompt('codex', 'busy', 'hold', 'max')
         until(lambda: (self.repo / 'codex-native.ticks').exists(), 'codex hold', 8)
         self.prompt('codex', 'queued-low', 'one', 'low')
@@ -352,12 +355,10 @@ class MixedHarnessTests(unittest.TestCase):
         self.assertEqual(self.service.session(reply['session_id'])['parent_session'], 'cr_pi')
         self.assertEqual([r['data'] for r in self.service.records('cr_pi') if r['kind'] == 'child'], links)
 
-    def test_codex_child_with_an_unlisted_model_names_the_offered_ones(self):
-        # #3922: a Codex child of a Pi parent, with a model the Codex catalog lacks, says which models it offers.
-        body = {'request_id': 'unlisted', 'parent_session': 'cr_pi', 'harness': 'codex', 'model': 'missing', 'reasoning': 'medium', 'prompt': 'hi'}
-        error = self.service.request('POST', '/v1/sessions', body, 409)
-        self.assertEqual(error['code'], 'invalid_model')
-        self.assertEqual(error['error'], 'invalid model: model missing is not offered on this VM; offered models: fixture, basic')
+    def test_codex_child_uses_the_requested_unlisted_model(self):
+        body = {'request_id': 'unlisted', 'parent_session': 'cr_pi', 'harness': 'codex', 'model': 'new-model', 'reasoning': 'medium', 'prompt': 'hi'}
+        reply = self.service.request('POST', '/v1/sessions', body, 202)
+        self.assertEqual(reply['receipt']['model'], 'new-model')
 
     def test_pi_rewind_uses_user_checkpoint_and_restores_usage(self):
         self.send('pi', 'original', 'hello'); self.settled('pi', 'original')
@@ -423,4 +424,101 @@ class MixedHarnessTests(unittest.TestCase):
                 self.service.stop()
             api.close()
 
-if __name__=='__main__': unittest.main()
+    def previews(self):
+        """A hosted sandbox's Core with previews set up. Returns the devices paired with it."""
+        self.service.stop()
+        previews = self.state/'previews'; previews.mkdir(mode=0o700)
+        (previews/'setup.json').touch(0o600)  # Core refuses a group-writable one.
+        (previews/'setup.json').write_text(json.dumps({'socket':str(self.root/'p.sock'),'agent_uid':os.getuid(),'tunnel':True}))
+        self.env.update(CLOUDROOM_INSTANCE='room-fixture'); self.start()
+        until(lambda:self.service.session('cr_pi')['state']=='idle','ready pi',10)
+        registry = previews/'registry.json'
+        return lambda: registry.exists() and list(json.loads(registry.read_text())['devices'])
+
+    def computer(self, device, name, system):
+        arguments = ['http://'+self.service.address,self.env['CLOUDROOM_TOKEN'],str(self.root/name),device,name,system]
+        return subprocess.Popen([sys.executable,__file__,'computer',*arguments],env={'PATH':self.env['PATH'],'HOME':str(self.root),'WHO':name})
+
+    def ran(self, key):
+        until(lambda:self.service.session('cr_pi')['receipts'][key]['state']=='completed','ran '+key,30)
+        return json.loads(json.loads(Path(self.service.session('cr_pi')['native_path']).read_text().splitlines()[-1])['message']['content'][0]['text'])
+
+    def test_switching_computers_answers_the_open_card(self):
+        # Two computers run the real helper; the agent itself calls Core (pi_fixture.py).
+        paired = self.previews()
+        mac, helpers, connection = 'a'*32, [], None
+        try:
+            for device,name,system in [(mac,'MacBook Pro','macos'),('b'*32,'Windows PC','windows')]:
+                helpers.append(self.computer(device,name,system))
+                until(lambda:paired()==[mac],'the first computer paired',20)
+            # An open chat of an app that can show the card; the user types on the first computer.
+            connection,_ = self.service.stream('cr_pi',headers={'x-cloudroom-computer-pick':'1'})
+            prompt = {'request_id':'switch','text':f"switch computer {self.root/'mac.sock'}"}
+            self.service.request('POST','/v1/sessions/cr_pi/prompts',prompt,202,headers={'x-cloudroom-mac-device':mac,'x-cloudroom-mac-name':b'MacBook Pro'.hex()})
+            answers = self.ran('switch')
+        finally:
+            for helper in helpers: helper.kill(); helper.wait()
+            if connection: connection.close()
+        records = [(r['kind'],r['data']) for r in self.service.records('cr_pi')]
+        card,closed = [data for kind,data in records if kind=='computer_pick']
+        self.assertEqual({(c['name'],c['os']) for c in card['computers']},{('MacBook Pro','macos'),('Windows PC','windows')})
+        self.assertIn('pick which computer',answers['line'])
+        self.assertEqual((card['state'],closed['state'],closed['id']),('open','closed',card['id']))
+        self.assertEqual((answers['switch']['mac'],answers['switch']['connected']),('Windows PC',True))
+        self.assertEqual(bytes.fromhex(answers['job']['stdout']),b'Windows PC')
+        self.assertEqual([data for kind,data in records if kind=='computer_switched'],[{'text':'Switched to Windows PC'}])
+        self.assertEqual(paired(),[mac])  # Previews stay on the computer the user is on.
+        self.assertEqual(json.loads((self.state/'previews'/'pinned.json').read_text())['name'],'Windows PC')  # The thread may wait for it.
+
+    def test_a_fresh_core_waits_for_the_users_computer(self):
+        # #3578: the Windows PC's helper found the new sandbox first; the user types on the MacBook, whose helper is late.
+        paired = self.previews()
+        mac, pc, connection = 'a'*32, 'b'*32, None
+        # Both found it at once: the MacBook's was turned away before the PC paired, so it never connected.
+        self.service.request('GET',f'/v1/mac/jobs?device={mac}&os=macos&standby=true',None,403)
+        helpers = [self.computer(pc,'Windows PC','windows')]
+        def run(key, access, problem=None, verb='run'):
+            self.service.request('POST','/v1/mac/helper',{'access':access,'problem':problem,'device':mac},202)
+            prompt = {'request_id':key,'text':f"{verb} computer {self.root/'mac.sock'}"}
+            self.service.request('POST','/v1/sessions/cr_pi/prompts',prompt,202,headers={'x-cloudroom-mac-device':mac})
+            return lambda: bytes.fromhex(self.ran(key)['stdout'])
+        try:
+            until(lambda:paired()==[pc],'the Windows PC paired',20)
+            connection,_ = self.service.stream('cr_pi',headers={'x-cloudroom-computer-pick':'1'})
+            # Mac access off, or on but unable to connect, on the MacBook: nothing to wait for.
+            for key,access,problem in [('off','off',None),('problem','full','proxy refused')]:
+                began = time.monotonic(); self.assertEqual(run(key,access,problem)(),b'Windows PC')
+                self.assertLess(time.monotonic()-began,10)
+            ran = run('on','full'); time.sleep(1)
+            helpers.append(self.computer(mac,'MacBook Pro','macos'))
+            opened = lambda: next((r['data'] for r in self.service.records('cr_pi') if r['kind']=='computer_pick' and r['data']['state']=='open'),None)
+            card = until(opened,'the card',30)
+            self.assertEqual({c['name'] for c in card['computers']},{'MacBook Pro','Windows PC'})
+            self.service.request('POST',f"/v1/sessions/cr_pi/computer/{card['id']}",{'computer':mac[:12],'remember':True},202)
+            self.assertEqual(ran(),b'MacBook Pro')
+            # A woken sandbox (same address), the MacBook away and nothing remembered: a switch while it waits ends it.
+            helpers[1].kill(); helpers[1].wait(); connection.close()
+            self.env['CLOUDROOM_LISTEN'] = self.service.address; self.service.stop()
+            (self.state/'previews'/'pinned.json').unlink(); self.start()
+            until(lambda:self.service.session('cr_pi')['state']=='idle','ready pi',10)
+            connection,_ = self.service.stream('cr_pi',headers={'x-cloudroom-computer-pick':'1'})
+            self.assertEqual(run('moved','full',verb='moved')(),b'Windows PC')
+        finally:
+            for helper in helpers: helper.kill(); helper.wait()
+            if connection: connection.close()
+
+def computer(url, token, folder, device, name, system):
+    """The real helper as one computer with a made-up name: full access, no website."""
+    from preview_client import preview
+    preview.computer_name, preview.MAC_OS = lambda: name, system
+    preview.review, preview.dark_wake = lambda *_: None, lambda: False
+    core = preview.Core.__new__(preview.Core)
+    core.url, core.key, core.sandbox, core.thread, core.connection = url, url, True, None, {}
+    core.headers = {'Authorization': 'Bearer '+token, 'X-Cloudroom-Token': token}
+    folder = Path(folder); folder.mkdir()
+    core.config = {'connectionFile': str(folder/'connection.json')}
+    jobs = preview.MacJobs(folder)
+    jobs.enabled, jobs.limited, jobs.wanted = lambda: {'macAccess':'full'}, lambda _: '', {core.key}
+    jobs.follow(core, device, device*2)
+
+if __name__=='__main__': computer(*sys.argv[2:]) if sys.argv[1:2]==['computer'] else unittest.main()

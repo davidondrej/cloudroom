@@ -5,7 +5,7 @@ import { afterEach, expect, it } from "vitest";
 import {
   resetPluginLogoStoreForTest,
   setPluginLogoUrls,
-} from "@/lib/plugin-logos";
+} from "@/lib/plugins/branding";
 
 const { PluginIcon } = await import("./PluginIcon");
 

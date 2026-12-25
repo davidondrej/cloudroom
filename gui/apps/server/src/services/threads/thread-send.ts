@@ -67,7 +67,10 @@ import {
   throwThreadNotWritable,
 } from "../lib/lifecycle-api-errors.js";
 import { validatePromptAttachmentReferences } from "../projects/attachments.js";
-import { resolvePluginMentionContextInputs } from "../plugins/plugin-mentions.js";
+import {
+  resolvePluginCommandInputs,
+  resolvePluginMentionContextInputs,
+} from "../plugins/plugin-mentions.js";
 import { clearThreadContext } from "./thread-context-clear.js";
 import { withThreadSendGuard } from "./thread-context-mutation-guard.js";
 import { pendingImport } from "./thread-fork-history.js";
@@ -375,27 +378,22 @@ export function appendPluginMentionContext(
 export async function appendPluginMentionContext(
   prompt: PromptWithGroups,
 ): Promise<PromptWithGroups> {
-  const pluginMentionContext = await resolvePluginMentionContextInputs(
-    prompt.input,
-  );
-  if (pluginMentionContext.length === 0) {
-    return prompt;
-  }
-  const inputGroups = prompt.inputGroups;
+  // A plugin command's rules lead the message; mention context follows it.
+  const [rules, context] = await Promise.all([
+    resolvePluginCommandInputs(prompt.input),
+    resolvePluginMentionContextInputs(prompt.input),
+  ]);
+  if (rules.length + context.length === 0) return prompt;
+  const groups = prompt.inputGroups;
   return {
-    input: [...prompt.input, ...pluginMentionContext],
-    ...(inputGroups !== undefined
+    input: [...rules, ...prompt.input, ...context],
+    ...(groups !== undefined
       ? {
-          inputGroups:
-            inputGroups.length > 0
-              ? [
-                  ...inputGroups.slice(0, -1),
-                  [
-                    ...inputGroups[inputGroups.length - 1]!,
-                    ...pluginMentionContext,
-                  ],
-                ]
-              : inputGroups,
+          inputGroups: groups.map((group, index) => [
+            ...(index === 0 ? rules : []),
+            ...group,
+            ...(index === groups.length - 1 ? context : []),
+          ]),
         }
       : {}),
   };
@@ -655,6 +653,11 @@ async function sendThreadMessageWithoutContextClear(
     mode === "auto" || mode === "steer"
       ? getActiveTurnId(deps, thread.id)
       : null;
+  const execution =
+    args.resolvedExecution ??
+    (await buildExecutionOptions(deps, payload, {
+      threadId: thread.id,
+    }));
   // A retry's model is provenance — the failed attempt's tuple, replayed —
   // not a fresh model choice, so it must not rewrite the thread's sticky
   // override the way an explicit user send's model does.
@@ -669,6 +672,7 @@ async function sendThreadMessageWithoutContextClear(
         payload.executionInputSources === undefined
           ? "explicit"
           : payload.executionInputSources.model,
+      resolvedModel: execution.model,
       reasoningLevel: payload.reasoningLevel,
       reasoningLevelSource:
         payload.executionInputSources === undefined
@@ -677,11 +681,6 @@ async function sendThreadMessageWithoutContextClear(
       thread,
     });
   }
-  const execution =
-    args.resolvedExecution ??
-    (await buildExecutionOptions(deps, payload, {
-      threadId: thread.id,
-    }));
   const captureSent = () => {
     const isChildThread = thread.parentThreadId !== null;
     if (startsImport && !countedImports.has(thread.id)) {
@@ -867,6 +866,9 @@ async function sendThreadMessageWithoutContextClear(
     target: {
       mode,
       expectedTurnId: expectedSteerTurnId,
+      ...(payload.fromComposer === true && !payload.senderThreadId
+        ? { interrupt: true }
+        : {}),
     },
     environment: {
       id: readyEnvironment.id,

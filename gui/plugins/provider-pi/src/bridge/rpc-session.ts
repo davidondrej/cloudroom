@@ -1,518 +1,96 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import { experimental_buildBridgeToolCallContent as buildBridgeToolCallContent } from "@cloudroom/plugin-sdk/provider-bridge";
 import type { ImageContent } from "@earendil-works/pi-ai";
+import { buildPiLocalProvidersEnv } from "./local-providers.js";
 import {
   NO_REQUEST_TIMEOUT,
   PiRpcChild,
   PiRpcChildExitedError,
+  PiRpcRequestTimeoutError,
   buildPiChildEnv,
+  formatPiStartupTimeoutError,
+  piReadinessTimeoutMs,
   type PiRpcChildExitInfo,
 } from "./rpc-child.js";
-import { buildPiLocalProvidersEnv } from "./local-providers.js";
+import {
+  TRANSIENT_RETRY_LIMIT,
+  buildSessionSpawnArgs,
+  extractRunOutcome,
+  isPiLockContention,
+  makeDeferred,
+  runPiTransientAuthConstruction,
+  sleepJitteredRetry,
+  stageSessionScratchFiles,
+  verifySessionModel,
+  type ConstructionAttemptResult,
+  type DeferredSignal,
+  type PiInputDispatch,
+  type PiPromptRunOutcome,
+  type PiRpcEvent,
+  type PiRpcSessionOptions,
+  type PiRpcSessionState,
+  type ToolCallForwarder,
+} from "./session-bootstrap.js";
+import { PiSessionEventSequencer } from "./session-event-sequencer.js";
+import { PiSessionInputTracker } from "./session-input-tracker.js";
 
-export interface PiRpcSessionOptions {
-  commandGuardEnabled?: boolean;
-  cwd: string;
-  model?: { provider: string; id: string };
-  thinkingLevel?: string;
-  additionalSkillPaths?: readonly string[];
-  shellEnvOverrides?: Record<string, string>;
-  dynamicTools?: readonly DynamicToolDefinition[];
-  sessionFilePath: string;
-  sessionDir: string;
-  systemPrompt?: string;
-  appendSystemPrompt?: string;
-  scratchDir: string;
-  extensionPath: string;
-  recordThreadId: string;
-  noSession?: boolean;
-  onExtensionUiRequest?: (request: Record<string, unknown>) => void;
+export {
+  isPiLockContention,
+  runPiTransientAuthConstruction,
+  type DynamicToolDefinition,
+  type PiInputDispatch,
+  type PiPromptRunOutcome,
+  type PiRpcEvent,
+  type PiRpcSessionOptions,
+  type PiRpcSessionState,
+  type ToolCallForwarder,
+} from "./session-bootstrap.js";
+
+const EXTENSION_CHANNEL_TIMEOUT_MS = 30_000;
+const MANUAL_COMPACTION_TIMEOUT_MS = 10 * 60_000;
+
+interface PendingChannelCall {
+  readonly finish: (value: unknown) => void;
+  readonly fail: (error: Error) => void;
 }
 
-export interface DynamicToolDefinition {
-  name: string;
-  description: string;
-  inputSchema: unknown;
-}
+/** Tracks every spawned child attempt (including discarded startup retries) until confirmed exit. */
+class ChildAttemptPool {
+  active: PiRpcChild | undefined;
+  private readonly live = new Set<PiRpcChild>();
 
-export type ToolCallForwarder = (
-  toolName: string,
-  args: Record<string, unknown>,
-) => Promise<
-  Parameters<typeof buildBridgeToolCallContent>[0] & { isError?: boolean }
->;
-
-export type PiRpcEvent = Record<string, unknown> & { type: string };
-type PiSessionEventHandler = (event: PiRpcEvent) => void;
-type PiSessionDoneHandler = (error?: unknown) => void;
-
-type PiInputQueue = "followUp" | "steering";
-
-interface PendingInputConsumption {
-  queue: PiInputQueue;
-  queuedText: string | null;
-  reject: (error: Error) => void;
-  resolve: () => void;
-}
-
-interface TrackedInputConsumption {
-  pending: PendingInputConsumption;
-  promise: Promise<void>;
-}
-
-export interface PiPromptRunOutcome {
-  error?: unknown;
-}
-
-export interface PiInputDispatch {
-  consumed: Promise<void>;
-  settled: Promise<PiPromptRunOutcome | null>;
-}
-
-interface PendingRunSettlement {
-  resolve: (outcome: PiPromptRunOutcome) => void;
-}
-
-interface ChannelReply {
-  resolve: (result: unknown) => void;
-  reject: (error: Error) => void;
-}
-
-const PI_TRANSIENT_AUTH_RETRY_DELAY_MS = 250;
-const PI_TRANSIENT_AUTH_MAX_RETRIES = 8;
-function readinessTimeoutMs(): number {
-  const configured = Number(process.env.ROOM_PI_BRIDGE_READINESS_TIMEOUT_MS);
-  return Number.isFinite(configured) && configured > 0 ? configured : 60_000;
-}
-const CHANNEL_REQUEST_TIMEOUT_MS = 30_000;
-const AGENT_END_LEAF_TIMEOUT_MS = 5_000;
-/** Pi starts overflow compaction right after agent_end; past this, it won't. */
-const OVERFLOW_DECISION_WAIT_MS = 2_000;
-
-type PiSessionConstructionOutcome = { ok: true } | { ok: false; error: Error };
-
-/**
- * Pi gives up on a busy lock in its shared agent dir (trust.json, settings)
- * after ~200ms and crashes at startup. Parallel children hit it (#2154).
- * The stack trace can push the message out of the stderr tail; the code
- * stays. Colored stderr (FORCE_COLOR) wraps it in ANSI escapes.
- */
-export function isPiLockContention(stderr: string): boolean {
-  const plain = stderr.replace(/\u001b\[[\d;]*m/gu, "");
-  return (
-    plain.includes("Lock file is already being held") ||
-    plain.includes("code: 'ELOCKED'")
-  );
-}
-
-function waitForPiTransientAuthRetry(): Promise<void> {
-  // Jitter, so children that crashed together don't retry in lockstep.
-  return new Promise((resolve) =>
-    setTimeout(
-      resolve,
-      PI_TRANSIENT_AUTH_RETRY_DELAY_MS * (1 + Math.random()),
-    ),
-  );
-}
-
-export async function runPiTransientAuthConstruction(args: {
-  attempt: (isLastAttempt: boolean) => Promise<PiSessionConstructionOutcome>;
-  discardFailedAttempt: () => void;
-  isClosed: () => boolean;
-  waitBeforeRetry: () => Promise<void>;
-}): Promise<void> {
-  for (let attempt = 0; ; attempt += 1) {
-    const outcome = await args.attempt(
-      attempt >= PI_TRANSIENT_AUTH_MAX_RETRIES,
-    );
-    if (outcome.ok) {
-      return;
-    }
-    if (attempt >= PI_TRANSIENT_AUTH_MAX_RETRIES || args.isClosed()) {
-      throw outcome.error;
-    }
-    args.discardFailedAttempt();
-    await args.waitBeforeRetry();
-    // Closed during the wait: never spawn a child nothing can stop.
-    if (args.isClosed()) throw outcome.error;
-  }
-}
-
-export interface PiRpcSessionState {
-  model?: { provider?: string; id?: string; contextWindow?: number };
-  thinkingLevel?: string;
-  isStreaming: boolean;
-  isCompacting: boolean;
-  sessionFile?: string;
-}
-
-export class PiRpcSession {
-  private child: PiRpcChild | undefined;
-  private isProcessing = false;
-  private isCompacting = false;
-  private manualCompactionCompletionCount = 0;
-  private lastCompactionEndDelivery: Promise<void> = Promise.resolve();
-  private deliveryChain: Promise<void> = Promise.resolve();
-  private readonly pendingInputConsumptions: PendingInputConsumption[] = [];
-  private lastObservedQueues: Record<PiInputQueue, string[]> = {
-    followUp: [],
-    steering: [],
-  };
-  private autoRetryInProgress = false;
-  private heldOverflowEnd: {
-    event: PiRpcEvent;
-    timer: ReturnType<typeof setTimeout> | null;
-  } | null = null;
-  private terminalSteerSettlement: Promise<void> | null = null;
-  private readonly pendingRunSettlements: PendingRunSettlement[] = [];
-  private readonly channelReplies = new Map<string, ChannelReply>();
-  private nextChannelRequestId = 0;
-  private lastKnownLeafId: string | null = null;
-  private readonly agentEndLeafReports: (string | null)[] = [];
-  private agentEndLeafWaiter: ((leafId: string | null) => void) | null = null;
-  private ready: {
-    promise: Promise<void>;
-    resolve: () => void;
-    reject: (error: Error) => void;
-  } = createDeferred();
-  private lastContextUsage: {
-    tokens: number | null;
-    contextWindow: number;
-  } | null = null;
-  private liveModel: PiRpcSessionState["model"] | undefined;
-  private closed = false;
-
-  constructor(
-    private readonly options: PiRpcSessionOptions,
-    private readonly forwardToolCall: ToolCallForwarder,
-    private readonly onEvent: PiSessionEventHandler,
-    private readonly onDone: PiSessionDoneHandler,
-  ) {}
-
-  getIsCompacting(): boolean {
-    return this.isCompacting;
-  }
-
-  respondToExtensionUi(
-    id: string | number,
-    fields: Record<string, unknown>,
-  ): void {
-    this.child?.respondToExtensionUi(id, fields);
-  }
-
-  getLiveModel(): PiRpcSessionState["model"] | undefined {
-    return this.liveModel;
-  }
-
-  getContextUsage(): { tokens: number | null; contextWindow: number } | null {
-    return this.lastContextUsage;
-  }
-
-  async start(): Promise<void> {
-    await runPiTransientAuthConstruction({
-      attempt: (isLastAttempt) => this.spawnAndVerify(isLastAttempt),
-      discardFailedAttempt: () => {
-        const failed = this.child;
-        this.child = undefined;
-        failed?.kill();
-      },
-      isClosed: () => this.closed,
-      waitBeforeRetry: waitForPiTransientAuthRetry,
+  adopt(child: PiRpcChild): void {
+    this.active = child;
+    this.live.add(child);
+    void child.waitForExit().finally(() => {
+      this.live.delete(child);
     });
   }
 
-  private async spawnAndVerify(
-    isLastAttempt: boolean,
-  ): Promise<PiSessionConstructionOutcome> {
-    const toolsFilePath = join(
-      this.options.scratchDir,
-      `pi-tools-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.json`,
-    );
-    mkdirSync(dirname(toolsFilePath), { recursive: true, mode: 0o700 });
-    writeFileSync(
-      toolsFilePath,
-      JSON.stringify({ tools: this.options.dynamicTools ?? [], commandGuardEnabled: this.options.commandGuardEnabled !== false }),
-      "utf8",
-    );
-    const promptFiles = this.writePromptFiles();
-    const scratchFiles = [toolsFilePath, ...promptFiles.paths];
-
-    const args: string[] = ["--mode", "rpc"];
-    if (this.options.noSession) {
-      args.push("--no-session");
-    } else {
-      mkdirSync(dirname(this.options.sessionFilePath), { recursive: true });
-      args.push("--session", this.options.sessionFilePath);
-    }
-    args.push(
-      "--session-dir",
-      this.options.sessionDir,
-      "--extension",
-      this.options.extensionPath,
-      ...promptFiles.args,
-    );
-    for (const skillPath of this.options.additionalSkillPaths ?? []) {
-      args.push("--skill", skillPath);
-    }
-    if (this.options.model) {
-      args.push(
-        "--model",
-        `${this.options.model.provider}/${this.options.model.id}`,
-      );
-    }
-    if (this.options.thinkingLevel) {
-      args.push("--thinking", this.options.thinkingLevel);
-    }
-
-    this.ready = createDeferred();
-    let constructing = true;
-    const onExtensionUiRequest = this.options.onExtensionUiRequest;
-    const localProvidersEnv = await buildPiLocalProvidersEnv();
-    const child = new PiRpcChild({
-      cwd: this.options.cwd,
-      env: buildPiChildEnv({
-        ...(this.options.shellEnvOverrides ?? {}),
-        ...(localProvidersEnv
-          ? { ROOM_PI_LOCAL_PROVIDERS: localProvidersEnv }
-          : {}),
-        PI_BB_TOOLS_FILE: toolsFilePath,
-      }),
-      args,
-      onEvent: (event) => {
-        if (child === this.child) this.handleEvent(event);
-      },
-      onChannelMessage: (message) => {
-        if (child === this.child) this.handleChannelMessage(message);
-      },
-      onExit: (info) => {
-        for (const file of scratchFiles) rmSync(file, { force: true });
-        if (child !== this.child) return;
-        if (constructing && !isLastAttempt && isPiLockContention(info.stderrTail)) {
-          // Retried below: no session error for this attempt.
-          this.ready.reject(new PiRpcChildExitedError(info));
-          return;
-        }
-        this.handleExit(info);
-      },
-      recordThreadId: this.options.recordThreadId,
-      onExtensionUiRequest: onExtensionUiRequest
-        ? (request) => {
-            if (child === this.child) onExtensionUiRequest(request);
-          }
-        : undefined,
-    });
-    this.child = child;
-
-    let state: PiRpcSessionState;
-    try {
-      state = await this.getState(CHANNEL_REQUEST_TIMEOUT_MS);
-      await this.awaitReady(readinessTimeoutMs(), child);
-    } catch (error) {
-      if (
-        error instanceof PiRpcChildExitedError &&
-        isPiLockContention(error.message)
-      ) {
-        return { ok: false, error };
-      }
-      throw error;
-    } finally {
-      constructing = false;
-    }
-    if (state.model?.provider === "unknown") {
-      return {
-        ok: false,
-        error: new Error("Pi has no authenticated model provider available."),
-      };
-    }
-    const wanted = this.options.model;
-    if (
-      wanted &&
-      (state.model?.provider !== wanted.provider ||
-        state.model?.id !== wanted.id)
-    ) {
-      return {
-        ok: false,
-        error: new Error(
-          `Pi did not start with model "${wanted.provider}/${wanted.id}"` +
-            (state.model?.id
-              ? ` (it chose "${String(state.model.provider)}/${String(state.model.id)}")`
-              : "") +
-            ". Check that the provider is authenticated.",
-        ),
-      };
-    }
-    return { ok: true };
+  discardActive(): void {
+    const prior = this.active;
+    this.active = undefined;
+    prior?.kill();
   }
 
-  private awaitReady(timeoutMs: number, child: PiRpcChild): Promise<void> {
-    if (child.exited) {
-      return Promise.reject(
-        new Error("pi exited before its extension reported ready"),
-      );
+  killAll(): void {
+    for (const child of this.live) {
+      child.kill();
     }
-    const ready = this.ready;
-    return new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new Error("pi extension did not report ready in time"));
-      }, timeoutMs);
-      timer.unref?.();
-      ready.promise.then(
-        () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        (error: Error) => {
-          clearTimeout(timer);
-          reject(error);
-        },
-      );
-    });
   }
 
-  async getState(timeoutMs?: number): Promise<PiRpcSessionState> {
-    const data = await this.requireChild().requestOk(
-      { type: "get_state" },
-      timeoutMs,
-    );
-    const state = (data ?? {}) as PiRpcSessionState;
-    this.liveModel = state.model;
-    return state;
+  allExited(): boolean {
+    return this.live.size === 0;
   }
 
-  prompt(text: string, images?: ImageContent[]): PiInputDispatch {
-    const child = this.child;
-    if (!child || child.exited) {
-      const consumed = Promise.reject(new Error("No active Pi session"));
-      void consumed.catch(() => undefined);
-      return { consumed, settled: Promise.resolve(null) };
-    }
-    this.isProcessing = true;
-    const tracked = this.trackPendingInputConsumption("followUp");
-    const settlement = new Promise<PiPromptRunOutcome>((resolve) => {
-      this.pendingRunSettlements.push({ resolve });
-    });
-    const settled = this.dispatchWithTransientAuthRetry(
-      child,
-      {
-        type: "prompt",
-        message: text,
-        ...(images && images.length > 0 ? { images } : {}),
-        streamingBehavior: "followUp",
-      },
-      NO_REQUEST_TIMEOUT,
-    ).then(
-      async (): Promise<PiPromptRunOutcome | null> => {
-        if (tracked.pending.queuedText !== null) {
-          this.dropRunSettlement();
-          return null;
-        }
-        this.resolvePendingInputConsumption(tracked.pending);
-        const outcome = await settlement;
-        return outcome;
-      },
-      (error: unknown): PiPromptRunOutcome | null => {
-        this.isProcessing = false;
-        this.dropRunSettlement();
-        const queued = tracked.pending.queuedText !== null;
-        this.rejectPendingInputConsumption(tracked.pending, asError(error));
-        this.rejectPendingInputConsumptions(
-          "Pi prompt failed before input was consumed",
-        );
-        this.onDone(error);
-        return queued ? null : { error };
-      },
-    );
-    return { consumed: tracked.promise, settled };
-  }
-
-  async steer(text: string, images?: ImageContent[]): Promise<void> {
-    const child = this.requireChild();
-    const tracked = this.trackPendingInputConsumption("steering");
-    try {
-      await this.dispatchWithTransientAuthRetry(child, {
-        type: "prompt",
-        message: text,
-        ...(images && images.length > 0 ? { images } : {}),
-        streamingBehavior: "steer",
-      });
-    } catch (error) {
-      this.rejectPendingInputConsumption(tracked.pending, asError(error));
-      this.onDone(error);
-      throw error;
-    }
-    if (tracked.pending.queuedText === null) {
-      this.resolvePendingInputConsumption(tracked.pending);
-      return;
-    }
-    void tracked.promise.catch((error) => {
-      this.onDone(error);
-    });
-  }
-
-  async compact(): Promise<void> {
-    const child = this.requireChild();
-    if (this.isProcessing) {
-      throw new Error("Cannot compact context while Pi is processing a turn");
-    }
-    if ((await this.getState()).isStreaming) {
-      throw new Error("Cannot compact context while Pi is processing a turn");
-    }
-    const completionCount = this.manualCompactionCompletionCount;
-    this.isProcessing = true;
-    this.isCompacting = true;
-    try {
-      await child.requestOk({ type: "compact" }, 10 * 60_000);
-    } catch (error) {
-      if (this.manualCompactionCompletionCount === completionCount) {
-        throw error;
-      }
-    } finally {
-      this.isProcessing = false;
-      this.isCompacting = false;
-    }
-    await this.lastCompactionEndDelivery;
-  }
-
-  async closeGracefully(timeoutMs: number): Promise<string | undefined> {
-    const child = this.child;
-    this.rejectPendingInputConsumptions(
-      "Pi session closed before input was consumed",
-    );
-    this.closed = true;
-    if (!child || child.exited) {
-      return this.lastKnownLeafId ?? undefined;
-    }
-    const deadline = Date.now() + timeoutMs;
-    await child
-      .request({ type: "abort" }, Math.max(1, Math.floor(timeoutMs / 2)))
-      .catch(() => undefined);
-    await this.refreshLeafId(Math.max(1, deadline - Date.now())).catch(
-      () => undefined,
-    );
-    child.closeGracefully();
-    this.isProcessing = false;
-    this.isCompacting = false;
-    return this.lastKnownLeafId ?? undefined;
-  }
-
-  kill(): void {
-    this.closed = true;
-    this.child?.kill();
-  }
-
-  get exited(): boolean {
-    return !this.child || this.child.exited;
-  }
-
-  /** Whether this session's pi has exited, waiting up to timeoutMs for it. */
-  async waitForExit(timeoutMs: number): Promise<boolean> {
-    const child = this.child;
-    if (!child || child.exited) return true;
+  async waitForAllToExit(timeoutMs: number): Promise<boolean> {
+    if (this.live.size === 0) return true;
+    const targets = [...this.live];
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        child.waitForExit().then(() => true),
+        Promise.all(targets.map((child) => child.waitForExit())).then(
+          () => true,
+        ),
         new Promise<false>((resolve) => {
           timer = setTimeout(() => resolve(false), Math.max(0, timeoutMs));
         }),
@@ -520,6 +98,297 @@ export class PiRpcSession {
     } finally {
       clearTimeout(timer);
     }
+  }
+}
+
+class ExtensionChannelBroker {
+  private readonly inflight = new Map<string, PendingChannelCall>();
+  private seq = 0;
+
+  request(
+    child: PiRpcChild,
+    payload: Record<string, unknown>,
+    timeoutMs: number,
+  ): Promise<unknown> {
+    const id = `cr-${++this.seq}`;
+    return new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.inflight.delete(id);
+        reject(
+          new Error(`pi extension did not answer ${String(payload["method"])}`),
+        );
+      }, timeoutMs);
+      timer.unref?.();
+      this.inflight.set(id, {
+        finish: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        fail: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      child.sendChannel({ kind: "request", id, ...payload });
+    });
+  }
+
+  handleReply(message: Record<string, unknown>): void {
+    const key = String(message["id"]);
+    const waiter = this.inflight.get(key);
+    if (!waiter) return;
+    this.inflight.delete(key);
+    if (typeof message["error"] === "string") {
+      waiter.fail(new Error(message["error"]));
+    } else {
+      waiter.finish(message["result"]);
+    }
+  }
+
+  rejectAll(error: Error): void {
+    for (const waiter of this.inflight.values()) {
+      waiter.fail(error);
+    }
+    this.inflight.clear();
+  }
+}
+
+function toErrorInstance(value: unknown): Error {
+  return value instanceof Error ? value : new Error(String(value));
+}
+
+function buildPromptCommand(
+  behavior: "followUp" | "steer",
+  message: string,
+  images?: ImageContent[],
+): Record<string, unknown> {
+  return {
+    type: "prompt",
+    message,
+    streamingBehavior: behavior,
+    ...(images && images.length > 0 ? { images } : {}),
+  };
+}
+
+function isRetryableAuthError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    !(error instanceof PiRpcChildExitedError) &&
+    error.message.startsWith("No API key found for ")
+  );
+}
+
+export class PiRpcSession {
+  // Retained field name for retry unit tests that inspect `session.isProcessing`.
+  private isProcessing = false;
+  private manualCompactionActive = false;
+  private autoCompactionGate: DeferredSignal | undefined;
+  onAutoCompaction?: (active: boolean) => void;
+
+  private readonly attempts = new ChildAttemptPool();
+  private readonly channelBroker = new ExtensionChannelBroker();
+  private readonly stopController = new AbortController();
+  private readonly inputTracker: PiSessionInputTracker;
+  private readonly sequencer: PiSessionEventSequencer;
+
+  private readonly pendingRuns: Array<(outcome: PiPromptRunOutcome) => void> =
+    [];
+  private manualCompactionEpoch = 0;
+  private manualCompactionBarrier: Promise<void> = Promise.resolve();
+  private latestLeafId: string | null = null;
+  private extensionReady: DeferredSignal = makeDeferred();
+  private observedContextUsage: {
+    tokens: number | null;
+    contextWindow: number;
+  } | null = null;
+  private pendingPostCompactTokens: number | null = null;
+  private observedModel: PiRpcSessionState["model"] | undefined;
+
+  constructor(
+    private readonly options: PiRpcSessionOptions,
+    private readonly forwardToolCall: ToolCallForwarder,
+    private readonly onEvent: (event: PiRpcEvent) => void,
+    private readonly onDone: (error?: unknown) => void,
+  ) {
+    this.inputTracker = new PiSessionInputTracker(() =>
+      this.checkChildStreaming(),
+    );
+    this.sequencer = new PiSessionEventSequencer((event, leafId) => {
+      this.routeReleasedEvent(event, leafId);
+    });
+  }
+
+  getIsCompacting(): boolean {
+    return this.manualCompactionActive;
+  }
+
+  get compacting(): Promise<void> | undefined {
+    return this.autoCompactionGate?.promise;
+  }
+
+  get exited(): boolean {
+    const active = this.attempts.active;
+    return !active || active.exited;
+  }
+
+  get allAttemptsExited(): boolean {
+    return this.attempts.allExited();
+  }
+
+  getLiveModel(): PiRpcSessionState["model"] | undefined {
+    return this.observedModel;
+  }
+
+  getContextUsage(): { tokens: number | null; contextWindow: number } | null {
+    return this.observedContextUsage;
+  }
+
+  respondToExtensionUi(
+    id: string | number,
+    fields: Record<string, unknown>,
+  ): void {
+    this.attempts.active?.respondToExtensionUi(id, fields);
+  }
+
+  async start(): Promise<void> {
+    await runPiTransientAuthConstruction({
+      attempt: (isLast) => this.runSpawnAttempt(isLast),
+      discardFailedAttempt: () => this.attempts.discardActive(),
+      isClosed: () => this.stopController.signal.aborted,
+      waitBeforeRetry: () => sleepJitteredRetry(this.stopController.signal),
+    });
+  }
+
+  async getState(timeoutMs?: number): Promise<PiRpcSessionState> {
+    const reply = await this.activeChildOrThrow().requestOk(
+      { type: "get_state" },
+      timeoutMs,
+    );
+    const snapshot = (reply ?? {}) as PiRpcSessionState;
+    this.observedModel = snapshot.model;
+    return snapshot;
+  }
+
+  prompt(text: string, images?: ImageContent[]): PiInputDispatch {
+    const child = this.attempts.active;
+    if (!child || child.exited || this.stopController.signal.aborted) {
+      const consumed = Promise.reject(new Error("No active Pi session"));
+      void consumed.catch(() => undefined);
+      return { consumed, settled: Promise.resolve(null) };
+    }
+
+    this.isProcessing = true;
+    const tracked = this.inputTracker.register("followUp");
+    const runPromise = new Promise<PiPromptRunOutcome>((resolve) => {
+      this.pendingRuns.push(resolve);
+    });
+
+    const settled = this.sendWithAuthRetry(
+      child,
+      buildPromptCommand("followUp", text, images),
+      NO_REQUEST_TIMEOUT,
+    ).then(
+      async (): Promise<PiPromptRunOutcome | null> => {
+        if (tracked.item.queuedText !== null) {
+          this.pendingRuns.pop();
+          return null;
+        }
+        this.inputTracker.resolveItem(tracked.item);
+        return await runPromise;
+      },
+      (error: unknown): PiPromptRunOutcome | null => {
+        this.isProcessing = false;
+        this.pendingRuns.pop();
+        const wasQueued = tracked.item.queuedText !== null;
+        this.inputTracker.rejectItem(tracked.item, toErrorInstance(error));
+        this.inputTracker.rejectAll(
+          "Pi prompt failed before input was consumed",
+        );
+        if (!this.stopController.signal.aborted) {
+          this.onDone(error);
+        }
+        return wasQueued ? null : { error };
+      },
+    );
+
+    return { consumed: tracked.promise, settled };
+  }
+
+  async steer(text: string, images?: ImageContent[]): Promise<void> {
+    const child = this.activeChildOrThrow();
+    const tracked = this.inputTracker.register("steering");
+    try {
+      await this.sendWithAuthRetry(
+        child,
+        buildPromptCommand("steer", text, images),
+      );
+    } catch (error) {
+      this.inputTracker.rejectItem(tracked.item, toErrorInstance(error));
+      if (!this.stopController.signal.aborted) {
+        this.onDone(error);
+      }
+      throw error;
+    }
+
+    if (tracked.item.queuedText === null) {
+      this.inputTracker.resolveItem(tracked.item);
+      return;
+    }
+    void tracked.promise.catch((error) => {
+      if (!this.stopController.signal.aborted) this.onDone(error);
+    });
+  }
+
+  async compact(): Promise<void> {
+    const child = this.activeChildOrThrow();
+    if (this.isProcessing || (await this.getState()).isStreaming) {
+      throw new Error("Cannot compact context while Pi is processing a turn");
+    }
+    const startEpoch = this.manualCompactionEpoch;
+    this.isProcessing = true;
+    this.manualCompactionActive = true;
+    try {
+      await child.requestOk({ type: "compact" }, MANUAL_COMPACTION_TIMEOUT_MS);
+    } catch (error) {
+      if (this.manualCompactionEpoch === startEpoch) throw error;
+    } finally {
+      this.isProcessing = false;
+      this.manualCompactionActive = false;
+    }
+    await this.manualCompactionBarrier;
+  }
+
+  async closeGracefully(timeoutMs: number): Promise<string | undefined> {
+    this.stopController.abort();
+    this.autoCompactionGate?.reject(new Error("Pi session closed"));
+    this.inputTracker.rejectAll("Pi session closed before input was consumed");
+
+    const child = this.attempts.active;
+    if (!child || child.exited) {
+      this.attempts.killAll();
+      return this.latestLeafId ?? undefined;
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    await child
+      .request({ type: "abort" }, Math.max(1, Math.floor(timeoutMs / 2)))
+      .catch(() => undefined);
+    await this.fetchCurrentLeaf(Math.max(1, deadline - Date.now())).catch(
+      () => undefined,
+    );
+    child.closeGracefully();
+    this.isProcessing = false;
+    this.manualCompactionActive = false;
+    return this.latestLeafId ?? undefined;
+  }
+
+  kill(): void {
+    this.stopController.abort();
+    this.attempts.killAll();
+  }
+
+  waitForExit(timeoutMs: number): Promise<boolean> {
+    return this.attempts.waitForAllToExit(timeoutMs);
   }
 
   static async forkSessionFile(args: {
@@ -532,7 +401,7 @@ export class PiRpcSession {
     scratchDir: string;
     recordThreadId: string;
   }): Promise<void> {
-    const session = new PiRpcSession(
+    const worker = new PiRpcSession(
       {
         cwd: args.cwd,
         sessionFilePath: args.sourceFile,
@@ -548,609 +417,384 @@ export class PiRpcSession {
       () => undefined,
     );
     try {
-      await session.start();
-      await session.channelRequest({
-        method: "fork",
-        sourceFile: args.sourceFile,
-        targetFile: args.targetFile,
-        cwd: args.cwd,
-        sessionDir: args.sessionDir,
-        ...(args.checkpointId === undefined
-          ? {}
-          : { checkpointId: args.checkpointId }),
-      });
+      await worker.start();
+      await worker.channelBroker.request(
+        worker.activeChildOrThrow(),
+        {
+          method: "fork",
+          sourceFile: args.sourceFile,
+          targetFile: args.targetFile,
+          cwd: args.cwd,
+          sessionDir: args.sessionDir,
+          ...(args.checkpointId !== undefined
+            ? { checkpointId: args.checkpointId }
+            : {}),
+        },
+        EXTENSION_CHANNEL_TIMEOUT_MS,
+      );
     } finally {
-      session.kill();
+      worker.kill();
     }
   }
 
-  private requireChild(): PiRpcChild {
-    if (!this.child || this.child.exited) {
+  private activeChildOrThrow(): PiRpcChild {
+    const child = this.attempts.active;
+    if (!child || child.exited || this.stopController.signal.aborted) {
       throw new Error("No active Pi session");
     }
-    return this.child;
+    return child;
   }
 
-  private writePromptFiles(): { args: string[]; paths: string[] } {
-    const args: string[] = [];
-    const paths: string[] = [];
-    const stamp = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    if (this.options.systemPrompt !== undefined) {
-      const file = join(this.options.scratchDir, `pi-system-${stamp}.md`);
-      writeFileSync(file, this.options.systemPrompt, "utf8");
-      args.push("--system-prompt", file);
-      paths.push(file);
-    }
-    if (this.options.appendSystemPrompt !== undefined) {
-      const file = join(this.options.scratchDir, `pi-append-${stamp}.md`);
-      writeFileSync(file, this.options.appendSystemPrompt, "utf8");
-      args.push("--append-system-prompt", file);
-      paths.push(file);
-    }
-    return { args, paths };
+  private isCancelledFor(child: PiRpcChild): boolean {
+    return (
+      this.stopController.signal.aborted ||
+      this.attempts.active !== child ||
+      child.exited
+    );
   }
 
-  private async dispatchWithTransientAuthRetry(
+  private async checkChildStreaming(): Promise<boolean> {
+    const child = this.attempts.active;
+    if (!child || child.exited || this.stopController.signal.aborted) {
+      return false;
+    }
+    const reply = await child.request({ type: "get_state" });
+    return (
+      ((reply.data ?? {}) as Partial<PiRpcSessionState>).isStreaming === true
+    );
+  }
+
+  private async runSpawnAttempt(
+    isFinalAttempt: boolean,
+  ): Promise<ConstructionAttemptResult> {
+    const staged = stageSessionScratchFiles(this.options);
+    let ownedByChild = false;
+    let booting = true;
+
+    try {
+      const spawnArgs = buildSessionSpawnArgs(this.options, staged.promptArgs);
+      this.extensionReady = makeDeferred();
+
+      const localProvidersEnv = await buildPiLocalProvidersEnv();
+      if (this.stopController.signal.aborted) {
+        throw new Error("Pi session stopped");
+      }
+
+      const uiCallback = this.options.onExtensionUiRequest;
+      const child = new PiRpcChild({
+        cwd: this.options.cwd,
+        env: buildPiChildEnv({
+          ...(this.options.shellEnvOverrides ?? {}),
+          ...(localProvidersEnv
+            ? { ROOM_PI_LOCAL_PROVIDERS: localProvidersEnv }
+            : {}),
+          PI_BB_TOOLS_FILE: staged.toolsFile,
+        }),
+        args: spawnArgs,
+        recordThreadId: this.options.recordThreadId,
+        onEvent: (event) => {
+          if (
+            child === this.attempts.active &&
+            typeof event["type"] === "string"
+          ) {
+            this.sequencer.acceptStdoutEvent(event as PiRpcEvent);
+          }
+        },
+        onChannelMessage: (message) => {
+          if (child === this.attempts.active) {
+            this.routeChannelFrame(child, message);
+          }
+        },
+        onExit: (info) => {
+          staged.cleanup();
+          if (child !== this.attempts.active) return;
+          if (
+            booting &&
+            !isFinalAttempt &&
+            isPiLockContention(info.stderrTail)
+          ) {
+            this.extensionReady.reject(new PiRpcChildExitedError(info));
+            return;
+          }
+          this.handleActiveChildExit(info);
+        },
+        onExtensionUiRequest: uiCallback
+          ? (request) => {
+              if (child === this.attempts.active) uiCallback(request);
+            }
+          : undefined,
+      });
+      ownedByChild = true;
+      this.attempts.adopt(child);
+
+      const budgetMs = piReadinessTimeoutMs();
+      const deadline = Date.now() + budgetMs;
+      let initialState: PiRpcSessionState;
+      try {
+        initialState = await this.getState(budgetMs);
+        await this.waitForExtensionReady(
+          Math.max(1, deadline - Date.now()),
+          child,
+        );
+      } catch (error) {
+        if (error instanceof PiRpcRequestTimeoutError) {
+          throw formatPiStartupTimeoutError(budgetMs, child.recentStderr);
+        }
+        if (
+          error instanceof PiRpcChildExitedError &&
+          isPiLockContention(error.message)
+        ) {
+          return { ok: false, error };
+        }
+        throw error;
+      } finally {
+        booting = false;
+      }
+
+      return verifySessionModel(this.options.model, initialState);
+    } catch (error) {
+      if (!ownedByChild) staged.cleanup();
+      throw error;
+    }
+  }
+
+  private waitForExtensionReady(
+    timeoutMs: number,
+    child: PiRpcChild,
+  ): Promise<void> {
+    if (child.exited) {
+      return Promise.reject(
+        new Error("pi exited before its extension reported ready"),
+      );
+    }
+    const signal = this.extensionReady;
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error("pi extension did not report ready in time"));
+      }, timeoutMs);
+      timer.unref?.();
+      signal.promise.then(
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        (error: Error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  private async sendWithAuthRetry(
     child: PiRpcChild,
     command: Record<string, unknown>,
     timeoutMs?: number,
   ): Promise<void> {
     for (let attempt = 0; ; attempt += 1) {
+      if (this.isCancelledFor(child)) {
+        throw new Error("Pi session stopped");
+      }
       try {
         await child.requestOk(command, timeoutMs);
         return;
       } catch (error) {
         if (
-          !(error instanceof Error) ||
-          error instanceof PiRpcChildExitedError ||
-          !error.message.startsWith("No API key found for ") ||
-          attempt >= PI_TRANSIENT_AUTH_MAX_RETRIES
+          this.isCancelledFor(child) ||
+          !isRetryableAuthError(error) ||
+          attempt >= TRANSIENT_RETRY_LIMIT
         ) {
           throw error;
         }
-        await waitForPiTransientAuthRetry();
+        await sleepJitteredRetry(this.stopController.signal);
+        if (this.isCancelledFor(child)) {
+          throw new Error("Pi session stopped");
+        }
       }
     }
   }
 
-  private handleEvent(raw: Record<string, unknown>, released = false): void {
-    if (typeof raw.type !== "string") {
-      return;
-    }
-    const event = raw as PiRpcEvent;
-    if (!released && this.holdPossibleOverflowEnd(event)) {
-      return;
-    }
-    this.trackProcessingState(event);
-    this.observeInputConsumption(event);
-    this.observeTerminalSteerSettlement(event);
+  private routeReleasedEvent(
+    event: PiRpcEvent,
+    pairedLeafId: string | null,
+  ): void {
+    this.syncLifecycleFlags(event);
+    this.inputTracker.observeEvent(event);
+
     if (event.type === "agent_end") {
-      this.deliverInOrder(async () => {
-        const leafId = await this.takeAgentEndLeaf();
-        if (leafId !== null) {
-          this.lastKnownLeafId = leafId;
-        }
+      void this.sequencer.enqueueDelivery(() => {
+        if (pairedLeafId !== null) this.latestLeafId = pairedLeafId;
         this.onEvent({
           ...event,
-          ...(this.lastKnownLeafId === null
-            ? {}
-            : { providerCheckpointId: this.lastKnownLeafId }),
+          ...(this.latestLeafId !== null
+            ? { providerCheckpointId: this.latestLeafId }
+            : {}),
         });
-        this.settleRun(event);
+        if (event["willRetry"] !== true) {
+          this.pendingRuns.shift()?.(extractRunOutcome(event));
+        }
       });
       return;
     }
+
     if (event.type === "turn_end" || event.type === "compaction_end") {
-      const delivery = this.deliverInOrder(async () => {
-        await this.refreshContextUsage().catch(() => undefined);
+      const delivery = this.sequencer.enqueueDelivery(async () => {
+        await this.syncSessionStats(event).catch(() => undefined);
         this.onEvent(event);
       });
-      if (event.type === "compaction_end" && event.reason === "manual") {
-        this.manualCompactionCompletionCount += 1;
-        this.lastCompactionEndDelivery = delivery;
+      if (event.type === "compaction_end" && event["reason"] === "manual") {
+        this.manualCompactionEpoch += 1;
+        this.manualCompactionBarrier = delivery;
       }
       return;
     }
-    this.deliverInOrder(() => {
-      this.onEvent(event);
-    });
+
+    void this.sequencer.enqueueDelivery(() => this.onEvent(event));
   }
 
-  /**
-   * Pi reports a context overflow as a failed run, then may compact and retry
-   * on its own. Hold a failed agent_end until Pi decides: a retry is passed on
-   * as `willRetry`, so the turn stays open and stoppable like Pi's other
-   * retries. A failed overflow compaction attaches its error, so the run
-   * fails even when Pi's reply was only cut off. Anything else releases it
-   * unchanged.
-   */
-  private holdPossibleOverflowEnd(event: PiRpcEvent): boolean {
-    const held = this.heldOverflowEnd;
-    if (held === null) {
-      if (event.type !== "agent_end" || event.willRetry === true) {
-        return false;
-      }
-      const messages = Array.isArray(event.messages) ? event.messages : [];
-      const last = messages[messages.length - 1] as
-        | { role?: string; stopReason?: string }
-        | undefined;
-      if (
-        last?.role !== "assistant" ||
-        (last.stopReason !== "error" && last.stopReason !== "length")
-      ) {
-        return false;
-      }
-      this.heldOverflowEnd = {
-        event,
-        timer: setTimeout(
-          () => this.releaseOverflowEnd(false),
-          OVERFLOW_DECISION_WAIT_MS,
-        ),
-      };
-      return true;
-    }
-    if (event.reason === "overflow" && event.type === "compaction_start") {
-      if (held.timer !== null) {
-        clearTimeout(held.timer);
-        held.timer = null;
-      }
-      return false;
-    }
-    if (event.reason === "overflow" && event.type === "compaction_end") {
-      const willRetry = event.willRetry === true && event.aborted !== true;
-      this.releaseOverflowEnd(
-        willRetry,
-        willRetry || event.aborted === true ? undefined : event.errorMessage,
-      );
-      return false;
-    }
-    if (event.type === "agent_start" || event.type === "compaction_start") {
-      this.releaseOverflowEnd(false);
-    }
-    return false;
-  }
-
-  private releaseOverflowEnd(
-    willRetry: boolean,
-    recoveryError?: unknown,
-  ): void {
-    const held = this.heldOverflowEnd;
-    if (held === null) {
-      return;
-    }
-    this.heldOverflowEnd = null;
-    if (held.timer !== null) {
-      clearTimeout(held.timer);
-    }
-    this.handleEvent(
-      willRetry
-        ? { ...held.event, willRetry }
-        : typeof recoveryError === "string"
-          ? { ...held.event, recoveryError }
-          : held.event,
-      true,
-    );
-  }
-
-  private deliverInOrder(deliver: () => void | Promise<void>): Promise<void> {
-    const next = this.deliveryChain.then(deliver, deliver);
-    this.deliveryChain = next.catch(() => undefined);
-    return this.deliveryChain;
-  }
-
-  private settleRun(event: PiRpcEvent): void {
-    if (event.willRetry === true) {
-      return;
-    }
-    const pending = this.pendingRunSettlements.shift();
-    if (!pending) {
-      return;
-    }
-    const messages = Array.isArray(event.messages) ? event.messages : [];
-    const last = messages[messages.length - 1] as
-      | { role?: string; stopReason?: string; errorMessage?: string }
-      | undefined;
-    if (typeof event.recoveryError === "string") {
-      pending.resolve({ error: new Error(event.recoveryError) });
-      return;
-    }
-    if (
-      last?.role === "assistant" &&
-      last.stopReason === "error" &&
-      typeof last.errorMessage === "string"
-    ) {
-      pending.resolve({ error: new Error(last.errorMessage) });
-      return;
-    }
-    pending.resolve({});
-  }
-
-  private dropRunSettlement(): void {
-    this.pendingRunSettlements.pop();
-  }
-
-  private async refreshLeafId(
-    timeoutMs = CHANNEL_REQUEST_TIMEOUT_MS,
-  ): Promise<void> {
-    const child = this.child;
-    if (!child || child.exited) {
-      return;
-    }
-    const data = (await this.channelRequest({ method: "leaf" }, timeoutMs)) as
-      | { leafId?: string | null }
-      | undefined;
-    if (data && typeof data.leafId === "string") {
-      this.lastKnownLeafId = data.leafId;
-    }
-  }
-
-  private takeAgentEndLeaf(): Promise<string | null> {
-    const queued = this.agentEndLeafReports.shift();
-    if (queued !== undefined) {
-      return Promise.resolve(queued);
-    }
-    return new Promise<string | null>((resolve) => {
-      const timer = setTimeout(() => {
-        if (this.agentEndLeafWaiter === settle) {
-          this.agentEndLeafWaiter = null;
+  private syncLifecycleFlags(event: PiRpcEvent): void {
+    const manual = event["reason"] === "manual";
+    switch (event.type) {
+      case "compaction_start":
+        if (manual) {
+          this.isProcessing = true;
+        } else {
+          this.autoCompactionGate ??= makeDeferred();
+          this.onAutoCompaction?.(true);
         }
-        resolve(null);
-      }, AGENT_END_LEAF_TIMEOUT_MS);
-      timer.unref?.();
-      const settle = (leafId: string | null) => {
-        clearTimeout(timer);
-        resolve(leafId);
-      };
-      this.agentEndLeafWaiter = settle;
-    });
+        break;
+      case "compaction_end":
+        if (this.autoCompactionGate) {
+          this.autoCompactionGate.resolve();
+          this.autoCompactionGate = undefined;
+          this.onAutoCompaction?.(false);
+        }
+        if (manual) this.isProcessing = false;
+        break;
+      case "agent_start":
+        this.isProcessing = true;
+        break;
+      case "agent_end":
+        if (event["willRetry"] !== true) this.isProcessing = false;
+        break;
+    }
   }
 
-  private async refreshContextUsage(): Promise<void> {
-    const child = this.child;
-    if (!child || child.exited) {
-      return;
+  private async fetchCurrentLeaf(timeoutMs: number): Promise<void> {
+    const child = this.attempts.active;
+    if (!child || child.exited) return;
+    const reply = (await this.channelBroker.request(
+      child,
+      { method: "leaf" },
+      timeoutMs,
+    )) as { leafId?: unknown } | undefined;
+    if (typeof reply?.leafId === "string") {
+      this.latestLeafId = reply.leafId;
     }
-    const data = (await child.requestOk({ type: "get_session_stats" })) as
-      | {
-          contextUsage?: { tokens?: number | null; contextWindow?: number };
-        }
+  }
+
+  private async syncSessionStats(event: PiRpcEvent): Promise<void> {
+    const afterEstimate = (
+      event["result"] as { estimatedTokensAfter?: unknown } | undefined
+    )?.estimatedTokensAfter;
+    if (event.type === "compaction_end" && typeof afterEstimate === "number") {
+      this.pendingPostCompactTokens = afterEstimate;
+    }
+    const fallbackTokens = this.pendingPostCompactTokens;
+    if (event.type === "turn_end") this.pendingPostCompactTokens = null;
+
+    const child = this.attempts.active;
+    if (!child || child.exited) return;
+    const stats = (await child.requestOk({ type: "get_session_stats" })) as
+      | { contextUsage?: { tokens?: unknown; contextWindow?: unknown } }
       | undefined;
-    const usage = data?.contextUsage;
+    const usage = stats?.contextUsage;
     if (usage && typeof usage.contextWindow === "number") {
-      this.lastContextUsage = {
-        tokens: typeof usage.tokens === "number" ? usage.tokens : null,
+      this.observedContextUsage = {
+        tokens:
+          typeof usage.tokens === "number" ? usage.tokens : fallbackTokens,
         contextWindow: usage.contextWindow,
       };
     }
   }
 
-  private handleChannelMessage(message: Record<string, unknown>): void {
-    const child = this.child;
-    if (message.kind === "ready") {
-      this.ready.resolve();
-      return;
-    }
-    if (message.kind === "agent-end-leaf") {
-      const leafId = typeof message.leafId === "string" ? message.leafId : null;
-      const waiter = this.agentEndLeafWaiter;
-      if (waiter) {
-        this.agentEndLeafWaiter = null;
-        waiter(leafId);
-      } else {
-        this.agentEndLeafReports.push(leafId);
-      }
-      return;
-    }
-    if (message.kind === "tool-call" && child) {
-      const id = String(message.id);
-      const toolName = String(message.toolName);
-      const toolArgs =
-        typeof message.arguments === "object" && message.arguments !== null
-          ? (message.arguments as Record<string, unknown>)
-          : {};
-      void this.forwardToolCall(toolName, toolArgs).then(
-        (result) => {
-          child.sendChannel({
-            kind: "tool-result",
-            id,
-            content: buildBridgeToolCallContent(result),
-            isError: result.isError === true,
-          });
-        },
-        (error: unknown) => {
-          child.sendChannel({
-            kind: "tool-result",
-            id,
-            content: [
-              {
-                type: "text",
-                text: error instanceof Error ? error.message : String(error),
-              },
-            ],
-            isError: true,
-          });
-        },
-      );
-      return;
-    }
-    if (message.kind === "reply") {
-      const reply = this.channelReplies.get(String(message.id));
-      if (!reply) {
-        return;
-      }
-      this.channelReplies.delete(String(message.id));
-      if (typeof message.error === "string") {
-        reply.reject(new Error(message.error));
-      } else {
-        reply.resolve(message.result);
-      }
-    }
-  }
-
-  private channelRequest(
-    request: Record<string, unknown>,
-    timeoutMs = CHANNEL_REQUEST_TIMEOUT_MS,
-  ): Promise<unknown> {
-    const child = this.requireChild();
-    this.nextChannelRequestId += 1;
-    const id = `cr-${this.nextChannelRequestId}`;
-    return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.channelReplies.delete(id);
-        reject(
-          new Error(`pi extension did not answer ${String(request.method)}`),
-        );
-      }, timeoutMs);
-      timer.unref?.();
-      this.channelReplies.set(id, {
-        resolve: (result) => {
-          clearTimeout(timer);
-          resolve(result);
-        },
-        reject: (error) => {
-          clearTimeout(timer);
-          reject(error);
-        },
-      });
-      child.sendChannel({ kind: "request", id, ...request });
-    });
-  }
-
-  private handleExit(info: PiRpcChildExitInfo): void {
-    if (this.heldOverflowEnd?.timer) {
-      clearTimeout(this.heldOverflowEnd.timer);
-    }
-    this.heldOverflowEnd = null;
-    this.ready.reject(new PiRpcChildExitedError(info));
-    for (const [, reply] of this.channelReplies) {
-      reply.reject(new PiRpcChildExitedError(info));
-    }
-    this.channelReplies.clear();
-    const leafWaiter = this.agentEndLeafWaiter;
-    if (leafWaiter) {
-      this.agentEndLeafWaiter = null;
-      leafWaiter(null);
-    }
-    this.rejectPendingInputConsumptions("Pi exited before input was consumed");
-    for (const pending of this.pendingRunSettlements.splice(0)) {
-      pending.resolve({ error: new PiRpcChildExitedError(info) });
-    }
-    this.isProcessing = false;
-    this.isCompacting = false;
-    if (!this.closed) {
-      this.onDone(new PiRpcChildExitedError(info));
-    }
-  }
-
-  private trackProcessingState(event: PiRpcEvent): void {
-    if (
-      event.type === "agent_start" ||
-      (event.type === "compaction_start" && event.reason === "manual")
-    ) {
-      this.isProcessing = true;
-    }
-    if (event.type === "agent_end" && event.willRetry !== true) {
-      this.isProcessing = false;
-    }
-    if (event.type === "compaction_end" && event.reason === "manual") {
-      this.isProcessing = false;
-    }
-  }
-
-  private trackPendingInputConsumption(
-    queue: PiInputQueue,
-  ): TrackedInputConsumption {
-    let resolvePromise: () => void = () => undefined;
-    let rejectPromise: (error: Error) => void = () => undefined;
-    const promise = new Promise<void>((resolve, reject) => {
-      resolvePromise = resolve;
-      rejectPromise = reject;
-    });
-    const pending: PendingInputConsumption = {
-      queue,
-      queuedText: null,
-      reject: rejectPromise,
-      resolve: resolvePromise,
-    };
-    this.pendingInputConsumptions.push(pending);
-    void promise.catch(() => undefined);
-    return { pending, promise };
-  }
-
-  private observeInputConsumption(event: PiRpcEvent): void {
-    if (event.type !== "queue_update") {
-      return;
-    }
-    this.observeQueue("steering", toStringArray(event.steering));
-    this.observeQueue("followUp", toStringArray(event.followUp));
-  }
-
-  private observeQueue(
-    queue: PiInputQueue,
-    queuedTexts: readonly string[],
+  private routeChannelFrame(
+    child: PiRpcChild,
+    message: Record<string, unknown>,
   ): void {
-    const lastObserved = this.lastObservedQueues[queue];
-    const added = listMultisetDifference(queuedTexts, lastObserved);
-    const removed = listMultisetDifference(lastObserved, queuedTexts);
-    this.lastObservedQueues[queue] = [...queuedTexts];
-    for (const queuedText of added) {
-      const pending = this.pendingInputConsumptions.find(
-        (entry) => entry.queue === queue && entry.queuedText === null,
-      );
-      if (!pending) {
+    switch (message["kind"]) {
+      case "ready":
+        this.extensionReady.resolve();
         break;
-      }
-      pending.queuedText = queuedText;
-    }
-    for (const queuedText of removed) {
-      const pending = this.pendingInputConsumptions.find(
-        (entry) => entry.queue === queue && entry.queuedText === queuedText,
-      );
-      if (pending) {
-        this.resolvePendingInputConsumption(pending);
-      }
-    }
-  }
-
-  private observeTerminalSteerSettlement(event: PiRpcEvent): void {
-    if (event.type === "agent_end") {
-      if (event.willRetry !== true) {
-        this.scheduleTerminalSteerSettlement();
-      }
-      return;
-    }
-    if (event.type === "auto_retry_start") {
-      this.autoRetryInProgress = true;
-      this.clearTerminalSteerSettlement();
-      return;
-    }
-    if (event.type === "auto_retry_end") {
-      this.autoRetryInProgress = false;
-      if (event.success !== true) {
-        this.rejectPendingInputConsumptions(
-          "Pi auto retry ended before steer was consumed",
-          "steering",
-        );
-      }
+      case "agent-end-leaf":
+        this.sequencer.acceptLeafReport({
+          leafId:
+            typeof message["leafId"] === "string" ? message["leafId"] : null,
+          continuing: message["continuing"] === true,
+        });
+        break;
+      case "tool-call":
+        this.dispatchToolCallFrame(child, message);
+        break;
+      case "reply":
+        this.channelBroker.handleReply(message);
+        break;
     }
   }
 
-  private scheduleTerminalSteerSettlement(): void {
-    if (
-      !this.pendingInputConsumptions.some(
-        (entry) => entry.queue === "steering",
-      ) ||
-      this.terminalSteerSettlement !== null
-    ) {
-      return;
-    }
-    const child = this.child;
-    if (!child || child.exited) {
-      return;
-    }
-    const settlement = child
-      .request({ type: "get_state" })
-      .then((response) => {
-        const state = (response.data ?? {}) as Partial<PiRpcSessionState>;
-        return state.isStreaming === true;
-      })
-      .catch(() => false)
-      .then((streaming) => {
-        if (this.terminalSteerSettlement !== settlement) {
-          return;
-        }
-        this.terminalSteerSettlement = null;
-        if (this.autoRetryInProgress || streaming) {
-          return;
-        }
-        this.rejectPendingInputConsumptions(
-          "Pi turn ended before steer was consumed",
-          "steering",
-        );
-      });
-    this.terminalSteerSettlement = settlement;
-  }
-
-  private clearTerminalSteerSettlement(): void {
-    this.terminalSteerSettlement = null;
-  }
-
-  private resolvePendingInputConsumption(
-    pending: PendingInputConsumption,
+  private dispatchToolCallFrame(
+    child: PiRpcChild,
+    message: Record<string, unknown>,
   ): void {
-    const index = this.pendingInputConsumptions.indexOf(pending);
-    if (index === -1) {
-      return;
-    }
-    this.pendingInputConsumptions.splice(index, 1);
-    pending.resolve();
+    const id = String(message["id"]);
+    const toolName = String(message["toolName"]);
+    const rawArgs = message["arguments"];
+    const toolArgs =
+      typeof rawArgs === "object" && rawArgs !== null
+        ? (rawArgs as Record<string, unknown>)
+        : {};
+
+    void this.forwardToolCall(toolName, toolArgs).then(
+      (result) => {
+        child.sendChannel({
+          kind: "tool-result",
+          id,
+          content: buildBridgeToolCallContent(result),
+          isError: result.isError === true,
+        });
+      },
+      (error: unknown) => {
+        child.sendChannel({
+          kind: "tool-result",
+          id,
+          content: [
+            {
+              type: "text",
+              text: error instanceof Error ? error.message : String(error),
+            },
+          ],
+          isError: true,
+        });
+      },
+    );
   }
 
-  private rejectPendingInputConsumption(
-    pending: PendingInputConsumption,
-    error: Error,
-  ): void {
-    const index = this.pendingInputConsumptions.indexOf(pending);
-    if (index === -1) {
-      return;
-    }
-    this.pendingInputConsumptions.splice(index, 1);
-    pending.reject(error);
-  }
+  private handleActiveChildExit(info: PiRpcChildExitInfo): void {
+    const exitError = new PiRpcChildExitedError(info);
+    this.autoCompactionGate?.reject(exitError);
+    this.sequencer.reset();
+    this.extensionReady.reject(exitError);
+    this.channelBroker.rejectAll(exitError);
+    this.inputTracker.rejectAll("Pi exited before input was consumed");
 
-  private rejectPendingInputConsumptions(
-    message: string,
-    queue?: PiInputQueue,
-  ): void {
-    this.clearTerminalSteerSettlement();
-    for (const pending of this.pendingInputConsumptions.splice(0)) {
-      if (queue !== undefined && pending.queue !== queue) {
-        this.pendingInputConsumptions.push(pending);
-        continue;
-      }
-      pending.reject(new Error(message));
+    for (const resolveRun of this.pendingRuns.splice(0)) {
+      resolveRun({ error: exitError });
+    }
+
+    this.isProcessing = false;
+    this.manualCompactionActive = false;
+    if (!this.stopController.signal.aborted) {
+      this.onDone(exitError);
     }
   }
-}
-
-function createDeferred(): {
-  promise: Promise<void>;
-  resolve: () => void;
-  reject: (error: Error) => void;
-} {
-  let resolve: () => void = () => undefined;
-  let reject: (error: Error) => void = () => undefined;
-  const promise = new Promise<void>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  void promise.catch(() => undefined);
-  return { promise, resolve, reject };
-}
-
-function asError(error: unknown): Error {
-  return error instanceof Error ? error : new Error(String(error));
-}
-
-function toStringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((entry): entry is string => typeof entry === "string")
-    : [];
-}
-
-function listMultisetDifference(
-  source: readonly string[],
-  subtract: readonly string[],
-): string[] {
-  const remaining = [...subtract];
-  const difference: string[] = [];
-  for (const entry of source) {
-    const index = remaining.indexOf(entry);
-    if (index === -1) {
-      difference.push(entry);
-      continue;
-    }
-    remaining.splice(index, 1);
-  }
-  return difference;
 }

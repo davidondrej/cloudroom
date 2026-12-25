@@ -1,10 +1,12 @@
 import {
   memo,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type MouseEvent,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -12,7 +14,7 @@ import type { Host, ProjectSource, PromptTextMention } from "@cloudroom/domain";
 import type { SystemEnvironmentProvider } from "@cloudroom/server-contract";
 import type { ComposerView } from "@cloudroom/plugin-sdk";
 import { OverlayCloseFocusContext } from "@cloudroom/shared-ui/overlay-trigger";
-import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
+import type { ComposerTextEffectSource } from "@/lib/composer/registry";
 import { ComposerBannersSlot } from "@/components/plugin/PluginComposerBanners";
 import { PROMPT_STACK_TRACK_CLASS } from "@/components/promptbox/banner/PromptStackCard";
 import {
@@ -49,11 +51,15 @@ import { usePromptModePermissionDisplay } from "@/components/promptbox/usePrompt
 import { PROMPT_PLACEHOLDER_HINT } from "@/components/promptbox/follow-up-placeholder";
 import { usePromptVoice } from "@/components/promptbox/usePromptVoice";
 import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
+import { HOME_VOICE_TARGET, useUnsentVoice } from "@/hooks/useUnsentVoice";
+import { useDeepSeekOffer } from "@/components/promptbox/DeepSeekOffer";
 import {
   ProjectNudgeHint,
   useProjectNudge,
 } from "@/components/promptbox/ProjectNudge";
 import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
+import { CompactHomeComposerContext } from "@/views/RootComposeCompactHome";
+import { macIsOff } from "@/cloud/cloud-mode";
 import {
   EnvironmentPickerUI,
   type EnvironmentPickerMachines,
@@ -164,6 +170,8 @@ interface NewThreadPromptBoxUIProps {
 
   project?: NewThreadProjectConfig;
   execution: ExecutionControlsProps;
+  /** Offers DeepSeek while the picked harness's plan is mostly used. */
+  offerDeepSeek?: boolean;
 }
 
 function promptLocationCommands(
@@ -246,6 +254,7 @@ export const NewThreadPromptBoxUI = memo(function NewThreadPromptBoxUI({
   modeConfig,
   project,
   execution,
+  offerDeepSeek,
 }: NewThreadPromptBoxUIProps) {
   const promptBoxRef = useRef<PromptBoxHandle>(null);
   useEffect(() => {
@@ -311,6 +320,7 @@ export const NewThreadPromptBoxUI = memo(function NewThreadPromptBoxUI({
           modeConfig={modeConfig}
           project={project}
           execution={execution}
+          offerDeepSeek={offerDeepSeek}
           voice={voice}
           onComposerLayoutChange={setComposerLayout}
         />
@@ -349,6 +359,7 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
   modeConfig,
   project,
   execution,
+  offerDeepSeek = false,
   voice,
   onComposerLayoutChange,
 }: DefaultNewThreadComposerProps) {
@@ -371,13 +382,59 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
               providerId,
             ),
             providerId,
-            writeLastKnown: false,
           }),
         )
       ).models.map(({ model }) => model),
     [environmentId, hostId, projectId, queryClient],
   );
   const placeholder = placeholderOverride ?? NEW_THREAD_PROMPT_PLACEHOLDER;
+  // The phone home's composer rests as one slim row (+, a short prompt, mic or send) and opens on focus; it closes
+  // again when focus leaves and it's empty. A picker's menu or sheet keeps it open.
+  const slimWhenIdle = useContext(CompactHomeComposerContext);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const [isOpen, setIsOpen] = useState(false);
+  const setOpen = useCallback(
+    (next: boolean) => {
+      setIsOpen((current) => {
+        if (current !== next) promptBoxRef.current?.captureHeightForLayoutChange();
+        return next;
+      });
+    },
+    [promptBoxRef],
+  );
+  const unsentVoice = useUnsentVoice(
+    voice.draftScope ?? HOME_VOICE_TARGET.draftScope,
+  );
+  // An upload error, or why a voice message didn't send, keeps it open, so it shows.
+  const isSlim =
+    slimWhenIdle &&
+    !isOpen &&
+    value.trim() === "" &&
+    (attachments.items?.length ?? 0) === 0 &&
+    !attachments.error &&
+    (attachments.failures?.length ?? 0) === 0 &&
+    !unsentVoice.some(({ reason }) => reason);
+  // A tap opens it. iOS raises the keyboard only for focus inside the tap itself, so the editor (always mounted) is
+  // focused right here, and the layout changes on click, after the touch ends: a box that grows under the finger
+  // (pointerdown) takes the tap away from the editor. Its buttons (+, mic) act without opening.
+  const openOnTap = slimWhenIdle
+    ? (event: MouseEvent) => {
+        // A tap in a portal (the + menu's sheet and its backdrop) bubbles here through React, not the DOM: not ours.
+        if (!(event.target instanceof Element) || !shellRef.current?.contains(event.target)) return;
+        if (event.target.closest("button, a, [role='button']")) return;
+        shellRef.current?.querySelector<HTMLElement>("[contenteditable='true'], textarea")?.focus();
+        setOpen(true);
+      }
+    : undefined;
+  const closeWhenFocusLeaves = slimWhenIdle
+    ? () =>
+        window.setTimeout(() => {
+          const active = document.activeElement;
+          if (shellRef.current?.contains(active)) return;
+          if (active?.closest('[role="menu"], [role="listbox"], [role="dialog"], [data-radix-popper-content-wrapper]')) return;
+          setOpen(false);
+        })
+    : undefined;
   const placeholderHint =
     placeholderOverride === undefined && !isProjectlessPrompt
       ? PROMPT_PLACEHOLDER_HINT
@@ -405,6 +462,16 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
           return true;
         }
       : undefined;
+  const { cloud, machines } = modeConfig.environment;
+  const offer = useDeepSeekOffer({
+    text: value,
+    execution,
+    hostId:
+      cloud?.selected || hostId === machines?.primaryHostId ? undefined : hostId,
+    enabled: offerDeepSeek,
+    loadModels,
+    focusPrompt,
+  });
   const executionCommandsEnabled =
     !execution.disabled &&
     !execution.model.isLoading &&
@@ -433,6 +500,9 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
       data-app-composer=""
       data-app-composer-role="primary"
       data-promptbox-shell=""
+      ref={shellRef}
+      onClickCapture={openOnTap}
+      onBlurCapture={closeWhenFocusLeaves}
       className="w-full"
       onKeyDownCapture={
         nudgeProject
@@ -449,6 +519,7 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
           {modeConfig.banner}
         </ComposerBannersSlot>
       </div>
+      {offer.aboveInput}
       <PromptBoxInternal
         id={id}
         promptBoxRef={promptBoxRef}
@@ -457,6 +528,7 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
         onChange={onChange}
         onSubmit={onSubmit}
         onEnterKey={switchOnEnter}
+        onTabKey={offer.onTabKey}
         textEffects={textEffects}
         onComposerLayoutChange={onComposerLayoutChange}
         history={history}
@@ -482,8 +554,19 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
         placeholder={placeholder}
         placeholderHint={placeholderHint}
         header={modeConfig.header}
-        footerStart={<ExecutionControls {...execution} />}
+        footerStart={
+          <>
+            <ExecutionControls {...execution} hideEffortSteps={offer.isShown} />
+            {offer.inRow}
+          </>
+        }
         telemetryExecution={modeConfig.environment.cloud?.selected ? "cloud_sandbox" : "local"}
+        compact={
+          slimWhenIdle
+            ? { isCompact: isSlim, placeholder: macIsOff() ? "Start a Cloud thread…" : "Start a thread…", withPlus: true }
+            : undefined
+        }
+        heightAnimationKey={slimWhenIdle ? (isSlim ? "slim" : "open") : undefined}
       />
       <OverlayCloseFocusContext.Provider value={focusPrompt}>
         <div className="mt-1 flex select-none items-center justify-between gap-2 px-3.5">

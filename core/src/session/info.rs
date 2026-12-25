@@ -48,7 +48,7 @@ async fn projects(
     ConnectInfo(peer): ConnectInfo<Peer>,
     Query(query): Query<ProjectsQuery>,
 ) -> Result<Json<Value>, Failure> {
-    let _ = caller(&m, peer, "project list")?;
+    let session = caller(&m, peer, "project list")?;
     let Some(api) = &m.history.api else {
         return Err(fail(
             StatusCode::CONFLICT,
@@ -59,15 +59,20 @@ async fn projects(
         "include_personal",
         if query.include_personal { "1" } else { "0" },
     )];
-    let answer = match api.get("projects", &ask).await {
-        Err(super::history::ApiError::Status(404, _)) => {
-            return Err(fail(
-                StatusCode::BAD_GATEWAY,
-                "Cloudroom's website can't list projects yet. Try again after it updates.",
-            ));
-        }
-        answer => answer.map_err(|error| website_failure(error, "list the user's projects"))?,
-    };
+    let answer =
+        match super::history::with_unlock(&m, Some(&session), "list your projects", None, || {
+            api.get("projects", &ask)
+        })
+        .await
+        {
+            Err(super::history::ApiError::Status(404, _)) => {
+                return Err(fail(
+                    StatusCode::BAD_GATEWAY,
+                    "Cloudroom's website can't list projects yet. Try again after it updates.",
+                ));
+            }
+            answer => answer.map_err(|error| website_failure(error, "list the user's projects"))?,
+        };
     Ok(Json(answer))
 }
 
@@ -283,6 +288,9 @@ pub async fn provider_cli(args: &[String]) -> io::Result<i32> {
     }
 }
 
+/// Core's `/projects` route reads this flag as a `bool`, so it must say `true`, not `1`.
+const PERSONAL_PROJECTS: &str = "/projects?include_personal=true";
+
 /// `room-cli project list [--include-personal]`. Other project subcommands run on the user's computer.
 pub async fn project_cli(args: &[String]) -> io::Result<i32> {
     let words: Vec<&str> = args
@@ -291,9 +299,9 @@ pub async fn project_cli(args: &[String]) -> io::Result<i32> {
         .filter(|word| *word != "--json")
         .collect();
     match words.as_slice() {
-        ["list"] => print("/projects", crate::mac::READ).await,
+        ["list"] => print("/projects", crate::mac::UNLOCK_WAIT).await,
         ["list", "--include-personal"] | ["--include-personal", "list"] => {
-            print("/projects?include_personal=1", crate::mac::READ).await
+            print(PERSONAL_PROJECTS, crate::mac::UNLOCK_WAIT).await
         }
         [] | ["--help"] | ["-h"] | ["list", "--help"] | ["list", "-h"] => {
             println!("room-cli project list [--include-personal]");
@@ -307,5 +315,17 @@ pub async fn project_cli(args: &[String]) -> io::Result<i32> {
             println!("room-cli project list [--include-personal]");
             Ok(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn include_personal_path_parses() {
+        let uri = PERSONAL_PROJECTS.parse().unwrap();
+        let Query(query) = Query::<ProjectsQuery>::try_from_uri(&uri).unwrap();
+        assert!(query.include_personal);
     }
 }

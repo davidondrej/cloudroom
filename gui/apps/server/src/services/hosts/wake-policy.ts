@@ -1,81 +1,87 @@
-import { type HostDaemonRpcCommand } from "@cloudroom/host-daemon-contract";
-
-const hostCommandWakePolicy = {
-  "thread.rewind.discard": "never",
-  "thread.rewind.prepare": "work",
-  "thread.start": "work",
-  "turn.submit": "work",
-  "thread.stop": "never",
-  "thread.teleport": "work",
-  "thread.storage.delete": "never",
-  "thread.goal.clear": "never",
-  "thread.goal.set": "never",
-  "thread.plan.cancel": "never",
-  "thread.rename": "never",
-  "thread.archive": "never",
-  "thread.processes.stop": "never",
-  "thread.unarchive": "never",
-  "interactive.resolve": "never",
-  "environment.attach": "work",
-  "project.clone": "work",
-  "environment.attach.cancel": "never",
-  "workspace.commit": "work",
-  "workspace.pull_request_action": "work",
-  "desktop.browser.list_instances": "work",
-  "desktop.browser.list_tabs": "work",
-  "desktop.browser.create_tab": "work",
-  "desktop.browser.reveal_tab": "work",
-  "desktop.browser.close_tab": "never",
-  "desktop.browser.capture_tab": "work",
-  "desktop.browser.acquire_control": "work",
-  "desktop.browser.open_connection": "work",
-  "desktop.browser.release_control": "never",
-  "desktop.browser.list_import_sources": "work",
-  "desktop.browser.import_cookies": "work",
-  "host.list_files": "work",
-  "host.list_paths": "work",
-  "host.mkdir": "work",
-  "claude.setup_token": "work",
-  "host.move_path": "work",
-  "host.remove_path": "work",
-  "host.browse_directory": "work",
-  "host.paths_exist": "work",
-  "project.inspect": "work",
-  "project.clone_default_path": "work",
-  "host.pick_folder": "work",
-  "environment.hook.run": "work",
-  "environment.hook.cancel": "never",
-  "plugin.host.call": "work",
-  "plugin.host.cancel": "never",
-  "plugin.host.dispose": "never",
-  "connect-tunnel.ensure-identity": "work",
-  "host.list_commands": "work",
-  "host.list_skills": "work",
-  "host.delete_skill": "work",
-  "host.write_skill": "work",
-  "host.install_global_skills": "work",
-  "host.global_skills_status": "work",
-  "host.inspect_git_source": "work",
-  "host.list_branch_options": "work",
-  "host.file_metadata": "work",
-  "host.read_file": "work",
-  "host.read_file_relative": "work",
-  "host.write_file": "work",
-  "provider.list_models": "work",
-  "provider.health": "work",
-  "provider.installation.status": "work",
-  "provider.installation.run": "work",
-  "provider.usage": "work",
-  "workspace.status": "work",
-  "workspace.diff": "work",
-  "workspace.diffFiles": "work",
-  "workspace.diffPatch": "work",
-  "workspace.pull_request": "work",
-} satisfies Record<HostDaemonRpcCommand["type"], "never" | "work">;
+import type { HostDaemonRpcCommand } from "@cloudroom/host-daemon-contract";
 
 export function hostCommandMayWake(command: HostDaemonRpcCommand): boolean {
-  if (command.type === "environment.hook.run" && command.kind === "teardown") {
-    return false;
+  switch (command.type) {
+    case "environment.hook.run":
+      return command.kind !== "teardown";
+
+    case "thread.rewind.discard":
+    case "thread.stop":
+    case "thread.storage.delete":
+    case "thread.goal.clear":
+    case "thread.goal.set":
+    case "thread.plan.cancel":
+    case "thread.rename":
+    case "thread.archive":
+    case "thread.processes.stop":
+    case "thread.unarchive":
+    case "interactive.resolve":
+    case "environment.attach.cancel":
+    case "desktop.browser.close_tab":
+    case "desktop.browser.release_control":
+    case "environment.hook.cancel":
+    case "plugin.host.cancel":
+    case "plugin.host.dispose":
+      return false;
+
+    case "thread.rewind.prepare":
+    case "thread.start":
+    case "turn.submit":
+    case "thread.teleport":
+    case "environment.attach":
+    case "project.clone":
+    case "workspace.commit":
+    case "workspace.pull_request_action":
+    case "desktop.browser.list_instances":
+    case "desktop.browser.list_tabs":
+    case "desktop.browser.create_tab":
+    case "desktop.browser.reveal_tab":
+    case "desktop.browser.capture_tab":
+    case "desktop.browser.acquire_control":
+    case "desktop.browser.open_connection":
+    case "desktop.browser.list_import_sources":
+    case "desktop.browser.import_cookies":
+    case "host.list_files":
+    case "host.list_paths":
+    case "host.mkdir":
+    case "host.run_script":
+    case "claude.setup_token":
+    case "host.move_path":
+    case "host.remove_path":
+    case "host.browse_directory":
+    case "host.paths_exist":
+    case "project.inspect":
+    case "project.clone_default_path":
+    case "host.pick_folder":
+    case "plugin.host.call":
+    case "connect-tunnel.ensure-identity":
+    case "host.list_commands":
+    case "host.list_skills":
+    case "host.delete_skill":
+    case "host.write_skill":
+    case "host.install_global_skills":
+    case "host.global_skills_status":
+    case "host.inspect_git_source":
+    case "host.list_branch_options":
+    case "host.file_metadata":
+    case "host.read_file":
+    case "host.read_file_relative":
+    case "host.write_file":
+    case "provider.list_models":
+    case "provider.health":
+    case "provider.installation.status":
+    case "provider.installation.run":
+    case "provider.usage":
+    case "workspace.status":
+    case "workspace.diff":
+    case "workspace.diffFiles":
+    case "workspace.diffPatch":
+    case "workspace.pull_request":
+      return true;
+
+    default: {
+      const unreachable: never = command;
+      return unreachable;
+    }
   }
-  return hostCommandWakePolicy[command.type] === "work";
 }

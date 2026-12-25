@@ -297,26 +297,26 @@ export async function getProviderInstallations(
 const installationTails = new WeakMap<object, Map<string, Promise<void>>>();
 export async function serializeProviderInstallation<T>(
   deps: WorkSessionDeps,
-  hostId: string,
+  key: string,
   run: () => Promise<T>,
 ): Promise<T> {
-  let hosts = installationTails.get(deps.db);
-  if (!hosts) {
-    hosts = new Map();
-    installationTails.set(deps.db, hosts);
+  let queues = installationTails.get(deps.db);
+  if (!queues) {
+    queues = new Map();
+    installationTails.set(deps.db, queues);
   }
-  const previous = hosts.get(hostId) ?? Promise.resolve();
+  const previous = queues.get(key) ?? Promise.resolve();
   let release: () => void = () => {};
   const tail = new Promise<void>((resolve) => {
     release = resolve;
   });
-  hosts.set(hostId, tail);
+  queues.set(key, tail);
   await previous;
   try {
     return await run();
   } finally {
     release();
-    if (hosts.get(hostId) === tail) hosts.delete(hostId);
+    if (queues.get(key) === tail) queues.delete(key);
   }
 }
 
@@ -329,6 +329,8 @@ export async function runProviderCliInstall(
     provider: string;
     actionKind: ProviderCliInstallActionKind;
     automatic?: boolean;
+    /** Runs once the provider and its bridge check out, before the install waits in the host's queue. */
+    onAccepted?: () => void;
   },
 ) {
   await deps.providerRegistry.whenProviderRegistered(args.provider);
@@ -348,22 +350,19 @@ export async function runProviderCliInstall(
       `Provider bridge is unavailable for ${args.provider}`,
     );
   }
+  args.onAccepted?.();
   const result = await serializeProviderInstallation(
     deps,
-    args.hostId,
+    `${args.hostId}\0${args.provider}`,
     async () => {
-      // A queued automatic install must respect opt-out and machine suspension.
-      if (args.automatic) {
-        const host = getNonDestroyedHost(deps.db, args.hostId);
-        const settings = getAppSettings(deps.db);
-        const blocked =
-          host?.phase !== "active" ||
-          (args.actionKind === "install"
-            ? settings.hiddenProviderIds.includes(args.provider)
-            : !settings.providerAutoUpdate.includes(args.provider));
-        if (blocked) {
-          return { events: [] };
-        }
+      // Recheck the machine and update preference after waiting in the queue.
+      if (
+        args.automatic &&
+        (args.actionKind !== "update" ||
+          getNonDestroyedHost(deps.db, args.hostId)?.phase !== "active" ||
+          !getAppSettings(deps.db).providerAutoUpdate.includes(args.provider))
+      ) {
+        return { events: [] };
       }
       return callHostOnlineRpcForWork(deps, {
         hostId: args.hostId,

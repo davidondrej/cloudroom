@@ -26,7 +26,7 @@ From `gui/`, use `pnpm room -- status --json` for the installed app or `pnpm roo
 
 ## Packaged Cloudroom desktop
 
-The installed app uses server `39886`, daemon `39887`, and `~/.gui-cloudroom/`. It ignores inherited BB connection settings and saved BB port/profile overrides, without changing those files or provider settings. For an isolated desktop instance, set the existing `ROOM_SERVER_URL` (local HTTP only), `ROOM_HOST_DAEMON_PORT`, and `ROOM_DATA_DIR` together. Source/dev launchers retain their `BB_*` configuration.
+The installed app uses server `39886`, daemon `39887`, and `~/.gui-cloudroom/`. It ignores inherited BB connection settings and saved BB port/profile overrides, without changing those files or provider settings. For an isolated desktop instance, set the existing `ROOM_SERVER_URL` (local HTTP only), `ROOM_HOST_DAEMON_PORT`, and `ROOM_DATA_DIR` together. The app trusts a local server only when its replies are signed with the key in that `ROOM_DATA_DIR`, so the app and the server must share it. Source/dev launchers retain their `BB_*` configuration.
 
 Startup failures show the service log path and recent output. An occupied Cloudroom port is reported; the app does not kill its owner or silently pick another port.
 
@@ -207,17 +207,22 @@ modifier shortcut on Windows and Linux. Existing saved preferences are preserved
 Set it with `room-cli settings general steerActiveThreadOnEnter <true|false>`,
 where `true` is "Steer".
 
-The "Streamer mode" toggle in Settings → General hides every `customModels`
-entry from `~/.bb/config.json` in all model lists: the web and mobile pickers,
-`bb provider models`, and `sdk.providers.models`. Turn it on before a screen
-share so a private or early-access model id does not appear. It defaults to
-off. The entries stay in `config.json`, and a thread that names a hidden model
-explicitly still runs with it. Default model resolution for a new thread also
-keeps the full list, so a provider whose only models are custom still starts.
-A composer whose stored selection is a hidden model treats it as unavailable
-and falls back to the provider default; the next send records that default, so
-select the custom model again after you turn streamer mode off. Set it with
-`bb settings general streamerMode <true|false>`.
+The optional Streamer mode plugin hides private things on screen while you record
+or share your screen: API keys, passwords, emails, IP addresses, and your own list
+under "Also hide" (kept on this computer). Install it on the Plugins page, then
+click the mask next to the settings gear to hide or show everything. Its settings
+are in Settings → General → Streamer mode. A hidden value shows what it is, like
+"API key", and a click copies the real one. Only what is drawn changes. It does
+not cover images, PDFs, the terminal, or the built-in browser.
+
+Models that aren't public yet, and every `customModels` entry from
+`~/.bb/config.json`, stay in every model list and can be picked. On screen, only
+the first letter of their names shows. `bb provider models` and
+`sdk.providers.models` keep the full names.
+
+`bb settings general streamerMode <true|false>` is the same switch. It defaults to
+off. Turning it on installs the plugin if needed, and turning the plugin off or
+removing it turns it off.
 
 The "New branch prefix" field in Settings → General sets the text bb
 puts in front of every branch name it creates for a managed worktree or a new
@@ -254,26 +259,23 @@ installs updates as soon as it finds them,
 even while threads run. Settings shows progress. A failed update retries
 on the first check at least two minutes later. After two failures, the sidebar
 offers Retry and automatic checks retry that version hourly. Standalone Codex and native Claude Code use their
-own release channels.
+own release channels. On Windows, a Cursor build such as `2026.12.10-bbb5732`
+counts as newer only on a later day: Cursor's launcher there picks builds by
+date (#4235).
 The switch is off by default and shows for agents whose newest version
 Cloudroom can read: npm CLIs and Cursor (from its install script).
 Agents that can be installed but are not appear under "Not installed" with an
 Install button. Settings → Updates covers Cloudroom itself and other machines'
 CLIs; it links here for this Mac's agents.
 
-The "Collapse finished turns" switches in Settings → Agents → Harness choose, per
-provider, how a finished turn appears in the thread timeline. Collapsed, the
-turn's work folds into one "Worked for" row and the final answer stays
-visible. Flat, every step of the finished turn stays visible, as it was while
-the turn ran, under a "Worked for" row that only shows the duration. Each provider declares its default (`completedTurnDisplay` on
-its registration): every first-party provider defaults to collapsed. Your choice is stored in
-`providerCompletedTurnDisplay`, a map of provider id to `collapse` or `flat`;
-a provider without an entry uses its default. The display applies to existing
-threads as well as new ones, and to the conversation outline and
-`bb thread log`. Set it with
-`bb settings completed-turns <provider-id> <collapse|flat|default>`, where
-`default` removes your entry, and list every provider's current display with
-`bb settings completed-turns`.
+The "Collapse finished turns" switch in Settings → General → Threads & editing
+chooses how finished turns appear in the thread timeline across all harnesses
+(stored in `collapseFinishedTurns`, default `true`). Collapsed, a turn's work
+folds into one "Worked for" row and the final answer stays visible. Flat, every
+step stays visible under a "Worked for" row that only shows the duration. The
+setting applies to existing threads as well as new ones, and to the conversation
+outline and `room-cli thread log`. Inspect or change it with
+`room-cli settings completed-turns [collapse|flat|default]`.
 
 Each provider's own options live on its plugin: Codex memory and native
 subagents under the Codex provider plugin, and Claude Code memory, native
@@ -443,7 +445,7 @@ CLI is on PATH and can be launched as `grok agent stdio`, and
 Devin's `devin` CLI is on PATH, `acp-droid` when Factory's `droid` CLI is on PATH
 (launched as `droid exec --output-format acp`), `acp-kilo` when Kilo Code's `kilo` CLI is on PATH
 (launched as `kilo acp`), `acp-cline` when the `cline` CLI is on PATH (launched as
-`cline --acp`), `acp-kimi` when Kimi Code's `kimi` CLI is on PATH (launched as `kimi acp`), and `acp-agent-zero` when Agent Zero's `a0` CLI is on PATH (launched as `a0 acp`; it bridges to your Agent Zero server). `acp-cursor` is always listed.
+`cline --acp`), `acp-kimi` when Kimi Code's `kimi` CLI is on PATH (launched as `kimi acp`), and `acp-agent-zero` when Agent Zero's `a0` CLI is on PATH (launched as `a0 acp`; it bridges to your Agent Zero server). `acp-a0lite` (A0 Lite) has its own plugin, `provider-a0lite`. `acp-cursor` is always listed.
 
 Add your own agent through the ACP providers plugin's `customAgents` setting,
 which holds a JSON array. In the app it is the multi-line editor on the
@@ -522,9 +524,8 @@ an invalid entry with a warning and keeps the rest of the config.
 
 Each entry appears in `bb provider models <providerId>` and in the model
 picker after the provider's own catalog. The provider catalog wins on a model
-id collision. The "Streamer mode" General setting
-(`bb settings general streamerMode true`) hides every entry from these lists
-until you turn it off again.
+id collision. While Streamer mode is on, only the first letter of an entry's name
+shows on screen.
 
 A `customModels` entry only makes the id selectable; the provider must still
 accept it. Built-in providers such as `claude-code` and `codex` accept
@@ -539,34 +540,20 @@ OpenCode agents; set the default agent in the OpenCode config instead.
 
 ## Agent Instructions
 
-bb can inject user-level and workspace-level agent instructions into every
-provider-backed thread's system prompt, alongside the skills convention.
+When a Local thread starts a provider session, Cloudroom appends user and
+workspace instructions to the system prompt after any plugin instructions.
 
-For user-level defaults across projects, create `AGENTS.md` in the bb data dir:
+1. `<dataDir>/AGENTS.md` sets defaults across projects. The packaged app uses
+   `~/.gui-cloudroom/AGENTS.md` by default.
+2. `<workspace>/.cloudroom/AGENTS.md` adds repo-specific instructions.
+   If it's missing, Cloudroom falls back to `<workspace>/.bb/AGENTS.md`.
 
-```
-<dataDir>/AGENTS.md
-```
+This applies to all providers. Empty or whitespace-only files add no instructions.
 
-For repo-specific guidance in Local threads, create `.bb/AGENTS.md` at the
-workspace root (`.cloudroom/AGENTS.md` is read first when present):
-
-```
-<workspace>/.bb/AGENTS.md
-```
-
-The file contents are appended alongside enabled plugin instructions when a
-provider session starts, so the guidance applies regardless of which provider
-runs. When both files exist, `<dataDir>/AGENTS.md` is appended first and
-`<workspace>/.bb/AGENTS.md` second. An empty or whitespace-only file is treated
-as absent.
-
-No agent loads `.bb/AGENTS.md` natively, and provider-native instruction files
-(`CLAUDE.md` for Claude Code, a repo-root `AGENTS.md` for Codex) remain
-provider-specific. bb reads the files above itself and injects them, so use them
-for guidance you want every bb thread to receive regardless of provider.
-Cloud threads never read the workspace file or workspace skills;
-run `room-cli guide agent-configuration` on the desktop for the files they use.
+For Cloud threads, Cloudroom skips these files and workspace skills in
+`.cloudroom/` and `.bb/`. For project instructions, commit the harness's own
+file at the repo root (`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex).
+Run `room-cli guide agent-configuration` on the desktop for details.
 
 ## Skills
 
@@ -599,6 +586,7 @@ table lists what the shipped plugins declare and resolve.
 | omp          | The active `~/.omp/.../agent` roots and supported Pi, Agents, Claude, Codex, and OpenCode roots          | `.omp/skills` and the supported compatibility roots from the repository root to the current directory        |
 | Grok Build   | `$GROK_HOME/skills` or `~/.grok/skills`, plus `~/.agents/skills`, `~/.claude/skills`, `~/.cursor/skills` | The same four roots from the repository root to the current directory                                        |
 | Hermes Agent | `$HERMES_HOME/skills` or `~/.hermes/skills`                                                              | None                                                                                                         |
+| A0 Lite      | `~/.a0lite/config/.a0lite/skills`, `~/.agents/skills`                                                    | `.a0lite/skills` and `.agents/skills` from the repository root to the current directory                      |
 
 OpenCode also uses `$OPENCODE_CONFIG_DIR/skills` when that variable exists.
 Pi and omp use `$PI_CODING_AGENT_DIR` when that variable exists. omp also uses
@@ -710,6 +698,8 @@ every window, device, and the CLI read the same value. Each key has a typed
 schema, a default, and a revision that increments on every write. Writes name
 the revision they expect and receive `409 ui_preference_conflict` when another
 client wrote first, so a stale window cannot silently clobber a newer value.
+A change whose save fails stays on screen. The app sends it again with the next
+change or when new values arrive, unless another client has saved that key since.
 
 | Key                               | Value                                               |
 | --------------------------------- | --------------------------------------------------- |
@@ -717,6 +707,7 @@ client wrote first, so a stale window cannot silently clobber a newer value.
 | `sidebar.chronologicalSort`       | `updated`, `created`, `alpha`, or `none`            |
 | `sidebar.sectionSorts`            | Sort per section id; falls back to the global sort  |
 | `sidebar.sectionOrder`            | Section id list for **By project**                  |
+| `sidebar.autoLiftActiveProjects`  | Move active projects to the top (default `false`)    |
 | `sidebar.manualSectionOrder`      | Section id list for **Manually**                    |
 | `sidebar.machineSectionOrder`     | Section id list for **By machine**                  |
 | `sidebar.harnessSectionOrder`     | Section id list for **By harness**                  |
@@ -737,7 +728,7 @@ client wrote first, so a stale window cannot silently clobber a newer value.
 | `sidebar.threadListProvider`      | Plugin key, `__automatic__`, or `__builtin__`       |
 | `appearance.theme`                | `light`, `dark`, or `system` (default)              |
 | `appearance.showSubagentBar`     | `false` hides the subagent bar under thread titles  |
-| `defaults.startingMachine`        | `last` (default: Cloud, except a project where Local was picked in the last 24 hours) or `cloud` |
+| `defaults.startingMachine`        | `last` (default: Cloud, except a project where Local was picked in the last 24 hours), `cloud`, or `local` |
 | `defaults.showUltraEfforts`       | `true` adds Claude Ultracode and Codex Ultra to the effort menu (default `false`) |
 
 By project (`project`) is the default for `sidebar.organizationMode` when no

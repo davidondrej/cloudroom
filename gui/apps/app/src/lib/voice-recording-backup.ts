@@ -3,9 +3,27 @@ import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
 const LEGACY_KEY = "pending";
 const META_SEQ = -1;
 const VOICE_RELOAD_GRACE_MS = 2_000;
+/** How much audio each saved chunk holds. */
+export const VOICE_CHUNK_MS = 2_000;
 const activeIds = new Set<number>();
+const activeListeners = new Set<(active: boolean) => void>();
 let reloadBlockedUntil = 0;
 let dbPromise: Promise<IDBDatabase> | null = null;
+
+function notifyActiveChange(wasActive: boolean): void {
+  const isActive = activeIds.size > 0;
+  if (wasActive === isActive) return;
+  for (const listener of activeListeners) listener(isActive);
+}
+
+export function subscribeVoiceRecordingActive(
+  listener: (active: boolean) => void,
+): () => void {
+  activeListeners.add(listener);
+  return () => {
+    activeListeners.delete(listener);
+  };
+}
 
 export interface VoiceRecordingMeta {
   draftScope?: PromptDraftScope;
@@ -15,6 +33,8 @@ export interface VoiceRecordingMeta {
 export interface SavedVoiceRecording {
   id: number;
   file: File;
+  /** About how long it is. */
+  seconds?: number;
   /** Set while the audio is kept after backup text: the text it last put in (#2896). */
   keptText?: string;
   /** Chunk 0, which holds the audio header, was never saved, so the file likely can't be played or transcribed. */
@@ -56,18 +76,24 @@ async function withStore<T>(
 const recordingRange = (id: number) => IDBKeyRange.bound([id, META_SEQ], [id, Infinity]);
 
 export function startVoiceRecording(): number {
+  const wasActive = activeIds.size > 0;
   const id = Date.now();
   activeIds.add(id);
+  notifyActiveChange(wasActive);
   return id;
 }
 
 export const markVoiceRecordingActive = (id: number) => {
+  const wasActive = activeIds.size > 0;
   activeIds.add(id);
+  notifyActiveChange(wasActive);
 };
 
 export const releaseVoiceRecording = (id: number) => {
+  const wasActive = activeIds.size > 0;
   if (activeIds.delete(id)) {
     reloadBlockedUntil = Date.now() + VOICE_RELOAD_GRACE_MS;
+    notifyActiveChange(wasActive);
   }
 };
 
@@ -137,6 +163,10 @@ async function readRecordingValues(
   return {
     id,
     file: createRecordingFile(chunks, chunks[0]?.type || "audio/webm"),
+    // The last chunk is half full on average.
+    ...(id === 0
+      ? {}
+      : { seconds: Math.round(((chunks.length - 0.5) * VOICE_CHUNK_MS) / 1_000) }),
     ...(missingStart !== undefined ? { missingStart } : {}),
     ...(keptText !== undefined ? { keptText } : {}),
     ...(meta !== undefined ? { meta } : {}),
@@ -189,21 +219,14 @@ export async function loadVoiceRecordings(
   return saved;
 }
 
-export async function loadVoiceRecording(id: number): Promise<SavedVoiceRecording | null> {
-  try {
-    return await readRecordingValues(id);
-  } catch {
-    return null;
-  }
-}
-
 export function createRecordingFile(chunks: Blob[], mimeType: string): File {
-  const extension = mimeType.includes("ogg")
+  const baseType = mimeType.split(";", 1)[0]?.trim().toLowerCase() || "audio/webm";
+  const extension = baseType.includes("ogg")
     ? "ogg"
-    : mimeType.includes("mp4")
+    : baseType.includes("mp4")
       ? "mp4"
       : "webm";
-  return new File(chunks, `recording.${extension}`, { type: mimeType });
+  return new File(chunks, `recording.${extension}`, { type: baseType });
 }
 
 export function downloadVoiceRecording(file: File, recordingId?: number): void {

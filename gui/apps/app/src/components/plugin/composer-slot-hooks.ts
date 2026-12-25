@@ -6,75 +6,78 @@ import {
   resolveComposerDraftObservers,
   resolveComposerEditorEffects,
   resolveComposerPlusMenuItems,
-} from "@/lib/plugin-slot-resolvers";
+} from "@/lib/plugins/resolvers";
 import {
   EMPTY_PLUGIN_SLOT_SNAPSHOT,
   getPluginSlotSnapshot,
   subscribePluginSlots,
   type PluginComposerCustomizationSlot,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 
-type ComposerScopeKind = PluginComposerScope["kind"] | null;
+type ScopeKindOrNull = PluginComposerScope["kind"] | null;
 
-type ComposerRegistrations = readonly PluginComposerCustomizationSlot[];
+const EMPTY_ARRAY: never[] = [];
+const EMPTY_EDITOR_STATE = { effects: [], observers: [] };
 
-function useComposerCustomizationRegistrations(): ComposerRegistrations {
+function readComposerCustomizations(): readonly PluginComposerCustomizationSlot[] {
+  return getPluginSlotSnapshot().composerCustomizations;
+}
+
+function readServerComposerCustomizations(): readonly PluginComposerCustomizationSlot[] {
+  return EMPTY_PLUGIN_SLOT_SNAPSHOT.composerCustomizations;
+}
+
+function useComposerCustomizations() {
   return useSyncExternalStore(
     subscribePluginSlots,
-    () => getPluginSlotSnapshot().composerCustomizations,
-    () => EMPTY_PLUGIN_SLOT_SNAPSHOT.composerCustomizations,
+    readComposerCustomizations,
+    readServerComposerCustomizations,
   );
 }
 
-function useResolvedComposerSlot<T>(
-  scopeKind: ComposerScopeKind,
-  resolve: (
-    registrations: ComposerRegistrations,
-    kind: PluginComposerScope["kind"],
-  ) => T,
-  empty: () => T,
-): T {
-  const registrations = useComposerCustomizationRegistrations();
+export function useResolvedComposerActions(scopeKind: ScopeKindOrNull) {
+  const slots = useComposerCustomizations();
   return useMemo(
-    () => (scopeKind === null ? empty() : resolve(registrations, scopeKind)),
-    [empty, registrations, resolve, scopeKind],
+    () =>
+      scopeKind === null
+        ? EMPTY_ARRAY
+        : resolveComposerActions(slots, scopeKind),
+    [scopeKind, slots],
   );
 }
 
-const emptyList = () => [];
-
-function resolveComposerEditor(
-  registrations: ComposerRegistrations,
-  kind: PluginComposerScope["kind"],
-) {
-  return {
-    effects: resolveComposerEditorEffects(registrations, kind),
-    observers: resolveComposerDraftObservers(registrations, kind),
-  };
-}
-
-const emptyComposerEditor = () => ({ effects: [], observers: [] });
-
-export function useResolvedComposerActions(scopeKind: ComposerScopeKind) {
-  return useResolvedComposerSlot(scopeKind, resolveComposerActions, emptyList);
-}
-
-export function useResolvedComposerBanners(scopeKind: ComposerScopeKind) {
-  return useResolvedComposerSlot(scopeKind, resolveComposerBanners, emptyList);
-}
-
-export function useResolvedComposerPlusMenuItems(scopeKind: ComposerScopeKind) {
-  return useResolvedComposerSlot(
-    scopeKind,
-    resolveComposerPlusMenuItems,
-    emptyList,
+export function useResolvedComposerBanners(scopeKind: ScopeKindOrNull) {
+  const slots = useComposerCustomizations();
+  return useMemo(
+    () =>
+      scopeKind === null
+        ? EMPTY_ARRAY
+        : resolveComposerBanners(slots, scopeKind),
+    [scopeKind, slots],
   );
 }
 
-export function useResolvedComposerEditor(scopeKind: ComposerScopeKind) {
-  return useResolvedComposerSlot(
-    scopeKind,
-    resolveComposerEditor,
-    emptyComposerEditor,
+export function useResolvedComposerPlusMenuItems(scopeKind: ScopeKindOrNull) {
+  const slots = useComposerCustomizations();
+  return useMemo(
+    () =>
+      scopeKind === null
+        ? EMPTY_ARRAY
+        : resolveComposerPlusMenuItems(slots, scopeKind),
+    [scopeKind, slots],
+  );
+}
+
+export function useResolvedComposerEditor(scopeKind: ScopeKindOrNull) {
+  const slots = useComposerCustomizations();
+  return useMemo(
+    () =>
+      scopeKind === null
+        ? EMPTY_EDITOR_STATE
+        : {
+            effects: resolveComposerEditorEffects(slots, scopeKind),
+            observers: resolveComposerDraftObservers(slots, scopeKind),
+          },
+    [scopeKind, slots],
   );
 }

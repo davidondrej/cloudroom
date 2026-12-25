@@ -26,16 +26,17 @@ const LOCK_ERRORS = new Set(["EPERM", "EBUSY", "EACCES"]);
 // System/user env keys required by Windows COM, UIA, WinSock, and apps launched via launch_app.
 // Allowlist keeps ELECTRON_RUN_AS_NODE, NODE_OPTIONS, PSModulePath (pwsh 7 clash), and Cloudroom internals out.
 const WINDOWS_ENV_KEYS = new Set([
-  "ALLUSERSPROFILE", "APPDATA", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMPUTERNAME",
-  "COMSPEC", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "NUMBER_OF_PROCESSORS", "OS", "PATH",
-  "PATHEXT", "PROCESSOR_ARCHITECTURE", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
-  "PUBLIC", "SESSIONNAME", "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "USERDOMAIN", "USERNAME",
-  "USERPROFILE", "WINDIR",
+  "ALLUSERSPROFILE", "APPDATA", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)",
+  "COMMONPROGRAMW6432", "COMPUTERNAME", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA",
+  "NUMBER_OF_PROCESSORS", "OS", "PATH", "PATHEXT", "PROCESSOR_ARCHITECTURE", "PROGRAMDATA",
+  "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "PUBLIC", "SESSIONNAME", "SYSTEMDRIVE",
+  "SYSTEMROOT", "TEMP", "TMP", "USERDOMAIN", "USERNAME", "USERPROFILE", "WINDIR",
 ]);
 
 type Paths = ExperimentalHostRpcContext["experimental_paths"];
 type SharedHostHelpers = {
   saveImages: (stdout: string, shotsDir: string) => Promise<string>;
+  shotToFile: (tool: string, args: Record<string, unknown>, shotsDir: string) => Promise<void>;
   pruneOldVersions: (dir: string) => Promise<void>;
 };
 
@@ -269,7 +270,7 @@ async function queryTasklistPid(pid: number) {
   }
 }
 
-export function createWindowsHostEntry({ saveImages, pruneOldVersions }: SharedHostHelpers) {
+export function createWindowsHostEntry({ saveImages, shotToFile, pruneOldVersions }: SharedHostHelpers) {
   type DaemonState = { child: ChildProcess; pipe: string; startedAt: number; gen: number };
   let gen = 0;
   let daemon: DaemonState | null = null;
@@ -475,6 +476,8 @@ export function createWindowsHostEntry({ saveImages, pruneOldVersions }: SharedH
         const args = withoutFilteredSince(input.tool, { ...input.args });
         delete args.session;
         if (SESSION_TOOLS.has(input.tool)) args.session = input.session;
+        const shotsDir = join(tmpdir(), "cloudroom-computer-use", input.shotsKey);
+        if (!input.inline) await shotToFile(input.tool, args, shotsDir);
         const callStarted = Date.now();
         const result = await run(binary(), ["call", "--socket", pipe, input.tool, JSON.stringify(args)], {
           env, timeout: 120_000, maxBuffer: 32 * 1024 * 1024, signal: context.signal, windowsHide: true,
@@ -498,7 +501,6 @@ export function createWindowsHostEntry({ saveImages, pruneOldVersions }: SharedH
             stderr: result.exitCode === 0 ? undefined : scrubWindowsPaths(result.stderr),
           });
         }
-        const shotsDir = join(tmpdir(), "cloudroom-computer-use", input.shotsKey);
         const stdout = input.inline ? result.stdout : await saveImages(result.stdout, shotsDir);
         const diag: DriverDiag = {
           ...(startMs !== null ? { startMs } : {}),
@@ -531,6 +533,9 @@ export function createWindowsHostEntry({ saveImages, pruneOldVersions }: SharedH
       },
       async appForName({ name }) {
         return normalizeWindowsAppTarget(name);
+      },
+      async appIcon() {
+        return null;
       },
       async requestPermission({ kind }, context) {
         paths = context.experimental_paths;

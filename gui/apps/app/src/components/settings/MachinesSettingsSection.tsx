@@ -1,10 +1,16 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router";
 import { COMPUTER, type Host } from "@cloudroom/domain";
 import type { SystemMachineProvider } from "@cloudroom/server-contract";
 import { RETRY_ACTION_ICON } from "@cloudroom/domain/update-state";
-import type { HostPlatform } from "@cloudroom/host-daemon-contract";
 import { Button } from "@cloudroom/shared-ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@cloudroom/shared-ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -22,13 +28,18 @@ import {
 } from "@cloudroom/shared-ui/tooltip";
 import { AddMachineDialog } from "@/components/dialogs/AddMachineDialog";
 import { MachineAccessControls } from "@/components/settings/MachineAccessSettings";
-import { ConnectVpsDialog, VpsMachineRow, useCloudVps } from "@/components/settings/VpsSettings";
+import {
+  ConnectVpsDialog,
+  Step,
+  VpsMachineRow,
+  useCloudVps,
+} from "@/components/settings/VpsSettings";
 import { MacAccessControl } from "@/components/settings/CloudroomAccountSettings";
 import { OsTile, PlaceChip, osFromPlatform, type OsKind } from "@/components/machines/OsTile";
 import { getSettingsSectionRoutePath } from "@/components/settings/settings-sections";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { DESKTOP_DOWNLOAD_URL } from "@/hooks/useDesktopUpdateInfo";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
 import { appToast } from "@/components/ui/app-toast";
 import { MachineLifecycleActions } from "@/components/machines/MachineLifecycleActions";
 import {
@@ -37,8 +48,11 @@ import {
 } from "@/components/machines/MachineRemoveDialog";
 import { MachineStatusDot } from "@/components/machines/MachineStatusDot";
 import {
+  HOST_PLATFORM_LABELS,
+  PRIMARY_REMOVE_DISABLED_REASON,
   machineStatusLabel,
   machineStatusTone,
+  useRelativeTimeNow,
 } from "@/components/machines/machine-status";
 import { MachineRenameDialog } from "@/components/settings/MachineRenameDialog";
 import {
@@ -56,7 +70,6 @@ import {
   SettingsSection,
 } from "@/components/ui/settings-section";
 import {
-  useRenameHost,
   useResumeHost,
   useRetryHostCleanup,
   useRetryHostUpdate,
@@ -67,25 +80,13 @@ import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-quer
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
-import { getSettingsMachineRoutePath } from "@/lib/route-paths";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { getSettingsMachineRoutePath } from "@cloudroom/client-core";
 import {
   formatHostUpdateStatus,
   hostCanRetryUpdate,
-} from "@/lib/host-update-status";
-
-const PRIMARY_REMOVE_DISABLED_REASON =
-  "Cloudroom's primary machine can't be removed.";
+} from "@/lib/display/machines";
 
 const MACHINE_MENU_ITEM_CLASS = "min-h-9 px-2.5 py-2";
-
-const PLATFORM_LABELS: Record<HostPlatform, string | null> = {
-  darwin: "macOS",
-  linux: "Linux",
-  wsl: "WSL",
-  win32: "Windows",
-  unknown: null,
-};
 
 interface MachineRowProps {
   host: Host;
@@ -133,6 +134,7 @@ export function MachineRowContent({
   const projectLabel = `${projectCount} ${projectCount === 1 ? "project" : "projects"}`;
   const connectionLabel = machineStatusLabel({ host, now });
   const updateStatus = formatHostUpdateStatus(host);
+  const openingRemoveDialog = useRef(false);
   const removeItem = (
     <DropdownMenuItem
       variant="destructive"
@@ -146,6 +148,7 @@ export function MachineRowContent({
           event.preventDefault();
           return;
         }
+        openingRemoveDialog.current = true;
         onRemove();
       }}
     >
@@ -221,7 +224,10 @@ export function MachineRowContent({
                 <Icon name="MoreHorizontal" className="size-4" />
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-max min-w-0">
+            <DropdownMenuContent align="end" className="w-max min-w-0" onCloseAutoFocus={(event) => {
+              if (openingRemoveDialog.current) event.preventDefault();
+              openingRemoveDialog.current = false;
+            }}>
               <DropdownMenuItem
                 className={MACHINE_MENU_ITEM_CLASS}
                 onSelect={onRename}
@@ -279,14 +285,14 @@ export function MachinesSettingsSection() {
   const { providers: machineProviders } = useSystemMachineProviders();
   const { localDaemonHostId, platform: localDaemonPlatform } = useHostDaemon();
   const sidebarNavigationQuery = useSidebarNavigation();
-  const renameHost = useRenameHost();
   const retryHostUpdate = useRetryHostUpdate();
   const suspendHost = useSuspendHost();
   const resumeHost = useResumeHost();
   const retryHostCleanup = useRetryHostCleanup();
   const [showAllMachines, setShowAllMachines] = useState(false);
   const [renameTarget, setRenameTarget] = useState<Host | null>(null);
-  const [removeTarget, setRemoveTarget] = useState<Host | null>(null);
+  const [removeTargetId, setRemoveTargetId] = useState<string | null>(null);
+  const now = useRelativeTimeNow(hostsQuery.dataUpdatedAt);
 
   const hosts = hostsQuery.data;
   const macs = withoutOldCopies(useYourMacs().data ?? []);
@@ -311,7 +317,6 @@ export function MachinesSettingsSection() {
     return counts;
   }, [projects]);
 
-  const now = Date.now();
   const primaryHostPlatform = systemConfig.data?.primaryHostPlatform ?? null;
   const platformOf = (host: Host) =>
     host.platform ??
@@ -346,15 +351,14 @@ export function MachinesSettingsSection() {
             showMachineIdentityBadges && host.id === serverPrimaryHostId
           }
           os={host.type === "persistent" ? osFromPlatform(platformOf(host)) : null}
-          platformLabel={PLATFORM_LABELS[platformOf(host) ?? "unknown"]}
+          platformLabel={HOST_PLATFORM_LABELS[platformOf(host) ?? "unknown"]}
           projectCount={projectCountByHostId.get(host.id) ?? 0}
           now={now}
           onRename={() => {
-            renameHost.reset();
             setRenameTarget(host);
           }}
           onRemove={() => {
-            setRemoveTarget(host);
+            setRemoveTargetId(host.id);
           }}
           onRetryUpdate={() =>
             retryHostUpdate.mutate(host.id, {
@@ -462,30 +466,16 @@ export function MachinesSettingsSection() {
 
       <MachineRenameDialog
         target={renameTarget}
-        pending={renameHost.isPending}
-        errorMessage={
-          renameHost.isError
-            ? getMutationErrorMessage({
-                error: renameHost.error,
-                fallbackMessage: "Couldn't rename the machine.",
-              })
-            : null
-        }
         onOpenChange={(open) => {
-          if (!open && !renameHost.isPending) setRenameTarget(null);
+          if (!open) setRenameTarget(null);
         }}
-        onRename={(host, name) =>
-          renameHost.mutate(
-            { hostId: host.id, name },
-            { onSuccess: () => setRenameTarget(null) },
-          )
-        }
       />
 
       <MachineRemoveDialog
-        target={removeTarget}
+        key={removeTargetId}
+        target={hosts?.find(host => host.id === removeTargetId) ?? null}
         onOpenChange={(open) => {
-          if (!open) setRemoveTarget(null);
+          if (!open) setRemoveTargetId(null);
         }}
       />
     </>
@@ -541,6 +531,7 @@ function AddPlaceRow() {
   const vps = useCloudVps();
   const [connectingVps, setConnectingVps] = useState(false);
   const [addingMachine, setAddingMachine] = useState(false);
+  const [addingComputer, setAddingComputer] = useState(false);
   if (!account.data?.account || account.data.signingIn) {
     return (
       <>
@@ -565,7 +556,7 @@ function AddPlaceRow() {
         <DropdownMenuContent align="start" className="w-80 p-1.5">
           <DropdownMenuItem
             className="items-start gap-2.5 px-2.5 py-2"
-            onSelect={() => openUrlInExternalBrowser(DESKTOP_DOWNLOAD_URL)}
+            onSelect={() => setAddingComputer(true)}
           >
             <Icon name="Laptop" className="mt-0.5" aria-hidden />
             <span className="min-w-0">
@@ -592,7 +583,49 @@ function AddPlaceRow() {
         </DropdownMenuContent>
       </DropdownMenu>
       <ConnectVpsDialog open={connectingVps} onOpenChange={setConnectingVps} />
+      <AddComputerDialog
+        email={account.data.account.email}
+        open={addingComputer}
+        onOpenChange={setAddingComputer}
+      />
     </>
+  );
+}
+
+// The download is for the other computer, so this explains the steps there instead of downloading here (#1218).
+function AddComputerDialog({
+  email,
+  open,
+  onOpenChange,
+}: {
+  email: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const { copied, copy } = useClipboardCopy({ text: DESKTOP_DOWNLOAD_URL });
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange} modal={false}>
+      {/* The "Add a machine" menu takes focus back as it closes. Losing focus must not close this dialog (#1116). */}
+      <DialogContent
+        className="max-w-md"
+        onFocusOutside={(event) => event.preventDefault()}
+      >
+        <DialogHeader>
+          <DialogTitle>Add a {COMPUTER}</DialogTitle>
+          <DialogDescription>On the other {COMPUTER}:</DialogDescription>
+        </DialogHeader>
+        <ol className="flex flex-col gap-4">
+          <Step n={1} title="Download Cloudroom">
+            <div>
+              <Button size="sm" onClick={() => void copy()}>
+                {copied ? "Copied" : "Copy link"}
+              </Button>
+            </div>
+          </Step>
+          <Step n={2} title="Sign in with this account" detail={email} />
+        </ol>
+      </DialogContent>
+    </Dialog>
   );
 }
 

@@ -66,6 +66,7 @@ const CLOUD_DESTINATION = {
 } as const;
 
 interface SpawnFlags {
+  allowMac?: boolean;
   baseBranch?: string;
   environment?: string;
   environmentInputs?: string;
@@ -90,6 +91,7 @@ interface SpawnFlags {
   provider?: string;
   reasoningLevel?: string;
   requestId?: string;
+  secrets?: string;
   section?: string;
   sendAt?: string;
   serviceTier?: string;
@@ -318,6 +320,21 @@ async function resolveProviderEnvironment(args: {
   };
 }
 
+/** Without --provider the server picks it: a text fork keeps its source's (a native fork's can differ; assumed the
+ *  same here), else the project's remembered one, else the app's default agent. */
+async function spawnProvider(
+  sdk: ReturnType<typeof createCliRoomSdk>,
+  args: { providerId: string | undefined; projectId: string; forkSourceThreadId: string | undefined },
+): Promise<string | null | undefined> {
+  return (
+    args.providerId ||
+    (args.forkSourceThreadId
+      ? (await sdk.threads.get({ threadId: args.forkSourceThreadId })).providerId
+      : ((await sdk.projects.defaultExecutionOptions({ projectId: args.projectId }))?.providerId ??
+        (await sdk.system.config()).generalSettings.defaultProviderId))
+  );
+}
+
 // Only Claude Code runs `<model>[1m]`; any other provider rejects it as an unknown model (#3479).
 async function resolveCallerPreferredModel(
   sdk: ReturnType<typeof createCliRoomSdk>,
@@ -336,19 +353,7 @@ async function resolveCallerPreferredModel(
   try {
     const opts = await sdk.threads.defaultExecutionOptions({ threadId: selfId });
     if (opts?.model !== `${requestedModel}[1m]`) return requestedModel;
-    // Without --provider the server picks it: a text fork keeps its source's (a native fork's can differ; assumed
-    // the same here), else the project's remembered one, else the app's default agent.
-    const providerId =
-      args.providerId ||
-      (args.forkSourceThreadId
-        ? (await sdk.threads.get({ threadId: args.forkSourceThreadId }))
-            .providerId
-        : ((
-            await sdk.projects.defaultExecutionOptions({
-              projectId: args.projectId,
-            })
-          )?.providerId ??
-          (await sdk.system.config()).generalSettings.defaultProviderId));
+    const providerId = await spawnProvider(sdk, args);
     // With no default agent the server takes the first available provider, which the CLI can't see: keep the 1M model.
     return !providerId || providerId === "claude-code"
       ? opts.model
@@ -565,6 +570,11 @@ export function registerSpawnCommand(
       "--machine-inputs <json>",
       "Persisted non-secret inputs for --new-machine or a composed --environment-provider; store credentials in plugin settings",
     )
+    .option(
+      "--secrets <names>",
+      "With --machine cloud: the only API keys it gets, like KEY,.env or none. It can't use this computer either, unless you add --allow-mac",
+    )
+    .option("--allow-mac", "With --secrets: it can still use this computer")
     .option("--parent-thread <id>", "Parent thread ID for worker thread links")
     .option("--parent-self", "Parent the new thread to ROOM_THREAD_ID")
     .option(
@@ -577,7 +587,7 @@ export function registerSpawnCommand(
     )
     .option(
       "--reasoning-level <level>",
-      "Reasoning level: low, medium, high, xhigh, max (provider-dependent)",
+      "Reasoning level: low, medium, high, xhigh, max, ultra, persistent (model-dependent)",
     )
     .option("--title <title>", "Thread title")
     .option("--pin", "Pin the new thread in the sidebar")
@@ -663,6 +673,11 @@ export function registerSpawnCommand(
         if (isCloud && !opts.provider?.trim()) {
           throw new Error(
             "Select a provider with --provider for Cloud, such as claude-code or codex.",
+          );
+        }
+        if (!isCloud && (opts.secrets !== undefined || opts.allowMac)) {
+          throw new Error(
+            "--secrets and --allow-mac need --machine cloud: a Local thread can read everything on its computer.",
           );
         }
         if (isCloud && !opts.model) {
@@ -817,15 +832,35 @@ export function registerSpawnCommand(
 
         let thread: ThreadResponse;
         try {
-          const model =
+          const forkSourceThreadId = opts.originKind === "fork" ? opts.sourceThread : undefined;
+          const asked =
             opts.model &&
             (await resolveCallerPreferredModel(sdk, {
               requestedModel: opts.model,
               providerId,
               projectId,
-              forkSourceThreadId:
-                opts.originKind === "fork" ? opts.sourceThread : undefined,
+              forkSourceThreadId,
             }));
+          // A family name ("astra") on Codex or Antigravity resolves on the server against the thread's selected
+          // account (ADR 20261214-222358); Claude Code and Cursor take their own names. A Cloud thread keeps an exact
+          // model, so --cloud needs one.
+          const bare = asked && /^[a-z]+$/.test(asked) ? asked : null;
+          const provider =
+            bare && isCloud
+              ? await spawnProvider(sdk, {
+                  providerId,
+                  projectId,
+                  forkSourceThreadId,
+                }).catch(() => undefined)
+              : undefined;
+          if (
+            isCloud &&
+            (provider === "codex" || provider === "acp-antigravity")
+          )
+            throw new Error(
+              `Use a full model ID with --cloud, like gpt-6.3-astra (room-cli provider models ${provider}).`,
+            );
+          const model = asked;
           const input = await uploadClientAttachmentInputs({
             input: buildPromptInputs({
               message: opts.prompt,
@@ -845,6 +880,8 @@ export function registerSpawnCommand(
                   ...(opts.baseBranch?.trim()
                     ? { baseBranch: opts.baseBranch.trim() }
                     : {}),
+                  cloudSecrets: opts.secrets,
+                  cloudAllowMac: opts.allowMac || undefined,
                 }
               : {}),
             origin: "cli",

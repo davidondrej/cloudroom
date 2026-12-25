@@ -2,11 +2,11 @@ import { desc, eq, sql } from "drizzle-orm";
 import {
   bumpThreadEventRewriteGeneration,
   events,
-  getEnvironment,
   getThread,
   listStoredEventRows,
   threads,
   type DbConnection,
+  type DbTransaction,
   type LiveStreamBuffer,
   type StoredEventRow,
   type ThreadHistoryStore,
@@ -20,7 +20,6 @@ import {
   type ThreadEventType,
 } from "@cloudroom/domain";
 import type {
-  ThreadConversationOutlineItem,
   ThreadConversationOutlineResponse,
   ThreadTimelineResponse,
   TimelineTurnSummaryDetailsResponse,
@@ -35,7 +34,6 @@ import {
 } from "@cloudroom/thread-view";
 import { ApiError } from "../../errors.js";
 import { orderTimelineRowsUsingContext } from "./timeline-context-order.js";
-import { paginateTimelineContents } from "./timeline-content-pagination.js";
 import {
   paginateTimelineRows,
   type ThreadTimelinePageRequest,
@@ -48,8 +46,14 @@ import {
   type TimelineSnapshot,
 } from "./timeline-snapshot.js";
 import {
+  buildTurnSummaryDetailsPageRequest,
+  paginateTurnSummaryDetailsResponse,
+  projectThreadConversationOutlineItems,
+  resolveThreadWorkspaceRoot,
+  selectPostTurnSwitchRowsFromTail,
   THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
   toThreadEventWithMeta,
+  withContextWindowUsageHistory,
 } from "./timeline.js";
 
 const EXCLUDED_TIMELINE_TYPES = new Set<string>(THREAD_TIMELINE_EXCLUDED_EVENT_TYPES);
@@ -57,11 +61,49 @@ const CONTEXT_USAGE_TYPES = new Set<ThreadEventType>([
   "thread/contextWindowUsage/updated",
   "thread/compacted",
 ]);
-const OUTLINE_PREVIEW_MAX_CHARS = 200;
 const CONTEXT_USAGE_HISTORY_MAX_TURNS = 40;
 
-function toMetaEvent(row: StoredEventRow): ThreadEventWithMeta {
-  return toThreadEventWithMeta(row);
+function insertJournalEventsInTransaction(
+  tx: DbTransaction,
+  rows: readonly StoredEventRow[],
+  environmentId: string | null,
+): void {
+  for (const row of rows) {
+    tx.run(sql`INSERT OR IGNORE INTO events
+      (id, thread_id, environment_id, scope_kind, turn_id, provider_thread_id, sequence, type, item_id, item_kind, parent_tool_call_id, data, created_at)
+      VALUES (
+        ${row.id},
+        ${row.threadId},
+        ${environmentId},
+        ${row.scopeKind},
+        ${row.turnId},
+        ${row.providerThreadId},
+        ${row.sequence},
+        ${row.type},
+        ${row.itemId},
+        ${row.itemKind},
+        ${row.parentToolCallId},
+        ${row.data},
+        ${row.createdAt}
+      )`);
+  }
+}
+
+function selectJournalContextWindowEvents(
+  rows: readonly StoredEventRow[],
+  epochStart: number,
+  maxSeq?: number,
+): ThreadEventWithMeta[] {
+  return rows
+    .filter(
+      (row) =>
+        row.sequence >= epochStart &&
+        (maxSeq === undefined || row.sequence <= maxSeq) &&
+        row.parentToolCallId === null &&
+        (CONTEXT_USAGE_TYPES.has(row.type) ||
+          (row.type === "item/completed" && row.itemKind === "contextCompaction")),
+    )
+    .map(toThreadEventWithMeta);
 }
 
 /**
@@ -80,25 +122,7 @@ export function rehydrateThreadJournalToSqlite(
   if (!verified.ok || verified.rows.length === 0) return false;
   const environmentId = getThread(db, threadId)?.environmentId ?? null;
   db.transaction((tx) => {
-    for (const row of verified.rows) {
-      tx.run(sql`INSERT OR IGNORE INTO events
-        (id, thread_id, environment_id, scope_kind, turn_id, provider_thread_id, sequence, type, item_id, item_kind, parent_tool_call_id, data, created_at)
-        VALUES (
-          ${row.id},
-          ${row.threadId},
-          ${environmentId},
-          ${row.scopeKind},
-          ${row.turnId},
-          ${row.providerThreadId},
-          ${row.sequence},
-          ${row.type},
-          ${row.itemId},
-          ${row.itemKind},
-          ${row.parentToolCallId},
-          ${row.data},
-          ${row.createdAt}
-        )`);
-    }
+    insertJournalEventsInTransaction(tx, verified.rows, environmentId);
     const storedSeqs = new Set(
       tx
         .select({ sequence: events.sequence })
@@ -176,25 +200,7 @@ export function withReadOnlyJournalEvents<T>(
   let hasCaptured = false;
   try {
     db.transaction((tx) => {
-      for (const row of rows) {
-        tx.run(sql`INSERT OR IGNORE INTO events
-          (id, thread_id, environment_id, scope_kind, turn_id, provider_thread_id, sequence, type, item_id, item_kind, parent_tool_call_id, data, created_at)
-          VALUES (
-            ${row.id},
-            ${row.threadId},
-            ${environmentId},
-            ${row.scopeKind},
-            ${row.turnId},
-            ${row.providerThreadId},
-            ${row.sequence},
-            ${row.type},
-            ${row.itemId},
-            ${row.itemKind},
-            ${row.parentToolCallId},
-            ${row.data},
-            ${row.createdAt}
-          )`);
-      }
+      insertJournalEventsInTransaction(tx, rows, environmentId);
       captured = reader(tx as unknown as DbConnection);
       hasCaptured = true;
       throw READ_ONLY_JOURNAL_ROLLBACK;
@@ -323,12 +329,6 @@ function findLatestContextClearSeq(rows: readonly StoredEventRow[], maxSeq: numb
   return null;
 }
 
-function workspaceRootOf(db: DbConnection, thread: Thread): string | null {
-  return thread.environmentId === null
-    ? null
-    : (getEnvironment(db, thread.environmentId)?.path ?? null);
-}
-
 export interface BuildJournalTimelineOptions {
   completedTurnDisplay: CompletedTurnDisplay;
   eventBudget: number;
@@ -375,18 +375,14 @@ export function buildThreadTimelineFromJournal(
       row.sequence <= snapshot.maxSeq &&
       !EXCLUDED_TIMELINE_TYPES.has(row.type),
   );
-  const decodedRawEvents = visibleRows.map(toMetaEvent);
-  const decodedEvents = compactThreadTimelineSummaryEvents(decodedRawEvents);
-  const contextWindowEvents = allRows
-    .filter(
-      (row) =>
-        row.sequence >= epochStart &&
-        row.sequence <= snapshot.maxSeq &&
-        row.parentToolCallId === null &&
-        (CONTEXT_USAGE_TYPES.has(row.type) ||
-          (row.type === "item/completed" && row.itemKind === "contextCompaction")),
-    )
-    .map(toMetaEvent);
+  const decodedEvents = compactThreadTimelineSummaryEvents(
+    visibleRows.map(toThreadEventWithMeta),
+  );
+  const contextWindowEvents = selectJournalContextWindowEvents(
+    allRows,
+    epochStart,
+    snapshot.maxSeq,
+  );
 
   const timeline = buildThreadTimelineFromEvents({
     acceptedClientRequestContext: {
@@ -406,7 +402,7 @@ export function buildThreadTimelineFromJournal(
       threadName: thread.title ?? thread.titleFallback ?? "",
       threadStatus: thread.status,
       turnMessageDetail: options.includeNestedRows ? "full" : "summary",
-      workspaceRoot: workspaceRootOf(db, thread),
+      workspaceRoot: resolveThreadWorkspaceRoot(db, thread),
     },
   });
 
@@ -436,16 +432,12 @@ export function buildThreadTimelineFromJournal(
       ? extractContextUsageHistoryAndCompactions(allRows, epochStart, snapshot.maxSeq)
       : null;
   const contextWindowUsage =
-    options.page.kind === "latest" && timeline.contextWindowUsage
-      ? {
-          ...timeline.contextWindowUsage,
-          ...(usageHistory && usageHistory.history.length > 0
-            ? { history: usageHistory.history }
-            : {}),
-          ...(usageHistory && usageHistory.compactions > 0
-            ? { compactions: usageHistory.compactions }
-            : {}),
-        }
+    options.page.kind === "latest" && timeline.contextWindowUsage && usageHistory
+      ? withContextWindowUsageHistory(
+          timeline.contextWindowUsage,
+          usageHistory.history,
+          usageHistory.compactions,
+        )
       : undefined;
 
   return {
@@ -502,49 +494,12 @@ export function buildThreadConversationOutlineFromJournal(
   const decoded = compactThreadTimelineSummaryEvents(
     allRows
       .filter((row) => row.sequence >= epochStart && !EXCLUDED_TIMELINE_TYPES.has(row.type))
-      .map(toMetaEvent),
+      .map(toThreadEventWithMeta),
   );
-  const timeline = buildThreadTimelineFromEvents({
-    acceptedClientRequestContext: {
-      acceptedClientRequestEvents: [],
-      rejectedClientRequestEvents: [],
-    },
-    contextWindowEvents: [],
-    events: decoded,
-    options: {
-      completedTurnDisplay: options.completedTurnDisplay,
-      includeDiagnosticOperations: false,
-      includeNestedRows: false,
-      isLatestPage: true,
-      providerDisplayName: options.providerDisplayName,
-      providerId: thread.providerId,
-      threadName: thread.title ?? thread.titleFallback ?? "",
-      threadStatus: thread.status,
-      turnMessageDetail: "summary",
-      workspaceRoot: workspaceRootOf(db, thread),
-    },
-  });
-  const items: ThreadConversationOutlineItem[] = [];
-  for (const row of timeline.rows) {
-    if (row.kind !== "conversation") continue;
-    const normalized = row.text.replace(/\s+/gu, " ").trim();
-    const preview =
-      normalized.length <= OUTLINE_PREVIEW_MAX_CHARS
-        ? normalized
-        : normalized.slice(0, OUTLINE_PREVIEW_MAX_CHARS).trimEnd();
-    const imageCount = row.attachments
-      ? row.attachments.webImages + row.attachments.localImages
-      : 0;
-    const fileCount = row.attachments?.localFiles ?? 0;
-    items.push({
-      attachmentSummary:
-        imageCount > 0 || fileCount > 0 ? { fileCount, imageCount } : null,
-      id: row.id,
-      preview,
-      role: row.role,
-    });
-  }
-  return { items, maxSeq: durableMaxSeq };
+  return {
+    items: projectThreadConversationOutlineItems(db, thread, decoded, options),
+    maxSeq: durableMaxSeq,
+  };
 }
 
 export function buildTimelineTurnSummaryDetailsFromJournal(
@@ -573,17 +528,7 @@ export function buildTimelineTurnSummaryDetailsFromJournal(
     threadId: thread.id,
     version: 1,
   };
-  const detailsPage: ThreadTimelinePageRequest =
-    options.beforeCursor === undefined
-      ? { kind: "latest", segmentLimit: 1 }
-      : {
-          beforeCursor: {
-            anchorId: options.beforeCursor,
-            anchorSeq: Math.max(1, options.sourceSeqStart),
-          },
-          kind: "older",
-          segmentLimit: 1,
-        };
+  const detailsPage = buildTurnSummaryDetailsPageRequest(options);
   const contentCursor = readTimelineContentCursor(detailsPage);
   const inRange = allRows.filter(
     (row) =>
@@ -591,7 +536,16 @@ export function buildTimelineTurnSummaryDetailsFromJournal(
       row.sequence <= options.sourceSeqEnd &&
       !EXCLUDED_TIMELINE_TYPES.has(row.type),
   );
-  const projectionEvents = inRange.map(toMetaEvent);
+  const postTurnSwitchRows = selectPostTurnSwitchRowsFromTail({
+    afterSequence: options.sourceSeqEnd,
+    maxSeq: snapshot.maxSeq,
+    rowsAfterTurn: allRows,
+    turnId: options.turnId,
+    turnRows: inRange,
+  });
+  const projectionEvents = [...inRange, ...postTurnSwitchRows].map(
+    toThreadEventWithMeta,
+  );
   const children = buildThreadTimelineTurnDetailsFromEvents({
     events: projectionEvents,
     options: {
@@ -602,7 +556,7 @@ export function buildTimelineTurnSummaryDetailsFromJournal(
       sourceSeqStart: options.sourceSeqStart,
       threadName: thread.title ?? thread.titleFallback ?? "",
       threadStatus: thread.status,
-      workspaceRoot: workspaceRootOf(db, thread),
+      workspaceRoot: resolveThreadWorkspaceRoot(db, thread),
     },
   });
   if (children.kind === "missing-match") {
@@ -612,28 +566,12 @@ export function buildTimelineTurnSummaryDetailsFromJournal(
       `Timeline turn summary details could not match range ${options.sourceSeqStart}-${options.sourceSeqEnd}`,
     );
   }
-  const contents = paginateTimelineContents(
+  return paginateTurnSummaryDetailsResponse(
     children.rows,
-    contentCursor?.beforeLeaf,
-    1_500,
-    THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
+    snapshot,
+    options,
+    contentCursor,
   );
-  const cursor =
-    contents.start === 0
-      ? null
-      : bindTimelineCursor(
-          {
-            anchorId: options.turnId,
-            anchorSeq: Math.max(1, options.sourceSeqStart),
-          },
-          snapshot,
-          { beforeLeaf: contents.start, beforeSequence: durableMaxSeq + 1 },
-        );
-  return {
-    historySnapshot: timelineSnapshotKey(snapshot),
-    olderCursor: cursor?.anchorId ?? null,
-    rows: contents.rows,
-  };
 }
 
 export function extractJournalContextWindowUsage(
@@ -647,15 +585,7 @@ export function extractJournalContextWindowUsage(
     historyStore,
   );
   const boundary = findLatestContextClearSeq(rows, durableMaxSeq) ?? 0;
-  const usageEvents = rows
-    .filter(
-      (row) =>
-        row.sequence >= boundary &&
-        row.parentToolCallId === null &&
-        (CONTEXT_USAGE_TYPES.has(row.type) ||
-          (row.type === "item/completed" && row.itemKind === "contextCompaction")),
-    )
-    .map(toMetaEvent);
+  const usageEvents = selectJournalContextWindowEvents(rows, boundary);
   const usage = extractThreadContextWindowUsage(usageEvents);
   if (!usage) return null;
   const { compactions, history } = extractContextUsageHistoryAndCompactions(
@@ -663,11 +593,7 @@ export function extractJournalContextWindowUsage(
     boundary,
     durableMaxSeq,
   );
-  return {
-    ...usage,
-    ...(history.length > 0 ? { history } : {}),
-    ...(compactions > 0 ? { compactions } : {}),
-  };
+  return withContextWindowUsageHistory(usage, history, compactions);
 }
 
 export function listMergedThreadStoredEventRows(

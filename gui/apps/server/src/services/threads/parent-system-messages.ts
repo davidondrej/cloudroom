@@ -61,7 +61,10 @@ import {
   releaseMovedOnChildNotices,
   requestQueuedMessageDispatch,
 } from "./queued-message-dispatch.js";
-import { isNoticeWakeStatus } from "./queued-messages.js";
+import {
+  isNoticeHeldByWorkflow,
+  isNoticeWakeStatus,
+} from "./queued-messages.js";
 import { dispatchEnvironmentAndHost } from "./dispatch-hooks.js";
 import { captureQueueDeliveryProblem } from "./queue-drain-failure.js";
 import { failureHold } from "./turn-failed.js";
@@ -94,6 +97,11 @@ export interface ParentSystemMessageTaxonomy {
    * still queue: a queued child report is checked again at delivery (#2255).
    */
   stillAccurate?: () => boolean;
+  /**
+   * Runs once the host accepted the notice, or once it is durably queued.
+   * Never for one only sent and not yet acknowledged (#3574).
+   */
+  delivered?: () => void;
 }
 
 /** Nothing was sent or queued: the notice went stale, or a retry would queue. */
@@ -186,7 +194,8 @@ interface QueueReadyParentSystemMessageArgs extends ParentSystemMessageTaxonomy 
 
 /**
  * A Stop that landed while the notice was being prepared holds it: throwing
- * rolls the dispatch back, and the caller queues it paused (#917).
+ * rolls the dispatch back, and the caller queues it paused (#917). So does
+ * a workflow a new turn could end (#4543).
  */
 function throwIfStopHoldsNotice(
   tx: DbTransaction,
@@ -197,8 +206,9 @@ function throwIfStopHoldsNotice(
   if (args.sendNow || current === null) return;
   if (
     current.status === "stopping" ||
-    (current.updatedAt !== args.thread.updatedAt &&
-      isThreadQueueAutoSendPaused(tx, current.id))
+    // An idle Stop leaves `updatedAt` alone, so check its pause every time.
+    isThreadQueueAutoSendPaused(tx, current.id) ||
+    isNoticeHeldByWorkflow(tx, current)
   ) {
     throw createQueuedMessageAutoSendPausedError();
   }
@@ -403,6 +413,9 @@ async function queueActiveParentSystemMessage(
         "Live active parent system message command failed",
       );
     },
+    onSettled: (error) => {
+      if (!error) args.delivered?.();
+    },
   });
   return true;
 }
@@ -537,6 +550,9 @@ async function queueReadyParentSystemMessage(
         "Live parent system message command failed",
       );
     },
+    onSettled: (error) => {
+      if (!error) args.delivered?.();
+    },
   });
   if (activeThread) {
     deps.hub.notifyThread(
@@ -590,6 +606,7 @@ export async function queueParentSystemMessage(
     try {
       const delivered = await deliverParentSystemMessage(deps, {
         childReport: args.childReport,
+        delivered: args.delivered,
         fresh: true,
         input: args.input,
         interactionId: args.interactionId,
@@ -669,6 +686,7 @@ export async function queueParentSystemMessage(
       toldRequest: args.toldRequest,
     },
   });
+  args.delivered?.();
   const current =
     behind || compacting ? getThread(deps.db, parentThread.id) : null;
   if (
@@ -676,7 +694,8 @@ export async function queueParentSystemMessage(
     !hasPendingInteraction &&
     isNoticeWakeStatus(current.status) &&
     !isThreadQueueAutoSendPaused(deps.db, current.id) &&
-    failureHold(deps.db, current) === null
+    failureHold(deps.db, current) === null &&
+    !isNoticeHeldByWorkflow(deps.db, current)
   ) {
     // This notice would have woken the parent, so the oldest one whose hold
     // cleared does, and the rest join its turn (#2253). A Stop, plan limit,
@@ -743,7 +762,9 @@ async function deliverParentSystemMessageWithContextGuard(
     parentThread.status === "stopping" ||
     (!args.sendNow &&
       (isThreadQueueAutoSendPaused(deps.db, parentThread.id) ||
-        failureHold(deps.db, parentThread) !== null))
+        failureHold(deps.db, parentThread) !== null ||
+        // Held before any host work, so a held notice prepares nothing (#4543).
+        isNoticeHeldByWorkflow(deps.db, parentThread)))
   ) {
     throw createQueuedMessageAutoSendPausedError();
   }
@@ -785,6 +806,7 @@ async function deliverParentSystemMessageWithContextGuard(
   );
   return await queueReadyParentSystemMessage(deps, {
     childReport: args.childReport,
+    delivered: args.delivered,
     fresh: args.fresh,
     interactionId: args.interactionId,
     thread: parentThread,

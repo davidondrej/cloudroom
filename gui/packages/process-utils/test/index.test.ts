@@ -23,6 +23,7 @@ import {
   sanitizeInheritedChildProcessEnv,
   spawnPortableOutputProcess,
   spawnPortablePipedProcess,
+  withoutSecureTransportCurl,
   writeSafeProcessDiagnosticReport,
 } from "../src/index.js";
 
@@ -353,6 +354,16 @@ describe("process utils", () => {
       ENABLE_TOOL_SEARCH: "true",
       PATH: "/bin",
     });
+  });
+
+  it("keeps CURL_SSL_BACKEND=secure-transport out of macOS shells, and only that (#4556)", () => {
+    const env = { CURL_SSL_BACKEND: "secure-transport", PATH: "/bin" };
+    expect(withoutSecureTransportCurl(env, "darwin")).toEqual({ PATH: "/bin" });
+    expect(env.CURL_SSL_BACKEND).toBe("secure-transport");
+    expect(
+      withoutSecureTransportCurl({ CURL_SSL_BACKEND: "openssl" }, "darwin"),
+    ).toEqual({ CURL_SSL_BACKEND: "openssl" });
+    expect(withoutSecureTransportCurl(env, "linux")).toEqual(env);
   });
 
   it("does not mutate the inherited env", () => {

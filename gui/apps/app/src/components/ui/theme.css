@@ -20,6 +20,7 @@
  * group element itself instead.
  */
 @custom-variant tab-pill-close-focus-visible (:where(.group\/tab-pill):has([data-tab-pill-close]:focus-visible) &);
+@custom-variant pr-close-focus-visible (:where(.group\/pr):has(button:focus-visible) &);
 
 @theme inline {
   --color-background: var(--background);
@@ -442,6 +443,39 @@
     color: color-mix(in oklab, #38bdf8 78%, var(--muted-foreground));
   }
 
+  .room-sidebar-children {
+    --branch-color: color-mix(in srgb, var(--ink) 32%, var(--sidebar));
+  }
+
+  /* The curve follows the row. The vertical line spans its whole subtree
+     only when another sibling follows. */
+  .room-sidebar-children > [data-sidebar-windowed-item] {
+    position: relative;
+  }
+
+  .room-sidebar-children [data-sidebar-thread-id]::before,
+  .room-sidebar-children > [data-sidebar-windowed-item]:not(:last-child)::after {
+    content: "";
+    pointer-events: none;
+    position: absolute;
+    left: calc(var(--branch-x) - 0.5px);
+    top: 0;
+    border-left: 1px solid var(--branch-color);
+  }
+
+  .room-sidebar-children [data-sidebar-thread-id]::before {
+    bottom: calc(50% - 0.5px);
+    width: 12px;
+    border-bottom: 1px solid var(--branch-color);
+    border-bottom-left-radius: 5px;
+  }
+
+  .room-sidebar-children > [data-sidebar-windowed-item]:not(:last-child)::after {
+    bottom: -1px;
+    /* Paint over this child's sticky background but below its parent. */
+    z-index: max(1, var(--room-sidebar-sticky-parent-base-z, 40) - var(--branch-depth));
+  }
+
   .room-sidebar-hover-actions {
     pointer-events: none;
     opacity: 0;
@@ -580,13 +614,6 @@
     --room-sidebar-sticky-tier-shield-bottom-height: var(
       --room-sidebar-sticky-child-row-gap
     );
-  }
-
-  [data-sidebar-sticky-stack]
-    [data-sidebar-sticky-project-item]
-    > :not([hidden])
-    ~ :not([hidden]) {
-    margin-top: var(--room-sidebar-sticky-row-gap);
   }
 
   /* Section-variant trees (Pinned, projectless Threads) have no project tier:
@@ -1408,6 +1435,20 @@
 
   .subagent-grid.is-waiting i::after {
     background: var(--muted-foreground);
+  }
+
+  /* A sidebar row that burns credits fast: whichever loader it shows is red. */
+  .room-credit-burn {
+    --room-working: var(--destructive);
+  }
+
+  .room-credit-burn .subagent-grid.is-waiting {
+    opacity: 1;
+  }
+
+  .room-credit-burn .subagent-grid.is-waiting i::before,
+  .room-credit-burn .subagent-grid.is-waiting i::after {
+    background: var(--destructive);
   }
 
   /*

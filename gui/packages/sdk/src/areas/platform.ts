@@ -34,6 +34,7 @@ import {
   type ExperimentalDesktopBrowserTabRequest,
   type ExperimentalDesktopBrowserTabs,
   type HostActionResponse,
+  type HostDeleteResponse,
   type HostCloneDefaultPathQuery,
   type HostCloneDefaultPathResponse,
   type HostDirectoryListing,
@@ -135,7 +136,7 @@ export interface MachineProviderListArgs {
 }
 
 export type HostCreateJoinCodeResult = CreateHostJoinCodeResponse;
-export type HostDeleteResult = { ok: true };
+export type HostDeleteResult = HostDeleteResponse;
 export type HostDirectoryResult = HostDirectoryListing;
 export type HostGetResult = Host & { connectMachineId: string | null };
 export type HostEnrollmentCommandResult = HostEnrollmentCommandResponse;
@@ -200,10 +201,8 @@ export function createHostsArea({ transport }: CreateSdkAreaArgs): HostsArea {
     experimental_getEnrollmentCommand: async ({ hostId, signal }) =>
       transport.readJson(h()[":id"]["enrollment-command"].$get({ param: { id: hostId } }, ...withSignal(signal))),
     createJoinCode: async () => transport.readJson(h()["join-codes"].$post({ json: {} })),
-    async delete({ hostId }) {
-      await transport.readVoid(h()[":id"].$delete({ param: { id: hostId } }));
-      return { ok: true };
-    },
+    delete: ({ hostId }) =>
+      transport.readJson(h()[":id"].$delete({ param: { id: hostId } })),
     directory: async ({ hostId, path, search, signal }) =>
       transport.readJson(h()[":id"].directory.$get({ param: { id: hostId }, query: { path, search } }, ...withSignal(signal))),
     get,
@@ -216,10 +215,27 @@ export function createHostsArea({ transport }: CreateSdkAreaArgs): HostsArea {
         h()[":id"]["provider-clis"].install.$post({ param: { id: hostId }, json: { provider, actionKind } }),
       );
       const text: string = await res.text();
-      return text
-        .split(/\r?\n/u)
-        .filter((line) => line.trim().length > 0)
-        .map((line) => hostProviderCliInstallEventSchema.parse(JSON.parse(line)));
+      const events: HostProviderCliInstallResult = [];
+      for (const line of text.split(/\r?\n/u)) {
+        if (line.trim().length === 0) continue;
+        const parsed = JSON.parse(line) as {
+          error?: { status?: unknown; body?: unknown };
+        };
+        // The server streams the install, so a failure after its headers arrives as the last line (#4444).
+        if (typeof parsed.error?.status === "number") {
+          const { status, body } = parsed.error;
+          await transport.resolve(
+            Promise.resolve(
+              new Response(JSON.stringify(body), {
+                status,
+                headers: { "content-type": "application/json" },
+              }),
+            ),
+          );
+        }
+        events.push(hostProviderCliInstallEventSchema.parse(parsed));
+      }
+      return events;
     },
     list: async (input) =>
       transport.readJson(
@@ -416,7 +432,9 @@ export interface SystemArea {
   worktreeStorage(args?: SystemWorktreeStorageArgs): Promise<SystemWorktreeStorageResponse>;
   transcribeVoice(args: SystemVoiceTranscriptionArgs): Promise<SystemVoiceTranscriptionResult>;
   uiPreferences: SystemUiPreferencesArea;
-  updateExperiments(args: Experiments): Promise<SystemUpdateExperimentsResult>;
+  updateExperiments(
+    args: Partial<Experiments>,
+  ): Promise<SystemUpdateExperimentsResult>;
   updateGeneralSettings(args: AppSettingsUpdate): Promise<SystemUpdateGeneralSettingsResult>;
   updateKeyboardSettings(args: AppKeybindingOverrides): Promise<SystemUpdateKeyboardSettingsResult>;
   providerStates(args?: SystemProviderStatesArgs): Promise<SystemProviderStatesResult>;

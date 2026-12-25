@@ -23,6 +23,7 @@ const VERB: Record<LogKind, string> = {
   retried: "retried",
   needs_you: "left for you",
   finished: "finished",
+  skipped: "skipped",
   proposed: "proposed",
   approved: "approved",
   corrected: "corrected",

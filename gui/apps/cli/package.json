@@ -20,6 +20,7 @@
     "@cloudroom/domain": "workspace:*",
     "@cloudroom/host-daemon-contract": "workspace:*",
     "@cloudroom/plugin-build": "workspace:*",
+    "@cloudroom/process-utils": "workspace:*",
     "@cloudroom/sdk": "workspace:*",
     "@cloudroom/server-contract": "workspace:*",
     "@cloudroom/templates": "workspace:*",

@@ -316,6 +316,7 @@ describe("room-cli thread action command output", () => {
 
     expect(pinPost).toHaveBeenCalledWith({
       param: { id: "thread-pin-1" },
+      json: {},
     });
     expect(collectLogLines(vi.mocked(console.log))).toContain(
       "Thread thread-pin-1 pinned",

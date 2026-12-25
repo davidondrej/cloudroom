@@ -1,8 +1,5 @@
-import { operationEnvironment } from "./operation-environment.js";
-import {
-  runEnvironmentHook,
-  cancelEnvironmentHook,
-} from "./command-handlers/environment-hook.js";
+import type { AgentRuntimeBridgeLaunch } from "@cloudroom/agent-runtime";
+import * as semver from "@cloudroom/domain/semver";
 import {
   providerCliInstallEventSchema,
   type DesktopBrowserCommand,
@@ -16,33 +13,29 @@ import {
   type ProviderCliInstallEvent,
   type WorkspaceResolutionFailure,
 } from "@cloudroom/host-daemon-contract";
-import type { AgentRuntimeBridgeLaunch } from "@cloudroom/agent-runtime";
-import * as semver from "@cloudroom/domain/semver";
+import { WorkspaceError, type HostWorkspace } from "@cloudroom/host-workspace";
+import type {
+  ProviderInstallationCommand,
+  ProviderInstallationRunResult,
+  ProviderInstallationStatus,
+  ProviderInstallationVerification,
+} from "@cloudroom/provider-bridge-protocol";
 import {
   ExpectedCommandDispatchError,
   probeProviderInstallationStatus,
   resolveRuntimeBridgeLaunch,
-  type CommandOf,
   type CommandDispatchOptions,
+  type CommandOf,
 } from "./command-dispatch-support.js";
+import { claudeSetupToken } from "./command-handlers/claude-setup-token.js";
+import {
+  cancelEnvironmentHook,
+  runEnvironmentHook,
+} from "./command-handlers/environment-hook.js";
 import {
   cancelEnvironmentProvision,
   provisionEnvironment,
 } from "./command-handlers/environment.js";
-import {
-  inspectHostGitSource,
-  listHostBranchOptions,
-} from "./command-handlers/host-branches.js";
-import {
-  installGlobalSkills,
-  readGlobalSkillsStatus,
-} from "./command-handlers/install-global-skills.js";
-import { listHostCommands } from "./command-handlers/list-commands.js";
-import {
-  deleteHostSkill,
-  listHostSkills,
-  writeHostSkill,
-} from "./command-handlers/list-skills.js";
 import {
   browseHostDirectory,
   checkHostPathsExist,
@@ -56,473 +49,502 @@ import {
   removeHostPath,
   writeHostFile,
 } from "./command-handlers/files.js";
-import { claudeSetupToken } from "./command-handlers/claude-setup-token.js";
+import {
+  inspectHostGitSource,
+  listHostBranchOptions,
+} from "./command-handlers/host-branches.js";
+import {
+  installGlobalSkills,
+  readGlobalSkillsStatus,
+} from "./command-handlers/install-global-skills.js";
 import { resolveInteractiveRequest } from "./command-handlers/interactive.js";
+import { listHostCommands } from "./command-handlers/list-commands.js";
+import {
+  deleteHostSkill,
+  listHostSkills,
+  writeHostSkill,
+} from "./command-handlers/list-skills.js";
 import { pickHostFolder } from "./command-handlers/native-folder-picker.js";
+import {
+  cloneProject,
+  inspectProjectPath,
+  resolveProjectCloneDefaultPath,
+} from "./command-handlers/project.js";
+import { runHostScript } from "./command-handlers/run-script.js";
+import { captureTeleport } from "./command-handlers/teleport.js";
+import {
+  deleteThreadStorage,
+  discardThreadRewind,
+  ensureThreadRuntime,
+  prepareThreadRewind,
+  startThread,
+  submitTurn,
+} from "./command-handlers/thread.js";
+import { operationEnvironment } from "./operation-environment.js";
+import {
+  providerInstallationGateKey,
+  untilAborted,
+} from "./provider-installation-gate.js";
 import {
   ProviderInstallationInProgressError,
   streamProviderInstallation,
   withPrivateInstallTemp,
   withWindowsGitShell,
 } from "./provider-installation.js";
-import type {
-  ProviderInstallationCommand,
-  ProviderInstallationStatus,
-  ProviderInstallationVerification,
-} from "@cloudroom/provider-bridge-protocol";
 import {
-  discardThreadRewind,
-  deleteThreadStorage,
-  ensureThreadRuntime,
-  prepareThreadRewind,
-  startThread,
-  submitTurn,
-} from "./command-handlers/thread.js";
-import { WorkspaceError, type HostWorkspace } from "@cloudroom/host-workspace";
-import {
-  cloneProject,
-  inspectProjectPath,
-  resolveProjectCloneDefaultPath,
-} from "./command-handlers/project.js";
+  countThreadProcesses,
+  listAgentTree,
+  stopThreadProcesses,
+} from "./thread-processes.js";
+import { userExecutableProcessOptions } from "./user-executable-env.js";
 import {
   requireResolvedWorkspaceForCommand,
   resolveWorkspaceForCommand,
   workspaceResolutionFailureFromError,
 } from "./workspace-resolution.js";
-import { userExecutableProcessOptions } from "./user-executable-env.js";
-
-import { captureTeleport } from "./command-handlers/teleport.js";
-
-const THREAD_STOP_ACTIVE_TURN_WAIT_MS = 5_000;
-
-type RuntimeStopCommand =
-  | CommandOf<"thread.stop">
-  | CommandOf<"thread.storage.delete">;
-
-async function stopThreadRuntime(
-  command: RuntimeStopCommand,
-  options: CommandDispatchOptions,
-): Promise<{ providerCheckpointId: string | null }> {
-  const released =
-    await options.runtimeManager.releaseThreadFromOtherEnvironments({
-      activeTurn: "interrupt",
-      environmentId: command.environmentId,
-      threadId: command.threadId,
-    });
-  const entry = await options.runtimeManager.getOrAwait(command.environmentId);
-  if (!entry) {
-    await options.eventSink.flush();
-    return { providerCheckpointId: released.providerCheckpointId };
-  }
-  let providerCheckpointId = released.providerCheckpointId;
-  if (entry.runtime.hasThread(command.threadId)) {
-    if (
-      command.type === "thread.stop" &&
-      command.intent === "release" &&
-      !command.immediate &&
-      entry.runtime.getActiveTurnId(command.threadId) !== null
-    ) {
-      await options.eventSink.flush();
-      return { providerCheckpointId };
-    }
-    const keepSession =
-      command.type === "thread.stop" && command.keepSession === true && !command.immediate;
-    // A turn sent just before this Stop may not have opened yet. Most agents
-    // can only interrupt it once it has.
-    if (
-      (command.type !== "thread.stop" || (command.intent !== "release" && !command.immediate)) &&
-      !(keepSession && entry.runtime.stopsUnopenedTurns?.(command.threadId))
-    ) {
-      await entry.runtime.waitForActiveTurn(command.threadId, {
-        timeoutMs: THREAD_STOP_ACTIVE_TURN_WAIT_MS,
-      });
-    }
-    const result = await entry.runtime.stopThread({
-      threadId: command.threadId,
-      ...(keepSession ? { keepSession: true } : {}),
-    });
-    providerCheckpointId = result.providerCheckpointId ?? providerCheckpointId;
-  }
-  await options.eventSink.flush();
-  return { providerCheckpointId };
-}
 
 export {
   CommandDispatchError,
   getErrorCode,
   type CommandDispatchOptions,
 } from "./command-dispatch-support.js";
-import {
-  countThreadProcesses,
-  listAgentTree,
-  stopThreadProcesses,
-} from "./thread-processes.js";
-import {
-  providerInstallationGateKey,
-  untilAborted,
-} from "./provider-installation-gate.js";
 
+const STOP_ACTIVE_TURN_GRACE_MS = 5_000;
 // Covers one probe plus its rpc_timeout retry (#2251).
-const PROVIDER_STATUS_READ_TIMEOUT_MS = 60_000;
+const INSTALL_STATUS_TIMEOUT_MS = 60_000;
 
-type CommandHandlerMap = {
-  [TType in HostDaemonSettledCommandType]: (
-    command: Extract<HostDaemonCommand, { type: TType }>,
-    options: CommandDispatchOptions,
-  ) => Promise<HostDaemonCommandResult<TType>>;
-};
-
-type OnlineRpcHandlerMap = {
-  [TType in HostDaemonOnlineRpcCommandType]: (
-    command: Extract<HostDaemonOnlineRpcCommand, { type: TType }>,
-    options: CommandDispatchOptions,
-  ) => Promise<HostDaemonOnlineRpcResult<TType>>;
-};
-
-function throwExpectedWorkspacePathNotFoundOrRethrow(error: unknown): never {
-  if (error instanceof WorkspaceError && error.code === "path_not_found") {
-    throw new ExpectedCommandDispatchError(error.code, error.message);
+function mapWorkspacePathMissing(caught: unknown): never {
+  const missing =
+    (caught instanceof WorkspaceError && caught.code === "path_not_found") ||
+    (caught instanceof Error &&
+      Reflect.get(caught, "code") === "path_not_found");
+  if (missing) {
+    throw new ExpectedCommandDispatchError(
+      "path_not_found",
+      (caught as Error).message,
+    );
   }
-  throw error;
+  throw caught;
 }
 
-function providerCliEnvFromShellEnv(
-  shellEnv: NodeJS.ProcessEnv,
-): NodeJS.ProcessEnv {
-  return shellEnv.PATH ? { ...process.env, PATH: shellEnv.PATH } : process.env;
-}
+class ProviderInstallCoordinator {
+  constructor(
+    private readonly command: CommandOf<"provider.installation.run">,
+    private readonly options: CommandDispatchOptions,
+  ) {}
 
-function handleProviderCliInstallEventLine(
-  line: string,
-  events: ProviderCliInstallEvent[],
-): void {
-  const trimmedLine = line.trim();
-  if (trimmedLine.length === 0) {
-    return;
-  }
-  events.push(providerCliInstallEventSchema.parse(JSON.parse(trimmedLine)));
-}
-
-function collectProviderCliInstallEventLines(
-  buffer: string,
-  events: ProviderCliInstallEvent[],
-): string {
-  const lines = buffer.split(/\r?\n/u);
-  const lastLine = lines.pop();
-  for (const line of lines) {
-    handleProviderCliInstallEventLine(line, events);
-  }
-  return lastLine ?? "";
-}
-
-async function readProviderCliInstallEvents(
-  stream: ReadableStream<Uint8Array>,
-): Promise<ProviderCliInstallEvent[]> {
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  const events: ProviderCliInstallEvent[] = [];
-  let buffer = "";
-
-  while (true) {
-    const result = await reader.read();
-    if (result.done) {
-      break;
-    }
-    buffer += decoder.decode(result.value, { stream: true });
-    buffer = collectProviderCliInstallEventLines(buffer, events);
-  }
-
-  buffer += decoder.decode();
-  handleProviderCliInstallEventLine(buffer, events);
-  return events;
-}
-
-function failProviderInstallationVerification(args: {
-  providerId: string;
-  events: ProviderCliInstallEvent[];
-  message: string;
-  code: "verification_failed" | "verification_status_error";
-  targetVersion?: string | null;
-  actualVersion?: string | null;
-  installed?: boolean;
-}): ProviderCliInstallEvent[] {
-  const verifiedEvents = [...args.events];
-  const completedIndex = verifiedEvents.findIndex(
-    (event) => event.type === "completed" && event.success,
-  );
-  const completedEvent = verifiedEvents[completedIndex];
-  if (completedEvent?.type !== "completed") {
-    return args.events;
-  }
-  verifiedEvents[completedIndex] = { ...completedEvent, success: false };
-  verifiedEvents.splice(completedIndex, 0, {
-    type: "error",
-    provider: args.providerId,
-    message: args.message,
-    code: args.code,
-    ...(args.targetVersion !== undefined
-      ? { targetVersion: args.targetVersion }
-      : {}),
-    ...(args.actualVersion !== undefined
-      ? { actualVersion: args.actualVersion }
-      : {}),
-    ...(args.installed !== undefined ? { installed: args.installed } : {}),
-  });
-  return verifiedEvents;
-}
-
-function installationVerificationPassed(
-  verification: ProviderInstallationVerification,
-  status: ProviderInstallationStatus,
-): boolean {
-  switch (verification.kind) {
-    case "installed":
-      return status.installed;
-    case "version_at_least": {
-      const actual =
-        status.currentVersion === null
-          ? null
-          : semver.valid(status.currentVersion);
-      const expected = semver.valid(verification.version);
-      return (
-        actual !== null && expected !== null && semver.gte(actual, expected)
+  async execute(): Promise<
+    HostDaemonOnlineRpcResult<"provider.installation.run">
+  > {
+    try {
+      const shellPath = this.options.runtimeManager.getShellEnv().PATH;
+      const env = shellPath ? { ...process.env, PATH: shellPath } : process.env;
+      const bridgeLaunch = await resolveRuntimeBridgeLaunch(
+        this.command.bridgeLaunch,
+        this.options,
       );
-    }
-    case "version_changed": {
-      const actual = status.currentVersion;
-      if (actual === null) return false;
-      const parsedActual = semver.valid(actual);
-      const parsedPrevious = semver.valid(verification.previousVersion);
-      return parsedActual !== null && parsedPrevious !== null
-        ? semver.gt(parsedActual, parsedPrevious)
-        : actual !== verification.previousVersion;
-    }
-  }
-  return false;
-}
+      const target = {
+        bridgeLaunch,
+        providerId: this.command.providerId,
+        ...(this.command.cwd !== undefined ? { cwd: this.command.cwd } : {}),
+      };
 
-async function runProviderInstallationOnHost(
-  command: CommandOf<"provider.installation.run">,
-  options: CommandDispatchOptions,
-): Promise<HostDaemonOnlineRpcResult<"provider.installation.run">> {
-  try {
-    const env = providerCliEnvFromShellEnv(
-      options.runtimeManager.getShellEnv(),
-    );
-    const bridgeLaunch = await resolveRuntimeBridgeLaunch(
-      command.bridgeLaunch,
-      options,
-    );
-    const maintenanceArgs = {
-      providerId: command.providerId,
-      ...(command.cwd !== undefined ? { cwd: command.cwd } : {}),
-      bridgeLaunch,
-    };
-    const run = await options.providerInstallationRun({
-      ...maintenanceArgs,
-      action: command.action,
-    });
-    if (!run.available) {
-      // Another install or update (auto-update, Connect, a second click) may
-      // have just finished: a working, current CLI means done, not failed (#2623).
-      let status: ProviderInstallationStatus | null = null;
-      try {
-        status = await options.providerInstallationStatus(maintenanceArgs);
-      } catch {
-        // Unreadable status: report the refusal below.
-      }
-      if (
-        status?.installed &&
-        status.currentVersion !== null &&
-        !status.needsUpdate &&
-        !status.versionUnsupported
-      ) {
-        // The CLI changed without us: drop answers about the old one.
-        await options.runtimeManager.invalidateProviderMaintenanceRuntime({
-          key: providerInstallationGateKey({
-            providerId: command.providerId,
-            bridgeLaunch: command.bridgeLaunch,
-          }),
-          status,
+      const planResult: ProviderInstallationRunResult =
+        await this.options.providerInstallationRun({
+          ...target,
+          action: this.command.action,
         });
+      if (!planResult.available) {
+        return this.handleUnavailablePlan(target, planResult.message);
+      }
+
+      const attempts = [planResult.command];
+      if (planResult.fallback) attempts.push(planResult.fallback);
+
+      const allEvents: ProviderCliInstallEvent[] = [];
+      let verifiedStatus: ProviderInstallationStatus | undefined;
+      for (const plan of attempts) {
+        const outcome = await this.runAndVerifyPlan(
+          plan,
+          planResult.verification,
+          target,
+          env,
+        );
+        allEvents.push(...outcome.events);
+        verifiedStatus = outcome.verifiedStatus ?? verifiedStatus;
+        if (this.hasCompletedSuccessfully(outcome.events)) break;
+      }
+
+      if (this.hasCompletedSuccessfully(allEvents)) {
+        await this.options.runtimeManager.invalidateProviderMaintenanceRuntime(
+          verifiedStatus
+            ? {
+                key: providerInstallationGateKey({
+                  bridgeLaunch: this.command.bridgeLaunch,
+                  providerId: this.command.providerId,
+                }),
+                status: verifiedStatus,
+              }
+            : undefined,
+        );
+      } else {
+        this.options.runtimeManager.providerInstallationGate.clear();
+      }
+      return { events: allEvents };
+    } catch (caught) {
+      if (caught instanceof ProviderInstallationInProgressError) {
         return {
           events: [
             {
-              type: "output",
-              provider: command.providerId,
-              stream: "stdout",
-              text: `${command.action === "install" ? "Already installed" : "Already up to date"} (${status.currentVersion}).\n`,
-            },
-            {
-              type: "completed",
-              provider: command.providerId,
-              exitCode: 0,
-              signal: null,
-              success: true,
+              code: "already_running",
+              message: caught.message,
+              provider: this.command.providerId,
+              type: "error",
             },
           ],
         };
       }
+      throw caught;
+    }
+  }
+
+  private hasCompletedSuccessfully(
+    events: readonly ProviderCliInstallEvent[],
+  ): boolean {
+    return events.some((ev) => ev.type === "completed" && ev.success);
+  }
+
+  private async handleUnavailablePlan(
+    target: {
+      bridgeLaunch: AgentRuntimeBridgeLaunch;
+      cwd?: string;
+      providerId: string;
+    },
+    unavailableMessage: string,
+  ): Promise<HostDaemonOnlineRpcResult<"provider.installation.run">> {
+    let status: ProviderInstallationStatus | null = null;
+    try {
+      status = (await this.options.providerInstallationStatus(target)) ?? null;
+    } catch {
+      status = null;
+    }
+
+    // Another installer or manual install may have just finished: a working, current CLI means done, not failed (#2623).
+    if (
+      status !== null &&
+      status.installed &&
+      status.currentVersion !== null &&
+      !status.needsUpdate &&
+      !status.versionUnsupported
+    ) {
+      await this.options.runtimeManager.invalidateProviderMaintenanceRuntime({
+        key: providerInstallationGateKey({
+          bridgeLaunch: this.command.bridgeLaunch,
+          providerId: this.command.providerId,
+        }),
+        status,
+      });
+      const label =
+        this.command.action === "install"
+          ? "Already installed"
+          : "Already up to date";
       return {
         events: [
           {
-            type: "error",
-            provider: command.providerId,
-            code: "unavailable",
-            message: run.message,
+            provider: this.command.providerId,
+            stream: "stdout",
+            text: `${label} (${status.currentVersion}).\n`,
+            type: "output",
+          },
+          {
+            exitCode: 0,
+            provider: this.command.providerId,
+            signal: null,
+            success: true,
+            type: "completed",
           },
         ],
       };
     }
-    const stream =
-      options.streamProviderInstallation ?? streamProviderInstallation;
-    const succeeded = (events: ProviderCliInstallEvent[]) =>
-      events.some((event) => event.type === "completed" && event.success);
-    let verifiedStatus: ProviderInstallationStatus | undefined;
-    const runVerified = async (
-      plan: ProviderInstallationCommand,
-    ): Promise<ProviderCliInstallEvent[]> => {
-      const events = await withPrivateInstallTemp(
-        options.dataDir,
-        env,
-        async (installEnv) =>
-          readProviderCliInstallEvents(
-            stream({
-              providerId: command.providerId,
-              ...(await withWindowsGitShell({ plan, env: installEnv })),
-            }),
-          ),
-      );
-      if (!succeeded(events)) return events;
-      try {
-        await options.refreshShellEnv({ force: true });
-        const status =
-          await options.providerInstallationStatus(maintenanceArgs);
-        if (installationVerificationPassed(run.verification, status)) {
-          verifiedStatus = status;
-          return events;
-        }
-        return failProviderInstallationVerification({
-          providerId: command.providerId,
-          events,
-          code: "verification_failed",
-          targetVersion:
-            run.verification.kind === "version_at_least"
-              ? run.verification.version
-              : status.latestVersion,
-          actualVersion: status.currentVersion,
-          installed: status.installed,
-          message: `${command.providerId} ${command.action} exited successfully, but the provider could not verify the installed result.`,
-        });
-      } catch {
-        return failProviderInstallationVerification({
-          providerId: command.providerId,
-          events,
-          code: "verification_status_error",
-          targetVersion:
-            run.verification.kind === "version_at_least"
-              ? run.verification.version
-              : null,
-          message: `${command.providerId} ${command.action} exited successfully, but its installation status could not be verified.`,
-        });
-      }
+
+    return {
+      events: [
+        {
+          code: "unavailable",
+          message: unavailableMessage,
+          provider: this.command.providerId,
+          type: "error",
+        },
+      ],
     };
-    let events = await runVerified(run.command);
-    // A tangled setup (two npm prefixes, a root-owned folder) can defeat the
-    // normal command; the provider's own installer is the repair path.
-    if (!succeeded(events) && run.fallback !== undefined) {
-      events = [...events, ...(await runVerified(run.fallback))];
-    }
-    if (succeeded(events)) {
-      await options.runtimeManager.invalidateProviderMaintenanceRuntime(
-        verifiedStatus === undefined
-          ? undefined
-          : {
-              key: providerInstallationGateKey({
-                providerId: command.providerId,
-                bridgeLaunch: command.bridgeLaunch,
-              }),
-              status: verifiedStatus,
-            },
-      );
-    } else {
-      // A failed run may still have changed the CLI: check it again.
-      options.runtimeManager.providerInstallationGate.clear();
-    }
-    return { events };
-  } catch (error) {
-    if (error instanceof ProviderInstallationInProgressError) {
+  }
+
+  private async runAndVerifyPlan(
+    plan: ProviderInstallationCommand,
+    verification: ProviderInstallationVerification,
+    target: {
+      bridgeLaunch: AgentRuntimeBridgeLaunch;
+      cwd?: string;
+      providerId: string;
+    },
+    env: NodeJS.ProcessEnv,
+  ): Promise<{
+    events: ProviderCliInstallEvent[];
+    verifiedStatus?: ProviderInstallationStatus;
+  }> {
+    const streamFn =
+      this.options.streamProviderInstallation ?? streamProviderInstallation;
+    const events = await withPrivateInstallTemp(
+      this.options.dataDir,
+      env,
+      async (installEnv) => {
+        const shellPlan = await withWindowsGitShell({ env: installEnv, plan });
+        return this.readNdjsonEvents(
+          streamFn({ providerId: this.command.providerId, ...shellPlan }),
+        );
+      },
+    );
+    if (!this.hasCompletedSuccessfully(events)) return { events };
+
+    try {
+      await this.options.refreshShellEnv({ force: true });
+      const status = await this.options.providerInstallationStatus(target);
+      if (this.checkVerification(verification, status)) {
+        return { events, verifiedStatus: status };
+      }
       return {
-        events: [
-          {
-            type: "error",
-            provider: command.providerId,
-            code: "already_running",
-            message: error.message,
-          },
-        ],
+        events: this.markVerificationFailed(events, {
+          actualVersion: status.currentVersion,
+          code: "verification_failed",
+          installed: status.installed,
+          message: `${this.command.providerId} ${this.command.action} exited successfully, but the provider could not verify the installed result.`,
+          targetVersion:
+            verification.kind === "version_at_least"
+              ? verification.version
+              : status.latestVersion,
+        }),
+      };
+    } catch {
+      return {
+        events: this.markVerificationFailed(events, {
+          code: "verification_status_error",
+          message: `${this.command.providerId} ${this.command.action} exited successfully, but its installation status could not be verified.`,
+          targetVersion:
+            verification.kind === "version_at_least"
+              ? verification.version
+              : null,
+        }),
       };
     }
-    throw error;
+  }
+
+  private async readNdjsonEvents(
+    stream: ReadableStream<Uint8Array>,
+  ): Promise<ProviderCliInstallEvent[]> {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    const items: ProviderCliInstallEvent[] = [];
+    let remainder = "";
+
+    const parseLine = (line: string): void => {
+      const trimmed = line.trim();
+      if (trimmed.length === 0) return;
+      items.push(providerCliInstallEventSchema.parse(JSON.parse(trimmed)));
+    };
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      remainder += decoder.decode(value, { stream: true });
+      const parts = remainder.split(/\r?\n/u);
+      remainder = parts.pop() ?? "";
+      for (const part of parts) parseLine(part);
+    }
+    parseLine(remainder + decoder.decode());
+    return items;
+  }
+
+  private checkVerification(
+    verification: ProviderInstallationVerification,
+    status: ProviderInstallationStatus,
+  ): boolean {
+    switch (verification.kind) {
+      case "installed":
+        return status.installed;
+      case "version_at_least": {
+        const cur = status.currentVersion
+          ? semver.valid(status.currentVersion)
+          : null;
+        const req = semver.valid(verification.version);
+        return cur !== null && req !== null && semver.gte(cur, req);
+      }
+      case "version_changed": {
+        if (status.currentVersion === null) return false;
+        const cur = semver.valid(status.currentVersion);
+        const prev = semver.valid(verification.previousVersion);
+        return cur !== null && prev !== null
+          ? semver.gt(cur, prev)
+          : status.currentVersion !== verification.previousVersion;
+      }
+      default:
+        return false;
+    }
+  }
+
+  private markVerificationFailed(
+    events: readonly ProviderCliInstallEvent[],
+    detail: {
+      actualVersion?: string | null;
+      code: "verification_failed" | "verification_status_error";
+      installed?: boolean;
+      message: string;
+      targetVersion?: string | null;
+    },
+  ): ProviderCliInstallEvent[] {
+    const index = events.findIndex(
+      (ev) => ev.type === "completed" && ev.success,
+    );
+    if (index < 0) return [...events];
+    const completed = events[index];
+    if (!completed || completed.type !== "completed") return [...events];
+
+    const updated = [...events];
+    updated[index] = { ...completed, success: false };
+    updated.splice(index, 0, {
+      code: detail.code,
+      message: detail.message,
+      provider: this.command.providerId,
+      type: "error",
+      ...(detail.targetVersion !== undefined
+        ? { targetVersion: detail.targetVersion }
+        : {}),
+      ...(detail.actualVersion !== undefined
+        ? { actualVersion: detail.actualVersion }
+        : {}),
+      ...(detail.installed !== undefined
+        ? { installed: detail.installed }
+        : {}),
+    });
+    return updated;
   }
 }
 
-async function withRetainedThreadEnvironment<TResult>(
-  command: CommandOf<
-    | "thread.rewind.discard"
-    | "thread.rewind.prepare"
-    | "thread.start"
-    | "turn.submit"
-  >,
+async function withThreadRetention<TResult>(
+  environmentId: string,
+  threadId: string,
   options: CommandDispatchOptions,
-  work: () => Promise<TResult>,
+  run: () => Promise<TResult>,
 ): Promise<TResult> {
   const release =
     await options.runtimeManager.retainEnvironmentForThreadCommand(
-      command.environmentId,
-      command.threadId,
+      environmentId,
+      threadId,
     );
   try {
-    return await work();
+    return await run();
   } finally {
     release();
   }
 }
 
-async function forwardDesktopBrowserCommand<
-  TCommand extends DesktopBrowserCommand,
->(
-  command: TCommand,
+async function stopRuntimeThread(
+  command: CommandOf<"thread.stop"> | CommandOf<"thread.storage.delete">,
   options: CommandDispatchOptions,
-): Promise<DesktopBrowserResult<TCommand["type"]>> {
-  if (!options.desktopBrowserBroker)
-    throw new Error("Desktop browser broker unavailable");
-  return options.desktopBrowserBroker.request(command);
-}
+): Promise<{ providerCheckpointId: string | null }> {
+  const displaced =
+    await options.runtimeManager.releaseThreadFromOtherEnvironments({
+      activeTurn: "interrupt",
+      environmentId: command.environmentId,
+      threadId: command.threadId,
+    });
+  let checkpointId = displaced.providerCheckpointId;
 
-async function withResolvedBridgeLaunch<TResult>(
-  command: CommandOf<
-    "provider.list_models" | "provider.health" | "provider.usage"
-  >,
-  options: CommandDispatchOptions,
-  call: (args: {
-    providerId: string;
-    bridgeLaunch: AgentRuntimeBridgeLaunch;
-    cwd?: string;
-  }) => Promise<TResult>,
-): Promise<TResult> {
-  const bridgeLaunch = await resolveRuntimeBridgeLaunch(
-    command.bridgeLaunch,
-    options,
-  );
-  return call({
-    providerId: command.providerId,
-    ...(command.cwd !== undefined ? { cwd: command.cwd } : {}),
-    bridgeLaunch,
+  const entry = await options.runtimeManager.getOrAwait(command.environmentId);
+  if (!entry || !entry.runtime.hasThread(command.threadId)) {
+    await options.eventSink.flush();
+    return { providerCheckpointId: checkpointId };
+  }
+
+  const isReleaseStop =
+    command.type === "thread.stop" &&
+    command.intent === "release" &&
+    !command.immediate;
+  if (
+    isReleaseStop &&
+    entry.runtime.getActiveTurnId(command.threadId) !== null
+  ) {
+    await options.eventSink.flush();
+    return { providerCheckpointId: checkpointId };
+  }
+
+  const keepSession =
+    command.type === "thread.stop" &&
+    command.keepSession === true &&
+    !command.immediate;
+  const waitTurn =
+    (command.type !== "thread.stop" ||
+      (command.intent !== "release" && !command.immediate)) &&
+    !(keepSession && entry.runtime.stopsUnopenedTurns?.(command.threadId));
+
+  if (waitTurn) {
+    await entry.runtime.waitForActiveTurn(command.threadId, {
+      timeoutMs: STOP_ACTIVE_TURN_GRACE_MS,
+    });
+  }
+
+  const stopped = await entry.runtime.stopThread({
+    threadId: command.threadId,
+    ...(keepSession ? { keepSession: true } : {}),
   });
+  checkpointId = stopped.providerCheckpointId ?? checkpointId;
+  await options.eventSink.flush();
+  return { providerCheckpointId: checkpointId };
 }
 
-async function readAvailableWorkspace<TAvailable extends object>(
+async function stopThreadBackgroundProcesses(
+  command: CommandOf<"thread.processes.stop">,
+  options: CommandDispatchOptions,
+): Promise<HostDaemonCommandResult<"thread.processes.stop">> {
+  const serverUrl = options.runtimeManager.getShellEnv().ROOM_SERVER_URL;
+  const reapTree = await listAgentTree(command.threadId, serverUrl);
+  // Archived or stopped, the agent must not wake for a finished job (#4194).
+  await options.runtimeManager
+    .reapIdleProviderSessions({
+      endBackgroundWork: true,
+      idleForMs: 0,
+      nowMs: Date.now(),
+      threadId: command.threadId,
+    })
+    .catch((err: unknown) => {
+      options.logger.warn(
+        { err, threadId: command.threadId },
+        "Freeing an archived thread's agent session failed",
+      );
+    });
+
+  const freed = !options.runtimeManager.holdsThreadAgent(command.threadId);
+  const stopped =
+    (freed ? await reapTree() : 0) +
+    (await stopThreadProcesses(command.threadId, serverUrl));
+  if (stopped > 0) {
+    options.logger.debug(
+      { stopped, threadId: command.threadId },
+      "Stopped processes an archived thread left running",
+    );
+  }
+  const remaining = freed
+    ? await countThreadProcesses(command.threadId, serverUrl)
+    : 0;
+  if (remaining > 0) {
+    options.logger.warn(
+      { remaining, threadId: command.threadId },
+      "A stopped or archived thread still has processes running",
+    );
+  }
+  return { stopped };
+}
+
+async function runGitWorkspaceQuery<TData extends object>(
   command: CommandOf<
     | "workspace.status"
     | "workspace.diff"
@@ -530,401 +552,444 @@ async function readAvailableWorkspace<TAvailable extends object>(
     | "workspace.diffPatch"
   >,
   options: CommandDispatchOptions,
-  read: (workspace: HostWorkspace) => Promise<TAvailable>,
+  query: (workspace: HostWorkspace) => Promise<TData>,
 ): Promise<
-  | ({ outcome: "available" } & TAvailable)
+  | ({ outcome: "available" } & TData)
   | { outcome: "unavailable"; failure: WorkspaceResolutionFailure }
 > {
-  const resolution = await resolveWorkspaceForCommand({
+  const resolved = await resolveWorkspaceForCommand({
     environmentId: command.environmentId,
     requireGit: true,
     runtimeManager: options.runtimeManager,
     workspaceContext: command.workspaceContext,
   });
-  if (!resolution.ok) {
-    return { outcome: "unavailable", failure: resolution.failure };
+  if (!resolved.ok) {
+    return { failure: resolved.failure, outcome: "unavailable" };
   }
   try {
+    return { ...(await query(resolved.entry.workspace)), outcome: "available" };
+  } catch (caught) {
     return {
-      outcome: "available",
-      ...(await read(resolution.entry.workspace)),
-    };
-  } catch (error) {
-    return {
-      outcome: "unavailable",
       failure: workspaceResolutionFailureFromError({
-        error,
+        error: caught,
         workspacePath: command.workspaceContext.workspacePath,
       }),
+      outcome: "unavailable",
     };
   }
 }
 
-const commandHandlers: CommandHandlerMap = {
-  "thread.rewind.discard": (command, options) =>
-    withRetainedThreadEnvironment(command, options, () =>
-      discardThreadRewind(command, options),
-    ),
-  "thread.rewind.prepare": (command, options) =>
-    withRetainedThreadEnvironment(command, options, () =>
-      prepareThreadRewind(command, options),
-    ),
-  "thread.start": (command, options) =>
-    withRetainedThreadEnvironment(command, options, () =>
-      startThread(command, options),
-    ),
-  "turn.submit": (command, options) =>
-    withRetainedThreadEnvironment(command, options, async () => {
-      if (options.sessionSignal?.aborted === true) {
-        throw new ExpectedCommandDispatchError(
-          "session_closed",
-          "Server session closed before message was sent.",
-        );
-      }
-      const entry = await ensureThreadRuntime(command, options);
-      return submitTurn(command, entry, options);
-    }),
-  "thread.stop": stopThreadRuntime,
-  "thread.teleport": captureTeleport,
-  "thread.storage.delete": async (command, options) => {
-    const result = await stopThreadRuntime(command, options);
-    await deleteThreadStorage(command, options);
-    return result;
-  },
-  "thread.goal.clear": async (command, options) => {
-    const entry = await ensureThreadRuntime(command, options);
-    const result = await entry.runtime.clearThreadGoal({
-      threadId: command.threadId,
-    });
-    await options.eventSink.flush();
-    return result;
-  },
-  "thread.goal.set": async (command, options) => {
-    const entry = await ensureThreadRuntime(command, options);
-    await entry.runtime.setThreadGoal({
-      threadId: command.threadId,
-      ...(command.status ? { status: command.status } : {}),
-      ...(command.objective ? { objective: command.objective } : {}),
-    });
-    await options.eventSink.flush();
-    return {};
-  },
-  "thread.plan.cancel": async (command, options) => {
-    const owners = options.runtimeManager.listThreadOwnerEntries(
-      command.threadId,
-    );
-    if (owners.length === 0) {
-      throw new ExpectedCommandDispatchError(
-        "unknown_thread_runtime",
-        `No provider runtime available for thread ${command.threadId}`,
+function forwardToDesktopBrowser<TCommand extends DesktopBrowserCommand>(
+  command: TCommand,
+  options: CommandDispatchOptions,
+): Promise<DesktopBrowserResult<TCommand["type"]>> {
+  if (!options.desktopBrowserBroker) {
+    return Promise.reject(new Error("Desktop browser broker unavailable"));
+  }
+  return options.desktopBrowserBroker.request(command);
+}
+
+async function dispatchSettledInternal(
+  command: HostDaemonCommand,
+  options: CommandDispatchOptions,
+): Promise<unknown> {
+  switch (command.type) {
+    case "thread.rewind.discard":
+      return withThreadRetention(
+        command.environmentId,
+        command.threadId,
+        options,
+        () => discardThreadRewind(command, options),
       );
+    case "thread.rewind.prepare":
+      return withThreadRetention(
+        command.environmentId,
+        command.threadId,
+        options,
+        () => prepareThreadRewind(command, options),
+      );
+    case "thread.start":
+      return withThreadRetention(
+        command.environmentId,
+        command.threadId,
+        options,
+        () => startThread(command, options),
+      );
+    case "turn.submit":
+      return withThreadRetention(
+        command.environmentId,
+        command.threadId,
+        options,
+        async () => {
+          if (options.sessionSignal?.aborted === true) {
+            throw new ExpectedCommandDispatchError(
+              "session_closed",
+              "Server session closed before message was sent.",
+            );
+          }
+          const entry = await ensureThreadRuntime(command, options);
+          return submitTurn(command, entry, options);
+        },
+      );
+    case "thread.stop":
+      return stopRuntimeThread(command, options);
+    case "thread.teleport":
+      return captureTeleport(command, options);
+    case "thread.storage.delete": {
+      const result = await stopRuntimeThread(command, options);
+      await deleteThreadStorage(command, options);
+      return result;
     }
-    const owner = owners.find(
-      (entry) =>
-        entry.runtime.getActiveTurnId(command.threadId) ===
-        command.expectedTurnId,
-    );
-    if (!owner) {
-      return { cancelled: false };
+    case "thread.goal.clear": {
+      const entry = await ensureThreadRuntime(command, options);
+      const res = await entry.runtime.clearThreadGoal({
+        threadId: command.threadId,
+      });
+      await options.eventSink.flush();
+      return res;
     }
-    await owner.runtime.stopThread({ threadId: command.threadId });
-    await options.eventSink.flush();
-    return { cancelled: true };
-  },
-  "thread.rename": async (command, options) => {
-    const entry = await options.runtimeManager.getOrAwait(
-      command.environmentId,
-    );
-    if (!entry) {
+    case "thread.goal.set": {
+      const entry = await ensureThreadRuntime(command, options);
+      await entry.runtime.setThreadGoal({
+        threadId: command.threadId,
+        ...(command.status ? { status: command.status } : {}),
+        ...(command.objective ? { objective: command.objective } : {}),
+      });
+      await options.eventSink.flush();
       return {};
     }
-    await entry.runtime.renameThread({
-      threadId: command.threadId,
-      title: command.title,
-    });
-    return {};
-  },
-  "thread.archive": async (command, options) => {
-    const entry = await requireResolvedWorkspaceForCommand({
-      environmentId: command.environmentId,
-      runtimeManager: options.runtimeManager,
-      workspaceContext: command.workspaceContext,
-    });
-    const bridgeLaunch = await resolveRuntimeBridgeLaunch(
-      command.bridgeLaunch,
-      options,
-    );
-    await entry.runtime.archiveThread({
-      threadId: command.threadId,
-      providerId: command.providerId,
-      providerThreadId: command.providerThreadId,
-      bridgeLaunch,
-    });
-    return {};
-  },
-  "thread.processes.stop": async (command, options) => {
-    const serverUrl = options.runtimeManager.getShellEnv().ROOM_SERVER_URL;
-    const endAgentTree = await listAgentTree(command.threadId, serverUrl);
-    await options.runtimeManager
-      .reapIdleProviderSessions({
-        idleForMs: 0,
-        nowMs: Date.now(),
-        threadId: command.threadId,
-      })
-      .catch((error: unknown) =>
-        options.logger.warn(
-          { err: error, threadId: command.threadId },
-          "Freeing an archived thread's agent session failed",
-        ),
+    case "thread.plan.cancel": {
+      const owners = options.runtimeManager.listThreadOwnerEntries(
+        command.threadId,
       );
-    // A session kept for its background work or a running command still runs,
-    // and so does a message edit's staged rewind until it is discarded.
-    const freed = !options.runtimeManager.holdsThreadAgent(command.threadId);
-    const stopped =
-      (freed ? await endAgentTree() : 0) +
-      (await stopThreadProcesses(command.threadId, serverUrl));
-    if (stopped > 0) {
-      options.logger.debug(
-        { threadId: command.threadId, stopped },
-        "Stopped processes an archived thread left running",
+      if (owners.length === 0) {
+        throw new ExpectedCommandDispatchError(
+          "unknown_thread_runtime",
+          `No provider runtime available for thread ${command.threadId}`,
+        );
+      }
+      const target = owners.find(
+        (owner) =>
+          owner.runtime.getActiveTurnId(command.threadId) ===
+          command.expectedTurnId,
       );
+      if (!target) return { cancelled: false };
+      await target.runtime.stopThread({ threadId: command.threadId });
+      await options.eventSink.flush();
+      return { cancelled: true };
     }
-    const remaining = freed
-      ? await countThreadProcesses(command.threadId, serverUrl)
-      : 0;
-    if (remaining > 0) {
-      options.logger.warn(
-        { threadId: command.threadId, remaining },
-        "A stopped or archived thread still has processes running",
+    case "thread.rename": {
+      const entry = await options.runtimeManager.getOrAwait(
+        command.environmentId,
       );
-    }
-    return { stopped };
-  },
-  "thread.unarchive": async (command, options) => {
-    const bridgeLaunch = await resolveRuntimeBridgeLaunch(
-      command.bridgeLaunch,
-      options,
-    );
-    await options.runtimeManager.withProviderMaintenanceRuntime(
-      { dataDir: options.dataDir },
-      (runtime) =>
-        runtime.unarchiveThread({
+      if (entry) {
+        await entry.runtime.renameThread({
           threadId: command.threadId,
-          providerId: command.providerId,
-          providerThreadId: command.providerThreadId,
-          bridgeLaunch,
-        }),
-    );
-    return {};
-  },
-  "interactive.resolve": resolveInteractiveRequest,
-  "environment.attach": provisionEnvironment,
-  "project.clone": (command, options) =>
-    cloneProject({
-      dataDir: options.dataDir,
-      projectSlug: command.projectSlug,
-      env: operationEnvironment(
-        command.contributedEnv,
-        {
-          ...process.env,
-          ...options.runtimeManager.getShellEnv(),
-        },
-        true,
-      ),
-      remoteUrl: command.remoteUrl,
-      onProgress: (text) =>
-        options.emitEnvironmentHookProgress?.({
-          type: "environment.hook.progress",
-          operationId: command.operationId,
-          entry: { type: "output", text, status: null },
-        }),
-      ...userExecutableProcessOptions(options.runtimeManager.getShellEnv()),
-      ...(command.targetPath !== undefined
-        ? { targetPath: command.targetPath }
-        : {}),
-    }),
-  "environment.attach.cancel": cancelEnvironmentProvision,
-  "workspace.commit": async (command, options) => {
-    const entry = await requireResolvedWorkspaceForCommand({
-      environmentId: command.environmentId,
-      requireGit: true,
-      runtimeManager: options.runtimeManager,
-      workspaceContext: command.workspaceContext,
-    });
-    return entry.workspace.commit({
-      message: command.message,
-      noVerify: true,
-    });
-  },
-  "workspace.pull_request_action": async (command, options) => {
-    const entry = await requireResolvedWorkspaceForCommand({
-      environmentId: command.environmentId,
-      requireGit: true,
-      runtimeManager: options.runtimeManager,
-      workspaceContext: command.workspaceContext,
-    });
-    await entry.workspace.runPullRequestAction(
-      command.operation === "merge"
-        ? { operation: "merge", method: command.method }
-        : { operation: command.operation },
-      userExecutableProcessOptions(options.runtimeManager.getShellEnv()),
-    );
-    return {};
-  },
-};
-
-const onlineRpcHandlers: OnlineRpcHandlerMap = {
-  "environment.hook.run": runEnvironmentHook,
-  "environment.hook.cancel": cancelEnvironmentHook,
-  "desktop.browser.list_instances": forwardDesktopBrowserCommand,
-  "desktop.browser.list_tabs": forwardDesktopBrowserCommand,
-  "desktop.browser.create_tab": forwardDesktopBrowserCommand,
-  "desktop.browser.reveal_tab": forwardDesktopBrowserCommand,
-  "desktop.browser.close_tab": forwardDesktopBrowserCommand,
-  "desktop.browser.capture_tab": forwardDesktopBrowserCommand,
-  "desktop.browser.acquire_control": forwardDesktopBrowserCommand,
-  "desktop.browser.open_connection": forwardDesktopBrowserCommand,
-  "desktop.browser.release_control": forwardDesktopBrowserCommand,
-  "desktop.browser.list_import_sources": forwardDesktopBrowserCommand,
-  "desktop.browser.import_cookies": forwardDesktopBrowserCommand,
-  "connect-tunnel.ensure-identity": async (_command, options) => {
-    if (!options.ensureConnectTunnelIdentity) {
-      throw new Error("Cloudroom Connect tunnel identity is unavailable");
+          title: command.title,
+        });
+      }
+      return {};
     }
-    return options.ensureConnectTunnelIdentity();
-  },
-  "host.list_files": listHostFiles,
-  "host.list_paths": listHostPaths,
-  "host.mkdir": mkdirHostPath,
-  "claude.setup_token": claudeSetupToken,
-  "host.move_path": moveHostPath,
-  "host.remove_path": removeHostPath,
-  "host.browse_directory": browseHostDirectory,
-  "host.paths_exist": checkHostPathsExist,
-  "project.inspect": async (command, options) =>
-    inspectProjectPath(
-      command.path,
-      userExecutableProcessOptions(options.runtimeManager.getShellEnv()),
-    ),
-  "project.clone_default_path": async (command, options) => ({
-    path: resolveProjectCloneDefaultPath(options.dataDir, command.projectSlug),
-  }),
-  "host.pick_folder": pickHostFolder,
-  "plugin.host.call": async () => {
-    throw new Error("plugin.host.call must be routed by CommandRouter");
-  },
-  "plugin.host.cancel": async () => {
-    throw new Error("plugin.host.cancel must be routed by CommandRouter");
-  },
-  "plugin.host.dispose": async () => {
-    throw new Error("plugin.host.dispose must be routed by CommandRouter");
-  },
-  "host.list_commands": listHostCommands,
-  "host.list_skills": listHostSkills,
-  "host.delete_skill": deleteHostSkill,
-  "host.write_skill": writeHostSkill,
-  "host.install_global_skills": installGlobalSkills,
-  "host.global_skills_status": async (command) =>
-    readGlobalSkillsStatus(command, {}),
-  "host.inspect_git_source": inspectHostGitSource,
-  "host.list_branch_options": listHostBranchOptions,
-  "host.file_metadata": readHostFileMetadata,
-  "host.read_file": readHostFile,
-  "host.read_file_relative": readHostRelativeFile,
-  "host.write_file": writeHostFile,
-  "provider.list_models": (command, options) =>
-    withResolvedBridgeLaunch(command, options, (args) =>
-      options.listModels({
-        ...args,
-        ...(command.restart ? { restart: true } : {}),
-      }),
-    ),
-  "provider.health": (command, options) =>
-    withResolvedBridgeLaunch(command, options, (args) =>
-      options.providerHealth(args),
-    ),
-  "provider.usage": (command, options) =>
-    withResolvedBridgeLaunch(command, options, (args) =>
-      options.providerUsage(args),
-    ),
-  "provider.installation.status": async (command, options) => {
-    const probe = () => probeProviderInstallationStatus(options, command);
-    // Every app window and CLI read shares the thread-start gate: one probe
-    // at a time and an installed answer reused (#2670). A failed probe fails
-    // the read; the server decides what to report. Its key has no cwd.
-    if (command.cwd !== undefined) return probe();
-    // Like a thread start: refresh the shell env first, so a PATH change
-    // clears the cache, and bound the wait, so retries can't run forever.
-    const signal = AbortSignal.timeout(PROVIDER_STATUS_READ_TIMEOUT_MS);
-    await untilAborted(options.refreshShellEnv(), signal);
-    return options.runtimeManager.providerInstallationGate.read(
-      providerInstallationGateKey({
+    case "thread.archive": {
+      const [entry, bridgeLaunch] = await Promise.all([
+        requireResolvedWorkspaceForCommand({
+          environmentId: command.environmentId,
+          runtimeManager: options.runtimeManager,
+          workspaceContext: command.workspaceContext,
+        }),
+        resolveRuntimeBridgeLaunch(command.bridgeLaunch, options),
+      ]);
+      await entry.runtime.archiveThread({
+        bridgeLaunch,
         providerId: command.providerId,
-        bridgeLaunch: command.bridgeLaunch,
-        requirement: command.requirement,
-      }),
-      probe,
-      signal,
-    );
-  },
-  "provider.installation.run": runProviderInstallationOnHost,
-  "workspace.status": (command, options) =>
-    readAvailableWorkspace(command, options, async (workspace) => ({
-      workspaceStatus: await workspace.getStatus({
-        mergeBaseBranch: command.mergeBaseBranch,
-        maxUntrackedLineStatFiles: command.maxUntrackedLineStatFiles,
-        maxUntrackedLineStatBytes: command.maxUntrackedLineStatBytes,
-      }),
-    })),
-  "workspace.diff": (command, options) =>
-    readAvailableWorkspace(command, options, async (workspace) => ({
-      diff: await workspace.getDiff({
-        target: command.target,
-        maxDiffBytes: command.maxDiffBytes,
-        maxFileListBytes: command.maxFileListBytes,
-        maxUntrackedFiles: command.maxUntrackedFiles,
-      }),
-    })),
-  "workspace.diffFiles": (command, options) =>
-    readAvailableWorkspace(command, options, (workspace) =>
-      workspace.diffFiles({
-        target: command.target,
-        maxFiles: command.maxFiles,
-      }),
-    ),
-  "workspace.diffPatch": (command, options) =>
-    readAvailableWorkspace(command, options, async (workspace) => ({
-      patches: await workspace.diffPatch({
-        target: command.target,
-        paths: command.paths,
-        maxBytesPerFile: command.maxBytesPerFile,
-      }),
-    })),
-  "workspace.pull_request": async (command, options) => {
-    const resolution = await resolveWorkspaceForCommand({
-      environmentId: command.environmentId,
-      requireGit: true,
-      runtimeManager: options.runtimeManager,
-      workspaceContext: command.workspaceContext,
-    });
-    if (!resolution.ok) {
-      return resolution.failure.code === "not_git_repo"
-        ? { outcome: "absent" }
-        : { outcome: "unavailable", message: resolution.failure.message };
+        providerThreadId: command.providerThreadId,
+        threadId: command.threadId,
+      });
+      return {};
     }
-    const lookup = await resolution.entry.workspace.getPullRequest(
-      userExecutableProcessOptions(options.runtimeManager.getShellEnv()),
-    );
-    switch (lookup.outcome) {
-      case "found":
-        return { outcome: "available", pullRequest: lookup.pullRequest };
-      case "none":
-        return { outcome: "absent" };
-      case "unavailable":
-        return { outcome: "unavailable", message: lookup.message };
+    case "thread.processes.stop":
+      return stopThreadBackgroundProcesses(command, options);
+    case "thread.unarchive": {
+      const bridgeLaunch = await resolveRuntimeBridgeLaunch(
+        command.bridgeLaunch,
+        options,
+      );
+      await options.runtimeManager.withProviderMaintenanceRuntime(
+        {
+          dataDir: options.dataDir,
+          provider: {
+            providerId: command.providerId,
+            bridgeLaunch,
+          },
+        },
+        (runtime) =>
+          runtime.unarchiveThread({
+            bridgeLaunch,
+            providerId: command.providerId,
+            providerThreadId: command.providerThreadId,
+            threadId: command.threadId,
+          }),
+      );
+      return {};
     }
-  },
-};
+    case "interactive.resolve":
+      return resolveInteractiveRequest(command, options);
+    case "environment.attach":
+      return provisionEnvironment(command, options);
+    case "environment.attach.cancel":
+      return cancelEnvironmentProvision(command, options);
+    case "project.clone": {
+      const shellEnv = options.runtimeManager.getShellEnv();
+      return cloneProject({
+        dataDir: options.dataDir,
+        env: operationEnvironment(
+          command.contributedEnv,
+          { ...process.env, ...shellEnv },
+          true,
+        ),
+        onProgress: (text) =>
+          options.emitEnvironmentHookProgress?.({
+            entry: { status: null, text, type: "output" },
+            operationId: command.operationId,
+            type: "environment.hook.progress",
+          }),
+        projectSlug: command.projectSlug,
+        remoteUrl: command.remoteUrl,
+        ...userExecutableProcessOptions(shellEnv),
+        ...(command.targetPath !== undefined
+          ? { targetPath: command.targetPath }
+          : {}),
+      });
+    }
+    case "workspace.commit": {
+      const entry = await requireResolvedWorkspaceForCommand({
+        environmentId: command.environmentId,
+        requireGit: true,
+        runtimeManager: options.runtimeManager,
+        workspaceContext: command.workspaceContext,
+      });
+      return entry.workspace.commit({
+        message: command.message,
+        noVerify: true,
+      });
+    }
+    case "workspace.pull_request_action": {
+      const entry = await requireResolvedWorkspaceForCommand({
+        environmentId: command.environmentId,
+        requireGit: true,
+        runtimeManager: options.runtimeManager,
+        workspaceContext: command.workspaceContext,
+      });
+      await entry.workspace.runPullRequestAction(
+        command.operation === "merge"
+          ? { method: command.method, operation: "merge" }
+          : { operation: command.operation },
+        userExecutableProcessOptions(options.runtimeManager.getShellEnv()),
+      );
+      return {};
+    }
+  }
+}
+
+async function dispatchOnlineRpcInternal(
+  command: HostDaemonOnlineRpcCommand,
+  options: CommandDispatchOptions,
+): Promise<unknown> {
+  switch (command.type) {
+    case "environment.hook.run":
+      return runEnvironmentHook(command, options);
+    case "environment.hook.cancel":
+      return cancelEnvironmentHook(command, options);
+    case "desktop.browser.list_instances":
+    case "desktop.browser.list_tabs":
+    case "desktop.browser.create_tab":
+    case "desktop.browser.reveal_tab":
+    case "desktop.browser.close_tab":
+    case "desktop.browser.capture_tab":
+    case "desktop.browser.acquire_control":
+    case "desktop.browser.open_connection":
+    case "desktop.browser.release_control":
+    case "desktop.browser.list_import_sources":
+    case "desktop.browser.import_cookies":
+      return forwardToDesktopBrowser(command, options);
+    case "connect-tunnel.ensure-identity":
+      if (!options.ensureConnectTunnelIdentity) {
+        throw new Error("Cloudroom Connect tunnel identity is unavailable");
+      }
+      return options.ensureConnectTunnelIdentity();
+    case "host.list_files":
+      return listHostFiles(command);
+    case "host.list_paths":
+      return listHostPaths(command);
+    case "host.mkdir":
+      return mkdirHostPath(command);
+    case "host.run_script":
+      return runHostScript(command, options);
+    case "claude.setup_token":
+      return claudeSetupToken(command, options);
+    case "host.move_path":
+      return moveHostPath(command);
+    case "host.remove_path":
+      return removeHostPath(command);
+    case "host.browse_directory":
+      return browseHostDirectory(command);
+    case "host.paths_exist":
+      return checkHostPathsExist(command);
+    case "project.inspect":
+      return inspectProjectPath(
+        command.path,
+        userExecutableProcessOptions(options.runtimeManager.getShellEnv()),
+      );
+    case "project.clone_default_path":
+      return {
+        path: resolveProjectCloneDefaultPath(
+          options.dataDir,
+          command.projectSlug,
+        ),
+      };
+    case "host.pick_folder":
+      return pickHostFolder();
+    case "plugin.host.call":
+    case "plugin.host.cancel":
+    case "plugin.host.dispose":
+      throw new Error(`${command.type} must be routed by CommandRouter`);
+    case "host.list_commands":
+      return listHostCommands(command);
+    case "host.list_skills":
+      return listHostSkills(command, options);
+    case "host.delete_skill":
+      return deleteHostSkill(command, options);
+    case "host.write_skill":
+      return writeHostSkill(command, options);
+    case "host.install_global_skills":
+      return installGlobalSkills(command, options);
+    case "host.global_skills_status":
+      return readGlobalSkillsStatus(command, {});
+    case "host.inspect_git_source":
+      return inspectHostGitSource(command, options);
+    case "host.list_branch_options":
+      return listHostBranchOptions(command, options);
+    case "host.file_metadata":
+      return readHostFileMetadata(command);
+    case "host.read_file":
+      return readHostFile(command, options);
+    case "host.read_file_relative":
+      return readHostRelativeFile(command);
+    case "host.write_file":
+      return writeHostFile(command);
+    case "provider.list_models": {
+      const bridgeLaunch = await resolveRuntimeBridgeLaunch(
+        command.bridgeLaunch,
+        options,
+      );
+      return options.listModels({
+        bridgeLaunch,
+        providerId: command.providerId,
+        ...(command.cwd !== undefined ? { cwd: command.cwd } : {}),
+        ...(Object.keys(command.env).length > 0 ? { env: command.env } : {}),
+        ...(command.fresh ? { fresh: true } : {}),
+        ...(command.restart ? { restart: true } : {}),
+      });
+    }
+    case "provider.health": {
+      const bridgeLaunch = await resolveRuntimeBridgeLaunch(
+        command.bridgeLaunch,
+        options,
+      );
+      return options.providerHealth({
+        bridgeLaunch,
+        providerId: command.providerId,
+        ...(command.cwd !== undefined ? { cwd: command.cwd } : {}),
+      });
+    }
+    case "provider.usage": {
+      const bridgeLaunch = await resolveRuntimeBridgeLaunch(
+        command.bridgeLaunch,
+        options,
+      );
+      return options.providerUsage({
+        bridgeLaunch,
+        providerId: command.providerId,
+        ...(command.cwd !== undefined ? { cwd: command.cwd } : {}),
+      });
+    }
+    case "provider.installation.status": {
+      const probe = () => probeProviderInstallationStatus(options, command);
+      if (command.cwd !== undefined) return probe();
+      // Share status probes through the per-provider gate so only one probe runs
+      // at a time and an installed answer is reused (#2670).
+      const signal = AbortSignal.timeout(INSTALL_STATUS_TIMEOUT_MS);
+      await untilAborted(options.refreshShellEnv(), signal);
+      return options.runtimeManager.providerInstallationGate.read(
+        providerInstallationGateKey({
+          bridgeLaunch: command.bridgeLaunch,
+          providerId: command.providerId,
+          requirement: command.requirement,
+        }),
+        probe,
+        signal,
+      );
+    }
+    case "provider.installation.run":
+      return new ProviderInstallCoordinator(command, options).execute();
+    case "workspace.status":
+      return runGitWorkspaceQuery(command, options, async (workspace) => ({
+        workspaceStatus: await workspace.getStatus({
+          maxUntrackedLineStatBytes: command.maxUntrackedLineStatBytes,
+          maxUntrackedLineStatFiles: command.maxUntrackedLineStatFiles,
+          mergeBaseBranch: command.mergeBaseBranch,
+        }),
+      }));
+    case "workspace.diff":
+      return runGitWorkspaceQuery(command, options, async (workspace) => ({
+        diff: await workspace.getDiff({
+          maxDiffBytes: command.maxDiffBytes,
+          maxFileListBytes: command.maxFileListBytes,
+          maxUntrackedFiles: command.maxUntrackedFiles,
+          target: command.target,
+        }),
+      }));
+    case "workspace.diffFiles":
+      return runGitWorkspaceQuery(command, options, (workspace) =>
+        workspace.diffFiles({
+          maxFiles: command.maxFiles,
+          target: command.target,
+        }),
+      );
+    case "workspace.diffPatch":
+      return runGitWorkspaceQuery(command, options, async (workspace) => ({
+        patches: await workspace.diffPatch({
+          maxBytesPerFile: command.maxBytesPerFile,
+          paths: command.paths,
+          target: command.target,
+        }),
+      }));
+    case "workspace.pull_request": {
+      const resolved = await resolveWorkspaceForCommand({
+        environmentId: command.environmentId,
+        requireGit: true,
+        runtimeManager: options.runtimeManager,
+        workspaceContext: command.workspaceContext,
+      });
+      if (!resolved.ok) {
+        return resolved.failure.code === "not_git_repo"
+          ? { outcome: "absent" }
+          : { message: resolved.failure.message, outcome: "unavailable" };
+      }
+      const pr = await resolved.entry.workspace.getPullRequest(
+        userExecutableProcessOptions(options.runtimeManager.getShellEnv()),
+      );
+      switch (pr.outcome) {
+        case "found":
+          return { outcome: "available", pullRequest: pr.pullRequest };
+        case "none":
+          return { outcome: "absent" };
+        default:
+          return { message: pr.message, outcome: "unavailable" };
+      }
+    }
+  }
+}
 
 export async function dispatchCommand<
   TType extends HostDaemonSettledCommandType,
@@ -933,9 +998,12 @@ export async function dispatchCommand<
   options: CommandDispatchOptions,
 ): Promise<HostDaemonCommandResult<TType>> {
   try {
-    return await commandHandlers[command.type](command, options);
-  } catch (error) {
-    throwExpectedWorkspacePathNotFoundOrRethrow(error);
+    return (await dispatchSettledInternal(
+      command,
+      options,
+    )) as HostDaemonCommandResult<TType>;
+  } catch (caught) {
+    mapWorkspacePathMissing(caught);
   }
 }
 
@@ -946,8 +1014,11 @@ export async function dispatchOnlineRpcCommand<
   options: CommandDispatchOptions,
 ): Promise<HostDaemonOnlineRpcResult<TType>> {
   try {
-    return await onlineRpcHandlers[command.type](command, options);
-  } catch (error) {
-    throwExpectedWorkspacePathNotFoundOrRethrow(error);
+    return (await dispatchOnlineRpcInternal(
+      command,
+      options,
+    )) as HostDaemonOnlineRpcResult<TType>;
+  } catch (caught) {
+    mapWorkspacePathMissing(caught);
   }
 }

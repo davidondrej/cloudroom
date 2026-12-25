@@ -1,6 +1,6 @@
-interface CachedAppAssetEncodings {
-  hash: string;
-  variants: Map<string, Promise<Buffer>>;
+interface AssetEncodingSlot {
+  readonly hash: string;
+  readonly byEncoding: Map<string, Promise<Buffer>>;
 }
 
 export interface AppAssetCompressionCache {
@@ -15,41 +15,45 @@ export interface AppAssetCompressionCache {
 export function createAppAssetCompressionCache(
   maxEntries: number,
 ): AppAssetCompressionCache {
-  const entries = new Map<string, CachedAppAssetEncodings>();
+  const slots = new Map<string, AssetEncodingSlot>();
+
+  const touchSlot = (assetKey: string, hash: string): AssetEncodingSlot => {
+    const existing = slots.get(assetKey);
+    const slot: AssetEncodingSlot =
+      existing && existing.hash === hash
+        ? existing
+        : { hash, byEncoding: new Map() };
+    slots.delete(assetKey);
+    slots.set(assetKey, slot);
+    return slot;
+  };
+
+  const evictOverflow = (): void => {
+    while (slots.size > maxEntries) {
+      const oldest = slots.keys().next();
+      if (oldest.done) break;
+      slots.delete(oldest.value);
+    }
+  };
 
   return {
-    getOrCreate(args) {
-      let entry = entries.get(args.assetKey);
-      if (entry === undefined || entry.hash !== args.hash) {
-        entry = { hash: args.hash, variants: new Map() };
-        entries.set(args.assetKey, entry);
-      } else {
-        entries.delete(args.assetKey);
-        entries.set(args.assetKey, entry);
-      }
+    getOrCreate({ assetKey, compress, encoding, hash }) {
+      const slot = touchSlot(assetKey, hash);
+      const hit = slot.byEncoding.get(encoding);
+      if (hit !== undefined) return hit;
 
-      const cached = entry.variants.get(args.encoding);
-      if (cached !== undefined) {
-        return cached;
-      }
+      const task = Promise.resolve()
+        .then(() => compress())
+        .catch((err: unknown) => {
+          if (slot.byEncoding.get(encoding) === task) {
+            slot.byEncoding.delete(encoding);
+          }
+          throw err;
+        });
 
-      let compression: Promise<Buffer>;
-      compression = args.compress().catch((error: unknown) => {
-        if (entry.variants.get(args.encoding) === compression) {
-          entry.variants.delete(args.encoding);
-        }
-        throw error;
-      });
-      entry.variants.set(args.encoding, compression);
-
-      while (entries.size > maxEntries) {
-        const oldestKey = entries.keys().next().value;
-        if (oldestKey === undefined) {
-          break;
-        }
-        entries.delete(oldestKey);
-      }
-      return compression;
+      slot.byEncoding.set(encoding, task);
+      evictOverflow();
+      return task;
     },
   };
 }

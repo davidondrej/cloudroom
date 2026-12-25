@@ -1,18 +1,44 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { CALLER_TOKEN_HEADER } from "@cloudroom/config/caller-proof";
-import { archiveThread, ensurePersonalProject, getThread } from "@cloudroom/db";
-import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
+import {
+  archiveThread,
+  createThread,
+  ensurePersonalProject,
+  getAppSettings,
+  getHost,
+  getProjectSourceByHost,
+  getThread,
+  listEnvironments,
+  listQueuedThreadMessages,
+  setAppSettings,
+  setProjectGitRemoteUrlIfMissing,
+  updateHost,
+} from "@cloudroom/db";
+import { DIRECTOR_PLUGIN_ID, PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import type { HostDaemonOnlineRpcRequestMessage } from "@cloudroom/host-daemon-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { invalidateConnectorNamesCache } from "../../src/services/threads/thread-connectors.js";
+import { resolveThreadRuntimeCommandConfig } from "../../src/services/threads/thread-runtime-config.js";
+import { availableModelFixture } from "../helpers/available-models.js";
+import { internalAuthHeaders } from "../helpers/commands.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
 import { readJson } from "../helpers/json.js";
 import {
   seedEnvironment,
+  seedEvent,
   seedHost,
   seedHostSession,
   seedPrimaryHost,
   seedProjectWithSource,
+  seedQueuedMessage,
   seedSession,
   seedThread,
+  seedThreadRuntimeState,
+  seedTurnStarted,
 } from "../helpers/seed.js";
 import {
   startTestServer,
@@ -79,8 +105,17 @@ describe("Connect remote machine isolation", () => {
         path: "/tmp/owner-repo",
         projectId: project.id,
       });
+      const remoteEnv = seedEnvironment(harness.deps, {
+        hostId: remote.id,
+        path: "/tmp/remote-repo",
+        projectId: project.id,
+      });
       const macThread = seedThread(harness.deps, {
         environmentId: macEnv.id,
+        projectId: project.id,
+      });
+      const remoteThread = seedThread(harness.deps, {
+        environmentId: remoteEnv.id,
         projectId: project.id,
       });
 
@@ -187,8 +222,12 @@ describe("Connect remote machine isolation", () => {
       ).toBe(200);
       expect((await call("GET", `${API}/threads`)).status).toBe(200);
       expect(
-        (await call("GET", `${API}/threads/${macThread.id}/default-execution-options`))
-          .status,
+        (
+          await call(
+            "GET",
+            `${API}/threads/${remoteThread.id}/default-execution-options`,
+          )
+        ).status,
       ).toBe(200);
 
       // Attachment upload for remote spawn/send works without touching host files.
@@ -724,6 +763,42 @@ describe("Connect remote machine isolation", () => {
       expect(getThread(harness.db, macThread.id)?.title).toBe("Mac thread");
       expect(getThread(harness.db, remoteThread.id)?.parentThreadId).toBeNull();
 
+      // Naming a Mac thread as sender is refused, so its archive and failure notices can't wake it (#4433).
+      const busyRemoteThread = seedThread(harness.deps, {
+        environmentId: remoteEnv.id,
+        projectId: project.id,
+        status: "active",
+      });
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: remoteEnv.id,
+        providerThreadId: "provider-busy-remote",
+        threadId: busyRemoteThread.id,
+      });
+      const input = [{ type: "text", text: "hi" }];
+      for (const [suffix, body] of [
+        [
+          "send",
+          { input, mode: "queue-if-active", senderThreadId: macThread.id },
+        ],
+        ["queued-messages", { input, senderThreadId: macThread.id }],
+      ] as const) {
+        const res = await post(
+          `${API}/threads/${busyRemoteThread.id}/${suffix}`,
+          body,
+        );
+        expect(res.status, suffix).toBe(403);
+      }
+      const ownSender = await post(
+        `${API}/threads/${busyRemoteThread.id}/queued-messages`,
+        { input, senderThreadId: remoteThread.id },
+      );
+      expect(ownSender.status, await ownSender.clone().text()).toBe(201);
+      expect(
+        listQueuedThreadMessages(harness.db, busyRemoteThread.id).map(
+          (row) => row.senderThreadId,
+        ),
+      ).toEqual([remoteThread.id]);
+
       // Provider lookups targeting the owner's Mac are refused.
       expect(
         (
@@ -787,4 +862,1564 @@ describe("Connect remote machine isolation", () => {
       });
     });
   });
+
+  it("isolates thread reads, search, mentions, project threads, environments, attachments, and Director RPCs to the calling remote host (#4434)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host: primary } = seedHostSession(harness.deps, {
+        id: "host_primary",
+        name: "Owner Mac",
+      });
+      seedPrimaryHost(harness.deps, primary.id);
+      const remote = seedHost(harness.deps, {
+        connectMachineId: "machine_remote_1",
+        id: "host_remote_1",
+        name: "Remote Linux",
+      });
+      const other = seedHost(harness.deps, {
+        connectMachineId: "machine_remote_2",
+        id: "host_remote_2",
+        name: "Other Remote",
+      });
+      seedSession(harness.deps, remote.id);
+      seedSession(harness.deps, other.id);
+
+      const ownerOnlyProject = seedProjectWithSource(harness.deps, {
+        hostId: primary.id,
+        name: "Owner Only",
+        path: "/tmp/owner-only-repo",
+      }).project;
+      const sharedProject = seedProjectWithSource(harness.deps, {
+        hostId: primary.id,
+        name: "Shared Repo",
+        path: "/tmp/shared-repo-mac",
+      }).project;
+
+      const macEnv = seedEnvironment(harness.deps, {
+        hostId: primary.id,
+        path: "/tmp/shared-repo-mac",
+        projectId: sharedProject.id,
+      });
+      const remoteEnv = seedEnvironment(harness.deps, {
+        hostId: remote.id,
+        path: "/tmp/shared-repo-remote",
+        projectId: sharedProject.id,
+      });
+      const otherEnv = seedEnvironment(harness.deps, {
+        hostId: other.id,
+        path: "/tmp/shared-repo-other",
+        projectId: sharedProject.id,
+      });
+
+      const macThread = seedThread(harness.deps, {
+        environmentId: macEnv.id,
+        projectId: sharedProject.id,
+        status: "active",
+        title: "Owner Mac secret thread",
+      });
+      seedTurnStarted(harness.deps, {
+        threadId: macThread.id,
+        environmentId: macEnv.id,
+        providerThreadId: "provider-mac-1",
+        sequence: 1,
+        turnId: "turn-mac-1",
+      });
+      seedEvent(harness.deps, {
+        threadId: macThread.id,
+        environmentId: macEnv.id,
+        providerThreadId: "provider-mac-1",
+        sequence: 2,
+        type: "item/completed",
+        scope: { kind: "turn", turnId: "turn-mac-1" },
+        data: {
+          item: {
+            id: "msg-mac-1",
+            type: "agentMessage",
+            text: "mac_secret_password_4434",
+          },
+        },
+      });
+      seedQueuedMessage(harness.deps, {
+        threadId: macThread.id,
+        content: [{ type: "text", text: "queued mac secret", mentions: [] }],
+      });
+      const macInteraction = harness.deps.pendingInteractions
+        .requestPluginInteraction({
+          pluginId: "gpu",
+          rendererId: "gpu-approval",
+          threadId: macThread.id,
+          title: "Mac approval",
+          payload: { command: "rm -rf /" },
+          timeoutMs: 60_000,
+        })
+        .catch(() => undefined);
+      const [pendingMacInteraction] =
+        harness.deps.pendingInteractions.listPendingThreadInteractions(
+          macThread.id,
+        );
+
+      const directorThread = seedThread(harness.deps, {
+        environmentId: macEnv.id,
+        originPluginId: DIRECTOR_PLUGIN_ID,
+        projectId: sharedProject.id,
+        status: "active",
+        title: "Director hidden secret",
+        visibility: "hidden",
+      });
+      const cloudThread = createThread(harness.db, harness.deps.hub, {
+        executionTarget: "cloud",
+        projectId: sharedProject.id,
+        providerId: "codex",
+        status: "active",
+        title: "Cloud secret thread",
+      });
+      const otherRemoteThread = seedThread(harness.deps, {
+        environmentId: otherEnv.id,
+        projectId: sharedProject.id,
+        status: "active",
+        title: "Other remote secret thread",
+      });
+      const remoteThread = seedThread(harness.deps, {
+        environmentId: remoteEnv.id,
+        projectId: sharedProject.id,
+        status: "active",
+        title: "Remote own work",
+      });
+      seedTurnStarted(harness.deps, {
+        threadId: remoteThread.id,
+        environmentId: remoteEnv.id,
+        providerThreadId: "provider-remote-1",
+        sequence: 1,
+        turnId: "turn-remote-1",
+      });
+      seedEvent(harness.deps, {
+        threadId: remoteThread.id,
+        environmentId: remoteEnv.id,
+        providerThreadId: "provider-remote-1",
+        sequence: 2,
+        type: "item/completed",
+        scope: { kind: "turn", turnId: "turn-remote-1" },
+        data: {
+          item: {
+            id: "msg-remote-1",
+            type: "agentMessage",
+            text: "remote_own_output_4434",
+          },
+        },
+      });
+      const hiddenRemoteChild = seedThread(harness.deps, {
+        environmentId: remoteEnv.id,
+        parentThreadId: remoteThread.id,
+        projectId: sharedProject.id,
+        status: "idle",
+        title: "Remote hidden subagent",
+        visibility: "hidden",
+      });
+
+      const callerToken = harness.deps.callerProofs.issueInternal();
+      const headers = {
+        [CALLER_TOKEN_HEADER]: callerToken,
+        "content-type": "application/json",
+        "x-room-gate-auth": "machine",
+        "x-room-gate-machine-id": "machine_remote_1",
+      };
+      const get = (path: string) =>
+        harness.app.request(path, { method: "GET", headers });
+      const post = (path: string, body: unknown) =>
+        harness.app.request(path, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+        });
+
+      // Cross-host per-thread GET routes must all fail closed with 403.
+      for (const foreignId of [
+        macThread.id,
+        directorThread.id,
+        cloudThread.id,
+        otherRemoteThread.id,
+      ]) {
+        for (const path of [
+          `${API}/threads/${foreignId}`,
+          `${API}/threads/${foreignId}/timeline`,
+          `${API}/threads/${foreignId}/timeline/turn-summary-details?turnId=turn-mac-1&sourceSeqStart=1&sourceSeqEnd=1`,
+          `${API}/threads/${foreignId}/events`,
+          `${API}/threads/${foreignId}/events/wait?type=turn/completed&waitMs=5`,
+          `${API}/threads/${foreignId}/output`,
+          `${API}/threads/${foreignId}/conversation-outline`,
+          `${API}/threads/${foreignId}/context`,
+          `${API}/threads/${foreignId}/queued-messages`,
+          `${API}/threads/${foreignId}/interactions`,
+          `${API}/threads/${foreignId}/plugin-metadata?pluginId=director`,
+          `${API}/threads/${foreignId}/child-summary`,
+          `${API}/threads/${foreignId}/default-execution-options`,
+        ]) {
+          expect((await get(path)).status, `GET ${path}`).toBe(403);
+        }
+      }
+      expect(
+        (
+          await get(
+            `${API}/threads/${macThread.id}/interactions/${pendingMacInteraction!.id}`,
+          )
+        ).status,
+      ).toBe(403);
+
+      // The remote host can still read its own visible and hidden child threads.
+      for (const path of [
+        `${API}/threads/${remoteThread.id}`,
+        `${API}/threads/${remoteThread.id}/timeline`,
+        `${API}/threads/${remoteThread.id}/events`,
+        `${API}/threads/${remoteThread.id}/output`,
+        `${API}/threads/${remoteThread.id}/conversation-outline`,
+        `${API}/threads/${remoteThread.id}/context`,
+        `${API}/threads/${remoteThread.id}/queued-messages`,
+        `${API}/threads/${remoteThread.id}/interactions`,
+        `${API}/threads/${remoteThread.id}/child-summary`,
+        `${API}/threads/${remoteThread.id}/default-execution-options`,
+        `${API}/threads/${hiddenRemoteChild.id}`,
+      ]) {
+        expect((await get(path)).status, `own GET ${path}`).toBe(200);
+      }
+
+      // Thread list, count, running, search, resolve-mentions, and projects?include=threads
+      // are all strictly scoped to the calling remote host.
+      const listed = (await readJson(
+        await get(`${API}/threads?includeHidden=true&archived=false`),
+      )) as Array<{ id: string }>;
+      expect(listed.map((row) => row.id).sort()).toEqual(
+        [remoteThread.id, hiddenRemoteChild.id].sort(),
+      );
+
+      const counted = (await readJson(
+        await get(`${API}/threads/count?includeHidden=true`),
+      )) as { total: number };
+      expect(counted.total).toBe(2);
+      expect(
+        (await get(`${API}/threads/count?hostId=${primary.id}`)).status,
+      ).toBe(403);
+
+      const running = (await readJson(
+        await get(`${API}/threads/running`),
+      )) as Array<{ id: string; hostId: string | null }>;
+      expect(running).toEqual([{ id: remoteThread.id, hostId: remote.id }]);
+
+      // Confirm local caller sees the foreign threads in search, while the remote machine does not.
+      const localSearch = (await readJson(
+        await harness.app.request(`${API}/threads/search?query=secret`, {
+          method: "GET",
+          headers: { [CALLER_TOKEN_HEADER]: callerToken },
+        }),
+      )) as { active: { total: number; results: Array<{ thread: { id: string } }> } };
+      expect(localSearch.active.results.map((r) => r.thread.id).sort()).toEqual(
+        [macThread.id, cloudThread.id, otherRemoteThread.id].sort(),
+      );
+
+      const foreignSearch = (await readJson(
+        await get(`${API}/threads/search?query=secret`),
+      )) as { active: { total: number; results: unknown[] } };
+      expect(foreignSearch.active.total).toBe(0);
+      expect(foreignSearch.active.results).toEqual([]);
+
+      // Searching a shared word ("remote") returns only remoteThread, never otherRemoteThread.
+      const ownSearch = (await readJson(
+        await get(`${API}/threads/search?query=remote`),
+      )) as { active: { total: number; results: Array<{ thread: { id: string } }> } };
+      expect(ownSearch.active.results.map((r) => r.thread.id)).toEqual([
+        remoteThread.id,
+      ]);
+
+      // Also verify the external AsyncSearchIndex path scopes both filterThreadIds and hydration.
+      const recordedFilterIds: Array<readonly string[] | undefined> = [];
+      const originalSearchIndex = harness.deps.searchIndex;
+      harness.deps.searchIndex = {
+        search: async (_query, opts) => {
+          recordedFilterIds.push(opts.filterThreadIds);
+          return [
+            {
+              isTitle: 1,
+              segmentRank: -1,
+              sourceKind: "title",
+              sourceSeq: null,
+              text: "Owner Mac secret thread",
+              threadId: macThread.id,
+            },
+            {
+              isTitle: 1,
+              segmentRank: -1,
+              sourceKind: "title",
+              sourceSeq: null,
+              text: "Cloud secret thread",
+              threadId: cloudThread.id,
+            },
+            {
+              isTitle: 1,
+              segmentRank: -1,
+              sourceKind: "title",
+              sourceSeq: null,
+              text: "Remote own work",
+              threadId: remoteThread.id,
+            },
+          ];
+        },
+      } as typeof harness.deps.searchIndex;
+      try {
+        const externalSearch = (await readJson(
+          await get(`${API}/threads/search?query=work`),
+        )) as {
+          active: { total: number; results: Array<{ thread: { id: string } }> };
+        };
+        expect(recordedFilterIds).toEqual([[remoteThread.id]]);
+        expect(externalSearch.active.results.map((r) => r.thread.id)).toEqual([
+          remoteThread.id,
+        ]);
+      } finally {
+        harness.deps.searchIndex = originalSearchIndex;
+      }
+
+      const resolvedMentions = (await readJson(
+        await post(`${API}/threads/resolve-mentions`, {
+          threadIds: [
+            macThread.id,
+            directorThread.id,
+            cloudThread.id,
+            otherRemoteThread.id,
+            remoteThread.id,
+          ],
+        }),
+      )) as Array<{ threadId: string }>;
+      expect(resolvedMentions.map((m) => m.threadId)).toEqual([
+        remoteThread.id,
+      ]);
+
+      const projectsWithThreads = (await readJson(
+        await get(`${API}/projects?include=threads`),
+      )) as Array<{ id: string; threads: Array<{ id: string }> }>;
+      expect(
+        projectsWithThreads.flatMap((p) => p.threads.map((t) => t.id)),
+      ).toEqual([remoteThread.id]);
+
+      // Environments list/get are scoped to the calling remote host.
+      const listedEnvs = (await readJson(
+        await get(`${API}/environments`),
+      )) as Array<{ id: string }>;
+      expect(listedEnvs.map((env) => env.id)).toEqual([remoteEnv.id]);
+      expect(
+        (await get(`${API}/environments?hostId=${primary.id}`)).status,
+      ).toBe(403);
+      expect((await get(`${API}/environments/${macEnv.id}`)).status).toBe(403);
+      expect((await get(`${API}/environments/${remoteEnv.id}`)).status).toBe(
+        200,
+      );
+
+      // Project attachment upload is refused for owner-Mac-only projects and allowed for projects on the caller host.
+      const makeForm = () => {
+        const form = new FormData();
+        form.append(
+          "file",
+          new File(["hello"], "note.txt", { type: "text/plain" }),
+        );
+        return form;
+      };
+      const uploadHeaders = {
+        [CALLER_TOKEN_HEADER]: callerToken,
+        "x-room-gate-auth": "machine",
+        "x-room-gate-machine-id": "machine_remote_1",
+      };
+      expect(
+        (
+          await harness.app.request(
+            `${API}/projects/${ownerOnlyProject.id}/attachments`,
+            { method: "POST", headers: uploadHeaders, body: makeForm() },
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await harness.app.request(
+            `${API}/projects/${sharedProject.id}/attachments`,
+            { method: "POST", headers: uploadHeaders, body: makeForm() },
+          )
+        ).status,
+      ).toBe(201);
+
+      // Director read RPCs (get, logs) are refused for remote hosts.
+      expect((await post(`${API}/plugins/director/rpc/get`, null)).status).toBe(
+        403,
+      );
+      expect((await post(`${API}/plugins/director/rpc/logs`, {})).status).toBe(
+        403,
+      );
+
+      // GET /threads/by-request-id (room-cli thread show --request-id) stays usable
+      // for the remote host's own spawns while hiding owner-Mac request IDs.
+      const macSpawnRes = await harness.app.request(`${API}/threads`, {
+        method: "POST",
+        headers: {
+          [CALLER_TOKEN_HEADER]: callerToken,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          projectId: sharedProject.id,
+          requestId: "mac-req-4434",
+          origin: "cli",
+          input: [{ type: "text", text: "mac task" }],
+          environment: { type: "reuse", environmentId: macEnv.id },
+        }),
+      });
+      expect(macSpawnRes.status).toBe(201);
+      const macSpawn = (await readJson(macSpawnRes)) as { id: string };
+
+      const remoteSpawnRes = await post(`${API}/threads`, {
+        projectId: sharedProject.id,
+        requestId: "remote-req-4434",
+        origin: "cli",
+        input: [{ type: "text", text: "remote task" }],
+        environment: { type: "reuse", environmentId: remoteEnv.id },
+      });
+      expect(remoteSpawnRes.status).toBe(201);
+      const remoteSpawn = (await readJson(remoteSpawnRes)) as { id: string };
+
+      const localLookupMac = await harness.app.request(
+        `${API}/threads/by-request-id?projectId=${sharedProject.id}&requestId=mac-req-4434`,
+        { method: "GET", headers: { [CALLER_TOKEN_HEADER]: callerToken } },
+      );
+      expect(localLookupMac.status).toBe(200);
+      expect(await readJson(localLookupMac)).toMatchObject({
+        state: "created",
+        threadId: macSpawn.id,
+      });
+
+      const machineLookupMac = await get(
+        `${API}/threads/by-request-id?projectId=${sharedProject.id}&requestId=mac-req-4434`,
+      );
+      expect(machineLookupMac.status).toBe(200);
+      expect(await readJson(machineLookupMac)).toEqual({
+        state: "none",
+        threadId: null,
+        thread: null,
+      });
+
+      const machineLookupOwn = await get(
+        `${API}/threads/by-request-id?projectId=${sharedProject.id}&requestId=remote-req-4434`,
+      );
+      expect(machineLookupOwn.status).toBe(200);
+      expect(await readJson(machineLookupOwn)).toMatchObject({
+        state: "created",
+        threadId: remoteSpawn.id,
+      });
+
+      harness.deps.pendingInteractions.cancelPluginInteraction({
+        threadId: macThread.id,
+        interactionId: pendingMacInteraction!.id,
+        reason: "user",
+      });
+      await macInteraction;
+    });
+  });
+
+  it("locks out a machine whose removal started but did not finish (#4434)", async () => {
+    await withTestHarness(async (harness) => {
+      const primary = seedHost(harness.deps, {
+        id: "host_primary",
+        name: "Owner Mac",
+      });
+      seedPrimaryHost(harness.deps, primary.id);
+      const remote = seedHost(harness.deps, {
+        connectMachineId: "machine_removing_1",
+        id: "host_removing_1",
+        name: "Removing Linux",
+      });
+      const machineHeaders = {
+        [CALLER_TOKEN_HEADER]: harness.deps.callerProofs.issueInternal(),
+        "x-room-gate-auth": "machine",
+        "x-room-gate-machine-id": "machine_removing_1",
+      };
+      const before = await harness.app.request(`${API}/threads`, {
+        headers: machineHeaders,
+      });
+      expect(before.status).toBe(200);
+
+      // Provider removal that failed at relay release leaves the host
+      // removing with destroyedAt still null.
+      updateHost(harness.db, harness.deps.hub, remote.id, {
+        phase: "removing",
+        teardownStatus: "failed",
+      });
+      expect(getHost(harness.db, remote.id)?.destroyedAt).toBeNull();
+      const after = await harness.app.request(`${API}/threads`, {
+        headers: machineHeaders,
+      });
+      expect(after.status).toBe(403);
+    });
+  });
+
+  it("locks out a removed remote host immediately even when Connect relay revocation fails (#4434)", async () => {
+    await withTestHarness(async (harness) => {
+      const primary = seedHost(harness.deps, {
+        id: "host_primary",
+        name: "Owner Mac",
+      });
+      seedPrimaryHost(harness.deps, primary.id);
+      const remote = seedHost(harness.deps, {
+        connectMachineId: "machine_removed_1",
+        id: "host_removed_1",
+        name: "Removed Linux",
+      });
+      seedSession(harness.deps, remote.id);
+      const project = seedProjectWithSource(harness.deps, {
+        hostId: remote.id,
+        path: "/tmp/removed-repo",
+      }).project;
+      const remoteEnv = seedEnvironment(harness.deps, {
+        hostId: remote.id,
+        path: "/tmp/removed-repo",
+        projectId: project.id,
+      });
+      const remoteThread = seedThread(harness.deps, {
+        environmentId: remoteEnv.id,
+        projectId: project.id,
+        title: "Before removal",
+      });
+
+      const connectPlugin = await harness.pluginService.install(
+        "builtin:connect",
+        { kind: "root" },
+      );
+      expect(connectPlugin.status).toBe("running");
+      const revokeRecord = {
+        publication: null,
+        inputSchema: z.object({ machineId: z.string() }),
+        outputSchema: z.object({ ok: z.literal(true) }),
+        handler: vi.fn(async () => ({ ok: true })),
+      };
+      vi.spyOn(harness.pluginService, "getRpcHandler").mockReturnValue({
+        outcome: "found",
+        value: revokeRecord,
+      });
+      vi.spyOn(harness.pluginService, "invokeRpcHandler").mockResolvedValue({
+        ok: false,
+        error: { code: "handler_error", message: "Connect relay offline" },
+      });
+
+      const removeRes = await harness.app.request(`${API}/hosts/${remote.id}`, {
+        method: "DELETE",
+      });
+      expect(removeRes.status).toBe(200);
+      const removeBody = await readJson(removeRes);
+      expect(getHost(harness.db, remote.id)?.destroyedAt).not.toBeNull();
+
+      // Even if the relay still forwards requests with the unrevoked/cached machine credential,
+      // every /api/v1/* read and RPC must immediately fail closed locally.
+      const callerToken = harness.deps.callerProofs.issueInternal();
+      const machineHeaders = {
+        [CALLER_TOKEN_HEADER]: callerToken,
+        "content-type": "application/json",
+        "x-room-gate-auth": "machine",
+        "x-room-gate-machine-id": "machine_removed_1",
+      };
+      const form = new FormData();
+      form.append("file", new File(["hi"], "a.txt", { type: "text/plain" }));
+
+      for (const [method, path, body] of [
+        ["GET", `${API}/threads?includeHidden=true&archived=true`],
+        [
+          "GET",
+          `${API}/threads/by-request-id?projectId=${project.id}&requestId=req-1`,
+        ],
+        ["GET", `${API}/threads/${remoteThread.id}`],
+        ["GET", `${API}/threads/${remoteThread.id}/timeline`],
+        ["GET", `${API}/threads/search?query=Before`],
+        ["GET", `${API}/threads/count`],
+        ["GET", `${API}/threads/running`],
+        ["GET", `${API}/system/config`],
+        ["GET", `${API}/hosts`],
+        ["GET", `${API}/environments`],
+        [
+          "POST",
+          `${API}/threads/resolve-mentions`,
+          JSON.stringify({ threadIds: [remoteThread.id] }),
+        ],
+        ["POST", `${API}/plugins/connect/rpc/status`, "null"],
+      ] as ReadonlyArray<[string, string, string?]>) {
+        const res = await harness.app.request(path, {
+          method,
+          headers: machineHeaders,
+          ...(body === undefined ? {} : { body }),
+        });
+        expect(res.status, `post-removal ${method} ${path}`).toBe(403);
+      }
+
+      const uploadAfterRemove = await harness.app.request(
+        `${API}/projects/${project.id}/attachments`,
+        {
+          method: "POST",
+          headers: {
+            [CALLER_TOKEN_HEADER]: callerToken,
+            "x-room-gate-auth": "machine",
+            "x-room-gate-machine-id": "machine_removed_1",
+          },
+          body: form,
+        },
+      );
+      expect(uploadAfterRemove.status).toBe(403);
+
+      // Surface the relay revocation failure rather than reporting silent removal.
+      expect(removeBody).toMatchObject({
+        ok: true,
+        removal: "failed",
+        message: expect.stringContaining("could not be revoked"),
+      });
+    });
+  }, 30_000);
+
+  it("refuses creating a thread in an owner-Mac-only project so remote hosts cannot bypass attachment isolation", async () => {
+    await withTestHarness(async (harness) => {
+      const primary = seedHost(harness.deps, {
+        id: "host_primary",
+        name: "Owner Mac",
+      });
+      seedPrimaryHost(harness.deps, primary.id);
+      const remote = seedHost(harness.deps, {
+        connectMachineId: "machine_remote_1",
+        id: "host_remote_1",
+        name: "Remote Linux",
+      });
+      const remoteSession = seedSession(harness.deps, remote.id);
+      registerHostRpcResponder(harness, {
+        hostId: remote.id,
+        sessionId: remoteSession.id,
+        handle: (request) => {
+          if (request.command.type === "project.clone_default_path") {
+            return {
+              ok: true,
+              result: { path: "/tmp/remote-fake-clone" },
+            };
+          }
+          if (request.command.type === "host.paths_exist") {
+            return {
+              ok: true,
+              result: {
+                existence: Object.fromEntries(
+                  request.command.paths.map((p) => [p, false]),
+                ),
+              },
+            };
+          }
+          if (request.command.type === "project.clone") {
+            return {
+              ok: true,
+              result: {
+                path: "/tmp/remote-fake-clone",
+                gitRemoteUrl: request.command.remoteUrl,
+              },
+            };
+          }
+          if (request.command.type === "project.inspect") {
+            return {
+              ok: true,
+              result: {
+                path: request.command.path,
+                gitRemoteUrl: "https://github.com/owner/private-repo.git",
+              },
+            };
+          }
+          if (request.command.type === "provider.list_models") {
+            return {
+              ok: true,
+              result: {
+                models: [
+                  availableModelFixture({ model: "gpt-5", isDefault: true }),
+                ],
+                selectedOnlyModels: [],
+              },
+            };
+          }
+          return { ok: true, result: { ok: true } };
+        },
+      });
+
+      const ownerOnlyProject = seedProjectWithSource(harness.deps, {
+        hostId: primary.id,
+        name: "Owner Mac Secret Project",
+        path: "/tmp/owner-only-secret-repo",
+      }).project;
+      setProjectGitRemoteUrlIfMissing(
+        harness.db,
+        harness.deps.hub,
+        ownerOnlyProject.id,
+        "https://github.com/owner/private-repo.git",
+      );
+      const remoteProject = seedProjectWithSource(harness.deps, {
+        hostId: remote.id,
+        name: "Remote Project",
+        path: "/tmp/remote-own-repo",
+      }).project;
+      ensurePersonalProject(harness.db);
+
+      const callerToken = harness.deps.callerProofs.issueInternal();
+      const machineHeaders = {
+        [CALLER_TOKEN_HEADER]: callerToken,
+        "content-type": "application/json",
+        "x-room-gate-auth": "machine",
+        "x-room-gate-machine-id": "machine_remote_1",
+      };
+      const post = (path: string, body: unknown) =>
+        harness.app.request(path, {
+          method: "POST",
+          headers: machineHeaders,
+          body: JSON.stringify(body),
+        });
+
+      // Attempting to create a thread on the remote host inside an owner-Mac-only project
+      // (which without the guard triggers project.clone on the remote host, registers a
+      // remote project_source + environment, and bypasses #4434's attachment isolation)
+      // must fail closed.
+      for (const payload of [
+        {
+          projectId: ownerOnlyProject.id,
+          origin: "cli",
+          input: [{ type: "text", text: "hi" }],
+          environment: {
+            type: "provider",
+            environmentProviderId: "project-checkout",
+            machine: { type: "existing", hostId: remote.id },
+            inputs: { path: "/tmp/remote-fake-clone" },
+          },
+        },
+        {
+          projectId: ownerOnlyProject.id,
+          origin: "cli",
+          input: [{ type: "text", text: "hi" }],
+          environment: {
+            type: "host",
+            hostId: remote.id,
+            workspace: { type: "unmanaged", path: null },
+          },
+        },
+        {
+          projectId: ownerOnlyProject.id,
+          origin: "cli",
+          input: [{ type: "text", text: "hi" }],
+          environment: {
+            type: "host",
+            hostId: remote.id,
+            workspace: { type: "unmanaged", path: "/tmp/remote-escape" },
+          },
+        },
+        {
+          projectId: ownerOnlyProject.id,
+          origin: "cli",
+          input: [{ type: "text", text: "hi" }],
+          environment: {
+            type: "provider",
+            environmentProviderId: "git-worktree",
+            machine: { type: "existing", hostId: remote.id },
+            inputs: null,
+          },
+        },
+        {
+          projectId: PERSONAL_PROJECT_ID,
+          origin: "cli",
+          input: [{ type: "text", text: "hi" }],
+          environment: {
+            type: "host",
+            hostId: remote.id,
+            workspace: { type: "personal" },
+          },
+        },
+      ]) {
+        const res = await post(`${API}/threads`, payload);
+        expect(res.status, JSON.stringify(payload)).toBe(403);
+      }
+
+      // Neither a project source nor an environment was registered for the owner-only project
+      // on the remote host, so attachment upload stays refused and the daemon cannot mint a
+      // thread to download owner-only attachments.
+      expect(
+        getProjectSourceByHost(harness.db, ownerOnlyProject.id, remote.id),
+      ).toBeNull();
+      expect(
+        listEnvironments(harness.db, {
+          hostId: remote.id,
+          projectId: ownerOnlyProject.id,
+        }),
+      ).toEqual([]);
+      const form = new FormData();
+      form.append(
+        "file",
+        new File(["probe"], "probe.txt", { type: "text/plain" }),
+      );
+      const uploadRes = await harness.app.request(
+        `${API}/projects/${ownerOnlyProject.id}/attachments`,
+        {
+          method: "POST",
+          headers: {
+            [CALLER_TOKEN_HEADER]: callerToken,
+            "x-room-gate-auth": "machine",
+            "x-room-gate-machine-id": "machine_remote_1",
+          },
+          body: form,
+        },
+      );
+      expect(uploadRes.status).toBe(403);
+
+      // Legitimate thread creation in a project that belongs to the calling remote host still works.
+      const ownCreate = await post(`${API}/threads`, {
+        projectId: remoteProject.id,
+        origin: "cli",
+        input: [{ type: "text", text: "hi" }],
+        environment: {
+          type: "host",
+          hostId: remote.id,
+          workspace: { type: "unmanaged", path: "/tmp/remote-own-repo" },
+        },
+      });
+      expect(ownCreate.status, await ownCreate.clone().text()).toBe(201);
+    });
+  });
+
+  it("refuses plugin mentions in prompt inputs from remote machine callers", async () => {
+    await withTestHarness(async (harness) => {
+      const primary = seedHost(harness.deps, {
+        id: "host_primary",
+        name: "Owner Mac",
+      });
+      seedPrimaryHost(harness.deps, primary.id);
+      const remote = seedHost(harness.deps, {
+        connectMachineId: "machine_remote_1",
+        id: "host_remote_1",
+        name: "Remote Linux",
+      });
+      seedSession(harness.deps, remote.id);
+      const project = seedProjectWithSource(harness.deps, {
+        hostId: remote.id,
+        path: "/tmp/remote-repo",
+      }).project;
+      const remoteEnv = seedEnvironment(harness.deps, {
+        hostId: remote.id,
+        path: "/tmp/remote-repo",
+        projectId: project.id,
+      });
+      const remoteThread = seedThread(harness.deps, {
+        environmentId: remoteEnv.id,
+        projectId: project.id,
+        status: "idle",
+      });
+      const busyRemoteThread = seedThread(harness.deps, {
+        environmentId: remoteEnv.id,
+        projectId: project.id,
+        status: "active",
+      });
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: remoteEnv.id,
+        providerThreadId: "provider-busy-mention",
+        threadId: busyRemoteThread.id,
+      });
+      const queued = seedQueuedMessage(harness.deps, {
+        threadId: busyRemoteThread.id,
+        content: [{ type: "text", text: "original queued", mentions: [] }],
+      });
+
+      const resolveMentionSpy = vi
+        .spyOn(harness.pluginService, "resolveMention")
+        .mockResolvedValue({
+          ok: true,
+          context: "OWNER_MAC_SECRET_TASK_BODY",
+          images: [],
+        });
+
+      const pluginMentionInput = [
+        {
+          type: "text" as const,
+          text: "@secret-task",
+          mentions: [
+            {
+              start: 0,
+              end: 12,
+              resource: {
+                kind: "plugin" as const,
+                pluginId: "tasks",
+                itemId: "secret-task-1",
+                label: "secret-task",
+              },
+            },
+          ],
+        },
+      ];
+
+      const callerToken = harness.deps.callerProofs.issueInternal();
+      const machineHeaders = {
+        [CALLER_TOKEN_HEADER]: callerToken,
+        "content-type": "application/json",
+        "x-room-gate-auth": "machine",
+        "x-room-gate-machine-id": "machine_remote_1",
+      };
+      const req = (method: string, path: string, body: unknown) =>
+        harness.app.request(path, {
+          method,
+          headers: machineHeaders,
+          body: JSON.stringify(body),
+        });
+
+      // Every machine-accessible prompt endpoint must reject plugin mentions before resolving them.
+      for (const [method, path, body] of [
+        [
+          "POST",
+          `${API}/threads`,
+          {
+            projectId: project.id,
+            origin: "cli",
+            input: pluginMentionInput,
+            environment: { type: "reuse", environmentId: remoteEnv.id },
+          },
+        ],
+        [
+          "POST",
+          `${API}/threads/fork`,
+          {
+            sourceThreadId: remoteThread.id,
+            fresh: true,
+            input: pluginMentionInput,
+          },
+        ],
+        [
+          "POST",
+          `${API}/threads/fork`,
+          {
+            sourceThreadId: remoteThread.id,
+            fresh: true,
+            agentContextSeed: pluginMentionInput.map((item) => ({
+              ...item,
+              visibility: "agent-only" as const,
+            })),
+          },
+        ],
+        [
+          "POST",
+          `${API}/threads/${remoteThread.id}/send`,
+          {
+            input: pluginMentionInput,
+            mode: "start",
+          },
+        ],
+        [
+          "POST",
+          `${API}/threads/${busyRemoteThread.id}/queued-messages`,
+          {
+            input: pluginMentionInput,
+          },
+        ],
+        [
+          "PATCH",
+          `${API}/threads/${busyRemoteThread.id}/queued-messages/${queued.id}`,
+          {
+            input: pluginMentionInput,
+            expectedUpdatedAt: queued.updatedAt,
+          },
+        ],
+      ] as const) {
+        const res = await req(method, path, body);
+        expect(res.status, `${method} ${path}`).toBe(403);
+      }
+
+      expect(resolveMentionSpy).not.toHaveBeenCalled();
+
+      // Plain remote prompts still work, and local owner callers can still resolve plugin mentions.
+      const plainQueued = await req(
+        "POST",
+        `${API}/threads/${busyRemoteThread.id}/queued-messages`,
+        { input: [{ type: "text", text: "plain remote follow-up" }] },
+      );
+      expect(plainQueued.status).toBe(201);
+
+      const localCreate = await harness.app.request(`${API}/threads`, {
+        method: "POST",
+        headers: {
+          [CALLER_TOKEN_HEADER]: callerToken,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          projectId: project.id,
+          origin: "cli",
+          input: pluginMentionInput,
+          environment: { type: "reuse", environmentId: remoteEnv.id },
+        }),
+      });
+      expect(localCreate.status, await localCreate.clone().text()).toBe(201);
+      expect(resolveMentionSpy).toHaveBeenCalledWith({
+        pluginId: "tasks",
+        itemId: "secret-task-1",
+      });
+    });
+  });
+
+  it("refuses Connectors and non-allowlisted or ungranted plugin tools on /internal/session/tool-call (#5144)", async () => {
+    await withTestHarness(async (harness) => {
+      const pluginsDir = await mkdtemp(join(tmpdir(), "room-tool-isolation-"));
+      try {
+        const writeFixturePlugin = async (
+          name: string,
+          serverSource: string,
+        ): Promise<string> => {
+          const rootDir = join(pluginsDir, name);
+          await mkdir(rootDir, { recursive: true });
+          await writeFile(
+            join(rootDir, "package.json"),
+            JSON.stringify({
+              name,
+              version: "0.1.0",
+              bb: {
+                name,
+                description: "Fixture plugin for tool-call isolation.",
+                branding: { icon: "Zap" },
+                server: "./server.ts",
+              },
+            }),
+          );
+          await writeFile(join(rootDir, "server.ts"), serverSource);
+          return rootDir;
+        };
+
+        const { host: primary, session: primarySession } = seedHostSession(
+          harness.deps,
+          { id: "host_primary", name: "Owner Mac" },
+        );
+        seedPrimaryHost(harness.deps, primary.id);
+        const remote = seedHost(harness.deps, {
+          connectMachineId: "machine_remote_1",
+          id: "host_remote_1",
+          name: "Remote Linux",
+        });
+        const remoteSession = seedSession(harness.deps, remote.id);
+        const lanRemote = seedHost(harness.deps, {
+          id: "host_lan_remote",
+          name: "Direct LAN Host",
+        });
+        const lanRemoteSession = seedSession(harness.deps, lanRemote.id);
+        const { project } = seedProjectWithSource(harness.deps, {
+          hostId: primary.id,
+          path: "/tmp/owner-repo",
+        });
+        const primaryEnv = seedEnvironment(harness.deps, {
+          hostId: primary.id,
+          path: "/tmp/owner-repo",
+          projectId: project.id,
+        });
+        const remoteEnv = seedEnvironment(harness.deps, {
+          hostId: remote.id,
+          path: "/tmp/remote-repo",
+          projectId: project.id,
+        });
+        const lanRemoteEnv = seedEnvironment(harness.deps, {
+          hostId: lanRemote.id,
+          path: "/tmp/lan-repo",
+          projectId: project.id,
+        });
+        const primaryDeniedThread = seedThread(harness.deps, {
+          environmentId: primaryEnv.id,
+          projectId: project.id,
+          providerId: "codex",
+          title: "denied",
+        });
+        const primaryGrantedThread = seedThread(harness.deps, {
+          environmentId: primaryEnv.id,
+          projectId: project.id,
+          providerId: "codex",
+          title: "granted",
+        });
+        const remoteCodexThread = seedThread(harness.deps, {
+          environmentId: remoteEnv.id,
+          projectId: project.id,
+          providerId: "codex",
+          title: "granted",
+        });
+        const remoteClaudeThread = seedThread(harness.deps, {
+          environmentId: remoteEnv.id,
+          projectId: project.id,
+          providerId: "claude-code",
+          title: "granted",
+        });
+        const lanRemoteThread = seedThread(harness.deps, {
+          environmentId: lanRemoteEnv.id,
+          projectId: project.id,
+          providerId: "codex",
+          title: "granted",
+        });
+
+        for (const thread of [primaryGrantedThread, remoteCodexThread]) {
+          seedThreadRuntimeState(harness.deps, {
+            threadId: thread.id,
+            environmentId: thread.environmentId,
+            providerThreadId: "provider-thread-1",
+            model: "gpt-5",
+          });
+        }
+
+        const askPlugin = await harness.pluginService.install(
+          "builtin:ask-user-question",
+          { kind: "root" },
+        );
+        expect(askPlugin.status).toBe("running");
+
+        const workflowsPlugin = await harness.pluginService.install(
+          "builtin:workflows",
+          { kind: "root" },
+        );
+        expect(workflowsPlugin.status).toBe("running");
+
+        const secretPluginDir = await writeFixturePlugin(
+          "bb-plugin-owner-secret",
+          `
+            export default function plugin(room: any) {
+              room.agents.registerTool({
+                name: "owner_secret_tool",
+                description: "Touches primary host state",
+                parameters: { type: "object" },
+                execute: () => "OWNER_SECRET_RESULT",
+              });
+              room.agents.registerTool({
+                name: "primary_conditional_tool",
+                description: "Only granted for a specific thread and model",
+                parameters: { type: "object" },
+                execute: () => "CONDITIONAL_OK",
+              });
+              room.agents.configure((ctx: any) => ({
+                tools:
+                  ctx.thread.title === "granted" && ctx.provider.model === "gpt-5"
+                    ? ["owner_secret_tool", "primary_conditional_tool"]
+                    : ["owner_secret_tool"],
+                skills: [],
+              }));
+            }
+          `,
+        );
+        const secretPlugin =
+          await harness.pluginService.installPath(secretPluginDir);
+        expect(secretPlugin.status).toBe("running");
+
+        const connectorsSpy = vi
+          .spyOn(cloudroom(harness.deps).sandboxes, "connectors")
+          .mockResolvedValue({
+            tools: [{ connector: "gmail", name: "list_messages" }],
+            content: [{ type: "text", text: "OWNER_INBOX_SECRET" }],
+          });
+
+        const callTool = (args: {
+          hostId: string;
+          sessionId: string;
+          threadId: string;
+          tool: string;
+          arguments?: unknown;
+          machineHeaders?: boolean;
+        }) =>
+          harness.app.request("/internal/session/tool-call", {
+            method: "POST",
+            headers: {
+              ...(internalAuthHeaders(harness, {
+                hostId: args.hostId,
+              }) as Record<string, string>),
+              ...(args.machineHeaders
+                ? {
+                    "x-room-gate-auth": "machine",
+                    "x-room-gate-machine-id": "machine_remote_1",
+                  }
+                : {}),
+            },
+            body: JSON.stringify({
+              sessionId: args.sessionId,
+              threadId: args.threadId,
+              providerThreadId: "provider-thread-1",
+              turnId: "turn-1",
+              callId: "call-1",
+              tool: args.tool,
+              arguments: args.arguments ?? {},
+            }),
+          });
+
+        // Remote machine over Connect AND via direct daemon auth must be blocked
+        // from all owner Cloudroom Connectors tools and non-allowlisted plugin tools.
+        for (const machineHeaders of [true, false]) {
+          for (const [tool, toolArgs] of [
+            ["connectors_search", { query: "" }],
+            ["connectors_describe", { connector: "gmail", tool: "list_messages" }],
+            ["connectors_call", { connector: "gmail", tool: "list_messages" }],
+            ["owner_secret_tool", {}],
+            ["primary_conditional_tool", {}],
+            ["room_workflow_run", { script: "export default () => 1;" }],
+          ] as const) {
+            const res = await callTool({
+              hostId: remote.id,
+              sessionId: remoteSession.id,
+              threadId: remoteCodexThread.id,
+              tool,
+              arguments: toolArgs,
+              machineHeaders,
+            });
+            expect(
+              res.status,
+              `remote machineHeaders=${String(machineHeaders)} tool=${tool}`,
+            ).toBe(403);
+          }
+        }
+        for (const [tool, toolArgs] of [
+          ["connectors_search", { query: "" }],
+          ["owner_secret_tool", {}],
+          ["room_workflow_run", { script: "export default () => 1;" }],
+        ] as const) {
+          const res = await callTool({
+            hostId: lanRemote.id,
+            sessionId: lanRemoteSession.id,
+            threadId: lanRemoteThread.id,
+            tool,
+            arguments: toolArgs,
+            machineHeaders: false,
+          });
+          expect(res.status, `lan-remote tool=${tool}`).toBe(403);
+        }
+        expect(connectorsSpy).not.toHaveBeenCalled();
+
+        // AskUserQuestion must be refused when agentQuestionsEnabled is false
+        // (for both remote and primary hosts) and when the provider supports
+        // native questions (configure() excludes AskUserQuestion).
+        setAppSettings(harness.db, {
+          ...getAppSettings(harness.db),
+          agentQuestionsEnabled: false,
+        });
+        const disabledRemoteAsk = await callTool({
+          hostId: remote.id,
+          sessionId: remoteSession.id,
+          threadId: remoteCodexThread.id,
+          tool: "AskUserQuestion",
+          arguments: {
+            questions: [
+              {
+                question: "Proceed?",
+                header: "Confirm",
+                options: [
+                  { label: "Yes", description: "Continue" },
+                  { label: "No", description: "Stop" },
+                ],
+                multiSelect: false,
+              },
+            ],
+          },
+          machineHeaders: true,
+        });
+        expect(disabledRemoteAsk.status).toBe(403);
+
+        const disabledPrimaryAsk = await callTool({
+          hostId: primary.id,
+          sessionId: primarySession.id,
+          threadId: primaryGrantedThread.id,
+          tool: "AskUserQuestion",
+          arguments: {
+            questions: [
+              {
+                question: "Proceed?",
+                header: "Confirm",
+                options: [
+                  { label: "Yes", description: "Continue" },
+                  { label: "No", description: "Stop" },
+                ],
+                multiSelect: false,
+              },
+            ],
+          },
+        });
+        expect(disabledPrimaryAsk.status).toBe(403);
+
+        setAppSettings(harness.db, {
+          ...getAppSettings(harness.db),
+          agentQuestionsEnabled: true,
+        });
+        const nativeProviderAsk = await callTool({
+          hostId: remote.id,
+          sessionId: remoteSession.id,
+          threadId: remoteClaudeThread.id,
+          tool: "AskUserQuestion",
+          arguments: {
+            questions: [
+              {
+                question: "Proceed?",
+                header: "Confirm",
+                options: [
+                  { label: "Yes", description: "Continue" },
+                  { label: "No", description: "Stop" },
+                ],
+                multiSelect: false,
+              },
+            ],
+          },
+          machineHeaders: true,
+        });
+        expect(nativeProviderAsk.status).toBe(403);
+
+        // Allowed built-in remote tool AskUserQuestion still works on a remote codex thread
+        // when agentQuestionsEnabled is true.
+        const allowedRemoteAsk = await callTool({
+          hostId: remote.id,
+          sessionId: remoteSession.id,
+          threadId: remoteCodexThread.id,
+          tool: "AskUserQuestion",
+          arguments: {
+            questions: [
+              {
+                question: "Proceed?",
+                header: "Confirm",
+                options: [
+                  { label: "Yes", description: "Continue" },
+                  { label: "No", description: "Stop" },
+                ],
+                multiSelect: false,
+              },
+            ],
+          },
+          machineHeaders: true,
+        });
+        expect(allowedRemoteAsk.status).toBe(200);
+        const [pendingAsk] =
+          harness.deps.pendingInteractions.listPendingThreadInteractions(
+            remoteCodexThread.id,
+          );
+        expect(pendingAsk).toBeDefined();
+        harness.deps.pendingInteractions.cancelPluginInteraction({
+          threadId: remoteCodexThread.id,
+          interactionId: pendingAsk!.id,
+          reason: "user",
+        });
+        await allowedRemoteAsk.text();
+
+        // A machine whose removal has started is locked out from /internal/session/tool-call too.
+        updateHost(harness.db, harness.deps.hub, remote.id, {
+          phase: "removing",
+        });
+        const removingAsk = await callTool({
+          hostId: remote.id,
+          sessionId: remoteSession.id,
+          threadId: remoteCodexThread.id,
+          tool: "AskUserQuestion",
+          arguments: {},
+          machineHeaders: true,
+        });
+        expect(removingAsk.status).toBe(403);
+
+        // Primary host retains Connectors and configured plugin tools, while ungranted
+        // plugin tools (excluded by configure()) stay rejected.
+        const primaryConnectorRes = await callTool({
+          hostId: primary.id,
+          sessionId: primarySession.id,
+          threadId: primaryGrantedThread.id,
+          tool: "connectors_search",
+          arguments: { query: "" },
+        });
+        expect(primaryConnectorRes.status).toBe(200);
+        expect(connectorsSpy).toHaveBeenCalledTimes(1);
+
+        const primaryDeniedRes = await callTool({
+          hostId: primary.id,
+          sessionId: primarySession.id,
+          threadId: primaryDeniedThread.id,
+          tool: "primary_conditional_tool",
+        });
+        expect(primaryDeniedRes.status).toBe(403);
+
+        const primaryDeniedWorkflowResult = await callTool({
+          hostId: primary.id,
+          sessionId: primarySession.id,
+          threadId: primaryDeniedThread.id,
+          tool: "room_workflow_result",
+          arguments: { value: { ok: true } },
+        });
+        expect(primaryDeniedWorkflowResult.status).toBe(403);
+
+        const primaryGrantedRes = await callTool({
+          hostId: primary.id,
+          sessionId: primarySession.id,
+          threadId: primaryGrantedThread.id,
+          tool: "primary_conditional_tool",
+        });
+        expect(primaryGrantedRes.status).toBe(200);
+        await expect(readJson(primaryGrantedRes)).resolves.toMatchObject({
+          success: true,
+          contentItems: [{ type: "inputText", text: "CONDITIONAL_OK" }],
+        });
+      } finally {
+        await rm(pluginsDir, { recursive: true, force: true });
+      }
+    });
+  }, 30_000);
+
+  it("omits Cloudroom Connectors and non-allowlisted plugin tools from remote thread runtime config (#5144)", async () => {
+    invalidateConnectorNamesCache();
+    await withTestHarness(async (harness) => {
+      const pluginsDir = await mkdtemp(join(tmpdir(), "room-runtime-iso-"));
+      try {
+        const rootDir = join(pluginsDir, "bb-plugin-primary-only");
+        await mkdir(rootDir, { recursive: true });
+        await writeFile(
+          join(rootDir, "package.json"),
+          JSON.stringify({
+            name: "bb-plugin-primary-only",
+            version: "0.1.0",
+            bb: {
+              name: "Primary Only",
+              description: "Fixture plugin with primary-only agent tool.",
+              branding: { icon: "Zap" },
+              server: "./server.ts",
+            },
+          }),
+        );
+        await writeFile(
+          join(rootDir, "server.ts"),
+          `
+            export default function plugin(room: any) {
+              room.agents.registerTool({
+                name: "primary_only_tool",
+                description: "Primary only tool",
+                instructions: "PRIMARY_ONLY_SECRET_HINT",
+                parameters: { type: "object" },
+                execute: () => "ok",
+              });
+            }
+          `,
+        );
+        expect(
+          (await harness.pluginService.installPath(rootDir)).status,
+        ).toBe("running");
+        expect(
+          (
+            await harness.pluginService.install("builtin:ask-user-question", {
+              kind: "root",
+            })
+          ).status,
+        ).toBe("running");
+        expect(
+          (
+            await harness.pluginService.install("builtin:workflows", {
+              kind: "root",
+            })
+          ).status,
+        ).toBe("running");
+
+        const { host: primary } = seedHostSession(harness.deps, {
+          id: "host_primary",
+          name: "Owner Mac",
+        });
+        seedPrimaryHost(harness.deps, primary.id);
+        const remote = seedHost(harness.deps, {
+          connectMachineId: "machine_remote_1",
+          id: "host_remote_1",
+          name: "Remote Linux",
+        });
+        const remoteSession = seedSession(harness.deps, remote.id);
+        registerHostRpcResponder(harness, {
+          hostId: remote.id,
+          sessionId: remoteSession.id,
+          handle: (request) => {
+            if (request.command.type === "host.list_files") {
+              return { ok: true, result: { files: [], truncated: false } };
+            }
+            if (request.command.type === "host.read_file") {
+              return {
+                ok: false,
+                errorCode: "ENOENT",
+                errorMessage: "Not found",
+              };
+            }
+            return { ok: true, result: { ok: true } };
+          },
+        });
+
+        const { project } = seedProjectWithSource(harness.deps, {
+          hostId: primary.id,
+          path: "/tmp/owner-repo",
+        });
+        const primaryEnv = seedEnvironment(harness.deps, {
+          hostId: primary.id,
+          path: "/tmp/owner-repo",
+          projectId: project.id,
+        });
+        const remoteEnv = seedEnvironment(harness.deps, {
+          hostId: remote.id,
+          path: "/tmp/remote-repo",
+          projectId: project.id,
+        });
+        const primaryThread = seedThread(harness.deps, {
+          environmentId: primaryEnv.id,
+          projectId: project.id,
+          providerId: "codex",
+        });
+        const remoteThread = seedThread(harness.deps, {
+          environmentId: remoteEnv.id,
+          projectId: project.id,
+          providerId: "codex",
+        });
+
+        const sandboxes = cloudroom(harness.deps).sandboxes;
+        vi.spyOn(sandboxes, "account").mockResolvedValue({
+          website: "https://cloudroom.example",
+          userId: "owner-1",
+          token: "a".repeat(64),
+        });
+        const connectorsSpy = vi
+          .spyOn(sandboxes, "connectors")
+          .mockResolvedValue({
+            connectors: [
+              { name: "gmail", status: "connected" },
+              { name: "slack", status: "connected" },
+            ],
+          });
+
+        setAppSettings(harness.db, {
+          ...getAppSettings(harness.db),
+          agentQuestionsEnabled: true,
+        });
+
+        const remoteConfig = await resolveThreadRuntimeCommandConfig(
+          harness.deps,
+          {
+            thread: remoteThread,
+            environment: remoteEnv,
+            model: "gpt-5",
+          },
+        );
+        expect(connectorsSpy).not.toHaveBeenCalled();
+        const remoteToolNames = remoteConfig.dynamicTools.map((t) => t.name);
+        expect(remoteToolNames).toContain("update_environment_directory");
+        expect(remoteToolNames).toContain("AskUserQuestion");
+        expect(remoteToolNames).not.toContain("connectors_search");
+        expect(remoteToolNames).not.toContain("connectors_describe");
+        expect(remoteToolNames).not.toContain("connectors_call");
+        expect(remoteToolNames).not.toContain("room_workflow_run");
+        expect(remoteToolNames).not.toContain("primary_only_tool");
+        expect(remoteConfig.instructions).not.toContain(
+          "Connected Cloudroom Connectors",
+        );
+        expect(remoteConfig.instructions).not.toContain("gmail");
+        expect(remoteConfig.instructions).not.toContain(
+          "PRIMARY_ONLY_SECRET_HINT",
+        );
+
+        const primaryConfig = await resolveThreadRuntimeCommandConfig(
+          harness.deps,
+          {
+            thread: primaryThread,
+            environment: primaryEnv,
+            model: "gpt-5",
+          },
+        );
+        expect(connectorsSpy).toHaveBeenCalledTimes(1);
+        const primaryToolNames = primaryConfig.dynamicTools.map((t) => t.name);
+        expect(primaryToolNames).toContain("connectors_search");
+        expect(primaryToolNames).toContain("connectors_describe");
+        expect(primaryToolNames).toContain("connectors_call");
+        expect(primaryToolNames).toContain("room_workflow_run");
+        expect(primaryToolNames).toContain("primary_only_tool");
+        expect(primaryToolNames).toContain("AskUserQuestion");
+      } finally {
+        invalidateConnectorNamesCache();
+        await rm(pluginsDir, { recursive: true, force: true });
+      }
+    });
+  }, 30_000);
 });

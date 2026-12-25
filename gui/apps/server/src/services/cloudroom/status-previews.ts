@@ -5,12 +5,13 @@ import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
 import { ApiError } from "../../errors.js";
 import { CloudroomClient, CloudroomError } from "./client.js";
-import { checkPreviewsNow, helperRunning, helperThreads, macAccess, previewStatus, previewsSetUp, setupPreviews } from "./previews.js";
+import { checkPreviewsNow, helperDevice, helperRunning, helperThreads, macAccess, previewStatus, previewsSetUp, setupPreviews } from "./previews.js";
 import { movedRepos, refreshProjectRemote } from "./project-copy.js";
 import { HOSTED_WEBSITE, publicError, type Capabilities, type CloudroomAccount, type Storage } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { type SandboxTrigger } from "./sandboxes.js";
 import { reportMacHelperDown, reportMacHelperProblem } from "./setup-telemetry.js";
+import { endedByWebsite } from "./signed-out.js";
 import { bindings, recentSandboxProject } from "./store.js";
 import { syncStatus } from "./sync.js";
 import { clearUnsentMinutes, markMinutesSent, unsentMinutes } from "./time-in-app.js";
@@ -189,7 +190,7 @@ export class CloudStatusPreviews {
     // Settings' own reason can name local paths and the user.
     const failed = access !== "off" && this.previewIssue && !await helperRunning(this.rt.host.deps, this.previewFailedAt);
     const problem = failed ? HELPER_NOT_STARTED : status.state === "offline" && status.detail ? status.message : null;
-    const report = { access, problem };
+    const report = { access, problem, device: await helperDevice(this.rt.host.deps) ?? undefined };
     const key = JSON.stringify(report), sent = this.macReports;
     this.macReports = new Map();
     for (const { url, token } of sandboxes) {
@@ -214,7 +215,7 @@ export class CloudStatusPreviews {
     const epoch = this.rt.epoch;
     void this.rt.changeConnection(async () => {
       if (this.rt.stopped || epoch !== this.rt.epoch || !await previewsSetUp(this.rt.host.deps)) return;
-      await setupPreviews(this.rt.host.deps);
+      await setupPreviews(this.rt.host.deps, (await this.rt.savedConnection())?.account?.id);
       if (epoch === this.rt.epoch) { this.previewIssue = null; this.previewFailures = 0; }
     }).catch((error: unknown) => { if (epoch === this.rt.epoch) { this.previewIssue = publicError(error); this.previewFailedAt = Date.now(); } });
   }
@@ -226,7 +227,7 @@ export class CloudStatusPreviews {
     this.previewRetryAt = Date.now() + 30_000;
     return this.rt.changeConnection(async () => {
       if (this.rt.stopped || epoch !== this.rt.epoch) return;
-      await setupPreviews(this.rt.host.deps);
+      await setupPreviews(this.rt.host.deps, (await this.rt.savedConnection())?.account?.id);
       if (epoch === this.rt.epoch) { this.previewIssue = null; this.previewFailures = 0; }
     }).catch(async (error: unknown) => {
       if (epoch !== this.rt.epoch) return;
@@ -277,7 +278,7 @@ export class CloudStatusPreviews {
           steer: capabilities?.steer ?? false, rewind: capabilities?.rewind ?? false, attachments: capabilities?.attachments ?? false,
           compact: capabilities?.compact ?? false, queue_edit: capabilities?.queue_edit ?? false, queue_cancel: capabilities?.queue_cancel ?? false,
           queue_reorder: capabilities?.queue_reorder ?? false, error: null, cloudQueue: this.rt.sandboxes.cloudQueue(), cloudQueueAt: this.rt.sandboxes.cloudQueueAt(), cloudCapacity: this.rt.sandboxes.cloudCapacity(), cloudLimit: this.rt.sandboxes.cloudLimit(), cloudPaused: this.rt.sandboxes.cloudPaused(), usedCloud: lastCloudAt !== null, lastCloudAt, recentThreads,
-          plan: this.rt.sandboxes.currentPlan(), planUsage: this.rt.sandboxes.planUsage(), burning: this.rt.sandboxes.creditBurn(), deepapi: this.rt.sandboxes.deepapiState(), skillsOwnedBy,
+          plan: this.rt.sandboxes.currentPlan(), failedRenewal: this.rt.sandboxes.failedRenewal(), planUsage: this.rt.sandboxes.planUsage(), burning: this.rt.sandboxes.creditBurn(), deepapi: this.rt.sandboxes.deepapiState(), skillsOwnedBy,
         };
       }
       const connection = await this.rt.connection();
@@ -298,7 +299,7 @@ export class CloudStatusPreviews {
         queue_reorder: capabilities.queue_reorder, error: null, usedCloud: lastCloudAt !== null, lastCloudAt, recentThreads,
       };
     } catch (error) {
-      return { ready: false, account, signedOut, selfHosted, projectId, storage, workspaces: false, repository: null, model: null, error: publicError(error) };
+      return { ready: false, account, signedOut, signedOutByWebsite: signedOut && endedByWebsite(this.rt), selfHosted, projectId, storage, workspaces: false, repository: null, model: null, error: publicError(error) };
     }
   }
 }

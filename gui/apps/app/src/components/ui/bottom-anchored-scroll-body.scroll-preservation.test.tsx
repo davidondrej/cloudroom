@@ -7,7 +7,7 @@ import {
   BottomAnchoredScrollBody,
   useBottomAnchoredScroll,
 } from "@/components/ui/bottom-anchored-scroll-body";
-import { threadTimelineScrollAnchorAtomFamily } from "@/lib/thread-timeline-scroll-anchor";
+import { threadTimelineScrollAnchorAtomFamily } from "@/lib/threads/threads";
 
 interface ScrollMetrics {
   scrollHeight: number;
@@ -699,13 +699,15 @@ describe("BottomAnchoredScrollBody scroll preservation", () => {
     );
     thumb.setPointerCapture = vi.fn();
     // Track clicks and busy main threads deliver pointerup before the scroll.
-    const scrollTopAfterReleasedPress = (press: HTMLElement) => {
+    const scrollTopAfterReleasedPress = (press: HTMLElement, steps = [150]) => {
       scrollArea.scrollTop = 300;
       fireEvent.scroll(scrollArea);
       fireEvent.pointerDown(press, { button: 0 });
       fireEvent.pointerUp(press);
-      scrollArea.scrollTop = 150;
-      fireEvent.scroll(scrollArea);
+      for (const step of steps) {
+        scrollArea.scrollTop = step;
+        fireEvent.scroll(scrollArea);
+      }
       getLatestResizeObserver().trigger();
       return scrollArea.scrollTop;
     };
@@ -713,6 +715,9 @@ describe("BottomAnchoredScrollBody scroll preservation", () => {
     expect(scrollTopAfterReleasedPress(getRow("row-a"))).toBe(300);
     expect(scrollTopAfterReleasedPress(scrollArea)).toBe(150);
     expect(scrollTopAfterReleasedPress(thumb)).toBe(150);
+    // A smooth arrow click's first steps stay inside the bottom threshold.
+    expect(scrollTopAfterReleasedPress(scrollArea, [299, 297, 260])).toBe(260);
+    expect(scrollTopAfterReleasedPress(getRow("row-a"), [299, 260])).toBe(300);
   });
 
   it("preserves bottom intent when unmounting during transient off-bottom layout", () => {

@@ -71,6 +71,7 @@ function PdfFileOpener({ path, source, Original }: PluginFileOpenerProps) {
   if (!requestKey) return <Original />;
 
   const current = doc?.key === requestKey ? doc : null;
+  const fileName = path.split(/[\\/]/).at(-1) ?? path;
   if (!current) return <PdfStatus label="Loading" path={path} />;
 
   if ("error" in current) {
@@ -93,12 +94,25 @@ function PdfFileOpener({ path, source, Original }: PluginFileOpenerProps) {
   }
 
   return (
-    <div className="relative h-full min-h-0 overflow-hidden bg-background">
+    <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background">
       {!current.rendered && <PdfStatus label="Rendering" path={path} overlay />}
+      {/* Saves the loaded copy. From a phone or another browser it's the only way to get the file out (#4074). */}
+      <div className="relative z-20 flex h-9 shrink-0 items-center gap-2 border-b border-border bg-background px-3">
+        <span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
+          {fileName}
+        </span>
+        <a
+          href={current.url}
+          download={fileName}
+          className="inline-flex h-7 shrink-0 items-center rounded-md px-2 text-sm font-medium text-foreground hover:bg-state-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          Download
+        </a>
+      </div>
       <iframe
         src={current.url}
         title={path}
-        className="block h-full w-full border-0"
+        className="block min-h-0 w-full flex-1 border-0"
         onLoad={() =>
           setDoc((prev) =>
             prev?.key === requestKey && "url" in prev

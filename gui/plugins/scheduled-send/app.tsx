@@ -12,6 +12,7 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@cloudroom/shared-ui/dialog";
@@ -315,7 +316,7 @@ function SendLaterPicker() {
           {preview.ok && (
             <div
               aria-live="polite"
-              className="rounded-md bg-muted/50 px-3 py-2"
+              className="rounded-xl bg-surface-recessed px-3.5 py-3"
             >
               <p className="font-medium">
                 Sends {formatScheduleTime(preview.at, now)}
@@ -332,12 +333,12 @@ function SendLaterPicker() {
             </p>
           )}
 
-          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <DialogFooter>
             <Button
               disabled={busy}
               onClick={() => closeSendLater(scopeKey, session)}
               type="button"
-              variant="outline"
+              variant="secondary"
             >
               Cancel
             </Button>
@@ -347,7 +348,7 @@ function SendLaterPicker() {
             >
               {busy ? "Scheduling…" : "Schedule send"}
             </Button>
-          </div>
+          </DialogFooter>
         </form>
       </DialogContent>
     </Dialog>

@@ -17,7 +17,9 @@ export const PI_RUNTIME_DEPS = [
   "typebox",
   "undici",
   "@silvia-odwyer/photon-node",
+  "quickjs-wasi", // codemode (MCP tool calls) loads quickjs-wasi/quickjs.wasm
 ];
+const piWasm = (pi) => join(pi, "node_modules/quickjs-wasi/quickjs.wasm");
 const gitCommit = "03b41523c576f26ad34085378717a0c1b287470f";
 const pythonRelease = "https://github.com/astral-sh/python-build-standalone/releases/download/20260510/";
 const archives = [
@@ -114,6 +116,7 @@ export async function preparePi() {
   if (
     existsSync(targetPkg) &&
     existsSync(cli) &&
+    existsSync(piWasm(target)) &&
     PI_RUNTIME_DEPS.every((dep) =>
       existsSync(join(target, "node_modules", dep, "package.json")),
     )
@@ -162,6 +165,7 @@ export async function preparePi() {
     await cp(from, join(target, "node_modules", dep), { recursive: true });
   }
   await rm(staging, { recursive: true, force: true });
+  if (!existsSync(piWasm(target))) throw new Error("Bundled Pi is missing quickjs-wasi/quickjs.wasm (codemode)");
   execFileSync(process.execPath, [cli, "--version"], { stdio: "inherit" });
   const rpcOut = execFileSync(
     process.execPath,
@@ -189,6 +193,15 @@ export async function prepareRuntimes() {
   execFileSync("/usr/bin/tar", ["-xf", join(root, "python.tar.gz"), "-C", root]);
   execFileSync("/usr/bin/tar", ["-xf", join(root, "python-full.tar.zst"), "-C", root, "python/licenses"]);
   await cp(join(root, "cacert.pem"), join(root, "python/cacert.pem"));
+  // Precompiled, so Python run without -B never writes .pyc into the signed app (#4556). Unchecked hashes stay valid
+  // however copying, signing or updates change file times; -s keeps the build folder out of them.
+  const python = join(root, "python");
+  const compile = "-I -B -m compileall -q -f --invalidation-mode unchecked-hash";
+  execFileSync(
+    join(python, "bin/python3"),
+    [...compile.split(" "), "-s", python, join(python, "lib/python3.12")],
+    { stdio: "inherit" },
+  );
   const staging = join(root, "git-extract"), git = join(root, "git");
   await mkdir(staging);
   execFileSync("/usr/bin/tar", ["-xf", join(root, "git.tar.gz"), "-C", staging]);

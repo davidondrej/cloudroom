@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEvent } from "@cloudroom/domain";
 import { promptTextInput } from "./test/prompt-input.js";
+import { REPLAYED_TURN_REBUILD_REASON_ENV } from "./test/bridges/replayed-turn-bridge.js";
 import {
   createScriptedEchoLaunch,
   createScriptedEchoRequestRecord,
@@ -923,6 +924,54 @@ describe("createAgentRuntime lifecycle", () => {
         true,
       );
       await runtime.shutdown();
+    });
+
+    it("logs the reason when a bridge quietly rebuilds a session (#4475)", async () => {
+      const events: ThreadEvent[] = [];
+      const warnings: string[] = [];
+      const runtime = createScriptedEchoRuntime({
+        runtime: {
+          workspacePath: tmpDir,
+          env: {
+            [REPLAYED_TURN_REBUILD_REASON_ENV]: "Permission mode changed",
+          },
+          onEvent: (event) => events.push(event),
+          onWarning: (message) => warnings.push(message),
+        },
+        launch: {
+          pluginId: "provider-replayed-turn",
+          digest: "replayed-turn",
+          modulePath: fileURLToPath(
+            new URL("./test/bridges/replayed-turn-bridge.ts", import.meta.url),
+          ),
+        },
+      });
+      try {
+        await runtime.startThread({
+          environmentId: "env-1",
+          threadId: "t1",
+          projectId: "p1",
+          providerId: "fake",
+          options: fullRuntimeOptions,
+        });
+        await runtime.runTurn({
+          clientRequestId: "creq_222222223z",
+          threadId: "t1",
+          input: [promptTextInput({ text: "wake up" })],
+          options: fullRuntimeOptions,
+        });
+        await waitForThreadTurnCompleted({ events, runtime, threadId: "t1" });
+
+        expect(warnings).toEqual([
+          'Provider "fake" replaced the session of thread "t1": Permission mode changed',
+        ]);
+        // The thread itself still gets no note for a quiet rebuild.
+        expect(events.some((event) => event.type === "provider/warning")).toBe(
+          false,
+        );
+      } finally {
+        await runtime.shutdown();
+      }
     });
 
     it("runs the initial turn when startThread includes input", async () => {

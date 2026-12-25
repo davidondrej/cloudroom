@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { createRendererAutoRefresh } from "../src/desktop-renderer-refresh.js";
 import {
   reloadWhenRendererGone,
   resolveDesktopReloadShortcut,
@@ -89,5 +90,55 @@ describe("reloadWhenRendererGone", () => {
     now = 100_000;
     gone("crashed");
     expect(reload).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("createRendererAutoRefresh", () => {
+  it("reloads for freezes only after 3 bad minutes within 5 minutes", async () => {
+    vi.useFakeTimers({ now: 0 });
+    try {
+      const on: Record<string, () => void> = {};
+      const reload = vi.fn();
+      const webContents = {
+        id: 7,
+        on: (name: string, fn: () => void) => (on[name] = fn),
+        isLoading: () => false,
+        isDevToolsOpened: () => false,
+        reload,
+      };
+      const window = {
+        id: 1,
+        isDestroyed: () => false,
+        isFocused: () => false,
+        on: () => {},
+        webContents,
+      };
+      const refresh = createRendererAutoRefresh({
+        beforeReload: () => {},
+        isQuitting: () => false,
+        log: () => {},
+        sendCheck: () => refresh.handleCheckResponse(7, true),
+        systemIdleSeconds: () => 600, // away, so an armed window reloads on the report itself
+      });
+      refresh.watch(window as never);
+      on["did-finish-load"]!();
+      const report = async (atMs: number, freezes: number) => {
+        vi.setSystemTime(atMs);
+        refresh.reportFreezes(7, freezes);
+        await Promise.resolve();
+      };
+      const min = 60_000;
+      await report(31 * min, 5);
+      await report(31 * min + 10_000, 5); // the same health window catching up counts once
+      await report(32 * min, 4);
+      await report(37 * min, 6); // minutes 31 and 32 are now stale
+      await report(38 * min, 2); // under 3 freezes is a healthy minute
+      await report(39 * min, 3);
+      expect(reload).not.toHaveBeenCalled();
+      await report(40 * min, 3);
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

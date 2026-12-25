@@ -9,7 +9,7 @@ import {
 import type { ProviderCliActionableIssue } from "@/components/provider-cli/provider-cli-install";
 import { startProviderCliInstall } from "@/components/provider-cli/provider-cli-install-store";
 import { SidebarMenu } from "@/components/ui/sidebar";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { SidebarUpdatesBadge } from "./SidebarUpdatesBadge";
 
 export default { title: "sidebar/Updates badge" };

@@ -1,7 +1,7 @@
 import { Button } from "@cloudroom/shared-ui/button";
 import { openChildSignIn } from "@/components/CodexConnectionPanel";
 import { useThread } from "@/hooks/queries/thread-queries";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 /** A child that failed because its harness login broke. `signIn` is the login the error text names, when it names
  *  one; `notStarted` marks a child whose cloud start was refused, so it can be retried as is. */

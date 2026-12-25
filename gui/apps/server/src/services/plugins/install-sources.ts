@@ -1,25 +1,13 @@
-import { createHash } from "node:crypto";
-import { constants } from "node:fs";
-import {
-  cp,
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  readFile,
-  readlink,
-  realpath,
-  rename,
-  rm,
-  stat,
-} from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
 import * as semver from "@cloudroom/domain/semver";
 import { runPackageTool } from "@cloudroom/plugin-build";
 import {
   omitNpmScriptPolicyEnv,
   spawnPortableOutputProcess,
 } from "@cloudroom/process-utils";
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import * as fs from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
 
 type ParsedGitSelector =
   | { kind: "ref"; ref: string }
@@ -43,63 +31,54 @@ type ParsedPluginSource =
       specKind: "default" | "exact" | "tag" | "range";
     };
 
-const COMMIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
 export const DEFAULT_GIT_REF = "HEAD";
-const GIT_RANGE_SPEC_PREFIX = "semver:";
-const GIT_REF_SPEC_PREFIX = "ref:";
-const BARE_VERSION_SPEC_PATTERN = /^v?\d+(?:\.\d+)*$/u;
-const GIT_TAG_PREFIX_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/u;
-const MAX_GIT_TAG_PREFIX_LENGTH = 128;
-const NPM_NAME_PATTERN = /^(@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
-const BUILTIN_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
-// A login before the host's "/": checked before the ref split, which would take
-// the login's "@" in `https://TOKEN@host/repo` and echo TOKEN in its error.
-const GIT_URL_LOGIN_PATTERN = /^(?:https?:[/\\]*)?[^/?#\\]+@/iu;
-const GIT_URL_CREDENTIALS_ERROR =
-  "git url must not contain a username, password, or token — remove it and sign in through Git's credential helper (https://git-scm.com/docs/gitcredentials)";
-// scp-style `git@host:org/repo` is SSH, which git: sources never took.
-const GIT_SCP_URL_PATTERN = /^[^/?#\\:@]+@[^/?#\\:@]+:/u;
-const GIT_AUTH_FAILURE_PATTERN =
+
+const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const SEMVER_PREFIX = "semver:";
+const REF_PREFIX = "ref:";
+const PLAIN_VERSION_RE = /^v?\d+(?:\.\d+)*$/u;
+const TAG_PREFIX_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/u;
+const TAG_PREFIX_LIMIT = 128;
+const NPM_PKG_RE = /^(@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
+const NPM_TAG_RE = /^[a-zA-Z][a-zA-Z0-9._-]*$/;
+const BUILTIN_SLUG_RE = /^[a-z0-9][a-z0-9-]*$/;
+const URL_EMBEDDED_LOGIN_RE = /^(?:https?:[/\\]*)?[^/?#\\]+@/iu;
+const SCP_SSH_RE = /^[^/?#\\:@]+@[^/?#\\:@]+:/u;
+const WIN_DRIVE_RE = /^([A-Za-z]):[\\/]+/u;
+const GIT_AUTH_ERR_RE =
   /could not read Username|Authentication failed|terminal prompts disabled/iu;
+const CREDENTIALS_REJECTED_MSG =
+  "git url must not contain a username, password, or token — remove it and sign in through Git's credential helper (https://git-scm.com/docs/gitcredentials)";
+
+const WIN_CACHE_HASH_LEN = 12;
+const WIN_CACHE_NAME_MAX = 100;
+const COMMAND_TIMEOUT_MS = 5 * 60_000;
+const STDIO_TAIL_CAP = 8_192;
 
 export function isCommitSha(ref: string): boolean {
-  return COMMIT_SHA_PATTERN.test(ref);
+  return COMMIT_SHA_RE.test(ref);
 }
 
-const WINDOWS_DRIVE_PATH_PATTERN = /^([A-Za-z]):[\\/]+/u;
-const WINDOWS_LOCAL_CACHE_DIGEST_LENGTH = 12;
-const WINDOWS_LOCAL_CACHE_NAME_MAX_LENGTH = 100;
-
-function assertSafeSegments(value: string, label: string): void {
-  const segments = value.split("/");
-  if (
-    segments.some(
-      (segment) => segment === "" || segment === "." || segment === "..",
-    )
-  ) {
-    throw new Error(`invalid ${label} "${value}"`);
+function assertCleanPathSegments(value: string, label: string): void {
+  for (const part of value.split("/")) {
+    if (part === "" || part === "." || part === "..") {
+      throw new Error(`invalid ${label} "${value}"`);
+    }
   }
-}
-
-function isGitSemverRangeSpec(spec: string): boolean {
-  return (
-    semver.validRange(spec) !== null &&
-    semver.valid(spec) === null &&
-    !BARE_VERSION_SPEC_PATTERN.test(spec)
-  );
 }
 
 export function normalizeGitTagPrefix(value: string): string {
   if (value.length === 0) return value;
+  const badSegment = value
+    .split("/")
+    .some((part) => part.startsWith(".") || part.endsWith(".lock"));
   if (
-    value.length > MAX_GIT_TAG_PREFIX_LENGTH ||
-    !GIT_TAG_PREFIX_PATTERN.test(value) ||
+    value.length > TAG_PREFIX_LIMIT ||
+    !TAG_PREFIX_RE.test(value) ||
     value.includes("..") ||
     value.includes("//") ||
     value.endsWith(".") ||
-    value
-      .split("/")
-      .some((segment) => segment.startsWith(".") || segment.endsWith(".lock"))
+    badSegment
   ) {
     throw new Error(`invalid git tag prefix "${value}"`);
   }
@@ -111,11 +90,11 @@ export function gitRangeSourceSpec(args: {
   range: string;
   tagPrefix: string;
 }): string {
-  const prefix =
-    args.tagPrefix.length === 0
-      ? ""
-      : `${normalizeGitTagPrefix(args.tagPrefix)}:`;
-  return `git:${args.url}@${GIT_RANGE_SPEC_PREFIX}${prefix}${args.range}`;
+  const prefixPart =
+    args.tagPrefix.length > 0
+      ? `${normalizeGitTagPrefix(args.tagPrefix)}:`
+      : "";
+  return `git:${args.url}@${SEMVER_PREFIX}${prefixPart}${args.range}`;
 }
 
 export function gitSemverTagName(tagPrefix: string, version: string): string {
@@ -127,26 +106,26 @@ export function gitSemverTagVersion(
   tagPrefix: string,
 ): string | null {
   if (!tag.startsWith(tagPrefix)) return null;
-  const rest = tag.slice(tagPrefix.length);
-  if (!rest.startsWith("v")) return null;
-  const version = rest.slice(1);
-  return semver.parse(version)?.version === version ? version : null;
+  const remainder = tag.slice(tagPrefix.length);
+  if (!remainder.startsWith("v")) return null;
+  const rawVersion = remainder.slice(1);
+  return semver.parse(rawVersion)?.version === rawVersion ? rawVersion : null;
 }
 
-function parseGitSelector(spec: string): ParsedGitSelector {
-  if (spec.startsWith(GIT_REF_SPEC_PREFIX)) {
-    const ref = spec.slice(GIT_REF_SPEC_PREFIX.length);
+function classifyGitSelector(spec: string): ParsedGitSelector {
+  if (spec.startsWith(REF_PREFIX)) {
+    const ref = spec.slice(REF_PREFIX.length);
     if (ref.length === 0) throw new Error("git source has an empty ref");
     return { kind: "ref", ref };
   }
-  if (spec.startsWith(GIT_RANGE_SPEC_PREFIX)) {
-    const parts = spec.slice(GIT_RANGE_SPEC_PREFIX.length).split(":");
-    if (parts.length > 2) {
+  if (spec.startsWith(SEMVER_PREFIX)) {
+    const tokens = spec.slice(SEMVER_PREFIX.length).split(":");
+    if (tokens.length > 2) {
       throw new Error(`invalid git semver spec "${spec}"`);
     }
-    const range = parts[parts.length - 1] ?? "";
+    const range = tokens[tokens.length - 1] ?? "";
     const tagPrefix = normalizeGitTagPrefix(
-      parts.length === 2 ? (parts[0] ?? "") : "",
+      tokens.length === 2 ? (tokens[0] ?? "") : "",
     );
     if (semver.validRange(range) === null) {
       throw new Error(`invalid git semver range "${range}"`);
@@ -158,181 +137,202 @@ function parseGitSelector(spec: string): ParsedGitSelector {
       `invalid git spec "${spec}" — use "ref:<name>" or "semver:[<tagPrefix>:]<range>"`,
     );
   }
-  return isGitSemverRangeSpec(spec)
+  const looksLikeRange =
+    semver.validRange(spec) !== null &&
+    semver.valid(spec) === null &&
+    !PLAIN_VERSION_RE.test(spec);
+  return looksLikeRange
     ? { kind: "ref-or-range", ref: spec, range: spec }
     : { kind: "ref", ref: spec };
 }
 
-function parseGitSource(spec: string): ParsedPluginSource {
-  if (GIT_URL_LOGIN_PATTERN.test(spec)) {
-    throw new Error(
-      GIT_SCP_URL_PATTERN.test(spec)
-        ? "ssh git urls are not supported — use the repository's https URL"
-        : GIT_URL_CREDENTIALS_ERROR,
-    );
-  }
-  const at = spec.lastIndexOf("@");
-  if (at === spec.length - 1) {
-    throw new Error("git source has an empty ref");
-  }
-  const urlish = at <= 0 ? spec : spec.slice(0, at);
-  const ref = at <= 0 ? DEFAULT_GIT_REF : spec.slice(at + 1);
-  if (ref.startsWith("-") || ref.includes("..")) {
-    throw new Error(`invalid git ref "${ref}"`);
-  }
-  const selector = parseGitSelector(ref);
-  let url: string;
-  let host: string;
-  let repoPath: string;
-  let decodedUrlish: string;
+function resolveGitLocation(rawLocation: string): {
+  url: string;
+  host: string;
+  repoPath: string;
+} {
+  let decoded: string;
   try {
-    decodedUrlish = decodeURIComponent(urlish);
+    decoded = decodeURIComponent(rawLocation);
   } catch {
-    throw new Error(`invalid git url "${urlish}"`);
+    throw new Error(`invalid git url "${rawLocation}"`);
   }
-  const isWindowsPath = WINDOWS_DRIVE_PATH_PATTERN.test(urlish);
-  if (
-    decodedUrlish
-      .split(isWindowsPath ? /[\\/]/u : "/")
-      .some((segment) => segment === "..")
-  ) {
-    throw new Error(`invalid git repository path "${urlish}"`);
+
+  const winDrive = WIN_DRIVE_RE.test(rawLocation);
+  const splitRe = winDrive ? /[\\/]/u : "/";
+  if (decoded.split(splitRe).some((part) => part === "..")) {
+    throw new Error(`invalid git repository path "${rawLocation}"`);
   }
-  if (/^https?:\/\//iu.test(urlish)) {
-    const parsed = new URL(urlish);
-    url = urlish;
-    host = parsed.host;
-    repoPath = parsed.pathname.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "");
-  } else if (urlish.startsWith("/")) {
-    url = urlish;
-    host = "local";
-    repoPath = urlish.replace(/^\/+/, "").replace(/\.git$/, "");
-  } else if (isWindowsPath) {
-    url = urlish;
-    host = "local";
-    const normalized = urlish
-      .replace(WINDOWS_DRIVE_PATH_PATTERN, "$1/")
+
+  const parseHttpsUrl = (url: string, stripTrailingSlash: boolean) => {
+    const parsed = new URL(url);
+    if (parsed.username !== "" || parsed.password !== "") {
+      throw new Error(CREDENTIALS_REJECTED_MSG);
+    }
+    const trimmed = stripTrailingSlash
+      ? parsed.pathname.replace(/^\/+|\/+$/g, "")
+      : parsed.pathname.replace(/^\/+/, "");
+    return { url, host: parsed.host, repoPath: trimmed.replace(/\.git$/, "") };
+  };
+  if (/^https?:\/\//iu.test(rawLocation))
+    return parseHttpsUrl(rawLocation, true);
+  if (rawLocation.startsWith("/")) {
+    return {
+      url: rawLocation,
+      host: "local",
+      repoPath: rawLocation.replace(/^\/+/, "").replace(/\.git$/, ""),
+    };
+  }
+  if (winDrive) {
+    const slashPath = rawLocation
+      .replace(WIN_DRIVE_RE, "$1/")
       .replaceAll("\\", "/")
       .replace(/\/+$/u, "")
       .replace(/\.git$/, "");
-    const name = normalized.slice(normalized.lastIndexOf("/") + 1);
+    const leaf = slashPath.slice(slashPath.lastIndexOf("/") + 1);
     const digest = createHash("sha256")
-      .update(normalized.toLowerCase())
+      .update(slashPath.toLowerCase())
       .digest("hex")
-      .slice(0, WINDOWS_LOCAL_CACHE_DIGEST_LENGTH);
-    repoPath =
-      name.length === 0
-        ? ""
-        : `${name.slice(0, WINDOWS_LOCAL_CACHE_NAME_MAX_LENGTH)}-${digest}`;
-  } else if (/^[a-z0-9]/i.test(urlish)) {
-    url = `https://${urlish}`;
-    const parsed = new URL(url);
-    host = parsed.host;
-    repoPath = parsed.pathname.replace(/^\/+/, "").replace(/\.git$/, "");
-  } else {
-    throw new Error(`invalid git url "${urlish}"`);
+      .slice(0, WIN_CACHE_HASH_LEN);
+    return {
+      url: rawLocation,
+      host: "local",
+      repoPath:
+        leaf.length === 0
+          ? ""
+          : `${leaf.slice(0, WIN_CACHE_NAME_MAX)}-${digest}`,
+    };
   }
-  if (/^https?:\/\//iu.test(url)) {
-    const { username, password } = new URL(url);
-    if (username !== "" || password !== "") {
-      throw new Error(GIT_URL_CREDENTIALS_ERROR);
-    }
+  if (/^[a-z0-9]/i.test(rawLocation))
+    return parseHttpsUrl(`https://${rawLocation}`, false);
+  throw new Error(`invalid git url "${rawLocation}"`);
+}
+
+function parseGitPluginSource(raw: string): ParsedPluginSource {
+  if (URL_EMBEDDED_LOGIN_RE.test(raw)) {
+    throw new Error(
+      SCP_SSH_RE.test(raw)
+        ? "ssh git urls are not supported — use the repository's https URL"
+        : CREDENTIALS_REJECTED_MSG,
+    );
   }
+  const atIndex = raw.lastIndexOf("@");
+  if (atIndex === raw.length - 1) {
+    throw new Error("git source has an empty ref");
+  }
+  const rawLocation = atIndex <= 0 ? raw : raw.slice(0, atIndex);
+  const spec = atIndex <= 0 ? DEFAULT_GIT_REF : raw.slice(atIndex + 1);
+  if (spec.startsWith("-") || spec.includes("..")) {
+    throw new Error(`invalid git ref "${spec}"`);
+  }
+
+  const selector = classifyGitSelector(spec);
+  const { url, host, repoPath } = resolveGitLocation(rawLocation);
   if (repoPath.length === 0) {
-    throw new Error(`git url "${urlish}" has no repository path`);
+    throw new Error(`git url "${rawLocation}" has no repository path`);
   }
-  assertSafeSegments(repoPath, "git repository path");
+  assertCleanPathSegments(repoPath, "git repository path");
   if (host.includes("..") || host.includes("/")) {
     throw new Error(`invalid git host "${host}"`);
   }
   return {
     kind: "git",
     url,
-    spec: ref,
+    spec,
     selector,
     cachePath: `${host}/${repoPath}`,
   };
 }
 
-function parseNpmSource(spec: string): ParsedPluginSource {
-  const at = spec.lastIndexOf("@");
-  const hasSpec = at > 0 && at < spec.length - 1;
-  if (at > 0 && at === spec.length - 1) {
-    throw new Error(`npm source has an empty version spec: "${spec}"`);
+function parseNpmPluginSource(raw: string): ParsedPluginSource {
+  const atIndex = raw.lastIndexOf("@");
+  if (atIndex > 0 && atIndex === raw.length - 1) {
+    throw new Error(`npm source has an empty version spec: "${raw}"`);
   }
-  const name = hasSpec ? spec.slice(0, at) : spec;
-  const requestedSpec = hasSpec ? spec.slice(at + 1) : "";
-  if (!NPM_NAME_PATTERN.test(name)) {
+  const hasExplicitSpec = atIndex > 0;
+  const name = hasExplicitSpec ? raw.slice(0, atIndex) : raw;
+  const requested = hasExplicitSpec ? raw.slice(atIndex + 1) : "";
+  if (!NPM_PKG_RE.test(name)) {
     throw new Error(`invalid npm package name "${name}"`);
   }
-  if (requestedSpec.length === 0) {
+  if (requested.length === 0) {
     return { kind: "npm", name, spec: "", specKind: "default" };
   }
-  if (semver.valid(requestedSpec) !== null) {
-    return { kind: "npm", name, spec: requestedSpec, specKind: "exact" };
+  if (semver.valid(requested) !== null) {
+    return { kind: "npm", name, spec: requested, specKind: "exact" };
   }
-  if (semver.validRange(requestedSpec) !== null) {
-    return { kind: "npm", name, spec: requestedSpec, specKind: "range" };
+  if (semver.validRange(requested) !== null) {
+    return { kind: "npm", name, spec: requested, specKind: "range" };
   }
-  if (/^[a-zA-Z][a-zA-Z0-9._-]*$/.test(requestedSpec)) {
-    return { kind: "npm", name, spec: requestedSpec, specKind: "tag" };
+  if (NPM_TAG_RE.test(requested)) {
+    return { kind: "npm", name, spec: requested, specKind: "tag" };
   }
-  throw new Error(`invalid npm version, range, or dist-tag "${requestedSpec}"`);
-}
-
-function parseBuiltinSource(spec: string): ParsedPluginSource {
-  if (!BUILTIN_NAME_PATTERN.test(spec)) {
-    throw new Error(
-      `invalid builtin plugin name "${spec}" — use lowercase letters, digits, and dashes`,
-    );
-  }
-  return { kind: "builtin", name: spec };
+  throw new Error(`invalid npm version, range, or dist-tag "${requested}"`);
 }
 
 export function parsePluginSource(source: string): ParsedPluginSource {
-  if (source.startsWith("builtin:")) return parseBuiltinSource(source.slice(8));
-  if (source.startsWith("git:")) return parseGitSource(source.slice(4));
-  if (source.startsWith("npm:")) return parseNpmSource(source.slice(4));
-  if (/^https?:\/\//iu.test(source)) return parseGitSource(source);
-  const path = source.startsWith("path:") ? source.slice(5) : source;
-  if (path.length === 0) throw new Error("install source path is empty");
-  return { kind: "path", path };
+  if (source.startsWith("builtin:")) {
+    const slug = source.slice("builtin:".length);
+    if (!BUILTIN_SLUG_RE.test(slug)) {
+      throw new Error(
+        `invalid builtin plugin name "${slug}" — use lowercase letters, digits, and dashes`,
+      );
+    }
+    return { kind: "builtin", name: slug };
+  }
+  if (source.startsWith("git:")) {
+    return parseGitPluginSource(source.slice("git:".length));
+  }
+  if (source.startsWith("npm:")) {
+    return parseNpmPluginSource(source.slice("npm:".length));
+  }
+  if (/^https?:\/\//iu.test(source)) {
+    return parseGitPluginSource(source);
+  }
+  const localPath = source.startsWith("path:")
+    ? source.slice("path:".length)
+    : source;
+  if (localPath.length === 0) {
+    throw new Error("install source path is empty");
+  }
+  return { kind: "path", path: localPath };
 }
 
 export function normalizePluginSubdirectory(value: string): string {
-  const trimmed = value.startsWith("./") ? value.slice(2) : value;
+  const stripped = value.startsWith("./") ? value.slice(2) : value;
   if (
-    trimmed.length === 0 ||
-    trimmed.startsWith("/") ||
-    trimmed.includes("\\") ||
-    /^[a-zA-Z]:/.test(trimmed)
+    stripped.length === 0 ||
+    stripped.startsWith("/") ||
+    stripped.includes("\\") ||
+    /^[a-zA-Z]:/.test(stripped)
   ) {
     throw new Error(`invalid plugin subdirectory "${value}"`);
   }
-  assertSafeSegments(trimmed, "plugin subdirectory");
-  if (trimmed.split("/").includes(".git")) {
+  assertCleanPathSegments(stripped, "plugin subdirectory");
+  if (stripped.split("/").includes(".git")) {
     throw new Error(`invalid plugin subdirectory "${value}"`);
   }
-  return trimmed;
+  return stripped;
+}
+
+function isStrictDescendantRel(rel: string): boolean {
+  return rel.length > 0 && rel !== ".." && !rel.startsWith(`..${sep}`);
 }
 
 export function nestedPluginRoots(root: string, paths: string[]): string[] {
-  const relatives = paths
-    .map((path) => relative(root, path))
-    .filter(
-      (path) =>
-        path.length > 0 && path !== ".." && !path.startsWith(`..${sep}`),
-    )
-    .sort((left, right) => left.length - right.length);
-  const kept: string[] = [];
-  for (const candidate of relatives) {
-    if (kept.includes(candidate)) continue;
-    if (kept.some((parent) => candidate.startsWith(`${parent}${sep}`))) {
-      continue;
-    }
-    kept.push(candidate);
+  const candidates = paths
+    .map((candidate) => relative(root, candidate))
+    .filter(isStrictDescendantRel)
+    .sort((a, b) => a.length - b.length);
+
+  const selected: string[] = [];
+  for (const rel of candidates) {
+    const covered = selected.some(
+      (ancestor) => rel === ancestor || rel.startsWith(`${ancestor}${sep}`),
+    );
+    if (!covered) selected.push(rel);
   }
-  return kept;
+  return selected;
 }
 
 export function pluginRootDir(
@@ -356,23 +356,19 @@ export function npmPackageRoot(prefix: string, packageName: string): string {
   return join(prefix, "node_modules", ...packageName.split("/"));
 }
 
-function resolveInside(
-  root: string,
-  segments: string[],
+function resolveContainedCachePath(
+  baseDir: string,
+  segments: readonly string[],
   label: string,
 ): string {
-  for (const segment of segments) assertSafeSegments(segment, label);
-  const absoluteRoot = resolve(root);
-  const target = resolve(absoluteRoot, ...segments);
-  const pathFromRoot = relative(absoluteRoot, target);
-  if (
-    pathFromRoot === "" ||
-    pathFromRoot === ".." ||
-    pathFromRoot.startsWith(`..${sep}`)
-  ) {
+  for (const seg of segments) assertCleanPathSegments(seg, label);
+  const absBase = resolve(baseDir);
+  const absTarget = resolve(absBase, ...segments);
+  const rel = relative(absBase, absTarget);
+  if (!isStrictDescendantRel(rel)) {
     throw new Error(`invalid ${label} cache path`);
   }
-  return target;
+  return absTarget;
 }
 
 export async function realPathInside(
@@ -381,18 +377,17 @@ export async function realPathInside(
   label: string,
   allowRoot = false,
 ): Promise<string> {
-  const [realRoot, realTarget] = await Promise.all([
-    realpath(root),
-    realpath(target),
+  const [canonicalRoot, canonicalTarget] = await Promise.all([
+    fs.realpath(root),
+    fs.realpath(target),
   ]);
-  const fromRoot = relative(realRoot, realTarget);
-  if (fromRoot === "" && !allowRoot) {
+  const rel = relative(canonicalRoot, canonicalTarget);
+  if (rel === "" && !allowRoot)
     throw new Error(`${label} resolves to its root`);
-  }
-  if (fromRoot === ".." || fromRoot.startsWith(`..${sep}`)) {
+  if (rel === ".." || rel.startsWith(`..${sep}`)) {
     throw new Error(`${label} resolves outside its root`);
   }
-  return realTarget;
+  return canonicalTarget;
 }
 
 export function npmArtifactCacheDir(
@@ -400,10 +395,10 @@ export function npmArtifactCacheDir(
   packageName: string,
   version: string,
 ): string {
-  if (!NPM_NAME_PATTERN.test(packageName)) {
+  if (!NPM_PKG_RE.test(packageName)) {
     throw new Error(`invalid npm package name "${packageName}"`);
   }
-  return resolveInside(
+  return resolveContainedCachePath(
     join(dataDir, "plugins", "cache", "npm"),
     [...packageName.split("/"), version],
     "npm artifact",
@@ -416,7 +411,7 @@ export function gitArtifactCacheDir(
   commit: string,
 ): string {
   if (!isCommitSha(commit)) throw new Error(`invalid git commit "${commit}"`);
-  return resolveInside(
+  return resolveContainedCachePath(
     join(dataDir, "plugins", "cache", "git"),
     [...cachePath.split("/"), commit],
     "git artifact",
@@ -424,85 +419,97 @@ export function gitArtifactCacheDir(
 }
 
 export async function hashInstallDir(rootDir: string): Promise<string> {
-  const hash = createHash("sha256");
-  async function visit(directory: string, prefix: string): Promise<void> {
-    const entries = await readdir(directory, { withFileTypes: true });
-    entries.sort((left, right) => left.name.localeCompare(right.name));
-    for (const entry of entries) {
-      const path = join(directory, entry.name);
-      const name = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`;
-      const stats = await lstat(path);
-      if (stats.isDirectory()) {
-        hash.update(`d\0${name}\0`);
-        await visit(path, name);
-      } else if (stats.isSymbolicLink()) {
-        hash.update(`l\0${name}\0${await readlink(path)}\0`);
-      } else if (stats.isFile()) {
-        hash.update(`f\0${name}\0${stats.mode & 0o777}\0`);
-        hash.update(await readFile(path));
+  const digest = createHash("sha256");
+  const walk = async (dir: string, prefix: string): Promise<void> => {
+    const dirents = (await fs.readdir(dir, { withFileTypes: true })).sort(
+      (a, b) => a.name.localeCompare(b.name),
+    );
+    for (const dirent of dirents) {
+      const fullPath = join(dir, dirent.name);
+      const relName = prefix ? `${prefix}/${dirent.name}` : dirent.name;
+      const info = await fs.lstat(fullPath);
+      if (info.isDirectory()) {
+        digest.update(`d\0${relName}\0`);
+        await walk(fullPath, relName);
+      } else if (info.isSymbolicLink()) {
+        digest.update(`l\0${relName}\0${await fs.readlink(fullPath)}\0`);
+      } else if (info.isFile()) {
+        digest.update(`f\0${relName}\0${info.mode & 0o777}\0`);
+        digest.update(await fs.readFile(fullPath));
       }
     }
-  }
-  await visit(rootDir, "");
-  return `sha256:${hash.digest("hex")}`;
+  };
+  await walk(rootDir, "");
+  return `sha256:${digest.digest("hex")}`;
 }
 
-async function fsyncTree(rootDir: string): Promise<void> {
-  const entries = await readdir(rootDir, { withFileTypes: true });
-  for (const entry of entries) {
-    const path = join(rootDir, entry.name);
-    if (entry.isDirectory()) await fsyncTree(path);
-    else if (entry.isFile()) {
-      const handle = await open(path, constants.O_RDONLY);
-      try {
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-    }
-  }
-  const handle = await open(rootDir, constants.O_RDONLY);
+async function syncPath(targetPath: string): Promise<void> {
+  const fh = await fs.open(targetPath, constants.O_RDONLY);
   try {
-    await handle.sync();
+    await fh.sync();
   } finally {
-    await handle.close();
+    await fh.close();
   }
 }
 
-async function pathExists(path: string): Promise<boolean> {
+async function syncDirectoryTree(dirPath: string): Promise<void> {
+  for (const dirent of await fs.readdir(dirPath, { withFileTypes: true })) {
+    const childPath = join(dirPath, dirent.name);
+    if (dirent.isDirectory()) await syncDirectoryTree(childPath);
+    else if (dirent.isFile()) await syncPath(childPath);
+  }
+  await syncPath(dirPath);
+}
+
+async function entryExists(filePath: string): Promise<boolean> {
   try {
-    await lstat(path);
+    await fs.lstat(filePath);
     return true;
-  } catch (error) {
+  } catch (err) {
     if (
-      error instanceof Error &&
-      "code" in error &&
-      (error.code === "ENOENT" || error.code === "ENOTDIR")
+      err instanceof Error &&
+      "code" in err &&
+      (err.code === "ENOENT" || err.code === "ENOTDIR")
     ) {
       return false;
     }
-    throw error;
+    throw err;
   }
 }
+
+const rmrf = (dir: string) => fs.rm(dir, { recursive: true, force: true });
 
 export async function recoverInterruptedGitPluginPromotion(
   targetDir: string,
 ): Promise<void> {
-  const corruptDir = `${targetDir}.corrupt`;
-  const promotingDir = `${targetDir}.promoting`;
-  const corruptExists = await pathExists(corruptDir);
-  if (!corruptExists) {
-    await rm(promotingDir, { recursive: true, force: true });
-    return;
+  const backupDir = `${targetDir}.corrupt`;
+  if (await entryExists(backupDir)) {
+    if (await entryExists(targetDir)) await rmrf(backupDir);
+    else {
+      await fs.mkdir(dirname(targetDir), { recursive: true });
+      await fs.rename(backupDir, targetDir);
+    }
   }
-  const targetExists = await pathExists(targetDir);
-  if (targetExists) {
-    await rm(corruptDir, { recursive: true, force: true });
-  } else {
-    await mkdir(dirname(targetDir), { recursive: true });
-    await rename(corruptDir, targetDir);
+  await rmrf(`${targetDir}.promoting`);
+}
+
+async function crossDevicePromote(
+  stagingDir: string,
+  targetDir: string,
+): Promise<void> {
+  const copyDir = `${targetDir}.promoting`;
+  try {
+    await fs.cp(stagingDir, copyDir, {
+      recursive: true,
+      preserveTimestamps: true,
+    });
+    await syncDirectoryTree(copyDir);
+    await fs.rename(copyDir, targetDir);
+    await syncPath(dirname(targetDir));
+    await rmrf(stagingDir);
+  } finally {
+    await rmrf(copyDir);
   }
-  await rm(promotingDir, { recursive: true, force: true });
 }
 
 export async function promoteImmutableDir(args: {
@@ -510,55 +517,35 @@ export async function promoteImmutableDir(args: {
   targetDir: string;
   contentHash: string;
 }): Promise<void> {
-  await rm(`${args.targetDir}.promoting`, { recursive: true, force: true });
-  const corruptDir = `${args.targetDir}.corrupt`;
-  let movedCorruptTarget = false;
+  const backupDir = `${args.targetDir}.corrupt`;
+  await rmrf(`${args.targetDir}.promoting`);
+  let backedUp = false;
   try {
     if ((await hashInstallDir(args.targetDir)) === args.contentHash) {
-      await rm(args.stagingDir, { recursive: true, force: true });
+      await rmrf(args.stagingDir);
       return;
     }
-    await rm(corruptDir, { recursive: true, force: true });
-    await rename(args.targetDir, corruptDir);
-    movedCorruptTarget = true;
+    await rmrf(backupDir);
+    await fs.rename(args.targetDir, backupDir);
+    backedUp = true;
   } catch {}
-  await rm(`${args.targetDir}.promoting`, { recursive: true, force: true });
   try {
-    await rename(args.stagingDir, args.targetDir);
-  } catch (error) {
-    if (
-      !(error instanceof Error) ||
-      !("code" in error) ||
-      error.code !== "EXDEV"
-    ) {
-      if (movedCorruptTarget) await rename(corruptDir, args.targetDir);
-      throw error;
+    await fs.rename(args.stagingDir, args.targetDir);
+  } catch (err) {
+    const isExdev =
+      err instanceof Error && "code" in err && err.code === "EXDEV";
+    if (!isExdev) {
+      if (backedUp) await fs.rename(backupDir, args.targetDir);
+      throw err;
     }
-    const copyDir = `${args.targetDir}.promoting`;
     try {
-      await cp(args.stagingDir, copyDir, {
-        recursive: true,
-        preserveTimestamps: true,
-      });
-      await fsyncTree(copyDir);
-      await rename(copyDir, args.targetDir);
-      const parent = await open(dirname(args.targetDir), constants.O_RDONLY);
-      try {
-        await parent.sync();
-      } finally {
-        await parent.close();
-      }
-      await rm(args.stagingDir, { recursive: true, force: true });
-    } catch (copyError) {
-      if (movedCorruptTarget) await rename(corruptDir, args.targetDir);
-      throw copyError;
-    } finally {
-      await rm(copyDir, { recursive: true, force: true });
+      await crossDevicePromote(args.stagingDir, args.targetDir);
+    } catch (copyErr) {
+      if (backedUp) await fs.rename(backupDir, args.targetDir);
+      throw copyErr;
     }
   }
-  if (movedCorruptTarget) {
-    await rm(corruptDir, { recursive: true, force: true });
-  }
+  if (backedUp) await rmrf(backupDir);
 }
 
 export async function promoteGitPluginArtifact(args: {
@@ -568,10 +555,11 @@ export async function promoteGitPluginArtifact(args: {
   contentHash: string;
   preserveNestedRoots: string[];
 }): Promise<string> {
-  const targetExists = await stat(args.targetDir)
+  const targetPresent = await fs
+    .stat(args.targetDir)
     .then(() => true)
     .catch(() => false);
-  if (!targetExists) {
+  if (!targetPresent) {
     await promoteImmutableDir({
       stagingDir: args.stagingDir,
       targetDir: args.targetDir,
@@ -579,52 +567,53 @@ export async function promoteGitPluginArtifact(args: {
     });
     return args.contentHash;
   }
-  const stagingRoot = await realPathInside(
+  const stagedSubRoot = await realPathInside(
     args.stagingDir,
     pluginRootDir(args.stagingDir, args.subdirectory),
     "git plugin subdirectory",
     args.subdirectory === null,
   );
-  const targetRoot = pluginRootDir(args.targetDir, args.subdirectory);
-  let preservedCount = 0;
+  const targetSubRoot = pluginRootDir(args.targetDir, args.subdirectory);
+  let preserved = 0;
   try {
     if (
-      (await hashInstallDir(targetRoot).catch(() => null)) === args.contentHash
+      (await hashInstallDir(targetSubRoot).catch(() => null)) ===
+      args.contentHash
     ) {
-      await rm(args.stagingDir, { recursive: true, force: true });
       return args.contentHash;
     }
-    await mkdir(dirname(targetRoot), { recursive: true });
-    for (const nested of args.preserveNestedRoots) {
-      const from = join(targetRoot, nested);
-      const exists = await stat(from)
-        .then(() => true)
-        .catch(() => false);
-      if (!exists) continue;
-      const to = join(stagingRoot, nested);
-      await rm(to, { recursive: true, force: true });
-      const resolvedFrom = await realPathInside(
+    await fs.mkdir(dirname(targetSubRoot), { recursive: true });
+    for (const nestedRel of args.preserveNestedRoots) {
+      const sourcePath = join(targetSubRoot, nestedRel);
+      if (
+        !(await fs.stat(sourcePath).then(
+          () => true,
+          () => false,
+        ))
+      )
+        continue;
+      const destPath = join(stagedSubRoot, nestedRel);
+      await rmrf(destPath);
+      const verified = await realPathInside(
         args.targetDir,
-        from,
+        sourcePath,
         "nested git plugin root",
       );
-      await cp(resolvedFrom, to, {
+      await fs.cp(verified, destPath, {
         recursive: true,
         preserveTimestamps: true,
       });
-      preservedCount += 1;
+      preserved += 1;
     }
     await promoteImmutableDir({
-      stagingDir: stagingRoot,
-      targetDir: targetRoot,
+      stagingDir: stagedSubRoot,
+      targetDir: targetSubRoot,
       contentHash: args.contentHash,
     });
   } finally {
-    await rm(args.stagingDir, { recursive: true, force: true });
+    await rmrf(args.stagingDir);
   }
-  return preservedCount === 0
-    ? args.contentHash
-    : await hashInstallDir(targetRoot);
+  return preserved === 0 ? args.contentHash : hashInstallDir(targetSubRoot);
 }
 
 export async function runInstallCommand(
@@ -635,14 +624,14 @@ export async function runInstallCommand(
     maxStdoutBytes?: number;
   },
 ): Promise<string> {
-  const timeoutMs = 5 * 60_000;
+  const timeoutMs = COMMAND_TIMEOUT_MS;
   if (command === "npm") {
     const limit = options?.maxStdoutBytes;
     const result = await runPackageTool({
       tool: "npm",
       args,
       timeoutMs,
-      maxOutputBytes: limit ?? 8192,
+      maxOutputBytes: limit ?? STDIO_TAIL_CAP,
       failOnOutputOverflow: limit !== undefined,
     });
     if (result.overflowed && limit !== undefined) {
@@ -668,68 +657,84 @@ export async function runInstallCommand(
     args,
     env: omitNpmScriptPolicyEnv(process.env),
   });
-  let stderr = "";
-  let stdout = "";
-  let stdoutBytes = 0;
-  let overflowed = false;
+
+  let stdoutBuf = "";
+  let stderrBuf = "";
+  let stdoutByteCount = 0;
+  let exceededLimit = false;
+  const maxStdout = options?.maxStdoutBytes;
+
   child.stdout.on("data", (chunk: Buffer) => {
-    stdout += chunk.toString("utf8");
-    stdoutBytes += chunk.byteLength;
-    const limit = options?.maxStdoutBytes;
-    if (limit === undefined) {
-      if (stdout.length > 8192) stdout = stdout.slice(-8192);
-    } else if (stdoutBytes > limit && !overflowed) {
-      overflowed = true;
+    stdoutBuf += chunk.toString("utf8");
+    stdoutByteCount += chunk.byteLength;
+    if (maxStdout === undefined) {
+      if (stdoutBuf.length > STDIO_TAIL_CAP) {
+        stdoutBuf = stdoutBuf.slice(-STDIO_TAIL_CAP);
+      }
+    } else if (stdoutByteCount > maxStdout && !exceededLimit) {
+      exceededLimit = true;
       child.kill("SIGKILL");
     }
   });
+
   child.stderr.on("data", (chunk: Buffer) => {
-    stderr += chunk.toString("utf8");
-    if (stderr.length > 8192) stderr = stderr.slice(-8192);
+    stderrBuf += chunk.toString("utf8");
+    if (stderrBuf.length > STDIO_TAIL_CAP) {
+      stderrBuf = stderrBuf.slice(-STDIO_TAIL_CAP);
+    }
   });
-  await new Promise<void>((resolve, reject) => {
+
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const subcommand = args[0];
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      reject(new Error(`${command} ${args[0]} timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+      rejectPromise(
+        new Error(
+          `${command} ${subcommand} timed out after ${COMMAND_TIMEOUT_MS}ms`,
+        ),
+      );
+    }, COMMAND_TIMEOUT_MS);
     timer.unref?.();
-    child.on("error", (error: NodeJS.ErrnoException) => {
+
+    child.on("error", (err: NodeJS.ErrnoException) => {
       clearTimeout(timer);
-      if (error.code === "ENOENT") {
-        reject(
+      if (err.code === "ENOENT") {
+        rejectPromise(
           new Error(
             options?.notFoundHint ?? `"${command}" was not found on PATH`,
           ),
         );
         return;
       }
-      reject(error);
+      rejectPromise(err);
     });
-    child.on("close", (code) => {
+
+    child.on("close", (exitCode) => {
       clearTimeout(timer);
-      if (overflowed) {
-        reject(
+      if (exceededLimit) {
+        rejectPromise(
           new Error(
-            `${command} ${args[0]} produced more than ${options?.maxStdoutBytes} bytes of output`,
+            `${command} ${subcommand} produced more than ${maxStdout} bytes of output`,
           ),
         );
         return;
       }
-      if (code === 0) {
-        resolve();
+      if (exitCode === 0) {
+        resolvePromise();
         return;
       }
-      const tail = stderr.trim().slice(-1000);
-      const hint =
-        command === "git" && GIT_AUTH_FAILURE_PATTERN.test(tail)
+      const tail = stderrBuf.trim().slice(-1000);
+      const authHint =
+        command === "git" && GIT_AUTH_ERR_RE.test(tail)
           ? " — for a private repository, sign in through Git's credential helper (https://git-scm.com/docs/gitcredentials)"
           : "";
-      reject(
+      rejectPromise(
         new Error(
-          `${command} ${args[0]} failed (exit ${code ?? "signal"})${tail ? `: ${tail}` : ""}${hint}`,
+          `${command} ${subcommand} failed (exit ${exitCode ?? "signal"})${tail ? `: ${tail}` : ""}${authHint}`,
         ),
       );
     });
   });
-  return stdout.trim();
+
+  return stdoutBuf.trim();
 }

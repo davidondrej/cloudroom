@@ -46,6 +46,12 @@ export const OVERDUE_SPACING_MS = 60_000;
 // Wall and monotonic time of the last overdue start: a minute on either clock frees the next one, so a wall clock that
 // steps back can't hold missed loops (#1588), and a monotonic clock paused by a Linux suspend can't either.
 const lastOverdueStart = new WeakMap<Db, { wall: number; mono: number }>();
+/** Why each due loop the last sweep left waiting hasn't started (#4321), for `loop list`, `loop show` and the app. In
+ *  memory only: every sweep replaces it, and it shows only while the loop still waits for that run time. */
+type Waiting = { projectId: string; nextRunAt: number; reason: string };
+const waitingByDb = new WeakMap<Db, Map<string, Waiting>>();
+const MISSED_WAIT =
+  "missed its time; missed loops start one a minute, P1 first";
 export const RECOVERY_WAIT_MS = 6 * 60 * 60_000;
 
 const busyThreadSchema = z
@@ -184,7 +190,7 @@ async function lastThreadHolds(
   if (
     last.status === "failed" &&
     idleThreadSchema.safeParse(thread).success &&
-    (await recovered(room, db, automation, last.id, now))
+    (await recovered(room, db, automation, last, now))
   )
     return true;
   return (
@@ -193,19 +199,22 @@ async function lastThreadHolds(
   );
 }
 
-/** Recovers a failed run whose thread did its work (#1443), unless its saved report says it failed. */
+/** Recovers a failed run whose thread did its work (#1443), unless its report says it failed: a report its run took
+ *  here (#4299), so a failed website read can't undo it, or one saved on the website. */
 async function recovered(
   room: SchedulerApi,
   db: Db,
   automation: AutomationRow,
-  runId: string,
+  run: AutomationRunRow,
   now: number,
 ): Promise<boolean> {
   if (
-    recoverableRun(db, runId) === null ||
-    (await savedReports(room, [runId], [])).runs.get(runId)?.status ===
+    run.failureKind === "reported" ||
+    run.failureKind === "refused" ||
+    recoverableRun(db, run.id) === null ||
+    (await savedReports(room, [run.id], [])).runs.get(run.id)?.status ===
       "failed" ||
-    !recoverFailedRun(db, runId, now, { onlyRetry: true })
+    !recoverFailedRun(db, run.id, now, { onlyRetry: true })
   )
     return false;
   publishAutomationChange(room, automation.projectId, [
@@ -246,7 +255,7 @@ async function targetThreadHolds(
   const mine = turns.filter((turn) => turn.ids.includes(sentId));
   if (
     mine.some((turn) => turn.ended === "completed") &&
-    (await recovered(room, db, automation, last.id, now))
+    (await recovered(room, db, automation, last, now))
   )
     return true;
   // Its newest turn took the message, and the thread still runs it or sends its retry.
@@ -260,7 +269,8 @@ async function targetThreadHolds(
   const rows = queuedRowsSchema.safeParse(
     await room.sdk.threads.queue?.list({ threadId }).catch(() => null),
   );
-  // A limit's retry too: a same-thread loop has no other agent to hand its run to. A row Stop paused waits for the user.
+  // A limit's retry too: it holds the run's own work, which the thread's next agent would redo. A row Stop paused waits
+  // for the user.
   return (rows.data ?? []).some(
     (row) =>
       row.threadId === threadId &&
@@ -272,7 +282,8 @@ async function targetThreadHolds(
   );
 }
 
-/** A failed run's thread can still be retrying via internet-watch or provider-retry (#2454). */
+/** A failed run's thread can still be retrying via internet-watch or provider-retry (#2454), even under a newer skipped
+ *  run, such as one skipped for sign-in, which keeps the streak (#4167). */
 async function failedStreakWorksOn(
   room: SchedulerApi,
   db: Db,
@@ -282,6 +293,7 @@ async function failedStreakWorksOn(
   const runs = listAutomationRuns(db, {
     automationId: automation.id,
     limit: Math.max(automation.consecutiveFailures, 1),
+    unskipped: true,
   }).filter(
     (run) =>
       run.status === "failed" &&
@@ -317,7 +329,7 @@ async function failedStreakWorksOn(
   return false;
 }
 
-type DispatchResult = "started" | "held" | "skipped";
+type DispatchResult = "started" | "skipped" | { held: string };
 
 async function processDueAutomation(
   room: SchedulerApi,
@@ -374,7 +386,7 @@ async function processDueAutomation(
   }
 
   if (execution.mode === "agent" && !args.agentHostsAvailable) {
-    return "held";
+    return { held: "no host connected" };
   }
   if (
     execution.mode === "agent" &&
@@ -387,24 +399,25 @@ async function processDueAutomation(
       (execution.agents?.length ?? 0) <= 1,
     ))
   ) {
-    return "held";
+    return { held: "its last run's thread is still working (up to 6 hours)" };
   }
 
   const threadId = args.automation.targetThreadId;
   if (execution.mode === "agent" && threadId !== null) {
     const thread = await room.sdk.threads.get({ threadId }).catch(() => null);
+    if (steerCancelsThreadSchema.safeParse(thread).success)
+      return { held: "its thread is busy" };
     if (
-      steerCancelsThreadSchema.safeParse(thread).success ||
-      (await targetThreadHolds(
+      await targetThreadHolds(
         room,
         db,
         args.automation,
         threadId,
         thread,
         args.now,
-      ))
+      )
     )
-      return "held";
+      return { held: "its thread still works on its last run" };
   }
 
   const claim = claimAutomationScheduledRun(db, {
@@ -474,6 +487,39 @@ async function liveProjectIds(room: SchedulerApi): Promise<Set<string>> {
   }
 }
 
+/** Replaces the sweep's waiting reasons and tells an open app only when a loop starts waiting. A held loop's reason
+ *  can change every sweep (busy, then its minute in the catch-up, or a new error text), and each signal refetches the
+ *  app and can reach the website (db-load-budget); `loop list` and `loop show` read the current one on demand. */
+function setWaiting(
+  room: Pick<RoomPluginApi, "realtime">,
+  db: Db,
+  waiting: Map<string, Waiting>,
+): void {
+  const before = waitingByDb.get(db);
+  waitingByDb.set(db, waiting);
+  const changed = new Set<string>();
+  for (const [id, entry] of waiting)
+    if (before?.get(id)?.nextRunAt !== entry.nextRunAt)
+      changed.add(entry.projectId);
+  for (const projectId of changed)
+    publishAutomationChange(room, projectId, "automations-changed");
+}
+
+/** Why a due loop hasn't started yet, while the sweep that saw it wait still describes it. */
+export function loopWaitingReason(
+  db: Db,
+  row: AutomationRow,
+): string | undefined {
+  const entry = waitingByDb.get(db)?.get(row.id);
+  return entry !== undefined &&
+    row.enabled &&
+    row.pauseReason === null &&
+    row.lastRunStatus !== "running" &&
+    row.nextRunAt === entry.nextRunAt
+    ? entry.reason
+    : undefined;
+}
+
 /** Daily cleanup: removes finished one-time loops past 7 days and prunes excess historical runs. */
 export function runHousekeeping(
   room: Pick<RoomPluginApi, "realtime">,
@@ -521,7 +567,15 @@ export async function sweepDueAutomations(
     limit: DUE_AUTOMATION_BATCH_SIZE,
     overdueBefore: now - OVERDUE_MS,
   });
+  const waiting = new Map<string, Waiting>();
+  const noteWaiting = (automation: AutomationRow, reason: string) =>
+    waiting.set(automation.id, {
+      projectId: automation.projectId,
+      nextRunAt: automation.nextRunAt ?? now,
+      reason,
+    });
   if (due.length === 0) {
+    setWaiting(room, db, waiting);
     return {
       started: 0,
       hasHeldWork: false,
@@ -561,11 +615,14 @@ export async function sweepDueAutomations(
 
   for (const automation of due) {
     const nextRunAt = automation.nextRunAt ?? now;
+    // A one-time run, such as a wake event, has no later slot: it runs at once, never queued behind missed loops (#4321).
     const overdue =
+      automation.triggerType !== "once" &&
       now - nextRunAt > OVERDUE_MS &&
       now - Math.max(nextRunAt, automation.lastFinishedAt ?? 0) > OVERDUE_MS;
     if (overdue && overdueStarted) {
       overdueDeferred = true;
+      noteWaiting(automation, MISSED_WAIT);
       continue;
     }
     // A deleted project's automations would run unseen, so pause them. A list can miss a live project, so only a
@@ -610,15 +667,21 @@ export async function sweepDueAutomations(
             mono: performance.now(),
           });
         }
-      } else if (result === "held") {
+      } else if (result !== "skipped") {
         hasHeldWork = true;
+        noteWaiting(automation, result.held);
       }
     } catch (error) {
       room.log.error(
         `Failed to process due automation ${automation.id}: ${errorMessage(error)}`,
       );
+      noteWaiting(
+        automation,
+        `couldn't start: ${errorMessage(error).split("\n")[0]!.slice(0, 200)}`,
+      );
     }
   }
+  setWaiting(room, db, waiting);
 
   let overdueWaitMs: number | null = null;
   if (overdueDeferred) {

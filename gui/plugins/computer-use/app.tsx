@@ -6,8 +6,10 @@ import {
   type StandardSchemaV1InferOutput,
 } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
+import { Icon } from "@cloudroom/shared-ui/icon";
 import {
   APPROVAL_RENDERER_ID,
+  APP_CONTROL_STEPS,
   BROWSER_SETUP_RENDERER_ID,
   approvalPayloadSchema,
   browserSetupPayloadSchema,
@@ -21,6 +23,10 @@ type Permissions = NonNullable<Settings["status"]>["permissions"];
 const DOT_OK = "#22c55e";
 const DOT_WARN = "#f59e0b";
 const DOT_MUTED = "var(--muted-foreground)";
+
+// From macOS 27.3 the link stops at Privacy & Security, Cloudroom must be added with +, and "Quit Now" doesn't reopen it.
+const FULL_DISK_ACCESS_STEPS =
+  "In Privacy & Security → Full Disk Access, turn on Cloudroom, or click + to add it. If macOS asks, choose Bypass System Protections. Then quit Cloudroom and open it again yourself.";
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -72,7 +78,7 @@ function PermissionRows({
   const [error, setError] = useState<string | null>(null);
   const [askedAccessibility, setAskedAccessibility] = useState(false);
   const rows = [
-    { kind: "accessibility" as const, label: "Accessibility", need: "Required to see and control apps.", granted: permissions.accessibility },
+    { kind: "accessibility" as const, label: "App control", need: "Required to see and control apps.", granted: permissions.accessibility },
     { kind: "screenRecording" as const, label: "Screen Recording", need: "Needed for screenshots.", granted: permissions.screenRecording },
   ];
   const act = async (work: () => Promise<Settings>) => {
@@ -116,13 +122,9 @@ function PermissionRows({
         </div>
       ))}
       {askedAccessibility && permissions.accessibility === false ? (
-        // #2891: a toggle that looks on can belong to another Cloudroom build, so trust stays off.
         <div className="flex items-start justify-between gap-3">
-          <p className="text-xs text-muted-foreground">
-            Turned on Cloudroom in System Settings → Privacy & Security →
-            Accessibility? Click Recheck. Still off with the toggle on? Select
-            Cloudroom, click − to remove it, then click + to add Cloudroom again
-            and turn it on. Then click Recheck.
+          <p className="text-xs text-muted-foreground" style={{ whiteSpace: "pre-line" }}>
+            {APP_CONTROL_STEPS}
           </p>
           <Button
             type="button"
@@ -268,7 +270,7 @@ function BrowserControlSection({
                     {fdaOk
                       ? "Granted"
                       : openedFda
-                        ? "Turn Cloudroom on, then quit and reopen Cloudroom so macOS applies it"
+                        ? FULL_DISK_ACCESS_STEPS
                         : `Off · macOS blocks ${browserControl.shortName}'s debug port without it (requires reopening Cloudroom)`}
                   </span>
                 </span>
@@ -355,6 +357,42 @@ function BrowserControlSection({
   );
 }
 
+// The app the agent wants to control. macOS icons carry about 10% transparent padding, so the image is
+// drawn larger than its 36px box. Without an icon (Windows, Linux, whole screen) it is the plugin's cursor.
+function ApprovalAppIcon({ src, name }: { src?: string; name: string }) {
+  if (src)
+    return (
+      <span title={name} style={{ position: "relative", width: 36, height: 36, flexShrink: 0 }}>
+        <img
+          src={src}
+          alt={name}
+          draggable={false}
+          style={{ position: "absolute", top: -4, left: -4, width: 44, height: 44, maxWidth: "none" }}
+        />
+      </span>
+    );
+  return (
+    <span
+      aria-hidden
+      style={{
+        display: "flex",
+        width: 36,
+        height: 36,
+        flexShrink: 0,
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: 8,
+        border: "1px solid var(--border)",
+        background: "var(--background)",
+        color: "var(--foreground)",
+      }}
+    >
+      <Icon name="Cursor" style={{ width: 18, height: 18 }} />
+    </span>
+  );
+}
+
+// Draws its whole card in place of the composer (OWN_CARD_RENDERERS in plugin-slot-resolvers.ts).
 function ApprovalCard({ interaction, submit, cancel }: PluginPendingInteractionProps) {
   const parsed = useMemo(() => approvalPayloadSchema.safeParse(interaction.payload), [interaction.payload]);
   const [busy, setBusy] = useState(false);
@@ -376,22 +414,55 @@ function ApprovalCard({ interaction, submit, cancel }: PluginPendingInteractionP
       setBusy(false);
     }
   };
+  // The icon names the app. Without one, the text does.
+  const detail =
+    [payload.icon ? null : payload.app.name, payload.purpose].filter(Boolean).join(" · ") || payload.app.name;
   return (
     <div
-      className="space-y-4"
       onKeyDown={(event) => {
         if (event.key === "Escape") void decide("deny");
       }}
+      style={{
+        maxWidth: 620,
+        borderRadius: 12,
+        border: "1px solid var(--border)",
+        background: "var(--surface-recessed, var(--card))",
+        padding: 12,
+        display: "flex",
+        flexDirection: "column",
+        gap: 12,
+      }}
     >
-      <div className="space-y-1">
-        <p className="text-sm text-foreground">
-          The agent wants to use Computer Use in this thread, starting with{" "}
-          <span className="font-semibold">{payload.app.name}</span>.
-        </p>
-        {payload.purpose ? <p className="text-xs text-muted-foreground">{payload.purpose}</p> : null}
-        <p className="text-xs text-muted-foreground">
-          Allows this thread to see and control desktop apps, including bringing windows to the front when needed. Screen content may be sent to the model.
-        </p>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
+        <ApprovalAppIcon src={payload.icon} name={payload.app.name} />
+        <div style={{ minWidth: 0, flex: "1 1 180px" }}>
+          <p className="text-foreground" style={{ fontSize: 15, fontWeight: 600, lineHeight: "20px" }}>
+            Allow Computer Use?
+          </p>
+          <p
+            className="text-muted-foreground"
+            title={detail}
+            style={{
+              fontSize: 13,
+              lineHeight: "20px",
+              overflow: "hidden",
+              overflowWrap: "anywhere",
+              display: "-webkit-box",
+              WebkitBoxOrient: "vertical",
+              WebkitLineClamp: 2,
+            }}
+          >
+            {detail}
+          </p>
+        </div>
+        <div style={{ display: "flex", flexShrink: 0, gap: 6, marginLeft: "auto" }}>
+          <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void decide("deny")}>
+            Deny
+          </Button>
+          <Button type="button" variant="contrast" size="sm" disabled={busy} onClick={() => void decide("thread")}>
+            Allow for this thread
+          </Button>
+        </div>
       </div>
       {payload.platform === "darwin" && current.accessibility === false ? (
         <div className="rounded-md border border-border/70 p-3">
@@ -399,14 +470,6 @@ function ApprovalCard({ interaction, submit, cancel }: PluginPendingInteractionP
           <PermissionRows permissions={current} onChange={(next) => next.status && setPermissions(next.status.permissions)} />
         </div>
       ) : null}
-      <div className="flex flex-col-reverse gap-2 border-t border-border/70 pt-4 sm:flex-row sm:justify-end">
-        <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void decide("deny")}>
-          Deny
-        </Button>
-        <Button type="button" size="sm" disabled={busy} onClick={() => void decide("thread")}>
-          Allow for this thread
-        </Button>
-      </div>
     </div>
   );
 }
@@ -471,8 +534,8 @@ function BrowserSetupCard({ interaction, submit, cancel }: PluginPendingInteract
       } else if (parsed.data.platform === "darwin" && latest.fullDiskAccess === false) {
         setNote(
           openedFdaSettings
-            ? "macOS applies Full Disk Access only after restarting. Quit and reopen Cloudroom, then retry."
-            : "Turn on Full Disk Access in System Settings, then quit and reopen Cloudroom so macOS applies it.",
+            ? "macOS applies Full Disk Access only once Cloudroom restarts. Quit Cloudroom, open it again yourself, then retry."
+            : FULL_DISK_ACCESS_STEPS,
         );
       } else {
         setNote("Finish the highlighted step above, then click Check & retry.");

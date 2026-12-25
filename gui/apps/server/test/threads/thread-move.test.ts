@@ -506,13 +506,17 @@ describe("thread move", () => {
 
   it("never runs a Cloud agent's own move from a sandbox with a key list or a named Cloud environment, even with Full Mac access", async () => {
     // Website answers: a key list, a named environment (the website gives it an empty list, which older apps refuse
-    // too), a failure, no row, and an older website's answer without `environment` refuse; every key in Default moves.
+    // too), three 503 failures (#4153 retries transient 5xx twice before refusing), no row, and an older website's
+    // answer without `environment` refuse; a single transient 503 before every key in Default still recovers and moves.
     const answers: [number, object][] = [
       [200, { secrets: [".env"], environment: null, found: true }],
       [200, { secrets: [], environment: "cenv_0123456789ab", found: true }],
       [503, { error: "Sandbox records are unavailable." }],
+      [503, { error: "Sandbox records are unavailable." }],
+      [503, { error: "Sandbox records are unavailable." }],
       [200, { secrets: null, environment: null, found: false }],
       [200, { secrets: null, found: true }],
+      [503, { error: "Sandbox records are unavailable." }],
       [200, { secrets: null, environment: null, found: true }],
     ];
     const asked: unknown[] = [];
@@ -557,8 +561,10 @@ describe("thread move", () => {
 
         for (const refused of [1, 2, 3, 4, 5]) {
           service.moveRequest!(thread.id, to.id);
-          await vi.waitFor(() =>
-            expect(refusedMoves(harness, thread.id)).toHaveLength(refused),
+          await vi.waitFor(
+            () =>
+              expect(refusedMoves(harness, thread.id)).toHaveLength(refused),
+            { timeout: 3_000 },
           );
         }
         expect(
@@ -567,7 +573,7 @@ describe("thread move", () => {
           ),
         ).toEqual([
           expect.stringContaining(
-            "only the API keys picked for its Cloud loop",
+            "only the API keys picked for it",
           ),
           expect.stringContaining("runs in a named Cloud environment"),
           expect.stringContaining("couldn't confirm this sandbox's API keys"),
@@ -580,7 +586,7 @@ describe("thread move", () => {
         service.moveRequest!(thread.id, to.id);
         await vi.waitFor(() => expect(moveProject).toHaveBeenCalledTimes(1));
         expect(asked).toEqual(
-          Array(6).fill({ action: "secrets", thread: "thr_lead", v: 2 }),
+          Array(9).fill({ action: "secrets", thread: "thr_lead", v: 2 }),
         );
       });
     } finally {

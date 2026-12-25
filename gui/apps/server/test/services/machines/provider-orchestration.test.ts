@@ -658,6 +658,10 @@ describe("machine retirement", () => {
         resource: { allocation: "cancelled" },
         phase: "active",
       });
+      const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+      for (const path of ["/checkout/one", "/checkout/two"]) {
+        seedEnvironment(harness.deps, { hostId: host.id, projectId: project.id, path });
+      }
       const key = { hostId: host.id, providerId: "codex", scopeKey: "" };
       replaceStoredProviderModelCatalog(harness.db, {
         row: {

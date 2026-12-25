@@ -26,3 +26,8 @@ const GITHUB_LOGIN_ERROR = /Cloud sandboxes have no working GitHub login|GitHub 
 export function isCloudGithubLoginError(text: string | null | undefined): boolean {
   return Boolean(text && GITHUB_LOGIN_ERROR.test(text));
 }
+
+/** Added to the system prompt of a thread that got fewer keys, so it reports what it lacks instead of hunting for it. */
+export const LIMITED_NOTE = `## Limited access
+- You were started with only some of the user's API keys and \`.env\` files, maybe none, and maybe without their computer.
+- If the task needs more, say so in your final answer. Do not look for a way around it.`;

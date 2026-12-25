@@ -4,13 +4,13 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ProviderCliStatus } from "@cloudroom/host-daemon-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetProviderCliInstallStoreForTests } from "@/components/provider-cli/provider-cli-install-store";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
-import { ModelUnavailable } from "./ModelUnavailable";
+import { MissingModelsNote, ModelUnavailable } from "./ModelUnavailable";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
-    system: { config: vi.fn() },
+    system: { config: vi.fn(), usageLimits: vi.fn() },
     hosts: { providerCliStatus: vi.fn(), installProviderCli: vi.fn() },
     providers: { restartModelDiscovery: vi.fn() },
   },
@@ -115,6 +115,41 @@ describe("ModelUnavailable", () => {
       screen.queryByText("mise ERROR No version is set for shim: codex"),
     ).toBeNull();
     expect(screen.queryByText("Sign in")).toBeNull();
+  });
+
+  it("unchecks Sign in when Reload finds the provider still signed out (#3475)", async () => {
+    vi.mocked(sdk.providers.restartModelDiscovery).mockResolvedValue({
+      providers: [],
+      models: [],
+      selectedOnlyModels: [],
+      permissionCeiling: "full",
+      modelLoadError: { providerId: "acp-antigravity", code: "auth_required" },
+    });
+    const { wrapper: Wrapper } = createQueryClientTestHarness();
+    render(
+      <Wrapper>
+        <ModelUnavailable
+          providerId="acp-antigravity"
+          providerLabel="Antigravity"
+          routing={{ hostId: "host_3475" }}
+          error={{ providerId: "acp-antigravity", code: "auth_required" }}
+          failed
+          signInCommand="agy acp --login"
+          onSignIn={vi.fn()}
+        />
+      </Wrapper>,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Sign in to Antigravity" }),
+    );
+    expect(screen.getByText("Login opened")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+
+    expect(
+      await screen.findByText("Still signed out of Antigravity."),
+    ).toBeTruthy();
+    expect(screen.queryByText("Login opened")).toBeNull();
   });
 
   it("says an offline or suspended machine needs reconnecting or resuming, not that the CLI failed (#3519)", () => {
@@ -229,5 +264,32 @@ describe("ModelUnavailable", () => {
     expect(
       screen.queryByRole("button", { name: "Retry loading Codex models" }),
     ).toBeNull();
+  });
+
+  it("ignores empty and acp-default entries in MissingModelsNote", () => {
+    const { wrapper: Wrapper } = createQueryClientTestHarness();
+    const { container, rerender } = render(
+      <Wrapper>
+        <MissingModelsNote
+          providerId="acp-antigravity"
+          providerLabel="Antigravity"
+          modelIds={["", "acp-default"]}
+        />
+      </Wrapper>,
+    );
+    expect(container.textContent).toBe("");
+
+    rerender(
+      <Wrapper>
+        <MissingModelsNote
+          providerId="acp-antigravity"
+          providerLabel="Antigravity"
+          modelIds={["", "gemini-3.5-pro"]}
+        />
+      </Wrapper>,
+    );
+    expect(
+      screen.getByText("Your Google plan has no Gemini 4 models."),
+    ).toBeTruthy();
   });
 });

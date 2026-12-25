@@ -1,5 +1,5 @@
 import { events, getThread, type DbQueryConnection } from "@cloudroom/db";
-import { and, desc, eq, gte, inArray } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
@@ -53,25 +53,66 @@ export function commandLabel(raw: string): string {
   return (first || "shell").slice(0, 40);
 }
 
-function commandOf(data: string): string | null {
+// Shell command argument keys across harnesses: Claude/Pi/ACP (`command`), Antigravity (`CommandLine`),
+// and sibling camel/snake/short forms (`commandLine`, `command_line`, `cmd`).
+const COMMAND_ARG_KEYS = ["command", "CommandLine", "commandLine", "command_line", "cmd"] as const;
+
+export function commandOf(data: string): string | null {
   try {
-    const item = (JSON.parse(data) as { item?: { type?: string; command?: unknown; arguments?: { command?: unknown } } }).item;
-    const value = item?.type === "commandExecution" ? item.command : item?.arguments?.command;
-    return typeof value === "string" && value.trim() ? value : null;
+    const item = (JSON.parse(data) as { item?: { type?: string; command?: unknown; arguments?: Record<string, unknown> } }).item;
+    if (item?.type === "commandExecution") return typeof item.command === "string" && item.command.trim() ? item.command : null;
+    const args = item?.arguments;
+    if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+    for (const key of COMMAND_ARG_KEYS) {
+      const value = args[key];
+      if (typeof value === "string" && value.trim()) return value;
+    }
+    return null;
   } catch { return null; }
 }
 
+const COMPLETED_COMMAND_PATHS = [
+  "$.item.command",
+  ...COMMAND_ARG_KEYS.map((key) => `$.item.arguments.${key}`),
+] as const;
+
+const completedCommandExpr = sql<string | null>`CASE WHEN json_valid(${events.data}) THEN coalesce(${sql.join(
+  COMPLETED_COMMAND_PATHS.map((path) => sql`CASE WHEN json_type(${events.data}, ${path}) = 'text' AND trim(json_extract(${events.data}, ${path}), char(9, 10, 13, 32)) != '' THEN json_extract(${events.data}, ${path}) END`),
+  sql`, `,
+)}) END`;
+
 /** The thread's shell commands since `since`, with their ends and their turns' ends, from its saved events. */
-function readCommands(db: DbQueryConnection, threadId: string, since: number): Commands {
+export function readCommands(db: DbQueryConnection, threadId: string, since: number): Commands {
   const kinds = ["commandExecution", "toolCall"] as const, items = (type: "item/started" | "item/completed") =>
     and(eq(events.threadId, threadId), eq(events.type, type), inArray(events.itemKind, [...kinds]), gte(events.createdAt, since));
   const started = new Map<string, StartedCommand>();
+  // ACP harnesses that stream tool arguments after `item/started` (e.g. Kimi) carry them on `item/completed`.
+  const pending = new Map<string, Omit<StartedCommand, "command">>();
   for (const row of db.select({ item: events.itemId, turn: events.turnId, data: events.data, at: events.createdAt }).from(events).where(items("item/started")).all()) {
-    const command = row.item && !started.has(row.item) ? commandOf(row.data) : null;
-    if (command) started.set(row.item!, { item: row.item!, turn: row.turn, at: row.at, command });
+    if (!row.item || started.has(row.item)) continue;
+    const command = commandOf(row.data);
+    if (command) {
+      started.set(row.item, { item: row.item, turn: row.turn, at: row.at, command });
+      pending.delete(row.item);
+    } else if (!pending.has(row.item)) {
+      pending.set(row.item, { item: row.item, turn: row.turn, at: row.at });
+    }
+  }
+  if (!started.size && !pending.size) return { started: [], ended: new Map(), turnEnds: new Map(), currentTurn: null };
+  const ended = new Map<string, number>();
+  if (pending.size) {
+    for (const row of db.select({ item: events.itemId, at: events.createdAt, command: completedCommandExpr }).from(events).where(items("item/completed")).all()) {
+      if (!row.item) continue;
+      ended.set(row.item, row.at);
+      const start = !started.has(row.item) ? pending.get(row.item) : undefined;
+      if (start && typeof row.command === "string" && row.command.trim()) started.set(row.item, { ...start, command: row.command });
+    }
+  } else {
+    for (const row of db.select({ item: events.itemId, at: events.createdAt }).from(events).where(items("item/completed")).all()) {
+      if (row.item) ended.set(row.item, row.at);
+    }
   }
   if (!started.size) return { started: [], ended: new Map(), turnEnds: new Map(), currentTurn: null };
-  const ended = new Map(db.select({ item: events.itemId, at: events.createdAt }).from(events).where(items("item/completed")).all().flatMap((row) => row.item ? [[row.item, row.at] as const] : []));
   const turnEnds = new Map(db.select({ turn: events.turnId, at: events.createdAt }).from(events)
     .where(and(eq(events.threadId, threadId), eq(events.type, "turn/completed"), gte(events.createdAt, since))).all().flatMap((row) => row.turn ? [[row.turn, row.at] as const] : []));
   const currentTurn = db.select({ turn: events.turnId }).from(events).where(and(eq(events.threadId, threadId), eq(events.type, "turn/started")))

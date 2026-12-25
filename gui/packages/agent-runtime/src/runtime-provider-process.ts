@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { isAbsolute, join, resolve, win32 } from "node:path";
 import {
@@ -14,6 +14,7 @@ import {
   stopProcessGroupLeaderFirst,
   supportsProcessGroups,
   type ProcessStopResult,
+  withoutSecureTransportCurl,
 } from "@cloudroom/process-utils";
 import type { BridgeProtocolAdapter } from "./bridge-protocol-adapter.js";
 import type { CreateBridgeAdapterOptions } from "./provider-adapter.js";
@@ -147,9 +148,82 @@ export class RuntimeProviderProcessManager {
   private readonly providerRetiring = new Map<string, Promise<void>>();
   private readonly currentProcessKeyByProviderId = new Map<string, string>();
   private shuttingDown = false;
+  /** Each provider's own newer skill catalog; the runtime's start roots otherwise. */
+  private readonly providerSkillRoots = new Map<
+    string,
+    readonly AgentRuntimeSkillRoot[]
+  >();
+  private skillRootsResend: Promise<void> = Promise.resolve();
 
   constructor(args: RuntimeProviderProcessManagerArgs) {
     this.args = args;
+  }
+
+  /**
+   * A provider's newer skill catalog for a busy runtime (#4264): only that
+   * provider's bridges get it, running ones now and later ones at start, one
+   * re-send at a time so the newest wins. Rejects when a bridge did not take it.
+   */
+  configureSkillRoots(args: {
+    providerId: string;
+    roots: readonly AgentRuntimeSkillRoot[];
+  }): Promise<void> {
+    this.providerSkillRoots.set(args.providerId, args.roots);
+    const resend = this.skillRootsResend.then(() =>
+      this.resendSkillRoots(args.providerId),
+    );
+    this.skillRootsResend = resend.catch(() => undefined);
+    return resend;
+  }
+
+  private skillRootsFor(providerId: string): readonly AgentRuntimeSkillRoot[] {
+    return this.providerSkillRoots.get(providerId) ?? this.args.skillRoots;
+  }
+
+  private async resendSkillRoots(providerId: string): Promise<void> {
+    const failures: string[] = [];
+    for (const providerProcess of [...this.processes.values()]) {
+      if (providerProcess.providerId !== providerId) continue;
+      // A bridge still starting may have read the older roots: send after it is up.
+      await this.providerStarting
+        .get(providerProcess.processKey)
+        ?.catch(() => undefined);
+      if (
+        this.shuttingDown ||
+        this.processes.get(providerProcess.processKey) !== providerProcess ||
+        this.providerRetiring.has(providerProcess.processKey) ||
+        hasChildProcessExited(providerProcess.child)
+      ) {
+        continue;
+      }
+      try {
+        await this.sendSkillRoots(providerProcess);
+      } catch (error) {
+        failures.push(
+          `${providerProcess.providerId}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    if (failures.length > 0) {
+      throw new Error(`Skill catalog not re-sent to ${failures.join("; ")}`);
+    }
+  }
+
+  private async sendSkillRoots(
+    providerProcess: RuntimeProviderProcess,
+  ): Promise<void> {
+    const plan = providerProcess.adapter.buildCommandPlan({
+      type: "skills/configure",
+      skillRoots: this.skillRootsFor(providerProcess.providerId),
+    });
+    if (plan.kind !== "request") return;
+    await sendJsonRpcRequest({
+      child: providerProcess.child,
+      message: plan,
+      pending: providerProcess.pending,
+      getNextId: this.args.getNextRequestId,
+      resultSchema: ignoredJsonRpcResultSchema,
+    });
   }
 
   async ensureProvider(args: EnsureRuntimeProviderArgs): Promise<void> {
@@ -236,20 +310,8 @@ export class RuntimeProviderProcessManager {
           }
         }
 
-        if (this.args.skillRoots.length > 0) {
-          const skillRootsCmd = adapter.buildCommandPlan({
-            type: "skills/configure",
-            skillRoots: this.args.skillRoots,
-          });
-          if (skillRootsCmd.kind === "request") {
-            await sendJsonRpcRequest({
-              child: providerProcess.child,
-              message: skillRootsCmd,
-              pending: providerProcess.pending,
-              getNextId: this.args.getNextRequestId,
-              resultSchema: ignoredJsonRpcResultSchema,
-            });
-          }
+        if (this.skillRootsFor(args.providerId).length > 0) {
+          await this.sendSkillRoots(providerProcess);
         }
       } catch (startupError) {
         if (this.shuttingDown) return;
@@ -501,12 +563,16 @@ export class RuntimeProviderProcessManager {
   }
 
   private spawnProvider(args: SpawnProviderArgs): RuntimeProviderProcess {
+    if (workspaceDirectoryMissingSync(this.args.workspacePath)) {
+      throw missingWorkspaceFolderError(this.args.workspacePath);
+    }
     const processConfig = args.adapter.process;
-    const env: NodeJS.ProcessEnv = {
+    // After the login shell's env (this.args.env), which carries the app's CURL_SSL_BACKEND too.
+    const env: NodeJS.ProcessEnv = withoutSecureTransportCurl({
       ...sanitizeInheritedChildProcessEnv({ env: process.env }),
       ...this.args.env,
       ...processConfig.env,
-    };
+    });
     const recordRoot = env[PROVIDER_BRIDGE_RECORD_DIR_ENV];
     if (recordRoot !== undefined && recordRoot !== "") {
       env[PROVIDER_BRIDGE_RECORD_DIR_ENV] = join(recordRoot, args.providerId);
@@ -713,10 +779,15 @@ export class RuntimeProviderProcessManager {
       args.providerProcess,
     );
     this.processes.delete(args.providerProcess.processKey);
+    const isMissingWorkspace =
+      (args.err as NodeJS.ErrnoException).code === "ENOENT" &&
+      workspaceDirectoryMissingSync(this.args.workspacePath);
     const message = args.err.message;
     for (const [, pending] of args.providerProcess.pending) {
       pending.reject(
-        new Error(`Provider "${args.providerId}" failed to start: ${message}`),
+        isMissingWorkspace
+          ? missingWorkspaceFolderError(this.args.workspacePath)
+          : new Error(`Provider "${args.providerId}" failed to start: ${message}`),
       );
     }
     args.providerProcess.pending.clear();
@@ -875,6 +946,25 @@ function consumeProviderStderrChunk(args: {
       args.chunk.subarray(offset),
     );
   }
+}
+
+function workspaceDirectoryMissingSync(workspacePath: string): boolean {
+  try {
+    return !statSync(workspacePath).isDirectory();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR";
+  }
+}
+
+function missingWorkspaceFolderError(
+  workspacePath: string,
+): Error & { code: "path_not_found" } {
+  const error = new Error(
+    `This thread's folder no longer exists: ${workspacePath}. Recreate the folder, or continue in another folder with \`room-cli thread fork\`.`,
+  ) as Error & { code: "path_not_found" };
+  error.code = "path_not_found";
+  return error;
 }
 
 function consumeExpectedProviderProcessShutdown(

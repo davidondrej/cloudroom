@@ -6,7 +6,7 @@ import {
   applyWebsiteRelease,
   LATEST_DESKTOP_RELEASE_QUERY_KEY,
 } from "@/hooks/useDesktopUpdateInfo";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 let isChecking = false;
 const listeners = new Set<() => void>();

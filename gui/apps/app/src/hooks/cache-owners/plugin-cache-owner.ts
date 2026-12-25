@@ -1,9 +1,9 @@
 import type { QueryClient } from "@tanstack/react-query";
+import type { InstalledPlugin } from "@cloudroom/server-contract";
 import {
   pluginListQueryOptions,
   type PluginSettingsView,
 } from "../queries/plugin-settings-queries";
-import type { InstalledPlugin } from "@cloudroom/server-contract";
 import {
   allPluginCatalogSearchQueryKeyPrefix,
   allPluginListQueryKeyPrefix,
@@ -13,84 +13,95 @@ import {
   pluginSettingsViewQueryKey,
 } from "../queries/query-keys";
 
-export function applyPluginSettingsView(args: {
-  queryClient: QueryClient;
+export function applyPluginSettingsView({
+  pluginId,
+  queryClient,
+  view,
+}: {
   pluginId: string;
+  queryClient: QueryClient;
   view: PluginSettingsView;
 }): void {
-  args.queryClient.setQueryData(
-    pluginSettingsViewQueryKey(args.pluginId),
-    args.view,
-  );
+  queryClient.setQueryData(pluginSettingsViewQueryKey(pluginId), view);
 }
 
-export function applyInstalledPlugin(args: {
-  queryClient: QueryClient;
+export function applyInstalledPlugin({
+  plugin,
+  queryClient,
+}: {
   plugin: InstalledPlugin;
+  queryClient: QueryClient;
 }): void {
-  args.queryClient.setQueryData<InstalledPlugin[]>(
+  queryClient.setQueryData<InstalledPlugin[]>(
     pluginListQueryKey(true),
-    (current) => {
-      const plugins = current ?? [];
-      const existingIndex = plugins.findIndex(
-        (candidate) => candidate.id === args.plugin.id,
-      );
-      if (existingIndex === -1) {
-        return [...plugins, args.plugin];
-      }
-      return plugins.map((candidate, index) =>
-        index === existingIndex ? args.plugin : candidate,
-      );
+    (existing) => {
+      if (!existing) return [plugin];
+      const idx = existing.findIndex((item) => item.id === plugin.id);
+      if (idx === -1) return [...existing, plugin];
+      const copy = existing.slice();
+      copy[idx] = plugin;
+      return copy;
     },
   );
 }
 
-export function applyPluginSafeMode(args: {
-  queryClient: QueryClient;
+export function applyPluginSafeMode({
+  enabled,
+  queryClient,
+}: {
   enabled: boolean;
+  queryClient: QueryClient;
 }): void {
-  args.queryClient.setQueryData(pluginSafeModeQueryKey(), args.enabled);
+  queryClient.setQueryData(pluginSafeModeQueryKey(), enabled);
 }
 
-export function invalidatePluginList(args: {
+export function invalidatePluginList({
+  queryClient,
+}: {
   queryClient: QueryClient;
 }): Promise<void> {
-  return args.queryClient.invalidateQueries({
+  return queryClient.invalidateQueries({
     queryKey: allPluginListQueryKeyPrefix(),
   });
 }
 
-export async function markEnabledPluginListStale(args: {
+export async function markEnabledPluginListStale({
+  queryClient,
+}: {
   queryClient: QueryClient;
 }): Promise<void> {
-  const queryKey = pluginListQueryKey(true);
-  if (args.queryClient.getQueryState(queryKey)?.fetchStatus === "fetching") {
+  const key = pluginListQueryKey(true);
+  if (queryClient.getQueryState(key)?.fetchStatus === "fetching") {
     try {
-      await args.queryClient.fetchQuery(
-        pluginListQueryOptions({ enabled: true }),
-      );
-    } catch {}
+      await queryClient.fetchQuery(pluginListQueryOptions({ enabled: true }));
+    } catch {
+      // Ignore fetch errors; we still mark the cache stale below.
+    }
   }
-  await args.queryClient.invalidateQueries({
+  await queryClient.invalidateQueries({
     exact: true,
-    queryKey,
+    queryKey: key,
     refetchType: "none",
   });
 }
 
-export function invalidatePluginCatalogSearch(args: {
+export function invalidatePluginCatalogSearch({
+  queryClient,
+}: {
   queryClient: QueryClient;
 }): void {
-  void args.queryClient.invalidateQueries({
+  void queryClient.invalidateQueries({
     queryKey: allPluginCatalogSearchQueryKeyPrefix(),
   });
 }
 
-export function invalidatePluginMarketplaces(args: {
+export function invalidatePluginMarketplaces({
+  queryClient,
+}: {
   queryClient: QueryClient;
 }): void {
-  void args.queryClient.invalidateQueries({
+  void queryClient.invalidateQueries({
     queryKey: pluginMarketplacesQueryKey(),
   });
-  invalidatePluginCatalogSearch(args);
+  invalidatePluginCatalogSearch({ queryClient });
 }

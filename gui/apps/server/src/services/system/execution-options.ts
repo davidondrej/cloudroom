@@ -387,7 +387,11 @@ export async function resolveSystemProviderModels(
     cwd: args.cwd ?? null,
     hostId: args.hostId,
     provider,
-    access: { kind: "validation", requiredModel: args.requiredModel ?? null },
+    access: {
+      kind: "validation",
+      requiredModel: args.requiredModel ?? null,
+      ...(args.requiredModel ? { failOnUnverifiedRefresh: true } : {}),
+    },
   });
   // No built-in fallback (Codex): a failed or slow listing reuses what this host listed last,
   // even before an app update changed the catalog's fingerprint (#1399).
@@ -414,15 +418,6 @@ export async function resolveSystemProviderModels(
   };
 }
 
-function listVisibleCustomModels(
-  deps: Pick<LoggedWorkSessionDeps, "config" | "db">,
-): CustomProviderModel[] {
-  if (deps.config.customModels.length === 0) {
-    return deps.config.customModels;
-  }
-  return getAppSettings(deps.db).streamerMode ? [] : deps.config.customModels;
-}
-
 function buildCustomModel(
   registry: ProviderRegistryService,
   customModel: CustomProviderModel,
@@ -431,9 +426,13 @@ function buildCustomModel(
     id: customModel.model,
     model: customModel.model,
     displayName: customModel.displayName ?? customModel.model,
+    private: true,
     description: "Custom model from config.json",
     supportedReasoningEfforts: reasoningEffortsForLevels(
-      getSupportedReasoningLevelsForProvider(registry, customModel.providerId),
+      // Only offer Persistent when the model itself advertises it.
+      getSupportedReasoningLevelsForProvider(registry, customModel.providerId).filter(
+        (level) => level !== "persistent",
+      ),
     ),
     defaultReasoningEffort: "medium",
     isDefault: false,
@@ -490,8 +489,12 @@ export function appendCustomModels(
 export function resolveSystemExecutionOptions(
   deps: LoggedWorkSessionDeps,
   query: SystemExecutionOptionsRequest,
+  options?: { omitProviderLoginEnv?: boolean },
 ): Promise<SystemExecutionOptionsResponse> {
-  return resolveExecutionOptions(deps, query, { kind: "picker" });
+  return resolveExecutionOptions(deps, query, {
+    kind: "picker",
+    ...(options?.omitProviderLoginEnv ? { omitProviderLoginEnv: true } : {}),
+  });
 }
 
 export async function restartSystemModelDiscovery(
@@ -552,12 +555,22 @@ async function resolveExecutionOptions(
   if (access.kind === "validation" && hostLookupError !== null) {
     throw hostLookupError;
   }
-  const configuredRequestedProvider = query.providerId
-    ? includeRequestedRegisteredProvider(
-        deps,
-        listConfiguredSystemProviderInfos(deps),
-        query.providerId,
-      ).find((provider) => provider.id === query.providerId)
+  const omitProviderLoginEnv =
+    access.kind === "picker" && access.omitProviderLoginEnv === true;
+  const hiddenProviderIds =
+    access.kind === "picker" ? getAppSettings(deps.db).hiddenProviderIds : [];
+  const requestedRegistration = query.providerId
+    ? deps.providerRegistry.get(query.providerId)
+    : null;
+  const canStartEarlyModelLoad =
+    hostId !== null &&
+    requestedRegistration !== null &&
+    requestedRegistration.info.available &&
+    (access.kind !== "picker" ||
+      (requestedRegistration.visibility === "always" &&
+        !hiddenProviderIds.includes(requestedRegistration.info.id)));
+  const configuredRequestedProvider = canStartEarlyModelLoad
+    ? requestedRegistration.info
     : undefined;
   const earlyModelResultPromise =
     hostId !== null && configuredRequestedProvider
@@ -576,22 +589,27 @@ async function resolveExecutionOptions(
     throw error;
   }
   if (access.kind === "picker") {
-    const hidden = getAppSettings(deps.db).hiddenProviderIds;
-    providers = providers.filter((provider) => !hidden.includes(provider.id));
+    providers = providers.filter(
+      (provider) => !hiddenProviderIds.includes(provider.id),
+    );
   }
-  providers = includeRequestedRegisteredProvider(
-    deps,
-    providers,
-    query.providerId,
-  );
+  if (!omitProviderLoginEnv) {
+    providers = includeRequestedRegisteredProvider(
+      deps,
+      providers,
+      query.providerId,
+    );
+  }
   const requestedProvider = query.providerId
     ? providers.find((provider) => provider.id === query.providerId)
     : undefined;
   const modelsProvider =
     earlyModelResultPromise !== null
       ? configuredRequestedProvider
-      : // Match the composer's default: Uncensored is never picked without its gate.
-        (requestedProvider ?? defaultModelsProvider(providers));
+      : omitProviderLoginEnv && query.providerId !== undefined
+        ? requestedProvider
+        : // Match the composer's default: Uncensored is never picked without its gate.
+          (requestedProvider ?? defaultModelsProvider(providers));
 
   const permissionCeiling = getHostPermissionCeiling(deps, hostId);
 
@@ -617,7 +635,7 @@ async function resolveExecutionOptions(
     const { models, selectedOnlyModels } = appendCustomModels(
       deps.providerRegistry,
       {
-        customModels: listVisibleCustomModels(deps),
+        customModels: deps.config.customModels,
         models: [],
         providerId: modelsProvider.id,
         selectedOnlyModels: [],
@@ -660,7 +678,7 @@ async function resolveExecutionOptions(
   const { models, selectedOnlyModels } = appendCustomModels(
     deps.providerRegistry,
     {
-      customModels: listVisibleCustomModels(deps),
+      customModels: deps.config.customModels,
       models: modelResult.models,
       providerId: modelsProvider.id,
       selectedOnlyModels: modelResult.selectedOnlyModels,

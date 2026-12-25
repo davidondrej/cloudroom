@@ -7,6 +7,8 @@ export { withGitRefMutationLock } from "room-environment-provider-host/process-l
 export {
   GIT_NO_FETCH_ENV,
   gitSafetyArgs,
+  repoConfigSafety,
+  withConfigHooksOff,
 } from "room-environment-provider-host/git";
 
 export {

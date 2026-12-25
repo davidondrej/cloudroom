@@ -2,65 +2,69 @@ import { useMemo } from "react";
 import { keepPreviousData, skipToken, useQuery } from "@tanstack/react-query";
 import type { Host } from "@cloudroom/domain";
 import type { HostDirectoryListing } from "@cloudroom/server-contract";
-import { sdk } from "@/lib/sdk";
-import { useHostListRealtimeSubscription } from "@/hooks/useRealtimeSubscription";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
+import { useHostListRealtimeSubscription } from "@/hooks/useRealtimeSubscription";
+import { sdk } from "@/lib/net/sdk";
+import type { QueryOptions } from "./query-helpers";
 import {
   hostCloneDefaultPathQueryKey,
   hostDirectoryQueryKey,
   hostsQueryKey,
 } from "./query-keys";
-import type { QueryOptions } from "./query-helpers";
+
+const HOSTS_STALE_MS = 60_000;
+const DIRECTORY_STALE_MS = 30_000;
+const FOLDER_INDEX_WARM_STALE_MS = 5 * 60_000;
+
+export type HostScope = "persistent" | "all";
 
 export function useHosts(
   options?: QueryOptions & { includeCreating?: boolean },
 ) {
-  const enabled = options?.enabled ?? true;
+  const isEnabled = options?.enabled ?? true;
   const includeCreating = options?.includeCreating ?? false;
-  useHostListRealtimeSubscription({ enabled });
+  useHostListRealtimeSubscription({ enabled: isEnabled });
 
   return useQuery<Host[]>({
+    enabled: isEnabled,
+    queryFn: ({ signal }) => sdk.hosts.list({ includeCreating, signal }),
     queryKey: hostsQueryKey(includeCreating),
-    queryFn: ({ signal }) => sdk.hosts.list({ signal, includeCreating }),
-    enabled,
-    staleTime: 60_000,
+    staleTime: HOSTS_STALE_MS,
   });
 }
-
-export type HostScope = "persistent" | "all";
 
 export function selectHosts(
   hosts: readonly Host[] | undefined,
   scope: HostScope,
 ): Host[] {
-  const everyHost = hosts ? [...hosts] : [];
-  return scope === "all"
-    ? everyHost
-    : everyHost.filter((host) => host.type !== "ephemeral");
+  if (!hosts || hosts.length === 0) return [];
+  if (scope === "all") return Array.from(hosts);
+  return hosts.filter((entry) => entry.type !== "ephemeral");
 }
 
 export function selectPrimaryHost(
   hosts: readonly Host[] | undefined,
   primaryHostId: string | null,
 ): Host | null {
-  const availableHosts = selectHosts(hosts, "persistent");
-  if (availableHosts.length === 0) return null;
+  const persistent = selectHosts(hosts, "persistent");
+  if (persistent.length === 0) return null;
   if (primaryHostId !== null) {
-    return availableHosts.find((host) => host.id === primaryHostId) ?? null;
+    return persistent.find((entry) => entry.id === primaryHostId) ?? null;
   }
   return (
-    availableHosts.find((host) => host.status === "connected") ??
-    availableHosts[0] ??
+    persistent.find((entry) => entry.status === "connected") ??
+    persistent[0] ??
     null
   );
 }
 
 export function usePrimaryHost(options?: QueryOptions): Host | null {
-  const { data: hosts } = useHosts(options);
-  const primaryHostId = useSystemConfig(options).data?.primaryHostId ?? null;
+  const hostsResult = useHosts(options);
+  const configResult = useSystemConfig(options);
+  const primaryId = configResult.data?.primaryHostId ?? null;
   return useMemo(
-    () => selectPrimaryHost(hosts, primaryHostId),
-    [hosts, primaryHostId],
+    () => selectPrimaryHost(hostsResult.data, primaryId),
+    [hostsResult.data, primaryId],
   );
 }
 
@@ -69,29 +73,34 @@ export function useHostCloneDefaultPath(
   projectId: string | null,
   options?: QueryOptions,
 ) {
-  const enabled = options?.enabled ?? true;
+  const canQuery =
+    (options?.enabled ?? true) && hostId !== null && projectId !== null;
   return useQuery<string>({
+    queryFn: canQuery
+      ? async ({ signal }) => {
+          const result = await sdk.hosts.cloneDefaultPath({
+            hostId,
+            projectId,
+            signal,
+          });
+          return result.path;
+        }
+      : skipToken,
     queryKey: hostCloneDefaultPathQueryKey(hostId, projectId),
-    queryFn:
-      enabled && hostId !== null && projectId !== null
-        ? async ({ signal }) =>
-            (await sdk.hosts.cloneDefaultPath({ hostId, projectId, signal }))
-              .path
-        : skipToken,
-    staleTime: 60_000,
+    staleTime: HOSTS_STALE_MS,
   });
 }
 
-/** Folders anywhere under the host's home whose names match `search`. An empty search warms the host's index. */
+/** Searches folders under a host's home directory; empty search warms the host index. */
 export function useHostFolderSearch(hostId: string | null, search: string) {
   return useQuery<HostDirectoryListing>({
-    queryKey: ["host-folder-search", hostId, search],
-    queryFn: ({ signal }) =>
-      sdk.hosts.directory({ hostId: hostId as string, search, signal }),
     enabled: hostId != null,
     placeholderData: keepPreviousData,
-    staleTime: search ? 30_000 : 5 * 60_000,
+    queryFn: ({ signal }) =>
+      sdk.hosts.directory({ hostId: hostId!, search, signal }),
+    queryKey: ["host-folder-search", hostId, search],
     retry: false,
+    staleTime: search ? DIRECTORY_STALE_MS : FOLDER_INDEX_WARM_STALE_MS,
   });
 }
 
@@ -102,15 +111,15 @@ export function useHostDirectory(
 ) {
   return useQuery<HostDirectoryListing>({
     ...options,
-    queryKey: hostDirectoryQueryKey(hostId, path),
+    enabled: hostId != null,
+    placeholderData: keepPreviousData,
     queryFn: ({ signal }) =>
       sdk.hosts.directory({
-        hostId: hostId as string,
+        hostId: hostId!,
         ...(path ? { path } : {}),
         signal,
       }),
-    enabled: hostId != null,
-    placeholderData: keepPreviousData,
-    staleTime: 30_000,
+    queryKey: hostDirectoryQueryKey(hostId, path),
+    staleTime: DIRECTORY_STALE_MS,
   });
 }

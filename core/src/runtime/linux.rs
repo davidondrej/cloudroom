@@ -20,13 +20,29 @@ const AGENT_DIR: &str = "/run/cloudroom/agent";
 /// Commands Claude runs (CLAUDECODE, which Claude sets only for them) get back the Anthropic keys Core hid from Claude
 /// itself under CLOUDROOM_APP_ names, once and only where unset: deeper shells keep what the command set or unset,
 /// and a key the command's own settings set stays (#1340). Tracing (`bash -x`) pauses there, so it never prints them.
+/// The same way, the first bash under Claude (CLOUDROOM_LOGIN_ENV, set by Core) gets what a login shell exports, as
+/// Codex's `bash -lc` does, but only names still unset and without its output: deeper shells keep their own (#4247).
+/// The snapshot goes to a private file, unlinked as soon as it opens (fd 9), so no kill leaves it on disk and a helper the
+/// profile leaves running can't hold the read open. The profile never gets fd 9 (it writes through /proc), so it can't
+/// redirect the snapshot. It has a hard 3 s cap, can't fail an `errexit` shell, and every tool has an absolute path,
+/// since PATH may still be the Mac's here.
 const BASH_ENV: &str = r#"{ read -r _cloudroom_parent < /proc/$PPID/comm; } 2>/dev/null
 [ "$_cloudroom_parent" = cloudroom ] || { echo 500 > /proc/$$/oom_score_adj; } 2>/dev/null
 if [ -n "${CLAUDECODE-}" ]; then
   case $- in *x*) _cloudroom_x=1; { set +x; } 2>/dev/null ;; *) _cloudroom_x= ;; esac
   [ -n "${ANTHROPIC_API_KEY+x}" ] || [ -z "${CLOUDROOM_APP_ANTHROPIC_API_KEY+x}" ] || export ANTHROPIC_API_KEY="$CLOUDROOM_APP_ANTHROPIC_API_KEY"
   [ -n "${ANTHROPIC_AUTH_TOKEN+x}" ] || [ -z "${CLOUDROOM_APP_ANTHROPIC_AUTH_TOKEN+x}" ] || export ANTHROPIC_AUTH_TOKEN="$CLOUDROOM_APP_ANTHROPIC_AUTH_TOKEN"
-  unset CLOUDROOM_APP_ANTHROPIC_API_KEY CLOUDROOM_APP_ANTHROPIC_AUTH_TOKEN
+  _cloudroom_login=${BASH_VERSION:+${CLOUDROOM_LOGIN_ENV-}}
+  unset CLOUDROOM_APP_ANTHROPIC_API_KEY CLOUDROOM_APP_ANTHROPIC_AUTH_TOKEN CLOUDROOM_LOGIN_ENV
+  [ -z "$_cloudroom_login" ] || [ ! -x /usr/bin/timeout ] || [ ! -x /bin/bash ] || [ ! -x /usr/bin/env ] || [ ! -x /bin/rm ] ||
+    ! _cloudroom_login=$(/usr/bin/mktemp /tmp/cloudroom-env.XXXXXXXX 2>/dev/null) || eval '{
+  /bin/rm -f "$_cloudroom_login"
+  /usr/bin/timeout -k 1 2 /bin/bash -lc "/usr/bin/env -0 >| /proc/$BASHPID/fd/9" >/dev/null </dev/null 9>&-
+  while IFS= read -r -d "" _cloudroom_var; do
+    _cloudroom_name=${_cloudroom_var%%=*}
+    case $_cloudroom_name in _|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+    [ -n "${!_cloudroom_name+x}" ] || export "$_cloudroom_var"
+  done < /dev/fd/9; } 9<>"$_cloudroom_login" 2>/dev/null; unset _cloudroom_var _cloudroom_name' || :
   [ -z "$_cloudroom_x" ] || set -x
 fi
 for _cloudroom_dir in /usr/local/bin /usr/bin /bin; do
@@ -37,8 +53,22 @@ case "${HOME-}" in /Users/*|/Volumes/*)
 esac
 case "${XDG_CONFIG_HOME-}" in /Users/*|/Volumes/*) [ -e "$XDG_CONFIG_HOME" ] || unset XDG_CONFIG_HOME ;; esac
 case "${GH_CONFIG_DIR-}" in /Users/*|/Volumes/*) [ -e "$GH_CONFIG_DIR" ] || unset GH_CONFIG_DIR ;; esac
-unset _cloudroom_parent _cloudroom_dir _cloudroom_x
+unset _cloudroom_parent _cloudroom_dir _cloudroom_x _cloudroom_login
 "#;
+/// Deno runs NODE_OPTIONS preloads too, and a denied permission makes these calls throw before the user's code runs.
+/// Unless Deno grants each one the preload uses (the memory info, CLAUDECODE, with it both aliases, and each key whose
+/// alias is set), the whole preload is skipped: no caps and no keys, never half of them (#3628). Node never sets
+/// `process.versions.deno`.
+macro_rules! node_deno {
+    () => {
+        r#"if (process.versions.deno) {
+  const granted = (descriptor) => globalThis.Deno?.permissions?.querySync?.(descriptor)?.state === 'granted';
+  if (!granted({ name: 'sys', kind: 'systemMemoryInfo' }) || !granted({ name: 'env', variable: 'CLAUDECODE' })) return;
+  if (process.env.CLAUDECODE && !['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'].every((name) => granted({ name: 'env', variable: 'CLOUDROOM_APP_' + name }) && (!('CLOUDROOM_APP_' + name in process.env) || granted({ name: 'env', variable: name })))) return;
+}
+"#
+    };
+}
 /// Like BASH_ENV, gives the Anthropic keys back once to Node that Claude starts without a shell, such as an MCP server,
 /// unless its own settings set one (#1340).
 macro_rules! node_keys {
@@ -64,13 +94,14 @@ macro_rules! node_memory {
 "#
     };
 }
-const NODE_KEYS: &str = concat!(node_memory!(), node_keys!());
+const NODE_KEYS: &str = concat!(node_deno!(), node_memory!(), node_keys!());
 /// A container's `os.cpus()` lists every host CPU, and tools such as Next.js start a worker per CPU. Older Node (20.19,
 /// 22.4) ignores the quota in `os.availableParallelism()` too, so with a readable quota both return min(current count,
 /// quota) on each call (#2583). Without one (`node --permission` can't read it), `os.cpus()` keeps the count from
 /// startup as before. It restores the keys itself, without requiring keys.cjs: `node --permission` may read only the
 /// preload it was given (#2225).
 const NODE_CPUS: &str = concat!(
+    node_deno!(),
     r#"const os = require('node:os'), cpus = os.cpus, parallelism = os.availableParallelism, usable = parallelism?.();
 let quota;
 try { const [max, period] = require('node:fs').readFileSync('/sys/fs/cgroup/cpu.max', 'utf8').split(' ').map(Number); quota = Math.max(1, Math.ceil(max / period)); } catch {}
@@ -944,6 +975,42 @@ bash -c 'printf %s "${ANTHROPIC_API_KEY-unset}"'"#;
             !trace.contains("secret") && trace.contains("printf"),
             "{trace}"
         );
+        // The first shell under Claude gets what a login shell exports, as Codex's `bash -lc` does: only names still
+        // unset, without its output, and a deeper shell keeps what the command unset (#4247).
+        // A Mac-only PATH, a helper left running, or a profile that ignores SIGTERM can't drop the exports or hang
+        // the command past the 3 s cap (the last one gets nothing, as before).
+        // Sourced under errexit, as CLAUDE_ENV_FILE is; the deeper shell gets the hook through BASH_ENV.
+        let script = r#". "$HOME/hook.sh"; printf %s "$FOO|$OWN|"; unset FOO
+BASH_ENV=$HOME/hook.sh exec bash -c 'printf %s "${FOO-unset}"'"#;
+        for (startup, path, expected) in [
+            ("echo noisy", "/usr/bin:/bin", "login|own|unset"),
+            (
+                "PATH=/Users/me/bin; /bin/sleep 9 &",
+                "/Users/me/bin",
+                "login|own|unset",
+            ),
+            ("trap '' TERM; /bin/sleep 9", "/usr/bin:/bin", "|own|unset"),
+        ] {
+            let profile = format!("export FOO=login OWN=login; {startup}\n");
+            fs::write(home.join(".bash_profile"), profile).unwrap();
+            let started = std::time::Instant::now();
+            let output = std::process::Command::new("/bin/bash")
+                .args(["-ec", script])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", path)
+                .env("CLAUDECODE", "1")
+                .env("OWN", "own")
+                .env("CLOUDROOM_LOGIN_ENV", "1")
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{startup}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(5), "{startup}");
+        }
         let _ = fs::remove_dir_all(home);
     }
 
@@ -1019,6 +1086,56 @@ bash -c 'printf %s "${ANTHROPIC_API_KEY-unset}"'"#;
                     .output()
                     .unwrap();
                 assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{file}");
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deno_runs_the_preload_only_with_each_access_it_uses() {
+        // A stub plays Deno: it grants only the listed permissions ('*' for all), and the memory info throws when
+        // denied, as without --allow-sys. Missing any access the preload uses skips all of it, so no keys come back;
+        // scoped grants run it as before. Node ignores a user's `Deno` global (#3628).
+        let dir = std::env::temp_dir().join(format!("node-deno-test-{}", std::process::id()));
+        write_helpers(&dir).unwrap();
+        let stub = dir.join("deno.cjs");
+        let deno = "process.versions.deno = '2';";
+        let script = "process.stdout.write(`${process.env.ANTHROPIC_API_KEY}|${process.env.CLOUDROOM_APP_ANTHROPIC_API_KEY}`)";
+        for (setup, granted, expected) in [
+            (deno, "", "undefined|app"),
+            (deno, "env:*", "undefined|app"),
+            (
+                deno,
+                "sys:systemMemoryInfo env:CLAUDECODE env:ANTHROPIC_API_KEY env:CLOUDROOM_APP_ANTHROPIC_API_KEY",
+                "undefined|app",
+            ),
+            (deno, "sys:systemMemoryInfo env:*", "app|undefined"),
+            (
+                deno,
+                "sys:systemMemoryInfo env:CLAUDECODE env:ANTHROPIC_API_KEY env:CLOUDROOM_APP_ANTHROPIC_API_KEY env:CLOUDROOM_APP_ANTHROPIC_AUTH_TOKEN",
+                "app|undefined",
+            ),
+            ("globalThis.Deno = {};", "", "app|undefined"),
+            ("globalThis.Deno = null;", "", "app|undefined"),
+        ] {
+            fs::write(&stub, format!("{setup}\nconst os = require('node:os'), ok = ({{ name, kind, variable }}) => [`${{name}}:*`, `${{name}}:${{kind ?? variable}}`].some((key) => ' {granted} '.includes(` ${{key}} `));\nif (process.versions.deno) globalThis.Deno = {{ permissions: {{ querySync: (descriptor) => ({{ state: ok(descriptor) ? 'granted' : 'prompt' }}) }} }};\nif (process.versions.deno && !ok({{ name: 'sys', kind: 'systemMemoryInfo' }})) process.constrainedMemory = os.totalmem = () => {{ throw new Error('NotCapable'); }};")).unwrap();
+            for file in ["cpus.cjs", "keys.cjs"] {
+                let output = std::process::Command::new("node")
+                    .args(["-r", &stub.display().to_string()])
+                    .args(["-r", &dir.join(file).display().to_string()])
+                    .args(["-e", script])
+                    .env_clear()
+                    .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                    .env("CLAUDECODE", "1")
+                    .env("CLOUDROOM_APP_ANTHROPIC_API_KEY", "app")
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout),
+                    expected,
+                    "{file} {setup} {granted}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
             }
         }
         let _ = fs::remove_dir_all(dir);

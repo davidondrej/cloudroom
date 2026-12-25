@@ -181,7 +181,7 @@ describe("public thread pinning", () => {
     });
   });
 
-  it("maps pinned reorder conflicts", async () => {
+  it("rejects reorder conflicts without detaching or pinning a child", async () => {
     await withTestHarness(async (harness) => {
       const { host } = seedHostSession(harness.deps, {
         id: "host-thread-pinning-reorder-conflicts",
@@ -195,6 +195,7 @@ describe("public thread pinning", () => {
       });
       const unpinnedThread = seedThread(harness.deps, {
         projectId: project.id,
+        parentThreadId: pinnedThread.id,
       });
 
       const notPinnedResponse = await harness.app.request(
@@ -241,6 +242,19 @@ describe("public thread pinning", () => {
         code: "invalid_request",
         message: "Pinned thread order changed",
       });
+
+      const drop = await harness.app.request(
+        `/api/v1/threads/${unpinnedThread.id}/pin`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            detachFromParentId: pinnedThread.id,
+            position: { previousThreadId: "thr_missing", nextThreadId: null },
+          }),
+        },
+      );
+      expect(drop.status).toBe(409);
+      expect(getThread(harness.db, unpinnedThread.id)).toEqual(unpinnedThread);
     });
   });
 });

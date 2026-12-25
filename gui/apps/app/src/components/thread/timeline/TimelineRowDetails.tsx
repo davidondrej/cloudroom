@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   assertNever,
   fileNameFromPath,
@@ -25,7 +25,12 @@ import {
   type TimelineWorkRowFullOutput,
   type TimelineWorkRowFullOutputState,
 } from "./useTimelineWorkRowFullOutput.js";
-import { buildThreadHostFileContentUrl } from "@/lib/file-content-urls";
+import {
+  getImageDimensions,
+  rememberImageDimensions,
+} from "@/lib/composer/image-previews";
+import { buildThreadHostFileContentUrl } from "@/lib/links/content-urls";
+import { useCloudImageRetry } from "@/cloud/cloud-image-retry";
 import type { ThreadTimelineImageViewSrcResolver } from "./types.js";
 
 interface WorkRowBodyProps {
@@ -80,29 +85,32 @@ function resolveImageViewSource({
 }
 
 function ImageWorkRowBody({ resolveImageViewSrc, row }: ImageWorkRowBodyProps) {
-  const [loadError, setLoadError] = useState(false);
+  const [failedKey, setFailedKey] = useState<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const imageSrc = resolveImageViewSource({ resolveImageViewSrc, row });
+  const cloudImage = useCloudImageRetry(imageSrc ?? "");
+  const activeSrc = imageSrc ? cloudImage.src : null;
+  const imageKey = `${activeSrc ?? ""}|${row.completedAt ?? ""}|${row.status}`;
+  const loadError = failedKey === imageKey;
   const imageName = row.path ? fileNameFromPath(row.path) : "";
   const imageAlt = `${row.workKind === "image-generation" ? "Generated" : "Viewed"} image: ${imageName}`;
 
-  useEffect(() => {
-    setLoadError(false);
-    setLightboxOpen(false);
-  }, [imageSrc, row.completedAt, row.status]);
-
-  if (loadError || !imageSrc) {
+  if (cloudImage.waitingForWake || loadError || !activeSrc || !imageSrc) {
     return (
       <EmptyStatePanel className="rounded-lg">
         <div className="whitespace-pre-wrap break-words">
           {row.workKind === "image-generation" && row.error
             ? row.error
-            : "Image preview unavailable."}
+            : cloudImage.waitingForWake
+              ? "Image loads when this thread wakes."
+              : "Image preview unavailable."}
         </div>
         <div className="mt-1 break-all font-mono text-xs">{row.path}</div>
       </EmptyStatePanel>
     );
   }
+
+  const cachedDims = getImageDimensions(imageSrc);
 
   return (
     <>
@@ -113,17 +121,30 @@ function ImageWorkRowBody({ resolveImageViewSrc, row }: ImageWorkRowBodyProps) {
         aria-label={`Open image preview: ${imageName}`}
       >
         <img
-          src={imageSrc}
+          src={activeSrc}
           alt=""
+          width={cachedDims?.width}
+          height={cachedDims?.height}
           className="block h-auto w-full object-contain"
-          loading="lazy"
+          style={cachedDims ? undefined : { aspectRatio: "auto 4 / 3" }}
+          loading={cachedDims ? undefined : "lazy"}
           decoding="async"
-          onError={() => setLoadError(true)}
+          onLoad={(event) => {
+            cloudImage.onLoad();
+            const { naturalWidth, naturalHeight } = event.currentTarget;
+            if (naturalWidth > 0 && naturalHeight > 0) {
+              rememberImageDimensions(imageSrc, naturalWidth, naturalHeight);
+            }
+          }}
+          onError={() => {
+            cloudImage.onError();
+            setFailedKey(imageKey);
+          }}
         />
       </button>
       <ImageLightbox
         imageAlt={imageAlt}
-        imageSrc={lightboxOpen ? imageSrc : null}
+        imageSrc={lightboxOpen ? activeSrc : null}
         onClose={() => setLightboxOpen(false)}
         title={imageAlt}
       />

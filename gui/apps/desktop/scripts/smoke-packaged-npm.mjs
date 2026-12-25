@@ -198,6 +198,7 @@ async function auditBundledPi(piRoot, runtimeDeps) {
   for (const dep of runtimeDeps) {
     resolvedDeps[dep] = await resolveInsidePiNodeModules(dep, cliUrl);
   }
+  await resolveInsidePiNodeModules("quickjs-wasi/quickjs.wasm", cliUrl);
 
   const photonEntry = resolvedDeps["@silvia-odwyer/photon-node"];
   assert.ok(

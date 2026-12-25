@@ -15,6 +15,7 @@ import {
   ROOM_DESKTOP_GET_INFO_CHANNEL,
   ROOM_DESKTOP_INFO_CHANGED_CHANNEL,
   ROOM_DESKTOP_INSTALL_UPDATE_CHANNEL,
+  ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL,
   ROOM_DESKTOP_SET_THEME_CHANNEL,
 } from "../src/desktop-update-ipc.js";
 import {
@@ -116,10 +117,16 @@ const electronMock = vi.hoisted(() => {
       },
     },
     ipcRenderer: {
-      invoke(channel: string): Promise<RoomDesktopInfo | RoomDesktopWindowState> {
+      invoke(
+        channel: string,
+      ): Promise<RoomDesktopInfo | RoomDesktopWindowState | boolean> {
         invokeCalls.push(channel);
         if (channel === "room-desktop:get-window-state") {
           return Promise.resolve(desktopWindowState);
+        }
+        // Main's answer when the system browser didn't open (#4251).
+        if (channel === "room-desktop:open-external-url") {
+          return Promise.resolve(false);
         }
         return Promise.resolve(desktopInfo);
       },
@@ -220,6 +227,7 @@ describe("desktop preload browser API", () => {
     expect(Object.keys(api.browser).sort()).toEqual([
       ...[
       "attach",
+      "captureStill",
       "detach",
       "findInPage",
       "focus",
@@ -597,6 +605,15 @@ describe("desktop preload browser API", () => {
       },
     });
     expect(api.serverDaemonLogsAvailable).toBe(true);
+  });
+
+  it("returns main's answer for external links, so sign-in learns the browser didn't open", async () => {
+    await expect(
+      api.openExternalUrl("https://www.cloudroom.dev/desktop"),
+    ).resolves.toBe(false);
+    expect(electronMock.invokeCalls).toContain(
+      ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL,
+    );
   });
 
   it("answers unhandled close-window requests so main closes the window", () => {

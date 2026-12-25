@@ -12,6 +12,7 @@ import type { TimelineNonOperationSystemRow } from "@cloudroom/server-contract";
 import { ANTIGRAVITY_QUOTA_USED_UP } from "@cloudroom/thread-view";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import { Switch } from "@cloudroom/shared-ui/switch";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -22,24 +23,32 @@ import {
 } from "@cloudroom/shared-ui/dropdown-menu";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { formatUsageReset } from "@cloudroom/shared-ui/lib/usage-format";
+import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
 import { useUpdateThread } from "@/hooks/mutations/thread-state-mutations";
-import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
-import { sdk } from "@/lib/sdk";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
+import { sdk } from "@/lib/net/sdk";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
-import { useThread } from "@/hooks/queries/thread-queries";
 import {
   getProviderIconInfo,
   getProviderIconTintStyle,
-} from "@/lib/provider-icon";
+} from "@/lib/display/provider-icons";
 import {
   restartProviderModels,
   useProviderCliFix,
 } from "@/components/pickers/ModelUnavailable";
 import { ModelReasoningPicker } from "@/components/pickers/ModelReasoningPicker";
+import {
+  checkUncensoredGate,
+  UncensoredGateDialog,
+  type UncensoredGateState,
+} from "@/components/pickers/UncensoredGateDialog";
 import { AntigravityCloudDialog } from "@/components/AntigravityCloudLogin";
 import {
   CLOUDROOM_AGENT_ID,
+  CLOUDROOM_DEFAULT_MODEL,
+  cloudroomModelLabel,
+  GEMINI_AGENT_ID,
   usePlanLimitAgents,
   type PlanLimitAgent,
 } from "./plan-limit-agents";
@@ -72,9 +81,11 @@ const SWITCH_STALE_MS = 3 * 60_000;
 /** "Retry at" wakes the thread a minute after the reset. */
 const RETRY_NAME = "Wake: retry after the plan limit";
 const RETRY_DELAY_MS = 60_000;
+/** The card's retry is a wake event too, so whatever refreshes the thread's wake events refreshes the card. */
+export const wakeKey = (threadId: string) => ["wake-events", threadId];
 const retryKey = (threadId: string, projectId: string | undefined) => [
+  ...wakeKey(threadId),
   RETRY_NAME,
-  threadId,
   projectId,
 ];
 
@@ -82,24 +93,32 @@ const retryKey = (threadId: string, projectId: string | undefined) => [
  *  A refusal (say OpenAI's cybersecurity filter) gets the same card without the account switch: every account has the
  *  same filter (ADR 20261119-091500). */
 export function PlanLimitRow({
+  creditsTitle,
   rowId,
   rowAt,
   threadId,
+  limitProvider,
   switched,
   refusal = false,
+  refusalModel,
   title,
   detail = null,
   className,
 }: {
+  creditsTitle?: string | undefined;
   /** The limit's timeline row: its card counts as viewed once per app run. */
   rowId: string;
   /** When the limit stopped the turn (ms). */
   rowAt: number;
   threadId: string;
+  /** The agent that hit the limit, once a later switch named it. */
+  limitProvider?: string | undefined;
   /** The thread already moved to another agent with resend: the card shows it picking up. */
   switched?: PlanLimitSwitch | undefined;
   /** The provider refused the work instead of hitting a limit. */
   refusal?: boolean | undefined;
+  /** The model that ran the refusing turn (used to name the model on multi-model harnesses like Cloudroom). */
+  refusalModel?: string | undefined;
   title?: string | undefined;
   /** The provider's own words, folded away on a refusal. */
   detail?: string | null;
@@ -109,6 +128,7 @@ export function PlanLimitRow({
     thread,
     environmentId,
     model,
+    selfModel,
     self,
     selfResetsAt,
     selfLimit,
@@ -119,7 +139,8 @@ export function PlanLimitRow({
     primary,
     cloudroomAgent,
     cloudroomAgentMissing,
-  } = usePlanLimitAgents(threadId);
+    uncensoredAgent,
+  } = usePlanLimitAgents(threadId, { refusal, refusalModel });
   // Cloudroom Agent that isn't on this computer yet is installed by the same click, then takes over.
   const agentInstall = useProviderCliFix(
     CLOUDROOM_AGENT_ID,
@@ -130,9 +151,10 @@ export function PlanLimitRow({
   const isCloud = thread?.executionTarget === "cloud";
   const environmentQuery = useEnvironment(isCloud ? null : environmentId);
   const hostId = environmentQuery.data?.hostId ?? null;
-  const systemConfig = useSystemConfig({
-    enabled: !isCloud && Boolean(hostId),
-  });
+  const systemConfig = useSystemConfig();
+  const generalSettings = systemConfig.data?.generalSettings;
+  const updateGeneralSettings = useUpdateGeneralSettings();
+  const neverStopEnabled = generalSettings?.neverStopEnabled === true;
   const hostKnown =
     isCloud ||
     ((!environmentId || !environmentQuery.isPending) &&
@@ -147,10 +169,22 @@ export function PlanLimitRow({
   const [busy, setBusy] = useState<string | null>(null);
   const [showDetail, setShowDetail] = useState(false);
   const [signIn, setSignIn] = useState(false);
+  const [uncensoredGate, setUncensoredGate] =
+    useState<UncensoredGateState | null>(null);
+  const [pendingUncensored, setPendingUncensored] =
+    useState<PlanLimitAgent | null>(null);
+  const [checkingUncensored, setCheckingUncensored] = useState(false);
+  const uncensoredGenRef = useRef(0);
+  useEffect(() => {
+    uncensoredGenRef.current += 1;
+    return () => {
+      uncensoredGenRef.current += 1;
+    };
+  }, [threadId]);
   const navigate = useNavigate();
-  // Kept from the click: the thread moves to `to` midway, and `from` is the agent that hit the limit.
+  // Kept from the click: the thread moves to `to` midway, and `from` is the agent or model that stopped.
   const [switching, setSwitching] = useState<{
-    from: Agent | null;
+    from: Pick<Agent, "name"> | null;
     to: PlanLimitAgent;
     startedAt: number;
   } | null>(null);
@@ -174,6 +208,7 @@ export function PlanLimitRow({
       const queryKey = retryKey(threadId, args.projectId);
       await queryClient.cancelQueries({ queryKey });
       queryClient.setQueryData(queryKey, runAt - RETRY_DELAY_MS);
+      void queryClient.invalidateQueries({ queryKey: wakeKey(threadId), exact: true });
     },
   });
   // After a new Cloud sign-in, the turn the limit stopped runs again.
@@ -189,15 +224,56 @@ export function PlanLimitRow({
     return () => clearTimeout(timer);
   }, [busy, pending]);
   const stopped = status === "idle" || status === "error";
-  const switchTo = (agent: PlanLimitAgent) => {
-    setSwitching({ from: self, to: agent, startedAt: Date.now() });
+  const noticeResetAt = relativeResetAt(detail, rowAt);
+  const resetsAt =
+    selfResetsAt ||
+    (noticeResetAt === null || noticeResetAt <= Date.now()
+      ? null
+      : new Date(noticeResetAt).toISOString());
+  const resetsAtMs = resetsAt ? Date.parse(resetsAt) : null;
+  const effectiveLimitLabel =
+    modelLimitName(detail) ??
+    (selfLimit !== "plan limit" ? selfLimit : limitName(detail));
+  const activeRefusalModel = refusalModel ?? (model || undefined);
+  const switchTo = (
+    agent: PlanLimitAgent,
+    bridgeOptions?: { auto?: boolean },
+  ) => {
+    const isBridge =
+      !refusal && !creditsTitle && agent.providerId === CLOUDROOM_AGENT_ID;
+    const from =
+      refusal && thread
+        ? {
+            name: refusalSubject({
+              providerId: thread.providerId,
+              providerName: self?.name ?? thread.providerId,
+              model: activeRefusalModel,
+              modelDisplayName: selfModel?.displayName,
+              modelCreator: selfModel?.modelInfo?.creator,
+            }).pastName,
+          }
+        : self;
+    setSwitching({ from, to: agent, startedAt: Date.now() });
     update.mutate(
       {
         id: threadId,
         providerId: agent.providerId,
         model: agent.model,
-        reasoningLevel: agent.reasoningLevel,
+        ...(isCloud ? { reasoningLevel: agent.reasoningLevel } : {}),
         resend: true,
+        ...(isBridge
+          ? {
+              neverStop: {
+                kind: "bridge" as const,
+                auto: bridgeOptions?.auto === true,
+                resetsAtMs:
+                  resetsAtMs !== null && Number.isFinite(resetsAtMs)
+                    ? resetsAtMs
+                    : null,
+                limitLabel: effectiveLimitLabel,
+              },
+            }
+          : {}),
       },
       {
         onSuccess: () =>
@@ -207,6 +283,24 @@ export function PlanLimitRow({
         onError: () => setSwitching(null),
       },
     );
+  };
+  const continueWithUncensored = async (agent: PlanLimitAgent) => {
+    if (checkingUncensored) return;
+    const gen = uncensoredGenRef.current;
+    setCheckingUncensored(true);
+    try {
+      const result = await checkUncensoredGate();
+      if (uncensoredGenRef.current !== gen) return;
+      // If the check fails (e.g. transient outage), let the server enforce the gate.
+      if (result === "ready" || result.kind === "error") {
+        switchTo(agent);
+        return;
+      }
+      setPendingUncensored(agent);
+      setUncensoredGate(result);
+    } finally {
+      if (uncensoredGenRef.current === gen) setCheckingUncensored(false);
+    }
   };
   const installing = agentInstall?.installing ?? false;
   const canInstall = agentInstall !== null;
@@ -248,13 +342,13 @@ export function PlanLimitRow({
   const waitingRetry = useWaitingRetry(
     thread?.projectId,
     threadId,
-    shown && !refusal,
+    shown && !refusal && !creditsTitle,
   );
   const provider = thread?.providerId ?? "";
   const execution =
     thread?.executionTarget === "cloud" ? "cloud_sandbox" : "local";
   useEffect(() => {
-    if (!shown || refusal || !accounts.loaded || !agentsLoaded) return;
+    if (!shown || refusal || creditsTitle || !accounts.loaded || !agentsLoaded) return;
     if (Date.now() - rowAt > CARD_VIEW_MS) return;
     reportLimitCardViewed({
       key: rowId,
@@ -263,14 +357,29 @@ export function PlanLimitRow({
       can_switch_account: accounts.others.length > 0,
       other_agents: agents.length,
     });
-  }, [shown, refusal, accounts.loaded, agentsLoaded, rowId, rowAt, provider, execution, accounts.others.length, agents.length]);
+  }, [shown, refusal, creditsTitle, accounts.loaded, agentsLoaded, rowId, rowAt, provider, execution, accounts.others.length, agents.length]);
   if (!thread) return null;
-  if (switching || switched) {
+  const autoSwitchFailed =
+    switched?.auto === true &&
+    stopped &&
+    (thread.status === "error" || now - switched.at > SWITCH_STALE_MS);
+  if ((switching || switched) && !autoSwitchFailed) {
+    if (switched?.auto) {
+      return (
+        <NeverStopRelaySeam
+          switched={switched}
+          detail={detail}
+          className={className}
+        />
+      );
+    }
     if (switched && stopped && now - switched.at > SWITCH_STALE_MS) {
       return (
         <PlanLimitSwitchedRow
+          creditsTitle={creditsTitle}
           switched={switched}
           refusal={refusal}
+          refusalModel={refusalModel}
           detail={detail}
           className={className}
         />
@@ -279,9 +388,21 @@ export function PlanLimitRow({
     const to = switching?.to ?? agentOf(switched!.to);
     const landed =
       switched !== undefined || thread.providerId === switching?.to.providerId;
+    const switchedFrom = switched
+      ? refusal
+        ? {
+            name: refusalSubject({
+              providerId: switched.from,
+              providerName: agentOf(switched.from).name,
+              model: refusalModel,
+            }).pastName,
+          }
+        : agentOf(switched.from)
+      : null;
     return (
       <SwitchChecklist
-        from={switching?.from ?? (switched ? agentOf(switched.from) : null)}
+        creditsTitle={creditsTitle}
+        from={switching?.from ?? switchedFrom}
         to={to}
         refusal={refusal}
         step={!landed ? 0 : status === "active" ? 2 : 1}
@@ -296,9 +417,11 @@ export function PlanLimitRow({
   if (!stopped) {
     return (
       <PlanLimitPastRow
-        threadId={threadId}
+        creditsTitle={creditsTitle}
+        provider={limitProvider ?? thread.providerId}
         rowAt={rowAt}
         refusal={refusal}
+        refusalModel={activeRefusalModel}
         title={title}
         detail={detail}
         className={className}
@@ -321,28 +444,150 @@ export function PlanLimitRow({
     });
   };
   const name = self?.name ?? thread.providerId;
-  const limit =
-    modelLimitName(detail) ??
-    (selfLimit !== "plan limit" ? selfLimit : limitName(detail));
-  const reset = formatUsageReset(selfResetsAt) ?? detailReset(detail, rowAt);
+  const limit = effectiveLimitLabel;
+  const reset = creditsTitle ? null : formatUsageReset(resetsAt) ?? detailReset(detail, rowAt);
   const canSwitch = !refusal && (cloudAgy || accounts.others.length > 0);
   const inUse = accounts.inUse;
   const listed = accounts.others;
-  const vendor = thread.providerId === "codex" ? "OpenAI" : name;
+  const subject = refusal
+    ? refusalSubject({
+        providerId: thread.providerId,
+        providerName: name,
+        model: activeRefusalModel,
+        modelDisplayName: selfModel?.displayName,
+        modelCreator: selfModel?.modelInfo?.creator,
+      })
+    : null;
   const SelfIcon = self?.icon;
-  const retryAt = refusal
+  const retryAt = refusal || creditsTitle
     ? null
-    : (waitingRetry ?? (selfResetsAt ? Date.parse(selfResetsAt) : null));
+    : (waitingRetry ?? (resetsAt ? Date.parse(resetsAt) : null));
   const retryScheduled = waitingRetry !== null;
   const settingUp = setup === "running" || installing;
   const setupFailed = setup === "failed" && !installing && !cloudroomAgent;
   // Setup keeps the button while the agent is neither missing nor listed yet.
   const offersAgent = cloudroomAgent !== null || canInstall || setup !== null;
+  const cloudroomFastModels =
+    cloudroomAgent?.models.filter((choice) => choice.tier !== "frontier") ?? [];
+  const cloudroomFrontierModels =
+    cloudroomAgent?.models.filter((choice) => choice.tier === "frontier") ?? [];
+  const cloudroomButton = offersAgent ? (
+    cloudroomAgent && cloudroomAgent.models.length > 0 ? (
+      <SplitButton
+        logo={cloudroomAgent}
+        label={`Continue with ${cloudroomAgent.modelLabel}`}
+        variant={refusal ? "outline" : "contrast"}
+        disabled={settingUp}
+        onClick={() => switchTo(cloudroomAgent)}
+        menuLabel="Cloudroom Agent · Fast & low credit"
+        moreLabel="Choose Cloudroom model"
+      >
+        {cloudroomFastModels.map((choice) => (
+          <MenuRow
+            key={choice.model}
+            logo={cloudroomAgent}
+            label={choice.modelLabel}
+            detail={choice.detail}
+            checked={choice.model === cloudroomAgent.model}
+            onSelect={() => switchTo({ ...cloudroomAgent, ...choice })}
+          />
+        ))}
+        {cloudroomFrontierModels.length > 0 ? (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel className="font-normal text-subtle-foreground">
+              API-rate models · uses more credits
+            </DropdownMenuLabel>
+            {cloudroomFrontierModels.map((choice) => (
+              <MenuRow
+                key={choice.model}
+                logo={cloudroomAgent}
+                label={choice.modelLabel}
+                detail={choice.detail}
+                checked={choice.model === cloudroomAgent.model}
+                onSelect={() => switchTo({ ...cloudroomAgent, ...choice })}
+              />
+            ))}
+          </>
+        ) : null}
+      </SplitButton>
+    ) : (
+      <Button
+        type="button"
+        size="sm"
+        variant={refusal ? "outline" : "contrast"}
+        disabled={settingUp}
+        onClick={() =>
+          cloudroomAgent ? switchTo(cloudroomAgent) : setUpAgent()
+        }
+      >
+        {settingUp ? (
+          <Icon
+            name="Spinner"
+            className="size-3.5 animate-spin"
+            aria-hidden
+          />
+        ) : (
+          <LogoIcon logo={agentOf(CLOUDROOM_AGENT_ID)} className="size-3.5" />
+        )}
+        {installing
+          ? "Installing Cloudroom"
+          : settingUp
+            ? "Checking Cloudroom"
+            : setupFailed
+              ? "Retry Cloudroom"
+              : cloudroomAgent
+                ? `Continue with ${cloudroomAgent.modelLabel}`
+                : "Continue with Cloudroom"}
+      </Button>
+    )
+  ) : null;
+  const handleToggleNeverStop = (checked: boolean) => {
+    if (!generalSettings) return;
+    updateGeneralSettings.mutate({
+      ...generalSettings,
+      neverStopEnabled: checked,
+      ...(cloudroomAgent?.model
+        ? { neverStopModel: cloudroomAgent.model }
+        : {}),
+    });
+    if (checked) {
+      if (cloudroomAgent) switchTo(cloudroomAgent, { auto: true });
+      else setUpAgent();
+    }
+  };
+  const freeAgents = agents.filter((agent) => agent.resetsAt === null);
+  const otherFreeAgents = primary
+    ? freeAgents.filter((agent) => agent.providerId !== primary.providerId)
+    : [];
+  const uncensoredButton = uncensoredAgent ? (
+    <SplitButton
+      logo={uncensoredAgent}
+      label="Continue with Uncensored"
+      variant={refusal ? "default" : "outline"}
+      disabled={checkingUncensored}
+      onClick={() => void continueWithUncensored(uncensoredAgent)}
+      menuLabel="Continue on"
+      moreLabel="Choose Uncensored model"
+    >
+      {uncensoredAgent.models.map((choice) => (
+        <MenuRow
+          key={choice.model}
+          logo={uncensoredAgent}
+          label={choice.modelLabel}
+          detail={choice.detail}
+          onSelect={() =>
+            void continueWithUncensored({ ...uncensoredAgent, ...choice })
+          }
+        />
+      ))}
+    </SplitButton>
+  ) : null;
 
   return (
     <div className={cn("flex flex-col gap-3 py-1", className)}>
       <p className="flex items-center gap-2.5 text-base font-semibold text-foreground">
-        {SelfIcon ? (
+        {SelfIcon && !subject?.hideAgentIcon ? (
           <SelfIcon className="size-[18px] shrink-0 text-muted-foreground" />
         ) : (
           <Icon
@@ -351,10 +596,10 @@ export function PlanLimitRow({
             aria-hidden
           />
         )}
-        {refusal ? `${name} refused this task` : `${name} hit its ${limit}`}
-        {refusal || reset ? (
+        {creditsTitle ?? (subject ? `${subject.activeName} refused this task` : `${name} hit its ${limit}`)}
+        {subject || reset ? (
           <span className="text-sm font-normal text-muted-foreground">
-            {refusal ? `${vendor}'s safety filter` : reset}
+            {subject ? subject.filterLabel : reset}
           </span>
         ) : null}
       </p>
@@ -369,115 +614,141 @@ export function PlanLimitRow({
             {busy}
           </Button>
         </div>
-      ) : canSwitch || primary || retryAt || offersAgent ? (
-        <div className="flex flex-wrap items-center gap-2 pl-7">
-          {canSwitch ? (
-            <SplitButton
-              logo={self}
-              label="Switch account"
-              onClick={() =>
-                pickAccount(nextAccount(accounts.others, model)?.id)
-              }
-              menuLabel="Switch to"
-              moreLabel="Other accounts"
-            >
-              {listed.map((account) => (
-                <MenuRow
-                  key={account.id}
-                  logo={self}
-                  label={account.label}
-                  detail={atLimit(account, model) ? "At limit" : null}
-                  onSelect={() => pickAccount(account.id)}
+      ) : canSwitch || primary || uncensoredButton || retryAt || offersAgent ? (
+        <div className="flex flex-col gap-2.5 pl-7">
+          <div className="flex flex-wrap items-center gap-2">
+            {refusal ? uncensoredButton : cloudroomButton}
+            {canSwitch ? (
+              <SplitButton
+                logo={self}
+                label="Switch account"
+                onClick={() =>
+                  pickAccount(nextAccount(accounts.others, model)?.id)
+                }
+                menuLabel="Switch to"
+                moreLabel="Other accounts"
+              >
+                {listed.map((account) => (
+                  <MenuRow
+                    key={account.id}
+                    logo={self}
+                    label={account.label}
+                    detail={atLimit(account, model) ? "At limit" : null}
+                    onSelect={() => pickAccount(account.id)}
+                  />
+                ))}
+                {inUse ? (
+                  <>
+                    <DropdownMenuSeparator />
+                    <MenuRow logo={self} label={inUse.label} checked />
+                  </>
+                ) : null}
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  className="gap-2"
+                  onSelect={() =>
+                    navigate(
+                      `/settings/plugins/accounts?agent=${encodeURIComponent(thread.providerId)}`,
+                    )
+                  }
+                >
+                  <Icon name="Settings" className="size-4" aria-hidden />
+                  Manage accounts
+                </DropdownMenuItem>
+              </SplitButton>
+            ) : null}
+            {primary ? (
+              refusal && primary.providerId === GEMINI_AGENT_ID ? (
+                <SplitButton
+                  logo={primary}
+                  label="Continue with Gemini"
+                  onClick={() => switchTo(primary)}
+                  menuLabel="Continue on"
+                  moreLabel="Choose model or agent"
+                >
+                  {primary.models.map((choice) => (
+                    <MenuRow
+                      key={choice.model}
+                      logo={primary}
+                      label={choice.modelLabel}
+                      detail={choice.detail}
+                      onSelect={() => switchTo({ ...primary, ...choice })}
+                    />
+                  ))}
+                  {otherFreeAgents.length > 0 ? (
+                    <>
+                      <DropdownMenuSeparator />
+                      {otherFreeAgents.map((other) => (
+                        <MenuRow
+                          key={other.providerId}
+                          logo={other}
+                          label={other.name}
+                          detail={other.modelLabel}
+                          onSelect={() => switchTo(other)}
+                        />
+                      ))}
+                    </>
+                  ) : null}
+                </SplitButton>
+              ) : (
+                <ContinuePicker
+                  key={primary.providerId}
+                  primary={primary}
+                  agents={freeAgents}
+                  environmentId={environmentId}
+                  hideLocalOnly={isCloud}
+                  onPick={switchTo}
                 />
-              ))}
-              {inUse ? (
-                <>
-                  <DropdownMenuSeparator />
-                  <MenuRow logo={self} label={inUse.label} checked />
-                </>
-              ) : null}
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                className="gap-2"
-                onSelect={() =>
-                  navigate(
-                    `/settings/plugins/accounts?agent=${encodeURIComponent(thread.providerId)}`,
-                  )
+              )
+            ) : null}
+            {!refusal ? uncensoredButton : cloudroomButton}
+            {retryAt ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={retry.isPending || retryScheduled}
+                onClick={() =>
+                  retry.mutate({
+                    projectId: thread.projectId,
+                    threadId,
+                    providerId: thread.providerId,
+                    model,
+                    reasoningLevel,
+                    permissionMode,
+                    runAt: retryAt,
+                  })
                 }
               >
-                <Icon name="Settings" className="size-4" aria-hidden />
-                Manage accounts
-              </DropdownMenuItem>
-            </SplitButton>
-          ) : null}
-          {primary ? (
-            <ContinuePicker
-              key={primary.providerId}
-              primary={primary}
-              agents={agents.filter((agent) => agent.resetsAt === null)}
-              environmentId={environmentId}
-              hideLocalOnly={isCloud}
-              onPick={switchTo}
-            />
-          ) : null}
-          {offersAgent ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={settingUp}
-              onClick={() =>
-                cloudroomAgent ? switchTo(cloudroomAgent) : setUpAgent()
-              }
-            >
-              {settingUp ? (
                 <Icon
-                  name="Spinner"
-                  className="size-3.5 animate-spin"
+                  name={retryScheduled ? "Check" : "Clock"}
+                  className="size-3.5"
                   aria-hidden
                 />
-              ) : (
-                <LogoIcon logo={agentOf(CLOUDROOM_AGENT_ID)} className="size-3.5" />
-              )}
-              {installing
-                ? "Installing Cloudroom Agent"
-                : settingUp
-                  ? "Checking Cloudroom Agent"
-                  : setupFailed
-                    ? "Retry Cloudroom Agent"
-                    : "Continue with Cloudroom Agent"}
-            </Button>
-          ) : null}
-          {retryAt ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              disabled={retry.isPending || retryScheduled}
-              onClick={() =>
-                retry.mutate({
-                  projectId: thread.projectId,
-                  threadId,
-                  providerId: thread.providerId,
-                  model,
-                  reasoningLevel,
-                  permissionMode,
-                  runAt: retryAt,
-                })
-              }
-            >
-              <Icon
-                name={retryScheduled ? "Check" : "Clock"}
-                className="size-3.5"
-                aria-hidden
+                {retryScheduled ? "Retries" : "Retry"} at {clockTime(retryAt)}
+              </Button>
+            ) : null}
+            {setupFailed ? (
+              <span role="status" className="text-sm text-muted-foreground">
+                Cloudroom didn't finish setting up.
+              </span>
+            ) : null}
+          </div>
+          {!refusal && !creditsTitle && offersAgent && generalSettings ? (
+            <label className="flex w-fit cursor-pointer items-center gap-2 text-xs text-muted-foreground hover:text-foreground">
+              <Switch
+                checked={neverStopEnabled}
+                disabled={updateGeneralSettings.isPending || settingUp}
+                onCheckedChange={handleToggleNeverStop}
+                aria-label="Auto-continue on plan limits"
               />
-              {retryScheduled ? "Retries" : "Retry"} at {clockTime(retryAt)}
-            </Button>
-          ) : null}
-          {setupFailed ? (
-            <span role="status" className="text-sm text-muted-foreground">
-              Cloudroom Agent didn't finish setting up.
-            </span>
+              <span>
+                Auto-continue on Cloudroom (
+                {cloudroomAgent?.modelLabel ??
+                  cloudroomModelLabel(CLOUDROOM_DEFAULT_MODEL)}
+                ) when limits hit
+              </span>
+            </label>
           ) : null}
         </div>
       ) : null}
@@ -491,14 +762,36 @@ export function PlanLimitRow({
           }}
         />
       ) : null}
-      {refusal && detail ? (
+      {uncensoredGate ? (
+        <UncensoredGateDialog
+          gate={uncensoredGate}
+          onClose={() => {
+            setUncensoredGate(null);
+            setPendingUncensored(null);
+          }}
+          onGateChange={setUncensoredGate}
+          onConfirmed={() => {
+            const target = pendingUncensored;
+            setUncensoredGate(null);
+            setPendingUncensored(null);
+            if (target) switchTo(target);
+          }}
+        />
+      ) : null}
+      {/* Uncensored's own 429 says what to do next ("pick another model"), and it has no accounts to switch (#3960). */}
+      {!refusal && thread.providerId === "uncensored" && detail ? (
+        <p className="max-w-[620px] whitespace-pre-wrap pl-7 text-sm text-muted-foreground">
+          {detail}
+        </p>
+      ) : null}
+      {subject && detail ? (
         <div className="pl-7 text-sm text-muted-foreground">
           <button
             type="button"
             className="flex items-center gap-1 hover:text-foreground"
             onClick={() => setShowDetail(!showDetail)}
           >
-            {vendor}'s message
+            {subject.messageLabel}
             <Icon
               name={showDetail ? "ChevronDown" : "ChevronRight"}
               className="size-3.5"
@@ -515,7 +808,7 @@ export function PlanLimitRow({
 }
 
 /** "Retry at 21:32": a one-time wake of this thread just after the reset, the same loop `room-cli wake` creates. */
-async function scheduleRetry(args: {
+export async function scheduleRetry(args: {
   projectId: string;
   threadId: string;
   providerId: string;
@@ -552,7 +845,7 @@ async function scheduleRetry(args: {
 }
 
 /** The reset time of this thread's "Retry at" wake that hasn't run yet, so the card keeps "Retries at" when it
- *  mounts again (#3497). A one-time loop turns off when it runs. */
+ *  mounts again (#3497). A wake event turns off when it runs. */
 function useWaitingRetry(
   projectId: string | undefined,
   threadId: string,
@@ -588,8 +881,12 @@ function useWaitingRetry(
   return data ?? null;
 }
 
-function clockTime(at: number): string {
-  return new Date(at).toLocaleTimeString([], {
+/** "09:59 PM", with the day ("Sat 09:59 PM") when it isn't today. */
+export function clockTime(at: number): string {
+  const date = new Date(at);
+  const today = date.toDateString() === new Date().toDateString();
+  return date.toLocaleString([], {
+    ...(today ? {} : { weekday: "short" as const }),
     hour: "2-digit",
     minute: "2-digit",
   });
@@ -597,7 +894,8 @@ function clockTime(at: number): string {
 
 /** Each step is a real signal: the switch request (new agent starting), the thread on the new agent (hidden "continue"
  *  with the conversation on its way), then its turn running. The card goes once the new agent shows output. */
-function SwitchChecklist({
+export function SwitchChecklist({
+  creditsTitle,
   from,
   to,
   step,
@@ -605,8 +903,9 @@ function SwitchChecklist({
   refusal,
   className,
 }: {
+  creditsTitle?: string | undefined;
   refusal: boolean;
-  from: Agent | null;
+  from: Pick<Agent, "name"> | null;
   to: Agent;
   step: number;
   seconds: number;
@@ -628,8 +927,7 @@ function SwitchChecklist({
       </p>
       <ul className="flex flex-col gap-2 pl-7 text-sm">
         <SwitchStep state="done">
-          {from?.name ?? "The last agent"}{" "}
-          {refusal ? "refused the task" : "hit its plan limit"}
+          {creditsTitle ?? `${from?.name ?? "The last agent"} ${refusal ? "refused the task" : "hit its plan limit"}`}
         </SwitchStep>
         {steps.map((label, index) => (
           <SwitchStep
@@ -670,21 +968,121 @@ function SwitchStep({
   );
 }
 
-/** After a switch, the plan-limit row is one line: who hit the limit and who took over. */
-export function PlanLimitSwitchedRow({
+/** Hairline inline relay seam shown when Never Stop auto-bridges a plan limit (Design 4). */
+export function NeverStopRelaySeam({
   switched,
-  refusal = false,
   detail = null,
   className,
 }: {
   switched: PlanLimitSwitch;
-  refusal?: boolean | undefined;
   detail?: string | null;
   className?: string;
 }) {
   const agentOf = useAgentOf();
+  const autoReturn =
+    useSystemConfig().data?.generalSettings?.neverStopAutoReturn ?? true;
+  const to = agentOf(switched.to);
+  const label = switched.limitLabel ?? limitName(detail);
+  const shortLimit = label.replace(/^5-hour limit$/iu, "5h limit");
+  const modelLabel = switched.model
+    ? cloudroomModelLabel(switched.model)
+    : to.name;
+  const returnsLabel =
+    autoReturn &&
+    switched.resetsAtMs !== null &&
+    switched.resetsAtMs !== undefined &&
+    Number.isFinite(switched.resetsAtMs)
+      ? `Returns ${clockTime(switched.resetsAtMs)}`
+      : null;
+
+  return (
+    <div
+      className={cn(
+        "flex items-center gap-3 py-2 text-xs text-muted-foreground",
+        className,
+      )}
+    >
+      <span className="h-px flex-1 bg-border/60" aria-hidden />
+      <span className="flex flex-wrap items-center justify-center gap-1.5">
+        <LogoIcon logo={to} className="size-3.5" />
+        <span className="capitalize">{shortLimit}</span>
+        <Icon name="ArrowRight" className="size-3" aria-hidden />
+        <span>
+          Bridged to <strong className="font-medium text-foreground">{modelLabel}</strong>{" "}
+          (Cloudroom)
+        </span>
+        {returnsLabel ? <span>· {returnsLabel}</span> : null}
+      </span>
+      <span className="h-px flex-1 bg-border/60" aria-hidden />
+    </div>
+  );
+}
+
+/** Matching hairline seam shown when Never Stop returns the thread to its original agent after reset. */
+export function NeverStopReturnRow({
+  toProvider,
+  className,
+}: {
+  toProvider: string;
+  className?: string;
+}) {
+  const to = useAgentOf()(toProvider);
+  return (
+    <div
+      className={cn(
+        "flex items-center gap-3 py-2 text-xs text-muted-foreground",
+        className,
+      )}
+    >
+      <span className="h-px flex-1 bg-border/60" aria-hidden />
+      <span className="flex items-center gap-1.5">
+        <LogoIcon logo={to} className="size-3.5" />
+        <span>Limit reset</span>
+        <Icon name="ArrowRight" className="size-3" aria-hidden />
+        <span>
+          Returned to <strong className="font-medium text-foreground">{to.name}</strong>
+        </span>
+      </span>
+      <span className="h-px flex-1 bg-border/60" aria-hidden />
+    </div>
+  );
+}
+
+/** After a switch, the plan-limit row is one line: who hit the limit and who took over. */
+export function PlanLimitSwitchedRow({
+  creditsTitle,
+  switched,
+  refusal = false,
+  refusalModel,
+  detail = null,
+  className,
+}: {
+  creditsTitle?: string | undefined;
+  switched: PlanLimitSwitch;
+  refusal?: boolean | undefined;
+  refusalModel?: string | undefined;
+  detail?: string | null;
+  className?: string;
+}) {
+  const agentOf = useAgentOf();
+  if (switched.auto) {
+    return (
+      <NeverStopRelaySeam
+        switched={switched}
+        detail={detail}
+        className={className}
+      />
+    );
+  }
   const from = agentOf(switched.from);
   const to = agentOf(switched.to);
+  const subject = refusal
+    ? refusalSubject({
+        providerId: switched.from,
+        providerName: from.name,
+        model: refusalModel,
+      })
+    : null;
   return (
     <p
       className={cn(
@@ -692,8 +1090,12 @@ export function PlanLimitSwitchedRow({
         className,
       )}
     >
-      <LogoIcon logo={from} className="size-3.5" />
-      {from.name} {refusal ? "refused the task" : `hit its ${limitName(detail)}`}
+      {subject?.hideAgentIcon ? (
+        <Icon name="AlertCircle" className="size-3.5 shrink-0" aria-hidden />
+      ) : (
+        <LogoIcon logo={from} className="size-3.5" />
+      )}
+      {creditsTitle ?? `${subject ? subject.pastName : from.name} ${refusal ? "refused the task" : `hit its ${limitName(detail)}`}`}
       <Icon name="ArrowRight" className="size-3.5" aria-hidden />
       <LogoIcon logo={to} className="size-3.5" />
       {to.name} took over
@@ -703,39 +1105,57 @@ export function PlanLimitSwitchedRow({
 
 /** An earlier or running plan-limit / refusal row without a switch: one quiet line, like AuthFailureRow. */
 export function PlanLimitPastRow({
-  threadId,
+  creditsTitle,
+  provider,
   rowAt,
   refusal = false,
+  refusalModel,
   title,
   detail = null,
   className,
 }: {
-  threadId: string;
+  creditsTitle?: string | undefined;
+  provider: string | undefined;
   rowAt?: number | undefined;
   refusal?: boolean | undefined;
+  refusalModel?: string | undefined;
   title?: string | undefined;
   detail?: string | null;
   className?: string;
 }) {
-  const thread = useThread(threadId).data;
   const agentOf = useAgentOf();
   const [showDetail, setShowDetail] = useState(false);
-  const providerId = pastLimitProvider(title, detail, thread?.providerId);
+  const providerId =
+    provider ??
+    pastLimitProvider(title, detail) ??
+    (refusal && refusalModel?.startsWith("cloudroom/")
+      ? CLOUDROOM_AGENT_ID
+      : refusal && refusalModel?.includes("/")
+        ? "pi"
+        : null);
   const agent = providerId ? agentOf(providerId) : null;
   const name = agent?.name ?? "Agent";
-  const reset = refusal ? null : detailReset(detail, rowAt);
+  const subject =
+    refusal && providerId
+      ? refusalSubject({
+          providerId,
+          providerName: name,
+          model: refusalModel,
+        })
+      : null;
+  const reset = refusal || creditsTitle ? null : detailReset(detail, rowAt);
   const expandableRefusal = refusal && Boolean(detail);
   const summary = (
     <>
-      {agent ? (
+      {agent && !subject?.hideAgentIcon ? (
         <LogoIcon logo={agent} className="size-3.5" />
       ) : (
         <Icon name="AlertCircle" className="size-3.5 shrink-0" aria-hidden />
       )}
       <span>
-        {refusal
-          ? `${name} refused the task`
-          : `${name} hit its ${limitName(detail)}`}
+        {creditsTitle ?? (refusal
+          ? `${subject ? subject.pastName : name} refused the task`
+          : `${name} hit its ${limitName(detail)}`)}
         {reset ? ` · ${reset}` : ""}
       </span>
     </>
@@ -777,10 +1197,12 @@ export function PlanLimitPastRow({
 
 /** After an account switch, the plan-limit row is one quiet line (ADR 20261107-082837). */
 export function PlanLimitAccountSwitchedRow({
+  creditsTitle,
   switched,
   detail,
   className,
 }: {
+  creditsTitle?: string | undefined;
   switched: PlanLimitAccountSwitch;
   /** The limit error's text, which names the window Claude hit. */
   detail: string | null;
@@ -795,7 +1217,7 @@ export function PlanLimitAccountSwitchedRow({
       )}
     >
       <LogoIcon logo={agent} className="size-3.5" />
-      {switched.from} hit its {limitName(detail)}
+      {creditsTitle ? `${switched.from} · ${creditsTitle}` : `${switched.from} hit its ${limitName(detail)}`}
       <Icon name="ArrowRight" className="size-3.5" aria-hidden />
       <LogoIcon logo={agent} className="size-3.5" />
       Continued on {switched.to}
@@ -823,6 +1245,25 @@ function limitName(detail: string | null): string {
 }
 
 const RELATIVE_RESET_FRESH_MS = 60_000;
+const RESET_UNIT_MS: Record<string, number> = {
+  d: 86_400_000,
+  h: 3_600_000,
+  m: 60_000,
+  s: 1_000,
+};
+
+/** When a notice's "Resets in 29h32m5s" is over, counted from the row that carries it. */
+function relativeResetAt(detail: string | null, rowAt: number): number | null {
+  // Only a compact duration: "2 hr 26 min" is another agent's wording and is left to its own reset.
+  const reset = /\bresets in ((?:\d+\s*[dhms]\s*)+)(?![a-z])/iu.exec(detail ?? "")?.[1];
+  if (!reset) return null;
+  let ms = 0;
+  for (const [, count, unit] of reset.toLowerCase().matchAll(/(\d+)\s*([dhms])/gu)) {
+    ms += Number(count) * RESET_UNIT_MS[unit!]!;
+  }
+  // Past a year it is no reset time (and no valid date).
+  return ms > 0 && ms < 366 * RESET_UNIT_MS.d! ? rowAt + ms : null;
+}
 
 function detailReset(detail: string | null, rowAt?: number): string | null {
   if (!detail) return null;
@@ -834,7 +1275,11 @@ function detailReset(detail: string | null, rowAt?: number): string | null {
       rowAt !== undefined &&
       Date.now() - rowAt > RELATIVE_RESET_FRESH_MS
     ) {
-      return null;
+      // An old row says when, not "in 29h": that was counted from the row.
+      const at = relativeResetAt(detail, rowAt);
+      return at === null || at <= Date.now()
+        ? null
+        : formatUsageReset(new Date(at).toISOString());
     }
     return `Resets ${value}`;
   }
@@ -854,6 +1299,7 @@ function providerNamedInLimit(text: string): string | undefined {
     return "codex";
   }
   if (/^Cursor's plan limit\b/mu.test(text)) return "acp-cursor";
+  if (/^Kimi Code failed the turn:/mu.test(text)) return "acp-kimi";
   if (/^Pi's plan limit\b/mu.test(text)) return "pi";
   if (
     /^(?:Individual|Third-party) quota reached\b/imu.test(text) ||
@@ -867,7 +1313,6 @@ function providerNamedInLimit(text: string): string | undefined {
 function pastLimitProvider(
   title: string | undefined,
   detail: string | null,
-  fallback: string | undefined,
 ): string | null {
   const named =
     providerNamedInLimit(title ?? "") ?? providerNamedInLimit(detail ?? "");
@@ -876,6 +1321,7 @@ function pastLimitProvider(
   const evidence = `${title ?? ""}\n${detail ?? ""}`;
   if (evidence.includes("claude.ai/settings/usage")) return "claude-code";
   if (evidence.includes("chatgpt.com/codex")) return "codex";
+  if (evidence.includes("https://www.kimi.com/settings/subscription")) return "acp-kimi";
 
   const text = (detail ?? title ?? "").trimStart();
   if (
@@ -886,18 +1332,199 @@ function pastLimitProvider(
   ) {
     return "claude-code";
   }
-  return fallback ?? null;
+  return null;
 }
 
 const FALLBACK_AGENT_NAMES: Record<string, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
   "acp-cursor": "Cursor",
+  "acp-dsh": "DeepSeek Harness",
+  "acp-kimi": "Kimi Code",
   pi: "Pi",
+  uncensored: "Uncensored",
   "acp-antigravity": "Antigravity",
 };
 
-function useAgentOf(): (providerId: string) => Agent {
+const LAB_DISPLAY_NAMES: Record<string, string> = {
+  anthropic: "Anthropic",
+  openai: "OpenAI",
+  google: "Google",
+  deepseek: "DeepSeek",
+  moonshot: "Moonshot",
+  moonshotai: "Moonshot",
+  zai: "Z.ai",
+  xai: "xAI",
+  "x-ai": "xAI",
+  meta: "Meta",
+  "meta-llama": "Meta",
+  mistral: "Mistral",
+  mistralai: "Mistral",
+  qwen: "Qwen",
+  alibaba: "Alibaba",
+  minimax: "MiniMax",
+  amazon: "Amazon",
+  cohere: "Cohere",
+  nvidia: "NVIDIA",
+};
+
+const MODEL_WORD_CASE: Record<string, string> = {
+  deepseek: "DeepSeek",
+  gpt: "GPT",
+  glm: "GLM",
+  claude: "Claude",
+  gemini: "Gemini",
+  kimi: "Kimi",
+  qwen: "Qwen",
+  grok: "Grok",
+  llama: "Llama",
+  minimax: "MiniMax",
+  mistral: "Mistral",
+  openai: "OpenAI",
+};
+
+const GENERIC_MODEL_NAMES = new Set([
+  "auto",
+  "cloud",
+  "cloudroom",
+  "cloudroom-agent",
+  "default",
+]);
+
+const WRAPPER_ROUTE_PREFIXES = new Set([
+  "cloudroom",
+  "llamacpp",
+  "lmstudio",
+  "mlx",
+  "ollama",
+  "openrouter",
+  "vercel",
+  "vllm",
+]);
+
+function bareModelId(model: string): string {
+  const trimmed = model.trim();
+  const slash = trimmed.lastIndexOf("/");
+  return slash === -1 ? trimmed : trimmed.slice(slash + 1);
+}
+
+function humanizeModelId(model: string | undefined): string | null {
+  if (!model) return null;
+  const bare = bareModelId(model);
+  if (!bare || GENERIC_MODEL_NAMES.has(bare.toLowerCase())) return null;
+  const parts = bare.split("-").filter(Boolean);
+  const words: string[] = [];
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    const formatted =
+      MODEL_WORD_CASE[lower] ??
+      (/^o[134](?:$|\.)/u.test(lower)
+        ? lower
+        : /^[a-z]/u.test(part)
+          ? `${part.charAt(0).toUpperCase()}${part.slice(1)}`
+          : part);
+    if (words.at(-1) === "GPT" && /^\d/u.test(formatted)) {
+      words[words.length - 1] = `GPT-${formatted}`;
+    } else {
+      words.push(formatted);
+    }
+  }
+  return words.length > 0 ? words.join(" ") : null;
+}
+
+function labName(raw: string | undefined): string | null {
+  const trimmed = raw?.trim();
+  const key = trimmed?.toLowerCase();
+  if (!trimmed || !key || WRAPPER_ROUTE_PREFIXES.has(key)) return null;
+  return (
+    LAB_DISPLAY_NAMES[key] ?? `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}`
+  );
+}
+
+function modelVendor(
+  model: string | undefined,
+  creator?: string,
+): string | null {
+  const fromCreator = labName(creator);
+  if (fromCreator) return fromCreator;
+  if (!model) return null;
+  const segments = model.trim().split("/").filter(Boolean);
+  for (let i = segments.length - 2; i >= 0; i -= 1) {
+    const fromRoute = labName(segments[i]);
+    if (fromRoute) return fromRoute;
+  }
+  const bare = bareModelId(model).toLowerCase();
+  if (!bare || GENERIC_MODEL_NAMES.has(bare)) return null;
+  if (bare.startsWith("deepseek")) return "DeepSeek";
+  if (/^(?:claude|opus|sonnet|haiku|fable)\b/u.test(bare)) return "Anthropic";
+  if (/^(?:gpt|codex|o[134])(?:$|[.-])/u.test(bare)) return "OpenAI";
+  if (/^(?:gemini|gemma)\b/u.test(bare)) return "Google";
+  if (/^(?:kimi|moonshot)\b/u.test(bare)) return "Moonshot";
+  if (bare.startsWith("glm")) return "Z.ai";
+  if (/^(?:qwen|qwq)\b/u.test(bare)) return "Qwen";
+  if (bare.startsWith("grok")) return "xAI";
+  if (bare.startsWith("llama")) return "Meta";
+  if (/^(?:mistral|mixtral|codestral|devstral)\b/u.test(bare)) return "Mistral";
+  if (bare.startsWith("minimax")) return "MiniMax";
+  return null;
+}
+
+/** Names the refusing model on multi-model harnesses (Cloudroom, Pi) so Cloudroom is never blamed for a model's refusal. */
+function refusalSubject({
+  providerId,
+  providerName,
+  model,
+  modelDisplayName,
+  modelCreator,
+}: {
+  providerId: string;
+  providerName: string;
+  model?: string | undefined;
+  modelDisplayName?: string | undefined;
+  modelCreator?: string | undefined;
+}): {
+  activeName: string;
+  pastName: string;
+  filterLabel: string;
+  messageLabel: string;
+  hideAgentIcon: boolean;
+} {
+  const isCloudroom = providerId === CLOUDROOM_AGENT_ID;
+  const cleanDisplay = modelDisplayName?.trim();
+  const namedModel =
+    (cleanDisplay && !GENERIC_MODEL_NAMES.has(cleanDisplay.toLowerCase())
+      ? cleanDisplay
+      : null) ?? humanizeModelId(model);
+  if (isCloudroom || (providerId === "pi" && namedModel)) {
+    const vendor = modelVendor(model, modelCreator);
+    return {
+      activeName: namedModel ?? "This model",
+      pastName: namedModel ?? "The model",
+      filterLabel: vendor ? `${vendor}'s safety filter` : "Safety filter",
+      messageLabel: vendor ? `${vendor}'s message` : "Model's message",
+      hideAgentIcon: true,
+    };
+  }
+  const vendor =
+    providerId === "codex"
+      ? "OpenAI"
+      : providerId === "claude-code"
+        ? "Anthropic"
+        : providerId === "acp-antigravity"
+          ? "Google"
+          : providerId === "acp-dsh"
+            ? "DeepSeek"
+            : providerName;
+  return {
+    activeName: providerName,
+    pastName: providerName,
+    filterLabel: `${vendor}'s safety filter`,
+    messageLabel: `${vendor}'s message`,
+    hideAgentIcon: false,
+  };
+}
+
+export function useAgentOf(): (providerId: string) => Agent {
   const providers = useSystemProviders().data;
   return (providerId) => {
     const provider = providers?.find((entry) => entry.id === providerId);
@@ -922,7 +1549,7 @@ function useNow(ticking: boolean): number {
   return now;
 }
 
-function LogoIcon({ logo, className }: { logo: Logo; className: string }) {
+export function LogoIcon({ logo, className }: { logo: Logo; className: string }) {
   const Glyph = logo.icon;
   return (
     <span className="inline-flex shrink-0" style={logo.tint}>
@@ -934,6 +1561,8 @@ function LogoIcon({ logo, className }: { logo: Logo; className: string }) {
 export function SplitButton({
   logo,
   label,
+  variant = "outline",
+  disabled = false,
   onClick,
   menuLabel,
   moreLabel,
@@ -941,6 +1570,8 @@ export function SplitButton({
 }: {
   logo: Logo | null;
   label: string;
+  variant?: "outline" | "default" | "contrast";
+  disabled?: boolean;
   onClick: () => void;
   menuLabel: string;
   moreLabel: string;
@@ -951,7 +1582,8 @@ export function SplitButton({
       <Button
         type="button"
         size="sm"
-        variant="outline"
+        variant={variant}
+        disabled={disabled}
         className="rounded-r-none"
         onClick={onClick}
       >
@@ -963,9 +1595,17 @@ export function SplitButton({
           <Button
             type="button"
             size="sm"
-            variant="outline"
+            variant={variant}
+            disabled={disabled}
             aria-label={moreLabel}
-            className="rounded-l-none border-l-0 px-1.5"
+            className={cn(
+              "rounded-l-none px-1.5",
+              variant === "default"
+                ? "border-l border-primary-foreground/20"
+                : variant === "contrast"
+                  ? "border-l border-background/20"
+                  : "border-l-0",
+            )}
           >
             <Icon name="ChevronDown" className="size-3.5" aria-hidden />
           </Button>
@@ -992,6 +1632,7 @@ export function ContinuePicker({
   agents,
   environmentId,
   hideLocalOnly,
+  disabled,
   onPick,
   label,
 }: {
@@ -999,6 +1640,7 @@ export function ContinuePicker({
   agents: PlanLimitAgent[];
   environmentId: string | null;
   hideLocalOnly?: boolean;
+  disabled?: boolean;
   onPick: (agent: PlanLimitAgent) => void;
   /** A plain button with this text, instead of "Continue with <agent> ⌄". */
   label?: string;
@@ -1009,7 +1651,7 @@ export function ContinuePicker({
   return (
     <ModelReasoningPicker
       customTrigger={
-        <Button type="button" size="sm" variant="outline">
+        <Button type="button" size="sm" variant="outline" disabled={disabled}>
           <LogoIcon logo={primary} className="size-3.5" />
           {label ?? `Continue with ${primary.name}`}
           {label ? null : (

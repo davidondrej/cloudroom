@@ -6,11 +6,86 @@ import {
 } from "@cloudroom/provider-bridge-protocol/bridge-kit";
 import type { AcpToolKind } from "./wire.js";
 
-function stripCodeTicks(text: string): string {
-  const trimmed = text.trim();
-  return trimmed.length >= 2 && trimmed.startsWith("`") && trimmed.endsWith("`")
-    ? trimmed.slice(1, -1)
-    : trimmed;
+export type AcpFileChangeVerb = "add" | "update" | "delete";
+
+interface PresentationDescriptor {
+  pending: string;
+  completed: string;
+  glyph: string;
+}
+
+const FILE_CHANGE_DESCRIPTORS: Readonly<
+  Record<
+    AcpFileChangeVerb,
+    {
+      singular: DeltaPresentation["label"];
+      plural: DeltaPresentation["label"];
+      glyph: string;
+    }
+  >
+> = {
+  add: {
+    singular: { pending: "Writing file", completed: "Wrote file" },
+    plural: { pending: "Writing files", completed: "Wrote files" },
+    glyph: "EditFile",
+  },
+  update: {
+    singular: { pending: "Editing file", completed: "Edited file" },
+    plural: { pending: "Editing files", completed: "Edited files" },
+    glyph: "EditFile",
+  },
+  delete: {
+    singular: { pending: "Deleting file", completed: "Deleted file" },
+    plural: { pending: "Deleting files", completed: "Deleted files" },
+    glyph: "Trash2",
+  },
+};
+
+const TOOL_KIND_DESCRIPTORS: Readonly<
+  Record<AcpToolKind, PresentationDescriptor>
+> = {
+  read: { pending: "Reading file", completed: "Read file", glyph: "FileText" },
+  edit: {
+    pending: "Editing file",
+    completed: "Edited file",
+    glyph: "EditFile",
+  },
+  delete: {
+    pending: "Deleting file",
+    completed: "Deleted file",
+    glyph: "Trash2",
+  },
+  move: {
+    pending: "Moving file",
+    completed: "Moved file",
+    glyph: "FolderEdit",
+  },
+  search: { pending: "Searching", completed: "Searched", glyph: "Search" },
+  execute: {
+    pending: "Running command",
+    completed: "Ran command",
+    glyph: "Terminal",
+  },
+  think: { pending: "Thinking", completed: "Thought", glyph: "Brain" },
+  fetch: { pending: "Fetching", completed: "Fetched", glyph: "Globe" },
+  switch_mode: {
+    pending: "Switching mode",
+    completed: "Switched mode",
+    glyph: "SlidersHorizontal",
+  },
+  other: {
+    pending: "Running tool",
+    completed: "Ran tool",
+    glyph: "Toolbox",
+  },
+};
+
+function unwrapOuterBackticks(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith("`") && trimmed.endsWith("`")) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
 }
 
 export function commandPresentation(command: string): DeltaPresentation {
@@ -19,119 +94,49 @@ export function commandPresentation(command: string): DeltaPresentation {
       label: { pending: "Running command", completed: "Ran command" },
       icon: { glyph: "Terminal" },
     },
-    presentationTitle(stripCodeTicks(command)),
+    presentationTitle(unwrapOuterBackticks(command)),
   );
 }
-
-export type AcpFileChangeVerb = "add" | "update" | "delete";
 
 export function fileChangePresentation(args: {
   verb: AcpFileChangeVerb;
   paths: readonly string[];
 }): DeltaPresentation {
-  const names = [...new Set(args.paths.map(presentationFileName))];
-  const plural = names.length > 1;
-  const label =
-    args.verb === "add"
-      ? {
-          pending: plural ? "Writing files" : "Writing file",
-          completed: plural ? "Wrote files" : "Wrote file",
-        }
-      : args.verb === "delete"
-        ? {
-            pending: plural ? "Deleting files" : "Deleting file",
-            completed: plural ? "Deleted files" : "Deleted file",
-          }
-        : {
-            pending: plural ? "Editing files" : "Editing file",
-            completed: plural ? "Edited files" : "Edited file",
-          };
-  return withTitle(
-    {
-      label,
-      icon: { glyph: args.verb === "delete" ? "Trash2" : "EditFile" },
-    },
-    names.length === 0 ? undefined : presentationTitle(names.join(", ")),
-  );
+  const uniqueNames = Array.from(new Set(args.paths.map(presentationFileName)));
+  const entry = FILE_CHANGE_DESCRIPTORS[args.verb];
+  const label = uniqueNames.length > 1 ? entry.plural : entry.singular;
+  const title =
+    uniqueNames.length > 0
+      ? presentationTitle(uniqueNames.join(", "))
+      : undefined;
+  return withTitle({ label, icon: { glyph: entry.glyph } }, title);
 }
 
 export function delegationPresentation(args: {
   label: string;
   detail?: string;
 }): DeltaPresentation {
-  const presentation = withTitle(
+  const base = withTitle(
     {
       label: { pending: "Running subagent", completed: "Subagent finished" },
       icon: { glyph: "UserRound" },
     },
     presentationTitle(args.label),
   );
-  return args.detail === undefined
-    ? presentation
-    : { ...presentation, detail: args.detail };
+  return args.detail !== undefined ? { ...base, detail: args.detail } : base;
 }
-
-interface KindPresentationSpec {
-  label: DeltaPresentation["label"];
-  glyph: string;
-}
-
-const KIND_PRESENTATIONS: Readonly<Record<AcpToolKind, KindPresentationSpec>> =
-  {
-    read: {
-      label: { pending: "Reading file", completed: "Read file" },
-      glyph: "FileText",
-    },
-    edit: {
-      label: { pending: "Editing file", completed: "Edited file" },
-      glyph: "EditFile",
-    },
-    delete: {
-      label: { pending: "Deleting file", completed: "Deleted file" },
-      glyph: "Trash2",
-    },
-    move: {
-      label: { pending: "Moving file", completed: "Moved file" },
-      glyph: "FolderEdit",
-    },
-    search: {
-      label: { pending: "Searching", completed: "Searched" },
-      glyph: "Search",
-    },
-    execute: {
-      label: { pending: "Running command", completed: "Ran command" },
-      glyph: "Terminal",
-    },
-    think: {
-      label: { pending: "Thinking", completed: "Thought" },
-      glyph: "Brain",
-    },
-    fetch: {
-      label: { pending: "Fetching", completed: "Fetched" },
-      glyph: "Globe",
-    },
-    switch_mode: {
-      label: { pending: "Switching mode", completed: "Switched mode" },
-      glyph: "SlidersHorizontal",
-    },
-    other: {
-      label: { pending: "Running tool", completed: "Ran tool" },
-      glyph: "Toolbox",
-    },
-  };
 
 export function toolKindPresentation(args: {
   kind: AcpToolKind | undefined;
   name?: string | undefined;
   title: string | undefined;
 }): DeltaPresentation {
-  const spec = KIND_PRESENTATIONS[args.kind ?? "other"];
+  const descriptor = TOOL_KIND_DESCRIPTORS[args.kind ?? "other"];
   const label =
-    args.name === undefined
-      ? spec.label
-      : { pending: `Running ${args.name}`, completed: `Ran ${args.name}` };
-  return withTitle(
-    { label, icon: { glyph: spec.glyph } },
-    args.title === undefined ? undefined : presentationTitle(args.title),
-  );
+    args.name !== undefined
+      ? { pending: `Running ${args.name}`, completed: `Ran ${args.name}` }
+      : { pending: descriptor.pending, completed: descriptor.completed };
+  const title =
+    args.title !== undefined ? presentationTitle(args.title) : undefined;
+  return withTitle({ label, icon: { glyph: descriptor.glyph } }, title);
 }

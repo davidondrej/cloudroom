@@ -9,19 +9,21 @@ export const BRIDGE_NOTIFICATION_METHODS = {
   error: "error",
 } as const;
 
+const nonEmptyString = () => z.string().min(1);
+
 export const threadIdentityNotificationSchema = z
   .object({
-    threadId: z.string().min(1),
-    providerThreadId: z.string().min(1),
+    threadId: nonEmptyString(),
+    providerThreadId: nonEmptyString(),
     sessionRestorable: z.boolean().optional(),
   })
   .passthrough();
 
 export const sessionReplacedNotificationSchema = z
   .object({
-    threadId: z.string().min(1),
-    providerThreadId: z.string().min(1).nullable(),
-    reason: z.string().min(1),
+    threadId: nonEmptyString(),
+    providerThreadId: nonEmptyString().nullable(),
+    reason: nonEmptyString(),
     contextLost: z.boolean().default(false),
     showRuntimeNote: z.boolean().default(false),
   })
@@ -29,7 +31,7 @@ export const sessionReplacedNotificationSchema = z
 
 export const providerRecoveryNotificationSchema = z
   .object({
-    threadId: z.string().min(1).optional(),
+    threadId: nonEmptyString().optional(),
     ...providerRecoveryHintSchema.shape,
   })
   .passthrough();
@@ -40,8 +42,8 @@ export type ProviderRecoveryNotification = z.infer<
 
 export const errorNotificationSchema = z
   .object({
-    threadId: z.string().min(1).optional(),
-    providerThreadId: z.string().min(1).optional(),
-    message: z.string().min(1),
+    threadId: nonEmptyString().optional(),
+    providerThreadId: nonEmptyString().optional(),
+    message: nonEmptyString(),
   })
   .passthrough();

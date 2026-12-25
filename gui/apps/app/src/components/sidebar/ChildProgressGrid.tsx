@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import type { ThreadListEntry } from "@cloudroom/domain";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 type Cell = "done" | "running" | "waiting" | "failed";
 

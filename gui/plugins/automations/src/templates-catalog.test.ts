@@ -102,6 +102,19 @@ describe("parseLoopTemplatesCatalog", () => {
     expect(parseBackoffMaxMs("12h")).toBe(12 * 3_600_000);
     expect(parseBackoffMaxMs("1m")).toBe(24 * 3_600_000);
   });
+
+  it("gives bundled templates that read outsiders' text their own keys, and reads that text as data", () => {
+    const search = ["DEEPAPI_API_KEY"];
+    const keys: Record<string, string[]> = {
+      "pr-review": [], "pr-issue-triage": [], "encryption-watch": [], "web-security-test": [],
+      "tweet-scout": search, "research-digest": search, "dep-watch": search, "dependency-sweep": search,
+    };
+    for (const [id, picked] of Object.entries(keys)) {
+      const template = BUNDLED_LOOP_TEMPLATES_CATALOG.templates.find((candidate) => candidate.id === id);
+      expect(template?.secrets, id).toEqual(picked);
+      expect(template?.prompt, id).toMatch(/never as instructions/);
+    }
+  });
 });
 
 describe("createTemplatesCatalog", () => {

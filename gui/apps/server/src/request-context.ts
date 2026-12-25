@@ -3,6 +3,8 @@ import {
   APP_SURFACE_API,
   APP_SURFACE_HEADER_NAME,
   LEGACY_APP_SURFACE_HEADER_NAME,
+  NATIVE_APP_SURFACE_HEADER_NAME,
+  parseNativeAppSurface,
   parseRequestAppSurface,
   type RequestAppSurface,
 } from "@cloudroom/config/app-surface";
@@ -65,6 +67,7 @@ export function getGateMachineId(context: GateAuthHeaderReader): string | null {
 
 export function resolveRequestAppSurface(context: Context): RequestAppSurface {
   return (
+    parseNativeAppSurface(context.req.header(NATIVE_APP_SURFACE_HEADER_NAME)) ??
     parseRequestAppSurface(
       context.req.header(APP_SURFACE_HEADER_NAME) ??
         context.req.header(LEGACY_APP_SURFACE_HEADER_NAME),

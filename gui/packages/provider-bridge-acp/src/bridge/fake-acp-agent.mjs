@@ -61,6 +61,8 @@
  * - FAKE_ACP_REQUEST_LOG     → append each client request as JSON
  * - FAKE_ACP_MODEL_COUNT=<n> → pad the catalog to n reasoning-capable models
  *                              (exercises large-catalog reasoning discovery)
+ * - FAKE_ACP_MODELS_FILE     → once written, its comma-separated model ids are
+ *                              the catalog, as when OpenCode's list changes
  * - FAKE_ACP_AUTH_METHODS    → comma-separated auth method ids to advertise;
  *                              session creation requires authenticate first
  * - FAKE_ACP_AUTH_OPTIONAL=1 → advertise the auth methods but never require
@@ -128,6 +130,7 @@ let closedStreamPrompts =
   closedStreamFile !== undefined && !existsSync(closedStreamFile) ? 0 : -1;
 if (closedStreamPrompts === 0) writeFileSync(closedStreamFile, "");
 let failedOnce = false;
+let lastReplyPrompt;
 const thoughtLevelConfig = process.env.FAKE_ACP_THOUGHT_LEVEL_CONFIG === "1";
 const unmappedReasoningConfig =
   process.env.FAKE_ACP_UNMAPPED_REASONING_CONFIG === "1";
@@ -153,6 +156,14 @@ const steerMeta = process.env.FAKE_ACP_STEER_META;
 const sessionNewDelayMs = Number(
   process.env.FAKE_ACP_SESSION_NEW_DELAY_MS ?? "0",
 );
+// Test-only flags (#1236): `--agent-info=<name>/<version>` names the agent in initialize; `--late-models=<ids>`
+// sends that list after session/new, as OpenCode 2 does once its plugins load.
+const flag = (name) =>
+  process.argv
+    .find((arg) => arg.startsWith(`--${name}=`))
+    ?.slice(name.length + 3);
+const [agentName, agentVersion] = flag("agent-info")?.split("/") ?? [];
+const lateModels = flag("late-models");
 const updatesWithSessionResponse =
   process.env.FAKE_ACP_UPDATES_WITH_SESSION_RESPONSE === "1";
 const ignoreCancel = process.env.FAKE_ACP_IGNORE_CANCEL === "1";
@@ -212,6 +223,16 @@ for (let i = fakeModels.length; i < modelCount; i += 1) {
   const value = `fake/gen-${i}`;
   fakeModels.push({ value, name: `Fake Gen ${i}` });
   effortsByModel.set(value, ["low", "medium", "high"]);
+}
+const modelsFile = process.env.FAKE_ACP_MODELS_FILE;
+if (modelsFile !== undefined && existsSync(modelsFile)) {
+  const ids = readFileSync(modelsFile, "utf8").trim().split(",");
+  fakeModels.splice(
+    0,
+    fakeModels.length,
+    ...ids.map((value) => ({ value, name: value })),
+  );
+  selectedModel = ids[0];
 }
 
 process.on("SIGTERM", () => {
@@ -805,9 +826,34 @@ async function handlePrompt(message) {
     // Antigravity's quota notice: a plain reply, split mid-heading, then end_turn.
     notifyUpdate(messageChunk("\n⚠ Individual quota"));
     notifyUpdate(messageChunk(" reached. Resets in 24m24s."));
+  } else if (text.includes("media-budget-mid-turn")) {
+    // Antigravity hits the 24 MiB inline media limit mid-turn after a tool call, then ends with end_turn.
+    notifyUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "read-1",
+      title: "File /tmp/big.mov",
+      kind: "read",
+      status: "completed",
+    });
+    notifyUpdate(
+      messageChunk(
+        "\n⚠ agent executor error: generating and executing: resolving message[82] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824\n",
+      ),
+    );
   } else if (text.includes("reply:")) {
-    // Replies with the prompt's rest, verbatim, then end_turn.
-    notifyUpdate(messageChunk(text.slice(text.indexOf("reply:") + 6)));
+    // Replies with the prompt's rest, verbatim, then end_turn. After "again:", what the same prompt gets next time.
+    const [first, again = first] = text.slice(text.indexOf("reply:") + 6).split("again:");
+    notifyUpdate(messageChunk(text === lastReplyPrompt ? again : first));
+    lastReplyPrompt = text;
+  } else if (text.includes("background-command")) {
+    // Ends the turn with its command still running, as agy does.
+    notifyUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "bg-cmd-1",
+      title: "sleep 60",
+      kind: "execute",
+      status: "in_progress",
+    });
   } else if (text.includes("no-reply")) {
     // Ends the turn without output, as Kimi does when its model request fails.
   } else if (text.includes("die")) {
@@ -861,10 +907,13 @@ async function handlePrompt(message) {
       text === "/compact"
         ? (process.env.FAKE_ACP_COMPACT_STOP_REASON ?? "end_turn")
         : "end_turn";
+    const usage = process.env.FAKE_ACP_PROMPT_USAGE
+      ? JSON.parse(process.env.FAKE_ACP_PROMPT_USAGE)
+      : undefined;
     send({
       jsonrpc: "2.0",
       id: message.id,
-      result: { stopReason },
+      result: { stopReason, ...(usage ? { usage } : {}) },
     });
   }
 }
@@ -901,6 +950,9 @@ async function handleMessage(message) {
           },
           ...(authMethods.length > 0
             ? { authMethods: authMethods.map((id) => ({ id })) }
+            : {}),
+          ...(agentName
+            ? { agentInfo: { name: agentName, version: agentVersion } }
             : {}),
         },
       });
@@ -951,6 +1003,23 @@ async function handleMessage(message) {
         sessionId: activeSessionId,
         ...configState(),
       });
+      if (lateModels !== undefined) {
+        // A selection echo resends the same list first.
+        const notifyOptions = () =>
+          notifyUpdate({
+            sessionUpdate: "config_option_update",
+            configOptions: configOptions(),
+          });
+        await sleep(50);
+        notifyOptions();
+        await sleep(100);
+        fakeModels.splice(
+          0,
+          fakeModels.length,
+          ...lateModels.split(",").map((value) => ({ value, name: value })),
+        );
+        notifyOptions();
+      }
       return;
     case "session/load":
       if (!requireAuthenticated(message)) {

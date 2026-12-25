@@ -1,4 +1,9 @@
-import { getEnvironment, getThread, type DbConnection } from "@cloudroom/db";
+import {
+  getEnvironment,
+  getThread,
+  type DbConnection,
+  type EnvironmentRow,
+} from "@cloudroom/db";
 import {
   realtimeSubscriptionTargetKey,
   type EnvironmentChangeKind,
@@ -14,417 +19,546 @@ import type {
 import { workspaceContextFromPath } from "../services/environments/workspace-command-target.js";
 import type { NotificationHub, ServerChangedMessage } from "./hub.js";
 
-interface WatchInterestSocket {
+type WatchableTarget = Extract<
+  RealtimeSubscriptionTarget,
+  { kind: "environment-detail" | "thread-detail" }
+>;
+
+interface WatchClientSocket {
   close(code?: number, reason?: string): void;
   send(data: string): void;
 }
 
-interface WatchInterestCoordinatorDeps {
+interface WatchCoordinatorDeps {
   db: DbConnection;
   hub: NotificationHub;
 }
 
-interface ResolvedWatchInterestTarget {
+interface ActiveSubscriptionEntry {
+  lastHostId: string | null;
+  sockets: Set<WatchClientSocket>;
+  target: WatchableTarget;
+}
+
+interface HostTargetAccumulator {
+  threadStorage: Map<string, HostDaemonWatchSetThreadStorageTarget>;
+  workspaces: Map<string, HostDaemonWatchSetWorkspaceTarget>;
+}
+
+interface CanonicalHostSnapshot {
+  fingerprint: string;
+  threadStorageTargets: HostDaemonWatchSetThreadStorageTarget[];
+  workspaceTargets: HostDaemonWatchSetWorkspaceTarget[];
+}
+
+interface HostDeliverySlot {
+  deliveredFingerprint: string;
+  desiredFingerprint: string;
+  generation: number;
+}
+
+interface ResolvedTarget {
   hostId: string;
   threadStorageTarget?: HostDaemonWatchSetThreadStorageTarget;
   workspaceTarget?: HostDaemonWatchSetWorkspaceTarget;
 }
 
-const WATCH_TARGET_ENVIRONMENT_CHANGE_KINDS = new Set<EnvironmentChangeKind>([
-  "environment-created",
-  "environment-deleted",
-  "metadata-changed",
-  "status-changed",
-]);
-const WATCH_TARGET_THREAD_CHANGE_KINDS = new Set<ThreadChangeKind>([
+const RELEVANT_ENVIRONMENT_CHANGES: ReadonlySet<EnvironmentChangeKind> =
+  new Set([
+    "environment-created",
+    "environment-deleted",
+    "metadata-changed",
+    "status-changed",
+  ]);
+
+const RELEVANT_THREAD_CHANGES: ReadonlySet<ThreadChangeKind> = new Set([
   "archived-changed",
   "environment-changed",
   "status-changed",
   "thread-created",
   "thread-deleted",
 ]);
-const THREAD_PROVISIONING_EVENT_TYPE =
-  "system/thread-provisioning" satisfies ThreadEventType;
 
-function emptyWatchSet(generation: number): HostDaemonWatchSet {
-  return {
-    generation,
+const PROVISIONING_EVENT_TYPE: ThreadEventType = "system/thread-provisioning";
+
+const EMPTY_SNAPSHOT: CanonicalHostSnapshot = {
+  fingerprint: JSON.stringify({
     workspaceTargets: [],
     threadStorageTargets: [],
-  };
-}
+  }),
+  threadStorageTargets: [],
+  workspaceTargets: [],
+};
 
-function isWatchableSubscriptionTarget(
+function isWatchableTarget(
   target: RealtimeSubscriptionTarget,
-): target is Extract<
-  RealtimeSubscriptionTarget,
-  { kind: "environment-detail" | "thread-detail" }
-> {
+): target is WatchableTarget {
   return (
     target.kind === "environment-detail" || target.kind === "thread-detail"
   );
 }
 
-export class WatchInterestCoordinator {
-  private readonly interestsBySocket = new Map<
-    WatchInterestSocket,
-    Set<string>
-  >();
-  private readonly socketsByInterest = new Map<
-    string,
-    Set<WatchInterestSocket>
-  >();
-  private readonly targetsByInterest = new Map<
-    string,
-    RealtimeSubscriptionTarget
-  >();
-  private readonly generationByHost = new Map<string, number>();
-  private readonly lastWatchTargetFingerprintByHost = new Map<string, string>();
-  private readonly lastResolvedHostIdsByInterest = new Map<
-    string,
-    Set<string>
-  >();
+function canonicalizeHostTargets(
+  bucket: HostTargetAccumulator | undefined,
+): CanonicalHostSnapshot {
+  if (
+    !bucket ||
+    (bucket.workspaces.size === 0 && bucket.threadStorage.size === 0)
+  ) {
+    return EMPTY_SNAPSHOT;
+  }
 
-  constructor(private readonly deps: WatchInterestCoordinatorDeps) {
-    this.deps.hub.onChangedMessage((message) => {
-      this.refreshWatchSetsForChangedMessage(message);
+  const workspaceTargets = [...bucket.workspaces.values()].sort((a, b) =>
+    a.environmentId.localeCompare(b.environmentId),
+  );
+  const threadStorageTargets = [...bucket.threadStorage.values()].sort((a, b) =>
+    a.threadId.localeCompare(b.threadId),
+  );
+  return {
+    fingerprint: JSON.stringify({ workspaceTargets, threadStorageTargets }),
+    threadStorageTargets,
+    workspaceTargets,
+  };
+}
+
+function buildWatchSetFrame(
+  generation: number,
+  snapshot: CanonicalHostSnapshot,
+): HostDaemonWatchSet {
+  return {
+    generation,
+    workspaceTargets: snapshot.workspaceTargets,
+    threadStorageTargets: snapshot.threadStorageTargets,
+  };
+}
+
+function addResolvedToBucket(
+  bucketsByHost: Map<string, HostTargetAccumulator>,
+  resolved: ResolvedTarget,
+): void {
+  let bucket = bucketsByHost.get(resolved.hostId);
+  if (!bucket) {
+    bucket = { threadStorage: new Map(), workspaces: new Map() };
+    bucketsByHost.set(resolved.hostId, bucket);
+  }
+  if (resolved.workspaceTarget) {
+    bucket.workspaces.set(
+      resolved.workspaceTarget.environmentId,
+      resolved.workspaceTarget,
+    );
+  }
+  if (resolved.threadStorageTarget) {
+    bucket.threadStorage.set(
+      resolved.threadStorageTarget.threadId,
+      resolved.threadStorageTarget,
+    );
+  }
+}
+
+export class WatchInterestCoordinator {
+  private readonly subscriptionsByKey = new Map<
+    string,
+    ActiveSubscriptionEntry
+  >();
+  private readonly keysBySocket = new Map<WatchClientSocket, Set<string>>();
+  private readonly hostSlots = new Map<string, HostDeliverySlot>();
+
+  constructor(private readonly deps: WatchCoordinatorDeps) {
+    this.deps.hub.onChangedMessage((event) => {
+      this.refreshWatchSetsForChangedMessage(event);
     });
   }
 
   subscribe(
-    socket: WatchInterestSocket,
+    socket: WatchClientSocket,
     target: RealtimeSubscriptionTarget,
   ): void {
-    if (!isWatchableSubscriptionTarget(target)) {
+    if (!isWatchableTarget(target)) {
       return;
     }
 
     const key = realtimeSubscriptionTargetKey(target);
-    const socketInterests =
-      this.interestsBySocket.get(socket) ?? new Set<string>();
-    const wasPresent = socketInterests.has(key);
-    socketInterests.add(key);
-    this.interestsBySocket.set(socket, socketInterests);
-
-    const sockets =
-      this.socketsByInterest.get(key) ?? new Set<WatchInterestSocket>();
-    sockets.add(socket);
-    this.socketsByInterest.set(key, sockets);
-    this.targetsByInterest.set(key, target);
-
-    if (wasPresent) {
+    let socketKeys = this.keysBySocket.get(socket);
+    if (!socketKeys) {
+      socketKeys = new Set();
+      this.keysBySocket.set(socket, socketKeys);
+    }
+    if (socketKeys.has(key)) {
       return;
     }
-    this.sendSnapshotsForInterestKey(key);
+    socketKeys.add(key);
+
+    let entry = this.subscriptionsByKey.get(key);
+    const isNewKey = entry === undefined;
+    if (!entry) {
+      entry = { lastHostId: null, sockets: new Set(), target };
+      this.subscriptionsByKey.set(key, entry);
+    }
+    entry.sockets.add(socket);
+
+    if (!isNewKey) {
+      // Another socket already held this exact watch interest; target set is unchanged.
+      return;
+    }
+
+    this.recomputeAndPublish({ triggerKeys: new Set([key]) });
   }
 
   unsubscribe(
-    socket: WatchInterestSocket,
+    socket: WatchClientSocket,
     target: RealtimeSubscriptionTarget,
   ): void {
-    if (!isWatchableSubscriptionTarget(target)) {
+    if (!isWatchableTarget(target)) {
       return;
     }
 
     const key = realtimeSubscriptionTargetKey(target);
-    const socketInterests = this.interestsBySocket.get(socket);
-    if (!socketInterests?.has(key)) {
+    const socketKeys = this.keysBySocket.get(socket);
+    if (!socketKeys?.has(key)) {
+      return;
+    }
+    socketKeys.delete(key);
+    if (socketKeys.size === 0) {
+      this.keysBySocket.delete(socket);
+    }
+
+    const removedHost = this.detachSocketFromKey(socket, key);
+    if (removedHost === null) {
       return;
     }
 
-    socketInterests.delete(key);
-    if (socketInterests.size === 0) {
-      this.interestsBySocket.delete(socket);
-    }
-
-    const sockets = this.socketsByInterest.get(key);
-    if (sockets) {
-      sockets.delete(socket);
-      if (sockets.size === 0) {
-        this.socketsByInterest.delete(key);
-        this.targetsByInterest.delete(key);
-      }
-    }
-
-    this.sendSnapshotsForInterestKey(key);
-    if (!this.socketsByInterest.has(key)) {
-      this.lastResolvedHostIdsByInterest.delete(key);
-    }
+    this.recomputeAndPublish({ removedHostIds: new Set([removedHost]) });
   }
 
-  releaseSocket(socket: WatchInterestSocket): void {
-    const socketInterests = this.interestsBySocket.get(socket);
-    if (!socketInterests) {
+  releaseSocket(socket: WatchClientSocket): void {
+    const socketKeys = this.keysBySocket.get(socket);
+    if (!socketKeys) {
+      return;
+    }
+    this.keysBySocket.delete(socket);
+
+    const removedHostIds = new Set<string>();
+    for (const key of socketKeys) {
+      const hostId = this.detachSocketFromKey(socket, key);
+      if (hostId !== null) {
+        removedHostIds.add(hostId);
+      }
+    }
+    if (removedHostIds.size === 0) {
       return;
     }
 
-    const affectedInterestKeys = [...socketInterests];
-    this.interestsBySocket.delete(socket);
-    for (const key of affectedInterestKeys) {
-      const sockets = this.socketsByInterest.get(key);
-      if (!sockets) {
-        continue;
-      }
-      sockets.delete(socket);
-      if (sockets.size === 0) {
-        this.socketsByInterest.delete(key);
-        this.targetsByInterest.delete(key);
-      }
-    }
-
-    const affectedHostIds = new Set<string>();
-    for (const key of affectedInterestKeys) {
-      for (const hostId of this.hostIdsForInterestKey(key)) {
-        affectedHostIds.add(hostId);
-      }
-      if (!this.socketsByInterest.has(key)) {
-        this.lastResolvedHostIdsByInterest.delete(key);
-      }
-    }
-    this.sendSnapshotsForHosts(affectedHostIds);
+    this.recomputeAndPublish({ removedHostIds });
   }
 
+  /**
+   * Produces the authoritative watch set returned during HTTP `/internal/session/open`
+   * and marks that snapshot as delivered to the daemon without mutating host
+   * ownership records belonging to other hosts.
+   */
   reconcileWatchSetForHost(hostId: string): HostDaemonWatchSet {
-    return this.resolveWatchSetForHost({
-      generation: this.generationByHost.get(hostId) ?? 0,
-      hostId,
+    const snapshot = this.computeReadOnlyHostSnapshot(hostId);
+    const slot = this.getOrCreateHostSlot(hostId);
+    if (snapshot.fingerprint !== slot.desiredFingerprint) {
+      slot.generation += 1;
+      slot.desiredFingerprint = snapshot.fingerprint;
+    }
+    slot.deliveredFingerprint = snapshot.fingerprint;
+    return buildWatchSetFrame(slot.generation, snapshot);
+  }
+
+  /**
+   * Reconciles any watch changes that arrived while the daemon socket was disconnected
+   * (including the gap between HTTP session opening and WebSocket registration).
+   */
+  syncWatchSetForConnectedHost(hostId: string): boolean {
+    const existingSlot = this.hostSlots.get(hostId);
+    if (
+      this.subscriptionsByKey.size === 0 &&
+      (!existingSlot ||
+        existingSlot.deliveredFingerprint === EMPTY_SNAPSHOT.fingerprint)
+    ) {
+      return false;
+    }
+
+    const snapshot = this.computeReadOnlyHostSnapshot(hostId);
+    const slot = this.getOrCreateHostSlot(hostId);
+    if (snapshot.fingerprint !== slot.desiredFingerprint) {
+      slot.generation += 1;
+      slot.desiredFingerprint = snapshot.fingerprint;
+    }
+    if (slot.deliveredFingerprint === snapshot.fingerprint) {
+      return false;
+    }
+
+    const delivered = this.deps.hub.sendDaemonMessage(hostId, {
+      type: "watch-set.replace",
+      ...buildWatchSetFrame(slot.generation, snapshot),
     });
+    if (delivered) {
+      slot.deliveredFingerprint = snapshot.fingerprint;
+    }
+    return delivered;
   }
 
   refreshWatchSetsForChangedMessage(message: ServerChangedMessage): void {
-    const affectedInterestKeys = this.interestKeysForChangedMessage(message);
-    if (affectedInterestKeys.size === 0) {
+    const triggerKeys = this.collectTriggeredKeys(message);
+    if (triggerKeys.size === 0) {
       return;
     }
+    this.recomputeAndPublish({ triggerKeys });
+  }
 
-    const affectedHostIds = new Set<string>();
-    for (const key of affectedInterestKeys) {
-      for (const hostId of this.hostIdsForInterestKey(key)) {
-        affectedHostIds.add(hostId);
-      }
+  private detachSocketFromKey(
+    socket: WatchClientSocket,
+    key: string,
+  ): string | null {
+    const entry = this.subscriptionsByKey.get(key);
+    if (!entry) {
+      return null;
     }
-    this.sendSnapshotsForHosts(affectedHostIds);
+    entry.sockets.delete(socket);
+    if (entry.sockets.size > 0) {
+      return null;
+    }
+    this.subscriptionsByKey.delete(key);
+    return entry.lastHostId;
   }
 
-  private sendSnapshotsForInterestKey(key: string): void {
-    this.sendSnapshotsForHosts(this.hostIdsForInterestKey(key));
+  private getOrCreateHostSlot(hostId: string): HostDeliverySlot {
+    let slot = this.hostSlots.get(hostId);
+    if (!slot) {
+      slot = {
+        deliveredFingerprint: EMPTY_SNAPSHOT.fingerprint,
+        desiredFingerprint: EMPTY_SNAPSHOT.fingerprint,
+        generation: 0,
+      };
+      this.hostSlots.set(hostId, slot);
+    }
+    return slot;
   }
 
-  private sendSnapshotsForHosts(hostIds: ReadonlySet<string>): void {
-    for (const hostId of hostIds) {
-      const generation = (this.generationByHost.get(hostId) ?? 0) + 1;
-      const watchSet = this.resolveWatchSetForHost({ generation, hostId });
-      const fingerprint = JSON.stringify({
-        workspaceTargets: watchSet.workspaceTargets,
-        threadStorageTargets: watchSet.threadStorageTargets,
+  private collectTriggeredKeys(message: ServerChangedMessage): Set<string> {
+    const matched = new Set<string>();
+    if (message.entity === "environment") {
+      const relevant = message.changes.some((kind) =>
+        RELEVANT_ENVIRONMENT_CHANGES.has(kind),
+      );
+      if (!relevant) {
+        return matched;
+      }
+      const envKey = realtimeSubscriptionTargetKey({
+        kind: "environment-detail",
+        environmentId: message.id,
       });
-      if (this.lastWatchTargetFingerprintByHost.get(hostId) === fingerprint) {
-        continue;
+      if (this.subscriptionsByKey.has(envKey)) {
+        matched.add(envKey);
       }
-      this.lastWatchTargetFingerprintByHost.set(hostId, fingerprint);
-      this.generationByHost.set(hostId, generation);
-      this.deps.hub.sendDaemonMessage(hostId, {
-        type: "watch-set.replace",
-        ...watchSet,
+      for (const [key, entry] of this.subscriptionsByKey) {
+        if (entry.target.kind === "thread-detail") {
+          matched.add(key);
+        }
+      }
+      return matched;
+    }
+
+    if (message.entity === "thread") {
+      const relevant =
+        message.changes.some((kind) => RELEVANT_THREAD_CHANGES.has(kind)) ||
+        (message.changes.includes("events-appended") &&
+          message.metadata?.eventTypes?.includes(PROVISIONING_EVENT_TYPE) ===
+            true);
+      if (!relevant) {
+        return matched;
+      }
+      const threadKey = realtimeSubscriptionTargetKey({
+        kind: "thread-detail",
+        threadId: message.id,
       });
-    }
-  }
-
-  private hostIdsForInterestKey(key: string): Set<string> {
-    const hostIds = new Set(this.lastResolvedHostIdsByInterest.get(key) ?? []);
-    const target = this.targetsByInterest.get(key);
-    if (!target) {
-      return hostIds;
-    }
-    const resolved = this.resolveTarget(target);
-    if (resolved) {
-      hostIds.add(resolved.hostId);
-      this.lastResolvedHostIdsByInterest.set(key, new Set([resolved.hostId]));
-    } else {
-      this.lastResolvedHostIdsByInterest.delete(key);
-    }
-    return hostIds;
-  }
-
-  private resolveWatchSetForHost(args: {
-    generation: number;
-    hostId: string;
-  }): HostDaemonWatchSet {
-    if (this.targetsByInterest.size === 0) {
-      return emptyWatchSet(args.generation);
-    }
-
-    const workspaceTargets = new Map<
-      string,
-      HostDaemonWatchSetWorkspaceTarget
-    >();
-    const threadStorageTargets = new Map<
-      string,
-      HostDaemonWatchSetThreadStorageTarget
-    >();
-
-    for (const [key, target] of this.targetsByInterest) {
-      const resolved = this.resolveTarget(target);
-      if (!resolved) {
-        this.lastResolvedHostIdsByInterest.delete(key);
-        continue;
+      if (this.subscriptionsByKey.has(threadKey)) {
+        matched.add(threadKey);
       }
-      this.lastResolvedHostIdsByInterest.set(key, new Set([resolved.hostId]));
-      if (resolved.hostId !== args.hostId) {
+      return matched;
+    }
+
+    return matched;
+  }
+
+  private createEnvironmentLoader(): (
+    environmentId: string,
+  ) => EnvironmentRow | null {
+    const cache = new Map<string, EnvironmentRow | null>();
+    return (environmentId: string): EnvironmentRow | null => {
+      if (cache.has(environmentId)) {
+        return cache.get(environmentId) ?? null;
+      }
+      const row = getEnvironment(this.deps.db, environmentId) ?? null;
+      cache.set(environmentId, row);
+      return row;
+    };
+  }
+
+  /**
+   * Computes a read-only snapshot for a single host without mutating
+   * `lastHostId` on unrelated subscriptions.
+   */
+  private computeReadOnlyHostSnapshot(hostId: string): CanonicalHostSnapshot {
+    if (this.subscriptionsByKey.size === 0) {
+      return EMPTY_SNAPSHOT;
+    }
+    const loadEnvironment = this.createEnvironmentLoader();
+    const bucket: HostTargetAccumulator = {
+      threadStorage: new Map(),
+      workspaces: new Map(),
+    };
+    for (const entry of this.subscriptionsByKey.values()) {
+      const resolved = this.resolveWatchableTarget(
+        entry.target,
+        loadEnvironment,
+      );
+      if (!resolved || resolved.hostId !== hostId) {
         continue;
       }
       if (resolved.workspaceTarget) {
-        workspaceTargets.set(
+        bucket.workspaces.set(
           resolved.workspaceTarget.environmentId,
           resolved.workspaceTarget,
         );
       }
       if (resolved.threadStorageTarget) {
-        threadStorageTargets.set(
+        bucket.threadStorage.set(
           resolved.threadStorageTarget.threadId,
           resolved.threadStorageTarget,
         );
       }
     }
-
-    return {
-      generation: args.generation,
-      workspaceTargets: [...workspaceTargets.values()],
-      threadStorageTargets: [...threadStorageTargets.values()],
-    };
+    return canonicalizeHostTargets(bucket);
   }
 
-  private interestKeysForChangedMessage(
-    message: ServerChangedMessage,
-  ): Set<string> {
-    const keys = new Set<string>();
-    switch (message.entity) {
-      case "environment":
-        if (!this.environmentChangeCanAffectWatchTargets(message.changes)) {
-          return keys;
+  /**
+   * Resolves all active subscriptions in a single pass with per-pass environment
+   * memoization, updating host ownership and reporting EVERY host whose
+   * subscription membership changed so multi-host batch mutations never leave
+   * stale watches on sibling hosts.
+   */
+  private resolveAllAndCollectChangedHosts(): {
+    bucketsByHost: Map<string, HostTargetAccumulator>;
+    changedHosts: Set<string>;
+  } {
+    const bucketsByHost = new Map<string, HostTargetAccumulator>();
+    const changedHosts = new Set<string>();
+    const loadEnvironment = this.createEnvironmentLoader();
+
+    for (const entry of this.subscriptionsByKey.values()) {
+      const previousHostId = entry.lastHostId;
+      const resolved = this.resolveWatchableTarget(
+        entry.target,
+        loadEnvironment,
+      );
+      const nextHostId = resolved?.hostId ?? null;
+      entry.lastHostId = nextHostId;
+
+      if (previousHostId !== nextHostId) {
+        if (previousHostId !== null) {
+          changedHosts.add(previousHostId);
         }
-        this.addKnownInterestKey(
-          keys,
-          realtimeSubscriptionTargetKey({
-            kind: "environment-detail",
-            environmentId: message.id,
-          }),
-        );
-        this.addInterestKeysWithPrefix(keys, "thread-detail:");
-        return keys;
-      case "thread":
-        if (
-          !this.threadChangeCanAffectWatchTargets(
-            message.changes,
-            message.metadata?.eventTypes,
-          )
-        ) {
-          return keys;
+        if (nextHostId !== null) {
+          changedHosts.add(nextHostId);
         }
-        this.addKnownInterestKey(
-          keys,
-          realtimeSubscriptionTargetKey({
-            kind: "thread-detail",
-            threadId: message.id,
-          }),
-        );
-        return keys;
-      case "project":
-      case "host":
-      case "system":
-        return keys;
+      }
+
+      if (resolved) {
+        addResolvedToBucket(bucketsByHost, resolved);
+      }
     }
+
+    return { bucketsByHost, changedHosts };
   }
 
-  private addKnownInterestKey(keys: Set<string>, key: string): void {
-    if (this.targetsByInterest.has(key)) {
-      keys.add(key);
+  private recomputeAndPublish(args: {
+    removedHostIds?: ReadonlySet<string>;
+    triggerKeys?: ReadonlySet<string>;
+  }): void {
+    const { bucketsByHost, changedHosts } =
+      this.resolveAllAndCollectChangedHosts();
+    const affectedHosts = new Set<string>(changedHosts);
+    if (args.removedHostIds) {
+      for (const hostId of args.removedHostIds) {
+        affectedHosts.add(hostId);
+      }
     }
-  }
+    if (args.triggerKeys) {
+      for (const key of args.triggerKeys) {
+        const currentHost =
+          this.subscriptionsByKey.get(key)?.lastHostId ?? null;
+        if (currentHost !== null) {
+          affectedHosts.add(currentHost);
+        }
+      }
+    }
 
-  private addInterestKeysWithPrefix(keys: Set<string>, prefix: string): void {
-    for (const key of this.targetsByInterest.keys()) {
-      if (key.startsWith(prefix)) {
-        keys.add(key);
+    for (const hostId of affectedHosts) {
+      const snapshot = canonicalizeHostTargets(bucketsByHost.get(hostId));
+      const slot = this.getOrCreateHostSlot(hostId);
+      const desiredChanged = snapshot.fingerprint !== slot.desiredFingerprint;
+      if (desiredChanged) {
+        slot.generation += 1;
+        slot.desiredFingerprint = snapshot.fingerprint;
+      }
+      if (
+        !desiredChanged &&
+        slot.deliveredFingerprint === snapshot.fingerprint
+      ) {
+        continue;
+      }
+
+      const delivered = this.deps.hub.sendDaemonMessage(hostId, {
+        type: "watch-set.replace",
+        ...buildWatchSetFrame(slot.generation, snapshot),
+      });
+      if (delivered) {
+        slot.deliveredFingerprint = snapshot.fingerprint;
       }
     }
   }
 
-  private environmentChangeCanAffectWatchTargets(
-    changes: readonly EnvironmentChangeKind[],
-  ): boolean {
-    return changes.some((change) =>
-      WATCH_TARGET_ENVIRONMENT_CHANGE_KINDS.has(change),
-    );
-  }
-
-  private threadChangeCanAffectWatchTargets(
-    changes: readonly ThreadChangeKind[],
-    eventTypes: readonly ThreadEventType[] | undefined,
-  ): boolean {
-    return (
-      changes.some((change) => WATCH_TARGET_THREAD_CHANGE_KINDS.has(change)) ||
-      (changes.includes("events-appended") &&
-        eventTypes?.includes(THREAD_PROVISIONING_EVENT_TYPE) === true)
-    );
-  }
-
-  private resolveTarget(
-    target: RealtimeSubscriptionTarget,
-  ): ResolvedWatchInterestTarget | null {
-    switch (target.kind) {
-      case "environment-detail": {
-        const environment = getEnvironment(this.deps.db, target.environmentId);
-        if (
-          !environment ||
-          environment.status !== "ready" ||
-          !environment.path
-        ) {
-          return null;
-        }
-        const workspacePath = environment.path;
-        return {
-          hostId: environment.hostId,
-          workspaceTarget: {
-            environmentId: environment.id,
-            workspaceContext: workspaceContextFromPath({
-              path: workspacePath,
-            }),
-          },
-        };
-      }
-      case "thread-detail": {
-        const thread = getThread(this.deps.db, target.threadId);
-        if (
-          !thread ||
-          thread.deletedAt !== null ||
-          thread.archivedAt !== null
-        ) {
-          return null;
-        }
-        if (!thread.environmentId) {
-          return null;
-        }
-        const environment = getEnvironment(this.deps.db, thread.environmentId);
-        if (!environment || environment.status === "destroyed") {
-          return null;
-        }
-        return {
-          hostId: environment.hostId,
-          threadStorageTarget: {
-            environmentId: environment.id,
-            threadId: thread.id,
-          },
-        };
-      }
-      case "thread-list":
-      case "project-detail":
-      case "project-list":
-      case "environment-list":
-      case "host-detail":
-      case "host-list":
-      case "system":
+  private resolveWatchableTarget(
+    target: WatchableTarget,
+    loadEnvironment: (environmentId: string) => EnvironmentRow | null,
+  ): ResolvedTarget | null {
+    if (target.kind === "environment-detail") {
+      const env = loadEnvironment(target.environmentId);
+      if (!env || env.status !== "ready" || !env.path) {
         return null;
+      }
+      return {
+        hostId: env.hostId,
+        workspaceTarget: {
+          environmentId: env.id,
+          workspaceContext: workspaceContextFromPath({ path: env.path }),
+        },
+      };
     }
+
+    const thread = getThread(this.deps.db, target.threadId);
+    if (
+      !thread ||
+      thread.deletedAt !== null ||
+      thread.archivedAt !== null ||
+      !thread.environmentId
+    ) {
+      return null;
+    }
+    const env = loadEnvironment(thread.environmentId);
+    if (!env || env.status === "destroyed") {
+      return null;
+    }
+    return {
+      hostId: env.hostId,
+      threadStorageTarget: {
+        environmentId: env.id,
+        threadId: thread.id,
+      },
+    };
   }
 }

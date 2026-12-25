@@ -14,10 +14,12 @@ import type {
 } from "@cloudroom/server-contract";
 import type { EnvironmentDiffFileArgs } from "@cloudroom/sdk/browser";
 import type { JsonValue } from "@cloudroom/plugin-sdk";
-import type { AppFixedTabDestination } from "@/lib/app-fixed-tab-navigation";
-import type { AppFixedTabReference } from "@/lib/app-navigation-host";
+import type {
+  AppFixedTabDestination,
+  AppFixedTabReference,
+} from "@/lib/shell/navigation";
 import { environmentDiffFileQueryKey } from "@/hooks/queries/query-keys";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import type { GitDiffStats } from "./patch-utils";
 
 // --- Shared Types ---

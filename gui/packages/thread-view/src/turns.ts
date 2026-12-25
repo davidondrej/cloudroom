@@ -3,7 +3,9 @@ import {
   THREAD_HARNESS_SWITCH_OPERATION,
   isBackgroundAgentTaskType,
   isLegacyDelegationToolCall,
+  neverStopBridgeSchema,
   requireThreadEventScopeTurnId,
+  type AgentSwitch,
   type CompletedTurnDisplay,
 } from "@cloudroom/domain";
 import type {
@@ -18,6 +20,9 @@ import type { EventMeta, ThreadEventWithMeta } from "./events.js";
 import {
   ANTIGRAVITY_QUOTA_USED_UP,
   PROVIDER_AUTH_FAILED_TITLE,
+  agentSwitchTitle,
+  ERROR_CATEGORY_TITLES,
+  fableCreditsTitle,
   googleVerifyLink,
   isPlanLimitReply,
   OUTAGE_TITLE,
@@ -29,10 +34,12 @@ export interface AssembleTimelineArgs {
   rows: TimelineSourceRow[];
   events: readonly ThreadEventWithMeta[];
   parentByRow: ReadonlyMap<TimelineSourceRow, string>;
+  referencedParents: ReadonlySet<string>;
   legacyAssistantIds: ReadonlySet<string>;
   completedTurnDisplay: CompletedTurnDisplay;
   includeNestedRows: boolean;
   turnMessageDetail: "summary" | "full";
+  preserveTurns?: boolean;
 }
 
 interface TurnBucket {
@@ -56,6 +63,14 @@ function isRetryRow(row: TimelineRow): boolean {
 
 function isErrorRow(row: TimelineRow): boolean {
   return row.kind === "system" && row.systemKind === "error";
+}
+
+function agentSwitchOf(row: TimelineRow | undefined): AgentSwitch | undefined {
+  return row?.kind === "system" &&
+    row.systemKind === "operation" &&
+    row.operationKind !== "parent-change"
+    ? row.agentSwitch
+    : undefined;
 }
 
 function isTerminalRow(row: TimelineSourceRow): boolean {
@@ -138,6 +153,32 @@ function appendRow(target: TimelineRow[], row: TimelineRow): void {
     target[target.length - 1] = row;
     return;
   }
+  // Picks with no turn in between are one change, and picking the old model again is none.
+  const earlier = agentSwitchOf(prev);
+  const later = agentSwitchOf(row);
+  if (earlier && later) {
+    target.pop();
+    const agentSwitch = { from: earlier.from, to: later.to };
+    const { from, to } = agentSwitch;
+    if (from.providerId !== to.providerId || from.model !== to.model) {
+      target.push({
+        ...row,
+        title: agentSwitchTitle(agentSwitch),
+        agentSwitch,
+      } as TimelineRow);
+    }
+    return;
+  }
+  // The old model sums the chat up before the new one starts. Cloud reports that only once it is done.
+  if (
+    earlier &&
+    row.kind === "system" &&
+    row.systemKind === "operation" &&
+    row.operationKind === "compaction"
+  ) {
+    target.splice(-1, 0, row);
+    return;
+  }
   if (
     prev &&
     isErrorOrQuotaReply(prev) &&
@@ -160,11 +201,11 @@ function appendAll(target: TimelineRow[], rows: readonly TimelineRow[]): void {
 
 // ── Step 1: Delegation Promotion & Nesting ───────────────────────────────────
 
-function nestDelegations(
-  rows: TimelineSourceRow[],
-  parentByRow: ReadonlyMap<TimelineSourceRow, string>,
-): TimelineSourceRow[] {
-  const referencedParents = new Set(parentByRow.values());
+function nestDelegations({
+  rows,
+  parentByRow,
+  referencedParents,
+}: AssembleTimelineArgs): TimelineSourceRow[] {
   const promoted: TimelineSourceRow[] = rows.map((row) => {
     if (
       row.kind === "work" &&
@@ -544,7 +585,7 @@ function buildCompletedTurnRows(
 const isPlanLimitRow = (row: TimelineRow | undefined): boolean =>
   row?.kind === "system" &&
   row.systemKind === "error" &&
-  (row.planLimit === true || row.refusal === true);
+  (row.planLimit === true || row.refusal === true || row.usageCreditsRequired === true);
 
 const isAuthFailureRow = (row: TimelineRow | undefined): boolean =>
   row?.kind === "system" &&
@@ -653,7 +694,9 @@ const isAntigravityQuotaError = (row: TimelineRow): boolean =>
 
 function matchesErrorEcho(replyText: string, error: TimelineRow): boolean {
   if (error.kind !== "system") return false;
-  const text = replyText.trim();
+  const text = error.systemKind === "error" && error.usageCreditsRequired
+    ? replyText.trim().replace(/^API Error:\s*/u, "")
+    : replyText.trim();
   if (text === "") return false;
   const title = error.title.trim();
   const detail = error.detail?.trim() ?? "";
@@ -686,6 +729,7 @@ function dropErrorEchoes(
   rows: TimelineRow[],
   targetIds: ReadonlySet<string>,
   completedTurnIds: ReadonlySet<string>,
+  preserveTurns = false,
 ): TimelineRow[] {
   const gone = new Set<string>();
   const isEcho = (candidate: TimelineRow | undefined, error: TimelineRow) =>
@@ -700,6 +744,15 @@ function dropErrorEchoes(
       // Core fails the turn on Google's account check after the reply that the timeline already made its row.
       (isGoogleVerifyRow(candidate) && isGoogleVerifyRow(error)));
 
+  const isEchoWarning = (candidate: TimelineRow | undefined, error: TimelineRow) =>
+    candidate?.kind === "system" &&
+    candidate.systemKind === "operation" &&
+    candidate.operationKind === "warning" &&
+    candidate.turnId === null &&
+    candidate.detail === null &&
+    // A repeated warning's title ends " ×2".
+    matchesErrorEcho(candidate.title.replace(/ ×\d+$/u, ""), error);
+
   const scan = (list: readonly TimelineRow[]) => {
     for (let i = 0; i < list.length; i += 1) {
       const r = list[i]!;
@@ -708,6 +761,8 @@ function dropErrorEchoes(
 
       const prev = list[i - 1];
       if (prev && isEcho(prev, r)) gone.add(prev.id);
+      // A bridge also sends its turn error as a thread warning, which lands after the row and would hide its card.
+      for (let j = i + 1; isEchoWarning(list[j], r); j += 1) gone.add(list[j]!.id);
       const nested = prev?.kind === "turn" ? prev.children?.at(-1) : undefined;
       if (nested && isEcho(nested, r)) gone.add(nested.id);
 
@@ -718,6 +773,7 @@ function dropErrorEchoes(
         ? list.find((o) => o.kind === "turn" && o.turnId === turnId)
         : undefined;
       if (
+        !preserveTurns &&
         turn?.kind === "turn" &&
         turnId &&
         (turn.children === null
@@ -745,7 +801,9 @@ function dropErrorEchoes(
       if (r.kind !== "turn" || !r.children) return [r];
       const children = drop(r.children);
       const only = children.length === 1 ? children[0] : undefined;
-      return only && targetIds.has(only.id) ? [only] : [{ ...r, children }];
+      return !preserveTurns && only && targetIds.has(only.id)
+        ? [only]
+        : [{ ...r, children }];
     });
   return drop(rows);
 }
@@ -753,21 +811,18 @@ function dropErrorEchoes(
 function markPlanLimitSwitches(
   rows: TimelineRow[],
   events: readonly ThreadEventWithMeta[],
+  preserveTurns = false,
 ): TimelineRow[] {
-  const completedTurnIds = collectCompletedTurnIds(events);
-  const switches = events.filter(
-    ({ event }) =>
-      event.type === "system/operation" &&
-      (event.operation === THREAD_HARNESS_SWITCH_OPERATION ||
-        event.operation === THREAD_ACCOUNT_SWITCH_OPERATION),
-  );
-  if (switches.length === 0) {
-    const echoIds = collectEchoDropRowIds(rows);
-    return echoIds.length === 0
-      ? rows
-      : dropErrorEchoes(rows, new Set(echoIds), completedTurnIds);
+  // Echoes go first: a bridge's warning echo sits between a limit and its switch, and would hide the switch.
+  const echoIds = collectEchoDropRowIds(rows);
+  if (echoIds.length > 0) {
+    rows = dropErrorEchoes(
+      rows,
+      new Set(echoIds),
+      collectCompletedTurnIds(events),
+      preserveTurns,
+    );
   }
-
   const flat: TimelineRow[] = [];
   const walk = (list: readonly TimelineRow[]) => {
     for (const r of list) {
@@ -777,6 +832,17 @@ function markPlanLimitSwitches(
   };
   walk(rows);
 
+  const refusalModels = collectRefusalModels(flat, events);
+  const switches = events.filter(
+    ({ event }) =>
+      event.type === "system/operation" &&
+      (event.operation === THREAD_HARNESS_SWITCH_OPERATION ||
+        event.operation === THREAD_ACCOUNT_SWITCH_OPERATION),
+  );
+  if (switches.length === 0 && refusalModels.size === 0) return rows;
+
+  const limitProviders = new Map<string, string>();
+  const errorProviders = new Map<string, string>();
   const marks = new Map<
     string,
     NonNullable<TimelineNonOperationSystemRow["planLimitSwitch"]>
@@ -785,6 +851,8 @@ function markPlanLimitSwitches(
     string,
     NonNullable<TimelineNonOperationSystemRow["planLimitAccountSwitch"]>
   >();
+  /** Switches the limit's own row already shows. */
+  const markedSeqs = new Set<number>();
 
   for (const { event, meta } of switches) {
     if (event.type !== "system/operation") continue;
@@ -814,9 +882,18 @@ function markPlanLimitSwitches(
     }
 
     if (from === to) continue;
+    const neverStop = neverStopBridgeSchema.safeParse(
+      event.metadata?.neverStop,
+    ).data;
+    if (neverStop?.kind === "return") continue;
     let before: TimelineRow | undefined;
     for (const r of flat) {
       if (r.sourceSeqEnd >= meta.seq) continue;
+      // The first switch after an error identifies its agent. Only the last stopped turn gets the takeover note.
+      if (isPlanLimitRow(r) && !limitProviders.has(r.id)) limitProviders.set(r.id, from);
+      if (r.kind === "system" && r.systemKind === "error" && !errorProviders.has(r.id)) errorProviders.set(r.id, from);
+      if (r.kind === "system" && r.systemKind === "operation" && r.operationKind === "warning") continue;
+      if (agentSwitchOf(r)) continue;
       if (
         r.kind === "turn" &&
         flat.some(
@@ -837,6 +914,7 @@ function markPlanLimitSwitches(
       }
     }
     if (!before || !isPlanLimitRow(before)) continue;
+    markedSeqs.add(meta.seq);
     const first = marks.get(before.id)?.from ?? from;
     if (first === to) {
       marks.delete(before.id);
@@ -846,15 +924,25 @@ function markPlanLimitSwitches(
         to,
         resend: resend === true,
         at: meta.createdAt,
+        ...(neverStop?.kind === "bridge"
+          ? {
+              auto: neverStop.auto,
+              model: neverStop.toModel,
+              resetsAtMs: neverStop.resetsAtMs,
+              limitLabel: neverStop.limitLabel,
+            }
+          : {}),
       });
     }
   }
 
-  if (marks.size === 0 && accountMarks.size === 0) {
-    const echoIds = collectEchoDropRowIds(rows);
-    return echoIds.length === 0
-      ? rows
-      : dropErrorEchoes(rows, new Set(echoIds), completedTurnIds);
+  if (
+    refusalModels.size === 0 &&
+    limitProviders.size === 0 &&
+    errorProviders.size === 0 &&
+    accountMarks.size === 0
+  ) {
+    return rows;
   }
 
   const applyMarks = (list: TimelineRow[]): TimelineRow[] =>
@@ -865,33 +953,124 @@ function markPlanLimitSwitches(
       if (r.kind !== "system" || r.systemKind !== "error") return r;
       const harness = marks.get(r.id);
       const account = accountMarks.get(r.id);
-      if (!harness && !account) return r;
+      const provider = limitProviders.get(r.id);
+      const errProvider = errorProviders.get(r.id);
+      const refusalModel = refusalModels.get(r.id);
+      if (!harness && !account && !provider && !errProvider && !refusalModel) {
+        return r;
+      }
       return {
         ...r,
+        ...(provider ? { planLimitProvider: provider } : {}),
+        ...(errProvider ? { errorProvider: errProvider } : {}),
+        ...(refusalModel ? { refusalModel } : {}),
         ...(harness ? { planLimitSwitch: harness } : {}),
         ...(account ? { planLimitAccountSwitch: account } : {}),
       };
     });
 
-  const marked = applyMarks(rows);
-  return dropErrorEchoes(
-    marked,
-    new Set([
-      ...marks.keys(),
-      ...accountMarks.keys(),
-      ...collectEchoDropRowIds(marked),
-    ]),
-    completedTurnIds,
+  return applyMarks(rows).filter(
+    (r) => !agentSwitchOf(r) || !markedSeqs.has(r.sourceSeqEnd),
   );
+}
+
+/** Finds the requested model for each refusal row so multi-model harnesses (like Cloudroom) name the refusing model. */
+function collectRefusalModels(
+  flat: readonly TimelineRow[],
+  events: readonly ThreadEventWithMeta[],
+): Map<string, string> {
+  const refusalRows = flat.filter(
+    (r): r is TimelineNonOperationSystemRow =>
+      r.kind === "system" && r.systemKind === "error" && r.refusal === true,
+  );
+  const out = new Map<string, string>();
+  if (refusalRows.length === 0) return out;
+
+  const requestModels = new Map<string, string>();
+  const requestsBySeq: { seq: number; model: string }[] = [];
+  const acceptedByTurn: { seq: number; turnId: string; requestId: string }[] = [];
+  const turnStarts: { seq: number; turnId: string }[] = [];
+  const completedSeqByTurn = new Map<string, number>();
+
+  for (const { event, meta } of events) {
+    if (event.type === "client/turn/requested") {
+      const model = event.execution?.model?.trim();
+      if (model && model !== "cloud") {
+        requestModels.set(event.requestId, model);
+        requestsBySeq.push({ seq: meta.seq, model });
+      }
+    } else if (event.type === "turn/input/accepted") {
+      if (!event.clientRequestId) continue;
+      acceptedByTurn.push({
+        seq: meta.seq,
+        turnId: requireThreadEventScopeTurnId({
+          type: event.type,
+          scope: event.scope,
+        }),
+        requestId: event.clientRequestId,
+      });
+    } else if (event.type === "turn/started") {
+      turnStarts.push({
+        seq: meta.seq,
+        turnId: requireThreadEventScopeTurnId({
+          type: event.type,
+          scope: event.scope,
+        }),
+      });
+    } else if (event.type === "turn/completed") {
+      const turnId = requireThreadEventScopeTurnId({
+        type: event.type,
+        scope: event.scope,
+      });
+      completedSeqByTurn.set(turnId, meta.seq);
+    }
+  }
+  requestsBySeq.sort((a, b) => a.seq - b.seq);
+  acceptedByTurn.sort((a, b) => a.seq - b.seq);
+  turnStarts.sort((a, b) => a.seq - b.seq);
+
+  const turnModels = new Map<string, string>();
+  for (const entry of acceptedByTurn) {
+    const model = requestModels.get(entry.requestId);
+    if (model && !turnModels.has(entry.turnId)) turnModels.set(entry.turnId, model);
+  }
+
+  for (const r of refusalRows) {
+    let model = r.turnId ? turnModels.get(r.turnId) : undefined;
+    let latestReq: { seq: number; model: string } | undefined;
+    for (const req of requestsBySeq) {
+      if (req.seq <= r.sourceSeqEnd) latestReq = req;
+      else break;
+    }
+    if (!model && !r.turnId) {
+      // Soft-refusal and Cloud system/error rows carry turnId = null; match the turn running or just finished.
+      let priorTurn: { seq: number; turnId: string } | undefined;
+      for (const started of turnStarts) {
+        if (started.seq <= r.sourceSeqEnd) priorTurn = started;
+        else break;
+      }
+      if (priorTurn) {
+        const endedSeq = completedSeqByTurn.get(priorTurn.turnId);
+        // If that turn ended before a newer request, the error belongs to the newer request, not the old turn.
+        const stalePriorTurn =
+          endedSeq !== undefined &&
+          latestReq !== undefined &&
+          endedSeq < latestReq.seq;
+        if (!stalePriorTurn) model = turnModels.get(priorTurn.turnId);
+      }
+    }
+    if (!model && latestReq) model = latestReq.model;
+    if (model) out.set(r.id, model);
+  }
+  return out;
 }
 
 // ── Main Assembly Pipeline ───────────────────────────────────────────────────
 
 export function assembleTimelineRows(
   args: AssembleTimelineArgs,
-  applyPlanLimitSwitches: boolean,
 ): TimelineRow[] {
-  const rootRows = nestDelegations(args.rows, args.parentByRow);
+  const rootRows = nestDelegations(args);
 
   const clientReqMeta = new Map<string, EventMeta>();
   const turnsById = new Map<string, TurnBucket>();
@@ -992,6 +1171,25 @@ export function assembleTimelineRows(
         `Timeline projection found message ${row.id} for turn ${row.turnId} without turn/started`,
       );
     }
+    // Older Local results could be empty. The preceding assistant error still names the model.
+    if (turn.status === "error" && row.kind === "system" && row.systemKind === "error" &&
+        (row.planLimit || row.title === ERROR_CATEGORY_TITLES.billing) && !row.detail?.trim()) {
+      const previous = turn.rows.at(-1);
+      if (previous?.kind === "conversation" && previous.role === "assistant") {
+        const title = fableCreditsTitle(previous.text);
+        if (title) {
+          turn.rows.pop();
+          turn.rows.push({ ...row, title, usageCreditsRequired: true, planLimit: false });
+          continue;
+        }
+      }
+    }
+    // A late Claude echo would become the final reply and hide the billing card inside the turn.
+    if (turn.status === "error" && row.kind === "conversation" && row.role === "assistant") {
+      const prev = turn.rows.at(-1);
+      if (prev?.kind === "system" && prev.systemKind === "error" &&
+          prev.usageCreditsRequired && matchesErrorEcho(row.text, prev)) continue;
+    }
     turn.rows.push(row);
   }
   // Turn bounds come from each turn's own flat rows (before delegation nesting),
@@ -1013,26 +1211,64 @@ export function assembleTimelineRows(
   );
   let earliestExternalBoundary: number | undefined;
   if (humanUserRows.length > 0) {
+    let sortedHumanUserRows = humanUserRows;
+    for (let i = 1; i < humanUserRows.length; i += 1) {
+      if (
+        humanUserRows[i - 1]!.sourceSeqStart > humanUserRows[i]!.sourceSeqStart
+      ) {
+        sortedHumanUserRows = [...humanUserRows].sort(
+          (a, b) => a.sourceSeqStart - b.sourceSeqStart,
+        );
+        break;
+      }
+    }
     for (const [turnId, turn] of turnsById) {
-      const seqs = new Set<number>();
-      for (const u of humanUserRows) {
-        if (
-          u.sourceSeqStart > turn.sourceSeqStart &&
-          u.sourceSeqStart < turn.sourceSeqEnd &&
-          u.turnId !== turnId
-        ) {
-          seqs.add(u.sourceSeqStart);
+      let lo = 0;
+      let hi = sortedHumanUserRows.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (sortedHumanUserRows[mid]!.sourceSeqStart <= turn.sourceSeqStart) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
         }
       }
-      if (seqs.size > 0) {
-        turn.externalUserBoundarySeqs = [...seqs].sort((a, b) => a - b);
-        const first = turn.externalUserBoundarySeqs[0]!;
+      const seqs: number[] = [];
+      for (let i = lo; i < sortedHumanUserRows.length; i += 1) {
+        const u = sortedHumanUserRows[i]!;
+        if (u.sourceSeqStart >= turn.sourceSeqEnd) {
+          break;
+        }
+        if (
+          u.turnId !== turnId &&
+          (seqs.length === 0 || seqs[seqs.length - 1] !== u.sourceSeqStart)
+        ) {
+          seqs.push(u.sourceSeqStart);
+        }
+      }
+      if (seqs.length > 0) {
+        turn.externalUserBoundarySeqs = seqs;
+        const first = seqs[0]!;
         if (
           earliestExternalBoundary === undefined ||
           first < earliestExternalBoundary
         ) {
           earliestExternalBoundary = first;
         }
+      }
+    }
+  }
+
+  // A turn asked for before a model switch runs on the old model, even when it starts after it.
+  for (const draft of drafts) {
+    if (draft.kind === "turn" || !agentSwitchOf(draft.row)) continue;
+    for (const turn of drafts) {
+      if (
+        turn.kind === "turn" &&
+        turn.sourceSeqStart > draft.sourceSeqStart &&
+        turnsById.get(turn.turnId)!.sourceSeqStart < draft.row.sourceSeqStart
+      ) {
+        draft.sourceSeqStart = turn.sourceSeqStart + 0.5;
       }
     }
   }
@@ -1086,7 +1322,5 @@ export function assembleTimelineRows(
   }
 
   const converted = convertPlanLimitReplies(ordered);
-  return applyPlanLimitSwitches
-    ? markPlanLimitSwitches(converted, args.events)
-    : converted;
+  return markPlanLimitSwitches(converted, args.events, args.preserveTurns);
 }

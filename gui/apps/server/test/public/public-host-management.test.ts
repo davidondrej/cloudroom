@@ -429,7 +429,7 @@ describe("public host management", () => {
       });
 
       expect(response.status).toBe(200);
-      expect(await readJson(response)).toEqual({ ok: true });
+      expect(await readJson(response)).toEqual({ ok: true, removal: "removed" });
       await expect(
         harness.deps.machineAuth.verifyDaemonHostKey(hostKey),
       ).resolves.toBeNull();
@@ -565,6 +565,12 @@ describe("public host management", () => {
 
   it("keeps remote hosts away from the connect plugin's relay key, machines, and Mac setup", async () => {
     await withTestHarness(async (harness) => {
+      const primary = seedHost(harness.deps, { id: "host_primary" });
+      seedPrimaryHost(harness.deps, primary.id);
+      seedHost(harness.deps, {
+        connectMachineId: "machine-connect-test",
+        id: "host_remote_connect",
+      });
       const connect = await harness.pluginService.install("builtin:connect", {
         kind: "root",
       });
@@ -579,6 +585,9 @@ describe("public host management", () => {
           headers: {
             "content-type": "application/json",
             ...(gate === undefined ? {} : { "x-bb-gate-auth": gate }),
+            ...(gate === "machine"
+              ? { "x-bb-gate-machine-id": "machine-connect-test" }
+              : {}),
           },
           body: JSON.stringify(input),
         });
@@ -658,9 +667,15 @@ describe("public host management", () => {
     });
   }, 30_000);
 
-  it("keeps remote hosts away from Director write and steering RPCs while allowing phone sessions", async () => {
+  it("keeps remote hosts away from all Director RPCs while allowing phone sessions", async () => {
     const server = await startTestServer();
     try {
+      const primary = seedHost(server.deps, { id: "host_primary" });
+      seedPrimaryHost(server.deps, primary.id);
+      seedHost(server.deps, {
+        connectMachineId: "machine-director-test",
+        id: "host_remote_director",
+      });
       const callerToken = server.deps.callerProofs.issueInternal();
       server.pluginService.bindSdk({
         baseUrl: server.baseUrl,
@@ -683,11 +698,14 @@ describe("public host management", () => {
             "content-type": "application/json",
             [CALLER_TOKEN_HEADER]: callerToken,
             ...(gate === undefined ? {} : { "x-room-gate-auth": gate }),
+            ...(gate === "machine"
+              ? { "x-room-gate-machine-id": "machine-director-test" }
+              : {}),
           },
           body: JSON.stringify(input),
         });
 
-      const readView = async (gate?: "session" | "machine") => {
+      const readView = async (gate?: "session") => {
         const res = await call("get", null, gate);
         expect(res.status).toBe(200);
         return (
@@ -704,10 +722,11 @@ describe("public host management", () => {
       expect((await readView()).config.autonomous).toBe(false);
       expect((await readView()).modeDismissed).toEqual([]);
 
-      // Every non-read Director RPC must be refused for remote machines, including
-      // newer steering/teaching RPCs (graduate, addLesson, updateLesson, scanNow,
-      // saveScan, dismissModeCard) and any RPC added in the future.
-      const writeInputs: Record<string, unknown> = {
+      // Every Director RPC (including read RPCs get/logs and steering RPCs) must
+      // be refused for remote machines (#4434).
+      const machineInputs: Record<string, unknown> = {
+        get: null,
+        logs: {},
         graduate: null,
         dismissModeCard: { key: "early-5" },
         addLesson: {
@@ -727,16 +746,15 @@ describe("public host management", () => {
       const discovered = server.pluginService
         .discoverRpc({ pluginId: director.id })
         .map((entry) => entry.method);
-      const readOnlyMethods = new Set(["get", "logs"]);
       const machineRefusedMethods = new Set([
-        ...Object.keys(writeInputs),
-        ...discovered.filter((method) => !readOnlyMethods.has(method)),
+        ...Object.keys(machineInputs),
+        ...discovered,
       ]);
 
       for (const method of machineRefusedMethods) {
         const response = await call(
           method,
-          writeInputs[method] ?? null,
+          machineInputs[method] ?? null,
           "machine",
         );
         expect(response.status, method).toBe(403);
@@ -761,6 +779,7 @@ describe("public host management", () => {
             "content-type": "application/json",
             [CALLER_TOKEN_HEADER]: callerToken,
             "x-room-gate-auth": "machine",
+            "x-room-gate-machine-id": "machine-director-test",
           },
           body: JSON.stringify({ argv: ["set", "autonomous", "on"] }),
         },
@@ -768,12 +787,12 @@ describe("public host management", () => {
       expect(cliResponse.status).toBe(403);
 
       // Confirm none of the remote-host calls mutated Director state.
-      const afterMachine = await readView("machine");
+      const afterMachine = await readView();
       expect(afterMachine.config.autonomous).toBe(false);
       expect(afterMachine.modeDismissed).toEqual([]);
-      expect((await call("logs", {}, "machine")).status).toBe(200);
 
-      // A signed-in phone (session) and local callers can still steer Director.
+      // A signed-in phone (session) and local callers can still read and steer Director.
+      expect((await call("logs", {}, "session")).status).toBe(200);
       const phoneDismiss = await call(
         "dismissModeCard",
         { key: "early-5" },

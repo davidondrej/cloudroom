@@ -1,11 +1,10 @@
 import { COMPUTER } from "@cloudroom/domain";
 import { isVoiceInputBusy } from "@/lib/voice-recording-backup";
-import { wsManager } from "@/lib/ws";
+import { wsManager } from "@/lib/net/socket";
 
-export { isPhoneRelay } from "./phone-relay";
+import { isPhoneApp } from "./phone-relay";
 
-export const isPhoneApp = () =>
-  window.location.hostname === "app.cloudroom.run";
+export { isPhoneApp, isPhoneRelay } from "./phone-relay";
 
 export async function openMacOnPhone(handle: string): Promise<void> {
   const response = await fetch("/__mac", {
@@ -15,6 +14,33 @@ export async function openMacOnPhone(handle: string): Promise<void> {
   });
   if (!response.ok) throw new Error(`Couldn't open that ${COMPUTER}.`);
   window.location.reload();
+}
+
+/**
+ * A phone's own Sign out, with its Mac on or off: the relay ends this phone's sign-in and its port shares and closes
+ * their connections. Never the Mac's desktop sign-out, which would sign the Mac out. Then the page goes to sign-in.
+ */
+export async function signOutPhone(): Promise<void> {
+  // This phone's push subscriptions go first, while the sign-in they're bound to still holds (best effort, 3 s at most:
+  // a push to a signed-out phone deletes its row anyway).
+  await fetch("/__cloud/push", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "signout" }), signal: AbortSignal.timeout(3000) }).catch(() => undefined);
+  const response = await fetch("/__signout", { method: "POST" });
+  if (!response.ok) throw new Error("Couldn't sign out. Try again.");
+  // The account's saved answers and plugins go now, as the service worker's 401 purge does, so none stay readable
+  // offline after sign-out. So do the saved sidebar and drafts in this page's storage.
+  try {
+    localStorage.clear();
+  } catch {
+    // Storage denied: nothing was saved.
+  }
+  try {
+    for (const name of await caches.keys())
+      if (name.startsWith(`${SAVED_API}:`) || name === "cloudroom-plugins") await caches.delete(name);
+    await (await caches.open(SHELL)).delete(MAC_KEY);
+  } catch {
+    // No cache storage here: nothing was saved.
+  }
+  setTimeout(() => window.location.replace("/"), 100);
 }
 
 export const SAVED_API = "cloudroom-api";
@@ -44,7 +70,33 @@ export const tunnelTimedOut = (response: Response) =>
   response.headers.get("x-cloudroom-tunnel-error") === "1";
 
 let bootMac: string | null | undefined;
-const nativeFetch = window.fetch.bind(window);
+const nativeFetch = globalThis.fetch.bind(globalThis);
+
+type EarlyProbe = {
+  promise: Promise<Response>;
+  abort?: (() => void) | null;
+};
+
+type EarlyBootGlobals = typeof window & {
+  __roomEarlyProbe?: EarlyProbe;
+  __roomEarlyCloudBoot?: Promise<Response>;
+};
+
+export function takeEarlyFetch(key: "__roomEarlyProbe"): EarlyProbe | null;
+export function takeEarlyFetch(
+  key: "__roomEarlyCloudBoot",
+): Promise<Response> | null;
+export function takeEarlyFetch(
+  key: "__roomEarlyProbe" | "__roomEarlyCloudBoot",
+): EarlyProbe | Promise<Response> | null {
+  if (typeof window === "undefined") return null;
+  const globals = window as EarlyBootGlobals;
+  const value = globals[key] ?? null;
+  delete globals[key];
+  return value;
+}
+
+export const currentBootMac = (): string | null => bootMac ?? null;
 
 export async function startupMac(): Promise<string | null> {
   if (bootMac) return bootMac;
@@ -66,11 +118,23 @@ type ProbeResult =
 const probeMac = async (
   timeoutMs = PROBE_TIMEOUT_MS,
 ): Promise<ProbeResult> => {
+  const early = takeEarlyFetch("__roomEarlyProbe");
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const response = await nativeFetch("/api/v1/system/version", {
-      cache: "no-store",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const response = early
+      ? await Promise.race([
+          early.promise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              early.abort?.();
+              reject(new DOMException("Timed out", "TimeoutError"));
+            }, timeoutMs);
+          }),
+        ])
+      : await nativeFetch("/api/v1/system/version", {
+          cache: "no-store",
+          signal: AbortSignal.timeout(timeoutMs),
+        });
     if (bootMac === undefined) {
       bootMac =
         response.headers.get("x-cloudroom-mac") ??
@@ -87,6 +151,8 @@ const probeMac = async (
       (error.name === "TimeoutError" || error.name === "AbortError")
       ? { kind: "timeout" }
       : { kind: "error" };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 };
 

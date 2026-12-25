@@ -1,4 +1,4 @@
-import { useMemo, type ComponentProps, type ReactNode } from "react";
+import { lazy, Suspense, useMemo, type ComponentProps, type ReactNode } from "react";
 import { Skeleton } from "@cloudroom/shared-ui/skeleton";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
@@ -17,6 +17,8 @@ import { DETAIL_GRID_CLASS } from "@/components/ui/detail-card.js";
 import { useThreads } from "@/hooks/queries/thread-queries";
 import { ThreadTimelinePane } from "./ThreadTimelinePane";
 import { getCompactPanelPresentation } from "@/components/right-panel/shell/panel-tokens";
+
+const SignedOutThread = lazy(() => import("@/components/SignedOutThread"));
 
 type ThreadTimelinePaneProps = Omit<
   ComponentProps<typeof ThreadTimelinePane>,
@@ -46,6 +48,8 @@ interface ThreadDetailSecondaryContentProps {
   isSecondaryPanelOpen: boolean;
   isConversationCollapsed: boolean;
   isBoundedPane: boolean;
+  /** Who signed this computer out: the sign-in screen then replaces the chat. */
+  lock?: "website" | "user" | null;
   onToggleSecondaryPanel: () => void;
   onToggleConversationCollapse: () => void;
   renderHostedPanel: (panel: ReactNode) => ReactNode;
@@ -71,6 +75,7 @@ function ThreadDetailSecondaryContentBody({
   isSecondaryPanelOpen,
   isConversationCollapsed,
   isBoundedPane,
+  lock,
   onToggleSecondaryPanel,
   onToggleConversationCollapse,
   renderHostedPanel,
@@ -127,7 +132,13 @@ function ThreadDetailSecondaryContentBody({
         mainHeader={header}
         main={
           <div className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col">
-            <ThreadTimelinePane {...timeline} footer={footer} />
+            {lock ? (
+              <Suspense fallback={null}>
+                <SignedOutThread endedBy={lock} projectId={metadata.thread.projectId} />
+              </Suspense>
+            ) : (
+              <ThreadTimelinePane {...timeline} footer={footer} />
+            )}
             <div data-thread-body-overlay={timeline.threadId} className="contents" />
           </div>
         }

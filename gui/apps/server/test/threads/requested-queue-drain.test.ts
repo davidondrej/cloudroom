@@ -1,8 +1,11 @@
 import {
   createQueuedThreadMessage,
+  getThread,
   listEvents,
   listQueuedThreadMessages,
+  threads,
 } from "@cloudroom/db";
+import { eq } from "drizzle-orm";
 import type { PluginHookName } from "@cloudroom/plugin-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -10,9 +13,17 @@ import {
   type PluginHookRegistration,
 } from "../../src/services/plugins/plugin-hook-registry.js";
 import {
+  hasPendingChildThreadNotifications,
+  queueChildThreadTurnNotificationBestEffort,
+} from "../../src/services/threads/child-thread-notifications.js";
+import {
   requestQueuedMessageDispatch,
   runQueuedMessageDispatch,
 } from "../../src/services/threads/queued-message-dispatch.js";
+import { sendQueuedMessage } from "../../src/services/threads/queued-messages.js";
+import { handleThreadQueueRequest } from "../../src/services/cloudroom/thread-access.js";
+import { toThreadQueuedMessage } from "../../src/services/threads/thread-queued-messages.js";
+import { isHardQueueHeld } from "../../src/services/threads/thread-parent.js";
 import { acceptThreadSendRequest } from "../../src/services/threads/thread-send-request.js";
 import { textInput } from "../helpers/prompt-input.js";
 import {
@@ -557,6 +568,286 @@ describe("queue recovery", () => {
 
       expect(listQueuedThreadMessages(harness.db, missing.id)).toEqual([]);
       expect(listQueuedThreadMessages(harness.db, loaded.id)).toHaveLength(1);
+    });
+  });
+});
+
+describe("Hard Queue FIFO barrier and batch delay guard", () => {
+  it("clears a Cloud queue through the host bridge without releasing its followers", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedRunnableThread(harness, { hostId: "host-clear", status: "idle" });
+      const target = { ...thread, executionTarget: "cloud" as const };
+      const queue = ["held", "later"].map((text) =>
+        toThreadQueuedMessage(seedQueuedMessage(harness.deps, {
+          threadId: thread.id,
+          content: textInput(text),
+        })),
+      );
+      const ids = queue.map((row) => row.id);
+      const cancelled: string[] = [];
+      const result = await handleThreadQueueRequest(
+        {
+          getThread: () => target,
+          queuedMessages: vi.fn(),
+          deleteQueuedLocal: vi.fn(),
+          clearQueuedLocal: vi.fn(),
+        },
+        {
+          queue: () => queue,
+          paused: () => false,
+          cancelQueued: async (_, id) => { cancelled.push(id); },
+        },
+        target,
+        { action: "queue_clear", id: "clear", thread: thread.id },
+      );
+      expect(cancelled).toEqual([ids[1], ids[0]]);
+      expect(result).toEqual({ id: thread.id, deleted: ids, count: 2 });
+    });
+  });
+
+  it("holds later user messages behind a held Hard Queue head while allowing reports, tells, and Send now", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, project, thread: parent } = seedRunnableThread(
+        harness,
+        {
+          hostId: "host-hard-queue-fifo",
+          status: "idle",
+        },
+      );
+      const child = seedThread(harness.deps, {
+        environmentId: environment.id,
+        parentThreadId: parent.id,
+        projectId: project.id,
+        status: "active",
+      });
+
+      const normal1 = seedQueuedMessage(harness.deps, {
+        threadId: parent.id,
+        content: textInput("/gpt-review"),
+      });
+      const hard = createQueuedThreadMessage(harness.db, harness.deps.hub, {
+        threadId: parent.id,
+        content: textInput("which do you agree with"),
+        model: "gpt-5",
+        reasoningLevel: "medium",
+        permissionMode: "full",
+        serviceTier: "default",
+        waitingOn: { kind: "thread-busy" },
+        sendAt: null,
+        payload: { kind: "inline" },
+        systemNotice: null,
+        hardQueue: true,
+      });
+      const normal2 = seedQueuedMessage(harness.deps, {
+        threadId: parent.id,
+        content: textInput("fix them"),
+      });
+      const normal3 = seedQueuedMessage(harness.deps, {
+        threadId: parent.id,
+        content: textInput("open PR"),
+      });
+      const normal4 = seedQueuedMessage(harness.deps, {
+        threadId: parent.id,
+        content: textInput("/self-archive"),
+      });
+
+      const baseline = turnRequests(harness, parent.id).length;
+
+      // 1. Leading normal message before Hard Queue dispatches normally.
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "thread-ready",
+        threadId: parent.id,
+      });
+      expect(
+        listQueuedThreadMessages(harness.db, parent.id).map((r) => r.id),
+      ).toEqual([hard.id, normal2.id, normal3.id, normal4.id]);
+      expect(turnRequests(harness, parent.id)).toHaveLength(baseline + 1);
+
+      const setThreadStatus = (
+        id: string,
+        status: "idle" | "active",
+      ): void => {
+        harness.db
+          .update(threads)
+          .set({ status })
+          .where(eq(threads.id, id))
+          .run();
+      };
+
+      // Simulate first turn finishing while child is still active.
+      setThreadStatus(parent.id, "idle");
+
+      // 2. With Hard Queue at the head, normal2..normal4 must NOT leapfrog it.
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "thread-ready",
+        threadId: parent.id,
+      });
+      expect(
+        listQueuedThreadMessages(harness.db, parent.id).map((r) => r.id),
+      ).toEqual([hard.id, normal2.id, normal3.id, normal4.id]);
+      expect(turnRequests(harness, parent.id)).toHaveLength(baseline + 1);
+
+      // 3. A direct composer send on the idle thread queues behind the held Hard Queue head.
+      const direct = await acceptThreadSendRequest(harness.deps, {
+        thread: getThread(harness.db, parent.id)!,
+        payload: {
+          input: textInput("direct composer message"),
+          mode: "auto",
+          fromComposer: true,
+        },
+      });
+      expect(direct.delivery).toBe("queued");
+      const directId =
+        direct.delivery === "queued" ? direct.queuedMessage.id : "";
+      expect(
+        listQueuedThreadMessages(harness.db, parent.id).map((r) => r.id),
+      ).toEqual([hard.id, normal2.id, normal3.id, normal4.id, directId]);
+      expect(turnRequests(harness, parent.id)).toHaveLength(baseline + 1);
+
+      // 4. An agent tell (`senderThreadId`) bypasses the held Hard Queue head.
+      const tell = seedQueuedMessage(harness.deps, {
+        threadId: parent.id,
+        content: textInput("child progress tell"),
+        senderThreadId: child.id,
+      });
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "thread-ready",
+        threadId: parent.id,
+      });
+      expect(
+        listQueuedThreadMessages(harness.db, parent.id).map((r) => r.id),
+      ).toEqual([hard.id, normal2.id, normal3.id, normal4.id, directId]);
+      expect(
+        listQueuedThreadMessages(harness.db, parent.id).some(
+          (r) => r.id === tell.id,
+        ),
+      ).toBe(false);
+      expect(turnRequests(harness, parent.id)).toHaveLength(baseline + 2);
+      setThreadStatus(parent.id, "idle");
+
+      // 5. A child report (`systemNotice`) also bypasses the held Hard Queue head.
+      const report = createQueuedThreadMessage(harness.db, harness.deps.hub, {
+        threadId: parent.id,
+        content: textInput("child finished"),
+        model: "gpt-5",
+        reasoningLevel: "medium",
+        permissionMode: "full",
+        serviceTier: "default",
+        waitingOn: { kind: "thread-busy" },
+        sendAt: null,
+        payload: { kind: "inline" },
+        systemNotice: {
+          kind: "child-completed",
+          subject: {
+            kind: "thread",
+            threadId: child.id,
+            threadName: "Child",
+          },
+        },
+      });
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "thread-ready",
+        threadId: parent.id,
+      });
+      expect(
+        listQueuedThreadMessages(harness.db, parent.id).some(
+          (r) => r.id === report.id,
+        ),
+      ).toBe(false);
+      expect(turnRequests(harness, parent.id)).toHaveLength(baseline + 3);
+      setThreadStatus(parent.id, "idle");
+
+      // 6. Explicit Send now overrides the Hard Queue barrier even while child is active.
+      await sendQueuedMessage(harness.deps, {
+        claimPolicy: { kind: "explicit-send" },
+        mode: "auto",
+        queuedMessageId: normal4.id,
+        threadId: parent.id,
+      });
+      expect(
+        listQueuedThreadMessages(harness.db, parent.id).map((r) => r.id),
+      ).toEqual([hard.id, normal2.id, normal3.id, directId]);
+      expect(turnRequests(harness, parent.id)).toHaveLength(baseline + 4);
+      setThreadStatus(parent.id, "idle");
+
+      // 7. Once the child finishes, Hard Queue releases first, followed by normal2 in FIFO order.
+      setThreadStatus(child.id, "idle");
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "thread-ready",
+        threadId: parent.id,
+      });
+      expect(
+        listQueuedThreadMessages(harness.db, parent.id).map((r) => r.id),
+      ).toEqual([normal2.id, normal3.id, directId]);
+      expect(normal1.id).toBeTruthy();
+      expect(turnRequests(harness, parent.id)).toHaveLength(baseline + 5);
+    });
+  });
+
+  it("holds Hard Queue during the 2-second child notification batch window until the report flushes", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, project, thread: parent } = seedRunnableThread(
+        harness,
+        {
+          hostId: "host-hard-queue-batch",
+          status: "idle",
+        },
+      );
+      const child = seedThread(harness.deps, {
+        environmentId: environment.id,
+        parentThreadId: parent.id,
+        projectId: project.id,
+        status: "idle",
+      });
+      const hard = createQueuedThreadMessage(harness.db, harness.deps.hub, {
+        threadId: parent.id,
+        content: textInput("after child report"),
+        model: "gpt-5",
+        reasoningLevel: "medium",
+        permissionMode: "full",
+        serviceTier: "default",
+        waitingOn: { kind: "thread-busy" },
+        sendAt: null,
+        payload: { kind: "inline" },
+        systemNotice: null,
+        hardQueue: true,
+      });
+
+      const baseline = turnRequests(harness, parent.id).length;
+      await queueChildThreadTurnNotificationBestEffort(harness.deps, {
+        childThread: {
+          id: child.id,
+          projectId: project.id,
+          title: child.title,
+        },
+        parentThreadId: parent.id,
+        turnStatus: "completed",
+      });
+
+      expect(hasPendingChildThreadNotifications(parent.id)).toBe(true);
+      expect(isHardQueueHeld(harness.db, parent)).toBe(true);
+
+      // Drain during the 2-second batch window must NOT release Hard Queue early.
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "thread-ready",
+        threadId: parent.id,
+      });
+      expect(
+        listQueuedThreadMessages(harness.db, parent.id).map((r) => r.id),
+      ).toEqual([hard.id]);
+      expect(turnRequests(harness, parent.id)).toHaveLength(baseline);
+
+      // Once the 2-second batch timer fires, the child report delivers first while Hard Queue waits.
+      await vi.waitFor(
+        () => {
+          expect(hasPendingChildThreadNotifications(parent.id)).toBe(false);
+          expect(turnRequests(harness, parent.id)).toHaveLength(baseline + 1);
+        },
+        { timeout: 5_000 },
+      );
+      expect(
+        listQueuedThreadMessages(harness.db, parent.id).map((r) => r.id),
+      ).toEqual([hard.id]);
     });
   });
 });

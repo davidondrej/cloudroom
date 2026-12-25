@@ -1,5 +1,6 @@
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { CachedItem, ThreadLink } from "./contract.js";
+import type { RepoItem } from "./gh.js";
 
 type PluginDb = ReturnType<RoomPluginApi["storage"]["database"]>;
 
@@ -20,6 +21,8 @@ export const GITHUB_MIGRATIONS: readonly string[] = [
      )`,
   `ALTER TABLE items ADD COLUMN assignees TEXT NOT NULL DEFAULT '[]'`,
   `ALTER TABLE items ADD COLUMN author_association TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE items ADD COLUMN head_ref_name TEXT`,
+  `ALTER TABLE items ADD COLUMN created_at TEXT`,
 ];
 
 interface RawRow {
@@ -71,12 +74,12 @@ export class GithubStore {
     this.#kv = api.storage.kv;
   }
 
-  replaceRepoItems(repo: string, items: readonly CachedItem[]): void {
+  replaceRepoItems(repo: string, items: readonly RepoItem[]): void {
     const remove = this.#db.prepare("DELETE FROM items WHERE repo = ?");
     const upsert = this.#db.prepare(
       `INSERT OR REPLACE INTO items
-        (repo, number, kind, title, state, author, author_association, labels, assignees, url, body, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (repo, number, kind, title, state, author, author_association, labels, assignees, url, body, updated_at, head_ref_name, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const tx = this.#db.transaction(() => {
       remove.run(repo);
@@ -94,6 +97,8 @@ export class GithubStore {
           it.url,
           it.body,
           it.updatedAt,
+          it.headRefName ?? null,
+          it.createdAt ?? null,
         );
       }
     });
@@ -107,6 +112,13 @@ export class GithubStore {
     }
     const placeholders = repos.map(() => "?").join(", ");
     this.#db.prepare(`DELETE FROM items WHERE repo NOT IN (${placeholders})`).run(...repos);
+  }
+
+  pullBranches(repo: string) {
+    return this.#db.prepare(
+      `SELECT number, head_ref_name AS branch, created_at AS createdAt FROM items
+       WHERE repo = ? COLLATE NOCASE AND kind = 'pr' AND head_ref_name IS NOT NULL AND created_at IS NOT NULL`,
+    ).all(repo) as { number: number; branch: string; createdAt: string }[];
   }
 
   updateField(repo: string, kind: "issue" | "pr", num: number, patch: { state?: string; labels?: string[]; assignees?: string[] }): void {

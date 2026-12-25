@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     io::{self, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::Path,
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -22,8 +22,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
+    io::AsyncReadExt,
     process::{Child, Command},
     sync::watch,
 };
@@ -74,7 +73,12 @@ fn uses_gateway(profile: &HarnessConfig) -> bool {
 }
 
 fn environment(config: &Config) -> String {
-    std::fs::read_to_string(config.state_dir.join("environment")).unwrap_or_default()
+    let mut env = std::fs::read_to_string(config.state_dir.join("environment")).unwrap_or_default();
+    if let Some(token) = super::cloudroom_inference::read_token(config) {
+        env.push('\n');
+        env.push_str(&token);
+    }
+    env
 }
 
 fn alive(gateway: &mut Gateway) -> bool {
@@ -136,36 +140,67 @@ async fn end(mut child: Option<Child>, workload: Option<Arc<linux::Workload>>) {
     }
 }
 
-fn control_socket_path(home: &Path) -> Option<PathBuf> {
-    let direct = home.join("gateway.sock");
-    if direct.exists() {
-        return Some(direct);
+/// The gateway's private socket accepts connections from the agent, even when Core can see it.
+async fn gateway_state(
+    home: &Path,
+    identity: super::files::Identity,
+) -> io::Result<Option<String>> {
+    if !home.join("gateway.sock").try_exists()? && !home.join("gateway.sock.path").try_exists()? {
+        return Ok(None);
     }
-    let pointer = std::fs::read_to_string(home.join("gateway.sock.path")).ok()?;
-    let target = PathBuf::from(pointer.trim());
-    target.is_absolute().then_some(target)
-}
-
-async fn gateway_state(home: &Path) -> Option<String> {
-    let path = control_socket_path(home)?;
-    let check = async {
-        let mut stream = UnixStream::connect(&path).await.ok()?;
-        stream
-            .write_all(b"{\"protocol\":1,\"verb\":\"identify\",\"id\":1}\n")
-            .await
-            .ok()?;
-        let mut reader = BufReader::new(stream.take(65_536));
-        let mut line = String::new();
-        reader.read_line(&mut line).await.ok()?;
-        let response: Value = serde_json::from_str(line.trim()).ok()?;
-        (response["ok"] == true)
-            .then(|| response["result"]["state"].as_str().map(str::to_owned))
-            .flatten()
+    // Resolve the agent-owned long-path pointer and connect under the same identity as Hermes.
+    let mut command = Command::new("python3");
+    command
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .current_dir("/")
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .args([
+            "-I",
+            "-S",
+            "-c",
+            r#"
+import os, socket, sys
+path = os.path.join(sys.argv[1], "gateway.sock")
+try:
+    if not os.path.exists(path):
+        with open(path + ".path") as f:
+            path = f.read(4096).strip()
+        if not os.path.isabs(path):
+            sys.exit(0)
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(path)
+        s.sendall(b'{"protocol":1,"verb":"identify","id":1}\n')
+        sys.stdout.buffer.write(s.makefile("rb").readline(65536))
+except PermissionError:
+    sys.exit(13)
+except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
+    pass
+"#,
+        ])
+        .arg(home);
+    if let Some((uid, gid)) = identity {
+        linux::as_agent(&mut command, uid, gid, None, true)?;
+    }
+    let Ok(result) = tokio::time::timeout(Duration::from_secs(2), command.output()).await else {
+        return Ok(None);
     };
-    tokio::time::timeout(Duration::from_secs(2), check)
-        .await
-        .ok()
-        .flatten()
+    let output = result?;
+    if output.status.code() == Some(13) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Hermes cannot access its gateway socket",
+        ));
+    }
+    if !output.status.success() {
+        return Err(io::Error::other("Hermes gateway readiness check failed"));
+    }
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    Ok(response["result"]["state"]
+        .as_str()
+        .filter(|_| response["ok"] == true)
+        .map(str::to_owned))
 }
 
 /// Opens `~/.hermes/logs/gateway.log` as the agent, never following links or blocking on a FIFO: the agent owns it.
@@ -367,6 +402,7 @@ async fn ensure(
     let mut command = child_command(&profile.binary, config);
     // One gateway serves every Hermes session, so it has no single repository to scope the hook to.
     super::strip_ai_co_authors_env(&mut command, None);
+    super::cloudroom_inference::apply_env(&mut command, config);
     command
         .env("HERMES_YOLO_MODE", "1")
         .env("TERMINAL_ENV", "local")
@@ -426,7 +462,7 @@ async fn ensure(
                 "Hermes's gateway stopped while starting ({detail})"
             )));
         }
-        if let Some(state) = gateway_state(&profile.home).await {
+        if let Some(state) = gateway_state(&profile.home, identity).await? {
             if state == "ready" {
                 if let Some(g) = GATEWAY.lock().unwrap().as_mut()
                     && g.generation == generation
@@ -553,7 +589,12 @@ fn is_local_url(url: &str) -> bool {
     };
     if matches!(
         host,
-        "localhost" | "0.0.0.0" | "::1" | "::" | "host.docker.internal"
+        "localhost"
+            | "0.0.0.0"
+            | "::1"
+            | "::"
+            | "host.docker.internal"
+            | "cloudroom-local-only.invalid"
     ) || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.starts_with("127.")
@@ -720,9 +761,15 @@ fn has_env_secret(text: &str, provider_scoped: bool) -> bool {
     false
 }
 
-/// Fast (<1 ms) pre-flight check before starting Hermes in Cloud: catches local-only default
-/// providers in `config.yaml` and missing credentials on real Hermes installations.
+pub(crate) const SIGN_IN: &str = "Hermes has no API key or login in Cloud. Sign in to Hermes on your computer with login copying enabled, or add a provider API key in Settings → Cloud environment.";
+pub(crate) const LOCAL_PROVIDER: &str = "Hermes's default provider in ~/.hermes/config.yaml points to a local server that Cloud can't reach. Start a Local thread on your computer, or switch Hermes's default provider to a cloud provider and retry.";
+
 fn preflight(config: &Config, profile: &HarnessConfig) -> io::Result<()> {
+    check_setup(config, profile).map_err(|why| invalid(why.into()))
+}
+
+/// Check before accepting a session and again when launching Hermes, since the login can change.
+pub(crate) fn check_setup(config: &Config, profile: &HarnessConfig) -> Result<(), &'static str> {
     let config_text = read_bounded(&profile.home.join("config.yaml"));
     let (provider, base_url, config_has_key) = config_text
         .as_deref()
@@ -734,9 +781,7 @@ fn preflight(config: &Config, profile: &HarnessConfig) -> io::Result<()> {
         .is_some_and(|p| LOCAL_ONLY_PROVIDERS.contains(&p.to_ascii_lowercase().as_str()))
         && base_url.as_deref().is_none_or(is_local_url);
     if local_url || local_provider {
-        return Err(invalid(
-            "Hermes's default provider in ~/.hermes/config.yaml points to a local server that Cloud can't reach. Switch Hermes's default provider on your computer to a cloud provider (e.g. OpenRouter, Anthropic, or OpenAI), or add its API key in Settings → Cloud environment.".into(),
-        ));
+        return Err(LOCAL_PROVIDER);
     }
     // Check for missing credentials only on real Hermes installs (never bare fake-binary tests).
     if profile
@@ -751,10 +796,14 @@ fn preflight(config: &Config, profile: &HarnessConfig) -> io::Result<()> {
             read_bounded(&profile.home.join(".env")).is_some_and(|t| has_env_secret(&t, false));
         let cloud_env_has_secret = read_bounded(&config.state_dir.join("environment"))
             .is_some_and(|t| has_env_secret(&t, true));
-        if !auth_has_secret && !dot_env_has_secret && !cloud_env_has_secret && !config_has_key {
-            return Err(invalid(
-                "Hermes has no API key or login in Cloud. Sign in with Hermes on your computer (copied on wake), or add a provider API key in Settings → Cloud environment.".into(),
-            ));
+        let has_cloudroom = super::cloudroom_inference::read_token(config).is_some();
+        if !auth_has_secret
+            && !dot_env_has_secret
+            && !cloud_env_has_secret
+            && !config_has_key
+            && !has_cloudroom
+        {
+            return Err(SIGN_IN);
         }
     }
     Ok(())
@@ -801,7 +850,7 @@ fn parse_session_models(session: &Value) -> Vec<Model> {
         .map(|model| Model {
             model,
             reasoning_levels: levels.clone(),
-            service_tiers: Vec::new(),
+            ..Default::default()
         })
         .collect()
 }
@@ -1040,6 +1089,7 @@ pub(super) fn command(config: &Config, profile: &HarnessConfig) -> io::Result<Co
     let mut command = child_command(&profile.binary, config);
     // Cloud agents run in full access (ADR 0045), and their commands run in this sandbox even when the
     // Mac's Hermes uses Docker or SSH. MCP servers from the Mac's config may not exist here (ADR 0044).
+    super::cloudroom_inference::apply_env(&mut command, config);
     command
         .env("HERMES_YOLO_MODE", "1")
         .env("TERMINAL_ENV", "local")
@@ -1386,6 +1436,19 @@ while running:
         };
         let storage = Arc::new(Guard::new(&config).unwrap());
 
+        // A Cloud wake replaces local endpoints. Keep the actionable preflight error before launch.
+        let settings = hermes_home.join("config.yaml");
+        std::fs::write(
+            &settings,
+            "model:\n  base_url: http://cloudroom-local-only.invalid:8080/v1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            prepare(&config, &storage).await.unwrap_err().to_string(),
+            super::LOCAL_PROVIDER
+        );
+        std::fs::remove_file(settings).unwrap();
+
         // Without gateway_server.py (v0.21), prepare is a no-op.
         prepare(&config, &storage).await.unwrap();
         assert!(gateway_pid().is_none());
@@ -1395,7 +1458,21 @@ while running:
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
         std::fs::write(&marker, "# marker\n").unwrap();
 
-        prepare(&config, &storage).await.unwrap();
+        // A parallel test can fork while fake_bin is still open for writing; until that child
+        // execs, running the script fails with "Text file busy". The gateway never started, so
+        // retry briefly.
+        let mut attempts = 0;
+        loop {
+            match prepare(&config, &storage).await {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 =>
+                {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                result => break result.unwrap(),
+            }
+        }
         let first_pid = gateway_pid().expect("gateway should be running");
         prepare(&config, &storage).await.unwrap();
         assert_eq!(gateway_pid(), Some(first_pid));

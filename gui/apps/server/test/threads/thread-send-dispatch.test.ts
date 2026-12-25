@@ -9,6 +9,7 @@ import {
   listEvents,
   listQueuedThreadMessages,
   markThreadDeleted,
+  queuedThreadMessages,
   setPendingInteractionResolved,
 } from "@cloudroom/db";
 import type { EnvironmentRow } from "@cloudroom/db";
@@ -21,7 +22,8 @@ import {
   type ThreadChangedMessage,
 } from "@cloudroom/domain";
 import { groupHostDaemonEvents } from "@cloudroom/host-daemon-contract";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
+import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { COMMAND_TIMEOUT_MS } from "../../src/constants.js";
 import type { TelemetryService } from "../../src/services/system/telemetry.js";
@@ -1904,14 +1906,68 @@ describe("turn submit failure settlement", () => {
     });
   });
 
-  // A session that never ran a turn holds nothing, so it continues by itself; one that ran a turn waits for the user.
-  it.each([false, true])(
-    "reruns a message in a fresh session Codex can't reopen (#335, ran a turn: %s)",
-    async (ranTurn) => {
+  it("lists the agent's models again when it rejects the turn's model (#1236)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedProviderThreadFixture({
+        harness,
+        value: 11,
+      });
+      const refreshed = createDeferredPromise<unknown[]>();
+      vi.spyOn(
+        harness.deps.lifecycleDedupers.providerModelCatalogs,
+        "refreshRefusedModel",
+      ).mockImplementation(async (...args) => {
+        refreshed.resolve(args);
+      });
+      await sendThreadMessage(harness.deps, {
+        environment,
+        payload: {
+          input: textInput("hi"),
+          mode: "queue-if-active",
+          model: "gpt-5",
+          permissionMode: "full",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+        thread,
+        trigger: "user",
+      });
+      const failed = await waitForQueuedCommand(
+        harness,
+        (candidate) =>
+          candidate.command.type === "turn.submit" &&
+          candidate.command.threadId === thread.id,
+      );
+      await reportQueuedCommandError(harness, failed, {
+        errorCode: "model_rejected",
+        errorMessage: 'Model "gpt-5" rejected: model not found: gpt-5.',
+      });
+
+      expect(await refreshed.promise).toEqual([
+        harness.deps,
+        {
+          hostId: environment.hostId,
+          provider: expect.objectContaining({ id: thread.providerId }),
+          model: "gpt-5",
+          cwd: environment.path,
+          fresh: true,
+        },
+      ]);
+    });
+  });
+
+  it.each([
+    { providerId: "codex", ranTurn: false },
+    { providerId: "codex", ranTurn: true },
+    { providerId: "acp-dsh", ranTurn: true },
+  ])(
+    "recovers a lost $providerId session (ran a turn: $ranTurn)",
+    async ({ providerId, ranTurn }) => {
       await withTestHarness(async (harness) => {
         const { environment, thread } = seedProviderThreadFixture({
           harness,
           value: 10,
+          providerId,
         });
         if (ranTurn) {
           seedTurnStarted(harness.deps, {
@@ -1927,7 +1983,7 @@ describe("turn submit failure settlement", () => {
           payload: {
             input: textInput("what is the code word?"),
             mode: "queue-if-active",
-            model: "gpt-5",
+            model: providerId === "codex" ? "gpt-5" : '["deepseek-official","deepseek-flash"]',
             permissionMode: "full",
             reasoningLevel: "medium",
             serviceTier: "default",
@@ -1943,8 +1999,8 @@ describe("turn submit failure settlement", () => {
         );
         await reportQueuedCommandError(harness, failed, {
           errorCode: "command_failed",
-          errorMessage:
-            "no rollout found for thread id provider-send-dispatch-10",
+          errorMessage: providerId === "codex" ? "no rollout found for thread id provider-send-dispatch-10"
+            : "DeepSeek Harness could not reopen the saved session.",
         });
         const freshStart = () =>
           waitForQueuedCommand(
@@ -1954,7 +2010,7 @@ describe("turn submit failure settlement", () => {
               candidate.command.threadId === thread.id,
             2_000,
           );
-        if (ranTurn) {
+        if (ranTurn && providerId === "codex") {
           await expect(freshStart()).rejects.toThrow("Timed out");
           expect(getThread(harness.db, thread.id)?.status).toBe("error");
           // A stale request for another turn is refused before anything changes.
@@ -2341,6 +2397,144 @@ describe("service tier execution lifecycle", () => {
       expect(
         listQueuedThreadCommands(harness, "turn.submit", thread.id),
       ).toHaveLength(1);
+    });
+  });
+
+  it("a tell that waited 10+ min in a Local queue says when it was sent, agent-only (#4421)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedProviderThreadFixture({
+        harness,
+        value: 4421,
+        status: "active",
+      });
+      const sender = seedThread(harness.deps, {
+        environmentId: environment.id,
+        projectId: thread.projectId,
+      });
+      const tell = (text: string) =>
+        createQueuedMessageForThread(harness.deps, {
+          thread,
+          payload: { input: textInput(text), senderThreadId: sender.id },
+        });
+      const late = await tell("old task");
+      await tell("new task");
+      // 22,000 code units but 66,000 UTF-8 bytes: over Core's 64 KiB, so no note.
+      const big = await tell("界".repeat(22_000));
+      const sent = Date.now() - 184.5 * 60_000;
+      harness.db
+        .update(queuedThreadMessages)
+        .set({ createdAt: sent, updatedAt: sent })
+        .where(inArray(queuedThreadMessages.id, [late.id, big.id]))
+        .run();
+      const drain = async () => {
+        applyLoggedThreadLifecycleEvent(harness.deps, {
+          event: { type: "run.succeeded" },
+          threadId: thread.id,
+        });
+        await sendNextQueuedMessageIfPresent(harness.deps, {
+          threadId: thread.id,
+        });
+      };
+      await drain();
+      await drain();
+      await drain();
+      const inputs = listQueuedThreadCommands(
+        harness,
+        "turn.submit",
+        thread.id,
+      ).map((command) =>
+        command.type === "turn.submit" ? command.input : null,
+      );
+      expect(inputs).toEqual([
+        [
+          expect.objectContaining({
+            text: `[message from thread:${sender.id}]\n\nold task`,
+          }),
+          {
+            type: "text",
+            text: expect.stringMatching(
+              /^\[Cloudroom\] This message was sent at \d\d:\d\d UTC, 3 h 4 min ago, and waited until now\. Newer messages may replace it\.$/,
+            ),
+            mentions: [],
+            visibility: "agent-only",
+          },
+        ],
+        [
+          expect.objectContaining({
+            text: `[message from thread:${sender.id}]\n\nnew task`,
+          }),
+        ],
+        [
+          expect.objectContaining({
+            text: `[message from thread:${sender.id}]\n\n${"界".repeat(22_000)}`,
+          }),
+        ],
+      ]);
+    });
+  });
+
+  it("a scheduled tell requeued once due gets no sent-time note (#4421)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedProviderThreadFixture({
+        harness,
+        value: 4422,
+      });
+      const sender = seedThread(harness.deps, {
+        environmentId: environment.id,
+        projectId: thread.projectId,
+      });
+      await acceptThreadSendRequest(harness.deps, {
+        payload: {
+          input: textInput("at noon"),
+          mode: "auto",
+          sendAt: Date.now() + 60_000,
+          senderThreadId: sender.id,
+        },
+        thread,
+      });
+      // Scheduled 3 h ago, due now, while a question is pending: it requeues and loses `sendAt`.
+      const [row] = listQueuedThreadMessages(harness.db, thread.id);
+      if (!row) throw new Error("Expected a queued tell");
+      harness.db
+        .update(queuedThreadMessages)
+        .set({ createdAt: Date.now() - 184.5 * 60_000, sendAt: Date.now() - 1 })
+        .where(eq(queuedThreadMessages.id, row.id))
+        .run();
+      const interaction = createPendingInteraction(harness.db, {
+        originKind: "plugin",
+        pluginId: "plugin-4422",
+        rendererId: "renderer-4422",
+        threadId: thread.id,
+        turnId: null,
+        payload: JSON.stringify({ kind: "plugin", title: "Approve" }),
+      });
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "time-reached",
+        now: Date.now(),
+      });
+      expect(listQueuedThreadMessages(harness.db, thread.id)).toMatchObject([
+        { sendAt: null, waitingOn: JSON.stringify({ kind: "interaction" }) },
+      ]);
+      setPendingInteractionResolved(harness.db, {
+        id: interaction.id,
+        resolution: "{}",
+      });
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "interaction-settled",
+        threadId: thread.id,
+      });
+
+      const [submit] = listQueuedThreadCommands(
+        harness,
+        "turn.submit",
+        thread.id,
+      );
+      if (submit?.type !== "turn.submit") throw new Error("Expected a submit");
+      expect(submit.input).toEqual([
+        expect.objectContaining({
+          text: `[message from thread:${sender.id}]\n\nat noon`,
+        }),
+      ]);
     });
   });
 

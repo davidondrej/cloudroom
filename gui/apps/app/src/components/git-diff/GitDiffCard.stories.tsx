@@ -6,7 +6,7 @@ import {
 } from "@cloudroom/domain";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Button } from "@cloudroom/shared-ui/button";
-import { resolveAppThemeCss } from "@/lib/themes";
+import { resolveAppThemeCss } from "@/lib/theme/app-theme";
 import { GitDiffCard } from "@/components/diff/diff-card";
 import type { DiffPresentation } from "@/components/code/code-rendering";
 import { parseGitDiffFiles } from "@/components/diff/patch-utils";

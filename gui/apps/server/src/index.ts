@@ -4,9 +4,11 @@ import {
   installSafeProcessDiagnostics,
   installSocketTypeOfServiceGuard,
   raiseAutoSelectFamilyAttemptTimeout,
+  installWindowsProgramSearchGuard,
   writeSafeProcessDiagnosticReport,
 } from "@cloudroom/process-utils";
 
+installWindowsProgramSearchGuard();
 const serverConfig = loadServerConfig();
 const diagnosticsLogsDir = join(serverConfig.ROOM_DATA_DIR, "logs");
 

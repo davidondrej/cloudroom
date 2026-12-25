@@ -8,7 +8,7 @@ import {
   resetAllCrashedPluginSlotsForTest,
   resetCrashedPluginSlots,
 } from "./PluginSlotMount";
-import { applyPluginCss, resetPluginCssForTest } from "@/lib/plugin-css";
+import { applyPluginCss, resetPluginCssForTest } from "@/lib/plugins/styles";
 
 function Bomb(): never {
   throw new Error("kaboom");

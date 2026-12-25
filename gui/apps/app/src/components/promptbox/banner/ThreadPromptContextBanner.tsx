@@ -1,5 +1,7 @@
 import {
   forwardRef,
+  useEffect,
+  useRef,
   useState,
   type ButtonHTMLAttributes,
   type ReactNode,
@@ -35,7 +37,7 @@ import {
   getPullRequestFix,
   getPullRequestGithubCheckStatus,
   PULL_REQUEST_STATE_DISPLAY,
-} from "@/lib/pull-request-display";
+} from "@/lib/display/pull-requests";
 import { PullRequestStatusPill } from "@/components/pull-request/PullRequestStatusPill";
 import { AnimatedBody } from "@/components/promptbox/banner/AnimatedBody";
 import {
@@ -50,7 +52,13 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@cloudroom/shared-ui/dropdown-menu";
-import { useUrlAnchorClickHandler } from "@/lib/url-open-routing";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@cloudroom/shared-ui/tooltip";
+import { useUrlAnchorClickHandler } from "@/lib/links/open-url";
 
 export interface ContextBannerMergeBaseConfig {
   branch: string;
@@ -71,6 +79,7 @@ export interface ThreadPromptGitSection {
 
 export interface ThreadPromptPullRequestSection {
   pullRequest: ThreadPullRequest;
+  onDismiss?: () => void;
   actions?: {
     isPending?: boolean;
     onMarkReady?: () => void;
@@ -375,18 +384,22 @@ function PullRequestBannerLink({
   hideLabelInCompact,
   showLabel,
   showStateLabel,
+  onDismiss,
+  isDismissing = false,
 }: {
   pullRequest: ThreadPullRequest;
   hideLabelInCompact: boolean;
   showLabel: boolean;
   showStateLabel: boolean;
+  onDismiss?: () => void;
+  isDismissing?: boolean;
 }) {
   const attentionDisplay = getPullRequestAttentionDisplay(pullRequest);
   const stateDisplay = PULL_REQUEST_STATE_DISPLAY[pullRequest.state];
   const handlePullRequestClick = useUrlAnchorClickHandler(pullRequest.url);
   const showAttentionLabel =
     showLabel && shouldShowPullRequestAttentionLabel(pullRequest);
-  return (
+  const link = (
     <a
       href={pullRequest.url}
       target="_blank"
@@ -402,7 +415,15 @@ function PullRequestBannerLink({
         "overflow-hidden",
       )}
     >
-      <PullRequestStatusPill pullRequest={pullRequest} className="h-4" />
+      <PullRequestStatusPill
+        pullRequest={pullRequest}
+        className="h-4"
+        stateIconClassName={
+          onDismiss
+            ? "transition-opacity duration-150 motion-reduce:transition-none group-hover/pr:opacity-0 pr-close-focus-visible:opacity-0"
+            : undefined
+        }
+      />
       {showLabel ? (
         <span
           className="min-w-0 truncate"
@@ -420,6 +441,44 @@ function PullRequestBannerLink({
         </span>
       ) : null}
     </a>
+  );
+  if (!onDismiss) {
+    return link;
+  }
+  return (
+    <div className="group/pr relative flex min-w-0 items-center">
+      {link}
+      <TooltipProvider delayDuration={500} skipDelayDuration={0}>
+        <Tooltip
+          delayDuration={500}
+          open={isDismissing ? false : undefined}
+        >
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              disabled={isDismissing}
+              onClick={onDismiss}
+              aria-label="Close PR popup"
+              className={cn(
+                "absolute left-1.5 top-1/2 z-10 flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-muted-foreground opacity-0 transition-[opacity,background-color,color] duration-150 motion-reduce:transition-none",
+                "group-hover/pr:opacity-100 hover:bg-state-hover hover:text-foreground",
+                "[@media(hover:none)]:pointer-events-none",
+                "focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              )}
+            >
+              <Icon name="X" className="size-3.5" aria-hidden="true" />
+            </button>
+          </TooltipTrigger>
+          <TooltipContent
+            side="top"
+            sideOffset={6}
+            className="rounded-md border border-menu-border bg-menu-surface px-2 py-1 text-2xs text-popover-foreground shadow-menu"
+          >
+            Close PR popup
+          </TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
+    </div>
   );
 }
 
@@ -580,6 +639,23 @@ export function ThreadPromptContextBanner({
   leading,
   archivedContext,
 }: ThreadPromptContextBannerProps) {
+  const pullRequestKey = pullRequestSection
+    ? `${pullRequestSection.pullRequest.url}#${pullRequestSection.pullRequest.number}`
+    : null;
+  const [dismissingPrKey, setDismissingPrKey] = useState<string | null>(null);
+  const dismissTimerRef = useRef<number | null>(null);
+  const isDismissingPullRequest =
+    pullRequestKey !== null && dismissingPrKey === pullRequestKey;
+
+  useEffect(() => {
+    return () => {
+      if (dismissTimerRef.current !== null) {
+        window.clearTimeout(dismissTimerRef.current);
+        dismissTimerRef.current = null;
+      }
+    };
+  }, [pullRequestKey]);
+
   if (archivedSection || environmentGoneSection) {
     const environmentGone = environmentGoneSection !== null;
     const environmentGoneCopy = environmentGoneSection
@@ -652,6 +728,25 @@ export function ThreadPromptContextBanner({
     ) : null;
 
   const pullRequest = pullRequestSection?.pullRequest ?? null;
+  const onPullRequestDismiss = pullRequestSection?.onDismiss;
+  const handlePullRequestDismiss = onPullRequestDismiss
+    ? () => {
+        if (isDismissingPullRequest) return;
+        const prefersReducedMotion =
+          typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        if (!hasSingleVisibleSegment || prefersReducedMotion || !pullRequestKey) {
+          onPullRequestDismiss();
+          return;
+        }
+        setDismissingPrKey(pullRequestKey);
+        dismissTimerRef.current = window.setTimeout(() => {
+          dismissTimerRef.current = null;
+          onPullRequestDismiss();
+        }, 160);
+      }
+    : undefined;
   const showPullRequestLabel =
     hasSingleVisibleSegment || isPullRequestAndGitOnly;
   const pullRequestActions = pullRequestSection?.actions;
@@ -703,7 +798,12 @@ export function ThreadPromptContextBanner({
     ) : visibleSegmentCount > 0 ? (
       <PromptStackCard
         ariaLabel="Thread context before sending"
-        className={CONTEXT_BANNER_CARD_CLASS}
+        className={cn(
+          CONTEXT_BANNER_CARD_CLASS,
+          "transition-[transform,opacity] duration-150 ease-in motion-reduce:transition-none",
+          isDismissingPullRequest &&
+            "pointer-events-none translate-y-full opacity-0",
+        )}
       >
         <div className={CONTEXT_BANNER_ROW_CLASS}>
           {showPullRequest && pullRequest ? (
@@ -712,6 +812,8 @@ export function ThreadPromptContextBanner({
               hideLabelInCompact={!hasSingleVisibleSegment}
               showLabel={showPullRequestLabel}
               showStateLabel={hasSingleVisibleSegment}
+              onDismiss={handlePullRequestDismiss}
+              isDismissing={isDismissingPullRequest}
             />
           ) : null}
           {showGit && gitSummary ? (

@@ -128,6 +128,7 @@ async function measureWorkspaceRootWatch(
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const dir of tempDirs.splice(0)) {
     await fs.rm(dir, { force: true, recursive: true });
   }
@@ -192,8 +193,123 @@ describe.skipIf(process.platform !== "linux")(
       },
       TEST_TIMEOUT_MS,
     );
+
+    it(
+      "does not watch a home folder or one that holds it, but keeps a Git home's metadata (#4280)",
+      async () => {
+        const gitHome = fsSync.realpathSync(
+          (await buildUmbrellaRoot({ gitRoot: true, nestedRepos: 0 })).root,
+        );
+        const plainRoot = fsSync.realpathSync(
+          (await buildUmbrellaRoot({ gitRoot: false, nestedRepos: 0 })).root,
+        );
+        await fs.mkdir(path.join(plainRoot, "user"));
+        const subscribedDirs: string[] = [];
+        let gitMetadataWatched!: () => void;
+        const gitMetadataWatchedPromise = new Promise<void>((resolve) => {
+          gitMetadataWatched = resolve;
+        });
+        vi.spyOn(parcelWatcher, "subscribe").mockImplementation(
+          async (dir, cb, opts) => {
+            subscribedDirs.push(dir);
+            if (dir === path.join(gitHome, ".git")) {
+              gitMetadataWatched();
+            }
+            return realParcelSubscribe(dir, cb, opts);
+          },
+        );
+        for (const [root, home] of [
+          [gitHome, gitHome],
+          [plainRoot, path.join(plainRoot, "user")],
+        ] as const) {
+          vi.spyOn(os, "homedir").mockReturnValue(home);
+          let watchError!: (message: string) => void;
+          const watchErrorPromise = new Promise<string>((resolve) => {
+            watchError = resolve;
+          });
+          const stop = watchWorkspaceStatus(root, {
+            onChange: () => undefined,
+            onWatchError: (error) => watchError(error.message),
+          });
+          try {
+            expect(await watchErrorPromise).toContain("home folder");
+            if (root === gitHome) {
+              await gitMetadataWatchedPromise;
+            }
+          } finally {
+            await stop();
+          }
+          expect(subscribedDirs).not.toContain(root);
+        }
+      },
+      TEST_TIMEOUT_MS,
+    );
   },
 );
+
+describe("workspace root ignores never run the checkout's programs (#3721)", () => {
+  it("reads ignored folders without the checkout's clean filter", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "bb-3721-"));
+    tempDirs.push(root);
+    await initRepo(root);
+    const ran = path.join(root, "ran");
+    await fs.writeFile(
+      path.join(root, "mark.sh"),
+      `#!/bin/sh\ntouch "${ran}"\ncat\n`,
+      {
+        mode: 0o755,
+      },
+    );
+    await fs.writeFile(path.join(root, ".gitattributes"), "*.md filter=x\n");
+    await git(root, "config", "filter.x.clean", path.join(root, "mark.sh"));
+    // Same size, so Git must clean the file to compare it.
+    await fs.writeFile(path.join(root, "README.md"), "HELLO\n");
+    let ready!: () => void;
+    const readyPromise = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    const stop = watchWorkspaceStatus(root, {
+      onChange: () => undefined,
+      onReady: () => ready(),
+      onWatchError: () => undefined,
+    });
+    try {
+      await readyPromise;
+      await expect(fs.access(ran)).rejects.toThrow();
+    } finally {
+      await stop();
+    }
+  });
+
+  it("keeps the user's own values out of a failed status's message", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "bb-3721-"));
+    tempDirs.push(root);
+    await initRepo(root);
+    // Turned off, so the user's helper is set again after it.
+    await git(root, "config", "credential.helper", "/tmp/helper");
+    vi.stubEnv("GIT_CONFIG_COUNT", "1");
+    vi.stubEnv("GIT_CONFIG_KEY_0", "credential.helper");
+    vi.stubEnv("GIT_CONFIG_VALUE_0", "store --file=/tmp/SECRET-PLACEHOLDER");
+    await fs.writeFile(path.join(root, ".git", "index"), "broken");
+    const errors: string[] = [];
+    let ready!: () => void;
+    const readyPromise = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    const stop = watchWorkspaceStatus(root, {
+      onChange: () => undefined,
+      onReady: () => ready(),
+      onWatchError: (error) => errors.push(error.message),
+    });
+    try {
+      await readyPromise;
+      expect(errors.join("\n")).toContain("status");
+      expect(errors.join("\n")).not.toContain("SECRET-PLACEHOLDER");
+    } finally {
+      await stop();
+    }
+  });
+});
 
 describe("workspace root watch events inside nested heavy directories (#1779)", () => {
   it(

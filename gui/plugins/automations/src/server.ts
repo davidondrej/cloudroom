@@ -7,6 +7,7 @@ import {
   releaseSignInHolds,
   setAutomationScriptSource,
 } from "./data.js";
+import { isModelUnavailableError } from "./fallback.js";
 import { pollWebhooks } from "./hooks.js";
 import { ingestLegacyImport } from "./legacy-import.js";
 import { pluginDataDirFromDb } from "./path.js";
@@ -21,11 +22,13 @@ import {
   reconcileArchivePausedAutomations,
   reconcileRunningAutomationRuns,
   resumeAutomationsForUnarchivedThread,
+  unpinEarlierSinglePinRuns,
 } from "./run.js";
 import { createAutomationScheduler } from "./scheduler.js";
 import { migrateDiskScriptsToDb } from "./script-files.js";
 import {
   cleanupStaleRunScripts,
+  stopOrphanedRunScripts,
   createScriptRunScope,
 } from "./script-runner.js";
 import { createAutomationService } from "./service.js";
@@ -46,10 +49,21 @@ export default async function plugin(room: RoomPluginApi) {
     pluginDataDir,
     log: room.log,
   });
+  const orphans = await stopOrphanedRunScripts(pluginDataDir);
+  if (orphans > 0) {
+    room.log.warn(
+      `Stopped ${orphans} loop script(s) still running from before the restart`,
+    );
+  }
   await cleanupStaleRunScripts(pluginDataDir);
 
   const scriptRuns = createScriptRunScope();
-  room.onDispose(() => scriptRuns.stop());
+  room.onDispose(async () => {
+    const left = await scriptRuns.stop();
+    if (left > 0) {
+      room.log.warn(`${left} loop script(s) still running after SIGKILL`);
+    }
+  });
 
   const scheduler = createAutomationScheduler({
     room,
@@ -122,6 +136,7 @@ export default async function plugin(room: RoomPluginApi) {
       threadCreatedAt: thread.createdAt,
       status: "idle",
     });
+    if (settled) await unpinEarlierSinglePinRuns(room, db, thread);
     reviewChanged(thread.id);
     // A Local turn of this agent worked, so its login does: loops waiting for it go on (#609).
     let released: string[] = [];
@@ -143,7 +158,10 @@ export default async function plugin(room: RoomPluginApi) {
       rateLimited: errorInfo?.category === "rate-limit",
       ...(signIn ? { signIn: thread.providerId } : {}),
       refused: errorInfo?.category === "policy",
+      modelUnavailable: isModelUnavailableError(error, errorInfo),
+      provider: thread.providerId,
     });
+    if (settled) await unpinEarlierSinglePinRuns(room, db, thread);
     reviewChanged(thread.id);
     if (settled) scheduler.nudge();
   });

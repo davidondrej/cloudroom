@@ -18,6 +18,10 @@ pub(crate) struct Tokens {
 impl Tokens {
     /// A `usage` reading's running totals, if it has them.
     pub fn of(usage: &Value, harness: Kind) -> Option<Self> {
+        // Antigravity's totals restart with each agy process, so they would undercount these reports.
+        if harness == Kind::Antigravity {
+            return None;
+        }
         let totals = usage.get("tokens").filter(|totals| totals.is_object())?;
         let count = |key: &str| totals[key].as_u64().unwrap_or(0);
         let cached = count("cacheRead");

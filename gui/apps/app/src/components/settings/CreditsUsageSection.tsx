@@ -7,11 +7,11 @@ import { COLORS, REST, RangeToggle, Stat, sum } from "@/components/settings/Usag
 import { WavePlot } from "@/components/settings/WavePlot";
 import { SettingsSection } from "@/components/ui/settings-section.js";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { createLastKnownCache } from "@/lib/last-known-cache";
-import { getThreadRoutePath } from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
-import { openUpgrade } from "@/lib/upgrade-prompt";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { createLastKnownCache } from "@/lib/settings/caches";
+import { getThreadRoutePath } from "@cloudroom/client-core";
+import { sdk } from "@/lib/net/sdk";
+import { inNativeApp, openUpgrade } from "@/lib/upgrade-prompt";
 
 
 // Settings → Analytics: when Cloud Credits were used, the first tab (design A, David 2026-11-08). The same wave as the
@@ -27,7 +27,12 @@ type CreditSplit = z.infer<typeof splitSchema>;
 const breakdownSchema = z.object({
   since: z.string(),
   total: z.number(),
-  categories: z.array(z.object({ key: z.string(), name: z.string(), credits: z.number() })),
+  categories: z.array(z.object({
+    key: z.string(),
+    name: z.string(),
+    credits: z.number(),
+    tools: z.array(z.object({ name: z.string(), credits: z.number() })).optional(),
+  })),
   idleBurn: z.number().nullable(),
 });
 type CreditBreakdown = z.infer<typeof breakdownSchema>;
@@ -210,13 +215,20 @@ export function CreditBreakdownList({ breakdown, from }: { breakdown: CreditBrea
           <span />
         </div>
         {breakdown.categories.map((item, index) => (
-          <div key={item.key} role="listitem" className={cn(BREAKDOWN_ROW, "h-8 border-t border-border font-mono text-xs")}>
-            <span className="truncate text-foreground" title={item.name}>{item.name}</span>
-            <span className="h-2.5 bg-surface-recessed">
-              <span className={cn("block h-full", index === 0 ? "bg-primary" : "bg-muted-foreground/60")} style={{ width: `${Math.max(0.4, (item.credits / scale) * 100)}%` }} />
-            </span>
-            <span className="text-right text-foreground tabular-nums">{n(item.credits)}</span>
-            <span className="text-right text-muted-foreground tabular-nums">{percent(item.credits, breakdown.total)}</span>
+          <div key={item.key} role="listitem" className="border-t border-border font-mono text-xs">
+            <div className={cn(BREAKDOWN_ROW, "h-8")}>
+              <span className="truncate text-foreground" title={item.name}>{item.name}</span>
+              <span className="h-2.5 bg-surface-recessed">
+                <span className={cn("block h-full", index === 0 ? "bg-primary" : "bg-muted-foreground/60")} style={{ width: `${Math.max(0.4, (item.credits / scale) * 100)}%` }} />
+              </span>
+              <span className="text-right text-foreground tabular-nums">{n(item.credits)}</span>
+              <span className="text-right text-muted-foreground tabular-nums">{percent(item.credits, breakdown.total)}</span>
+            </div>
+            {item.tools?.length ? (
+              <div className="pb-2 pl-2 text-[11px] text-muted-foreground truncate">
+                {item.tools.map(t => `${t.name} ${n(t.credits)}`).join(" · ")}
+              </div>
+            ) : null}
           </div>
         ))}
         {idle !== null ? (
@@ -271,13 +283,13 @@ export function CreditsUsageSection() {
             <div className="text-[11px] tracking-[0.08em] text-muted-foreground uppercase">Left</div>
             <div className="mt-1 flex items-center justify-between gap-2">
               <span className="truncate font-mono text-xl text-foreground tabular-nums">{left === null ? "—" : n(left)}</span>
-              <button
+              {!inNativeApp() && <button
                 type="button"
                 onClick={() => openUpgrade("analytics_credits")}
-                className="shrink-0 border border-primary/60 px-1.5 leading-5 text-xs text-primary-text hover:bg-primary/10"
+                className="shrink-0 border border-border px-1.5 leading-5 text-xs text-primary-text hover:bg-primary/10"
               >
                 + buy more
-              </button>
+              </button>}
             </div>
           </div>
           <Stat label="Busiest day" value={busiest && busiest[1] > 0 ? busiest[0] : "—"} />

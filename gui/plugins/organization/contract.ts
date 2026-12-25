@@ -10,9 +10,14 @@ export const stateSchema = z.object({
     name: z.string(), role: z.enum(["admin", "member"]), repos: z.array(z.string()), instructions: z.string(), repo_rules: z.record(z.string(), z.string()).default({}),
     member_view: z.enum(["none", "shared", "all"]).default("shared"), admins_see_locked: z.boolean().default(true),
   }).nullable(),
-  invites: z.array(z.object({ orgId: z.string(), name: z.string() })),
+  // `admins`: who runs the team, by full email. Its name is anyone's to pick, since anyone can buy a team (security fix,
+  // 2026-12-20). The website sends invites only to apps that ask with `showsAdmins` (server.ts). Older websites send
+  // none, and server.ts never offers an invite without them.
+  invites: z.array(z.object({ orgId: z.string(), name: z.string(), admins: z.array(z.string()).default([]) })),
   mine: z.array(z.object({ thread: z.string(), shared: z.boolean(), locked: z.boolean().default(false) })),
   taken: z.array(z.string()),
+  // Threads in a named Cloud environment: never the team's, so no sharing check or lock button (#5059). Older websites send none.
+  excluded: z.array(z.string()).default([]),
   recheck_ms: z.number().int().positive(),
 });
 export type OrgState = z.infer<typeof stateSchema>;
@@ -59,5 +64,10 @@ export const orgRpcContract = defineRpcContract({
   share: { input: z.object({ threadId: z.string(), shared: z.boolean() }).strict(), output: z.object({ shared: z.boolean() }) },
   invite: { input: z.object({ orgId: z.string(), accept: z.boolean() }).strict(), output: view },
   settings: { input: z.object({ change: z.looseObject({ action: z.string() }).optional() }).strict(), output: settingsSchema },
-  githubRepos: { input: z.object({}).strict(), output: z.object({ login: z.string().nullable(), repos: z.array(z.string()) }) },
+  githubRepos: { input: z.object({}).strict(), output: z.object({ login: z.string().nullable(), repos: z.array(z.string()), pushed: z.record(z.string(), z.number()).default({}) }) },
+  // Connects GitHub right in the Repos box: the same device flow as Settings → Cloud environment.
+  github: {
+    input: z.object({ action: z.enum(["status", "login", "cancel"]), requestId: z.string().max(100).default("") }).strict(),
+    output: z.object({ state: z.string(), code: z.string().nullable(), url: z.string().nullable(), message: z.string().nullable() }),
+  },
 });

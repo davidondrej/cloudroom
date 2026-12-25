@@ -8,8 +8,11 @@ import type { ProviderCliInstallLogDialogState } from "@/components/dialogs/Prov
 import type { ProviderCliInstallTarget } from "@/components/provider-cli/provider-cli-install";
 import { appToast } from "@/components/ui/app-toast";
 import { invalidateSystemExecutionOptions } from "@/hooks/cache-owners/system-cache-effects";
-import { hostProviderCliStatusQueryKey } from "@/hooks/queries/query-keys";
-import { sdk } from "@/lib/sdk";
+import {
+  allSystemProviderStatesQueryKeyPrefix,
+  hostProviderCliStatusQueryKey,
+} from "@/hooks/queries/query-keys";
+import { sdk } from "@/lib/net/sdk";
 
 type ProviderCliInstallCompletedEvent = Extract<
   ProviderCliInstallEvent,
@@ -29,6 +32,7 @@ const PROVIDER_CLI_FAILURE_LOG_TRUNCATION_MARKER =
 interface ProviderCliInstallJob {
   hostId: string;
   issue: ProviderCliInstallTarget;
+  onInstalled?: () => void;
 }
 
 export interface ProviderCliInstallFailure {
@@ -156,6 +160,10 @@ function settleInstalledJob(hostId: string, jobKey: string): void {
     return;
   }
   void invalidateSystemExecutionOptions({ queryClient, hostId });
+  void queryClient.invalidateQueries({
+    queryKey: allSystemProviderStatesQueryKeyPrefix(),
+  });
+  void queryClient.invalidateQueries({ queryKey: ["claude-connection"] });
   let timer: ReturnType<typeof setTimeout> | undefined;
   void Promise.race([
     queryClient.invalidateQueries(
@@ -316,6 +324,7 @@ function runInstall(job: ProviderCliInstallJob): void {
       if (completedEvent?.success) {
         settling = true;
         settleInstalledJob(hostId, jobKey);
+        job.onInstalled?.();
         return;
       }
 

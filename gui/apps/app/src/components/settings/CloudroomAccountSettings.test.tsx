@@ -3,14 +3,14 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { CloudroomAccountSettings } from "./CloudroomAccountSettings";
 import { SettingsAccountMenu } from "./SettingsAccountMenu";
 
-vi.mock("@/lib/sdk", () => ({ sdk: { cloudroom: { status: vi.fn(), signIn: vi.fn(), cancel: vi.fn(), logout: vi.fn() }, projects: { list: vi.fn() } } }));
-vi.mock("@/lib/url-open-routing", () => ({ openUrlInExternalBrowser: vi.fn() }));
+vi.mock("@/lib/net/sdk", () => ({ sdk: { cloudroom: { status: vi.fn(), signIn: vi.fn(), cancel: vi.fn(), logout: vi.fn() }, projects: { list: vi.fn() } } }));
+vi.mock("@/lib/links/open-url", () => ({ openUrlInExternalBrowser: vi.fn(async () => true) }));
 const clients: QueryClient[] = [];
 afterEach(() => { cleanup(); clients.forEach(client => client.clear()); clients.length = 0; vi.resetAllMocks(); });
 const signedOut = { ready: false, account: null, projectId: null, repository: null, model: null, error: "Sign in to Cloudroom", signingIn: false, signInError: null };
@@ -33,6 +33,20 @@ it("opens system-browser sign-in without a project and exposes cancellation", as
   await waitFor(() => expect(openUrlInExternalBrowser).toHaveBeenCalledWith("https://www.cloudroom.dev/desktop?challenge=public"));
   fireEvent.click(await screen.findByRole("button", { name: "Cancel sign-in" }));
   await waitFor(() => expect(sdk.cloudroom.cancel).toHaveBeenCalledOnce());
+});
+it("shows the sign-in link to copy when the system browser didn't open", async () => {
+  vi.mocked(sdk.projects.list).mockResolvedValue([]);
+  vi.mocked(sdk.cloudroom.status).mockResolvedValue(signedOut);
+  vi.mocked(openUrlInExternalBrowser).mockResolvedValue(false);
+  vi.mocked(sdk.cloudroom.signIn).mockImplementation(async () => {
+    vi.mocked(sdk.cloudroom.status).mockResolvedValue({ ...signedOut, signingIn: true });
+    return { url: "https://www.cloudroom.dev/desktop?state=broken-browser" };
+  });
+  mount();
+  await waitFor(() => expect((screen.getByRole("button", { name: "Sign in to Cloudroom" }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole("button", { name: "Sign in to Cloudroom" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("https://www.cloudroom.dev/desktop?state=broken-browser");
+  expect(screen.getByRole("button", { name: "Copy link" })).toBeDefined();
 });
 it("shows identity/offline status and signs out locally without a machine creation action", async () => {
   vi.mocked(sdk.projects.list).mockResolvedValue([]);
@@ -67,8 +81,8 @@ it("opens the settings account menu and confirms before signing out", async () =
   await waitFor(() => expect(sdk.cloudroom.logout).toHaveBeenCalledOnce());
   await screen.findByText("Sign in to Cloudroom");
 });
-it("hides the email in the settings account menu and on the Account page while Privacy mode is on", async () => {
-  window.localStorage.setItem("cloudroom.privacy-mode", "1");
+it("hides the email in the settings account menu and on the Account page while Streamer mode is on", async () => {
+  window.localStorage.setItem("cloudroom.streamer-mode", "1");
   try {
     vi.mocked(sdk.projects.list).mockResolvedValue([]);
     vi.mocked(sdk.cloudroom.status).mockResolvedValue({ ...signedOut, ready: true, error: null, account: { id: "account", email: "member@example.invalid" } });
@@ -80,6 +94,23 @@ it("hides the email in the settings account menu and on the Account page while P
     await screen.findByTestId("account-partner-cheque");
     expect(document.body.textContent).not.toContain("member@example.invalid");
   } finally {
-    window.localStorage.removeItem("cloudroom.privacy-mode");
+    window.localStorage.removeItem("cloudroom.streamer-mode");
+  }
+});
+it("offers Delete account in the native app only, opening the website's in the system browser (#4748)", async () => {
+  vi.mocked(sdk.projects.list).mockResolvedValue([]);
+  vi.mocked(sdk.cloudroom.status).mockResolvedValue({ ...signedOut, account: { id: "account", email: "member@example.invalid" }, error: null });
+  mount();
+  await screen.findAllByText("member@example.invalid");
+  expect(screen.queryByRole("button", { name: "Delete account" })).toBeNull();
+  cleanup();
+  const openExternal = vi.fn();
+  Object.defineProperty(window, "cloudroomNative", { value: { version: 1, platform: "android", openExternal }, configurable: true });
+  try {
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete account" }));
+    expect(openExternal).toHaveBeenCalledWith("https://www.cloudroom.dev/settings?from=delete#delete-account");
+  } finally {
+    delete (window as { cloudroomNative?: unknown }).cloudroomNative;
   }
 });

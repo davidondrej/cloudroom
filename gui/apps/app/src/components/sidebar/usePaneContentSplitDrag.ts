@@ -1,18 +1,22 @@
+import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
+import { useStore } from "jotai";
 import {
   useCallback,
   useMemo,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { useStore } from "jotai";
 import { useNavigate } from "react-router";
-import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import {
   getPluginPanelRoutePath,
   getRootComposeRoutePath,
   getThreadRoutePath,
-} from "@/lib/route-paths";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import { openPaneContentInSplit } from "@/lib/split-layout/openPaneContentInSplit";
+} from "@cloudroom/client-core";
+import {
+  beginSplitDrag,
+  decideThreadDrop,
+  shouldEngageSidebarSplitDrag,
+  type SplitDragFallbackTarget,
+} from "@/lib/split/drag";
 import {
   countPanes,
   findPaneByContent,
@@ -23,45 +27,12 @@ import {
   splitPane,
   type PaneContent,
   type SplitLayout,
-} from "@/lib/split-layout";
-import {
-  beginSplitDrag,
-  decideThreadDrop,
-  shouldEngageSidebarSplitDrag,
-  type SplitDragFallbackTarget,
-} from "@/lib/split-drag";
+} from "@/lib/split/layout";
+import { splitLayoutAtom } from "@/lib/split/state";
+import { openPaneContentInSplit } from "@/lib/split/open";
 
-const SIDEBAR_SELECTOR = '[data-sidebar="sidebar"]';
-const MAIN_CONTENT_SELECTOR = "main";
-
-function routeForContent(content: PaneContent): string {
-  if (content.kind === "thread") return getThreadRoutePath(content);
-  if (content.kind === "new-thread") return getRootComposeRoutePath();
-  return getPluginPanelRoutePath({
-    pluginId: content.pluginId,
-    path: content.panelPath,
-    subPath: content.subPath,
-  });
-}
-
-export function usePaneContentSplitDrag(options: PaneContentSplitOptions) {
-  const actions = usePaneContentSplitActions();
-  const openInSplit = useCallback(
-    () => actions.openInSplit(options),
-    [actions, options],
-  );
-  const onPointerDown = useCallback(
-    (event: ReactPointerEvent<HTMLElement>) =>
-      actions.beginDrag(event, options),
-    [actions, options],
-  );
-
-  return {
-    onPointerDown:
-      options.enabled && !actions.isCompact ? onPointerDown : undefined,
-    openInSplit,
-  };
-}
+const SIDEBAR_CONTAINER_SELECTOR = '[data-sidebar="sidebar"]';
+const PRIMARY_MAIN_SELECTOR = "main";
 
 interface PaneContentSplitOptions {
   content: PaneContent;
@@ -70,50 +41,7 @@ interface PaneContentSplitOptions {
   onNavigate?: () => void;
 }
 
-export function usePaneContentSplitActions() {
-  const store = useStore();
-  const navigate = useNavigate();
-  const isCompact = useIsCompactViewport();
-
-  const openInSplit = useCallback(
-    ({ content, enabled, onNavigate }: PaneContentSplitOptions) => {
-      onNavigate?.();
-      openPaneContentInSplit({
-        store,
-        navigate,
-        content,
-        route: routeForContent(content),
-        enabled: enabled && !isCompact,
-      });
-    },
-    [isCompact, navigate, store],
-  );
-
-  const onPointerDown = useCallback(
-    (
-      event: ReactPointerEvent<HTMLElement>,
-      { content, enabled, label, onNavigate }: PaneContentSplitOptions,
-    ) => {
-      if (!enabled || isCompact || event.button !== 0) return;
-      beginSidebarPaneContentSplitDrag({
-        event,
-        store,
-        navigate,
-        content,
-        label,
-        onNavigate,
-      });
-    },
-    [isCompact, navigate, store],
-  );
-
-  return useMemo(
-    () => ({ beginDrag: onPointerDown, isCompact, openInSplit }),
-    [isCompact, onPointerDown, openInSplit],
-  );
-}
-
-interface BeginSidebarPaneContentSplitDragArgs {
+interface BeginSidebarSplitDragOptions {
   event: ReactPointerEvent<HTMLElement>;
   store: ReturnType<typeof useStore>;
   navigate: (
@@ -125,73 +53,161 @@ interface BeginSidebarPaneContentSplitDragArgs {
   onNavigate?: () => void;
 }
 
-export function beginSidebarPaneContentSplitDrag({
-  event,
-  store,
-  navigate,
-  content,
-  label,
-  onNavigate,
-}: BeginSidebarPaneContentSplitDragArgs): void {
-  const rowEl = event.currentTarget;
-  const sidebarEl = rowEl.closest(SIDEBAR_SELECTOR);
-  const sidebarRightEdge = (sidebarEl ?? rowEl).getBoundingClientRect().right;
-  const startX = event.clientX;
-  const startY = event.clientY;
-  const startLayout = store.get(splitLayoutAtom);
-  const fallback = singlePaneFallback(startLayout);
+function buildContentRoute(content: PaneContent): string {
+  switch (content.kind) {
+    case "thread":
+      return getThreadRoutePath(content);
+    case "new-thread":
+      return getRootComposeRoutePath();
+    case "plugin-panel":
+      return getPluginPanelRoutePath({
+        pluginId: content.pluginId,
+        path: content.panelPath,
+        subPath: content.subPath,
+      });
+  }
+}
+
+function resolveSolePaneFallback(
+  layout: SplitLayout | null,
+): SplitDragFallbackTarget | null {
+  if (!layout) return null;
+  const leaves = listPanes(layout.root);
+  if (leaves.length !== 1 || !leaves[0]) return null;
+  return {
+    paneId: leaves[0].paneId,
+    container: document.querySelector<HTMLElement>(PRIMARY_MAIN_SELECTOR),
+  };
+}
+
+export function beginSidebarPaneContentSplitDrag(
+  options: BeginSidebarSplitDragOptions,
+): void {
+  const { event, store, navigate, content, label, onNavigate } = options;
+  const triggerEl = event.currentTarget;
+  const sidebarEl = triggerEl.closest(SIDEBAR_CONTAINER_SELECTOR);
+  const rightBoundary = (sidebarEl ?? triggerEl).getBoundingClientRect().right;
+  const originX = event.clientX;
+  const originY = event.clientY;
+  const fallback = resolveSolePaneFallback(store.get(splitLayoutAtom));
+
   beginSplitDrag({
     ghostLabel: label,
-    sourceEl: rowEl,
+    sourceEl: triggerEl,
     fadeSourceOnEngage: false,
     renderGhost: false,
     ...(fallback ? { fallback } : {}),
     shouldEngage: (x, y) =>
       shouldEngageSidebarSplitDrag({
-        startX,
-        startY,
+        startX: originX,
+        startY: originY,
         x,
         y,
-        sidebarRightEdge,
+        sidebarRightEdge: rightBoundary,
       }),
     decide: (_paneId, zone) => {
-      const layout = store.get(splitLayoutAtom);
-      if (layout === null) return null;
+      const current = store.get(splitLayoutAtom);
+      if (!current) return null;
       return decideThreadDrop({
         zone,
-        threadAlreadyOpen: findPaneByContent(layout.root, content) !== null,
-        atMaxPanes: countPanes(layout.root) >= MAX_PANES,
+        threadAlreadyOpen: findPaneByContent(current.root, content) !== null,
+        atMaxPanes: countPanes(current.root) >= MAX_PANES,
       });
     },
-    onDrop: (target) => {
-      const layout = store.get(splitLayoutAtom);
-      if (layout === null) return;
-      const existing = findPaneByContent(layout.root, content);
-      const next =
-        existing !== null
-          ? setFocus(layout, existing.paneId)
-          : target.zone === "center"
-            ? replacePaneContent(layout, target.paneId, content)
-            : splitPane(layout, target.paneId, target.zone, content);
-      if (next !== layout) store.set(splitLayoutAtom, next);
+    onDrop: (dropTarget) => {
+      const current = store.get(splitLayoutAtom);
+      if (!current) return;
+
+      const existingPane = findPaneByContent(current.root, content);
+      let updated: SplitLayout;
+      if (existingPane) {
+        updated = setFocus(current, existingPane.paneId);
+      } else if (dropTarget.zone === "center") {
+        updated = replacePaneContent(current, dropTarget.paneId, content);
+      } else {
+        updated = splitPane(
+          current,
+          dropTarget.paneId,
+          dropTarget.zone,
+          content,
+        );
+      }
+
+      if (updated !== current) {
+        store.set(splitLayoutAtom, updated);
+      }
       onNavigate?.();
       void navigate(
-        routeForContent(content),
-        existing !== null ? { replace: true } : undefined,
+        buildContentRoute(content),
+        existingPane ? { replace: true } : undefined,
       );
     },
   });
 }
 
-function singlePaneFallback(
-  layout: SplitLayout | null,
-): SplitDragFallbackTarget | null {
-  if (layout === null) return null;
-  const panes = listPanes(layout.root);
-  const only = panes[0];
-  if (panes.length !== 1 || only === undefined) return null;
+export function usePaneContentSplitActions() {
+  const store = useStore();
+  const navigate = useNavigate();
+  const isCompact = useIsCompactViewport();
+
+  const openInSplit = useCallback(
+    (options: PaneContentSplitOptions) => {
+      options.onNavigate?.();
+      openPaneContentInSplit({
+        store,
+        navigate,
+        content: options.content,
+        route: buildContentRoute(options.content),
+        enabled: options.enabled && !isCompact,
+      });
+    },
+    [isCompact, navigate, store],
+  );
+
+  const beginDrag = useCallback(
+    (
+      event: ReactPointerEvent<HTMLElement>,
+      options: PaneContentSplitOptions,
+    ) => {
+      if (!options.enabled || isCompact || event.button !== 0) {
+        return;
+      }
+      beginSidebarPaneContentSplitDrag({
+        event,
+        store,
+        navigate,
+        content: options.content,
+        label: options.label,
+        onNavigate: options.onNavigate,
+      });
+    },
+    [isCompact, navigate, store],
+  );
+
+  return useMemo(
+    () => ({ beginDrag, isCompact, openInSplit }),
+    [beginDrag, isCompact, openInSplit],
+  );
+}
+
+export function usePaneContentSplitDrag(options: PaneContentSplitOptions) {
+  const actions = usePaneContentSplitActions();
+
+  const openInSplit = useCallback(
+    () => actions.openInSplit(options),
+    [actions, options],
+  );
+
+  const handlePointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLElement>) => {
+      actions.beginDrag(event, options);
+    },
+    [actions, options],
+  );
+
   return {
-    paneId: only.paneId,
-    container: document.querySelector<HTMLElement>(MAIN_CONTENT_SELECTOR),
+    onPointerDown:
+      options.enabled && !actions.isCompact ? handlePointerDown : undefined,
+    openInSplit,
   };
 }

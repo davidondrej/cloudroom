@@ -3,32 +3,78 @@ import {
   createContext,
   useContext,
   useSyncExternalStore,
+  type CSSProperties,
   type ReactNode,
 } from "react";
-import type { ExperimentalProviderIconProps } from "@cloudroom/plugin-sdk/app";
 import { isPresentationTintColor } from "@cloudroom/domain";
+import type { ExperimentalProviderIconProps } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   getPluginSlotSnapshot,
   subscribePluginSlots,
-} from "@/lib/plugin-slots";
+  type PluginSlotSnapshot,
+} from "@/lib/plugins/slots";
 
-const ProviderIconAncestors = createContext<readonly string[]>([]);
+type ProviderIconSlot = PluginSlotSnapshot["providerIcons"][number];
+import { createPluginRemountKey } from "./plugin-runtime-helpers";
 
-class ProviderIconErrorBoundary extends Component<
-  { children: ReactNode; fallback: ReactNode },
-  { failed: boolean }
+/** Tracks active provider icon keys down the tree so custom icons cannot recurse infinitely. */
+const ActiveProviderIconTrail = createContext<readonly string[]>([]);
+
+class FallbackIconBoundary extends Component<
+  { fallback: ReactNode; children: ReactNode },
+  { broken: boolean }
 > {
-  state = { failed: false };
+  override state = { broken: false };
 
-  static getDerivedStateFromError() {
-    return { failed: true };
+  static getDerivedStateFromError(): { broken: boolean } {
+    return { broken: true };
   }
 
-  render() {
-    return this.state.failed ? this.props.fallback : this.props.children;
+  override render(): ReactNode {
+    return this.state.broken ? this.props.fallback : this.props.children;
   }
+}
+
+function findMatchingProviderIconSlot(
+  providerKind: ExperimentalProviderIconProps["providerKind"],
+  providerId: string,
+): ProviderIconSlot | undefined {
+  const registered = getPluginSlotSnapshot().providerIcons;
+  let wildcardMatch: ProviderIconSlot | undefined;
+  for (const entry of registered) {
+    if (entry.providerId !== providerId) continue;
+    if (entry.providerKind === providerKind) return entry;
+    if (entry.providerKind === "all" && wildcardMatch === undefined) {
+      wildcardMatch = entry;
+    }
+  }
+  return wildcardMatch;
+}
+
+function buildLogoMaskStyle(logoUrl: string): CSSProperties {
+  const escaped = logoUrl.replace(/["\\]/gu, "\\$&");
+  const maskUrl = `url("${escaped}")`;
+  return {
+    maskImage: maskUrl,
+    WebkitMaskImage: maskUrl,
+    maskRepeat: "no-repeat",
+    WebkitMaskRepeat: "no-repeat",
+    maskPosition: "center",
+    WebkitMaskPosition: "center",
+    maskSize: "contain",
+    WebkitMaskSize: "contain",
+  };
+}
+
+function resolveTintStyle(
+  tint: { light: string; dark: string } | null | undefined,
+): CSSProperties | undefined {
+  if (!tint) return undefined;
+  if (!isPresentationTintColor(tint.light)) return undefined;
+  if (!isPresentationTintColor(tint.dark)) return undefined;
+  return { color: `light-dark(${tint.light.trim()}, ${tint.dark.trim()})` };
 }
 
 export function ProviderIcon({
@@ -40,88 +86,67 @@ export function ProviderIcon({
   "aria-label": ariaLabel,
 }: ExperimentalProviderIconProps) {
   "use no memo";
-  const { id: providerId, logoUrl, icon } = provider;
-  const glyph = typeof icon === "string" ? icon : icon?.glyph;
-  const tint = provider.strings?.iconTint;
-  const providerKey = `${providerKind}:${providerId}`;
-  const ancestors = useContext(ProviderIconAncestors);
-  const slot = useSyncExternalStore(
+
+  const trail = useContext(ActiveProviderIconTrail);
+  const trailKey = `${providerKind}:${provider.id}`;
+
+  const matchedSlot = useSyncExternalStore(
     subscribePluginSlots,
-    () => {
-      const icons = getPluginSlotSnapshot().providerIcons;
-      return (
-        icons.find(
-          (entry) =>
-            entry.providerKind === providerKind &&
-            entry.providerId === providerId,
-        ) ??
-        icons.find(
-          (entry) =>
-            entry.providerKind === "all" && entry.providerId === providerId,
-        )
-      );
-    },
+    () => findMatchingProviderIconSlot(providerKind, provider.id),
     () => undefined,
   );
-  const image =
-    logoUrl == null
-      ? undefined
-      : `url("${logoUrl.replace(/["\\]/gu, "\\$&")}")`;
-  const declared =
-    image === undefined ? (
+
+  const glyphName =
+    typeof provider.icon === "string" ? provider.icon : provider.icon?.glyph;
+
+  const builtInIcon =
+    provider.logoUrl != null ? (
+      <span
+        data-provider-logo={provider.logoUrl}
+        className="inline-block size-full shrink-0 bg-current"
+        style={buildLogoMaskStyle(provider.logoUrl)}
+      />
+    ) : (
       <Icon
-        name={glyph ?? fallback}
+        name={glyphName ?? fallback}
         fallback={fallback}
         className="size-full"
         aria-hidden="true"
       />
-    ) : (
-      <span
-        data-provider-logo={logoUrl}
-        className="inline-block size-full shrink-0 bg-current"
-        style={{
-          maskImage: image,
-          WebkitMaskImage: image,
-          maskRepeat: "no-repeat",
-          WebkitMaskRepeat: "no-repeat",
-          maskPosition: "center",
-          WebkitMaskPosition: "center",
-          maskSize: "contain",
-          WebkitMaskSize: "contain",
-        }}
-      />
     );
-  const CustomIcon = slot?.icon;
+
+  const CustomIconComponent = matchedSlot?.icon;
+  const allowCustomRender =
+    matchedSlot !== undefined &&
+    CustomIconComponent !== undefined &&
+    !trail.includes(trailKey);
+
   return (
     <span
       className={cn(
         "inline-flex size-6 min-h-max min-w-max shrink-0 items-center justify-center",
         className,
       )}
-      style={
-        tint != null &&
-        isPresentationTintColor(tint.light) &&
-        isPresentationTintColor(tint.dark)
-          ? { color: `light-dark(${tint.light.trim()}, ${tint.dark.trim()})` }
-          : undefined
-      }
+      style={resolveTintStyle(provider.strings?.iconTint)}
       role={ariaLabel ? "img" : undefined}
       aria-label={ariaLabel}
       aria-hidden={ariaHidden ?? (ariaLabel ? undefined : true)}
     >
-      {slot !== undefined &&
-      CustomIcon !== undefined &&
-      !ancestors.includes(providerKey) ? (
-        <ProviderIconAncestors.Provider value={[...ancestors, providerKey]}>
-          <ProviderIconErrorBoundary
-            key={`${slot.pluginId}:${slot.generation}:${providerKey}`}
-            fallback={declared}
+      {allowCustomRender ? (
+        <ActiveProviderIconTrail.Provider value={[...trail, trailKey]}>
+          <FallbackIconBoundary
+            key={createPluginRemountKey({
+              pluginId: matchedSlot.pluginId,
+              id: trailKey,
+              generation: matchedSlot.generation,
+            })}
+            fallback={builtInIcon}
           >
-            <CustomIcon className="size-full" />
-          </ProviderIconErrorBoundary>
-        </ProviderIconAncestors.Provider>
+            <CustomIconComponent className="size-full" />
+          </FallbackIconBoundary>
+        </ActiveProviderIconTrail.Provider>
       ) : (
-        declared
+        builtInIcon
       )}
     </span>
   );

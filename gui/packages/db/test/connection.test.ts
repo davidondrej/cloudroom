@@ -151,6 +151,9 @@ describe("createConnection", () => {
     const db = createConnection(join(directory, "bb.db"));
 
     try {
+      expect(SQLITE_CACHE_SIZE_KIB).toBe(
+        process.platform === "linux" ? 32_768 : 262_144,
+      );
       expect(
         db.$client.prepare("PRAGMA cache_size").get() as {
           cache_size: number;

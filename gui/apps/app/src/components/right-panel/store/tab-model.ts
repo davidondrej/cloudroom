@@ -17,7 +17,7 @@ import {
   type WorkspaceFilePreviewStatusLabel,
   type WorkspaceFileTabState,
 } from "@cloudroom/client-core";
-import { getLocalStorage } from "@/lib/browser-storage";
+import { getLocalStorage } from "@/lib/settings/storage";
 import { randomId } from "@/lib/random-id";
 
 const STORAGE_PREFIX = "room.thread.panelTabs";

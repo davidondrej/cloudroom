@@ -9,11 +9,14 @@ import { z } from "zod";
 const modelListResultSchema = z.object({
   models: z.array(z.unknown()),
   selectedOnlyModels: z.array(z.unknown()),
+  /** Nobody is signed in, so the list lacks what the user's plan adds. */
+  signedOut: z.boolean().optional(),
 });
 
 interface ParsedModelListResult {
   models: AvailableModel[];
   selectedOnlyModels: AvailableModel[];
+  signedOut?: boolean;
   warnings: string[];
 }
 
@@ -48,7 +51,12 @@ export function parseAvailableModelList(
   if (firstError !== null && models.length + selectedOnlyModels.length === 0) {
     throw firstError;
   }
-  return { models, selectedOnlyModels, warnings };
+  return {
+    models,
+    selectedOnlyModels,
+    ...(raw.signedOut ? { signedOut: true } : {}),
+    warnings,
+  };
 }
 
 const effortId = (effort: unknown): unknown =>

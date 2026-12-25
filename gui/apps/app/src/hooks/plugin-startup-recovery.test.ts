@@ -10,12 +10,13 @@ import {
   fetchFrontendCandidates,
   reconcilePluginFrontends,
   type PluginFrontendReconcileDeps,
-} from "@/lib/plugin-frontend";
-import { definePluginApp } from "@/lib/plugin-app-definition";
+} from "@/lib/plugins/loader";
+import { definePluginApp } from "@/lib/plugins/definition";
 import { makeInstalledPlugin } from "@/test/fixtures/plugins";
 
 const scheduled = vi.hoisted(() => ({ run: () => {} }));
-vi.mock("@/lib/plugin-frontend-lazy", () => ({
+vi.mock("@/lib/plugins/boot", async (original) => ({
+  ...(await original<object>()),
   schedulePluginFrontendReconcile: () => scheduled.run(),
 }));
 

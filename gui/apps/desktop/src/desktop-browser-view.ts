@@ -11,6 +11,7 @@ import {
   session,
   type BrowserWindowConstructorOptions,
   type FilesystemPermissionRequest,
+  type NativeImage,
   type Session,
   type WebContents,
   type WebPreferences,
@@ -64,6 +65,8 @@ const POPUP_MAX_HEIGHT = 900;
 
 const RESIZE_SNAPSHOT_HIDE_CAP_MS = 80;
 const RESIZE_SNAPSHOT_JPEG_QUALITY = 70;
+/** A card can stay open over its page for minutes, unlike a resize. */
+const STILL_JPEG_QUALITY = 90;
 const RENDERER_RECOVERY_DELAY_MS = 250;
 const RENDERER_RECOVERY_MAX_ATTEMPTS = 2;
 
@@ -312,11 +315,16 @@ export interface DesktopBrowserViewManager {
   stopFindInPage(
     args: HostScopedRequestArgs<RoomDesktopBrowserStopFindInPageRequest>,
   ): void;
+  captureStill(args: HostScopedTabArgs): Promise<string | null>;
   beginWindowResize(hostWindow: DesktopBrowserHostWindow): void;
   endWindowResize(hostWindow: DesktopBrowserHostWindow): void;
   prepareWindowReload(hostWindow: DesktopBrowserHostWindow): void;
   releaseWindow(hostWebContentsId: number): void;
   destroyAll(): void;
+}
+
+function jpegDataUrl(image: NativeImage, quality: number): string {
+  return `data:image/jpeg;base64,${image.toJPEG(quality).toString("base64")}`;
 }
 
 function browserViewKey(
@@ -582,12 +590,9 @@ export function createDesktopBrowserViewManager(
         if (!isHostResizing(hostWindow) || image.isEmpty()) {
           return;
         }
-        const dataUrl = `data:image/jpeg;base64,${image
-          .toJPEG(RESIZE_SNAPSHOT_JPEG_QUALITY)
-          .toString("base64")}`;
         send(hostWindow, ROOM_DESKTOP_BROWSER_SNAPSHOT_CHANNEL, {
           tabId,
-          dataUrl,
+          dataUrl: jpegDataUrl(image, RESIZE_SNAPSHOT_JPEG_QUALITY),
         });
       })
       .catch(() => {})
@@ -610,6 +615,9 @@ export function createDesktopBrowserViewManager(
       return existing;
     }
     const browserSession = session.fromPartition(tabPartition);
+    // Debugger navigations skip will-frame-navigate, so the session itself refuses file: for
+    // every frame and initiator: an agent's CDP must not read files its sandbox hides (#2191).
+    browserSession.protocol.handle("file", () => Response.error());
     const permissions = createBrowserPermissionHandlers();
     browserSession.setPermissionRequestHandler(permissions.request);
     browserSession.setPermissionCheckHandler(permissions.check);
@@ -1322,6 +1330,14 @@ export function createDesktopBrowserViewManager(
     },
     setVisibleWithoutFocus({ hostWindow, request }) {
       setEntryVisibility({ hostWindow, request }, false);
+    },
+    async captureStill({ hostWindow, tabId }) {
+      const entry = entries.get(browserViewKey(hostWindow, tabId));
+      if (!entry?.visible || entry.webContents.isDestroyed()) {
+        return null;
+      }
+      const image = await entry.webContents.capturePage();
+      return image.isEmpty() ? null : jpegDataUrl(image, STILL_JPEG_QUALITY);
     },
     beginWindowResize(hostWindow) {
       if (isHostResizing(hostWindow)) {

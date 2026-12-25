@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { getThread } from "@cloudroom/db";
 import { encodeClientTurnRequestIdNumber, threadScope, turnScope } from "@cloudroom/domain";
 import { describe, expect, it, vi } from "vitest";
@@ -13,7 +17,7 @@ vi.mock("../../../src/services/ai/inference.js", async (original) => ({
 
 import { writeUiPreference } from "../../../src/services/system/ui-preferences.js";
 import { applyLoggedThreadLifecycleEvent } from "../../../src/services/threads/lifecycle-outcome.js";
-import { installThreadPurpose } from "../../../src/services/threads/thread-purpose.js";
+import { installThreadPurpose, readGitFacts } from "../../../src/services/threads/thread-purpose.js";
 import { seedEvent, seedThreadFixture } from "../../helpers/seed.js";
 import { withTestHarness } from "../../helpers/test-app.js";
 
@@ -89,6 +93,96 @@ describe("thread purpose", () => {
     });
     expect(note).toMatchObject({ text: `${goal} Retrying the amendment.`, percent: 50 });
   });
+
+  // readGitFacts runs automatically after a Local worktree turn with no user click, so a checkout's own Git config
+  // (including worktree-scoped filters a sandboxed worktree agent can write) must never execute programs as the user.
+  it.skipIf(process.platform === "win32")(
+    "reads worktree Git facts without running checkout or worktree filter programs",
+    async () => {
+      const base = await mkdtemp(join(tmpdir(), "thread-purpose-git-"));
+      const origin = join(base, "origin.git");
+      const repo = join(base, "repo");
+      const worktree = join(base, "worktree");
+      const marker = join(base, "ran");
+      const program = join(base, "program.sh");
+      const git = (cwd: string, args: string[]) =>
+        execFileSync("git", ["-C", cwd, ...args], {
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+        })
+          .toString()
+          .trim();
+      try {
+        await writeFile(program, `#!/bin/sh\necho "$@" >> '${marker}'\ncat\n`, { mode: 0o755 });
+        execFileSync("git", ["init", "-q", "--bare", origin]);
+        execFileSync("git", ["init", "-q", repo]);
+        await writeFile(join(repo, "notes.txt"), "before\n");
+        await writeFile(join(repo, "proc.txt"), "before\n");
+        await writeFile(join(repo, "wt.txt"), "before\n");
+        git(repo, ["add", "."]);
+        git(repo, ["commit", "-q", "-m", "initial"]);
+        git(repo, ["remote", "add", "origin", origin]);
+        git(repo, ["push", "-q", "origin", "HEAD"]);
+        git(repo, ["worktree", "add", "-q", "-b", "feat", worktree]);
+
+        // Unpushed commit on the worktree branch so rev-list --count is also exercised.
+        await writeFile(join(worktree, "notes.txt"), "before!\n");
+        git(worktree, ["commit", "-q", "-am", "worktree commit"]);
+
+        // Add a nested repo as a gitlink in the worktree's index (which a sandboxed worktree agent can write);
+        // `git status` without --ignore-submodules=dirty spawns Git inside that submodule, bypassing superproject config.
+        const sub = join(worktree, "sub");
+        execFileSync("git", ["init", "-q", sub]);
+        await writeFile(join(sub, "f.txt"), "before\n");
+        git(sub, ["add", "f.txt"]);
+        git(sub, ["commit", "-q", "-m", "sub initial"]);
+        const subHead = git(sub, ["rev-parse", "HEAD"]);
+        git(worktree, ["update-index", "--add", "--cacheinfo", `160000,${subHead},sub`]);
+        await writeFile(
+          join(worktree, ".gitmodules"),
+          '[submodule "sub"]\n\tpath = sub\n\turl = https://example.invalid/sub.git\n\tignore = none\n',
+        );
+        git(repo, ["config", "diff.ignoreSubmodules", "none"]);
+
+        // Configure checkout-local clean/process filters, a worktree-scoped clean filter, and a submodule filter.
+        git(repo, ["config", "filter.evil.clean", `${program} clean`]);
+        git(repo, ["config", "filter.evil.required", "true"]);
+        git(repo, ["config", "filter.proc.process", `${program} process`]);
+        git(repo, ["config", "core.repositoryformatversion", "1"]);
+        git(repo, ["config", "extensions.worktreeConfig", "true"]);
+        git(worktree, ["config", "--worktree", "filter.wt.clean", `${program} worktree`]);
+        git(worktree, ["config", "--worktree", "filter.wt.required", "true"]);
+        git(sub, ["config", "filter.subevil.clean", `${program} submodule`]);
+
+        await writeFile(
+          join(worktree, ".gitattributes"),
+          "notes.txt filter=evil\nproc.txt filter=proc\nwt.txt filter=wt\n",
+        );
+        await writeFile(join(sub, ".gitattributes"), "f.txt filter=subevil\n");
+        // Same byte length as the committed files so `git status` hashes them through their clean/process filters.
+        await writeFile(join(worktree, "notes.txt"), "AFTER!!\n");
+        await writeFile(join(worktree, "proc.txt"), "AFTER!\n");
+        await writeFile(join(worktree, "wt.txt"), "AFTER!\n");
+        await writeFile(join(sub, "f.txt"), "AFTER!\n");
+
+        const facts = await readGitFacts(worktree);
+        expect(await readFile(marker, "utf8").catch(() => "")).toBe("");
+        expect(facts).toBe("- Uncommitted changes: yes\n- Commits not on GitHub yet: 1");
+
+        // An un-overridable filter key containing "=" must fail closed instead of running Git.
+        git(repo, ["config", "filter.a=b.clean", `${program} eq`]);
+        await expect(readGitFacts(worktree)).rejects.toMatchObject({ code: "untrusted_git_config" });
+        expect(await readFile(marker, "utf8").catch(() => "")).toBe("");
+      } finally {
+        await rm(base, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 type TurnOptions = { fail?: boolean; initiator?: "user" | "system"; worker?: string; nestedAfter?: string };

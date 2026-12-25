@@ -1,0 +1,232 @@
+import { execFileSync } from "node:child_process";
+import { constants } from "node:fs";
+import {
+  chmod,
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  readlink,
+  realpath,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { copyWithoutLinks } from "../src/files-without-links.js";
+
+// Lets a test swap a folder for a link at an exact step of a copy, as an agent racing it could.
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...actual, open: vi.fn(actual.open), rename: vi.fn(actual.rename) };
+});
+const actual =
+  await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+
+const roots: string[] = [];
+const posix = process.platform !== "win32";
+
+afterEach(async () => {
+  vi.mocked(open).mockImplementation(actual.open);
+  vi.mocked(rename).mockImplementation(actual.rename);
+  await Promise.all(
+    roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
+  );
+});
+
+/** Swaps `folder` for a link to `to`, keeping the real folder beside it. */
+async function swapForLink(folder: string, to: string): Promise<void> {
+  await actual.rename(folder, `${folder}-real`);
+  await actual.symlink(to, folder);
+}
+
+/** A checkout an agent writes, a worktree to copy into, and a folder of secrets the agent can't read. */
+async function setup() {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "no-links-")));
+  roots.push(root);
+  const [source, target, secrets] = ["source", "target", "secrets"].map(
+    (name) => join(root, name),
+  );
+  await Promise.all([source, target, secrets].map((dir) => mkdir(dir)));
+  await writeFile(join(secrets, "auth.json"), "SECRET");
+  const copy = (path: string, mode: "add" | "mirror", targetPath = path) =>
+    copyWithoutLinks({
+      sourceRoot: source,
+      sourcePath: path,
+      targetRoot: target,
+      targetPath,
+      mode,
+    });
+  return { root, source, target, secrets, copy };
+}
+
+// Windows has no link checks to test (see the helper), and making links there needs extra rights.
+describe.skipIf(!posix)("copyWithoutLinks", () => {
+  it("copies a regular file with its mode, to the same place or another", async () => {
+    const { source, target, copy } = await setup();
+    await mkdir(join(source, "web"));
+    await writeFile(join(source, "web", ".env"), "KEY=1\n");
+    await chmod(join(source, "web", ".env"), 0o640);
+
+    expect(await copy("web/.env", "add")).toEqual({
+      copied: ["web/.env"],
+      skipped: [],
+    });
+    expect(await readFile(join(target, "web", ".env"), "utf8")).toBe("KEY=1\n");
+    if (posix)
+      expect((await stat(join(target, "web", ".env"))).mode & 0o777).toBe(
+        0o640,
+      );
+    await copy("web/.env", "mirror", "gui/web/.env");
+    expect(await readFile(join(target, "gui", "web", ".env"), "utf8")).toBe(
+      "KEY=1\n",
+    );
+    expect((await copy("../secrets/auth.json", "add")).skipped).toEqual([
+      { path: "../secrets/auth.json", reason: "outside" },
+    ]);
+  });
+
+  it("never copies through a folder link, a hard link or a FIFO", async () => {
+    const { source, target, secrets, copy } = await setup();
+    // What a folder swapped for a link mid-copy looks like when the copy opens it.
+    await symlink(secrets, join(source, "leak"));
+    await writeFile(join(source, "plain"), "x");
+    if (posix) await link(join(secrets, "auth.json"), join(source, "hard"));
+    if (posix) execFileSync("mkfifo", [join(source, "fifo")]);
+
+    for (const mode of ["add", "mirror"] as const) {
+      expect((await copy("leak/auth.json", mode)).skipped).toEqual([
+        { path: "leak/auth.json", reason: "link_in_path" },
+      ]);
+      if (!posix) continue;
+      expect((await copy("hard", mode)).skipped).toEqual([
+        { path: "hard", reason: "many_names" },
+      ]);
+      expect((await copy("fifo", mode)).skipped).toEqual([
+        { path: "fifo", reason: "not_a_file" },
+      ]);
+    }
+    await expect(lstat(join(target, "leak"))).rejects.toThrow();
+    await expect(lstat(join(target, "hard"))).rejects.toThrow();
+    // "add" copies no links of its own either.
+    expect((await copy("leak", "add")).skipped).toEqual([
+      { path: "leak", reason: "link" },
+    ]);
+  });
+
+  it("copies only from the handle it checked, when a folder is swapped for a link after the checks", async () => {
+    const { source, target, secrets, copy } = await setup();
+    await mkdir(join(source, "leak"));
+    await writeFile(join(source, "leak", "auth.json"), "decoy");
+    // The swap lands right when the copy creates its file, after every check of the source.
+    vi.mocked(open).mockImplementation(async (...args) => {
+      const [, flags] = args;
+      if (typeof flags === "number" && flags & constants.O_CREAT)
+        await swapForLink(join(source, "leak"), secrets).catch(() => {});
+      return actual.open(...args);
+    });
+
+    for (const mode of ["add", "mirror"] as const) {
+      await copy("leak/auth.json", mode, `${mode}/auth.json`);
+      expect(await readFile(join(target, mode, "auth.json"), "utf8")).toBe(
+        "decoy",
+      );
+      await rm(join(source, "leak"));
+      await actual.rename(join(source, "leak-real"), join(source, "leak"));
+    }
+  });
+
+  it("copies only the size the file had when it was checked", async () => {
+    const { source, target, copy } = await setup();
+    await writeFile(join(source, "log"), "start");
+    vi.mocked(open).mockImplementation(async (...args) => {
+      const [, flags] = args;
+      if (typeof flags === "number" && flags & constants.O_CREAT)
+        await actual.appendFile(join(source, "log"), " and more");
+      return actual.open(...args);
+    });
+
+    await copy("log", "add");
+    expect(await readFile(join(target, "log"), "utf8")).toBe("start");
+  });
+
+  it("never reads through a root swapped for a link after it was resolved", async () => {
+    const { source, target, secrets, copy } = await setup();
+    await writeFile(join(source, "auth.json"), "decoy");
+    await swapForLink(source, secrets);
+
+    for (const mode of ["add", "mirror"] as const)
+      expect((await copy("auth.json", mode)).skipped).toEqual([
+        { path: "auth.json", reason: "link_in_path" },
+      ]);
+    await expect(lstat(join(target, "auth.json"))).rejects.toThrow();
+  });
+
+  it("never writes through a target folder swapped for a link before its rename", async () => {
+    const { source, target, root, copy } = await setup();
+    const outside = join(root, "outside");
+    await mkdir(outside);
+    await mkdir(join(source, "dir"));
+    await writeFile(join(source, "dir", "file"), "copy");
+    await mkdir(join(target, "dir"));
+    vi.mocked(rename).mockImplementation(async (from, to) => {
+      await swapForLink(join(target, "dir"), outside).catch(() => {});
+      return actual.rename(from, to);
+    });
+
+    // Linux renames inside the folder's open handle; elsewhere the rename finds no file and fails.
+    await copy("dir/file", "mirror").catch(() => null);
+    await expect(lstat(join(outside, "file"))).rejects.toThrow();
+  });
+
+  it("add keeps what the worktree has and never writes through a link there", async () => {
+    const { source, target, secrets, copy } = await setup();
+    for (const name of ["kept", "linked", "folder/file"]) {
+      await mkdir(join(source, name, ".."), { recursive: true });
+      await writeFile(join(source, name), "new");
+    }
+    await writeFile(join(target, "kept"), "old");
+    await symlink(join(secrets, "auth.json"), join(target, "linked"));
+    await symlink(secrets, join(target, "folder"));
+
+    expect((await copy("kept", "add")).skipped).toEqual([
+      { path: "kept", reason: "exists" },
+    ]);
+    expect((await copy("linked", "add")).skipped).toEqual([
+      { path: "linked", reason: "exists" },
+    ]);
+    expect((await copy("folder/file", "add")).skipped).toEqual([
+      { path: "folder/file", reason: "outside" },
+    ]);
+    expect(await readFile(join(target, "kept"), "utf8")).toBe("old");
+    expect(await readFile(join(secrets, "auth.json"), "utf8")).toBe("SECRET");
+    await expect(lstat(join(secrets, "file"))).rejects.toThrow();
+  });
+
+  it("mirror replaces files and links without writing through them, and copies links and folders", async () => {
+    const { source, target, secrets, copy } = await setup();
+    await writeFile(join(source, "tracked.txt"), "edited");
+    await writeFile(join(source, "was-link"), "now a file");
+    await symlink("../shared.env", join(source, ".env"));
+    await mkdir(join(source, "nested", "deep"), { recursive: true });
+    await writeFile(join(source, "nested", "deep", "a.txt"), "a");
+    await writeFile(join(target, "tracked.txt"), "original");
+    await symlink(join(secrets, "auth.json"), join(target, "was-link"));
+
+    for (const path of ["tracked.txt", "was-link", ".env", "nested"])
+      expect((await copy(path, "mirror")).skipped).toEqual([]);
+    expect(await readFile(join(target, "tracked.txt"), "utf8")).toBe("edited");
+    expect((await lstat(join(target, "was-link"))).isFile()).toBe(true);
+    expect(await readFile(join(secrets, "auth.json"), "utf8")).toBe("SECRET");
+    expect(await readlink(join(target, ".env"))).toBe("../shared.env");
+    expect(
+      await readFile(join(target, "nested", "deep", "a.txt"), "utf8"),
+    ).toBe("a");
+  });
+});

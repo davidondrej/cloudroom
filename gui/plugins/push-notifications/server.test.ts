@@ -47,9 +47,18 @@ async function setup() {
   let lookup: (threads: string[]) => Promise<unknown> = needsYou;
   const threads = new Map<string, Thread>();
   const interactions = new Map<string, Interaction[]>();
+  const phone: unknown[] = [];
+  const account = { phones: 0 };
   const fake = createFakePluginHost({
     pluginId: "push-notifications",
     sdk: {
+      cloudroom: {
+        phonePush: async (input: unknown) => {
+          phone.push(input);
+          return { sent: 1, phones: account.phones };
+        },
+        automations: (input: { threads?: string[] }) => lookup(input.threads ?? []),
+      } as never,
       threads: {
         get: async ({ threadId }) => {
           const thread = threads.get(threadId);
@@ -60,9 +69,6 @@ async function setup() {
           list: async ({ threadId }) => interactions.get(threadId) ?? [],
         },
       },
-      cloudroom: {
-        automations: (input: { threads?: string[] }) => lookup(input.threads ?? []),
-      } as never,
     },
   });
   await createPushNotificationsPlugin({ coalesceMs: COALESCE_MS })(fake.bb);
@@ -71,6 +77,8 @@ async function setup() {
   return {
     behavior,
     interactions,
+    phone,
+    account,
     lookup: (next: typeof lookup) => (lookup = next),
     loopRun: (overrides: Partial<Thread> = {}) => ({ executionTarget: "cloud" as const, titleFallback: "Loop run", title: "Nightly sweep · repo", latestAttentionAt: 0, lastReadAt: 1, ...overrides }),
     signals: fake.harness.realtimeSignals,
@@ -133,6 +141,49 @@ describe("push-notifications server", () => {
             threadId: thread.id,
             channels: ["web", "desktop"],
           },
+        },
+      ]);
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("sends Local threads to phones only when the account has one, text only when allowed", async () => {
+    const host = await setup();
+    try {
+      await host.idle(host.setThread({ executionTarget: "cloud" }));
+      const local = host.setThread({ title: "Refactor" });
+      // No phone: only the question, with no thread data, and not again for a while.
+      await host.idle(local, "First");
+      await host.settle();
+      await host.idle(local, "Second");
+      await host.settle();
+      // A phone turned push on: the Mac asks again at once.
+      host.account.phones = 1;
+      await host.behavior.callRpc("notifications.phonesChanged", {});
+      await host.idle(local, "All green");
+      await host.settle();
+      await host.behavior.setSettings({
+        phoneText: true,
+        webEnabled: false,
+        desktopEnabled: false,
+      });
+      await host.idle(local, "Still green");
+      await host.settle();
+      expect(host.phone).toEqual([
+        { action: "phones" },
+        { action: "phones" },
+        {
+          request_id: expect.stringMatching(/^local_[a-f0-9]{32}$/),
+          thread: local.id,
+          kind: "finished",
+        },
+        {
+          request_id: expect.any(String),
+          thread: local.id,
+          kind: "finished",
+          title: "Refactor",
+          text: "Still green",
         },
       ]);
     } finally {

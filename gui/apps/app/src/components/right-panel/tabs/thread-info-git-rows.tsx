@@ -42,7 +42,7 @@ import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provi
 import { useHosts } from "@/hooks/queries/host-queries";
 import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
 import { useCreateThreadInEnvironment } from "@/hooks/useCreateThreadInEnvironment";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import {
   CLOUDROOM_CLOUD_PRIMARY,
   cloudroomEnvironmentPresentation,
@@ -50,7 +50,8 @@ import {
 import {
   findEnvironmentDisplayProvider,
   getEnvironmentWorkspaceInfoDisplay,
-} from "@/lib/environment-workspace-display";
+  formatWorkspaceCheckoutDisplay,
+} from "@/lib/display/workspaces";
 import {
   PULL_REQUEST_STATE_DISPLAY,
   getPullRequestAttentionDisplay,
@@ -58,9 +59,8 @@ import {
   getPullRequestGithubCheckStatus,
   getPullRequestMergeabilityDisplay,
   getPullRequestReviewDisplay,
-} from "@/lib/pull-request-display";
-import { useUrlAnchorClickHandler } from "@/lib/url-open-routing";
-import { formatWorkspaceCheckoutDisplay } from "@/lib/workspace-checkout-display";
+} from "@/lib/display/pull-requests";
+import { useUrlAnchorClickHandler } from "@/lib/links/open-url";
 
 export function pickMergeBaseBranch(
   selected: string | undefined,

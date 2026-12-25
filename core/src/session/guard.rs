@@ -85,7 +85,7 @@ impl Manager {
                             } else if snapshot.level == Level::Blocked {
                                 "Cloudroom: the disk is almost full, so work is paused. If space does not recover within 30 seconds, Cloudroom stops the command filling it. Your files and history are preserved."
                             } else {
-                                "Cloudroom: disk space is running low. Work and sync continue. Delete files you no longer need; if the disk fills, Cloudroom pauses work and stops the command filling it."
+                                "Cloudroom: disk space is running low. Work and sync continue. Delete files you no longer need; if the disk fills, Cloudroom pauses work and stops the command filling it. The user's Clear caches & builds button removes Git-ignored node_modules and build folders, so reinstall them if a build fails afterwards."
                             };
                             let text = format!("{text}{reading}");
                             // Persist before delivery. A timed-out native notification is not blindly repeated.
@@ -468,7 +468,7 @@ impl Manager {
                 let started = Instant::now();
                 // A full disk fails local reads and writes for a while. They back off and retry like a failed upload,
                 // so saving resumes once there is space (feedback #669).
-                let outcome = match manager.upload_batch() {
+                let outcome = match manager.upload_batch().await {
                     Err(_) => Err(Some("read_pending")),
                     Ok(batch) => {
                         let result = manager.history.upload(&batch).await;
@@ -517,28 +517,37 @@ impl Manager {
     }
 
     /// The next batch: the one a restart interrupted, exactly, or up to 4,096 records and 8 MB. Its end is saved before
-    /// it is sent, so a retry always resends the same files. Records are read without holding the session lock.
-    fn upload_batch(&self) -> io::Result<Vec<Record>> {
-        let (directory, saved, last, marked) = {
+    /// it is sent, so a retry always resends the same files. Records are read off-lock on a blocking thread.
+    async fn upload_batch(&self) -> io::Result<Vec<Record>> {
+        let (marked, sources) = {
             let local = self.local.lock().unwrap();
             let journal = &local.journal;
-            (
-                journal.directory().to_owned(),
-                journal.saved(),
-                journal.last(),
-                journal.uploading(),
-            )
+            let (saved, last, marked) = (journal.saved(), journal.last(), journal.uploading());
+            let end = marked.unwrap_or_else(|| last.min(saved + 4 * UPLOAD_RECORDS));
+            let sources = if saved < end {
+                journal.locate_range(saved + 1, end)
+            } else {
+                Vec::new()
+            };
+            (marked, sources)
         };
-        let (mut batch, mut bytes) = (Vec::new(), 0);
-        for id in saved + 1..=marked.unwrap_or(last) {
-            let raw = outbox::Journal::read_written(&directory, id)?;
-            bytes += raw.len();
-            batch.push(serde_json::from_slice::<Record>(&raw).map_err(io::Error::other)?);
-            if marked.is_none() && (batch.len() >= 4 * UPLOAD_RECORDS as usize || bytes >= 8 << 20)
-            {
-                break;
+        let batch = tokio::task::spawn_blocking(move || {
+            let (mut batch, mut bytes, mut cache) =
+                (Vec::new(), 0, outbox::SegmentCache::default());
+            for source in sources {
+                let raw = source.read_cached(&mut cache)?;
+                bytes += raw.len();
+                batch.push(serde_json::from_slice::<Record>(&raw).map_err(io::Error::other)?);
+                if marked.is_none()
+                    && (batch.len() >= 4 * UPLOAD_RECORDS as usize || bytes >= 8 << 20)
+                {
+                    break;
+                }
             }
-        }
+            Ok::<_, io::Error>(batch)
+        })
+        .await
+        .map_err(io::Error::other)??;
         if marked.is_none()
             && let Some(end) = batch.last().map(|r| r.sequence)
         {
@@ -564,6 +573,13 @@ impl Manager {
         .await;
         let result = pass.map(|(block, result)| {
             *next = block;
+            if let Some(done) = block.filter(|&b| b > 0) {
+                self.local
+                    .lock()
+                    .unwrap()
+                    .journal
+                    .prune_compacted_wals(done * outbox::SEGMENT);
+            }
             result
         });
         if let Ok(Err(error)) = &result {

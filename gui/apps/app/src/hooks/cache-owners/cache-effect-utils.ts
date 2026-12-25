@@ -5,7 +5,7 @@ export function invalidateQueryKeys({
   queryKeys,
 }: QueryKeysArg): void {
   for (const queryKey of queryKeys) {
-    queryClient.invalidateQueries({ queryKey });
+    void queryClient.invalidateQueries({ queryKey });
   }
 }
 
@@ -16,11 +16,20 @@ export function refetchFailedActiveQueryKeys({
   for (const queryKey of queryKeys) {
     void queryClient
       .refetchQueries({
-        queryKey,
-        type: "active",
         predicate: (query) =>
           query.state.status === "error" && query.state.fetchStatus === "idle",
+        queryKey,
+        type: "active",
       })
       .catch(() => {});
+  }
+}
+
+export function removeQueryKeys({
+  queryClient,
+  queryKeys,
+}: QueryKeysArg): void {
+  for (const queryKey of queryKeys) {
+    queryClient.removeQueries({ queryKey });
   }
 }

@@ -3,6 +3,11 @@ import type { BrowserWindow, ProcessMetric } from "electron";
 const RAM_MB = 1400;
 const RAM_SAMPLES = 3;
 const FREEZE_COUNT = 3;
+// Freezes arm only when sustained: 3 bad health reports (60 s each) within 5 minutes, not one burst (#4567).
+const FREEZE_BAD_REPORTS = 3;
+const FREEZE_WINDOW_MS = 5 * 60_000;
+// Reports closer than this are one health window (a late timer catching up), so they count once.
+const FREEZE_REPORT_GAP_MS = 30_000;
 const HEALTH_COOLDOWN_MS = 30 * 60_000;
 const BLUR_IDLE_MS = 30_000;
 const SYSTEM_IDLE_S = 120;
@@ -16,6 +21,7 @@ interface TrackedWindow {
   loadedAt: number;
   armed: Reason | null;
   highRamSamples: number;
+  badFreezeAt: number[];
   lastRamMb: number;
   blurredAt: number | null;
   generation: number;
@@ -110,6 +116,7 @@ export function createRendererAutoRefresh(args: {
         loadedAt: now,
         armed: null,
         highRamSamples: 0,
+        badFreezeAt: [],
         lastRamMb: 0,
         blurredAt: window.isFocused() ? null : now,
         generation: 0,
@@ -135,11 +142,13 @@ export function createRendererAutoRefresh(args: {
         entry.loadedAt = Date.now();
         entry.armed = null;
         entry.highRamSamples = 0;
+        entry.badFreezeAt = [];
       });
       window.webContents.on("did-navigate", () => {
         entry.loaded = false;
         entry.armed = null;
         entry.highRamSamples = 0;
+        entry.badFreezeAt = [];
         entry.generation += 1;
       });
     },
@@ -173,7 +182,17 @@ export function createRendererAutoRefresh(args: {
     reportFreezes(webContentsId, freezeCount) {
       const entry = windows.get(webContentsId);
       if (!entry?.loaded) return;
-      if (freezeCount >= FREEZE_COUNT) arm(entry, "freezes", HEALTH_COOLDOWN_MS, Date.now());
+      if (freezeCount >= FREEZE_COUNT) {
+        const now = Date.now();
+        const recent = entry.badFreezeAt.filter(
+          (at) => now - at < FREEZE_WINDOW_MS,
+        );
+        if (now - (recent.at(-1) ?? -Infinity) >= FREEZE_REPORT_GAP_MS)
+          recent.push(now);
+        entry.badFreezeAt = recent;
+        if (recent.length >= FREEZE_BAD_REPORTS)
+          arm(entry, "freezes", HEALTH_COOLDOWN_MS, now);
+      }
       attemptReload(entry, false);
     },
 

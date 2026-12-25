@@ -19,6 +19,11 @@ Commands:
   preview       Show a web app through the user's browser
   computer-use  Control this sandbox's screen
   gpu           Rent a GPU box
+  macos         Use a Mac for Xcode and the iOS Simulator
+  deploy        Deploy a static web app to *.cloudroom.page
+  storage       Upload and manage hosted app files
+  decide        Ask questions about many files without reading them
+  connectors    Discover and call authenticated Cloudroom Connectors (MCP)
   usage         Show the account's Cloud Credits
   feedback      Send Cloudroom a bug, friction, or idea
 
@@ -75,6 +80,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some("terminal") {
         std::process::exit(cloudroom::runtime::terminal::local_cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("--compute-exec") {
+        std::process::exit(cloudroom::compute::cli_exec(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("--compute-file") {
+        std::process::exit(cloudroom::compute::cli_file(&args[1..]));
+    }
     // Everything else runs on the async runtime; the short commands above, which the app runs often, skip its start.
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -96,7 +107,8 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         cloudroom::preview::cli(&args[1..]).await?;
         return Ok(());
     }
-    if args.first().map(String::as_str) == Some("mac") {
+    // `local` is the new name of `mac`; both work forever (docs/adr/20261220-120000-room-cli-mac-becomes-local.md).
+    if matches!(args.first().map(String::as_str), Some("local" | "mac")) {
         match cloudroom::mac::cli(&args[1..]).await {
             Ok(code) => std::process::exit(code),
             Err(error) => {
@@ -188,44 +200,42 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    if args.first().map(String::as_str) == Some("files") {
-        match cloudroom::workspace::files::cli(&args[1..]).await {
-            Ok(code) => std::process::exit(code),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
+    let ran = match args.first().map(String::as_str) {
+        Some("files") => Some(cloudroom::workspace::files::cli(&args[1..]).await),
+        Some("computer-use") => Some(
+            cloudroom::computer_use::cli(&args[1..])
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string())),
+        ),
+        Some("director") => Some(cloudroom::session::director::cli(&args[1..]).await),
+        Some("deepapi-consent") => Some(cloudroom::session::thread::consent_cli(&args[1..]).await),
+        Some("gpu") => Some(cloudroom::gpu::cli(&args[1..]).await),
+        Some("macos") => Some(cloudroom::gpu::cli(&args).await),
+        Some("sandbox") => Some(cloudroom::sandbox::cli(&args[1..]).await),
+        Some("deploy") => Some(cloudroom::hosting::cli_deploy(&args[1..]).await),
+        Some("storage") => Some(cloudroom::hosting::cli_storage(&args[1..]).await),
+        Some("decide") => Some(cloudroom::decide::cli(&args[1..]).await),
+        Some("connectors") => Some(cloudroom::connectors::cli(&args[1..]).await),
+        _ => None,
+    };
+    match ran {
+        Some(Ok(code)) => std::process::exit(code),
+        Some(Err(error)) => {
+            eprintln!("{error}");
+            std::process::exit(1);
         }
-    }
-    if args.first().map(String::as_str) == Some("computer-use") {
-        match cloudroom::computer_use::cli(&args[1..]).await {
-            Ok(code) => std::process::exit(code),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
-    }
-    if args.first().map(String::as_str) == Some("director") {
-        match cloudroom::session::director::cli(&args[1..]).await {
-            Ok(code) => std::process::exit(code),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
-    }
-    if args.first().map(String::as_str) == Some("gpu") {
-        match cloudroom::gpu::cli(&args[1..]).await {
-            Ok(code) => std::process::exit(code),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
+        None => {}
     }
     if args.first().map(String::as_str) == Some("--gpu-skill") {
         print!("{}", cloudroom::gpu::SKILL);
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--macos-skill") {
+        print!("{}", cloudroom::gpu::MACOS_SKILL);
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--hosting-skill") {
+        print!("{}", cloudroom::hosting::SKILL);
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("--director-scan-skill") {

@@ -1,25 +1,120 @@
 import {
-  type DeltaPresentation,
   experimental_presentationDetail as presentationDetail,
   experimental_presentationFileName as presentationFileName,
   experimental_presentationTitle as presentationTitle,
   experimental_toolPresentation as toolPresentation,
   experimental_withTitle as withTitle,
+  type DeltaPresentation,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 
-const SANDBOX_ESCAPED_BADGE = {
+export type ClaudeFileChangeVerb = "edit" | "write" | "notebook";
+
+const UNSANDBOXED_BADGE = {
   glyph: "SquareUnlock02",
   label: "Outside of sandbox",
   hint: "Outside of sandbox",
   tone: "destructive",
 } as const;
 
+const FILE_CHANGE_LABELS = new Map<
+  ClaudeFileChangeVerb,
+  DeltaPresentation["label"]
+>([
+  ["edit", { pending: "Editing file", completed: "Edited file" }],
+  ["notebook", { pending: "Editing notebook", completed: "Edited notebook" }],
+  ["write", { pending: "Writing file", completed: "Wrote file" }],
+]);
+
+type BuiltinRow = readonly [
+  tool: string,
+  pending: string,
+  completed: string,
+  glyph: string,
+  suppress?: boolean,
+  titleKey?: string,
+];
+
+const BUILTIN_ROWS: readonly BuiltinRow[] = [
+  ["TodoWrite", "Updating todos", "Updated todos", "ListTodo", true],
+  ["TodoRead", "Reading todos", "Read todos", "ListTodo", true],
+  ["TaskCreate", "Creating task", "Created task", "ListTodo", true, "subject"],
+  ["TaskUpdate", "Updating task", "Updated task", "ListTodo", true, "subject"],
+  ["TaskList", "Listing tasks", "Listed tasks", "ListTodo", true],
+  ["TaskGet", "Reading task", "Read task", "ListTodo", true],
+  ["ToolSearch", "Searching tools", "Searched tools", "Toolbox", true, "query"],
+  ["TaskOutput", "Reading task output", "Read task output", "Terminal", true],
+  ["Monitor", "Monitoring", "Monitored", "Eye", true, "command"],
+  [
+    "ScheduleWakeup",
+    "Scheduling wake-up",
+    "Scheduled wake-up",
+    "Clock",
+    true,
+    "reason",
+  ],
+  ["SendMessage", "Messaging agent", "Messaged agent", "Sent", true, "to"],
+  [
+    "AskUserQuestion",
+    "Asking a question",
+    "Asked a question",
+    "MessageQuestion",
+    true,
+  ],
+  ["EnterPlanMode", "Entering plan mode", "Entered plan mode", "ListTodo"],
+  ["ExitPlanMode", "Presenting plan", "Presented plan", "FileText"],
+  ["Workflow", "Starting workflow", "Started workflow", "Workflow"],
+  ["TaskStop", "Stopping task", "Stopped task", "Terminal"],
+  ["ListAgents", "Listing agents", "Listed agents", "UserRound"],
+  ["Skill", "Loading skill", "Loaded skill", "Zap", false, "skill"],
+  [
+    "StructuredOutput",
+    "Returning structured output",
+    "Returned structured output",
+    "Code",
+  ],
+  ["EnterWorktree", "Entering worktree", "Entered worktree", "GitBranch"],
+  ["ExitWorktree", "Leaving worktree", "Left worktree", "GitBranch"],
+  ["LS", "Listing directory", "Listed directory", "FolderOpen", false, "path"],
+  ["KillShell", "Stopping shell", "Stopped shell", "Terminal"],
+  ["BashOutput", "Reading shell output", "Read shell output", "Terminal", true],
+];
+
+interface BuiltinSpec {
+  glyph: string;
+  label: DeltaPresentation["label"];
+  suppress: boolean;
+  titleKey?: string;
+}
+
+const BUILTIN_MAP = new Map<string, BuiltinSpec>(
+  BUILTIN_ROWS.map(([tool, pending, completed, glyph, suppress, titleKey]) => [
+    tool,
+    {
+      glyph,
+      label: { pending, completed },
+      suppress: suppress === true,
+      ...(titleKey !== undefined ? { titleKey } : {}),
+    },
+  ]),
+);
+
+function pickStringTitle(
+  args: unknown,
+  key: string | undefined,
+): string | undefined {
+  if (!key || typeof args !== "object" || args === null) return undefined;
+  const candidate = (args as Record<string, unknown>)[key];
+  return typeof candidate === "string"
+    ? presentationTitle(candidate)
+    : undefined;
+}
+
 export function commandPresentation(args: {
-  command: string;
   background: boolean;
+  command: string;
   sandboxEscaped: boolean;
 }): DeltaPresentation {
-  const presentation = withTitle(
+  const base = withTitle(
     {
       label: args.background
         ? {
@@ -31,38 +126,36 @@ export function commandPresentation(args: {
     },
     presentationTitle(args.command),
   );
-  return args.sandboxEscaped
-    ? { ...presentation, badge: SANDBOX_ESCAPED_BADGE }
-    : presentation;
+  return args.sandboxEscaped ? { ...base, badge: UNSANDBOXED_BADGE } : base;
 }
 
-export type ClaudeFileChangeVerb = "edit" | "write" | "notebook";
-
 export function fileChangePresentation(args: {
-  verb: ClaudeFileChangeVerb;
   path: string | null;
+  verb: ClaudeFileChangeVerb;
 }): DeltaPresentation {
-  const label =
-    args.verb === "write"
-      ? { pending: "Writing file", completed: "Wrote file" }
-      : args.verb === "notebook"
-        ? { pending: "Editing notebook", completed: "Edited notebook" }
-        : { pending: "Editing file", completed: "Edited file" };
+  const title =
+    args.path !== null
+      ? presentationTitle(presentationFileName(args.path))
+      : undefined;
   return withTitle(
-    { label, icon: { glyph: "EditFile" } },
-    args.path === null
-      ? undefined
-      : presentationTitle(presentationFileName(args.path)),
+    {
+      label: FILE_CHANGE_LABELS.get(args.verb) ?? {
+        pending: "Editing file",
+        completed: "Edited file",
+      },
+      icon: { glyph: "EditFile" },
+    },
+    title,
   );
 }
 
 export function delegationPresentation(args: {
-  description: string;
-  subagentType: string | null;
-  model: string | null;
   background: boolean;
+  description: string;
+  model: string | null;
+  subagentType: string | null;
 }): DeltaPresentation {
-  const presentation: DeltaPresentation = withTitle(
+  const base = withTitle(
     {
       label: args.background
         ? { pending: "Launching subagent", completed: "Launched subagent" }
@@ -71,173 +164,27 @@ export function delegationPresentation(args: {
     },
     presentationTitle(args.description),
   );
-  const detailParts = [
-    ...(args.subagentType === null ? [] : [`${args.subagentType} agent`]),
-    ...(args.model === null ? [] : [`model ${args.model}`]),
-  ];
-  return detailParts.length === 0
-    ? presentation
-    : { ...presentation, detail: presentationDetail(detailParts.join(" · ")) };
-}
-
-interface ToolPresentationSpec {
-  label: DeltaPresentation["label"];
-  glyph: string;
-  suppress?: boolean;
-  titleField?: string;
-}
-
-const BUILTIN_TOOL_PRESENTATIONS: Readonly<
-  Record<string, ToolPresentationSpec>
-> = {
-  TodoWrite: {
-    label: { pending: "Updating todos", completed: "Updated todos" },
-    glyph: "ListTodo",
-    suppress: true,
-  },
-  TodoRead: {
-    label: { pending: "Reading todos", completed: "Read todos" },
-    glyph: "ListTodo",
-    suppress: true,
-  },
-  TaskCreate: {
-    label: { pending: "Creating task", completed: "Created task" },
-    glyph: "ListTodo",
-    suppress: true,
-    titleField: "subject",
-  },
-  TaskUpdate: {
-    label: { pending: "Updating task", completed: "Updated task" },
-    glyph: "ListTodo",
-    suppress: true,
-    titleField: "subject",
-  },
-  TaskList: {
-    label: { pending: "Listing tasks", completed: "Listed tasks" },
-    glyph: "ListTodo",
-    suppress: true,
-  },
-  TaskGet: {
-    label: { pending: "Reading task", completed: "Read task" },
-    glyph: "ListTodo",
-    suppress: true,
-  },
-  ToolSearch: {
-    label: { pending: "Searching tools", completed: "Searched tools" },
-    glyph: "Toolbox",
-    suppress: true,
-    titleField: "query",
-  },
-  TaskOutput: {
-    label: { pending: "Reading task output", completed: "Read task output" },
-    glyph: "Terminal",
-    suppress: true,
-  },
-  Monitor: {
-    label: { pending: "Monitoring", completed: "Monitored" },
-    glyph: "Eye",
-    suppress: true,
-    titleField: "command",
-  },
-  ScheduleWakeup: {
-    label: { pending: "Scheduling wake-up", completed: "Scheduled wake-up" },
-    glyph: "Clock",
-    suppress: true,
-    titleField: "reason",
-  },
-  SendMessage: {
-    label: { pending: "Messaging agent", completed: "Messaged agent" },
-    glyph: "Sent",
-    suppress: true,
-    titleField: "to",
-  },
-  AskUserQuestion: {
-    label: { pending: "Asking a question", completed: "Asked a question" },
-    glyph: "MessageQuestion",
-    suppress: true,
-  },
-  EnterPlanMode: {
-    label: { pending: "Entering plan mode", completed: "Entered plan mode" },
-    glyph: "ListTodo",
-  },
-  ExitPlanMode: {
-    label: { pending: "Presenting plan", completed: "Presented plan" },
-    glyph: "FileText",
-  },
-  Workflow: {
-    label: { pending: "Starting workflow", completed: "Started workflow" },
-    glyph: "Workflow",
-  },
-  TaskStop: {
-    label: { pending: "Stopping task", completed: "Stopped task" },
-    glyph: "Terminal",
-  },
-  ListAgents: {
-    label: { pending: "Listing agents", completed: "Listed agents" },
-    glyph: "UserRound",
-  },
-  Skill: {
-    label: { pending: "Loading skill", completed: "Loaded skill" },
-    glyph: "Zap",
-    titleField: "skill",
-  },
-  StructuredOutput: {
-    label: {
-      pending: "Returning structured output",
-      completed: "Returned structured output",
-    },
-    glyph: "Code",
-  },
-  EnterWorktree: {
-    label: { pending: "Entering worktree", completed: "Entered worktree" },
-    glyph: "GitBranch",
-  },
-  ExitWorktree: {
-    label: { pending: "Leaving worktree", completed: "Left worktree" },
-    glyph: "GitBranch",
-  },
-  LS: {
-    label: { pending: "Listing directory", completed: "Listed directory" },
-    glyph: "FolderOpen",
-    titleField: "path",
-  },
-  KillShell: {
-    label: { pending: "Stopping shell", completed: "Stopped shell" },
-    glyph: "Terminal",
-  },
-  BashOutput: {
-    label: { pending: "Reading shell output", completed: "Read shell output" },
-    glyph: "Terminal",
-    suppress: true,
-  },
-};
-
-function titleFromArgs(
-  args: unknown,
-  field: string | undefined,
-): string | undefined {
-  if (field === undefined || args === null || typeof args !== "object") {
-    return undefined;
-  }
-  const value = (args as Record<string, unknown>)[field];
-  return typeof value === "string" ? presentationTitle(value) : undefined;
+  const parts: string[] = [];
+  if (args.subagentType !== null) parts.push(`${args.subagentType} agent`);
+  if (args.model !== null) parts.push(`model ${args.model}`);
+  return parts.length > 0
+    ? { ...base, detail: presentationDetail(parts.join(" · ")) }
+    : base;
 }
 
 export function builtinToolPresentation(
   tool: string,
   args: unknown,
 ): DeltaPresentation {
-  const spec = BUILTIN_TOOL_PRESENTATIONS[tool];
-  if (spec === undefined) {
-    return toolPresentation(tool);
-  }
+  const spec = BUILTIN_MAP.get(tool);
+  if (!spec) return toolPresentation(tool);
   return withTitle(
     {
       label: spec.label,
       icon: { glyph: spec.glyph },
-      ...(spec.suppress === true ? { suppress: true } : {}),
+      ...(spec.suppress ? { suppress: true } : {}),
     },
-    titleFromArgs(args, spec.titleField),
+    pickStringTitle(args, spec.titleKey),
   );
 }
 
@@ -248,44 +195,53 @@ export function mcpToolPresentation(args: {
   return withTitle(toolPresentation(args.tool), args.server);
 }
 
+interface TaskPresentationSpec {
+  glyph: string;
+  label: DeltaPresentation["label"];
+  preferWorkflowName?: boolean;
+}
+
+const TASK_PRESENTATIONS = new Map<string, TaskPresentationSpec>([
+  [
+    "local_bash",
+    {
+      glyph: "Terminal",
+      label: {
+        pending: "Running background command",
+        completed: "Background command finished",
+      },
+    },
+  ],
+  [
+    "local_workflow",
+    {
+      glyph: "Workflow",
+      label: { pending: "Running workflow", completed: "Workflow finished" },
+      preferWorkflowName: true,
+    },
+  ],
+]);
+
+const DEFAULT_AGENT_TASK_PRESENTATION: TaskPresentationSpec = {
+  glyph: "UserRound",
+  label: {
+    pending: "Running background agent",
+    completed: "Background agent finished",
+  },
+};
+
 export function backgroundTaskPresentation(args: {
-  taskType: string;
   description: string;
+  taskType: string;
   workflowName: string | undefined;
 }): DeltaPresentation {
-  switch (args.taskType) {
-    case "local_workflow":
-      return withTitle(
-        {
-          label: {
-            pending: "Running workflow",
-            completed: "Workflow finished",
-          },
-          icon: { glyph: "Workflow" },
-        },
-        presentationTitle(args.workflowName ?? args.description),
-      );
-    case "local_bash":
-      return withTitle(
-        {
-          label: {
-            pending: "Running background command",
-            completed: "Background command finished",
-          },
-          icon: { glyph: "Terminal" },
-        },
-        presentationTitle(args.description),
-      );
-    default:
-      return withTitle(
-        {
-          label: {
-            pending: "Running background agent",
-            completed: "Background agent finished",
-          },
-          icon: { glyph: "UserRound" },
-        },
-        presentationTitle(args.description),
-      );
-  }
+  const entry =
+    TASK_PRESENTATIONS.get(args.taskType) ?? DEFAULT_AGENT_TASK_PRESENTATION;
+  const rawTitle = entry.preferWorkflowName
+    ? (args.workflowName ?? args.description)
+    : args.description;
+  return withTitle(
+    { label: entry.label, icon: { glyph: entry.glyph } },
+    presentationTitle(rawTitle),
+  );
 }

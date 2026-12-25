@@ -1,12 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { query, type Options } from "@anthropic-ai/claude-agent-sdk";
 import {
   experimental_compareVersions as compareVersions,
   experimental_readCliVersion as readCliVersion,
   type AvailableModel,
 } from "@cloudroom/plugin-sdk/provider-bridge";
-import { query, type Options } from "@anthropic-ai/claude-agent-sdk";
 import { CLAUDE_CODE_ACTIVE_CATALOG } from "../model-catalog.js";
 import {
   applyClaudeEffortSettings,
@@ -17,16 +17,17 @@ import { translateMissingClaudeCliError } from "./missing-cli-error.js";
 import { claudeSpawnOptions } from "./sdk-session.js";
 import { resolveClaudeCodeExecutable } from "./session-options.js";
 
-function buildModelProbeOptions(env: NodeJS.ProcessEnv): Options {
-  const pathToClaudeCodeExecutable = resolveClaudeCodeExecutable({ env });
+function createProbeQueryOptions(env: NodeJS.ProcessEnv): Options {
+  const executable = resolveClaudeCodeExecutable({ env });
   return {
-    cwd: process.cwd(),
-    maxTurns: 0,
-    persistSession: false,
     allowDangerouslySkipPermissions: true,
+    cwd: process.cwd(),
+    env,
+    maxTurns: 0,
     permissionMode: "bypassPermissions",
+    persistSession: false,
     settingSources: [],
-    ...(pathToClaudeCodeExecutable ? { pathToClaudeCodeExecutable } : {}),
+    ...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
     ...claudeSpawnOptions({
       onStderr: () => undefined,
       record: false,
@@ -35,12 +36,14 @@ function buildModelProbeOptions(env: NodeJS.ProcessEnv): Options {
   };
 }
 
-async function readClaudeEffortSettings(
+async function loadUserEffortSettings(
   env: NodeJS.ProcessEnv,
 ): Promise<ClaudeEffortSettings> {
-  const dir = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), ".claude");
+  const configDir =
+    env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), ".claude");
   try {
-    return JSON.parse(await readFile(join(dir, "settings.json"), "utf8")) ?? {};
+    const raw = await readFile(join(configDir, "settings.json"), "utf8");
+    return (JSON.parse(raw) as ClaudeEffortSettings | null) ?? {};
   } catch {
     return {};
   }
@@ -51,88 +54,55 @@ export async function listClaudeCodeBridgeModels(
 ): Promise<{
   models: AvailableModel[];
   selectedOnlyModels: AvailableModel[];
+  signedOut?: boolean;
 }> {
-  let session: ReturnType<typeof query>;
+  let probe: ReturnType<typeof query>;
   try {
-    session = query({
-      prompt: ".",
-      options: buildModelProbeOptions(env),
-    });
-  } catch (error) {
-    throw translateMissingClaudeCliError(error);
+    probe = query({ options: createProbeQueryOptions(env), prompt: "." });
+  } catch (err) {
+    throw translateMissingClaudeCliError(err);
   }
 
   try {
-    const initialization = await session.initializationResult();
-    return applyClaudeEffortSettings(
-      buildClaudeCodeModels(initialization.models),
-      await readClaudeEffortSettings(env),
-      initialization.models,
-    );
-  } catch (error) {
-    throw translateMissingClaudeCliError(error);
+    const [{ account, models }, userSettings] = await Promise.all([
+      probe.initializationResult(),
+      loadUserEffortSettings(env),
+    ]);
+    return {
+      ...applyClaudeEffortSettings(
+        buildClaudeCodeModels(models),
+        userSettings,
+        models,
+      ),
+      signedOut: account?.tokenSource === "none" && !account.apiKeySource,
+    };
+  } catch (err) {
+    throw translateMissingClaudeCliError(err);
   } finally {
-    session.close();
+    probe.close();
   }
 }
 
-// Executables already new enough for a minimum. A failed check isn't kept, so an update unblocks the next turn.
-const newEnoughClaudeClis = new Set<string>();
-
-/** Why this computer's Claude Code is too old for `model`, or null. Only Local threads run here, and a
- *  model stays listed because Cloud picks from this list too (#2235). Unknown version: null. */
+/** Rejects local turns when the host CLI is below the model's minimum (#2235). */
 export async function claudeModelCliVersionError(
   model: string | undefined,
   executable: string | undefined,
+  verifiedClis?: Set<string>,
 ): Promise<string | null> {
-  const entry = CLAUDE_CODE_ACTIVE_CATALOG.find((e) => e.model === model);
-  const minimum = entry?.minimumCliVersion;
-  if (!entry || !minimum || !executable) return null;
-  const key = `${executable}\n${minimum}`;
-  if (newEnoughClaudeClis.has(key)) return null;
-  const version = await readCliVersion(executable);
-  if (version === null || compareVersions(version, minimum) >= 0) {
-    if (version !== null) newEnoughClaudeClis.add(key);
+  const catalogEntry = CLAUDE_CODE_ACTIVE_CATALOG.find(
+    (entry) => entry.model === model,
+  );
+  const minVersion = catalogEntry?.minimumCliVersion;
+  if (!catalogEntry || !minVersion || !executable) return null;
+
+  const cacheKey = `${executable}\n${minVersion}`;
+  if (verifiedClis?.has(cacheKey)) return null;
+
+  const detected = await readCliVersion(executable);
+  if (detected === null) return null;
+  if (compareVersions(detected, minVersion) >= 0) {
+    verifiedClis?.add(cacheKey);
     return null;
   }
-  return `${entry.displayName} needs Claude Code ${minimum} or newer; this computer has ${version}. Update Claude Code, or run this thread in Cloud.`;
-}
-
-interface ClaudeCodeBridgeModelListMemoOptions {
-  list?: () => ReturnType<typeof listClaudeCodeBridgeModels>;
-  now?: () => number;
-  ttlMs: number;
-}
-
-export function createClaudeCodeBridgeModelListMemo({
-  list = listClaudeCodeBridgeModels,
-  now = Date.now,
-  ttlMs,
-}: ClaudeCodeBridgeModelListMemoOptions): () => ReturnType<
-  typeof listClaudeCodeBridgeModels
-> {
-  type Catalog = Awaited<ReturnType<typeof listClaudeCodeBridgeModels>>;
-  let settled: { catalog: Catalog; expiresAt: number } | null = null;
-  let pending: Promise<Catalog> | null = null;
-  return () => {
-    if (settled !== null && settled.expiresAt > now()) {
-      return Promise.resolve(settled.catalog);
-    }
-    settled = null;
-    if (pending !== null) {
-      return pending;
-    }
-    const probe = list()
-      .then((catalog) => {
-        settled = { catalog, expiresAt: now() + ttlMs };
-        return catalog;
-      })
-      .finally(() => {
-        if (pending === probe) {
-          pending = null;
-        }
-      });
-    pending = probe;
-    return probe;
-  };
+  return `${catalogEntry.displayName} needs Claude Code ${minVersion} or newer; this computer has ${detected}. Update Claude Code, or run this thread in Cloud.`;
 }

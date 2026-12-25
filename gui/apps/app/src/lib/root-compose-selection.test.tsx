@@ -7,7 +7,7 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { resolveNewThreadProjectId } from "@/components/promptbox/NewThreadComposer";
-import { useRootComposeProjectId } from "./root-compose-selection";
+import { useRootComposeProjectId } from "@/lib/composer/new-thread";
 
 const indexHtml = readFileSync(
   resolve(import.meta.dirname, "../../index.html"),

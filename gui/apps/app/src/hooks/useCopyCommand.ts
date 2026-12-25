@@ -3,8 +3,8 @@ import type { ThreadTimelineResponse, TimelineRow } from "@cloudroom/server-cont
 import type { PromptDraftState } from "@cloudroom/client-core";
 import { appToast } from "@/components/ui/app-toast";
 import { threadTimelineQueryKey } from "@/hooks/queries/query-keys";
-import { appQueryClient } from "@/lib/app-query-client";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { appQueryClient } from "@/lib/net/app-query";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 
 export const COPY_COMMAND_NAME = "copy";
 

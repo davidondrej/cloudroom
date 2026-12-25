@@ -3,7 +3,7 @@ import { useAtom } from "jotai";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { createBooleanPreferenceAtom } from "@/lib/browser-storage";
+import { createBooleanPreferenceAtom } from "@/lib/settings/storage";
 
 export const NEW_THREAD_GUIDE_DISMISSED_KEY =
   "cloudroom.newThreadGuide.dismissed";

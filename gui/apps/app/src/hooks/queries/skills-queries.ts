@@ -1,47 +1,76 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  queryOptions,
+  useQuery,
+  type QueryClient,
+} from "@tanstack/react-query";
 import {
   skillListResponseSchema,
   type DeleteSkillRequest,
   type SkillSummary,
 } from "@cloudroom/server-contract";
-import { createLastKnownCache } from "@/lib/last-known-cache";
-import { sdk } from "@/lib/sdk";
+import { invalidateProjectSkillsMutationQueries } from "@/hooks/cache-owners/skills-cache-effects";
+import { useScopedMutation } from "@/hooks/mutations/mutation-helpers";
 import {
+  SKILL_CONTENT_QUERY_KEY,
+  SKILL_FILES_QUERY_KEY,
   projectSkillsQueryKey,
   skillContentQueryKey,
   skillFilesQueryKey,
-  SKILL_CONTENT_QUERY_KEY,
-  SKILL_FILES_QUERY_KEY,
 } from "@/hooks/queries/query-keys";
-import { invalidateProjectSkillsMutationQueries } from "@/hooks/cache-owners/skills-cache-effects";
+import { createLastKnownCache } from "@/lib/settings/caches";
+import { sdk } from "@/lib/net/sdk";
 
-// The last installed-skills list per project, so Skills and Analytics open instantly.
-const projectSkillsCache = createLastKnownCache({
-  prefix: "room.project-skills",
-  version: "1",
-  schema: skillListResponseSchema,
+const PREFETCH_STALE_MS = 5_000;
+const ENTRYPOINT_FILE = "SKILL.md";
+
+const cachedProjectSkills = createLastKnownCache({
   maxEntries: 8,
+  prefix: "room.project-skills",
+  schema: skillListResponseSchema,
+  version: "1",
 });
 
-/** Shows the last saved list at once, then refreshes it in the background. */
-export function useProjectSkills(projectId: string) {
-  const cacheKey = projectSkillsCache.key(projectId);
-  return useQuery({
-    queryKey: projectSkillsQueryKey(projectId),
-    queryFn: async ({ signal }) => {
-      const list = await sdk.skills.list({
-        projectId,
+function skillFilesOptions(projectId: string, skillId: string) {
+  return queryOptions({
+    queryFn: ({ signal }) =>
+      sdk.skills.listFiles({ environmentId: null, projectId, signal, skillId }),
+    queryKey: skillFilesQueryKey(projectId, skillId),
+  });
+}
+
+function skillContentOptions(projectId: string, skillId: string, path: string) {
+  return queryOptions({
+    queryFn: ({ signal }) =>
+      sdk.skills.getContent({
         environmentId: null,
+        path,
+        projectId,
+        signal,
+        skillId,
+      }),
+    queryKey: skillContentQueryKey(projectId, skillId, path),
+  });
+}
+
+/** Displays the last persisted skill list immediately while revalidating. */
+export function useProjectSkills(projectId: string) {
+  const cacheKey = cachedProjectSkills.key(projectId);
+  return useQuery({
+    enabled: projectId.length > 0,
+    initialData: () => cachedProjectSkills.read(cacheKey) ?? undefined,
+    initialDataUpdatedAt: 0,
+    queryFn: async ({ signal }) => {
+      const response = await sdk.skills.list({
+        environmentId: null,
+        projectId,
         signal,
       });
-      projectSkillsCache.write(cacheKey, list);
-      return list;
+      cachedProjectSkills.write(cacheKey, response);
+      return response;
     },
-    initialData: () => projectSkillsCache.read(cacheKey) ?? undefined,
-    initialDataUpdatedAt: 0,
-    enabled: projectId.length > 0,
-    staleTime: 0,
+    queryKey: projectSkillsQueryKey(projectId),
     refetchOnMount: "always",
+    staleTime: 0,
   });
 }
 
@@ -50,79 +79,62 @@ export function useSkillContent(
   skill: SkillSummary | null,
   path: string,
 ) {
+  const active = skill !== null && projectId.length > 0;
+  const spec = skill
+    ? skillContentOptions(projectId, skill.id, path)
+    : {
+        queryFn: () => {
+          throw new Error("Skill content query is disabled without a skill");
+        },
+        queryKey: [SKILL_CONTENT_QUERY_KEY, projectId, "none", path] as const,
+      };
   return useQuery({
-    queryKey: skill
-      ? skillContentQueryKey(projectId, skill.id, path)
-      : [SKILL_CONTENT_QUERY_KEY, projectId, "none", path],
-    queryFn: ({ signal }) =>
-      sdk.skills.getContent({
-        projectId,
-        skillId: skill!.id,
-        path,
-        environmentId: null,
-        signal,
-      }),
-    enabled: skill !== null && projectId.length > 0,
-    staleTime: 0,
+    ...spec,
+    enabled: active,
     refetchOnMount: "always",
-  });
-}
-
-export function prefetchSkillDetail(
-  queryClient: ReturnType<typeof useQueryClient>,
-  projectId: string,
-  skill: SkillSummary,
-): void {
-  void queryClient.prefetchQuery({
-    queryKey: skillFilesQueryKey(projectId, skill.id),
-    queryFn: ({ signal }) =>
-      sdk.skills.listFiles({
-        projectId,
-        skillId: skill.id,
-        environmentId: null,
-        signal,
-      }),
-    staleTime: 5_000,
-  });
-  void queryClient.prefetchQuery({
-    queryKey: skillContentQueryKey(projectId, skill.id, "SKILL.md"),
-    queryFn: ({ signal }) =>
-      sdk.skills.getContent({
-        projectId,
-        skillId: skill.id,
-        path: "SKILL.md",
-        environmentId: null,
-        signal,
-      }),
-    staleTime: 5_000,
+    staleTime: 0,
   });
 }
 
 export function useSkillFiles(projectId: string, skill: SkillSummary | null) {
+  const active = skill !== null && projectId.length > 0;
+  const spec = skill
+    ? skillFilesOptions(projectId, skill.id)
+    : {
+        queryFn: () => {
+          throw new Error("Skill files query is disabled without a skill");
+        },
+        queryKey: [SKILL_FILES_QUERY_KEY, projectId, "none"] as const,
+      };
   return useQuery({
-    queryKey: skill
-      ? skillFilesQueryKey(projectId, skill.id)
-      : [SKILL_FILES_QUERY_KEY, projectId, "none"],
-    queryFn: ({ signal }) =>
-      sdk.skills.listFiles({
-        projectId,
-        skillId: skill!.id,
-        environmentId: null,
-        signal,
-      }),
-    enabled: skill !== null && projectId.length > 0,
-    staleTime: 0,
+    ...spec,
+    enabled: active,
     refetchOnMount: "always",
+    staleTime: 0,
+  });
+}
+
+export function prefetchSkillDetail(
+  queryClient: QueryClient,
+  projectId: string,
+  skill: SkillSummary,
+): void {
+  void queryClient.prefetchQuery({
+    ...skillFilesOptions(projectId, skill.id),
+    staleTime: PREFETCH_STALE_MS,
+  });
+  void queryClient.prefetchQuery({
+    ...skillContentOptions(projectId, skill.id, ENTRYPOINT_FILE),
+    staleTime: PREFETCH_STALE_MS,
   });
 }
 
 export function useDeleteSkill(projectId: string) {
-  const queryClient = useQueryClient();
-  return useMutation({
+  return useScopedMutation({
     meta: { errorMessage: "Failed to delete skill." },
-    mutationFn: (body: DeleteSkillRequest) =>
-      sdk.skills.remove({ projectId, ...body }),
-    onSuccess: () => {
+    mutationFn: (payload: DeleteSkillRequest) =>
+      sdk.skills.remove({ ...payload, projectId }),
+    onSuccess: (_data, _variables, _context, queryClient) => {
       invalidateProjectSkillsMutationQueries({ projectId, queryClient });
     },
   });

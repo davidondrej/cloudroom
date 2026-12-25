@@ -1,4 +1,4 @@
-import { isEditableKeyboardTarget } from "@/lib/app-keybindings";
+import { isEditableKeyboardTarget } from "@/lib/settings/shortcuts";
 import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { QUESTION_SELECT_APP_COMMAND_IDS } from "@cloudroom/domain";
 import { QuestionFormHostProvider } from "@cloudroom/shared-ui/question-form-host";

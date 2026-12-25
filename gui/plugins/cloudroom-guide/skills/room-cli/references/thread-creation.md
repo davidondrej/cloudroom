@@ -42,6 +42,7 @@ For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provid
 - Select a target with `--environment`, `--new-environment`, `--base-branch`,
   or `--machine`. Select execution with `--provider`, `--model`,
   `--reasoning-level`, `--service-tier`, and `--permission-mode`.
+  On Codex models that list Persistent, `--reasoning-level persistent` lets one request run for hours and can use more tokens.
   A parent's mode or the machine's limit can lower `--permission-mode`; a Local
   spawn warns when it does, and its `--json` and `thread show --json` carry
   `execution` (model, reasoningLevel, permissionMode, serviceTier). A scheduled
@@ -70,6 +71,11 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
   Both flags upload absolute paths and `file:` URLs from the CLI machine
   before sending and pass relative server-upload tokens through unchanged.
   Use an absolute path (for example, `--file "$PWD/report.pdf"`) for local files.
+- A Cloud child gets all API keys and `.env` files. If it reads untrusted text,
+  like web pages, limit it with `--machine cloud --secrets`: `DEEPAPI_API_KEY`
+  for web research, or `none`. It takes names from `room-cli cloud env list` and
+  `.env`, separated by commas. The child then can't use this computer, unless
+  you add `--allow-mac`. It keeps the GitHub login.
 - Spawn creates a root thread unless you pass `--parent-thread`.
 - To move a thread to another agent or model in place, use `room-cli thread update
   THREAD --provider PROVIDER --model MODEL` (ADR 0211). The next turn carries the
@@ -96,7 +102,8 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
 - Pass `--visibility hidden` for background/plugin workers that should remain
   out of sidebar organization without contributing unread/pending favicon
   attention. `room-cli thread list` excludes them by
-  default; pass `--include-hidden` when a hidden worker must be discovered.
+  default; pass `--include-hidden` when a hidden worker must be discovered, or
+  `--source-thread <id>` for a thread's side chats and other forks.
   Direct-ID lifecycle and messaging operations remain available. A root thread
   is visible by default; a child thread inherits its parent's visibility, so a
   hidden thread's subagents are hidden too. Pass `--visibility` to override the
@@ -108,10 +115,20 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
 - Stop a finished hidden worker with `room-cli thread stop <id>` to release its agent
   runtime promptly. Archive it first when it no longer belongs in active thread
   lists. Stop preserves the thread and supports a later resume.
-- Add remote execution machines from Settings → Machines. Its one-line
+- Add a remote execution machine, including a headless Linux server, from
+  Settings → Machines → Advanced → Remote hosts → Add a machine, or run
+  `room-cli machine create --provider manual`: it prints the same one-line
+  installer and waits until the machine connects. Run that installer on the
+  machine (over SSH for a headless server). `join-code` codes do not work
+  through Cloudroom Connect.
+  Signed out, first pick **Manual** under Connection method and save an HTTPS address the target can reach.
+  Run `room-cli machine create --provider manual` on the computer running the Cloudroom server; an enrolled host can't create machines (it gets HTTP 401 or 403).
+  The target needs Node.js 22.19 or newer and npm on `PATH`.
+  When the server is paired with Cloudroom Connect, the
   installer stores the machine's Cloudroom Connect credential locally and configures
   both the daemon protocol and agent-launched `room-cli` CLI to reach this Mac
-  through cloudroom.run; removing the machine revokes it. It uses
+  through cloudroom.run; removing the machine revokes it. With **Manual**, the
+  installer uses the saved server address instead. It uses
   the server's exact `/install/room-runtime.tgz` artifact and never falls back to npm. It installs under the enrollment's cloudroom data directory, without
   `sudo` or a global npm configuration, and enables daemon `--auto-update`.
   Newer protocol mismatches update that private install with a persisted
@@ -245,7 +262,7 @@ status|branches|paths|diff|diff-files|diff-file|diff-patch <id>` and
   models. Use a provider ID returned by the target host's catalog. Acceptance
   of unlisted models is provider-specific; consult that provider's skill.
   This list has no set/unset CLI surface. Edit the JSON and restart Cloudroom.
-  The `streamerMode` General preference hides every entry from model lists.
+  While Streamer mode is on, only the first letter of their names shows on screen.
 - Top-level `sharedSkillRoots` uses the same relative `user` and `project`
   paths. cloudroom lists these skills as read-only. cloudroom injects them into each provider,
   so one physical skill collection can support Cloudroom and standalone provider CLIs.
@@ -273,8 +290,9 @@ suspension and leaves an already-active machine active.
 
 ### Local machine lifecycle
 
-`install-machine.sh --start|--stop|--uninstall --host-id <id>` operates on that machine's local
-installation. Optional `--server-url` and `--data-dir` assert its identity and
+`install-machine.sh --start|--stop|--uninstall|--repair --host-id <id>` operates on that machine's local
+installation. `--repair` stops its daemon, reinstalls the server's package with the machine's saved
+server URL, and starts it again; Settings → Machines shows it when an update stalls. Optional `--server-url` and `--data-dir` assert its identity and
 installation location; the installer's ROOM_DATA_DIR is also an assertion, never permission to
 remove another installation. Uninstall checks ownership before stopping its
 service, releasing its port reservation and deleting its private files.

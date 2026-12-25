@@ -50,7 +50,7 @@ export function isKeyboardFocusTarget(target: EventTarget | null): boolean {
 export function useMobileVisualViewportHeight(
   shellRef: RefObject<AppShellElement | null>,
   enabled: boolean,
-  restoreImmediatelyOnKeyboardDismissal: boolean,
+  restoreIOSViewport: boolean,
 ) {
   useEffect(() => {
     const shell = shellRef.current;
@@ -96,6 +96,8 @@ export function useMobileVisualViewportHeight(
       shell.style.removeProperty("height");
       viewportStyleRoot.style.removeProperty("--room-shell-height");
     };
+    const hasViewportPan = () =>
+      visualViewport.offsetTop > 1 || window.scrollY > 0;
     const updateHeight = () => {
       animationFrame = null;
       updateKeyboardInset();
@@ -109,17 +111,16 @@ export function useMobileVisualViewportHeight(
         shellContainingBlockHeight = document.body.clientHeight;
         shellContainingBlockHeightStale = false;
       }
-      const hasVisualViewportPan =
-        visualViewport.offsetTop > 1 || window.scrollY > 0;
+      const panned = hasViewportPan();
       if (
         Math.abs(shellContainingBlockHeight - visualViewportHeight) <= 1 &&
-        !hasVisualViewportPan
+        !panned
       ) {
         clearViewportOverride();
         return;
       }
 
-      if (hasVisualViewportPan) {
+      if (panned) {
         window.scrollTo(0, 0);
       }
       const shellTop = getVisualViewportPageTop(visualViewport);
@@ -148,27 +149,40 @@ export function useMobileVisualViewportHeight(
       shellContainingBlockHeightStale = true;
       scheduleUpdate();
     };
-    const handleVisualViewportScroll = () => {
+    const handleViewportScroll = () => {
+      // iOS can pan after focusout has already cleared the override.
       if (
-        appliedOverride === null &&
-        !isKeyboardFocusTarget(document.activeElement)
+        appliedOverride !== null ||
+        isKeyboardFocusTarget(document.activeElement) ||
+        (restoreIOSViewport && hasViewportPan())
       ) {
-        return;
+        scheduleUpdate();
       }
-      scheduleUpdate();
+    };
+    const handleVisibilityChange = () => {
+      if (!document.hidden) scheduleContainingBlockUpdate();
     };
 
     const handleFocusOut = (event: FocusEvent) => {
       if (!isKeyboardFocusTarget(event.target)) return;
       if (isKeyboardFocusTarget(event.relatedTarget)) return;
       viewportHeightBeforeKeyboard = null;
-      setKeyboardInset(false);
-      if (!restoreImmediatelyOnKeyboardDismissal) return;
+      if (!restoreIOSViewport) {
+        setKeyboardInset(false);
+        return;
+      }
+      // Focus can leave between a tap's mouse-down and click. Keep the
+      // button in place until the next frame, including its safe-area inset.
       if (animationFrame !== null) {
         window.cancelAnimationFrame(animationFrame);
-        animationFrame = null;
       }
-      clearViewportOverride();
+      animationFrame = window.requestAnimationFrame(() => {
+        animationFrame = null;
+        setKeyboardInset(false);
+        // Safari can keep the page panned after the keyboard disappears.
+        if (hasViewportPan()) updateHeight();
+        else clearViewportOverride();
+      });
     };
     const handleFocusIn = (event: FocusEvent) => {
       if (!isKeyboardFocusTarget(event.target)) return;
@@ -178,7 +192,10 @@ export function useMobileVisualViewportHeight(
 
     updateHeight();
     visualViewport.addEventListener("resize", scheduleUpdate);
-    visualViewport.addEventListener("scroll", handleVisualViewportScroll);
+    visualViewport.addEventListener("scroll", handleViewportScroll);
+    window.addEventListener("scroll", handleViewportScroll);
+    window.addEventListener("pageshow", scheduleContainingBlockUpdate);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("resize", scheduleContainingBlockUpdate);
     window.addEventListener("orientationchange", scheduleContainingBlockUpdate);
     document.addEventListener("focusout", handleFocusOut);
@@ -186,7 +203,10 @@ export function useMobileVisualViewportHeight(
 
     return () => {
       visualViewport.removeEventListener("resize", scheduleUpdate);
-      visualViewport.removeEventListener("scroll", handleVisualViewportScroll);
+      visualViewport.removeEventListener("scroll", handleViewportScroll);
+      window.removeEventListener("scroll", handleViewportScroll);
+      window.removeEventListener("pageshow", scheduleContainingBlockUpdate);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("resize", scheduleContainingBlockUpdate);
       window.removeEventListener(
         "orientationchange",
@@ -200,5 +220,5 @@ export function useMobileVisualViewportHeight(
       setKeyboardInset(false);
       clearViewportOverride();
     };
-  }, [enabled, restoreImmediatelyOnKeyboardDismissal, shellRef]);
+  }, [enabled, restoreIOSViewport, shellRef]);
 }

@@ -51,9 +51,11 @@ function parseCopyDirectories(args) {
 }
 
 await buildNodeEsmEntry({
+  ascii: flags.includes("--ascii"),
   cleanDist: flags.includes("--clean-dist"),
   entryPoint: path.resolve(packageRoot, entryPointArg),
   external: parseExternalPatterns(flags),
+  minify: flags.includes("--minify"),
   outfile: path.resolve(packageRoot, outfileArg),
   packageRoot,
   splitting: flags.includes("--split"),

@@ -1,5 +1,8 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { createCallerProofFetch } from "@cloudroom/config/caller-proof";
+import {
+  canReplay,
+  createCallerProofFetch,
+} from "@cloudroom/config/caller-proof";
 import {
   HUMAN_CLICK_REQUIRED_CODE,
   HUMAN_CLICK_THREAD_HEADER,
@@ -9,6 +12,7 @@ import {
   RoomRequestTimeoutError,
   createNodeRoomSdk,
   createRequestTimeoutFetch,
+  linuxSandboxRefusedMessage,
   type RoomSdk,
 } from "@cloudroom/sdk/node";
 import { subscribe } from "node:diagnostics_channel";
@@ -100,11 +104,78 @@ function noteLoopTransportFailure(
 
 export const CLI_READ_TIMEOUT_MS = 45_000;
 
+// A restarting server refuses connections for a few seconds (#4495). Refused means nothing was sent, so requests go
+// again until this long after the first refusal, before the CLI says Cloudroom is not running. An answer resets it.
+// One window for the whole process: a caller proof and its request don't each wait it out.
+const REFUSED_RETRY_MS = 5_000;
+let refusedSinceMs: number | null = null;
+
+/** Every connection attempt was refused: each leaf of the cause chain (AggregateError too) is ECONNREFUSED, the
+ *  rule plugin-cli-proxy's "Cloudroom is not running" uses. */
+function wasRefused(error: unknown): boolean {
+  const leafCodes: unknown[] = [];
+  const pending = [error];
+  const seen = new Set<unknown>();
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (typeof current !== "object" || current === null || seen.has(current)) {
+      leafCodes.push(undefined);
+      continue;
+    }
+    seen.add(current);
+    const { code, cause, errors } = current as {
+      code?: unknown;
+      cause?: unknown;
+      errors?: unknown;
+    };
+    const kids = [
+      ...(cause === undefined || cause === null ? [] : [cause]),
+      ...(Array.isArray(errors) ? errors : []),
+    ];
+    if (kids.length === 0) leafCodes.push(code);
+    pending.push(...kids);
+  }
+  return (
+    leafCodes.length > 0 && leafCodes.every((code) => code === "ECONNREFUSED")
+  );
+}
+
+async function retryRefused(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  send: () => Promise<Response>,
+): Promise<Response> {
+  const signal =
+    init?.signal ?? (input instanceof Request ? input.signal : undefined);
+  for (let delayMs = 250; ; delayMs = Math.min(delayMs * 2, 1_000)) {
+    try {
+      const response = await send();
+      refusedSinceMs = null;
+      return response;
+    } catch (error) {
+      // Claude Code's Linux sandbox refuses every connection, so waiting can't help there.
+      if (
+        !wasRefused(error) ||
+        !canReplay(input, init) ||
+        linuxSandboxRefusedMessage() !== undefined
+      )
+        throw error;
+      refusedSinceMs ??= Date.now();
+      if (Date.now() + delayMs > refusedSinceMs + REFUSED_RETRY_MS) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      // The caller gave up meanwhile: the answer is still that Cloudroom refused.
+      if (signal?.aborted) throw error;
+    }
+  }
+}
+
 const callerProofFetch = createCallerProofFetch((input, init) =>
-  fetch(input, init).catch((error: unknown) => {
-    noteLoopTransportFailure(input, error);
-    throw error;
-  }),
+  retryRefused(input, init, () => fetch(input, init)).catch(
+    (error: unknown) => {
+      noteLoopTransportFailure(input, error);
+      throw error;
+    },
+  ),
 );
 
 const HUMAN_CLICK_POLL_MS = 1_000;
@@ -211,7 +282,7 @@ export function createCliRoomSdk(baseUrl: string, timeoutMs?: number): RoomSdk {
     baseUrl,
     fetch: async (input, init) => {
       try {
-        return await timeoutFetch(input, init);
+        return await retryRefused(input, init, () => timeoutFetch(input, init));
       } catch (error) {
         noteLoopTransportFailure(input, error);
         if (error instanceof RoomRequestTimeoutError) {

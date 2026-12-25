@@ -1777,10 +1777,37 @@ describe("events", () => {
   it.each<{
     name: string;
     overrides?: Record<number, Partial<InsertEventInput>>;
+    extra?: Omit<InsertEventInput, "threadId">[];
     range?: { maxSeq?: number; sequenceStart?: number };
     expected: number | null;
   }>([
     { name: "a user request inside a tool call span", expected: 3 },
+    {
+      // A shorter span that ends first must not hide the longer one still open (#2742).
+      name: "a user request after a nested span ends",
+      overrides: { 3: { sequence: 7 }, 4: { sequence: 9 } },
+      extra: [
+        {
+          sequence: 4,
+          type: "item/started",
+          scope: turnScope("turn-a"),
+          itemId: "call-b",
+          itemKind: "toolCall",
+          parentToolCallId: null,
+          data: "{}",
+        },
+        {
+          sequence: 5,
+          type: "item/started",
+          scope: turnScope("nested-b"),
+          itemId: "child-b",
+          itemKind: "agentMessage",
+          parentToolCallId: "call-b",
+          data: "{}",
+        },
+      ],
+      expected: 7,
+    },
     {
       name: "a delegation span",
       overrides: { 2: { itemKind: "delegation" } },
@@ -1823,7 +1850,7 @@ describe("events", () => {
     },
   ])(
     "finds the parented timeline boundary for $name",
-    ({ overrides = {}, range, expected }) => {
+    ({ overrides = {}, extra = [], range, expected }) => {
       const { db, thread } = setup();
       const rows: InsertEventInput[] = [
         {
@@ -1865,11 +1892,10 @@ describe("events", () => {
           data: "{}",
         },
       ];
-      insertEvents(
-        db,
-        noopNotifier,
-        rows.map((row) => ({ ...row, ...overrides[row.sequence] })),
-      );
+      insertEvents(db, noopNotifier, [
+        ...rows.map((row) => ({ ...row, ...overrides[row.sequence] })),
+        ...extra.map((row) => ({ ...row, threadId: thread.id })),
+      ]);
 
       expect(
         getFirstParentedTimelineBoundarySequence(db, {
@@ -2202,6 +2228,156 @@ describe("events", () => {
       },
     ]);
 
+    db.$client.close();
+  });
+
+  it("matches full json_extract status filtering on large structural tool results", () => {
+    const { db, thread } = setup();
+    const largeResult = "r".repeat(12_000);
+    const largeArgs = {
+      nested: { status: "completed", escaped: 'quote "status":"completed" \\' },
+      pad: "a".repeat(3_000),
+    };
+    const startTool = (sequence: number, itemId: string) => ({
+      threadId: thread.id,
+      sequence,
+      scope: turnScope("turn-1"),
+      type: "item/started" as const,
+      itemId,
+      itemKind: "toolCall" as const,
+      parentToolCallId: null,
+      data: JSON.stringify({
+        item: {
+          type: "toolCall",
+          id: itemId,
+          tool: "fixture",
+          status: "pending",
+        },
+      }),
+    });
+    const completeTool = (sequence: number, itemId: string, data: string) => ({
+      threadId: thread.id,
+      sequence,
+      scope: turnScope("turn-1"),
+      type: "item/completed" as const,
+      itemId,
+      itemKind: "toolCall" as const,
+      parentToolCallId: null,
+      data,
+    });
+
+    insertEvents(db, noopNotifier, [
+      // 1-2: prefix fast path -> completed omitted
+      startTool(1, "large-completed"),
+      completeTool(
+        2,
+        "large-completed",
+        JSON.stringify({
+          item: {
+            type: "toolCall",
+            id: "large-completed",
+            tool: "fixture",
+            arguments: { path: "/a.ts" },
+            status: "completed",
+            result: largeResult,
+          },
+        }),
+      ),
+      // 3-4: nested status:"completed" in arguments + outer status:"failed" -> kept
+      startTool(3, "large-nested-arg-failed"),
+      completeTool(
+        4,
+        "large-nested-arg-failed",
+        JSON.stringify({
+          item: {
+            type: "toolCall",
+            id: "large-nested-arg-failed",
+            tool: "fixture",
+            arguments: {
+              nested: { status: "completed" },
+              text: 'escaped "status":"completed" \\',
+            },
+            status: "failed",
+            result: largeResult,
+          },
+        }),
+      ),
+      // 5-6: status past the 2 KiB prefix (fallback to json_extract) -> failed kept
+      startTool(5, "large-late-status-failed"),
+      completeTool(
+        6,
+        "large-late-status-failed",
+        JSON.stringify({
+          item: {
+            type: "toolCall",
+            id: "large-late-status-failed",
+            tool: "fixture",
+            arguments: largeArgs,
+            status: "failed",
+            result: largeResult,
+          },
+        }),
+      ),
+      // 7-8: status past the 2 KiB prefix (fallback to json_extract) -> completed omitted
+      startTool(7, "large-late-status-completed"),
+      completeTool(
+        8,
+        "large-late-status-completed",
+        JSON.stringify({
+          item: {
+            type: "toolCall",
+            id: "large-late-status-completed",
+            tool: "fixture",
+            result: largeResult,
+            status: "completed",
+          },
+        }),
+      ),
+      // 9-10: escaped key & null status (fallback to json_extract) -> escaped failed kept, null omitted
+      startTool(9, "large-escaped-failed"),
+      completeTool(
+        10,
+        "large-escaped-failed",
+        `{"item":{"type":"toolCall","id":"large-escaped-failed","tool":"fixture","\\u0073tatus":"failed","result":"${largeResult}"}}`,
+      ),
+      startTool(11, "large-null-status"),
+      completeTool(
+        12,
+        "large-null-status",
+        JSON.stringify({
+          item: {
+            type: "toolCall",
+            id: "large-null-status",
+            tool: "fixture",
+            status: null,
+            result: largeResult,
+          },
+        }),
+      ),
+      // 13: large orphan completion without earlier start -> kept via NOT EXISTS
+      completeTool(
+        13,
+        "large-orphan-completed",
+        JSON.stringify({
+          item: {
+            type: "toolCall",
+            id: "large-orphan-completed",
+            tool: "fixture",
+            status: "completed",
+            result: largeResult,
+          },
+        }),
+      ),
+    ]);
+
+    const rows = listStoredConversationOutlineEventRows(db, {
+      sequenceStart: 0,
+      threadId: thread.id,
+    });
+
+    expect(rows.map((row) => row.sequence)).toEqual([
+      1, 3, 4, 5, 6, 7, 9, 10, 11, 13,
+    ]);
     db.$client.close();
   });
 
@@ -2914,6 +3090,76 @@ describe("events", () => {
       }),
     ).toBe(completedSequence);
     expect(listEvents(db, { threadId: thread.id })).toHaveLength(3);
+  });
+
+  it("tracks the latest conversation-outline sequence across clears, checkpoints, and newer events", () => {
+    const { db, thread } = setup();
+
+    expect(
+      getLatestStoredConversationOutlineSequence(db, { threadId: thread.id }),
+    ).toBe(0);
+
+    const earlyClearSeq = appendStoredThreadEvent(db, noopNotifier, {
+      threadId: thread.id,
+      scope: threadScope(),
+      type: "system/operation",
+      data: {
+        operation: THREAD_CONTEXT_CLEAR_OPERATION,
+        operationId: "clear_1",
+        status: "completed",
+        message: "Context cleared",
+      },
+    });
+    expect(
+      getLatestStoredConversationOutlineSequence(db, { threadId: thread.id }),
+    ).toBe(earlyClearSeq);
+
+    const messageSeq = appendStoredThreadEvent(db, noopNotifier, {
+      threadId: thread.id,
+      scope: threadScope(),
+      type: "system/manager/user_message",
+      data: { text: "After first clear" },
+    });
+    appendStoredThreadEvent(db, noopNotifier, {
+      threadId: thread.id,
+      scope: threadScope(),
+      type: "system/operation",
+      data: {
+        operation: "checkpoint",
+        operationId: "cp_1",
+        status: "completed",
+        message: "Checkpoint",
+      },
+    });
+    appendStoredThreadEvent(db, noopNotifier, {
+      threadId: thread.id,
+      scope: threadScope(),
+      type: "system/operation",
+      data: {
+        operation: THREAD_CONTEXT_CLEAR_OPERATION,
+        operationId: "clear_failed",
+        status: "failed",
+        message: "Clear failed",
+      },
+    });
+    expect(
+      getLatestStoredConversationOutlineSequence(db, { threadId: thread.id }),
+    ).toBe(messageSeq);
+
+    const lateClearSeq = appendStoredThreadEvent(db, noopNotifier, {
+      threadId: thread.id,
+      scope: threadScope(),
+      type: "system/operation",
+      data: {
+        operation: THREAD_CONTEXT_CLEAR_OPERATION,
+        operationId: "clear_2",
+        status: "completed",
+        message: "Context cleared again",
+      },
+    });
+    expect(
+      getLatestStoredConversationOutlineSequence(db, { threadId: thread.id }),
+    ).toBe(lateClearSeq);
   });
 
   it("ignores delegated child turn starts when reconstructing the active stored turn", () => {
@@ -5185,6 +5431,20 @@ describe("events", () => {
         itemKind: "backgroundTask",
         parentToolCallId: null,
         data: taskData("task:wf-done", "completed"),
+      },
+      {
+        // Only background-task rows decide a task's state, not other items with its id.
+        threadId: thread.id,
+        environmentId: environment.id,
+        sequence: 6,
+        scope: turnScope("turn-1"),
+        type: "item/started",
+        itemId: "task:wf-open",
+        itemKind: "toolCall",
+        parentToolCallId: null,
+        data: JSON.stringify({
+          item: { id: "task:wf-open", type: "toolCall" },
+        }),
       },
     ]);
 

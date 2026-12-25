@@ -13,11 +13,12 @@ import {
 import { useHostDesktopUpdate } from "@/hooks/queries/cloudroom-queries";
 import { useSidebarNavigationThreadSelection } from "@/hooks/queries/sidebar-navigation-query";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { rawStringLocalStorage } from "@/lib/browser-storage";
+import { rawStringLocalStorage } from "@/lib/settings/storage";
 import { useCard } from "@/lib/popups";
-import { localHostStatusAtom } from "@/lib/system-config-atoms";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
-import { useAsyncAtomValue } from "@/lib/use-async-atom-value";
+import { observeSharedResize } from "@/lib/shell/resize-observer";
+import { localHostStatusAtom } from "@/lib/settings/system-config";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
+import { useAsyncAtomValue } from "@/lib/settings/async-atom";
 
 const DISMISSED_VERSION_KEY = "cloudroom.update-banner.dismissed-version";
 const DISMISSED_AT_KEY = "cloudroom.update-banner.dismissed-at";
@@ -34,9 +35,11 @@ export const BANNER_CLASS = "app-banner";
 
 // Window-pinned controls (e.g. the home right-panel toggle) read this to sit below the banners.
 const shownBanners = new Set<HTMLDivElement>();
-function publishBannersHeight() {
+function bannersHeight() {
+  return [...shownBanners].reduce((sum, banner) => sum + banner.offsetHeight, 0);
+}
+function publishBannersHeight(height = bannersHeight()) {
   const style = document.documentElement.style;
-  const height = [...shownBanners].reduce((sum, banner) => sum + banner.offsetHeight, 0);
   if (shownBanners.size) style.setProperty(HEIGHT_VAR, `${height}px`);
   else style.removeProperty(HEIGHT_VAR);
 }
@@ -45,7 +48,11 @@ export function publishBannerHeight(element: HTMLDivElement | null) {
   if (!element) return;
   shownBanners.add(element);
   publishBannersHeight();
+  // The renewal notice wraps in narrow windows and shrinks when payment succeeds.
+  const stop = typeof ResizeObserver === "undefined" ? undefined
+    : observeSharedResize(element, { read: bannersHeight, write: publishBannersHeight });
   return () => {
+    stop?.();
     shownBanners.delete(element);
     publishBannersHeight();
   };
@@ -295,7 +302,7 @@ export function DesktopUpdateCard({ attached }: { attached: boolean }) {
     <PromptStackCard
       ariaLabel="Update Cloudroom"
       className={cn(
-        "mx-3 overflow-hidden rounded-xl border-primary/40 bg-[color-mix(in_oklab,var(--primary)_10%,var(--surface-raised-solid))] sm:mx-4",
+        "mx-3 overflow-hidden rounded-xl border-border bg-[color-mix(in_oklab,var(--primary)_10%,var(--surface-raised-solid))] sm:mx-4",
         attached && PROMPT_STACK_ON_INPUT_CLASS,
       )}
     >

@@ -149,7 +149,8 @@ function renderSegment(
     );
   }
 
-  if (segment.em && interactive.onClick) {
+  // The segment that can truncate is the file or thread the row names.
+  if (segment.truncate && interactive.onClick) {
     const onClick = interactive.onClick;
     return (
       <span

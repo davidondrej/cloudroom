@@ -3,9 +3,9 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
-import { pluginSdkAppImplementation } from "@/lib/plugin-sdk-app-impl";
+import { pluginSdkAppImplementation } from "@/lib/plugins/sdk-app";
 import { ThreadTimelineNavigationProvider } from "@/components/thread/timeline/ThreadTimelineNavigationContext";
 import { PluginSlotMount } from "./PluginSlotMount";
 
@@ -14,7 +14,7 @@ const mocks = vi.hoisted(() => ({
   timelinePanelProps: [] as Array<Record<string, unknown>>,
 }));
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     threads: { get: vi.fn() },
     environments: { get: vi.fn() },

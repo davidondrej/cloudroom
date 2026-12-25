@@ -20,7 +20,7 @@ import { emptyPromptDraftState } from "@cloudroom/client-core";
 import {
   resetPluginLogoStoreForTest,
   setPluginLogoUrls,
-} from "@/lib/plugin-logos";
+} from "@/lib/plugins/branding";
 import {
   CREATE_PLUGIN_PROMPT_ACTION,
   PromptBoxActionsMenu,

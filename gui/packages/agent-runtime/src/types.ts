@@ -223,6 +223,8 @@ export interface SteerTurnArgs {
   options: AgentRuntimeExecutionOptions;
   contributedEnv?: readonly AgentRuntimeContributedEnvEntry[];
   instructions?: string;
+  /** Interrupt the active turn immediately (human steers); false/omitted soft-queues (e.g. child notices). */
+  interrupt?: boolean;
 }
 
 interface SteerTurnAppliedResult {
@@ -259,6 +261,10 @@ export interface ReapIdleProviderSessionsArgs {
   idleForMs: number;
   nowMs: number;
   threadId?: string;
+  /** Archive's cleanup: free the session even while its background commands run, ending them (#4194). */
+  endBackgroundWork?: true;
+  /** True keeps the thread's session like open background work: a wake will prompt it again (#4475). */
+  keepsSession?: (threadId: string) => boolean;
   runThreadExclusive?: (
     threadId: string,
     work: () => Promise<ReapedIdleProviderSession | null>,
@@ -310,6 +316,10 @@ export interface ListModelsArgs {
   bridgeLaunch: AgentRuntimeBridgeLaunch;
   cwd?: string;
   restart?: boolean;
+  /** Skips the bridge's own cached list (#1236). */
+  fresh?: boolean;
+  /** The login to list with. */
+  env?: Record<string, string>;
 }
 
 interface ProviderMaintenanceArgs {
@@ -354,6 +364,7 @@ export interface AgentRuntime {
   listModels(args: ListModelsArgs): Promise<{
     models: AvailableModel[];
     selectedOnlyModels: AvailableModel[];
+    signedOut?: boolean;
   }>;
 
   providerHealth(args: ProviderMaintenanceArgs): Promise<ProviderHealthResult>;
@@ -372,6 +383,18 @@ export interface AgentRuntime {
 
   /** Releases maintenance-only provider bridges while preserving provider sessions that own threads. */
   shutdownIdleMaintenanceProviders?(): Promise<void>;
+
+  /** Shuts down one idle provider bridge process without tearing down the rest of the runtime. */
+  shutdownProvider?(args: {
+    providerId: string;
+    bridgeLaunch: AgentRuntimeBridgeLaunch;
+  }): Promise<void>;
+
+  /** Sends a provider's newer skill catalog to its running bridges and to later ones (#4264). */
+  configureSkillRoots?(args: {
+    providerId: string;
+    roots: readonly AgentRuntimeSkillRoot[];
+  }): Promise<void>;
 
   getActiveTurnId(threadId: string): string | null;
 

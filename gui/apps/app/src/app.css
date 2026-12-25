@@ -1,5 +1,6 @@
 @import "./assets/inter/inter.css";
 @import "@/components/ui/theme.css";
+@import "./loop-overview.css";
 
 /* Set per element by watchMacosDesktopZoom; non-inherited so zoom steps restyle only `.room-zoom` elements. */
 @property --room-desktop-zoom {
@@ -170,10 +171,9 @@
     box-shadow: var(--pill-shadow);
   }
 
-  /* Leading mention identity: a plain near-black outline glyph or section
-   * marker (near-white in dark), with no fill. */
-  .prompt-mention-pill svg,
-  .prompt-mention-pill [data-section-mention-marker] {
+  /* Leading mention identity: a plain near-black outline glyph (near-white in
+   * dark), with no fill. */
+  .prompt-mention-pill svg {
     color: var(--pill-icon);
   }
 
@@ -226,15 +226,15 @@
     white-space: inherit;
   }
 
+  /* `:not(:first-child)`, not `* + *`: any `* +` rule makes Chromium restyle a
+     whole list on every insert, such as a 1,000-thread sidebar (#1032). */
   [data-promptbox-compact-content]
     .ProseMirror[contenteditable]
-    > *
-    + *::before,
+    > :not(:first-child)::before,
   [data-promptbox-compact-content]
     .ProseMirror[contenteditable]
     :where(blockquote, li)
-    > *
-    + *::before,
+    > :not(:first-child)::before,
   [data-promptbox-compact-content]
     .ProseMirror[contenteditable]
     :where(ol, ul)
@@ -443,26 +443,6 @@
  * The mobile path still owns its React state so software-keyboard expansion
  * remains synchronized with visualViewport changes.
  */
-[data-plugin-shelf] {
-  container: plugin-shelf / inline-size;
-}
-
-[data-plugin-shelf-grid] {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-@container plugin-shelf (min-width: 32.5rem) {
-  [data-plugin-shelf-grid] {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@container plugin-shelf (min-width: 49rem) {
-  [data-plugin-shelf-grid] {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
 @container promptbox-shell (max-width: 30rem) {
   [data-follow-up-composer] {
     --follow-up-composer-container-compact: true;
@@ -593,15 +573,13 @@
     [data-promptbox]:not([data-promptbox-voice-active])
     [data-promptbox-editor-content]
     .ProseMirror[contenteditable]
-    > *
-    + *::before,
+    > :not(:first-child)::before,
   [data-follow-up-composer]:not([data-follow-up-composer-expanded])
     [data-promptbox]:not([data-promptbox-voice-active])
     [data-promptbox-editor-content]
     .ProseMirror[contenteditable]
     :where(blockquote, li)
-    > *
-    + *::before,
+    > :not(:first-child)::before,
   [data-follow-up-composer]:not([data-follow-up-composer-expanded])
     [data-promptbox]:not([data-promptbox-voice-active])
     [data-promptbox-editor-content]
@@ -656,6 +634,97 @@
     > [data-promptbox-placeholder-hint] {
     display: none;
   }
+}
+
+/* Keep these toasts clear of the composer and its Send button. */
+[data-sonner-toaster][data-y-position="bottom"]:has(.room-toast-above-composer[data-visible="true"]) {
+  bottom: min(10rem, 30vh);
+}
+
+/* The card is wider than other toasts: flush with their right edge, or centered.
+   Behind another toast, it is clipped to their width. */
+@media (min-width: 601px) {
+  .room-app-toast:has(> .room-toast-card) {
+    margin-left: calc(var(--width) - 24rem);
+
+    &[data-x-position="center"] {
+      margin-left: calc((var(--width) - 24rem) / 2);
+    }
+
+    &[data-expanded="false"][data-front="false"] {
+      margin-left: 0;
+      max-width: var(--width);
+    }
+  }
+}
+
+/* Keep the pill anchored as it opens, without widening the other toasts. */
+.room-app-toast:has(> .room-copied-pill) {
+  right: 0;
+
+  &[data-x-position="center"] {
+    left: 0;
+  }
+
+  /* The pill handles its own entrance and exit. Leave swipes to Sonner. */
+  &[data-front="true"][data-swipe-out="false"][data-swiping="false"] {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+
+  /* A narrow pill can't cover a collapsed card. Keep those cards readable. */
+  &[data-front="true"] ~ [data-sonner-toast][data-expanded="false"] {
+    height: var(--initial-height);
+    --y: translateY(calc(var(--lift) * var(--offset)));
+  }
+}
+
+.room-copied-pill {
+  margin-inline: auto;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .room-copied-pill {
+    animation: copied-open 535ms cubic-bezier(0.16, 1, 0.3, 1);
+
+    path {
+      stroke-dasharray: 24;
+      animation: copied-check 250ms 80ms both;
+    }
+
+    > span:last-child {
+      animation: copied-label 220ms 215ms backwards;
+      transition: opacity 90ms;
+    }
+  }
+
+  /* Sonner keeps a dismissed toast mounted for 200ms. */
+  [data-removed="true"] > .room-copied-pill {
+    animation: copied-close 200ms ease-in-out forwards;
+
+    > span:last-child {
+      opacity: 0;
+    }
+  }
+}
+
+@keyframes copied-open {
+  from { width: 34px; padding-left: 7px; opacity: 0; scale: 0.46; }
+  29% { width: 34px; padding-left: 7px; opacity: 1; scale: 1; }
+}
+
+@keyframes copied-close {
+  65% { width: 34px; padding-left: 7px; opacity: 1; scale: 1; }
+  to { width: 34px; padding-left: 7px; opacity: 0; scale: 0.46; }
+}
+
+@keyframes copied-check {
+  from { stroke-dashoffset: 24; }
+}
+
+@keyframes copied-label {
+  from { opacity: 0; translate: -4px 0; }
 }
 
 @layer base {
@@ -819,31 +888,6 @@
   .persistent-scrollbar::-webkit-scrollbar-thumb:hover {
     background-color: color-mix(in oklab, var(--foreground) 40%, transparent);
   }
-
-  /*
-   * Soft right-edge fade for single-line text that is clipped horizontally
-   * (e.g. a queued-message preview). Fades the text out instead of a hard
-   * `…` ellipsis. Self-gating: short text doesn't reach the fade zone, so the
-   * fade only shows when content is actually truncated. Pair with
-   * `overflow-hidden whitespace-nowrap` (no scroll).
-   */
-  .fade-clip-right {
-    -webkit-mask-image: linear-gradient(
-      to right,
-      #000 calc(100% - 1.5rem),
-      transparent
-    );
-    mask-image: linear-gradient(
-      to right,
-      #000 calc(100% - 1.5rem),
-      transparent
-    );
-  }
-
-  .fade-clip-bottom {
-    -webkit-mask-image: linear-gradient(#000 calc(100% - 2rem), transparent);
-    mask-image: linear-gradient(#000 calc(100% - 2rem), transparent);
-  }
 }
 
 /* Sweep the purple gradient across the `ultracode` glyphs. */
@@ -887,14 +931,13 @@
     .animate-indeterminate-progress,
     .room-teleport-up,
     .room-teleport-down,
-    .room-hero-chip,
     .prompt-ultracode-highlight,
     [data-scan-wave],
     .loop-orbit-comet,
     .loop-orbit-tick
   ),
-[data-window-blurred] :is(.prompt-ultracode-highlight, .room-beam)::before,
-[data-window-blurred] :is(.prompt-ultracode-highlight, .room-beam)::after {
+[data-window-blurred] .prompt-ultracode-highlight::before,
+[data-window-blurred] .prompt-ultracode-highlight::after {
   animation-play-state: paused !important;
   will-change: auto;
 }
@@ -1020,16 +1063,17 @@
 }
 
 @keyframes loop-orbit-hit {
-  0% {
+  0%,
+  1% {
     stroke: var(--loop-orbit-lit-stroke);
-    stroke-opacity: var(--loop-orbit-lit);
-    stroke-width: 8.5;
+    stroke-opacity: 1;
+    stroke-width: 10;
   }
-  28%,
+  24%,
   100% {
     stroke: var(--loop-orbit-rest-stroke);
     stroke-opacity: var(--loop-orbit-rest);
-    stroke-width: 6;
+    stroke-width: var(--loop-orbit-width);
   }
 }
 
@@ -1063,27 +1107,6 @@
   }
 }
 
-/* Browse hero (Plugins → Browse plugins): the archetype chips orbiting the mini bb
- * window drift slowly so the hero reads as alive without competing with the
- * composer sitting in the middle of it. Duration and delay are per-chip custom
- * properties so each chip drifts out of phase with its neighbours from one
- * shared rule. */
-@keyframes room-hero-drift {
-  0%,
-  100% {
-    transform: translate3d(0, 0, 0);
-  }
-  50% {
-    transform: translate3d(0, -6px, 0);
-  }
-}
-
-.room-hero-chip {
-  animation: room-hero-drift var(--room-hero-drift-duration, 6s) ease-in-out
-    infinite;
-  animation-delay: var(--room-hero-drift-delay, 0s);
-}
-
 /* Autoplay progress for the active slide segment. The element is keyed by slide
  * in React, so a slide change remounts it and restarts the animation from zero
  * rather than needing an imperative reset. */
@@ -1099,10 +1122,6 @@
 .room-hero-progress-fill {
   transform-origin: left center;
   animation: room-hero-progress var(--room-hero-slide-duration, 5s) linear forwards;
-}
-
-.room-hero-progress-fill[data-paused="true"] {
-  animation-play-state: paused;
 }
 
 /* The first agent's count-off (useFirstAgent.ts): a thin ring draws once around the send button, then the prompt
@@ -1152,10 +1171,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .room-hero-chip {
-    animation: none;
-  }
-
   /* No autoplay under reduced motion, so the segment shows a resting full
    * state instead of an animation frozen at zero width. */
   .room-hero-progress-fill {
@@ -1250,70 +1265,87 @@
   }
 }
 
-/* First-run call to action: a soft light runs once around the border, then
- * rests for a few seconds. The ring sits just outside the button, so it reads
- * on filled buttons too. */
-@property --room-beam-angle {
-  syntax: "<angle>";
-  initial-value: 0deg;
-  inherits: false;
+/* Onboarding: one click fills the empty Cloudroom slot. Its dashes join into the card's border, and lime rises behind
+ * the mascot. */
+.ob-dashes line {
+  stroke-dasharray: 0.5 0.5;
+  stroke-dashoffset: 0.25;
 }
 
-@keyframes room-beam {
-  0% {
-    --room-beam-angle: 0deg;
-    opacity: 0;
-  }
-  6%,
-  40% {
+.ob-slot[data-on] > .ob-dashes line {
+  stroke-dasharray: 1 0;
+  stroke-dashoffset: 0.5;
+}
+
+.ob-slot[data-on] > button {
+  opacity: 0;
+}
+
+.ob-slot > div {
+  border-color: transparent;
+  background: transparent;
+}
+
+@keyframes ob-slot-out {
+  from {
     opacity: 1;
   }
-  48%,
-  100% {
-    --room-beam-angle: 360deg;
+}
+
+@keyframes ob-slot-in {
+  from {
     opacity: 0;
+    transform: translateY(3px);
   }
 }
 
-.room-beam {
-  position: relative;
-  isolation: isolate;
+@keyframes ob-slot-fill {
+  from {
+    clip-path: inset(100% 0 0);
+  }
+  to {
+    clip-path: inset(0);
+  }
 }
 
-.room-beam::before,
-.room-beam::after {
-  content: "";
-  position: absolute;
-  inset: -4px;
-  border-radius: 9999px;
-  padding: 1.5px;
-  pointer-events: none;
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
+@keyframes ob-slot-lock {
+  0% {
+    stroke: var(--ob-muted);
+  }
+  15%,
+  55% {
+    stroke: var(--ob-ok);
+  }
 }
 
-.room-beam::before {
-  background: color-mix(in oklch, var(--primary) 18%, transparent);
-}
+@media (prefers-reduced-motion: no-preference) {
+  .ob-dashes line {
+    transition:
+      stroke 150ms ease,
+      stroke-dasharray 220ms cubic-bezier(0.3, 0, 0.1, 1),
+      stroke-dashoffset 220ms cubic-bezier(0.3, 0, 0.1, 1);
+  }
 
-.room-beam::after {
-  background: conic-gradient(
-    from var(--room-beam-angle),
-    transparent 0deg 250deg,
-    color-mix(in oklch, var(--primary) 70%, transparent) 320deg,
-    #fff 352deg,
-    transparent 360deg
-  );
-  animation: room-beam 5s ease-in-out infinite;
-}
+  .ob-slot[data-on] > .ob-dashes line {
+    animation: ob-slot-lock 1100ms ease;
+  }
 
-@media (prefers-reduced-motion: reduce) {
-  .room-beam::after {
-    animation: none;
-    opacity: 0;
+  .ob-slot[data-on] > button {
+    animation: ob-slot-out 120ms ease-out;
+  }
+
+  .ob-slot .ob-slot-lime {
+    animation: ob-slot-fill 300ms cubic-bezier(0.4, 0, 0.1, 1) 30ms both;
+  }
+
+  .ob-slot > div > :not(:first-child) {
+    animation: ob-slot-in 220ms ease-out 110ms both;
+  }
+
+  .ob-slot > div > :last-child,
+  .ob-slot > div > :last-child .animate-in {
+    animation-delay: 230ms;
+    animation-fill-mode: both;
   }
 }
 
@@ -1377,4 +1409,33 @@
   .room-sidebar-hairline-end {
     background: linear-gradient(90deg, var(--room-hairline) 40%, transparent);
   }
+}
+
+/* Move a single highlight behind a striped mask, independent of the file count. */
+.import-chat-scan {
+  width: min(40%, 264px);
+  height: 16px;
+  overflow: hidden;
+  color: var(--primary);
+  background: linear-gradient(color-mix(in srgb, var(--foreground) 30%, transparent) 0 0) center / 100% 5px no-repeat;
+  mask: repeating-linear-gradient(90deg, black 0 2px, transparent 2px 5px),
+    linear-gradient(90deg, transparent, black 22% 86%, transparent);
+  mask-composite: intersect;
+}
+.import-chat-scan::after {
+  content: "";
+  display: block;
+  width: 55%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, currentColor 82%, transparent);
+  clip-path: polygon(0 35%, 46% 25%, 75% 0, 88% 0, 100% 35%, 100% 65%, 88% 100%, 75% 100%, 46% 75%, 0 65%);
+  animation: import-scan 1.65s linear infinite;
+  animation-delay: inherit;
+}
+@keyframes import-scan {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(182%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .import-chat-scan { display: none; }
 }

@@ -11,8 +11,8 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Tabs, TabsList, TabsTrigger } from "@cloudroom/shared-ui/tabs";
 import { toast } from "sonner";
-import type { CachedItem, githubRpcContract, RepoBinding, ThreadLink } from "./src/contract.js";
-import { IssueDetailView, NewIssueForm, PullDetailView, ThreadPullTab } from "./src/detail.js";
+import type { CachedItem, githubRpcContract, RepoBinding, SourceThread, ThreadLink } from "./src/contract.js";
+import { IssueDetailView, NewIssueForm, PullDetailView, SourceThreadLink, ThreadPullTab } from "./src/detail.js";
 import {
   formatRoute,
   isUntrustedAuthor,
@@ -56,39 +56,64 @@ function GithubPanel({ subPath = "" }: PluginNavPanelProps) {
     repos: RepoBinding[];
     lastSyncedAt: string | null;
   } | null>(null);
+  const kind = route.view === "pulls" || route.view === "pull" ? "pr" : "issue";
   const [items, setItems] = useState<CachedItem[]>([]);
+  const [sources, setSources] = useState<Record<string, SourceThread>>({});
+  const [mine, setMine] = useState(false);
+  const [revision, setRevision] = useState(0);
   const [links, setLinks] = useState<Record<string, ThreadLink[]>>({});
   const [viewer, setViewer] = useState<string | null>(null);
-  const [query, setQuery] = useState("is:open ");
+  const [queries, setQueries] = useState({ issue: "is:open ", pr: "is:open " });
+  const query = queries[kind];
+  const setQuery = (value: string) => setQueries((prev) => ({ ...prev, [kind]: value }));
   const [showHints, setShowHints] = useState(false);
 
   const go = useCallback((next: PanelRoute) => nav.toPluginPanel("github", { subPath: formatRoute(next) }), [nav]);
 
-  const loadAll = useCallback(async () => {
-    const [st, list, lnk] = await Promise.all([
-      rpc.call("status", null),
-      rpc.call("listItems", {}),
-      rpc.call("listLinks", null),
-    ]);
-    setStatus(st);
-    setItems(list.items);
-    setLinks(lnk.links);
-    if (st.ghOk) {
-      void rpc.call("viewer", null).then((v) => setViewer(v.login)).catch(() => {});
-    }
-  }, [rpc]);
+  useRealtime("data-changed", () => setRevision((value) => value + 1));
+  useRealtime("links-changed", () => setRevision((value) => value + 1));
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    let active = true;
+    void Promise.all([rpc.call("status", null), rpc.call("listLinks", null)]).then(async ([st, linked]) => {
+      if (!active) return;
+      setStatus(st);
+      setLinks(linked.links);
+      const me = st.ghOk ? await rpc.call("viewer", null).catch(() => null) : null;
+      if (active) setViewer(me?.login ?? null);
+    }).catch(() => {
+      if (active) toast.error("Could not load GitHub status");
+    });
+    return () => { active = false; };
+  }, [rpc, revision]);
 
-  useRealtime("data-changed", () => void loadAll());
-  useRealtime("links-changed", () => void rpc.call("listLinks", null).then((r) => setLinks(r.links)).catch(() => {}));
+  useEffect(() => {
+    let active = true;
+    void rpc.call("listItems", { kind }).then((res) => {
+      if (active) setItems(res.items);
+    }).catch(() => {
+      if (active) toast.error("Could not load GitHub items");
+    });
+    return () => { active = false; };
+  }, [rpc, revision, kind]);
 
-  const kind: "issue" | "pr" = route.view === "pulls" ? "pr" : "issue";
+  useEffect(() => {
+    if (kind !== "pr" || !status?.ghOk) return;
+    let active = true;
+    void rpc.call("pullThreads", { repos: status.repos }).then((res) => {
+      if (active) setSources(res.threads);
+    }).catch(() => {
+      if (active) setSources({});
+    });
+    return () => { active = false; };
+  }, [rpc, status, kind]);
+
   const kindItems = useMemo(() => items.filter((i) => i.kind === kind), [items, kind]);
   const parsed = useMemo(() => parseFilterQuery(query), [query]);
-  const visible = useMemo(() => kindItems.filter((i) => matchesFilter(i, parsed, viewer)), [kindItems, parsed, viewer]);
+  const visible = useMemo(() => kindItems.filter((item) => {
+    if (item.kind === "pr" && mine && item.author.toLowerCase() !== viewer?.toLowerCase()) return false;
+    return matchesFilter(item, parsed, viewer);
+  }), [kindItems, parsed, viewer, mine]);
 
   const vocab = useMemo(() => {
     const users = new Set<string>();
@@ -122,16 +147,18 @@ function GithubPanel({ subPath = "" }: PluginNavPanelProps) {
     }
   };
 
-  if (status && !status.ghOk) {
+  if (!status) return <p className="p-4 text-xs text-muted-foreground">Loading GitHub…</p>;
+
+  if (!status.ghOk) {
     return (
-      <div className="p-4 text-xs space-y-2">
+      <div className="min-h-0 overflow-y-auto p-4 text-xs space-y-2">
         <p className="font-medium text-destructive">GitHub CLI is not ready ({status.ghState}).</p>
         <pre className="whitespace-pre-wrap rounded bg-surface-recessed p-2.5 text-muted-foreground">{status.ghError}</pre>
       </div>
     );
   }
 
-  if (status && status.repos.length === 0) {
+  if (status.repos.length === 0) {
     return (
       <p className="p-4 text-xs text-muted-foreground">
         No GitHub repos tracked yet. Add a Cloudroom project with a GitHub origin remote, or list repos in the extraRepos plugin setting.
@@ -142,7 +169,7 @@ function GithubPanel({ subPath = "" }: PluginNavPanelProps) {
   if (route.view === "issue") {
     const key = `issue:${route.repo}#${route.number}`;
     return (
-      <div className="p-4">
+      <div className="min-h-0 overflow-y-auto p-4">
         <IssueDetailView repo={route.repo} number={route.number} viewer={viewer} links={links[key] ?? []} onBack={() => go({ view: "issues" })} />
       </div>
     );
@@ -151,17 +178,24 @@ function GithubPanel({ subPath = "" }: PluginNavPanelProps) {
   if (route.view === "pull") {
     const key = `pr:${route.repo}#${route.number}`;
     return (
-      <div className="p-4">
-        <PullDetailView repo={route.repo} number={route.number} viewer={viewer} links={links[key] ?? []} onBack={() => go({ view: "pulls" })} />
+      <div className="min-h-0 overflow-y-auto p-4">
+        <PullDetailView
+          repo={route.repo}
+          number={route.number}
+          source={sources[`${route.repo}#${route.number}`]}
+          viewer={viewer}
+          links={links[key] ?? []}
+          onBack={() => go({ view: "pulls" })}
+        />
       </div>
     );
   }
 
   if (route.view === "new") {
     return (
-      <div className="p-4">
+      <div className="min-h-0 overflow-y-auto p-4">
         <NewIssueForm
-          repos={status?.repos ?? []}
+          repos={status.repos}
           onCreated={(repo, num) => go(num ? { view: "issue", repo, number: num } : { view: "issues" })}
           onCancel={() => go({ view: "issues" })}
         />
@@ -170,8 +204,8 @@ function GithubPanel({ subPath = "" }: PluginNavPanelProps) {
   }
 
   return (
-    <div className="flex flex-col gap-3 p-4">
-      <div className="flex items-center gap-2">
+    <div className="flex min-h-0 flex-1 flex-col gap-3 p-4">
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
         <Tabs value={route.view} onValueChange={(v) => go(v === "pulls" ? { view: "pulls" } : { view: "issues" })}>
           <TabsList>
             <TabsTrigger value="issues">Issues</TabsTrigger>
@@ -179,10 +213,22 @@ function GithubPanel({ subPath = "" }: PluginNavPanelProps) {
           </TabsList>
         </Tabs>
         <div className="flex-1" />
-        {route.view === "issues" ? <Button size="sm" onClick={() => go({ view: "new" })}>New issue</Button> : null}
+        {kind === "issue" ? (
+          <Button size="sm" onClick={() => go({ view: "new" })}>New issue</Button>
+        ) : (
+          <Button
+            size="sm"
+            variant={mine ? "default" : "outline"}
+            aria-pressed={mine}
+            disabled={!viewer}
+            onClick={() => setMine(!mine)}
+          >
+            My PRs
+          </Button>
+        )}
       </div>
 
-      <div className="relative">
+      <div className="relative shrink-0">
         <Input
           value={query}
           onFocus={() => setShowHints(true)}
@@ -211,37 +257,47 @@ function GithubPanel({ subPath = "" }: PluginNavPanelProps) {
         ) : null}
       </div>
 
-      <div className="divide-y divide-border-hairline rounded-lg border border-border-hairline bg-card">
+      <div
+        key={kind}
+        role="region"
+        aria-label={kind === "pr" ? "Pull requests" : "Issues"}
+        tabIndex={0}
+        className="min-h-0 overflow-y-auto divide-y divide-border-hairline rounded-lg border border-border-hairline bg-card"
+      >
         {visible.length === 0 ? (
           <p className="p-4 text-xs text-muted-foreground">No matching {kind === "pr" ? "pull requests" : "issues"}.</p>
         ) : (
           visible.map((item) => {
             const itemLinks = links[`${item.kind}:${item.repo}#${item.number}`] ?? [];
+            const source = item.kind === "pr" ? sources[`${item.repo}#${item.number}`] : null;
             const external = isUntrustedAuthor(item, viewer);
             return (
               <div key={`${item.repo}#${item.number}`} className="flex items-center gap-3 px-3 py-2.5 text-xs hover:bg-state-hover/40">
-                <button
-                  type="button"
-                  onClick={() => go({ view: item.kind === "pr" ? "pull" : "issue", repo: item.repo, number: item.number })}
-                  className="min-w-0 flex-1 cursor-pointer text-left"
-                >
-                  <div className="flex items-center gap-1.5">
-                    <Badge variant={item.state === "OPEN" ? "default" : "secondary"}>{item.state}</Badge>
-                    <span className="truncate font-medium text-foreground">{item.title}</span>
-                  </div>
-                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                    <span className="font-mono">{item.repo}#{item.number}</span>
-                    <span>@{item.author}</span>
-                    {item.labels.slice(0, 3).map((l) => <Badge key={l} variant="outline">{l}</Badge>)}
-                  </div>
-                </button>
+                <div className="min-w-0 flex-1">
+                  <button
+                    type="button"
+                    onClick={() => go({ view: item.kind === "pr" ? "pull" : "issue", repo: item.repo, number: item.number })}
+                    className="block w-full cursor-pointer text-left"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <Badge variant={item.state === "OPEN" ? "default" : "secondary"}>{item.state}</Badge>
+                      <span className="truncate font-medium text-foreground">{item.title}</span>
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <span className="font-mono">{item.repo}#{item.number}</span>
+                      <span>@{item.author}</span>
+                      {item.labels.slice(0, 3).map((l) => <Badge key={l} variant="outline">{l}</Badge>)}
+                    </div>
+                  </button>
+                  {source ? <SourceThreadLink source={source} /> : null}
+                </div>
                 {itemLinks.length > 0 ? (
                   <button
                     type="button"
                     onClick={() => nav.toThread(itemLinks[itemLinks.length - 1]!.threadId)}
                     className="cursor-pointer rounded-full bg-surface-selected px-2 py-0.5 text-[11px] font-medium"
                   >
-                    ⚡ {itemLinks.length}
+                    {item.kind === "pr" ? "Reviews" : "Threads"} ({itemLinks.length})
                   </button>
                 ) : null}
                 {external ? (

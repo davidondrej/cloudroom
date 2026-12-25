@@ -4,10 +4,15 @@ import {
   setAppSettings,
   updateHost,
 } from "@cloudroom/db";
-import type { JsonValue, ProviderFork } from "@cloudroom/domain";
+import {
+  unofferedModelMessage,
+  type JsonValue,
+  type ProviderFork,
+} from "@cloudroom/domain";
 import type { HostDaemonOnlineRpcRequestMessage } from "@cloudroom/host-daemon-contract";
 import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { describe, expect, it, vi } from "vitest";
+import * as hostEnvironment from "../../src/services/hosts/host-environment.js";
 import {
   resolveSystemExecutionOptions,
   resolveSystemProviderModels,
@@ -15,6 +20,7 @@ import {
 } from "../../src/services/system/execution-options.js";
 import { resolveBridgeLaunchForProviderId } from "../../src/services/system/provider-bridge-launch.js";
 import { applyThreadExecutionOverride } from "../../src/services/threads/thread-execution-override.js";
+import { availableModelFixture } from "../helpers/available-models.js";
 import {
   registerHostRpcResponder,
   type HostRpcHandlerResult,
@@ -33,6 +39,7 @@ import {
 import {
   seedEnvironment,
   seedHostSession,
+  seedPrimaryHost,
   seedProjectWithSource,
   seedSession,
   seedThread,
@@ -289,6 +296,74 @@ describe("provider model catalog store", () => {
     });
   });
 
+  it("lists Pi on this computer again after 5 s, so a local server's model switch shows on the next read (#3978)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-catalog-local-pi" });
+      let answer = () => catalogAnswer(modelList("qwen-a"));
+      host.setAnswer(() => answer());
+      expect(modelIds(await host.read("pi"))).toEqual(["qwen-a"]);
+
+      answer = () => catalogAnswer(modelList("gemma-b"));
+      host.clock.now += 5 * SECOND;
+      // Another machine's Pi, and a thread start here, keep the cached list.
+      expect(modelIds(await host.read("pi"))).toEqual(["qwen-a"]);
+      seedPrimaryHost(harness.deps, host.hostId);
+      expect(
+        modelIds(
+          await resolveSystemProviderModels(harness.deps, {
+            hostId: host.hostId,
+            providerId: "pi",
+          }),
+        ),
+      ).toEqual(["qwen-a"]);
+      expect(host.listRequests("pi")).toHaveLength(1);
+
+      expect(modelIds(await host.read("pi"))).toEqual(["gemma-b"]);
+      expect(modelIds(await host.read("pi"))).toEqual(["gemma-b"]);
+      expect(host.listRequests("pi")).toHaveLength(2);
+
+      // A failed listing keeps the last list and its 30 s backoff.
+      answer = () => errorAnswer("command_failed");
+      host.clock.now += 5 * SECOND;
+      const failed = await host.read("pi");
+      expect(modelIds(failed)).toEqual(["gemma-b"]);
+      expect(failed.modelLoadError).toBeNull();
+      host.clock.now += 5 * SECOND;
+      expect(modelIds(await host.read("pi"))).toEqual(["gemma-b"]);
+      expect(host.listRequests("pi")).toHaveLength(3);
+    });
+  });
+
+  it("keeps Pi's models when a 5 s relisting finds none, until the usual 10 minute refresh (#3978)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, {
+        id: "host-catalog-local-pi-empty",
+      });
+      const rowKey = { hostId: host.hostId, providerId: "pi", scopeKey: "" };
+      seedPrimaryHost(harness.deps, host.hostId);
+      host.setAnswer(() => catalogAnswer(modelList("gemma-b")));
+      expect(modelIds(await host.read("pi"))).toEqual(["gemma-b"]);
+      const row = getStoredProviderModelCatalog(harness.db, rowKey);
+
+      // A busy llama.cpp answers its probe too late, so Pi lists nothing.
+      host.setAnswer(() => catalogAnswer([]));
+      host.clock.now += 5 * SECOND;
+      expect(modelIds(await host.read("pi"))).toEqual(["gemma-b"]);
+      const threadStart = await resolveSystemProviderModels(harness.deps, {
+        hostId: host.hostId,
+        providerId: "pi",
+      });
+      expect(modelIds(threadStart)).toEqual(["gemma-b"]);
+      expect(threadStart.modelLoadError).toBeNull();
+      expect(getStoredProviderModelCatalog(harness.db, rowKey)).toEqual(row);
+      expect(host.listRequests("pi")).toHaveLength(2);
+
+      // Servers that are really gone show by the usual refresh, as on main.
+      host.clock.now += 10 * MINUTE;
+      expect(modelIds(await host.read("pi"))).toEqual([]);
+    });
+  });
+
   it.each([
     {
       label: "fails",
@@ -527,6 +602,53 @@ describe("provider model catalog store", () => {
     });
   });
 
+  it("keeps the saved list across token renewals, but isolates a different account", async ({ onTestFinished }) => {
+    const login = vi.spyOn(hostEnvironment, "providerLoginEnv");
+    onTestFinished(() => login.mockRestore());
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-renew" });
+      const select = (account: string, token: string) => login.mockResolvedValue({
+        CLOUDROOM_CODEX_ACCOUNT_ID: account,
+        CLOUDROOM_CODEX_ACCESS_TOKEN: token,
+      });
+      select("one", "first");
+      await host.read("codex");
+      host.setAnswer(() => errorAnswer("command_timeout"));
+      select("one", "renewed");
+      expect(modelIds(await host.read("codex"))).toEqual(["codex-model"]);
+      await vi.waitFor(() => expect(host.listRequests()).toHaveLength(2));
+      host.clock.now += SECOND;
+      installCatalogStore(harness, { clock: host.clock });
+      select("one", "renewed-again");
+      expect(modelIds(await host.read("codex"))).toEqual(["codex-model"]);
+      select("two", "another");
+      expect(modelIds(await host.read("codex"))).toEqual([]);
+    });
+  });
+
+  it("only refreshes Claude's picker after a turn started on the new login", async ({ onTestFinished }) => {
+    const login = vi.spyOn(hostEnvironment, "providerLoginEnv");
+    onTestFinished(() => login.mockRestore());
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-claude-switch" });
+      const models = async () => modelIds(await host.read("claude-code"));
+      const opus = "claude-opus-5-6";
+      login.mockResolvedValue({ CLAUDE_CONFIG_DIR: "one" });
+      host.setAnswer(() => catalogAnswer(modelList(opus)));
+      await models();
+      host.clock.now += SECOND;
+      login.mockResolvedValue({ CLAUDE_CONFIG_DIR: "two" });
+      host.setAnswer(() => catalogAnswer(modelList("claude-opus-5-5")));
+      expect(await models()).toContain(opus);
+      host.store.afterClaudeTurn(harness.deps, host.hostId, BASE_NOW);
+      expect(await models()).toContain(opus);
+      expect(host.listRequests()).toHaveLength(2);
+      host.setAnswer(() => catalogAnswer(modelList(opus, "claude-sonnet-5-6")));
+      host.store.afterClaudeTurn(harness.deps, host.hostId, ++host.clock.now);
+      await vi.waitFor(async () => expect(await models()).toContain("claude-sonnet-5-6"));
+    });
+  });
+
   it("persists one row per workspace path for workspace-scoped providers and one host row otherwise", async () => {
     await withTestHarness(async (harness) => {
       const host = setupCatalogHost(harness, { id: "host-catalog-workspace" });
@@ -556,6 +678,121 @@ describe("provider model catalog store", () => {
         "/tmp/catalog-pi-b",
         undefined,
       ]);
+    });
+  });
+
+  it("lists a refusing agent's folder at once past its cache, in one probe, and relists its other folders (#1236)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-catalog-rejected" });
+      const [worktree, checkout] = ["/tmp/rejected-a", "/tmp/rejected-b"].map(
+        (path) => seedEnvironmentPath(harness, host.hostId, path),
+      );
+      host.setAnswer(() => catalogAnswer(modelList("opencode/x")));
+      await host.read("pi", worktree);
+      await host.read("pi", checkout);
+      host.setAnswer(() => catalogAnswer(modelList("opencode-go/x")));
+      const refusal = {
+        hostId: host.hostId,
+        provider: requireRegistration(harness, "pi").info,
+        model: "opencode/x",
+        cwd: "/tmp/rejected-a",
+        fresh: true,
+      };
+
+      // The listing is seconds old, so a plain refresh would wait a minute.
+      await Promise.all([
+        host.store.refreshRefusedModel(harness.deps, refusal),
+        host.store.refreshRefusedModel(harness.deps, refusal),
+      ]);
+      expect(host.listRequests().slice(2)).toEqual([
+        expect.objectContaining({ cwd: "/tmp/rejected-a", fresh: true }),
+      ]);
+      expect(modelIds(await host.read("pi", worktree))).toEqual([
+        "opencode-go/x",
+      ]);
+      await vi.waitFor(async () => {
+        expect(modelIds(await host.read("pi", checkout))).toEqual([
+          "opencode-go/x",
+        ]);
+      });
+
+      // A plain listing already running may be the bridge's cached list, so a refusal doesn't join it.
+      const plain = createDeferredPromise<HostRpcHandlerResult>();
+      host.setAnswer(() => plain.promise);
+      host.store.markProviderStale(host.hostId, "pi");
+      await host.read("pi", worktree);
+      host.setAnswer(() => catalogAnswer(modelList("opencode-zen/x")));
+      const refused = host.store.refreshRefusedModel(harness.deps, {
+        ...refusal,
+        model: "opencode-go/x",
+      });
+      plain.resolve(catalogAnswer(modelList("opencode-go/x")));
+      await refused;
+      expect(modelIds(await host.read("pi", worktree))).toEqual([
+        "opencode-zen/x",
+      ]);
+    });
+  });
+
+  it("keeps offering a model the account refused, but not as the default, until a login or a listing without it (#4366)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-catalog-refused" });
+      const pushes = capturePushes(harness);
+      const listing = (...ids: string[]) =>
+        catalogAnswer(
+          ids.map((model, index) =>
+            availableModelFixture({ model, isDefault: index === 0 }),
+          ),
+        );
+      host.setAnswer(() => listing("gpt-sol", "gpt-luna"));
+      const defaults = async () =>
+        (await host.read("codex")).models.flatMap((model) =>
+          model.isDefault ? [model.model] : [],
+        );
+      const refuse = () =>
+        host.store.refreshRefusedModel(harness.deps, {
+          hostId: host.hostId,
+          provider: requireRegistration(harness, "codex").info,
+          model: "gpt-sol",
+        });
+      expect(await defaults()).toEqual(["gpt-sol"]);
+      // Observe the refusal separately from the initial listing's coalesced notification.
+      await vi.waitFor(() => expect(pushes).toEqual([host.hostId]));
+      pushes.length = 0;
+
+      // Refused seconds after the listing: no new listing, but the next model is the default and the picker hears.
+      await refuse();
+      await refuse();
+      expect(host.listRequests()).toHaveLength(1);
+      expect(modelIds(await host.read("codex"))).toEqual([
+        "gpt-sol",
+        "gpt-luna",
+      ]);
+      expect(await defaults()).toEqual(["gpt-luna"]);
+      await vi.waitFor(() => expect(pushes).toEqual([host.hostId]));
+
+      // The 10-minute relisting keeps it off the default; a Codex login forgets the refusal.
+      host.clock.now += 11 * MINUTE;
+      await host.read("codex");
+      await vi.waitFor(() => expect(host.listRequests()).toHaveLength(2));
+      expect(await defaults()).toEqual(["gpt-luna"]);
+      host.store.markProviderStale(host.hostId, "codex");
+      expect(await defaults()).toEqual(["gpt-sol"]);
+
+      // A listing that drops the model forgets it too, so it's the default again when it comes back.
+      await refuse();
+      host.setAnswer(() => listing("gpt-luna"));
+      host.clock.now += 11 * MINUTE;
+      await host.read("codex");
+      await vi.waitFor(async () =>
+        expect(await defaults()).toEqual(["gpt-luna"]),
+      );
+      host.setAnswer(() => listing("gpt-sol", "gpt-luna"));
+      host.clock.now += 11 * MINUTE;
+      await host.read("codex");
+      await vi.waitFor(async () =>
+        expect(await defaults()).toEqual(["gpt-sol"]),
+      );
     });
   });
 
@@ -878,6 +1115,125 @@ describe("provider model catalog store", () => {
           scopeKey: "",
         }),
       ).toBeNull();
+    });
+  });
+
+  it("never replaces a real cached catalog with acp-default and refreshes a cold placeholder after 60 s", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, {
+        id: "host-catalog-placeholder",
+      });
+      host.setAnswer(() =>
+        catalogAnswer(modelList("gemini-4-neon", "gemini-4-carbon")),
+      );
+      expect(modelIds(await host.read("acp-cursor"))).toEqual([
+        "gemini-4-neon",
+        "gemini-4-carbon",
+      ]);
+
+      // A stale refresh returning only acp-default keeps the real list and SQLite row.
+      host.clock.now += 10 * MINUTE + SECOND;
+      host.setAnswer(() => catalogAnswer(modelList("acp-default")));
+      expect(modelIds(await host.read("acp-cursor"))).toEqual([
+        "gemini-4-neon",
+        "gemini-4-carbon",
+      ]);
+      await vi.waitFor(() => {
+        expect(host.listRequests("acp-cursor")).toHaveLength(2);
+      });
+      await settleTimers();
+      expect(modelIds(await host.read("acp-cursor"))).toEqual([
+        "gemini-4-neon",
+        "gemini-4-carbon",
+      ]);
+      expect(
+        getStoredProviderModelCatalog(harness.db, {
+          hostId: host.hostId,
+          providerId: "acp-cursor",
+          scopeKey: "",
+        })?.modelsJson,
+      ).toContain("gemini-4-neon");
+
+      // Past the 30 s failure backoff, a background refresh recovers with the real list.
+      host.clock.now += 31 * SECOND;
+      host.setAnswer(() => catalogAnswer(modelList("gemini-4-hydrogen")));
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        await host.read("acp-cursor");
+        await vi.advanceTimersByTimeAsync(0);
+        const interim = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"];
+        expect(modelIds(await host.read("acp-cursor"))).toEqual(interim);
+        await vi.advanceTimersByTimeAsync(5 * SECOND);
+        expect(modelIds(await host.read("acp-cursor"))).toEqual(interim);
+        await vi.advanceTimersByTimeAsync(MINUTE);
+        expect(host.listRequests().slice(-2).map((cmd) => cmd.fresh)).toEqual([true, true]);
+        expect(modelIds(await host.read("acp-cursor"))).toEqual(["gemini-4-hydrogen"]);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // After auth_required, a restart returning acp-default keeps both auth_required and the real SQLite row.
+      host.setAnswer(() => errorAnswer("auth_required"));
+      await expect(
+        restartSystemModelDiscovery(harness.deps, {
+          hostId: host.hostId,
+          providerId: "acp-cursor",
+        }),
+      ).resolves.toMatchObject({ modelLoadError: { code: "auth_required" } });
+      host.setAnswer(() => catalogAnswer(modelList("acp-default")));
+      await expect(
+        restartSystemModelDiscovery(harness.deps, {
+          hostId: host.hostId,
+          providerId: "acp-cursor",
+        }),
+      ).resolves.toMatchObject({ modelLoadError: { code: "auth_required" } });
+      expect(
+        getStoredProviderModelCatalog(harness.db, {
+          hostId: host.hostId,
+          providerId: "acp-cursor",
+          scopeKey: "",
+        })?.modelsJson,
+      ).toContain("gemini-4-hydrogen");
+
+      // A cold placeholder-only list refreshes after 60 s instead of sticking for 10 min.
+      host.setAnswer(() => catalogAnswer(modelList("acp-default")));
+      expect(modelIds(await host.read("codex"))).toEqual(["acp-default"]);
+      host.clock.now += MINUTE + SECOND;
+      host.setAnswer(() => catalogAnswer(modelList("gpt-6-astra")));
+      await host.read("codex");
+      await vi.waitFor(async () => {
+        expect(modelIds(await host.read("codex"))).toEqual(["gpt-6-astra"]);
+      });
+    });
+  });
+
+  it("allows unofferedModelMessage when validation refresh fails on a stale catalog, while keeping cached models for the picker", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, {
+        id: "host-catalog-unverified-validation",
+      });
+      host.setAnswer(() => catalogAnswer(modelList("gemini-3-pro")));
+      expect(modelIds(await host.read("acp-cursor"))).toEqual(["gemini-3-pro"]);
+
+      host.clock.now += 61 * SECOND;
+      host.setAnswer(() => errorAnswer("command_failed"));
+      const check = () =>
+        unofferedModelMessage("acp-cursor", "gemini-4-neon", () =>
+          resolveSystemProviderModels(harness.deps, {
+            hostId: host.hostId,
+            providerId: "acp-cursor",
+            requiredModel: "gemini-4-neon",
+          }),
+        );
+
+      // Both the failing refresh and reads during the 30 s failure backoff let the model through.
+      expect(await check()).toBeNull();
+      expect(await check()).toBeNull();
+      expect(host.listRequests("acp-cursor")).toHaveLength(2);
+      // The picker still serves the cached catalog without surfacing an error.
+      const picker = await host.read("acp-cursor");
+      expect(modelIds(picker)).toEqual(["gemini-3-pro"]);
+      expect(picker.modelLoadError).toBeNull();
     });
   });
 });

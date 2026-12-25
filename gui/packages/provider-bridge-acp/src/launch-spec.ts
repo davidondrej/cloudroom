@@ -9,94 +9,99 @@ import {
 } from "@cloudroom/domain";
 import { z } from "zod";
 
-const acpNativeSkillRootsSchema = z
+const nonEmptyString = z.string().min(1);
+
+const modelCliSpecSchema = z
+  .object({
+    listArgs: z.array(z.string()),
+    selectFlag: nonEmptyString.optional(),
+    primaryModels: z.array(z.string()),
+  })
+  .strict()
+  .transform((cli) => (cli.listArgs.length === 0 ? undefined : cli));
+
+const nativeSkillRootsSpecSchema = z
   .object({
     user: z.array(providerNativeRootInputSchema).default([]),
     project: z.array(providerNativeRootInputSchema).default([]),
   })
   .strict()
-  .superRefine((roots, context) => {
-    const normalized = providerNativeRootsSchema.safeParse(
-      normalizeProviderNativeRoots(roots),
+  .superRefine((rawRoots, refinement) => {
+    const check = providerNativeRootsSchema.safeParse(
+      normalizeProviderNativeRoots(rawRoots),
     );
-    if (normalized.success) {
+    if (check.success) {
       return;
     }
-    for (const issue of normalized.error.issues) {
-      context.addIssue({
+    for (const problem of check.error.issues) {
+      refinement.addIssue({
         code: "custom",
-        path: issue.path,
-        message: issue.message,
+        path: problem.path,
+        message: problem.message,
       });
     }
   });
 
 export const acpLaunchSpecSchema = z
   .object({
-    displayName: z.string().min(1),
-    command: z.string().min(1),
+    displayName: nonEmptyString,
+    command: nonEmptyString,
     args: z.array(z.string()),
-    env: z.record(z.string().min(1), z.string()),
-    cwd: z.string().min(1).optional(),
-    modelCli: z
-      .object({
-        listArgs: z.array(z.string()),
-        selectFlag: z.string().min(1).optional(),
-        primaryModels: z.array(z.string()),
-      })
-      .strict()
-      .transform((modelCli) =>
-        modelCli.listArgs.length > 0 ? modelCli : undefined,
-      )
-      .optional(),
+    env: z.record(nonEmptyString, z.string()),
+    cwd: nonEmptyString.optional(),
+    modelCli: modelCliSpecSchema.optional(),
     reasoningCli: acpReasoningCliSchema.optional(),
     nativeReasoning: acpNativeReasoningSchema.optional(),
-    nativeSkillRoots: acpNativeSkillRootsSchema.optional(),
+    nativeSkillRoots: nativeSkillRootsSpecSchema.optional(),
     permissionCli: acpPermissionCliSchema.optional(),
     permissionEnv: acpPermissionEnvSchema.optional(),
   })
   .strict();
+
 export type AcpLaunchSpec = z.infer<typeof acpLaunchSpecSchema>;
 
+function hasConfiguredMode(
+  modes:
+    | { full?: unknown; workspaceWrite?: unknown; readonly?: unknown }
+    | undefined,
+): boolean {
+  if (!modes) {
+    return false;
+  }
+  return (
+    modes.full !== undefined ||
+    modes.workspaceWrite !== undefined ||
+    modes.readonly !== undefined
+  );
+}
+
 export function normalizeAcpLaunchSpec(spec: AcpLaunchSpec): AcpLaunchSpec {
-  const {
-    displayName,
-    command,
-    args,
-    env,
-    cwd,
-    modelCli,
-    reasoningCli,
-    nativeReasoning,
-    nativeSkillRoots,
-    permissionCli,
-    permissionEnv,
-  } = spec;
-  const permissionCliHasMode =
-    permissionCli?.full !== undefined ||
-    permissionCli?.workspaceWrite !== undefined ||
-    permissionCli?.readonly !== undefined;
-  const permissionEnvHasMode =
-    permissionEnv?.full !== undefined ||
-    permissionEnv?.workspaceWrite !== undefined ||
-    permissionEnv?.readonly !== undefined;
-  return {
-    displayName,
-    command,
-    args,
-    env,
-    ...(cwd !== undefined ? { cwd } : {}),
-    ...(modelCli !== undefined && modelCli.listArgs.length > 0
-      ? { modelCli }
-      : {}),
-    ...(reasoningCli !== undefined ? { reasoningCli } : {}),
-    ...(nativeReasoning !== undefined ? { nativeReasoning } : {}),
-    ...(nativeSkillRoots !== undefined ? { nativeSkillRoots } : {}),
-    ...(permissionCli !== undefined && permissionCliHasMode
-      ? { permissionCli }
-      : {}),
-    ...(permissionEnv !== undefined && permissionEnvHasMode
-      ? { permissionEnv }
-      : {}),
+  const result: AcpLaunchSpec = {
+    displayName: spec.displayName,
+    command: spec.command,
+    args: spec.args,
+    env: spec.env,
   };
+  if (spec.cwd !== undefined) {
+    result.cwd = spec.cwd;
+  }
+  if (spec.modelCli && spec.modelCli.listArgs.length > 0) {
+    result.modelCli = spec.modelCli;
+  }
+  if (spec.reasoningCli !== undefined) {
+    result.reasoningCli = spec.reasoningCli;
+  }
+  if (spec.nativeReasoning !== undefined) {
+    result.nativeReasoning = spec.nativeReasoning;
+  }
+  if (spec.nativeSkillRoots !== undefined) {
+    result.nativeSkillRoots = spec.nativeSkillRoots;
+  }
+  if (spec.permissionCli && hasConfiguredMode(spec.permissionCli)) {
+    result.permissionCli = spec.permissionCli;
+  }
+  if (spec.permissionEnv && hasConfiguredMode(spec.permissionEnv)) {
+    result.permissionEnv = spec.permissionEnv;
+  }
+  return result;
 }
