@@ -10,7 +10,6 @@ import { clipEnds } from "../threads/thread-purpose.js";
 import { acceptThreadSendRequest } from "../threads/thread-send-request.js";
 import { cloudroom, isCloudThread } from "./commands.js";
 import { onPaidPlan } from "./gpu-offer.js";
-import { hasRoomForLoop } from "./loop-card.js";
 import { binding } from "./store.js";
 
 // "Do this every day at 9:00?" under a finished Cloud thread (docs/scopes/loops.md, "Finished jobs offer a loop"). The app
@@ -19,6 +18,36 @@ import { binding } from "./store.js";
 
 const KEY = "loop_offer", DAY = 86_400_000;
 const MAX_CHECKS = 3, MAX_KEPT = 100;
+
+type CloudLoop = { enabled?: boolean; cron?: string | null; run_at?: string | null };
+type LocalOverview = {
+  automations?: Array<{ automation?: { enabled?: boolean; trigger?: { triggerType?: string } } }>;
+};
+
+/** Active recurring Local loops from the built-in automations plugin, or null when the plugin is off. */
+async function localActiveRecurringLoops(plugins: PluginService): Promise<number | null> {
+  const plugin = plugins.list().find((item) => item.id === "automations" || item.source === "builtin:automations");
+  const handler = plugin ? plugins.getRpcHandler(plugin.id, "automations_overview") : null;
+  if (!plugin || handler?.outcome !== "found") return null;
+  const result = await plugins.invokeRpcHandler(plugin.id, "automations_overview", handler.value, null, { kind: "client" });
+  if (!result.ok) return null;
+  const list = (result.result as LocalOverview | null)?.automations ?? [];
+  return list.filter((entry) => entry.automation?.enabled === true && entry.automation.trigger?.triggerType !== "once").length;
+}
+
+/** Active recurring Cloud loops (ignoring one-time wake/CI timers). */
+async function cloudActiveRecurringLoops(deps: AppDeps): Promise<number | null> {
+  const listed = await cloudroom(deps).sandboxes.automations({ action: "list" }).catch(() => null);
+  if (!listed || typeof listed !== "object") return null;
+  const rows = ((listed as { automations?: unknown }).automations ?? []) as CloudLoop[];
+  return rows.filter((loop) => loop.enabled !== false && !(loop.run_at && !loop.cron)).length;
+}
+
+/** Whether the account has fewer than 3 active recurring loops right now, Local and Cloud. */
+async function hasRoomForLoop(deps: AppDeps, plugins: PluginService): Promise<boolean> {
+  const [local, cloud] = await Promise.all([localActiveRecurringLoops(plugins), cloudActiveRecurringLoops(deps)]);
+  return local !== null && cloud !== null && local + cloud <= 2;
+}
 /** A person started it in the app, on the phone or on the website. Loops and agents use other prefixes. */
 const BY_HAND = /^(phone_|web_|[0-9a-f]{8}-[0-9a-f]{4}-)/;
 const answerSchema = z.object({ offer: z.object({ say: z.string().min(1).max(200), tell: z.string().max(4_000) }).nullable(), again: z.boolean() });

@@ -13,16 +13,22 @@ import {
   resolveEnvLoader,
 } from "./env.js";
 import {
+  DEFAULT_CALLER_AUTH_MODE,
+  type CallerAuthMode,
+} from "./caller-proof.js";
+import {
   CLOUDROOM_TELEMETRY_ENV,
   DO_NOT_TRACK_ENV,
   ROOM_APP_URL_ENV,
   ROOM_APP_SURFACE_ENV,
   ROOM_APP_VERSION_ENV,
+  ROOM_CALLER_AUTH_ENV,
   ROOM_EXTERNAL_URL_ENV,
   ROOM_INHERITED_SKILLS_ROOTS_ENV,
   ROOM_INFERENCE_FALLBACK_ENV,
   ROOM_INFERENCE_ENV,
   ROOM_MARKETPLACE_URL_ENV,
+  ROOM_PROVIDER_CATALOG_PREWARM_ENV,
   ROOM_SERVER_BIND_HOST_ENV,
   ROOM_SERVER_LAUNCH_ID_ENV,
   ROOM_TELEMETRY_ENV,
@@ -34,11 +40,13 @@ import {
   DEFAULT_ROOM_INFERENCE_FALLBACK,
   DEFAULT_ROOM_INFERENCE,
   DEFAULT_ROOM_MARKETPLACE_URL,
+  DEFAULT_ROOM_PROVIDER_CATALOG_PREWARM,
   DEFAULT_ROOM_SERVER_BIND_HOST,
   DEFAULT_ROOM_TELEMETRY,
   DEFAULT_ROOM_TRANSCRIPTION,
   DEFAULT_OPENAI_API_KEY,
   OPENAI_API_KEY_ENV,
+  parseCallerAuthMode,
   parseServerBindHost,
   type ServerBindHost,
 } from "./env-vars.js";
@@ -52,6 +60,7 @@ export interface ServerConfig
   ROOM_APP_URL: string;
   ROOM_APP_SURFACE: AppSurface;
   ROOM_APP_VERSION: string;
+  ROOM_CALLER_AUTH: CallerAuthMode;
   ROOM_DEV_APP_PORT?: number;
   ROOM_EXTERNAL_URL: string;
   ROOM_HOST_DAEMON_PORT: number;
@@ -59,6 +68,7 @@ export interface ServerConfig
   ROOM_INFERENCE: string;
   ROOM_INFERENCE_FALLBACK: string;
   ROOM_MARKETPLACE_URL: string;
+  ROOM_PROVIDER_CATALOG_PREWARM: boolean;
   ROOM_SERVER_BIND_HOST: ServerBindHost;
   ROOM_SERVER_LAUNCH_ID?: string;
   ROOM_TELEMETRY: boolean;
@@ -69,7 +79,7 @@ export interface ServerConfig
 
 type LoadServerConfigArgs = LoadCommonConfigArgs;
 
-export { parseServerBindHost };
+export { parseServerBindHost, parseCallerAuthMode };
 export type { ServerBindHost };
 
 export function loadServerConfig(
@@ -122,6 +132,12 @@ export function loadServerConfig(
       definition: ROOM_APP_VERSION_ENV,
       env: loader.env,
     }),
+    ROOM_CALLER_AUTH: readEnvVarWithDefault({
+      context: loader.context,
+      defaultValue: DEFAULT_CALLER_AUTH_MODE,
+      definition: ROOM_CALLER_AUTH_ENV,
+      env: loader.env,
+    }),
     ROOM_EXTERNAL_URL: readEnvVarWithDefault({
       context: loader.context,
       defaultValue: DEFAULT_ROOM_EXTERNAL_URL,
@@ -156,6 +172,12 @@ export function loadServerConfig(
       context: loader.context,
       defaultValue: DEFAULT_ROOM_MARKETPLACE_URL,
       definition: ROOM_MARKETPLACE_URL_ENV,
+      env: loader.env,
+    }),
+    ROOM_PROVIDER_CATALOG_PREWARM: readEnvVarWithDefault({
+      context: loader.context,
+      defaultValue: DEFAULT_ROOM_PROVIDER_CATALOG_PREWARM,
+      definition: ROOM_PROVIDER_CATALOG_PREWARM_ENV,
       env: loader.env,
     }),
     ROOM_SERVER_BIND_HOST: readEnvVarWithDefault({

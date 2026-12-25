@@ -54,6 +54,7 @@ import { initializePreferredTheme } from "./hooks/useTheme";
 import { initializeFavicon } from "@/lib/theme/favicon";
 import { installForeignDomMutationGuard } from "@/lib/plugins/dom-guard";
 import { installStreamerModeMask } from "./lib/streamer-mode-mask";
+import { syncServerIdentityFromHealth } from "./lib/browser-local-data";
 import { installAppQueryClientBrowserEvents } from "@/lib/net/query";
 import { appQueryClient } from "@/lib/net/app-query";
 import { getRoomDesktopInfo } from "./lib/room-desktop";
@@ -347,36 +348,48 @@ async function bootCloudServer() {
   installCloudServer();
 }
 
-if (viewingOtherMac()) {
-  // The desktop app showing another Mac stays on it through a drop. It never reloads into Cloud threads like a phone.
-  keepOfflineCopy();
-  keepOtherMacOnScreen();
-  render();
-} else if (isPhoneRelay()) {
-  document.documentElement.dataset.cloudroomPhone = "true";
-  if (edgeFallbackOffline()) {
-    bootStep("offline");
-    registerPhoneWorker();
-    void bootCloudServer().then(render, renderBootError);
-  } else {
-    bootStep("connect");
-    void macOffline().then(async (offline) => {
-      bootStep(offline ? "offline" : "open");
-      if (offline) {
-        try {
-          await bootCloudServer();
-        } catch (error) {
-          renderBootError(error);
-          return;
-        }
-        registerPhoneWorker();
-      } else {
-        keepOfflineCopy();
-        reloadWhenMacGoesOffline();
-      }
-      render();
-    });
+async function start() {
+  if (viewingOtherMac()) {
+    // The desktop app showing another Mac stays on it through a drop. It never reloads into Cloud threads like a phone.
+    await syncServerIdentityFromHealth();
+    keepOfflineCopy();
+    keepOtherMacOnScreen();
+    render();
+    return;
   }
-} else {
+
+  if (isPhoneRelay()) {
+    document.documentElement.dataset.cloudroomPhone = "true";
+    await syncServerIdentityFromHealth();
+    if (edgeFallbackOffline()) {
+      bootStep("offline");
+      registerPhoneWorker();
+      void bootCloudServer().then(render, renderBootError);
+    } else {
+      bootStep("connect");
+      void macOffline().then(async (offline) => {
+        bootStep(offline ? "offline" : "open");
+        if (offline) {
+          try {
+            await bootCloudServer();
+          } catch (error) {
+            renderBootError(error);
+            return;
+          }
+          registerPhoneWorker();
+        } else {
+          keepOfflineCopy();
+          reloadWhenMacGoesOffline();
+        }
+        render();
+      });
+    }
+    return;
+  }
+
+  // Bind browser-local drafts/voice to this server launch before any composer reads them.
+  await syncServerIdentityFromHealth();
   render();
 }
+
+void start();

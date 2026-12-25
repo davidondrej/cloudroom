@@ -1,0 +1,11 @@
+{
+  "areas": {
+    "gui/apps":     { "provider": "acp-kilo", "model": "kilo/kilo-auto/free" },
+    "gui/packages": { "provider": "acp-kilo", "model": "kilo/kilo-auto/free" },
+    "gui/plugins":  { "provider": "acp-kilo", "model": "kilo/kilo-auto/free" },
+    "core":         { "provider": "acp-kilo", "model": "kilo/kilo-auto/free" }
+  },
+  "fallback": [
+    { "provider": "acp-opencode", "model": "opencode/deepseek-v4.1-flash-free" }
+  ]
+}

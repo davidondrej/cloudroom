@@ -1,4 +1,7 @@
-import type { CallerProofIssuer } from "@cloudroom/config/caller-proof";
+import type {
+  CallerAuthMode,
+  CallerProofIssuer,
+} from "@cloudroom/config/caller-proof";
 import type { CustomProviderModel } from "@cloudroom/config/app-managed-config";
 import type {
   AsyncSearchIndex,
@@ -31,6 +34,7 @@ export type ServerLogger = Pick<Logger, "debug" | "error" | "info" | "warn">;
 export interface ServerRuntimeConfig {
   appVersion: string;
   builtinSkillsRootPath: string;
+  callerAuthMode: CallerAuthMode;
   customModels: CustomProviderModel[];
   dataDir: string;
   featureFlags: FeatureFlags;

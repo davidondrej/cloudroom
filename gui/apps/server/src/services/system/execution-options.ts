@@ -42,6 +42,7 @@ import type {
 import { getSupportedReasoningLevelsForProvider } from "../threads/thread-reasoning-policy.js";
 import { resolveSystemLookupHostId } from "./host-lookup.js";
 import { resolveBridgeLaunchForProviderId } from "./provider-bridge-launch.js";
+import { isCloudroomLowMemoryMode } from "./low-memory-mode.js";
 import { mapProviderMaintenanceRequests } from "./provider-maintenance-concurrency.js";
 
 type SystemExecutionOptionsRequest = SystemExecutionOptionsQuery;
@@ -161,6 +162,22 @@ async function listInstalledPluginProviderInfos(
         registration.visibility === "installed" &&
         providerMatchesCapability(registration.info, capability),
     );
+  // Low-memory npx mode lists plugin providers without a cold health fan-out.
+  // A provider selected later is still probed by its own request.
+  if (isCloudroomLowMemoryMode()) {
+    const states = await Promise.all(
+      registrations.map(async (registration) => ({
+        registration,
+        installed: await deps.providerRegistry.lookupInstalled({
+          hostId,
+          providerId: registration.info.id,
+        }),
+      })),
+    );
+    return states
+      .filter((state) => state.installed !== false)
+      .map((state) => state.registration.info);
+  }
   const budget = createProviderListingBudget();
   const results = await mapProviderMaintenanceRequests(
     registrations,

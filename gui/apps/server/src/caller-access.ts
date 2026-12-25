@@ -1,16 +1,20 @@
 import {
+  BROWSER_AUTH_PATH,
   CALLER_PROOF_REQUIRED_CODE,
   CALLER_PROOF_REQUIRED_MESSAGE,
   CALLER_PROOF_STATUS_HEADER,
   CALLER_PROOF_TIMED_OUT_MESSAGE,
+  CALLER_TOKEN_COOKIE,
   CALLER_TOKEN_HEADER,
   SERVER_CHALLENGE_HEADER,
   SERVER_PROOF_HEADER,
+  type CallerAuthMode,
   type CallerPeer,
   type CallerProofIssuer,
 } from "@cloudroom/config/caller-proof";
 import { isLoopbackAddress } from "@cloudroom/config/loopback";
 import type { Context, Hono, MiddlewareHandler } from "hono";
+import { getCookie, setCookie } from "hono/cookie";
 import { networkInterfaces } from "node:os";
 import { z } from "zod";
 import { ApiError } from "./errors.js";
@@ -60,7 +64,11 @@ export function captureCallerTrust(
   context: Context,
   issuer: CallerProofIssuer,
 ): void {
-  const token = context.req.header(CALLER_TOKEN_HEADER);
+  // A plain browser cannot set the desktop app's header, so it may present the
+  // same caller token as a cookie. The header stays first when both are sent.
+  const token =
+    context.req.header(CALLER_TOKEN_HEADER) ??
+    getCookie(context, CALLER_TOKEN_COOKIE);
   const ignored =
     context.req.header("sec-fetch-site")?.toLowerCase() === "cross-site" &&
     !isPreviewRead(context.req.method, context.req.path);
@@ -129,6 +137,25 @@ export function loopbackPeer(context: Pick<Context, "env">): CallerPeer | null {
 
 export function isTrustedCaller(context: CallerTrustReader): boolean {
   return context.get(CALLER_TRUSTED_CONTEXT_KEY) === true;
+}
+
+// Local mode trusts a caller only when the request crossed a loopback socket
+// on both ends. Checking remoteAddress too keeps a localhost reverse proxy from
+// turning into remote access. Requests without a socket are in-process calls,
+// which cannot arrive from another machine.
+export function isLocalTrustedCaller(
+  context: Pick<Context, "env">,
+  mode: CallerAuthMode,
+): boolean {
+  if (mode !== "local") return false;
+  const socket = incomingSocket(context);
+  if (socket === undefined) return true;
+  return (
+    socket.localAddress !== undefined &&
+    isLoopbackAddress(socket.localAddress) &&
+    socket.remoteAddress !== undefined &&
+    isLoopbackAddress(socket.remoteAddress)
+  );
 }
 
 /** A read token or a full one: enough for the open reads only. */
@@ -217,6 +244,32 @@ export function registerCallerProofRoutes(
       throw new ApiError(403, "caller_proof_failed", "Caller proof failed");
     }
     return context.json({ token });
+  });
+}
+
+// A one-time browser sign-in: redeem the proof the launcher printed, store the
+// caller token in an HttpOnly cookie, and send the browser to the app. The
+// cookie has no Secure flag because the npx app is served over loopback HTTP.
+export function registerBrowserAuthRoute(
+  app: Hono,
+  issuer: CallerProofIssuer,
+): void {
+  app.get(BROWSER_AUTH_PATH, async (context) => {
+    const id = context.req.query("id");
+    const claim = context.req.query("claim");
+    const token =
+      id !== undefined && claim !== undefined
+        ? await issuer.finish(id, claim)
+        : null;
+    if (token === null) return context.text("Caller proof failed", 403);
+    setCookie(context, CALLER_TOKEN_COOKIE, token, {
+      httpOnly: true,
+      sameSite: "Strict",
+      path: "/",
+      maxAge: 24 * 60 * 60,
+    });
+    context.header("cache-control", "no-store");
+    return context.redirect("/");
   });
 }
 

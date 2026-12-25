@@ -229,6 +229,8 @@ class AgentRuntimeHost {
       hasThread: (id) => this.store.getProviderSession(id) !== null,
       listModels: (a) => this.maintenance.listModels(a),
       listRunningProviders: () => this.processes.listRunningProviders(),
+      shutdownIdleMaintenanceProviders: () =>
+        this.processes.shutdownIdleMaintenanceProviders(),
       notifyThreadStopRequested: (id, stop) =>
         this.threadCommands.notifyStopRequested(id, stop),
       prepareThreadRewind: (a) => this.rewinds.prepare(a),

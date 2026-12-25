@@ -156,6 +156,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   const runtimeConfig: ServerRuntimeConfig = {
     appVersion: serverConfig.ROOM_APP_VERSION,
     builtinSkillsRootPath: resolveBuiltinSkillsRootPath(),
+    callerAuthMode: serverConfig.ROOM_CALLER_AUTH,
     marketplaceUrl: serverConfig.ROOM_MARKETPLACE_URL,
     customModels: [],
     dataDir: serverConfig.ROOM_DATA_DIR,
@@ -350,8 +351,14 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     cloudHistoryCache,
     searchIndex,
   };
-  const providerModelCatalogPrewarm =
-    installProviderModelCatalogPrewarm(sweepDeps);
+  const providerModelCatalogPrewarm = serverConfig.ROOM_PROVIDER_CATALOG_PREWARM
+    ? installProviderModelCatalogPrewarm(sweepDeps)
+    : { stop() {} };
+  if (!serverConfig.ROOM_PROVIDER_CATALOG_PREWARM) {
+    logger.info(
+      "Provider model catalog prewarm disabled by BB_PROVIDER_CATALOG_PREWARM",
+    );
+  }
   const stopTitleRecheck = installTitleRecheck(sweepDeps, cloud.sandboxes);
   const stopSoftRefusalCheck = installSoftRefusalCheck(sweepDeps, cloud.sandboxes);
   const stopThreadPurpose = installThreadPurpose(sweepDeps);

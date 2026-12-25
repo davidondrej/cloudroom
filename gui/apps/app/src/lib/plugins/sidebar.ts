@@ -47,7 +47,6 @@ import {
   pluginComposeRouteState,
   useSetRootComposeProjectId,
 } from "@/lib/composer/new-thread";
-import { readCachedSidebarBootstrap } from "@/lib/settings/sidebar-cache";
 import { openThreadInSplit } from "@/lib/split/open";
 import { getThreadDisplayTitle } from "@/lib/threads/threads";
 
@@ -184,14 +183,12 @@ const NO_IDS: readonly string[] = [];
 const getIds = (threads: readonly ThreadListEntry[]) =>
   threads.map(({ id }) => id);
 
-/** From the same list as useSidebarThreads, until the first load from the saved one. */
+/** From the same list as useSidebarThreads. */
 function useThreadSelection<Selected>(
   select: (threads: readonly ThreadListEntry[]) => Selected,
 ): Selected | null {
   const { data } = useSidebarNavigationThreadSelection(select);
-  if (data !== undefined) return data;
-  const saved = readCachedSidebarBootstrap();
-  return saved && select(listSidebarNavigationThreads(saved));
+  return data ?? null;
 }
 
 export function useSidebarThreadIds(): readonly string[] {

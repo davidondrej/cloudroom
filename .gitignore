@@ -1,0 +1,10 @@
+/gui/packages/bb-app/dist-publish/
+/gui/packages/bb-app/*.tgz
+/gui/packages/room-runtime/dist-publish/
+/gui/packages/room-runtime/*.tgz
+/.turbo/
+
+# Upstream tracking runtime state (automations/SPEC.md)
+/automations/state/
+/automations/inbox/*
+!/automations/inbox/.gitkeep

@@ -38,6 +38,7 @@ import {
 import type { HostDaemonLocalApiConfig } from "./local-api-config.js";
 import { startLocalApiServer, type LocalApiServer } from "./local-api.js";
 import type { HostDaemonLogger } from "./logger.js";
+import { isCloudroomLowMemoryMode } from "./low-memory-mode.js";
 import { MachineEnvironment } from "./machine-environment.js";
 import { startMemoryGuard } from "./memory-guard.js";
 import { PluginHostManager } from "./plugin-host-manager.js";
@@ -66,11 +67,26 @@ import { TerminalManager } from "./terminals/terminal-manager.js";
 import { ensureThreadStorageRoot } from "./thread-storage-root.js";
 import { WatchManager } from "./watch-manager.js";
 
+const DEFAULT_IDLE_REAP_AGE_MS = 30 * 60 * 1_000;
+const DEFAULT_IDLE_REAP_INTERVAL_MS = 5 * 60 * 1_000;
+const LOW_MEMORY_IDLE_REAP_AGE_MS = 2 * 60 * 1_000;
+const LOW_MEMORY_IDLE_REAP_INTERVAL_MS = 30 * 1_000;
+
+function idleReapAgeMs(): number {
+  return isCloudroomLowMemoryMode()
+    ? LOW_MEMORY_IDLE_REAP_AGE_MS
+    : DEFAULT_IDLE_REAP_AGE_MS;
+}
+
+function idleReapIntervalMs(): number {
+  return isCloudroomLowMemoryMode()
+    ? LOW_MEMORY_IDLE_REAP_INTERVAL_MS
+    : DEFAULT_IDLE_REAP_INTERVAL_MS;
+}
+
 const APP_TIMING = {
   interruptRetryMs: 1_000,
   interruptWaitCapMs: 10_000,
-  idleReapAgeMs: 30 * 60 * 1_000,
-  idleReapIntervalMs: 5 * 60 * 1_000,
   shellEnvTtlMs: 10_000,
 } as const;
 
@@ -341,7 +357,7 @@ export function startIdleProviderSessionReaper(
     active = true;
     void args.runtimeManager
       .reapIdleProviderSessions({
-        idleForMs: APP_TIMING.idleReapAgeMs,
+        idleForMs: idleReapAgeMs(),
         nowMs: args.nowMs(),
         ...(args.keepsSession ? { keepsSession: args.keepsSession } : {}),
       })
@@ -371,7 +387,7 @@ export function startIdleProviderSessionReaper(
       });
   };
 
-  const timer = args.setIntervalFn(tick, APP_TIMING.idleReapIntervalMs);
+  const timer = args.setIntervalFn(tick, idleReapIntervalMs());
   timer.unref();
   return { stop: () => timer.clear() };
 }

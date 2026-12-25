@@ -1,10 +1,13 @@
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
-import { ensureDataTempDir, execPortableFile } from "@cloudroom/process-utils";
+import {
+  runPackageTool,
+  type PackageToolRunResult,
+} from "@cloudroom/plugin-build";
+import { ensureDataTempDir } from "@cloudroom/process-utils";
 import { ApiError } from "../../errors.js";
 import {
   hasSupportedFrontmatterDelimiter,
@@ -153,9 +156,7 @@ function findTarSkillPrefix(
     } catch {
       continue;
     }
-    dirs.add(
-      isRoot ? "" : entry.path.slice(0, -(SKILL_FILE_NAME.length + 1)),
-    );
+    dirs.add(isRoot ? "" : entry.path.slice(0, -(SKILL_FILE_NAME.length + 1)));
   }
   if (dirs.size === 0) return null;
   return [...dirs].sort(
@@ -183,7 +184,10 @@ async function fetchGithubTarball(repo: string): Promise<Buffer | null> {
       const location = res.headers.get("location");
       if (!location) return null;
       const next = new URL(location, url);
-      if (next.protocol !== "https:" || next.hostname !== "codeload.github.com") {
+      if (
+        next.protocol !== "https:" ||
+        next.hostname !== "codeload.github.com"
+      ) {
         return null;
       }
       url = next.toString();
@@ -298,27 +302,12 @@ async function downloadGithubSkillDirect(args: {
   return true;
 }
 
-interface InstallCommandResult {
-  ok: boolean;
-  /** npx itself is not on PATH: Node.js with npm is missing. */
-  missingNpx?: boolean;
-  stderr: string;
-  stdout: string;
-}
-
-function appendBounded(current: string, chunk: unknown): string {
-  if (current.length >= MAX_INSTALL_OUTPUT_BYTES) return current;
-  return `${current}${String(chunk)}`.slice(0, MAX_INSTALL_OUTPUT_BYTES);
-}
-
 function registrySkillsCliInvocation(args: {
-  cwd: string;
   packageRef: string;
   skillId: string;
 }): {
   args: string[];
-  command: string;
-  options: { cwd: string; env: NodeJS.ProcessEnv; windowsHide: true };
+  env: NodeJS.ProcessEnv;
 } {
   const allowedKeys =
     process.platform === "win32"
@@ -342,10 +331,7 @@ function registrySkillsCliInvocation(args: {
     const value = process.env[key];
     if (value !== undefined) env[key] = value;
   }
-  // The CLI clones the skill into TMPDIR before it copies it here, so that stays private too (Windows keeps its TEMP).
-  if (process.platform !== "win32") env.TMPDIR = args.cwd;
   return {
-    command: process.platform === "win32" ? "npx.cmd" : "npx",
     args: [
       "-y",
       `skills@${REGISTRY_SKILLS_CLI_VERSION}`,
@@ -358,7 +344,7 @@ function registrySkillsCliInvocation(args: {
       "--copy",
       "--yes",
     ],
-    options: { cwd: args.cwd, env, windowsHide: true },
+    env,
   };
 }
 
@@ -366,104 +352,22 @@ async function runRegistrySkillsCli(args: {
   cwd: string;
   packageRef: string;
   skillId: string;
-}): Promise<InstallCommandResult> {
+}): Promise<PackageToolRunResult> {
   const invocation = registrySkillsCliInvocation({
-    cwd: args.cwd,
     packageRef: args.packageRef,
     skillId: args.skillId,
   });
-  if (process.platform === "win32") {
-    return execPortableFile(invocation.command, invocation.args, {
-      ...invocation.options,
-      timeoutMs: SKILLS_INSTALL_TIMEOUT_MS,
-    }).then(
-      ({ stdout, stderr }) => ({ ok: true, stdout, stderr }),
-      (
-        error: NodeJS.ErrnoException & { stderr?: string; stdout?: string },
-      ) => ({
-        ok: false,
-        missingNpx: error.code === "ENOENT",
-        stdout: error.stdout ?? "",
-        stderr: error.stderr || (error.message ?? String(error)),
-      }),
-    );
-  }
-  return new Promise((resolve) => {
-    const child = spawn(
-      invocation.command,
-      invocation.args,
-      invocation.options,
-    );
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let settled = false;
-    const finish = (result: InstallCommandResult) => {
-      if (settled) return;
-      settled = true;
-      resolve(result);
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGTERM");
-    }, SKILLS_INSTALL_TIMEOUT_MS);
-    child.stdout.on("data", (chunk) => {
-      stdout = appendBounded(stdout, chunk);
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr = appendBounded(stderr, chunk);
-    });
-    child.on("error", (error) => {
-      clearTimeout(timer);
-      finish({
-        ok: false,
-        missingNpx: (error as NodeJS.ErrnoException).code === "ENOENT",
-        stdout,
-        stderr: stderr || error.message,
-      });
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      finish({
-        ok: !timedOut && code === 0,
-        stdout,
-        stderr: timedOut ? "Skill install timed out" : stderr,
-      });
-    });
+  const env = { ...invocation.env };
+  // The CLI clones the skill into TMPDIR before it copies it here, so that stays private too (Windows keeps its TEMP).
+  if (process.platform !== "win32") env.TMPDIR = args.cwd;
+  return runPackageTool({
+    tool: "npx",
+    args: invocation.args,
+    cwd: args.cwd,
+    env,
+    timeoutMs: SKILLS_INSTALL_TIMEOUT_MS,
+    maxOutputBytes: MAX_INSTALL_OUTPUT_BYTES,
   });
-}
-
-/**
- * Whether the installer's PATH (the server's own) has the `node` an npx shim runs. Errs toward "yes" (main's 502):
- * relative and empty entries resolve against the installer's cwd, and Windows drops the quotes around an entry.
- */
-async function nodeOnPath(cwd: string): Promise<boolean> {
-  const extensions =
-    process.platform === "win32"
-      ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";")
-      : [""];
-  const files = (process.env.PATH ?? "")
-    .split(path.delimiter)
-    .map((directory) =>
-      path.resolve(
-        cwd,
-        process.platform === "win32"
-          ? directory.replaceAll('"', "")
-          : directory,
-      ),
-    )
-    .flatMap((directory) =>
-      extensions.map((extension) => path.join(directory, `node${extension}`)),
-    );
-  const found = await Promise.all(
-    files.map((file) =>
-      fs.access(file, fs.constants.X_OK).then(
-        () => true,
-        () => false,
-      ),
-    ),
-  );
-  return found.includes(true);
 }
 
 async function validateSkillFile(
@@ -698,11 +602,18 @@ export async function installServerRegistrySkill(args: {
       });
       if (!result.ok) {
         const detail = result.stderr.trim() || result.stdout.trim();
-        if (result.missingNpx || !(await nodeOnPath(extractionRoot))) {
+        if (result.reason === "missing") {
           throw new ApiError(
             424,
             "registry_install_requires_npm",
-            `Installing registry skills needs Node.js with npm (${detail || "npx failed"}). Install Node.js from https://nodejs.org, restart Cloudroom, then try again.`,
+            `${detail || "npm/npx is missing from this install"} Reinstall Cloudroom or install Node.js with npm, then try again.`,
+          );
+        }
+        if (result.reason === "timeout") {
+          throw new ApiError(
+            502,
+            "registry_install_failed",
+            detail || "Skill install timed out",
           );
         }
         throw new ApiError(

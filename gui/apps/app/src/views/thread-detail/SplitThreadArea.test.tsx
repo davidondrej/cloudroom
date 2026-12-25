@@ -31,7 +31,6 @@ import {
   movePane,
   serializeSplitLayout,
   SPLIT_LAYOUT_STORAGE_KEY,
-  splitPane,
 } from "@/lib/split/layout";
 import type { PaneContent, SplitLayout } from "@/lib/split/layout";
 import { usePromptDraftStorage } from "@/hooks/usePromptDraftStorage";
@@ -48,7 +47,7 @@ import {
 } from "@/components/plugin/plugin-composer-host";
 import { PaneContext, usePaneSecondaryPanelRegistration } from "./PaneContext";
 import { SplitThreadArea } from "./SplitThreadArea";
-import { createSinglePaneLayout } from "./splitThreadNavigation";
+import { applyThreadOpenToLayout } from "./splitThreadNavigation";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 
 const threadStore = vi.hoisted(
@@ -421,17 +420,19 @@ function twoPaneLayout(
 }
 
 function eightPaneThreadLayout(): SplitLayout {
-  let layout = createSinglePaneLayout({
-    projectId: PERSONAL_PROJECT_ID,
-    threadId: "thr-a",
-  });
-  for (let index = 1; index < 8; index += 1) {
-    layout = splitPane(
+  let layout: SplitLayout | null = null;
+  for (let index = 0; index < 8; index += 1) {
+    layout = applyThreadOpenToLayout(
       layout,
-      layout.focusedPaneId,
-      "right",
-      threadContent(`thr-${String.fromCharCode(97 + index)}`),
+      {
+        projectId: PERSONAL_PROJECT_ID,
+        threadId: `thr-${String.fromCharCode(97 + index)}`,
+      },
+      index === 0 ? "replace" : "right",
     );
+  }
+  if (layout === null) {
+    throw new Error("Expected eight-pane layout");
   }
   return layout;
 }
@@ -944,13 +945,10 @@ describe("SplitThreadArea", () => {
     expect(commandHandlers.get("pane.focus.next")?.()).toBe(true);
     await waitFor(() => expect(store.get(maximizedPaneIdAtom)).toBe("pane-2"));
 
-    const current = store.get(splitLayoutAtom);
-    if (current === null) throw new Error("Expected split layout");
-    const opened = splitPane(
-      current,
-      current.focusedPaneId,
+    const opened = applyThreadOpenToLayout(
+      store.get(splitLayoutAtom),
+      { projectId: PERSONAL_PROJECT_ID, threadId: "thr-c" },
       "right",
-      threadContent("thr-c"),
     );
     store.set(splitLayoutAtom, opened);
     await waitFor(() => expect(store.get(maximizedPaneIdAtom)).toBe("pane-3"));

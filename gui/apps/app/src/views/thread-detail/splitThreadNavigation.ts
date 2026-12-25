@@ -1,13 +1,16 @@
 import type { ThreadRoutePathArgs } from "@cloudroom/client-core";
-import type { ThreadPaneAction } from "@cloudroom/server-contract";
+import type { ThreadOpenSplit, ThreadPaneAction } from "@cloudroom/server-contract";
 import {
   countPanes,
   findPane,
   findPaneByContent,
   findPaneByThread,
+  MAX_PANES,
   replacePaneContent,
   setFocus,
+  splitPane,
 } from "@/lib/split/layout";
+import { decideThreadDrop } from "@/lib/split/drag";
 import type { PaneContent, SplitLayout } from "@/lib/split/layout";
 import { matchPath } from "react-router";
 import {
@@ -113,6 +116,37 @@ export function reconcileLayoutForContent(
       : setFocus(withRouteState, existing.paneId);
   }
   return replacePaneContent(layout, layout.focusedPaneId, content);
+}
+
+function threadOpenSplitZone(
+  split: ThreadOpenSplit,
+): "center" | "left" | "right" | "top" | "bottom" {
+  return split === "replace" ? "center" : split === "down" ? "bottom" : split;
+}
+
+export function applyThreadOpenToLayout(
+  layout: SplitLayout | null,
+  thread: ThreadRoutePathArgs,
+  split: ThreadOpenSplit,
+): SplitLayout {
+  if (layout === null) {
+    return createSinglePaneLayout(thread);
+  }
+  const existing = findPaneByThread(layout.root, thread.threadId);
+  const decision = decideThreadDrop({
+    zone: threadOpenSplitZone(split),
+    threadAlreadyOpen: existing !== null,
+    atMaxPanes: countPanes(layout.root) >= MAX_PANES,
+  });
+  if (existing !== null) {
+    return layout.focusedPaneId === existing.paneId
+      ? layout
+      : setFocus(layout, existing.paneId);
+  }
+  const content = threadPaneContent(thread);
+  return decision.zone === "center"
+    ? replacePaneContent(layout, layout.focusedPaneId, content)
+    : splitPane(layout, layout.focusedPaneId, decision.zone, content);
 }
 
 export function focusedPaneRoute(layout: SplitLayout): string | null {

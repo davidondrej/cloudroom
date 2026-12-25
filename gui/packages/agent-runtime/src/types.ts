@@ -381,6 +381,9 @@ export interface AgentRuntime {
 
   listRunningProviders(): string[];
 
+  /** Releases maintenance-only provider bridges while preserving provider sessions that own threads. */
+  shutdownIdleMaintenanceProviders?(): Promise<void>;
+
   /** Shuts down one idle provider bridge process without tearing down the rest of the runtime. */
   shutdownProvider?(args: {
     providerId: string;

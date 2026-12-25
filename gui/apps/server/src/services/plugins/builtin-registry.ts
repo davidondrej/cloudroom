@@ -180,7 +180,7 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
   {
     name: "provider-uncensored",
     pluginId: "provider-uncensored",
-    defaultEnabled: true,
+    defaultEnabled: false,
   },
   {
     name: "provider-usage",

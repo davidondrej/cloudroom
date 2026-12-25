@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   mkdir,
@@ -10,28 +12,27 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const spawnMock = vi.hoisted(() => vi.fn());
-vi.mock("node:child_process", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("node:child_process")>()),
-  spawn: spawnMock,
-}));
 vi.mock("@cloudroom/process-utils", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@cloudroom/process-utils")>()),
-  execPortableFile: (command: string, args: string[], options: object) =>
-    new Promise((resolve, reject) => {
-      spawnMock(command, args, options)
-        .on("error", reject)
-        .on("close", (code: number) =>
-          code === 0
-            ? resolve({ stdout: "", stderr: "" })
-            : reject(new Error(`exit ${code}`)),
-        );
+  spawnPortableOutputProcess: (request: {
+    command: string;
+    args: string[];
+    cwd?: string;
+    detached?: boolean;
+    env?: NodeJS.ProcessEnv;
+  }) =>
+    spawnMock(request.command, request.args, {
+      cwd: request.cwd,
+      detached: request.detached,
+      env: request.env,
     }),
 }));
 
@@ -79,6 +80,87 @@ function buildTarGz(files: Record<string, string>): Buffer {
   }
   blocks.push(Buffer.alloc(1024));
   return gzipSync(Buffer.concat(blocks));
+}
+
+function fakeSkillsCliSource(): string {
+  return [
+    "#!/usr/bin/env node",
+    'import { mkdir, writeFile } from "node:fs/promises";',
+    'import { join } from "node:path";',
+    "const args = process.argv.slice(2);",
+    'const index = args.indexOf("--skill");',
+    'const skillId = index === -1 ? "" : args[index + 1];',
+    'if (!skillId) { process.stderr.write("missing --skill\\n"); process.exit(2); }',
+    'const directory = join(process.cwd(), ".agents", "skills", skillId);',
+    "await mkdir(directory, { recursive: true });",
+    'await writeFile(join(directory, "SKILL.md"), `---\\nname: ${skillId}\\ndescription: Bundled CLI skill.\\n---\\n`);',
+    "process.stdout.write(`installed ${skillId}\\n`);",
+  ].join("\n");
+}
+
+async function startFakeNpmRegistry(args: {
+  packageName: string;
+  version: string;
+  tarball: Buffer;
+}): Promise<{ origin: string; close: () => Promise<void> }> {
+  const tarballPath = `/${args.packageName}/-/${args.packageName}-${args.version}.tgz`;
+  const server = createServer((request, response) => {
+    const url = decodeURIComponent(request.url ?? "");
+    if (url === tarballPath) {
+      response.writeHead(200, {
+        "content-type": "application/octet-stream",
+      });
+      response.end(args.tarball);
+      return;
+    }
+    if (url === `/${args.packageName}`) {
+      const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify({
+          _id: args.packageName,
+          name: args.packageName,
+          "dist-tags": { latest: args.version },
+          versions: {
+            [args.version]: {
+              name: args.packageName,
+              version: args.version,
+              bin: { [args.packageName]: "./bin/skills.mjs" },
+              dist: {
+                tarball: `${origin}${tarballPath}`,
+                shasum: createHash("sha1").update(args.tarball).digest("hex"),
+                integrity: `sha512-${createHash("sha512")
+                  .update(args.tarball)
+                  .digest("base64")}`,
+              },
+            },
+          },
+        }),
+      );
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  };
+}
+
+/** Proves the command is absent from the exact PATH the install receives. */
+function expectCommandMissing(command: string, pathValue: string): void {
+  const result = spawnSync(command, ["--version"], {
+    encoding: "utf8",
+    env: { PATH: pathValue },
+  });
+  expect((result.error as NodeJS.ErrnoException | undefined)?.code).toBe(
+    "ENOENT",
+  );
 }
 
 function stubDownloadedSkill(skillId: string, body?: string): void {
@@ -286,6 +368,108 @@ describe("installServerRegistrySkill", () => {
     },
   );
 
+  it.skipIf(process.platform === "win32")(
+    "installs a registry skill with npm/npx stripped from PATH using the bundled CLI",
+    { timeout: 60_000 },
+    async () => {
+      const dataDir = await mkdtemp(
+        join(tmpdir(), "bb-registry-bundled-test-"),
+      );
+      const toolRoot = await mkdtemp(
+        join(tmpdir(), "bb-registry-bundled-path-"),
+      );
+      let registry: { origin: string; close: () => Promise<void> } | undefined;
+      try {
+        const home = join(toolRoot, "home");
+        const bin = join(toolRoot, "bin");
+        await mkdir(home, { recursive: true });
+        await mkdir(bin, { recursive: true });
+        // The bundled npx runs through sh and starts package bins through env node.
+        await symlink("/bin/sh", join(bin, "sh"));
+        await symlink(process.execPath, join(bin, "node"));
+
+        const tarball = buildTarGz({
+          "package/package.json": JSON.stringify({
+            name: "skills",
+            version: "1.5.19",
+            bin: { skills: "./bin/skills.mjs" },
+          }),
+          "package/bin/skills.mjs": fakeSkillsCliSource(),
+        });
+        registry = await startFakeNpmRegistry({
+          packageName: "skills",
+          version: "1.5.19",
+          tarball,
+        });
+        await writeFile(
+          join(home, ".npmrc"),
+          [
+            `registry=${registry.origin}/`,
+            `cache=${join(toolRoot, "npm-cache")}`,
+            "fetch-retries=0",
+            "audit=false",
+            "fund=false",
+            "progress=false",
+            "",
+          ].join("\n"),
+        );
+
+        const { spawnPortableOutputProcess } = await vi.importActual<
+          typeof import("@cloudroom/process-utils")
+        >("@cloudroom/process-utils");
+        spawnMock.mockImplementation(
+          (
+            command: string,
+            args: string[],
+            options: {
+              cwd?: string;
+              detached?: boolean;
+              env?: NodeJS.ProcessEnv;
+            },
+          ) =>
+            spawnPortableOutputProcess({
+              command,
+              args,
+              cwd: options.cwd,
+              detached: options.detached,
+              env: options.env,
+            }),
+        );
+        vi.stubEnv("PATH", bin);
+        vi.stubEnv("HOME", home);
+        expectCommandMissing("npm", bin);
+        expectCommandMissing("npx", bin);
+
+        const result = await installServerRegistrySkill({
+          dataDir,
+          userSkillsRootPath: join(dataDir, "skills"),
+          packageRef: "vercel-labs/skills",
+          registrySkillId: "github.com/vercel-labs/skills/find-skills",
+          skillId: "find-skills",
+        });
+
+        expect(await readFile(result.filePath, "utf8")).toContain(
+          "Bundled CLI skill.",
+        );
+        expect(spawnMock).toHaveBeenCalledTimes(1);
+        const [command, args, options] = spawnMock.mock.calls[0] as [
+          string,
+          string[],
+          { env: NodeJS.ProcessEnv },
+        ];
+        expect(command).toBe(process.execPath);
+        expect(args[0]).toMatch(/[\\/]npm[\\/]bin[\\/]npx-cli\.js$/u);
+        expect(args).toContain("skills@1.5.19");
+        expect(options.env.PATH).toBe(bin);
+        expect(options.env.HOME).toBe(home);
+      } finally {
+        await registry?.close();
+        await rm(dataDir, { recursive: true, force: true });
+        await rm(toolRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("atomically persists the exact registry entry provenance", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-install-test-"));
     try {
@@ -313,11 +497,24 @@ describe("installServerRegistrySkill", () => {
       ]);
       // npx runs outside any sandbox, so its folder (and, through TMPDIR, the
       // CLI's clone) is in the data folder, never the OS temp folder.
-      const [, , options] = spawnMock.mock.calls[0] as [
+      const [, args, options] = spawnMock.mock.calls[0] as [
         string,
         string[],
         { cwd: string; env: NodeJS.ProcessEnv },
       ];
+      expect(args.slice(-10)).toEqual([
+        "-y",
+        "skills@1.5.19",
+        "add",
+        "vercel-labs/skills",
+        "--agent",
+        "universal",
+        "--skill",
+        "find-skills",
+        "--copy",
+        "--yes",
+      ]);
+      expect(options).not.toHaveProperty("shell");
       const base = join(await realpath(dataDir), ".cloudroom-tmp");
       expect(dirname(options.cwd)).toBe(base);
       if (process.platform !== "win32") {
@@ -442,7 +639,7 @@ describe("installServerRegistrySkill", () => {
     }
   });
 
-  it("says Node.js with npm is needed when npx is not on PATH (#2160)", async () => {
+  it("says npm/npx is missing from this install when the bundle and PATH both fail (#2160)", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-no-npx-test-"));
     try {
       const { spawn } =
@@ -464,68 +661,57 @@ describe("installServerRegistrySkill", () => {
         }),
       ).rejects.toMatchObject({
         status: 424,
-        body: { code: "registry_install_requires_npm" },
+        body: {
+          code: "registry_install_requires_npm",
+          message:
+            "npm/npx is missing from this install: no bundled npm/npx and none on PATH. Reinstall Cloudroom or install Node.js with npm, then try again.",
+        },
       });
     } finally {
       await rm(dataDir, { recursive: true, force: true });
     }
   });
 
-  const nodeDir = dirname(process.execPath);
-  const failedNpxRows: [string, (cwd: string) => string, number, string][] = [
-    ["has no node", (cwd) => cwd, 424, "registry_install_requires_npm"],
-    ["has node", () => nodeDir, 502, "registry_install_failed"],
-    [
-      "has node in an entry relative to the installer's folder",
-      (cwd) => {
-        mkdirSync(join(cwd, "bin"));
-        writeFileSync(join(cwd, "bin", basename(process.execPath)), "", {
-          mode: 0o755,
-        });
-        return "bin";
-      },
-      502,
-      "registry_install_failed",
-    ],
-  ];
-  if (process.platform === "win32") {
-    failedNpxRows.push([
-      "has node in a quoted entry",
-      () => `"${nodeDir}"`,
-      502,
-      "registry_install_failed",
-    ]);
-  }
-  it.each(failedNpxRows)(
-    "maps a failed npx run when PATH %s to the matching error",
-    async (_case, pathFor, status, code) => {
-      const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-npx-fails-"));
-      try {
-        const { spawn } =
-          await vi.importActual<typeof import("node:child_process")>(
-            "node:child_process",
-          );
-        spawnMock.mockImplementation(
-          (_command: string, _args, options: { cwd: string }) => {
-            vi.stubEnv("PATH", pathFor(options.cwd));
-            return spawn(process.execPath, ["-e", "process.exit(1)"], options);
-          },
+  it("reports a failed npx run as a registry failure, not a missing Node install", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-npx-fails-"));
+    try {
+      const { spawn } =
+        await vi.importActual<typeof import("node:child_process")>(
+          "node:child_process",
         );
+      spawnMock.mockImplementation((_command: string, _args, options) =>
+        spawn(
+          process.execPath,
+          [
+            "-e",
+            "process.stderr.write('registry unavailable'); process.exit(1)",
+          ],
+          options,
+        ),
+      );
 
-        await expect(
-          installServerRegistrySkill({
-            dataDir,
-            userSkillsRootPath: join(dataDir, "skills"),
-            packageRef: "vercel-labs/skills",
-            registrySkillId: "github.com/vercel-labs/skills/find-skills",
-            skillId: "find-skills",
-          }),
-        ).rejects.toMatchObject({ status, body: { code } });
-      } finally {
-        await rm(dataDir, { recursive: true, force: true });
-      }
-    },
-  );
+      const error = await installServerRegistrySkill({
+        dataDir,
+        userSkillsRootPath: join(dataDir, "skills"),
+        packageRef: "vercel-labs/skills",
+        registrySkillId: "github.com/vercel-labs/skills/find-skills",
+        skillId: "find-skills",
+      }).catch((caught: unknown) => caught);
+
+      expect(error).toMatchObject({
+        status: 502,
+        body: {
+          code: "registry_install_failed",
+          message: "registry unavailable",
+        },
+      });
+      const message = (error as { body: { message: string } }).body.message;
+      expect(message).not.toContain("missing from this install");
+      expect(message).not.toContain("Install Node.js");
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
 
   it("refuses a known fake and leaves nothing behind", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-fake-test-"));

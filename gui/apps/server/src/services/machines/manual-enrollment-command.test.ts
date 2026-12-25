@@ -22,13 +22,13 @@ it("passes the exact bootstrap and arguments to the installer without shell expa
   const result = spawnSync("sh", ["-c", script], { encoding: "utf8" });
   expect(result.status).toBe(0);
   expect(result.stdout).toBe(
-    `--bootstrap-env\nBB_ENROLLMENT\n${JSON.stringify(bootstrap)}`,
+    `--bootstrap-env\nROOM_ENROLLMENT\n${JSON.stringify(bootstrap)}`,
   );
 });
 
 it("builds the transient curl command from the enrollment bootstrap", () => {
   expect(manualEnrollmentCommand(bootstrap)).toBe(
-    "curl -q -fsS -H 'X-BB-Enrollment: short-lived-code' 'https://test.getbb.app/install.sh' | sh",
+    "curl -q -fsS -H 'X-Room-Enrollment: short-lived-code' 'https://test.getbb.app/install.sh' | sh",
   );
   const plain = { ...bootstrap, serverUrl: "http://192.0.2.10:38886" };
   expect(manualEnrollmentCommand(plain)).toMatch(/' \| sh$/u);

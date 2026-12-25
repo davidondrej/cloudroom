@@ -1,11 +1,13 @@
 import { once } from "node:events";
-import { chmod, readFile } from "node:fs/promises";
+import { chmod, readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import {
+  BROWSER_AUTH_PATH,
   CALLER_PROOF_STATUS_HEADER,
+  CALLER_TOKEN_COOKIE,
   CALLER_TOKEN_HEADER,
   createServerProofFetch,
   isServerProofValid,
@@ -45,6 +47,35 @@ function send(
     headers: { "content-type": "application/json", ...init.headers },
     ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
   });
+}
+
+async function redeemBrowserProof(): Promise<{
+  cookie: string;
+  response: Response;
+  setCookie: string;
+  started: { claim: string; directory: string; id: string };
+}> {
+  const startedResponse = await send("/api/v1/caller-proofs", { body: {} });
+  expect(startedResponse.status).toBe(200);
+  const started = (await startedResponse.json()) as {
+    claim: string;
+    directory: string;
+    id: string;
+  };
+  await writeFile(join(started.directory, started.id), started.id, {
+    mode: 0o600,
+  });
+  const url = new URL(BROWSER_AUTH_PATH, server!.baseUrl);
+  url.searchParams.set("id", started.id);
+  url.searchParams.set("claim", started.claim);
+  const response = await fetch(url, { redirect: "manual" });
+  const setCookie = response.headers.get("set-cookie") ?? "";
+  return {
+    cookie: setCookie.split(";")[0] ?? "",
+    response,
+    setCookie,
+    started,
+  };
 }
 
 describe("local caller proof", () => {
@@ -330,6 +361,72 @@ describe("local caller proof", () => {
       (
         await send("/api/v1/hosts", {
           headers: { ...token, "sec-fetch-site": "same-origin" },
+        })
+      ).status,
+    ).toBe(200);
+  });
+
+  it("exchanges a one-time proof for a browser caller cookie", async () => {
+    server = await startTestServer();
+    const { cookie, response, setCookie, started } =
+      await redeemBrowserProof();
+
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe("/");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(setCookie).toContain(`${CALLER_TOKEN_COOKIE}=`);
+    expect(setCookie).toMatch(/;\s*HttpOnly/iu);
+    expect(setCookie).toMatch(/;\s*SameSite=Strict/iu);
+    expect(setCookie).toMatch(/;\s*Path=\//iu);
+    expect(setCookie).not.toMatch(/;\s*Secure/iu);
+
+    const token = cookie.slice(`${CALLER_TOKEN_COOKIE}=`.length);
+    expect(token.length).toBeGreaterThan(0);
+    expect(await response.text()).not.toContain(token);
+    expect(response.url).not.toContain(token);
+    expect(response.headers.get("location")).not.toContain(token);
+
+    expect(
+      (await send("/api/v1/projects", { headers: { cookie } })).status,
+    ).toBe(200);
+    expect((await send("/api/v1/projects")).status).toBe(401);
+
+    const again = await fetch(
+      `${server.baseUrl}${BROWSER_AUTH_PATH}?id=${encodeURIComponent(started.id)}&claim=${encodeURIComponent(started.claim)}`,
+      { redirect: "manual" },
+    );
+    expect(again.status).toBe(403);
+  });
+
+  it("keeps the caller header working and ahead of the cookie", async () => {
+    server = await startTestServer();
+    const { cookie } = await redeemBrowserProof();
+
+    expect(
+      (await send("/api/v1/projects", { headers: { cookie } })).status,
+    ).toBe(200);
+    // The header is read first, so a stale header is not rescued by a good cookie.
+    expect(
+      (
+        await send("/api/v1/projects", {
+          headers: { [CALLER_TOKEN_HEADER]: "stale", cookie },
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await send("/api/v1/projects", {
+          headers: { [CALLER_TOKEN_HEADER]: server.callerToken },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await send("/api/v1/projects", {
+          headers: {
+            [CALLER_TOKEN_HEADER]: server.callerToken,
+            cookie: `${CALLER_TOKEN_COOKIE}=stale`,
+          },
         })
       ).status,
     ).toBe(200);

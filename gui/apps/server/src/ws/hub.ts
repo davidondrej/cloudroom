@@ -17,6 +17,8 @@ import type {
 } from "@cloudroom/host-daemon-contract";
 import type {
   TerminalServerMessage,
+  ThreadOpenFile,
+  ThreadOpenSplit,
   ThreadPaneAction,
 } from "@cloudroom/server-contract";
 import { ClientNotificationBroker } from "./hub/client-broker.js";
@@ -297,6 +299,13 @@ export class NotificationHub implements DbNotifier {
     metadata?: ThreadChangeMetadata,
   ): void {
     this.clients.notifyThread(threadId, changes, metadata);
+  }
+
+  notifyThreadOpen(
+    thread: { projectId: string; threadId: string },
+    request: { split: ThreadOpenSplit; file: ThreadOpenFile | null },
+  ): number {
+    return this.clients.broadcastThreadOpen(thread, request);
   }
 
   notifyThreadPaneAction(

@@ -290,6 +290,7 @@ import {
   type FileSearchSelection,
 } from "@/components/right-panel/store/use-panel-tabs";
 import { isSecondaryFileTab } from "@/components/right-panel/store/tab-ops";
+import { useThreadOpenFileSignal } from "@/components/right-panel/tabs/thread-storage";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import type { SecondaryPanelFixedTab } from "@/components/right-panel/shell/panel-shell";
 import { useThreadGitActions } from "./useThreadGitActions";
@@ -845,6 +846,11 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     fileOpeners: pluginFileOpeners,
     threadPanelActions: pluginThreadPanelActions,
   } = usePluginSlots();
+  useThreadOpenFileSignal({
+    threadId,
+    environmentId: thread?.environmentId,
+    openTab,
+  });
   const browserDeckThreadId = thread?.id ?? null;
   const browserDeckEnvironmentId = thread?.environmentId ?? null;
   const handleBrowserAddressFocusRequestConsumed = useCallback(

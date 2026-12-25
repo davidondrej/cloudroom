@@ -10,6 +10,9 @@ import {
   type PluginSignal,
   pluginSignalLenientSchema,
   serverMessageLenientSchema,
+  type ThreadOpenFile,
+  type ThreadOpenSignal,
+  threadOpenSignalLenientSchema,
   type ThreadPaneActionSignal,
   threadPaneActionSignalLenientSchema,
 } from "@cloudroom/server-contract";
@@ -82,12 +85,15 @@ export class WebSocketManager {
     { target: RealtimeSubscriptionTarget; count: number }
   >();
   private readonly changed = new Listeners<[ChangedMessage]>();
+  private readonly threadOpen = new Listeners<[ThreadOpenSignal]>();
   private readonly paneAction = new Listeners<[ThreadPaneActionSignal]>();
   private readonly pluginSignal = new Listeners<[PluginSignal]>();
   private readonly connected = new Listeners<[ConnectedEvent]>();
   private readonly stateChanged = new Listeners<[]>();
+  private readonly pendingOpenFileByThreadId = new Map<string, ThreadOpenFile>();
 
   readonly onChanged = this.changed.add;
+  readonly onThreadOpen = this.threadOpen.add;
   readonly onThreadPaneAction = this.paneAction.add;
   readonly onPluginSignal = this.pluginSignal.add;
   readonly onConnected = this.connected.add;
@@ -134,6 +140,15 @@ export class WebSocketManager {
       this.send({ type: "unsubscribe", target });
   }
 
+  consumePendingOpenFile(threadId: string): ThreadOpenFile | null {
+    const pending = this.pendingOpenFileByThreadId.get(threadId);
+    if (!pending) {
+      return null;
+    }
+    this.pendingOpenFileByThreadId.delete(threadId);
+    return pending;
+  }
+
   handleIncomingMessage(data: string): void {
     let message: unknown;
     try {
@@ -150,6 +165,17 @@ export class WebSocketManager {
 
   /** Tells the right listeners, and returns the name to time their work under. Lenient: a newer server may add fields. */
   private deliver(message: unknown): string | null {
+    const open = threadOpenSignalLenientSchema.safeParse(message);
+    if (open.success) {
+      if (open.data.file !== null) {
+        this.pendingOpenFileByThreadId.set(
+          open.data.threadId,
+          open.data.file,
+        );
+      }
+      this.threadOpen.tell(open.data);
+      return "ws:thread_open";
+    }
     const action = threadPaneActionSignalLenientSchema.safeParse(message);
     if (action.success) {
       this.paneAction.tell(action.data);

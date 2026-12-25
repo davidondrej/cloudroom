@@ -184,6 +184,44 @@ export function flushPendingPromptDraftPersists(): void {
   }
 }
 
+/** Removes every prompt draft and failed-send copy, for "Clear local data" and identity changes. */
+export function clearPromptDraftStorage(): void {
+  if (typeof window !== "undefined") {
+    for (const timerId of promptDraftPersistTimers.values()) {
+      window.clearTimeout(timerId);
+    }
+  }
+  promptDraftPersistTimers.clear();
+  pendingPromptDraftStorageKeys.clear();
+  promptDraftCache.clear();
+  failedMessagesCache.clear();
+  unsavedFailedMessages.clear();
+  deniedFailedMessageScans.clear();
+  for (const cancelPendingNotify of pendingPromptDraftNotifies.values()) {
+    cancelPendingNotify();
+  }
+  pendingPromptDraftNotifies.clear();
+  try {
+    if (typeof window !== "undefined") {
+      const ownedKeys: string[] = [];
+      for (let index = 0; index < window.localStorage.length; index += 1) {
+        const key = window.localStorage.key(index);
+        if (
+          key !== null &&
+          (key.startsWith(PROMPT_DRAFT_STORAGE_PREFIX) ||
+            key.startsWith(FAILED_MESSAGES_PREFIX))
+        ) {
+          ownedKeys.push(key);
+        }
+      }
+      for (const key of ownedKeys) window.localStorage.removeItem(key);
+    }
+  } catch {}
+  for (const storageKey of Array.from(promptDraftSubscribers.keys())) {
+    emitPromptDraftChange(storageKey);
+  }
+}
+
 function ensurePromptDraftStorageObserver(): void {
   if (promptDraftStorageObserverInitialized || typeof window === "undefined") {
     return;

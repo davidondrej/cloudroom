@@ -9,7 +9,11 @@ import {
   browserRequestProblem,
   type BrowserRequestProblem,
 } from "../../browser-request-guard.js";
-import { callerProofStatus, isTrustedCaller } from "../../caller-access.js";
+import {
+  callerProofStatus,
+  isLocalTrustedCaller,
+  isTrustedCaller,
+} from "../../caller-access.js";
 import type {
   PluginService,
   PluginWireLookup,
@@ -17,7 +21,10 @@ import type {
 import type { ServerRuntimeConfig } from "../../types.js";
 
 export interface PluginRouteDeps {
-  config: Pick<ServerRuntimeConfig, "serverPort" | "appUrl" | "devAppPort"> & {
+  config: Pick<
+    ServerRuntimeConfig,
+    "serverPort" | "appUrl" | "devAppPort" | "callerAuthMode"
+  > & {
     dataDir?: string;
   };
   db: DbConnection;
@@ -79,7 +86,10 @@ export function checkLocalPluginAccess(
   if (browserProblem !== null) {
     return browserProblem;
   }
-  if (!isTrustedCaller(context)) {
+  if (
+    !isLocalTrustedCaller(context, deps.config.callerAuthMode) &&
+    !isTrustedCaller(context)
+  ) {
     return { status: 401, error: CALLER_PROOF_REQUIRED_MESSAGE };
   }
   return null;

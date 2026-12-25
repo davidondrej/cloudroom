@@ -196,6 +196,7 @@ async function startIntegrationServer(
   const config: ServerRuntimeConfig = {
     appVersion: "0.0.0-dev",
     builtinSkillsRootPath,
+    callerAuthMode: "required",
     customModels: [],
     dataDir: serverDataDir,
     featureFlags: defaultFeatureFlags,

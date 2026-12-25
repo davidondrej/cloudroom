@@ -9,7 +9,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { WorkspaceFile } from "@cloudroom/server-contract";
+import type { ThreadOpenFile, WorkspaceFile } from "@cloudroom/server-contract";
+import { createFilePreviewLineRange } from "@cloudroom/client-core";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
   COARSE_POINTER_COMPACT_ICON_BUTTON_CLASS,
@@ -22,6 +23,7 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import type { FixedPanelTab } from "@/components/right-panel/store/tab-model";
+import type { OpenSecondaryPanelTabRequest } from "@/components/right-panel/store/use-panel-tabs";
 import { useThreadStorageFiles } from "@/hooks/queries/thread-queries";
 import {
   describeLifecycleError,
@@ -30,6 +32,7 @@ import {
 } from "@/lib/display/errors";
 import { createRetryingModuleLoader } from "@/lib/plugins/boot";
 import { sdk } from "@/lib/net/sdk";
+import { wsManager } from "@/lib/net/socket";
 import { DEFAULT_THREAD_STORAGE_FILE_LIST_OPTIONS } from "@/lib/threads/threads";
 import type { ThreadStorageTreeModel } from "./ThreadStorageFileTree";
 
@@ -310,6 +313,57 @@ export function ThreadStorageBrowser({
       <div className="min-h-0 flex-1">{body}</div>
     </div>
   );
+}
+
+function openSignalToTabRequest(
+  file: ThreadOpenFile,
+): OpenSecondaryPanelTabRequest {
+  const lineRange =
+    file.lineNumber === null
+      ? null
+      : createFilePreviewLineRange({
+          startLineNumber: file.lineNumber,
+          endLineNumber: file.lineNumber,
+        });
+
+  if (file.source === "workspace") {
+    return {
+      kind: "workspace-file-preview",
+      tab: {
+        lineRange,
+        path: file.path,
+        source: { kind: "working-tree" },
+        statusLabel: null,
+      },
+    };
+  }
+
+  return {
+    kind: "thread-storage-file-preview",
+    tab: { lineRange, path: file.path },
+  };
+}
+
+export function useThreadOpenFileSignal({
+  threadId,
+  environmentId,
+  openTab,
+}: {
+  threadId: string | null | undefined;
+  environmentId: string | null | undefined;
+  openTab: (request: OpenSecondaryPanelTabRequest) => void;
+}): void {
+  useEffect(() => {
+    if (threadId == null || environmentId === undefined) return;
+    const drain = () => {
+      const pending = wsManager.consumePendingOpenFile(threadId);
+      if (pending) openTab(openSignalToTabRequest(pending));
+    };
+    drain();
+    return wsManager.onThreadOpen((signal) => {
+      if (signal.threadId === threadId) drain();
+    });
+  }, [environmentId, openTab, threadId]);
 }
 
 export function shouldLoadThreadStorageFileList({

@@ -50,6 +50,7 @@ import {
   type ProviderInstallationGate,
 } from "./provider-installation-gate.js";
 import { runInSerialLane } from "./serial-lane.js";
+import { isCloudroomLowMemoryMode } from "./low-memory-mode.js";
 import type { FetchSkillTree } from "./skill-trees.js";
 import { userExecutableProcessOptions } from "./user-executable-env.js";
 
@@ -59,6 +60,7 @@ type ShellEnvMap = NonNullable<AgentRuntimeOptions["shellEnv"]>;
 const NOOP_STOP_WATCHER: StopWatcher = () => undefined;
 const MAINTENANCE_WORKSPACE_DIR = "provider-maintenance-workspace";
 const DEFAULT_MAINTENANCE_IDLE_TIMEOUT_MS = 60_000;
+const LOW_MEMORY_MAINTENANCE_IDLE_TIMEOUT_MS = 10_000;
 // Release each individual maintenance bridge shortly after its own probe finishes so startup
 // discovery does not keep 10+ bridges pinned in RAM under the shared 60 s runtime timer.
 const DEFAULT_MAINTENANCE_PROVIDER_IDLE_TIMEOUT_MS = 4_000;
@@ -910,8 +912,9 @@ export class RuntimeManager {
       this.maintenanceProviderSlots.set(providerKey, slot);
     }
     const runtimeGeneration = this.maintenanceGeneration;
+    let runtime: AgentRuntime | null = null;
     try {
-      const runtime = await this.ensureProviderMaintenanceRuntime(args);
+      runtime = await this.ensureProviderMaintenanceRuntime(args);
       return await request(runtime);
     } finally {
       this.maintenanceActiveCount -= 1;
@@ -953,7 +956,20 @@ export class RuntimeManager {
           capturedSlot.timer.unref();
         }
       }
-      if (this.maintenanceActiveCount === 0) {
+      if (this.maintenanceActiveCount === 0 && runtime !== null) {
+        if (isCloudroomLowMemoryMode()) {
+          try {
+            await runtime.shutdownIdleMaintenanceProviders?.();
+          } catch (error) {
+            this.options.logger?.warn(
+              { err: error },
+              "Failed to release idle provider maintenance bridges",
+            );
+          }
+        } else {
+          this.scheduleMaintenanceIdleShutdown();
+        }
+      } else if (this.maintenanceActiveCount === 0) {
         this.scheduleMaintenanceIdleShutdown();
       }
     }
@@ -1625,7 +1641,9 @@ export class RuntimeManager {
 
     const timeoutMs =
       this.options.providerMaintenanceIdleTimeoutMs ??
-      DEFAULT_MAINTENANCE_IDLE_TIMEOUT_MS;
+      (isCloudroomLowMemoryMode()
+        ? LOW_MEMORY_MAINTENANCE_IDLE_TIMEOUT_MS
+        : DEFAULT_MAINTENANCE_IDLE_TIMEOUT_MS);
     this.maintenanceIdleTimer = setTimeout(() => {
       this.maintenanceIdleTimer = null;
       if (this.maintenanceActiveCount > 0) return;

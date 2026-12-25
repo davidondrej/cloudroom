@@ -15,7 +15,7 @@ import type {
   PluginProviderOptionsContext,
 } from "@cloudroom/plugin-sdk";
 import { providerAlreadyRegisteredMessage } from "@cloudroom/plugin-sdk/internal/host-policy";
-import { PROVIDER_MAINTENANCE_CONCURRENCY } from "../system/provider-maintenance-concurrency.js";
+import { providerMaintenanceConcurrency } from "../system/provider-maintenance-concurrency.js";
 
 export interface ProviderHealthCacheKey {
   hostId: string;
@@ -209,7 +209,7 @@ export function createProviderRegistryService(
   function startRevalidations(hostId: string): void {
     const lane = revalidationsByHostId.get(hostId);
     if (lane === undefined) return;
-    while (lane.running < PROVIDER_MAINTENANCE_CONCURRENCY) {
+    while (lane.running < providerMaintenanceConcurrency()) {
       const next = lane.queued.shift();
       if (next === undefined) break;
       lane.running += 1;

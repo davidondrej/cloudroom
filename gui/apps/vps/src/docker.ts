@@ -7,8 +7,6 @@ const SOCKET = process.env.DOCKER_SOCKET ?? "/var/run/docker.sock";
 const LABEL = "cloudroom.sandbox";
 /** The only images this service ever removes: old versions of the sandbox image (`VPS_IMAGE` in web/lib/providers/vps.ts). */
 const SANDBOX_REPOSITORY = "ghcr.io/cloudroom-dev/sandbox";
-/** A sandbox image's disk use (0.1.148: 9.4 GB, almost none shared with the last), when none is here to measure. */
-const IMAGE_BYTES = 9.4e9;
 /** The folder Docker and this service share, for their disk. */
 const DATA = process.env.DATA_DIR ?? "/data";
 const IMAGE_ID = /^sha256:[a-f0-9]{64}$/;
@@ -269,7 +267,7 @@ async function usableImage(image: string): Promise<string> {
   await rememberPin(digest);
   if ((await api("GET", `/images/${encodeURIComponent(ref)}/json`)).status === 200) return ref;
   const fallback = (await localImages(repository))[0]?.pin;
-  // Started after the lookup, so its failure always has a handler: a refused pull (roomFor) fails within milliseconds.
+  // Started after the lookup, so its failure always has a handler before anyone waits on it.
   const pulling = pull(image);
   if (fallback) {
     pulling.catch((error: unknown) => console.error(JSON.stringify({ pull_failed: String(error) })));
@@ -281,8 +279,8 @@ async function usableImage(image: string): Promise<string> {
 }
 
 const pulls = new Map<string, Promise<void>>();
-/** The last pull and its prune. Pulls run one at a time, so each one's disk check (roomFor) sees what the one before
- *  left: two versions downloading at once each passed it alone, then filled the disk together (#3826). */
+/** The last pull and its prune. Pulls run one at a time, and a pulled image prunes what it replaced before the next
+ *  pull starts. */
 let lastPull: Promise<void> = Promise.resolve();
 /** Downloads a pinned image by its digest, once at a time. Docker checks what arrives against it. */
 export function pull(image: string): Promise<void> {
@@ -290,7 +288,6 @@ export function pull(image: string): Promise<void> {
   const existing = pulls.get(ref);
   if (existing) return existing;
   const pending = lastPull
-    .then(() => roomFor(image))
     .then(() =>
       ok(
         api(
@@ -332,33 +329,11 @@ export function pull(image: string): Promise<void> {
   return pending;
 }
 
-/** Refuses a pull that would fill the disk (#3826). A new image takes about what the newest of its kind here does, a
- *  quarter more while its download (2.4 GB of 9.4) unpacks, and 10% of the disk stays free: past 90% the website sends
- *  no new threads here (busyReason in web/lib/providers/vps.ts), and the sandboxes here still need room. When short, it
- *  prunes unused old sandbox images first, the fallback too: new sandboxes use only the last pinned (usableImage), and
- *  the pull's own prune keeps the one it replaces. A refused pull leaves new sandboxes on the last pinned image here, or
- *  fails the create when there is none. The refusal is logged as `pull_failed` by the caller. */
-async function roomFor(image: string): Promise<void> {
-  const [best] = await localImages(pinned(image).repository);
-  const disk = await statfs(DATA);
-  const needed =
-    1.25 * (best?.Size ?? IMAGE_BYTES) + 0.1 * disk.blocks * disk.bsize;
-  if (disk.bavail * disk.bsize >= needed) return;
-  await prune(undefined, false).catch(() => {});
-  const free = (await statfs(DATA)).bavail * disk.bsize;
-  const gb = (bytes: number) => (bytes / 1e9).toFixed(1);
-  if (free < needed)
-    throw new Error(
-      `Not enough disk to download ${image}: ${gb(free)} GB free, ${gb(needed)} GB needed (the image, its download, and 10% of the disk kept free).`,
-    );
-}
-
 /** Removes old Cloudroom sandbox images, several GB each (#1581): after a new one arrives, and on start. Keeps
- *  `image` (else the last pinned, or the newest when none is), the next best one as a fallback
- *  (unless `fallback` is false: roomFor, short of disk), any being pulled, and any a container uses, running or
- *  stopped. Never forced, so Docker also refuses an image in use. Other images, containers, and volumes are never
- *  touched. */
-export async function prune(image?: string, fallback = true): Promise<void> {
+ *  `image` (else the last pinned, or the newest when none is), the next best one as a fallback, any being pulled,
+ *  and any a container uses, running or stopped. Never forced, so Docker also refuses an image in use. Other images,
+ *  containers, and volumes are never touched. */
+export async function prune(image?: string): Promise<void> {
   const wanted = image ? pinned(image) : undefined;
   if (wanted && wanted.repository !== SANDBOX_REPOSITORY) return;
   const local = await localImages(SANDBOX_REPOSITORY);
@@ -372,7 +347,7 @@ export async function prune(image?: string, fallback = true): Promise<void> {
       "List",
     ),
   );
-  const old = local.filter((each) => each !== current).slice(fallback ? 1 : 0);
+  const old = local.filter((each) => each !== current).slice(1);
   for (const each of old) {
     // One pulled by digest may have no tag.
     const names = [...(each.RepoTags ?? []), ...(each.RepoDigests ?? [])];

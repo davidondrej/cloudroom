@@ -6,6 +6,7 @@ import { registerCountCommand } from "./count.js";
 import { registerForkCommand } from "./fork.js";
 import { registerInteractionCommands } from "./interactions.js";
 import { registerListCommand } from "./list.js";
+import { registerOpenCommand } from "./open.js";
 import { registerOrganizationCommands } from "./organization.js";
 import { registerPaneCommand } from "./pane.js";
 import { registerShowCommand } from "./show.js";
@@ -34,6 +35,7 @@ export function registerThreadCommands(
     registerCountCommand,
     registerContextCommand,
     registerShowCommand,
+    registerOpenCommand,
     registerPaneCommand,
     registerOrganizationCommands,
     registerActionsCommands,

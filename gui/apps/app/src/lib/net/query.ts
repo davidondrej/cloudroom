@@ -2,6 +2,7 @@ import {
   type DefaultOptions,
   focusManager,
   MutationCache,
+  QueryCache,
   QueryClient,
 } from "@tanstack/react-query";
 import { createBrowserLifecycleFetchController } from "@/hooks/cache-owners/browser-lifecycle-cache-owner";
@@ -9,6 +10,8 @@ import {
   shouldRetryTransientReadQuery,
   TRANSIENT_READ_RETRY_DELAY_MS,
 } from "@/hooks/queries/query-helpers";
+import { SIDEBAR_NAVIGATION_QUERY_KEY } from "@/hooks/queries/query-keys";
+import { clearCachedSidebarData } from "@/lib/browser-local-data";
 import {
   getMutationErrorMeta,
   showMutationErrorToast,
@@ -22,6 +25,12 @@ interface CreateAppQueryClientOptions {
 }
 
 let tracksFocus = false;
+
+function isAuthFailure(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const status = (error as { status?: unknown }).status;
+  return status === 401 || status === 403;
+}
 
 /** Plain window focus is left out on purpose: it would refetch far too often. */
 function trackPageFocus(): void {
@@ -45,7 +54,21 @@ export function createAppQueryClient({
 }: CreateAppQueryClientOptions = {}): QueryClient {
   trackPageFocus();
   const refetch = hearsChanges ? () => !hearsChanges() : true;
-  return new QueryClient({
+  let queryClient: QueryClient;
+  const queryCache = new QueryCache({
+    onError: (error) => {
+      if (!isAuthFailure(error)) return;
+      clearCachedSidebarData();
+      // Drop rows in place instead of removing the query: removing an active
+      // query makes its observer refetch and fail in a loop.
+      queryClient
+        .getQueryCache()
+        .find({ queryKey: [SIDEBAR_NAVIGATION_QUERY_KEY], exact: true })
+        ?.setState({ data: undefined });
+    },
+  });
+  queryClient = new QueryClient({
+    queryCache,
     defaultOptions: {
       ...defaultOptions,
       queries: {
@@ -76,6 +99,7 @@ export function createAppQueryClient({
       },
     }),
   });
+  return queryClient;
 }
 
 /** A phone kills the requests of a hidden page. Stop them ourselves, and start them again when it comes back. */

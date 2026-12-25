@@ -26,6 +26,11 @@ export default defineConfig({
         changeOrigin: true,
         xfwd: true,
       },
+      "/health": {
+        target: viteDevConfig.serverHttpOrigin,
+        changeOrigin: true,
+        xfwd: true,
+      },
       "/ws": {
         target: viteDevConfig.serverHttpOrigin,
         changeOrigin: true,

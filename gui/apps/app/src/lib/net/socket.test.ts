@@ -100,3 +100,27 @@ it("ignores late events of a replaced socket", async () => {
   expect(changed).not.toHaveBeenCalled();
   expect(manager.getConnectionState()).toBe("connected");
 });
+
+it("routes thread-open signals and buffers an included file once", () => {
+  const threadOpen = vi.fn();
+  const changed = vi.fn();
+  manager.onThreadOpen(threadOpen);
+  manager.onChanged(changed);
+  const signal = {
+    type: "thread-open",
+    projectId: "proj_1",
+    threadId: "thr_1",
+    split: "right",
+    file: {
+      source: "workspace",
+      path: "src/index.ts",
+      lineNumber: 7,
+    },
+  };
+  newest().say(signal);
+
+  expect(threadOpen).toHaveBeenCalledWith(signal);
+  expect(changed).not.toHaveBeenCalled();
+  expect(manager.consumePendingOpenFile("thr_1")).toEqual(signal.file);
+  expect(manager.consumePendingOpenFile("thr_1")).toBeNull();
+});

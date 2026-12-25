@@ -22,7 +22,6 @@ import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
 import { getPromptDraftAccessor } from "@/hooks/usePromptDraftStorage";
 import { QuickCreateProjectProvider } from "@/hooks/useQuickCreateProject";
 import { sdk as serverSdk } from "@/lib/net/sdk";
-import { writeCachedSidebarBootstrap } from "@/lib/settings/sidebar-cache";
 import { AppFixedTabTargetProvider } from "@/lib/shell/navigation";
 import {
   makeProjectWithThreadsResponse,
@@ -65,10 +64,7 @@ const openTab = {
 /** The plugin "notes" on the page of thread t1. */
 function renderInPlugin<Result>(
   hook: () => Result,
-  {
-    host = null,
-    isLoaded = true,
-  }: { host?: PluginComposerHost | null; isLoaded?: boolean } = {},
+  { host = null }: { host?: PluginComposerHost | null } = {},
 ) {
   vi.stubGlobal("fetch", () => new Promise(() => {}));
   window.history.replaceState(null, "", "/projects/p1/threads/t1");
@@ -77,8 +73,7 @@ function renderInPlugin<Result>(
   const sidebar = makeSidebarBootstrapResponse({
     projects: [makeProjectWithThreadsResponse({ id: "p1", threads: [thread] })],
   });
-  if (isLoaded) queryClient.setQueryData(sidebarNavigationQueryKey(), sidebar);
-  else writeCachedSidebarBootstrap(sidebar);
+  queryClient.setQueryData(sidebarNavigationQueryKey(), sidebar);
   const wrapper = ({ children }: { children: ReactNode }) => (
     <Data>
       <AppBrowserRouter>
@@ -182,14 +177,11 @@ it("opens a late thread only while the user still waits for it", async () => {
   expect(result.current.page.threadId).toBe("tidied");
 });
 
-it("lists threads from the last start, without those being archived", () => {
-  const { result } = renderInPlugin(
-    () => ({
-      ids: sdk.experimental_useSidebarThreadIds(),
-      setArchiving: useSetAtom(pendingArchiveFamiliesAtom),
-    }),
-    { isLoaded: false },
-  );
+it("lists sidebar threads, without those being archived", () => {
+  const { result } = renderInPlugin(() => ({
+    ids: sdk.experimental_useSidebarThreadIds(),
+    setArchiving: useSetAtom(pendingArchiveFamiliesAtom),
+  }));
   expect(result.current.ids).toEqual(["t1"]);
   act(() => result.current.setArchiving([new Set(["t1"])]));
   expect(result.current.ids).toEqual([]);

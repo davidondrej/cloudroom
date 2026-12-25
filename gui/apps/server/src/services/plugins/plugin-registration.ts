@@ -8,6 +8,7 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { BUNDLED_MARKETPLACE_NAME } from "../plugin-catalog/marketplace-manifest.js";
 import type { TelemetryEvent } from "../system/telemetry.js";
+import { isCloudroomLowMemoryMode } from "../system/low-memory-mode.js";
 import { isRoomManagedWorkspacePath } from "../threads/workspace-paths.js";
 import {
   BUNDLED_PLUGINS,
@@ -647,6 +648,10 @@ async function reconcileBundled(ctx: PluginRegistrationContext): Promise<void> {
       (bundled.alwaysEnabled === true && !existing.enabled) ||
       restore
     ) {
+      const defaultEnabled =
+        bundled.name === "keep-awake" && isCloudroomLowMemoryMode()
+          ? false
+          : bundled.defaultEnabled;
       Db.upsertInstalledPlugin(deps.db, {
         id: manifest.id,
         source: builtinPluginSource(bundled.name),
@@ -660,8 +665,8 @@ async function reconcileBundled(ctx: PluginRegistrationContext): Promise<void> {
         enabled:
           bundled.alwaysEnabled === true ||
           (restore
-            ? bundled.defaultEnabled
-            : (existing?.enabled ?? bundled.defaultEnabled)),
+            ? defaultEnabled
+            : (existing?.enabled ?? defaultEnabled)),
       });
     }
   }

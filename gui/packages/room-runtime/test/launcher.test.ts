@@ -50,7 +50,15 @@ import type {
   NamedProcessExitResult,
   ProcessExitResult,
 } from "../src/processes.js";
-import { runApp, stopAll, supervise, type Processes } from "../src/start.js";
+import {
+  browserAuthUrl,
+  callerAuthModeFromEnv,
+  formatReadyOutput,
+  runApp,
+  stopAll,
+  supervise,
+  type Processes,
+} from "../src/start.js";
 
 interface DelayArgs {
   ms: number;
@@ -1377,6 +1385,55 @@ describe("bb-app launcher", () => {
     expect(desktopServerEnv.ROOM_APP_SURFACE).toBe("desktop");
     expect(webServerEnv.ROOM_APP_SURFACE).toBe("web");
     expect(invalidSurfaceServerEnv.ROOM_APP_SURFACE).toBe("web");
+  });
+
+  it("prints a browser sign-in URL with the proof id and claim", () => {
+    const context = createTestStartContext();
+    const listenerUrl = "http://127.0.0.1:38886";
+    const proof = {
+      claim: "claim-value",
+      directory: "/tmp/bb-app-test/caller-proofs",
+      id: "0123456789ab-0123456789abcdef0123456789abcdef",
+    };
+    const openUrl = browserAuthUrl(listenerUrl, proof);
+    expect(openUrl).toBe(
+      `${listenerUrl}/auth/browser?id=${encodeURIComponent(proof.id)}&claim=${encodeURIComponent(proof.claim)}`,
+    );
+
+    const plain = (value: string): string =>
+      value.replace(/\u001B\[[0-9;]*m/gu, "");
+    const ready = plain(formatReadyOutput({ context, listenerUrl, openUrl }));
+    expect(ready).toContain("app");
+    expect(ready).toContain(listenerUrl);
+    expect(ready).toContain("open");
+    expect(ready).toContain(openUrl);
+    expect(ready).toContain(`id=${encodeURIComponent(proof.id)}`);
+    expect(ready).toContain(`claim=${encodeURIComponent(proof.claim)}`);
+
+    const noProof = plain(formatReadyOutput({ context, listenerUrl }));
+    expect(noProof).toContain("app");
+    expect(noProof).not.toContain("open");
+  });
+
+  it("resolves launcher caller auth with a required fallback and explicit overrides", () => {
+    expect(callerAuthModeFromEnv({})).toBe("required");
+    expect(callerAuthModeFromEnv({ ROOM_CALLER_AUTH: "local" })).toBe("local");
+    expect(callerAuthModeFromEnv({ BB_CALLER_AUTH: "required" })).toBe(
+      "required",
+    );
+    expect(
+      callerAuthModeFromEnv({
+        BB_CALLER_AUTH: "required",
+        ROOM_CALLER_AUTH: "local",
+      }),
+    ).toBe("local");
+
+    const context = createTestStartContext();
+    const localEnv = createServerEnv(context, { ROOM_CALLER_AUTH: "local" });
+    expect(callerAuthModeFromEnv(localEnv)).toBe("local");
+    expect(() =>
+      callerAuthModeFromEnv({ ROOM_CALLER_AUTH: "open" }),
+    ).toThrow(/ROOM_CALLER_AUTH/u);
   });
 });
 

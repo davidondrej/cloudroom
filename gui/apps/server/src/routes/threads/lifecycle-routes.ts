@@ -26,6 +26,7 @@ import {
 } from "@cloudroom/server-contract";
 import { setTimeout as delay } from "node:timers/promises";
 import { ApiError } from "../../errors.js";
+import { parseSafeRelativeRoutePath } from "../relative-route-path.js";
 import {
   cloudExecution,
   cloudroom,
@@ -590,6 +591,18 @@ export function registerThreadLifecycleActionRoutes(
     await assertGoalSupported(deps, thread);
     await setThreadGoal(deps, thread, payload);
     return context.json({ ok: true });
+  });
+
+  router.post(endpoints.open, (context, payload) => {
+    const thread = requirePublicThread(deps.db, context.req.param("id"));
+    if (payload.file !== null) {
+      parseSafeRelativeRoutePath(payload.file.path);
+    }
+    const delivered = deps.hub.notifyThreadOpen(
+      { projectId: thread.projectId, threadId: thread.id },
+      { split: payload.split ?? "replace", file: payload.file },
+    );
+    return context.json({ delivered });
   });
 
   router.post(endpoints.paneAction, (context, payload) => {

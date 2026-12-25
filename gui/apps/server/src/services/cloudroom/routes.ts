@@ -74,7 +74,6 @@ import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
 import { starPrompt, starRepo } from "./star-prompt.js";
 import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, directorTrialOpen, freePlanLoopsReady, inviteTicket, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
-import { loopCard } from "./loop-card.js";
 import { quietNudge, quietNudgeOpened } from "./quiet-nudge.js";
 import { activation, noteSkillDone } from "./activation.js";
 import { GHOST_AGENTS, GHOST_ASKS, ghostOffer } from "./ghost-chats.js";
@@ -426,8 +425,6 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     try { return context.json({ url: await cloudroom(deps).sandboxes.inviteLink() }); }
     catch (error) { referralsRouteError(error); }
   });
-  // The rotating Loops discovery card at the top right (docs/scopes/corner-cards.md).
-  app.get("/api/v1/cloudroom/loop-card", async (context) => context.json(await loopCard(deps, plugins)));
   app.get("/api/v1/cloudroom/star-prompt", async (context) => context.json(await starPrompt(deps)));
   app.post("/api/v1/cloudroom/star-prompt", async (context) => {
     z.object({}).strict().parse(await context.req.json());

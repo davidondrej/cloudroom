@@ -17,10 +17,6 @@ import {
 } from "@/hooks/useRealtimeSubscription";
 import { request, requestOptions } from "@/lib/net/http";
 import { apiClient } from "@/lib/net/api-client";
-import {
-  readCachedSidebarBootstrap,
-  writeCachedSidebarBootstrap,
-} from "@/lib/settings/sidebar-cache";
 import type { QueryOptions } from "./query-helpers";
 import { sidebarNavigationQueryKey } from "./query-keys";
 import { REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY } from "./query-policies";
@@ -54,12 +50,7 @@ export function useSidebarNavigation(options?: QueryOptions) {
   return useQuery<SidebarBootstrapResponse>({
     ...REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY,
     enabled: isEnabled,
-    placeholderData: () => readCachedSidebarBootstrap() ?? undefined,
-    queryFn: async ({ signal }) => {
-      const payload = await loadSidebarBootstrap(signal);
-      writeCachedSidebarBootstrap(payload);
-      return payload;
-    },
+    queryFn: ({ signal }) => loadSidebarBootstrap(signal),
     queryKey: sidebarNavigationQueryKey(),
     select: filterPendingArchives,
   });

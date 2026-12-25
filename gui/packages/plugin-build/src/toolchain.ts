@@ -1,20 +1,12 @@
-import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
-import {
-  nodeModeExecPath,
-  omitNpmScriptPolicyEnv,
-} from "@cloudroom/process-utils";
 import toolchainLock from "../toolchain/package-lock.json" with { type: "json" };
 import toolchainPkg from "../toolchain/package.json" with { type: "json" };
-import { resolvePluginNpmCli } from "./npm-cli.js";
-
-const execFileAsync = promisify(execFile);
+import { runPackageTool } from "./npm-runner.js";
 
 export const NODE_ESM_REQUIRE_BANNER = [
   'import { createRequire as __createRequire } from "node:module";',
@@ -166,10 +158,9 @@ export async function resolvePluginBuildToolchain(
       ),
     ]);
 
-    await execFileAsync(
-      nodeModeExecPath(),
-      [
-        resolvePluginNpmCli(),
+    const installed = await runPackageTool({
+      tool: "npm",
+      args: [
         "ci",
         "--prefix",
         stageDir,
@@ -177,8 +168,15 @@ export async function resolvePluginBuildToolchain(
         "--no-audit",
         "--no-fund",
       ],
-      { maxBuffer: 16 * 1024 * 1024, env: omitNpmScriptPolicyEnv(process.env) },
-    );
+      env: process.env,
+      maxOutputBytes: 16 * 1024 * 1024,
+    });
+    if (!installed.ok) {
+      const detail = installed.stderr.trim() || installed.stdout.trim();
+      throw new Error(
+        detail || `npm ci failed (${installed.reason ?? "unknown"})`,
+      );
+    }
 
     if (!loadToolchain(createRequire(join(stageDir, "noop.js")))) {
       throw new Error(

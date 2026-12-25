@@ -430,6 +430,20 @@ describe("consumer-specific config", () => {
     expect(serverConfig.ROOM_SERVER_BIND_HOST).toBe("0.0.0.0");
   });
 
+  it.each([
+    ["::1", "::1"],
+    ["[::1]", "::1"],
+    ["127.24.10.2", "127.24.10.2"],
+  ])("accepts the loopback server bind host %s", (host, expected) => {
+    const serverConfig = loadServerConfig({
+      env: createServerRuntimeEnv({
+        ROOM_SERVER_BIND_HOST: host,
+      }),
+    });
+
+    expect(serverConfig.ROOM_SERVER_BIND_HOST).toBe(expected);
+  });
+
   it("rejects an unsupported server bind host", () => {
     expect(() =>
       loadServerConfig({
@@ -438,6 +452,41 @@ describe("consumer-specific config", () => {
         }),
       }),
     ).toThrow(/ROOM_SERVER_BIND_HOST/u);
+  });
+
+  it("defaults caller auth to required", () => {
+    const serverConfig = loadServerConfig({
+      env: createServerRuntimeEnv({ ROOM_CALLER_AUTH: undefined }),
+    });
+
+    expect(serverConfig.ROOM_CALLER_AUTH).toBe("required");
+  });
+
+  it("honors the explicit local caller auth mode", () => {
+    expect(
+      loadServerConfig({
+        env: createServerRuntimeEnv({ ROOM_CALLER_AUTH: "local" }),
+      }).ROOM_CALLER_AUTH,
+    ).toBe("local");
+  });
+
+  it("honors the legacy caller auth variable", () => {
+    expect(
+      loadServerConfig({
+        env: createServerRuntimeEnv({
+          ROOM_CALLER_AUTH: undefined,
+          BB_CALLER_AUTH: "local",
+        }),
+      }).ROOM_CALLER_AUTH,
+    ).toBe("local");
+  });
+
+  it("rejects an invalid caller auth mode", () => {
+    expect(() =>
+      loadServerConfig({
+        env: createServerRuntimeEnv({ ROOM_CALLER_AUTH: "open" }),
+      }),
+    ).toThrow(/ROOM_CALLER_AUTH.*local.*required/u);
   });
 
   it("parses the placeholder feature flag from env", () => {
@@ -867,6 +916,37 @@ describe("consumer-specific config", () => {
     expect(loadServerConfig({ env: createServerRuntimeEnv({ DO_NOT_TRACK: "true" }) }).ROOM_TELEMETRY).toBe(false);
     expect(loadServerConfig({ env: createServerRuntimeEnv({ DO_NOT_TRACK: "0" }) }).ROOM_TELEMETRY).toBe(true);
     expect(loadServerConfig({ env: createServerRuntimeEnv({ DO_NOT_TRACK: "" }) }).ROOM_TELEMETRY).toBe(true);
+  });
+
+  it("defaults the provider catalog prewarm on and accepts on/off booleans", () => {
+    expect(
+      loadServerConfig({ env: createServerRuntimeEnv() })
+        .ROOM_PROVIDER_CATALOG_PREWARM,
+    ).toBe(true);
+
+    for (const value of ["off", "false", "0"]) {
+      expect(
+        loadServerConfig({
+          env: createServerRuntimeEnv({ BB_PROVIDER_CATALOG_PREWARM: value }),
+        }).ROOM_PROVIDER_CATALOG_PREWARM,
+      ).toBe(false);
+    }
+
+    for (const value of ["on", "true", "1"]) {
+      expect(
+        loadServerConfig({
+          env: createServerRuntimeEnv({ BB_PROVIDER_CATALOG_PREWARM: value }),
+        }).ROOM_PROVIDER_CATALOG_PREWARM,
+      ).toBe(true);
+    }
+
+    expect(() =>
+      loadServerConfig({
+        env: createServerRuntimeEnv({
+          BB_PROVIDER_CATALOG_PREWARM: "maybe",
+        }),
+      }),
+    ).toThrow(/BB_PROVIDER_CATALOG_PREWARM/u);
   });
 });
 

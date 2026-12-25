@@ -137,3 +137,15 @@ it("uses the shipped npm and Node runtime when PATH contains no executables", as
 
   expect(await readFile(join(rootDir, "package.json"), "utf8")).toBe(original);
 });
+
+it(
+  "does not silently truncate npm output past the requested limit",
+  {
+    timeout: 30_000,
+  },
+  async () => {
+    await expect(
+      runInstallCommand("npm", ["--version"], { maxStdoutBytes: 1 }),
+    ).rejects.toThrow(/npm --version produced more than 1 bytes of output/u);
+  },
+);

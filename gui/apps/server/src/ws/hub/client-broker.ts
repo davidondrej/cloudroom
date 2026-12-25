@@ -11,7 +11,10 @@ import {
 import {
   pluginSignalSchema,
   serverMessageSchema,
+  threadOpenSignalSchema,
   threadPaneActionSignalSchema,
+  type ThreadOpenFile,
+  type ThreadOpenSplit,
   type ThreadPaneAction,
 } from "@cloudroom/server-contract";
 import { emitPluginThreadEvents } from "../../services/plugins/plugin-thread-events.js";
@@ -246,6 +249,22 @@ export class ClientNotificationBroker {
 
   notifySystem(changes: SystemChangeKind[]): void {
     this.broadcastChange({ changes, entity: "system", type: "changed" });
+  }
+
+  broadcastThreadOpen(
+    thread: { projectId: string; threadId: string },
+    request: { split: ThreadOpenSplit; file: ThreadOpenFile | null },
+  ): number {
+    const wire = JSON.stringify(
+      threadOpenSignalSchema.parse({
+        file: request.file,
+        projectId: thread.projectId,
+        split: request.split,
+        threadId: thread.threadId,
+        type: "thread-open",
+      }),
+    );
+    return this.sendToAllClients(wire);
   }
 
   broadcastThreadPaneAction(

@@ -11,7 +11,6 @@ import type {
   ThreadTimelineResponse,
   TimelineRow,
 } from "@cloudroom/server-contract";
-import { readCachedSidebarBootstrap } from "@/lib/settings/sidebar-cache";
 import {
   sidebarNavigationQueryKey,
   threadQueryKey,
@@ -157,15 +156,7 @@ export function findSidebarNavigationThreadPlaceholder(
   const liveMatch = getCachedSidebarMentionableThreads(queryClient).find(
     (entry) => entry.id === threadId,
   );
-  if (liveMatch !== undefined) {
-    return liveMatch;
-  }
-  const persisted = readCachedSidebarBootstrap();
-  return persisted
-    ? listSidebarMentionableThreads(persisted).find(
-        (entry) => entry.id === threadId,
-      )
-    : undefined;
+  return liveMatch;
 }
 
 export function updateCachedThread(

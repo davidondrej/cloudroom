@@ -1,7 +1,6 @@
 import * as semver from "@cloudroom/domain/semver";
-import { resolvePluginNpmCli } from "@cloudroom/plugin-build";
+import { runPackageTool } from "@cloudroom/plugin-build";
 import {
-  nodeModeExecPath,
   omitNpmScriptPolicyEnv,
   spawnPortableOutputProcess,
 } from "@cloudroom/process-utils";
@@ -625,10 +624,37 @@ export async function runInstallCommand(
     maxStdoutBytes?: number;
   },
 ): Promise<string> {
-  const npmEntry = command === "npm" ? resolvePluginNpmCli() : null;
+  const timeoutMs = COMMAND_TIMEOUT_MS;
+  if (command === "npm") {
+    const limit = options?.maxStdoutBytes;
+    const result = await runPackageTool({
+      tool: "npm",
+      args,
+      timeoutMs,
+      maxOutputBytes: limit ?? STDIO_TAIL_CAP,
+      failOnOutputOverflow: limit !== undefined,
+    });
+    if (result.overflowed && limit !== undefined) {
+      throw new Error(
+        `npm ${args[0]} produced more than ${limit} bytes of output`,
+      );
+    }
+    if (result.ok) return result.stdout.trim();
+    if (result.reason === "missing") {
+      throw new Error(
+        options?.notFoundHint ??
+          `"npm" is missing from this install — reinstall Cloudroom or install Node.js with npm`,
+      );
+    }
+    if (result.reason === "timeout") {
+      throw new Error(`npm ${args[0]} timed out after ${timeoutMs}ms`);
+    }
+    const tail = result.stderr.trim().slice(-1000);
+    throw new Error(`npm ${args[0]} failed${tail ? `: ${tail}` : ""}`);
+  }
   const child = spawnPortableOutputProcess({
-    command: npmEntry === null ? command : nodeModeExecPath(),
-    args: npmEntry === null ? args : [npmEntry, ...args],
+    command,
+    args,
     env: omitNpmScriptPolicyEnv(process.env),
   });
 
