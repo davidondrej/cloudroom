@@ -27,7 +27,7 @@ import {
   cursorKeyRejected,
   macCodexDigest,
   macCodexLogin,
-  macCodexLoginExpired,
+  macCodexLoginWorks,
   macCursorLogin,
   revokeDesktopToken,
   sandboxThread,
@@ -330,7 +330,7 @@ export class CloudAccountAuth {
     const account = await this.rt.sandboxes.account();
     if (!account) return false;
     this.codexTried = digest;
-    if (await macCodexLoginExpired(true)) return false;
+    if (!await macCodexLoginWorks()) return false;
     if ((await this.rt.sandboxes.account())?.userId !== account.userId) return false;
     const sent = await this.rt.sandboxes.resendMacCodexLogin(account.userId);
     if (sent) this.codexTried = sent;
@@ -354,6 +354,10 @@ export class CloudAccountAuth {
     this.loopLogins = null;
     this.rt.sandboxes.invalidateAutomations();
     this.resumeStarts("codex");
+    // Core goes on with a thread the old login paused, but a sleeping one must wake to get the new login.
+    for (const { threadId, queuePaused } of bindings(this.rt.host.db)) {
+      if (queuePaused && this.rt.threadStates.get(threadId)?.loginPaused) void this.rt.wakeAhead(threadId, "thread_view", false).catch(() => {});
+    }
   }
 
   /** Cloud loops the website paused because an agent's Cloud login was refused. Read at most every 15 minutes. */

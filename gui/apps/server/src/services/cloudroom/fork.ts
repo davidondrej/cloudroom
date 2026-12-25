@@ -2,13 +2,13 @@ import { CLOUD_NATIVE_FORK_PROVIDERS as FORK_HARNESSES, COMPUTER, ENV_GUARD, fin
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, rm } from "node:fs/promises";
-import { basename, isAbsolute } from "node:path";
+import { readFile, realpath, rm } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
 import { and, asc, eq, gt, isNull, sql } from "drizzle-orm";
 import { events, findLastCompletedRootStoredTurn, findLastRootStoredTurnStarted, getEnvironment, getThread, listProjectSourcesByProjectIds, listStoredTurnCompletedRowsByTurnIds, type DbConnection, type EnvironmentRow } from "@cloudroom/db";
 import type { Thread, ThreadCreateOrigin } from "@cloudroom/domain";
-import { gitSafetyArgs, withConfigHooksOff } from "@cloudroom/host-workspace";
+import { GIT_NO_FETCH_ENV, gitSafetyArgs, repoConfigSafety } from "@cloudroom/host-workspace";
 import { restoreParkedWorktree } from "../environments/environment-engine.js";
 import { gitShell, msysPathToWindows } from "@cloudroom/process-utils";
 import { z } from "zod";
@@ -349,8 +349,8 @@ async function cloudForkSource(deps: Parameters<typeof cloudroom>[0], sourceId: 
 }
 
 function localForkSource(deps: Parameters<typeof cloudroom>[0], sourceId: string, nativeId: string, harness: string): ForkSource {
-  const environmentId = getThread(deps.db, sourceId)?.environmentId;
-  const environment = environmentId ? getEnvironment(deps.db, environmentId) : null;
+  const thread = getThread(deps.db, sourceId);
+  const environment = thread?.environmentId ? getEnvironment(deps.db, thread.environmentId) : null;
   if (!environment?.path) throw new ApiError(409, "fork_source_unavailable", `The source thread's folder is not on this ${COMPUTER}.`);
   const { hostId, path } = environment;
   const target = { threadId: sourceId, environmentId: environment.id, workspaceContext: workspaceContextFromPath({ path }) };
@@ -359,7 +359,7 @@ function localForkSource(deps: Parameters<typeof cloudroom>[0], sourceId: string
     code: async (id) => {
       if (hostId !== resolvePrimaryHostId(deps as AppDeps)) return null;
       await restoreParkedWorktree(deps, sourceId, environment.id);
-      return localCode(path, id);
+      return localCode(path, id, worktreeCheckout(deps, environment, thread?.projectId));
     },
     files: async (transferId) => {
       const run = (command: { action: "capture" | "read"; sessions?: { threadId: string; nativeId: string; harness: "codex" | "claude-code" }[]; keepImages?: boolean; index?: number; offset?: number }) => runLiveHostCommand(deps as AppDeps, { hostId, timeoutMs: 120_000, command: { type: "thread.teleport", transferId, ...target, ...command } });
@@ -538,11 +538,11 @@ async function parentCode(deps: Parameters<typeof cloudroom>[0], threadId: strin
   try {
     const source = binding(deps.db, threadId);
     if (!source?.sessionId) {
-      const environmentId = getThread(deps.db, threadId)?.environmentId;
-      const environment = environmentId ? getEnvironment(deps.db, environmentId) : null;
+      const thread = getThread(deps.db, threadId);
+      const environment = thread?.environmentId ? getEnvironment(deps.db, thread.environmentId) : null;
       if (!environment?.path || environment.hostId !== resolvePrimaryHostId(deps as AppDeps)) return null;
       await restoreParkedWorktree(deps, threadId, environment.id);
-      return await localCode(environment.path, id);
+      return await localCode(environment.path, id, worktreeCheckout(deps, environment, thread?.projectId));
     }
     return await withSourceClient(deps, threadId, async (from) => sourceCode(from, (await from.sessionWorkspace(source.sessionId!)).path, id), true);
   } catch (error) { return error instanceof Error ? error : new Error(String(error)); }
@@ -572,26 +572,83 @@ export async function sourceCode(from: CloudroomClient, workspace: string, id: s
   }, workspace, id);
 }
 
-/** Runs a script on this computer, every `git` in it with `gitSafetyArgs` (#2189) and without `workspace`'s config hooks,
- *  which those can't name. Windows uses Git for Windows' shell, which prints MSYS paths such as `/c/Users/…`. */
-async function localShell(script: string, workspace: string): Promise<string> {
-  const settings = gitSafetyArgs().filter((arg) => arg !== "-c");
-  const git = Object.fromEntries([["GIT_CONFIG_COUNT", String(settings.length)], ...settings.flatMap((setting, index) => {
-    const at = setting.indexOf("=");
-    return [[`GIT_CONFIG_KEY_${index}`, setting.slice(0, at)], [`GIT_CONFIG_VALUE_${index}`, setting.slice(at + 1)]];
-  })]);
-  // A folder that is gone runs no Git: the script's `cd` into it exits first.
-  const hooksOff = async (env: NodeJS.ProcessEnv) => existsSync(workspace) ? withConfigHooksOff(workspace, env) : env;
-  if (process.platform !== "win32") return (await exec("sh", ["-c", script], { env: await hooksOff({ ...process.env, ...git }), maxBuffer: 1024 * 1024 })).stdout;
-  const shell = await gitShell();
-  return (await exec(shell.command, ["-c", script], { env: await hooksOff({ ...shell.env, ...git }), maxBuffer: 1024 * 1024, windowsHide: true })).stdout;
+/** A folder's repo on this computer: its common dir (a real path), whether it is a linked worktree, and whether HEAD
+ *  has a commit. Null outside a repo. Throws for a linked worktree whose `commondir` points outside the repo that holds
+ *  its Git dir: Git keeps that Git dir in the repo's `worktrees` folder, and sandboxed agents can write in it. */
+type LocalRepo = { commonDir: string; linked: boolean; head: boolean };
+async function localRepo(folder: string): Promise<LocalRepo | null> {
+  // Exits 1, with both dirs printed, when HEAD has no commit yet. Relative dirs are from the folder's real path.
+  const found = await exec("git", [...gitSafetyArgs(), "-C", folder, "rev-parse", "--git-dir", "--git-common-dir", "--verify", "-q", "HEAD"], { env: { ...process.env, ...GIT_NO_FETCH_ENV }, windowsHide: true })
+    .then(({ stdout }) => ({ stdout, head: true }), (error: { stdout?: unknown }) => ({ stdout: String(error.stdout ?? ""), head: false }));
+  const [gitDir, commonDir] = found.stdout.split(/\r?\n/u);
+  if (!gitDir || !commonDir) return null;
+  const cwd = await realpath(folder);
+  const [git, common] = await Promise.all([realpath(resolvePath(cwd, gitDir)), realpath(resolvePath(cwd, commonDir))]);
+  // Joined, not resolved: a `worktrees` link to the real folder fails too.
+  if (git !== common && dirname(git) !== join(common, "worktrees"))
+    throw new Error(`${join(git, "commondir")} points outside the repository that holds it, so Cloudroom did not copy this folder's code`);
+  return { commonDir: common, linked: git !== common, head: found.head };
 }
 
-async function localCode(workspace: string, id: string): Promise<Code | null> {
-  if (await exec("git", [...gitSafetyArgs(), "-C", workspace, "rev-parse", "-q", "--verify", "HEAD"], { windowsHide: true }).then(() => false, () => true)) return null;
+/** The checkout a Cloudroom worktree came from: the project's, or a nested repo's (#971). Agents can't change it, so the
+ *  worktree must still be in its repo. Undefined for any other folder. */
+function worktreeCheckout(deps: { db: DbConnection }, environment: EnvironmentRow, projectId: string | undefined): string | undefined {
+  if (environment.environmentProviderId !== DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree) return undefined;
+  return worktreeSourcePath(environment.environmentProviderId, environment.environmentProviderSelection?.inputs)
+    ?? (projectId === undefined || projectId === PERSONAL_PROJECT_ID ? undefined : findLocalPathProjectSourceForHost(listProjectSourcesByProjectIds(deps.db, [projectId]), environment.hostId)?.path);
+}
+
+/** Runs a script on this computer. Every `git` in it gets `gitSafetyArgs` (#2189) and runs no program the checkout's
+ *  own config names (#3721). In a linked worktree it uses `repo`'s common dir, so a `commondir` rewritten meanwhile
+ *  can't send it to a config that guard never read (Git ignores the common config's `core.worktree` there anyway).
+ *  Disabled clean filters fail during `git add`, before Git writes raw objects to `.git/objects`. Fails with the
+ *  script's error output. Windows uses Git for Windows' shell, which prints MSYS paths such as `/c/Users/…`. */
+async function localShell(script: string, workspace: string, repo: LocalRepo): Promise<string> {
+  const shell = process.platform === "win32" ? await gitShell() : { command: "sh", env: process.env };
+  const base: NodeJS.ProcessEnv = repo.linked ? { ...shell.env, GIT_COMMON_DIR: repo.commonDir } : shell.env;
+  // A folder that is gone runs no Git: the script's `cd` into it exits first.
+  const { env, offFilters, requiredOff } = existsSync(workspace) ? await repoConfigSafety(workspace, { env: base, strict: true }) : { env: base, offFilters: [] as string[], requiredOff: [] as string[] };
+  // Last, where `-c` would put them. Git before 2.31 reads no GIT_CONFIG_COUNT. A disabled clean filter fails during
+  // staging (`process` takes precedence over `clean`, including Git LFS when an extension was disabled), before Git
+  // writes unfiltered objects. A filter whose `clean` still runs stays `required` so a failure never saves raw content.
+  const settings = [
+    ...gitSafetyArgs().filter((arg) => arg !== "-c"),
+    ...requiredOff.map((name) => `filter.${name}.required=true`),
+    ...offFilters.flatMap((name) => [`filter.${name}.process=exit 1`, `filter.${name}.required=true`]),
+  ].map((setting) => `'${setting.replaceAll("'", "'\\''")}'`);
+  try {
+    return (await exec(shell.command, ["-c", script], {
+      env: {
+        ...env,
+        ...(env.LC_ALL === undefined && env.LC_MESSAGES === undefined ? { LC_MESSAGES: "C" } : {}),
+        GIT_CONFIG_PARAMETERS: [env.GIT_CONFIG_PARAMETERS, ...settings].filter(Boolean).join(" "),
+      },
+      maxBuffer: 1024 * 1024,
+      windowsHide: true,
+    })).stdout;
+  } catch (error) {
+    // The message would otherwise hold the whole script.
+    const stderr = error instanceof Error && "stderr" in error ? String(error.stderr).trim() : "";
+    const blocked = /^fatal: (.+): clean filter '(.*)' failed\r?$/mu.exec(stderr);
+    if (blocked && offFilters.includes(blocked[2]!)) {
+      throw new Error(
+        `Cloudroom does not run the Git filter "${blocked[2]}" from this folder's own Git config (like git-crypt or nbstripout), so it did not save ${blocked[1]} without it. Stage or commit it with your own Git, then try again`,
+        { cause: error },
+      );
+    }
+    throw new Error(stderr || "Git failed", { cause: error });
+  }
+}
+
+/** `checkout`: where a Cloudroom worktree came from (`worktreeCheckout`). */
+async function localCode(workspace: string, id: string, checkout?: string): Promise<Code | null> {
+  const repo = await localRepo(workspace);
+  if (!repo?.head) return null;
+  if (checkout !== undefined && (await localRepo(checkout))?.commonDir !== repo.commonDir)
+    throw new Error(`${workspace} is no longer a worktree of ${checkout}, so Cloudroom did not copy its code`);
   const windows = process.platform === "win32";
   return packCode({
-    run: (script) => localShell(script, workspace),
+    run: (script) => localShell(script, workspace, repo),
     read: async (path) => windows ? readFile(msysPathToWindows(path)) : (await exec("cat", [path], { encoding: "buffer", maxBuffer: 1024 * 1024 * 1024 })).stdout,
     remove: (path) => windows ? rm(msysPathToWindows(path), { force: true }) : exec("rm", ["-f", path]),
   }, workspace, id);
@@ -705,18 +762,18 @@ async function forkWorktreeSource(
  *  untouched. Null when the folder has no Git commits or is not in the same repo as the project's `checkout`. */
 export async function localForkBranch(workspace: string, checkout: string): Promise<string | null> {
   const branch = `cloudroom/fork-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-  const repo = (path: string) => `$(cd ${quote(path)} && cd "$(git rev-parse --git-common-dir)" && pwd -P)`;
   try {
+    // Compared here: in the script, every `git` sees only the folder's repo.
+    const [repo, project] = await Promise.all([localRepo(workspace), localRepo(checkout)]);
+    if (!repo?.head || repo.commonDir !== project?.commonDir) return null;
     const out = await localShell([
-      `cd ${quote(workspace)} && git rev-parse -q --verify HEAD >/dev/null 2>&1 || exit 0`,
-      `[ "${repo(workspace)}" = "${repo(checkout)}" ] 2>/dev/null || exit 0`,
+      `cd ${quote(workspace)} || exit 0`,
       ...snapshotScript(`refs/heads/${branch}`, true),
       "echo ok",
-    ].join("\n"), workspace);
+    ].join("\n"), workspace, repo);
     return out.trim() === "ok" ? branch : null;
   } catch (error) {
-    const reason = error instanceof Error && "stderr" in error ? String(error.stderr).trim() : "";
-    throw new ApiError(409, "fork_code_unavailable", `The source thread's code could not be copied to the fork: ${reason || "git failed"}`);
+    throw new ApiError(409, "fork_code_unavailable", `The source thread's code could not be copied to the fork: ${error instanceof Error ? error.message : "git failed"}`);
   }
 }
 
@@ -751,12 +808,12 @@ async function packCode(at: { run: (script: string, signal?: AbortSignal) => Pro
  *  files in folders named in `skip` stay out; tracked changes there still count. */
 function snapshotScript(ref: string, keep: boolean, skip: readonly string[] = []): string[] {
   const add = skip.length
-    ? `add -u >/dev/null 2>&1 && add -A ${skip.map((name) => quote(`:(top,exclude,glob)**/${name}/**`)).join(" ")}`
+    ? `add -u && add -A ${skip.map((name) => quote(`:(top,exclude,glob)**/${name}/**`)).join(" ")}`
     : "add -A";
   return [
     `tmp=$(mktemp -d) || exit 1`,
-    `index="$tmp/index"; paths="$tmp/paths"; subs="$tmp/subs"`,
-    `trap 'rm -f "$index" "$index.lock" "$paths" "$subs"; rmdir "$tmp"${keep ? "" : `; git update-ref -d ${ref} 2>/dev/null`}' EXIT`,
+    `index="$tmp/index"; paths="$tmp/paths"; subs="$tmp/subs"; err="$tmp/err"`,
+    `trap 'rm -f "$index" "$index.lock" "$paths" "$subs" "$err"; rmdir "$tmp"${keep ? "" : `; git update-ref -d ${ref} 2>/dev/null`}' EXIT`,
     `cp "$(git rev-parse --git-path index)" "$index" 2>/dev/null`,
     // A submodule's own Git config can run outside the agent sandbox. Exclude gitlinks from add and stage their
     // HEADs with update-index. Refresh before each pass because add -u can turn a tracked file into a gitlink.
@@ -768,7 +825,7 @@ function snapshotScript(ref: string, keep: boolean, skip: readonly string[] = []
       LC_ALL=C sed 's/^"\\{0,1\\}/&:(top,exclude,literal)/' "$subs" >> "$paths" &&
       GIT_INDEX_FILE="$index" git add "$flag" --pathspec-from-file="$paths"
     }`,
-    `${add} >/dev/null 2>&1 || exit 1`,
+    `{ ${add}; } >/dev/null 2>"$err" || { cat "$err" >&2; exit 1; }`,
     `[ ! -s "$subs" ] || (cd -P "./$(git rev-parse --show-cdup)" && GIT_INDEX_FILE="$index" git update-index --add --remove --ignore-skip-worktree-entries --stdin < "$subs") || exit 1`,
     `tree=$(GIT_INDEX_FILE="$index" git write-tree) || exit 1`,
     `commit=$(git -c user.name=Cloudroom -c user.email=cloudroom@localhost commit-tree "$tree" -p HEAD -m 'Cloudroom fork: uncommitted changes') || exit 1`,

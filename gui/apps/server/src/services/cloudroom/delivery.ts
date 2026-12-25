@@ -22,7 +22,7 @@ import {
   capabilitiesSchema,
   cloudPromptLimit, cloudStep, cloudTextContent,
   connectionFailure, coreModel, feature,
-  harnessProfile, isCloudThread,
+  isCloudThread,
   modelPickSchema,
   publicError, refusal, refused,
   requireClaudeSkillSupport, roomIds, ROOT_WORKSPACE,
@@ -43,6 +43,7 @@ import type { CloudStatusPreviews } from "./status-previews.js";
 import { baseBranch, binding, bindings, command, commands, isRetryOfFirst, openBinding, projectCopyProgress, saveBinding, saveCommandState, saveSlowStartTold, slowStartTold, TIMED_OUT, unsentDeletes, type Binding, type Command } from "./store.js";
 import { needsDelivery, pickDeliveries } from "./delivery-pick.js";
 import { autoCompactOption, promptContext, sessionSystemPrompt } from "./delivery-notes.js";
+import { startCapabilities } from "./start-models.js";
 import type { CloudStream } from "./stream.js";
 import { importCodexLogin, setupSync } from "./sync.js";
 import type { CloudTransfers } from "./transfers.js";
@@ -179,7 +180,7 @@ export class CloudDelivery {
     const epoch = this.rt.epoch;
     // `step` is the step that failed, sent with a never-started prompt's failure (#1398).
     // `releaseCopy`: a new thread's project copy waits until its first message is sent or fails (ADR 0160).
-    const ctx = { deliveringCommand: false, rejectedCommand: false, step: "wake", releaseCopy: undefined as (() => void) | undefined, releaseFork: undefined as (() => void) | undefined, client: undefined as CloudroomClient | undefined };
+    const ctx = { deliveringCommand: false, rejectedCommand: false, step: "wake", releaseCopy: undefined as (() => void) | undefined, releaseFork: undefined as (() => void) | undefined, learnAll: undefined as (() => void) | undefined, client: undefined as CloudroomClient | undefined };
     try {
       const bound = saved;
       let catchUp = false;
@@ -192,12 +193,11 @@ export class CloudDelivery {
         await this.children.leaveFormerParent(saved, client);
         if (!commands(this.rt.host.db, threadId).some((c) => c.state === "sending")) { this.rt.setConnectionIssue(threadId, "delivery"); return; }
       }
-      const sandbox = sandboxThread(saved.coreUrl);
-      const known = sandbox ? await this.rt.savedCapabilities() : null;
-      const cached = known && harnessProfile(known, this.rt.host.getThread(threadId)?.providerId ?? "") ? known : null;
-      const capabilities = cached ?? await this.rt.capabilities(client);
-      if (epoch !== this.rt.epoch) return;
-      if (!cached) await this.rt.rememberCapabilities(capabilities, Boolean(sandbox));
+      const sandbox = sandboxThread(saved.coreUrl), agent = this.rt.host.getThread(threadId)?.providerId;
+      const learned = await startCapabilities(this.rt, client, Boolean(sandbox), agent, epoch);
+      if (!learned) return;
+      const { capabilities } = learned;
+      ctx.learnAll = learned.learnAll;
       // Tells the sandbox which Mac uses this thread, the only one a sleeping Mac's pairing may move to (#608).
       if (sandbox && capabilities.mac_device) {
         client.macDevice = await helperDevice(this.rt.host.deps) ?? undefined;
@@ -232,7 +232,7 @@ export class CloudDelivery {
     } catch (error) {
       if (epoch !== this.rt.epoch) return;
       this.handleDeliveryError(threadId, saved, error, ctx);
-    } finally { ctx.releaseCopy?.(); ctx.releaseFork?.(); }
+    } finally { ctx.releaseCopy?.(); ctx.releaseFork?.(); ctx.learnAll?.(); }
   }
 
   /** When a thread's own sandbox woke fresh without its old Core session (e.g. archived loop/subagent whose R2 backup

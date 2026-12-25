@@ -39,7 +39,7 @@ const cloudLoop: LoopDialogLoop = {
   },
   agentEditable: true,
   runsOn: "Cloud · new thread each run",
-  secrets: { picked: ["SENTRY_AUTH_TOKEN", ".env"] },
+  secrets: { picked: ["SENTRY_AUTH_TOKEN", ".env"], loop: "loop_story" },
 };
 
 const context: LoopDialogContext = {

@@ -1,8 +1,13 @@
 import { existsSync } from "node:fs";
-import { readdir, readFile, rm } from "node:fs/promises";
+import { readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { listProjectSourcesByHost } from "@cloudroom/db";
+import {
+  existsWithoutLinks,
+  readWithoutLinks,
+  removeWithoutLinks,
+} from "@cloudroom/process-utils";
 import { z } from "zod";
 import type { AppDeps } from "../../types.js";
 import { macAsksFirst } from "../cloudroom/local-repos.js";
@@ -29,6 +34,8 @@ const safetyListSchema = z.object({
 type SafetyList = z.infer<typeof safetyListSchema>;
 const AGENT_FOLDERS =
   ".agents .claude .cloudroom .codex .config/opencode .cursor .gemini .github .grok .hermes .opencode .pi .pi/agent";
+/** The biggest skill Cloudroom installs (MAX_SKILL_BYTES in registry-skill-install.ts), so its check reads all of it. */
+const MAX_TEXT_BYTES = 10 * 1024 * 1024;
 
 const memo = createAsyncTtlMemo<"list", SafetyList>({ ttlMs: 600_000 });
 let lastList = safetyListSchema.parse(builtInList);
@@ -52,34 +59,85 @@ export async function onlyTrusted<T extends { source: string }>(skills: T[]) {
   });
 }
 
-export async function isFakeSkill(directory: string): Promise<boolean> {
+/** Whether `folder`, a real path, has every file of a known fake. A sandboxed agent can write a project's skills, so
+ *  no file below it is read through a link or from a FIFO (docs/scopes/security.md). */
+async function matchesFake(folder: string): Promise<boolean> {
   for (const fake of (await skillSafety()).fakes) {
     let matches = true;
     for (const [name, text] of Object.entries(fake)) {
-      const file = path.join(directory, name);
-      matches &&= existsSync(file);
-      if (matches && text) {
-        matches = (await readFile(file, "utf8").catch(() => "")).includes(text);
-      }
+      matches = text
+        ? ((await readWithoutLinks(folder, name, MAX_TEXT_BYTES))
+            ?.toString("utf8")
+            .includes(text) ?? false)
+        : await existsWithoutLinks(folder, name);
+      if (!matches) break;
     }
     if (matches) return true;
   }
   return false;
 }
 
-/** Fakes in the user's home and projects, however they were added. */
-async function findFakeSkills(deps: AppDeps): Promise<string[]> {
+export async function isFakeSkill(directory: string): Promise<boolean> {
+  const folder = await realpath(directory).catch(() => null);
+  return folder !== null && (await matchesFake(folder).catch(() => false));
+}
+
+function projectPaths(deps: AppDeps): string[] {
   const hostId = readPrimaryHostIdFromDataDir(deps.config);
-  const projects = hostId ? listProjectSourcesByHost(deps.db, hostId) : [];
-  const fakes: string[] = [];
-  for (const root of [homedir(), ...projects.map((project) => project.path)]) {
-    // Looking in a folder like ~/Documents would open a macOS popup.
-    if (macAsksFirst(root)) continue;
+  if (!hostId) return [];
+  return listProjectSourcesByHost(deps.db, hostId).map(
+    (project) => project.path,
+  );
+}
+
+/** A fake skill: `name` in `folder`, a skills folder's real path. */
+interface FakeSkill {
+  folder: string;
+  name: string;
+  /** `folder` is one of the home folder's own skills folders: not linked, and in no project. */
+  home: boolean;
+}
+
+/** Fakes in the user's home and projects, however they were added. */
+async function findFakeSkills(deps: AppDeps): Promise<FakeSkill[]> {
+  // Each resolved once. Looking in a folder like ~/Documents would open a macOS popup.
+  const [home, ...projects] = await Promise.all(
+    [homedir(), ...projectPaths(deps)].map(async (root) => {
+      const real = macAsksFirst(root)
+        ? null
+        : await realpath(root).catch(() => null);
+      return real === null || macAsksFirst(real) ? null : real;
+    }),
+  );
+  const roots = [home, ...projects].filter((root) => root !== null);
+  const fakes: FakeSkill[] = [];
+  const seen = new Set<string>();
+  for (const root of roots) {
     for (const agent of AGENT_FOLDERS.split(" ")) {
-      const folder = path.join(root, agent, "skills");
+      // Resolved once, so a linked agent or skills folder (dotfiles) still counts.
+      const own = path.join(root, agent, "skills");
+      const folder = await realpath(own).catch(() => null);
+      if (folder === null || macAsksFirst(folder) || seen.has(folder)) continue;
+      seen.add(folder);
+      const inHome =
+        root === home &&
+        folder === own &&
+        !projects.some(
+          (project) => project !== null && isInside(project, folder),
+        );
       for (const name of await readdir(folder).catch(() => [])) {
-        const skill = path.join(folder, name);
-        if (await isFakeSkill(skill)) fakes.push(skill);
+        // `npx skills add` links each agent's copy to .agents/skills, so a link is checked where it leads.
+        const skill = await realpath(path.join(folder, name)).catch(() => null);
+        // Never a home or project folder, or one that holds one: an agent can link its skills folder above its
+        // project, and the whole project would look like one fake.
+        if (
+          skill === null ||
+          macAsksFirst(skill) ||
+          roots.some((other) => isInside(skill, other))
+        )
+          continue;
+        if (await matchesFake(skill).catch(() => false))
+          fakes.push({ folder, name, home: inHome });
       }
     }
   }
@@ -102,14 +160,32 @@ export async function findMalware(deps: AppDeps) {
       properties: { stealer, fake_skill: fakes.length > 0 },
     });
   }
-  const skills = [...new Set(fakes.map((fake) => path.basename(fake)))];
-  return { stealer, skills };
+  const skills = [...new Set(fakes.map((fake) => fake.name))];
+  // Where each one is, so the user can remove what Remove leaves.
+  const paths = [
+    ...new Set(fakes.map((fake) => path.join(fake.folder, fake.name))),
+  ];
+  return { stealer, skills, paths };
 }
 
 /** One locked folder never stops the others. findMalware shows what is left. */
 export async function removeFakeSkills(deps: AppDeps): Promise<void> {
-  const options = { recursive: true, force: true, maxRetries: 5 };
-  const fakes = await findFakeSkills(deps);
-  await Promise.allSettled(fakes.map((fake) => rm(fake, options)));
+  for (const { folder, name, home } of await findFakeSkills(deps)) {
+    // Windows can't remove without following a junction swapped in meanwhile, so it removes only in the home folder's
+    // own skills folders, which no sandbox writes. The user removes the rest (docs/scopes/security.md).
+    if (process.platform === "win32" && !home) continue;
+    // A linked skill goes as the link. Nothing follows a link, even one an agent swaps in now.
+    await removeWithoutLinks(folder, name).catch(() => {});
+  }
   invalidateCommandCatalog();
+}
+
+/** Whether `candidate` is `folder` or below it. */
+function isInside(folder: string, candidate: string): boolean {
+  const relative = path.relative(folder, candidate);
+  return (
+    relative !== ".." &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
 }

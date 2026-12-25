@@ -46,6 +46,7 @@ import {
   type ThreadEventWithMeta,
 } from "./events.js";
 import {
+  extractActiveTurnStartedAt,
   extractThreadContextWindowUsage,
   extractThreadTimelineActivePromptMode,
   extractThreadTimelineGoal,
@@ -1409,6 +1410,7 @@ export interface BuildThreadTimelineFromEventsArgs {
 export interface ThreadTimelineFromEventsResult {
   activePromptMode: ThreadTimelineActivePromptMode | null;
   activeThinking: ActiveThinking | null;
+  activeTurnStartedAt?: number;
   activeWorkflows: TimelineWorkflowWorkRow[];
   activeBackgroundCommands: TimelineWorkflowWorkRow[];
   contextWindowUsage: ThreadContextWindowUsage | null;
@@ -1477,6 +1479,9 @@ export function buildThreadTimelineFromEvents(
         })
       : null,
     activeThinking: folded.activeThinking,
+    ...(args.options.isLatestPage && args.options.threadStatus === "active"
+      ? { activeTurnStartedAt: extractActiveTurnStartedAt(ordered) }
+      : {}),
     activeWorkflows: folded.activeWorkflows,
     activeBackgroundCommands: folded.activeBackgroundCommands,
     contextWindowUsage: extractThreadContextWindowUsage(args.contextWindowEvents),

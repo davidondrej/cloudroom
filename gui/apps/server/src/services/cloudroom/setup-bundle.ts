@@ -60,11 +60,11 @@ const cleanAuthor = (value: string | null | undefined) =>
   typeof value === "string" ? value.replace(/[\p{Cc}\s]+/gu, " ").trim().slice(0, 80) || null : null;
 const MAX_SETTING_LENGTH = 4_096;
 const SAFE_SETTING = z.union([z.string().max(MAX_SETTING_LENGTH), z.number(), z.boolean(), z.null()]);
-// Settings a setup never carries: this computer's machine server, and the user's safety, Git credential and privacy
+// Settings a setup never carries: this computer's machine server and Lite mode, and the user's safety, Git credential and privacy
 // switches. Apply drops them, so a shared setup can't turn off the command guard or Mac command review (#3694).
 const LOCAL_SETTINGS = {
   machineServerUrl: true, defaultMachineAccess: true, commandGuardEnabled: true, macCommandReviewEnabled: true,
-  machineGitCredentialsEnabled: true, telemetryEnabled: true, bugReportsEnabled: true, streamerMode: true,
+  machineGitCredentialsEnabled: true, telemetryEnabled: true, bugReportsEnabled: true, streamerMode: true, liteMode: true,
 } as const;
 // Plugin settings a setup never carries: arbitrary local commands (`provider-acp.customAgents` can replace shipped
 // ACP agents and hold local paths/env), `custom-instructions.instructions` (which would smuggle past

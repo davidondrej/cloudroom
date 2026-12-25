@@ -84,7 +84,8 @@ export function parseDirectorCommands(raw: string): CmdAction[] {
 
   const out: CmdAction[] = [];
   for (const seg of segments) {
-    const idx = seg.findIndex((t) => !/^[A-Za-z_]\w*=/.test(t));
+    // Skip what can come first: `FOO=1`, `timeout 50`, `then`.
+    const idx = seg.findIndex((t) => !/^(?:[A-Za-z_]\w*=|(?:timeout|if|then|else|do|!|-\S+|[\d.]+[smhd]?)$)/.test(t));
     if (idx < 0 || !/(?:^|\/)room-cli$/.test(seg[idx]!)) continue;
     const [area, sub, ...rest] = seg.slice(idx + 1);
     if (rest.includes("--help") || rest.includes("-h")) continue;
@@ -110,6 +111,7 @@ export function parseDirectorCommands(raw: string): CmdAction[] {
       if (threadId) out.push({ threadId, kind: "retried", sent: null, rule: null, why: null });
     } else if (area === "director" && sub === "learn" && (rest[0] === "approve" || rest[0] === "correct")) {
       const args = rest.slice(1);
+      if (args.includes("--auto")) continue; // A lesson it saved by itself, not the user's correction.
       const threadId = cleanId(readFlag(args, "thread"));
       const words = readFlag(args, "words");
       const meaning = readFlag(args, "meaning");

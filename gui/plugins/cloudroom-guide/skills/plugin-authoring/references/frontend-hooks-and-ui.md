@@ -43,8 +43,9 @@ experimental_openFilePreview(options), experimental_openFileExternally(options) 
   `isSubmitting`, `isSubmittingBlocked`, `submittingBlockedReason`, `layout`,
   and `scope`, which names the kind of composer and its identifiers.
   - `replace(next)` or `replace((current) => next)` sets text and mentions in
-    one change. Omit `attachments` to keep them. Mention ranges must fit the
-    new text.
+    one change. Omit `attachments` to keep them. To add a file, upload it with
+    `useSdk().projects.attachments.upload` and pass what that returns. Mention
+    ranges must fit the new text.
   - `insert(parts, { at?, block? })` adds text or mentions at the cursor, or at
     the `"end"`, which also works off screen. A `{ provider, id, label }` part is
     a pill from one of YOUR `room.ui.registerMentionProvider` providers, resolved

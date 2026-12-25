@@ -1,8 +1,6 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import {
   HARNESS_SWITCH_CONTINUE_TEXT,
   isSoftRefusalCandidate,
@@ -11,6 +9,7 @@ import {
 import { followModel, reconcileReasoningLevel } from "@cloudroom/domain";
 import type { TemplateAgent as LoopAgent } from "../templates.js";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
+import { runGit } from "room-environment-provider-host/git";
 import { z } from "zod";
 import {
   closeAutomationRun,
@@ -99,17 +98,19 @@ export type AgentRunApi = Pick<RoomPluginApi, "realtime" | "log"> & {
   };
 };
 
-const execFileAsync = promisify(execFile);
 const SHA_RE = /^([a-f0-9]{40})\b/i;
 
+/** Runs on every tick, outside any sandbox, so the checkout's own config (an agent or a downloaded folder can write it)
+ *  runs no program: `runGit` turns off its `core.sshCommand`, `uploadpack` and the rest (#3721). */
 async function gitCmd(cwd: string, args: string[]): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync("git", ["-C", cwd, ...args], {
-      timeout: 5_000,
-      maxBuffer: 128 * 1024,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    const { stdout, exitCode } = await runGit(args, {
+      cwd,
+      timeoutMs: 5_000,
+      allowFailure: true,
+      env: { GIT_TERMINAL_PROMPT: "0" },
     });
-    return stdout.trim() || null;
+    return exitCode === 0 ? stdout.trim() || null : null;
   } catch {
     return null;
   }
@@ -1027,6 +1028,51 @@ export async function executeScriptRun(
       }
     }
   }
+}
+
+// Pi and ACP send a refused start or message untyped, so only their own words say a sign-in is needed (#609). Pi: its
+// /login instructions. ACP: its own auth-required error opens the failure, with nothing after it but punctuation or
+// that agent's own sign-in words, for the sign-in dialects of provider-acp's declaration.ts. Any other detail (an MCP
+// server's, a proxy's 407, another agent's login, a 403) keeps its retries.
+const PI_SIGN_IN =
+  /\bUse \/login to log into a provider\b|\bRun '\/login\b[^'\n]*' to re-authenticate\b/u;
+const ACP_AUTH_REQUIRED =
+  /^(?:Command [\w.]+ failed: )?(?:Authentication required|ACP agent is not authenticated)\b(.*)$/su;
+// The server adds the agent's sign-in hint to any auth_required failure whose words don't name its command
+// (thread-lifecycle.ts threadFailureMessage, provider-acp's signInHint): it isn't the agent's words, so it's dropped.
+const ACP_SIGN_IN_HINT = /\. Run `[^`\n]+` on the machine to sign in\.$/u;
+// An agent that exits during startup gets the bridge's own exit line before its stderr (provider-bridge-acp's
+// agent-connection.ts), and Cursor's CLI opens that stderr with "Error: ". Only those are skipped: the agent's stderr
+// must still open with its auth-required words.
+const ACP_STARTUP_EXIT =
+  /^((?:Command [\w.]+ failed: )?)ACP agent "[^"\n]*" exited \(code \d+, signal null\): (?:Error: )?/u;
+// Each agent's own sign-in words: its login command, and signed-out Grok's refusal (#1160).
+const ACP_SIGN_IN_WORDS = new Map([
+  ["acp-cursor", /\b(?:cursor-)?agent login\b/u],
+  ["acp-grok", /\bgrok login\b|^: no auth method id provided\.?$/u],
+  ["acp-antigravity", /\bagy acp --login\b/u],
+]);
+
+/** Whether a Local turn failed on its agent's login: typed `unauthorized`, or untyped with Pi's or ACP's own sign-in
+ *  words. A typed failure keeps its type, and words never count with a 403 in them. */
+export function failedOnSignIn(
+  thread: { providerId: string; executionTarget?: "local" | "cloud" },
+  error: string | null | undefined,
+  errorInfo: { category: string } | null | undefined,
+): boolean {
+  if (thread.executionTarget === "cloud") return false;
+  if (errorInfo) return errorInfo.category === "unauthorized";
+  if (!error || /\b403\b/u.test(error)) return false;
+  if (thread.providerId === "pi") return PI_SIGN_IN.test(error);
+  const own = ACP_SIGN_IN_WORDS.get(thread.providerId);
+  const rest = ACP_AUTH_REQUIRED.exec(
+    error.replace(ACP_SIGN_IN_HINT, "").replace(ACP_STARTUP_EXIT, "$1"),
+  )?.[1];
+  return (
+    own !== undefined &&
+    rest !== undefined &&
+    (/^[\s\p{P}]*$/u.test(rest) || own.test(rest))
+  );
 }
 
 const CLOUDROOM_LIMIT_ERROR =

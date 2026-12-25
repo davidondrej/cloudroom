@@ -53,6 +53,7 @@ interface UseThreadTimelineControllerArgs {
 export interface UseThreadTimelineControllerResult {
   activePromptMode: ThreadTimelineResponse["activePromptMode"];
   activeThinking: ThreadTimelineResponse["activeThinking"];
+  activeTurnStartedAt?: ThreadTimelineResponse["activeTurnStartedAt"];
   activeWorkflows: ThreadTimelineResponse["activeWorkflows"];
   activeBackgroundCommands: ThreadTimelineResponse["activeBackgroundCommands"];
   contextBoundarySeq: ThreadTimelineResponse["contextBoundarySeq"];
@@ -278,6 +279,7 @@ export function useThreadTimelineController({
   return {
     activePromptMode: latestTimeline?.activePromptMode ?? null,
     activeThinking: latestTimeline?.activeThinking ?? null,
+    activeTurnStartedAt: latestTimeline?.activeTurnStartedAt,
     activeWorkflows: latestTimeline?.activeWorkflows ?? [],
     activeBackgroundCommands: latestTimeline?.activeBackgroundCommands ?? [],
     contextBoundarySeq: latestTimeline?.contextBoundarySeq ?? null,

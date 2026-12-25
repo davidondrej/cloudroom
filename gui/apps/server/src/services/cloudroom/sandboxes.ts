@@ -520,44 +520,20 @@ export function cancelMacCodexLogin(): void {
   if (run.child) void killPortableProcess(run.child, "SIGTERM");
 }
 
-/** When the saved Codex access token stops working, in milliseconds, or null when the login has none. */
-function codexTokenExpiry(text: string): number | null {
+/** Whether OpenAI just accepted this Mac's Codex login, which Codex renews on the way. Any doubt (no Codex, offline, too
+ *  slow) is a no: an unproven login could replace a better one in Cloud. An API key has nothing to renew. */
+export async function macCodexLoginWorks(): Promise<boolean> {
   try {
-    const token = (JSON.parse(text) as { tokens?: { access_token?: unknown } }).tokens?.access_token;
-    const exp = typeof token === "string" ? (JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString()) as { exp?: unknown }).exp : null;
-    return typeof exp === "number" ? exp * 1000 : null;
-  } catch { return null; }
-}
-const isCodexAuthError = (message: unknown): boolean => {
-  if (typeof message !== "string" || !message) return false;
-  const err = message.toLowerCase();
-  return ["401", "403", "unauthorized", "not logged in", "not authenticated", "refresh token", "authentication token", "invalid_token", "revoked", "expired", "token"].some(s => err.includes(s));
-};
-
-/** True only when this Mac's Codex login is dead: its access token is past expiry (or `verifyLive` was requested after
- *  a Cloud refusal) and Codex itself could not verify or renew it. An offline Mac or missing CLI counts as signed in, so
- *  working logins behave as before. */
-export async function macCodexLoginExpired(verifyLive = false): Promise<boolean> {
-  const raw = await readFile(codexAuthPath(), "utf8").catch(() => "");
-  const expiry = codexTokenExpiry(raw);
-  if (verifyLive) {
-    try {
-      const parsed = JSON.parse(raw) as { OPENAI_API_KEY?: unknown; tokens?: { access_token?: unknown; refresh_token?: unknown } };
-      const hasKey = typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.length > 0;
-      const hasTokens = typeof parsed.tokens?.access_token === "string" && parsed.tokens.access_token.length > 0;
-      if (!hasKey && !hasTokens) return true;
-      if (hasKey && !hasTokens) return false;
-    } catch { return true; }
-  } else if (expiry === null || Date.now() < expiry) {
-    return false;
-  }
-  // No Codex found counts as signed in, like a failed start: never a bare `codex` PATH lookup (#96).
+    const login = JSON.parse(await readFile(codexAuthPath(), "utf8")) as { OPENAI_API_KEY?: unknown; tokens?: { access_token?: unknown } };
+    if (!login.tokens?.access_token) return Boolean(login.OPENAI_API_KEY);
+  } catch { return false; }
+  // Never a bare `codex` PATH lookup (#96).
   const codex = findCliExecutable("codex");
   if (!codex) return false;
   return new Promise(resolve => {
     const child = spawnPortableProcess({ command: codex, args: ["app-server"], stdio: ["pipe", "pipe", "ignore"], timeout: 20_000, windowsHide: true });
     let settled = false;
-    const end = (expired: boolean) => { if (settled) return; settled = true; resolve(expired); killPortableProcess(child, "SIGTERM"); };
+    const end = (works: boolean) => { if (settled) return; settled = true; resolve(works); killPortableProcess(child, "SIGTERM"); };
     const send = (message: object) => child.stdin?.write(`${JSON.stringify(message)}\n`);
     child.stdin?.on("error", () => end(false));
     child.on("error", () => end(false));
@@ -566,7 +542,7 @@ export async function macCodexLoginExpired(verifyLive = false): Promise<boolean>
     child.stdout?.on("data", (chunk: Buffer) => {
       buffer += chunk.toString();
       for (let at; (at = buffer.indexOf("\n")) >= 0; buffer = buffer.slice(at + 1)) {
-        let message: { id?: unknown; error?: { message?: unknown }; result?: { account?: { type?: unknown } | null; requiresOpenaiAuth?: unknown; rateLimits?: unknown } };
+        let message: { id?: unknown; result?: { account?: { type?: unknown } | null; rateLimits?: unknown } };
         try { message = JSON.parse(buffer.slice(0, at)); } catch { continue; }
         if (message.id === 1) {
           send({ method: "initialized" });
@@ -574,18 +550,11 @@ export async function macCodexLoginExpired(verifyLive = false): Promise<boolean>
           send({ id: 2, method: "account/read", params: { refreshToken: true } });
         }
         if (message.id === 2) {
-          if (message.error) { end(isCodexAuthError(message.error.message)); continue; }
-          if (message.result?.account === null && message.result.requiresOpenaiAuth === true) { end(true); continue; }
-          if (verifyLive && message.result?.account?.type === "chatgpt") {
-            send({ id: 3, method: "account/rateLimits/read", params: {} });
-            continue;
-          }
-          end(false);
+          const type = message.result?.account?.type;
+          if (type === "chatgpt") send({ id: 3, method: "account/rateLimits/read", params: {} });
+          else end(type === "apiKey");
         }
-        if (message.id === 3) {
-          if (message.error) { end(isCodexAuthError(message.error.message)); continue; }
-          end(!message.result?.rateLimits);
-        }
+        if (message.id === 3) end(Boolean(message.result?.rateLimits));
       }
     });
     send({ id: 1, method: "initialize", params: { clientInfo: { name: "cloudroom", version: "1" } } });
@@ -3331,8 +3300,10 @@ export class SandboxDirectory {
   removeLogin(name: Exclude<SandboxLogin, "mcp">): Promise<void> {
     const signal = this.session.signal;
     return this.withLogins(async () => {
-      await this.call({ action: "remove", name }, "logins", await this.bind(signal));
+      const only = await this.bind(signal), remember = await this.rememberedUploads(only.account.userId);
+      await this.call({ action: "remove", name }, "logins", only);
       this.uploaded.delete(name);
+      await remember();
       this.invalidateAutomations();
       if (name === "claude") cloudClaude = null;
     });

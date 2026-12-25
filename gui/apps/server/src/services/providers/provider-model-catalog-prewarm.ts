@@ -2,6 +2,7 @@ import { getHost } from "@cloudroom/db";
 import type { LoggedWorkSessionDeps } from "../../types.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import { listSystemProviderInfosForHost } from "../system/execution-options.js";
+import { isLiteMode } from "../system/lite-mode.js";
 
 const PER_HOST_CONCURRENCY = 2;
 const GLOBAL_CONCURRENCY = 4;
@@ -84,6 +85,8 @@ export function installProviderModelCatalogPrewarm(
           Number(right.id === defaultProviderId) -
           Number(left.id === defaultProviderId),
       );
+    // Lite mode loads the other agents' lists when they are clicked in the picker.
+    if (isLiteMode()) queue.splice(1);
     const providerCount = queue.length;
     await Promise.all(
       Array.from({ length: PER_HOST_CONCURRENCY }, async () => {

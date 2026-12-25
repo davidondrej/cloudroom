@@ -245,6 +245,7 @@ class DesktopBrowserBrokerServer implements DesktopBrowserBroker {
       this.peers.size >= BROKER_LIMITS.maxPeers ||
       !this.isAuthorized(req)
     ) {
+      socket.on("error", () => socket.destroy());
       socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       return;
     }

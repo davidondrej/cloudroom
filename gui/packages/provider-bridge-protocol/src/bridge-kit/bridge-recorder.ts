@@ -81,9 +81,9 @@ export function createRecordingLineSplitter(
 // rule from scripts/provider-recordings/redact.mjs. Lines with nothing to mask
 // are written byte-for-byte so replay stays exact.
 const CREDENTIAL_KEY =
-  /(token|secret|password|passwd|apikey|cookie|authorization|credentials?)$/;
+  /(token|secret|password|passwd|apikey|cookie|authorization|credentials?|loopgrant)$/;
 const SECRET_ENV_KEY =
-  /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|AUTH)/i;
+  /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|AUTH|LOOP_GRANT)/i;
 const ENV_MAP_KEYS = new Set(["env", "envVars", "environment"]);
 // Forward match (no lookbehind) keeps this linear on long whitespace runs.
 const BEARER_VALUE = /(bearer\s+)[A-Za-z0-9._~+/-]{20,}=*/gi;

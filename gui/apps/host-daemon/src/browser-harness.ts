@@ -8,12 +8,13 @@ import {
 } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { join } from "node:path";
+import { BROWSER_HARNESS_LOCK } from "./browser-harness-lock.js";
 import { installWindowsBrowserHarness } from "./browser-harness-windows.js";
 
 // browser-harness for Local threads (ADR 0190). Agents run `browser-harness` exactly as upstream
 // documents. The first run installs a pinned copy into Cloudroom's data folder; every run drives the
-// user's own browser with telemetry and update checks off. Kept free of `${` and backslashes so the
-// template literal is the script verbatim.
+// user's own browser with telemetry and update checks off. Kept free of backslashes and of `${`, but for the one that
+// adds the hashed lock, so the template literal is the script verbatim.
 const SHIM = `#!/bin/sh
 # Written by the Cloudroom host daemon (ADR 0190); edits are overwritten.
 set -e
@@ -62,18 +63,22 @@ if ! ready; then
     curl -fsSL --proto '=https' "https://github.com/astral-sh/uv/releases/download/$uv_version/uv-$target.tar.gz" -o "$tmp/uv.tgz"
     [ "$(sha256 "$tmp/uv.tgz")" = "$sum" ] || { echo 'browser-harness: uv checksum mismatch' >&2; exit 1; }
     tar -xzf "$tmp/uv.tgz" -C "$tmp"
+    # Every package pinned and hash-checked, wheels only (#5439): a new PyPI release never installs, and no build code runs.
+    cat > "$tmp/requirements.txt" <<'REQ'
+${BROWSER_HARNESS_LOCK}
+REQ
     export UV_PYTHON_INSTALL_DIR="$home/python" UV_CACHE_DIR="$home/cache" UV_PYTHON_PREFERENCE=only-managed UV_NO_CONFIG=1
     rm -rf "$venv"
     "$tmp/uv-$target/uv" venv --quiet --python 3.12 "$venv"
-    if ! "$tmp/uv-$target/uv" pip install --quiet --python "$venv/bin/python" "browser-harness==$version"; then
+    if ! "$tmp/uv-$target/uv" pip install --quiet --python "$venv/bin/python" --require-hashes --only-binary :all: -r "$tmp/requirements.txt"; then
       # uv's own connection can fail where curl's works (#4330): uv also reads the proxy set in macOS System Settings,
       # and a firewall can hold a new program. Retry with every PyPI download through curl: uv still resolves and checks
       # hashes, against a mirror on loopback that this Python serves only while uv runs.
       echo 'browser-harness: uv could not install from PyPI directly; retrying with downloads through curl...' >&2
-      "$venv/bin/python" -I - "$tmp/uv-$target/uv" "$venv/bin/python" "browser-harness==$version" <<'PY'
+      "$venv/bin/python" -I - "$tmp/uv-$target/uv" "$venv/bin/python" "browser-harness==$version" "$tmp/requirements.txt" <<'PY'
 import os, subprocess, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-uv, python, spec = sys.argv[1:4]
+uv, python, spec, lock = sys.argv[1:5]
 nl, errors = chr(10), []
 class Mirror(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -106,8 +111,8 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 # A proxy uv reads must not carry the loopback mirror. uv waits while curl fetches a whole file before answering.
 no_proxy = ",".join(filter(None, ("127.0.0.1", os.environ.get("NO_PROXY") or os.environ.get("no_proxy"))))
 env = dict(os.environ, NO_PROXY=no_proxy, no_proxy=no_proxy, UV_HTTP_TIMEOUT="300")
-code = subprocess.run([uv, "pip", "install", "--quiet", "--python", python, "--index-url", base.decode() + "/simple/", spec],
-                      env=env, stdin=subprocess.DEVNULL).returncode
+code = subprocess.run([uv, "pip", "install", "--quiet", "--python", python, "--index-url", base.decode() + "/simple/",
+                       "--require-hashes", "--only-binary", ":all:", "-r", lock], env=env, stdin=subprocess.DEVNULL).returncode
 if code and errors:
     print(f"browser-harness: installing {spec} failed: uv could not download it, and curl could not either ({errors[0]}). "
           "Check that this computer can open https://pypi.org and https://files.pythonhosted.org, then retry.", file=sys.stderr)

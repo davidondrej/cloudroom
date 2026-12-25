@@ -245,6 +245,19 @@ function parseGoalStatePayload(
   };
 }
 
+/** When the running turn began, also if no message started it. */
+export function extractActiveTurnStartedAt(
+  events: readonly ThreadEventWithMeta[],
+): number | undefined {
+  let startedAt: number | undefined;
+  for (const { event, meta } of events) {
+    if ("parentToolCallId" in event && event.parentToolCallId) continue;
+    if (event.type === "turn/started") startedAt = meta.createdAt;
+    if (event.type === "turn/completed") startedAt = undefined;
+  }
+  return startedAt;
+}
+
 export function extractThreadTimelineGoal(
   events: readonly ThreadEventWithMeta[],
 ): ThreadTimelineGoal | null {

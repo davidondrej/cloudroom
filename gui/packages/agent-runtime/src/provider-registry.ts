@@ -39,7 +39,9 @@ export function createProviderForId(
       ? {}
       : { bridgeBundleDir: adapterOptions.bridgeBundleDir },
   );
-  const processArgs = workerArgs.concat(
+  // Same V8 nursery cap as the server and host daemon.
+  const processArgs = ["--max-semi-space-size=8"].concat(
+    workerArgs,
     [source.artifactPath, pluginId, dataDir],
     adapterOptions.bridgeTempDir === undefined
       ? []

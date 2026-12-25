@@ -6,10 +6,12 @@ import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import {
   CALLER_PROOF_REQUIRED_CODE,
   CALLER_PROOF_REQUIRED_MESSAGE,
+  LOOP_GRANT_ENV,
+  LOOP_GRANT_HEADER,
 } from "@cloudroom/config/caller-proof";
 import { RESERVED_ROOM_CLI_COMMANDS } from "@cloudroom/domain/plugin-cli";
 
-import { CLI_READ_TIMEOUT_MS } from "../client.js";
+import { CLI_READ_TIMEOUT_MS, cliFetch } from "../client.js";
 import {
   CORE_COMMAND_GROUPS,
   pluginProxyCandidate,
@@ -639,6 +641,47 @@ describe("findPluginCliCommand", () => {
 describe("runPluginCliCommand", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it("sends its thread's loop grant only to this computer's Cloudroom, with a loop report or its own archive (#5023)", async () => {
+    vi.stubEnv("ROOM_THREAD_ID", "thr_a");
+    vi.stubEnv(LOOP_GRANT_ENV, "grant-a");
+    const fetchMock = vi.fn(async (url: unknown) =>
+      String(url).endsWith("/cli")
+        ? Response.json({ exitCode: 0 })
+        : new Response("{}", { status: 404 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const sent = async (send: () => Promise<unknown>) => {
+      fetchMock.mockClear();
+      await send();
+      const [, init] = fetchMock.mock.calls.at(-1) as unknown as [
+        unknown,
+        RequestInit?,
+      ];
+      return new Headers(init?.headers).get(LOOP_GRANT_HEADER);
+    };
+    const sink = new Writable({ write: (_chunk, _enc, cb) => cb() });
+    const report =
+      (baseUrl: string, argv = ["report", "--outcome", "done"]) =>
+      () =>
+        runPluginCliCommand(baseUrl, "automations", argv, {
+          stdout: sink,
+          stderr: sink,
+        });
+    const post = (path: string) => () =>
+      cliFetch(`http://127.0.0.1:9${path}`, { method: "POST" });
+
+    expect(await sent(report("http://127.0.0.1:9"))).toBe("grant-a");
+    expect(await sent(post("/api/v1/threads/thr_a/archive-all"))).toBe(
+      "grant-a",
+    );
+    expect(await sent(report("http://cloudroom.invalid"))).toBeNull();
+    for (const argv of [["runs", "loop_1"], ["wake", "15m"], ["list"]])
+      expect(await sent(report("http://127.0.0.1:9", argv))).toBeNull();
+    expect(await sent(post("/api/v1/threads/thr_b/archive-all"))).toBeNull();
+    expect(await sent(post("/api/v1/threads"))).toBeNull();
   });
 
   it("says a wake may already exist when a gateway loses its answer (#3414)", async () => {

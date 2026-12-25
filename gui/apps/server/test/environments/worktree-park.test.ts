@@ -1151,7 +1151,7 @@ it("keeps a teleported worktree for 2 days, whatever cleans up meanwhile (#4923)
       activateTeleport: async () => status,
     } as unknown as CloudroomClient);
     const input = JSON.stringify({
-      id, threadId, model, reasoning, hostId: host.id, environmentId: environment.id, workspacePath: tree,
+      id, threadId, model, reasoning, serviceTier: "default", hostId: host.id, environmentId: environment.id, workspacePath: tree,
       sessions: [{ threadId }], queued: [], queuedIds: [], stopped: true,
       manifest: { workspace: "project", files: [{ path: "draft.txt", size: 5, kind: "project" }] },
     });

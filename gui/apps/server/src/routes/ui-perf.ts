@@ -4,6 +4,7 @@ import { browserRequestProblem } from "../browser-request-guard.js";
 import { resolveRequestAppSurface } from "../request-context.js";
 import type { AppDeps } from "../types.js";
 import { reportAppReady } from "../services/cloudroom/setup-telemetry.js";
+import { isLiteMode } from "../services/system/lite-mode.js";
 import type { UiHealthSample } from "../services/system/telemetry.js";
 
 const boundedInt = (max: number) => z.number().int().nonnegative().max(max);
@@ -145,6 +146,7 @@ export function registerUiPerfRoutes(app: Hono, deps: AppDeps): void {
       deps.telemetry.recordDesktopCpu(sample.data.desktopCpuPct, sample.data.elapsedMs, {
         ...(sample.data.gpuMode ? { gpu_mode: sample.data.gpuMode } : {}),
         ...(sample.data.displayServer ? { display_server: sample.data.displayServer } : {}),
+        lite_mode: isLiteMode(),
       });
       return context.body(null, 204);
     }

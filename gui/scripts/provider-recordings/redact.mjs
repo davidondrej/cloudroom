@@ -52,7 +52,7 @@ const TOKEN_PATTERNS = [
 const AUTHORIZATION_PATTERN =
   /("|\\")[Aa]uthorization\1\s*:\s*("|\\")(?:(?!\2)[^\\]|\\.)*\2/g;
 const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
-const SECRET_ENV_KEY = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|AUTH)/i;
+const SECRET_ENV_KEY = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|AUTH|LOOP_GRANT)/i;
 const ENV_MAP_KEYS = new Set(["env", "envVars", "environment"]);
 const RECORD_DIR_ENV = "ROOM_PROVIDER_BRIDGE_RECORD_DIR";
 
@@ -160,6 +160,15 @@ function redactValue(value, key, catalogContext) {
     for (const [childKey, childValue] of Object.entries(value)) {
       if (isEnvMap(childKey, childValue)) {
         out[childKey] = redactEnvMap(childValue);
+        continue;
+      }
+      if (
+        childKey.startsWith("shell_environment_policy.set.") &&
+        SECRET_ENV_KEY.test(childKey.slice("shell_environment_policy.set.".length)) &&
+        typeof childValue === "string" &&
+        childValue !== ""
+      ) {
+        out[childKey] = "REDACTED";
         continue;
       }
       out[childKey] = redactValue(childValue, childKey, catalogContext);

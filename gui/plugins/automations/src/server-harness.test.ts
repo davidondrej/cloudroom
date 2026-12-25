@@ -5,6 +5,7 @@ import {
   PluginContextStaleError,
   type FakePluginHost,
 } from "@cloudroom/plugin-sdk/testing";
+import { setAutomationEnabled } from "./data.js";
 import plugin from "./server.js";
 import { createAutomationService } from "./service.js";
 import {
@@ -46,6 +47,7 @@ const rpcMethods = [
   "paused_loops",
   "wake_events",
   "running_in_thread",
+  "loop_grant",
   "scans_agent_sessions",
   "scans_card",
   "plan_loops",
@@ -1421,10 +1423,23 @@ describe("automations server plugin harness", () => {
   });
 
   it("disables automations targeting a deleted thread", async () => {
-    const { harness } = await bootAutomationsPlugin();
+    const { bb, harness } = await bootAutomationsPlugin();
     const automation = await createAgentAutomation(harness, {
       name: "Thread target",
       targetThreadId: THREAD_ID,
+    });
+    // One waiting for its agent's sign-in stops waiting: signing in later can't wake it with no thread (#609).
+    const held = await createAgentAutomation(harness, {
+      name: "Held",
+      targetThreadId: THREAD_ID,
+    });
+    setAutomationEnabled(bb.storage.database() as never, {
+      projectId: PROJECT_ID,
+      automationId: held.id,
+      enabled: false,
+      nextRunAt: null,
+      pauseReason: "sign_in",
+      pauseMeta: "codex",
     });
 
     await harness.emitThreadEvent("thread.deleted", {
@@ -1444,6 +1459,25 @@ describe("automations server plugin harness", () => {
     expect(disabled).toMatchObject({
       enabled: false,
       nextRunAt: null,
+      lastError: "target thread deleted",
+    });
+    await harness.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        projectId: PROJECT_ID,
+        providerId: "codex",
+      }),
+      lastAssistantText: null,
+    });
+    expect(
+      automationResponseSchema.parse(
+        await harness.callRpc("automations_get", {
+          projectId: PROJECT_ID,
+          automationId: held.id,
+        }),
+      ),
+    ).toMatchObject({
+      enabled: false,
+      pause: { reason: "thread_deleted" },
       lastError: "target thread deleted",
     });
 

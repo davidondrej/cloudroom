@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/sidebar.js";
 import { useSidebarNavigationThreadSelection } from "@/hooks/queries/sidebar-navigation-query";
 import { useSidebarPreload } from "@/hooks/useCloudThreadWake";
+import { useLiteMode } from "@/hooks/useLiteMode";
 import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
 import { useRouteState } from "@/hooks/useRouteState";
 import { useSidebarScrollJankMonitor, useSlowRenderSpan } from "@/lib/perf";
@@ -106,7 +107,8 @@ export function AppSidebar({
   useSidebarPreload(sidebarRef, revision);
   useSidebarScrollJankMonitor(sidebarRef, hiddenHosted);
 
-  const preloadOff = hiddenHosted || isCompactViewport || isPointerCoarse;
+  const preloadOff =
+    useLiteMode() || hiddenHosted || isCompactViewport || isPointerCoarse;
   useShortcutTargetPreload(
     sidebarRef,
     activeProjectId,

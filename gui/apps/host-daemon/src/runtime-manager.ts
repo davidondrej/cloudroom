@@ -61,7 +61,7 @@ const MAINTENANCE_WORKSPACE_DIR = "provider-maintenance-workspace";
 const DEFAULT_MAINTENANCE_IDLE_TIMEOUT_MS = 60_000;
 // Release each individual maintenance bridge shortly after its own probe finishes so startup
 // discovery does not keep 10+ bridges pinned in RAM under the shared 60 s runtime timer.
-const DEFAULT_MAINTENANCE_PROVIDER_IDLE_TIMEOUT_MS = 4_000;
+const DEFAULT_MAINTENANCE_PROVIDER_IDLE_TIMEOUT_MS = 250;
 const MAX_EXIT_STDERR_CHARS = 4_000;
 const TERMINATION_SIGNALS = new Set([
   "SIGKILL",

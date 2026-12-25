@@ -11,6 +11,7 @@ import {
   archiveConfirmationIdsAtom,
   pendingArchiveIdsAtom,
 } from "@/hooks/cache-owners/thread-archive-cache";
+import { isLiteWindow } from "@/hooks/useLiteMode";
 import { fetchWithAppSurface } from "@/lib/shell/surface";
 import {
   isDocumentVisible,
@@ -106,7 +107,7 @@ export function useSidebarPreload(
       }
       timer = undefined;
       const content = root.querySelector<HTMLElement>(SIDEBAR_CONTENT_SELECTOR);
-      if (!content || !isDocumentVisible() || !document.hasFocus()) return;
+      if (!content || isLiteWindow() || !isDocumentVisible() || !document.hasFocus()) return;
       const box = content.getBoundingClientRect();
       const top = Math.max(box.top, 0);
       const bottom = Math.min(box.bottom, window.innerHeight);

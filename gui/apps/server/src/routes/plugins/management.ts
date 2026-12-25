@@ -14,6 +14,7 @@ import {
   MACHINE_ALLOWED_PLUGIN_RPCS,
   scopeMachineConnectCliArgs,
 } from "../../machine-access-guard.js";
+import { loopGrantThread } from "../../caller-access.js";
 import { getGateAuthKind } from "../../request-context.js";
 import {
   ALWAYS_ENABLED_PLUGIN_ERROR,
@@ -191,7 +192,10 @@ export function registerPluginManagementRoutes(
     }
 
     const denial = checkLocalPluginAccess(context, deps);
-    if (denial) {
+    // The gate let a sandboxed loop run's own `loop report` in on its thread's grant (#5023).
+    const granted =
+      pluginId === "automations" ? loopGrantThread(context) : undefined;
+    if (denial && !(denial.status === 401 && granted !== undefined)) {
       return context.json({ ok: false, error: denial.error }, denial.status);
     }
 
@@ -206,6 +210,12 @@ export function registerPluginManagementRoutes(
         { ok: false, error: "expected { argv: string[] }" },
         400,
       );
+    }
+    if (
+      denial &&
+      (payload.argv[0] !== "report" || payload.threadId !== granted)
+    ) {
+      return context.json({ ok: false, error: denial.error }, denial.status);
     }
 
     const firstArg = payload.argv[0];

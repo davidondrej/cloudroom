@@ -24,11 +24,12 @@ import {
 } from "./background-commands.js";
 import type { CodexBridgeCommand } from "./bridge-protocol.js";
 import {
+  buildCodexErrorData,
   CHILD_REQUEST_TIMEOUT_MS,
+  classifyCodexLaunchError,
   CODE_MODE_RESTART_REASON,
   computeConstructionSignature,
   decodeCodexOptions,
-  describeCodexLaunchError,
   ignoredResultSchema,
   INTERRUPT_SETTLE_TIMEOUT_MS,
   NO_ACTIVE_TURN_RE,
@@ -75,15 +76,14 @@ export function rejectWithCodexError(
   id: string | number,
   error: unknown,
 ): void {
-  const message = describeCodexLaunchError(error);
-  const recovery = state.recordArchivedRefusal(message);
-  if (recovery !== null) {
-    state.io.sendError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, message, {
-      recovery,
-    });
-    return;
-  }
-  state.io.sendError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, message);
+  const classified = classifyCodexLaunchError(error);
+  const recovery = state.recordArchivedRefusal(classified.message);
+  state.io.sendError(
+    id,
+    BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+    classified.message,
+    buildCodexErrorData(classified, recovery),
+  );
 }
 
 /** Resolve Plan/Default collaboration mode for a turn (#3077). */

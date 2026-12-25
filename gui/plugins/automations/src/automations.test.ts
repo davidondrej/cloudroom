@@ -68,6 +68,7 @@ import {
   closeAutomationRunForSettledThread,
   errorMessage,
   executeAgentRun,
+  failedOnSignIn,
   reconcileRunningAutomationRuns,
 } from "./run.js";
 import {
@@ -95,6 +96,10 @@ function createScheduledAutomation(
   nextRunAt: number,
   id = "auto_test",
   cron = "* * * * *",
+  agent: {
+    providerId?: string;
+    agents?: { providerId: string; model: string }[];
+  } = {},
 ) {
   return createAutomation(db, {
     id,
@@ -115,6 +120,7 @@ function createScheduledAutomation(
       reasoningLevel: "medium",
       permissionMode: "accept-edits",
       environment: { type: "project-default" },
+      ...agent,
     },
     origin: "human",
     createdByThreadId: null,
@@ -1310,6 +1316,162 @@ describe("automation data access", () => {
       enabled: true,
       nextRunAt: 60_000,
       lastError: null,
+    });
+  });
+
+  it("reads a Pi or ACP failed login from its own words only when the failure is untyped (#609)", () => {
+    const pi =
+      "Command thread.start failed: No API key found for anthropic.\n\nUse /login to log into a provider.";
+    const start = "Command thread.start failed: ";
+    const exited = `${start}ACP agent "cursor-agent" exited (code 1, signal null): `;
+    const hint = (command: string) =>
+      `Run \`${command}\` on the machine to sign in.`;
+    // As the ACP bridge and the server report them.
+    const cases: Array<[string, string, string | null, boolean]> = [
+      ["pi", pi, null, true],
+      ["pi", `Run '/login anthropic' to re-authenticate.`, null, true],
+      [
+        "acp-cursor",
+        `${start}Authentication required. ${hint("cursor-agent login")}`,
+        null,
+        true,
+      ],
+      [
+        "acp-grok",
+        `${start}Authentication required: no auth method id provided. ${hint("grok login")}`,
+        null,
+        true,
+      ],
+      [
+        "acp-cursor",
+        `${start}Authentication required: run cursor-agent login`,
+        null,
+        true,
+      ],
+      // The agent exited during startup: the bridge's exit line comes first, then the agent's own stderr.
+      [
+        "acp-cursor",
+        `${exited}Error: Authentication required. Run 'agent login'. ${hint("cursor-agent login")}`,
+        null,
+        true,
+      ],
+      [
+        "acp-cursor",
+        `${exited}Segfault\nAuthentication required. Run 'agent login'. ${hint("cursor-agent login")}`,
+        null,
+        false,
+      ],
+      // A proxy's or an MCP server's auth error, an agent with no login command, other words or agents, a 403.
+      ["acp-cursor", `${start}407 Proxy Authentication Required`, null, false],
+      // Other words after it: the server's sign-in hint isn't the agent's.
+      [
+        "acp-cursor",
+        `${start}Authentication required for MCP server github. ${hint("cursor-agent login")}`,
+        null,
+        false,
+      ],
+      [
+        "acp-cursor",
+        `${start}Authentication required. Run 'claude /login'. ${hint("cursor-agent login")}`,
+        null,
+        false,
+      ],
+      [
+        "acp-cursor",
+        `${start}MCP server github: Authentication required. Run gh auth login. ${hint("cursor-agent login")}`,
+        null,
+        false,
+      ],
+      ["acp-opencode", `${start}Authentication required`, null, false],
+      ["pi", "Command turn.submit failed: fetch failed", null, false],
+      [
+        "claude-code",
+        `${start}Authentication required: run agent login`,
+        null,
+        false,
+      ],
+      [
+        "acp-grok",
+        `${start}Authentication required (403). ${hint("grok login")}`,
+        null,
+        false,
+      ],
+      // A typed failure keeps its type, 403s included.
+      ["acp-grok", "403 workspace denied", "unauthorized", true],
+      ["pi", pi, "rate-limit", false],
+    ];
+    for (const [providerId, error, category, held] of cases) {
+      const errorInfo = category ? { category } : null;
+      expect(
+        failedOnSignIn(
+          { providerId, executionTarget: "local" },
+          error,
+          errorInfo,
+        ),
+        error,
+      ).toBe(held);
+    }
+    expect(
+      failedOnSignIn({ providerId: "pi", executionTarget: "cloud" }, pi, null),
+    ).toBe(false);
+  });
+
+  it("settles a failed login's run with the reads of any failed run, held or not (#609)", () => {
+    const selects: string[] = [];
+    const db = new Database(":memory:", {
+      verbose: (sql) => {
+        if (/^\s*SELECT/u.test(String(sql))) selects.push(String(sql));
+      },
+    });
+    for (const migration of migrations) db.exec(migration);
+    createOnceAutomation(db, 1000);
+    for (const id of ["auto_plain", "auto_other"])
+      createScheduledAutomation(db, 1000, id);
+    createScheduledAutomation(db, 1000, "auto_turns", undefined, {
+      agents: [
+        { providerId: "codex", model: "gpt-5" },
+        { providerId: "claude-code", model: "opus" },
+      ],
+    });
+    createScheduledAutomation(db, 1000, "auto_held", undefined, {
+      providerId: "acp-grok",
+    });
+    const reads = (id: string, signIn?: string) => {
+      const claim = claimAutomationScheduledRun(db, {
+        automationId: id,
+        expectedNextRunAt: 1000,
+        newNextRunAt: id === "auto_once" ? null : 60_000,
+        now: 1000,
+      });
+      if (!claim.advanced) throw new Error("claim failed");
+      selects.length = 0;
+      closeAutomationRun(db, {
+        runId: claim.run.id,
+        status: "failed",
+        error: "OAuth session expired",
+        threadId: "thr_1",
+        now: 1001,
+        ...(signIn === undefined ? {} : { signIn }),
+      });
+      return selects.length;
+    };
+    const plain = reads("auto_plain");
+    // One-time, take-turns and fallback runs fail as any other; the loop's own agent holds it.
+    expect([
+      reads("auto_once", "codex"),
+      reads("auto_turns", "codex"),
+      reads("auto_other", "claude-code"),
+      reads("auto_held", "acp-grok"),
+    ]).toEqual([plain, plain, plain, plain]);
+    expect(getAutomation(db, "auto_other")).toMatchObject({
+      enabled: true,
+      consecutiveFailures: 1,
+    });
+    expect(getAutomation(db, "auto_held")).toMatchObject({
+      enabled: false,
+      pauseReason: "sign_in",
+      consecutiveFailures: 0,
+      lastError: "Sign in to Grok again. OAuth session expired",
     });
   });
 
@@ -3899,6 +4061,27 @@ describe("automation CLI --script-file", () => {
       const one = await t.cli.run(["update", id, ...base, "--agent", "codex,gpt-6.1-sol,low"], {});
       expect(JSON.parse(one.stdout!).execution).toMatchObject({ model: "gpt-6.1-sol", reasoningLevel: "low" });
       expect(JSON.parse(one.stdout!).execution.agents).toBeUndefined();
+      // Waiting for its agent's sign-in, an edit on that agent keeps it waiting; agents that take turns end it (#609).
+      const pause = { pauseReason: "sign_in", pauseMeta: "codex" } as const;
+      setAutomationEnabled(t.db, {
+        projectId: "proj_test",
+        automationId: id,
+        enabled: false,
+        nextRunAt: null,
+        lastError: "Sign in to Codex again.",
+        ...pause,
+      });
+      await t.cli.run(["update", id, ...base, "--agent", "codex,gpt-5"], {});
+      expect(getAutomation(t.db, id)).toMatchObject(pause);
+      const turns = ["--agent", "codex,gpt-5", "--agent", "codex,gpt-6.1-sol"];
+      await t.cli.run(["update", id, ...base, ...turns], {});
+      expect(getAutomation(t.db, id)).toMatchObject({
+        enabled: true,
+        nextRunAt: expect.any(Number),
+        pauseReason: null,
+        pauseMeta: null,
+        lastError: null,
+      });
       expect((await t.cli.run(["update", id, ...base, "--agent", "codex"], {})).stderr).toContain("use PROVIDER,MODEL[,REASONING]");
       expect((await t.cli.run(["update", id, ...base, "--agent", "codex,gpt-5", "--model", "x"], {})).stderr).toContain("not both");
     } finally {
@@ -4858,6 +5041,7 @@ describe("loop fallback", () => {
       reasoningLevel: "high",
     };
     const threadUpdates: Record<string, unknown>[] = [];
+    let switchFails = false;
     const sdk = {
       cloudroom: {
         automations: async () => ({
@@ -4892,6 +5076,7 @@ describe("loop fallback", () => {
         stop: async () => ({}),
         defaultExecutionOptions: async () => ({ ...thread }),
         update: async (args: Record<string, unknown>) => {
+          if (switchFails) return null;
           threadUpdates.push(args);
           Object.assign(thread, {
             ...(args.providerId ? { providerId: args.providerId } : {}),
@@ -5065,6 +5250,68 @@ describe("loop fallback", () => {
     expect(thread.providerId).toBe("claude-code");
     expect(thread.model).toBe("claude-opus-5-5");
     expect(threadUpdates.at(-1)).toMatchObject({ threadId: "thr_local_dead", providerId: "claude-code", model: "claude-opus-5-5" });
+    // One --agent switches the thread too. A wait for sign-in ends only once it did, and never by an edit of a webhook loop (#609).
+    const hold = { pauseReason: "sign_in", pauseMeta: "claude-code" } as const;
+    const held = (automationId: string) =>
+      setAutomationEnabled(db, {
+        projectId: "proj_test",
+        automationId,
+        enabled: false,
+        nextRunAt: null,
+        ...hold,
+      });
+    const toCodex = (automationId: string) =>
+      service.update({
+        projectId: "proj_test",
+        automationId,
+        agent: {
+          agents: [
+            {
+              providerId: "codex",
+              model: "gpt-6.3-astra",
+              reasoningLevel: "high",
+            },
+          ],
+        },
+      });
+    held("auto_same_dead");
+    switchFails = true;
+    await toCodex("auto_same_dead");
+    expect(getAutomation(db, "auto_same_dead")).toMatchObject(hold);
+    switchFails = false;
+    await toCodex("auto_same_dead");
+    expect(thread.providerId).toBe("codex");
+    expect(getAutomation(db, "auto_same_dead")).toMatchObject({
+      enabled: true,
+      pauseReason: null,
+    });
+    createAutomation(db, {
+      id: "auto_hook",
+      projectId: "proj_test",
+      name: "Hook",
+      enabled: true,
+      origin: "human",
+      createdByThreadId: null,
+      nextRunAt: null,
+      trigger: { triggerType: "webhook" },
+      runMode: "agent",
+      execution: {
+        mode: "agent",
+        prompt: "check",
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        reasoningLevel: "high",
+        permissionMode: "full",
+        environment: {
+          type: "host",
+          hostId: "host-mac",
+          workspace: { type: "personal" },
+        },
+      },
+    });
+    held("auto_hook");
+    await toCodex("auto_hook");
+    expect(getAutomation(db, "auto_hook")).toMatchObject(hold);
   });
 
   it("gates Local Uncensored soft-refusal fallback on eligible+accepted, backs off after failure, and treats Cloudroom 402 as a limit", async () => {
@@ -5465,6 +5712,27 @@ it("scans_start leads with Codex's default model when the account doesn't list g
     model: "gpt-6.2-sol",
     reasoningLevel: "xhigh",
   });
+});
+
+it("cloud_keys asks the website for the keys where the loop's runs start, and never turns a bad answer into none (#5425)", async () => {
+  const automations = vi.fn(
+    async (_input: unknown): Promise<{ names?: string[] }> => ({
+      names: ["A_KEY"],
+    }),
+  );
+  const rpc = createRpcHandlers(
+    {} as never,
+    { cloudroom: { automations } } as never,
+  );
+  expect(await rpc.cloud_keys({ id: "loop_1" })).toEqual({ names: ["A_KEY"] });
+  expect(automations).toHaveBeenCalledWith({
+    action: "loop_keys",
+    id: "loop_1",
+  });
+  automations.mockResolvedValueOnce({});
+  await expect(rpc.cloud_keys({ id: "loop_1" })).rejects.toThrow(
+    "API keys are unavailable.",
+  );
 });
 
 describe("scans_start on the Free plan (#2645)", () => {

@@ -11,12 +11,15 @@ export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day:
 /** The account's first hard Uncensored strike that it has not confirmed yet (docs/scopes/uncensored.md). */
 export type Strike = { at: number; label: string; detail: string; step?: string };
 export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
-type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null; byHand?: boolean; halfOff?: boolean };
+type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null; strike?: Strike | null; softStrike?: Strike | null; localHandoff?: LocalHandoff | null; byHand?: boolean; halfOff?: boolean; releaseNotes?: ReleaseNotes | null };
+/** The card after an update: this account's own fixes, then what is new. Three rows in all. */
+export type ReleaseNotes = { version: string; fixed: string[]; lines: string[] };
 type Unsaved = { popup: Popup | "star_card"; detail?: Detail };
 const PATH = "/api/v1/cloudroom/popups";
 const PLAN_LOOPS_PATH = "/api/v1/cloudroom/plan-loops";
 const STRIKE_PATH = "/api/v1/cloudroom/strike";
 const HANDOFF_PATH = "/api/v1/cloudroom/local-handoff";
+const NOTES_PATH = "/api/v1/cloudroom/release-notes";
 // The website saves a strike a few seconds after the message that caused it.
 const STRIKE_CHECK_MS = 8_000;
 const KEY = ["cloudroom-popups"];
@@ -191,6 +194,18 @@ export function useLocalHandoff() {
   }, [client, handoff]);
   const seen = dismissed && dismissed.threadId === handoff?.threadId && dismissed.at === handoff.at;
   return { handoff: seen ? null : handoff, dismiss };
+}
+
+/** "New in v222" after an update (docs/scopes/release-notes.md), riding on the shared pop-up query. `dismiss` is for good. */
+export function useReleaseNotes() {
+  const notes = usePopupState().data?.releaseNotes ?? null;
+  const client = useQueryClient();
+  const dismiss = useCallback(() => {
+    if (!client.getQueryData<State | null>(KEY)?.releaseNotes) return;
+    client.setQueryData<State | null>(KEY, (current) => current && { ...current, releaseNotes: null });
+    void fetchWithAppSurface(NOTES_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => undefined);
+  }, [client]);
+  return { notes, dismiss };
 }
 
 let strikeCheck: ReturnType<typeof setTimeout> | null = null;

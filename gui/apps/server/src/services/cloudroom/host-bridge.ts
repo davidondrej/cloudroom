@@ -478,13 +478,13 @@ export class CloudHostBridge {
   snapshotSystemPrompt(
     db: DbQueryConnection,
     thread: Pick<Thread, "id" | "projectId" | "providerId">,
-    vps: boolean,
+    sandboxes: { vpsConnected: boolean; currentPlan(): string | null },
     projectNote: string | undefined,
     ownCore = false,
   ) {
     const context = { threadId: thread.id, projectId: thread.projectId };
     const system_prompt = [
-      cloudroomSystemPrompt(this.deps.db, "cloud", { vps, ownCore, uncensored: thread.providerId === "uncensored" }),
+      cloudroomSystemPrompt(this.deps.db, "cloud", { vps: sandboxes.vpsConnected, ownCore, uncensored: thread.providerId === "uncensored", free: !ownCore && sandboxes.currentPlan() === "free" }),
       cloudPluginInstructions(db, context, { organization: ownCore ? "include" : "exclude" }),
       projectNote,
     ].filter(Boolean).join("\n\n") || undefined;

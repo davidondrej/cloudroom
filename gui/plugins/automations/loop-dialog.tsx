@@ -247,7 +247,7 @@ export type LoopDialogLoop = {
   fallback?: boolean;
   runsOn: string;
   /** A fresh-thread Cloud loop's picked API keys and `.env` (null: all of them, ADR 0342), or what other loops get. */
-  secrets: { picked: string[] | null } | { fixed: string };
+  secrets: { picked: string[] | null; loop: string } | { fixed: string };
   /** Whether a Cloud loop's runs may use `room-cli mac`, decoupled from `secrets` (omitted on Local loops). */
   macAccess?:
     | { allowed: boolean; computer?: CloudAutomation["computer"] }
@@ -1157,6 +1157,7 @@ export function LoopDialog({
                   </ReadOnlyValue>
                 ) : (
                   <SecretsPicker
+                    loop={loop.secrets.loop}
                     picked={secrets}
                     className={QUIET_CONTROL}
                     onChange={(value) => {
@@ -1449,7 +1450,7 @@ export function CloudLoopDialog({
           ? "Cloud · new thread each run"
           : "Cloud · same thread",
       secrets: automation.new_thread
-        ? { picked: automation.secrets ?? null }
+        ? { picked: automation.secrets ?? null, loop: automation.id }
         : { fixed: "Same as its thread" },
       macAccess: automation.new_thread
         ? automation.environment_id

@@ -83,6 +83,7 @@ import {
 import { providerInputsControlRequired } from "@/components/pickers/environment-provider-inputs";
 import { useMachineProviderInputs } from "@/components/pickers/machine-provider-inputs";
 import { formatModelLoadErrorText } from "@/components/pickers/model-load-error-message";
+import { isLocalEngine } from "@/components/pickers/model-picker-option";
 import {
   UncensoredGateDialog,
   useUncensoredSubmitGate,
@@ -1150,9 +1151,7 @@ export function NewThreadComposer({
   } = useUncensoredSubmitGate(selectedProviderId);
   const isLocalOnlyModel =
     activeModel?.localOnly === true ||
-    /^(?:custom:)?(?:ollama|lmstudio|lm-studio|llamacpp|llama\.cpp|vllm|mlx|localai|local)(?:[:/]|$)/iu.test(
-      activeModel?.routeProviderId ?? selectedModel ?? "",
-    );
+    isLocalEngine(activeModel?.routeProviderId ?? selectedModel ?? "");
   const executionTarget = macIsOff()
     ? "cloud"
     : cloudLocked || isLocalOnlyModel
@@ -2318,7 +2317,7 @@ export function NewThreadComposer({
             environment: {
               cloud: {
                 selected: executionTarget === "cloud" && !landsOnVps,
-                unavailableReason: isLocalOnlyModel ? "Local models run on this computer" : null,
+                unavailableReason: isLocalOnlyModel ? "This model requires a Local thread" : null,
                 ...(cloudLocked ? { note: CLOUD_LOCKED_REASON } : {}),
                 // A fork stays in its source thread's environment, so it has none to pick.
                 ...(locks.baseBranch ? {} : { environments: cloudEnvironments, environment: cloudEnvironment }),

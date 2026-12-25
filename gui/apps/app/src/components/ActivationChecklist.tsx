@@ -230,7 +230,8 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
 
 const onResize = (notify: () => void) => { window.addEventListener("resize", notify); return () => window.removeEventListener("resize", notify); };
 
-function useIsComposing(): boolean {
+/** True on the new-thread page. */
+export function useIsComposing(): boolean {
   const { pathname } = useLocation();
   return pathname === getRootComposeRoutePath() || matchPath(LEGACY_PROJECT_COMPOSE_ROUTE_PATH, pathname) !== null;
 }

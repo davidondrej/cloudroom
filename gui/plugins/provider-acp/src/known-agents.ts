@@ -372,7 +372,9 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     installUrl: "https://openclaw.ai",
     installer: {
       scriptUrl: "https://openclaw.ai/install.sh",
+      powershellUrl: "https://openclaw.ai/install.ps1",
       args: ["--no-onboard"],
+      powershellArgs: ["-NoOnboard"],
     },
     visibility: "installed",
     dialect: "openclaw",
@@ -416,7 +418,10 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     icon: declaredIcon("droid"),
     signInCommand: "droid",
     installUrl: "https://docs.factory.com/droid-cli/quickstart",
-    installer: { scriptUrl: "https://app.factory.ai/cli" },
+    installer: {
+      scriptUrl: "https://app.factory.ai/cli",
+      powershellUrl: "https://app.factory.ai/cli/windows",
+    },
     visibility: "installed",
     primaryModels: [
       "claude-opus-5-5",
@@ -484,7 +489,8 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     displayName: "Kimi Code",
     icon: declaredIcon("kimi"),
     signInCommand: "kimi login",
-    installUrl: "https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started",
+    installUrl:
+      "https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started",
     // The bridge swaps in code.kimi.com on a machine Kimi would place in mainland China: the installer writes
     // ~/.kimi-code/region from its mirror, and that picks where the first `kimi login` goes (#4396).
     installer: {
@@ -515,8 +521,10 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     signInCommand: "a0",
     installUrl: "https://github.com/agent0ai/a0-connector",
     installer: {
-      scriptUrl: "https://raw.githubusercontent.com/agent0ai/a0-connector/main/install.sh",
-      powershellUrl: "https://raw.githubusercontent.com/agent0ai/a0-connector/main/install.ps1",
+      scriptUrl:
+        "https://raw.githubusercontent.com/agent0ai/a0-connector/main/install.sh",
+      powershellUrl:
+        "https://raw.githubusercontent.com/agent0ai/a0-connector/main/install.ps1",
     },
     visibility: "installed",
     dialect: "agent-zero",

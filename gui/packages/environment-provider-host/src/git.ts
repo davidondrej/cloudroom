@@ -107,6 +107,17 @@ export const GIT_NO_FETCH_ENV = {
  */
 const PROGRAM_KEY =
   /^(?:alias\..+|filter\..*\.(?:clean|smudge|process)|diff\.(?:external|.*\.(?:textconv|command))|merge\..*\.driver|remote\..*\.(?:uploadpack|receivepack|vcs)|credential\.(?:.*\.)?helper|core\.(?:sshcommand|askpass|editor|alternaterefscommand|gitproxy|unsetenvvars)|sequence\.editor|gpg\.(?:.*\.)?program|gpg\.ssh\.defaultkeycommand|gc\.recentobjectshook|lfs\.(?:extension\..*\.(?:clean|smudge)|customtransfer\..*\.path))$/isu;
+/**
+ * A program key that a tool reading `git config --list` line by line, each line up to its first "=", finds in this
+ * entry and Git doesn't: before an "=" in the key, or on a later line of the value. Git LFS, which the user's own
+ * filter runs, reads its config so. The same check as Core's `hidden_program` in core/src/git.rs: keep both alike.
+ */
+function hiddenProgram(key: string, value: string): string | undefined {
+  return [key, ...value.split(/[\n\r]/u).slice(1)]
+    .filter((line) => line.includes("="))
+    .map((line) => line.slice(0, line.indexOf("=")).trim())
+    .find((name) => PROGRAM_KEY.test(name));
+}
 /** A config hook's key (Git 2.54+): `hook.<name>.command` runs on each `hook.<name>.event`. The name is the subsection. */
 const HOOK_KEY = /^hook\.(.*)\.[^.]+$/su;
 /** Git uses the first of these (or runs them all), so no later setting overrides the checkout's: turn off what would run them. */
@@ -144,6 +155,10 @@ interface RepoConfigSafety {
   proxyOff: boolean;
   askPassOff: boolean;
   filtersOff: boolean;
+  /** Filters whose `clean` or `process` is off, by name, so `git add` stores their files as they are. */
+  offFilters: string[];
+  /** Filters made not `required` whose `clean` or `process` still runs: if that fails, `git add` stores the file as it is. */
+  requiredOff: string[];
 }
 const NO_SAFETY: RepoConfigSafety = {
   settings: "",
@@ -151,6 +166,8 @@ const NO_SAFETY: RepoConfigSafety = {
   proxyOff: false,
   askPassOff: false,
   filtersOff: false,
+  offFilters: [],
+  requiredOff: [],
 };
 const repoConfigSafetyByCwd = new Map<
   string,
@@ -179,7 +196,7 @@ function runsOnlyInstalledProgram(key: string, value: string): boolean {
 function withSafety(
   env: NodeJS.ProcessEnv,
   safety: RepoConfigSafety,
-): { env: NodeJS.ProcessEnv; filtersOff: boolean } {
+): { env: NodeJS.ProcessEnv; filtersOff: boolean; offFilters: string[]; requiredOff: string[] } {
   return {
     env: {
       ...env,
@@ -202,6 +219,8 @@ function withSafety(
           }),
     },
     filtersOff: safety.filtersOff,
+    offFilters: safety.offFilters,
+    requiredOff: safety.requiredOff,
   };
 }
 
@@ -231,11 +250,15 @@ async function stampFiles(
  * The environment for a Git call that runs no program the checkout's own config (`.git/config`, its worktree config
  * and their includes) names, keeping the user's global and system values (#3721). Only that config is untrusted:
  * agents and downloaded folders can write it. Each such program falls back to what Git runs when it is unset, or is
- * off. `filtersOff` says a filter of the checkout is off, so files can read differently than in the user's own Git.
+ * off. `filtersOff` says a filter of the checkout is off, so files can read differently than in the user's own Git;
+ * `offFilters` names the filters that then have no program left, so `git add` stores their files as they are, and
+ * `requiredOff` the ones made not `required` whose program for `git add` still runs.
  * Every config hook is off by name, whoever set it, since these calls run no hooks. `hooksOnly` turns off only those,
  * and the checkout's `core.unsetEnvVars`, which could drop them.
  * Reads the config with `git config`, which runs nothing, and keeps the answer for the folder until a config file or
- * `.git` changes. Throws for a hook, or a checkout program, whose key no setting can name ("=" in it, or not UTF-8).
+ * `.git` changes. Throws for a hook, or a checkout program, whose key no setting can name ("=" in it, or not UTF-8),
+ * and for a checkout entry that hides a program key from Git where Git LFS finds it. Git before 2.26 can't tell the
+ * checkout's config apart, so it then runs unguarded, or throws when `strict`.
  */
 export async function repoConfigSafety(
   cwd: string,
@@ -244,8 +267,9 @@ export async function repoConfigSafety(
     signal?: AbortSignal;
     timeoutMs?: number;
     hooksOnly?: boolean;
+    strict?: boolean;
   },
-): Promise<{ env: NodeJS.ProcessEnv; filtersOff: boolean }> {
+): Promise<{ env: NodeJS.ProcessEnv; filtersOff: boolean; offFilters: string[]; requiredOff: string[] }> {
   const result = (safety: RepoConfigSafety) =>
     withSafety(
       options.env,
@@ -342,6 +366,12 @@ export async function repoConfigSafety(
   } catch (error) {
     // Git before 2.26 can't name scopes, so it runs as it did before this check.
     if ((error as { code?: unknown }).code === 129) {
+      if (options.strict === true) {
+        throw new WorkspaceError(
+          "untrusted_git_config",
+          `Cloudroom needs Git 2.26 or later to run Git safely in ${cwd}. Update Git, then try again.`,
+        );
+      }
       return result(NO_SAFETY);
     }
     // Callers read a failed Git's output as text.
@@ -426,6 +456,13 @@ export async function repoConfigSafety(
     ) {
       cacheable = false;
     }
+    const hidden = trusted ? undefined : hiddenProgram(key, value);
+    if (hidden !== undefined) {
+      throw new WorkspaceError(
+        "untrusted_git_config",
+        `Cloudroom runs no Git in ${cwd}: its own Git config sets ${key}, which Git LFS reads as ${hidden}, a program Cloudroom can't turn off. Remove it from the repository's config.`,
+      );
+    }
     const hook = HOOK_KEY.exec(key);
     if (hook !== null) {
       // Off whoever set it, as these calls run no hooks: the checkout's `hook.<name>.event` can put the user's own
@@ -467,6 +504,15 @@ export async function repoConfigSafety(
   let proxyOff = false;
   let askPassOff = false;
   let filtersOff = false;
+  const offFilters = new Set<string>();
+  const requiredOff = new Set<string>();
+  // Whether a key still runs a program: unset, a user or installed value, or turned off to the user's last value.
+  const runs = (key: string): boolean | undefined => {
+    const group = groups.get(key);
+    if (group === undefined) return undefined;
+    const last = group.off ? group.keep.at(-1) : `${key}=*`;
+    return last !== undefined && last.length > key.length + 1;
+  };
   for (const [name, group] of groups) {
     if (!group.off) continue;
     if (name === "core.gitproxy") {
@@ -478,9 +524,17 @@ export async function repoConfigSafety(
     // Off, then the user's own values again.
     settings.push(`${name}=${UNSET_PROGRAMS.get(name) ?? ""}`, ...group.keep);
     // A required filter that runs nothing fails every status and checkout.
-    const filter = /^filter\.(.*)\.[a-z]+$/su.exec(name);
-    if (filter !== null) settings.push(`filter.${filter[1]}.required=false`);
+    const filter = /^filter\.(.*)\.([a-z]+)$/su.exec(name);
     filtersOff ||= /^(?:filter|lfs)\./u.test(name);
+    if (filter !== null) {
+      settings.push(`filter.${filter[1]}.required=false`);
+      // `git add` runs a filter's `process`, or its `clean` when no `process` is set.
+      if (runs(`filter.${filter[1]}.process`) ?? runs(`filter.${filter[1]}.clean`)) requiredOff.add(filter[1]!);
+      else if (/^(?:clean|process)$/u.test(filter[2]!)) offFilters.add(filter[1]!);
+    } else if (/^lfs\.extension\..*\.clean$/isu.test(name) && !runs(name)) {
+      // Git LFS runs its extensions' too.
+      offFilters.add("lfs");
+    }
     askPassOff ||= name === "core.askpass" && group.keep.length === 0;
   }
   settings.push(...hooks);
@@ -497,6 +551,8 @@ export async function repoConfigSafety(
     proxyOff,
     askPassOff,
     filtersOff,
+    offFilters: [...offFilters],
+    requiredOff: [...requiredOff],
   };
   // Command-line values come from this call's environment, which the next call may not share.
   if (cacheable && !(keepsCommandLine && settings.length > 0)) {

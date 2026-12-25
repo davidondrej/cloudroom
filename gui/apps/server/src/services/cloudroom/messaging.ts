@@ -192,7 +192,7 @@ export class CloudMessaging {
           ...(this.rt.host.getAppSettings().codexContextWindow !== null
             ? { codex_context_window: this.rt.host.getAppSettings().codexContextWindow! }
             : {}),
-          ...this.rt.host.snapshotSystemPrompt(tx, made, this.rt.sandboxes.vpsConnected, projectNote, !sandbox),
+          ...this.rt.host.snapshotSystemPrompt(tx, made, this.rt.sandboxes, projectNote, !sandbox),
           ...(request.serviceTier && request.serviceTier !== "default" ? { service_tier: request.serviceTier } : {}),
           ...(request.baseBranch ? { base_branch: request.baseBranch } : {}),
           ...(codeFrom ? { code_from: codeFrom } : {}), ...keys, ...personal(request),

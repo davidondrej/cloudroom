@@ -147,7 +147,7 @@ function formatModelDescription(model: PiCatalogModel): string {
       ? "Uncensored coding & reasoning (vision)"
       : "Uncensored coding & reasoning";
   }
-  if (model.localOnly || isLocalProviderId(model.provider)) {
+  if (isLocalProviderId(model.provider)) {
     const engineLabel = LOCAL_ENGINE_LABELS[model.provider] ?? model.provider;
     return `Local model via ${engineLabel}`;
   }

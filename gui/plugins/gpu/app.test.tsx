@@ -43,7 +43,7 @@ it("opens with no choice focused", () => {
 });
 
 it.each([
-  ["Approve", { approve: true }],
+  ["Approve · ~21,000 credits", { approve: true }],
   ["Deny", { approve: false }],
 ])("%s sends its own answer", (name, value) => {
   const { slot, submit } = render();
@@ -55,7 +55,7 @@ it("shows a failed storage approval and lets the user retry with the displayed p
   const volume = { name: "models", credits_per_gb_month: 80 };
   const { slot, submit } = render(volume);
   submit.mockRejectedValueOnce(new Error("Price changed"));
-  const approve = slot.getByRole("button", { name: "Approve" });
+  const approve = slot.getByRole("button", { name: /^Approve/ });
   fireEvent.click(approve);
   expect((await slot.findByRole("alert")).textContent).toContain("Price changed");
   fireEvent.click(approve);

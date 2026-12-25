@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useState } from "react";
 import {
   matchPath,
   Navigate,
@@ -22,6 +22,7 @@ import { useAppTheme } from "./hooks/useAppTheme";
 import { useFaviconColorSync } from "@/lib/theme/favicon";
 import { useDesktopThemeSync } from "./hooks/useDesktopThemeSync";
 import { usePluginFrontendBoot } from "./hooks/usePluginFrontendBoot";
+import { useLiteMode } from "./hooks/useLiteMode";
 import { useStreamerModeSync } from "./hooks/useStreamerModeSync";
 import {
   markRouteContentPainted,
@@ -275,6 +276,10 @@ export function App() {
   usePluginFrontendBoot();
   useStreamerModeSync();
   useRememberPluginNavPanelChrome();
+  const liteMode = useLiteMode();
+  useLayoutEffect(() => {
+    document.documentElement.toggleAttribute("data-lite", liteMode);
+  }, [liteMode]);
 
   return (
     <QuickCreateProjectProvider>

@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
 import { constants, existsSync } from "node:fs";
 import {
@@ -6,18 +7,17 @@ import {
   mkdir,
   readdir,
   readFile,
+  realpath,
   rm,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 import {
   GIT_NO_FETCH_ENV,
   gitSafetyArgs,
-  withConfigHooksOff,
+  repoConfigSafety,
 } from "@cloudroom/host-workspace";
 
-const execGit = promisify(execFile);
 const SAVE_MESSAGE =
   "Cloudroom: save unfinished work before removing the worktree";
 const NOTES = "private";
@@ -49,8 +49,9 @@ const STATUS = [
   "status",
   "--porcelain",
   "--untracked-files=all",
-  "--ignore-submodules=none",
+  "--ignore-submodules=dirty",
 ];
+const MAX_SUBMODULE_DEPTH = 32;
 // Unmerged paths in `STATUS`: committing them would bury the conflict (#5194).
 const UNMERGED = /^(?:DD|AU|UD|UA|DU|AA|UU) /mu;
 // Verifies HEAD's commit, trees, and blobs plus this worktree's index objects
@@ -180,6 +181,12 @@ function describeWorktreeSaveError(error: unknown): WorktreeSaveError {
     reason = "a submodule has uncommitted changes";
   } else if (tag === "Unmerged changes") {
     reason = UNMERGED_REASON;
+  } else if (tag === "Custom filters") {
+    reason = "repository uses custom Git filters";
+  } else if (tag === "Untrusted submodule config") {
+    reason = "repository has unsupported submodule config";
+  } else if (tag === "Invalid submodule path") {
+    reason = "a submodule path could not be read";
   } else if (typeof rawCode === "string") {
     reason =
       ERRNO_REASONS[rawCode] ??
@@ -200,28 +207,384 @@ function describeWorktreeSaveError(error: unknown): WorktreeSaveError {
 /** Where a parked worktree's own ignored files wait, next to its notes. */
 export const ownIgnoredDir = (notesDir: string) => `${notesDir}.ignored`;
 
-async function git(folder: string, args: string[]): Promise<string> {
+function baseGitEnv(extraEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    ...(process.env.LC_ALL
+      ? {
+          LC_CTYPE: process.env.LC_CTYPE ?? process.env.LC_ALL,
+          LC_ALL: "",
+        }
+      : {}),
+    LC_MESSAGES: "C",
+    LANGUAGE: "C",
+    ...GIT_NO_FETCH_ENV,
+    ...extraEnv,
+  };
+}
+
+async function safeGitEnv(
+  folder: string,
+  extraEnv?: NodeJS.ProcessEnv,
+): Promise<{ env: NodeJS.ProcessEnv; filtersOff: boolean }> {
+  return repoConfigSafety(folder, { env: baseGitEnv(extraEnv) });
+}
+
+function runGitFile(
+  folder: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  options?: { input?: string; encoding: "buffer" },
+): Promise<Buffer>;
+function runGitFile(
+  folder: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  options?: { input?: string; encoding?: "utf8" },
+): Promise<string>;
+function runGitFile(
+  folder: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  options?: { input?: string; encoding?: "utf8" | "buffer" },
+): Promise<string | Buffer> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      "git",
+      [...gitSafetyArgs(), "-C", folder, ...args],
+      {
+        encoding: options?.encoding ?? "utf8",
+        env,
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: 60_000,
+        windowsHide: true,
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          const failure = error as Error & {
+            stdout?: string | Buffer;
+            stderr?: string | Buffer;
+          };
+          failure.stdout = stdout;
+          failure.stderr = stderr;
+          reject(failure);
+        } else {
+          resolve(stdout);
+        }
+      },
+    );
+    if (options?.input !== undefined) {
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(options.input);
+    } else {
+      child.stdin?.end();
+    }
+  });
+}
+
+async function git(
+  folder: string,
+  args: string[],
+  options?: { env?: NodeJS.ProcessEnv; input?: string },
+): Promise<string> {
   // Big enough that a long list of ignored files is never cut off.
-  // Never lazy-fetch from a promisor remote during automatic parking (#2189), nor run the folder's config hooks.
-  return (
-    await execGit("git", [...gitSafetyArgs(), "-C", folder, ...args], {
-      timeout: 60_000,
-      maxBuffer: 64 * 1024 * 1024,
-      env: await withConfigHooksOff(folder, {
-        ...process.env,
-        ...(process.env.LC_ALL
-          ? {
-              LC_CTYPE: process.env.LC_CTYPE ?? process.env.LC_ALL,
-              LC_ALL: "",
-            }
-          : {}),
-        LC_MESSAGES: "C",
-        LANGUAGE: "C",
-        ...GIT_NO_FETCH_ENV,
-      }),
-      windowsHide: true,
-    })
-  ).stdout;
+  // Never lazy-fetch from a promisor remote during automatic parking (#2189),
+  // nor run programs or config hooks named by the checkout's own Git config.
+  const { env } = await safeGitEnv(folder, options?.env);
+  return runGitFile(folder, args, env, {
+    ...(options?.input !== undefined ? { input: options.input } : {}),
+  });
+}
+
+async function gitBytes(
+  folder: string,
+  args: string[],
+  extraEnv?: NodeJS.ProcessEnv,
+): Promise<Buffer> {
+  const { env } = await safeGitEnv(folder, extraEnv);
+  return runGitFile(folder, args, env, { encoding: "buffer" });
+}
+
+async function gitlinkPaths(
+  folder: string,
+  extraEnv?: NodeJS.ProcessEnv,
+): Promise<string[]> {
+  const listed = await gitBytes(
+    folder,
+    ["ls-files", "-s", "-z", "--full-name", "--", ":/"],
+    extraEnv,
+  );
+  const paths = new Set<string>();
+  const gitlink = Buffer.from("160000 ");
+  for (let start = 0; start < listed.length; ) {
+    const end = listed.indexOf(0, start);
+    if (end < 0) throw new Error("Invalid submodule path");
+    const entry = listed.subarray(start, end);
+    start = end + 1;
+    if (!entry.subarray(0, gitlink.length).equals(gitlink)) continue;
+    const tab = entry.indexOf("\t");
+    const rel = entry.subarray(tab + 1);
+    // Lossy decoding would check a different directory and miss unsaved edits.
+    if (tab < 0 || !rel.length || !isUtf8(rel)) {
+      throw new Error("Invalid submodule path");
+    }
+    paths.add(rel.toString("utf8"));
+  }
+  return [...paths];
+}
+
+function missingOnly(error: NodeJS.ErrnoException): null {
+  if (error.code === "ENOENT") return null;
+  throw error;
+}
+
+async function resolveInitializedGitlink(
+  realRoot: string,
+  rel: string,
+): Promise<string | null> {
+  const subPath = path.join(realRoot, rel);
+  const subStat = await lstat(subPath).catch(missingOnly);
+  if (subStat === null || !subStat.isDirectory()) return null;
+
+  const realSub = await realpath(subPath);
+  const relReal = path.relative(realRoot, realSub);
+  if (relReal === "" || relReal.startsWith("..") || path.isAbsolute(relReal)) {
+    throw new Error("Submodule path escapes worktree");
+  }
+
+  // An uninitialized submodule directory has no `.git` entry and no worktree.
+  const dotGit = await lstat(path.join(realSub, ".git")).catch(missingOnly);
+  return dotGit === null ? null : realSub;
+}
+
+/**
+ * Checks submodules and nested gitlinks for uncommitted work by inspecting each
+ * one under its own `repoConfigSafety` with `GIT_CEILING_DIRECTORIES`, instead
+ * of letting outer `git status` spawn an unguarded child Git inside them.
+ */
+async function hasDirtySubmodule(
+  folder: string,
+  visited = new Set<string>(),
+  depth = 0,
+  extraEnv?: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  const realRoot = await realpath(folder);
+  if (visited.has(realRoot)) return false;
+  visited.add(realRoot);
+
+  const subs = await gitlinkPaths(realRoot, extraEnv);
+  if (subs.length === 0) return false;
+  if (depth >= MAX_SUBMODULE_DEPTH) {
+    throw new Error("Submodule nesting limit exceeded");
+  }
+
+  for (const rel of subs) {
+    const realSub = await resolveInitializedGitlink(realRoot, rel);
+    if (realSub === null) continue;
+
+    // Prevent Git from walking back up to the parent repo on an empty/broken `sub/.git`.
+    const subEnv: NodeJS.ProcessEnv = {
+      GIT_CEILING_DIRECTORIES: path.dirname(realSub),
+    };
+    const { filtersOff } = await safeGitEnv(realSub, subEnv);
+    if (filtersOff) return true;
+    const subStatus = await git(realSub, STATUS, { env: subEnv });
+    if (subStatus !== "") return true;
+    if (await operationUnderWay(realSub, subEnv)) return true;
+    if (await hasDirtySubmodule(realSub, visited, depth + 1, subEnv)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Stages working-tree changes without letting `git add -A` spawn an unguarded
+ * child Git inside initialized gitlinks, then updates those gitlinks directly.
+ */
+async function stageAll(folder: string): Promise<void> {
+  const realRoot = await realpath(folder);
+  const subs = await gitlinkPaths(realRoot);
+  const initializedSubs: string[] = [];
+  for (const sub of subs) {
+    if ((await resolveInitializedGitlink(realRoot, sub)) !== null) {
+      initializedSubs.push(sub);
+    }
+  }
+  if (initializedSubs.length === 0) {
+    await git(folder, ["add", "-A"]);
+    return;
+  }
+  const pathspecs =
+    [":/", ...initializedSubs.map((sub) => `:(top,exclude,literal)${sub}`)].join(
+      "\0",
+    ) + "\0";
+  await git(
+    folder,
+    ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+    { input: pathspecs },
+  );
+  await git(
+    folder,
+    [
+      "update-index",
+      "--add",
+      "--remove",
+      "--ignore-skip-worktree-entries",
+      "-z",
+      "--stdin",
+    ],
+    { input: `${initializedSubs.join("\0")}\0` },
+  );
+}
+
+function parseSubmoduleIgnoreNames(listing: Buffer): string[] {
+  const prefix = "submodule.";
+  const suffix = ".ignore";
+  const names = new Set<string>();
+  for (let start = 0; start < listing.length; ) {
+    const end = listing.indexOf(0, start);
+    const entry = listing.subarray(start, end < 0 ? listing.length : end);
+    start = end < 0 ? listing.length : end + 1;
+    if (entry.length === 0) continue;
+    const split = entry.indexOf(0x0a);
+    const keyBytes = split < 0 ? entry : entry.subarray(0, split);
+    const key = keyBytes.toString("utf8");
+    if (
+      !key.startsWith(prefix) ||
+      !key.endsWith(suffix) ||
+      keyBytes.length < prefix.length + suffix.length
+    ) {
+      continue;
+    }
+    const nameBytes = keyBytes.subarray(
+      prefix.length,
+      keyBytes.length - suffix.length,
+    );
+    const name = nameBytes.toString("utf8");
+    if (
+      /[\0\r\n=]/u.test(name) ||
+      !Buffer.from(name, "utf8").equals(nameBytes)
+    ) {
+      throw new Error("Untrusted submodule config");
+    }
+    names.add(name);
+  }
+  return [...names];
+}
+
+async function resolveRootRefOid(
+  folder: string,
+  name: string,
+): Promise<string | null> {
+  if (await hasRef(folder, name)) {
+    const oid = (
+      await git(folder, ["show-ref", "--verify", "--hash", name])
+    ).trim();
+    if (/^[0-9a-f]{40,64}$/iu.test(oid)) return oid;
+    throw new Error("Untrusted submodule config");
+  }
+  const refPath = (await git(folder, ["rev-parse", "--git-path", name])).trim();
+  if (refPath === "") return null;
+  const fullPath = path.resolve(folder, refPath);
+  const stat = await lstat(fullPath).catch(missingOnly);
+  if (stat === null) return null;
+  if (!stat.isFile()) throw new Error("Untrusted submodule config");
+  const oid = (await readFile(fullPath, "utf8")).trim();
+  if (!/^[0-9a-f]{40,64}$/iu.test(oid)) {
+    throw new Error("Untrusted submodule config");
+  }
+  return oid;
+}
+
+/**
+ * Overrides `diff.ignoreSubmodules` and every `submodule.<name>.ignore` from
+ * config or `.gitmodules` (worktree, index, `HEAD`, and `MERGE_AUTOSTASH`) so
+ * `git commit` (including empty commits and `MERGE_AUTOSTASH` stash-apply
+ * status output) never spawns a child Git inside a submodule.
+ */
+async function submoduleIgnoreArgs(folder: string): Promise<string[]> {
+  const names = new Set<string>();
+  const collect = (listing: Buffer) => {
+    for (const name of parseSubmoduleIgnoreNames(listing)) names.add(name);
+  };
+  collect(await gitBytes(folder, ["config", "--list", "--includes", "-z"]));
+
+  const gmPath = path.join(folder, ".gitmodules");
+  const gmStat = await lstat(gmPath).catch(missingOnly);
+  if (gmStat !== null) {
+    if (!gmStat.isFile()) throw new Error("Untrusted submodule config");
+    collect(
+      await gitBytes(folder, [
+        "config",
+        "--no-includes",
+        "--file",
+        gmPath,
+        "--list",
+        "-z",
+      ]),
+    );
+  }
+
+  const blobOids = new Set<string>();
+  const indexed = await git(folder, ["ls-files", "-s", "-z", "--", ".gitmodules"]);
+  for (const entry of indexed.split("\0")) {
+    if (entry === "") continue;
+    const match = /^(100644|100755) ([0-9a-f]{40,64}) \d+\t\.gitmodules$/iu.exec(
+      entry,
+    );
+    if (!match) throw new Error("Untrusted submodule config");
+    blobOids.add(match[2]!);
+  }
+
+  const treeishes = ["HEAD"];
+  const autostashOid = await resolveRootRefOid(folder, "MERGE_AUTOSTASH");
+  if (autostashOid !== null) {
+    treeishes.push(autostashOid);
+    const parents = (
+      await git(folder, ["show", "-s", "--format=%P", autostashOid])
+    )
+      .trim()
+      .split(/\s+/u)
+      .filter(Boolean);
+    treeishes.push(...parents);
+  }
+
+  for (const treeish of treeishes) {
+    const listed = await git(folder, [
+      "ls-tree",
+      "-z",
+      treeish,
+      "--",
+      ".gitmodules",
+    ]);
+    for (const entry of listed.split("\0")) {
+      if (entry === "") continue;
+      const match =
+        /^(100644|100755) blob ([0-9a-f]{40,64})\t\.gitmodules$/iu.exec(entry);
+      if (!match) throw new Error("Untrusted submodule config");
+      blobOids.add(match[2]!);
+    }
+  }
+
+  for (const oid of blobOids) {
+    collect(
+      await gitBytes(folder, [
+        "config",
+        "--no-includes",
+        "--blob",
+        oid,
+        "--list",
+        "-z",
+      ]),
+    );
+  }
+
+  return [
+    "-c",
+    "diff.ignoreSubmodules=dirty",
+    ...[...names].flatMap((name) => ["-c", `submodule.${name}.ignore=dirty`]),
+  ];
 }
 
 /**
@@ -292,6 +655,12 @@ export async function saveWorktreeWork(
 ): Promise<string | null> {
   let saved: { branch: string; commit: string; parent: string } | null = null;
   try {
+    // Refuse to park when repo-local custom filters (e.g. git-crypt or an
+    // untrusted clean filter) had to be disabled, so files are never committed
+    // unfiltered or without running the user's filter (#3721).
+    if ((await safeGitEnv(folder)).filtersOff) {
+      throw new Error("Custom filters");
+    }
     // Another checkout can take the folder over meanwhile, so each step first
     // checks it still has this branch at this commit, and the save moves
     // only this branch, only from this commit (#3442).
@@ -326,6 +695,9 @@ export async function saveWorktreeWork(
       onMassDeletion?.(deleted);
       return null;
     }
+    if (await hasDirtySubmodule(folder)) {
+      throw new Error("Submodule changes");
+    }
     // Copies first: if one fails, nothing was committed yet.
     await backUpNotes(folder, notesDir, own);
     // A branch another worktree also has checked out would move under that
@@ -346,12 +718,14 @@ export async function saveWorktreeWork(
       // A merge may have started since the first look.
       if (UNMERGED.test(await git(folder, STATUS)))
         throw new Error("Unmerged changes");
-      await git(folder, ["add", "-A"]);
+      await stageAll(folder);
       // `git commit` finishes an operation under way, as it always did.
       if (busy) {
+        const ignoreSubmodules = await submoduleIgnoreArgs(folder);
         await still(on);
         await git(folder, [
           ...AS_CLOUDROOM,
+          ...ignoreSubmodules,
           "commit",
           "--no-verify",
           "-q",
@@ -408,6 +782,9 @@ export async function saveWorktreeWork(
         `${submodules ? "Submodule changes" : "Still changing"}\n${left}`,
       );
     }
+    if (await hasDirtySubmodule(folder)) {
+      throw new Error("Submodule changes");
+    }
     return branch;
   } catch (error) {
     // The folder stays, so only this save's commit is undone. Earlier copies
@@ -427,16 +804,22 @@ export async function hasUnmergedPaths(folder: string): Promise<boolean> {
 }
 
 /** Whether a merge, rebase, cherry-pick or revert is under way in `folder`. */
-async function operationUnderWay(folder: string): Promise<boolean> {
+async function operationUnderWay(
+  folder: string,
+  extraEnv?: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  const opts = extraEnv ? { env: extraEnv } : undefined;
   let busy = (
-    await git(folder, [
-      "rev-parse",
-      ...UNDER_WAY.flatMap((name) => ["--git-path", name]),
-    ])
+    await git(
+      folder,
+      ["rev-parse", ...UNDER_WAY.flatMap((name) => ["--git-path", name])],
+      opts,
+    )
   )
     .split(/\r?\n/u)
     .some((file) => file !== "" && existsSync(path.resolve(folder, file)));
-  for (const name of UNDER_WAY_REFS) busy ||= await hasRef(folder, name);
+  for (const name of UNDER_WAY_REFS)
+    busy ||= await hasRef(folder, name, extraEnv);
   return busy;
 }
 
@@ -448,7 +831,10 @@ export async function worktreeHasWork(folder: string): Promise<boolean> {
   if (!existsSync(folder)) return false;
   try {
     return (
-      (await git(folder, STATUS)) !== "" || (await operationUnderWay(folder))
+      (await safeGitEnv(folder)).filtersOff ||
+      (await git(folder, STATUS)) !== "" ||
+      (await operationUnderWay(folder)) ||
+      (await hasDirtySubmodule(folder))
     );
   } catch {
     return true;
@@ -456,9 +842,17 @@ export async function worktreeHasWork(folder: string): Promise<boolean> {
 }
 
 /** Whether root ref `name` exists; never a branch or tag of that name. */
-async function hasRef(folder: string, name: string): Promise<boolean> {
+async function hasRef(
+  folder: string,
+  name: string,
+  extraEnv?: NodeJS.ProcessEnv,
+): Promise<boolean> {
   try {
-    await git(folder, ["show-ref", "--verify", "--quiet", name]);
+    await git(
+      folder,
+      ["show-ref", "--verify", "--quiet", name],
+      extraEnv ? { env: extraEnv } : undefined,
+    );
     return true;
   } catch (error) {
     // Exit 1 is "no such ref". Any other failure keeps the folder.
@@ -573,10 +967,12 @@ export async function savedBeforeRemoval(
   notesDir: string,
 ): Promise<string | null> {
   try {
+    if ((await safeGitEnv(folder)).filtersOff) return null;
     const saved = (await readFile(marker, "utf8")).trim();
     const status = (await git(folder, STATUS)).split(/\r?\n/u);
     if (status.some((line) => line !== "" && !line.startsWith(" D")))
       return null;
+    if (await hasDirtySubmodule(folder)) return null;
     if ((await git(folder, ["rev-parse", "HEAD"])).trim() !== saved)
       return null;
     const branch = (await git(folder, ["branch", "--show-current"])).trim();

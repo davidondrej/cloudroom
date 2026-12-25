@@ -10,7 +10,7 @@ export const nested = (value: unknown): Args[] =>
  * Cua lets each step, check and read of a run_steps call pick its own window, and matches apps by part of their name.
  * That could reach an app we never checked, even Cloudroom, so everything stays on the call's own pid: whatever names
  * a window gets that pid too, because Cua needs all of them to match. Returns why the call is refused, or null.
- * Read against batch_tools.rs and batch_tools/locate.rs in Cua 0.84.0. Read them again on each driver update.
+ * Read against batch_tools.rs and batch_tools/locate.rs in Cua 0.84.1. Read them again on each driver update.
  */
 export function holdToApp(call: Args): string | null {
   for (const part of nested(call)) {

@@ -1,6 +1,7 @@
 import { getThreadSpeed } from "@cloudroom/db";
 import { serviceTierSchema } from "@cloudroom/domain";
 import { authRequiredMessages } from "./client.js";
+import { memoryOffer } from "./memory-offer.js";
 import type { CloudQueue } from "./queue.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
@@ -59,6 +60,7 @@ export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId:
     restore: rt.sandboxes.restoreState(sandbox ?? ""),
     fromCopy: rt.sandboxes.copyChoice(sandbox ?? ""),
     outOfMemory: Boolean(entry?.outOfMemory),
+    memoryOffer: memoryOffer(rt.host.db, threadId),
     pendingDelivery,
     undelivered,
   };

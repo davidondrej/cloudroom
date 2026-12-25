@@ -161,6 +161,26 @@ export function assertHumanClick(context: HumanClickReader): void {
   }
 }
 
+/** A click that spends credits: the user's own, in the app or on a signed-in phone. Never a remote machine's, and on a
+ *  dev server, which has no key to check, never one from outside a browser. */
+export function assertUserClick(
+  deps: Pick<ServerAppDeps, "config">,
+  context: HumanClickReader & Parameters<typeof getGateAuthKind>[0],
+): void {
+  if (
+    getGateAuthKind(context) === "machine" ||
+    !isHumanClick(context) ||
+    (deps.config.humanClickPublicKey === undefined &&
+      !context.req.header("origin"))
+  ) {
+    throw new ApiError(
+      403,
+      "invalid_request",
+      "Only the user can answer this card, in the Cloudroom app.",
+    );
+  }
+}
+
 /** What a folder's manifest says. A folder that is no plugin keeps its folder name: the install then says what is wrong. */
 async function folderWords(folder: string): Promise<PluginWords> {
   try {
@@ -534,22 +554,24 @@ export function installHumanClick(
       !verifier.enabled ||
       approved.has(context.req.raw) ||
       verifier.verify(header, method, path) ||
-      // A signed-in phone or other Mac may change Mac/Thread access, manage the VPS, or answer an app-only card (GPU), nothing else.
+      // A signed-in phone or other Mac may change Mac/Thread access, manage the VPS, answer an app-only card (GPU), or double a sandbox's memory, nothing else.
       // The relay runs in this process; a machine on the relay is not a person.
       ((action === "mac-access" ||
         action === "thread-access" ||
         action === "cloud-vps" ||
-        action === "interaction-respond") &&
+        action === "interaction-respond" ||
+        action === "memory-offer") &&
         getGateAuthKind(context) === "session" &&
         deps.callerProofs.isInternal(context.req.header(CALLER_TOKEN_HEADER)));
     context.set(HUMAN_CLICK_CONTEXT_KEY, human);
-    // Mac and Thread access and interaction responses check for themselves: only raising either access or answering an app-only card needs a click.
+    // Mac and Thread access, interaction responses, and memory offers check for themselves: only raising either access, an app-only card, or an offer needs a click.
     if (
       human ||
       action === null ||
       action === "mac-access" ||
       action === "thread-access" ||
-      action === "interaction-respond"
+      action === "interaction-respond" ||
+      action === "memory-offer"
     )
       return next();
     // The app's own click failed: it didn't start this server.

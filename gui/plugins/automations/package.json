@@ -9,6 +9,7 @@
     "./overview-view": "./overview-view.tsx",
     "./cloud-view": "./cloud-view.tsx",
     "./loop-dialog": "./loop-dialog.tsx",
+    "./secrets-picker": "./secrets-picker.tsx",
     "./rpc-types": "./src/rpc-types.ts",
     "./templates": "./templates.ts",
     "./wake-events": "./wake-events.ts"
@@ -41,6 +42,7 @@
     "@cloudroom/process-utils": "workspace:*",
     "@cloudroom/shared-ui": "workspace:*",
     "cron-parser": "^5.5.0",
+    "room-environment-provider-host": "workspace:*",
     "zod": "^4.3.6",
     "@cloudroom/domain": "workspace:*"
   },

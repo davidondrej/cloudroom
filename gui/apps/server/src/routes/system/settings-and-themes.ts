@@ -56,6 +56,7 @@ import {
 } from "../../services/skills/global-skill-install.js";
 import { invalidateCommandCatalog } from "../../services/skills/skill-catalog.js";
 import { DEFAULT_APP_KEYBINDINGS } from "../../services/system/app-keybindings.js";
+import { applyLiteMode } from "../../services/system/lite-mode.js";
 import {
   listCustomThemeNames,
   readCustomThemeCss,
@@ -305,6 +306,7 @@ export function registerSystemSettingsAndThemeRoutes(
       customProviderOrder:
         incoming.customProviderOrder ?? before.customProviderOrder,
       hiddenProviderIds: incoming.hiddenProviderIds ?? before.hiddenProviderIds,
+      liteMode: incoming.liteMode ?? before.liteMode,
       macCommandReviewEnabled:
         incoming.macCommandReviewEnabled ?? before.macCommandReviewEnabled,
       neverStopAutoReturn:
@@ -351,7 +353,10 @@ export function registerSystemSettingsAndThemeRoutes(
       next.macCommandReviewEnabled ||= latest.macCommandReviewEnabled;
     }
 
+    // Freezes from before the switch must not count for the other mode.
+    if (next.liteMode !== before.liteMode) deps.telemetry.flushHourly();
     setAppSettings(deps.db, next);
+    applyLiteMode(deps.db);
     if (next.cloudroomInferenceEnabled !== before.cloudroomInferenceEnabled) {
       if (!next.cloudroomInferenceEnabled) {
         await syncAllLocalCloudroomInferenceConfigs(null).catch(() => {});

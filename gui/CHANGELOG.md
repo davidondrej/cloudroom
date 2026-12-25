@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 222
+
+Lite mode for slower computers (2026-12-25)
+
+### Changes
+
+- Turn on Lite mode in Settings → General → Performance to use much less CPU and memory on older or slower computers.
+- Install the 3D Editor plugin to open, edit, and save 3D models beside your chat, or click a part and tell the agent what to change.
+- Install the Video review plugin to send notes, screenshots, and marked-up frames from a video straight to your agent.
+- Agents on your computer start their subagents in Cloud by default, so your computer stays fast.
+- Your first Cloud thread replies sooner, and a command that runs out of memory offers to double it in one click.
+- Security fixes.
+
 ## 221
 
 Choose where your Director runs (2026-12-25)

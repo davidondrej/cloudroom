@@ -11,8 +11,10 @@ import {
 } from "../../internal/session-state.js";
 import { syncDesktopBrowserTabs } from "../../services/desktop-browsers.js";
 import { reportEnvironmentHookProgress } from "../../services/environments/environment-hooks.js";
+import { readPrimaryHostIdFromDataDir } from "../../services/hosts/primary-host.js";
 import { runtimeErrorLogFields } from "../../services/lib/error-log-fields.js";
 import type { PluginService } from "../../services/plugins/plugin-service.js";
+import { isLiteMode } from "../../services/system/lite-mode.js";
 import type { AppDeps } from "../../types.js";
 
 const LEASE_PERSIST_MAX_GAP_MS = 3_000;
@@ -86,7 +88,16 @@ export function dispatchDaemonFrame(
 ): void {
   switch (frame.type) {
     case "heartbeat":
-      env.socket.send(JSON.stringify({ type: "heartbeat-ack" }));
+      // Only this computer's own daemon follows Lite mode, not joined machines.
+      env.socket.send(
+        JSON.stringify({
+          type: "heartbeat-ack",
+          liteMode:
+            (isLiteMode() &&
+              env.hostId === readPrimaryHostIdFromDataDir(env.deps.config)) ||
+            undefined,
+        }),
+      );
       return;
     case "machine.shutdown-ack":
       return;

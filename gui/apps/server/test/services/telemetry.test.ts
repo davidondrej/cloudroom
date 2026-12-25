@@ -549,6 +549,7 @@ describe("telemetry service", () => {
       expect(cpuSpy).toHaveBeenCalledWith(8, 30_000, {
         gpu_mode: "hardware",
         display_server: "x11",
+        lite_mode: false,
       });
 
       const freezeRes = await harness.app.request("/api/v1/perf", {

@@ -235,6 +235,7 @@ interface GeneralSettingsSectionProps {
   openLinksInAppBrowser: OpenLinksInAppBrowser;
   rewriteLocalhostLinks: boolean;
   richTextEditing: boolean;
+  performance?: ReactNode;
   steerActiveThreadOnEnter: boolean;
   worktreeDiskUse?: ReactNode;
 }
@@ -487,6 +488,35 @@ function SlowBackgroundAnimationsSetting() {
         aria-label="Slow animations when unfocused"
       />
     </SettingsWithControl>
+  );
+}
+
+function PerformanceSettingsSection({
+  disabled,
+  liteMode,
+  onLiteModeChange,
+}: {
+  disabled: boolean;
+  liteMode: boolean;
+  onLiteModeChange: (enabled: boolean) => void;
+}) {
+  return (
+    <SettingsSection title="Performance">
+      <div className="space-y-5">
+        <SettingsWithControl
+          label="Lite mode"
+          description="For older or slower computers. Uses less memory, CPU and graphics: no animations or blur, nothing loads ahead of time, and idle agents close after 3 minutes instead of 30."
+        >
+          <Switch
+            checked={liteMode}
+            disabled={disabled}
+            onCheckedChange={onLiteModeChange}
+            aria-label="Lite mode"
+          />
+        </SettingsWithControl>
+        <SlowBackgroundAnimationsSetting />
+      </div>
+    </SettingsSection>
   );
 }
 
@@ -895,7 +925,6 @@ export function AppearanceSettingsSection({
         />
         <CloudIconSetting />
         <SplitDimmingSetting />
-        <SlowBackgroundAnimationsSetting />
         <SidebarFooterSettings />
         <LoopMarkSetting />
         <SettingsWithControl
@@ -954,6 +983,7 @@ export function GeneralSettingsSection({
   onRichTextEditingChange,
   onSteerActiveThreadOnEnterChange,
   openLinksInAppBrowser,
+  performance,
   rewriteLocalhostLinks,
   richTextEditing,
   steerActiveThreadOnEnter,
@@ -963,6 +993,7 @@ export function GeneralSettingsSection({
     <>
       <PluginSettingsSections pluginId="time-in-cloudroom" />
       <OpenAtLoginSettingsSection />
+      {performance}
       <SettingsSection title="Threads & editing">
         <div className="space-y-5">
           <SettingsWithControl
@@ -1113,6 +1144,8 @@ export function PrivacySettingsSection({
                 and short, letters-only settings searches that find no matches.
                 The iOS and Android apps also report one open a day, and with each
                 Cloud message whether your computer was on.
+                If you use the Director, they include its settings changes and
+                whether you replied to or skipped its messages, never the text.
                 Custom model names are hidden.
               </p>
               <p>
@@ -1525,6 +1558,13 @@ export function SettingsView() {
           onSteerActiveThreadOnEnterChange={setGeneralSetting(
             "steerActiveThreadOnEnter",
           )}
+          performance={
+            <PerformanceSettingsSection
+              disabled={generalSettingsDisabled}
+              liteMode={generalSettings.liteMode}
+              onLiteModeChange={setGeneralSetting("liteMode")}
+            />
+          }
           worktreeDiskUse={<WorktreeDiskUse />}
         />
         <CliSkillsSettingsSection />

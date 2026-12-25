@@ -3,7 +3,8 @@
 # running from the mount then dies with SIGBUS. Run the app as a child, then kill leftovers first.
 # Only from its own mount: extracted or unpacked copies share a folder with other instances.
 
-self="$(readlink -f "$0")"
+# Packaged npm starts Electron with an empty PATH. Keep that PATH intact for the child.
+self="$(command -p readlink -f "$0")" || exit 1
 appdir="${self%/*}"
 app="$self.bin"
 

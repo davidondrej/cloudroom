@@ -3,6 +3,7 @@ import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { LOG_KINDS, commandSucceeded, commandText, extractInspectedThreadIds, isAction, isDecision, parseDirectorCommands, parseDirectorReply, type CmdAction } from "./parse.js";
 import { titleOf } from "./prompt.js";
+import { turnText, userText } from "./scan.js";
 
 export const logKindSchema = z.enum(LOG_KINDS);
 export type LogKind = z.infer<typeof logKindSchema>;
@@ -22,6 +23,8 @@ export const logEntrySchema = z.object({
   sent: z.string().nullable(),
   rule: z.string().nullable(),
   directorThreadId: z.string(),
+  /** What the user did next in the thread that got a message: see `settleSends`. */
+  reaction: z.string().nullable(),
 });
 export type LogEntry = z.infer<typeof logEntrySchema>;
 
@@ -30,6 +33,10 @@ export interface LogStore {
   onChecked: (directorId: string, checked: Record<string, number>) => Promise<void>;
   /** Usage tracking: the kinds of the last day's newly logged actions. Older ones (a backfill) are not counted. */
   onAdded?: (kinds: LogKind[]) => void;
+  /** Every thread the Director touched in the turns just read. */
+  onTouched?: (threadIds: Set<string>) => void;
+  /** Usage tracking: what the user did after one message. Numbers and a label, never text. */
+  onReaction?: (props: Record<string, string | number | boolean | null>) => void;
 }
 
 /** Append-only SQLite migrations in the plugin's own data.db. Never reorder or edit shipped statements. */
@@ -88,6 +95,13 @@ const MIGRATIONS = [
   `ALTER TABLE director_usage_events ADD COLUMN output REAL NOT NULL DEFAULT 0`,
   `DELETE FROM director_usage_cursors WHERE thread_id IN (SELECT DISTINCT thread_id FROM director_usage_events WHERE provider_id = 'uncensored')`,
   `DELETE FROM director_usage_events WHERE provider_id = 'uncensored'`,
+  // Messages confirmed by the thread that got them, and the user's reaction. Past chats are read once more to find those missed.
+  `ALTER TABLE director_logs ADD COLUMN sent_seq INTEGER`,
+  `ALTER TABLE director_logs ADD COLUMN in_a_row INTEGER`,
+  `ALTER TABLE director_logs ADD COLUMN away_hours REAL`,
+  `ALTER TABLE director_logs ADD COLUMN reaction TEXT`,
+  `UPDATE director_logs SET sent = '' WHERE kind = 'unblocked' AND sent IS NULL`,
+  `UPDATE director_log_cursors SET last_seq = 0`,
 ];
 
 export function initLogStore(room: RoomPluginApi, onChecked: LogStore["onChecked"]): LogStore {
@@ -113,7 +127,7 @@ type Pending = {
   seq: number;
   hadApprove: boolean;
 };
-type Draft = Omit<LogEntry, "id" | "threadTitle" | "project"> & { dedupeKey: string; sourceSeq: number };
+type Draft = Omit<LogEntry, "id" | "threadTitle" | "project" | "reaction"> & { dedupeKey: string; sourceSeq: number };
 
 function promptMode(data: Record<string, unknown>): LogMode | null {
   const input = Array.isArray(data.input) ? data.input : [];
@@ -149,7 +163,7 @@ export function extractDirectorLogDrafts(
   itemEvents: readonly RawEventRow[],
   requestEvents: readonly RawEventRow[],
   options: { isActive: boolean; savedSeq?: number; savedMode?: LogMode | null; defaultMode?: LogMode },
-): { drafts: Draft[]; safeSeq: number; lastMode: LogMode | null; checked: Record<string, number> } {
+): { drafts: Draft[]; safeSeq: number; lastMode: LogMode | null; checked: Record<string, number>; touched: Set<string> } {
   const reqInfos = requestEvents.map((req) => ({ seq: req.seq, mode: promptMode(req.data ?? {}) })).sort((a, b) => a.seq - b.seq);
   let reqIdx = 0;
   let activeMode: LogMode = options.savedMode ?? options.defaultMode ?? "autonomous";
@@ -176,6 +190,7 @@ export function extractDirectorLogDrafts(
   let safeSeq = afterSeq;
   const drafts: Draft[] = [];
   const checked: Record<string, number> = {};
+  const touched = new Set<string>();
   const markChecked = (id: string, at: number) => {
     if (id && id !== directorThreadId && at > (checked[id] ?? 0)) checked[id] = at;
   };
@@ -189,11 +204,12 @@ export function extractDirectorLogDrafts(
     if (reply) {
       for (const sec of parseDirectorReply(reply.text)) {
         if (turnMode === "autonomous" && sec.kind === "proposed") continue;
+        touched.add(sec.threadId);
         const cmd = pending.get(sec.threadId);
         if (cmd) usedCmds.add(sec.threadId);
-        // A claim of success without a completed command is not evidence of delivery.
-        if (!cmd && turnMode === "autonomous" && isAction(sec.kind)) continue;
-        const kind = cmd?.kind ?? (turnMode === "dry_run" && sec.kind === "unblocked" ? "proposed" : sec.kind);
+        // A retry leaves no message in the thread, so it needs its command. A sent message is confirmed by `settleSends`.
+        if (!cmd && turnMode === "autonomous" && sec.kind === "retried") continue;
+        const kind = cmd && cmd.kind !== "unblocked" ? cmd.kind : !cmd && turnMode === "dry_run" && sec.kind === "unblocked" ? "proposed" : sec.kind;
         const why = cmd?.why ?? sec.why;
         const sent = cmd?.sent ?? (kind === "proposed" ? sec.draft : null);
         if (!cmd && (kind === "proposed" || isDecision(kind))) {
@@ -210,7 +226,7 @@ export function extractDirectorLogDrafts(
           mode: turnMode,
           threadId: sec.threadId,
           why,
-          sent,
+          sent: kind === "unblocked" ? null : sent,
           rule: cmd?.rule ?? null,
           directorThreadId,
           sourceSeq: reply.seq,
@@ -230,7 +246,7 @@ export function extractDirectorLogDrafts(
         mode: turnMode,
         threadId,
         why: cmd.why ?? carriedWhy ?? fallbackWhy(cmd.kind, cmd.sent),
-        sent: cmd.sent,
+        sent: cmd.kind === "unblocked" ? null : cmd.sent,
         rule: cmd.rule,
         directorThreadId,
         sourceSeq: seq,
@@ -276,6 +292,7 @@ export function extractDirectorLogDrafts(
       if (!commandSucceeded(item)) continue;
       const cmdText = command ?? started;
       if (!cmdText) continue;
+      for (const [id] of cmdText.matchAll(/\bthr_\w+/g)) touched.add(id);
 
       for (const id of extractInspectedThreadIds(cmdText, directorThreadId)) {
         if ((inspected.get(id) ?? 0) < row.createdAt) inspected.set(id, row.createdAt);
@@ -309,8 +326,122 @@ export function extractDirectorLogDrafts(
   }
 
   if (!options.isActive) flushTurn(afterSeq);
-  return { drafts, safeSeq, lastMode: activeMode, checked };
+  touched.delete(directorThreadId);
+  return { drafts, safeSeq, lastMode: activeMode, checked, touched };
 }
+
+function saveRow({ db }: LogStore, d: Draft, meta?: { title: string; project: string }): void {
+  db.prepare(`
+    INSERT INTO director_logs (id, dedupe_key, at, kind, mode, thread_id, thread_title, project, why, sent, rule, director_thread_id, source_seq)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(dedupe_key) DO UPDATE SET
+      kind = excluded.kind, mode = excluded.mode, thread_title = excluded.thread_title, project = excluded.project,
+      why = excluded.why, sent = COALESCE(excluded.sent, director_logs.sent), rule = COALESCE(excluded.rule, director_logs.rule)
+  `).run(
+    `dlog_${randomUUID().replace(/-/g, "").slice(0, 12)}`, d.dedupeKey, d.at, d.kind, d.mode, d.threadId, meta?.title ?? d.threadId,
+    meta?.project ?? "Personal", d.why, d.sent, d.rule, d.directorThreadId, d.sourceSeq,
+  );
+}
+
+const DAY = 864e5;
+const hours = (ms: number) => Math.round(ms / 36e4) / 10;
+/** Rows about a message the Director sent. A bare claim stays hidden until the thread that got it confirms it. */
+const SENDS = "kind IN ('unblocked', 'approved', 'corrected')";
+const VISIBLE = "NOT (kind = 'unblocked' AND sent IS NULL)";
+const SENDER_TAG = /^\[message from thread:thr_\w+(; the user's Director)?\]\s*/;
+const QUOTE = /<context\b[^>]*>([\s\S]*?)<\/context>/;
+const COMPLAINT = /\b(?:spam|wtf|what the (?:fuck|hell)|stop (?:fucking|doing)|ignore (?:all )?(?:of )?(?:the )?director)/i;
+const flat = (text: string) => text.replace(/[^\p{L}\p{N}]+/gu, " ").trim().toLowerCase();
+
+type Threads = RoomPluginApi["sdk"]["threads"];
+interface Send { seq: number; at: number; director: string; text: string; inARow: number; reply?: { seq: number; at: number; words: string } }
+
+/** A thread's Director messages as the thread itself stored them, each with the user's next message there. */
+function readSends(events: readonly RawEventRow[], directors: ReadonlySet<string>): Send[] {
+  const sends: Send[] = [];
+  let open: Send[] = [];
+  for (const { seq, createdAt: at, data = {} } of events) {
+    const words = userText(data), text = turnText(data), tag = SENDER_TAG.exec(text), director = data.senderThreadId;
+    if (words !== null) {
+      for (const send of open) send.reply = { seq, at, words };
+      open = [];
+    } else if (typeof director === "string" && (tag?.[1] || directors.has(director))) {
+      const send = { seq, at, director, text: text.slice(tag?.[0].length ?? 0), inARow: open.length + 1 };
+      open.push(send);
+      sends.push(send);
+    }
+  }
+  return sends;
+}
+
+/** Threads with a message the user has not reacted to yet. */
+export const openSends = ({ db }: LogStore, now = Date.now()): string[] =>
+  (db.prepare(`SELECT DISTINCT thread_id AS id FROM director_logs WHERE reaction IS NULL AND ${SENDS} AND at > ?`).all(now - 2 * DAY) as { id: string }[]).map(({ id }) => id);
+
+/** What the user did within a day of a message, and when: `complained`, `skipped` it (quoted something older), `replied`,
+ *  `archived` the thread, or `none`. Null while it is still open. */
+async function reactionTo({ seq, at, reply }: Pick<Send, "seq" | "at" | "reply">, threads: Threads, { id, archivedAt }: { id: string; archivedAt: number | null }): Promise<[string | null, number | null]> {
+  if (!reply || reply.at - at > DAY) {
+    if (archivedAt !== null && archivedAt - at <= DAY) return ["archived", archivedAt];
+    return [Date.now() - at > DAY ? "none" : null, null];
+  }
+  if (COMPLAINT.test(reply.words.replace(QUOTE, ""))) return ["complained", reply.at];
+  const quote = (QUOTE.exec(reply.words)?.[1] ?? "").split("\n").map(flat).filter((line) => line.length >= 20);
+  if (quote.length === 0) return ["replied", reply.at];
+  const answers = (await threads.events.list({
+    threadId: id, types: ["item/completed"], experimental_itemKinds: ["agentMessage"], afterSeq: String(seq), beforeSeq: String(reply.seq), limit: "100",
+  })) as unknown as { data: { item: { text?: string } } }[];
+  const answered = answers.map(({ data }) => flat(data.item.text ?? "")).some((answer) => quote.some((line) => answer.includes(line)));
+  return [answered ? "replied" : "skipped", reply.at];
+}
+
+/** Confirm the Director's messages in one thread from that thread's own events, which name the sender however the Director
+ *  ran the command, and save the user's reaction. `full` also logs messages it never reported. True when one showed up. */
+export async function settleSends(room: RoomPluginApi, store: LogStore, threadId: string, { full = false, typedAt = 0 } = {}): Promise<boolean> {
+  const now = Date.now(), { db } = store, { threads, projects } = room.sdk;
+  if (!full && !openSends(store, now).includes(threadId)) return false;
+  const events = await threads.events.list({ threadId, types: ["client/turn/requested"], order: "desc", limit: "100" });
+  const directors = new Set((db.prepare("SELECT director_thread_id AS id FROM director_log_cursors").all() as { id: string }[]).map(({ id }) => id));
+  const sends = readSends((events as unknown as RawEventRow[]).reverse(), directors);
+  if (sends.length === 0) return false;
+  const thread = await threads.get({ threadId });
+  let found = false;
+  // Newest first, so each message finds the report right after it.
+  for (const { seq, at, director, text, inARow, reply } of sends.reverse()) {
+    if (at < thread.createdAt) continue; // A fork keeps its original's messages.
+    // The row already confirmed, or else the Director's own report from the same turn.
+    const find = () => db.prepare(`SELECT id, kind, sent_seq AS sentSeq, away_hours AS away, reaction FROM director_logs
+      WHERE thread_id = ? AND (sent_seq = ? OR (sent_seq IS NULL AND director_thread_id = ? AND ${SENDS} AND at BETWEEN ? AND ?))
+      ORDER BY sent_seq IS NULL, kind <> 'unblocked', at LIMIT 1`).get(threadId, seq, director, at - 12e4, at + 18e5) as
+      { id: string; kind: LogKind; sentSeq: number | null; away: number | null; reaction: string | null } | undefined;
+    let row = find();
+    if (!row && full) {
+      const project = (await projects.list({ includePersonal: true })).find(({ id }) => id === thread.projectId)?.name ?? "Personal";
+      saveRow(store, { dedupeKey: `sent:${threadId}:${seq}`, at, kind: "unblocked", mode: "autonomous", threadId, why: fallbackWhy("unblocked", text),
+        sent: null, rule: null, directorThreadId: director, sourceSeq: seq }, { title: titleOf(thread), project });
+      row = find();
+    }
+    if (!row || row.reaction !== null) continue;
+
+    const [reaction, reactedAt] = await reactionTo({ seq, at, reply }, threads, thread);
+    const away = row.away ?? (typedAt && typedAt <= at ? hours(at - typedAt) : null);
+    db.prepare("UPDATE director_logs SET sent = ?, sent_seq = ?, in_a_row = ?, away_hours = ?, reaction = ? WHERE id = ?")
+      .run(text.slice(0, 1200), seq, inARow, away, reaction, row.id);
+    found ||= row.sentSeq === null;
+    if (now - at > 2 * DAY) continue; // Usage tracking skips history that is only filled in.
+    if (row.sentSeq === null && row.kind === "unblocked") store.onAdded?.([row.kind]);
+    if (reaction !== null) {
+      store.onReaction?.({ reaction, hours: reactedAt && hours(reactedAt - at), in_a_row: inARow, chars: text.length, mentions_thread: text.includes("@thread:"), away_hours: away });
+    }
+  }
+  return found;
+}
+
+/** What the Director did in the last day, for usage tracking when a setting changes. */
+export const recentSends = ({ db }: LogStore, now = Date.now()) =>
+  db.prepare(`SELECT sum(at > ?) AS sent_12h, count(*) AS sent_24h, max(in_a_row) AS most_in_a_row, max(away_hours) AS away_hours,
+      sum(reaction = 'complained') AS complained, sum(reaction = 'skipped') AS skipped
+    FROM director_logs WHERE sent_seq IS NOT NULL AND at > ?`).get(now - DAY / 2, now - DAY) as Record<string, number | null>;
 
 /** Incrementally ingest commands + replies from one Director thread into SQLite. */
 export async function syncDirectorThreadLogs(
@@ -320,8 +451,8 @@ export async function syncDirectorThreadLogs(
   options: { active?: boolean; defaultMode?: LogMode } = {},
 ): Promise<number> {
   const cursorRow = store.db
-    .prepare("SELECT last_seq, last_mode FROM director_log_cursors WHERE director_thread_id = ?")
-    .get(directorThreadId) as { last_seq: number; last_mode: string | null } | undefined;
+    .prepare("SELECT last_seq, last_mode, updated_at FROM director_log_cursors WHERE director_thread_id = ?")
+    .get(directorThreadId) as { last_seq: number; last_mode: string | null; updated_at: number } | undefined;
   const savedSeq = cursorRow?.last_seq ?? 0;
   const savedMode = logModeSchema.safeParse(cursorRow?.last_mode).success ? (cursorRow!.last_mode as LogMode) : null;
 
@@ -374,12 +505,14 @@ export async function syncDirectorThreadLogs(
     if (reqs.length < 100) break;
   }
 
-  const { drafts, safeSeq, lastMode, checked } = extractDirectorLogDrafts(directorThreadId, itemEvents, requestEvents, {
+  const { drafts: read, safeSeq, lastMode, checked, touched } = extractDirectorLogDrafts(directorThreadId, itemEvents, requestEvents, {
     isActive,
     savedSeq,
     savedMode,
     defaultMode: options.defaultMode,
   });
+  // A chat read again after an update can only add messages it sent.
+  const drafts = savedSeq > 0 ? read : read.filter((d) => d.kind === "unblocked" || d.at > (cursorRow?.updated_at ?? 0));
   if (drafts.length === 0 && safeSeq === savedSeq) return 0;
 
   const meta = new Map<string, { title: string; project: string }>();
@@ -400,13 +533,6 @@ export async function syncDirectorThreadLogs(
     );
   }
 
-  const upsert = store.db.prepare(`
-    INSERT INTO director_logs (id, dedupe_key, at, kind, mode, thread_id, thread_title, project, why, sent, rule, director_thread_id, source_seq)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(dedupe_key) DO UPDATE SET
-      kind = excluded.kind, mode = excluded.mode, thread_title = excluded.thread_title, project = excluded.project,
-      why = excluded.why, sent = COALESCE(excluded.sent, director_logs.sent), rule = COALESCE(excluded.rule, director_logs.rule)
-  `);
   const cursor = store.db.prepare(`
     INSERT INTO director_log_cursors (director_thread_id, last_seq, last_mode, updated_at) VALUES (?, ?, ?, ?)
     ON CONFLICT(director_thread_id) DO UPDATE SET
@@ -418,26 +544,12 @@ export async function syncDirectorThreadLogs(
   if (Object.keys(checked).length) await store.onChecked(directorThreadId, checked);
   store.db.transaction(() => {
     for (const d of drafts) {
-      const m = meta.get(d.threadId);
-      upsert.run(
-        `dlog_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
-        d.dedupeKey,
-        d.at,
-        d.kind,
-        d.mode,
-        d.threadId,
-        m?.title ?? d.threadId,
-        m?.project ?? "Personal",
-        d.why,
-        d.sent,
-        d.rule,
-        d.directorThreadId,
-        d.sourceSeq,
-      );
+      saveRow(store, d, meta.get(d.threadId));
     }
     if (safeSeq > savedSeq) cursor.run(directorThreadId, safeSeq, lastMode, Date.now());
   })();
-  store.onAdded?.(drafts.filter((d) => d.at > Date.now() - 864e5).map((d) => d.kind));
+  store.onAdded?.(drafts.filter((d) => d.at > Date.now() - DAY && d.kind !== "unblocked").map((d) => d.kind));
+  store.onTouched?.(touched);
   return drafts.length;
 }
 
@@ -476,8 +588,8 @@ export const EMPTY_UNREAD_ACTIVITY: UnreadActivity = { acted: 0, needsYou: 0, si
 export function listDirectorLogs(store: LogStore, limit = 300): LogEntry[] {
   const rows = store.db
     .prepare(
-      `SELECT id, at, kind, mode, thread_id AS threadId, thread_title AS threadTitle, project, why, sent, rule, director_thread_id AS directorThreadId
-       FROM director_logs ORDER BY at DESC, source_seq DESC LIMIT ?`,
+      `SELECT id, at, kind, mode, thread_id AS threadId, thread_title AS threadTitle, project, why, sent, rule, director_thread_id AS directorThreadId, reaction
+       FROM director_logs WHERE ${VISIBLE} ORDER BY at DESC, source_seq DESC LIMIT ?`,
     )
     .all(Math.min(Math.max(limit, 1), 500)) as LogEntry[];
   return rows.filter((r) => logKindSchema.safeParse(r.kind).success && logModeSchema.safeParse(r.mode).success);
@@ -494,7 +606,7 @@ export function summarizeUnreadDirectorActivity(
     .prepare(
       `SELECT id, at, kind, thread_id AS threadId, thread_title AS threadTitle
        FROM director_logs
-       WHERE director_thread_id = ? AND at > ? AND kind IN ('unblocked', 'retried', 'needs_you')
+       WHERE director_thread_id = ? AND at > ? AND kind IN ('unblocked', 'retried', 'needs_you') AND ${VISIBLE}
        ORDER BY at DESC, source_seq DESC
        LIMIT 200`,
     )

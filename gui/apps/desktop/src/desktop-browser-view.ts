@@ -12,6 +12,7 @@ import {
   type BrowserWindowConstructorOptions,
   type FilesystemPermissionRequest,
   type NativeImage,
+  type RestoreOptions,
   type Session,
   type WebContents,
   type WebPreferences,
@@ -69,6 +70,8 @@ const RESIZE_SNAPSHOT_JPEG_QUALITY = 70;
 const STILL_JPEG_QUALITY = 90;
 const RENDERER_RECOVERY_DELAY_MS = 250;
 const RENDERER_RECOVERY_MAX_ATTEMPTS = 2;
+const UNLOAD_SWEEP_MS = 60_000;
+const UNLOAD_AFTER_SWEEPS = 5;
 
 function truncate(value: string, max: number): string {
   return value.length > max ? value.slice(0, max) : value;
@@ -189,6 +192,7 @@ interface BrowserViewEntry {
   rendererRecoveryTimer: ReturnType<typeof setTimeout> | null;
   suppressNextFocusNotification: boolean;
   visible: boolean;
+  hiddenSweeps: number;
   activeFindRequestId: number | null;
 }
 
@@ -235,6 +239,7 @@ export interface CreateDesktopBrowserViewManagerArgs {
     input: AppShortcutInput,
   ) => DesktopBrowserShortcut | null;
   focusHostWebContents: (hostWebContentsId: number) => void;
+  isLiteMode?: () => boolean;
   partition?: string;
   /** Electron's sessionData path; when set, automation partitions left by earlier runs are deleted. */
   sessionDataPath?: string;
@@ -256,6 +261,13 @@ interface CreateEntryArgs {
   tabId: string;
   threadId: string;
   profile: DesktopBrowserTabProfile;
+}
+
+/** What brings back a tab that Lite mode unloaded. */
+interface UnloadedTab extends Pick<CreateEntryArgs, "desiredBounds"> {
+  history: RestoreOptions;
+  /** Still listed, or the server takes it for closed and deletes it. */
+  listed: DesktopBrowserNativeTab;
 }
 
 interface HostWindowViewportBoundsArgs {
@@ -471,6 +483,7 @@ export function createDesktopBrowserViewManager(
 ): DesktopBrowserViewManager {
   const partition = args.partition ?? ROOM_BROWSER_PARTITION;
   const entries = new Map<string, BrowserViewEntry>();
+  const unloadedTabs = new Map<string, UnloadedTab>();
   const automationTabListeners = new Set<() => void>();
   const popupWindows = new Set<BrowserWindow>();
   const resizingHostIds = new Set<number>();
@@ -950,6 +963,7 @@ export function createDesktopBrowserViewManager(
       rendererRecoveryTimer: null,
       suppressNextFocusNotification: false,
       visible: false,
+      hiddenSweeps: 0,
       activeFindRequestId: null,
     };
     wireWebContents(args.hostWindow, args.tabId, entry);
@@ -1037,10 +1051,67 @@ export function createDesktopBrowserViewManager(
     disposeEntry(key, entry);
   }
 
+  /** Lite mode (docs/scopes/lite-mode.md): the user's own tabs give their memory back after five minutes out of sight. */
+  function unloadHiddenTabs(): void {
+    for (const [key, entry] of [...entries]) {
+      const canUnload =
+        args.isLiteMode?.() &&
+        entry.profile.kind === "personal" &&
+        !entry.visible &&
+        entry.popupWindows.size === 0 &&
+        !entry.webContents.isDestroyed() &&
+        entry.webContents.getURL() !== "" &&
+        entry.lastErrorText === null &&
+        !entry.webContents.isCurrentlyAudible();
+      entry.hiddenSweeps = canUnload ? entry.hiddenSweeps + 1 : 0;
+      if (entry.hiddenSweeps < UNLOAD_AFTER_SWEEPS) continue;
+      const { navigationHistory } = entry.webContents;
+      unloadedTabs.set(key, {
+        desiredBounds: entry.desiredBounds,
+        listed: nativeTab(key.slice(key.indexOf(":") + 1), entry),
+        history: {
+          index: navigationHistory.getActiveIndex(),
+          entries: navigationHistory.getAllEntries(),
+        },
+      });
+      destroyEntry(entry.hostWindow, key);
+    }
+  }
+  if (args.isLiteMode) setInterval(unloadHiddenTabs, UNLOAD_SWEEP_MS).unref();
+
+  /** Until an unloaded tab is shown or used, it only remembers its new size. */
+  function resizeUnloadedTab(
+    hostWindow: DesktopBrowserHostWindow,
+    { tabId, bounds }: RoomDesktopBrowserSetBoundsRequest,
+  ): boolean {
+    const tab = unloadedTabs.get(browserViewKey(hostWindow, tabId));
+    if (tab) tab.desiredBounds = bounds;
+    return tab !== undefined;
+  }
+
+  /** Reopens an unloaded tab with its page, history, scroll position and form text. */
+  function reviveTab(hostWindow: DesktopBrowserHostWindow, tabId: string): void {
+    const key = browserViewKey(hostWindow, tabId);
+    const tab = unloadedTabs.get(key);
+    if (tab === undefined) return;
+    unloadedTabs.delete(key);
+    const entry = createEntry({
+      desiredBounds: tab.desiredBounds,
+      hostWindow,
+      tabId,
+      threadId: tab.listed.threadId,
+      profile: tab.listed.profile,
+    });
+    applyEntryDesiredBounds(entry, hostWindow);
+    entry.webContents.navigationHistory.restore(tab.history).catch(() => {});
+    notifyAutomationTabs();
+  }
+
   function withEntry(
     args: HostScopedTabArgs,
     fn: (entry: BrowserViewEntry) => void,
   ): void {
+    reviveTab(args.hostWindow, args.tabId);
     const entry = entries.get(browserViewKey(args.hostWindow, args.tabId));
     if (!entry || entry.webContents.isDestroyed()) {
       return;
@@ -1103,8 +1174,11 @@ export function createDesktopBrowserViewManager(
     }: HostScopedRequestArgs<RoomDesktopBrowserSetVisibleRequest>,
     focusOnShow: boolean,
   ): void {
+    const key = browserViewKey(hostWindow, request.tabId);
+    if (!request.visible && unloadedTabs.has(key)) return;
     withEntry({ hostWindow, tabId: request.tabId }, (entry) => {
       const wasVisible = entry.visible;
+      if (request.visible) entry.hiddenSweeps = 0;
       entry.visible = request.visible;
       applyEntryVisibility(entry, hostWindow);
       scheduleEntryRendererRecovery(entry, hostWindow, request.tabId);
@@ -1156,9 +1230,20 @@ export function createDesktopBrowserViewManager(
           tabs.push(nativeTab(key.slice(prefix.length), entry));
         }
       }
+      for (const [key, { listed }] of unloadedTabs) {
+        if (
+          key.startsWith(prefix) &&
+          (threadId === null || listed.threadId === threadId)
+        ) {
+          tabs.push(listed);
+        }
+      }
       return tabs;
     },
     closeTab(ref) {
+      if (unloadedTabs.delete(`${ref.hostWebContentsId}:${ref.tabId}`)) {
+        return notifyAutomationTabs();
+      }
       const entry = requireNativeEntry(ref);
       destroyEntry(
         entry.hostWindow,
@@ -1225,6 +1310,8 @@ export function createDesktopBrowserViewManager(
       };
     },
     attach({ hostWindow, request }) {
+      if (!request.visible && resizeUnloadedTab(hostWindow, request)) return;
+      reviveTab(hostWindow, request.tabId);
       const key = browserViewKey(hostWindow, request.tabId);
       const existing = entries.get(key) ?? null;
       if (existing === null && request.existingOnly === true) return;
@@ -1259,7 +1346,9 @@ export function createDesktopBrowserViewManager(
       pushState(hostWindow, request.tabId);
     },
     detach({ hostWindow, tabId }) {
-      destroyEntry(hostWindow, browserViewKey(hostWindow, tabId));
+      const key = browserViewKey(hostWindow, tabId);
+      if (unloadedTabs.delete(key)) notifyAutomationTabs();
+      destroyEntry(hostWindow, key);
     },
     focus({ hostWindow, tabId }) {
       withEntry({ hostWindow, tabId }, (entry) => {
@@ -1304,6 +1393,7 @@ export function createDesktopBrowserViewManager(
       });
     },
     setBounds({ hostWindow, request }) {
+      if (resizeUnloadedTab(hostWindow, request)) return;
       withEntry({ hostWindow, tabId: request.tabId }, (entry) => {
         setEntryDesiredBounds({ bounds: request.bounds, entry, hostWindow });
       });
@@ -1394,8 +1484,12 @@ export function createDesktopBrowserViewManager(
         }
         disposeEntry(key, entry);
       }
+      for (const key of unloadedTabs.keys()) {
+        if (key.startsWith(prefix)) unloadedTabs.delete(key);
+      }
     },
     destroyAll() {
+      unloadedTabs.clear();
       resizingHostIds.clear();
       for (const popupWindow of [...popupWindows]) {
         if (!popupWindow.isDestroyed()) {

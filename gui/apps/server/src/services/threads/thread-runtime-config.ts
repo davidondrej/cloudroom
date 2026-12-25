@@ -1,3 +1,4 @@
+import { LOOP_GRANT_ENV, loopGrant } from "@cloudroom/config/caller-proof";
 import {
   providerLoginEnvironment,
   resolveHostEnvironment,
@@ -328,6 +329,18 @@ async function readThreadRuntimeCommandConfig(
     deps.config.dataDir,
   );
   const primaryHost = isPrimaryHost(deps, host.id);
+  // Its sandboxed commands can't prove, so its loop run's report and self-archive go by this grant (#5023).
+  const grant = primaryHost
+    ? loopGrant(deps.config.dataDir, args.thread.id)
+    : null;
+  if (grant !== null) {
+    contributedEnv.push({
+      name: LOOP_GRANT_ENV,
+      value: grant,
+      reason: "Lets room-cli report this thread's loop run from a sandbox",
+      source: { core: "machine-environment" },
+    });
+  }
   const questionsEnabled = getAppSettings(deps.db).agentQuestionsEnabled;
   const connectedConnectors = primaryHost
     ? await resolveConnectedConnectorNames(deps)
@@ -361,6 +374,7 @@ async function readThreadRuntimeCommandConfig(
   );
   const systemPrompt = cloudroomSystemPrompt(deps.db, "local", {
     uncensored: args.thread.providerId === "uncensored",
+    free: cloudroom(deps).sandboxes.currentPlan() === "free",
     harness: args.thread.providerId,
     model: args.model,
   });

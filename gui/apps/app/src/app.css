@@ -727,6 +727,16 @@
   from { opacity: 0; translate: -4px 0; }
 }
 
+/* ReleaseNotesCard: the marker runs over the user's fix, then the thank-you opens under it. */
+@keyframes release-mark {
+  from { clip-path: inset(0 100% 0 0); }
+  to { clip-path: inset(0); }
+}
+
+@keyframes release-thanks {
+  from { height: 0; padding-top: 0; opacity: 0; }
+}
+
 @layer base {
   /*
    * Sonner clips collapsed native toasts on the toast node. Our custom card
@@ -939,6 +949,28 @@
 [data-window-blurred] .prompt-ultracode-highlight::before,
 [data-window-blurred] .prompt-ultracode-highlight::after {
   animation-play-state: paused !important;
+  will-change: auto;
+}
+
+/* Lite mode (docs/scopes/lite-mode.md). Near zero instead of off: some panels wait for transitionend or animationend. */
+[data-lite] *,
+[data-lite] *::before,
+[data-lite] *::after {
+  animation-duration: 0.01ms !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  transition-delay: 0s !important;
+  backdrop-filter: none !important;
+}
+/* A stopped shimmer would stay half faded. */
+[data-lite] .animate-shine {
+  background: none;
+  -webkit-text-fill-color: currentColor;
+  will-change: auto;
+}
+[data-lite] .animate-shine-icon {
+  mask-image: none;
   will-change: auto;
 }
 

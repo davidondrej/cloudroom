@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   rmSync,
   symlinkSync,
   truncateSync,
@@ -19,6 +20,7 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import {
   markRemovalStarted,
+  worktreeHasWork,
   restoreWorktreeWork,
   saveWorktreeWork,
   savedBeforeRemoval,
@@ -317,6 +319,25 @@ describe("saveWorktreeWork and restoreWorktreeWork", () => {
         }),
       );
       expect(git(tree, "status", "--porcelain")).toBe(" M sub\n?? draft.txt\n");
+    }));
+
+  it.runIf(process.platform === "linux")("keeps edits in a submodule whose path cannot be decoded", () =>
+    withRepo(async (base, repo) => {
+      const tree = path.join(base, "tree");
+      const sub = path.join(tree, "sub");
+      const as = ["-c", "user.name=t", "-c", "user.email=t@t"];
+      git(repo, "worktree", "add", "-q", "-b", "room/task", tree);
+      git(tree, "init", "-q", "sub");
+      writeFileSync(path.join(sub, "draft"), "original");
+      git(sub, "add", "draft");
+      git(sub, ...as, "commit", "-qm", "base");
+      writeFileSync(path.join(sub, "draft"), "edited");
+      renameSync(sub, Buffer.concat([Buffer.from(sub), Buffer.from([0xe9])]));
+      git(tree, "add", "-A");
+      git(tree, ...as, "commit", "-qm", "add submodule");
+
+      expect(await worktreeHasWork(tree)).toBe(true);
+      expect(await saveWorktreeWork(tree, path.join(base, "notes"), "cloudroom/saved-env")).toBeNull();
     }));
 
   it("saves a worktree with a stash when status.showStash is on (#4087)", () =>

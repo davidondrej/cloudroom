@@ -270,7 +270,7 @@ export const hostDaemonServerWsMessageSchema = z.discriminatedUnion("type", [
   message("session-close", {
     reason: z.enum(["replaced", "expired", "daemon-disconnect"]),
   }),
-  message("heartbeat-ack", {}),
+  message("heartbeat-ack", { liteMode: flag.optional() }),
   message("host-rpc.request", {
     ...request,
     command: hostDaemonRpcCommandSchema,

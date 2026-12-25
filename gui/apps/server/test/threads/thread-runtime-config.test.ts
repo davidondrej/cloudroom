@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { LOOP_GRANT_ENV, loopGrant } from "@cloudroom/config/caller-proof";
 import {
   heartbeatSession,
   markThreadDeleted,
@@ -1698,6 +1699,52 @@ describe("thread runtime config", () => {
       website.close();
       await rm(home, { recursive: true, force: true });
     }
+  });
+
+  it("gives each thread on this computer its own loop grant, and another computer's none (#5023)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host: primary } = seedHostSession(harness.deps, {
+        id: "host-grant-primary",
+      });
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-grant-remote",
+      });
+      seedPrimaryHost(harness.deps, primary.id);
+      registerRemoteRuntimeFileResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        files: new Map(),
+      });
+      const grant = async (hostId: string) => {
+        const { project } = seedProjectWithSource(harness.deps, {
+          hostId,
+          path: `/work/${hostId}`,
+        });
+        const environment = seedEnvironment(harness.deps, {
+          hostId,
+          projectId: project.id,
+          path: `/work/${hostId}`,
+        });
+        const thread = seedThread(harness.deps, {
+          environmentId: environment.id,
+          projectId: project.id,
+        });
+        const { contributedEnv } = await resolveThreadRuntimeCommandConfig(
+          harness.deps,
+          { thread, environment, model: "test-model" },
+        );
+        return {
+          threadId: thread.id,
+          sent: contributedEnv.find((entry) => entry.name === LOOP_GRANT_ENV),
+        };
+      };
+
+      const local = await grant(primary.id);
+      expect(local.sent?.value).toBe(
+        loopGrant(harness.deps.config.dataDir, local.threadId),
+      );
+      expect((await grant(host.id)).sent).toBeUndefined();
+    });
   });
 
   it("enumerates project skills through a non-primary host", async () => {

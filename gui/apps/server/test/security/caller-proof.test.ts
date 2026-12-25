@@ -9,16 +9,32 @@ import {
   CALLER_TOKEN_HEADER,
   createServerProofFetch,
   isServerProofValid,
+  LOOP_GRANT_HEADER,
+  loopGrant,
   newServerChallenge,
   SERVER_CHALLENGE_HEADER,
   SERVER_PROOF_HEADER,
 } from "@cloudroom/config/caller-proof";
+import { HUMAN_CLICK_THREAD_HEADER } from "@cloudroom/config/human-click";
+import Database from "better-sqlite3";
 import { createNodeRoomSdk } from "@cloudroom/sdk/node";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { upsertHost } from "@cloudroom/db";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
+import {
+  createAutomation,
+  closeAutomationRun,
+  createManualRun,
+  markAutomationThread,
+  setAutomationRunThread,
+} from "../../../../plugins/automations/src/data.js";
 import { loopbackPeer } from "../../src/caller-access.js";
+import {
+  seedHostSession,
+  seedProjectWithSource,
+  seedThread,
+} from "../helpers/seed.js";
 import {
   createTestDaemonHostKey,
   startTestServer,
@@ -287,6 +303,144 @@ describe("local caller proof", () => {
     // An unhandled socket error would have crashed the server before this.
     expect((await send("/api/v1/system/version")).status).toBe(200);
   });
+
+  it("opens a thread's loop grant only for its own loop run's report and archive (#5023)", async () => {
+    server = await startTestServer();
+    server.pluginService.bindSdk({ baseUrl: server.baseUrl });
+    try {
+      const plugin = await server.pluginService.install("builtin:automations", {
+        kind: "root",
+      });
+      expect(plugin.status).toBe("running");
+      const { host } = seedHostSession(server.deps);
+      const { project } = seedProjectWithSource(server.deps, {
+        hostId: host.id,
+      });
+      const seed = () => seedThread(server!.deps, { projectId: project.id }).id;
+      const [prompted, started, other, resumed, adopted, adoptedLive] = [
+        seed(),
+        seed(),
+        seed(),
+        seed(),
+        seed(),
+        seed(),
+      ];
+      // The running plugin's database: a run in a thread its loop prompts again, one in a thread a run started.
+      const loops = new Database(
+        join(server.config.dataDir, "plugins", "automations", "data.db"),
+      );
+      const run = (threadId: string, target: boolean) => {
+        const loop = createAutomation(loops, {
+          projectId: project.id,
+          name: "Quiet check",
+          enabled: true,
+          trigger: {
+            triggerType: "schedule",
+            cron: "0 9 * * *",
+            timezone: "UTC",
+          },
+          runMode: "agent",
+          execution: {
+            mode: "agent",
+            prompt: "check CI",
+            providerId: "codex",
+            model: "gpt-5",
+            reasoningLevel: "medium",
+            permissionMode: "auto",
+            environment: { type: "project-default" },
+            ...(target ? { targetThreadId: threadId } : {}),
+          },
+          origin: "human",
+          createdByThreadId: null,
+          nextRunAt: Date.now() + 3_600_000,
+        });
+        const { run } = createManualRun(loops, {
+          automationId: loop.id,
+          runMode: "agent",
+          now: Date.now(),
+        });
+        setAutomationRunThread(loops, { runId: run.id, threadId });
+        if (!target)
+          markAutomationThread(loops, {
+            automationId: loop.id,
+            runId: run.id,
+            threadId,
+            now: Date.now(),
+          });
+        return { loop: loop.id, run: run.id };
+      };
+      const close = (runId: string, status: "succeeded" | "skipped") =>
+        closeAutomationRun(loops, { runId, status, now: Date.now() });
+      const promptedLoop = run(prompted, true).loop;
+      run(started, false);
+      // A plan-limit retry resumes a skipped run: its thread still reports to it.
+      close(run(resumed, false).run, "skipped");
+      // Another loop prompts a thread a finished run of the first started.
+      close(run(adopted, false).run, "succeeded");
+      run(adopted, true);
+      // Another loop targets a thread while the run that started it is still running.
+      run(adoptedLive, false);
+      run(adoptedLive, true);
+      loops.close();
+
+      const grant = (threadId: string) => ({
+        [LOOP_GRANT_HEADER]: loopGrant(server!.config.dataDir, threadId)!,
+      });
+      const report = [
+        "report",
+        "--outcome",
+        "done",
+        "--confidence",
+        "high",
+        "--reason",
+        "quiet",
+      ];
+      const cli = (threadId: string, as = threadId, argv = report) =>
+        send("/api/v1/plugins/automations/cli", {
+          body: { argv, threadId },
+          headers: grant(as),
+        });
+      const archive = (threadId: string, as = threadId) =>
+        send(`/api/v1/threads/${threadId}/archive-all`, {
+          body: {},
+          headers: { ...grant(as), [HUMAN_CLICK_THREAD_HEADER]: threadId },
+        });
+
+      // Its own run's report reaches the plugin, which finds the run (and needs a sign-in to save it).
+      const reported = await cli(prompted);
+      expect(reported.status).toBe(200);
+      expect(await reported.json()).toMatchObject({
+        exitCode: 1,
+        stderr: expect.stringContaining("Cloudroom sign-in"),
+      });
+      expect(await (await cli(resumed)).json()).toMatchObject({
+        stderr: expect.stringContaining("Cloudroom sign-in"),
+      });
+      // Another thread's loop, one with no loop run, another command, another route: refused.
+      expect((await cli(started, prompted)).status).toBe(401);
+      expect((await cli(other)).status).toBe(401);
+      for (const argv of [
+        ["runs", promptedLoop, "--project", project.id],
+        ["run", promptedLoop, "--project", project.id],
+      ])
+        expect((await cli(prompted, prompted, argv)).status).toBe(401);
+      expect(
+        (await send("/api/v1/hosts", { headers: grant(prompted) })).status,
+      ).toBe(401);
+      // Archive: only a thread the running run started, with no loop targeting it, by its own grant.
+      expect((await archive(prompted)).status).toBe(401);
+      expect((await archive(adopted)).status).toBe(401);
+      expect((await archive(adoptedLive)).status).toBe(401);
+      expect((await archive(started, prompted)).status).toBe(401);
+      const archived = await archive(started);
+      expect(archived.status).toBe(200);
+      expect(await archived.json()).toMatchObject({
+        archivedThreadIds: [started],
+      });
+    } finally {
+      await server.pluginService.stop();
+    }
+  }, 30_000);
 
   it("tells a stale token apart from a missing or ignored one", async () => {
     server = await startTestServer();

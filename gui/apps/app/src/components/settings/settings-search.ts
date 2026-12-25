@@ -64,6 +64,16 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
       "startup boot launch auto start autostart login item restart",
     ],
   ]),
+  ...entries("general", "Performance", [
+    [
+      "Lite mode",
+      "low memory ram cpu gpu slow old computer laptop lightweight animations battery",
+    ],
+    [
+      "Slow animations when unfocused",
+      "spinner loader throttle lag blur background cpu performance",
+    ],
+  ]),
   ...entries("general", "Threads & editing", [
     ["Navigate to threads on creation", "open jump new thread"],
     ["Markdown formatting in prompt box", "rich text composer editor"],
@@ -170,10 +180,6 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Favicon color", "icon dock tab"],
     ["Cloud icon", "electric lime crisp white monochrome color sidebar composer"],
     ["Fade inactive splits", "dim split panes"],
-    [
-      "Slow animations when unfocused",
-      "spinner loader throttle lag blur background cpu performance",
-    ],
     ["Sidebar footer", "buttons reorder"],
     ["Loop mark", "loops infinity icon sidebar threads started by automation tile"],
     ["Question cards", "agent questions ask"],

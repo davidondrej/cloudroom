@@ -7,7 +7,7 @@ import type { Endpoint } from "./routes.js";
 
 export { hostPlatformSchema, type HostPlatform } from "@cloudroom/domain";
 
-export const HOST_DAEMON_PROTOCOL_VERSION = 249;
+export const HOST_DAEMON_PROTOCOL_VERSION = 250;
 export const HOST_ARTIFACT_MAX_BYTES = 256 * 1024 * 1024;
 export const HOST_AUTH_FILE_NAME = "auth.json";
 export const HOST_ID_FILE_NAME = "host-id";

@@ -1330,7 +1330,7 @@ describe("useComposer", () => {
     expect(submit).toHaveBeenCalledTimes(2);
   });
 
-  it("replace keeps host mention fields, skips an unchanged snapshot and refuses new attachments", () => {
+  it("replace keeps host mention fields, skips an unchanged snapshot and takes only uploaded files", () => {
     let captured: PluginComposerApi | null = null;
     registerComposerProbe("replace-v2", (composer) => {
       captured = composer;
@@ -1399,6 +1399,10 @@ describe("useComposer", () => {
       }),
     ).toThrow(/already in this draft/);
     expect(draft).toBe(before);
+
+    const uploaded = { ...attachment, path: "1-15-1798232055073-o0q6jq.jpg" };
+    captured!.replace({ text: "x", mentions: [], attachments: [uploaded] });
+    expect(draft.attachments).toEqual([uploaded]);
   });
 
   it("leaves unsupported composer members undefined so plugins can feature-detect them", () => {

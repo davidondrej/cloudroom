@@ -421,6 +421,8 @@ export type CloudAutomationRequest =
   | { action: "run" | "delete" | "hook"; id: string; kind?: "wake" }
   // A cloud loop's run threads from the last 7 days, for its usage estimate (docs/scopes/loops.md).
   | { action: "runs"; id: string }
+  // The API key names a loop's runs get, in the Cloud environment they start in, for its Secrets picker (#5425). Older websites refuse it.
+  | { action: "loop_keys"; id: string }
   // What a completed run of each template usually uses, across accounts (docs/scopes/loops.md). A template with too few
   // accounts is left out. Older websites refuse it.
   | { action: "averages" }
@@ -447,7 +449,7 @@ export type CloudAutomationRequest =
     }
   // Loop run records (ADR 0298): a Local loop run's `room-cli loop report`, saved with Cloud runs.
   | { action: "report"; local: string; run: string; thread: string; name: string; started_at: string; outcome: string; confidence: string; reason: string; actions: string[] };
-export type CloudAutomationResponse = { connected?: string[]; automations?: CloudAutomation[]; automation?: CloudAutomation; ok?: boolean; url?: string; batches?: CloudHookBatch[]; recheck_ms?: number; stop_at_limit?: boolean; fallback?: boolean; agents?: CloudLoopAgent[]; refusal_fallback?: "off" | "uncensored" | "gemini"; runs?: string[]; history?: CloudLoopRun[]; reported?: boolean; next_run_at?: string; reports?: { request: string; thread_id: string; outcome: string; reason: string | null }[]; averages?: { name: string; harness: string; runs: number; accounts: number; tokens: number }[] };
+export type CloudAutomationResponse = { names?: string[]; connected?: string[]; automations?: CloudAutomation[]; automation?: CloudAutomation; ok?: boolean; url?: string; batches?: CloudHookBatch[]; recheck_ms?: number; stop_at_limit?: boolean; fallback?: boolean; agents?: CloudLoopAgent[]; refusal_fallback?: "off" | "uncensored" | "gemini"; runs?: string[]; history?: CloudLoopRun[]; reported?: boolean; next_run_at?: string; reports?: { request: string; thread_id: string; outcome: string; reason: string | null }[]; averages?: { name: string; harness: string; runs: number; accounts: number; tokens: number }[] };
 /** Weighted tokens the listed threads used since `threadsSince`, and all of the provider's threads since `totalSince`. */
 export type TokenUsageRequest = { providerId: string; threadIds: string[]; threadsSince: number; totalSince: number };
 export type TokenUsageResponse = { total: number; threads: Record<string, number> };
@@ -580,6 +582,8 @@ export interface CloudroomArea {
   acceptGpuOffer(input: { threadId: string; itemId: string }): Promise<{ ok: boolean }>;
   /** The question under a finished Cloud thread that did a job worth repeating, like "Do this every day at 9:00", or the user's answer to it (docs/scopes/loops.md). */
   loopOffer(input: { threadId: string; action?: "accepted" | "dismissed" }, signal?: AbortSignal): Promise<{ offer: { say: string } | null }>;
+  /** The user's click on "Out of memory · Double it", or on its ✕ (docs/scopes/sandboxes.md). Refused for an agent. */
+  answerMemoryOffer(input: { threadId: string; action: "accepted" | "dismissed" }): Promise<{ ok: boolean }>;
   refusalCheck(input: { userMessage: string; agentReply: string }, signal?: AbortSignal): Promise<{ refused: boolean }>;
   promptSuggestion(input: { threadId: string }, signal?: AbortSignal): Promise<{ suggestion: string | null }>;
   promptSuggestionModel(signal?: AbortSignal): Promise<{ model: string | null }>;
@@ -998,6 +1002,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     gpuOffer: (input, signal) => transport.readJson(request("/gpu-offer", input, signal)) as Promise<{ offer: { label: string; title: string; note: string } | null }>,
     acceptGpuOffer: (input) => transport.readJson(request("/gpu-offer/accept", input)) as Promise<{ ok: boolean }>,
     loopOffer: (input, signal) => transport.readJson(request("/loop-offer", input, signal)) as Promise<{ offer: { say: string } | null }>,
+    answerMemoryOffer: (input) => transport.readJson(request("/memory-offer", input)) as Promise<{ ok: boolean }>,
     refusalCheck: (input, signal) => transport.readJson(request("/refusal-check", input, signal)) as Promise<{ refused: boolean }>,
     promptSuggestion: (input, signal) => transport.readJson(request("/prompt-suggestion", input, signal)) as Promise<{ suggestion: string | null }>,
     promptSuggestionModel: (signal) => transport.readJson(request("/prompt-suggestion/model", undefined, signal)) as Promise<{ model: string | null }>,

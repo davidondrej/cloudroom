@@ -18,7 +18,7 @@ import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
 import { useThreadQueuedMessages } from "@/hooks/queries/thread-detail-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
-import { cancelCloudReconnect, reconnectCloud, useCloudReconnect } from "@/lib/cloud-reconnect";
+import { reconnectCloud, useCloudReconnect } from "@/lib/cloud-reconnect";
 import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
 import { isLoopbackHostname } from "@/lib/links/addresses";
 import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
@@ -35,7 +35,7 @@ import {
   type PlanLimitAccount,
 } from "./plan-limit-accounts";
 import { isGoogleVerifyRow } from "./GoogleVerifyRow";
-import { hermesLoginRow } from "./CloudLoginRow";
+import { hermesLoginRow, ReconnectWaiting } from "./CloudLoginRow";
 import { FallbackAgentActions, useFallbackSwitch } from "./ErrorRecoveryRow";
 import { MenuRow, SplitButton } from "./PlanLimitRow";
 import { lastRowBeforeWarnings } from "./plan-limit-agents";
@@ -222,7 +222,7 @@ function CodexInlineSignIn({
 
 /** The banner's Reconnect, for a Cloud thread. Core then runs what the dead login refused and the messages behind it. */
 function CodexCloudSignIn({ threadId, healing }: { threadId: string; healing: boolean }) {
-  const { waiting, url, error } = useCloudReconnect("codex");
+  const { waiting, error } = useCloudReconnect("codex");
   const saved = 1 + (useThreadQueuedMessages(threadId).data?.length ?? 0);
   return (
     <div className="flex flex-col gap-2">
@@ -231,17 +231,7 @@ function CodexCloudSignIn({ threadId, healing }: { threadId: string; healing: bo
           {healing || waiting ? <Icon name="Spinner" className="size-3.5 animate-spin" aria-hidden /> : null}
           {healing ? "Reconnecting…" : waiting ? "Waiting…" : "Sign in"}
         </Button>
-        {waiting && url ? (
-          <Button type="button" size="sm" variant="ghost" onClick={() => openUrlInExternalBrowser(url)}>
-            <Icon name="ExternalLink" className="size-3.5" aria-hidden />
-            Open again
-          </Button>
-        ) : null}
-        {waiting ? (
-          <Button type="button" size="sm" variant="ghost" onClick={() => cancelCloudReconnect("codex")}>
-            Cancel
-          </Button>
-        ) : null}
+        <ReconnectWaiting provider="codex" />
       </div>
       <p className="text-sm text-muted-foreground">
         {waiting

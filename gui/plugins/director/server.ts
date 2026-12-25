@@ -20,11 +20,11 @@ import {
   type AgentSpec,
 } from "./src/failover.js";
 import { DEFAULT_GOAL, delegateText, directorState, formatLearnings, goalReachedHint, isAutonomous, learnedSchema, milestoneHint, nextMilestone, patchForState, qualifiesForPostScanAutonomous, type Learned, type Lesson } from "./src/learn.js";
-import { EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs, logEntrySchema, summarizeUnreadDirectorActivity, syncAllDirectorLogs, syncDirectorThreadLogs, unreadActivitySchema, type LogMode } from "./src/logs.js";
+import { EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs, logEntrySchema, openSends, recentSends, settleSends, summarizeUnreadDirectorActivity, syncAllDirectorLogs, syncDirectorThreadLogs, unreadActivitySchema, type LogMode } from "./src/logs.js";
 import { HOMES, canAutoPick, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
 import { LIVE_THREAD_STATUSES, focusThreads, listedOf, mergeSeen, pruneSeen, skippedStops } from "./src/pick.js";
 import { DEFAULT_MINUTES, DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, LIGHT_PINGS_PER_SWEEP, NEW_SESSION, NO_PROJECT, WELCOME_ONLY, WELCOME_THEN, buildPing, candidateLine, oneLine, parseLearnForget, parseLearnUpdate, roleChange, titleOf, welcome } from "./src/prompt.js";
-import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, STARTER_PACK, buildScanDigest, consumeUpskillBatch, extractHumanMessages, formatCompactLessons, formatScanData, miniScanPrompt, miniScanThreshold, ownCount, parseScanProposal, recordMiniScanOutcome, recordUpskillMessages, scanItemSchema, scanTrigger, scansMapSchema, upskillStateSchema, type ScanRecord, type UpskillState } from "./src/scan.js";
+import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, STARTER_PACK, buildScanDigest, consumeUpskillBatch, extractHumanMessages, formatCompactLessons, formatScanData, miniScanPrompt, miniScanThreshold, ownCount, parseScanProposal, recordMiniScanOutcome, recordUpskillMessages, scanItemSchema, scanTrigger, scansMapSchema, upskillStateSchema, userText, type ScanRecord, type UpskillState } from "./src/scan.js";
 import { estimatedCredits, nextCreditRetry, uncensoredFailure } from "./src/uncensored.js";
 import { UI_KEYS, createTracker } from "./src/telemetry.js";
 import { createTokenUsageCache, directorTokenUsageSchema } from "./src/token-usage.js";
@@ -350,6 +350,15 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   const tokenUsageCache = createTokenUsageCache(room, logStore.db);
   const track = createTracker(room.experimental_telemetry);
   logStore.onAdded = (kinds) => kinds.forEach((kind) => kind !== "skipped" && track.count(`did_${kind}`));
+  logStore.onTouched = (ids) => settle(ids, true);
+  logStore.onReaction = (props) => track.event("reaction", props);
+  /** Usage tracking: a setting that makes it quieter, louder or different, and what the Director did before the change. */
+  const trackChange = (was: Config, now: Config) => {
+    for (const setting of ["minutes", "pinnedOnly"] as const) {
+      if (was[setting] !== now[setting]) track.event("set", { setting, from: was[setting], to: now[setting], ...recentSends(logStore) });
+    }
+    if (was.agent.model !== now.agent.model) track.event("set", { setting: "model", from_model: was.agent.model, model: now.agent.model, ...recentSends(logStore) });
+  };
   const lastLogSyncAttention = new Map<string, number>();
   let logsBackfilled = false;
   let logsBackfillPromise: Promise<void> | null = null;
@@ -382,12 +391,23 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   const parsedUpskill = upskillStateSchema.safeParse(await kv.get<unknown>("upskill"));
   let upskill: UpskillState = parsedUpskill.success ? parsedUpskill.data : { account: null, generation: 0, startedAt: Date.now(), entries: [], seenSeq: {}, emptyStreak: 0 };
   if (!parsedUpskill.success) await kv.set("upskill", upskill);
+  /** When the user last wrote to an agent. */
+  let typedAt = upskill.entries.at(-1)?.at ?? 0;
   let upskillChain: Promise<unknown> = Promise.resolve();
   function inUpskill<T>(job: () => Promise<T>): Promise<T> {
     const run = upskillChain.then(job, job);
     upskillChain = run.catch(() => {});
     return run;
   }
+  /** Confirm what the Director sent and save the user's reaction, behind the message tracking that sets `typedAt`. */
+  const settle = (threadIds: Iterable<string>, full = false) =>
+    void inUpskill(async () => {
+      let found = false;
+      // Without message tracking, how long the user was away is unknown.
+      const known = config.learning && signedIn !== null ? typedAt : 0;
+      for (const id of threadIds) found = (await settleSends(room, logStore, id, { full, typedAt: known }).catch(() => false)) || found;
+      if (found) room.realtime.publish(CHANGED, { at: Date.now() });
+    }).catch(() => {});
   const resetUpskillWindow = () =>
     void inUpskill(async () => {
       upskill = { ...upskill, account: signedIn ?? upskill.account, generation: upskill.generation + 1, startedAt: Date.now(), emptyStreak: 0 };
@@ -921,6 +941,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     };
     const newSession = providerChanged || (opts.model !== config.agent.model && !sameSession(live, nextAgent));
     needsAgent = false;
+    trackChange(config, { ...config, agent: nextAgent });
     config = { ...config, agent: nextAgent };
     await saveConfig();
     await kv.set("agentSet", true);
@@ -1920,9 +1941,10 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           const previous = pendingEnvironment && pendingEnvironment.owner === owner ? pendingEnvironment.previous : config.environment;
           pendingEnvironment = owner ? { owner, previous } : null;
         } else next.environment = config.environment;
+        trackChange(config, next);
         config = next;
         await saveConfig();
-        if (modeOf() !== was) track.event("mode", { from: was, to: modeOf(), how: fromCli ? "cli" : "app" });
+        if (modeOf() !== was) track.event("mode", { from: was, to: modeOf(), how: fromCli ? "cli" : "app", ...recentSends(logStore) });
         if (turnedOn) resetUpskillWindow();
         if (pickedAgent) await kv.set("agentSet", true);
         // Turning the timer on pings soon. A shorter interval applies now, not after the old one runs out.
@@ -2191,6 +2213,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         .catch(() => []);
       if (raw.length === 0) return;
       const ordered = prevSeq !== undefined ? raw : [...raw].reverse();
+      for (const { data, createdAt } of ordered) if (userText(data) !== null) typedAt = Math.max(typedAt, createdAt);
       const { messages, maxSeq } = extractHumanMessages(ordered, { afterSeq: prevSeq, sinceAt: upskill.startedAt });
       const project = messages.length > 0 ? ((await projects().catch(() => [])).find((p) => p.id === thread.projectId)?.name ?? "Personal") : "Personal";
       const { next, changed } = recordUpskillMessages(upskill, owner, { id: thread.id, project, title: titleOf(thread) }, messages, maxSeq, Date.now());
@@ -2325,6 +2348,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     });
   /** Archive current Director thread(s) and clear local + Cloud thread pointers. Call inside `inTurn`. */
   async function clearThread(): Promise<void> {
+    track.event("reset", recentSends(logStore));
     const ids = [...new Set([state.threadId, state.fallbackThreadId, state.migratingFromThreadId].filter((id): id is string => id !== null))];
     await Promise.all(ids.map((threadId) => tokenUsageCache.syncThread(threadId).catch(() => {})));
     await Promise.all(ids.map((threadId) => room.sdk.threads.archive({ threadId }).catch(() => {})));
@@ -2851,6 +2875,7 @@ Settings:
     // Any other thread: its offer goes away when it runs again, and is asked for again when it stops.
     if (thread.id !== state.threadId && thread.id !== state.fallbackThreadId) {
       trackHumanMessages(thread);
+      settle([thread.id]);
       if (config.discovery) room.realtime.publish(MOVED, { threadId: thread.id });
       return;
     }
@@ -2864,6 +2889,7 @@ Settings:
     // Any other thread that stops: the app asks about it only if the user has it open.
     if (thread.id !== state.threadId && thread.id !== state.fallbackThreadId) {
       trackHumanMessages(thread);
+      settle([thread.id]);
       if (config.discovery) room.realtime.publish(MOVED, { threadId: thread.id });
       return;
     }
@@ -3150,6 +3176,7 @@ Settings:
         if (config.ping && !pendingEnvironment && now >= state.nextAt) void ping();
         if (now >= countsAt) {
           countsAt = now + 3_600_000;
+          settle(openSends(logStore));
           track.flush({ mode: modeOf() });
         }
         if (now >= snapshotAt) {

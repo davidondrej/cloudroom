@@ -19,6 +19,7 @@ import { HeightTransition } from "@/components/ui/height-transition.js";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Skeleton } from "@cloudroom/shared-ui/skeleton";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
+import { useLiteMode } from "@/hooks/useLiteMode";
 import { getLocalAttachmentPreviewSrc } from "@/lib/composer/image-previews";
 import { toUserAttachmentImageSrc } from "@/lib/links/content-urls";
 import { ThreadTimelineRows } from "./ThreadTimelineRows.js";
@@ -50,6 +51,7 @@ export interface HostConnectionNotice {
 
 export interface ThreadTimelineSurfaceProps {
   activeThinking: ActiveThinking | null;
+  activeTurnStartedAt?: number;
   canSpawnChild?: boolean;
   contextBoundarySeq: number | null;
   threadOriginKind?: ThreadOriginKind | null;
@@ -156,6 +158,7 @@ function useTimelineRowsWithPendingStop({
 
 export function ThreadTimelineSurface({
   activeThinking,
+  activeTurnStartedAt,
   canSpawnChild,
   contextBoundarySeq,
   threadOriginKind = null,
@@ -217,6 +220,8 @@ export function ThreadTimelineSurface({
     showActiveThinking && activeThinking
       ? activeThinking.id
       : (ongoingIndicatorLabel ?? "working");
+  // Nothing spins in Lite mode, so a timer shows that the agent isn't stuck.
+  const workingSince = useLiteMode() ? activeTurnStartedAt : undefined;
   const timelineRowsWithPendingStop = useTimelineRowsWithPendingStop({
     rows: timelineRows,
     isStopping,
@@ -314,6 +319,7 @@ export function ThreadTimelineSurface({
             isThinking={showActiveThinking}
             label={ongoingIndicatorLabel}
             shimmer={ongoingIndicatorShimmer}
+            startedAt={workingSince}
           />
         </HeightTransition>
       </ConversationTimeline>

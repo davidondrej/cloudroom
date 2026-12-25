@@ -172,21 +172,28 @@ export function isFillerMessage(text: string): boolean {
   });
 }
 
-/** Extract a real human user's message text from a `client/turn/requested` payload, or null for automated/agent turns. */
-function humanTurnText(data: Record<string, unknown>): string | null {
-  // The events API fills `systemMessageKind: "unlabeled"` into every stored turn that has none, the user's own included.
-  const systemKind = data.systemMessageKind !== undefined && data.systemMessageKind !== null && data.systemMessageKind !== "unlabeled";
-  if (data.initiator !== "user" || data.senderThreadId || data.retryOfRequestId || systemKind) return null;
-  const input = Array.isArray(data.input) ? data.input : [];
-  const raw = input
+/** The text of a `client/turn/requested` payload. */
+export const turnText = (data: Record<string, unknown>): string =>
+  (Array.isArray(data.input) ? data.input : [])
     .map((part) => {
       if (!part || typeof part !== "object") return "";
       const item = part as { type?: unknown; text?: unknown; visibility?: unknown };
       return item.type === "text" && item.visibility !== "agent-only" && typeof item.text === "string" ? item.text : "";
     })
     .join(" ");
-  if (NON_HUMAN_PREFIX.test(raw.trimStart())) return null;
-  const cleaned = cleanMessage(raw);
+
+/** The user's own words in a `client/turn/requested` payload, or null for automated and agent turns. */
+export function userText(data: Record<string, unknown>): string | null {
+  // The events API fills `systemMessageKind: "unlabeled"` into every stored turn that has none, the user's own included.
+  const systemKind = data.systemMessageKind !== undefined && data.systemMessageKind !== null && data.systemMessageKind !== "unlabeled";
+  if (data.initiator !== "user" || data.senderThreadId || data.retryOfRequestId || systemKind) return null;
+  const raw = turnText(data);
+  return NON_HUMAN_PREFIX.test(raw.trimStart()) ? null : raw;
+}
+
+/** The user's words worth learning from: cleaned, clipped, and without filler. */
+function humanTurnText(data: Record<string, unknown>): string | null {
+  const cleaned = cleanMessage(userText(data) ?? "");
   return !isFillerMessage(cleaned) ? clip(cleaned, MESSAGE_CHAR_LIMIT) : null;
 }
 

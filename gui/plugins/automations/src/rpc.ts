@@ -24,7 +24,14 @@ import { z } from "zod";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { AutomationService } from "./service.js";
-import { listRunningAutomationRunsByThread, listWaitingWakes, type Db } from "./data.js";
+import {
+  getStartingRun,
+  hasTargetAutomation,
+  isAutomationSpawnedThread,
+  listRunningAutomationRunsByThread,
+  listWaitingWakes,
+  type Db,
+} from "./data.js";
 import type { TrackScan } from "./rpc-types.js";
 import { cloudLoopUsage, localLoopUsage, templateUsage } from "./usage.js";
 import { enablePlanLoops, planLoops, planLoopsEnableInputSchema, planLoopsEnableOutputSchema, planLoopsEventInputSchema, planLoopsEvent, planLoopsInputSchema, planLoopsSchema, type PlanLoopsDeps } from "./plan-loops.js";
@@ -141,6 +148,13 @@ const scanStateSchema = z.object({ thread: z.string().nullable(), running: z.boo
 
 export const automationRpcContract = defineRpcContract({
   running_in_thread: { input: z.object({ threadId: z.string() }), output: z.boolean() },
+  loop_grant: {
+    input: z.object({
+      threadId: z.string(),
+      route: z.enum(["report", "archive"]),
+    }),
+    output: z.boolean(),
+  },
   automations_overview: {
     input: z.null(),
     output: automationsOverviewResponseSchema,
@@ -203,9 +217,9 @@ export const automationRpcContract = defineRpcContract({
     input: cloudAutomationInputSchema,
     output: z.unknown(),
   },
-  // The API key names in Settings → Cloud environment, for a Cloud loop's Secrets picker (ADR 0342).
+  // The API key names of the Cloud environment a loop's runs start in, for its Secrets picker (ADR 0342, #5425).
   cloud_keys: {
-    input: z.null(),
+    input: z.object({ id: z.string().min(1) }).strict(),
     output: z.object({ names: z.array(z.string()) }).strict(),
   },
   // Loops their own failures paused, local and Cloud, for the sidebar's paused label (ADR 20261101-191413).
@@ -416,6 +430,23 @@ export function createRpcHandlers(
     async running_in_thread({ threadId }: { threadId: string }) {
       return !!db && listRunningAutomationRunsByThread(db, threadId).length > 0;
     },
+    // The server's loop grant (#5023): a report exactly when `loop report` finds a Local run here; an archive only
+    // while the run that started this thread runs, in a thread no loop prompts again.
+    async loop_grant({
+      threadId,
+      route,
+    }: {
+      threadId: string;
+      route: "report" | "archive";
+    }) {
+      if (route === "report") return service.hasReportRun(threadId);
+      return (
+        !!db &&
+        getStartingRun(db, threadId)?.status === "running" &&
+        isAutomationSpawnedThread(db, threadId) &&
+        !hasTargetAutomation(db, threadId)
+      );
+    },
     async plan_loops(input: z.output<typeof planLoopsInputSchema>) {
       return plan ? planLoops(plan, input) : null;
     },
@@ -451,10 +482,15 @@ export function createRpcHandlers(
         ? withCloudAgents(sdk.threads, result)
         : result;
     },
-    async cloud_keys() {
+    async cloud_keys({ id }: { id: string }) {
       if (!sdk) throw new Error("Cloud loops are unavailable.");
-      const { variables } = await sdk.cloudroom.environment();
-      return { names: variables.map((variable) => variable.name) };
+      // The website knows where its runs start: its pinned environment, or the one its repo auto-matches.
+      const { names } = await sdk.cloudroom.automations({
+        action: "loop_keys",
+        id,
+      });
+      if (!Array.isArray(names)) throw new Error("API keys are unavailable.");
+      return { names };
     },
     async paused_loops(
       input: { fresh?: true; threads?: string[]; iconsOnly?: true } | null,

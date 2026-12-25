@@ -190,6 +190,7 @@
         "$TURBO_ROOT$/packages/config/src/**",
         "$TURBO_ROOT$/packages/config/tsconfig.json",
         "$TURBO_ROOT$/packages/tsconfig/*.json",
+        "$TURBO_ROOT$/pnpm-lock.yaml",
         "$TURBO_ROOT$/scripts/build-utils.mjs"
       ],
       "outputs": ["host-package/**"]
@@ -953,6 +954,12 @@
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
     "room-plugin-wallpaper#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
+    },
+    "room-plugin-video-review#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
+    },
+    "room-plugin-editor-3d#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
     "room-plugin-streamer-mode#typecheck": {

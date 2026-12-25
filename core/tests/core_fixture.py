@@ -919,8 +919,8 @@ class RecoveryTests(unittest.TestCase):
             # A user's restore of a session is its own record kind: apps before #237 archive on any `archive` record.
             self.service.request("POST", "/v1/sessions/cr_next/archive", {"request_id": "ua", "archived": False})
             records = self.service.records("cr_next")
-            self.assertEqual(records[-1]["kind"], "unarchive")
-            self.assertFalse(any(r["kind"] == "archive" for r in records))
+            # Not always the last record: the session can still be starting, which adds a `state` after it.
+            self.assertEqual([r["kind"] for r in records if "archive" in r["kind"]], ["unarchive"])
         finally:
             api.close()
 

@@ -6,12 +6,14 @@ import {
   updateHost,
 } from "@cloudroom/db";
 import { createDeferredPromise } from "@cloudroom/test-helpers";
+import { captureFirstPartyProviderDeclarations } from "@cloudroom/agent-runtime/test";
 import {
   hostDaemonServerWsMessageSchema,
   type HostDaemonOnlineRpcRequestMessage,
 } from "@cloudroom/host-daemon-contract";
 import {
   appendCustomModels,
+  listInstallableProviderInfos,
   listSystemProviderInfos,
   resolveSystemExecutionOptions,
   resolveSystemProviderModels,
@@ -1334,7 +1336,15 @@ describe("resolveSystemExecutionOptions", () => {
         registry.markRegistrationsSettled();
 
         expect((await providersPromise).map((provider) => provider.id)).toEqual(
-          ["claude-code", "codex", "acp-antigravity", "pi", "acp-hermes-agent", "acp-cursor", "acp-dsh"],
+          [
+            "claude-code",
+            "codex",
+            "acp-antigravity",
+            "pi",
+            "acp-hermes-agent",
+            "acp-cursor",
+            "acp-dsh",
+          ],
         );
       },
     );
@@ -1778,6 +1788,135 @@ describe("resolveSystemExecutionOptions provider model catalog", () => {
         expect(healthCount()).toBe(2 * probeCount);
       } finally {
         vi.useRealTimers();
+      }
+    });
+  });
+
+  it("filters installable providers by the target host's canInstall, reuses the shared cache, and logs 502 errors without dropping cached results", async () => {
+    await withTestHarness({}, async (harness) => {
+      const warn = vi.fn();
+      harness.deps.logger = { ...harness.deps.logger, warn };
+      const linuxHost = seedHostSession(harness.deps, {
+        id: "host-installable-linux-target",
+      });
+      const windowsHost = seedHostSession(harness.deps, {
+        id: "host-installable-windows-target",
+      });
+      const linuxResponder = registerHostRpcResponder(harness, {
+        hostId: linuxHost.host.id,
+        sessionId: linuxHost.session.id,
+        handle: (request) => {
+          if (request.command.type !== "provider.health") {
+            throw new Error(`Unexpected RPC command ${request.command.type}`);
+          }
+          return {
+            ok: true,
+            result: {
+              ...providerDiscoveryHealth(false),
+              health: {
+                ...providerDiscoveryHealth(false).health,
+                canInstall: true,
+              },
+            },
+          };
+        },
+      });
+      let failDroid = false;
+      const windowsResponder = registerHostRpcResponder(harness, {
+        hostId: windowsHost.host.id,
+        sessionId: windowsHost.session.id,
+        handle: (request) => {
+          if (request.command.type !== "provider.health") {
+            throw new Error(`Unexpected RPC command ${request.command.type}`);
+          }
+          if (failDroid && request.command.providerId === "acp-droid") {
+            return {
+              ok: false,
+              errorCode: "host_unavailable",
+              errorMessage: "Host is not connected",
+            };
+          }
+          const canInstall = request.command.providerId !== "acp-fx";
+          return {
+            ok: true,
+            result: {
+              ...providerDiscoveryHealth(false),
+              health: {
+                ...providerDiscoveryHealth(false).health,
+                canInstall,
+              },
+            },
+          };
+        },
+      });
+
+      const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+      try {
+        // Windows server targeting a Linux/macOS host still offers fx/a0lite and reuses the shared cache.
+        Object.defineProperty(process, "platform", {
+          ...platform,
+          value: "win32",
+        });
+        const a0liteDeclarations =
+          await captureFirstPartyProviderDeclarations("provider-a0lite");
+        expect(a0liteDeclarations[0]?.maintenance?.installation).toBe(true);
+        const fromWindowsServer = (
+          await listInstallableProviderInfos(harness.deps, {
+            hostId: linuxHost.host.id,
+          })
+        ).map((provider) => provider.id);
+        expect(fromWindowsServer).toContain("acp-fx");
+        expect(fromWindowsServer).toContain("acp-openclaw");
+        expect(fromWindowsServer).toContain("acp-droid");
+        const linuxProbeCount = linuxResponder.requests.length;
+        expect(
+          (
+            await listInstallableProviderInfos(harness.deps, {
+              hostId: linuxHost.host.id,
+            })
+          ).map((provider) => provider.id),
+        ).toEqual(fromWindowsServer);
+        expect(linuxResponder.requests.length).toBe(linuxProbeCount);
+
+        // Linux/macOS server targeting a Windows host hides fx while keeping OpenClaw and Droid.
+        Object.defineProperty(process, "platform", {
+          ...platform,
+          value: "linux",
+        });
+        const fromLinuxServer = (
+          await listInstallableProviderInfos(harness.deps, {
+            hostId: windowsHost.host.id,
+          })
+        ).map((provider) => provider.id);
+        expect(fromLinuxServer).not.toContain("acp-fx");
+        expect(fromLinuxServer).toContain("acp-openclaw");
+        expect(fromLinuxServer).toContain("acp-droid");
+        const windowsProbeCount = windowsResponder.requests.length;
+
+        // A 502 host_unavailable error on an uncached provider logs a warning while preserving valid cached results.
+        failDroid = true;
+        harness.deps.providerRegistry.forgetInstalledKey({
+          hostId: windowsHost.host.id,
+          providerId: "acp-droid",
+        });
+        const afterPartialFailure = (
+          await listInstallableProviderInfos(harness.deps, {
+            hostId: windowsHost.host.id,
+          })
+        ).map((provider) => provider.id);
+        expect(afterPartialFailure).toContain("acp-openclaw");
+        expect(afterPartialFailure).not.toContain("acp-droid");
+        expect(afterPartialFailure).not.toContain("acp-fx");
+        expect(windowsResponder.requests.length).toBe(windowsProbeCount + 1);
+        expect(warn).toHaveBeenCalledWith(
+          expect.objectContaining({
+            hostId: windowsHost.host.id,
+            providerId: "acp-droid",
+          }),
+          "Failed to resolve installed-only provider status",
+        );
+      } finally {
+        Object.defineProperty(process, "platform", platform);
       }
     });
   });

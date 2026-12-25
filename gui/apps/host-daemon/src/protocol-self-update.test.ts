@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -196,20 +196,46 @@ describe("protocol self-update", () => {
       "updated",
     );
 
-    expect(test.runProcess).toHaveBeenCalledOnce();
-    expect(test.runProcess).toHaveBeenCalledWith(
-      "npm",
+    const env = {
+      env: expect.objectContaining({
+        PATH: `${dirname(process.execPath)}${delimiter}/usr/bin:/bin`,
+      }),
+    };
+    expect(test.runProcess.mock.calls).toEqual([
       [
-        "install",
-        "-g",
-        "--allow-scripts=better-sqlite3,node-pty,@parcel/watcher",
-        expect.stringContaining("room-runtime-update-"),
+        "tar",
+        [
+          "-xzf",
+          expect.stringContaining("room-runtime-update-"),
+          "-C",
+          expect.stringContaining("room-runtime-unpacked-"),
+        ],
+        env,
       ],
-      {
-        env: expect.objectContaining({
-          PATH: `${dirname(process.execPath)}${delimiter}/usr/bin:/bin`,
-        }),
-      },
+      [
+        process.execPath,
+        [
+          expect.stringContaining("install-locked.mjs"),
+          "--allow-scripts=better-sqlite3,node-pty,@parcel/watcher",
+        ],
+        env,
+      ],
+    ]);
+    expect(await readdir(test.dataDir)).not.toContainEqual(
+      expect.stringContaining("room-runtime-unpacked-"),
+    );
+  });
+
+  it("removes the unpacked package when its install fails", async () => {
+    const test = await createFixture({ useDefaultInstaller: true });
+    // tar unpacks it, then the installer refuses a dependency.
+    test.runProcess
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("hash mismatch"));
+
+    await expect(test.updater.handleProtocolMismatch()).resolves.toBe("failed");
+    expect(await readdir(test.dataDir)).not.toContainEqual(
+      expect.stringContaining("room-runtime-unpacked-"),
     );
   });
 
@@ -222,14 +248,12 @@ describe("protocol self-update", () => {
     );
 
     expect(test.runProcess).toHaveBeenCalledWith(
-      "npm",
+      process.execPath,
       [
-        "install",
-        "-g",
+        expect.stringContaining("install-locked.mjs"),
         "--allow-scripts=better-sqlite3,node-pty,@parcel/watcher",
         "--prefix",
         "/machine-data/npm",
-        expect.stringContaining("room-runtime-update-"),
       ],
       expect.any(Object),
     );
@@ -244,12 +268,10 @@ describe("protocol self-update", () => {
     );
 
     expect(test.runProcess).toHaveBeenCalledWith(
-      "npm",
+      process.execPath,
       [
-        "install",
-        "-g",
+        expect.stringContaining("install-locked.mjs"),
         "--allow-scripts=better-sqlite3,node-pty,@parcel/watcher",
-        expect.stringContaining("room-runtime-update-"),
       ],
       expect.any(Object),
     );

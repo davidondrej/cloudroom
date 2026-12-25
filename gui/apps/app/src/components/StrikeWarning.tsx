@@ -106,10 +106,14 @@ function LocalHandoffBand({ handoff, dismiss }: { handoff: LocalHandoff; dismiss
 
   const title = handoff.kind === "firewall"
     ? `This network task needs to run on your ${machine}.`
-    : `This test needs to run on your ${machine}.`;
+    : handoff.reason === "bot_farm"
+      ? `This bot needs to run on your ${machine}.`
+      : `This test needs to run on your ${machine}.`;
   const detail = handoff.kind === "firewall"
     ? `Cloudroom's firewall paused this sandbox after repeated blocked network attempts (${handoff.reason}). Your account isn't banned or limited — move this thread to Local and keep going.`
-    : "Live security tests against external URLs can't run from Cloudroom's shared servers. Your account isn't banned or limited — move this thread to Local and keep going.";
+    : handoff.reason === "bot_farm"
+      ? "Automated bot farms and engagement bots can't run from Cloudroom's shared servers. Your account isn't banned or limited — move this thread to Local and keep going."
+      : "Live security tests against external URLs can't run from Cloudroom's shared servers. Your account isn't banned or limited — move this thread to Local and keep going.";
 
   return (
     <DialogPrimitive.Root open onOpenChange={(next) => { if (!next && !busy) dismiss(); }}>
@@ -171,12 +175,13 @@ export function StrikeWarning() {
   usePopupSlot("strike", open);
   useBrowserDimmingModal(open);
   if (!active) return handoff ? <LocalHandoffBand handoff={handoff} dismiss={dismiss} /> : null;
+  const left = active.step ? Number(active.step.split(" of ")[1]) - Number.parseInt(active.step) : 1;
   return (
     <WarningBand soft={isSoft} testId={isSoft ? "soft-strike-warning" : "strike-warning"}
       label={isSoft ? `Uncensored warning · ${active.step ?? "3 of 4"}` : "Strike 1 of 2"}
       title={isSoft ? "This breaks our Uncensored rules." : "This broke our Terms of Service."}
       detail={<><span className="font-medium text-foreground">{active.label}.</span> On {when(active.at)} {active.detail}.</>}
-      lead={isSoft ? "One more turns off Uncensored on this account." : "Do it again and this account is banned."}
+      lead={isSoft ? `${left > 1 ? `${left} more turn` : "One more turns"} off Uncensored on this account.` : "Do it again and this account is banned."}
       rows={isSoft ? SOFT_EFFECTS : LOSSES}>
       <Button type="button" variant={isSoft ? "default" : "destructive"} className="h-11 px-6 text-[15px] font-semibold" onClick={confirm}>I understand</Button>
       <a href={TERMS_URL} target="_blank" rel="noreferrer" className="text-[13px] text-muted-foreground underline underline-offset-4 hover:text-foreground">Read the Terms</a>

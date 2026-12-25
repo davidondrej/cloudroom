@@ -3,6 +3,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   writeFile,
@@ -41,6 +42,13 @@ const packageJson = {
   },
   files: ["dist", "host-daemon", "README.md"],
 };
+// What the room-runtime build locks: dist/host-dependencies.json in a packaged
+// app, host-package/package.json in the repo.
+const hostDependencies = {
+  dependencies: { ...packageJson.dependencies, picomatch: "4.0.4" },
+  optionalDependencies: { "@parcel/watcher-linux-x64-glibc": "2.5.6" },
+};
+const integrity = { "node-pty": "sha512-pty==", picomatch: "sha512-pm==" };
 
 type Mode = (typeof MODES)[number];
 
@@ -48,14 +56,19 @@ function isRepoMode(mode: Mode): boolean {
   return mode !== "packaged";
 }
 
-async function writeHostPackage(root: string, readme: string): Promise<void> {
+async function writeHostPackage(
+  root: string,
+  readme: string,
+  manifest: object = packageJson,
+): Promise<void> {
   await mkdir(join(root, "dist"), { recursive: true });
   await mkdir(join(root, "host-daemon/dist/room-cli-chunks"), {
     recursive: true,
   });
-  await writeFile(join(root, "package.json"), JSON.stringify(packageJson));
+  await writeFile(join(root, "package.json"), JSON.stringify(manifest));
   await writeFile(join(root, "dist/room-runtime.js"), "#!/usr/bin/env node\n");
   await writeFile(join(root, "dist/room-cli.js"), "#!/usr/bin/env node\n");
+  await writeFile(join(root, "dist/install-locked.mjs"), "// installer\n");
   await writeFile(join(root, "README.md"), readme);
   for (const fileName of [
     "room-cli",
@@ -86,12 +99,19 @@ async function fixture(mode: Mode) {
   await writeFile(serverEntry, "");
   await writeHostPackage(packageRoot, "fixture\n");
   await writeFile(join(packageRoot, "private.txt"), "must not ship\n");
+  if (!isRepoMode(mode)) {
+    await writeFile(
+      join(packageRoot, "dist/host-dependencies.json"),
+      JSON.stringify({ ...hostDependencies, integrity }),
+    );
+  }
 
   const refreshHostPackage = async (): Promise<void> => {
     if (!isRepoMode(mode)) return;
     await writeHostPackage(
       join(packageRoot, "host-package"),
       await readFile(join(packageRoot, "README.md"), "utf8"),
+      { ...packageJson, ...hostDependencies, dependencyIntegrity: integrity },
     );
   };
   await refreshHostPackage();
@@ -157,6 +177,7 @@ describe("packHostPackage", () => {
       "package/README.md": "644",
       "package/dist/room-runtime.js": "755",
       "package/dist/room-cli.js": "755",
+      "package/dist/install-locked.mjs": "644",
       "package/host-daemon/dist/room-parcel-watcher-child.mjs": "644",
       "package/host-daemon/dist/room-plugin-host-worker.mjs": "644",
       "package/host-daemon/dist/room-provider-bridge-worker.mjs": "644",
@@ -246,6 +267,7 @@ describe("room-runtime artifact service (desktop packaging)", () => {
           "package/package.json",
           "package/dist/room-runtime.js",
           "package/dist/room-cli.js",
+          "package/dist/install-locked.mjs",
           "package/host-daemon/dist/room-cli",
           "package/host-daemon/dist/room-cli-chunks/chunk-TEST.js",
           "package/host-daemon/dist/room-parcel-watcher-child.mjs",
@@ -279,6 +301,43 @@ describe("room-runtime artifact service (desktop packaging)", () => {
       code: "ENOENT",
       path: runtimePath,
     });
+  });
+
+  it("rejects a locked tree that no longer matches room-runtime's dependencies", async () => {
+    const test = await fixture("packaged");
+    await writeFile(
+      join(test.packageRoot, "dist/host-dependencies.json"),
+      JSON.stringify({
+        ...hostDependencies,
+        integrity,
+        dependencies: { ...hostDependencies.dependencies, "node-pty": "1.1.0" },
+      }),
+    );
+    const service = createRoomAppArtifactService({
+      dataDir: join(test.root, "data"),
+      serverEntryUrl: pathToFileURL(test.serverEntry).href,
+    });
+
+    await expect(service.getArtifact()).rejects.toThrow(
+      "don't lock node-pty@1.2.0-beta.15",
+    );
+    expect(await readdir(join(test.root, "data/install-cache"))).toEqual([]);
+  });
+
+  it("rejects a locked tree without the lock's sha512 hashes", async () => {
+    const test = await fixture("packaged");
+    await writeFile(
+      join(test.packageRoot, "dist/host-dependencies.json"),
+      JSON.stringify(hostDependencies),
+    );
+    const service = createRoomAppArtifactService({
+      dataDir: join(test.root, "data"),
+      serverEntryUrl: pathToFileURL(test.serverEntry).href,
+    });
+
+    await expect(service.getArtifact()).rejects.toThrow(
+      "Expected room-runtime's host dependencies",
+    );
   });
 
   it("propagates README copy failures other than a missing file", async () => {
@@ -361,11 +420,11 @@ describe.each(MODES)("room-runtime artifact service (%s)", (mode) => {
           "room-runtime": "dist/room-runtime.js",
         },
       });
-      expect(Object.keys(packedPackageJson.dependencies).sort()).toEqual([
-        "@parcel/watcher",
-        "fs-native-extensions",
-        "node-pty",
-      ]);
+      expect(packedPackageJson).toMatchObject({
+        ...hostDependencies,
+        dependencyIntegrity: integrity,
+      });
+      expect(listing).toContain("package/dist/install-locked.mjs");
       expect(artifact.digest).toMatch(/^[a-f0-9]{64}$/u);
       expect(artifact.path).toContain(artifact.digest);
       expect(artifact.size).toBeGreaterThan(0);
@@ -531,6 +590,10 @@ describe.each(MODES)("room-runtime artifact service (%s)", (mode) => {
           .stdout,
       ) as { name: string; bin: Record<string, string> };
       expect(legacyPkg.name).toBe("bb-app");
+      expect(legacyPkg).toMatchObject({
+        ...hostDependencies,
+        dependencyIntegrity: integrity,
+      });
       expect(legacyPkg.bin).toEqual({
         "bb-app": "dist/room-runtime.js",
         "room-runtime": "dist/room-runtime.js",

@@ -34,6 +34,7 @@ import { createAiServiceRegistry } from "./services/ai/ai-service-registry.js";
 import { createAppVersionService } from "./services/system/app-version.js";
 import { createRoomAppManagedConfigReloader } from "./services/system/app-managed-config.js";
 import { startEventLoopStallMonitor } from "./services/system/event-loop-stall-monitor.js";
+import { applyLiteMode } from "./services/system/lite-mode.js";
 import { startRunningTurnDeadlinesAfterRestart } from "./internal/session-owner-side-effects.js";
 import {
   runPeriodicSweeps,
@@ -98,6 +99,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     dataDir: serverConfig.ROOM_DATA_DIR,
     logger,
   });
+  applyLiteMode(db);
   const threeLayerEnabled = isThreeLayerStorageEnabled();
   const onSearchError = (error: unknown) =>
     logger.warn({ err: error }, "Async search index error");
@@ -418,6 +420,11 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     });
   pluginCatalogService.startPeriodicRefresh();
 
+  // The server owns the LM Studio symlinks, so bridges stay read-only. A stopped engine starts when it is used, never here.
+  const syncLmStudioFallbacks = () => {
+    if (process.env.VITEST || process.env.NODE_ENV === "test") return;
+    void detectLocalInference({ syncLmStudioFallbacks: true }).catch(() => {});
+  };
   // Wall time advances during sleep, even on hosts that pause Node's interval timers.
   let nextProviderCheck = Date.now() + PROVIDER_AUTO_UPDATE_INTERVAL_MS;
   const sweepInterval = setInterval(() => {
@@ -425,10 +432,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     if (Date.now() >= nextProviderCheck) {
       nextProviderCheck = Date.now() + PROVIDER_AUTO_UPDATE_INTERVAL_MS;
       void runProviderAutoUpdates(sweepDeps);
-  if (!process.env.VITEST && process.env.NODE_ENV !== "test") {
-    // Server owns LM Studio fallback symlink sync + managed llama.cpp startup so bridges stay read-only.
-    void detectLocalInference({ autoStartManaged: true, syncLmStudioFallbacks: true }).catch(() => {});
-  }
+      syncLmStudioFallbacks();
     }
   }, 10_000);
   sweepInterval.unref();
@@ -438,10 +442,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     }
   });
   void runProviderAutoUpdates(sweepDeps);
-  if (!process.env.VITEST && process.env.NODE_ENV !== "test") {
-    // Server owns LM Studio fallback symlink sync + managed llama.cpp startup so bridges stay read-only.
-    void detectLocalInference({ autoStartManaged: true, syncLmStudioFallbacks: true }).catch(() => {});
-  }
+  syncLmStudioFallbacks();
 
   let shutdownPromise: Promise<void> | null = null;
   const runShutdown = (): Promise<void> => {

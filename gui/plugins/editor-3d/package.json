@@ -1,0 +1,45 @@
+{
+  "name": "room-plugin-editor-3d",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Open, edit and save 3D models beside the chat. Click a part and tell the agent what to change.",
+  "engines": {
+    "room": ">=0.0",
+    "roomPluginSdk": ">=0.4.8"
+  },
+  "room": {
+    "name": "3D Editor",
+    "description": "Open, edit and save 3D models beside the chat. Click a part and tell the agent what to change.",
+    "branding": {
+      "icon": "./icons/cube.svg"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "skills": [
+      "skills"
+    ]
+  },
+  "keywords": [
+    "room-plugin"
+  ],
+  "scripts": {
+    "typecheck": "bun check",
+    "prepare:bundled": "room-plugin-build prepare-bundled"
+  },
+  "dependencies": {
+    "@cloudroom/shared-ui": "workspace:*",
+    "three": "^0.188.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@cloudroom/plugin-build": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/three": "^0.188.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2"
+  }
+}

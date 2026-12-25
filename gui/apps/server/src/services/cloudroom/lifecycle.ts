@@ -364,7 +364,7 @@ export class CloudLifecycle {
           command_guard_enabled: this.rt.host.getAppSettings().commandGuardEnabled,
           strip_ai_co_authors: this.rt.host.getAppSettings().stripAiCoAuthorsEnabled,
           ...(this.rt.host.getAppSettings().codexContextWindow !== null ? { codex_context_window: this.rt.host.getAppSettings().codexContextWindow! } : {}),
-          ...this.rt.host.snapshotSystemPrompt(tx, created, this.rt.sandboxes.vpsConnected, projectNote),
+          ...this.rt.host.snapshotSystemPrompt(tx, created, this.rt.sandboxes, projectNote),
           ...(speed !== "default" ? { service_tier: speed } : {}),
           ...(this.children.isHeldStart(startRequestId) ? { awaiting_core: true } : {}),
         })),

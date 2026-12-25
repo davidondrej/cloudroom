@@ -61,6 +61,7 @@ export type ErrorRecoveryKind =
   | "uncensored-signed-out"
   | "cloudroom-signed-out"
   | "credits-empty"
+  | "free-cap"
   | "hermes-failed"
   | "opencode-error"
   | "provider-auth"
@@ -90,6 +91,7 @@ const UNCENSORED_SIGNED_OUT_RE =
 const CLOUDROOM_SIGNED_OUT_RE =
   /Cloudroom isn't ready:.*Sign in to (?:use )?Cloudroom/iu;
 const CREDITS_EMPTY_RE = /You(?:'re|’re| are) out of Cloud Credits/iu;
+const FREE_CAP_RE = /Cloudroom(?:'s|’s) free usage for today is used up/iu;
 const HERMES_FAILED_RE =
   /Hermes(?:'s gateway failed the turn|'s gateway did not become ready| failed the turn: (?:Internal error|.*(?:401|402|credit balance|expired|revoked)))|No LLM provider configured\. Run `hermes model`/iu;
 const OPENCODE_ERROR_RE =
@@ -156,6 +158,17 @@ export function matchErrorRecovery(
         ? "uncensored"
         : "cloudroom-agent",
       detailLabel: "Error details",
+      retryable: true,
+      hideCloudroom: true,
+      hideUncensored: true,
+    };
+  }
+  if (FREE_CAP_RE.test(text)) {
+    return {
+      kind: "free-cap",
+      title: "Cloudroom's free usage for today is used up",
+      subtitle: "Back at midnight UTC",
+      pinnedProvider: CLOUDROOM_AGENT_ID,
       retryable: true,
       hideCloudroom: true,
       hideUncensored: true,
@@ -626,8 +639,12 @@ export function ErrorRecoveryRow({
   const [showDetail, setShowDetail] = useState(false);
   const nativeApp = inNativeApp();
   useUpgradePromptViewed(
-    latest && match.kind === "credits-empty" && !nativeApp
-      ? "credits_empty"
+    latest && !nativeApp
+      ? match.kind === "credits-empty"
+        ? "credits_empty"
+        : match.kind === "free-cap"
+          ? "free_cap"
+          : null
       : null,
   );
   const cloudState = useCloudroomThread(row.threadId, latest && sw.isCloud).data;
@@ -708,10 +725,47 @@ export function ErrorRecoveryRow({
     );
   }
 
-  if (match.kind === "credits-empty" && !sw.isCloud && !nativeApp) {
+  const showConnectAgent =
+    (match.kind === "credits-empty" || match.kind === "free-cap") &&
+    (sw.primary === null || sw.freeAgents.length === 0);
+
+  if (
+    !nativeApp &&
+    ((match.kind === "credits-empty" && !sw.isCloud) ||
+      match.kind === "free-cap")
+  ) {
+    const isFreeCap = match.kind === "free-cap";
     return (
-      <OutOfCreditsRow row={row} className={className}>
-        <FallbackAgentActions sw={sw} hideCloudroom hideUncensored />
+      <OutOfCreditsRow
+        row={row}
+        prompt={isFreeCap ? "free_cap" : "credits_empty"}
+        title={isFreeCap ? match.title : undefined}
+        description={
+          isFreeCap
+            ? "It's back at midnight UTC. Add credits or upgrade to skip the wait, or continue with another agent."
+            : undefined
+        }
+        onRetry={isFreeCap && sw.isCloud ? onRetry : undefined}
+        retrying={isFreeCap && sw.isCloud ? retrying : undefined}
+        retryError={isFreeCap && sw.isCloud ? retryError : undefined}
+        className={className}
+      >
+        <FallbackAgentActions
+          sw={sw}
+          hideCloudroom
+          hideUncensored
+          disabled={isFreeCap && sw.isCloud ? retrying : false}
+        />
+        {showConnectAgent ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => void navigate(getSettingsRoutePath("providers"))}
+          >
+            Connect an agent
+          </Button>
+        ) : null}
       </OutOfCreditsRow>
     );
   }
@@ -723,10 +777,6 @@ export function ErrorRecoveryRow({
     match.kind === "uncensored-signed-out" ||
     match.kind === "cloudroom-signed-out";
   const showSignInCta = isSignedOutCard && !sw.signedIn;
-  const showConnectAgent =
-    match.kind === "credits-empty" &&
-    sw.primary === null &&
-    sw.freeAgents.length === 0;
   const retryPrimary =
     match.kind === "host-disconnected" || (isSignedOutCard && sw.signedIn);
 

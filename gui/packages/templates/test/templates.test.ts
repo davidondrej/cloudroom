@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
   renderTemplate,
@@ -113,13 +114,13 @@ describe("@cloudroom/templates", () => {
     expect(local).toContain(
       "- Local children in a Git project usually get a fresh worktree from the default branch. To share this folder, pass `--environment` with your `ROOM_ENVIRONMENT_ID`. For your own worktree, pass `--new-environment worktree`. In the Personal project, children always share this folder. A child in another project can't share it.",
     );
-    // #1281: Cloud agents explain that a GH_TOKEN API key overrides the GitHub login.
-    expect(cloud).toContain("a Cloud API key may be overriding the GitHub login.");
+    // #1281, #1182: the prompt points GitHub errors to the Cloud `room-cli` skill, which explains that a GH_TOKEN API key
+    // overrides the GitHub login and that a used-up API quota makes `gh auth status` say "invalid".
+    expect(cloud).toContain('Read "GitHub errors" in the `room-cli` skill before you report a bad login.');
+    const errors = readFileSync(new URL("../../../../core/src/mac/room-cli/SKILL.md", import.meta.url), "utf8").split("## GitHub errors")[1];
+    expect(errors).toContain("a Cloud API key may be overriding the GitHub login.");
+    expect(errors).toContain("Check `gh api rate_limit` before you report a bad login.");
     expect(local).not.toContain("GH_TOKEN");
-    // #1182: a used-up API quota makes `gh auth status` say "invalid".
-    expect(cloud).toContain(
-      "Check `gh api rate_limit` before you report a bad login.",
-    );
     // #936: blobless Cloud clones get one batch fetch before history-wide reads.
     expect(cloud).toContain(String.raw`[ -z "$ids" ] || printf '%s\n' "$ids" | GIT_TERMINAL_PROMPT=0 timeout 900 git -c fetch.negotiationAlgorithm=noop fetch -q --no-tags --recurse-submodules=no --no-write-fetch-head origin --stdin`);
     expect(local).not.toContain("negotiationAlgorithm");

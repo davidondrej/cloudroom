@@ -66,6 +66,7 @@ import {
   resolveModelCatalogSelection,
   resolveModelReasoningLevel,
 } from "@/hooks/thread-creation-options/model-catalog-selection";
+import { isLiteWindow } from "@/hooks/useLiteMode";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { FLOATING_DRAWER_CLASS_NAME } from "@cloudroom/shared-ui/responsive-overlay";
 import {
@@ -98,7 +99,7 @@ import {
 import { useProviderLogin } from "@/components/settings/ProviderLoginButton";
 import { appToast } from "@/components/ui/app-toast";
 import { sdk } from "@/lib/net/sdk";
-import type { ModelPickerOption } from "./model-picker-option";
+import { isLocalModel, type ModelPickerOption } from "./model-picker-option";
 import { searchPickerOptions } from "./picker-search";
 import { useResetPickerScroll } from "./useResetPickerScroll";
 import { formatModelLoadErrorText } from "./model-load-error-message";
@@ -228,9 +229,9 @@ export function buildModelNavRows({
         .slice(0, MAX_MOVED_UP);
   // Local models come next: among hundreds of models they are otherwise hard to find.
   const isLocal = (option: ModelPickerOption) =>
-    option.localOnly === true && !top.includes(option);
+    isLocalModel(option) && !top.includes(option);
   const isRest = (option: ModelPickerOption) =>
-    option.localOnly !== true && !isOwn(option) && !top.includes(option);
+    !isLocalModel(option) && !isOwn(option) && !top.includes(option);
   const rows = [
     ...modelOptions.filter(isOwn),
     ...top,
@@ -516,7 +517,7 @@ export function ModelReasoningPicker({
     .filter((id) => id !== selectedProviderId)
     .join("\0");
   useEffect(() => {
-    if (!open || !canSwitchProviders || siblingIdsKey.length === 0) {
+    if (!open || !canSwitchProviders || siblingIdsKey.length === 0 || isLiteWindow()) {
       return;
     }
     prefetchSystemExecutionOptions(queryClient, {
@@ -1655,11 +1656,12 @@ export function ModelReasoningPicker({
                           }
                           const option = row.option;
                           const next = navRows[index + 1];
+                          const local = isLocalModel(option);
                           const endsLocalModels =
-                            option.localOnly === true &&
+                            local &&
                             !mostUsed.includes(option.value) &&
                             next !== undefined &&
-                            !(next.kind === "model" && next.option.localOnly);
+                            !(next.kind === "model" && isLocalModel(next.option));
                           const isSelected =
                             !isPreviewing && option.value === modelValue;
                           const modelRowDisabled =
@@ -1682,7 +1684,7 @@ export function ModelReasoningPicker({
                                 parameterCount={uncensored ? undefined : option.parameterCount}
                                 isNew={option.value === newModelId}
                                 modelInfo={cloudroom ? undefined : option.modelInfo}
-                                local={option.localOnly === true}
+                                local={local}
                                 selected={isSelected}
                                 disabled={modelRowDisabled}
                                 disabledTitle={
@@ -2012,7 +2014,7 @@ function MenuRowButton({
           ) : null}
           {local ? (
             <span className="ml-1.5 inline-block text-diff-added">Local</span>
-          ) : qualifier ? (
+          ) : qualifier && !label.toLowerCase().startsWith(`${qualifier.toLowerCase()} `) ? (
             <span className="ml-1.5 inline-block text-subtle-foreground">{qualifier}</span>
           ) : null}
         </span>

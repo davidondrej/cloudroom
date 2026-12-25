@@ -1,0 +1,39 @@
+{
+  "name": "room-plugin-video-review",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Review a video next to the chat. Add notes with a time, screenshots, and boxes on the picture straight to your message.",
+  "engines": {
+    "room": ">=0.0"
+  },
+  "room": {
+    "name": "Video review",
+    "description": "Review a video next to the chat. Add notes with a time, screenshots, and boxes on the picture straight to your message.",
+    "branding": {
+      "icon": "FileVideo"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "keywords": [
+    "room-plugin"
+  ],
+  "scripts": {
+    "typecheck": "bun check",
+    "prepare:bundled": "room-plugin-build prepare-bundled"
+  },
+  "dependencies": {
+    "@cloudroom/shared-ui": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudroom/plugin-build": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2"
+  }
+}

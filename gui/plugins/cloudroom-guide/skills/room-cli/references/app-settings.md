@@ -154,9 +154,16 @@ This blocks common catastrophic shell commands; it is not a sandbox.
 - Eligible accepted root user messages can be edited without enabling an
   experiment. Use `room-cli thread edit-message` or the message editor in the app.
 
+## Lite mode
+
+- Settings → General → Performance. Uses less memory, CPU and graphics on this
+  computer. Off by default, no restart needed.
+- `room-cli settings general liteMode <true|false>` sets it.
+
 ## Provider session release
 
-- Cloudroom releases restorable provider sessions after 30 idle minutes.
+- Cloudroom releases restorable provider sessions after 30 idle minutes, or 3 in
+  Lite mode.
 - Active turns, commands, agents, workflows, and monitors keep sessions loaded.
 
 ## Changelog preview

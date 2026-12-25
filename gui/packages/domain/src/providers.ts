@@ -28,7 +28,7 @@ export const availableModelSchema = z.object({
   isDefault: flag,
   /** Speeds beside the standard one. Missing: not known. */
   serviceTiers: z.array(serviceTierSchema).optional(),
-  /** Runs on a local inference server, like Ollama or LM Studio. */
+  /** Requires a Local thread to reach the endpoint, which may be a proxy. */
   localOnly: flag.optional(),
   /** The user's own model from config.json. */
   private: flag.optional(),

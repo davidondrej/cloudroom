@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gitShell } from "@cloudroom/process-utils";
 import { afterEach, expect, it } from "vitest";
+import { BROWSER_HARNESS_LOCK } from "./browser-harness-lock.js";
 import { installWindowsBrowserHarness } from "./browser-harness-windows.js";
 
 // Windows only (#782): both starters hand the launcher -I, their arguments, their input, and its exit code, from
@@ -309,6 +310,46 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
       expect(run.stderr).toContain(said);
       expect(run.stderr).toContain(fix);
     }
+  },
+);
+
+// #5439: uv installs the hashed lock at the launcher's VERSION, wheels only, and the lock's file goes with the install's
+// temp folder. Runs install() on any OS with the uv download and uv faked.
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "installs the hashed lock, wheels only",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const launcher = join(
+      await installWindowsBrowserHarness(root),
+      "browser-harness.py",
+    );
+    const code = [
+      "import hashlib, io, json, runpy, sys, zipfile",
+      "g = runpy.run_path(sys.argv[1])['install'].__globals__; g['HOME'].mkdir()",
+      "z = io.BytesIO(); f = zipfile.ZipFile(z, 'w'); f.writestr('uv.exe', ''); f.close()",
+      "g['download'] = lambda url, path: open(path, 'wb').write(z.getvalue())",
+      "g['UV_SHA256'], calls = hashlib.sha256(z.getvalue()).hexdigest(), []",
+      "def run(args, **kw):",
+      "    calls.append(args[1:] + ([open(args[-1]).read()] if args[1] == 'pip' else []))",
+      "    if args[1] == 'venv': g['VENV'].mkdir()",
+      "g['subprocess'].run = run; g['install'](); print(json.dumps(calls[1]))",
+    ].join("\n");
+    const run = spawnSync(anyPython, ["-I", "-c", code, launcher], {
+      encoding: "utf8",
+    });
+    const call = JSON.parse(run.stdout);
+    expect(call.slice(0, 4)).toEqual(["pip", "install", "--quiet", "--python"]);
+    expect(call.slice(5, 9)).toEqual([
+      "--require-hashes",
+      "--only-binary",
+      ":all:",
+      "-r",
+    ]);
+    expect(call[10]).toBe(`${BROWSER_HARNESS_LOCK}\n`);
+    const version = /^browser-harness==(\S+) /m.exec(BROWSER_HARNESS_LOCK)?.[1];
+    expect(readFileSync(launcher, "utf8")).toContain(`VERSION = "${version}"`);
+    expect(readdirSync(join(root, "browser-harness"))).toEqual([version]);
   },
 );
 

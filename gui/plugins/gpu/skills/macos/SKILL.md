@@ -16,7 +16,7 @@ description: Use a Mac in the cloud with `room-cli macos` for Xcode, iOS and mac
 ## Workflow
 
 1. `room-cli macos list` shows the price in Cloud Credits and how many Macs are free.
-2. `room-cli macos start --purpose "Build the iOS app and check the login screen"` asks the user and waits. A Mac is ready about 30 seconds after the approval. Add `--hours N` to set its length (default 1, at most 2.5). If it says it's still waiting, tell the user and run `room-cli macos wait ID`. Don't end your turn while waiting.
+2. `room-cli macos start --purpose "Build and test the iOS app"` asks the user and waits. The purpose is 40 characters at most. A Mac is ready about 30 seconds after the approval. Add `--hours N` to set its length (default 1, at most 2.5). If it says it's still waiting, tell the user and run `room-cli macos wait ID`. Don't end your turn while waiting.
 3. `room-cli macos push ID ./MyApp` copies a file or folder to `work/` in the Mac's home folder. Leave out `node_modules`, `Pods`, and build folders: install them on the Mac.
 4. `room-cli macos run ID --cwd work/MyApp -- xcodebuild -scheme MyApp -destination 'generic/platform=iOS Simulator' build` runs a command and prints its output. Each command starts fresh in the home folder, so use `--cwd` or `cd DIR && …`.
 5. For long builds, add `--detach`, then check with `room-cli macos logs ID COMMAND_ID --follow`.

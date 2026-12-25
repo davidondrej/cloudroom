@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
@@ -13,9 +14,10 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 
-// Code outside every sandbox that copies files out of a folder a sandboxed agent can write (a checkout, a worktree)
-// reaches each file through one handle that no link led to, and copies only from that handle (docs/scopes/security.md).
-// The agent can swap a folder of the path for a link at any moment, so a path is never checked and then used again.
+// Code outside every sandbox that copies, reads or removes files in a folder a sandboxed agent can write (a checkout, a
+// worktree, a project's skills) reaches each file through one handle that no link led to, and copies or reads only from
+// that handle (docs/scopes/security.md). The agent can swap a folder of the path for a link at any moment, so a path is
+// never checked and then used again.
 // - macOS: O_NOFOLLOW_ANY, which Node has no name for, fails an open on a link anywhere in the path. Never together
 //   with O_NOFOLLOW, which macOS rejects.
 // - Linux: O_NOFOLLOW covers the last part, and the kernel's own path for the handle (/proc/self/fd) covers the
@@ -29,6 +31,13 @@ import path from "node:path";
 // path. A link swapped into the target meanwhile could redirect them, so "mirror" is only for a target no agent can
 // write during the copy, like a new worktree. "add" creates each file with one open that follows no link, and never
 // removes a half copy by path.
+// A removal can't go by path either, and Node has no unlinkat. So a removal runs in a child with Cloudroom's own
+// runtime, whose working folder must be the folder opened with no link on the way (same device and inode). A working
+// folder is held by inode, so a link swapped in later can't move it. The child goes down with chdir, checks each
+// folder's device and inode after reaching it, and unlinks only relative to a checked folder. `rm -rf` can't do this:
+// macOS's fts follows a folder swapped for a link mid-walk. Linux uses the same child, so CI tests it. Windows
+// resolves even relative paths from the working folder's name, so it checks each folder with lstat and removes by
+// path: a junction swapped in between the two is still followed there.
 
 const LINUX = process.platform === "linux";
 const WINDOWS = process.platform === "win32";
@@ -98,6 +107,8 @@ interface Folder {
   at(name: string): string;
   names(): Promise<string[]>;
   close(): Promise<void>;
+  /** "device:inode" from the handle no link led to ("" on Windows, which opens no handle). */
+  id: string;
 }
 
 /** Opens the folder at `where`, whose path is `expected`. Throws ELOOP for a link and ENOTDIR for a file. */
@@ -106,6 +117,7 @@ async function openFolder(where: string, expected: string): Promise<Folder> {
     at: (name) => path.join(expected, name),
     names: () => readdir(expected),
     close: async () => {},
+    id: "",
   };
   if (WINDOWS) {
     const info = await lstat(where);
@@ -126,10 +138,16 @@ async function openFolder(where: string, expected: string): Promise<Folder> {
       throw error;
     },
   );
-  if (!LINUX) {
+  let id: string;
+  try {
+    const { dev, ino } = await handle.stat({ bigint: true });
+    id = `${dev}:${ino}`;
+  } catch (error) {
     await handle.close();
-    return byPath;
+    throw error;
   }
+  // Kept open until the caller is done, so no other folder can get its inode meanwhile.
+  if (!LINUX) return { ...byPath, id, close: () => handle.close() };
   const pinned = `/proc/self/fd/${handle.fd}`;
   if (where === expected && (await readlink(pinned)) !== expected) {
     await handle.close();
@@ -139,6 +157,7 @@ async function openFolder(where: string, expected: string): Promise<Folder> {
     at: (name) => `${pinned}/${name}`,
     names: () => readdir(pinned),
     close: () => handle.close(),
+    id,
   };
 }
 
@@ -421,4 +440,167 @@ export async function copyWithoutLinks(
   }
   await copyEntry(args, sourceParts, targetParts, result);
   return result;
+}
+
+/** Runs `run`, and gives `onSkip`'s answer when it skips. */
+async function orSkip<T>(
+  run: () => Promise<T>,
+  onSkip: (reason: CopySkipReason) => T,
+): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof Skip) return onSkip(error.reason);
+    throw error;
+  }
+}
+
+/** Whether something is at `relative` below `root` with no link on the way to it. Like lstat, it may be a link, a FIFO
+ *  or a folder itself. */
+export async function existsWithoutLinks(
+  root: string,
+  relative: string,
+): Promise<boolean> {
+  const parts = partsOf(relative);
+  if (parts === null) return false;
+  return orSkip(
+    async () => {
+      const source = await openSource(root, parts);
+      if (source.kind === "file") await source.handle.close();
+      return true;
+    },
+    (reason) => reason !== "missing" && reason !== "link_in_path",
+  );
+}
+
+/** Up to `maxBytes` of the regular file at `relative` below `root`, read from one handle opened with no link anywhere
+ *  in its path. Null for anything else: nothing, a link, a folder, a file with more than one name, or a FIFO (never
+ *  waited on). */
+export async function readWithoutLinks(
+  root: string,
+  relative: string,
+  maxBytes: number,
+): Promise<Buffer | null> {
+  const parts = partsOf(relative);
+  if (parts === null) return null;
+  const source = await orSkip<Source | null>(
+    () => openSource(root, parts),
+    () => null,
+  );
+  if (source?.kind !== "file") return null;
+  try {
+    const buffer = Buffer.alloc(Math.min(source.size, maxBytes));
+    let filled = 0;
+    while (filled < buffer.length) {
+      const { bytesRead } = await source.handle.read(
+        buffer,
+        filled,
+        buffer.length - filled,
+        filled,
+      );
+      if (bytesRead === 0) break;
+      filled += bytesRead;
+    }
+    return buffer.subarray(0, filled);
+  } finally {
+    await source.handle.close();
+  }
+}
+
+/** What removeWithoutLinks did. "link_in_path": a folder on the way is a link, or turned into one during the removal,
+ *  which then stopped. */
+export type RemoveResult = "removed" | "missing" | "link_in_path" | "outside";
+
+// Runs in a child whose working folder should be the checked folder. Arguments: that folder's "device:inode", then the
+// name to remove in it. Every step is relative to a working folder whose device and inode were checked after the
+// chdir that reached it, so a link swapped in anywhere only makes it stop (exit 3) before it acts there. A link or
+// file is unlinked as itself. Exit 1: something couldn't be removed.
+const REMOVE_TREE = String.raw`
+const fs = require("node:fs");
+const id = (info) => info.dev + ":" + info.ino;
+const here = () => id(fs.statSync(".", { bigint: true }));
+const [start, name] = process.argv.slice(-2);
+if (here() !== start) process.exit(3);
+let failed = false;
+const remove = (entry) => {
+  const info = fs.lstatSync(entry, { bigint: true, throwIfNoEntry: false });
+  if (info === undefined) return;
+  if (!info.isDirectory()) {
+    try { fs.unlinkSync(entry); } catch { failed = true; }
+    return;
+  }
+  const parent = here();
+  process.chdir(entry);
+  if (here() !== id(info)) process.exit(3);
+  for (const child of fs.readdirSync(".")) remove(child);
+  process.chdir("..");
+  if (here() !== parent) process.exit(3);
+  try { fs.rmdirSync(entry); } catch { failed = true; }
+};
+remove(name);
+process.exit(failed ? 1 : 0);
+`;
+const REMOVE_TIMEOUT_MS = 120_000;
+
+/** Runs REMOVE_TREE with Cloudroom's own runtime (the app's binary as Node, or Node in development). */
+function removeTreeIn(
+  folder: string,
+  id: string,
+  name: string,
+): Promise<number | null> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["-e", REMOVE_TREE, "--", id, name], {
+      cwd: folder,
+      env: { ELECTRON_RUN_AS_NODE: "1" },
+      stdio: "ignore",
+      timeout: REMOVE_TIMEOUT_MS,
+    });
+    child.once("error", reject);
+    child.once("close", resolve);
+  });
+}
+
+/** Removes `relative` below `root`: a link or file as itself, a folder with everything in it. On macOS and Linux it
+ *  follows no link, on the way or inside, even one an agent swaps in meanwhile. On Windows a junction swapped in after
+ *  its lstat checks is still followed, so don't use it there where a sandbox can write. Errors other than the results
+ *  (no permission, a timeout) are thrown. */
+export async function removeWithoutLinks(
+  root: string,
+  relative: string,
+): Promise<RemoveResult> {
+  const parts = partsOf(relative);
+  if (parts === null) return "outside";
+  const above = parts.slice(0, -1);
+  const name = parts.at(-1)!;
+  const folder = await orSkip<Folder | RemoveResult>(
+    () => sourceFolder(root, above),
+    (reason) => (reason === "missing" ? "missing" : "link_in_path"),
+  );
+  if (typeof folder === "string") return folder;
+  const where = path.join(root, ...above);
+  try {
+    if (WINDOWS) {
+      await rm(path.join(where, name), {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+      });
+      return "removed";
+    }
+    const code = await removeTreeIn(where, folder.id, name).catch(
+      (error: unknown) => {
+        // Its working folder is gone.
+        if (errorCode(error) === "ENOENT") return -1;
+        throw error;
+      },
+    );
+    if (code === 0) return "removed";
+    if (code === 3) return "link_in_path";
+    if (code === -1) return "missing";
+    throw new Error(
+      `Couldn't remove ${name} in ${where} (${code === null ? "timed out" : `exit ${code}`})`,
+    );
+  } finally {
+    await folder.close();
+  }
 }

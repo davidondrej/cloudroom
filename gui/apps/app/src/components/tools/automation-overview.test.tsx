@@ -12,6 +12,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompactViewportOverrideProvider } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { AutomationOverviewView } from "room-plugin-automations/overview-view";
+import { SecretsPicker } from "room-plugin-automations/secrets-picker";
 import { focusWithKeyboard } from "@/test/keyboard-focus";
 import type { CloudAutomation } from "room-plugin-automations/cloud-view";
 import type {
@@ -19,9 +20,21 @@ import type {
   AutomationsOverviewResponse,
 } from "room-plugin-automations/rpc-types";
 
+// Only the Secrets picker's key lookup answers, and only when a test says how.
+const rpc = vi.hoisted(() => {
+  const rpc = {
+    keys: (_id: string): Promise<{ names: string[] }> => new Promise(() => {}),
+    call: (method: string, input: unknown): Promise<unknown> =>
+      method === "cloud_keys"
+        ? rpc.keys((input as { id: string }).id)
+        : new Promise(() => {}),
+  };
+  return rpc;
+});
+
 vi.mock("@cloudroom/plugin-sdk/app", () => ({
   useRoomNavigate: () => ({}),
-  useRpc: () => ({ call: () => new Promise(() => {}) }),
+  useRpc: () => rpc,
   experimental_ProviderIcon: ({ provider }: { provider: { id: string } }) => (
     <span data-provider-icon={provider.id} />
   ),
@@ -988,5 +1001,125 @@ describe("AutomationOverviewView", () => {
       screen.getByText("Old sync").closest<HTMLElement>("[data-loop-card]")!
         .textContent,
     ).toContain("Old repo (hidden)");
+  });
+});
+
+describe("SecretsPicker", () => {
+  const summary = () =>
+    screen.getByRole("button", { name: "Secrets" }).textContent;
+  const toggleEnv = () => {
+    fireEvent.click(screen.getByRole("button", { name: "Secrets" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: ".env files" }));
+    fireEvent.keyDown(document.activeElement ?? document.body, {
+      key: "Escape",
+    });
+  };
+
+  it("lists the keys of the loop's own environment and gives a picked DeepAPI key it lacks a row (#5425)", async () => {
+    rpc.keys = async (id) => ({
+      names: id === "loop_named" ? ["A_KEY", "B_KEY"] : [],
+    });
+    const onChange = vi.fn();
+    render(
+      <SecretsPicker
+        loop="loop_named"
+        picked={["A_KEY", "DEEPAPI_API_KEY"]}
+        onChange={onChange}
+        className=""
+      />,
+    );
+    await waitFor(() => expect(summary()).toBe("2 of 4"));
+    toggleEnv();
+    expect(onChange).toHaveBeenLastCalledWith([
+      "A_KEY",
+      "DEEPAPI_API_KEY",
+      ".env",
+    ]);
+    // Unticked, its row stays until the list closes, so it can be ticked again.
+    fireEvent.click(screen.getByRole("button", { name: "Secrets" }));
+    const deepapi = () =>
+      screen.getByRole("checkbox", { name: "DEEPAPI_API_KEY" });
+    fireEvent.click(deepapi());
+    expect(deepapi().getAttribute("aria-checked")).toBe("false");
+    fireEvent.keyDown(document.activeElement ?? document.body, {
+      key: "Escape",
+    });
+    expect(onChange).toHaveBeenLastCalledWith(["A_KEY"]);
+  });
+
+  it("keeps web search when All keys loses .env, and offers DeepAPI only when listed or picked (#5425)", async () => {
+    rpc.keys = async () => ({ names: ["DEEPAPI_API_KEY", "SENTRY_TOKEN"] });
+    const onChange = vi.fn();
+    render(
+      <SecretsPicker
+        loop="loop_named"
+        picked={null}
+        onChange={onChange}
+        className=""
+      />,
+    );
+    await act(async () => {});
+    toggleEnv();
+    expect(onChange).toHaveBeenCalledWith(["DEEPAPI_API_KEY", "SENTRY_TOKEN"]);
+    cleanup();
+    rpc.keys = async () => ({ names: ["SENTRY_TOKEN"] });
+    render(
+      <SecretsPicker
+        loop="loop_named"
+        picked={[]}
+        onChange={() => {}}
+        className=""
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Secrets" }));
+    expect(
+      await screen.findByRole("checkbox", { name: "SENTRY_TOKEN" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("checkbox", { name: "DEEPAPI_API_KEY" }),
+    ).toBeNull();
+  });
+
+  it("changes nothing and never claims there are no keys when the lookup fails (#5425)", async () => {
+    rpc.keys = async () => {
+      throw new Error("offline");
+    };
+    for (const picked of [["A_KEY", "B_KEY"], null]) {
+      const onChange = vi.fn();
+      render(
+        <SecretsPicker
+          loop="loop_named"
+          picked={picked}
+          onChange={onChange}
+          className=""
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Secrets" }));
+      expect(
+        await screen.findByText("Couldn't load this loop's API keys."),
+      ).toBeTruthy();
+      expect(screen.queryByText("No API keys saved yet.")).toBeNull();
+      fireEvent.keyDown(document.activeElement ?? document.body, {
+        key: "Escape",
+      });
+      toggleEnv();
+      expect([summary(), onChange.mock.calls]).toEqual([
+        picked ? "2 picked" : "All keys",
+        [],
+      ]);
+      cleanup();
+    }
+  });
+
+  it("never shows one loop's keys for another while its own load (#5425)", async () => {
+    rpc.keys = async (id) =>
+      id === "loop_a" ? { names: ["A_KEY"] } : new Promise(() => {});
+    const props = { picked: [] as string[], onChange: () => {}, className: "" };
+    const { rerender } = render(<SecretsPicker loop="loop_a" {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "Secrets" }));
+    expect(await screen.findByRole("checkbox", { name: "A_KEY" })).toBeTruthy();
+    rerender(<SecretsPicker loop="loop_b" {...props} />);
+    expect(screen.queryByRole("checkbox", { name: "A_KEY" })).toBeNull();
+    expect(screen.getByText("Loading API keys…")).toBeTruthy();
   });
 });

@@ -7,6 +7,7 @@ import {
   events,
   getAppSettings,
   getThread,
+  listStoredEventRows,
   threads,
   type DbConnection,
 } from "@cloudroom/db";
@@ -17,7 +18,7 @@ import {
   THREAD_PURPOSE_CODEX_MODEL,
 } from "@cloudroom/domain";
 import { Type } from "@earendil-works/pi-ai";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { CommandResultSideEffectsDeps } from "../../internal/command-result-side-effects.js";
 import type { AppDeps } from "../../types.js";
@@ -30,18 +31,25 @@ import { providerLoginEnv } from "../hosts/host-environment.js";
 import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import type { PluginService } from "../plugins/plugin-service.js";
 import { readUiPreferences } from "../system/ui-preferences.js";
-import { getLastThreadOutput } from "./thread-data.js";
+import { getLastThreadOutput, threadOutputText } from "./thread-data.js";
 import { clip, signedInHarnesses } from "./thread-purpose.js";
 
 const MAX_MESSAGE_LENGTH = 600;
 const MAX_REPLY_LENGTH = 3_000;
 const RECENT_REQUESTS = 20;
+const RECENT_MESSAGES = 5;
 const MACHINE_PREFIXES = [
   "[room-cli automation due:",
+  '[Cloudroom automation "',
   "[Cloudroom]",
+  "[Director ",
   "Automatic Cloudroom note",
 ];
+/** Agent text the user quoted in a reply, not their own words. */
+const QUOTE = /<context(?: message="[^"]*")?>\n[\s\S]*?\n<\/context>\s*-*/gu;
 const MAX_SAMPLE_LENGTH = 200;
+const MAX_SAMPLE_AGENT_LENGTH = 300;
+const SNIPPET_USES = 3;
 const STYLE_THREADS = 15;
 const STYLE_CANDIDATES = 45;
 const STYLE_CACHE_TTL_MS = 10 * 60_000;
@@ -380,9 +388,9 @@ async function suggest(
   signal: AbortSignal,
 ): Promise<string | null> {
   if (signal.aborted) return null;
-  const userMessage = lastUserMessage(deps.db, threadId);
+  const messages = userMessages(deps.db, threadId).slice(0, RECENT_MESSAGES);
   const reply = getLastThreadOutput(deps.db, threadId, turnId);
-  if (!userMessage || !reply) return null;
+  if (!messages[0] || !reply) return null;
   const budgetSignal = AbortSignal.any([
     signal,
     AbortSignal.timeout(INFERENCE_POLICY.promptSuggestion.timeoutMs),
@@ -400,7 +408,7 @@ async function suggest(
     priority: "interactive",
     prompt: renderTemplate("generatePromptSuggestion", {
       instructions,
-      userMessage,
+      userMessages: messages.map(({ text }) => `- ${text}`).reverse().join("\n"),
       agentReply: tail(reply, MAX_REPLY_LENGTH),
       purpose: getThread(deps.db, threadId)?.purpose?.text ?? "",
       styleSamples: styleSamples(deps, threadId),
@@ -412,16 +420,18 @@ async function suggest(
     timeoutMs: INFERENCE_POLICY.promptSuggestion.timeoutMs,
   });
   const text = result ? cleanSuggestion(result.suggestion) : null;
-  return text && !repeats(text, userMessage) ? text : null;
+  return text && !repeats(text, messages[0].text) ? text : null;
 }
 
+const words = (text: string) =>
+  text.toLowerCase().match(/[\p{L}\p{N}]+/gu)?.join(" ") ?? "";
+
 function repeats(suggestion: string, userMessage: string): boolean {
-  const words = (text: string) =>
-    text.toLowerCase().match(/[\p{L}\p{N}]+/gu)?.join(" ") ?? "";
   const said = words(suggestion);
   return said.split(" ").length > 2 && said === words(userMessage);
 }
 
+/** How the user answered agents in other threads: one short, whole reply each, with the agent message before it. */
 function styleSamples(
   deps: CommandResultSideEffectsDeps,
   threadId: string,
@@ -436,32 +446,58 @@ function styleSamples(
     const recent = deps.db
       .select({ id: threads.id })
       .from(threads)
-      .where(and(isNull(threads.deletedAt), isNull(threads.parentThreadId)))
+      .where(
+        and(
+          isNull(threads.deletedAt),
+          isNull(threads.parentThreadId),
+          // Uncensored chats never reach Claude, Codex, or Gemini as samples.
+          ne(threads.providerId, "uncensored"),
+        ),
+      )
       .orderBy(desc(threads.updatedAt))
       .limit(STYLE_CANDIDATES)
-      .all();
-    const items: { threadId: string; text: string }[] = [];
-    for (const { id } of recent) {
-      const text = lastUserMessage(deps.db, id, MAX_SAMPLE_LENGTH);
-      if (text) items.push({ threadId: id, text });
-      if (items.length === STYLE_THREADS + 1) break;
-    }
+      .all()
+      .map(({ id }) => ({ id, messages: userMessages(deps.db, id) }));
+    const uses = new Map<string, number>();
+    for (const { text } of recent.flatMap(({ messages }) => messages))
+      uses.set(words(text), (uses.get(words(text)) ?? 0) + 1);
+    const items = recent.flatMap(({ id, messages }) => {
+      // The user has snippets for what they send again and again, so those are no use here.
+      const reply = messages.find(
+        ({ text }) =>
+          text.length <= MAX_SAMPLE_LENGTH &&
+          uses.get(words(text))! < SNIPPET_USES,
+      );
+      if (!reply) return [];
+      const [row] = listStoredEventRows(deps.db, {
+        threadId: id,
+        types: ["item/completed"],
+        itemKinds: ["agentMessage"],
+        beforeSequence: reply.seq,
+        order: "desc",
+        limit: 1,
+      });
+      const agent = threadOutputText(row ?? null);
+      return agent
+        ? [{ threadId: id, text: `- Agent: ${tail(agent, MAX_SAMPLE_AGENT_LENGTH)}\n  User: ${reply.text}` }]
+        : [];
+    });
     styleCache = { dataDir, at: now, items };
   }
   return styleCache.items
     .filter((item) => item.threadId !== threadId)
     .slice(0, STYLE_THREADS)
-    .map((item) => `- ${item.text}`)
+    .map((item) => item.text)
     .join("\n");
 }
 
-function lastUserMessage(
+/** What the user typed in this thread lately, newest first. */
+function userMessages(
   db: DbConnection,
   threadId: string,
-  max = MAX_MESSAGE_LENGTH,
-): string | null {
-  const rows = db
-    .select({ data: events.data })
+): { seq: number; text: string }[] {
+  return db
+    .select({ seq: events.sequence, data: events.data })
     .from(events)
     .where(
       and(
@@ -471,12 +507,11 @@ function lastUserMessage(
     )
     .orderBy(desc(events.sequence))
     .limit(RECENT_REQUESTS)
-    .all();
-  for (const row of rows) {
-    const text = requestUserText(row.data, max);
-    if (text) return text;
-  }
-  return null;
+    .all()
+    .flatMap(({ seq, data }) => {
+      const text = requestUserText(data, MAX_MESSAGE_LENGTH);
+      return text ? [{ seq, text }] : [];
+    });
 }
 
 /** What a person typed in this `client/turn/requested` event, or null when an agent, a loop or a retry sent it. */
@@ -502,7 +537,7 @@ export function requestUserText(data: string, max: number): string | null {
           : "",
       )
       .join(" ");
-    const clean = clip(text, max);
+    const clean = clip(text.replace(QUOTE, ""), max);
     return clean && !MACHINE_PREFIXES.some((prefix) => clean.startsWith(prefix))
       ? clean
       : null;

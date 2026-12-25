@@ -2,6 +2,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import {
   canReplay,
   createCallerProofFetch,
+  isLocalCallerProofTarget,
+  LOOP_GRANT_ENV,
+  LOOP_GRANT_HEADER,
 } from "@cloudroom/config/caller-proof";
 import {
   HUMAN_CLICK_REQUIRED_CODE,
@@ -251,6 +254,12 @@ async function waitForHumanClick(
       );
 }
 
+/** A sandboxed loop run's thread grant (#5023): only its `loop report` and own archive send it, to this computer only. */
+export function loopGrantFor(url: string): string | undefined {
+  const grant = process.env[LOOP_GRANT_ENV];
+  return grant && isLocalCallerProofTarget(url) ? grant : undefined;
+}
+
 export async function cliFetch(
   input: RequestInfo | URL,
   init?: CliRequestInit,
@@ -268,6 +277,12 @@ export async function cliFetch(
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     );
     headers.set(HUMAN_CLICK_THREAD_HEADER, thread);
+    const grant =
+      method.toUpperCase() === "POST" &&
+      url.pathname === `/api/v1/threads/${thread}/archive-all`
+        ? loopGrantFor(url.href)
+        : undefined;
+    if (grant) headers.set(LOOP_GRANT_HEADER, grant);
     init = { ...init, headers };
   }
   return waitForHumanClick(url, method, await callerProofFetch(input, init));

@@ -19,6 +19,7 @@ import {
   closeAutomationRunForSettledThread,
   disableAutomationsForDeletedThreadEvent,
   errorMessage,
+  failedOnSignIn,
   reconcileArchivePausedAutomations,
   reconcileRunningAutomationRuns,
   resumeAutomationsForUnarchivedThread,
@@ -148,9 +149,7 @@ export default async function plugin(room: RoomPluginApi) {
     if (settled || released.length > 0) scheduler.nudge();
   });
   room.events.on("thread.failed", async ({ thread, error, errorInfo }) => {
-    const signIn =
-      errorInfo?.category === "unauthorized" &&
-      thread.executionTarget !== "cloud";
+    const signIn = failedOnSignIn(thread, error, errorInfo);
     const settled = await closeAutomationRunForSettledThread(room, db, {
       threadId: thread.id,
       status: "failed",

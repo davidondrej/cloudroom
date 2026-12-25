@@ -380,6 +380,7 @@ const electronMock = vi.hoisted(() => {
     setBackgroundThrottling(value: boolean): void {
       this.backgroundThrottling = value;
     }
+    isCurrentlyAudible = (): boolean => false;
     public activeHistoryIndex = 0;
     public canGoBackResult = false;
     public canGoForwardResult = false;
@@ -426,6 +427,8 @@ const electronMock = vi.hoisted(() => {
       canGoBack: (): boolean => this.canGoBackResult,
       canGoForward: (): boolean => this.canGoForwardResult,
       getActiveIndex: (): number => this.activeHistoryIndex,
+      getAllEntries: () => this.historyEntries,
+      restore: async (): Promise<void> => undefined,
       getEntryAtIndex: (index: number): { title: string; url: string } | null =>
         this.historyEntries[index] ?? null,
       goBack: (): void => {
@@ -3423,6 +3426,33 @@ describe("DesktopBrowserViewManager", () => {
     expect(view.webContents.getURL()).toBe("https://example.com/current");
     expect(electronMock.fakeViews).toHaveLength(1);
     expect(view.visible).toBe(true);
+  });
+
+  it("keeps a tab that Lite mode unloads listed, and shows it again at its new size", () => {
+    vi.useFakeTimers();
+    const manager = createDesktopBrowserViewManager({ isLiteMode: () => true });
+    const hostWindow = new FakeHostWindow({
+      contentBounds: { width: 700, height: 450 },
+      webContentsId: 77,
+    });
+    const tabId = "browser:a";
+    const listTabs = () =>
+      manager.listTabs({ hostWebContentsId: 77, threadId: "thread-1" });
+    attachBrowserTab({ manager, hostWindow, tabId, url: "https://a.test/" });
+    requireFakeView(0).webContents.emitDidNavigate("https://a.test/");
+    manager.setVisible({ hostWindow, request: { tabId, visible: false } });
+    const listed = listTabs();
+
+    vi.advanceTimersByTime(5 * 60_000);
+    expect(requireFakeView(0).webContents.isDestroyed()).toBe(true);
+    expect(listTabs()).toEqual(listed);
+
+    const bounds = { x: 0, y: 0, width: 300, height: 200 };
+    manager.setBounds({ hostWindow, request: { tabId, bounds } });
+    expect(electronMock.fakeViews).toHaveLength(1);
+    manager.setVisible({ hostWindow, request: { tabId, visible: true } });
+    expect(requireFakeView(1).boundsCalls.at(-1)).toEqual(bounds);
+    expect(requireFakeView(1).visible).toBe(true);
   });
 
   it("stops automatic recovery after two repeated renderer crashes", () => {

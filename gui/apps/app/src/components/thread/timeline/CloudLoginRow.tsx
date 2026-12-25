@@ -232,23 +232,7 @@ export function CloudLoginRow({ row, provider, latest, className }: { row: Threa
               <FallbackAgentActions sw={sw} />
             </>
           )}
-          {state.waiting && state.code ? <DeviceCode code={state.code} /> : null}
-          {state.waiting && state.url ? (
-            <Button type="button" size="sm" variant="ghost" onClick={() => openUrlInExternalBrowser(state.url!)}>
-              <Icon name="ExternalLink" className="size-3.5" aria-hidden />
-              Open again
-            </Button>
-          ) : null}
-          {state.waiting && state.url && !state.code ? (
-            <Button type="button" size="sm" variant="ghost" onClick={() => void copyToClipboardWithToast(state.url!, { successMessage: "Sign-in link copied", errorMessage: "Copy failed." })}>
-              Copy link
-            </Button>
-          ) : null}
-          {state.waiting ? (
-            <Button type="button" size="sm" variant="ghost" onClick={() => cancelCloudReconnect(provider)}>
-              Cancel
-            </Button>
-          ) : null}
+          <ReconnectWaiting provider={provider} />
         </div>
       )}
       {enableError || (state.error && status.authRequired) ? (
@@ -716,6 +700,31 @@ export function CloudGithubLoginRow({
         </p>
       ) : null}
     </div>
+  );
+}
+
+/** What a row offers while its Cloud sign-in waits: the device code or the link, and Cancel. */
+export function ReconnectWaiting({ provider }: { provider: CloudLoginProvider }) {
+  const { waiting, url, code } = useCloudReconnect(provider);
+  if (!waiting) return null;
+  return (
+    <>
+      {code ? <DeviceCode code={code} /> : null}
+      {url ? (
+        <Button type="button" size="sm" variant="ghost" onClick={() => openUrlInExternalBrowser(url)}>
+          <Icon name="ExternalLink" className="size-3.5" aria-hidden />
+          Open again
+        </Button>
+      ) : null}
+      {url && !code ? (
+        <Button type="button" size="sm" variant="ghost" onClick={() => void copyToClipboardWithToast(url, { successMessage: "Sign-in link copied", errorMessage: "Copy failed." })}>
+          Copy link
+        </Button>
+      ) : null}
+      <Button type="button" size="sm" variant="ghost" onClick={() => cancelCloudReconnect(provider)}>
+        Cancel
+      </Button>
+    </>
   );
 }
 

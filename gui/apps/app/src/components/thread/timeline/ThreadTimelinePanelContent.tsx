@@ -101,6 +101,7 @@ export function ThreadTimelinePanelContent({
   return (
     <ThreadTimelineSurface
       activeThinking={resolvedTimeline.activeThinking}
+      activeTurnStartedAt={resolvedTimeline.activeTurnStartedAt}
       contextBoundarySeq={resolvedTimeline.contextBoundarySeq}
       hasOlderTimelineRows={resolvedTimeline.hasOlderTimelineRows}
       isLoadingOlderTimelineRows={resolvedTimeline.isLoadingOlderTimelineRows}

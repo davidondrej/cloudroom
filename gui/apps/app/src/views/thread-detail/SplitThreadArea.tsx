@@ -29,6 +29,7 @@ import {
 import { useIsMutating } from "@tanstack/react-query";
 import { RoomHttpError } from "@/lib/net/sdk";
 import { useThread } from "@/hooks/queries/thread-queries";
+import { isLiteWindow } from "@/hooks/useLiteMode";
 import { useSplitWorkspaceActive } from "@/hooks/useSplitWorkspaceActive";
 import {
   dimInactiveSplitsAtom,
@@ -440,6 +441,7 @@ function SplitThreadAreaContent({ routeContent }: SplitThreadAreaProps) {
     if (!isSinglePane || warmNewThread) return;
     let idleId: number | null = null;
     const timerId = window.setTimeout(() => {
+      if (isLiteWindow()) return;
       if (typeof window.requestIdleCallback === "function") {
         idleId = window.requestIdleCallback(() => setWarmNewThread(true));
       } else {

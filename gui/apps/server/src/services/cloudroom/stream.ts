@@ -16,6 +16,7 @@ import {
   STREAM_BATCH_MS,
   type EarlierSession,
 } from "./events.js";
+import { checkMemoryKill, closeMemoryOffer } from "./memory-offer.js";
 import { codexOutage } from "./openai-status.js";
 import { connectionFailure, connectionOrReplayFailed, continuedFrom, sessionNotFound, young } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
@@ -278,6 +279,7 @@ export class CloudStream {
           if (eventTypes.length) this.rt.notify(saved.threadId, [...new Set(eventTypes)], false);
           throw failure ?? error;
         }
+        this.checkKilled(saved.threadId, last, eventTypes);
         if (!records.every(noise)) this.rt.state(saved.threadId).catchUpTries = 0;
         this.rt.setConnectionIssue(saved.threadId, "replay");
         this.rt.notify(saved.threadId, [...new Set(eventTypes)], false);
@@ -458,9 +460,13 @@ export class CloudStream {
     const held = owned && this.children.teleportingParent(saved.threadId) ? owned : null;
     if (held) await this.children.holdChildReport(saved.threadId, held, turn, cause);
     const receipt = fresh && record.kind === "receipt" ? record.data as { request_id?: string; command?: string; state?: string; input?: { keep_paused?: boolean } } : null;
-    if (receipt?.state === "accepted" && receipt.command === "stop") this.rt.state(saved.threadId).stopReceipt = { session: record.session_id, at: Date.now() };
-    // Core's own stop (state.rs `LOGIN_PAUSE`): OpenAI refused this sandbox's Codex login, but this Mac's may still work.
-    if (receipt?.state === "accepted" && receipt.request_id?.startsWith("login_stop_")) this.hooks.healCodex();
+    if (receipt?.state === "accepted" && receipt.command === "stop") {
+      this.rt.state(saved.threadId).stopReceipt = { session: record.session_id, at: Date.now() };
+      // Core's own stop (state.rs `LOGIN_PAUSE`): OpenAI refused this sandbox's Codex login, but home's may still work.
+      const loginPaused = receipt.request_id?.startsWith("login_stop_");
+      this.rt.threadStates.set(saved.threadId, { ...state(), loginPaused });
+      if (loginPaused && acts(record) && this.rt.isHome(saved.threadId)) this.hooks.healCodex();
+    }
     if (receipt?.state === "accepted" && receipt.command === "resume" && !receipt.input?.keep_paused) this.rt.state(saved.threadId).stopReceipt = undefined;
     const turnReceipt = record.kind === "receipt" ? z.object({ request_id: z.string(), command: z.string(), state: z.string() }).safeParse(record.data) : null;
     if (turnReceipt?.success) {
@@ -470,6 +476,8 @@ export class CloudStream {
       if (["prompt", "auto", "rewind", "compact"].includes(kind) && !["accepted", "cancelled"].includes(step)) {
         this.rt.host.markTurnElsewhere(saved.threadId, !this.rt.ownsTurn(saved.threadId, request));
       }
+      // The website's word that the sandbox was resized, or that the user said no (web/lib/sandbox-resize.ts).
+      if (request.startsWith("resize_")) closeMemoryOffer(this.rt.host.db, saved.threadId);
     }
     const archive = record.kind === "archive" && fresh && acts(record) && this.rt.isHome(saved.threadId);
     const userArchive = archive && (record.data as { user?: unknown } | null)?.user === true;
@@ -482,6 +490,7 @@ export class CloudStream {
     const nextHandled = Math.max(handled, record.sequence);
     if (marker !== null && state().history) this.rt.threadStates.set(saved.threadId, { ...state(), history: nextHandled >= shownTo ? undefined : { ...state().history!, from: nextHandled } });
     setProjecting(false);
+    this.checkKilled(saved.threadId, record, eventTypes);
     if (!noise(record)) this.rt.state(saved.threadId).catchUpTries = 0;
     // Like a Local turn's end (turn-completed-events.ts): the finished messages hold their full text, so their
     // streamed pieces go. Cloud never did this, and its threads kept every piece.
@@ -522,7 +531,11 @@ export class CloudStream {
     if (record.kind === "mac_access_request") this.rt.computerPicks.followMacAccess(client, saved.threadId, record);
     if (record.kind === "access_unlock_request") this.rt.computerPicks.followAccessUnlock(client, saved.threadId, record);
     if (record.kind === "gpu_request" && fresh && acts(record)) this.rt.gpuApprovals.follow(saved.threadId, record);
-    if (record.kind === "sandbox_resize_request" && fresh && acts(record)) this.rt.gpuApprovals.followResize(saved.threadId, record);
+    if (record.kind === "sandbox_resize_request" && fresh && acts(record)) {
+      // The agent asks for more itself: its card replaces our chip.
+      closeMemoryOffer(this.rt.host.db, saved.threadId);
+      this.rt.gpuApprovals.followResize(saved.threadId, record);
+    }
     if (record.kind === "hosted_deploy" && fresh && acts(record)) {
       // Its agent controls Core, so the record may name any site: only its slug counts. The tab loads with no click, in
       // the personal browser profile, so it opens only for a site the website lists as this account's, at the
@@ -548,6 +561,13 @@ export class CloudStream {
     if (record.kind === "storage_warning" || record.kind === "storage_pause") this.noteDisk(saved.threadId, client, record.data);
     this.rt.notify(saved.threadId, eventTypes, ["state", "receipt", "native_identity", "background_task", "context_cleared", "session_reset", "storage_warning", "storage_pause", "storage_recovered"].includes(record.kind));
     return nextHandled;
+  }
+
+  /** The command a new record ended may be one our memory guard killed. Not awaited: the check asks the sandbox. */
+  private checkKilled(threadId: string, record: SessionRecord | undefined, eventTypes: readonly ThreadEventType[]): void {
+    const ended = eventTypes.find((type) => type === "item/completed" || type === "item/backgroundTask/completed");
+    if (!ended || !record || record.sequence <= (this.rt.threadStates.get(threadId)?.actFrom ?? Infinity)) return;
+    void checkMemoryKill(this.rt, threadId, ended).catch((error: unknown) => this.rt.host.warn("A killed command could not be checked", error, { threadId }));
   }
 
   /** Logs why a Cloud thread's stream broke, once per distinct reason, since it reopens every delivery tick. */

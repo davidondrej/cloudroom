@@ -1,7 +1,8 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdtempSync,
   mkdirSync,
@@ -15,16 +16,40 @@ import {
 import { tmpdir } from "node:os";
 import { createServer as createNetServer } from "node:net";
 import { delimiter, dirname, join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 const SCRIPT_PATH = new URL(
   "../../src/assets/install-machine.sh",
   import.meta.url,
 );
 const createdDirectories: string[] = [];
+// A host package with no dependencies and the real installer, which then runs
+// the fake npm below.
+const fixtureTarballDir = mkdtempSync(join(tmpdir(), "room-install-tarball-"));
+const FIXTURE_TARBALL = join(fixtureTarballDir, "room-runtime.tgz");
+mkdirSync(join(fixtureTarballDir, "package/dist"), { recursive: true });
+writeFileSync(
+  join(fixtureTarballDir, "package/package.json"),
+  '{"name":"room-runtime","version":"0.0.0-test"}\n',
+);
+copyFileSync(
+  new URL(
+    "../../../../packages/room-runtime/scripts/install-locked.mjs",
+    import.meta.url,
+  ),
+  join(fixtureTarballDir, "package/dist/install-locked.mjs"),
+);
+execFileSync("tar", [
+  "-czf",
+  FIXTURE_TARBALL,
+  "-C",
+  fixtureTarballDir,
+  "package",
+]);
 const FIXTURE_ARTIFACT_DIGEST = createHash("sha256")
-  .update("fixture-tarball")
+  .update(readFileSync(FIXTURE_TARBALL))
   .digest("hex");
+afterAll(() => rmSync(fixtureTarballDir, { force: true, recursive: true }));
 
 function createFixture(): { binDir: string; dataDir: string; homeDir: string } {
   const root = mkdtempSync(join(tmpdir(), "room-install-script-test-"));
@@ -182,7 +207,7 @@ case "$*" in
     if [ "$unchanged" = yes ] && [ '${artifactStatus}' = 200 ]; then
       printf '%s' 304
     else
-      [ -z "$output" ] || printf '%s' 'fixture-tarball' >"$output"
+      [ -z "$output" ] || cp "${FIXTURE_TARBALL}" "$output"
       printf '%s' '${artifactStatus}'
     fi
     ;;
@@ -275,7 +300,7 @@ ${capture}output=
 while [ "$#" -gt 0 ]; do
   if [ "$1" = --output ]; then output=$2; shift 2; else shift; fi
 done
-[ -z "$output" ] || printf '%s' 'fixture-tarball' >"$output"
+[ -z "$output" ] || cp "${FIXTURE_TARBALL}" "$output"
 printf '%s' '${artifactStatus}'
 `,
   );
@@ -797,7 +822,7 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
       "utf8",
     );
     expect(npmInvocation).toMatch(
-      /^install -g --allow-scripts=better-sqlite3,node-pty,@parcel\/watcher --prefix \/.*\/data\/npm \/.*\/data\/room-runtime-download\.[^/]+\/room-runtime\.tgz$/mu,
+      /^install -g --allow-scripts=better-sqlite3,node-pty,@parcel\/watcher --prefix \/.*\/data\/npm \/.*\/data\/room-runtime-download\.[^/]+\/dependencies-[^/]+\/locked\.tgz$/mu,
     );
     const daemonPid = Number(
       readFileSync(join(fixture.dataDir, "install-daemon.pid"), "utf8"),
@@ -820,7 +845,7 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     // npm runs the package's install scripts outside any sandbox, so the
     // package waits in the data folder, never the OS temp folder.
     expect(npmInvocation).toMatch(
-      /^install -g --allow-scripts=better-sqlite3,node-pty,@parcel\/watcher --prefix \/.*\/data\/npm \/.*\/data\/room-runtime-download\.[^/]+\/room-runtime\.tgz$/mu,
+      /^install -g --allow-scripts=better-sqlite3,node-pty,@parcel\/watcher --prefix \/.*\/data\/npm \/.*\/data\/room-runtime-download\.[^/]+\/dependencies-[^/]+\/locked\.tgz$/mu,
     );
     expect(
       readdirSync(fixture.dataDir).filter((name) =>
@@ -1583,5 +1608,137 @@ fi
     expect(readFileSync(join(fixture.dataDir, "systemctl.log"), "utf8")).toBe(
       "--user disable --now bb-host-daemon-machine-cloudroom-dev.service\n--user daemon-reload\n--user enable cloudroom-host-daemon-machine-cloudroom-dev-host-test.service\n--user restart cloudroom-host-daemon-machine-cloudroom-dev-host-test.service\n",
     );
+  });
+});
+
+describe("install-locked.mjs", () => {
+  const sha512 = (text: string) =>
+    `sha512-${createHash("sha512").update(text).digest("base64")}`;
+  const prefixArgs = [
+    "--allow-scripts=@s/dep,other",
+    "--prefix",
+    "/machine/npm",
+  ];
+
+  // Runs the script from <work>/package beside a caller's file, with a fake npm.
+  function run(served: string, args: string[], onPack = "", dir = "package") {
+    const fixture = createFixture();
+    const work = join(realpathSync(fixture.dataDir), "work");
+    const script = join(work, dir, "dist/install-locked.mjs");
+    mkdirSync(dirname(script), { recursive: true });
+    copyFileSync(
+      join(fixtureTarballDir, "package/dist/install-locked.mjs"),
+      script,
+    );
+    writeFileSync(join(work, "room-runtime.tgz"), "the caller's");
+    writeFileSync(
+      join(work, dir, "package.json"),
+      JSON.stringify({
+        name: "room-runtime",
+        version: "1.0.0",
+        dependencies: { "@s/dep": "1.0.0" },
+        dependencyIntegrity: { "@s/dep": sha512("locked") },
+      }),
+    );
+    const npmLog = join(fixture.dataDir, "npm.log");
+    const installed = join(fixture.dataDir, "installed.tgz");
+    writeExecutable(
+      join(fixture.binDir, "npm"),
+      `#!/bin/sh
+printf '%s\\n' "$*" >>"${npmLog}"
+for arg; do
+  [ "$1 $previous" != "pack --pack-destination" ] || { ${onPack} printf '%s' '${served}' >"$arg/s-dep-1.0.0.tgz"; }
+  previous=$arg
+done
+[ "$1" != install ] || cp "$arg" "${installed}"
+`,
+    );
+    const result = spawnSync(process.execPath, [script, ...args], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${fixture.binDir}${delimiter}${process.env.PATH ?? ""}`,
+      },
+    });
+    const calls = existsSync(npmLog)
+      ? readFileSync(npmLog, "utf8").trim().split("\n")
+      : [];
+    const dependencies = calls[0]?.split(" ").at(-2) ?? "";
+    return { calls, dependencies, installed, result, work };
+  }
+
+  it.each([
+    ["installs from the tarballs it checked", "locked", 0],
+    ["refuses a tarball whose sha512 isn't the lock's", "changed", 1],
+  ])("%s", (_, served, status) => {
+    const { calls, dependencies, installed, result, work } = run(
+      served,
+      prefixArgs,
+    );
+
+    expect(result.status, result.stderr).toBe(status);
+    expect(dirname(dependencies)).toBe(work);
+    expect(calls[0]).toBe(
+      `pack -g ${prefixArgs.join(" ")} --loglevel=warn --pack-destination ${dependencies} @s/dep@1.0.0`,
+    );
+    const dep = `file:${dependencies}/s-dep-1.0.0.tgz`;
+    if (status === 0) {
+      expect(calls[1]).toBe(
+        `install -g --allow-scripts=@s/dep,other,${dep} --prefix /machine/npm ${dependencies}/locked.tgz`,
+      );
+      const locked = execFileSync(
+        "tar",
+        ["-xzOf", installed, "package/package.json"],
+        { encoding: "utf8" },
+      );
+      expect(JSON.parse(locked).dependencies).toEqual({ "@s/dep": dep });
+    } else {
+      expect(result.stderr).toContain(
+        "@s/dep@1.0.0 from the npm registry doesn't match Cloudroom's lock",
+      );
+      expect(calls).toHaveLength(1);
+    }
+    // It removes what it unpacked and fetched, and nothing of the caller's.
+    expect(readdirSync(work)).toEqual(["room-runtime.tgz"]);
+  });
+
+  it("packs with npm's own config when the caller passes none", () => {
+    const { calls, dependencies, result } = run("locked", []);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(calls).toEqual([
+      `pack -g --loglevel=warn --pack-destination ${dependencies} @s/dep@1.0.0`,
+      `install -g ${dependencies}/locked.tgz`,
+    ]);
+  });
+
+  it("still cleans up when a stop signals npm and the installer", () => {
+    const { calls, result, work } = run(
+      "locked",
+      prefixArgs,
+      "kill -TERM $PPID; kill -TERM $$;",
+    );
+
+    expect(result.signal).toBeNull();
+    expect(result.status).toBe(1);
+    expect(calls).toHaveLength(1);
+    expect(readdirSync(work)).toEqual(["room-runtime.tgz"]);
+  });
+
+  it("refuses to run from a source or installed copy", () => {
+    const { calls, result, work } = run(
+      "locked",
+      prefixArgs,
+      "",
+      "room-runtime",
+    );
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Not an unpacked tarball");
+    expect(calls).toEqual([]);
+    expect(readdirSync(work).sort()).toEqual([
+      "room-runtime",
+      "room-runtime.tgz",
+    ]);
   });
 });

@@ -20,6 +20,7 @@ import {
   acpInstallerCommand,
   acpInstallerSchema,
   getAcpProviderHealth,
+  getAcpProviderInstallationRun,
   getAcpProviderInstallationStatus,
   withKimiMirrorForThisMachine,
 } from "./provider-maintenance.js";
@@ -821,6 +822,88 @@ exit 1
       ).toContain(
         "$env:CI = '1'; & 'C:\\O''N\\ca.cmd' update; exit $LASTEXITCODE",
       );
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+
+  it("refuses Unix-only installers like fx and a0lite on Windows targets while allowing Linux and macOS targets", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const cases = [
+      {
+        name: "fx",
+        command: "/nonexistent/fx",
+        scriptUrl: "https://fx.sh/setup.sh",
+      },
+      {
+        name: "a0lite",
+        command: "/nonexistent/a0lite",
+        scriptUrl: "https://a0lite.agent-zero.ai/install.sh",
+      },
+    ] as const;
+    try {
+      for (const { name, command, scriptUrl } of cases) {
+        const installer = acpInstallerSchema.parse({ scriptUrl });
+        Object.defineProperty(process, "platform", {
+          ...platform,
+          value: "win32",
+        });
+        const windowsTarget = {
+          maintenance: undefined,
+          installer: () => acpInstallerCommand(installer, "win32"),
+          command,
+        };
+        expect(await getAcpProviderHealth(windowsTarget)).toMatchObject({
+          supported: true,
+          health: { status: "not_installed", canInstall: false },
+        });
+        expect(
+          await getAcpProviderInstallationStatus(windowsTarget),
+        ).toMatchObject({
+          installed: false,
+          installAction: null,
+        });
+        expect(
+          await getAcpProviderInstallationRun({
+            ...windowsTarget,
+            action: "install",
+          }),
+        ).toEqual({
+          available: false,
+          message: `${name} does not have a native Windows installer.`,
+        });
+
+        for (const unixPlatform of ["linux", "darwin"] as const) {
+          Object.defineProperty(process, "platform", {
+            ...platform,
+            value: unixPlatform,
+          });
+          const unixTarget = {
+            maintenance: undefined,
+            installer: () => acpInstallerCommand(installer, unixPlatform),
+            command,
+          };
+          expect(await getAcpProviderHealth(unixTarget)).toMatchObject({
+            supported: true,
+            health: { status: "not_installed", canInstall: true },
+          });
+          expect(
+            await getAcpProviderInstallationStatus(unixTarget),
+          ).toMatchObject({
+            installed: false,
+            installAction: { kind: "install", label: "Install" },
+          });
+          expect(
+            await getAcpProviderInstallationRun({
+              ...unixTarget,
+              action: "install",
+            }),
+          ).toMatchObject({
+            available: true,
+            command: { command: "sh" },
+          });
+        }
+      }
     } finally {
       Object.defineProperty(process, "platform", platform);
     }

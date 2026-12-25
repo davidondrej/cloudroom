@@ -564,6 +564,8 @@ export function FilePreviewAudio({
   );
 }
 
+const VIDEO_SPEEDS = [1, 1.5, 2];
+
 export function FilePreviewVideo({
   url,
   title,
@@ -576,6 +578,15 @@ export function FilePreviewVideo({
   onDownload?: (path: string) => void;
 }) {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const [speed, setSpeed] = useState(1);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const jump = (seconds: number) => {
+    if (videoRef.current) videoRef.current.currentTime += seconds;
+  };
+  const changeSpeed = () => {
+    if (!videoRef.current) return;
+    videoRef.current.playbackRate = VIDEO_SPEEDS.find((s) => s > speed) ?? 1;
+  };
 
   if (failedUrl === url) {
     return (
@@ -586,15 +597,38 @@ export function FilePreviewVideo({
   }
 
   return (
-    <div className="pt-4">
+    <div className="relative pt-4">
       <video
+        ref={videoRef}
         src={url}
         title={title}
         className="block max-h-[34rem] w-full bg-black"
         controls
         preload="metadata"
         onError={() => setFailedUrl(url)}
+        onRateChange={(event) => setSpeed(event.currentTarget.playbackRate)}
+        // Before the browser's own arrow keys, which jump 1% of the video.
+        onKeyDownCapture={(event) => {
+          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+          event.stopPropagation();
+          jump(event.key === "ArrowLeft" ? -10 : 10);
+        }}
       />
+      {/* The Video review plugin adds its buttons to this row. */}
+      <div
+        data-video-controls=""
+        className="flex flex-wrap items-center gap-1 px-3 pt-2 tabular-nums"
+      >
+        <Button variant="ghost" size="sm" onClick={() => jump(-10)}>
+          −10s
+        </Button>
+        <Button variant="ghost" size="sm" onClick={() => jump(10)}>
+          +10s
+        </Button>
+        <Button variant="ghost" size="sm" onClick={changeSpeed}>
+          {speed}×
+        </Button>
+      </div>
     </div>
   );
 }

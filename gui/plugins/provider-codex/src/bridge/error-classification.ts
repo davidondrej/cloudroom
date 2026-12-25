@@ -6,6 +6,7 @@ import {
   sanitizeInheritedChildProcessEnv,
   withoutBridgeRuntimeEnv,
   type BridgeExecutionOptions,
+  type ProviderRecoveryHint,
   type ThreadDelta,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
@@ -93,6 +94,7 @@ export function resolveAppServerLaunch(env: NodeJS.ProcessEnv = process.env): {
   if (!command) {
     throw new CodexAppServerExitedError("codex is not installed", {
       spawnFailed: true,
+      spawnErrorCode: "ENOENT",
     });
   }
   if (!overrideCmd) return { command, args: ["app-server"] };
@@ -108,27 +110,76 @@ export function buildAppServerEnv(): NodeJS.ProcessEnv {
   );
 }
 
-export function describeCodexLaunchError(error: unknown): string {
-  if (error instanceof CodexAppServerExitedError && error.spawnFailed) {
+export interface ClassifiedCodexLaunchError {
+  readonly message: string;
+  readonly reason?: "missing_executable";
+}
+
+export function classifyCodexLaunchError(
+  error: unknown,
+  platform: NodeJS.Platform = process.platform,
+): ClassifiedCodexLaunchError {
+  if (
+    error instanceof CodexAppServerExitedError &&
+    error.spawnFailed &&
+    error.spawnErrorCode === "ENOENT"
+  ) {
     const brokenLink = findBrokenCliLink("codex");
     const linkNote = brokenLink
       ? ` \`${brokenLink}\` points to a file that no longer exists.`
       : "";
-    return `Cloudroom could not find the Codex CLI on this machine.${linkNote} Install Codex (https://developers.openai.com/codex/cli) or put \`codex\` on PATH, then retry. Cloudroom never runs the copy inside Codex.app or ChatGPT.app.`;
+    const macAppNote =
+      platform === "darwin"
+        ? " Cloudroom never runs the copy inside Codex.app or ChatGPT.app."
+        : "";
+    return {
+      message: `Cloudroom could not find the Codex CLI on this machine.${linkNote} Install Codex (https://developers.openai.com/codex/cli) or put \`codex\` on PATH, then retry.${macAppNote}`,
+      reason: "missing_executable",
+    };
+  }
+
+  if (error instanceof CodexAppServerExitedError && error.spawnFailed) {
+    const codeTag = error.spawnErrorCode ? ` (${error.spawnErrorCode})` : "";
+    return {
+      message: `Cloudroom could not start the Codex CLI${codeTag}: ${error.message}`,
+    };
   }
 
   if (error instanceof CodexAppServerExitedError) {
     const broken = codexBrokenInstallHint(error.message);
     if (broken !== null) {
       // Keep "spawn" and "ENOENT" so host-daemon maps this to missing_executable (#907).
-      return `Codex is installed but broken: it could not spawn its native binary (ENOENT). ${broken}\n\n${error.message}`;
+      return {
+        message: `Codex is installed but broken: it could not spawn its native binary (ENOENT). ${broken}\n\n${error.message}`,
+        reason: "missing_executable",
+      };
     }
   }
 
   const text = error instanceof Error ? error.message : String(error);
-  return ACTIVE_WRITER_RE.test(text)
-    ? `${text}. ${ACTIVE_WRITER_GUIDANCE}`
-    : text;
+  return {
+    message: ACTIVE_WRITER_RE.test(text)
+      ? `${text}. ${ACTIVE_WRITER_GUIDANCE}`
+      : text,
+  };
+}
+
+export function buildCodexErrorData(
+  classified: ClassifiedCodexLaunchError,
+  recovery: ProviderRecoveryHint | null = null,
+): Record<string, unknown> | undefined {
+  if (recovery === null && classified.reason === undefined) return undefined;
+  return {
+    ...(recovery !== null ? { recovery } : {}),
+    ...(classified.reason !== undefined ? { reason: classified.reason } : {}),
+  };
+}
+
+export function describeCodexLaunchError(
+  error: unknown,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return classifyCodexLaunchError(error, platform).message;
 }
 
 export async function signInCloudroomAccount(

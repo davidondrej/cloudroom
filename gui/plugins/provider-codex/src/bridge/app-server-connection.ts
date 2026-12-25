@@ -43,11 +43,16 @@ export interface CodexAppServerConnection {
 
 export class CodexAppServerExitedError extends Error {
   readonly spawnFailed: boolean;
+  readonly spawnErrorCode: string | null;
 
-  constructor(message: string, options?: { spawnFailed?: boolean }) {
+  constructor(
+    message: string,
+    options?: { spawnFailed?: boolean; spawnErrorCode?: string | null },
+  ) {
     super(message);
     this.name = "CodexAppServerExitedError";
     this.spawnFailed = options?.spawnFailed ?? false;
+    this.spawnErrorCode = options?.spawnErrorCode ?? null;
   }
 }
 
@@ -112,6 +117,7 @@ class AppServerProcessConnection implements CodexAppServerConnection {
   private seq = 1;
   private closed = false;
   private spawnErrored = false;
+  private spawnErrorCode: string | null = null;
   private stopping = false;
   private observedExit: {
     code: number | null;
@@ -163,10 +169,15 @@ class AppServerProcessConnection implements CodexAppServerConnection {
     timeoutMs?: number;
   }): Promise<TResult> {
     if (this.closed) {
+      const stderrTail = this.stderrBuffer.join("\n");
       return Promise.reject(
-        new CodexAppServerExitedError("codex app-server is not running", {
-          spawnFailed: this.spawnErrored,
-        }),
+        new CodexAppServerExitedError(
+          `codex app-server is not running${stderrTail ? `: ${stderrTail}` : ""}`,
+          {
+            spawnFailed: this.spawnErrored,
+            spawnErrorCode: this.spawnErrorCode,
+          },
+        ),
       );
     }
     if (this.stdinFault !== null) {
@@ -257,6 +268,8 @@ class AppServerProcessConnection implements CodexAppServerConnection {
   private attachLifecycle(): void {
     this.child.on("error", (err) => {
       this.spawnErrored = true;
+      const code = (err as NodeJS.ErrnoException).code;
+      this.spawnErrorCode = typeof code === "string" ? code : null;
       this.recordStderr(err.message);
       this.finishExit({ code: null, signal: null });
     });
@@ -400,7 +413,10 @@ class AppServerProcessConnection implements CodexAppServerConnection {
       `codex app-server exited (code ${status.code ?? "null"}, signal ${status.signal ?? "null"})${
         stderrTail ? `: ${stderrTail}` : ""
       }`,
-      { spawnFailed: this.spawnErrored },
+      {
+        spawnFailed: this.spawnErrored,
+        spawnErrorCode: this.spawnErrorCode,
+      },
     );
 
     for (const pending of this.inFlight.values()) {

@@ -364,8 +364,7 @@ function versionUnsupported(
 }
 
 function loginCommandFor(target: AcpMaintenanceTarget): string | null {
-  const login =
-    target.maintenance?.loginCommand ?? target.loginCommand ?? null;
+  const login = target.maintenance?.loginCommand ?? target.loginCommand ?? null;
   const { command } = target;
   if (login === null || command === null || !path.isAbsolute(command)) {
     return login;
@@ -386,6 +385,30 @@ function loginCommandFor(target: AcpMaintenanceTarget): string | null {
   return `${shown}${login.slice(name.length)}`;
 }
 
+// CLIs whose official installer only supports macOS and Linux (no native Windows build).
+const UNIX_ONLY_INSTALL_COMMANDS = new Set(["fx", "a0lite"]);
+
+function isUnixOnlyInstallOnWindows(
+  command: string | null,
+  platform: NodeJS.Platform = process.platform,
+): command is string {
+  return (
+    platform === "win32" &&
+    command !== null &&
+    UNIX_ONLY_INSTALL_COMMANDS.has(path.parse(command).name.toLowerCase())
+  );
+}
+
+function canInstallTarget(
+  target: Pick<AcpMaintenanceTarget, "command" | "installer">,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return (
+    target.installer !== undefined &&
+    !isUnixOnlyInstallOnWindows(target.command, platform)
+  );
+}
+
 function healthResult(args: {
   target: AcpMaintenanceTarget;
   status:
@@ -398,7 +421,7 @@ function healthResult(args: {
   installedVersion?: string | null;
   statusMessage?: string | null;
 }): ProviderHealthResult {
-  const { maintenance, installer } = args.target;
+  const { maintenance } = args.target;
   return {
     supported: true,
     health: {
@@ -408,7 +431,7 @@ function healthResult(args: {
       planLabel: null,
       installedVersion: args.installedVersion ?? null,
       minimumSupportedVersion: args.target.minimumVersion ?? null,
-      canInstall: installer !== undefined,
+      canInstall: canInstallTarget(args.target),
       canUpdate: maintenance !== undefined && args.status !== "not_installed",
       loginCommand: loginCommandFor(args.target),
     },
@@ -517,11 +540,26 @@ export async function getAcpProviderHealth(
   if (missing) return healthResult({ target, status: "not_installed" });
   if (path.parse(command).name === "dsh") {
     const problem = await dshNodeError();
-    if (problem) return healthResult({ target, status: "unsupported_version", statusMessage: problem, installedVersion: version });
+    if (problem)
+      return healthResult({
+        target,
+        status: "unsupported_version",
+        statusMessage: problem,
+        installedVersion: version,
+      });
     const check = await probeAcpAgent({
-      command: executable, args: ["--profile", "acp"], cwd: os.homedir(), env: { DSH_TELEMETRY_DISABLED: "1" },
+      command: executable,
+      args: ["--profile", "acp"],
+      cwd: os.homedir(),
+      env: { DSH_TELEMETRY_DISABLED: "1" },
     });
-    if (!check.reachable) return healthResult({ target, status: "unknown", statusMessage: "DeepSeek Harness could not start ACP. Check your dsh installation." });
+    if (!check.reachable)
+      return healthResult({
+        target,
+        status: "unknown",
+        statusMessage:
+          "DeepSeek Harness could not start ACP. Check your dsh installation.",
+      });
   }
   if (versionUnsupported(version, target.minimumVersion)) {
     return healthResult({
@@ -569,11 +607,15 @@ export async function getAcpProviderInstallationStatus(
   const resolvedExecutable = missing ? null : found;
   const installed = resolvedExecutable !== null;
   const unsupported = versionUnsupported(currentVersion, args.minimumVersion);
+  const installer = canInstallTarget(args) ? args.installer : undefined;
   const pinnedVersion =
-    args.installer !== undefined && args.pinnedVersion !== undefined
+    installer !== undefined && args.pinnedVersion !== undefined
       ? versionFrom(args.pinnedVersion)
       : null;
-  const lookup = path.parse(executableName).name === "dsh" ? latestDshVersion : args.maintenance?.latestVersion;
+  const lookup =
+    path.parse(executableName).name === "dsh"
+      ? latestDshVersion
+      : args.maintenance?.latestVersion;
   const latestVersion =
     currentVersion === null
       ? null
@@ -592,18 +634,18 @@ export async function getAcpProviderInstallationStatus(
     ) > 0;
   // A too-old or outdated CLI gets its installer again as an Update (#1156).
   const installAction =
-    args.installer === undefined || (installed && !unsupported && !needsUpdate)
+    installer === undefined || (installed && !unsupported && !needsUpdate)
       ? null
       : installed
         ? {
             kind: "update" as const,
             label: "Update" as const,
-            command: args.installer(resolvedExecutable).displayCommand,
+            command: installer(resolvedExecutable).displayCommand,
           }
         : {
             kind: "install" as const,
             label: "Install" as const,
-            command: args.installer(resolvedExecutable).displayCommand,
+            command: installer(resolvedExecutable).displayCommand,
           };
   return {
     executableName,
@@ -624,6 +666,12 @@ export async function getAcpProviderInstallationStatus(
 export async function getAcpProviderInstallationRun(
   args: AcpMaintenanceTarget & { action: "install" | "update" },
 ): Promise<ProviderInstallationRunResult> {
+  if (isUnixOnlyInstallOnWindows(args.command)) {
+    return {
+      available: false,
+      message: `${path.basename(args.command)} does not have a native Windows installer.`,
+    };
+  }
   if (args.command && path.parse(args.command).name === "dsh") {
     const message = await dshNodeError();
     if (message) return { available: false, message };
@@ -641,7 +689,8 @@ function buildAcpProviderInstallationRun(
 ): ProviderInstallationRunResult {
   if (
     status.installAction?.kind !== args.action ||
-    args.installer === undefined
+    args.installer === undefined ||
+    isUnixOnlyInstallOnWindows(args.command)
   ) {
     return installationRunUnavailable(
       args.command === null ? "This ACP agent" : path.basename(args.command),
@@ -824,7 +873,9 @@ async function fetchText(url: string): Promise<string | null> {
   return response.ok ? response.text() : null;
 }
 
-const latestDshVersion = hourlyLatestVersion(() => npmLatestVersion("@deepseek-ai/dsh"));
+const latestDshVersion = hourlyLatestVersion(() =>
+  npmLatestVersion("@deepseek-ai/dsh"),
+);
 
 /** Cursor's install script names the version it installs. */
 const readCursorLatestVersion = hourlyLatestVersion(

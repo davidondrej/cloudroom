@@ -3,6 +3,7 @@ export {
   migrateLegacyDatabaseFile,
   optimizeDatabase,
   runAfterTransactionCommit,
+  SQLITE_CACHE_SIZE_KIB,
 } from "./connection.js";
 export type {
   DbConnection,

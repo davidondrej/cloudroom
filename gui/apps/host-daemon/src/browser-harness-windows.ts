@@ -1,5 +1,6 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { BROWSER_HARNESS_LOCK } from "./browser-harness-lock.js";
 
 // browser-harness 0.1.16's own guide, its SKILL.md (MIT, Copyright (c) 2026 Browser Use), as `browser-harness skill`
 // prints it. The launcher serves it, so reading it never installs anything (#3120). Replace it whenever VERSION changes.
@@ -180,7 +181,7 @@ When enabled, search \`$BH_AGENT_WORKSPACE/domain-skills/<host>/\` before invent
 // browser-harness for Windows Local threads (ADR 0190, ADR 0330). The Windows twin of browser-harness.ts's shim,
 // kept separate: macOS and Linux never write or run these files. A Python launcher, run by the app's own Python
 // (ROOM_PYTHON, #2358), does the work; a .cmd (PowerShell, cmd) and an sh file (Git Bash) only start it. It pins
-// its own versions and carries only the shim's fixes that apply on Windows. Kept free of backticks; its one `${` adds GUIDE.
+// its own versions and carries only the shim's fixes that apply on Windows. Kept free of backticks; its two `${` add GUIDE and the hashed lock.
 const LAUNCHER = String.raw`# Written by the Cloudroom host daemon (ADR 0190); edits are overwritten.
 import hashlib, os, re, shutil, ssl, subprocess, sys, tempfile, time, urllib.request, zipfile, zlib
 from pathlib import Path
@@ -190,6 +191,8 @@ UV_URL = "https://github.com/astral-sh/uv/releases/download/0.13.4/uv-x86_64-pc-
 UV_SHA256 = "ccec7508a07d9933d7cb1261880633efcf1f30d6e6eddab21823f1dae6f23225"
 UV_SIZE = 15237259
 UV_EXE, SCRIPTS, EXE, SITE = "uv.exe", "Scripts", ".exe", ("Lib", "site-packages")
+# Every package pinned and hash-checked, installed as wheels only (#5439), as the macOS and Linux shim does.
+REQUIREMENTS = ${JSON.stringify(BROWSER_HARNESS_LOCK)}
 HOME = Path(__file__).resolve().parent.parent / "browser-harness"
 VENV = HOME / VERSION
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -289,7 +292,9 @@ def install():
         # No stdin: it holds the agent's script, which browser-harness reads next.
         uv = lambda *args: subprocess.run([str(tmp / UV_EXE), *args], env=env, stdin=subprocess.DEVNULL, check=True)
         uv("venv", "--quiet", "--clear", "--python", "3.12", str(VENV))
-        uv("pip", "install", "--quiet", "--python", str(VENV / SCRIPTS / ("python" + EXE)), f"browser-harness=={VERSION}")
+        (tmp / "requirements.txt").write_text(REQUIREMENTS + "\n")
+        uv("pip", "install", "--quiet", "--python", str(VENV / SCRIPTS / ("python" + EXE)), "--require-hashes", "--only-binary",
+           ":all:", "-r", str(tmp / "requirements.txt"))
         (VENV / ".ready").touch()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

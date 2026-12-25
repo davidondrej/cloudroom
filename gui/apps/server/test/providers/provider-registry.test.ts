@@ -1,6 +1,9 @@
 import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { describe, expect, it, vi } from "vitest";
-import { createProviderRegistryService } from "../../src/services/providers/provider-registry.js";
+import {
+  createProviderRegistryService,
+  type ProviderInstalledProbeResult,
+} from "../../src/services/providers/provider-registry.js";
 import { minimalProviderRegistration } from "../helpers/provider-registry.js";
 
 const CURSOR_LIKE_INFO = {
@@ -352,6 +355,15 @@ describe("provider registry", () => {
 });
 
 describe("installed-state cache", () => {
+  const INSTALLED: ProviderInstalledProbeResult = {
+    installed: true,
+    canInstall: true,
+  };
+  const NOT_INSTALLED: ProviderInstalledProbeResult = {
+    installed: false,
+    canInstall: false,
+  };
+
   it("serves a remembered answer and dedupes concurrent probes", async () => {
     const registry = createProviderRegistryService({});
     registerProvider(registry, "codex", "provider-codex");
@@ -365,13 +377,13 @@ describe("installed-state cache", () => {
     let probes = 0;
     const probe = () => {
       probes += 1;
-      return Promise.resolve(true);
+      return Promise.resolve(INSTALLED);
     };
     const inFlight = probe();
     registry.rememberInstalled(key, inFlight);
 
-    expect(await registry.lookupInstalled(key)).toBe(true);
-    expect(await registry.lookupInstalled(key)).toBe(true);
+    expect(await registry.lookupInstalled(key)).toEqual(INSTALLED);
+    expect(await registry.lookupInstalled(key)).toEqual(INSTALLED);
     expect(probes).toBe(1);
   });
 
@@ -382,21 +394,21 @@ describe("installed-state cache", () => {
       hostId: "host_1",
       providerId: "codex",
     };
-    registry.rememberInstalled(key, Promise.resolve(true));
-    const held = createDeferredPromise<boolean>();
+    registry.rememberInstalled(key, Promise.resolve(INSTALLED));
+    const held = createDeferredPromise<ProviderInstalledProbeResult>();
     const probe = vi.fn(() => held.promise);
     await registry.revalidateInstalled(key, probe);
     expect(probe).not.toHaveBeenCalled();
 
     registerProvider(registry, "claude-code", "provider-claude-code");
 
-    expect(await registry.lookupInstalled(key)).toBe(true);
+    expect(await registry.lookupInstalled(key)).toEqual(INSTALLED);
     const revalidation = registry.revalidateInstalled(key, probe);
     void registry.revalidateInstalled(key, probe);
     expect(probe).toHaveBeenCalledTimes(1);
-    held.resolve(false);
+    held.resolve(NOT_INSTALLED);
     await revalidation;
-    expect(await registry.lookupInstalled(key)).toBe(false);
+    expect(await registry.lookupInstalled(key)).toEqual(NOT_INSTALLED);
     await registry.revalidateInstalled(key, probe);
     expect(probe).toHaveBeenCalledTimes(1);
   });
@@ -408,10 +420,12 @@ describe("installed-state cache", () => {
       providerId,
     }));
     for (const key of keys) {
-      registry.rememberInstalled(key, Promise.resolve(true));
+      registry.rememberInstalled(key, Promise.resolve(INSTALLED));
     }
     registerProvider(registry, "codex", "provider-codex");
-    const held = keys.map(() => createDeferredPromise<boolean>());
+    const held = keys.map(() =>
+      createDeferredPromise<ProviderInstalledProbeResult>(),
+    );
     const fourthStarted = createDeferredPromise<void>();
     const probes = held.map((deferred, index) =>
       vi.fn(() => {
@@ -426,14 +440,14 @@ describe("installed-state cache", () => {
       1, 1, 1, 0, 0,
     ]);
 
-    registry.rememberInstalled(keys[4]!, Promise.resolve(true));
-    held[0]!.resolve(false);
+    registry.rememberInstalled(keys[4]!, Promise.resolve(INSTALLED));
+    held[0]!.resolve(NOT_INSTALLED);
     await fourthStarted.promise;
-    for (const deferred of held) deferred.resolve(false);
+    for (const deferred of held) deferred.resolve(NOT_INSTALLED);
     await Promise.all(revalidations);
     expect(probes[4]).not.toHaveBeenCalled();
-    expect(await registry.lookupInstalled(keys[0]!)).toBe(false);
-    expect(await registry.lookupInstalled(keys[4]!)).toBe(true);
+    expect(await registry.lookupInstalled(keys[0]!)).toEqual(NOT_INSTALLED);
+    expect(await registry.lookupInstalled(keys[4]!)).toEqual(INSTALLED);
   });
 
   it("gives each machine its own three revalidation slots (#3830)", async () => {
@@ -446,16 +460,16 @@ describe("installed-state cache", () => {
       { hostId: "host_2", providerId: "a" },
     ];
     for (const key of keys) {
-      registry.rememberInstalled(key, Promise.resolve(true));
+      registry.rememberInstalled(key, Promise.resolve(INSTALLED));
     }
     registerProvider(registry, "codex", "provider-codex");
-    const held = createDeferredPromise<boolean>();
+    const held = createDeferredPromise<ProviderInstalledProbeResult>();
     const probe = vi.fn(() => held.promise);
     const revalidations = keys.map((key) =>
       registry.revalidateInstalled(key, probe),
     );
     expect(probe).toHaveBeenCalledTimes(4);
-    held.resolve(false);
+    held.resolve(NOT_INSTALLED);
     await Promise.all(revalidations);
     expect(probe).toHaveBeenCalledTimes(5);
   });
@@ -469,10 +483,10 @@ describe("installed-state cache", () => {
       providerId,
     }));
     for (const key of keys) {
-      registry.rememberInstalled(key, Promise.resolve(true));
+      registry.rememberInstalled(key, Promise.resolve(INSTALLED));
     }
     registerProvider(registry, "claude-code", "provider-claude-code");
-    const held = createDeferredPromise<boolean>();
+    const held = createDeferredPromise<ProviderInstalledProbeResult>();
     const probe = vi.fn(() => held.promise);
     const revalidations = keys.map((key) =>
       registry.revalidateInstalled(key, probe),
@@ -483,17 +497,17 @@ describe("installed-state cache", () => {
     pi.dispose();
     registerProvider(registry, "codex", "provider-codex");
     registerProvider(registry, "pi", "provider-pi");
-    held.resolve(false);
+    held.resolve(NOT_INSTALLED);
     await Promise.all(revalidations);
     expect(probe).toHaveBeenCalledTimes(3);
-    expect(await registry.lookupInstalled(keys[0]!)).toBe(true);
-    expect(await registry.lookupInstalled(keys[1]!)).toBe(false);
+    expect(await registry.lookupInstalled(keys[0]!)).toEqual(INSTALLED);
+    expect(await registry.lookupInstalled(keys[1]!)).toEqual(NOT_INSTALLED);
 
-    const next = vi.fn(() => Promise.resolve(false));
+    const next = vi.fn(() => Promise.resolve(NOT_INSTALLED));
     await registry.revalidateInstalled(keys[0]!, next);
     await registry.revalidateInstalled(keys[3]!, next);
     expect(next).toHaveBeenCalledTimes(2);
-    expect(await registry.lookupInstalled(keys[3]!)).toBe(false);
+    expect(await registry.lookupInstalled(keys[3]!)).toEqual(NOT_INSTALLED);
   });
 
   it("drops an expired answer when its revalidation fails and never writes a revalidation over a newer answer", async () => {
@@ -503,8 +517,8 @@ describe("installed-state cache", () => {
       const registry = createProviderRegistryService({});
       const failing = { hostId: "host_1", providerId: "codex" };
       const replaced = { hostId: "host_1", providerId: "pi" };
-      registry.rememberInstalled(failing, Promise.resolve(true));
-      registry.rememberInstalled(replaced, Promise.resolve(true));
+      registry.rememberInstalled(failing, Promise.resolve(INSTALLED));
+      registry.rememberInstalled(replaced, Promise.resolve(INSTALLED));
       vi.setSystemTime(1_800_000_000_000 + 5 * 60_000);
 
       await registry.revalidateInstalled(failing, () =>
@@ -512,16 +526,16 @@ describe("installed-state cache", () => {
       );
       expect(registry.lookupInstalled(failing)).toBeUndefined();
 
-      const held = createDeferredPromise<boolean>();
+      const held = createDeferredPromise<ProviderInstalledProbeResult>();
       const revalidation = registry.revalidateInstalled(
         replaced,
         () => held.promise,
       );
       registry.forgetAllInstalled();
-      registry.rememberInstalled(replaced, Promise.resolve(true));
-      held.resolve(false);
+      registry.rememberInstalled(replaced, Promise.resolve(INSTALLED));
+      held.resolve(NOT_INSTALLED);
       await revalidation;
-      expect(await registry.lookupInstalled(replaced)).toBe(true);
+      expect(await registry.lookupInstalled(replaced)).toEqual(INSTALLED);
     } finally {
       vi.useRealTimers();
     }
@@ -542,14 +556,14 @@ describe("installed-state cache", () => {
       hostId: "host_1",
       providerId: "pi",
     };
-    registry.rememberInstalled(hostOneCodex, Promise.resolve(true));
-    registry.rememberInstalled(hostTwoCodex, Promise.resolve(false));
-    registry.rememberInstalled(hostOnePi, Promise.resolve(false));
+    registry.rememberInstalled(hostOneCodex, Promise.resolve(INSTALLED));
+    registry.rememberInstalled(hostTwoCodex, Promise.resolve(NOT_INSTALLED));
+    registry.rememberInstalled(hostOnePi, Promise.resolve(NOT_INSTALLED));
 
     registry.forgetInstalledKey(hostOneCodex);
     expect(registry.lookupInstalled(hostOneCodex)).toBeUndefined();
-    expect(await registry.lookupInstalled(hostTwoCodex)).toBe(false);
-    expect(await registry.lookupInstalled(hostOnePi)).toBe(false);
+    expect(await registry.lookupInstalled(hostTwoCodex)).toEqual(NOT_INSTALLED);
+    expect(await registry.lookupInstalled(hostOnePi)).toEqual(NOT_INSTALLED);
 
     registry.forgetAllInstalled();
     expect(registry.lookupInstalled(hostOnePi)).toBeUndefined();

@@ -746,7 +746,9 @@ describe("createHostDaemonApp", () => {
       intervalCallback();
     };
 
+    const isMemoryLow = vi.fn(() => Promise.reject<boolean>(new Error("fail")));
     const reaper = startIdleProviderSessionReaper({
+      isMemoryLow,
       logger,
       nowMs: () => nowMs,
       runtimeManager: {
@@ -755,7 +757,7 @@ describe("createHostDaemonApp", () => {
       setIntervalFn,
     });
 
-    expect(setIntervalFn).toHaveBeenCalledWith(expect.any(Function), 300_000);
+    expect(setIntervalFn).toHaveBeenCalledWith(expect.any(Function), 60_000);
     expect(timer.unref).toHaveBeenCalledTimes(1);
 
     triggerTick();
@@ -797,11 +799,12 @@ describe("createHostDaemonApp", () => {
       "Reaped idle provider sessions",
     );
 
+    isMemoryLow.mockResolvedValueOnce(true);
     triggerTick();
     await settleReaperPromiseChain();
     expect(reapIdleProviderSessions).toHaveBeenCalledTimes(2);
     expect(reapIdleProviderSessions).toHaveBeenNthCalledWith(2, {
-      idleForMs: 1_800_000,
+      idleForMs: 600_000,
       nowMs: 2_000,
     });
     expect(logger.warn).toHaveBeenCalledWith(
@@ -846,6 +849,7 @@ describe("createHostDaemonApp", () => {
     const keepsSession = (threadId: string) =>
       threadAwaitsWake(dataDir, threadId, logger);
     const reaper = startIdleProviderSessionReaper({
+      isMemoryLow: async () => false,
       keepsSession,
       logger,
       nowMs: () => 1_000,
@@ -856,6 +860,7 @@ describe("createHostDaemonApp", () => {
       },
     });
     tick();
+    await settleReaperPromiseChain();
     reaper.stop();
     expect(reapIdleProviderSessions).toHaveBeenCalledWith({
       idleForMs: 1_800_000,

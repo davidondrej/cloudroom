@@ -766,7 +766,10 @@ elif [ "$package_status" -ge 200 ] && [ "$package_status" -lt 300 ]; then
   complete_step "Downloaded the server's $package_name package"
   active_step "Installing the server's $package_name build"
   rm -f "$host_artifact_digest_file"
-  if ! npm install -g "$room_runtime_allow_scripts" --prefix "$machine_npm_prefix" "$package_file"; then
+  # The package installs itself, each dependency checked against Cloudroom's
+  # lock before npm sees it (#5437).
+  if ! tar -xzf "$package_file" -C "$package_dir" ||
+     ! node "$package_dir/package/dist/install-locked.mjs" "$room_runtime_allow_scripts" --prefix "$machine_npm_prefix"; then
     rm -rf "$package_dir"
     fail_step "Could not install $package_name for this machine. Check the npm error above, then rerun this command."
     exit 1

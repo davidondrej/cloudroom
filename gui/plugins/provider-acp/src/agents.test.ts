@@ -265,6 +265,28 @@ describe("acpProviderDeclaration", () => {
         powershellUrl: "https://code.kimi.ai/kimi-code/install.ps1",
       },
     });
+    expect(byId.get("acp-openclaw")?.experimental_bridgeOptions).toMatchObject({
+      acpDialect: "openclaw",
+      acpInstaller: {
+        scriptUrl: "https://openclaw.ai/install.sh",
+        powershellUrl: "https://openclaw.ai/install.ps1",
+        args: ["--no-onboard"],
+        powershellArgs: ["-NoOnboard"],
+      },
+    });
+    expect(byId.get("acp-droid")?.experimental_bridgeOptions).toMatchObject({
+      acpInstaller: {
+        scriptUrl: "https://app.factory.ai/cli",
+        powershellUrl: "https://app.factory.ai/cli/windows",
+      },
+    });
+    expect(byId.get("acp-fx")?.experimental_bridgeOptions).toMatchObject({
+      acpDialect: "fx",
+      acpInstaller: {
+        scriptUrl: "https://fx.sh/setup.sh",
+      },
+    });
+    expect(byId.get("acp-fx")?.maintenance?.installation).toBe(true);
     const hermesCommit = "a6d60eda2aa6d0bf59189a79647ca8e35600a141";
     const hermesScripts = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${hermesCommit}/scripts`;
     expect(

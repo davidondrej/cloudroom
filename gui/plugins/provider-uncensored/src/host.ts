@@ -1,7 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
-import { BRIDGE_JSON_RPC_ERRORS, createBridgeIo, experimental_defineProviderBridge } from "@cloudroom/plugin-sdk/provider-bridge";
+import {
+  BRIDGE_JSON_RPC_ERRORS,
+  createBridgeIo,
+  experimental_defineProviderBridge,
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { piProviderBridgeDefinition } from "room-plugin-provider-pi/src/bridge/bridge.js";
 
 // Uncensored runs Pi in its own isolated home directory (mirroring provider-cloudroom-agent/src/host.ts), offering
@@ -12,6 +24,7 @@ const PI_PROVIDER = "uncensored";
 const DEFAULT_MODEL_ID = "deepseek-v4-1-flash-1214-uncensored";
 const CATALOG_REFRESH_MS = 60_000;
 const CATALOG_TIMEOUT_MS = 3_000;
+const PLACEHOLDER_TOKEN = "not-signed-in-yet";
 let home: string | null = null;
 let written = "";
 let activeBaseUrl = "https://www.cloudroom.dev/api/uncensored/v1";
@@ -27,6 +40,18 @@ function readText(path: string): string | null {
   }
 }
 
+function readOptionalFile(
+  path: string,
+): { exists: true; text: string } | { exists: false } {
+  try {
+    return { exists: true, text: readFileSync(path, "utf8") };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT")
+      return { exists: false };
+    throw error;
+  }
+}
+
 function writePrivate(path: string, text: string): void {
   if (readText(path) === text) return;
   const temp = `${path}.${process.pid}.${randomUUID()}.new`;
@@ -39,7 +64,12 @@ function writePrivate(path: string, text: string): void {
         return;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code ?? "";
-        if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(code) || tries >= 20) throw error;
+        if (
+          process.platform !== "win32" ||
+          !["EPERM", "EACCES", "EBUSY"].includes(code) ||
+          tries >= 20
+        )
+          throw error;
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
       }
     }
@@ -48,11 +78,86 @@ function writePrivate(path: string, text: string): void {
   }
 }
 
-const tokenPath = (dir: string) => join(dir, "token");
-function readToken(dir: string): string {
-  const path = tokenPath(dir);
-  const posix = process.platform === "win32" ? path.replaceAll("\\", "/") : path;
-  return `!cat '${posix.replaceAll("'", `'\\''`)}'`;
+const authPath = (dir: string) => join(dir, "auth.json");
+const legacyTokenPath = (dir: string) => join(dir, "token");
+
+/** Pi expands `$VAR` and runs leading `!cmd` in auth.json keys; escape so every token resolves literally without a shell. */
+function escapeConfigLiteral(value: string): string {
+  return value.replaceAll("$", () => "$$").replace(/^!/, "$!");
+}
+
+function formatAuth(token: string): string {
+  return JSON.stringify(
+    { [PI_PROVIDER]: { type: "api_key", key: escapeConfigLiteral(token) } },
+    null,
+    2,
+  );
+}
+
+function readStoredAuthKey(text: string): string | null {
+  try {
+    const entry = (
+      JSON.parse(text) as Record<
+        string,
+        { type?: unknown; key?: unknown } | undefined
+      >
+    )[PI_PROVIDER];
+    return entry?.type === "api_key" &&
+      typeof entry.key === "string" &&
+      entry.key.length > 0
+      ? entry.key
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function readLegacySeed(legacyDir: string): string {
+  const legacy = readOptionalFile(legacyTokenPath(legacyDir));
+  return (legacy.exists ? legacy.text.trim() : "") || PLACEHOLDER_TOKEN;
+}
+
+/** Atomically creates `path` only if absent, never exposing a partial/empty file to concurrent readers. */
+function writePrivateIfAbsent(path: string, text: string): void {
+  const temp = `${path}.${process.pid}.${randomUUID()}.new`;
+  try {
+    writeFileSync(temp, text, { mode: 0o600 });
+    chmodSync(temp, 0o600);
+    try {
+      linkSync(temp, path);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      if (code === "EEXIST") return;
+      if (!["EXDEV", "ENOTSUP", "EPERM", "EACCES"].includes(code)) throw error;
+    }
+    try {
+      writeFileSync(path, text, { mode: 0o600, flag: "wx" });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+function initAuth(dir: string, legacyDir: string): void {
+  const authFile = authPath(dir);
+  const existing = readOptionalFile(authFile);
+  if (existing.exists) return;
+  writePrivateIfAbsent(authFile, formatAuth(readLegacySeed(legacyDir)));
+}
+
+function saveGrantAuth(dir: string, token: string): void {
+  const authFile = authPath(dir);
+  writePrivate(authFile, formatAuth(token));
+  const verified = readOptionalFile(authFile);
+  if (
+    !verified.exists ||
+    readStoredAuthKey(verified.text) !== escapeConfigLiteral(token)
+  ) {
+    throw new Error("Uncensored auth.json verification failed");
+  }
 }
 
 type Model = { id: string } & Record<string, unknown>;
@@ -72,36 +177,61 @@ type Grant = {
   modelInfo?: Record<string, ModelInfo>;
 };
 
-function parseParameterCounts(value: unknown): Record<string, string> | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+function parseParameterCounts(
+  value: unknown,
+): Record<string, string> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
   const counts: Record<string, string> = {};
   for (const [id, count] of Object.entries(value as Record<string, unknown>)) {
-    if (typeof count === "string" && count.trim().length > 0) counts[id] = count.trim();
+    if (typeof count === "string" && count.trim().length > 0)
+      counts[id] = count.trim();
   }
   return Object.keys(counts).length > 0 ? counts : undefined;
 }
 
 function parseModelInfo(value: unknown): Record<string, ModelInfo> | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
   const out: Record<string, ModelInfo> = {};
   for (const [id, raw] of Object.entries(value as Record<string, unknown>)) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
     const item = raw as Record<string, unknown>;
     const info: ModelInfo = {};
-    if (typeof item.creator === "string" && item.creator.trim()) info.creator = item.creator.trim();
-    if (typeof item.parameters === "string" && item.parameters.trim()) info.parameters = item.parameters.trim();
-    if (typeof item.contextWindow === "number" && Number.isInteger(item.contextWindow) && item.contextWindow > 0) {
+    if (typeof item.creator === "string" && item.creator.trim())
+      info.creator = item.creator.trim();
+    if (typeof item.parameters === "string" && item.parameters.trim())
+      info.parameters = item.parameters.trim();
+    if (
+      typeof item.contextWindow === "number" &&
+      Number.isInteger(item.contextWindow) &&
+      item.contextWindow > 0
+    ) {
       info.contextWindow = item.contextWindow;
     }
     if (typeof item.vision === "boolean") info.vision = item.vision;
-    if (typeof item.zeroDataRetention === "boolean") info.zeroDataRetention = item.zeroDataRetention;
-    if (item.creditsPer1M && typeof item.creditsPer1M === "object" && !Array.isArray(item.creditsPer1M)) {
+    if (typeof item.zeroDataRetention === "boolean")
+      info.zeroDataRetention = item.zeroDataRetention;
+    if (
+      item.creditsPer1M &&
+      typeof item.creditsPer1M === "object" &&
+      !Array.isArray(item.creditsPer1M)
+    ) {
       const c = item.creditsPer1M as Record<string, unknown>;
-      if (typeof c.input === "number" && Number.isFinite(c.input) && c.input >= 0 && typeof c.output === "number" && Number.isFinite(c.output) && c.output >= 0) {
+      if (
+        typeof c.input === "number" &&
+        Number.isFinite(c.input) &&
+        c.input >= 0 &&
+        typeof c.output === "number" &&
+        Number.isFinite(c.output) &&
+        c.output >= 0
+      ) {
         info.creditsPer1M = {
           input: c.input,
           output: c.output,
-          ...(typeof c.cachedInput === "number" && Number.isFinite(c.cachedInput) && c.cachedInput >= 0
+          ...(typeof c.cachedInput === "number" &&
+          Number.isFinite(c.cachedInput) &&
+          c.cachedInput >= 0
             ? { cachedInput: c.cachedInput }
             : {}),
         };
@@ -180,7 +310,15 @@ const FIRST: Omit<Grant, "token"> = {
       contextWindow: 256_000,
       maxTokens: 32_768,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
+      thinkingLevelMap: {
+        off: "none",
+        minimal: null,
+        low: "low",
+        medium: null,
+        high: "high",
+        xhigh: null,
+        max: "max",
+      },
       compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
     },
     {
@@ -191,7 +329,15 @@ const FIRST: Omit<Grant, "token"> = {
       contextWindow: 256_000,
       maxTokens: 32_768,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
+      thinkingLevelMap: {
+        off: "none",
+        minimal: null,
+        low: "low",
+        medium: null,
+        high: "high",
+        xhigh: null,
+        max: "max",
+      },
       compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
     },
     {
@@ -202,7 +348,15 @@ const FIRST: Omit<Grant, "token"> = {
       contextWindow: 256_000,
       maxTokens: 32_768,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
+      thinkingLevelMap: {
+        off: "none",
+        minimal: null,
+        low: "low",
+        medium: null,
+        high: "high",
+        xhigh: null,
+        max: "max",
+      },
       compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
     },
     {
@@ -213,7 +367,15 @@ const FIRST: Omit<Grant, "token"> = {
       contextWindow: 256_000,
       maxTokens: 32_768,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
+      thinkingLevelMap: {
+        off: "none",
+        minimal: null,
+        low: "low",
+        medium: null,
+        high: "high",
+        xhigh: null,
+        max: "max",
+      },
       compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
     },
     {
@@ -224,15 +386,34 @@ const FIRST: Omit<Grant, "token"> = {
       contextWindow: 256_000,
       maxTokens: 32_768,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      thinkingLevelMap: { off: null, minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
+      thinkingLevelMap: {
+        off: null,
+        minimal: null,
+        low: "low",
+        medium: null,
+        high: "high",
+        xhigh: null,
+        max: "max",
+      },
       compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
     },
   ],
 };
 
 function grantOf(grant?: Partial<Grant>): Grant | null {
-  if (!grant?.token || typeof grant.token !== "string" || !grant.baseUrl || typeof grant.baseUrl !== "string") return null;
-  if (!Array.isArray(grant.models) || !grant.models.length || !grant.models.every((m) => typeof m?.id === "string")) return null;
+  if (
+    !grant?.token ||
+    typeof grant.token !== "string" ||
+    !grant.baseUrl ||
+    typeof grant.baseUrl !== "string"
+  )
+    return null;
+  if (
+    !Array.isArray(grant.models) ||
+    !grant.models.length ||
+    !grant.models.every((m) => typeof m?.id === "string")
+  )
+    return null;
   const parameterCounts = parseParameterCounts(grant.parameterCounts);
   const modelInfo = parseModelInfo(grant.modelInfo);
   return {
@@ -244,7 +425,10 @@ function grantOf(grant?: Partial<Grant>): Grant | null {
   };
 }
 
-function describe(dir: string, { baseUrl, models, parameterCounts, modelInfo }: Omit<Grant, "token">): void {
+function describe(
+  dir: string,
+  { baseUrl, models, parameterCounts, modelInfo }: Omit<Grant, "token">,
+): void {
   if (parameterCounts || modelInfo) {
     writePrivate(
       join(dir, "model-meta.json"),
@@ -258,45 +442,89 @@ function describe(dir: string, { baseUrl, models, parameterCounts, modelInfo }: 
       ),
     );
   }
-  const payload = JSON.stringify({
-    providers: {
-      [PI_PROVIDER]: {
-        name: "Uncensored",
-        baseUrl,
-        api: "openai-completions",
-        apiKey: readToken(dir),
-        models,
+  const payload = JSON.stringify(
+    {
+      providers: {
+        [PI_PROVIDER]: {
+          name: "Uncensored",
+          baseUrl,
+          api: "openai-completions",
+          models,
+        },
       },
     },
-  }, null, 2);
+    null,
+    2,
+  );
   if (payload === written) return;
   writePrivate(join(dir, "models.json"), payload);
-  writePrivate(join(dir, "settings.json"), JSON.stringify({
-    defaultProvider: PI_PROVIDER,
-    defaultModel: models.find((m) => m.id === DEFAULT_MODEL_ID)?.id ?? models[0]!.id,
-    enabledModels: models.map((m) => `${PI_PROVIDER}/${m.id}`),
-    quietStartup: true,
-  }, null, 2));
+  writePrivate(
+    join(dir, "settings.json"),
+    JSON.stringify(
+      {
+        defaultProvider: PI_PROVIDER,
+        defaultModel:
+          models.find((m) => m.id === DEFAULT_MODEL_ID)?.id ?? models[0]!.id,
+        enabledModels: models.map((m) => `${PI_PROVIDER}/${m.id}`),
+        quietStartup: true,
+      },
+      null,
+      2,
+    ),
+  );
   written = payload;
 }
 
-function readSavedBaseUrl(text: string): string | null {
+function savedModelsConfig(text: string): {
+  config: Omit<Grant, "token"> | null;
+  hasLegacyApiKey: boolean;
+} {
   try {
-    const url = (JSON.parse(text) as { providers?: { uncensored?: { baseUrl?: unknown } } }).providers?.uncensored?.baseUrl;
-    return typeof url === "string" && /^https?:\/\//.test(url) ? url : null;
+    const provider = (
+      JSON.parse(text) as {
+        providers?: {
+          uncensored?: {
+            baseUrl?: unknown;
+            models?: unknown;
+            apiKey?: unknown;
+          };
+        };
+      }
+    ).providers?.uncensored;
+    const baseUrl =
+      typeof provider?.baseUrl === "string" &&
+      /^https?:\/\//.test(provider.baseUrl)
+        ? provider.baseUrl
+        : null;
+    const models =
+      Array.isArray(provider?.models) &&
+      provider.models.length > 0 &&
+      provider.models.every(
+        (m) =>
+          m && typeof m === "object" && typeof (m as Model).id === "string",
+      )
+        ? (provider.models as Model[])
+        : null;
+    return {
+      config: baseUrl && models ? { baseUrl, models } : null,
+      hasLegacyApiKey: provider?.apiKey !== undefined,
+    };
   } catch {
-    return null;
+    return { config: null, hasLegacyApiKey: false };
   }
 }
 
 function refreshCatalog(dir: string): Promise<void> {
-  if (Date.now() - catalogFetchedAt < CATALOG_REFRESH_MS) return Promise.resolve();
+  if (Date.now() - catalogFetchedAt < CATALOG_REFRESH_MS)
+    return Promise.resolve();
   if (refreshing) return refreshing;
   const gen = catalogGen;
   const baseUrl = activeBaseUrl;
   refreshing = (async () => {
     try {
-      const res = await fetch(`${baseUrl.replace(/\/$/, "")}/models`, { signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS) });
+      const res = await fetch(`${baseUrl.replace(/\/$/, "")}/models`, {
+        signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS),
+      });
       if (!res.ok) return;
       const body = (await res.json()) as {
         baseUrl?: unknown;
@@ -304,9 +532,17 @@ function refreshCatalog(dir: string): Promise<void> {
         parameterCounts?: unknown;
         modelInfo?: unknown;
       };
-      if (!Array.isArray(body.models) || !body.models.length || !body.models.every((m) => typeof (m as Model)?.id === "string")) return;
+      if (
+        !Array.isArray(body.models) ||
+        !body.models.length ||
+        !body.models.every((m) => typeof (m as Model)?.id === "string")
+      )
+        return;
       if (gen !== catalogGen) return;
-      const nextBaseUrl = typeof body.baseUrl === "string" && /^https?:\/\//.test(body.baseUrl) ? body.baseUrl : baseUrl;
+      const nextBaseUrl =
+        typeof body.baseUrl === "string" && /^https?:\/\//.test(body.baseUrl)
+          ? body.baseUrl
+          : baseUrl;
       const parameterCounts = parseParameterCounts(body.parameterCounts);
       const modelInfo = parseModelInfo(body.modelInfo);
       describe(dir, {
@@ -328,49 +564,87 @@ function refreshCatalog(dir: string): Promise<void> {
 export const experimental_providerBridge = experimental_defineProviderBridge({
   ...piProviderBridgeDefinition,
   start: (context) => {
-    // On the deny-read list (privateDataPaths), which also makes this folder first, like Cloudroom Agent's.
-    const dir = (home = join(context.dataDir, "pi-home"));
+    // Keep the auth.json layout in pi-home/v2 so rolling back to older bridges (which read pi-home/token) never
+    // hits a stale pi-home/auth.json, while staying inside pi-home on the deny-read list (privateDataPaths).
+    const legacyDir = join(context.dataDir, "pi-home");
+    const dir = (home = join(legacyDir, "v2"));
+    mkdirSync(legacyDir, { recursive: true, mode: 0o700 });
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     process.env.PI_CODING_AGENT_DIR = dir;
     process.env.PI_SKIP_VERSION_CHECK = "1";
     process.env.ROOM_PI_DISABLE_LOCAL_MODELS = "1";
     written = readText(join(dir, "models.json")) ?? "";
-    activeBaseUrl = readSavedBaseUrl(written) ?? FIRST.baseUrl;
-    try {
-      if (!existsSync(tokenPath(dir))) writeFileSync(tokenPath(dir), "not-signed-in-yet", { mode: 0o600, flag: "wx" });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const saved = savedModelsConfig(written);
+    const legacySaved =
+      written === ""
+        ? savedModelsConfig(readText(join(legacyDir, "models.json")) ?? "")
+        : null;
+    const initial = saved.config ?? legacySaved?.config ?? FIRST;
+    activeBaseUrl = initial.baseUrl;
+    initAuth(dir, legacyDir);
+    if (written === "" || !saved.config || saved.hasLegacyApiKey) {
+      describe(dir, initial);
     }
-    if (written === "") {
-      describe(dir, FIRST);
-    } else if (!(readText(join(dir, "model-meta.json")) ?? "").includes('"modelInfo"')) {
+    if (
+      !(readText(join(dir, "model-meta.json")) ?? "").includes('"modelInfo"')
+    ) {
       writePrivate(
         join(dir, "model-meta.json"),
-        JSON.stringify({ parameterCounts: FIRST.parameterCounts, modelInfo: FIRST.modelInfo }, null, 2),
+        JSON.stringify(
+          {
+            parameterCounts: FIRST.parameterCounts,
+            modelInfo: FIRST.modelInfo,
+          },
+          null,
+          2,
+        ),
       );
     }
     piProviderBridgeDefinition.start?.(context);
   },
   handleLine: (line) => {
-    let request: { id: string | number; method?: string; params?: { options?: { providerOptions?: { uncensored?: Partial<Grant> } } } };
-    try { request = JSON.parse(line); } catch { return piProviderBridgeDefinition.handleLine(line); }
-    const grant = grantOf(request?.params?.options?.providerOptions?.uncensored);
+    let request: {
+      id: string | number;
+      method?: string;
+      params?: {
+        options?: { providerOptions?: { uncensored?: Partial<Grant> } };
+      };
+    };
+    try {
+      request = JSON.parse(line);
+    } catch {
+      return piProviderBridgeDefinition.handleLine(line);
+    }
+    const grant = grantOf(
+      request?.params?.options?.providerOptions?.uncensored,
+    );
     // Never let Pi fall back to the last sign-in's token on disk.
     if (request?.method === "turn/start" || request?.method === "turn/steer") {
-      if (!grant || !home) return sendError(request.id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "Uncensored has no valid sign-in. Please sign in again.");
+      if (!grant || !home)
+        return sendError(
+          request.id,
+          BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+          "Uncensored has no valid sign-in. Please sign in again.",
+        );
     }
     if (grant && home !== null) {
       try {
-        writePrivate(tokenPath(home), grant.token);
+        saveGrantAuth(home, grant.token);
         describe(home, grant);
         catalogGen++;
         activeBaseUrl = grant.baseUrl;
         catalogFetchedAt = Date.now();
       } catch {
-        return sendError(request.id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "Uncensored couldn't save its settings. Check the folder permissions and try again.");
+        return sendError(
+          request.id,
+          BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+          "Uncensored couldn't save its settings. Check the folder permissions and try again.",
+        );
       }
     } else if (request?.method === "model/list" && home !== null) {
-      void refreshCatalog(home).finally(() => piProviderBridgeDefinition.handleLine(line));
+      void refreshCatalog(home).finally(() =>
+        piProviderBridgeDefinition.handleLine(line),
+      );
       return;
     }
     piProviderBridgeDefinition.handleLine(line);

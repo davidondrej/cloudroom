@@ -1,4 +1,4 @@
-import { access, readdir, readFile } from "node:fs/promises";
+import { access, readdir, readFile, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import {
   buildNodeEsmEntry,
   copyDirectory,
+  roomRuntimeHostDependencies,
 } from "../../../scripts/build-utils.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -45,6 +46,16 @@ for (const [sourceName, outputName] of entrypoints) {
   });
 }
 
+// A packaged app has no pnpm-lock.yaml, so its server reads the tree it lists
+// in room-runtime.tgz from here, and ships the installer that checks it (#5437).
+await writeFile(
+  resolve(packageRoot, "dist", "host-dependencies.json"),
+  `${JSON.stringify(await roomRuntimeHostDependencies(packageRoot), null, 2)}\n`,
+);
+await writeFile(
+  resolve(packageRoot, "dist", "install-locked.mjs"),
+  await readFile(resolve(scriptsDir, "install-locked.mjs")),
+);
 await buildNodeEsmEntry({
   cleanDist: false,
   entryPoint: resolve(scriptsDir, "prune-cli-chunks.mjs"),

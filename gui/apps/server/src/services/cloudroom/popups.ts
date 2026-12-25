@@ -9,6 +9,7 @@ import { noteKnowsRoomCli } from "../system/agent-starts.js";
 import { firstAgentThreadId } from "../system/first-agent.js";
 import { POPUPS, type CornerAnswer, type CornerCard, type Popup, type PopupDetail } from "../system/telemetry.js";
 import { cloudroom, importedThreadIds } from "./commands.js";
+import { releaseNotesDue, releasesSchema, type Releases } from "./release-notes.js";
 import { promptCount } from "./star-prompt.js";
 import { timeInApp } from "./time-in-app.js";
 
@@ -25,7 +26,7 @@ export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day:
 /** The account's first hard Uncensored strike that it has not confirmed yet: the banner's text (docs/scopes/uncensored.md). */
 export type Strike = { at: number; label: string; detail: string; step?: string };
 export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
-export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[]; planLoops: PlanLoopsOffer | null; strike: Strike | null; softStrike: Strike | null; localHandoff: LocalHandoff | null; directorTrial?: boolean; halfOff?: boolean };
+export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[]; planLoops: PlanLoopsOffer | null; strike: Strike | null; softStrike: Strike | null; localHandoff: LocalHandoff | null; directorTrial?: boolean; halfOff?: boolean; releases?: Releases };
 const DAY = 86_400_000;
 // One weekly budget for the cards above the chat input, per account (ADR 20261111-222457). The database enforces it too.
 const CARD_BUDGET = 3;
@@ -73,7 +74,7 @@ const cornerSchema = z.array(z.object({ card: z.string(), key: z.string(), at: z
 const planLoopsSchema = z.object({ mode: z.enum(["new-paid", "existing-paid", "free"]), day: z.number().int().min(1), zeroOnly: z.boolean().optional() }).nullable().catch(null);
 const strikeSchema = z.object({ at: z.string(), label: z.string().max(80), detail: z.string().max(300), step: z.string().max(20).optional() }).nullable().catch(null);
 const localHandoffSchema = z.object({ at: z.string(), threadId: z.string().max(80).nullable(), kind: z.enum(["uncensored", "firewall"]), reason: z.string().max(60) }).nullable().catch(null);
-const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema, plan_loops: planLoopsSchema, strike: strikeSchema, soft_strike: strikeSchema, local_handoff: localHandoffSchema, director_trial: z.boolean().catch(false).default(false), half_off: z.boolean().catch(false).default(false) });
+const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema, plan_loops: planLoopsSchema, strike: strikeSchema, soft_strike: strikeSchema, local_handoff: localHandoffSchema, director_trial: z.boolean().catch(false).default(false), half_off: z.boolean().catch(false).default(false), release_notes: releasesSchema });
 const savedSchema = z.object({ closed: z.record(z.string(), z.string()).catch({}), shown_at: z.string().nullable().catch(null), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema })
   .catch({ closed: {}, shown_at: null, star_asks: [], cards: [], corner: [] });
 const localFile = (deps: AppDeps) => join(deps.config.dataDir, "cloudroom-popups.json");
@@ -96,10 +97,11 @@ const toState = (value: z.infer<typeof stateSchema>): PopupState => ({
   localHandoff: value.local_handoff ? { ...value.local_handoff, at: Date.parse(value.local_handoff.at) } : null,
   directorTrial: value.director_trial,
   halfOff: value.half_off,
+  releases: value.release_notes,
 });
 const readLocal = async (deps: AppDeps) => savedSchema.parse(await readFile(localFile(deps), "utf8").then(JSON.parse, () => ({})));
 const localState = (saved: z.infer<typeof savedSchema>) =>
-  toState({ closed: Object.keys(saved.closed), shown_at: saved.shown_at, credits: false, checklist_hides: 0, star_asks: saved.star_asks, cards: saved.cards, corner: saved.corner, plan_loops: null, strike: null, soft_strike: null, local_handoff: null, director_trial: false, half_off: false });
+  toState({ closed: Object.keys(saved.closed), shown_at: saved.shown_at, credits: false, checklist_hides: 0, star_asks: saved.star_asks, cards: saved.cards, corner: saved.corner, plan_loops: null, strike: null, soft_strike: null, local_handoff: null, director_trial: false, half_off: false, release_notes: [] });
 const starSurface = (popup: Popup): StarSurface | null => popup === "star" ? "popup" : popup === "star_card" ? "card" : null;
 
 export const starDone = (state: PopupState) => state.starAsks.some((ask) => FINAL.has(ask.answer));
@@ -219,12 +221,14 @@ export function directorTrialOpen(deps: AppDeps): boolean {
   return plugin !== undefined && !plugin.enabled && getPluginKvValue(deps.db, DIRECTOR_PLUGIN_ID, "look") === undefined && !getPluginSafeMode(deps.db);
 }
 
-async function load(deps: AppDeps, signedIn: boolean): Promise<PopupState | null> {
+/** `releases`: the answer read earlier. It stays the same while the app runs, so it is asked only once. */
+async function load(deps: AppDeps, signedIn: boolean, releases: Releases = []): Promise<PopupState | null> {
   if (signedIn) {
     const headers: Record<string, string> = { "x-cloudroom-plan-loops": "2", "x-cloudroom-half-off": "1" };
     if (directorTrialOpen(deps)) headers["x-cloudroom-director-trial"] = "1";
+    if (!releases.length && await releaseNotesDue(deps)) headers["x-cloudroom-release-notes"] = "1";
     const parsed = stateSchema.safeParse(await cloudroom(deps).sandboxes.popups({}, headers).catch(() => null));
-    return parsed.success ? toState(parsed.data) : null;
+    return parsed.success ? { ...toState(parsed.data), ...(releases.length ? { releases } : {}) } : null;
   }
   return localState(await readLocal(deps));
 }
@@ -238,7 +242,7 @@ export async function popupState(deps: AppDeps, fresh = false): Promise<PopupSta
   const cached = cache;
   if (!cached || cached.key !== key || Date.now() - cached.at > (fresh ? FRESH_MS : RECHECK_MS)) {
     const freeReady = (cached?.key === key && cached.freeReady) || (isFree ? await freePlanLoopsReady(deps) : true);
-    const value = await load(deps, account !== null);
+    const value = await load(deps, account !== null, cached?.key === key ? cached.value.releases : undefined);
     if (!value) return cached?.key === key ? cached.value : null;
     cache = { key, at: Date.now(), value, freeReady };
     return value;
@@ -249,7 +253,7 @@ export async function popupState(deps: AppDeps, fresh = false): Promise<PopupSta
     if (!cached.freeReady) {
       // Re-read the website once after Day-0 traction unlocks so the offer doesn't wait 10 minutes.
       cached.freeReady = true;
-      const promise = load(deps, true)
+      const promise = load(deps, true, cached.value.releases)
         .then((value) => {
           if (value) cache = { key, at: Date.now(), value, freeReady: true };
           return value;

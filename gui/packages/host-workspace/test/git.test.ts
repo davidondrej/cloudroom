@@ -502,21 +502,20 @@ describe("a checkout's own config programs (#3721)", () => {
     });
   });
 
-  it('never lets a subsection with "=" become another key\'s setting', async () => {
+  // Git LFS reads `git config -l` line by line: `credential.helper=!touch ran #.helper=store` sets `credential.helper`.
+  it.each([
+    ['a subsection with "="', "credential.helper=!touch ran #.helper", "store"],
+    ["a value's second line", "lfs.url", "https://example.invalid\ncredential.helper=!touch ran"],
+  ])("refuses a checkout entry that hides a program key in %s", async (_label, key, value) => {
     const repoPath = await initEmptyRepo();
     vi.stubEnv("GIT_CONFIG_COUNT", "0");
-    await runGit(["config", "credential.helper", "/nonexistent/helper"], {
-      cwd: repoPath,
-    });
-    // Replayed as `credential.helper=!touch ... #.helper=store`, Git would run the command.
-    await runGit(["config", "credential.helper=!touch ran #.helper", "store"], {
-      cwd: repoPath,
-    });
-    const { stdout } = await runGit(
-      ["config", "--get-all", "credential.helper"],
-      { cwd: repoPath, allowFailure: true },
-    );
-    expect(stdout).not.toContain("touch");
+    await runGit(["config", key, value], { cwd: repoPath });
+    await expect(
+      runGit(["config", "--get-all", "credential.helper"], {
+        cwd: repoPath,
+        allowFailure: true,
+      }),
+    ).rejects.toMatchObject({ code: "untrusted_git_config" });
   });
 
   it.each([
@@ -558,6 +557,27 @@ describe("a checkout's own config programs (#3721)", () => {
 
     await runGit(["status", "--porcelain"], { cwd: repoPath });
     await expect(fs.access(ran)).rejects.toThrow();
+  });
+
+  it("names the filters whose clean side it turns off, which `git add` then skips", async () => {
+    const repoPath = await initEmptyRepo();
+    vi.stubEnv("GIT_CONFIG_COUNT", "0");
+    await fs.appendFile(
+      path.join(repoPath, ".git", "config"),
+      '[filter "crypt"]\n\tclean = /tmp/c\n[filter "strip"]\n\tprocess = /tmp/p\n[filter "view"]\n\tsmudge = /tmp/s\n[filter "kept"]\n\tsmudge = /tmp/k\n[filter "lfs"]\n\tclean = git-lfs clean -- %f\n[lfs "extension.x"]\n\tclean = /tmp/x\n',
+    );
+    const global = path.join(repoPath, ".git", "user.gitconfig");
+    await fs.writeFile(global, '[filter "kept"]\n\tclean = cat\n');
+    vi.stubEnv("GIT_CONFIG_GLOBAL", global);
+    const { filtersOff, offFilters, requiredOff } = await repoConfigSafety(
+      repoPath,
+      { env: process.env },
+    );
+    expect(filtersOff).toBe(true);
+    // `view` turns off only its smudge, and Git LFS's own clean is kept but runs the turned-off extension.
+    expect([...offFilters].sort()).toEqual(["crypt", "lfs", "strip"]);
+    // `kept` is no longer `required`, but the user's own clean still runs.
+    expect(requiredOff).toEqual(["kept"]);
   });
 
   it("turns off Git LFS keys in any case and core.unsetEnvVars", async () => {

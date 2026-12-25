@@ -22,6 +22,11 @@ export interface ProviderHealthCacheKey {
   providerId: string;
 }
 
+export interface ProviderInstalledProbeResult {
+  installed: boolean;
+  canInstall: boolean;
+}
+
 export interface ProviderServerCapabilities {
   reasoningLevels: readonly ReasoningLevel[];
   fork: ProviderFork;
@@ -65,11 +70,16 @@ export interface ProviderRegistryService {
   getUserDefaultProviderId(): string | null;
   get(providerId: string): ProviderRegistration | null;
   getRegistrationRevision(): number;
-  lookupInstalled(key: ProviderHealthCacheKey): Promise<boolean> | undefined;
-  rememberInstalled(key: ProviderHealthCacheKey, value: Promise<boolean>): void;
+  lookupInstalled(
+    key: ProviderHealthCacheKey,
+  ): Promise<ProviderInstalledProbeResult> | undefined;
+  rememberInstalled(
+    key: ProviderHealthCacheKey,
+    value: Promise<ProviderInstalledProbeResult>,
+  ): void;
   revalidateInstalled(
     key: ProviderHealthCacheKey,
-    probe: () => Promise<boolean>,
+    probe: () => Promise<ProviderInstalledProbeResult>,
   ): Promise<void>;
   forgetInstalledKey(key: ProviderHealthCacheKey): void;
   forgetAllInstalled(): void;
@@ -99,7 +109,16 @@ export interface ProviderRegistryService {
 // (ADR 20261208-232500, replacing 20261126-220000 for the 4th slot).
 const CLOUDROOM_AGENT_ID = "cloudroom-agent";
 const UNCENSORED_ID = "uncensored";
-const LEADING_PROVIDER_IDS = ["claude-code", "codex", "acp-antigravity", UNCENSORED_ID, CLOUDROOM_AGENT_ID, "pi", "acp-hermes-agent", "acp-cursor"];
+const LEADING_PROVIDER_IDS = [
+  "claude-code",
+  "codex",
+  "acp-antigravity",
+  UNCENSORED_ID,
+  CLOUDROOM_AGENT_ID,
+  "pi",
+  "acp-hermes-agent",
+  "acp-cursor",
+];
 function leadingIndex(id: string): number {
   const index = LEADING_PROVIDER_IDS.indexOf(id);
   return index === -1 ? LEADING_PROVIDER_IDS.length : index;
@@ -114,7 +133,10 @@ export function createProviderUsageReader(
   db: DbQueryConnection,
   cacheMs = PROVIDER_USAGE_CACHE_MS,
 ): () => ReadonlyMap<string, number> {
-  let cached = { readAt: Number.NEGATIVE_INFINITY, usage: new Map<string, number>() };
+  let cached = {
+    readAt: Number.NEGATIVE_INFINITY,
+    usage: new Map<string, number>(),
+  };
   return () => {
     const now = Date.now();
     if (now - cached.readAt < cacheMs) return cached.usage;
@@ -125,7 +147,8 @@ export function createProviderUsageReader(
       createdAfter: now - PROVIDER_USAGE_WINDOW_MS,
     });
     const usage = new Map<string, number>();
-    for (const { key, count } of groups) if (key !== null) usage.set(key, count);
+    for (const { key, count } of groups)
+      if (key !== null) usage.set(key, count);
     cached = { readAt: now, usage };
     return usage;
   };
@@ -157,7 +180,7 @@ export function createProviderRegistryService(
   interface InstalledEntry {
     registrationRevision: number;
     expiresAt: number;
-    value: Promise<boolean>;
+    value: Promise<ProviderInstalledProbeResult>;
     revalidating: boolean;
   }
   const installedByHostId = new Map<string, Map<string, InstalledEntry>>();
@@ -168,7 +191,7 @@ export function createProviderRegistryService(
     key: ProviderHealthCacheKey;
     entry: InstalledEntry;
     registration: ProviderRegistration | null;
-    probe: () => Promise<boolean>;
+    probe: () => Promise<ProviderInstalledProbeResult>;
     done: () => void;
   }
   const revalidationsByHostId = new Map<
@@ -313,25 +336,40 @@ export function createProviderRegistryService(
       }
       // The user's own order if set, else the default harness first; then the most used,
       // removed ones last; ties keep install order.
-      const { defaultProviderId, usage, hiddenProviderIds = [], customOrder = [] } = preferences;
+      const {
+        defaultProviderId,
+        usage,
+        hiddenProviderIds = [],
+        customOrder = [],
+      } = preferences;
       const rank = ({ info: { id } }: ProviderRegistration): number => {
         if (hiddenProviderIds.includes(id)) return -1;
         const pinned = customOrder.indexOf(id);
         if (pinned !== -1) return Number.MAX_SAFE_INTEGER - pinned;
-        if (id === defaultProviderId) return Number.MAX_SAFE_INTEGER - customOrder.length;
+        if (id === defaultProviderId)
+          return Number.MAX_SAFE_INTEGER - customOrder.length;
         return usage.get(id) ?? 0;
       };
       const sorted = entries.sort((a, b) => rank(b) - rank(a));
       // In the usage order Uncensored never drops below 4th (ADR 20261208-232500), and Cloudroom Agent stays at least
       // 5th (or 4th when Uncensored is hidden/uninstalled) as the way past a plan limit. A dragged order wins.
-      const uncensoredAt = sorted.findIndex(({ info }) => info.id === UNCENSORED_ID);
-      const uncensoredVisible = uncensoredAt !== -1 && !hiddenProviderIds.includes(UNCENSORED_ID);
+      const uncensoredAt = sorted.findIndex(
+        ({ info }) => info.id === UNCENSORED_ID,
+      );
+      const uncensoredVisible =
+        uncensoredAt !== -1 && !hiddenProviderIds.includes(UNCENSORED_ID);
       if (customOrder.length === 0 && uncensoredVisible && uncensoredAt > 3) {
         sorted.splice(3, 0, ...sorted.splice(uncensoredAt, 1));
       }
-      const agentAt = sorted.findIndex(({ info }) => info.id === CLOUDROOM_AGENT_ID);
+      const agentAt = sorted.findIndex(
+        ({ info }) => info.id === CLOUDROOM_AGENT_ID,
+      );
       const agentFloor = uncensoredVisible ? 4 : 3;
-      if (customOrder.length === 0 && agentAt > agentFloor && !hiddenProviderIds.includes(CLOUDROOM_AGENT_ID)) {
+      if (
+        customOrder.length === 0 &&
+        agentAt > agentFloor &&
+        !hiddenProviderIds.includes(CLOUDROOM_AGENT_ID)
+      ) {
         sorted.splice(agentFloor, 0, ...sorted.splice(agentAt, 1));
       }
       return sorted;

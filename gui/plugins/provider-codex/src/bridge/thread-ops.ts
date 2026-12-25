@@ -12,8 +12,9 @@ import type { CodexAppServerConnection } from "./app-server-connection.js";
 import type { CodexBridgeRequest } from "./bridge-protocol.js";
 import {
   ALREADY_ARCHIVED_RE,
+  buildCodexErrorData,
   CHILD_REQUEST_TIMEOUT_MS,
-  describeCodexLaunchError,
+  classifyCodexLaunchError,
   EMPTY_ROLLOUT_RENAME_RE,
   ignoredResultSchema,
   NOT_ARCHIVED_RE,
@@ -87,10 +88,12 @@ async function handleModelList(
       selectedOnlyModels: [],
     });
   } catch (err) {
+    const classified = classifyCodexLaunchError(err);
     state.io.sendError(
       id,
       BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
-      describeCodexLaunchError(err),
+      classified.message,
+      buildCodexErrorData(classified),
     );
   }
 }
@@ -117,15 +120,15 @@ async function handleThreadConstruction(
       sessionRestorable: true,
     });
   } catch (err) {
-    const message = describeCodexLaunchError(err);
-    const recovery = state.recordArchivedRefusal(message);
+    const classified = classifyCodexLaunchError(err);
+    const recovery = state.recordArchivedRefusal(classified.message);
     state.io.sendError(
       id,
       request.kind === "resume" && recovery !== null
         ? BRIDGE_JSON_RPC_ERRORS.SESSION_NOT_RESTORABLE
         : BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
-      message,
-      recovery === null ? undefined : { recovery },
+      classified.message,
+      buildCodexErrorData(classified, recovery),
     );
   }
 }

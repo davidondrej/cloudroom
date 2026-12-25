@@ -19,6 +19,7 @@ Cloudroom supplies these automatically to Local agent shells and thread-scoped t
 - `ROOM_CLI`, `ROOM_CLI_REEXEC`: runtime-matched executable and internal re-execution guard. Do not set the guard manually.
 - `ROOM_PROJECT_ID`, `ROOM_THREAD_ID`, `ROOM_ENVIRONMENT_ID`, `ROOM_THREAD_STORAGE`: current Local thread context. Explicit thread IDs can target either Local or Cloud threads. Machine-only and environment-only terminals do not inherit thread context.
 - `ROOM_DATA_DIR`: the selected Cloudroom profile for CLI-local files.
+- `ROOM_LOOP_GRANT`: the thread's loop grant, so a sandboxed loop run can `loop report` and archive itself ([security scope](../../docs/scopes/security.md)). Never print it.
 
 The CLI ignores the corresponding `BB_*` variables. Service launchers still use their existing `BB_*` configuration below; package names, database files, and workspace hooks have not been renamed. No new credentials or cloud VM permissions are involved.
 
@@ -904,8 +905,9 @@ The `mobileApp` experiment turns on pairing for the bb mobile app: the
 `bb connect machine-code` command (see "Pairing the bb mobile app" above). It
 is off by default while the app is in early access.
 
-BB releases restorable provider sessions after 30 idle minutes. The daemon
-checks for these sessions every five minutes. Active turns, commands, agents,
+Cloudroom releases restorable provider sessions after 30 idle minutes, or 3 in
+Lite mode (Settings → General → Performance, `liteMode`). The daemon checks for
+these sessions every minute. Active turns, commands, agents,
 workflows, and monitors keep their sessions loaded.
 
 The `sidebarProgressiveDisclosure` experiment is off by default. In **By

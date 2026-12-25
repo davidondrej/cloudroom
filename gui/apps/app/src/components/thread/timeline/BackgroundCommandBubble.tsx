@@ -5,6 +5,7 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { GpuOffer } from "./GpuOffer";
 import { LiveDurationText } from "./LiveDurationText";
+import { MemoryOffer, useMemoryOffer } from "./MemoryOffer";
 
 const STATUS_LABEL = {
   pending: "running",
@@ -33,6 +34,7 @@ export function BackgroundCommandBubble({
   const rawName = row.description.trim() || "Background command";
   const name = rawName.replace(/\s+/g, " ");
   const statusLabel = STATUS_LABEL[row.status];
+  const memoryOffer = useMemoryOffer(row.id);
 
   return (
     <div
@@ -61,6 +63,12 @@ export function BackgroundCommandBubble({
           threadId={row.threadId}
           itemId={row.itemId}
           startedAt={row.startedAt}
+          className="-my-0.5"
+        />
+      ) : memoryOffer ? (
+        <MemoryOffer
+          threadId={row.threadId}
+          offer={memoryOffer}
           className="-my-0.5"
         />
       ) : null}

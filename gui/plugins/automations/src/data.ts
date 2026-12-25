@@ -814,6 +814,8 @@ export function updateAutomation(
     patch: UpdateAutomationInput;
     /** A run's own write (backoff, --if-changed, report) keeps a failure pause's age: its quiet label and legacy retry window (#4147). */
     keepPauseAge?: boolean;
+    /** An edit's next slot: a loop waiting for its agent's sign-in goes on then if the edit gives it another agent (#609). */
+    signInNextRunAt?: number | null;
   },
 ): AutomationRow | null {
   const existing = getAutomationForProject(db, args);
@@ -826,8 +828,19 @@ export function updateAutomation(
   const now = Date.now();
   const clearScript = execution.mode !== "script";
   const updateScript = stored.scriptSource !== undefined;
+  const endSignIn =
+    args.signInNextRunAt !== undefined &&
+    existing.pauseReason === "sign_in" &&
+    signInAgent({ execution: stored.executionJson }) !== existing.pauseMeta;
   const updated: AutomationRow = {
     ...existing,
+    ...(endSignIn && {
+      enabled: true,
+      pauseReason: null,
+      pauseMeta: null,
+      retryAt: null,
+      lastError: null,
+    }),
     name: args.patch.name ?? existing.name,
     priority: args.patch.priority ?? existing.priority,
     triggerType: trigger.triggerType,
@@ -840,8 +853,9 @@ export function updateAutomation(
         : execution.mode === "agent"
           ? (execution.targetThreadId ?? null)
           : null,
-    nextRunAt:
-      args.patch.nextRunAt !== undefined
+    nextRunAt: endSignIn
+      ? (args.signInNextRunAt ?? null)
+      : args.patch.nextRunAt !== undefined
         ? args.patch.nextRunAt
         : existing.nextRunAt,
     scriptAgentsJson: clearScript
@@ -863,6 +877,11 @@ export function updateAutomation(
        execution = @execution,
        target_thread_id = @targetThreadId,
        next_run_at = @nextRunAt,
+       enabled = CASE WHEN @endSignIn = 1 THEN 1 ELSE enabled END,
+       pause_reason = CASE WHEN @endSignIn = 1 THEN NULL ELSE pause_reason END,
+       pause_meta = CASE WHEN @endSignIn = 1 THEN NULL ELSE pause_meta END,
+       retry_at = CASE WHEN @endSignIn = 1 THEN NULL ELSE retry_at END,
+       last_error = CASE WHEN @endSignIn = 1 THEN NULL ELSE last_error END,
        script_source = CASE
          WHEN @clearScript = 1 THEN NULL
          WHEN @updateScript = 1 THEN @scriptSource
@@ -894,6 +913,7 @@ export function updateAutomation(
     scriptSource: stored.scriptSource ?? null,
     scriptAgents: stored.scriptAgentsJson ?? null,
     keepPauseAge: boolToInt(Boolean(args.keepPauseAge)),
+    endSignIn: boolToInt(endSignIn),
     now: updated.updatedAt,
   });
   return updated;
@@ -1312,9 +1332,14 @@ function recordAutomationFailure(
     error: string;
     failureKind: AutomationFailureKind | null;
     now: number;
+    /** The loop's row, when the caller's transaction already read it. */
+    automation?: AutomationRow | null;
   },
 ): { consecutiveFailures: number; paused: boolean; retryAt: number | null } {
-  const automation = getAutomation(db, args.automationId);
+  const automation =
+    args.automation !== undefined
+      ? args.automation
+      : getAutomation(db, args.automationId);
   if (!automation) {
     return { consecutiveFailures: 0, paused: false, retryAt: null };
   }
@@ -1409,12 +1434,36 @@ export function closeAutomationRun(
     threadId?: string | null;
     /** A stopped or unreadable run says nothing about the loop's health. */
     keepFailureStreak?: boolean;
+    /** The agent whose login failed this run (#609). */
+    signIn?: string;
     now: number;
   },
 ): { run: AutomationRunRow; automationId: string } | null {
   return db.transaction(() => {
     const existing = getAutomationRun(db, args.runId);
     if (!existing || existing.status !== "running") return null;
+    // A failed login of a repeating one-agent loop's own agent is skipped, never counted: a login can't fix itself in
+    // minutes (#609). The loop's row, read once, decides it and settles the run.
+    const loop =
+      args.signIn === undefined
+        ? undefined
+        : getAutomation(db, existing.automationId);
+    const signInHold =
+      args.status === "failed" &&
+      loop &&
+      loop.triggerType !== "once" &&
+      args.signIn !== undefined &&
+      signInAgent(loop) === args.signIn
+        ? { loop, providerId: args.signIn, error: args.error ?? "" }
+        : null;
+    if (signInHold)
+      args = {
+        ...args,
+        status: "skipped",
+        skipReason: `sign-in: ${signInHold.error}`,
+        error: null,
+        keepFailureStreak: true,
+      };
     // Its agent reported it failed (#4299): its turn's end closes it failed, with no retry. A Stop still skips it.
     const reported =
       args.status === "succeeded" && existing.failureKind === "reported";
@@ -1457,6 +1506,7 @@ export function closeAutomationRun(
         error: args.error ?? "Automation run failed",
         failureKind: args.failureKind ?? null,
         now: args.now,
+        ...(loop === undefined ? {} : { automation: loop }),
       });
       if (args.threadId !== undefined && args.threadId !== null) {
         stmt(
@@ -1465,7 +1515,8 @@ export function closeAutomationRun(
         ).run(args.threadId, existing.automationId);
       }
     } else {
-      const automation = getAutomation(db, existing.automationId);
+      const automation =
+        loop === undefined ? getAutomation(db, existing.automationId) : loop;
       const preserveOutage =
         Boolean(args.keepFailureStreak) &&
         automation?.enabled === true &&
@@ -1545,14 +1596,52 @@ export function closeAutomationRun(
         now: args.now,
       });
     }
+    // The loop turns off with pause_reason = 'sign_in' until a turn of that agent works here. Off by hand, it stays off.
+    if (
+      signInHold &&
+      (signInHold.loop.enabled || signInHold.loop.pauseReason === "sign_in")
+    ) {
+      const name =
+        cloudLoginName(signInHold.providerId as CloudLoginProvider) ??
+        SIGN_IN_NAMES[signInHold.providerId] ??
+        signInHold.providerId;
+      stmt(
+        db,
+        `UPDATE automations SET
+           enabled = 0,
+           next_run_at = NULL,
+           pause_reason = 'sign_in',
+           pause_meta = @providerId,
+           retry_at = NULL,
+           last_error = @error,
+           updated_at = @now
+         WHERE id = @id`,
+      ).run({
+        id: signInHold.loop.id,
+        providerId: signInHold.providerId,
+        error: `Sign in to ${name} again. ${signInHold.error}`,
+        now: args.now,
+      });
+      noSignInHolds.delete(db);
+    }
     const run = getAutomationRun(db, args.runId);
     if (!run) return null;
     return { run, automationId: run.automationId };
   })();
 }
 
-/** A repeating loop's run whose own agent couldn't sign in is skipped, never counted: a login can't fix itself in
- *  minutes (#609). The loop turns off with pause_reason = 'sign_in' until a turn of that agent works here. */
+/** The agent whose failed login holds this loop: its own, when it runs one agent (#609). Agents that take turns, and
+ *  scripts, have none. */
+export function signInAgent(
+  loop: Pick<AutomationRow, "execution">,
+): string | null {
+  const execution = parseRepairableAutomationExecution(loop.execution);
+  return execution.mode === "agent" && (execution.agents?.length ?? 0) <= 1
+    ? execution.providerId
+    : null;
+}
+
+/** A failed run whose agent couldn't sign in: closeAutomationRun's sign-in hold decides whether it counts (#609). */
 export function closeRunForSignIn(
   db: Db,
   args: {
@@ -1563,59 +1652,16 @@ export function closeRunForSignIn(
     now: number;
   },
 ): { run: AutomationRunRow; automationId: string } | null {
-  return db.transaction(() => {
-    const run = getAutomationRun(db, args.runId);
-    const before = run && getAutomation(db, run.automationId);
-    const execution =
-      before && parseRepairableAutomationExecution(before.execution);
-    const { runId, threadId, error, now } = args;
-    if (
-      !before ||
-      before.triggerType === "once" ||
-      execution?.mode !== "agent" ||
-      (execution.agents?.length ?? 0) > 1 ||
-      execution.providerId !== args.providerId
-    )
-      return closeAutomationRun(db, {
-        runId,
-        status: "failed",
-        error,
-        threadId,
-        now,
-      });
-    const closed = closeAutomationRun(db, {
-      runId,
-      status: "skipped",
-      skipReason: `sign-in: ${error}`,
-      threadId,
-      keepFailureStreak: true,
-      now,
-    });
-    if (!closed || !(before.enabled || before.pauseReason === "sign_in"))
-      return closed;
-    const name =
-      cloudLoginName(args.providerId as CloudLoginProvider) ?? args.providerId;
-    stmt(
-      db,
-      `UPDATE automations SET
-         enabled = 0,
-         next_run_at = NULL,
-         pause_reason = 'sign_in',
-         pause_meta = @providerId,
-         retry_at = NULL,
-         last_error = @error,
-         updated_at = @now
-       WHERE id = @id`,
-    ).run({
-      id: before.id,
-      providerId: args.providerId,
-      error: `Sign in to ${name} again. ${error}`,
-      now,
-    });
-    noSignInHolds.delete(db);
-    return closed;
-  })();
+  const { providerId, ...run } = args;
+  return closeAutomationRun(db, {
+    ...run,
+    status: "failed",
+    signIn: providerId,
+  });
 }
+
+// Agents a loop can wait to sign in that have no Cloud login name (#609).
+const SIGN_IN_NAMES: Record<string, string> = { pi: "Pi", "acp-grok": "Grok" };
 
 // Databases known to hold no loop for sign-in, so a turn's end reads nothing (#609). A new hold drops its database.
 const noSignInHolds = new WeakSet<Db>();
@@ -2002,6 +2048,16 @@ export function isAutomationSpawnedThread(db: Db, threadId: string): boolean {
   );
 }
 
+/** Whether any loop or wake event targets this thread (`target_thread_id`). */
+export function hasTargetAutomation(db: Db, threadId: string): boolean {
+  return (
+    stmt(
+      db,
+      `SELECT 1 FROM automations WHERE target_thread_id = ? LIMIT 1`,
+    ).get(threadId) !== undefined
+  );
+}
+
 /** How many wake events a thread set for itself have not fired yet. */
 export function countWaitingWakes(db: Db, threadId: string): number {
   const row = stmt(
@@ -2270,6 +2326,7 @@ export function pauseAutomationsForThread(
     lastError,
     alsoId: args.alsoId ?? null,
   };
+  // A deleted thread also ends a wait for sign-in, so signing in later can't wake a loop with no thread (#609).
   stmt(
     db,
     `UPDATE automations SET
@@ -2281,7 +2338,8 @@ export function pauseAutomationsForThread(
        last_error = @lastError,
        updated_at = @now
      WHERE target_thread_id = @threadId
-       AND (enabled = 1 OR id = @alsoId OR pause_reason = 'archived')
+       AND (enabled = 1 OR id = @alsoId OR pause_reason = 'archived'
+         OR (@reason = 'thread_deleted' AND pause_reason = 'sign_in'))
        AND (@reason != 'archived' OR id = @alsoId OR NOT EXISTS (
          SELECT 1 FROM automation_runs r
           WHERE r.automation_id = automations.id AND r.status = 'running'

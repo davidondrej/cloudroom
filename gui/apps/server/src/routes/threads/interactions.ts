@@ -7,8 +7,7 @@ import {
 import type { Hono } from "hono";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
-import { isHumanClick } from "../../human-click.js";
-import { getGateAuthKind } from "../../request-context.js";
+import { assertUserClick } from "../../human-click.js";
 import { requirePublicThread } from "../../services/lib/entity-lookup.js";
 import type { AppDeps } from "../../types.js";
 
@@ -42,10 +41,7 @@ function validateInteractionId(raw: string): string {
 
 function assertInteractiveCardCallerAllowed(
   deps: AppDeps,
-  context: Parameters<typeof getGateAuthKind>[0] &
-    Parameters<typeof isHumanClick>[0] & {
-      req: { header(name: string): string | undefined };
-    },
+  context: Parameters<typeof assertUserClick>[1],
   origin: { kind: string; pluginId?: string } | null | undefined,
 ): void {
   if (
@@ -56,18 +52,7 @@ function assertInteractiveCardCallerAllowed(
     return;
   }
 
-  const isMachineCaller = getGateAuthKind(context) === "machine";
-  const lacksDevOriginFallback =
-    deps.config.humanClickPublicKey === undefined &&
-    !context.req.header("origin");
-
-  if (isMachineCaller || !isHumanClick(context) || lacksDevOriginFallback) {
-    throw new ApiError(
-      403,
-      "invalid_request",
-      "Only the user can answer this card, in the Cloudroom app.",
-    );
-  }
+  assertUserClick(deps, context);
 }
 
 export function registerThreadInteractionRoutes(

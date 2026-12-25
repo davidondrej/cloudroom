@@ -109,6 +109,15 @@ async function run(command: string, args: string[]): Promise<string> {
   return stdout;
 }
 
+/** macOS reports memory pressure; elsewhere, under 10% of RAM (at most 2 GB) is available. */
+export async function isMemoryLow(): Promise<boolean> {
+  if (process.platform !== "darwin")
+    return os.freemem() < Math.min(os.totalmem() / 10, 2 * UNIT.G);
+  // os.freemem() misses memory macOS can reclaim. 1 is normal, 2 warning, 4 critical.
+  const level = "kern.memorystatus_vm_pressure_level";
+  return Number(await run("/usr/sbin/sysctl", ["-n", level])) > 1;
+}
+
 /** Rejects when `promise` takes longer than `ms`. */
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;

@@ -146,6 +146,8 @@ export interface AutomationService {
   linkThread(input: { runId: string; threadId: string }): { linked: boolean };
   /** `room-cli loop report` in a Local loop run: saved with Cloud runs on the website (ADR 0298). */
   report(input: LoopReport): Promise<{ reported: true; nextRunAt?: number }>;
+  /** Whether `report` finds a Local run for this thread: the server's loop grant opens exactly then (#5023). */
+  hasReportRun(threadId: string): Promise<boolean>;
 }
 
 export interface LoopReport {
@@ -629,6 +631,18 @@ export function createAutomationService(args: {
   /** Loop reports uploading now, by run ID. */
   const uploads = new Map<string, Set<{ overlapped: boolean }>>();
 
+  /** The Local run a report from this thread goes to; a wake event's goes to the run that started its thread. */
+  async function findReportRun(threadId: string) {
+    const turn =
+      getThreadReportRun(db, threadId) ??
+      getSentRun(db, threadId, await currentTurnSentIds(bb, threadId));
+    const due = turn ? getAutomation(db, turn.automationId) : null;
+    const wake = due !== null && isWakeEvent(due);
+    const run = wake ? getStartingRun(db, threadId) : turn;
+    const automation = wake ? run && getAutomation(db, run.automationId) : due;
+    return { turn, due, wake, run, automation };
+  }
+
   async function dispatchRun(
     automation: AutomationRow,
     run: AutomationRunRow,
@@ -842,6 +856,7 @@ export function createAutomationService(args: {
       const now = Date.now();
       const currentExecution = currentAutomation.execution;
       const patch: Parameters<typeof updateAutomation>[1]["patch"] = {};
+      let threadMoved = false;
       if (input.name !== undefined) patch.name = input.name;
       if (input.priority !== undefined) patch.priority = input.priority;
       if (input.trigger !== undefined) {
@@ -980,14 +995,15 @@ export function createAutomationService(args: {
           (input.agent.providerId !== undefined ||
             input.agent.model !== undefined ||
             input.agent.reasoningLevel !== undefined ||
-            input.agent.serviceTier !== undefined)
+            input.agent.serviceTier !== undefined ||
+            input.agent.agents !== undefined)
         ) {
-          await bb.sdk.threads.update?.({
+          threadMoved = !!(await bb.sdk.threads.update?.({
             threadId: nextExecution.targetThreadId,
             providerId: nextExecution.providerId,
             model: nextExecution.model,
             reasoningLevel: nextExecution.reasoningLevel,
-          });
+          }));
           patch.execution = nextExecution.moved
             ? { ...nextExecution, moved: undefined }
             : nextExecution;
@@ -1050,10 +1066,19 @@ export function createAutomationService(args: {
           currentAutomation.problem,
         );
       }
+      const nextLoop = patch.execution ?? currentExecution;
+      // A loop waiting for its agent's sign-in goes on at its next slot once an edit gives it another agent, or agents
+      // that take turns (#609): a same-thread loop only once its thread moved. A webhook loop waits for a person.
       let updated = updateAutomation(db, {
         projectId: input.projectId,
         automationId: input.automationId,
         patch,
+        ...(nextTrigger.triggerType !== "webhook" &&
+          (nextLoop.mode !== "agent" ||
+            nextLoop.targetThreadId === undefined ||
+            threadMoved) && {
+            signInNextRunAt: computeNextRunAt(nextTrigger, Date.now()),
+          }),
       });
       if (!updated) throw new Error("Loop not found");
       if (
@@ -1081,7 +1106,8 @@ export function createAutomationService(args: {
       ) {
         clearHolds(current.id);
       }
-      if (updated.enabled && patch.trigger !== undefined) onScheduleChange?.();
+      if (updated.enabled && (patch.trigger !== undefined || !current.enabled))
+        onScheduleChange?.();
       publishAutomationChange(bb, input.projectId, "automations-changed");
       return toAutomationResponse(updated);
     },
@@ -1267,18 +1293,15 @@ export function createAutomationService(args: {
       return { ok: true };
     },
 
+    async hasReportRun(threadId) {
+      const { run, automation } = await findReportRun(threadId);
+      return Boolean(run && automation);
+    },
+
     async report(input) {
-      const turn =
-        getThreadReportRun(db, input.threadId) ??
-        getSentRun(
-          db,
-          input.threadId,
-          await currentTurnSentIds(bb, input.threadId),
-        );
-      const due = turn ? getAutomation(db, turn.automationId) : null;
-      const wake = due !== null && isWakeEvent(due);
-      let run = wake ? getStartingRun(db, input.threadId) : turn;
-      let automation = wake ? run && getAutomation(db, run.automationId) : due;
+      const found = await findReportRun(input.threadId);
+      const { turn, due, wake } = found;
+      let { run, automation } = found;
       if (!run || !automation) {
         // A Cloud loop run's thread that Teleport to Local moved here (#3566): the website, which knows the move,
         // saves its report and applies --next as from its Cloud agent. Any other thread still has nothing to report.

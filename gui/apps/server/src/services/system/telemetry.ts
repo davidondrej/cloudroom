@@ -254,7 +254,7 @@ export type ShareAction = (typeof SHARE_CLICKS)[number] | "created" | "updated" 
 export const WRAPPED_ACTIONS = ["viewed", "opened", "closed", "saved", "copied", "shared"] as const;
 export const CLOUD_CHOICE_ACTIONS = ["picked_local", "cloud_blocked", "forced_local", "switched_agent"] as const;
 export const CLOUD_CHOICE_REASONS = ["signed_out", "agent_unsupported", "agent_not_in_cloud", "claude_not_connected", "codex_not_connected", "queue", "region"] as const;
-export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "renewal_banner", "uncensored_gate", "publish_site", "cloud_disk", "credits_empty"] as const;
+export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "renewal_banner", "uncensored_gate", "publish_site", "cloud_disk", "credits_empty", "free_cap"] as const;
 export const UPGRADE_PROMPT_DETAILS = ["ineligible", "confirm", "signed_out", "credits", "plan", "confirmed", "dismissed"] as const;
 export type UpgradePromptDetail = (typeof UPGRADE_PROMPT_DETAILS)[number];
 export const ACTIVATION_STEPS = ["cloud", "skill", "loop", "subagents", "phone"] as const;
@@ -299,6 +299,7 @@ export type UiHealthSample = Partial<Record<UiHealthKey, number>>;
 export type UiHealthEnv = {
   gpu_mode?: "hardware" | "software";
   display_server?: "wayland" | "x11" | "other";
+  lite_mode?: boolean;
 };
 const PLANS = ["free", "pro", "super", "ultra"];
 
@@ -385,9 +386,11 @@ function sanitizeTelemetryProperties(
   if (privateProvider && name === "cli_install" && typeof eventProperties.message === "string") {
     set("message", null);
   }
-  const model = eventProperties.model;
-  if (typeof model === "string" && model.trim().length > 0 && (privateProvider || (filter ? filter.isPrivateModel(model) : !isPublicModel(model)))) {
-    set("model", "custom");
+  for (const key of ["model", "from_model"]) {
+    const model = eventProperties[key];
+    if (typeof model === "string" && model.trim().length > 0 && (privateProvider || (filter ? filter.isPrivateModel(model) : !isPublicModel(model)))) {
+      set(key, "custom");
+    }
   }
   return patched ?? eventProperties;
 }
@@ -560,9 +563,7 @@ export async function createTelemetryService(
       cpu.peak = Math.max(cpu.peak, percent);
       if (percent >= 10) cpu.highMs += elapsedMs;
       cpu.sampledMs += elapsedMs;
-      if (env && (env.gpu_mode || env.display_server)) {
-        desktopEnv = { ...desktopEnv, ...env };
-      }
+      desktopEnv = { ...desktopEnv, ...env };
     },
     recordUiHealth(sample): void {
       if (!telemetryEnabled) return;

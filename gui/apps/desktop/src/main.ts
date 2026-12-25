@@ -440,6 +440,7 @@ let desktopBrowserBrokerClient: ReturnType<
   typeof createDesktopBrowserBrokerClient
 > | null = null;
 let currentAppKeybindings: AppKeybindings = [];
+let currentLiteMode = false;
 let currentApplicationMenuAccelerators = DEFAULT_APPLICATION_MENU_ACCELERATORS;
 let desktopUpdateService: DesktopUpdateService | null = null;
 let desktopAutoUpdateService: DesktopAutoUpdateService | null = null;
@@ -1270,6 +1271,7 @@ async function refreshSystemConfig(
       return;
     }
     currentAppKeybindings = config.keybindings;
+    currentLiteMode = config.liteMode;
     currentApplicationMenuAccelerators = resolveApplicationMenuAccelerators(
       currentAppKeybindings,
     );
@@ -3798,6 +3800,7 @@ async function runDesktopApp(): Promise<void> {
   }, { working: async () => (currentRuntime ? runningLocalThreadIds(currentRuntime.serverUrl) : []), quitFile: quitFile() });
   desktopBrowserViewManager = createDesktopBrowserViewManager({
     sessionDataPath: app.getPath("sessionData"),
+    isLiteMode: () => currentLiteMode,
     dispatchAppShortcut(target) {
       const browserWindow = BrowserWindow.getAllWindows().find(
         (candidate) => candidate.webContents.id === target.hostWebContentsId,

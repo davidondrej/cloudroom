@@ -6,7 +6,7 @@ import type { AppDeps } from "../../types.js";
 import type { PluginService } from "../plugins/plugin-service.js";
 import type { PluginCatalogService } from "../plugin-catalog/plugin-catalog-service.js";
 import { ApiError } from "../../errors.js";
-import { assertHumanClick, isHumanClick } from "../../human-click.js";
+import { assertHumanClick, assertUserClick, isHumanClick } from "../../human-click.js";
 import { HUMAN_CLICK_REQUIRED_CODE } from "@cloudroom/config/human-click";
 import { getThread, getThreadSectionById } from "@cloudroom/db";
 import { z } from "zod";
@@ -74,6 +74,7 @@ import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
 import { starPrompt, starRepo } from "./star-prompt.js";
 import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, directorTrialOpen, freePlanLoopsReady, inviteTicket, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
+import { releaseNotes, saveReleaseNotesSeen } from "./release-notes.js";
 import { loopCard } from "./loop-card.js";
 import { quietNudge, quietNudgeOpened } from "./quiet-nudge.js";
 import { activation, noteSkillDone } from "./activation.js";
@@ -83,6 +84,7 @@ import { addGitlabRepo, addGithubRepo, projectBranches, macRepoSuggestions, repo
 import { projectSuggestion } from "./project-nudge.js";
 import { acceptGpuOffer, gpuOffer } from "./gpu-offer.js";
 import { answerLoopOffer, loopOffer } from "./loop-offer.js";
+import { answerMemoryOffer } from "./memory-offer.js";
 import { promptSuggestion, promptSuggestionDefaultModel, promptSuggestionEvent } from "../threads/prompt-suggestion.js";
 import { skillSuggestion, skillSuggestionEvent } from "../threads/skill-suggestion.js";
 import { startsAgentsByHand } from "../system/agent-starts.js";
@@ -397,12 +399,18 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
         .catch((error: unknown) => deps.logger.warn({ error }, "Director trial: could not switch the Director on"))
         .finally(() => { directorTrialStarting = false; });
     }
+    const { releases, ...answers } = state;
     const hideEarlyFree = state.planLoops?.mode === "free" && state.planLoops.day < 3 && !(await freePlanLoopsReady(deps));
-    return context.json({ ...state, ...(hideEarlyFree ? { planLoops: null } : {}), cardsLeft: cardsLeft(state), byHand: startsAgentsByHand(deps.db, await importedThreadIds(deps)) });
+    return context.json({ ...answers, ...(hideEarlyFree ? { planLoops: null } : {}), releaseNotes: await releaseNotes(deps, releases ?? []), cardsLeft: cardsLeft(state), byHand: startsAgentsByHand(deps.db, await importedThreadIds(deps)) });
   });
   // "I understand" on the first-strike banner and dismissal of the Cloud-to-Local handoff band (docs/scopes/uncensored.md).
   app.post("/api/v1/cloudroom/strike", async (context) => context.json({ ok: await confirmStrike(deps).catch(() => false) }));
   app.post("/api/v1/cloudroom/local-handoff", async (context) => context.json({ ok: await confirmLocalHandoff(deps).catch(() => false) }));
+  // The user closed "New in v222", or read it and moved on (docs/scopes/release-notes.md).
+  app.post("/api/v1/cloudroom/release-notes", async (context) => {
+    await saveReleaseNotesSeen(deps);
+    return context.json({ ok: true });
+  });
   app.post("/api/v1/cloudroom/popups", async (context) => {
     const input = z.object({ popup: z.enum(POPUPS), event: z.enum(["shown", "closed"]), detail: z.enum(POPUP_DETAILS).optional() }).strict().parse(await context.req.json());
     return context.json({ ok: await recordPopup(deps, input.popup, input.event, input.detail) });
@@ -629,7 +637,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // Cloud automations (ADR 0212): the website stores and runs them, so they keep running while this Mac is off.
   // A child Cloud thread shares its parent's sandbox, so the website gets the parent and the child's own session.
   app.post("/api/v1/cloudroom/account/automations", async (context) => {
-    const { cached, ...input } = z.object({ action: z.enum(["list", "create", "update", "run", "runs", "history", "delete", "hook", "unhook", "events", "ack", "settings", "report", "reports", "averages", "experimental_agents"]), thread: z.string().min(1).max(64).optional(), project: z.string().min(1).max(64).optional(), cached: z.boolean().optional() }).passthrough().parse(await context.req.json());
+    const { cached, ...input } = z.object({ action: z.enum(["list", "create", "update", "run", "runs", "loop_keys", "history", "delete", "hook", "unhook", "events", "ack", "settings", "report", "reports", "averages", "experimental_agents"]), thread: z.string().min(1).max(64).optional(), project: z.string().min(1).max(64).optional(), cached: z.boolean().optional() }).passthrough().parse(await context.req.json());
     let body: Record<string, unknown> = input;
     // A fresh-thread loop made from a project needs no thread: this Mac sends the project's settings (ADR 20261101-004659).
     // From a Local thread, with no Cloud thread to re-prompt, it is made from that thread's project.
@@ -1200,6 +1208,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const { threadId, action } = z.object({ threadId: z.string().min(1).max(200), action: z.enum(["accepted", "dismissed"]).optional() }).strict().parse(await context.req.json());
     if (action) await answerLoopOffer(deps, threadId, action);
     return context.json({ offer: action ? null : await loopOffer(deps, plugins, threadId) });
+  });
+  app.post("/api/v1/cloudroom/account/memory-offer", async context => {
+    assertUserClick(deps, context);
+    const { threadId, action } = z.object({ threadId: z.string().min(1).max(200), action: z.enum(["accepted", "dismissed"]) }).strict().parse(await context.req.json());
+    await answerMemoryOffer(deps.db, cloudroom(deps).sandboxes, threadId, action);
+    return context.json({ ok: true });
   });
   app.post("/api/v1/cloudroom/account/refusal-check", async context => {
     const input = z.object({ userMessage: z.string().max(20_000), agentReply: z.string().min(1).max(20_000) }).strict().parse(await context.req.json());

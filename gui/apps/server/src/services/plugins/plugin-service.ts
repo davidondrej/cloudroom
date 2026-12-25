@@ -1596,11 +1596,12 @@ async function invokePluginRpcHandler(
   handler: PluginApi.PluginRpcHandler,
   input: unknown,
   caller: Sdk.ExperimentalPluginRpcCaller,
+  options: { recordUse?: boolean } = {},
 ): Promise<
   | { ok: true; result: Domain.JsonValue }
   | { ok: false; error: Sdk.PluginRpcError }
 > {
-  ctx.usage.record(id, "ui");
+  if (options.recordUse !== false) ctx.usage.record(id, "ui");
   const outcome = await ctx.runtime.invokeWrapped(
     id,
     `rpc ${method}`,
@@ -1720,7 +1721,9 @@ function buildWireSurface(ctx: ServiceContext) {
       handler: PluginApi.PluginRpcHandler,
       input: unknown,
       caller: Sdk.ExperimentalPluginRpcCaller,
-    ) => invokePluginRpcHandler(ctx, id, method, handler, input, caller),
+      options?: { recordUse?: boolean },
+    ) =>
+      invokePluginRpcHandler(ctx, id, method, handler, input, caller, options),
     async httpToken(
       id: string,
       options?: { rotate?: boolean },

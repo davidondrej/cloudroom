@@ -752,12 +752,16 @@ function readFallbackManifest(manifestPath: string): string[] {
   }
 }
 
-async function writeFallbackManifest(manifestPath: string, names: readonly string[]): Promise<void> {
+function writeFallbackManifest(manifestPath: string, names: readonly string[]): Promise<void> {
+  return writeJsonRecord(manifestPath, JSON.stringify([...new Set(names)]));
+}
+
+async function writeJsonRecord(path: string, json: string): Promise<void> {
   try {
-    await mkdir(dirname(manifestPath), { recursive: true });
-    const tmp = `${manifestPath}.${process.pid}.tmp`;
-    await writeFile(tmp, JSON.stringify([...new Set(names)]), "utf8");
-    await rename(tmp, manifestPath);
+    await mkdir(dirname(path), { recursive: true });
+    const tmp = `${path}.${process.pid}.tmp`;
+    await writeFile(tmp, json, "utf8");
+    await rename(tmp, path);
   } catch {}
 }
 
@@ -1727,6 +1731,7 @@ async function probeOpenAiLocal(
 
 export async function detectLocalInference(options?: {
   timeoutMs?: number;
+  /** Lets a stopped built-in engine start once when its model files changed since it last listed them. */
   autoStartManaged?: boolean;
   /** Only the server process should pass true, so bridges/plugins stay read-only. */
   syncLmStudioFallbacks?: boolean;
@@ -1782,20 +1787,30 @@ export async function detectLocalInference(options?: {
       llamaManaged = await probeOpenAiLocal(origin, "llamacpp", "llamacpp", Math.max(timeoutMs, 1_000));
     }
   }
-  if (
-    options?.autoStartManaged &&
-    !llamaManaged.running &&
-    hasManagedGgufFiles() &&
-    findLlamaServerBinary() !== null
-  ) {
-    const started = await ensureManagedLlamaRunning().catch(() => false);
-    if (started) {
+  // The built-in engine's last list is saved, so it never starts just to be listed.
+  if (hasManagedGgufFiles() && findLlamaServerBinary() !== null) {
+    const listPath = join(localModelsRoot(), "llama-models.json");
+    const savedJson = await readFile(listPath, "utf8").catch(() => "{}");
+    const saved = parseManagedModelList(savedJson);
+    const files = await managedModelFilesKey();
+    if (
+      options?.autoStartManaged &&
+      !llamaManaged.running &&
+      saved.files !== files &&
+      (await ensureManagedLlamaRunning().catch(() => false))
+    ) {
       llamaManaged = await probeOpenAiLocal(
         `http://127.0.0.1:${LLAMACPP_PORT}`,
         "llamacpp",
         "llamacpp",
         Math.max(timeoutMs, 1_000),
       );
+    }
+    if (!llamaManaged.running) {
+      llamaManaged.models = saved.models;
+    } else if (llamaManaged.models.length > 0) {
+      const json = JSON.stringify({ files, models: llamaManaged.models });
+      if (json !== savedJson) await writeJsonRecord(listPath, json);
     }
   }
 
@@ -1888,6 +1903,20 @@ export async function detectLocalInference(options?: {
     models,
     preferredDownloadEngine,
   };
+}
+
+function parseManagedModelList(json: string): { files?: string; models: DetectedLocalModel[] } {
+  try {
+    return { models: [], ...JSON.parse(json) };
+  } catch {
+    return { models: [] };
+  }
+}
+
+/** Changes when a model file or an LM Studio preset comes or goes. */
+async function managedModelFilesKey(): Promise<string> {
+  const names = safeReaddir(managedLlamaModelsDir()).map((entry) => entry.name);
+  return [...names.filter((name) => !name.endsWith(".part")).sort(), await managedPresetHash()].join("\n");
 }
 
 function hasManagedGgufFiles(): boolean {

@@ -117,26 +117,22 @@ export function registerCloudroomProvider(
   }
 }
 
-/** Local GGUF/Ollama Jinja templates disagree on valid reasoning_effort strings (e.g. rejecting "medium").
- *  Omitting reasoning_effort lets each local model use its template's own default without HTTP 400s. */
+/** A loopback URL can proxy a hosted API. Apply engine workarounds only to recognized providers. */
 export function isLocalPiModel(model: unknown): boolean {
-  if (!model || typeof model !== "object") return false;
-  const { provider, baseUrl } = model as { provider?: unknown; baseUrl?: unknown };
-  if (typeof provider === "string") {
-    const head = provider.trim().toLowerCase().replace(/^custom:/u, "").split(/[:/]/u)[0] ?? "";
-    if (["ollama", "lmstudio", "lm-studio", "llamacpp", "llama.cpp", "vllm", "mlx", "localai", "local"].includes(head)) {
-      return true;
-    }
+  const provider = (model as { provider?: unknown } | null)?.provider;
+  if (typeof provider !== "string") return false;
+  const head = provider.trim().toLowerCase().replace(/^custom:/u, "").split(/[:/]/u)[0] ?? "";
+  return ["ollama", "lmstudio", "lm-studio", "llamacpp", "llama.cpp", "vllm", "mlx", "localai", "local"].includes(head);
+}
+
+function isLoopbackEndpoint(baseUrl: unknown): boolean {
+  if (typeof baseUrl !== "string" || !baseUrl.trim()) return false;
+  try {
+    const host = new URL(baseUrl.includes("://") ? baseUrl : `http://${baseUrl}`).hostname.toLowerCase();
+    return host === "localhost" || host === "0.0.0.0" || host === "::1" || host === "[::1]" || host.startsWith("127.") || host.endsWith(".localhost");
+  } catch {
+    return false;
   }
-  if (typeof baseUrl === "string" && baseUrl.trim().length > 0) {
-    try {
-      const host = new URL(baseUrl.includes("://") ? baseUrl : `http://${baseUrl}`).hostname.toLowerCase();
-      return host === "localhost" || host === "0.0.0.0" || host === "::1" || host === "[::1]" || host.startsWith("127.") || host.endsWith(".localhost");
-    } catch {
-      return false;
-    }
-  }
-  return false;
 }
 
 /** Drops reasoning_effort for local servers, whose templates reject values like "medium"; Ollama keeps "none" (think=false). */
@@ -678,6 +674,7 @@ const fitUncensoredRequest = (${fitUncensoredRequest.toString()});
 const registerLocalProviders = (${registerLocalProviders.toString()});
 const registerCloudroomProvider = (${registerCloudroomProvider.toString()});
 const isLocalPiModel = (${isLocalPiModel.toString()});
+const isLoopbackEndpoint = (${isLoopbackEndpoint.toString()});
 const stripLocalReasoningEffort = (${stripLocalReasoningEffort.toString()});
 const MAX_LOCAL_LENGTH_CONTINUES = ${MAX_LOCAL_LENGTH_CONTINUES};
 const LOCAL_LENGTH_CONTINUE_PROMPT = ${JSON.stringify(LOCAL_LENGTH_CONTINUE_PROMPT)};
@@ -877,7 +874,7 @@ export default function bbExtension(pi) {
   });
   pi.on("message_update", ({ assistantMessageEvent: part }, ctx) => {
     if (part.type !== "toolcall_delta" && part.type !== "toolcall_end") return;
-    if (!isLocalPiModel(ctx.model)) return;
+    if (!isLocalPiModel(ctx.model) && !isLoopbackEndpoint(ctx.model?.baseUrl)) return;
     if (part.type === "toolcall_delta") {
       argumentsByIndex.set(part.contentIndex, (argumentsByIndex.get(part.contentIndex) ?? "") + part.delta);
     } else {

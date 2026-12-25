@@ -4,11 +4,15 @@ import {
   CALLER_PROOF_STATUS_HEADER,
   CALLER_PROOF_TIMED_OUT_MESSAGE,
   CALLER_TOKEN_HEADER,
+  isLoopGrant,
+  LOOP_GRANT_HEADER,
+  LOOP_REPORT_PATH,
   SERVER_CHALLENGE_HEADER,
   SERVER_PROOF_HEADER,
   type CallerPeer,
   type CallerProofIssuer,
 } from "@cloudroom/config/caller-proof";
+import { HUMAN_CLICK_THREAD_HEADER } from "@cloudroom/config/human-click";
 import { isLoopbackAddress } from "@cloudroom/config/loopback";
 import type { Context, Hono, MiddlewareHandler } from "hono";
 import { networkInterfaces } from "node:os";
@@ -20,12 +24,14 @@ export { checkOpenWithoutCallerProof } from "@cloudroom/config/caller-proof";
 const CALLER_TRUSTED_CONTEXT_KEY = "cloudroomCallerTrusted";
 const CALLER_READ_TRUSTED_CONTEXT_KEY = "cloudroomCallerReadTrusted";
 const CALLER_TOKEN_REJECTED_CONTEXT_KEY = "cloudroomCallerTokenRejected";
+const LOOP_GRANT_CONTEXT_KEY = "cloudroomLoopGrantThread";
 
 declare module "hono" {
   interface ContextVariableMap {
     [CALLER_TRUSTED_CONTEXT_KEY]: boolean | undefined;
     [CALLER_READ_TRUSTED_CONTEXT_KEY]: boolean | undefined;
     [CALLER_TOKEN_REJECTED_CONTEXT_KEY]: boolean | undefined;
+    [LOOP_GRANT_CONTEXT_KEY]: string | undefined;
   }
 }
 
@@ -129,6 +135,56 @@ export function loopbackPeer(context: Pick<Context, "env">): CallerPeer | null {
 
 export function isTrustedCaller(context: CallerTrustReader): boolean {
   return context.get(CALLER_TRUSTED_CONTEXT_KEY) === true;
+}
+
+/**
+ * A sandboxed Local agent's request on its thread's loop grant (#5023), for a
+ * caller without a full token. Opens `room-cli loop report` for that thread
+ * when the Loops plugin finds a Local run to report there, and `thread archive
+ * --self` while the run that started the thread runs. `allows` asks the Loops
+ * plugin. Anything else, or any other thread, is not opened.
+ */
+export async function captureLoopGrant(
+  context: Context,
+  dataDir: string,
+  allows: (threadId: string, route: "report" | "archive") => Promise<boolean>,
+): Promise<boolean> {
+  const grant = context.req.header(LOOP_GRANT_HEADER);
+  if (grant === undefined || context.req.method !== "POST") return false;
+  let threadId: unknown;
+  const report = context.req.path === LOOP_REPORT_PATH;
+  if (report) {
+    const body = (await context.req.json().catch(() => null)) as {
+      argv?: unknown;
+      threadId?: unknown;
+    } | null;
+    if (Array.isArray(body?.argv) && body.argv[0] === "report") {
+      threadId = body.threadId;
+    }
+  } else {
+    // Its own archive only (the header the CLI sends for --self), with no live children.
+    const asking = context.req.header(HUMAN_CLICK_THREAD_HEADER);
+    if (
+      context.req.path === `/api/v1/threads/${asking}/archive-all` &&
+      context.req.query("includeLive") === undefined
+    ) {
+      threadId = asking;
+    }
+  }
+  if (
+    typeof threadId !== "string" ||
+    !isLoopGrant(dataDir, threadId, grant) ||
+    !(await allows(threadId, report ? "report" : "archive"))
+  ) {
+    return false;
+  }
+  context.set(LOOP_GRANT_CONTEXT_KEY, threadId);
+  return true;
+}
+
+/** The thread whose loop grant let this request in (captureLoopGrant). */
+export function loopGrantThread(context: Context): string | undefined {
+  return context.get(LOOP_GRANT_CONTEXT_KEY);
 }
 
 /** A read token or a full one: enough for the open reads only. */

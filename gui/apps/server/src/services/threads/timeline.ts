@@ -1920,6 +1920,7 @@ function buildThreadTimelineInternal(
           : timeline.activePromptMode,
     activeThinking:
       options.page.kind === "latest" ? timeline.activeThinking : null,
+    activeTurnStartedAt: timeline.activeTurnStartedAt,
     activeWorkflows:
       options.page.kind === "latest" ? timeline.activeWorkflows : [],
     activeBackgroundCommands:

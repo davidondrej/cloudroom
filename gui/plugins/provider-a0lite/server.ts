@@ -49,11 +49,11 @@ export default function plugin(room: RoomPluginApi): void {
     },
     models: { scope: "host" },
     experimental_modelDiscoveryRestart: true,
-    // On Windows, A0 Lite runs only inside WSL.
+    // Target-side bridge checks disable installation on Windows (A0 Lite runs only inside WSL there).
     maintenance: {
       health: true,
       usage: false,
-      installation: process.platform !== "win32",
+      installation: true,
     },
     capabilities: {
       supportsServiceTier: false,

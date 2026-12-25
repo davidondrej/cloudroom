@@ -7,10 +7,13 @@ export function hasThreadAuthFailure(rows: readonly TimelineRow[]): boolean {
     const row = rows[index];
     if (row === undefined) continue;
     if (row.kind === "turn") return hasThreadAuthFailure(row.children ?? []);
+    const recoveryKind = matchErrorRecovery(row)?.kind;
     if (
       row.kind === "system" &&
       row.systemKind === "error" &&
-      (row.title === PROVIDER_AUTH_FAILED_TITLE || matchErrorRecovery(row)?.kind === "credits-empty")
+      (row.title === PROVIDER_AUTH_FAILED_TITLE ||
+        recoveryKind === "credits-empty" ||
+        recoveryKind === "free-cap")
     ) {
       return true;
     }

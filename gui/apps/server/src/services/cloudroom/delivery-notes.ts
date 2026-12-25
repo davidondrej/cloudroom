@@ -21,7 +21,7 @@ export async function sessionSystemPrompt(
       project && project.id !== PERSONAL_PROJECT_ID ? await localProjectNote(rt.host.deps, project.id) : undefined,
       limited && LIMITED_NOTE,
     ].filter(Boolean).join("\n\n") || undefined;
-    return rt.host.snapshotSystemPrompt(rt.host.db, thread, rt.sandboxes.vpsConnected, note, !sandbox).system_prompt;
+    return rt.host.snapshotSystemPrompt(rt.host.db, thread, rt.sandboxes, note, !sandbox).system_prompt;
   };
   const base = recovering && !snapshot ? await rebuild() : snapshot;
   if (!sandbox) return base;

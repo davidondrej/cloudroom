@@ -288,7 +288,7 @@ it("an unarchived Cloud child becomes top-level, keeps its parent's sandbox, and
     core.push(req.url!);
     if (req.url === "/v1/health") return json({});
     if (req.url === "/v1/ready") return json({ ready: true });
-    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }] });
+    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }] });
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
     const input = await body(req);
     if (req.url === "/v1/sessions/cr_child/detach") { detaches.push(input); return json({ detached: true }, 202); }
@@ -483,7 +483,7 @@ it("moving back to the VM: new threads start on the VM while sandbox threads sta
     if (req.url === "/v1/ready") return json({ ready: true });
     // The VM runs Cursor; sandboxes (token t…) do not.
     const vm = req.headers.authorization === `Bearer ${"v".repeat(64)}`;
-    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }, ...(vm ? [{ id: "cursor", model: "default" }] : [])] });
+    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }, ...(vm ? [{ id: "cursor", model: "default" }] : [])] });
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
     const input = await body(req);
     if (req.url === "/v1/sessions") return json({ session_id: `cr_${input.request_id}`, receipt: { request_id: input.request_id, command: "start", input, state: "accepted" }, saving: {} }, 202);
@@ -915,7 +915,7 @@ it("sends a new thread's first message before its project copy starts, so a slow
   const coreServer = createServer(async (req, res) => {
     const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
     core.push(req.url!);
-    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }] });
+    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }] });
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
     const input = await body(req);
     if (req.url === "/v1/sessions") return json({ session_id: "cr_one", receipt: { request_id: input.request_id, command: "start", input, state: "accepted" }, saving: {} }, 202);
@@ -944,6 +944,8 @@ it("sends a new thread's first message before its project copy starts, so a slow
     // The agent still learns that its files are on the way.
     expect(firstPrompt!.text).toContain("Cloudroom is copying its files");
     await waitFor(copyStarted, "copy after the first message");
+    // Its own agent's models came before the message, every agent's only after it: they take about 10 s.
+    await waitFor(() => core.indexOf("/v1/capabilities") > core.findIndex(path => path.includes("/prompts")), "full list after the first message");
   } finally {
     service.stop();
     coreServer.close(); websiteServer.close();
@@ -996,7 +998,7 @@ it.each([
   let atFirstPrompt: string | null | undefined, atDone: { marker: string } & ReturnType<typeof checkout> | undefined, coreUrl = "";
   const coreServer = createServer(async (req, res) => {
     const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
-    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, root_workspace: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }] });
+    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, root_workspace: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }] });
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
     if (req.url?.startsWith("/v1/workspaces/")) return json({ id: decodeURIComponent(req.url.split("/")[3]!), path: folder });
     if (req.url === "/v1/sessions/cr_parent/workspace") return json({ path: source, branch: "main", head: "head" });
@@ -1129,7 +1131,7 @@ it("never switches the agent's own clone when a new thread's late `.env`-only co
   let cloned!: () => void; const agentCloned = new Promise<void>((resolve) => { cloned = resolve; });
   const coreServer = createServer(async (req, res) => {
     const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
-    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, root_workspace: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }] });
+    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, root_workspace: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }] });
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
     if (req.url?.startsWith("/v1/workspaces/")) return json({ id: decodeURIComponent(req.url.split("/")[3]!), path: folder });
     if (req.url === "/v1/sessions/cr_one/workspace") return ++reads === 1 ? undefined : json({ path: folder, branch: null, head: spawnSync("git", ["rev-parse", "HEAD"], { cwd: folder }).status === 0 ? "head" : null });
@@ -2006,7 +2008,7 @@ it("recovers from Core 404 session not found on a pruned fresh sandbox by starti
     const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
     if (req.url === "/v1/health") return json({});
     if (req.url === "/v1/ready") return json({ ready: true });
-    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, root_workspace: true, command_guard: true, system_prompt: true, harnesses: [{ id: "codex", model: "test-model" }] });
+    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, root_workspace: true, command_guard: true, system_prompt: true, harnesses: [{ id: "codex", model: "test-model" }] });
     if (req.url === "/v1/sessions" && req.method === "GET") {
       return json({ total: liveSessions.size, sessions: [...liveSessions].map((session_id) => ({ session_id, harness: "codex", state: "idle", last_sequence: 0 })) });
     }
@@ -2892,7 +2894,7 @@ it("gates Organization system prompts on confirmed Default sandbox reach for new
     const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
     if (req.url === "/v1/health") return json({});
     if (req.url === "/v1/ready") return json({ ready: true });
-    if (req.url === "/v1/capabilities") {
+    if (req.url?.startsWith("/v1/capabilities")) {
       return json({
         version: 1, repository: "/code", stop: true, resume: true, launch_settings: true,
         workspaces: true, direct_workspaces: true, root_workspace: true, command_guard: true,

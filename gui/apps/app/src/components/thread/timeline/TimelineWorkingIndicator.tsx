@@ -2,6 +2,7 @@ import type { CSSProperties } from "react";
 import type { TimelineTitle } from "@cloudroom/thread-view";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { ExpandableTimelineRow } from "./ExpandableTimelineRow.js";
+import { LiveDurationText } from "./LiveDurationText.js";
 import { TimelineReasoningDetail } from "./TimelineReasoningDetail.js";
 import { TimelineStatusIndicator } from "./TimelineStatusIndicator.js";
 import { TimelineTitleView } from "./TimelineTitleView.js";
@@ -80,6 +81,8 @@ interface TimelineWorkingIndicatorProps {
   details?: string;
   reasoningId?: string;
   shimmer?: boolean;
+  /** Adds a ticking timer. */
+  startedAt?: number;
 }
 
 export function TimelineWorkingIndicator({
@@ -88,6 +91,7 @@ export function TimelineWorkingIndicator({
   details,
   reasoningId,
   shimmer = true,
+  startedAt,
 }: TimelineWorkingIndicatorProps) {
   const resolvedLabel = label ?? (isThinking ? "Thinking…" : "Working...");
   const hasDetails = (details?.trim().length ?? 0) > 0;
@@ -95,7 +99,10 @@ export function TimelineWorkingIndicator({
   if (isThinking || hasDetails) {
     const title: TimelineTitle = {
       segments: [{ text: resolvedLabel, em: false, shimmer, truncate: true }],
-      decorations: [],
+      decorations:
+        startedAt === undefined
+          ? []
+          : [{ kind: "duration", startedAt, completedAt: null, em: false }],
       tone: "default",
       action: null,
       plain: resolvedLabel,
@@ -128,6 +135,11 @@ export function TimelineWorkingIndicator({
           <span className="flex items-center gap-1.5">
             <WorkingIcon />
             <span className="animate-shine">{resolvedLabel}</span>
+            {startedAt === undefined ? null : (
+              <span className="tabular-nums">
+                <LiveDurationText startedAt={startedAt} />
+              </span>
+            )}
           </span>
         ) : (
           resolvedLabel

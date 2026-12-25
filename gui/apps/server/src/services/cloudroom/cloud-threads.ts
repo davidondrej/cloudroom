@@ -79,6 +79,8 @@ export function sharedChildId(coreUrl: string, session: string): string {
 }
 
 const stateSchema = z.object({ session: z.string(), actFrom: z.number().int().nullable(), home: z.string().nullable(), from: z.string().nullable().default(null), cascade: z.array(z.string()).optional(), before: z.array(z.string()).optional(), adopted: z.boolean().optional(),
+  /** Its last Stop was Core's own, for a refused Codex login. Counts only while the queue is still paused. */
+  loginPaused: z.boolean().optional(),
   /** History read from the website while the sandbox slept moved the shown cursor; the stream acts from `from`. */
   history: z.object({ session: z.string(), from: z.number().int().nonnegative(), until: z.number().int().nonnegative().optional() }).optional() });
 export type CloudThreadState = z.infer<typeof stateSchema>;

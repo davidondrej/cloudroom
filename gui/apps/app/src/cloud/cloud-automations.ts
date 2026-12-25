@@ -426,9 +426,12 @@ export class CloudAutomations {
       }
       if (method === "cloud_keys") {
         const result = await cloudApi.automations<{ names?: string[] }>({
-          action: "keys",
+          action: "loop_keys",
+          id: input.id,
         });
-        return ok({ names: Array.isArray(result.names) ? result.names : [] });
+        if (!Array.isArray(result.names))
+          throw new Error("API keys are unavailable.");
+        return ok({ names: result.names });
       }
       if (method === "wake_events") {
         const thread = String(input.threadId);

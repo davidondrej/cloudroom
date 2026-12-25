@@ -76,6 +76,8 @@ export const appSettingsSchema = z.strictObject({
   /** Saves files attached in chat to Cloud Storage on send. */
   autoSaveUploadsToCloud: flag.default(false),
   cloudroomInferenceEnabled: flag.default(true),
+  /** Uses less memory, CPU and graphics on this computer (docs/scopes/lite-mode.md). */
+  liteMode: flag.default(false),
   /** Overrides Codex's `model_context_window`. Null: Codex's default. */
   codexContextWindow: codexContextWindow.default(null),
   /** Moves threads to Cloudroom Agent when a plan limit hits. */

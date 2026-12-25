@@ -37,6 +37,7 @@ import {
 } from "../providers/provider-model-catalog-store.js";
 import type {
   ProviderHealthCacheKey,
+  ProviderInstalledProbeResult,
   ProviderRegistryService,
 } from "../providers/provider-registry.js";
 import { getSupportedReasoningLevelsForProvider } from "../threads/thread-reasoning-policy.js";
@@ -149,11 +150,16 @@ function canOmitProviderDiscoveryForError(error: unknown): error is ApiError {
   );
 }
 
-async function listInstalledPluginProviderInfos(
+async function probeInstalledPluginProviders(
   deps: LoggedWorkSessionDeps,
   hostId: string,
   capability?: ProviderCapabilityFilter,
-): Promise<ProviderInfo[]> {
+): Promise<
+  Array<{
+    provider: ProviderInfo;
+    result: ProviderInstalledProbeResult;
+  }>
+> {
   const registrations = deps.providerRegistry
     .list()
     .filter(
@@ -174,7 +180,9 @@ async function listInstalledPluginProviderInfos(
         hostId,
         providerId: registration.info.id,
       };
-      const probe = async (probeBudget: ProviderListingBudget) => {
+      const probe = async (
+        probeBudget: ProviderListingBudget,
+      ): Promise<ProviderInstalledProbeResult> => {
         const result = await callHostRetryableOnlineRpc(deps, {
           hostId,
           timeoutMs: probeBudget.remainingMs(),
@@ -184,19 +192,28 @@ async function listInstalledPluginProviderInfos(
             bridgeLaunch,
           },
         });
-        return result.supported && result.health.status !== "not_installed";
+        return result.supported
+          ? {
+              installed: result.health.status !== "not_installed",
+              canInstall: result.health.canInstall,
+            }
+          : { installed: false, canInstall: false };
       };
       const cached = deps.providerRegistry.lookupInstalled(cacheKey);
       try {
-        const installed = cached ?? probe(budget);
+        const probePromise = cached ?? probe(budget);
         if (cached === undefined) {
-          deps.providerRegistry.rememberInstalled(cacheKey, installed);
+          deps.providerRegistry.rememberInstalled(cacheKey, probePromise);
         } else {
           void deps.providerRegistry.revalidateInstalled(cacheKey, () =>
             probe(createProviderListingBudget()),
           );
         }
-        return (await installed) ? registration.info : null;
+        const result = await probePromise;
+        if (deps.providerRegistry.get(registration.info.id) !== registration) {
+          return null;
+        }
+        return { provider: registration.info, result };
       } catch (error) {
         deps.providerRegistry.forgetInstalledKey(cacheKey);
         if (!canOmitProviderDiscoveryForError(error)) {
@@ -217,8 +234,24 @@ async function listInstalledPluginProviderInfos(
     },
   );
   return results.filter(
-    (provider): provider is ProviderInfo => provider !== null,
+    (
+      entry,
+    ): entry is {
+      provider: ProviderInfo;
+      result: ProviderInstalledProbeResult;
+    } => entry !== null,
   );
+}
+
+async function listInstalledPluginProviderInfos(
+  deps: LoggedWorkSessionDeps,
+  hostId: string,
+  capability?: ProviderCapabilityFilter,
+): Promise<ProviderInfo[]> {
+  const entries = await probeInstalledPluginProviders(deps, hostId, capability);
+  return entries
+    .filter(({ result }) => result.installed)
+    .map(({ provider }) => provider);
 }
 
 export async function listSystemProviderInfosForHost(
@@ -332,20 +365,30 @@ export async function listInstallableProviderInfos(
   query: SystemInstallableProvidersQuery = {},
 ): Promise<ProviderInfo[]> {
   await deps.providerRegistry.whenRegistrationsSettled();
-  const plan = resolveSystemProviderInfosPlan(deps, query);
-  if (plan.hostId === null) return [];
-  const visibleIds = new Set(
-    (await plan.providersPromise).map((provider) => provider.id),
+  let hostId: string;
+  try {
+    hostId = resolveSystemLookupHostId(deps, query);
+    requireConnectedHostSession(deps, hostId);
+  } catch (error) {
+    if (!canOmitProviderDiscoveryForError(error)) {
+      throw error;
+    }
+    if (!isSuspendedHostUnavailableError(error)) {
+      deps.logger.warn(
+        expectedFallbackErrorLogFields(error),
+        "Failed to resolve host for provider discovery",
+      );
+    }
+    return [];
+  }
+  const entries = await probeInstalledPluginProviders(
+    deps,
+    hostId,
+    "installation",
   );
-  return deps.providerRegistry
-    .list()
-    .filter(
-      (registration) =>
-        registration.visibility === "installed" &&
-        registration.info.maintenance.installation &&
-        !visibleIds.has(registration.info.id),
-    )
-    .map((registration) => registration.info);
+  return entries
+    .filter(({ result }) => !result.installed && result.canInstall)
+    .map(({ provider }) => provider);
 }
 
 export async function resolveSystemProviderModels(
@@ -413,9 +456,10 @@ function buildCustomModel(
     description: "Custom model from config.json",
     supportedReasoningEfforts: reasoningEffortsForLevels(
       // Only offer Persistent when the model itself advertises it.
-      getSupportedReasoningLevelsForProvider(registry, customModel.providerId).filter(
-        (level) => level !== "persistent",
-      ),
+      getSupportedReasoningLevelsForProvider(
+        registry,
+        customModel.providerId,
+      ).filter((level) => level !== "persistent"),
     ),
     defaultReasoningEffort: "medium",
     isDefault: false,
@@ -798,6 +842,10 @@ function buildModelLoadError({
   };
 }
 
-function defaultModelsProvider<T extends { id: string }>(providers: T[]): T | undefined {
-  return providers.find((provider) => provider.id !== "uncensored") ?? providers[0];
+function defaultModelsProvider<T extends { id: string }>(
+  providers: T[],
+): T | undefined {
+  return (
+    providers.find((provider) => provider.id !== "uncensored") ?? providers[0]
+  );
 }

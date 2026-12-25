@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@cloudroom/shared-ui/button";
+import { WHITE_BUTTON_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import { Dialog, DialogContent, DialogTitle } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
@@ -201,8 +202,10 @@ export function PlanCard() {
           ? <CreditsBar className="h-1 bg-foreground/10" plan={planLeft} limit={limit} extra={extra} extraTotal={extraTotal} planClassName="bg-primary" edgeClassName="border-surface-raised-solid" />
           : <div className="h-1 overflow-hidden rounded-full bg-foreground/10"><div className={cn("h-full rounded-full", low ? "bg-warning" : "bg-primary")} style={{ width: `${limit > 0 ? share(planLeft, limit) * 100 : 0}%` }} /></div>}
       </div>
-      {!inNativeApp() && <div className="mt-3 flex justify-end">
-        <Button type="button" size="sm" className="h-7 gap-1 px-2.5 text-xs" onClick={() => openUpgrade("plan_card")}>Get more credits<Icon name="ArrowRight" aria-hidden /></Button>
+      {/* Two equal halves, never lime (ADR 20261225-210925). In a narrow sidebar they stack. */}
+      {!inNativeApp() && <div className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(6.5rem,1fr))] gap-2">
+        <Button type="button" size="sm" variant="secondary" className="h-7 px-2.5" onClick={() => openUpgrade("plan_card", 20_000)}>Buy credits</Button>
+        <Button type="button" size="sm" className={cn("h-7 px-2.5", WHITE_BUTTON_CLASS)} onClick={() => openUpgrade("plan_card")}>Upgrade to Pro</Button>
       </div>}
     </section>
   );

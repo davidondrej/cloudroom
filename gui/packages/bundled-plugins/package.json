@@ -22,6 +22,7 @@
     "room-plugin-environment-personal-workspace": "workspace:*",
     "room-plugin-environment-project-checkout": "workspace:*",
     "room-plugin-drafts": "workspace:*",
+    "room-plugin-editor-3d": "workspace:*",
     "room-plugin-github": "workspace:*",
     "room-plugin-inline-vis": "workspace:*",
     "room-plugin-internet-watch": "workspace:*",
@@ -54,6 +55,7 @@
     "room-plugin-skill-cleanup": "workspace:*",
     "room-plugin-tasks": "workspace:*",
     "room-plugin-theme-preview": "workspace:*",
+    "room-plugin-video-review": "workspace:*",
     "room-plugin-workflows": "workspace:*"
   }
 }

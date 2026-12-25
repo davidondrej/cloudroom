@@ -12,24 +12,30 @@ import type { automationRpcContract } from "./src/rpc.js";
 
 // Each Cloud loop gets only the API keys and .env files picked for it (ADR 0342). Null means all of them.
 const ENV_FILES = ".env";
+// Cloudroom's own web search key may be picked before the account has it (web/lib/loop-secrets.ts).
+const DEEPAPI_KEY = "DEEPAPI_API_KEY";
 
 const sameSet = (a: string[], b: string[]) =>
   a.length === b.length && a.every((item) => b.includes(item));
 
-function useCloudKeys(): string[] | null {
+/** The key names of the environment the loop's runs start in; null while loading, "failed" when they can't be read. */
+function useCloudKeys(id: string): string[] | "failed" | null {
   const rpc = useRpc<typeof automationRpcContract>();
-  const [names, setNames] = useState<string[] | null>(null);
+  const [names, setNames] = useState<{
+    id: string;
+    names: string[] | "failed";
+  } | null>(null);
   useEffect(() => {
     let live = true;
-    rpc.call("cloud_keys", null).then(
-      (result) => live && setNames(result.names),
-      () => live && setNames([]),
+    rpc.call("cloud_keys", { id }).then(
+      (result) => live && setNames({ id, names: result.names }),
+      () => live && setNames({ id, names: "failed" }),
     );
     return () => {
       live = false;
     };
-  }, [rpc]);
-  return names;
+  }, [rpc, id]);
+  return names?.id === id ? names.names : null;
 }
 
 function summary(picked: string[] | null, total: number | null): string {
@@ -44,17 +50,26 @@ function summary(picked: string[] | null, total: number | null): string {
 
 /** Picks a Cloud loop's secrets; saves once the list closes. */
 export function SecretsPicker({
+  loop,
   picked,
   onChange,
   className,
 }: {
+  loop: string;
   picked: string[] | null;
   onChange: (secrets: string[]) => void;
   className: string;
 }) {
-  const names = useCloudKeys();
+  const keys = useCloudKeys(loop);
+  // A picked web search key its environment lacks keeps its row until the list closes, so it can be unticked.
+  const names = !Array.isArray(keys)
+    ? null
+    : picked?.includes(DEEPAPI_KEY) && !keys.includes(DEEPAPI_KEY)
+      ? [...keys, DEEPAPI_KEY]
+      : keys;
   const [draft, setDraft] = useState<string[] | null>(null);
   const shown = draft ?? picked;
+  // Unknown while loading or after a failed read: nothing can be toggled, so the saved selection stays.
   const all = names === null ? null : [...names, ENV_FILES];
   const toggle = (name: string) => {
     if (!all) return;
@@ -125,11 +140,15 @@ export function SecretsPicker({
             </code>,
           ),
         )}
-        {names?.length === 0 ? (
+        {names?.length ? null : (
           <p className="px-2 py-1.5 text-xs text-muted-foreground">
-            No API keys saved yet.
+            {keys === null
+              ? "Loading API keys…"
+              : keys === "failed"
+                ? "Couldn't load this loop's API keys."
+                : "No API keys saved yet."}
           </p>
-        ) : null}
+        )}
         <div className="mx-2 my-1 h-px bg-foreground/[0.07]" />
         {row(
           ENV_FILES,

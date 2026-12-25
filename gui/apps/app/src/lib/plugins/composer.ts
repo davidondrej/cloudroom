@@ -25,6 +25,7 @@ import {
   reconcileComposerMentions,
 } from "@cloudroom/plugin-sdk/internal/composer-handle";
 import { isComposerDraftEmpty } from "@cloudroom/plugin-sdk/internal/composer-view";
+import { uploadedPromptAttachmentSchema } from "@cloudroom/server-contract";
 import {
   composerScopeIdentity,
   useOptionalPluginComposerView,
@@ -182,13 +183,16 @@ function replaceDraft(
     return { start: mention.from, end: mention.to, resource };
   });
   const attachments = next.attachments?.map((wanted) => {
-    const record = current.attachments.find(({ path }) => path === wanted.path);
+    const file =
+      current.attachments.find(({ path }) => path === wanted.path) ??
+      // `projects.attachments.upload` returns a bare file name. Anything else is a path on some computer.
+      (/[/\\:]/.test(wanted.path)
+        ? undefined
+        : uploadedPromptAttachmentSchema.safeParse(wanted).data);
     // A file with an owner is another draft's.
-    const isOurs = !wanted.hostId && !wanted.sourceProjectId;
-    if (record && isOurs) return record;
-    // Nothing here uploads or copies a new file.
+    if (file && !wanted.hostId && !wanted.sourceProjectId) return file;
     throw new Error(
-      "Cloudroom can only keep or remove attachments already in this draft.",
+      "Cloudroom can only add files uploaded to this project, or keep ones already in this draft.",
     );
   });
   return {

@@ -2,7 +2,8 @@ import { createReadStream } from "node:fs";
 import type { Writable } from "node:stream";
 import { linuxSandboxRefusedMessage } from "@cloudroom/sdk/node";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher, type Dispatcher } from "undici";
-import { CLI_READ_TIMEOUT_MS, cliFetch } from "./client.js";
+import { LOOP_GRANT_HEADER } from "@cloudroom/config/caller-proof";
+import { CLI_READ_TIMEOUT_MS, cliFetch, loopGrantFor } from "./client.js";
 import { resolveContextProjectId, resolveContextThreadId } from "./context-env.js";
 
 export interface PluginCliContributionEntry {
@@ -408,10 +409,18 @@ export async function runPluginCliCommand(
   proxyAgent ??= new Agent({ headersTimeout: PLUGIN_CLI_HEADERS_TIMEOUT_MS });
   const threadId = resolveContextThreadId();
   const projectId = resolveContextProjectId();
+  const url = `${baseUrl}/api/v1/plugins/${encodeURIComponent(pluginId)}/cli`;
+  const grant =
+    pluginId === "automations" && finalArgv[0] === "report"
+      ? loopGrantFor(url)
+      : undefined;
   const send = () =>
-    cliFetch(`${baseUrl}/api/v1/plugins/${encodeURIComponent(pluginId)}/cli`, {
+    cliFetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        ...(grant ? { [LOOP_GRANT_HEADER]: grant } : {}),
+      },
       body: JSON.stringify({
         argv: finalArgv,
         cwd: process.cwd(),

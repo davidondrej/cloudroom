@@ -339,6 +339,11 @@ export const BUILTIN_PLUGINS = builtinDefinitions
 
 export const OFFICIAL_PLUGINS = [
   {
+    name: "editor-3d",
+    pluginId: "editor-3d",
+    defaultEnabled: true,
+  },
+  {
     name: "github",
     pluginId: "github",
     defaultEnabled: true,
@@ -361,6 +366,11 @@ export const OFFICIAL_PLUGINS = [
   {
     name: "theme-preview",
     pluginId: "theme-preview",
+    defaultEnabled: true,
+  },
+  {
+    name: "video-review",
+    pluginId: "video-review",
     defaultEnabled: true,
   },
 ].map((plugin): BundledPluginDefinition => ({

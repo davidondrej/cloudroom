@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactElement } from "react";
 import { definePluginApp, experimental_Icon as Icon, type PluginPendingInteractionProps } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
+import { GPU_ART } from "./gpu-art.js";
 import { MAC_STUDIO } from "./mac-studio.js";
 import { APPROVAL_RENDERER_ID, SANDBOX_RESIZE_RENDERER_ID, approvalPayloadSchema, sandboxResizeApprovalPayloadSchema } from "./contract.js";
 
@@ -14,10 +16,10 @@ const GRID = [1, 2, 3, 4, 5, 6, 7];
 const TRACES = [40, 52, 64, 76, 88, 100, 112, 124];
 const EDGE = [584, 602, 620, 638, 656];
 
-// A GPU chip with circuit traces, drawn on the card's right side.
+// A GPU chip with circuit traces, drawn on the card's right side and faded out under the text.
 function ChipArt() {
   return (
-    <svg viewBox="0 0 728 168" preserveAspectRatio="xMaxYMid slice" style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} aria-hidden>
+    <svg viewBox="0 0 728 168" preserveAspectRatio="xMaxYMid slice" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", maskImage: "linear-gradient(90deg, transparent 38%, black 62%)" }} aria-hidden>
       <g stroke={LIME} strokeWidth={1.4} fill="none" opacity={0.45}>
         {TRACES.map((y, i) => {
           const bend = 548 - i * 9;
@@ -43,9 +45,30 @@ function ChipArt() {
   );
 }
 
-// A Mac Studio, for a cloud Mac. It stays right of the text and shrinks in narrow cards.
-function MacArt() {
-  return <div style={{ position: "absolute", inset: "0 0 0 52%", background: `url(${MAC_STUDIO}) right center / contain no-repeat` }} aria-hidden />;
+// The real product, on the card's right side. In narrow cards it shrinks, so it never sits under the buttons. "lighten"
+// turns the pictures' black into the card's.
+function ProductArt({ src }: { src: string }) {
+  return (
+    <div
+      style={{ position: "absolute", top: 0, right: 0, bottom: 0, width: "min(460px, calc(100% - 250px))", background: `url(${src}) right center / contain no-repeat`, mixBlendMode: "lighten" }}
+      aria-hidden
+    />
+  );
+}
+
+// Small print the card has no room for.
+function Tip({ text, side, children }: { text: string | undefined; side: "right" | "bottom"; children: ReactElement }) {
+  if (!text) return children;
+  return (
+    <TooltipProvider delayDuration={250}>
+      <Tooltip>
+        <TooltipTrigger asChild>{children}</TooltipTrigger>
+        <TooltipContent side={side} align="start" className="border border-border bg-popover text-popover-foreground shadow-md">
+          {text}
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  );
 }
 
 // Phones get two buttons instead of the card, which filled half their screen (David, 2026-11-13). Same breakpoint as
@@ -64,7 +87,9 @@ function usePhone() {
 }
 
 // Every GPU session asks first and shows what it costs (ADR 0331). Never names the vendor (ADR 0332). The app shows it
-// as a card at the end of the chat (isChatCardPluginInteraction): which GPU, what for, and roughly how many credits.
+// as a card at the end of the chat (isChatCardPluginInteraction): which GPU, what for, and roughly how many credits, on
+// the button. Almost no text (David, 2026-12-25): the website keeps the reason to 40 characters, and small print is in
+// tooltips.
 // Always dark, like hardware, in both themes. Inline styles: the app's Tailwind build doesn't scan plugins, so only
 // its shared classes are safe here.
 function ApprovalCard({ interaction, submit, cancel }: PluginPendingInteractionProps) {
@@ -111,28 +136,35 @@ function ApprovalCard({ interaction, submit, cancel }: PluginPendingInteractionP
         </Button>
       </div>
     );
+  const art = mac ? MAC_STUDIO : GPU_ART[name];
+  const storage = p.volume && `${p.volume.credits_per_gb_month} credits per GB per month for “${p.volume.name}”. Storage keeps billing after the GPU stops until you delete the files.`;
   return (
     <div
       onKeyDown={escape}
-      style={{ position: "relative", overflow: "hidden", borderRadius: 16, border: "1px solid rgba(255,255,255,0.12)", background: "#0b0b0b", minHeight: 168 }}
+      style={{ position: "relative", display: "grid", overflow: "hidden", borderRadius: 16, border: "1px solid rgba(255,255,255,0.12)", background: "#0b0b0b", minHeight: 200 }}
     >
       {/* On a phone, this card shows only for an error or storage, and its text takes the full width. */}
-      {mac && !phone && <MacArt />}
-      {!mac && <ChipArt />}
-      <div style={{ position: "absolute", inset: 0, background: "linear-gradient(90deg, #0b0b0b 0%, #0b0b0b 38%, transparent 62%)" }} />
-      <div style={{ position: "relative", padding: "22px 24px", maxWidth: phone ? "100%" : "min(380px, 55%)", display: "flex", flexDirection: "column", gap: 6 }}>
-        <p style={{ fontSize: 24, fontWeight: 700, letterSpacing: -0.3, color: "#fafafa" }}>{gpu}</p>
-        <p style={{ fontSize: 15, color: "rgba(250,250,250,0.6)" }}>{p.purpose}</p>
-        <p style={{ fontSize: 17, fontWeight: 600, color: LIME, whiteSpace: "nowrap" }}>{roughly(p.max_credits)} credits</p>
-        {p.volume && <p style={{ fontSize: 14, color: "#fafafa" }}>
-          + {p.volume.credits_per_gb_month} credits per GB per month for “{p.volume.name}”. Storage keeps billing after the GPU stops until you delete the files.
-        </p>}
-        {p.note ? <p style={{ fontSize: 13, lineHeight: 1.5, color: "rgba(250,250,250,0.6)" }}>{p.note}</p> : null}
-        {error && <p role="alert" style={{ color: "#fca5a5" }}>{error}</p>}
-        <div style={{ display: "flex", gap: 6, marginTop: 14 }}>
-          <Button type="button" disabled={busy} onClick={() => void decide(true)}>
-            Approve
-          </Button>
+      {phone ? null : art ? <ProductArt src={art} /> : <ChipArt />}
+      <div style={{ position: "relative", padding: phone ? "22px 24px" : "22px 0 22px 24px", maxWidth: phone ? "100%" : "min(330px, 56%)", display: "flex", flexDirection: "column" }}>
+        <p style={{ fontSize: 24, lineHeight: "30px", fontWeight: 700, letterSpacing: -0.3, color: "#fafafa", whiteSpace: "nowrap" }}>{gpu}</p>
+        {/* Two lines at most, for an older website or a request from before the limit. */}
+        <p style={{ marginTop: 2, fontSize: 15, lineHeight: "22px", color: "rgba(250,250,250,0.6)", display: "-webkit-box", WebkitBoxOrient: "vertical", WebkitLineClamp: 2, overflow: "hidden" }}>
+          {p.purpose}
+        </p>
+        {p.volume && (
+          <Tip text={phone ? undefined : storage} side="right">
+            <p style={{ alignSelf: "flex-start", marginTop: 6, fontSize: 13, lineHeight: "20px", color: "rgba(250,250,250,0.45)" }}>
+              + {phone ? storage : `${p.volume.credits_per_gb_month}/GB monthly storage`}
+            </p>
+          </Tip>
+        )}
+        {error && <p role="alert" style={{ marginTop: 6, fontSize: 13, lineHeight: "20px", color: "#fca5a5" }}>{error}</p>}
+        <div style={{ display: "flex", gap: 6, marginTop: "auto", paddingTop: 14 }}>
+          <Tip text={p.note} side="bottom">
+            <Button type="button" disabled={busy} onClick={() => void decide(true)}>
+              Approve · {roughly(p.max_credits)} credits
+            </Button>
+          </Tip>
           <Button type="button" variant="ghost" disabled={busy} onClick={() => void decide(false)} style={{ color: "#fafafa" }}>
             Deny
           </Button>
@@ -197,7 +229,6 @@ function SandboxResizeCard({ interaction, submit, cancel }: PluginPendingInterac
       style={{ position: "relative", overflow: "hidden", borderRadius: 16, border: "1px solid rgba(255,255,255,0.12)", background: "#0b0b0b", minHeight: 168 }}
     >
       <ChipArt />
-      <div style={{ position: "absolute", inset: 0, background: "linear-gradient(90deg, #0b0b0b 0%, #0b0b0b 38%, transparent 62%)" }} />
       <div style={{ position: "relative", padding: "22px 24px", maxWidth: "min(440px, 64%)", display: "flex", flexDirection: "column", gap: 6 }}>
         <p style={{ fontSize: 22, fontWeight: 700, letterSpacing: -0.3, color: "#fafafa" }}>{spec}</p>
         <p style={{ fontSize: 15, color: "rgba(250,250,250,0.6)" }}>{p.reason}</p>

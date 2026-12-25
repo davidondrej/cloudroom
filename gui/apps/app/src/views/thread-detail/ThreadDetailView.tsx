@@ -989,6 +989,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   const {
     activePromptMode,
     activeThinking,
+    activeTurnStartedAt,
     activeWorkflows,
     activeBackgroundCommands,
     contextBoundarySeq,
@@ -3466,6 +3467,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             }}
             timeline={{
               activeThinking,
+              activeTurnStartedAt,
               // A Cloud fork starts in its own sandbox, so the local child limit does not apply.
               canSpawnChild:
                 thread.canSpawnChild || thread.executionTarget === "cloud",

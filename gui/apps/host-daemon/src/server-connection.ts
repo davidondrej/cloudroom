@@ -419,6 +419,8 @@ class AwakeStartupClock {
 export class ServerConnection {
   private readonly socketFactory: CreateReconnectingWebSocket;
   private readonly startupTimeoutMs: number;
+  /** From the server's last heartbeat answer. */
+  liteMode = false;
   private readonly backoff = new ReconnectBackoffController();
   private readonly heartbeat: SessionHeartbeatMonitor;
   private readonly terminalQueue: TerminalOutputQueue;
@@ -821,6 +823,7 @@ export class ServerConnection {
         }
         return;
       case "heartbeat-ack":
+        this.liteMode = frame.liteMode === true;
         if (this.activeSession !== null) this.heartbeat.recordAck();
         return;
       case "host-rpc.request":

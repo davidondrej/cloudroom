@@ -1,11 +1,18 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   Popover,
   PopoverContent,
   PopoverTrigger,
 } from "@cloudroom/shared-ui/popover";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@cloudroom/shared-ui/tooltip";
 import type { AppShortcutPresentation } from "@/lib/settings/shortcuts";
 import type { EMOJI_GROUPS } from "../../lib/emoji-data";
 
@@ -68,6 +75,8 @@ interface EmojiPickerProps {
   autoFocusSearch: boolean;
   searchRef: RefObject<HTMLInputElement | null>;
   shortcut: AppShortcutPresentation;
+  /** The picked emoji, or "" for none. */
+  value: string;
   onPick: (emoji: string) => void;
   disabled?: boolean;
 }
@@ -78,6 +87,7 @@ export function EmojiPicker({
   autoFocusSearch,
   searchRef,
   shortcut,
+  value,
   onPick,
   disabled,
 }: EmojiPickerProps) {
@@ -85,6 +95,7 @@ export function EmojiPicker({
   const [query, setQuery] = useState("");
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const label = value ? "Change emoji" : "Add emoji";
 
   useEffect(() => {
     if (open && !emojis) void loadEmojis().then(setEmojis);
@@ -102,7 +113,7 @@ export function EmojiPicker({
   );
 
   const pick = (emoji: string) => {
-    saveRecentEmoji(emoji);
+    if (emoji) saveRecentEmoji(emoji);
     onPick(emoji);
     handleOpenChange(false);
   };
@@ -117,7 +128,7 @@ export function EmojiPicker({
       key={emoji[0]}
       type="button"
       aria-label={emoji[1]}
-      className="flex h-8 items-center justify-center rounded-md text-[19px] leading-none transition-colors hover:bg-state-hover"
+      className="flex h-8 cursor-pointer items-center justify-center rounded-md text-[19px] leading-none transition-colors hover:bg-state-hover"
       onClick={() => pick(emoji[0])}
     >
       {emoji[0]}
@@ -126,27 +137,46 @@ export function EmojiPicker({
 
   return (
     <Popover open={open} onOpenChange={handleOpenChange}>
-      <PopoverTrigger asChild onMouseDown={(event) => event.preventDefault()}>
-        <button
-          ref={triggerRef}
-          type="button"
-          aria-label="Insert emoji"
-          aria-keyshortcuts={shortcut.ariaKeyshortcuts}
-          disabled={disabled}
-          className="flex h-8 items-center justify-center gap-1.5 rounded-full px-2 text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground disabled:opacity-50 data-[state=open]:bg-state-hover data-[state=open]:text-foreground"
-        >
-          <Icon name="Smile" className="size-4" />
-          <kbd className="hidden whitespace-nowrap rounded border border-foreground/25 px-1.5 py-0.5 font-sans text-xs sm:inline">
-            {shortcut.label}
-          </kbd>
-        </button>
-      </PopoverTrigger>
+      <TooltipProvider delayDuration={300}>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <PopoverTrigger
+              asChild
+              onMouseDown={(event) => event.preventDefault()}
+            >
+              <button
+                ref={triggerRef}
+                type="button"
+                aria-label={label}
+                aria-keyshortcuts={shortcut.ariaKeyshortcuts}
+                disabled={disabled}
+                className={cn(
+                  "relative isolate flex h-7 w-[18px] shrink-0 cursor-pointer items-center justify-center text-[17px] leading-none text-subtle-foreground outline-none transition-colors before:absolute before:-inset-x-[3px] before:inset-y-0.5 before:-z-10 before:rounded-[7px] before:transition-colors hover:text-foreground hover:before:bg-state-hover focus-visible:before:ring-1 focus-visible:before:ring-ring disabled:pointer-events-none disabled:opacity-50 data-[state=open]:text-foreground data-[state=open]:before:bg-state-hover",
+                  // Lines the bare plus up with the title above it.
+                  !value && "-translate-x-[3px]",
+                )}
+              >
+                {value || <Icon name="Plus" className="size-4" />}
+              </button>
+            </PopoverTrigger>
+          </TooltipTrigger>
+          {/* Gray, not the usual lime: in this popup only Save turns lime. */}
+          <TooltipContent
+            side="top"
+            align="start"
+            alignOffset={value ? 0 : 3}
+            className="border border-menu-border bg-menu-surface px-2 py-1 text-muted-foreground shadow-menu"
+          >
+            {label} ({shortcut.label})
+          </TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
       <PopoverContent
         align="start"
         side="bottom"
         sideOffset={8}
         collisionPadding={16}
-        mobileTitle="Insert emoji"
+        mobileTitle={label}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
           if (
@@ -181,8 +211,20 @@ export function EmojiPicker({
               event.stopPropagation();
               if (results?.[0]) pick(results[0][0]);
             }}
-            className="h-8 rounded-lg border-0 bg-state-hover pl-8 pr-2 text-sm shadow-none focus-visible:ring-0"
+            className={cn(
+              "h-8 rounded-lg border-0 bg-state-hover pl-8 pr-2 text-sm shadow-none focus-visible:ring-0",
+              value && "pr-17",
+            )}
           />
+          {value ? (
+            <button
+              type="button"
+              className="absolute right-4.5 top-1/2 mt-0.5 -translate-y-1/2 cursor-pointer text-xs text-muted-foreground transition-colors hover:text-foreground"
+              onClick={() => pick("")}
+            >
+              Remove
+            </button>
+          ) : null}
         </div>
         {!results && recents.length ? (
           <div

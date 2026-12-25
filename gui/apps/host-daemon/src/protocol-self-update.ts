@@ -1,5 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import {
   basename,
   delimiter,
@@ -197,13 +204,26 @@ async function defaultInstallTarball(
   }
   const prefixArgs =
     configuredPrefix === undefined ? [] : ["--prefix", configuredPrefix];
-  await runProcess(
-    "npm",
-    ["install", "-g", ROOM_APP_ALLOW_SCRIPTS_ARG, ...prefixArgs, tarballPath],
-    {
-      env: { ...process.env, PATH: path },
-    },
+  const env = { ...process.env, PATH: path };
+  // The package installs itself, each dependency checked against Cloudroom's
+  // lock before npm sees it (#5437).
+  const unpacked = await mkdtemp(
+    join(dirname(tarballPath), "room-runtime-unpacked-"),
   );
+  try {
+    await runProcess("tar", ["-xzf", tarballPath, "-C", unpacked], { env });
+    await runProcess(
+      process.execPath,
+      [
+        join(unpacked, "package", "dist", "install-locked.mjs"),
+        ROOM_APP_ALLOW_SCRIPTS_ARG,
+        ...prefixArgs,
+      ],
+      { env },
+    );
+  } finally {
+    await rm(unpacked, { force: true, recursive: true });
+  }
 }
 
 export function createProtocolSelfUpdater(

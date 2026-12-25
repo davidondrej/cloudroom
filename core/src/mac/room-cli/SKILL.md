@@ -38,4 +38,11 @@ description: 'Control the user’s Cloudroom threads, projects, settings, and co
 - Phone: the user opens cloudroom.dev/m, signs in with their Cloudroom account, and adds the app to the Home Screen. With their computer off, the phone still shows and runs Cloud threads, and can start a new Cloud thread if Cloudroom can wake one of that project's most recent unarchived Cloud threads (not one on an offline VPS) to copy its setup; otherwise it needs that computer.
 - Never inspect or message unrelated threads unless the user asks.
 
+## GitHub errors
+
+- GitHub answers 403, 404, "could not read Username", or "Write access to repository not granted" for this repo? Run `gh auth status`. If it shows `(GH_TOKEN)` or `(GITHUB_TOKEN)`, a Cloud API key may be overriding the GitHub login. Tell the user to remove or replace it in Settings → Cloud environment → API keys. `gh auth status` also says "invalid" when GitHub's API quota is used up. Check `gh api rate_limit` before you report a bad login. A 404, or a refused push, can also mean the user gave Cloudroom only picked repos: they add this one in Settings → Cloud environment → GitHub → Change repos.
+- A push refused with `refusing to allow ... to create or update workflow`? The GitHub login here can't change `.github/workflows/`. Don't ask for credentials. Run `gh auth status`. If it shows `(GH_TOKEN)` or `(GITHUB_TOKEN)`, the user fixes or removes that key in Settings → Cloud environment → API keys. Otherwise Settings → Cloud environment → GitHub → Switch to GitHub App fixes new or waking Cloud threads. This awake thread keeps its old login: to push now, offer Teleport to Local, or wait for the sandbox to sleep and wake.
+
+## Snippets
+
 Use `room-cli snippets --help` to manage account-synced or Organization chat snippets. Import Raycast JSON with `room-cli snippets import --file snippets.json` and export with `room-cli snippets export > snippets.json`.

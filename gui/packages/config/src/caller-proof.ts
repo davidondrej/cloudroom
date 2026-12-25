@@ -669,6 +669,41 @@ function signServerChallenge(
     .digest("base64url");
 }
 
+/**
+ * A Local thread's loop grant (#5023). Its sandboxed commands can't write a
+ * proof, so a loop run's `room-cli loop report` and `thread archive --self`
+ * were refused. The server puts this HMAC of the thread ID in the thread's env:
+ * the same each turn and after restarts, so a session that lives across runs
+ * keeps a good one. The server lets it open only those two requests, for that
+ * thread, when the Loops plugin allows them (captureLoopGrant). The
+ * `loop-grant ` prefix keeps it from ever matching a server proof's input.
+ */
+export const LOOP_GRANT_ENV = "ROOM_LOOP_GRANT";
+export const LOOP_GRANT_HEADER = "x-cloudroom-loop-grant";
+export const LOOP_REPORT_PATH = "/api/v1/plugins/automations/cli";
+
+export function loopGrant(dataDir: string, threadId: string): string | null {
+  const key = readServerKey(join(dataDir, CALLER_PROOF_DIRECTORY_NAME));
+  return key === null
+    ? null
+    : createHmac("sha256", key)
+        .update(`loop-grant ${threadId}`)
+        .digest("base64url");
+}
+
+export function isLoopGrant(
+  dataDir: string,
+  threadId: string,
+  grant: string,
+): boolean {
+  const expected = loopGrant(dataDir, threadId);
+  return (
+    expected !== null &&
+    grant.length <= MAX_TOKEN_LENGTH &&
+    sameText(grant, expected)
+  );
+}
+
 // Sync on purpose: microseconds on a tiny local file. Async calls wait in
 // Node's shared thread pool behind compression, file reads, and DNS; on a busy
 // Mac that held a proof for 40+ s while plain reads stayed fast (#939).

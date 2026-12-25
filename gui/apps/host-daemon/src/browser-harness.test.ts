@@ -20,6 +20,7 @@ import {
   createBrowserHarnessShimInstaller,
   installBrowserHarnessShim,
 } from "./browser-harness.js";
+import { BROWSER_HARNESS_LOCK } from "./browser-harness-lock.js";
 
 const roots: string[] = [];
 const daemons: ChildProcess[] = [];
@@ -227,8 +228,30 @@ it.skipIf(!supported).each(["browser-harness", "python"])(
   },
 );
 
+// #5439: the lock pins each package to one version with its hashes, browser-harness at the version the shim names.
+it.skipIf(process.platform === "win32")(
+  "locks browser-harness at the shim's version, every package hashed",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
+    roots.push(root);
+    const shim = join(
+      (await installBrowserHarnessShim(root)) ?? "",
+      "browser-harness",
+    );
+    const version = /^version=(\S+)$/m.exec(readFileSync(shim, "utf8"))?.[1];
+    expect(/^browser-harness==(\S+) /m.exec(BROWSER_HARNESS_LOCK)?.[1]).toBe(
+      version,
+    );
+    for (const line of BROWSER_HARNESS_LOCK.split("\n"))
+      expect(line).toMatch(
+        /^[a-z0-9-]+==[\w.]+( --hash=sha256:[0-9a-f]{64})+$/,
+      );
+  },
+);
+
 // #4330: uv's own connection can fail to reach PyPI where curl's works, so the install retries with every download
 // through curl, served to uv on loopback (past any proxy uv reads). When curl fails too, the error names curl's.
+// #5439: both tries install the hashed lock, wheels only.
 it.skipIf(!supported).each([
   ["", true, "0.1.16 from the mirror|127.0.0.1,example.com"],
   ["1", false, "curl could not either (curl: (7) Failed to connect"],
@@ -250,13 +273,16 @@ it.skipIf(!supported).each([
     const fake = join(root, "fake-bin");
     mkdirSync(join(root, "uv", `uv-${target}`), { recursive: true });
     mkdirSync(fake);
-    // A uv that can't reach PyPI itself, but installs a "wheel" from the index it is given.
+    // A uv that can't reach PyPI itself, but installs a "wheel" from the index it is given. It notes each install's flags
+    // and requirements file.
+    const installs = join(root, "installs");
     writeFileSync(
       join(root, "uv", `uv-${target}`, "uv"),
       [
         "#!/usr/bin/env python3",
-        "import os, sys, urllib.request",
+        "import json, os, sys, urllib.request",
         "a = sys.argv[1:]",
+        `if a[0] == "pip": open(${JSON.stringify(installs)}, "a").write(json.dumps([a[-5:-1], open(a[-1]).read()]) + "\\n")`,
         'if a[0] == "venv":',
         '    os.makedirs(a[-1] + "/bin")',
         '    open(a[-1] + "/bin/python", "w").write(\'#!/bin/sh\\nexec python3 "$@"\\n\')',
@@ -318,6 +344,13 @@ it.skipIf(!supported).each([
     expect(result.stderr).toContain("retrying with downloads through curl");
     expect(ok ? result.stdout : result.stderr).toContain(expected);
     expect(result.status === 0).toBe(ok);
+    const flags = ["--require-hashes", "--only-binary", ":all:", "-r"];
+    expect(
+      readFileSync(installs, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line)),
+    ).toEqual(Array(2).fill([flags, `${BROWSER_HARNESS_LOCK}\n`]));
     await vi.waitFor(() => expect(running(old.pid)).toBe(!ok));
   },
 );

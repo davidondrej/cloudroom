@@ -124,6 +124,7 @@ import {
   type CallerTrustReader,
   callerProofRequiredResponse,
   captureCallerTrust,
+  captureLoopGrant,
   checkOpenWithoutCallerProof,
   isReadTrustedCaller,
   isTrustedCaller,
@@ -166,6 +167,25 @@ function unauthorizedResponse(): Response {
       headers: { "content-type": "application/json" },
     },
   );
+}
+
+/** Whether the Loops plugin opens this thread's loop grant for the route (captureLoopGrant). No plugin or answer: no. */
+async function loopGrantAllows(
+  plugins: PluginService,
+  threadId: string,
+  route: "report" | "archive",
+): Promise<boolean> {
+  const handler = plugins.getRpcHandler("automations", "loop_grant");
+  if (handler.outcome !== "found") return false;
+  const result = await plugins.invokeRpcHandler(
+    "automations",
+    "loop_grant",
+    handler.value,
+    { threadId, route },
+    { kind: "client" },
+    { recordUse: false },
+  );
+  return result.ok && result.result === true;
 }
 
 const VOICE_AUDIO_INTERNAL_PATH = /^\/internal\/voice-audio\/[a-f0-9]{64}$/u;
@@ -618,6 +638,13 @@ export function createApp(
       throw new ApiError(problem.status, "forbidden_origin", problem.error);
     }
     if (isTrustedCaller(context)) return next();
+    if (
+      await captureLoopGrant(context, deps.config.dataDir, (threadId, route) =>
+        loopGrantAllows(pluginService, threadId, route),
+      )
+    ) {
+      return next();
+    }
     const access = await checkOpenWithoutCallerProof(
       context.req.method,
       context.req.path,

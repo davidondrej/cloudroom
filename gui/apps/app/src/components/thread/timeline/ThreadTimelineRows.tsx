@@ -90,6 +90,11 @@ import { TimelineReasoningDetail } from "./TimelineReasoningDetail.js";
 import { ComputerUseChapterRow } from "./ComputerUseChapterRow.js";
 import { ExpandableTimelineRow } from "./ExpandableTimelineRow.js";
 import { GpuOffer } from "./GpuOffer.js";
+import {
+  MemoryOffer,
+  MemoryOfferProvider,
+  useMemoryOffer,
+} from "./MemoryOffer.js";
 import { GoogleVerifyRow, isGoogleVerifyRow } from "./GoogleVerifyRow.js";
 import {
   ProviderCliProblemRow,
@@ -2136,6 +2141,23 @@ function ComputerUseChapterTimelineRowView({
   );
 }
 
+/** The memory chip already says what went wrong, so the killed command shows only how long it ran. */
+function withoutErrorWord(
+  title: TimelineTitle,
+  row: ThreadTimelineViewRow,
+): TimelineTitle {
+  if (row.kind !== "work" || row.workKind !== "command") return title;
+  const { startedAt, completedAt } = row;
+  return {
+    ...title,
+    decorations: title.decorations.map((part) =>
+      part.kind === "status"
+        ? { kind: "duration", startedAt, completedAt, em: false }
+        : part,
+    ),
+  };
+}
+
 function TimelineExpandableRowView({
   activeLatestBundleId,
   compactActivityIntents,
@@ -2174,6 +2196,24 @@ function TimelineExpandableRowView({
   const leadingIconUrl = useLeadingIconUrlForRow(row);
   const leadingIconStyle = leadingIconStyleForRow(row);
   const leadingIconClassName = leadingIconClassNameForRow(row);
+  const memoryOffer = useMemoryOffer(row.id);
+  const chip = memoryOffer ? (
+    <MemoryOffer
+      threadId={row.threadId}
+      offer={memoryOffer}
+      className="ml-0.5"
+    />
+  ) : row.kind === "work" &&
+    row.workKind === "command" &&
+    row.status === "pending" &&
+    row.approvalStatus !== "waiting_for_approval" ? (
+    <GpuOffer
+      threadId={row.threadId}
+      itemId={row.callId}
+      startedAt={row.startedAt}
+      className="ml-0.5"
+    />
+  ) : null;
 
   return (
     <ExpandableTimelineRow
@@ -2186,30 +2226,22 @@ function TimelineExpandableRowView({
       }
       title={title}
       titleContent={
-        row.kind === "work" &&
-        row.workKind === "command" &&
-        row.status === "pending" &&
-        row.approvalStatus !== "waiting_for_approval" ? (
+        chip ? (
           <>
             <TimelineTitleView
-              title={title}
+              title={memoryOffer ? withoutErrorWord(title, row) : title}
               onTitleAction={onTitleAction}
               resolveSegmentLinkHref={resolveSegmentLinkHref}
             />
-            <GpuOffer
-              threadId={row.threadId}
-              itemId={row.callId}
-              startedAt={row.startedAt}
-              className="ml-0.5"
-            />
+            {chip}
           </>
         ) : undefined
       }
-      summaryClassName={pastRowDimClassName({
-        activeLatestBundleId,
-        row,
-        scopeActive,
-      })}
+      summaryClassName={
+        memoryOffer
+          ? undefined
+          : pastRowDimClassName({ activeLatestBundleId, row, scopeActive })
+      }
       horizontalPadding={horizontalPadding}
       leadingIcon={leadingIcon}
       leadingIconFallback={
@@ -3131,6 +3163,10 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                         <WaitingAgentSwitchRowIdContext.Provider
                           value={waitingAgentSwitchRowId}
                         >
+                        <MemoryOfferProvider
+                          threadId={props.threadId}
+                          rows={rows}
+                        >
                           <TimelineRowsList
                             hasOlderTimelineRows={props.hasOlderTimelineRows}
                             isLoadingOlderTimelineRows={
@@ -3152,6 +3188,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                               props.unreadDividerPlacement ?? null
                             }
                           />
+                        </MemoryOfferProvider>
                         </WaitingAgentSwitchRowIdContext.Provider>
                         </LatestLocalModelErrorRowIdContext.Provider>
                         </LatestPlanLimitRowIdContext.Provider>

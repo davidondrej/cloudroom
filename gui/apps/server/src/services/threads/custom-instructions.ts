@@ -31,11 +31,12 @@ type Context = import("@cloudroom/plugin-sdk").PluginInstructionContext;
  * The system prompt for a Local or a Cloud thread: the shared lines plus that kind's own.
  * `vps`: the account has its own VPS connected (ADR 0319), so its Cloud threads may run there.
  * `uncensored`: the thread runs the Uncensored harness, which bills Cloud Credits (docs/scopes/uncensored.md).
+ * `free`: the account is on the Free plan, so the agent asks before it starts a swarm in Cloud.
  */
 export function cloudroomSystemPrompt(
   db: DbConnection,
   kind: "local" | "cloud",
-  options: { vps?: boolean; ownCore?: boolean; uncensored?: boolean; harness?: string; model?: string } = {},
+  options: { vps?: boolean; ownCore?: boolean; uncensored?: boolean; free?: boolean; harness?: string; model?: string } = {},
 ): string | undefined {
   const settings = getAppSettings(db);
   if (!settings.systemPromptEnabled) return undefined;
@@ -51,6 +52,7 @@ export function cloudroomSystemPrompt(
     vps: options.vps ? "on" : "",
     director: getInstalledPlugin(db, DIRECTOR_PLUGIN_ID)?.enabled ? "on" : "",
     uncensored: options.uncensored ? "on" : "",
+    free: options.free ? "on" : "",
   });
   // Cloud applies targeted rules in Core at spawn time so loops, snapshots, and cross-harness children stay exact.
   return kind === "local"

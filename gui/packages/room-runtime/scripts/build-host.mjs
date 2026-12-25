@@ -12,6 +12,7 @@ import {
   buildNodeEsmEntry,
   copyDirectory,
   pruneUnreferencedChunks,
+  roomRuntimeHostDependencies,
 } from "../../../scripts/build-utils.mjs";
 
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
@@ -20,11 +21,6 @@ const workspaceRoot = resolve(packageRoot, "..", "..");
 const hostPackageRoot = resolve(packageRoot, "host-package");
 const hostDaemonSource = resolve(workspaceRoot, "apps", "host-daemon", "dist");
 const hostDaemonTarget = resolve(hostPackageRoot, "host-daemon", "dist");
-const dependencyNames = [
-  "@parcel/watcher",
-  "fs-native-extensions",
-  "node-pty",
-];
 const hostDaemonFiles = [
   "room-parcel-watcher-child.mjs",
   "room-plugin-host-worker.mjs",
@@ -35,15 +31,8 @@ const hostDaemonFiles = [
 const sourcePackageJson = JSON.parse(
   await readFile(resolve(packageRoot, "package.json"), "utf8"),
 );
-const dependencies = Object.fromEntries(
-  dependencyNames.map((name) => {
-    const version = sourcePackageJson.dependencies?.[name];
-    if (typeof version !== "string") {
-      throw new Error(`Missing Cloudroom host dependency ${name}`);
-    }
-    return [name, version];
-  }),
-);
+const { dependencies, optionalDependencies, integrity } =
+  await roomRuntimeHostDependencies(packageRoot);
 
 await rm(hostPackageRoot, { force: true, recursive: true });
 await buildNodeEsmEntry({
@@ -91,6 +80,10 @@ for (const fileName of hostDaemonFiles) {
 }
 
 await copyFile(
+  resolve(scriptsDir, "install-locked.mjs"),
+  resolve(hostPackageRoot, "dist", "install-locked.mjs"),
+);
+await copyFile(
   resolve(packageRoot, "README.md"),
   resolve(hostPackageRoot, "README.md"),
 );
@@ -110,6 +103,8 @@ await writeFile(
       files: ["dist", "host-daemon", "README.md"],
       engines: sourcePackageJson.engines,
       dependencies,
+      optionalDependencies,
+      dependencyIntegrity: integrity,
     },
     null,
     2,

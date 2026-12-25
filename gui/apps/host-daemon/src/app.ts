@@ -39,7 +39,7 @@ import type { HostDaemonLocalApiConfig } from "./local-api-config.js";
 import { startLocalApiServer, type LocalApiServer } from "./local-api.js";
 import type { HostDaemonLogger } from "./logger.js";
 import { MachineEnvironment } from "./machine-environment.js";
-import { startMemoryGuard } from "./memory-guard.js";
+import { isMemoryLow, startMemoryGuard } from "./memory-guard.js";
 import { PluginHostManager } from "./plugin-host-manager.js";
 import { createProtocolSelfUpdater } from "./protocol-self-update.js";
 import {
@@ -70,7 +70,9 @@ const APP_TIMING = {
   interruptRetryMs: 1_000,
   interruptWaitCapMs: 10_000,
   idleReapAgeMs: 30 * 60 * 1_000,
-  idleReapIntervalMs: 5 * 60 * 1_000,
+  liteIdleReapAgeMs: 3 * 60 * 1_000,
+  lowMemoryIdleReapAgeMs: 10 * 60 * 1_000,
+  idleReapIntervalMs: 60 * 1_000,
   shellEnvTtlMs: 10_000,
 } as const;
 
@@ -82,6 +84,8 @@ interface IdleReaperTimer {
 }
 
 interface StartIdleProviderSessionReaperArgs {
+  isLiteMode?: () => boolean;
+  isMemoryLow: () => Promise<boolean>;
   keepsSession?: (threadId: string) => boolean;
   logger: HostDaemonLogger;
   nowMs: () => number;
@@ -339,12 +343,20 @@ export function startIdleProviderSessionReaper(
   const tick = (): void => {
     if (active) return;
     active = true;
-    void args.runtimeManager
-      .reapIdleProviderSessions({
-        idleForMs: APP_TIMING.idleReapAgeMs,
-        nowMs: args.nowMs(),
-        ...(args.keepsSession ? { keepsSession: args.keepsSession } : {}),
-      })
+    void args
+      .isMemoryLow()
+      .catch(() => false)
+      .then((low) =>
+        args.runtimeManager.reapIdleProviderSessions({
+          idleForMs: args.isLiteMode?.()
+            ? APP_TIMING.liteIdleReapAgeMs
+            : low
+              ? APP_TIMING.lowMemoryIdleReapAgeMs
+              : APP_TIMING.idleReapAgeMs,
+          nowMs: args.nowMs(),
+          ...(args.keepsSession ? { keepsSession: args.keepsSession } : {}),
+        }),
+      )
       .then((outcome) => {
         if (outcome.reapedSessions.length === 0) return;
         args.logger.info(
@@ -721,6 +733,8 @@ export async function createHostDaemonApp(
   };
 
   const idleReaper = startIdleProviderSessionReaper({
+    isLiteMode: () => connection.liteMode,
+    isMemoryLow,
     keepsSession: (threadId) =>
       threadAwaitsWake(options.dataDir, threadId, options.logger),
     logger: options.logger,

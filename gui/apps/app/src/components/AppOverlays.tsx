@@ -23,6 +23,7 @@ import { MoveToApplicationsPrompt } from "./MoveToApplicationsPrompt";
 import { PartnerCard } from "./PartnerCard";
 import { PlanLoops } from "./PlanLoops";
 import { ProviderCliInstallLogDialogHost } from "./provider-cli/provider-cli-install";
+import { ReleaseNotesCard } from "./ReleaseNotesCard";
 import { RoomCliPopup } from "./RoomCliPopup";
 import { ProviderLoginListener } from "./settings/ProviderLoginButton";
 import { SharedThreadOpener } from "./SharedThreadOpener";
@@ -76,6 +77,7 @@ export function AppOverlays() {
           <HalfOffPopup />
           <RoomCliPopup />
           <StarPrompt />
+          <ReleaseNotesCard />
           <SharedThreadOpener />
         </>
       ) : null}
