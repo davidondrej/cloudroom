@@ -51,6 +51,8 @@ const STATUS = [
   "--untracked-files=all",
   "--ignore-submodules=none",
 ];
+// Unmerged paths in `STATUS`: committing them would bury the conflict (#5194).
+const UNMERGED = /^(?:DD|AU|UD|UA|DU|AA|UU) /mu;
 // Verifies HEAD's commit, trees, and blobs plus this worktree's index objects
 // exist locally without triggering a promisor fetch (#2189).
 const CHECK_OBJECTS = [
@@ -105,6 +107,8 @@ const COPY = {
     return stat.isFile() || stat.isDirectory() || stat.isSymbolicLink();
   },
 };
+
+export const UNMERGED_REASON = "it has unresolved conflicts";
 
 /** Safe error details reported when `saveWorktreeWork` keeps the folder. */
 export interface WorktreeSaveError {
@@ -174,6 +178,8 @@ function describeWorktreeSaveError(error: unknown): WorktreeSaveError {
     reason = "files changed during save";
   } else if (tag === "Submodule changes") {
     reason = "a submodule has uncommitted changes";
+  } else if (tag === "Unmerged changes") {
+    reason = UNMERGED_REASON;
   } else if (typeof rawCode === "string") {
     reason =
       ERRNO_REASONS[rawCode] ??
@@ -312,6 +318,7 @@ export async function saveWorktreeWork(
     }
     const own = ignored !== null && "own" in ignored ? ignored.own : null;
     const status = await git(folder, STATUS);
+    if (UNMERGED.test(status)) throw new Error("Unmerged changes");
     const deleted = status
       .split(/\r?\n/u)
       .filter((line) => line.slice(0, 2).includes("D")).length;
@@ -334,16 +341,11 @@ export async function saveWorktreeWork(
     }
     const on = `${tip}\nrefs/heads/${branch}`;
     if (status !== "") {
-      let busy = (
-        await git(folder, [
-          "rev-parse",
-          ...UNDER_WAY.flatMap((name) => ["--git-path", name]),
-        ])
-      )
-        .split(/\r?\n/u)
-        .some((file) => file !== "" && existsSync(path.resolve(folder, file)));
-      for (const name of UNDER_WAY_REFS) busy ||= await hasRef(folder, name);
+      const busy = await operationUnderWay(folder);
       await still(on);
+      // A merge may have started since the first look.
+      if (UNMERGED.test(await git(folder, STATUS)))
+        throw new Error("Unmerged changes");
       await git(folder, ["add", "-A"]);
       // `git commit` finishes an operation under way, as it always did.
       if (busy) {
@@ -416,6 +418,40 @@ export async function saveWorktreeWork(
       );
     onError?.(describeWorktreeSaveError(error));
     return null;
+  }
+}
+
+/** Whether `folder` has unmerged paths; false when Git can't tell (#5194). */
+export async function hasUnmergedPaths(folder: string): Promise<boolean> {
+  return UNMERGED.test(await git(folder, STATUS).catch(() => ""));
+}
+
+/** Whether a merge, rebase, cherry-pick or revert is under way in `folder`. */
+async function operationUnderWay(folder: string): Promise<boolean> {
+  let busy = (
+    await git(folder, [
+      "rev-parse",
+      ...UNDER_WAY.flatMap((name) => ["--git-path", name]),
+    ])
+  )
+    .split(/\r?\n/u)
+    .some((file) => file !== "" && existsSync(path.resolve(folder, file)));
+  for (const name of UNDER_WAY_REFS) busy ||= await hasRef(folder, name);
+  return busy;
+}
+
+/**
+ * Whether `folder` holds work Git hasn't committed: changes, untracked files,
+ * or an operation under way. True when Git can't tell; false with no folder.
+ */
+export async function worktreeHasWork(folder: string): Promise<boolean> {
+  if (!existsSync(folder)) return false;
+  try {
+    return (
+      (await git(folder, STATUS)) !== "" || (await operationUnderWay(folder))
+    );
+  } catch {
+    return true;
   }
 }
 

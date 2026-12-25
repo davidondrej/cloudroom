@@ -908,10 +908,12 @@ function LoopRepoTag({
   projectId,
   label,
   github,
+  hidden,
 }: {
   projectId: string | null | undefined;
   label: string;
   github: string | null;
+  hidden: boolean;
 }) {
   return (
     <>
@@ -930,6 +932,9 @@ function LoopRepoTag({
         title={github ?? label}
       >
         {label}
+        {hidden ? (
+          <span className="text-subtle-foreground"> (hidden)</span>
+        ) : null}
       </AutomationMetadataItem>
     </>
   );
@@ -1105,7 +1110,7 @@ function PausedLoopCard({
   // The line under the name: a device code to enter, why the last Reconnect failed, or why the loop paused.
   const line = waiting && code ? `Enter code ${code} on OpenAI's page` : error ?? (login ? cloudLoginTitle(login) : paused.reason);
   const button =
-    "relative flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-primary/35 px-2.5 text-xs font-medium text-primary hover:border-primary/70 hover:bg-primary/15 disabled:cursor-default disabled:opacity-60";
+    "relative flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-foreground/15 px-2.5 text-xs font-medium text-primary hover:border-foreground/40 hover:bg-primary/15 disabled:cursor-default disabled:opacity-60";
   const quietButton =
     "relative flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-foreground/15 px-2.5 text-xs font-medium text-muted-foreground hover:border-foreground/30 hover:bg-state-hover hover:text-foreground disabled:cursor-default disabled:opacity-60";
   return (
@@ -1552,6 +1557,29 @@ function sortByName(
   );
 }
 
+function isCompletedLocalOneShot({ automation }: OverviewEntry, now: number): boolean {
+  if ("problem" in automation) return false;
+  return (
+    getOneShotLifecycle({
+      enabled: automation.enabled,
+      trigger: automation.trigger,
+      runCount: automation.runCount,
+      lastRunStatus: automation.lastRunStatus,
+      now,
+    }) === "completed"
+  );
+}
+
+function isCompletedCloudOneShot(automation: CloudAutomation): boolean {
+  return (
+    !automation.enabled &&
+    automation.cron === null &&
+    !isCloudWebhook(automation) &&
+    automation.runs > 0 &&
+    !automation.last_error
+  );
+}
+
 function cloudLifecycleSortRank(automation: CloudAutomation): number {
   const once = automation.cron === null && !isCloudWebhook(automation);
   if (!automation.enabled) return once && automation.runs > 0 ? 3 : 2;
@@ -1794,7 +1822,9 @@ export function AutomationOverviewView({
   );
 
   const repoOf = (projectId: string | null | undefined, fallback?: string) => {
-    const project = templates?.projects?.find((item) => item.id === projectId);
+    const visible = templates?.projects?.find((item) => item.id === projectId);
+    const hidden = visible ? undefined : templates?.hiddenProjects?.find((item) => item.id === projectId);
+    const project = visible ?? hidden;
     const github = project?.github ?? null;
     return {
       label:
@@ -1803,6 +1833,7 @@ export function AutomationOverviewView({
         fallback ??
         (projectId === PERSONAL_PROJECT_ID ? "Personal" : "Other"),
       github,
+      hidden: hidden !== undefined,
     };
   };
   const dialogContext = (
@@ -1877,7 +1908,7 @@ export function AutomationOverviewView({
     const repo = repoOf(projectId, fallback);
     repos.set(id, {
       id,
-      label: repo.label,
+      label: repo.hidden ? `${repo.label} (hidden)` : repo.label,
       icon: repo.github ? "GithubLogo" : "Laptop",
       count: 1,
       title: repo.github ?? repo.label,
@@ -1886,17 +1917,19 @@ export function AutomationOverviewView({
   for (const entry of entries ?? []) {
     if (isActiveEntry(entry) || localPause(entry.automation))
       countRepo(entry.project.id, entry.project.name);
-    else offCount += 1;
+    else if (!isCompletedLocalOneShot(entry, now)) offCount += 1;
   }
   for (const automation of cloudRows) {
     if (automation.enabled || cloudPause(automation))
       countRepo(automation.project_id);
-    else offCount += 1;
+    else if (!isCompletedCloudOneShot(automation)) offCount += 1;
   }
   const repoItems = [...repos.values()].sort(
     (left, right) =>
       right.count - left.count || left.label.localeCompare(right.label),
   );
+  const visibleLoopCount =
+    repoItems.reduce((sum, item) => sum + item.count, 0) + offCount;
   const activeScope =
     scope === "all" || scope === "off" || repos.has(scope) ? scope : "all";
   // A picked repo that left the menu stays on All, so turning its loop back on doesn't hide the rest (#2869).
@@ -2104,11 +2137,19 @@ export function AutomationOverviewView({
       const offRest = [
         ...visibleEntries
           .filter(
-            (entry) => !isActiveEntry(entry) && !localPause(entry.automation),
+            (entry) =>
+              !isActiveEntry(entry) &&
+              !localPause(entry.automation) &&
+              !isCompletedLocalOneShot(entry, now),
           )
           .map(localItem),
         ...visibleCloud
-          .filter((automation) => !automation.enabled && !cloudPause(automation))
+          .filter(
+            (automation) =>
+              !automation.enabled &&
+              !cloudPause(automation) &&
+              !isCompletedCloudOneShot(automation),
+          )
           .map(cloudItem),
       ];
       const offItems =
@@ -2348,7 +2389,7 @@ export function AutomationOverviewView({
         {
           id: "installed",
           label: "Overview",
-          count: loading ? undefined : entries.length + cloudRows.length,
+          count: loading ? undefined : visibleLoopCount,
         },
         {
           id: "review",
@@ -2436,11 +2477,16 @@ export function AutomationOverviewView({
         </ResourceCollectionViewport>
       ) : activeMode === "templates" && templates ? (
         <ResourceCollectionViewport scrollId="automations-templates">
-          <LoopTemplatesView
+          {/* Until the projects load, a card can't tell which repos run it, so it would wrongly offer Add. */}
+          {templates.projects === null ? (
+            <DelayedLoading>
+              <ResourceListState state="loading" message="Loading templates" />
+            </DelayedLoading>
+          ) : <LoopTemplatesView
             entries={entries}
             cloudRows={cloudRows}
             templates={templates}
-          />
+          />}
         </ResourceCollectionViewport>
       ) : emptyOverview && templates ? (
         <ResourceCollectionViewport scrollId="automations-empty-overview">

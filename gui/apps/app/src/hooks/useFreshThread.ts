@@ -2,12 +2,12 @@ import { useCallback } from "react";
 import {
   buildFreshThreadRequest,
   type FollowUpExecutionSelection,
+  getThreadRoutePath,
 } from "@cloudroom/client-core";
 import type { Thread } from "@cloudroom/domain";
 import { useRouteNavigate } from "@/components/ui/app-route-anchor";
 import { useCreateThread } from "@/hooks/mutations/thread-runtime-mutations";
 import { useArchiveThreadAndChildren } from "@/hooks/mutations/thread-state-mutations";
-import { getThreadRoutePath } from "@/lib/route-paths";
 
 /**
  * "Fresh thread" on the context card: opens a new thread in the same folder

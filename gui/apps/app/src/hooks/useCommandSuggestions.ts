@@ -14,14 +14,15 @@ import {
 } from "./queries/project-queries";
 import {
   commandCatalogCacheKey,
-  readCachedCommandCatalog,
+  hasFreshCommandCatalog,
 } from "@/lib/command-catalog-cache";
+import type { LiveTypeaheadConfig } from "@/components/promptbox/prompt-box-types";
 import { COPY_COMMAND_NAME } from "./useCopyCommand";
 
 interface UseCommandSuggestionsArgs {
   projectId: string | undefined;
   providerId: string | undefined;
-  commandScope: "new-thread" | "thread";
+  commandScope: LiveTypeaheadConfig["commandScope"];
   skillsTrigger: PromptMentionCommandTrigger | null;
   promptActions?: readonly CommandSuggestionPromptAction[];
   environmentId: string | null;
@@ -34,6 +35,7 @@ interface UseCommandSuggestionsArgs {
 }
 
 const COMMAND_CATALOG_PREFETCH_STALE_TIME_MS = 30_000;
+const inflightCatalogPrefetches = new Set<string>();
 
 const COPY_COMMAND_SUGGESTION: ProviderCommandSuggestion = {
   kind: "command",
@@ -170,21 +172,29 @@ export function useCommandSuggestions(
       hostId: prefetchHostId,
       threadId: prefetchThreadId,
     });
-    // Desktop composers autofocus on every mount, so warm only a project
-    // with no saved list there.
+    // Desktop composers autofocus on every mount. Refresh any list saved from
+    // an earlier session once in the background, then skip repeat prefetches.
+    const cacheKey = commandCatalogCacheKey(
+      prefetchProjectId,
+      prefetchProviderId,
+    );
     if (
       !isPointerCoarse &&
-      readCachedCommandCatalog(
-        commandCatalogCacheKey(prefetchProjectId, prefetchProviderId),
-      ) !== null
+      (hasFreshCommandCatalog(cacheKey) ||
+        inflightCatalogPrefetches.has(cacheKey))
     ) {
       return;
     }
-    void queryClient.prefetchQuery({
-      ...catalogQuery,
-      retry: false,
-      staleTime: COMMAND_CATALOG_PREFETCH_STALE_TIME_MS,
-    });
+    inflightCatalogPrefetches.add(cacheKey);
+    void queryClient
+      .prefetchQuery({
+        ...catalogQuery,
+        retry: false,
+        staleTime: COMMAND_CATALOG_PREFETCH_STALE_TIME_MS,
+      })
+      .finally(() => {
+        inflightCatalogPrefetches.delete(cacheKey);
+      });
   }, [
     isPointerCoarse,
     prefetchEnvironmentId,
@@ -211,10 +221,10 @@ export function useCommandSuggestions(
     for (const rawCommand of commandsQuery.data?.commands ?? []) {
       let suggestion = toProviderCommandSuggestion(rawCommand);
       if (
-        args.commandScope !== "thread" &&
         suggestion.source === "command" &&
         suggestion.origin === "builtin" &&
-        (suggestion.name === "compact" || suggestion.name === "teleport")
+        ((suggestion.name === "compact" && args.commandScope === "new-thread") ||
+          (suggestion.name === "teleport" && args.commandScope !== "thread"))
       ) {
         continue;
       }
@@ -230,7 +240,7 @@ export function useCommandSuggestions(
     }
 
     const appCommands =
-      args.commandScope === "thread" ? [COPY_COMMAND_SUGGESTION] : [];
+      args.commandScope !== "new-thread" ? [COPY_COMMAND_SUGGESTION] : [];
     // The user's own command wins its name; the action stays in the + menu.
     const preferred = [
       ...appCommands,

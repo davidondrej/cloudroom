@@ -4,9 +4,9 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { appToast } from "@/components/ui/app-toast";
-import { useCloudroomAccount, type CloudDisk, type CloudRestore } from "@/hooks/queries/cloudroom-queries";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { sdk } from "@/lib/sdk";
+import { useCloudroomAccount, type CloudRestore } from "@/hooks/queries/cloudroom-queries";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { sdk } from "@/lib/net/sdk";
 import { inNativeApp, openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
 import { limitDay } from "@/components/CloudQueue";
 
@@ -17,7 +17,7 @@ async function askForMoreUsage() {
 }
 
 /** The next plan up at a cloud limit (docs/scopes/pricing.md). Ultra has none, so it only asks the team. */
-const UPGRADES: Record<string, { name: string; price: string }> = {
+export const UPGRADES: Record<string, { name: string; price: string }> = {
   free: { name: "Pro", price: "$50/mo" },
   pro: { name: "Super", price: "$150/mo" },
   super: { name: "Ultra", price: "$500/mo" },
@@ -46,7 +46,7 @@ export function CloudUsageLimitNotice({ launchCap = false, onRunLocal, className
         <p className="flex items-center gap-2.5 text-base font-semibold text-foreground">
           <Icon name="Cloud" className="size-[18px] shrink-0 text-muted-foreground" aria-hidden />
           {launchCap
-            ? day ? `Free's 10 Cloud threads are used up until ${day}` : "You used Free's 10 Cloud threads this month"
+            ? day ? `Free's 10 Cloud threads are used up until ${day}` : "You used Free's 10 Cloud threads"
             : day ? `You're out of Cloud Credits until ${day}` : "You're out of Cloud Credits"}
         </p>
         {onRunLocal && <p className="pl-7 text-sm text-muted-foreground">Your message is saved and runs when Cloud is back. Or run it on your computer now, for free.</p>}
@@ -70,7 +70,7 @@ export function CloudUsageLimitNotice({ launchCap = false, onRunLocal, className
             ))}
             <Button type="button" size="sm" variant="outline" onClick={() => openUpgrade("limit_notice_pack")}>Other</Button>
           </>}
-          {plan !== "free" && !upgrade && (ask.isSuccess
+          {!UPGRADES[plan] && (ask.isSuccess
             ? <p role="status" className="text-sm text-muted-foreground">Sent. The Cloudroom team will reach out to set up a quick call.</p>
             : <Button type="button" size="sm" variant="outline" disabled={ask.isPending} onClick={() => ask.mutate()}>Ask for more usage</Button>)}
         </div>
@@ -78,56 +78,6 @@ export function CloudUsageLimitNotice({ launchCap = false, onRunLocal, className
       {ask.error && <p role="alert" className="pl-7 text-sm text-destructive">{ask.error.message}</p>}
     </div>
   );
-}
-
-const gb = (bytes: number) => Number((bytes / 1e9).toFixed(1));
-
-/** A full cloud disk, as one pill above the composer. No upgrade: every plan has the same disk (ADR 0282). Its button clears
- *  caches and builds while the agent is paused, and the waiting message then sends by itself. While the disk is only almost
- *  full the agent still works, so it asks once first: clearing removes the node_modules its commands may be using (#4169).
- *  The answer counts only 600 ms after the ask, so a quick second click or a held Enter can't give it. After a successful clear it
- *  always asks first, since the status can still say paused from before the clear. A new low or full state asks afresh.
- *  The server shows it only once Core has measured the disk. On a VPS the host shares the disk, so clearing this thread alone often can't free enough (#3210). */
-export function CloudDiskNotice({ threadId, disk, vps = false }: { threadId: string; disk: CloudDisk; vps?: boolean }) {
-  const client = useQueryClient();
-  const [dismissed, setDismissed] = useState(false);
-  const [askedAt, setAskedAt] = useState<number | null>(null);
-  const [cleared, setCleared] = useState(false);
-  const [wasPaused, setWasPaused] = useState(disk.paused);
-  if (wasPaused !== disk.paused) { setWasPaused(disk.paused); setAskedAt(null); } // a new low/full state asks afresh
-  const clear = useMutation({
-    mutationFn: () => sdk.cloudroom.clearDisk(threadId),
-    onSuccess: ({ freedBytes: freed }) => { setCleared(true); return freed >= 5e8
-      ? appToast.success(`Cleared ${gb(freed)} GB of caches and builds.`)
-      : appToast.warning(`Only ${gb(freed)} GB of caches and builds to clear. The rest of the disk is other files.`); },
-    onError: (error) => appToast.error(error.message),
-    // Stays pending until the disk status refreshes, so a stale pill can't clear again.
-    onSettled: () => { setAskedAt(null); return client.invalidateQueries({ queryKey: ["cloudroom-thread", threadId] }); },
-  });
-  if (dismissed) return null;
-  const ask = !disk.paused || cleared;
-  const measured = disk.reason === "disk_capacity";
-  const used = measured ? disk.usedBytes : null;
-  const total = used !== null && disk.totalBytes ? disk.totalBytes : null;
-  const divider = <span aria-hidden className="h-3.5 w-px shrink-0 bg-border" />;
-  return (<>
-    <div role="alert" aria-label="Cloud disk full" className="flex min-w-0 max-w-full items-center gap-2 justify-self-center rounded-full border border-border bg-background py-1 pl-3 pr-1.5 text-xs text-muted-foreground">
-      <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-warning" />
-      <span className="truncate text-foreground">{!measured ? "Can't check cloud disk" : disk.paused ? "Cloud disk is full" : "Cloud disk is almost full"}</span>
-      {used !== null && total !== null && <span className="shrink-0 tabular-nums">{gb(used)} / {gb(total)} GB</span>}
-      {divider}
-      {measured && (
-        <>
-          <button type="button" disabled={clear.isPending} onClick={() => !ask ? clear.mutate() : askedAt === null ? setAskedAt(performance.now()) : performance.now() - askedAt >= 600 && clear.mutate()} onKeyDown={(event) => event.repeat && event.preventDefault()} className="flex shrink-0 cursor-pointer items-center gap-1 text-foreground underline underline-offset-2 disabled:opacity-50">
-            <Icon name="Trash2" className="size-3" aria-hidden />{clear.isPending ? "Clearing…" : ask && askedAt !== null ? "Removes node_modules & builds. Clear?" : "Clear caches & builds"}
-          </button>
-          {divider}
-        </>
-      )}
-      <button type="button" aria-label="Dismiss" className="flex size-5 shrink-0 cursor-pointer items-center justify-center text-muted-foreground hover:text-foreground" onClick={() => setDismissed(true)}><Icon name="X" className="size-3" aria-hidden /></button>
-    </div>
-    {vps && measured && disk.paused && <p className="justify-self-center px-3 text-center text-xs text-muted-foreground">Free space on the VPS too: other projects, Docker images, logs.</p>}
-  </>);
 }
 
 /** During an outage (ADR 20261113-202742): continue from the thread's older copy instead of waiting. It asks once more,

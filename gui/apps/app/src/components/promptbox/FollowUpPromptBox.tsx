@@ -19,7 +19,7 @@ import type {
   ThreadTimelineActivePromptMode,
 } from "@cloudroom/domain";
 import type { ComposerView, PluginComposerScope } from "@cloudroom/plugin-sdk";
-import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
+import type { ComposerTextEffectSource } from "@/lib/composer/registry";
 import { modifierSubmitShortcutLabel } from "./modifier-submit-shortcut";
 import { isKeyboardFocusTarget } from "@/components/layout/useMobileVisualViewportHeight";
 import { ComposerBannersSlot } from "@/components/plugin/PluginComposerBanners";
@@ -46,10 +46,8 @@ import {
   type TypeaheadConfig,
 } from "@/components/promptbox/PromptBoxInternal";
 import { usePromptModePermissionDisplay } from "@/components/promptbox/usePromptModePermissionDisplay";
-import {
-  usePromptVoice,
-  type PromptVoiceTarget,
-} from "@/components/promptbox/usePromptVoice";
+import { usePromptVoice } from "@/components/promptbox/usePromptVoice";
+import type { PromptVoiceTarget } from "@/hooks/useUnsentVoice";
 import type { FeatureUsageExecution } from "@/lib/feature-usage";
 import { PermissionModePicker } from "@/components/pickers/PermissionModePicker";
 import {
@@ -149,7 +147,7 @@ export interface FollowUpComposerProps {
   steerActiveThreadOnEnter: boolean;
   submitMode: FollowUpSubmitMode;
   threadRuntimeDisplayStatus: ThreadRuntimeDisplayStatus;
-  /** Where voice text lands, and how it is sent, if the user leaves before transcription finishes. */
+  /** The chat voice recordings belong to: where their text lands, and how it is sent, after the user leaves. */
   voiceTarget?: PromptVoiceTarget;
 }
 
@@ -161,6 +159,8 @@ export interface FollowUpPromptBoxProps {
   id?: string;
   attachments: AttachmentsConfig;
   stack: ReactNode | null;
+  header?: ReactNode;
+  submitBlockedReason?: string | null;
   activePromptMode?: ThreadTimelineActivePromptMode | null;
   composer: FollowUpComposerProps | null;
   environmentSummary: ReactNode | null;
@@ -238,6 +238,8 @@ function FollowUpPromptBoxWithComposer({
   id,
   attachments,
   stack,
+  header,
+  submitBlockedReason = null,
   activePromptMode = null,
   composer,
   environmentSummary,
@@ -763,36 +765,42 @@ function FollowUpPromptBoxWithComposer({
         }
         heightAnimationKey={isInteractionExpanded ? "expanded" : "compact"}
         mentionMenuPlacement="top"
+        header={header}
         submission={{
           label: composer.submitLabel,
           icon: composer.submitIcon,
           onStop: onStopRuntime,
           isSubmitting: composer.isFollowUpSubmitting,
           disabled:
+            submitBlockedReason !== null ||
             !canSubmit ||
             composer.isFollowUpSubmitting ||
             (steerOnPrimarySubmit && !composer.canModifierSubmit),
-          onModifierSubmit,
-          onHardQueueSubmit: composer.onHardQueueSubmit,
-          title: composer.isFollowUpSubmitting
-            ? "Submitting..."
-            : canSubmit && composer.submitTitle !== undefined
-              ? composer.submitTitle
-              : isStopping
-                ? "Queue for after the stop (Enter)"
-                : canQueueFollowUp
-                  ? steerOnPrimarySubmit
-                    ? isSteeringWhenReady
-                      ? `Steer when ready (Enter)${modifierSubmitHint("queue")}`
-                      : `Steer current run (Enter)${modifierSubmitHint("queue")}`
-                    : `Queue follow-up (Enter)${modifierSubmitHint("steer")}`
-                  : isLoadingExecutionOptions
-                    ? "Loading models..."
-                    : isLoadingPendingInteractions
-                      ? "Checking pending interactions..."
-                      : isUnavailable
-                        ? "Unavailable"
-                        : "Submit (Enter)",
+          onModifierSubmit:
+            submitBlockedReason !== null ? undefined : onModifierSubmit,
+          onHardQueueSubmit:
+            submitBlockedReason !== null ? undefined : composer.onHardQueueSubmit,
+          title:
+            submitBlockedReason ??
+            (composer.isFollowUpSubmitting
+              ? "Submitting..."
+              : canSubmit && composer.submitTitle !== undefined
+                ? composer.submitTitle
+                : isStopping
+                  ? "Queue for after the stop (Enter)"
+                  : canQueueFollowUp
+                    ? steerOnPrimarySubmit
+                      ? isSteeringWhenReady
+                        ? `Steer when ready (Enter)${modifierSubmitHint("queue")}`
+                        : `Steer current run (Enter)${modifierSubmitHint("queue")}`
+                      : `Queue follow-up (Enter)${modifierSubmitHint("steer")}`
+                    : isLoadingExecutionOptions
+                      ? "Loading models..."
+                      : isLoadingPendingInteractions
+                        ? "Checking pending interactions..."
+                        : isUnavailable
+                          ? "Unavailable"
+                          : "Submit (Enter)"),
           isRunning: canStopRuntime,
         }}
         typeahead={typeahead}

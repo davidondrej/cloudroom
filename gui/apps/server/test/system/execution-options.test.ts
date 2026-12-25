@@ -625,6 +625,7 @@ describe("resolveSystemExecutionOptions", () => {
         "pi",
         "acp-hermes-agent",
         "acp-cursor",
+        "acp-dsh",
       ]);
       expect(response.modelLoadError).toEqual({
         providerId: "codex",
@@ -1005,7 +1006,7 @@ describe("resolveSystemExecutionOptions", () => {
     );
   });
 
-  it("hides custom models while streamer mode is on and restores them when it is off", async () => {
+  it("lists custom models whether streamer mode is on or off", async () => {
     await withTestHarness(
       {
         customModels: [
@@ -1045,7 +1046,10 @@ describe("resolveSystemExecutionOptions", () => {
           ...getAppSettings(harness.db),
           streamerMode: true,
         });
-        expect(await listModelIds()).toEqual(["claude-opus-5"]);
+        expect(await listModelIds()).toEqual([
+          "claude-opus-5",
+          "claude-example-preview",
+        ]);
 
         setAppSettings(harness.db, {
           ...getAppSettings(harness.db),
@@ -1330,7 +1334,7 @@ describe("resolveSystemExecutionOptions", () => {
         registry.markRegistrationsSettled();
 
         expect((await providersPromise).map((provider) => provider.id)).toEqual(
-          ["claude-code", "codex", "acp-antigravity", "pi", "acp-hermes-agent", "acp-cursor"],
+          ["claude-code", "codex", "acp-antigravity", "pi", "acp-hermes-agent", "acp-cursor", "acp-dsh"],
         );
       },
     );

@@ -18,6 +18,7 @@ const STARTING_MACHINE_OPTIONS: ReadonlyArray<{
   value: StartingMachine;
 }> = [
   { label: "Cloud", value: "cloud" },
+  { label: "Local", value: "local" },
   { label: "Last used", value: "last" },
 ];
 
@@ -54,6 +55,23 @@ export function DefaultsSettingsSection() {
               });
           }}
           aria-label="Remove AI co-authors"
+        />
+      </SettingsWithControl>
+      <SettingsWithControl
+        label="Cloudroom Inference in local open-source harnesses"
+        description="Automatically add Cloudroom models (billed to Cloud Credits) for Local threads on this computer in Pi, opencode, Kilo, Hermes, A0 Lite, omp, and Kimi."
+      >
+        <Switch
+          checked={settings?.cloudroomInferenceEnabled ?? true}
+          disabled={!settings || updateSettings.isPending}
+          onCheckedChange={(enabled) => {
+            if (settings)
+              updateSettings.mutate({
+                ...settings,
+                cloudroomInferenceEnabled: enabled,
+              });
+          }}
+          aria-label="Cloudroom Inference in local open-source harnesses"
         />
       </SettingsWithControl>
       <SettingsWithControl

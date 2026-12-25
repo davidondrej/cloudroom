@@ -1,9 +1,9 @@
-import { useQueries, type UseQueryResult } from "@tanstack/react-query";
 import { useMemo } from "react";
+import { useQueries } from "@tanstack/react-query";
 import type { PendingInteraction } from "@cloudroom/domain";
-import { sdk } from "@/lib/sdk";
-import { REALTIME_OWNED_NO_FOCUS_QUERY_POLICY } from "./query-policies";
+import { sdk } from "@/lib/net/sdk";
 import { threadPendingInteractionsQueryKey } from "./query-keys";
+import { REALTIME_OWNED_NO_FOCUS_QUERY_POLICY } from "./query-policies";
 import { getLatestPendingInteraction } from "./thread-queries";
 
 export interface ChildThreadPendingAttentionSource {
@@ -23,6 +23,11 @@ export interface ChildThreadPendingAttention {
 export const EMPTY_CHILD_THREAD_PENDING_ATTENTION: readonly ChildThreadPendingAttention[] =
   Object.freeze([]);
 
+const NO_INTERACTION_RESULTS: readonly (
+  | readonly PendingInteraction[]
+  | undefined
+)[] = Object.freeze([]);
+
 export function collectChildThreadPendingAttention(
   children: readonly ChildThreadPendingAttentionSource[],
   interactionsByThreadId: ReadonlyMap<
@@ -30,78 +35,62 @@ export function collectChildThreadPendingAttention(
     readonly PendingInteraction[] | undefined
   >,
 ): readonly ChildThreadPendingAttention[] {
-  const items: ChildThreadPendingAttention[] = [];
-  for (const child of children) {
-    if (!child.hasPendingInteraction) {
-      continue;
-    }
-    const interaction = getLatestPendingInteraction(
-      interactionsByThreadId.get(child.id),
-    );
-    if (!interaction) {
-      continue;
-    }
-    items.push({
-      childThreadId: child.id,
-      childTitle: child.title,
-      href: child.href,
-      interaction,
-    });
-  }
-  return items.length === 0 ? EMPTY_CHILD_THREAD_PENDING_ATTENTION : items;
-}
-
-const EMPTY_INTERACTION_LISTS: readonly (
-  | readonly PendingInteraction[]
-  | undefined
-)[] = Object.freeze([]);
-
-function combinePendingInteractionLists(
-  results: UseQueryResult<readonly PendingInteraction[]>[],
-): readonly (readonly PendingInteraction[] | undefined)[] {
-  return results.length === 0
-    ? EMPTY_INTERACTION_LISTS
-    : results.map((result) => result.data);
+  const entries = children.reduce<ChildThreadPendingAttention[]>(
+    (acc, child) => {
+      if (!child.hasPendingInteraction) {
+        return acc;
+      }
+      const latest = getLatestPendingInteraction(
+        interactionsByThreadId.get(child.id),
+      );
+      if (latest) {
+        acc.push({
+          childThreadId: child.id,
+          childTitle: child.title,
+          href: child.href,
+          interaction: latest,
+        });
+      }
+      return acc;
+    },
+    [],
+  );
+  return entries.length === 0 ? EMPTY_CHILD_THREAD_PENDING_ATTENTION : entries;
 }
 
 export function useChildThreadPendingAttention(
   children: readonly ChildThreadPendingAttentionSource[],
   options?: { enabled?: boolean },
 ): readonly ChildThreadPendingAttention[] {
-  const enabled = options?.enabled ?? true;
-  const pendingChildIds = useMemo(
-    () =>
-      children
-        .filter((child) => child.hasPendingInteraction)
-        .map((child) => child.id),
+  const active = options?.enabled ?? true;
+  const flaggedChildren = useMemo(
+    () => children.filter((child) => child.hasPendingInteraction),
     [children],
   );
 
-  const interactionLists = useQueries({
-    queries: pendingChildIds.map((threadId) => ({
-      queryKey: threadPendingInteractionsQueryKey(threadId),
-      queryFn: ({ signal }: { signal: AbortSignal }) =>
-        sdk.threads.interactions.list({
-          threadId,
-          signal,
-        }),
-      enabled,
-      refetchOnMount: true,
+  const interactionSlices = useQueries({
+    combine: (results) =>
+      results.length === 0
+        ? NO_INTERACTION_RESULTS
+        : results.map((result) => result.data),
+    queries: flaggedChildren.map(({ id }) => ({
       ...REALTIME_OWNED_NO_FOCUS_QUERY_POLICY,
+      enabled: active,
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        sdk.threads.interactions.list({ signal, threadId: id }),
+      queryKey: threadPendingInteractionsQueryKey(id),
+      refetchOnMount: true as const,
     })),
-    combine: combinePendingInteractionLists,
   });
 
-  const interactionsByThreadId = useMemo(() => {
-    const next = new Map<string, readonly PendingInteraction[] | undefined>();
-    pendingChildIds.forEach((threadId, index) => {
-      next.set(threadId, interactionLists[index]);
+  return useMemo(() => {
+    if (flaggedChildren.length === 0) {
+      return EMPTY_CHILD_THREAD_PENDING_ATTENTION;
+    }
+    const index = new Map<string, readonly PendingInteraction[] | undefined>();
+    flaggedChildren.forEach((child, position) => {
+      index.set(child.id, interactionSlices[position]);
     });
-    return next;
-  }, [pendingChildIds, interactionLists]);
-
-  return useMemo(
-    () => collectChildThreadPendingAttention(children, interactionsByThreadId),
-    [children, interactionsByThreadId],
-  );
+    return collectChildThreadPendingAttention(children, index);
+  }, [children, flaggedChildren, interactionSlices]);
 }

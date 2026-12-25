@@ -1,33 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   createTerminalOutputLineReader,
-  isActiveTerminalSessionStatus,
   readTerminalOutputLines,
-  type TerminalSessionStatus,
 } from "../src/index.js";
-
-interface TerminalSessionStatusExpectation {
-  active: boolean;
-  status: TerminalSessionStatus;
-}
-
-const TERMINAL_SESSION_STATUS_EXPECTATIONS: TerminalSessionStatusExpectation[] =
-  [
-    { active: true, status: "starting" },
-    { active: true, status: "running" },
-    { active: false, status: "disconnected" },
-    { active: false, status: "exited" },
-  ];
-
-describe("terminal session status helpers", () => {
-  it("treats only starting and running terminals as active", () => {
-    for (const expectation of TERMINAL_SESSION_STATUS_EXPECTATIONS) {
-      expect(isActiveTerminalSessionStatus(expectation.status)).toBe(
-        expectation.active,
-      );
-    }
-  });
-});
 
 describe("terminal output line helpers", () => {
   it("compacts carriage-return progress updates to the final display line", () => {

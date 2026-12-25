@@ -1,17 +1,20 @@
 // The Director's settings modal, opened from the three dots on its sidebar row.
 // One quiet surface like the chat input, all visible at once: a status rail on the left (on/off, mode, progress, actions),
 // then the settings and the two prompts in two columns.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { experimental_ProviderIcon as ProviderIcon, experimental_useProviders as useProviders, useRoomNavigate, useRpc, type StandardSchemaV1InferOutput } from "@cloudroom/plugin-sdk/app";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
+import { Slider } from "@cloudroom/shared-ui/slider";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
 import type { directorRpc } from "../server.js";
 import { DirectorLearningsView, FULLSCREEN_DIALOG, lessonsCount } from "./learnings-view.js";
+import { estimatedCredits } from "./uncensored.js";
 import { AgentStack, COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, ICONS, INTERVALS, Meter, ModePill, Tile, USAGE_GUARDS, timeLeft, usageGuardHint, useSettings, useTrack, type Config } from "./parts.js";
 import { MAX_UNPINNED_AGE_MS } from "./pick.js";
+import { every } from "./prompt.js";
 
 type Settings = ReturnType<typeof useSettings>;
 type Ready = Settings & { view: NonNullable<Settings["view"]>; config: Config; onClose(): void };
@@ -43,59 +46,96 @@ function Quiet({ onClick, disabled, children }: { onClick(): void; disabled?: bo
   );
 }
 
-/** Presets plus Custom. A custom time is a filled chip like a preset, so it reads as selected; click it to retype (David, 2026-12-04). */
+/** Under 10 min is aggressive, 10 to 30 min is the sweet spot, more is slow (David, 2026-12-16; 1 hour as slow is Claude's call). */
+const paceOf = (minutes: number) => (minutes < 10 ? "Aggressive" : minutes <= 30 ? "Sweet spot" : "Slow");
+/** Where a time sits on the line: on its stop, or between the two around it. */
+function placeOf(minutes: number): number {
+  const next = INTERVALS.findIndex((stop) => stop >= minutes);
+  if (next <= 0) return next === 0 ? 0 : INTERVALS.length - 1;
+  const before = INTERVALS[next - 1]!;
+  return next - 1 + (minutes - before) / (INTERVALS[next]! - before);
+}
+/** The line's ends sit under the middle of the 14px thumb. */
+const across = (place: number) => `calc(7px + (100% - 14px) * ${place / (INTERVALS.length - 1)})`;
+
+/** One line from aggressive to slow, the sweet spot in the Director's color. Click the time to type any other (David, 2026-12-17, design 9 of 13). */
 function Interval({ config, save }: Ready) {
-  const preset = INTERVALS.some(([, minutes]) => minutes === config.minutes);
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState("");
-  const shown = editing ? draft : String(config.minutes);
+  /** The time under the thumb while a pointer holds it. It is saved once, on release. */
+  const [dragged, setDragged] = useState<number | null>(null);
+  const holding = useRef(false);
+  const [draft, setDraft] = useState<string | null>(null);
+  const minutes = dragged ?? config.minutes;
+  const pace = paceOf(minutes);
+  const tint = config.color || "var(--primary)";
   const commit = () => {
-    setEditing(false);
-    const typed = Math.round(Number(draft));
-    if (draft.trim() === "" || Number.isNaN(typed)) return;
-    const minutes = Math.min(1440, Math.max(1, typed));
-    if (minutes !== config.minutes) save({ minutes });
+    setDraft(null);
+    const typed = Math.min(1440, Math.max(1, Math.round(Number(draft))));
+    if (draft && typed !== config.minutes) save({ minutes: typed });
   };
   return (
-    <div className="flex flex-wrap items-center gap-1.5">
-      {INTERVALS.map(([label, minutes]) => (
-        <Chip key={minutes} on={!editing && config.minutes === minutes} onClick={() => save({ minutes })}>
-          {label}
-        </Chip>
-      ))}
-      {editing || !preset ? (
-        <label className={`flex h-7 cursor-text items-center gap-1 rounded-full bg-foreground px-3 text-[13px] text-background transition-shadow ${editing ? "ring-2 ring-foreground/30" : ""}`}>
-          <input
-            autoFocus={editing}
-            inputMode="numeric"
-            aria-label="Minutes between pings"
-            value={shown}
-            style={{ width: `${Math.max(2, shown.length)}ch` }}
-            className="bg-transparent text-center tabular-nums outline-none"
-            onFocus={(event) => {
-              if (!editing) setDraft(String(config.minutes));
-              setEditing(true);
-              event.target.select();
-            }}
-            onChange={(event) => setDraft(event.target.value.replace(/\D/g, "").slice(0, 4))}
-            onBlur={commit}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") event.currentTarget.blur();
-            }}
-          />
-          <span>min</span>
-        </label>
-      ) : (
-        <Chip
-          on={false}
-          onClick={() => {
-            setDraft("");
-            setEditing(true);
+    <div>
+      <div className="flex items-center gap-2">
+        <span className={LABEL}>Wakes up every</span>
+        {draft === null ? (
+          <button type="button" title="Type any time" onClick={() => setDraft(String(config.minutes))} className="h-6 cursor-text rounded-full bg-state-hover px-2.5 text-[13px] text-foreground transition-colors hover:bg-state-active">
+            {every(minutes)}
+          </button>
+        ) : (
+          <label className="flex h-6 cursor-text items-center gap-1 rounded-full bg-state-hover px-2.5 text-[13px] text-foreground ring-2 ring-foreground/30">
+            <input
+              autoFocus
+              inputMode="numeric"
+              aria-label="Minutes between wake-ups"
+              value={draft}
+              style={{ width: `${Math.max(2, draft.length)}ch` }}
+              className="bg-transparent text-center tabular-nums outline-none"
+              onFocus={(event) => event.target.select()}
+              onChange={(event) => setDraft(event.target.value.replace(/\D/g, "").slice(0, 4))}
+              onBlur={commit}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") event.currentTarget.blur();
+              }}
+            />
+            <span>min</span>
+          </label>
+        )}
+        <span className={`ml-auto text-xs ${pace === "Aggressive" ? "text-warning-text" : "text-muted-foreground"}`}>{pace}</span>
+      </div>
+      <div className="relative mt-2.5 h-9">
+        <span aria-hidden className="absolute inset-x-[7px] top-[7px] h-0.5 -translate-y-1/2 rounded-full bg-state-active" />
+        <span aria-hidden className="absolute top-[7px] h-[3px] -translate-y-1/2 rounded-full opacity-60" style={{ left: across(placeOf(10)), right: `calc(100% - ${across(placeOf(30))})`, background: tint }} />
+        {INTERVALS.map((stop, place) => {
+          const best = paceOf(stop) === "Sweet spot";
+          const left = across(place);
+          return (
+            <Fragment key={stop}>
+              <span aria-hidden className="absolute top-[7px] size-[5px] -translate-x-1/2 -translate-y-1/2 rounded-full" style={{ left, background: best ? tint : "var(--subtle-foreground)" }} />
+              <span aria-hidden className={`absolute bottom-0 -translate-x-1/2 text-[11px] leading-4 tabular-nums ${stop === minutes ? "font-medium text-foreground" : best ? "text-muted-foreground" : "text-subtle-foreground"}`} style={{ left }}>
+                {stop < 60 ? `${stop}m` : `${stop / 60}h`}
+              </span>
+            </Fragment>
+          );
+        })}
+        <Slider
+          min={0}
+          max={INTERVALS.length - 1}
+          value={[placeOf(minutes)]}
+          onPointerDown={() => {
+            holding.current = true;
           }}
-        >
-          Custom
-        </Chip>
-      )}
+          onLostPointerCapture={() => {
+            holding.current = false;
+            setDragged(null);
+          }}
+          onValueChange={([place = 0]) => {
+            if (holding.current) setDragged(INTERVALS[place]!);
+          }}
+          onValueCommit={([place = 0]) => save({ minutes: INTERVALS[place]! })}
+          thumbProps={{ "aria-label": "Wakes up every", "aria-valuetext": `${every(minutes)}, ${pace}`, className: "size-3.5 border-0 bg-foreground focus-visible:ring-2 focus-visible:ring-foreground/30" }}
+          // The line above replaces the slider's own track; its thumb glides from stop to stop.
+          className="absolute inset-0 cursor-pointer items-start [&>:first-child]:opacity-0 [&>:last-child]:transition-[left] [&>:last-child]:duration-200 motion-reduce:[&>:last-child]:transition-none"
+        />
+      </div>
     </div>
   );
 }
@@ -454,8 +494,10 @@ function TokenUsage({ color, className }: { color: string; className: string }) 
     if (!selected) return null;
     if (hoveredDay) {
       const isToday = hoveredIdx === series.length - 1;
-      const value =
-        usePercent && hoveredDay.limitPercent !== null
+      const missing = hoveredDay.tokens === 0 && hoveredDay.turns > 0;
+      const value = missing
+        ? "—"
+        : usePercent && hoveredDay.limitPercent !== null
           ? formatDayPercent(hoveredDay.limitPercent, hoveredDay.tokens > 0)
           : formatTokens(hoveredDay.tokens);
       return { value, sub: formatDayLabel(hoveredDay.date, isToday), turns: hoveredDay.turns };
@@ -470,7 +512,7 @@ function TokenUsage({ color, className }: { color: string; className: string }) 
     const tokens = range === "7d" ? selected.tokens7d : selected.tokens30d;
     const turns = range === "7d" ? selected.turns7d : selected.turns30d;
     return {
-      value: formatTokens(tokens),
+      value: tokens === 0 && turns > 0 ? "—" : formatTokens(tokens),
       sub: `${range} · ${selected.label}`,
       turns,
     };
@@ -478,11 +520,15 @@ function TokenUsage({ color, className }: { color: string; className: string }) 
 
   const footnote = (() => {
     if (!selected) return null;
+    const credits = estimatedCredits(hoveredDay ? [hoveredDay] : series);
+    if (credits) return `${credits} for Director inference at current rates`;
     if (hoveredDay) {
-      return hoveredDay.tokens > 0 ? `${formatTokens(hoveredDay.tokens)} tokens · Director turns only` : "No Director turns this day";
+      if (hoveredDay.tokens > 0) return `${formatTokens(hoveredDay.tokens)} tokens · Director turns only`;
+      return hoveredDay.turns > 0 ? "No token data recorded this day" : "No Director turns this day";
     }
     const tokens = range === "7d" ? selected.tokens7d : selected.tokens30d;
     const turns = range === "7d" ? selected.turns7d : selected.turns30d;
+    if (tokens === 0 && turns > 0) return "No token data recorded for these turns";
     if (range === "7d" && selected.weeklyPercent !== null && turns > 0) {
       const perTurn = selected.weeklyPercent / turns;
       const perTurnText = perTurn < 0.1 ? "<0.1%" : `~${perTurn.toFixed(1)}%`;
@@ -492,15 +538,8 @@ function TokenUsage({ color, className }: { color: string; className: string }) 
     return "Director turns only";
   })();
 
-  const allHaveWeekly = range === "7d" && providers.length > 0 && providers.every((p) => p.weeklyPercent !== null);
-  const providerScale = (() => {
-    if (providers.length === 0) return 1;
-    if (allHaveWeekly) {
-      const maxPct = Math.max(...providers.map((p) => p.weeklyPercent ?? 0), 0);
-      return providers.length === 1 ? Math.max(maxPct, 25) : Math.max(maxPct, 1);
-    }
-    return Math.max(...providers.map((p) => (range === "7d" ? p.tokens7d : p.tokens30d)), 1);
-  })();
+  const maxPct = Math.max(...providers.map((p) => p.weeklyPercent ?? 0), 25);
+  const maxTokens = Math.max(...providers.map((p) => (range === "7d" ? p.tokens7d : p.tokens30d)), 1);
 
   return (
     <Popover
@@ -622,12 +661,21 @@ function TokenUsage({ color, className }: { color: string; className: string }) 
               {providers.map((item) => {
                 const provider = knownProviders.find((p) => p.id === item.providerId);
                 const isSelected = item.providerId === selected.providerId;
-                const valueText =
-                  range === "7d" && item.weeklyPercent !== null
-                    ? formatPercent(item.weeklyPercent, item.tokens7d > 0)
-                    : formatTokens(range === "7d" ? item.tokens7d : item.tokens30d);
-                const rawMetric = allHaveWeekly ? (item.weeklyPercent ?? 0) : range === "7d" ? item.tokens7d : item.tokens30d;
-                const fillPct = rawMetric > 0 ? Math.max(4, Math.min(100, Math.round((rawMetric / providerScale) * 100))) : 0;
+                const tokens = range === "7d" ? item.tokens7d : item.tokens30d;
+                const turns = range === "7d" ? item.turns7d : item.turns30d;
+                const showPct = range === "7d" && item.weeklyPercent !== null;
+                const valueText = showPct
+                  ? formatPercent(item.weeklyPercent!, item.tokens7d > 0)
+                  : tokens === 0 && turns > 0
+                    ? "—"
+                    : formatTokens(tokens);
+                const fillPct = showPct
+                  ? item.weeklyPercent! > 0 || item.tokens7d > 0
+                    ? Math.max(4, Math.min(100, Math.round((item.weeklyPercent! / maxPct) * 100)))
+                    : 0
+                  : tokens > 0
+                    ? Math.max(4, Math.min(100, Math.round((tokens / maxTokens) * 100)))
+                    : 0;
                 const clickable = providers.length > 1;
                 return (
                   <button
@@ -900,7 +948,7 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
                   className={`grid grid-cols-1 content-start gap-x-11 gap-y-6 px-9 pb-3 pt-6 max-md:px-4 max-md:pt-2 lg:grid-cols-2 ${faint(config.ping)}`}
                 >
                   <div className="space-y-6">
-                    {section("Wakes up every", <Interval {...props} />)}
+                    <Interval {...props} />
                     {section(config.fallbacks.length > 0 ? "Agents" : "Agent", <Agent {...props} />)}
                     <Where {...props} />
                     <OpenThreadDiscovery {...props} />

@@ -36,7 +36,7 @@ import {
   type TypeaheadConfig,
   type TypeaheadMentionConfig,
 } from "../src/components/promptbox/PromptBoxInternal";
-import { getProviderIconInfo } from "../src/lib/provider-icon";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 import { makeProjectResponse } from "../src/test/fixtures/projects";
 
 const noop = () => {};

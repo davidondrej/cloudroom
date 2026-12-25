@@ -1,66 +1,52 @@
 import {
-  type BackgroundTaskStatus,
-  type BackgroundTaskUsage,
-  type DeltaBackgroundTaskShape,
-  type ThreadDelta,
-  type WorkflowAgentSnapshot,
-  type WorkflowAgentState,
-  type WorkflowPhaseSnapshot,
-  type WorkflowProgressSnapshot,
   LOCAL_BASH_TASK_TYPE,
   LOCAL_WORKFLOW_TASK_TYPE,
   backgroundTaskItemStatus,
   isBackgroundAgentTaskType,
   isSettledBackgroundTaskStatus,
+  type BackgroundTaskStatus,
+  type BackgroundTaskUsage,
+  type DeltaBackgroundTaskShape,
+  type ThreadDelta,
 } from "@cloudroom/plugin-sdk/provider-bridge";
+import { backgroundTaskPresentation } from "./presentation.js";
 import {
   claudeTaskNotificationMessageSchema,
   claudeTaskProgressMessageSchema,
   claudeTaskStartedMessageSchema,
   claudeTaskUpdatedMessageSchema,
-  claudeWorkflowAgentRecordSchema,
-  claudeWorkflowPhaseRecordSchema,
   type ClaudeTaskUsage,
-  type ClaudeWorkflowAgentRecord,
 } from "./schemas.js";
-import { backgroundTaskPresentation } from "./presentation.js";
+import { WorkflowProgressLedger } from "./workflow-progress.js";
 
-interface ClaudeTrackedTask {
-  taskId: string;
-  providerItemKey: string;
-  toolUseId: string | undefined;
-  taskType: string;
-  generation: number;
-  workflowName: string | undefined;
+interface TrackedBackgroundTask {
   description: string;
-  taskStatus: BackgroundTaskStatus;
-  skipTranscript: boolean;
-  phasesByIndex: Map<number, WorkflowPhaseSnapshot>;
-  agentsByIndex: Map<number, WorkflowAgentSnapshot>;
-  usage: BackgroundTaskUsage | undefined;
-  summary: string | undefined;
   error: string | undefined;
+  generation: number;
+  itemKey: string;
   outputFile: string | undefined;
+  progress: WorkflowProgressLedger;
+  skipTranscript: boolean;
+  summary: string | undefined;
+  taskId: string;
+  taskStatus: BackgroundTaskStatus;
+  taskType: string;
   terminal: boolean;
+  toolUseId: string | undefined;
+  usage: BackgroundTaskUsage | undefined;
+  workflowName: string | undefined;
 }
 
-export type ClaudeTaskMap = Map<string, ClaudeTrackedTask>;
-
-interface TranslateClaudeTaskMessageArgs {
-  event: unknown;
-  tasks: ClaudeTaskMap;
-  turnStartSuppressed: boolean;
-  hasForwardedToolUse: (toolUseId: string) => boolean;
-}
+export type ClaudeTaskMap = Map<string, TrackedBackgroundTask>;
 
 export function hasCompletionBlockingClaudeTasks(
   tasks: ClaudeTaskMap,
 ): boolean {
-  for (const task of tasks.values()) {
+  for (const entry of tasks.values()) {
     if (
-      !task.terminal &&
-      !task.skipTranscript &&
-      isBackgroundAgentTaskType(task.taskType)
+      !entry.terminal &&
+      !entry.skipTranscript &&
+      isBackgroundAgentTaskType(entry.taskType)
     ) {
       return true;
     }
@@ -68,11 +54,7 @@ export function hasCompletionBlockingClaudeTasks(
   return false;
 }
 
-function buildClaudeTaskItemKey(taskId: string, generation: number): string {
-  return generation > 1 ? `task:${taskId}#${generation}` : `task:${taskId}`;
-}
-
-function toBackgroundTaskUsage(usage: ClaudeTaskUsage): BackgroundTaskUsage {
+function convertTaskUsage(usage: ClaudeTaskUsage): BackgroundTaskUsage {
   return {
     totalTokens: usage.total_tokens,
     toolUses: usage.tool_uses,
@@ -80,123 +62,18 @@ function toBackgroundTaskUsage(usage: ClaudeTaskUsage): BackgroundTaskUsage {
   };
 }
 
-function deriveWorkflowAgentState(
-  record: ClaudeWorkflowAgentRecord,
-): WorkflowAgentState {
-  if (record.state === "done") {
-    return "done";
-  }
-  if (record.state === "error") {
-    return record.skipped === true ? "skipped" : "failed";
-  }
-  if (record.startedAt !== undefined) {
-    return "running";
-  }
-  return record.queuedAt !== undefined ? "queued" : "running";
-}
-
-function isPositiveInt(value: number | undefined): value is number {
-  return value !== undefined && Number.isInteger(value) && value >= 1;
-}
-
-function normalizeWorkflowAgentRecord(
-  record: ClaudeWorkflowAgentRecord,
-): WorkflowAgentSnapshot {
-  const attempt = isPositiveInt(record.attempt) ? record.attempt : 1;
-  return {
-    index: record.index,
-    label: record.label,
-    state: deriveWorkflowAgentState(record),
-    model: record.model ?? "unknown",
-    attempt,
-    cached: record.cached ?? false,
-    lastProgressAt:
-      record.lastProgressAt ?? record.startedAt ?? record.queuedAt ?? 0,
-    ...(isPositiveInt(record.phaseIndex)
-      ? { phaseIndex: record.phaseIndex }
-      : {}),
-    ...(record.phaseTitle !== undefined
-      ? { phaseTitle: record.phaseTitle }
-      : {}),
-    ...(record.agentType !== undefined ? { agentType: record.agentType } : {}),
-    ...(record.isolation !== undefined ? { isolation: record.isolation } : {}),
-    ...(record.queuedAt !== undefined ? { queuedAt: record.queuedAt } : {}),
-    ...(record.startedAt !== undefined ? { startedAt: record.startedAt } : {}),
-    ...(record.lastToolName !== undefined
-      ? { lastToolName: record.lastToolName }
-      : {}),
-    ...(record.lastToolSummary !== undefined
-      ? { lastToolSummary: record.lastToolSummary }
-      : {}),
-    ...(record.promptPreview !== undefined
-      ? { promptPreview: record.promptPreview }
-      : {}),
-    ...(record.resultPreview !== undefined
-      ? { resultPreview: record.resultPreview }
-      : {}),
-    ...(record.error !== undefined ? { error: record.error } : {}),
-    ...(record.tokens !== undefined ? { tokens: record.tokens } : {}),
-    ...(record.toolCalls !== undefined ? { toolCalls: record.toolCalls } : {}),
-    ...(record.durationMs !== undefined
-      ? { durationMs: record.durationMs }
-      : {}),
-  };
-}
-
-function foldWorkflowProgressRecords(
-  task: ClaudeTrackedTask,
-  records: unknown[],
-): void {
-  for (const rawRecord of records) {
-    const agentRecord = claudeWorkflowAgentRecordSchema.safeParse(rawRecord);
-    if (agentRecord.success) {
-      if (isPositiveInt(agentRecord.data.index)) {
-        task.agentsByIndex.set(
-          agentRecord.data.index,
-          normalizeWorkflowAgentRecord(agentRecord.data),
-        );
-      }
-      continue;
-    }
-    const phaseRecord = claudeWorkflowPhaseRecordSchema.safeParse(rawRecord);
-    if (phaseRecord.success && isPositiveInt(phaseRecord.data.index)) {
-      task.phasesByIndex.set(phaseRecord.data.index, {
-        index: phaseRecord.data.index,
-        title: phaseRecord.data.title,
-        ...(phaseRecord.data.kind !== undefined
-          ? { kind: phaseRecord.data.kind }
-          : {}),
-      });
-    }
-  }
-}
-
-function buildWorkflowSnapshot(
-  task: ClaudeTrackedTask,
-): WorkflowProgressSnapshot | undefined {
-  if (task.phasesByIndex.size === 0 && task.agentsByIndex.size === 0) {
-    return undefined;
-  }
-  const byIndex = (a: { index: number }, b: { index: number }): number =>
-    a.index - b.index;
-  return {
-    phases: [...task.phasesByIndex.values()].sort(byIndex),
-    agents: [...task.agentsByIndex.values()].sort(byIndex),
-  };
-}
-
-function buildClaudeTaskShape(
-  task: ClaudeTrackedTask,
+function materializeTaskShape(
+  task: TrackedBackgroundTask,
 ): DeltaBackgroundTaskShape {
-  const workflow = buildWorkflowSnapshot(task);
+  const workflow = task.progress.toSnapshot();
   return {
-    type: "backgroundTask",
-    familyId: task.taskId,
-    taskType: task.taskType,
     description: task.description,
+    familyId: task.taskId,
+    skipTranscript: task.skipTranscript,
     status: backgroundTaskItemStatus(task.taskStatus),
     taskStatus: task.taskStatus,
-    skipTranscript: task.skipTranscript,
+    taskType: task.taskType,
+    type: "backgroundTask",
     ...(task.workflowName !== undefined
       ? { workflowName: task.workflowName }
       : {}),
@@ -208,48 +85,45 @@ function buildClaudeTaskShape(
   };
 }
 
-function taskKey(task: ClaudeTrackedTask): {
-  providerItemId: string;
-  parentRef?: string;
-} {
+function deltaKeyOf(task: TrackedBackgroundTask) {
   return {
-    providerItemId: task.providerItemKey,
+    providerItemId: task.itemKey,
     ...(task.toolUseId !== undefined ? { parentRef: task.toolUseId } : {}),
   };
 }
 
-function buildClaudeTaskProgressDelta(
-  task: ClaudeTrackedTask,
-  flush: boolean,
-): ThreadDelta {
-  return {
-    kind: "item.progress",
-    key: taskKey(task),
-    snapshot: buildClaudeTaskShape(task),
-    ...(flush ? { flush: true } : {}),
-  };
-}
-
-function claudeTaskPresentation(task: ClaudeTrackedTask) {
+function presentationOf(task: TrackedBackgroundTask) {
   return backgroundTaskPresentation({
-    taskType: task.taskType,
     description: task.description,
+    taskType: task.taskType,
     workflowName: task.workflowName,
   });
 }
 
-function buildClaudeTaskCloseDelta(task: ClaudeTrackedTask): ThreadDelta {
-  const shape = buildClaudeTaskShape(task);
+function closeDeltaFor(task: TrackedBackgroundTask): ThreadDelta {
+  const shape = materializeTaskShape(task);
   return {
-    kind: "item.close",
-    key: taskKey(task),
-    status: shape.status,
     item: shape,
-    presentation: claudeTaskPresentation(task),
+    key: deltaKeyOf(task),
+    kind: "item.close",
+    presentation: presentationOf(task),
+    status: shape.status,
   };
 }
 
-function isMaterializedTaskType(taskType: string): boolean {
+function progressDeltaFor(
+  task: TrackedBackgroundTask,
+  flush: boolean,
+): ThreadDelta {
+  return {
+    key: deltaKeyOf(task),
+    kind: "item.progress",
+    snapshot: materializeTaskShape(task),
+    ...(flush ? { flush: true } : {}),
+  };
+}
+
+function shouldTrackTaskType(taskType: string): boolean {
   return (
     taskType === LOCAL_WORKFLOW_TASK_TYPE ||
     taskType === LOCAL_BASH_TASK_TYPE ||
@@ -257,119 +131,145 @@ function isMaterializedTaskType(taskType: string): boolean {
   );
 }
 
-export function translateClaudeTaskMessage(
-  args: TranslateClaudeTaskMessageArgs,
+function handleTaskStarted(
+  event: unknown,
+  tasks: ClaudeTaskMap,
+  turnStartSuppressed: boolean,
+  hasForwardedToolUse: (toolUseId: string) => boolean,
 ): ThreadDelta[] | null {
-  const started = claudeTaskStartedMessageSchema.safeParse(args.event);
-  if (started.success) {
-    const message = started.data;
-    const taskType = message.task_type ?? "unknown";
-    if (!isMaterializedTaskType(taskType)) {
-      return [];
-    }
-    const existing = args.tasks.get(message.task_id);
-    if (existing && !existing.terminal) {
-      return [];
-    }
-    if (
-      existing === undefined &&
-      message.tool_use_id !== undefined &&
-      !args.hasForwardedToolUse(message.tool_use_id)
-    ) {
-      return [];
-    }
-    const generation = existing ? existing.generation + 1 : 1;
-    if (args.turnStartSuppressed) {
-      return [];
-    }
-    const task: ClaudeTrackedTask = {
-      taskId: message.task_id,
-      providerItemKey: buildClaudeTaskItemKey(message.task_id, generation),
-      toolUseId: message.tool_use_id,
-      taskType,
-      generation,
-      workflowName: message.workflow_name,
-      description: message.description,
-      taskStatus: "running",
-      skipTranscript: message.skip_transcript ?? false,
-      phasesByIndex: new Map(),
-      agentsByIndex: new Map(),
-      usage: undefined,
-      summary: undefined,
-      error: undefined,
-      outputFile: undefined,
-      terminal: false,
-    };
-    args.tasks.set(message.task_id, task);
-    return [
-      { kind: "turn.open" },
-      {
-        kind: "item.open",
-        key: taskKey(task),
-        item: buildClaudeTaskShape(task),
-        presentation: claudeTaskPresentation(task),
-      },
-    ];
+  const parsed = claudeTaskStartedMessageSchema.safeParse(event);
+  if (!parsed.success) return null;
+  const msg = parsed.data;
+  const taskType = msg.task_type ?? "unknown";
+  if (!shouldTrackTaskType(taskType)) return [];
+  const prior = tasks.get(msg.task_id);
+  if (prior && !prior.terminal) return [];
+  if (
+    prior === undefined &&
+    msg.tool_use_id !== undefined &&
+    !hasForwardedToolUse(msg.tool_use_id)
+  ) {
+    return [];
   }
+  if (turnStartSuppressed) return [];
 
-  const progress = claudeTaskProgressMessageSchema.safeParse(args.event);
-  if (progress.success) {
-    const message = progress.data;
-    const task = args.tasks.get(message.task_id);
-    if (!task || task.terminal) {
-      return [];
-    }
-    if (message.workflow_progress) {
-      foldWorkflowProgressRecords(task, message.workflow_progress);
-    }
-    task.usage = toBackgroundTaskUsage(message.usage);
-    return [buildClaudeTaskProgressDelta(task, false)];
+  const generation = prior ? prior.generation + 1 : 1;
+  const itemKey =
+    generation > 1
+      ? `task:${msg.task_id}#${generation}`
+      : `task:${msg.task_id}`;
+  // Hide foreground Bash calls promoted after 3s unless backgrounded.
+  const skipTranscript =
+    (msg.skip_transcript ?? false) ||
+    (taskType === LOCAL_BASH_TASK_TYPE && msg.is_backgrounded === false);
+  const tracked: TrackedBackgroundTask = {
+    description: msg.description,
+    error: undefined,
+    generation,
+    itemKey,
+    outputFile: undefined,
+    progress: new WorkflowProgressLedger(),
+    skipTranscript,
+    summary: undefined,
+    taskId: msg.task_id,
+    taskStatus: "running",
+    taskType,
+    terminal: false,
+    toolUseId: msg.tool_use_id,
+    usage: undefined,
+    workflowName: msg.workflow_name,
+  };
+  tasks.set(msg.task_id, tracked);
+  return [
+    { kind: "turn.open" },
+    {
+      item: materializeTaskShape(tracked),
+      key: deltaKeyOf(tracked),
+      kind: "item.open",
+      presentation: presentationOf(tracked),
+    },
+  ];
+}
+
+function handleTaskProgress(
+  event: unknown,
+  tasks: ClaudeTaskMap,
+): ThreadDelta[] | null {
+  const parsed = claudeTaskProgressMessageSchema.safeParse(event);
+  if (!parsed.success) return null;
+  const tracked = tasks.get(parsed.data.task_id);
+  if (!tracked || tracked.terminal) return [];
+  if (parsed.data.workflow_progress) {
+    tracked.progress.ingest(parsed.data.workflow_progress);
   }
+  tracked.usage = convertTaskUsage(parsed.data.usage);
+  return [progressDeltaFor(tracked, false)];
+}
 
-  const updated = claudeTaskUpdatedMessageSchema.safeParse(args.event);
-  if (updated.success) {
-    const message = updated.data;
-    const task = args.tasks.get(message.task_id);
-    if (!task || task.terminal) {
-      return [];
-    }
-    const patch = message.patch;
-    let statusChanged = false;
-    if (patch.status !== undefined && patch.status !== task.taskStatus) {
-      task.taskStatus = patch.status;
-      statusChanged = true;
-    }
-    if (patch.description !== undefined) {
-      task.description = patch.description;
-    }
-    if (patch.error !== undefined) {
-      task.error = patch.error;
-    }
-    return [buildClaudeTaskProgressDelta(task, statusChanged)];
+function handleTaskUpdated(
+  event: unknown,
+  tasks: ClaudeTaskMap,
+): ThreadDelta[] | null {
+  const parsed = claudeTaskUpdatedMessageSchema.safeParse(event);
+  if (!parsed.success) return null;
+  const tracked = tasks.get(parsed.data.task_id);
+  if (!tracked || tracked.terminal) return [];
+
+  const patch = parsed.data.patch;
+  let flush = false;
+  if (patch.status !== undefined && patch.status !== tracked.taskStatus) {
+    tracked.taskStatus = patch.status;
+    flush = true;
   }
+  if (patch.description !== undefined) tracked.description = patch.description;
+  if (patch.error !== undefined) tracked.error = patch.error;
+  if (
+    patch.is_backgrounded === true &&
+    tracked.taskType === LOCAL_BASH_TASK_TYPE &&
+    tracked.skipTranscript
+  ) {
+    tracked.skipTranscript = false;
+    flush = true;
+  }
+  return [progressDeltaFor(tracked, flush)];
+}
 
-  const notification = claudeTaskNotificationMessageSchema.safeParse(
-    args.event,
+function handleTaskNotification(
+  event: unknown,
+  tasks: ClaudeTaskMap,
+): ThreadDelta[] | null {
+  const parsed = claudeTaskNotificationMessageSchema.safeParse(event);
+  if (!parsed.success) return null;
+  const tracked = tasks.get(parsed.data.task_id);
+  if (!tracked || tracked.terminal) return [];
+
+  tracked.taskStatus = parsed.data.status;
+  tracked.summary = parsed.data.summary;
+  if (parsed.data.output_file.length > 0) {
+    tracked.outputFile = parsed.data.output_file;
+  }
+  if (parsed.data.usage) tracked.usage = convertTaskUsage(parsed.data.usage);
+  tracked.terminal = true;
+  return [closeDeltaFor(tracked)];
+}
+
+export function translateClaudeTaskMessage(args: {
+  event: unknown;
+  hasForwardedToolUse: (toolUseId: string) => boolean;
+  tasks: ClaudeTaskMap;
+  turnStartSuppressed: boolean;
+}): ThreadDelta[] | null {
+  return (
+    handleTaskStarted(
+      args.event,
+      args.tasks,
+      args.turnStartSuppressed,
+      args.hasForwardedToolUse,
+    ) ??
+    handleTaskProgress(args.event, args.tasks) ??
+    handleTaskUpdated(args.event, args.tasks) ??
+    handleTaskNotification(args.event, args.tasks)
   );
-  if (notification.success) {
-    const message = notification.data;
-    const task = args.tasks.get(message.task_id);
-    if (!task || task.terminal) {
-      return [];
-    }
-    task.taskStatus = message.status;
-    task.summary = message.summary;
-    if (message.output_file.length > 0) {
-      task.outputFile = message.output_file;
-    }
-    if (message.usage) {
-      task.usage = toBackgroundTaskUsage(message.usage);
-    }
-    task.terminal = true;
-    return [buildClaudeTaskCloseDelta(task)];
-  }
-
-  return null;
 }
 
 export function buildInterruptedClaudeTaskDeltas(args: {
@@ -377,14 +277,12 @@ export function buildInterruptedClaudeTaskDeltas(args: {
 }): ThreadDelta[] {
   const deltas: ThreadDelta[] = [];
   for (const task of args.tasks.values()) {
-    if (task.terminal) {
-      continue;
-    }
+    if (task.terminal) continue;
     if (!isSettledBackgroundTaskStatus(task.taskStatus)) {
       task.taskStatus = "stopped";
     }
     task.terminal = true;
-    deltas.push(buildClaudeTaskCloseDelta(task));
+    deltas.push(closeDeltaFor(task));
   }
   return deltas;
 }

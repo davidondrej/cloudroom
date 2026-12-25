@@ -11,6 +11,7 @@ import { throwParentThreadInvalid } from "../lib/lifecycle-api-errors.js";
 
 import { teleportBlocked } from "../cloudroom/store.js";
 import { ApiError } from "../../errors.js";
+import { hasHeldChildThreadReport, hasPendingChildThreadNotifications } from "./child-thread-notifications.js";
 
 export const MAX_THREAD_HIERARCHY_DEPTH = 6;
 
@@ -39,6 +40,8 @@ function hasBusyDescendantThread(db: DbConnection, threadId: string): boolean {
   }).some(
     (child) =>
       BUSY_THREAD_STATUSES.has(child.status) ||
+      hasHeldChildThreadReport(child.id, threadId) ||
+      hasPendingChildThreadNotifications(child.id) ||
       hasBusyDescendantThread(db, child.id),
   );
 }
@@ -54,6 +57,7 @@ export function isHardQueueHeld(
     listQueuedThreadMessages(db, thread.id).some(
       (row) => row.systemNotice !== null,
     ) ||
+    hasPendingChildThreadNotifications(thread.id) ||
     hasBusyDescendantThread(db, thread.id)
   );
 }

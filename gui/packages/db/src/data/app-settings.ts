@@ -9,82 +9,112 @@ import {
 import type { DbConnection, DbQueryConnection } from "../connection.js";
 import { appSettingsValues } from "../schema.js";
 
-const appSettingsKeySchema = appSettingsSchema.keyof();
-const appSettingsKeys = appSettingsKeySchema.options;
+const settingKeySchema = appSettingsSchema.keyof();
+const settingKeys = settingKeySchema.options;
 
-const KEYBINDING_OVERRIDES_KEY = "keybindingOverrides";
-const PLUGIN_SAFE_MODE_KEY = "pluginSafeMode";
-const PROJECT_SUMMARIES_KEY = "projectSummaries";
-const LEGACY_DIAGNOSTIC_EVENTS_KEY = "showUnhandledProviderEvents";
+const STORE_KEYS = {
+  keybindings: "keybindingOverrides",
+  legacyDiagnostics: "showUnhandledProviderEvents",
+  pluginSafeMode: "pluginSafeMode",
+  projectSummaries: "projectSummaries",
+} as const;
 
-function parseStoredValue(text: string): unknown {
+export type ProjectSummaries = Record<
+  string,
+  { text: string; updatedAt: number }
+>;
+
+function safeJsonDecode(raw: string): unknown {
   try {
-    return JSON.parse(text);
+    return JSON.parse(raw);
   } catch {
     return undefined;
   }
 }
 
-function writeValue(
+export function readSingleSetting(
+  db: DbQueryConnection,
+  key: string,
+): unknown {
+  const row = db
+    .select({ value: appSettingsValues.value })
+    .from(appSettingsValues)
+    .where(eq(appSettingsValues.key, key))
+    .get();
+  return row === undefined ? undefined : safeJsonDecode(row.value);
+}
+
+export function upsertSettingValue(
   db: DbQueryConnection,
   key: string,
   value: unknown,
-  updatedAt: number,
+  timestamp: number,
 ): void {
-  const text = JSON.stringify(value);
+  const encoded = JSON.stringify(value);
   db.insert(appSettingsValues)
-    .values({ key, value: text, updatedAt })
+    .values({ key, value: encoded, updatedAt: timestamp })
     .onConflictDoUpdate({
       target: appSettingsValues.key,
-      set: { value: text, updatedAt },
+      set: { value: encoded, updatedAt: timestamp },
     })
     .run();
 }
 
 export function getAppSettings(db: DbQueryConnection): AppSettings {
-  const values: Record<string, unknown> = { ...defaultAppSettings };
   const rows = db
     .select({ key: appSettingsValues.key, value: appSettingsValues.value })
     .from(appSettingsValues)
     .where(
       inArray(appSettingsValues.key, [
-        ...appSettingsKeys,
-        LEGACY_DIAGNOSTIC_EVENTS_KEY,
+        ...settingKeys,
+        STORE_KEYS.legacyDiagnostics,
       ]),
     )
     .all();
 
-  const legacyDiagnosticEvents = rows.find(
-    (row) => row.key === LEGACY_DIAGNOSTIC_EVENTS_KEY,
-  );
-  if (legacyDiagnosticEvents) {
-    const parsed = appSettingsSchema.shape.showDiagnosticEvents.safeParse(
-      parseStoredValue(legacyDiagnosticEvents.value),
-    );
-    if (parsed.success) values.showDiagnosticEvents = parsed.data;
-  }
+  const merged: Record<string, unknown> = { ...defaultAppSettings };
+  let legacyDiagRaw: string | undefined;
+  const currentEntries: Array<{ key: string; value: string }> = [];
 
   for (const row of rows) {
-    const key = appSettingsKeySchema.safeParse(row.key);
-    if (!key.success) continue;
-    const value = appSettingsSchema.shape[key.data].safeParse(
-      parseStoredValue(row.value),
-    );
-    if (value.success) values[key.data] = value.data;
+    if (row.key === STORE_KEYS.legacyDiagnostics) {
+      legacyDiagRaw = row.value;
+    } else {
+      currentEntries.push(row);
+    }
   }
 
-  return appSettingsSchema.parse(values);
+  if (legacyDiagRaw !== undefined) {
+    const parsed = appSettingsSchema.shape.showDiagnosticEvents.safeParse(
+      safeJsonDecode(legacyDiagRaw),
+    );
+    if (parsed.success) {
+      merged.showDiagnosticEvents = parsed.data;
+    }
+  }
+
+  for (const entry of currentEntries) {
+    const parsedKey = settingKeySchema.safeParse(entry.key);
+    if (!parsedKey.success) continue;
+    const parsedValue = appSettingsSchema.shape[parsedKey.data].safeParse(
+      safeJsonDecode(entry.value),
+    );
+    if (parsedValue.success) {
+      merged[parsedKey.data] = parsedValue.data;
+    }
+  }
+
+  return appSettingsSchema.parse(merged);
 }
 
 export function setAppSettings(db: DbConnection, settings: AppSettings): void {
-  const updatedAt = Date.now();
-  db.transaction((transaction) => {
-    for (const key of appSettingsKeys) {
-      writeValue(transaction, key, settings[key], updatedAt);
+  const now = Date.now();
+  db.transaction((tx) => {
+    for (const key of settingKeys) {
+      upsertSettingValue(tx, key, settings[key], now);
     }
-    transaction
-      .delete(appSettingsValues)
-      .where(eq(appSettingsValues.key, LEGACY_DIAGNOSTIC_EVENTS_KEY))
+    tx.delete(appSettingsValues)
+      .where(eq(appSettingsValues.key, STORE_KEYS.legacyDiagnostics))
       .run();
   });
 }
@@ -95,50 +125,39 @@ export function getAppKeybindingOverrides(
   const row = db
     .select({ value: appSettingsValues.value })
     .from(appSettingsValues)
-    .where(eq(appSettingsValues.key, KEYBINDING_OVERRIDES_KEY))
+    .where(eq(appSettingsValues.key, STORE_KEYS.keybindings))
     .get();
-
-  if (row === undefined) {
+  if (!row) {
     return [];
   }
-  return appKeybindingOverridesSchema.parse(parseStoredValue(row.value));
+  return appKeybindingOverridesSchema.parse(safeJsonDecode(row.value));
 }
 
 export function setAppKeybindingOverrides(
   db: DbConnection,
   overrides: AppKeybindingOverrides,
 ): void {
-  writeValue(db, KEYBINDING_OVERRIDES_KEY, overrides, Date.now());
+  upsertSettingValue(db, STORE_KEYS.keybindings, overrides, Date.now());
 }
 
 export function getPluginSafeMode(db: DbConnection): boolean {
-  const row = db
-    .select({ value: appSettingsValues.value })
-    .from(appSettingsValues)
-    .where(eq(appSettingsValues.key, PLUGIN_SAFE_MODE_KEY))
-    .get();
-  return row !== undefined && parseStoredValue(row.value) === true;
+  return readSingleSetting(db, STORE_KEYS.pluginSafeMode) === true;
 }
 
 export function setPluginSafeMode(db: DbConnection, enabled: boolean): void {
-  writeValue(db, PLUGIN_SAFE_MODE_KEY, enabled, Date.now());
+  upsertSettingValue(db, STORE_KEYS.pluginSafeMode, enabled, Date.now());
 }
 
-export type ProjectSummaries = Record<string, { text: string; updatedAt: number }>;
-
 export function getProjectSummaries(db: DbConnection): ProjectSummaries {
-  const row = db
-    .select({ value: appSettingsValues.value })
-    .from(appSettingsValues)
-    .where(eq(appSettingsValues.key, PROJECT_SUMMARIES_KEY))
-    .get();
-  const value = row === undefined ? undefined : parseStoredValue(row.value);
-  return value && typeof value === "object" ? (value as ProjectSummaries) : {};
+  const decoded = readSingleSetting(db, STORE_KEYS.projectSummaries);
+  return decoded !== null && typeof decoded === "object"
+    ? (decoded as ProjectSummaries)
+    : {};
 }
 
 export function setProjectSummaries(
   db: DbConnection,
   summaries: ProjectSummaries,
 ): void {
-  writeValue(db, PROJECT_SUMMARIES_KEY, summaries, Date.now());
+  upsertSettingValue(db, STORE_KEYS.projectSummaries, summaries, Date.now());
 }

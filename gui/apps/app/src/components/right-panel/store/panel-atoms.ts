@@ -3,6 +3,7 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -10,18 +11,19 @@ import { atom, useAtomValue, useSetAtom, useStore } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 import { atomFamily } from "@/lib/atom-family";
 import type { TerminalCreateTarget } from "@cloudroom/server-contract";
-import type { SyncStorage } from "@/lib/browser-storage";
+import type { SyncStorage } from "@/lib/settings/storage";
 import { panelFeatureKey, recordFeatureUse } from "@/lib/feature-usage";
-import { hasThreadId } from "@/lib/thread-id";
-import { wsManager } from "@/lib/ws";
+import { hasThreadId } from "@/lib/threads/threads";
+import { wsManager } from "@/lib/net/socket";
 import { useThreadTabs } from "@/hooks/queries/thread-tabs-query";
 import {
   areThreadTabListsEquivalent,
   hasPendingThreadTabsWrite,
+  onThreadTabsWritesDone,
   reconcileFixedPanelTabsState,
   scheduleLocalThreadTabsMigration,
   scheduleThreadTabsPersistence,
-} from "@/lib/thread-tabs-sync";
+} from "@/lib/shell/thread-tabs";
 import { makeMigratingStorage } from "./panel-prefs";
 import {
   EMPTY_FIXED_PANEL_TABS_STATE,
@@ -192,6 +194,13 @@ export function useFixedPanelTabsState(
     });
   }, [resolvedThreadId, setState, stateAtom, store]);
 
+  // Tabs that arrive during a save are ignored below, so look again after it.
+  const [savesDone, noteSavesDone] = useReducer((count: number) => count + 1, 0);
+  useEffect(() => {
+    if (resolvedThreadId === null) return;
+    return onThreadTabsWritesDone(queryClient, resolvedThreadId, noteSavesDone);
+  }, [queryClient, resolvedThreadId]);
+
   useEffect(() => {
     if (resolvedThreadId === null || tabsQuery.data === undefined) return;
     if (hasPendingThreadTabsWrite(queryClient, resolvedThreadId)) return;
@@ -222,6 +231,7 @@ export function useFixedPanelTabsState(
   }, [
     queryClient,
     resolvedThreadId,
+    savesDone,
     setState,
     state.secondary.tabs,
     stateAtom,

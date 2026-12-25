@@ -1,5 +1,16 @@
+import { DSH } from "@cloudroom/domain";
+import { useQuery } from "@tanstack/react-query";
 import { cloudModelOptions } from "@/cloud/cloud-api";
-import { cloudHarness, useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
+import { macIsOff } from "@/cloud/cloud-mode";
+import { isPhoneApp } from "@/cloud/phone-relay";
+import { useClaudeConnection } from "@/components/ClaudeConnection";
+import {
+  cloudCanRunHarness,
+  cloudHarness,
+  useCloudroomAccount,
+  useCloudroomConnection,
+} from "@/hooks/queries/cloudroom-queries";
+import { sdk } from "@/lib/net/sdk";
 import {
   antigravityCloudModels,
   antigravityCloudState,
@@ -41,10 +52,13 @@ import {
   encodeProviderValue,
   parseEnvironmentValue,
 } from "@/components/pickers/environment-picker-value";
-import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
-import { useRootComposeReuseEnvironment } from "@/lib/root-compose-selection";
-import { getProviderIconInfo } from "@/lib/provider-icon";
-import { fastServiceTierLabel } from "@/lib/reasoning-labels";
+import { notOffered } from "@/lib/native-app";
+import {
+  PERMISSION_MODE_OPTIONS,
+  fastServiceTierLabel,
+} from "@/lib/composer/labels";
+import { useRootComposeReuseEnvironment } from "@/lib/composer/new-thread";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 import {
   permissionModeRank,
   providerModelCatalogDependsOnWorkspace,
@@ -55,6 +69,7 @@ import {
   useSystemProviderStates,
   useSystemConfig,
   usePickerExecutionOptions,
+  type ExecutionOptionsRouting,
 } from "./queries/system-queries";
 import {
   usePromptBoxEnvironmentPreference,
@@ -88,6 +103,7 @@ export { formatModelLabel, resolvePermissionModeSelection };
 
 const EMPTY_PROVIDERS: ProviderInfo[] = [];
 const EMPTY_COMPOSER_ACTIONS: ProviderComposerAction[] = [];
+const NO_HIDDEN_PROVIDER_IDS: readonly string[] = [];
 
 const DEFAULT_SUPPORTED_PERMISSION_MODES: readonly PermissionMode[] = ["full"];
 
@@ -118,7 +134,7 @@ type ProviderModelReasoningSelectionSetter = (
 ) => void;
 
 interface UseThreadCreationOptionsResult<TExecutionInputSources> {
-  executionOptionsRouting: SystemExecutionOptionsQuery;
+  executionOptionsRouting: ExecutionOptionsRouting;
   selectedProviderId: string;
   setSelectedProviderId: StringSelectionSetter;
   setProviderModelReasoning: ProviderModelReasoningSelectionSetter;
@@ -141,6 +157,7 @@ interface UseThreadCreationOptionsResult<TExecutionInputSources> {
   setEnvironmentSelectionValue: StringSelectionSetter;
   clearReuseEnvironment: ClearSelectionHandler;
   activeModel: AvailableModel | undefined;
+  catalogModels: readonly AvailableModel[];
   modelOptions: ModelPickerOption[];
   moreModelOptions: ModelPickerOption[];
   isLoadingModels: boolean;
@@ -199,7 +216,49 @@ const NO_MODEL_LOAD_ERROR: SystemExecutionOptionsModelLoadError | null = null;
 
 type InitialReadyProviderResolution =
   | { status: "unresolved" }
-  | { status: "resolved"; providerId: string | null };
+  | { status: "resolved"; target: "cloud" | "local"; providerId: string | null };
+
+const DEFINITELY_NOT_READY_STATUSES = new Set([
+  "not_installed",
+  "unauthenticated",
+  "expired",
+]);
+
+/** Fallback order when no provider is saved (ADR 20261219-112000):
+ *  Claude (if ready) -> Codex (if ready) -> Cloudroom Agent (only when Claude is definitely not ready).
+ *  Unknown or missing Claude status never falls back to Cloudroom Agent. */
+export function selectPreferredReadyProvider({
+  providers,
+  visibleProvider,
+}: {
+  providers: readonly { providerId: string; status: string }[];
+  visibleProvider: (id: string | null | undefined) => string;
+}): string | undefined {
+  const ready = providers.filter(
+    (provider) =>
+      provider.status === "ready" &&
+      provider.providerId !== "uncensored" &&
+      visibleProvider(provider.providerId) !== "",
+  );
+  if (ready.some((provider) => provider.providerId === "claude-code")) {
+    return "claude-code";
+  }
+  const claude = providers.find((provider) => provider.providerId === "claude-code");
+  if (claude !== undefined && !DEFINITELY_NOT_READY_STATUSES.has(claude.status)) {
+    return undefined;
+  }
+  if (ready.some((provider) => provider.providerId === "codex")) {
+    return "codex";
+  }
+  if (
+    claude !== undefined &&
+    visibleProvider("cloudroom-agent") !== "" &&
+    providers.some((provider) => provider.providerId === "cloudroom-agent")
+  ) {
+    return "cloudroom-agent";
+  }
+  return ready[0]?.providerId;
+}
 
 const LEGACY_MANAGED_WORKTREE_VALUE = /^host:[^:]+:worktree$/;
 const LEGACY_HOST_LOCAL_VALUE = /^host:[^:]+:local$/;
@@ -351,13 +410,17 @@ export function useThreadCreationOptions(
 
   const systemConfig = useSystemConfig();
   const hiddenProviderIds = usesStoredCreateSelections
-    ? (systemConfig.data?.generalSettings.hiddenProviderIds ?? [])
-    : [];
+    ? (systemConfig.data?.generalSettings.hiddenProviderIds ?? NO_HIDDEN_PROVIDER_IDS)
+    : NO_HIDDEN_PROVIDER_IDS;
   const visibleProvider = (id: string | null | undefined) =>
-    id && !hiddenProviderIds.includes(id) ? id : "";
+    id && !notOffered(id) && !hiddenProviderIds.includes(id) && (!macIsOff() || cloudCanRunHarness(id)) ? id : "";
+  const savedDefaultProviderId = usesStoredCreateSelections
+    ? visibleProvider(systemConfig.data?.generalSettings.defaultProviderId)
+    : "";
   const selectedProviderIdBeforeReadyFallback = usesStoredCreateSelections
     ? visibleProvider(storedProviderId) ||
-      visibleProvider(renderedThreadSelections.selectedProviderId)
+      visibleProvider(renderedThreadSelections.selectedProviderId) ||
+      savedDefaultProviderId
     : renderedThreadSelections.selectedProviderId;
   const rawPermissionMode = usesStoredCreateSelections
     ? storedPermissionMode || renderedThreadSelections.permissionMode
@@ -372,7 +435,8 @@ export function useThreadCreationOptions(
     selectedProviderIdBeforeReadyFallback,
   );
   const executionOptionsQueryEnabled = enabled;
-  const executionOptionsRouting = resolveProviderRouting
+  const cloudTarget = options?.cloud === true;
+  const computerRouting = resolveProviderRouting
     ? resolveProviderRouting(
         rawEnvironmentSelectionValue,
         selectedProviderIdBeforeReadyFallback,
@@ -386,58 +450,115 @@ export function useThreadCreationOptions(
           : { modelCatalogScope: knownModelCatalogScope }),
         scope,
       });
+  const phoneCloud = cloudTarget && isPhoneApp();
+  const executionOptionsRouting: ExecutionOptionsRouting = cloudTarget
+    ? { ...computerRouting, cloud: true }
+    : computerRouting;
+  const providerStatesRouting = executionOptionsRouting.environmentId
+    ? { environmentId: executionOptionsRouting.environmentId }
+    : executionOptionsRouting.hostId
+      ? { hostId: executionOptionsRouting.hostId }
+      : {};
   const canResolveReadyProvider =
     executionOptionsQueryEnabled &&
     scope === "new-thread" &&
     preferReadyProviderWhenUnset &&
     selectedProviderIdBeforeReadyFallback.length === 0;
+  const readyTarget = cloudTarget ? "cloud" : "local";
+  const hasLatchedReadyProvider =
+    initialReadyProvider.status === "resolved" &&
+    initialReadyProvider.target === readyTarget;
   const shouldResolveReadyProvider =
-    canResolveReadyProvider && initialReadyProvider.status === "unresolved";
+    canResolveReadyProvider && !hasLatchedReadyProvider;
+  const shouldResolveLocalReady = shouldResolveReadyProvider && !cloudTarget;
+  const shouldResolveCloudReady = shouldResolveReadyProvider && cloudTarget;
   const providerStatesQuery = useSystemProviderStates({
-    enabled: shouldResolveReadyProvider,
-    ...executionOptionsRouting,
+    enabled: shouldResolveLocalReady,
+    ...providerStatesRouting,
     poll: false,
   });
+  const cloudAccountForReady = useCloudroomAccount(shouldResolveCloudReady);
+  const cloudAccountId = cloudAccountForReady.data?.account?.id;
+  const cloudSignedIn = Boolean(
+    cloudAccountForReady.data?.ready &&
+      (cloudAccountId || cloudAccountForReady.data?.selfHosted),
+  );
+  const cloudClaudeReadyQuery = useClaudeConnection(
+    { target: "cloud" },
+    shouldResolveCloudReady && cloudSignedIn,
+    true,
+  );
+  const cloudClaudeState = cloudClaudeReadyQuery.data?.state;
+  const cloudClaudeDefinitelyNotReady =
+    cloudClaudeState === "missing" || cloudClaudeState === "expired";
+  const cloudCodexReadyQuery = useQuery({
+    queryKey: ["cloudroom-codex-auth", cloudAccountId],
+    enabled:
+      shouldResolveCloudReady &&
+      cloudSignedIn &&
+      cloudClaudeReadyQuery.isSuccess &&
+      cloudClaudeDefinitelyNotReady,
+    queryFn: ({ signal }) => sdk.cloudroom.codexAuth(signal),
+    retry: false,
+  });
   // Uncensored writes a placeholder token so its Pi bridge boots before sign-in;
-  // never auto-select it without passing UncensoredGateDialog. Prefer the user's
-  // own connected agents (Claude, Codex, Pi, etc.) before falling back to Cloudroom Agent.
-  const readyProviders = shouldResolveReadyProvider
-    ? (providerStatesQuery.data?.providers.filter(
-        (provider) =>
-          provider.status === "ready" &&
-          provider.providerId !== "uncensored" &&
-          visibleProvider(provider.providerId) !== "",
-      ) ?? [])
-    : [];
-  const queriedReadyProviderId = (
-    readyProviders.find((provider) => provider.providerId !== "cloudroom-agent") ??
-    readyProviders[0]
-  )?.providerId;
-  const readyProviderId =
-    initialReadyProvider.status === "resolved"
-      ? (initialReadyProvider.providerId ?? undefined)
-      : queriedReadyProviderId;
+  // never auto-select it without passing UncensoredGateDialog.
+  // Claude (ready) -> Codex (ready) -> Cloudroom Agent (ADR 20261219-112000).
+  const localQueriedReadyProviderId = shouldResolveLocalReady
+    ? selectPreferredReadyProvider({
+        providers: providerStatesQuery.data?.providers ?? [],
+        visibleProvider,
+      })
+    : undefined;
+  const cloudReadySettled =
+    shouldResolveCloudReady &&
+    cloudAccountForReady.isSuccess &&
+    (!cloudSignedIn ||
+      cloudClaudeState === "connected" ||
+      (cloudClaudeDefinitelyNotReady && cloudCodexReadyQuery.isSuccess));
+  const cloudQueriedReadyProviderId = cloudReadySettled
+    ? cloudClaudeState === "connected" &&
+      visibleProvider("claude-code") !== ""
+      ? "claude-code"
+      : cloudCodexReadyQuery.data?.state === "connected" &&
+          visibleProvider("codex") !== ""
+        ? "codex"
+        : visibleProvider("cloudroom-agent") || undefined
+    : undefined;
+  const queriedReadyProviderId = cloudTarget
+    ? cloudQueriedReadyProviderId
+    : localQueriedReadyProviderId;
+  // Only latch once readiness returned a definite provider choice; never lock onto unknown/empty/disconnected probes.
+  const readyQuerySucceeded = cloudTarget
+    ? cloudReadySettled && cloudQueriedReadyProviderId !== undefined
+    : shouldResolveLocalReady &&
+      providerStatesQuery.isSuccess &&
+      localQueriedReadyProviderId !== undefined;
+  const readyProviderId = hasLatchedReadyProvider
+    ? (initialReadyProvider.providerId ?? undefined)
+    : queriedReadyProviderId;
   useEffect(() => {
-    if (!shouldResolveReadyProvider || providerStatesQuery.isPending) {
+    if (!shouldResolveReadyProvider || !readyQuerySucceeded) {
       return;
     }
     setInitialReadyProvider((current) =>
-      current.status === "resolved"
+      current.status === "resolved" && current.target === readyTarget
         ? current
         : {
             status: "resolved",
+            target: readyTarget,
             providerId: queriedReadyProviderId ?? null,
           },
     );
   }, [
-    providerStatesQuery.isPending,
     queriedReadyProviderId,
+    readyQuerySucceeded,
+    readyTarget,
     shouldResolveReadyProvider,
   ]);
   const rawSelectedProviderId =
     selectedProviderIdBeforeReadyFallback || readyProviderId || "";
   const executionOptionsProviderId = rawSelectedProviderId || undefined;
-  const cloudTarget = options?.cloud === true;
   const cloudCatalogProviderId =
     cloudTarget &&
     (rawSelectedProviderId === "acp-antigravity" ||
@@ -457,7 +578,12 @@ export function useThreadCreationOptions(
     providerId: agySelected ? undefined : executionOptionsProviderId,
   });
   const hostsQuery = useHosts({ enabled: executionOptionsQueryEnabled });
-  const providers = executionOptionsQuery.data?.providers ?? EMPTY_PROVIDERS;
+  const listedProviders = executionOptionsQuery.data?.providers ?? EMPTY_PROVIDERS;
+  // A computer leaves out the harnesses the user removed; Cloud doesn't know them.
+  const providers = useMemo(() => {
+    const removed = phoneCloud ? systemConfig.data?.generalSettings.hiddenProviderIds : undefined;
+    return removed?.length ? listedProviders.filter(({ id }) => id === rawSelectedProviderId || !removed.includes(id)) : listedProviders;
+  }, [listedProviders, phoneCloud, rawSelectedProviderId, systemConfig.data]);
   // Managed sandboxes bundle Hermes. Keep the local catalog when installed, including local-only models.
   const hermesSelected = cloudCatalogProviderId === "acp-hermes-agent";
   const hermesProfile = cloudHarness(cloudStatus.data, "acp-hermes-agent");
@@ -478,12 +604,13 @@ export function useThreadCreationOptions(
       ? antigravityCloudState(cloudStatus, agyAuth)
       : null;
   const cloudModels = useMemo(() => {
+    if (cloudTarget && rawSelectedProviderId === DSH.providerId) return DSH.cloudModels;
     if (!agySelected) return hermesSelected ? hermesModels : undefined;
     if (selfHostedModels) return cloudModelOptions(selfHostedModels);
     const saved = antigravityCloudModels(agyAuth.data?.catalog ?? "");
     // Core asks the signed-in CLI for models released since this login's last refresh.
     return agyAuth.data?.connected ? cloudModelOptions(cloudProfile?.models ?? [], "high", saved) : saved;
-  }, [agySelected, agyAuth.data, cloudProfile, hermesModels, hermesSelected, selfHostedModels]);
+  }, [agySelected, agyAuth.data, cloudProfile, hermesModels, hermesSelected, selfHostedModels, rawSelectedProviderId, cloudTarget]);
   const isLoadingModels = cloudModels
     ? agySelected && (agyAuth.isLoading || agyCloudState === "checking")
     : (cloudCatalogProviderId === "pi" && cloudStatus.isPending) ||
@@ -613,6 +740,7 @@ export function useThreadCreationOptions(
             ? {}
             : { signInHint: p.strings.signInHint }),
           ...(cloudAgy && agyCloudSignedOut ? { cloudSignIn: true } : {}),
+          ...(p.id === DSH.providerId && cloudTarget ? { cloudFallbackModels: DSH.cloudModels } : {}),
           ...(p.id === "acp-hermes-agent" && hermesModels
             ? { cloudFallbackModels: hermesModels }
             : {}),
@@ -683,6 +811,14 @@ export function useThreadCreationOptions(
   }, [providers]);
   const serviceTierFastLabel = fastServiceTierLabel(selectedProviderInfo);
 
+  const catalogModels = useMemo(
+    () => [
+      ...(cloudModels ?? hostModels ?? []),
+      ...(cloudModels ? [] : (executionOptionsQuery.data?.selectedOnlyModels ?? [])),
+    ],
+    [cloudModels, hostModels, executionOptionsQuery.data?.selectedOnlyModels],
+  );
+
   const {
     selectedModel,
     activeModel,
@@ -690,17 +826,16 @@ export function useThreadCreationOptions(
     moreModelOptions,
     reasoningLevel,
     reasoningOptions,
-    isUnavailableModelRecovery,
   } = useMemo(
     () =>
       resolveModelCatalogSelection({
         models: cloudModels ?? hostModels ?? [],
         selectedOnlyModels:
           cloudModels ? [] : executionOptionsQuery.data?.selectedOnlyModels ?? [],
-        selectedModel: cloudModels?.length === 0 ? "" : rawSelectedModel,
+        selectedModel: rawSelectedModel,
         preferredReasoningLevel,
         provider: selectedProviderInfo,
-        catalogIsVerified: modelCatalogIsVerified,
+        includeUnlisted: modelCatalogIsVerified,
         formatModelLabel,
       }),
     [
@@ -755,7 +890,6 @@ export function useThreadCreationOptions(
           reasoningLevel,
           permissionMode,
         },
-        forceExplicitModel: isUnavailableModelRecovery,
         initialProviderSource: effectiveInitialProviderSource,
         scope,
         storedValues: {
@@ -772,7 +906,6 @@ export function useThreadCreationOptions(
     [
       effectiveProviderId,
       effectiveInitialProviderSource,
-      isUnavailableModelRecovery,
       permissionMode,
       reasoningLevel,
       scope,
@@ -1240,6 +1373,7 @@ export function useThreadCreationOptions(
     setEnvironmentSelectionValue,
     clearReuseEnvironment,
     activeModel,
+    catalogModels,
     modelOptions,
     moreModelOptions,
     isLoadingModels,

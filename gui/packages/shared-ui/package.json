@@ -64,6 +64,11 @@
       "types": "./src/components/ui/command.tsx",
       "default": "./src/components/ui/command.tsx"
     },
+    "./confirm-dialog": {
+      "source": "./src/components/ui/confirm-dialog.tsx",
+      "types": "./src/components/ui/confirm-dialog.tsx",
+      "default": "./src/components/ui/confirm-dialog.tsx"
+    },
     "./context-menu": {
       "source": "./src/components/ui/context-menu.tsx",
       "types": "./src/components/ui/context-menu.tsx",
@@ -289,10 +294,10 @@
       "types": "./src/lib/sidebar-cards.ts",
       "default": "./src/lib/sidebar-cards.ts"
     },
-    "./lib/privacy-mode": {
-      "source": "./src/lib/privacy-mode.ts",
-      "types": "./src/lib/privacy-mode.ts",
-      "default": "./src/lib/privacy-mode.ts"
+    "./lib/streamer-mode": {
+      "source": "./src/lib/streamer-mode.ts",
+      "types": "./src/lib/streamer-mode.ts",
+      "default": "./src/lib/streamer-mode.ts"
     },
     "./lib/usage-format": {
       "source": "./src/lib/usage-format.ts",
@@ -392,7 +397,6 @@
     "react-dom": "^19.0.0",
     "react-day-picker": "^10.0.1",
     "react-hook-form": "^7.80.0",
-    "recharts": "^2.15.4",
     "typescript": "npm:@typescript/typescript6@^6.0.2"
   }
 }

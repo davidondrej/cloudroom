@@ -10,6 +10,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
+import type { PromptDraftState } from "@cloudroom/client-core";
 import type {
   ComposerView,
   ExperimentalComposerSubmitOptions,
@@ -17,7 +18,6 @@ import type {
   PluginComposerScope,
 } from "@cloudroom/plugin-sdk";
 import { isComposerDraftEmpty } from "@cloudroom/plugin-sdk/internal/composer-view";
-import type { PromptDraftState } from "@cloudroom/client-core";
 
 export interface PluginComposerHost {
   scope: PluginComposerScope;
@@ -25,6 +25,8 @@ export interface PluginComposerHost {
   getCurrent(): PromptDraftState;
   subscribeDraft(listener: () => void): () => void;
   setDraft(next: PromptDraftState): void;
+  /** Only edits of one message have this: their draft is gone once they end. Any other draft stays. */
+  isOpen?(): boolean;
   focus(): void;
   submit?(
     options: ExperimentalComposerSubmitOptions,
@@ -32,63 +34,76 @@ export interface PluginComposerHost {
   ): Promise<void>;
 }
 
-export function composerScopeIdentity(scope: PluginComposerScope): string {
-  switch (scope.kind) {
-    case "thread":
-      return `thread/${scope.threadId}`;
-    case "queued-message":
-      return `queued-message/${scope.threadId}/${scope.queuedMessageId}`;
-    case "side-chat":
-      return `side-chat/${scope.projectId}/${scope.parentThreadId}/${scope.tabId}/${scope.childThreadId ?? "draft"}`;
-    case "new-thread":
-      return `new-thread/${scope.projectId ?? "unresolved"}`;
-  }
+/**
+ * Mounted composer handle visible to `useComposers()` in insertion order.
+ * Object identity remains stable while mounted on the same scope; `host` and `view` refresh in place.
+ */
+export interface ListedPluginComposer {
+  owner: symbol;
+  scopeKey: string;
+  host: PluginComposerHost;
+  view: ComposerView;
+  mounted: boolean;
 }
 
-const subscribeToNoDraft = () => () => {};
-const getNoDraft = () => null;
+interface ListenerBus {
+  subscribe(listener: () => void): () => void;
+  notify(): void;
+}
+
+function createListenerBus(): ListenerBus {
+  const listeners = new Set<() => void>();
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    notify() {
+      for (const listener of [...listeners]) {
+        listener();
+      }
+    },
+  };
+}
+
+const EMPTY_SUBSCRIPTION = () => () => {};
+const EMPTY_SNAPSHOT = () => null;
+
+export function composerScopeIdentity(scope: PluginComposerScope): string {
+  if (scope.kind === "thread") return `thread/${scope.threadId}`;
+  if (scope.kind === "queued-message") {
+    return `queued-message/${scope.threadId}/${scope.queuedMessageId}`;
+  }
+  if (scope.kind === "side-chat") {
+    const child = scope.childThreadId ?? "draft";
+    return `side-chat/${scope.projectId}/${scope.parentThreadId}/${scope.tabId}/${child}`;
+  }
+  return `new-thread/${scope.projectId ?? "unresolved"}`;
+}
 
 export function usePluginComposerHostDraft(
   host: PluginComposerHost | null,
 ): PromptDraftState | null {
-  const subscribe = host?.subscribeDraft ?? subscribeToNoDraft;
-  const getSnapshot = host?.getCurrent ?? getNoDraft;
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const subscribe = host?.subscribeDraft ?? EMPTY_SUBSCRIPTION;
+  const read = host?.getCurrent ?? EMPTY_SNAPSHOT;
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 export function useComposerHostDraftNotifier(
   draft: PromptDraftState | null,
 ): (listener: () => void) => () => void {
-  const [store] = useState(() => {
-    const listeners = new Set<() => void>();
-    return {
-      subscribe: (listener: () => void) => {
-        listeners.add(listener);
-        return () => {
-          listeners.delete(listener);
-        };
-      },
-      notify: () => {
-        for (const listener of [...listeners]) listener();
-      },
-    };
-  });
-  const previousDraftRef = useRef(draft);
-  useLayoutEffect(() => {
-    if (previousDraftRef.current === draft) return;
-    previousDraftRef.current = draft;
-    store.notify();
-  }, [draft, store]);
-  return store.subscribe;
-}
+  const [bus] = useState(createListenerBus);
+  const previousRef = useRef(draft);
 
-interface PluginComposerViewModelInput {
-  scope: PluginComposerScope;
-  layout: ComposerView["layout"];
-  text: string;
-  attachmentCount: number;
-  isRunning: boolean;
-  isSubmitting: boolean;
+  useLayoutEffect(() => {
+    if (Object.is(previousRef.current, draft)) return;
+    previousRef.current = draft;
+    bus.notify();
+  }, [bus, draft]);
+
+  return bus.subscribe;
 }
 
 export function usePluginComposerViewModel({
@@ -98,29 +113,32 @@ export function usePluginComposerViewModel({
   attachmentCount,
   isRunning,
   isSubmitting,
-}: PluginComposerViewModelInput): ComposerView {
-  return useMemo(
-    () => ({
-      scope,
+}: {
+  scope: PluginComposerScope;
+  layout: ComposerView["layout"];
+  text: string;
+  attachmentCount: number;
+  isRunning: boolean;
+  isSubmitting: boolean;
+}): ComposerView {
+  return useMemo(() => {
+    const draft = {
+      attachmentCount,
+      isEmpty: isComposerDraftEmpty(text, attachmentCount),
+      text,
+    };
+    return {
+      draft,
       layout,
-      draft: {
-        text,
-        isEmpty: isComposerDraftEmpty(text, attachmentCount),
-        attachmentCount,
-      },
       run: { isRunning, isSubmitting },
-    }),
-    [attachmentCount, isRunning, isSubmitting, layout, scope, text],
-  );
+      scope,
+    };
+  }, [attachmentCount, isRunning, isSubmitting, layout, scope, text]);
 }
 
-const PluginComposerHostContext = createContext<
-  PluginComposerHost | null | undefined
->(undefined);
-
-export const PluginComposerViewContext = createContext<
-  ComposerView | undefined
->(undefined);
+const PluginComposerViewContext = createContext<ComposerView | undefined>(
+  undefined,
+);
 
 export function PluginComposerViewProvider({
   children,
@@ -140,42 +158,40 @@ export function useOptionalPluginComposerView(): ComposerView | undefined {
   return useContext(PluginComposerViewContext);
 }
 
-interface PluginComposerHostStore {
-  getSnapshot(): PluginComposerHost | null;
-  subscribe(listener: () => void): () => void;
+interface HostSlotStore {
+  subscribe: ListenerBus["subscribe"];
+  getHost(): PluginComposerHost | null;
   publish(owner: symbol, host: PluginComposerHost | null): void;
   clear(owner: symbol): void;
 }
 
-function createPluginComposerHostStore(): PluginComposerHostStore {
-  let current: { owner: symbol; host: PluginComposerHost | null } | null = null;
-  const listeners = new Set<() => void>();
-  const notify = () => {
-    for (const listener of [...listeners]) listener();
-  };
+function createHostSlotStore(): HostSlotStore {
+  const bus = createListenerBus();
+  let currentOwner: symbol | null = null;
+  let currentHost: PluginComposerHost | null = null;
+
   return {
-    getSnapshot: () => current?.host ?? null,
-    subscribe: (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
+    subscribe: bus.subscribe,
+    getHost: () => currentHost,
+    publish(owner, host) {
+      if (currentOwner === owner && currentHost === host) return;
+      currentOwner = owner;
+      currentHost = host;
+      bus.notify();
     },
-    publish: (owner, host) => {
-      if (current?.owner === owner && current.host === host) return;
-      current = { owner, host };
-      notify();
-    },
-    clear: (owner) => {
-      if (current?.owner !== owner) return;
-      current = null;
-      notify();
+    clear(owner) {
+      if (currentOwner !== owner) return;
+      currentOwner = null;
+      currentHost = null;
+      bus.notify();
     },
   };
 }
 
-const PluginComposerHostStoreContext =
-  createContext<PluginComposerHostStore | null>(null);
-const subscribeToNoHost = () => () => {};
-const getNoHost = () => null;
+const ExplicitHostContext = createContext<
+  PluginComposerHost | null | undefined
+>(undefined);
+const ScopedHostStoreContext = createContext<HostSlotStore | null>(null);
 
 export function PluginComposerHostProvider({
   children,
@@ -185,9 +201,9 @@ export function PluginComposerHostProvider({
   value: PluginComposerHost | null;
 }) {
   return (
-    <PluginComposerHostContext.Provider value={value}>
+    <ExplicitHostContext.Provider value={value}>
       {children}
-    </PluginComposerHostContext.Provider>
+    </ExplicitHostContext.Provider>
   );
 }
 
@@ -196,126 +212,128 @@ export function PluginComposerHostScopeProvider({
 }: {
   children: ReactNode;
 }) {
-  const [store] = useState(createPluginComposerHostStore);
+  const [store] = useState(createHostSlotStore);
   return (
-    <PluginComposerHostStoreContext.Provider value={store}>
+    <ScopedHostStoreContext.Provider value={store}>
       {children}
-    </PluginComposerHostStoreContext.Provider>
+    </ScopedHostStoreContext.Provider>
   );
 }
 
 export function usePublishPluginComposerHost(
   host: PluginComposerHost | null,
 ): void {
-  const store = useContext(PluginComposerHostStoreContext);
-  const [owner] = useState(() => Symbol("plugin-composer-host"));
+  const store = useContext(ScopedHostStoreContext);
+  const [token] = useState(() => Symbol("composer-host-owner"));
 
   useLayoutEffect(() => {
-    store?.publish(owner, host);
-  }, [host, owner, store]);
+    store?.publish(token, host);
+  }, [host, store, token]);
 
-  useEffect(
-    () => () => {
-      store?.clear(owner);
-    },
-    [owner, store],
+  useEffect(() => {
+    return () => {
+      store?.clear(token);
+    };
+  }, [store, token]);
+}
+
+export function usePluginComposerHost(): PluginComposerHost | null {
+  const explicit = useContext(ExplicitHostContext);
+  const store = useContext(ScopedHostStoreContext);
+
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      store === null ? EMPTY_SUBSCRIPTION() : store.subscribe(listener),
+    [store],
   );
+  const getSnapshot = useCallback(() => store?.getHost() ?? null, [store]);
+  const scoped = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  return explicit === undefined ? scoped : explicit;
 }
 
-/**
- * A composer on screen, listed for `useComposers()`, oldest first. The object
- * stays the same while its composer stays mounted on one scope, so plugin
- * handles built on it stay stable; `host` and `view` update in place.
- */
-export interface ListedPluginComposer {
-  owner: symbol;
-  scopeKey: string;
-  host: PluginComposerHost;
-  view: ComposerView;
-  mounted: boolean;
+const listedBus = createListenerBus();
+const listedByOwner = new Map<symbol, ListedPluginComposer>();
+let listedSnapshot: readonly ListedPluginComposer[] = [];
+
+function flushListedSnapshot(): void {
+  listedSnapshot = [...listedByOwner.values()];
+  listedBus.notify();
 }
 
-let listedComposers: readonly ListedPluginComposer[] = [];
-const listedComposerListeners = new Set<() => void>();
-
-function notifyListedComposers(): void {
-  listedComposers = [...listedComposers];
-  for (const listener of [...listedComposerListeners]) listener();
-}
-
-function unlistComposer(owner: symbol): void {
-  const entry = listedComposers.find((item) => item.owner === owner);
-  if (entry === undefined) return;
-  entry.mounted = false;
-  listedComposers = listedComposers.filter((item) => item !== entry);
-  notifyListedComposers();
-}
-
-function listComposer(
+function registerListedComposer(
   owner: symbol,
   host: PluginComposerHost,
   view: ComposerView,
 ): void {
   const scopeKey = composerScopeIdentity(host.scope);
-  const entry = listedComposers.find((item) => item.owner === owner);
-  if (entry?.scopeKey === scopeKey) {
-    if (entry.host === host && entry.view === view) return;
-    entry.host = host;
-    entry.view = view;
-  } else {
-    if (entry !== undefined) unlistComposer(owner);
-    listedComposers = [
-      ...listedComposers,
-      { owner, scopeKey, host, view, mounted: true },
-    ];
+  const prior = listedByOwner.get(owner);
+
+  if (prior !== undefined && prior.scopeKey === scopeKey) {
+    if (prior.host === host && prior.view === view) return;
+    prior.host = host;
+    prior.view = view;
+    flushListedSnapshot();
+    return;
   }
-  notifyListedComposers();
+
+  if (prior !== undefined) {
+    prior.mounted = false;
+    listedByOwner.delete(owner);
+  }
+
+  listedByOwner.set(owner, {
+    host,
+    mounted: true,
+    owner,
+    scopeKey,
+    view,
+  });
+  flushListedSnapshot();
 }
 
-function subscribeListedComposers(listener: () => void): () => void {
-  listedComposerListeners.add(listener);
-  return () => listedComposerListeners.delete(listener);
+function unregisterListedComposer(owner: symbol): void {
+  const prior = listedByOwner.get(owner);
+  if (prior === undefined) return;
+  prior.mounted = false;
+  listedByOwner.delete(owner);
+  flushListedSnapshot();
 }
 
-const getListedComposers = () => listedComposers;
-
-/** Lists this composer for `useComposers()` while it is mounted with a host. */
 export function useListPluginComposer(
   host: PluginComposerHost | null,
   view: ComposerView,
 ): void {
-  const [owner] = useState(() => Symbol("listed-plugin-composer"));
+  const [token] = useState(() => Symbol("composer-list-owner"));
+
   useLayoutEffect(() => {
-    if (host === null) unlistComposer(owner);
-    else listComposer(owner, host, view);
-  }, [host, owner, view]);
-  useEffect(() => host?.subscribeDraft(notifyListedComposers), [host]);
-  useEffect(() => () => unlistComposer(owner), [owner]);
+    if (host === null) {
+      unregisterListedComposer(token);
+      return;
+    }
+    registerListedComposer(token, host, view);
+  }, [host, token, view]);
+
+  useEffect(() => {
+    if (host === null) return;
+    return host.subscribeDraft(flushListedSnapshot);
+  }, [host]);
+
+  useEffect(() => {
+    return () => {
+      unregisterListedComposer(token);
+    };
+  }, [token]);
+}
+
+function readListedComposers(): readonly ListedPluginComposer[] {
+  return listedSnapshot;
 }
 
 export function useListedPluginComposers(): readonly ListedPluginComposer[] {
   return useSyncExternalStore(
-    subscribeListedComposers,
-    getListedComposers,
-    getListedComposers,
+    listedBus.subscribe,
+    readListedComposers,
+    readListedComposers,
   );
-}
-
-export function usePluginComposerHost(): PluginComposerHost | null {
-  const directHost = useContext(PluginComposerHostContext);
-  const store = useContext(PluginComposerHostStoreContext);
-  const subscribe = useCallback(
-    (listener: () => void) => store?.subscribe(listener) ?? subscribeToNoHost(),
-    [store],
-  );
-  const getSnapshot = useCallback(
-    () => store?.getSnapshot() ?? getNoHost(),
-    [store],
-  );
-  const publishedHost = useSyncExternalStore(
-    subscribe,
-    getSnapshot,
-    getSnapshot,
-  );
-  return directHost !== undefined ? directHost : publishedHost;
 }

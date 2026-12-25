@@ -55,13 +55,12 @@ import {
   SANDBOX_PREFIX,
   SandboxAsleep,
   SandboxDirectory,
+  SandboxWakeBackoff,
   sandboxThread,
-  type AutomationRun,
-  type SandboxProject,
-  type SandboxWakeTrigger,
+  type AutomationRun, type SandboxProject, type SandboxWakeTrigger,
 } from "./sandboxes.js";
 import { CloudSecrets } from "./secrets.js";
-import { binding, command, coreInUse, saveBinding, type Binding } from "./store.js";
+import { binding, command, coreInUse, hasPendingForkFrom, saveBinding, saveSlowStartTold, type Binding } from "./store.js";
 import { copyMacLogin, loginMarkers, markLogin, stopSync } from "./sync.js";
 
 /** Unified per-thread ephemeral runtime state. */
@@ -130,6 +129,8 @@ export interface ThreadState {
   undo?: string;
   /** Restores sent from here, by sandbox: when the website took each, `Infinity` until it does. */
   restore?: { at: number };
+  /** Active Cloud fork reads copying from this thread's sandbox; defers archiving it on the website until done. */
+  forkReads?: number;
 }
 
 export interface RuntimeHooks {
@@ -182,7 +183,7 @@ export class CloudRuntime implements SyncHost {
   constructor(readonly host: CloudHostBridge) {
     // One computer answers a form left open until it times out: the turn's owner, or home (#237).
     this.secrets = new CloudSecrets(host.deps, (threadId) => this.ownsTurn(threadId, binding(host.db, threadId)?.turnId ?? ""));
-    this.threadStates = new CloudThreadStates(join(host.config.dataDir, "cloudroom-thread-state.json"));
+    this.threadStates = new CloudThreadStates(join(host.config.dataDir, "cloudroom-thread-state.json"), host.logger);
     this.sync = new CloudSync(host.deps, this);
     this.sandboxes = new SandboxDirectory(
       async () => sandboxAccountOf(await this.savedConnection()),
@@ -196,6 +197,7 @@ export class CloudRuntime implements SyncHost {
         const raw = (hostId && getHost(host.db, hostId)?.name) || hostname().replace(/\.local$/i, "") || "This computer";
         return { id: await this.me(), name: raw.trim().slice(0, 120) || "This computer" };
       },
+      host.logger,
     );
     // A website that lists threads brings runs through the one adoption path (cloud-sync.ts); an older one, as before.
     // The minute's awake answer repeats the last week's runs, so only a run new here, once per app run, asks for a list.
@@ -233,10 +235,9 @@ export class CloudRuntime implements SyncHost {
     this.gpuApprovals = new GpuApprovals(host.deps, (body) => this.sandboxes.gpu(body), (body) => this.sandboxes.sandboxResize(body));
     this.computerPicks = new ComputerPicks(host.deps, (threadId) => host.getThread(threadId)?.providerId, this.sandboxes);
     this.codexAccounts = new CodexAccounts(
-      (body, account) => this.sandboxes.codexAccounts(body, account),
-      () => this.sandboxes.account(),
+      (body, account) => this.sandboxes.codexAccounts(body, account), () => this.sandboxes.account(),
       join(host.config.dataDir, "cloudroom-codex-accounts.json"),
-      () => this.hooks.restartAwake?.("codex"),
+      () => this.hooks.restartAwake?.("codex"), (work) => this.sandboxes.withLogins(work),
     );
     // Renames, generated titles, agent renames, and new parents (a promoted subagent loses its parent's access) all
     // reach the website. Read after the change's transaction ends. A change that came from Core or the website goes nowhere.
@@ -261,7 +262,7 @@ export class CloudRuntime implements SyncHost {
   /** A start that went through, a retry, an archive or a removal starts the "not started" clocks over (#865, ADR
    *  20261128-121637). */
   resetStartClocks(threadId: string): void {
-    const entry = this.peek(threadId);
+    const entry = this.peek(threadId); saveSlowStartTold(this.host.db, threadId, null);
     if (entry) Object.assign(entry, { refusedSince: undefined, unstartedSince: undefined, slowStartTold: false });
   }
 
@@ -494,24 +495,24 @@ export class CloudRuntime implements SyncHost {
     if (saved.accountId) (await this.threadOwnerCheck())(saved.accountId);
   }
 
-  async coreConnection(saved?: Binding, wakeFor: boolean | (() => boolean) = true, trigger?: SandboxWakeTrigger, fresh = false): Promise<{ url: string; token: string; gateToken?: string }> {
+  async coreConnection(saved?: Binding, wakeFor: boolean | (() => boolean) = true, trigger?: SandboxWakeTrigger, fresh = false, syncLogins = true): Promise<{ url: string; token: string; gateToken?: string }> {
     if (saved) await this.requireOwnThread(saved);
     const sandbox = saved ? sandboxThread(saved.coreUrl) : null;
     if (sandbox) {
       const wakes = () => typeof wakeFor === "function" ? wakeFor() : wakeFor;
-      if (wakes()) await this.hooks.beforeWake?.();
+      if (syncLogins && wakes()) await this.hooks.beforeWake?.();
       const wake = wakes();
       const thread = this.host.getThread(sandbox);
       const project = this.sandboxProject(thread?.projectId), parent = thread?.parentThreadId ?? undefined;
       // A sandbox archived while one of its threads is active comes back only for an Undo here whose restore didn't land.
       // Any other archive (its agent's, another computer's, one the list is still applying) wins, and the list brings it
       // here (#2246).
-      const found = await this.sandboxes.connection(sandbox, project, wake, trigger, fresh, parent).catch(async (error: unknown) => {
+      const found = await this.sandboxes.connection(sandbox, project, wake, trigger, fresh, parent, saved?.threadId).catch(async (error: unknown) => {
         if (!(error instanceof CloudroomError && error.code === "sandbox_archived") || !coreInUse(this.host.db, SANDBOX_PREFIX + sandbox)) throw error;
         const undo = this.peek(sandbox)?.undo;
         if (!undo || this.host.getThread(undo)?.archivedAt !== null) { this.sync.changed(); throw error; }
         await this.hooks.restore?.(undo, true);
-        return this.sandboxes.connection(sandbox, project, wake, trigger, fresh, parent);
+        return this.sandboxes.connection(sandbox, project, wake, trigger, fresh, parent, saved?.threadId);
       });
       if (!found) throw new SandboxAsleep();
       return found;
@@ -525,8 +526,8 @@ export class CloudRuntime implements SyncHost {
 
   /** A thread's Core. Sandbox threads wake only when `wake` is true, for work that must be sent; a function is asked
    *  again right before the wake, since an offline Stop (#553) can cancel the work while logins sync. */
-  async client(saved?: Binding, wake: boolean | (() => boolean) = true, trigger?: SandboxWakeTrigger, fresh = false): Promise<CloudroomClient> {
-    return new CloudroomClient(await this.coreConnection(saved, wake, trigger, fresh));
+  async client(saved?: Binding, wake: boolean | (() => boolean) = true, trigger?: SandboxWakeTrigger, fresh = false, syncLogins = true): Promise<CloudroomClient> {
+    return new CloudroomClient(await this.coreConnection(saved, wake, trigger, fresh, syncLogins));
   }
 
   async threadClient(threadId: string, wake = true, trigger?: SandboxWakeTrigger): Promise<CloudroomClient> {
@@ -591,7 +592,7 @@ export class CloudRuntime implements SyncHost {
   /** Runs `CLEAR_DISK` through Core's emergency access, which still works while a full disk pauses the agent.
    *  Once space is back, Core resumes work and the waiting message sends by itself. */
   async clearDisk(threadId: string): Promise<{ freedBytes: number }> {
-    const result = await this.runOnVm({ command: CLEAR_DISK }, threadId, AbortSignal.timeout(10 * 60_000));
+    const result = await this.runOnVm({ command: CLEAR_DISK }, threadId, AbortSignal.timeout(10 * 60_000), "clearDisk");
     const output = Buffer.from(result.stdout, "hex").toString().trim();
     const freed = Number(output.split("\n").at(-1));
     if (result.code !== 0 || result.truncated || !output || !Number.isFinite(freed)) {
@@ -604,7 +605,7 @@ export class CloudRuntime implements SyncHost {
 
   /** Mac → cloud access (ADR 0113). Local agents reach this through `room-cli vm`.
    *  `threadId` picks a Cloud thread's sandbox and wakes it; without one, only the account's VM can run it. */
-  async runOnVm(input: VmRun, threadId?: string, signal?: AbortSignal): Promise<VmRunResult> {
+  async runOnVm(input: VmRun, threadId?: string, signal?: AbortSignal, caller: "vm" | "clearDisk" = "vm"): Promise<VmRunResult> {
     const saved = threadId ? binding(this.host.db, threadId) ?? undefined : undefined;
     if (threadId && !saved) throw new ApiError(404, "cloudroom_vm_run", "This is not a Cloud thread. Pass the ID of a Cloud thread.");
     const sandbox = saved ? sandboxThread(saved.coreUrl) : null, file = `.cache/cloudroom/stdin-${randomUUID()}`;
@@ -629,9 +630,8 @@ export class CloudRuntime implements SyncHost {
     try {
       return await attempt(true);
     } catch (error) {
-      if (error instanceof ApiError && error.body.code === "cloudroom_sandbox_only") {
-        throw new ApiError(409, "cloudroom_vm_run", "Pass --thread <id> to pick which Cloud thread's sandbox runs this.");
-      }
+      if (error instanceof ApiError && error.body.code === "cloudroom_sandbox_only") throw new ApiError(409, "cloudroom_vm_run", "Pass --thread <id> to pick which Cloud thread's sandbox runs this.");
+      if (caller === "vm" && error instanceof SandboxWakeBackoff && error.lastFailure) throw new ApiError(503, "cloudroom_vm_run", `${error.message} Last wake error: ${error.lastFailure}`);
       throw new ApiError(error instanceof CloudroomError && (error.status === 409 || error.status === 429) ? error.status : 503, "cloudroom_vm_run", publicError(error));
     }
   }
@@ -707,9 +707,9 @@ export class CloudRuntime implements SyncHost {
 
   /** Wakes a sleeping cloud thread and optionally its agent on click or typing (ADR 0176, 20261205-095438). */
   async wakeAhead(threadId: string, trigger: SandboxWakeTrigger, warmAgent = trigger !== "teleport_local"): Promise<void> {
-    const saved = binding(this.host.db, threadId), thread = this.host.getThread(threadId);
-    const sandbox = saved ? sandboxThread(saved.coreUrl) : null;
-    if (!saved?.sessionId || !sandbox || !thread || thread.archivedAt || thread.deletedAt) return;
+    const saved = binding(this.host.db, threadId), sandbox = saved ? sandboxThread(saved.coreUrl) : null;
+    const stillOpen = () => { const current = this.host.getThread(threadId); return Boolean(current && !current.archivedAt && !current.deletedAt); };
+    if (!saved?.sessionId || !sandbox || !stillOpen()) return;
     const wasAwake = this.sandboxes.isAwake(sandbox);
     const wake = () => this.client(saved, true, trigger).catch((error: unknown) => {
       if (!this.stopped && trigger !== "teleport_local" && error instanceof CloudroomError && error.code === "sandbox_restoring") {
@@ -721,15 +721,13 @@ export class CloudRuntime implements SyncHost {
     });
     let client = await wake();
     if (wasAwake && !await client.health(AbortSignal.timeout(5_000)).then(() => true, (e: unknown) => !staleSandboxAddress(e))) {
+      if (!stillOpen()) return;
       this.sandboxes.forget(sandbox);
       client = await wake();
     }
-    if (!warmAgent) return;
+    if (!warmAgent || !stillOpen()) return;
     this.state(threadId).agentWaking = true;
-    if (!await client.wakeSession(saved.sessionId, AbortSignal.timeout(5_000)).catch(() => false)) {
-      const current = this.peek(threadId);
-      if (current) current.agentWaking = false;
-    }
+    if (!await client.wakeSession(saved.sessionId, AbortSignal.timeout(5_000)).catch(() => false)) { const current = this.peek(threadId); if (current) current.agentWaking = false; }
   }
 
   async preload(threadIds: string[]): Promise<void> {
@@ -792,6 +790,8 @@ export class CloudRuntime implements SyncHost {
     }
     this.notify(threadId);
   }
+
+  archiveDeferred(threadId: string, excludeThreadId?: string): boolean { return (this.peek(threadId)?.forkReads ?? 0) > 0 || hasPendingForkFrom(this.host.db, threadId, excludeThreadId); }
 
   // Status patches one sidebar row. Queue and list refreshes go out only when the queue really changed.
   notify(threadId: string, eventTypes: ThreadEventType[] = [], stateChanged = true): void {

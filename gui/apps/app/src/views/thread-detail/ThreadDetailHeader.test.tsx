@@ -13,7 +13,7 @@ import { ThreadDetailHeader } from "./ThreadDetailHeader";
 import { PaneContext, type PaneContextValue } from "./PaneContext";
 import { ThreadTitleMentionResourcesProvider } from "@/components/thread/ThreadTitleMentions";
 import { makeThreadListEntry } from "@cloudroom/test-helpers/domain-fixtures";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 const mocks = vi.hoisted(() => ({
   renameThread: vi.fn(),

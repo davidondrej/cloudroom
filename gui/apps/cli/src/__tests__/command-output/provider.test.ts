@@ -93,6 +93,40 @@ describe("room-cli provider command output", () => {
     ]);
   });
 
+  it("room-cli provider models shows credit rates when models have them (#4303)", async () => {
+    stubServerApi({
+      "v1.system.execution-options.$get": vi.fn(async () => ({
+        providers: [],
+        models: [
+          {
+            model: "uncensored/a",
+            displayName: "A",
+            isDefault: true,
+            modelInfo: {
+              creditsPer1M: { input: 3894, output: 19470, cachedInput: 389 },
+            },
+          },
+          { model: "uncensored/b", displayName: "B", isDefault: false },
+        ],
+        selectedOnlyModels: [],
+      })),
+    });
+
+    await runCommand(["provider", "models", "uncensored"], register);
+
+    expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
+      "Models for uncensored:",
+      "",
+      [
+        "Model         Name  Default  Credits per 1M tokens",
+        "------------  ----  -------  ---------------------------------",
+        "uncensored/a  A     *        in 3894, out 19470, cached in 389",
+        "uncensored/b  B",
+      ].join("\n"),
+      "",
+    ]);
+  });
+
   it("room-cli provider models includes a matching selected-only model", async () => {
     const get = vi.fn(async () => ({
       providers: [],

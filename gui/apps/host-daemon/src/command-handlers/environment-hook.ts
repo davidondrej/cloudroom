@@ -1,12 +1,12 @@
 import {
+  DEFAULT_ENV_SETUP_SCRIPT_NAME,
+  DEFAULT_ENV_TEARDOWN_SCRIPT_NAME,
+} from "@cloudroom/domain";
+import {
   CommandDispatchError,
   type CommandDispatchOptions,
   type CommandOf,
 } from "../command-dispatch-support.js";
-import {
-  DEFAULT_ENV_SETUP_SCRIPT_NAME,
-  DEFAULT_ENV_TEARDOWN_SCRIPT_NAME,
-} from "@cloudroom/domain";
 import {
   readEnvironmentHookScripts,
   removeEnvironmentHookScripts,
@@ -17,118 +17,134 @@ import {
   runTeardownScript,
 } from "../environment-lifecycle-script.js";
 
-interface HookOutcome {
+interface RunningHook {
+  readonly controller: AbortController;
+  readonly done: Promise<Record<string, never>>;
+  readonly path: string;
+  readonly kind: "setup" | "teardown";
   terminationUnverified: boolean;
 }
 
-interface HookOperation {
-  controller: AbortController;
-  done: Promise<Record<string, never>>;
-  outcome: HookOutcome;
-  path: string;
-  kind: "setup" | "teardown";
-}
-const operations = new WeakMap<
-  object,
-  Map<string, HookOperation | "cancelled">
->();
+type HookSlot = RunningHook | "cancelled";
 
-function controllers(
-  options: CommandDispatchOptions,
-): Map<string, HookOperation | "cancelled"> {
-  let active = operations.get(options.runtimeManager);
-  if (active === undefined) {
-    active = new Map();
-    operations.set(options.runtimeManager, active);
+const hookRegistryByRuntime = new WeakMap<object, Map<string, HookSlot>>();
+
+function registryFor(options: CommandDispatchOptions): Map<string, HookSlot> {
+  let table = hookRegistryByRuntime.get(options.runtimeManager);
+  if (!table) {
+    table = new Map<string, HookSlot>();
+    hookRegistryByRuntime.set(options.runtimeManager, table);
   }
-  return active;
+  return table;
 }
 
 export async function runEnvironmentHook(
   command: CommandOf<"environment.hook.run">,
   options: CommandDispatchOptions,
 ): Promise<Record<string, never>> {
-  const active = controllers(options);
-  const existing = active.get(command.operationId);
-  // This daemon never ran it. The server gives up on it once its time limit passes.
-  if (existing === "cancelled")
+  const table = registryFor(options);
+  const existing = table.get(command.operationId);
+
+  if (existing === "cancelled") {
     throw new CommandDispatchError(
       "environment_hook_unknown",
       "Environment hook cancelled before dispatch",
     );
+  }
   if (existing !== undefined) {
-    if (existing.path !== command.path || existing.kind !== command.kind)
+    if (existing.path !== command.path || existing.kind !== command.kind) {
       throw new Error("Environment hook identity mismatch");
+    }
     return existing.done;
   }
-  if (command.resumeOnly)
+  if (command.resumeOnly) {
     throw new CommandDispatchError(
       "environment_hook_unknown",
       "Environment hook outcome is unknown after daemon restart",
     );
+  }
+
   const controller = new AbortController();
-  const outcome: HookOutcome = { terminationUnverified: false };
-  const emit = (entry: {
+  const emitProgress = (entry: {
     type: "step" | "output";
     text: string;
     status?: "started" | "completed" | "failed";
-  }) =>
+  }): void => {
     options.emitEnvironmentHookProgress?.({
       type: "environment.hook.progress",
       operationId: command.operationId,
-      entry: { type: entry.type, text: entry.text, status: entry.status ?? null },
+      entry: {
+        type: entry.type,
+        text: entry.text,
+        status: entry.status ?? null,
+      },
     });
+  };
+
+  let slot!: RunningHook;
   const done = Promise.resolve().then(
     async (): Promise<Record<string, never>> => {
-      const run = command.kind === "setup" ? runSetupScript : runTeardownScript;
+      const runner =
+        command.kind === "setup" ? runSetupScript : runTeardownScript;
       try {
-        // Only the copy read from Git at the environment's first setup runs,
-        // never the file in the folder, which sandboxed agents can write.
-        const scripts = await readEnvironmentHookScripts(
+        // Only execute hook scripts captured from Git when the environment was first set up.
+        const savedScripts = await readEnvironmentHookScripts(
           options.dataDir,
           command.environmentId,
         );
-        if (scripts === null) {
-          emit({
+        if (savedScripts === null) {
+          const scriptName =
+            command.kind === "setup"
+              ? DEFAULT_ENV_SETUP_SCRIPT_NAME
+              : DEFAULT_ENV_TEARDOWN_SCRIPT_NAME;
+          emitProgress({
             type: "output",
-            text: `Skipped ${command.kind === "setup" ? DEFAULT_ENV_SETUP_SCRIPT_NAME : DEFAULT_ENV_TEARDOWN_SCRIPT_NAME}: this environment was set up before Cloudroom saved its hooks from Git, so there is no copy it may run.`,
+            text: `Skipped ${scriptName}: this environment was set up before Cloudroom saved its hooks from Git, so there is no copy it may run.`,
           });
           return {};
         }
-        await run({
+        const shellEnv = options.runtimeManager.getShellEnv();
+        await runner({
           workspacePath: command.path,
-          script: command.kind === "setup" ? scripts.setup : scripts.teardown,
+          script:
+            command.kind === "setup"
+              ? savedScripts.setup
+              : savedScripts.teardown,
           dataDir: options.dataDir,
           contributedEnv: command.contributedEnv,
-          env: { ...process.env, ...options.runtimeManager.getShellEnv() },
+          env: { ...process.env, ...shellEnv },
           timeoutMs: command.timeoutMs,
-          shellPath: options.runtimeManager.getShellEnv().PATH,
+          shellPath: shellEnv.PATH,
           signal: controller.signal,
-          onProgress: emit,
+          onProgress: emitProgress,
         });
-      } catch (error) {
-        if (error instanceof LifecycleScriptTerminationUnverifiedError) {
-          outcome.terminationUnverified = true;
+      } catch (thrown) {
+        if (thrown instanceof LifecycleScriptTerminationUnverifiedError) {
+          slot.terminationUnverified = true;
         }
-        throw new Error(error instanceof Error ? error.message : String(error));
+        throw new Error(
+          thrown instanceof Error ? thrown.message : String(thrown),
+        );
       } finally {
-        // The server runs an environment's teardown operation once.
-        if (command.kind === "teardown")
+        if (command.kind === "teardown") {
           await removeEnvironmentHookScripts(
             options.dataDir,
             command.environmentId,
           ).catch(() => undefined);
+        }
       }
       return {};
     },
   );
-  active.set(command.operationId, {
+
+  slot = {
     controller,
     done,
-    outcome,
     path: command.path,
     kind: command.kind,
-  });
+    terminationUnverified: false,
+  };
+  table.set(command.operationId, slot);
   return done;
 }
 
@@ -136,15 +152,15 @@ export async function cancelEnvironmentHook(
   command: CommandOf<"environment.hook.cancel">,
   options: CommandDispatchOptions,
 ): Promise<{ status: "unknown" | "terminated" }> {
-  const active = controllers(options);
-  const operation = active.get(command.operationId);
-  if (operation === undefined || operation === "cancelled") {
-    active.set(command.operationId, "cancelled");
+  const table = registryFor(options);
+  const slot = table.get(command.operationId);
+  if (slot === undefined || slot === "cancelled") {
+    table.set(command.operationId, "cancelled");
     return { status: "unknown" };
   }
-  operation.controller.abort();
-  await operation.done.catch(() => undefined);
+  slot.controller.abort();
+  await slot.done.catch(() => undefined);
   return {
-    status: operation.outcome.terminationUnverified ? "unknown" : "terminated",
+    status: slot.terminationUnverified ? "unknown" : "terminated",
   };
 }

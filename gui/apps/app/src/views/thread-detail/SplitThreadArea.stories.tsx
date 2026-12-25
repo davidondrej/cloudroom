@@ -17,8 +17,8 @@ import {
   threadQueryKey,
   threadTimelineQueryKey,
 } from "@/hooks/queries/query-keys";
-import { maximizedPaneIdAtom, splitLayoutAtom } from "@/lib/split-layout/atoms";
-import type { SplitLayout } from "@/lib/split-layout";
+import { maximizedPaneIdAtom, splitLayoutAtom } from "@/lib/split/state";
+import type { SplitLayout } from "@/lib/split/layout";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { ThreadActionsProvider } from "@/components/thread/ThreadActionsProvider";
 import { SplitThreadArea } from "./SplitThreadArea";

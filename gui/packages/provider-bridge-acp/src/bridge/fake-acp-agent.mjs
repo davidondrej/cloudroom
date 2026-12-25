@@ -130,6 +130,7 @@ let closedStreamPrompts =
   closedStreamFile !== undefined && !existsSync(closedStreamFile) ? 0 : -1;
 if (closedStreamPrompts === 0) writeFileSync(closedStreamFile, "");
 let failedOnce = false;
+let lastReplyPrompt;
 const thoughtLevelConfig = process.env.FAKE_ACP_THOUGHT_LEVEL_CONFIG === "1";
 const unmappedReasoningConfig =
   process.env.FAKE_ACP_UNMAPPED_REASONING_CONFIG === "1";
@@ -840,8 +841,10 @@ async function handlePrompt(message) {
       ),
     );
   } else if (text.includes("reply:")) {
-    // Replies with the prompt's rest, verbatim, then end_turn.
-    notifyUpdate(messageChunk(text.slice(text.indexOf("reply:") + 6)));
+    // Replies with the prompt's rest, verbatim, then end_turn. After "again:", what the same prompt gets next time.
+    const [first, again = first] = text.slice(text.indexOf("reply:") + 6).split("again:");
+    notifyUpdate(messageChunk(text === lastReplyPrompt ? again : first));
+    lastReplyPrompt = text;
   } else if (text.includes("background-command")) {
     // Ends the turn with its command still running, as agy does.
     notifyUpdate({
@@ -904,10 +907,13 @@ async function handlePrompt(message) {
       text === "/compact"
         ? (process.env.FAKE_ACP_COMPACT_STOP_REASON ?? "end_turn")
         : "end_turn";
+    const usage = process.env.FAKE_ACP_PROMPT_USAGE
+      ? JSON.parse(process.env.FAKE_ACP_PROMPT_USAGE)
+      : undefined;
     send({
       jsonrpc: "2.0",
       id: message.id,
-      result: { stopReason },
+      result: { stopReason, ...(usage ? { usage } : {}) },
     });
   }
 }

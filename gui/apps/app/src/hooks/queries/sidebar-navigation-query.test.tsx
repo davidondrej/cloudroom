@@ -3,7 +3,7 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { SidebarBootstrapResponse } from "@cloudroom/server-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HttpError, request } from "@/lib/api";
+import { HttpError, request } from "@/lib/net/http";
 import { makeThreadListEntry } from "@cloudroom/test-helpers/domain-fixtures";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { useSidebarNavigation } from "./sidebar-navigation-query";
@@ -12,12 +12,12 @@ import {
   makeSidebarBootstrapResponse,
 } from "@/test/fixtures/projects";
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/lib/net/http", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/net/http")>();
   return { ...actual, request: vi.fn() };
 });
 
-vi.mock("@/lib/api-server", () => ({
+vi.mock("@/lib/net/api-client", () => ({
   apiClient: { "sidebar-bootstrap": { $get: vi.fn(() => ({})) } },
 }));
 

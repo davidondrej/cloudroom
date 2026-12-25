@@ -2,7 +2,7 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { useUpdateThread } from "@/hooks/mutations/thread-state-mutations";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { ContinuePicker } from "./PlanLimitRow";
 import { usePlanLimitAgents } from "./plan-limit-agents";
 

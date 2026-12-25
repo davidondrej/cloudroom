@@ -7,24 +7,60 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import type { HostDaemonContributedEnvEntry } from "@cloudroom/host-daemon-contract";
+import type { CloudroomUncensoredStatus as UncensoredStatus } from "@cloudroom/sdk";
 import { cursorAuthFile, execPortableFile, findCliExecutable, hermesHome, killPortableProcess, readCursorAuth, spawnPortableProcess, tarCommand, userEnvironmentEntries } from "@cloudroom/process-utils";
 import { stripLocalHermesConfigYaml } from "@cloudroom/process-utils/local-models";
+import { stripCloudroomKimiToml, stripCloudroomYamlProvider } from "@cloudroom/process-utils/cloudroom-inference";
 import { rawThreadIdSchema, reasoningLevelSchema, COMPUTER, type ThreadCreateOrigin } from "@cloudroom/domain";
 import { z } from "zod";
 import { threadCreditMinutesSchema } from "./thread-credits.js";
-import type { WorkSessionDeps } from "../../types.js";
+import type { ServerLogger, WorkSessionDeps } from "../../types.js";
 import { readPrimaryHostIdFromDataDir, requirePrimaryHostId } from "../hosts/primary-host.js";
 import { resolveBuiltinSkillsRootPath, resolveSharedBuiltinSkillsRootPath } from "../skills/builtin-skills-copy.js";
 import { hasSupportedFrontmatterDelimiter, parseFrontmatter } from "../skills/injected-skills.js";
 import { reportProviderCliInstallResult, runProviderCliInstall } from "../system/provider-installations.js";
 import { macClaudeSignedIn } from "./claude-token.js";
 import { CloudroomConnectionError, CloudroomError, type SessionRecord } from "./client.js";
+import type { KeySource } from "./protocol.js";
 import { macHarnessVersions } from "./harness-versions.js";
 import { cancelMcpSignIns, isRemoteMcp, mcpSignInKey, needsMcpSignIn, type McpSignIn, type RemoteMcpServer } from "./mcp-login.js";
 
 export const SANDBOX_PREFIX = "sandbox:";
 export const sandboxThread = (coreUrl: string) => coreUrl.startsWith(SANDBOX_PREFIX) ? coreUrl.slice(SANDBOX_PREFIX.length) : null;
 export class SandboxAsleep extends Error {}
+
+/** Only a failed fetch or an interrupted reply. Busy servers and local retry waits also use
+ *  CloudroomConnectionError, but neither proves that the connection failed. */
+class SandboxTransportError extends CloudroomConnectionError {
+  constructor(message: string, cause: unknown, readonly phase: "request" | "response", readonly timedOut: boolean) {
+    super(message, cause);
+  }
+}
+
+/** Only an initial claim failure guarantees the wake never started work. */
+export class SandboxBusyError extends CloudroomConnectionError {
+  constructor(message: string, readonly beforeClaim: boolean) { super(message); }
+}
+
+/** VM commands can explain the last wake failure without turning it into a cached refusal. */
+export class SandboxWakeBackoff extends CloudroomConnectionError {
+  constructor(retry: string, readonly lastFailure?: string) {
+    super(`The cloud sandbox could not start. ${retry}`);
+  }
+}
+
+/** Show only stable, public text. A cached wait keeps the previous notice. A new refusal
+ *  (for example a credit limit) replaces it with the normal step and its own status card. */
+export function wakeNotice(error: unknown): string | undefined {
+  if (error instanceof SandboxWakeBackoff) return undefined;
+  if (cloudPausedError(error)) return "Cloud is paused. Retrying automatically.";
+  if (error instanceof SandboxTransportError) return error.timedOut
+    ? "Cloudroom took too long to respond. Retrying automatically."
+    : "Could not connect to Cloudroom. Retrying automatically.";
+  if (error instanceof SandboxBusyError) return "The sandbox is busy. Retrying automatically.";
+  if (error instanceof CloudroomError && error.status === null && !error.code) return "Cloudroom is unavailable. Retrying automatically.";
+  return "";
+}
 
 const reachSchema = z.object({ keys: z.array(z.string()).nullable(), environment: z.string().nullable(), allow_mac: z.boolean() });
 class TransferCreditRefusal extends CloudroomError {
@@ -83,17 +119,18 @@ export type SandboxTrigger = "app_launch" | "app_activity" | "composer" | "threa
 export type SandboxWakeTrigger = Extract<SandboxTrigger, "thread_typing" | "thread_view" | "restore_retry" | "teleport_local">;
 type FirstWake = { target?: "vps" | "cloud"; launch?: ThreadCreateOrigin; launcher?: string; harness?: string; environment_id?: string | null };
 /** Logins the website keeps for every sandbox of an account (ADR 0145). */
-export type SandboxLogin = "claude" | "codex" | "pi" | "github" | "cursor" | "opencode" | "mcp" | "hermes" | "devin" | "kimi" | "antigravity" | "openclaw" | "agent-zero";
+export type SandboxLogin = "claude" | "codex" | "pi" | "github" | "cursor" | "opencode" | "mcp" | "hermes" | "devin" | "kimi" | "antigravity" | "openclaw" | "agent-zero" | "omp" | "a0lite";
 /** GitHub projects also name their repository and cloud folder, so the website can build a template. */
 export type SandboxProject = { id: string; repository: string | null; folder: string };
 const RECHECK_MS = 60_000;
 /** A website 5xx usually means Cloud is down (status null, so callers answer 503). These routes keep it: the website
  *  answered, say a Snippets storage error, and only a dropped connection is a 503 (#3791). */
-const KEEPS_5XX = new Set(["gitlab", "snippets"]);
+const KEEPS_5XX = new Set(["gitlab", "snippets", "connectors"]);
 const MODE_RECHECK_MS = 5 * 60_000;
 const WARM_RECHECK_MS = 5 * 60_000;
 const CLOUD_LOGINS_RECHECK_MS = 15 * 60_000;
 const AUTOMATIONS_LIST_CACHE_MS = 15 * 60_000;
+const AUTOMATIONS_SETTINGS_CACHE_MS = 10 * 60_000;
 const DEEPAPI_RECHECK_MS = 30 * 60_000;
 const recheckMsSchema = z.number().int().min(30_000).max(3_600_000).optional().catch(undefined);
 const renewalPlanSchema = z.enum(["pro", "super", "ultra", "business", "subscription"]);
@@ -171,7 +208,7 @@ export type PlanUsage = { plan: string; credits: number | null; creditsLimit: nu
 export type CreditBurn = { credits: number; subagents: number; programs?: string[] };
 const burningSchema = z.array(z.object({ thread: z.string(), credits: z.number(), hot: z.boolean(), subagents: z.number(), burst: z.boolean().optional(), programs: z.array(z.string()).optional() })).catch([]);
 /** The website's `secrets` answer for a thread's sandbox (web/app/api/desktop/sandboxes/route.ts). */
-const secretsAnswerSchema = z.object({ secrets: z.array(z.string()).nullable(), keys: z.array(z.string()).nullable().optional(), allow_mac: z.boolean().optional(), found: z.boolean().optional(), environment: z.string().nullable().optional() });
+const secretsAnswerSchema = z.object({ secrets: z.array(z.string()).nullable(), keys: z.array(z.string()).nullable().optional(), allow_mac: z.boolean().optional(), found: z.boolean().optional(), environment: z.string().nullable().optional(), unlockable: z.boolean().optional() });
 type SecretsAnswer = z.infer<typeof secretsAnswerSchema>;
 /** All attempts and backoffs share one budget inside the 17 s `threadRequest` deadline (#4153). */
 const SECRETS_TIMEOUT_MS = 15_000;
@@ -182,7 +219,16 @@ const transientSecretsError = (error: unknown, signal: AbortSignal): boolean =>
     error instanceof CloudroomConnectionError
     || (error instanceof CloudroomError && (error.status === null || error.status === 408 || error.status === 429 || error.status >= 500))
   );
-function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+/** A transfer can stop waiting without cancelling another caller's preload or wake. */
+function waitForTransfer<T>(pending: Promise<T>, signal: AbortSignal, onCancel?: () => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => { onCancel?.(); reject(signal.reason); };
+    signal.addEventListener("abort", stop, { once: true });
+    pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+    if (signal.aborted) stop();
+  });
+}
+export function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise<void>((resolve, reject) => {
     const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
@@ -203,6 +249,8 @@ const CONCURRENT_LIMIT = "cloud_concurrent_limit";
 const CAPACITY_LIMIT = "cloud_capacity_reserved";
 /** Free's shared daily budget is spent: like the limits above, the website refused before starting the sandbox. */
 export const BUDGET_LIMIT = "cloud_budget_limit";
+/** A VPS container was deleted on the user's server with no saved copy: stop retrying every 5 minutes. */
+export const VPS_MISSING = "vps_missing";
 const CLOUD_QUEUE = "cloud_queue";
 /** An outage holds the thread, and it has an older copy it can continue from instead (ADR 20261113-202742). */
 const OUTAGE_CHOICE = "sandbox_outage";
@@ -226,7 +274,7 @@ const parseRestoreProgress = (raw: unknown): CloudRestoreProgress | null => {
 const WAIT_CODES = new Set(["sandbox_restarting", "sandbox_restoring", "sandbox_repairing", "sandbox_full", OUTAGE_CHOICE, CLOUD_PAUSED]);
 const TRANSIENT_WAITS = new Set(["sandbox_restarting", "sandbox_repairing", "sandbox_full"]);
 /** The website no longer has this sign-in's token: it was signed out there, or the password was reset. */
-const SIGNED_OUT = "desktop_signed_out";
+export const SIGNED_OUT = "desktop_signed_out";
 export const startRefused = (error: unknown): error is CloudroomError & { code: string } => error instanceof CloudroomError && [USAGE_LIMIT, AGENT_LIMIT, THREAD_LIMIT, CONCURRENT_LIMIT, CAPACITY_LIMIT, CLOUD_QUEUE, CLOUD_REGION].includes(error.code ?? "");
 // The Mac's skills and global instructions that sandboxes receive, one way (docs/scopes/sandboxes.md).
 const SKILL_ROOTS = [".agents/skills", ".claude/skills", ".codex/skills", ".pi/agent/skills", ".cloudroom/skills"];
@@ -252,6 +300,13 @@ export async function macGithubLogin(): Promise<{ found: boolean; user: string |
 }
 /** A fingerprint of this Mac's Codex login file, or null without one: it changes whenever Codex renews or signs in. */
 export const macCodexDigest = () => readFile(codexAuthPath()).then(file => createHash("sha256").update(file).digest("hex"), () => null);
+/** Codex rewrites the file when it renews the same account. Only the account ID identifies its model list. */
+export async function macCodexCatalogLogin() {
+  const path = codexAuthPath();
+  const { mtimeMs } = await stat(path);
+  const auth = JSON.parse(await readFile(path, "utf8")) as { tokens?: { account_id?: string } };
+  return { mtimeMs, accountId: auth.tokens?.account_id };
+}
 /** What `codex logout` does, for a Mac without the Codex CLI. */
 export const removeMacCodexLogin = () => rm(codexAuthPath(), { force: true });
 
@@ -287,6 +342,15 @@ export function codexLoginFailure(output: string, stopReason: CodexLoginStopReas
   const last = clean.trim().split("\n").at(-1)?.trim().slice(0, 300);
   return last ? `Codex sign-in failed: ${last}` : "Codex sign-in did not finish. Click Connect to try again.";
 }
+/** Why `codex login` exited 0 but left no auth.json: config.toml keeps the login in the Keychain (#114). Only the
+ *  top-level key counts, as in Codex. Never reads the Keychain itself: that pops up a macOS password prompt. */
+async function codexKeychainHint(): Promise<string | null> {
+  if (await hasMacCodexLogin()) return null;
+  const config = join(dirname(codexAuthPath()), "config.toml");
+  const topLevel = (await readFile(config, "utf8").catch(() => "")).split(/^\s*\[/m)[0] ?? "";
+  if (!/^\s*(["']?)cli_auth_credentials_store\1\s*=\s*(["'])(keyring|auto)\2/m.test(topLevel)) return null;
+  return `Codex keeps its login in the ${process.platform === "darwin" ? "Keychain" : "system keyring"}, where Cloudroom can't read it. Set \`cli_auth_credentials_store = "file"\` in ${config}, then click Connect again.`;
+}
 
 const MAC_CODEX_LOGIN_TIMEOUT_MS = 10 * 60_000;
 const MAC_CODEX_INSTALL_STALE_MS = 20_000;
@@ -308,6 +372,10 @@ type MacCodexLogin = {
   /** The upload of this login to Cloud while it runs, so other status checks wait for it. */
   cloudCopy: Promise<void> | null;
   reported: boolean;
+  /** Cloud Connect started or joined this sign-in. */
+  cloud: boolean;
+  /** `error` is the Keychain hint (#114). */
+  keychain: boolean;
 };
 let macCodexLoginRun: MacCodexLogin | null = null;
 // Most Windows PCs have no Node, so npm would fail there (#475).
@@ -346,7 +414,7 @@ export function startMacCodexLogin(deps: WorkSessionDeps): MacCodexLogin {
   const now = Date.now();
   const run: MacCodexLogin = {
     child: null, url: null, error: null, errorCode: null, done: false, installingSince: null,
-    startedAt: now, lastSeenAt: now, finishedAt: null, stopReason: null, cloudCopied: false, cloudCopy: null, reported: false,
+    startedAt: now, lastSeenAt: now, finishedAt: null, stopReason: null, cloudCopied: false, cloudCopy: null, reported: false, cloud: false, keychain: false,
   };
   macCodexLoginRun = run;
   const codex = findCliExecutable("codex");
@@ -402,8 +470,13 @@ function runCodexLogin(run: MacCodexLogin, codex: string, deps: WorkSessionDeps)
     run.errorCode = "login_failed";
     run.error = error.code === "ENOENT" ? codexMissing() : `Codex sign-in could not start: ${error.message}`;
   });
-  child.on("exit", code => {
+  child.on("exit", async code => {
     clearTimeout(timer);
+    // Codex exits 0 with its login in the Keychain too, leaving no auth.json (#114). Checked before the run reads as done,
+    // so no status check takes it as signed in.
+    const open = () => code === 0 && run.stopReason === null && !run.done;
+    const hint = open() ? await codexKeychainHint() : null;
+    if (hint && open()) Object.assign(run, { errorCode: "login_failed" as const, error: hint, keychain: true });
     run.done = true;
     run.finishedAt = Date.now();
     if (run.stopReason === "cancelled") return;
@@ -454,17 +527,36 @@ function codexTokenExpiry(text: string): number | null {
     return typeof exp === "number" ? exp * 1000 : null;
   } catch { return null; }
 }
-/** True only when this Mac's Codex login is dead: its access token is past expiry and Codex itself could not renew it.
- *  A valid token, an offline Mac, or any other failure counts as signed in, so working logins behave as before. */
-export async function macCodexLoginExpired(): Promise<boolean> {
-  const expiry = codexTokenExpiry(await readFile(codexAuthPath(), "utf8").catch(() => ""));
-  if (expiry === null || Date.now() < expiry) return false;
+const isCodexAuthError = (message: unknown): boolean => {
+  if (typeof message !== "string" || !message) return false;
+  const err = message.toLowerCase();
+  return ["401", "403", "unauthorized", "not logged in", "not authenticated", "refresh token", "authentication token", "invalid_token", "revoked", "expired", "token"].some(s => err.includes(s));
+};
+
+/** True only when this Mac's Codex login is dead: its access token is past expiry (or `verifyLive` was requested after
+ *  a Cloud refusal) and Codex itself could not verify or renew it. An offline Mac or missing CLI counts as signed in, so
+ *  working logins behave as before. */
+export async function macCodexLoginExpired(verifyLive = false): Promise<boolean> {
+  const raw = await readFile(codexAuthPath(), "utf8").catch(() => "");
+  const expiry = codexTokenExpiry(raw);
+  if (verifyLive) {
+    try {
+      const parsed = JSON.parse(raw) as { OPENAI_API_KEY?: unknown; tokens?: { access_token?: unknown; refresh_token?: unknown } };
+      const hasKey = typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.length > 0;
+      const hasTokens = typeof parsed.tokens?.access_token === "string" && parsed.tokens.access_token.length > 0;
+      if (!hasKey && !hasTokens) return true;
+      if (hasKey && !hasTokens) return false;
+    } catch { return true; }
+  } else if (expiry === null || Date.now() < expiry) {
+    return false;
+  }
   // No Codex found counts as signed in, like a failed start: never a bare `codex` PATH lookup (#96).
   const codex = findCliExecutable("codex");
   if (!codex) return false;
   return new Promise(resolve => {
     const child = spawnPortableProcess({ command: codex, args: ["app-server"], stdio: ["pipe", "pipe", "ignore"], timeout: 20_000, windowsHide: true });
-    const end = (expired: boolean) => { resolve(expired); killPortableProcess(child, "SIGTERM"); };
+    let settled = false;
+    const end = (expired: boolean) => { if (settled) return; settled = true; resolve(expired); killPortableProcess(child, "SIGTERM"); };
     const send = (message: object) => child.stdin?.write(`${JSON.stringify(message)}\n`);
     child.stdin?.on("error", () => end(false));
     child.on("error", () => end(false));
@@ -473,14 +565,26 @@ export async function macCodexLoginExpired(): Promise<boolean> {
     child.stdout?.on("data", (chunk: Buffer) => {
       buffer += chunk.toString();
       for (let at; (at = buffer.indexOf("\n")) >= 0; buffer = buffer.slice(at + 1)) {
-        let message: { id?: unknown; result?: { account?: unknown; requiresOpenaiAuth?: unknown } };
+        let message: { id?: unknown; error?: { message?: unknown }; result?: { account?: { type?: unknown } | null; requiresOpenaiAuth?: unknown; rateLimits?: unknown } };
         try { message = JSON.parse(buffer.slice(0, at)); } catch { continue; }
         if (message.id === 1) {
           send({ method: "initialized" });
           // Codex renews the token itself and saves it; a rejected renewal reports no account.
           send({ id: 2, method: "account/read", params: { refreshToken: true } });
         }
-        if (message.id === 2) end(message.result?.account === null && message.result.requiresOpenaiAuth === true);
+        if (message.id === 2) {
+          if (message.error) { end(isCodexAuthError(message.error.message)); continue; }
+          if (message.result?.account === null && message.result.requiresOpenaiAuth === true) { end(true); continue; }
+          if (verifyLive && message.result?.account?.type === "chatgpt") {
+            send({ id: 3, method: "account/rateLimits/read", params: {} });
+            continue;
+          }
+          end(false);
+        }
+        if (message.id === 3) {
+          if (message.error) { end(isCodexAuthError(message.error.message)); continue; }
+          end(!message.result?.rateLimits);
+        }
       }
     });
     send({ id: 1, method: "initialize", params: { clientInfo: { name: "cloudroom", version: "1" } } });
@@ -497,15 +601,37 @@ function contentDigest(tar: Buffer): string {
   return hash.digest("hex");
 }
 
+/** OpenCode's data folders on this computer. Respects explicit XDG_DATA_HOME without falling through to ~/.local/share. */
+function opencodeDataDirs(): string[] {
+  const xdg = process.env.XDG_DATA_HOME?.trim();
+  if (xdg) return [join(xdg, "opencode")];
+  const dirs: string[] = [];
+  const add = (dir: string) => { if (!dirs.includes(dir)) dirs.push(dir); };
+  if (process.platform === "win32" && process.env.LOCALAPPDATA?.trim()) add(join(process.env.LOCALAPPDATA.trim(), "opencode"));
+  add(join(homedir(), ".local", "share", "opencode"));
+  return dirs;
+}
+
 /** OpenCode 1 keeps its logins in auth.json. OpenCode 2 keeps them in its database and exports them as a JSON array,
  *  kept byte for byte so a sandbox's unchanged export matches it (ADR 0172). */
 export async function macOpencodeLogin(): Promise<string | null> {
   const binary = findCliExecutable("opencode");
   const version = (await macHarnessVersions()).opencode;
-  const dataHome = process.env.XDG_DATA_HOME?.trim() || join(homedir(), ".local", "share");
-  const value = binary && version && !version.startsWith("1.")
-    ? (await execPortableFile(binary, ["auth", "export", "--standalone"], { timeoutMs: 20_000, maxBuffer: 1024 * 1024 }).catch(() => null))?.stdout ?? null
-    : await readFile(join(dataHome, "opencode", "auth.json"), "utf8").catch(() => null);
+  const exportV2 = async () =>
+    binary
+      ? (await execPortableFile(binary, ["auth", "export", "--standalone"], { timeoutMs: 20_000, maxBuffer: 1024 * 1024 }).catch(() => null))?.stdout ?? null
+      : null;
+  let value: string | null = null;
+  if (binary && version && !version.startsWith("1.")) {
+    value = await exportV2();
+  } else {
+    for (const dir of opencodeDataDirs()) {
+      value = await readFile(join(dir, "auth.json"), "utf8").catch(() => null);
+      if (value) break;
+    }
+    // If version detection timed out or missed OpenCode 2, still try exporting when no v1 auth.json exists.
+    if (!value && binary && !version) value = await exportV2();
+  }
   try { const parsed: unknown = value && JSON.parse(value); return parsed && (!Array.isArray(parsed) || parsed.length) ? value : null; } catch { return null; }
 }
 
@@ -556,17 +682,89 @@ function parseJsonc(text: string): unknown {
   return JSON.parse(clean);
 }
 
-function opencodeConfigPaths(): string[] {
-  const base = join(process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config"), "opencode");
-  const paths = [join(base, "opencode.json"), join(base, "opencode.jsonc")];
+async function opencodeConfigPaths(): Promise<string[]> {
+  const paths: string[] = [];
+  const addDir = (dir: string) => {
+    for (const file of [join(dir, "opencode.json"), join(dir, "opencode.jsonc")]) {
+      if (!paths.includes(file)) paths.push(file);
+    }
+  };
+  const xdg = process.env.XDG_CONFIG_HOME?.trim();
+  let base = join(xdg || join(homedir(), ".config"), "opencode");
+  if (!xdg && process.platform === "win32") {
+    // Pick the first existing Windows config directory rather than merging unrelated profiles.
+    const candidates = [
+      base,
+      ...(process.env.APPDATA?.trim() ? [join(process.env.APPDATA.trim(), "opencode")] : []),
+      ...(process.env.LOCALAPPDATA?.trim() ? [join(process.env.LOCALAPPDATA.trim(), "opencode")] : []),
+    ];
+    for (const dir of candidates) {
+      const hasConfig = await Promise.all([join(dir, "opencode.json"), join(dir, "opencode.jsonc")].map(file => access(file).then(() => true, () => false)));
+      if (hasConfig.some(Boolean)) { base = dir; break; }
+    }
+  }
+  addDir(base);
   // Match OpenCode's own precedence: base config -> OPENCODE_CONFIG -> OPENCODE_CONFIG_DIR.
   const customFile = process.env.OPENCODE_CONFIG?.trim();
-  if (customFile) paths.push(customFile);
+  if (customFile && !paths.includes(customFile)) paths.push(customFile);
   const customDir = process.env.OPENCODE_CONFIG_DIR?.trim();
-  if (customDir && customDir !== base) {
-    paths.push(join(customDir, "opencode.json"), join(customDir, "opencode.jsonc"));
-  }
+  if (customDir && customDir !== base) addDir(customDir);
   return paths;
+}
+
+const OPENCODE_LOCAL_PROVIDERS = new Set(["ollama", "lmstudio", "lm-studio", "llamacpp", "llama.cpp", "mlx", "localai", "local"]);
+
+/** True when a URL targets loopback, Docker host, .local, or an RFC1918/link-local LAN address unreachable from Cloud. */
+function isLocalOrLanUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith("{") || trimmed.startsWith("$")) return false;
+  try {
+    const host = new URL(trimmed.includes("://") ? trimmed : `http://${trimmed}`).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return (
+      host === "localhost" ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host === "::" ||
+      host === "host.docker.internal" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.startsWith("127.") ||
+      host.startsWith("10.") ||
+      host.startsWith("192.168.") ||
+      host.startsWith("169.254.") ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      /^(fc|fd|fe[89ab])[0-9a-f]{2}:/i.test(host)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function opencodeEntryUrls(obj: Record<string, unknown>): string[] {
+  const options = record(obj.options);
+  const apiObj = record(obj.api);
+  return [options.baseURL, options.baseUrl, options.url, obj.api, apiObj.url, apiObj.baseURL, apiObj.baseUrl, obj.baseURL, obj.baseUrl, obj.url]
+    .filter((v): v is string => typeof v === "string" && v.trim() !== "");
+}
+
+function opencodeProviderUrls(entry: Record<string, unknown>): string[] {
+  const urls = opencodeEntryUrls(entry);
+  for (const model of Object.values(record(entry.models))) {
+    urls.push(...opencodeEntryUrls(record(model)));
+  }
+  return urls;
+}
+
+function isLocalOpencodeProvider(name: string, entry: unknown): boolean {
+  const obj = record(entry);
+  const urls = opencodeProviderUrls(obj);
+  if (urls.some(isLocalOrLanUrl)) return true;
+  if (urls.length === 0 && OPENCODE_LOCAL_PROVIDERS.has(name.trim().toLowerCase())) return true;
+  return false;
+}
+
+function stripLocalOpencodeProviders(entries: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(entries).filter(([name, entry]) => !isLocalOpencodeProvider(name, entry)));
 }
 
 function mergeProviderEntries(target: Record<string, unknown>, incoming: Record<string, unknown>): void {
@@ -579,12 +777,12 @@ function mergeProviderEntries(target: Record<string, unknown>, incoming: Record<
   }
 }
 
-/** What Cloud gets for OpenCode: its login, plus the custom providers in its global opencode.json(c) (feedback #547).
- *  Reads both `provider` (v1) and `providers` (v2). The rest of those files belongs to this computer. */
+/** What Cloud gets for OpenCode: its login, plus the cloud-reachable custom providers in its global opencode.json(c)
+ *  (feedback #547). Reads both `provider` (v1) and `providers` (v2). Localhost/LAN providers stay on this computer. */
 export async function macOpencodeCloudLogin(): Promise<string | null> {
   const [auth, texts] = await Promise.all([
     macOpencodeLogin(),
-    Promise.all(opencodeConfigPaths().map(file => readFile(file, "utf8").catch(() => null))),
+    opencodeConfigPaths().then(paths => Promise.all(paths.map(file => readFile(file, "utf8").catch(() => null)))),
   ]);
   const provider: Record<string, unknown> = {};
   const providers: Record<string, unknown> = {};
@@ -596,9 +794,11 @@ export async function macOpencodeCloudLogin(): Promise<string | null> {
     mergeProviderEntries(provider, record(obj.provider));
     mergeProviderEntries(providers, record(obj.providers));
   }
+  const cloudProvider = stripLocalOpencodeProviders(provider);
+  const cloudProviders = stripLocalOpencodeProviders(providers);
   const picked: Record<string, Record<string, unknown>> = {};
-  if (Object.keys(provider).length) picked.provider = provider;
-  if (Object.keys(providers).length) picked.providers = providers;
+  if (Object.keys(cloudProvider).length) picked.provider = cloudProvider;
+  if (Object.keys(cloudProviders).length) picked.providers = cloudProviders;
   if (!Object.keys(picked).length) return auth;
   const config = JSON.stringify(picked);
   return JSON.stringify(auth ? { auth, config } : { config });
@@ -627,7 +827,7 @@ async function macHermesLogin(): Promise<string | null> {
   const [auth, env, config] = await Promise.all([
     read("auth.json"),
     read(".env").then(withoutComments),
-    read("config.yaml").then((raw) => withoutComments(stripLocalHermesConfigYaml(raw))),
+    read("config.yaml").then((raw) => withoutComments(stripCloudroomYamlProvider(stripLocalHermesConfigYaml(raw)))),
   ]);
   const login = Object.fromEntries(Object.entries({ auth, env, config }).filter(([, value]) => value.trim()));
   return auth.trim() || env.trim() || HERMES_CONFIG_KEY.test(config) ? JSON.stringify(login) : null;
@@ -642,7 +842,7 @@ export async function macKimiLogin(): Promise<string | null> {
   const names = (await readdir(join(home, "credentials")).catch(() => [] as string[])).sort().filter(name => /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}\.json$/.test(name));
   const tokens = await Promise.all(names.map(async name => [name, await read(join("credentials", name))] as const));
   const credentials = Object.fromEntries(tokens.filter(([, text]) => text.trim()));
-  const config = await read("config.toml");
+  const config = stripCloudroomKimiToml(await read("config.toml"));
   if (!config.trim() || (!Object.keys(credentials).length && !/^\s*api_key\s*=\s*\S/m.test(config))) return null;
   return JSON.stringify({ config, credentials });
 }
@@ -664,6 +864,14 @@ export async function macAgentZeroLogin(): Promise<string | null> {
   if (!host) return null;
   const cookies = Array.isArray(sessions[host]) ? sessions[host] : undefined;
   return JSON.stringify({ host, ...(cookies ? { cookies } : {}) });
+}
+
+/** This computer's A0 Lite settings and API keys, or null before a provider was chosen. The refresh token of a ChatGPT
+ *  sign-in stays here: used in Cloud, it would sign this computer out. */
+export async function macA0liteLogin(): Promise<string | null> {
+  const home = join(process.env.A0LITE_HOME || join(homedir(), ".a0lite"), "config", ".a0lite");
+  const [config, env] = await Promise.all(["config.json", ".env"].map(name => readFile(join(home, name), "utf8").catch(() => "")));
+  return config?.trim() ? JSON.stringify({ config, env: env?.replace(/(CODEX_REFRESH_TOKEN=).*/g, "$1none") }) : null;
 }
 
 /** This computer's Devin CLI login file, or null when Devin is signed out here. */
@@ -688,6 +896,50 @@ function withoutClaudePlans(value: unknown): unknown {
 }
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const jsonObject = (text: string): Record<string, unknown> => { try { return record(JSON.parse(text)); } catch { return {}; } };
+
+const OMP_PROFILE_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+function ompHome(): string {
+  const profile = process.env.OMP_PROFILE !== undefined ? process.env.OMP_PROFILE.trim() : process.env.PI_PROFILE?.trim();
+  if (profile && profile !== "default" && OMP_PROFILE_PATTERN.test(profile)) {
+    return join(homedir(), ".omp", "profiles", profile, "agent");
+  }
+  const configured = process.env.PI_CODING_AGENT_DIR?.trim();
+  if (!configured) return join(homedir(), ".omp", "agent");
+  return configured === "~" ? homedir() : configured.startsWith("~/") || configured.startsWith("~\\") ? join(homedir(), configured.slice(2)) : configured;
+}
+
+/** This computer's omp credentials (`omp auth export`) and config/models files for Cloud, or null when unset.
+ *  `agent.db` is encrypted under the OS vault on macOS/Windows, so export decrypts it here and Cloud imports it. */
+export async function macOmpLogin(): Promise<string | null> {
+  const binary = findCliExecutable("omp");
+  if (!binary) return null;
+  const home = ompHome();
+  const readAny = async (...names: string[]) => {
+    for (const name of names) {
+      const text = await readFile(join(home, name), "utf8").catch(() => "");
+      if (text.trim()) return text;
+    }
+    return "";
+  };
+  const [exportRun, hasDb, config, models] = await Promise.all([
+    execPortableFile(binary, ["auth", "export"], { timeoutMs: 20_000, maxBuffer: 1024 * 1024 })
+      .then((r) => ({ ok: true as const, stdout: r.stdout }), (error: unknown) => ({ ok: false as const, error })),
+    access(join(home, "agent.db")).then(() => true, () => false),
+    readAny("config.yml", "config.yaml"),
+    readAny("models.yml", "models.yaml"),
+  ]);
+  const parsed = exportRun.ok ? jsonObject(exportRun.stdout) : {};
+  const valid = exportRun.ok && parsed.version === 1 && Array.isArray(parsed.credentials);
+  if (!valid) {
+    if (!hasDb && !models) return null;
+    const reason = !exportRun.ok && exportRun.error instanceof Error ? exportRun.error.message : "unexpected output";
+    throw new Error(`omp auth export failed (${reason})`);
+  }
+  const auth = (parsed.credentials as unknown[]).length > 0 ? exportRun.stdout : "";
+  const cleanedModels = stripCloudroomYamlProvider(models).trim();
+  if (!auth && !cleanedModels) return null;
+  return JSON.stringify({ ...(auth ? { auth } : {}), ...(config ? { config } : {}), ...(cleanedModels ? { models: `${cleanedModels}\n` } : {}) });
+}
 
 /** This computer's OpenClaw sign-ins and API keys, and its model settings, or null when OpenClaw has none here.
  *  OpenClaw keeps logins in SQLite, read with macOS's own sqlite3. Memory and persona files stay here, like Hermes'. */
@@ -1240,6 +1492,21 @@ export function revokeDesktopToken(account: SandboxAccount): void {
 
 const AGENT_GRANT_RENEW_MS = 86_400_000, AGENT_GRANT_RETRY_MS = 5_000, AGENT_GRANT_RETRY_MAX_MS = 300_000;
 const UNCENSORED_DENIED_MS = 600_000;
+const uncensoredGrantSchema = z.object({
+  token: z.string().min(1), expiresAt: z.number(), baseUrl: z.string().min(1),
+  models: z.array(z.object({ id: z.string().min(1) }).catchall(z.json())).min(1),
+  parameterCounts: z.record(z.string(), z.string()).catch({}),
+  modelInfo: z.record(z.string(), z.json()).catch({}),
+});
+type UncensoredCache = {
+  key: string;
+  until: number;
+  delay: number;
+  value?: UncensoredStatus;
+  grant?: z.infer<typeof uncensoredGrantSchema>;
+  pending?: Promise<UncensoredStatus>;
+  error?: unknown;
+};
 
 /** Each cloud thread's own sandbox, managed by the website (docs/scopes/sandboxes.md). Lookups never wake it. */
 export class SandboxDirectory {
@@ -1248,20 +1515,24 @@ export class SandboxDirectory {
    *  sdk or plugin), and the agent thread whose `room-cli` call started it (`launcher`), which the website saves on
    *  the start's events. */
   private readonly firstWake = new Map<string, FirstWake>();
-  /** The sandbox whose API keys a new child or fork gets (ADR 0342), from its saved first message, so an app restart
-   *  never loses it. Sent with each wake; the website reads it only when it registers the thread. */
-  keySource: (thread: string) => string | undefined = () => undefined;
+  /** The API keys a new child or fork gets (ADR 0342), from its saved first message, so an app restart never loses them.
+   *  Sent with each wake; the website reads it only when it registers the thread. */
+  keySource: (thread: string) => KeySource = () => undefined;
   /** Whether the account has a VPS connected, from its last status check: VPS accounts' prompts explain VPS threads. */
   vpsConnected = false;
-  private readonly wakes = new Map<string, { exit: boolean; done: Promise<View> }>();
+  private readonly wakes = new Map<string, { exit: boolean; signal: AbortSignal; shared?: { controller: AbortController; users: number }; from: KeySource; done: Promise<View> }>();
+  private readonly transferWaits = new Set<{ thread: string; sandbox: string; controller: AbortController }>();
   private readonly wakeStarts = new Map<string, number>();
   private readonly wakeHarnesses = new Map<string, Awaited<ReturnType<typeof macHarnessVersions>>>();
   // After a failed wake, wait before asking again. Network and server errors retry every 2 s three times first;
-  // then 5 s, doubling to 5 minutes. Delivery retries every tick otherwise.
-  private readonly backoff = new Map<string, { until: number; delay: number; tries: number; refusal: CloudroomError | null }>();
+  // then 5 s, doubling to 5 minutes (1 minute for a new start losing its connection).
+  private readonly backoff = new Map<string, {
+    until: number; delay: number; tries: number; refusal: CloudroomError | null; lastFailure?: string;
+    notice?: string; connectionFailedAt?: number; scheduledRetryAt?: number;
+  }>();
   private readonly restoreProgress = new Map<string, CloudRestoreProgress>();
   private readonly restoreRetries = new Map<string, { timer?: ReturnType<typeof setTimeout>; until: number }>();
-  private timerEpoch = 0;
+  private timers = new AbortController();
   private readonly preloads = new Map<string, Promise<void>>();
   private readonly preloaded = new Map<string, number>();
   private readonly preloadQueue: { thread: string; project: SandboxProject }[] = [];
@@ -1280,6 +1551,7 @@ export class SandboxDirectory {
     private readonly woke: (thread: string) => void = () => {},
     private readonly copiedFile = "",
     private readonly computer: () => Promise<SkillsSource | null> = async () => null,
+    private readonly logger?: ServerLogger,
   ) {}
 
   /** This computer's stable identity for single-owner Cloud skills sync, or null when unavailable. */
@@ -1320,7 +1592,7 @@ export class SandboxDirectory {
     const session = this.session.signal, baseCancel = only?.signal ?? session;
     const cancel = abort ? AbortSignal.any([baseCancel, abort]) : baseCancel;
     const account = await this.account();
-    if (!account) throw new CloudroomError("Sign in to Cloudroom to use cloud sandboxes.", 401);
+    if (!account) throw new CloudroomError("Sign in to Cloudroom to use cloud sandboxes.", 401, SIGNED_OUT);
     // Checked and sent with the same read, so an A → B → A switch can't send A's request as B.
     if (only) check(only, account);
     cancelled(cancel);
@@ -1340,7 +1612,7 @@ export class SandboxDirectory {
       });
     } catch (error) {
       cancelled(cancel);
-      throw new CloudroomConnectionError(`Cloudroom could not reach the website to manage this thread's sandbox: ${error instanceof Error ? error.message : String(error)}`);
+      throw new SandboxTransportError(`Cloudroom could not reach the website to manage this thread's sandbox: ${error instanceof Error ? error.message : String(error)}`, error, "request", timeout.aborted);
     }
     let value: { error?: unknown; code?: unknown; restore?: unknown; transferMessage?: unknown };
     try {
@@ -1349,7 +1621,7 @@ export class SandboxDirectory {
       cancelled(cancel);
       // A 200 body cut off mid-stream or timed out is a network failure, not an empty JSON object (#2059, #4153).
       if (response.ok && (timeout.aborted || !(error instanceof SyntaxError))) {
-        throw new CloudroomConnectionError(`Cloudroom lost the website's response while reading it: ${error instanceof Error ? error.message : String(error)}`);
+        throw new SandboxTransportError(`Cloudroom lost the website's response while reading it: ${error instanceof Error ? error.message : String(error)}`, error, "response", timeout.aborted);
       }
       value = {};
     }
@@ -1358,8 +1630,15 @@ export class SandboxDirectory {
     const stale = session.aborted;
     if (!response.ok) {
       const message = typeof value.error === "string" ? value.error : `The website returned HTTP ${response.status}.`;
-      if (path !== "gitlab" && response.status === 409 && /busy/i.test(message)) throw new CloudroomConnectionError(message);
       const code = typeof value.code === "string" ? value.code : null;
+      if (path !== "gitlab" && response.status === 409) {
+        // Older websites report busy without a code. Keep the 409 but never retry from text alone.
+        if (path === "sandboxes" && body.action === "wake" &&
+            (code === "sandbox_claim_busy" || code === "sandbox_busy" || (!code && /busy/i.test(message)))) {
+          throw new SandboxBusyError(message, code === "sandbox_claim_busy");
+        }
+        if (/busy/i.test(message)) throw new CloudroomConnectionError(message);
+      }
       if (stale) throw new CloudroomError(message, response.status >= 500 && !KEEPS_5XX.has(path) ? null : response.status, code);
       if (code === "sandbox_restoring" && typeof body.thread === "string") {
         const progress = parseRestoreProgress(value.restore);
@@ -1439,6 +1718,17 @@ export class SandboxDirectory {
     }).parse(value);
   }
 
+  /** The friend invite offer (docs/scopes/invites.md): what its ticket shows, or null when it isn't for this account now. */
+  async inviteTicket() {
+    const { ticket } = z.object({ ticket: z.object({ credits: z.number().int().positive(), friend_credits: z.number().int().positive() }).nullable() }).parse(await this.call({ action: "ticket" }, "invites"));
+    return ticket && { credits: ticket.credits, friendCredits: ticket.friend_credits };
+  }
+
+  /** This account's own invite link, made the first time it asks. */
+  async inviteLink() {
+    return z.object({ url: z.string().url() }).parse(await this.call({ action: "link" }, "invites")).url;
+  }
+
   /** Settings → Account standing bar & Leaderboard tab. */
   leaderboard(range: "day" | "week" | "month"): Promise<unknown> {
     return this.call({ action: "get", range }, "leaderboard");
@@ -1465,6 +1755,20 @@ export class SandboxDirectory {
   /** Whether the website ranks this account in the bottom 30% by skills run per agent (docs/scopes/skill-suggestions.md). */
   async skillBottom(): Promise<boolean> {
     return z.object({ bottom: z.boolean() }).parse(await this.call({}, "skill-rank")).bottom;
+  }
+
+  /** Live voice (web/lib/live-voice.ts): pays for the talking so far and gets the next connection's token. Null means no live words. */
+  async voiceToken(use: { seconds: number; done: boolean; problem?: string }): Promise<{ token: string | null }> {
+    if (!(await this.account())) return { token: null };
+    return z.object({ token: z.string().nullable() }).parse(await this.call(use, "voice-token"));
+  }
+
+  /** Whether Jev judges a regex-flagged completed reply to be a safety/policy refusal (ADR 20261216-203801). */
+  async isSoftRefusal(check: { userMessage: string; agentReply: string }, signal?: AbortSignal): Promise<boolean> {
+    const account = await this.account();
+    if (!account) return false;
+    const value = await this.call(check, "refusal-check", signal ? { account, signal } : undefined);
+    return z.object({ refused: z.boolean() }).parse(value).refused;
   }
 
   /** Whether the website judges a generated thread title too vague to keep, at the user's sensitivity (2–5). */
@@ -1645,6 +1949,17 @@ export class SandboxDirectory {
         for (const [thread, seq] of this.forgotten) if (seq <= checkedSeq) this.forgotten.delete(thread);
         if (this.refused && (this.awake.has(this.refused.thread) || (this.refused.code === CONCURRENT_LIMIT && this.awake.size < before))) this.refused = null;
         if (this.awake.size < before) for (const [thread, waiting] of this.backoff) if (waiting.refusal?.code === CONCURRENT_LIMIT) this.backoff.delete(thread);
+        // The first valid list after a connection outage can bring one pending new start forward.
+        // Leave the retry marker and count intact. Only the normal delivery queue can send it.
+        if (this.awakeIssue instanceof SandboxTransportError) {
+          for (const [thread, waiting] of this.backoff) {
+            if (waiting.connectionFailedAt === undefined || waiting.connectionFailedAt >= startedAt || waiting.until <= now) continue;
+            if (!this.firstWake.has(thread) || this.wakes.has(thread) || this.restoreRetries.has(thread) || this.restoreProgress.has(thread)) continue;
+            waiting.scheduledRetryAt = waiting.until;
+            waiting.until = now;
+            break;
+          }
+        }
         this.awakeChecks++;
         const remoteAwake = seeded && listed.sandboxes.some(({ thread }) => !prev.has(thread) && now - (this.wakeStarts.get(thread) ?? 0) >= 120_000);
         if (listed.runs.length) this.onRuns(listed.runs);
@@ -1668,10 +1983,19 @@ export class SandboxDirectory {
     return this.awake;
   }
 
-  /** One authoritative, read-only snapshot for an archive. Old addresses in views may already be asleep. */
+  /** One authoritative, read-only snapshot for an archive. Old addresses in views may already be asleep.
+   *  Retries once on a transient network error (e.g. a dead keep-alive socket or DNS blip right after sleep wake). */
   async awakeForArchive(signal: AbortSignal) {
     const only = await this.bind(AbortSignal.any([signal, this.session.signal]));
-    const listed = awakeSchema.parse(await this.call({ action: "awake" }, "sandboxes", only));
+    let raw: unknown;
+    try { raw = await this.call({ action: "awake" }, "sandboxes", only); }
+    catch (error) {
+      const transient = error instanceof CloudroomConnectionError || (error instanceof CloudroomError && error.status === null && error.code !== CLOUD_PAUSED);
+      if (!transient || only.signal.aborted) throw error;
+      await waitWithAbort(250, only.signal);
+      raw = await this.call({ action: "awake" }, "sandboxes", only);
+    }
+    const listed = awakeSchema.parse(raw);
     return {
       accountId: only.account.userId,
       signal: only.signal,
@@ -1708,12 +2032,33 @@ export class SandboxDirectory {
   /** The thread's Core, or null while it sleeps. `wake` starts it; only callers with work to send pass true. `parent`,
    *  the thread that started it, goes with the wake: the website saves it when it registers the thread, so the parent
    *  lists and reaches its child before the child's Core runs, not only once its label is saved (#317). */
-  async connection(thread: string, project: SandboxProject, wake: boolean, trigger?: SandboxWakeTrigger, fresh = false, parent?: string): Promise<SandboxConnection | null> {
+  async connection(thread: string, project: SandboxProject, wake: boolean, trigger?: SandboxWakeTrigger, fresh = false, parent?: string, transferThread = thread): Promise<SandboxConnection | null> {
     const session = this.session.signal;
+    if (trigger !== "teleport_local") return this.connect(session, thread, project, wake, trigger, fresh, parent);
+    // A detached child can still run in its original parent’s sandbox.
+    const wait = { thread: transferThread, sandbox: thread, controller: new AbortController() };
+    this.transferWaits.add(wait);
+    try {
+      const signal = AbortSignal.any([session, this.timers.signal, wait.controller.signal]);
+      return await this.connect(signal, thread, project, wake, trigger, fresh, parent);
+    } finally {
+      this.transferWaits.delete(wait);
+    }
+  }
+
+  cancelTransferWake(thread: string, wholeSandbox = false): void {
+    for (const wait of this.transferWaits) {
+      if (wait.thread === thread || (wholeSandbox && wait.sandbox === thread)) wait.controller.abort(new CloudroomError("The thread changed during transfer.", 409, "transfer_changed"));
+    }
+  }
+
+  private async connect(session: AbortSignal, thread: string, project: SandboxProject, wake: boolean, trigger: SandboxWakeTrigger | undefined, fresh: boolean, parent?: string, retry?: { from: KeySource; claimRetried: boolean }): Promise<SandboxConnection | null> {
+    const exit = trigger === "teleport_local";
+    cancelled(session);
     const preloading = wake ? this.preloads.get(thread) : undefined;
     if (preloading) {
       this.wakeStarts.set(thread, Date.now());
-      await preloading;
+      await (exit ? waitForTransfer(preloading, session) : preloading);
       cancelled(session);
     }
     let view = this.views.get(thread);
@@ -1732,27 +2077,40 @@ export class SandboxDirectory {
     if (view?.state === "awake" && view.origin && view.token) return { url: view.origin, token: view.token };
     if (!wake) return null;
     // Work leaving Cloud is a click: it asks again at once and keeps its trigger, so the website can let it out.
-    const exit = trigger === "teleport_local", waiting = this.backoff.get(thread);
+    const waiting = this.backoff.get(thread);
     if (waiting && !exit && Date.now() < waiting.until) {
       // Pending work must notice restored credits even when no UI is polling its status.
       if (waiting.refusal?.code === USAGE_LIMIT) this.usageLimited();
       const { refusal } = waiting, retry = `Retrying in ${Math.ceil((waiting.until - Date.now()) / 1000)} seconds.`;
-      throw !refusal ? new CloudroomConnectionError(`The cloud sandbox could not start. ${retry}`) : !refusal.code && refusal.retryable ? new CloudroomError(`${refusal.message} ${retry}`, refusal.status) : refusal;
+      if (!refusal) throw new SandboxWakeBackoff(retry, waiting.lastFailure);
+      throw !refusal.code && refusal.retryable ? new CloudroomError(`${refusal.message} ${retry}`, refusal.status) : refusal;
     }
-    const active = this.wakes.get(thread);
+    const prior = this.wakes.get(thread);
+    const active = prior?.signal.aborted ? undefined : prior;
+    // The first command is immutable. An absent key source is a result too.
+    const from = active ? active.from : retry ? retry.from : this.keySource(thread);
+    // Only the last caller leaving may cancel a shared transfer wake.
+    const shared = active ? active.shared : exit ? { controller: new AbortController(), users: 0 } : undefined;
+    if (shared) shared.users++;
     let pending = active?.done;
     if (!pending) {
+      const wakeSignal = shared
+        ? AbortSignal.any([this.session.signal, this.timers.signal, shared.controller.signal])
+        : session;
       let fresh = false;
       const startedAt = Date.now();
       this.wakeStarts.set(thread, startedAt);
       // The Mac's harness versions: the sandbox upgrades to them before its agent starts (ADR 0133).
       pending = macHarnessVersions().then(harnesses => {
-        cancelled(session);
+        cancelled(wakeSignal);
         this.wakeHarnesses.set(thread, harnesses);
-        const hints = this.firstWake.get(thread), from = this.keySource(thread);
+        const hints = this.firstWake.get(thread);
         fresh = hints !== undefined;
-        return this.call({ action: "wake", ...place, ...hints, ...(from ? { from } : {}), ...(parent ? { parent } : {}), harnesses, ...(trigger === "restore_retry" ? { trigger } : this.backoff.has(thread) && !exit ? { trigger: "retry" } : trigger ? { trigger } : {}) });
-      }).then(value => this.remember(viewSchema.parse(value))).then(view => {
+        return this.call({ action: "wake", ...place, ...hints, ...from, ...(parent ? { parent } : {}), harnesses, ...(trigger === "restore_retry" ? { trigger } : this.backoff.has(thread) && !exit ? { trigger: "retry" } : trigger ? { trigger } : {}) }, "sandboxes", undefined, undefined, exit ? wakeSignal : undefined);
+      }).then(value => {
+        cancelled(wakeSignal);
+        return this.remember(viewSchema.parse(value));
+      }).then(view => {
         this.firstWake.delete(thread);
         // A new thread used one of Free's threads this month: count it now, not at the next usage check (#2645).
         const usage = this.usage?.value, less = (left?: number | null) => typeof left === "number" ? Math.max(0, left - 1) : left;
@@ -1767,11 +2125,15 @@ export class SandboxDirectory {
         if (!exit && !view.vps && this.limit?.on) this.limit = { on: false, at: Date.now() };
         return view;
       }, error => {
-        cancelled(session);
+        cancelled(wakeSignal);
         if (error instanceof CloudroomError && error.code === AGENT_LIMIT) this.capped.add(thread);
         if (startRefused(error)) this.refused = { thread, code: error.code, message: error.message, at: Date.now() };
         const previous = this.backoff.get(thread);
-        const tries = (previous?.tries ?? 0) + 1;
+        // A lost reply can leave the original wake holding the lock. A refused early
+        // claim did no work, so it must not push the scheduled retry further away.
+        const keep = error instanceof SandboxBusyError && error.beforeClaim && !exit && previous === waiting &&
+          previous?.scheduledRetryAt !== undefined && startedAt < previous.scheduledRetryAt ? previous : undefined;
+        const tries = keep?.tries ?? (previous?.tries ?? 0) + 1;
         // A 4xx answer (say, usage limit) won't fix itself in 2 s, so it backs off at once.
         const quick = tries <= 3 && error instanceof CloudroomError && error.status === null;
         // A thread moving to Cloud continues there in about a minute: keep checking.
@@ -1783,25 +2145,53 @@ export class SandboxDirectory {
         const fastRestoring = restoring && (tries === 1 || Date.now() - startedAt >= 5_000);
         // A server back from a restart takes it within a minute, not up to 5.
         const wait = error instanceof CloudroomError && WAIT_CODES.has(error.code ?? "");
-        const delay = quick ? 2_000 : fastRestoring ? 2_500 : moving ? 5_000 : Math.min(Math.max(previous?.delay ?? 0, 2_500) * 2, restoring ? 15_000 : wait ? 60_000 : 300_000);
-        // Out of Cloud Credits: wait until the minute mode check sees credits again (checkMode clears it), not every 5 minutes.
-        const held = error instanceof CloudroomError && error.code === USAGE_LIMIT;
+        // Idle accounts can go ten minutes between checks. Bound the wait even if none saw the outage.
+        const transport = error instanceof SandboxTransportError ? error : undefined;
+        const newStart = transport && fresh && !exit && !this.restoreRetries.has(thread) && !this.restoreProgress.has(thread);
+        const maxDelay = restoring ? 15_000 : wait || newStart ? 60_000 : 300_000;
+        const delay = keep?.delay ?? (quick ? 2_000 : fastRestoring ? 2_500 : moving ? 5_000 : Math.min(Math.max(previous?.delay ?? 0, 2_500) * 2, maxDelay));
+        // Out of Cloud Credits or missing VPS container with no backup: wait indefinitely instead of retrying every 5 minutes.
+        const held = error instanceof CloudroomError && (error.code === USAGE_LIMIT || error.code === VPS_MISSING);
         // Free's monthly thread cap lifts only at its reset, an upgrade, or bought credits (liftFreeCap): wait for those,
         // not every 5 minutes for weeks (David, 2026-11-26).
         const capped = error instanceof CloudroomError && error.code === AGENT_LIMIT ? this.freeCapResetAt() : null;
-        this.backoff.set(thread, { until: held ? Infinity : capped ?? Date.now() + delay, delay, tries, refusal: error instanceof CloudroomError && (error.status !== null || wait) ? error : null });
+        const refusal = error instanceof CloudroomError && (error.status !== null || wait || error.code === VPS_MISSING) ? error : null;
+        const lastFailure = !refusal && error instanceof CloudroomError ? error.message.slice(0, 500) : undefined;
+        const now = Date.now(), until = held ? Infinity : capped ?? keep?.scheduledRetryAt ?? now + delay;
+        // Only an uninterrupted series of connection failures qualifies for an early retry.
+        const connectionFailedAt = newStart && (!previous || previous.connectionFailedAt !== undefined) ? now : undefined;
+        this.backoff.set(thread, { until, delay, tries, refusal, lastFailure, connectionFailedAt, notice: wakeNotice(error) || undefined });
+        // One local record per failed attempt, never per delivery tick. Keep raw replies and URLs out.
+        if (fresh || transport) this.logger?.warn({
+          threadId: thread, attempt: tries, durationMs: now - startedAt, retryInMs: held ? null : Math.max(0, until - now),
+          phase: transport?.phase ?? "wake", networkCode: transport?.networkCode,
+          reason: transport?.timedOut ? "timeout" : transport ? "connection" : error instanceof SandboxBusyError ? "busy"
+            : error instanceof CloudroomError ? error.status === null ? "unavailable" : "refused" : "unexpected",
+          status: error instanceof CloudroomError ? error.status : null,
+        }, "Cloud sandbox wake failed");
         throw error;
-      }).finally(() => this.wakes.delete(thread));
-      this.wakes.set(thread, { exit, done: pending });
+      }).finally(() => {
+        if (this.wakes.get(thread)?.done === pending) this.wakes.delete(thread);
+      });
+      this.wakes.set(thread, { exit, signal: wakeSignal, shared, from, done: pending });
     }
     let woken: View;
     try {
-      woken = await pending;
+      woken = await (exit ? waitForTransfer(pending, session, () => {
+        if (shared && --shared.users === 0) shared.controller.abort(session.reason);
+      }) : pending);
     } catch (error) {
       cancelled(session);
+      // The transfer may have joined a thread-view wake. Give it one fresh attempt
+      // after a stop releases the lock, with a new request deadline and the same account.
+      if (exit && !retry?.claimRetried && error instanceof SandboxBusyError && error.beforeClaim) {
+        await waitWithAbort(5_000, session);
+        cancelled(session);
+        return this.connect(session, thread, project, wake, trigger, fresh, parent, { from, claimRetried: true });
+      }
       // An exit can get a pass after an ordinary refusal. A refused exit already checked account credits.
       if (exit && active && !active.exit && error instanceof CloudroomError && error.code === USAGE_LIMIT)
-        return this.connection(thread, project, wake, trigger, fresh, parent);
+        return this.connect(session, thread, project, wake, trigger, fresh, parent, { from, claimRetried: retry?.claimRetried ?? false });
       if (exit && error instanceof TransferCreditRefusal)
         throw new CloudroomError(error.transferMessage, error.status, error.code);
       throw error;
@@ -1924,16 +2314,30 @@ export class SandboxDirectory {
    *  20261201-163000), from the same answer: undefined unless the website says it found the row and names its
    *  environment, which an older website doesn't. A named environment's `secrets` is always empty, so `keys`, its row's
    *  real list, decides its Thread access when the website sends it. */
-  async sandboxReach(thread: string): Promise<{ keys: string[] | null; environment: string | null; allowMac: boolean } | undefined> {
-    const { secrets, keys, allow_mac, found, environment } = await this.secretsAnswer(thread);
+  async sandboxReach(thread: string, fresh = false): Promise<{ keys: string[] | null; environment: string | null; allowMac: boolean; unlockable?: boolean } | undefined> {
+    const { secrets, keys, allow_mac, found, environment, unlockable } = await this.secretsAnswer(thread, fresh);
     const resolvedKeys = keys === undefined ? secrets : keys;
-    return found === true && environment !== undefined ? { keys: resolvedKeys, environment, allowMac: environment ? false : (allow_mac ?? resolvedKeys === null) } : undefined;
+    return found === true && environment !== undefined ? { keys: resolvedKeys, environment, allowMac: environment ? false : (allow_mac ?? resolvedKeys === null), ...(unlockable !== undefined ? { unlockable } : {}) } : undefined;
+  }
+  /** Thread status polls locally. Wait for the wake or stream to confirm the environment before showing MCP prompts. */
+  knownEnvironment(thread: string): string | null | undefined {
+    const saved = this.confirmedReach.get(thread);
+    return saved && saved.key === this.liveCoreKey(thread) ? saved.value.environment : undefined;
+  }
+  /** Drops cached reach for a sandbox after its permissions changed (locally or from another device). */
+  invalidateReach(thread: string): void {
+    this.confirmedReach.delete(thread);
+    this.cancelSecretsLookup(thread);
   }
   /** Grants thread-only Mac access on one restricted Default-environment sandbox row after the user clicks Allow. */
   async allowMac(thread: string): Promise<void> {
     await this.call({ action: "allow_mac", thread });
-    this.confirmedReach.delete(thread);
-    this.cancelSecretsLookup(thread);
+    this.invalidateReach(thread);
+  }
+  /** Upgrades one restricted Default-environment Cloud loop sandbox row to full Cloud thread access. */
+  async unlockAccess(thread: string): Promise<void> {
+    await this.call({ action: "unlock_access", thread });
+    this.invalidateReach(thread);
   }
   private liveCoreKey(thread: string): string | null {
     const view = this.views.get(thread);
@@ -1968,7 +2372,8 @@ export class SandboxDirectory {
    *  A website before `v: 2` refuses it with a 400, and then answers the plain request with the real lists. Confirmed
    *  answers are kept per live `(origin, token)`, concurrent lookups share one request, and transient network/5xx/429/408
    *  failures retry twice within the shared deadline (#2059, #4153). */
-  private async secretsAnswer(thread: string): Promise<SecretsAnswer> {
+  private async secretsAnswer(thread: string, fresh = false): Promise<SecretsAnswer> {
+    if (fresh) this.invalidateReach(thread);
     const liveKey = this.liveCoreKey(thread);
     if (liveKey) {
       const cached = this.confirmedReach.get(thread);
@@ -2163,7 +2568,9 @@ export class SandboxDirectory {
     this.session = new AbortController();
     cancelMcpSignIns();
     this.signIns = null;
-    this.mcpNames = null;
+    this.agentGrant = null;
+    this.uncensoredGrant = null;
+    this.mcpNames.clear();
     this.mcpAt = 0;
     this.mcpDigest = null;
     this.deepapiNext = 0;
@@ -2184,7 +2591,7 @@ export class SandboxDirectory {
     this.awakeForced = false;
     this.backoff.clear();
     this.restoreProgress.clear();
-    this.stopTimers();
+    this.clearTimers();
     this.pausedAnswers = 0;
     this.uploaded.clear();
     this.modeApplied = ++this.modeRequest;
@@ -2204,6 +2611,7 @@ export class SandboxDirectory {
     this.warmEvery = WARM_RECHECK_MS;
     this.invalidateAutomations();
     this.copiedAt = 0;
+    this.activeCopy = null;
     this.pulledAt = 0;
     cloudClaude = null;
     this.configAt = 0;
@@ -2224,13 +2632,15 @@ export class SandboxDirectory {
     this.cancelSecretsLookup(thread);
     this.forgotten.set(thread, ++this.forgetSeq);
   }
-  /** Clears retry cooldowns on user Retry without bypassing website refusals (limits, queue, restore). */
+  /** Clears retry cooldowns (and missing-VPS holds) on user Retry without bypassing account limits, queue, or restore holds. */
   retryNow(thread: string): void {
     this.recheckedAt.delete(thread);
     if (this.awakeIssue) this.awakeNext = 0;
-    if (this.backoff.get(thread)?.refusal === null) this.backoff.delete(thread);
+    const refusal = this.backoff.get(thread)?.refusal;
+    if (refusal === null || refusal?.code === VPS_MISSING || refusal?.code === "sandbox_archived") this.backoff.delete(thread);
   }
   private drop(thread: string): void {
+    this.cancelTransferWake(thread, true);
     this.views.delete(thread);
     this.awake.delete(thread);
     this.confirmedReach.delete(thread);
@@ -2289,8 +2699,14 @@ export class SandboxDirectory {
     });
     setTimeout(check, 5_000).unref();
   }
+  startTimers(): void {
+    if (this.timers.signal.aborted) this.timers = new AbortController();
+  }
   stopTimers(): void {
-    this.timerEpoch++;
+    this.timers.abort(new CloudroomError("Cloudroom stopped."));
+    this.clearTimers();
+  }
+  private clearTimers(): void {
     for (const thread of this.secretsInFlight.keys())
       this.cancelSecretsLookup(thread, "Cloudroom stopped.");
     for (const r of this.restoreRetries.values()) if (r.timer) clearTimeout(r.timer);
@@ -2304,17 +2720,17 @@ export class SandboxDirectory {
   /** Schedules one bounded background wake retry after `sandbox_restoring` (5 m cap) so switching tabs still finishes waking. */
   continueRestore(thread: string, retry: () => void): void {
     const waiting = this.backoff.get(thread);
-    if (this.session.signal.aborted || this.isAwake(thread) || waiting?.refusal?.code !== "sandbox_restoring") return;
+    if (this.timers.signal.aborted || this.session.signal.aborted || this.isAwake(thread) || waiting?.refusal?.code !== "sandbox_restoring") return;
     const now = Date.now(), existing = this.restoreRetries.get(thread);
     if (existing?.timer) return;
     const until = existing?.until ?? now + 5 * 60_000;
     if (now >= until) { this.restoreRetries.delete(thread); return; }
-    const session = this.session.signal, epoch = this.timerEpoch;
+    const session = this.session.signal, timers = this.timers.signal;
     const delay = Math.min(Math.max(waiting.until - now, 250) + 100, Math.max(250, until - now));
     const slot: { timer?: ReturnType<typeof setTimeout>; until: number } = { until };
     slot.timer = setTimeout(() => {
       slot.timer = undefined;
-      if (session.aborted || epoch !== this.timerEpoch || this.isAwake(thread) || this.wakes.has(thread)) return;
+      if (session.aborted || timers.aborted || this.isAwake(thread) || this.wakes.has(thread)) return;
       if (this.backoff.get(thread)?.refusal?.code === "sandbox_restoring") retry();
     }, delay);
     slot.timer.unref();
@@ -2329,6 +2745,7 @@ export class SandboxDirectory {
       this.clearRestoreRetry(thread);
     }
   }
+  reconnectReason(thread: string): string | undefined { return this.backoff.get(thread)?.notice; }
   /** The website's words for a wake that waits on its server ("The server running this thread is restarting…") or that
    *  it refused (credits, a plan cap, the queue, the region), until a wake gets through or the sandbox is seen awake. */
   waitNotice(thread: string): string | null {
@@ -2337,7 +2754,7 @@ export class SandboxDirectory {
     if (!refusal || this.isAwake(thread)) return null;
     if (this.wakes.has(thread) && TRANSIENT_WAITS.has(refusal.code ?? "")) return null;
     // A refused start shows its reason, never "Reconnecting…" (F#6505); unlike WAIT_CODES it keeps its own retry.
-    return WAIT_CODES.has(refusal.code ?? "") || startRefused(refusal) || refusal.code === BUDGET_LIMIT ? refusal.message : null;
+    return WAIT_CODES.has(refusal.code ?? "") || startRefused(refusal) || refusal.code === BUDGET_LIMIT || refusal.code === VPS_MISSING ? refusal.message : null;
   }
   /** Live restore progress while `sandbox_restoring` is active (falls back to 0% for generic restore waits). */
   restoreState(thread: string): CloudRestoreProgress | null {
@@ -2355,12 +2772,17 @@ export class SandboxDirectory {
   /** Saves a thread's title, project name, harness, model, Core session ID, and the thread that started it on the
    *  website (ADR 0182, 0239, 0256). A `v: 2` label (#237) changes only the fields it sends, and its session only fills
    *  an empty one; the whole label is for websites before that. */
-  async label(thread: string, label: { title?: string | null; project_name?: string | null; project?: string; session?: string; harness?: string; model?: string | null; parent?: string | null; moved?: true; pinned_at?: string | null; hidden?: boolean; v?: 2 }): Promise<boolean> {
+  async label(thread: string, label: { title?: string | null; project_name?: string | null; project?: string; session?: string; harness?: string; model?: string | null; reasoning?: string; parent?: string | null; moved?: true; pinned_at?: string | null; hidden?: boolean; v?: 2 }): Promise<boolean> {
     return z.object({ saved: z.boolean() }).catch({ saved: false }).parse(await this.call({ action: "label", thread, ...label })).saved;
   }
   /** The account's Cloud threads changed since `since` (#237), `null` for all of them, 500 a page. */
-  async threads(since: string | null, options?: { pinnedOnly?: boolean }): Promise<ThreadPage> {
-    const page = threadPageSchema.parse(await this.call({ action: "threads", ...(since ? { since } : {}), ...(options?.pinnedOnly ? { pinned_only: true } : {}) }));
+  async threads(since: string | null, options?: { pinnedOnly?: boolean; openOnly?: boolean }): Promise<ThreadPage> {
+    const page = threadPageSchema.parse(await this.call({
+      action: "threads",
+      ...(since ? { since } : {}),
+      ...(options?.pinnedOnly ? { pinned_only: true } : {}),
+      ...(options?.openOnly ? { open_only: true } : {}),
+    }));
     this.threadsSupport = { ok: true, at: Date.now() };
     this.threadsFailed = 0;
     return page;
@@ -2369,11 +2791,12 @@ export class SandboxDirectory {
   /** Whether the website lists the account's Cloud threads (#237): then it takes `v: 2` labels and the other new calls.
    *  Asked once, and again hourly while it doesn't. */
   /** Whether the website lists threads (#237): asked once, then again hourly while it doesn't. Callers share a question
-   *  in flight. `null`: it didn't answer (a blip), remembered for a minute; never read as an older website. */
-  async followsThreads(): Promise<boolean | null> {
+   *  in flight. `null`: it didn't answer (a blip), remembered for a minute; never read as an older website. `fresh` asks
+   *  again within that minute: the list has its own retries (cloud-sync.ts). */
+  async followsThreads(fresh = false): Promise<boolean | null> {
     const known = this.threadsSupport;
     if (known && (known.ok || Date.now() - known.at < 3_600_000)) return known.ok;
-    if (Date.now() - this.threadsFailed < 60_000) return null;
+    if (!fresh && Date.now() - this.threadsFailed < 60_000) return null;
     return this.threadsAsking ??= this.threads(`${new Date().toISOString()}~`).then(() => true, (error: unknown) => {
       // Only a website before #237 says no: it refuses the unknown `since` with a 400. Anything else is a blip asked again
       // in a minute (#1655): no answer, a timeout, a busy website, an unreadable body, a proxy's page, a sign-in that ended.
@@ -2470,6 +2893,15 @@ export class SandboxDirectory {
     if (value) await this.saveLogin("hermes", value, undefined, true, false, { thread });
   }
 
+  /** This computer's OpenCode login and cloud-reachable providers, saved and written into one thread's awake sandbox.
+   *  Binds the signed-in account before reading local credentials so an account switch never uploads to the next account. */
+  async copyMacOpencode(thread: string): Promise<void> {
+    const signal = this.session.signal;
+    const only = await this.bind(signal);
+    const value = await macOpencodeCloudLogin();
+    if (value && !signal.aborted) await this.saveLogin("opencode", value, only, true, false, { thread });
+  }
+
   /** The account's Codex accounts, which only the website renews (codex-accounts.ts). Sent to `account` or nowhere. */
   codexAccounts(body: Record<string, unknown>, account: SandboxAccount): Promise<unknown> {
     return this.call(body, "codex-accounts", { account, signal: AbortSignal.timeout(120_000) });
@@ -2481,8 +2913,12 @@ export class SandboxDirectory {
     const bound = only ?? await this.bind(session, 401);
     const environment = environmentSchema.parse(await this.call(request, "environment", bound));
     if (!session.aborted && sameAccount(await this.account().catch(() => null), bound.account) && !session.aborted) {
-      const scoped = "envId" in request && Boolean(request.envId);
-      if (!scoped) this.mcpNames = { website: bound.account.website, userId: bound.account.userId, names: environment.mcp };
+      // Create returns the new environment, delete returns Default. Cache the one we received.
+      if (request.action === "deleteEnv") this.mcpNames.delete(request.envId);
+      const envId = environment.envId ?? null;
+      if (envId || !("envId" in request && request.envId) || request.action === "deleteEnv") {
+        this.mcpNames.set(envId, { website: bound.account.website, userId: bound.account.userId, names: environment.mcp });
+      }
       if (environment.skillsSource) this.configOwner = environment.skillsSource;
     }
     return environment;
@@ -2515,35 +2951,48 @@ export class SandboxDirectory {
   private automationsGen = 0;
   private automationsList: { at: number; value: unknown } | null = null;
   private automationsListInFlight: Promise<unknown> | null = null;
+  private automationsSettings: { at: number; value: unknown } | null = null;
+  private automationsSettingsInFlight: Promise<unknown> | null = null;
 
-  /** Drops the shared cached Cloud loops list (account reset, login fix, or loop mutation). */
+  /** Drops the shared cached Cloud loops list and settings (account reset, login fix, or loop mutation). */
   invalidateAutomations(): void {
     this.automationsGen++;
     this.automationsList = null;
     this.automationsListInFlight = null;
+    this.automationsSettings = null;
+    this.automationsSettingsInFlight = null;
   }
 
   /** Cloud automations live on the website, which runs them while this Mac is off (ADR 0212). */
   async automations(body: Record<string, unknown>, options?: { cached?: boolean }): Promise<unknown> {
     const isList = body.action === "list" && Object.keys(body).length === 1;
+    const isSettingsRead = body.action === "settings" && Object.keys(body).length === 1;
+    const isSettingsWrite = body.action === "settings" && Object.keys(body).length > 1;
     if (isList && options?.cached) {
       if (this.automationsList && Date.now() - this.automationsList.at < AUTOMATIONS_LIST_CACHE_MS) return this.automationsList.value;
       if (this.automationsListInFlight) return this.automationsListInFlight;
     }
+    if (isSettingsRead && options?.cached) {
+      if (this.automationsSettings && Date.now() - this.automationsSettings.at < AUTOMATIONS_SETTINGS_CACHE_MS) return this.automationsSettings.value;
+      if (this.automationsSettingsInFlight) return this.automationsSettingsInFlight;
+    }
     const mutates = AUTOMATION_MUTATIONS.has(String(body.action));
-    if (mutates) this.invalidateAutomations();
+    if (mutates || isSettingsWrite) this.invalidateAutomations();
     const gen = this.automationsGen;
     const run = this.call(body, "automations");
     if (isList) this.automationsListInFlight ??= run;
+    if (isSettingsRead) this.automationsSettingsInFlight ??= run;
     try {
       const value = await run;
       if (isList && this.automationsGen === gen) this.automationsList = { at: Date.now(), value };
+      if ((isSettingsRead || isSettingsWrite) && this.automationsGen === gen) this.automationsSettings = { at: Date.now(), value };
       // The website starts the run at once, so its thread shows within seconds, not at the next check.
       if (body.action === "run") { this.soonUntil = Date.now() + SOON_FOR_MS; this.awakeNext = 0; }
       if (mutates) this.invalidateAutomations();
       return value;
     } finally {
       if (this.automationsListInFlight === run) this.automationsListInFlight = null;
+      if (this.automationsSettingsInFlight === run) this.automationsSettingsInFlight = null;
     }
   }
 
@@ -2565,6 +3014,13 @@ export class SandboxDirectory {
     return this.call(body, "org");
   }
 
+  /** Connectors gateway & OAuth live on the website (docs/scopes/connectors.md). Tokens stay server-side. */
+  async connectors(body: Record<string, unknown>, timeoutMs = 30_000, signal?: AbortSignal): Promise<unknown> {
+    const bound = await this.bind();
+    const signals = [bound.signal, AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])];
+    return this.call(body, "connectors", { ...bound, signal: AbortSignal.any(signals) });
+  }
+
   /** Published plugins live on the website (docs/scopes/plugins.md); `room-cli plugin publish` and `unpublish` pass through. */
   async plugins(body: Record<string, unknown>): Promise<unknown> {
     return this.call(body, "plugins");
@@ -2582,9 +3038,29 @@ export class SandboxDirectory {
     return this.call(body, "director", { ...bound, signal: AbortSignal.any([bound.signal, AbortSignal.timeout(8_000)]) });
   }
 
+  /** Both the claim and decision belong to the same signed-in account. */
+  async consentSession(id: string) {
+    const only = await this.bind();
+    const deadline = Date.now() + 60_000;
+    return {
+      signal: only.signal,
+      send: (approve?: boolean) => this.call({ action: "deepapi-consent", id, approve }, "logins", only, deadline),
+    };
+  }
+
   /** GPU sessions live on the website (docs/scopes/gpus.md): `room-cli gpu` steps, and the cards and answers of GpuApprovals. */
   async gpu(body: Record<string, unknown>): Promise<unknown> {
     return this.call(body, "gpu");
+  }
+
+  /** Whether a slow command in a Cloud thread is a job a GPU really speeds up, and what to offer (gpu-offer.ts). */
+  async gpuOffer(check: { thread: string; command: string; said: string; earlier?: { command: string; ms: number }; early?: boolean }): Promise<unknown> {
+    return this.call(check, "gpu-offer");
+  }
+
+  /** Whether a finished Cloud thread did a job worth repeating on a schedule (loop-offer.ts). */
+  async loopOffer(job: { title: string; messages: string[]; reply: string }): Promise<unknown> {
+    return this.call(job, "loop-offer");
   }
 
   /** Elastic Machines V1 approval cards and decisions (ADR 20261215-164307). */
@@ -2592,9 +3068,14 @@ export class SandboxDirectory {
     return this.call(body, "sandbox-resize");
   }
 
-  /** Hosting V1 lives on the website (docs/scopes/hosting-offering.md): `room-cli deploy` and `room-cli storage`. */
-  async hosting(body: Record<string, unknown>): Promise<unknown> {
-    return this.call(body, "hosting");
+  /** Hosting and storage live on the website: `room-cli deploy` and `room-cli storage`. */
+  async hosting(body: Record<string, unknown>, product: "hosting" | "storage" = "hosting"): Promise<unknown> {
+    return this.call(body, product);
+  }
+
+  /** `room-cli decide` (docs/scopes/decide.md): the website answers questions about a batch of files. */
+  async decide(body: Record<string, unknown>): Promise<unknown> {
+    return this.call(body, "decide");
   }
 
   /** A Local thread's notification for the account's phones (ADR 20261119-190200), from the push-notifications plugin. */
@@ -2610,7 +3091,7 @@ export class SandboxDirectory {
     const account = await this.account();
     if (!account) {
       this.agentGrant = null;
-      throw new CloudroomError("Sign in to Cloudroom to use Cloudroom Agent.", 401);
+      throw new CloudroomError("Sign in to use Cloudroom.", 401);
     }
     const key = `${account.website} ${account.userId} ${account.token}`, now = Date.now();
     const saved = this.agentGrant?.key === key ? this.agentGrant : null;
@@ -2633,38 +3114,72 @@ export class SandboxDirectory {
     }
   }
 
-  private uncensoredGrant: { key: string; value: unknown; until: number; delay: number; error: unknown } | null = null;
-  /** Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time acceptance, and scoped token. Cached in
-   *  memory for 24h per sign-in so background polling stays off the database; `accept` and `refresh` bypass the cache.
-   *  An answer without a token (not eligible yet, notice not accepted) is kept 10 minutes, so bought credits unlock it soon (#4164). */
-  async uncensored(action: "status" | "accept" | "refresh" = "status"): Promise<unknown> {
+  private uncensoredGrant: UncensoredCache | null = null;
+
+  /** Cache per sign-in for a day, or 10 minutes while waiting for eligibility or confirmation (#4164). */
+  async uncensored(action: "status" | "accept" | "refresh" = "status"): Promise<UncensoredStatus> {
+    const signal = this.session.signal;
     const account = await this.account();
+    cancelled(signal);
     if (!account) {
       this.uncensoredGrant = null;
       throw new CloudroomError("Sign in to Cloudroom to use Uncensored.", 401);
     }
     const key = `${account.website} ${account.userId} ${account.token}`, now = Date.now();
     const saved = this.uncensoredGrant?.key === key ? this.uncensoredGrant : null;
-    if (action === "status" && saved && now < saved.until) {
-      if (saved.value) return saved.value;
-      throw saved.error;
+    if (action === "status" && saved) {
+      if (saved.pending) return saved.pending;
+      if (now < saved.until) {
+        if (saved.value) return saved.value;
+        throw saved.error;
+      }
     }
-    try {
-      const body = action === "accept" ? { action: "accept" } : {};
-      const value = await this.call(body, "uncensored", { account, signal: this.session.signal });
-      const ttl = typeof (value as { token?: unknown } | null)?.token === "string" ? AGENT_GRANT_RENEW_MS : UNCENSORED_DENIED_MS;
-      this.uncensoredGrant = { key, value, until: now + ttl, delay: 0, error: null };
-      return value;
-    } catch (error) {
-      if (action !== "status") throw error;
-      const refused = error instanceof CloudroomError && (error.status === 401 || error.status === 403);
-      const old = saved?.value as { expiresAt?: number } | null | undefined;
-      const value = !refused && old?.expiresAt && old.expiresAt > now ? old : null;
-      const delay = Math.min(saved?.delay ? saved.delay * 2 : AGENT_GRANT_RETRY_MS, AGENT_GRANT_RETRY_MAX_MS);
-      this.uncensoredGrant = { key, value, until: now + delay, delay, error };
-      if (value) return value;
-      throw error;
-    }
+
+    // Share a cold read across sends. A refresh or confirmation supersedes it.
+    const entry: UncensoredCache = { key, until: 0, delay: 0 };
+    this.uncensoredGrant = entry;
+    entry.pending = (async () => {
+      try {
+        const body = action === "accept" ? { action } : {};
+        const value = await this.call(body, "uncensored", { account, signal }) as UncensoredStatus;
+        cancelled(signal);
+        entry.value = value;
+        entry.until = value?.token && value.expiresAt ? Math.min(value.expiresAt, now + AGENT_GRANT_RENEW_MS) : now + UNCENSORED_DENIED_MS;
+        return value;
+      } catch (error) {
+        cancelled(signal);
+        const refused = error instanceof CloudroomError && (error.status === 401 || error.status === 403);
+        if (!refused && saved?.value?.expiresAt && saved.value.expiresAt > Date.now()) entry.value = saved.value;
+        entry.delay = Math.min(saved?.delay ? saved.delay * 2 : AGENT_GRANT_RETRY_MS, AGENT_GRANT_RETRY_MAX_MS);
+        entry.until = Math.min(entry.value?.expiresAt ?? Infinity, Date.now() + entry.delay);
+        entry.error = error;
+        if (action === "status" && entry.value) return entry.value;
+        throw error;
+      } finally {
+        delete entry.pending;
+      }
+    })();
+    return entry.pending;
+  }
+
+  async uncensoredForTurn() {
+    const status = await this.uncensored();
+    const entry = this.uncensoredGrant;
+    if (!entry || entry.value !== status) throw new CloudroomError(ACCOUNT_CHANGED);
+    if (status?.eligible !== true) throw new CloudroomError("Uncensored requires a paid Cloudroom plan or at least $10 in bought Cloud Credits.", 403);
+    if (status.accepted !== true) throw new CloudroomError("Confirm the one-time Uncensored notice in the harness picker before sending a message.", 403);
+    const grant = entry.grant ?? uncensoredGrantSchema.safeParse(status).data;
+    if (!grant || grant.expiresAt <= Date.now()) throw new CloudroomError("Uncensored sent no valid token. Sign in again and retry.");
+    entry.grant = grant;
+    return grant;
+  }
+
+  /** Check object identity before serialization. A sign-in change during a host wait replaces the cache. */
+  assertUncensoredGrant(grant: unknown): void {
+    const current = this.uncensoredGrant?.grant;
+    if (current && current === grant && current.expiresAt > Date.now()) return;
+    void this.uncensored().catch(() => {});
+    throw new CloudroomError(ACCOUNT_CHANGED);
   }
 
   private member: { userId: string; value: boolean; at: number } | null = null;
@@ -2684,11 +3199,12 @@ export class SandboxDirectory {
   }
 
   /** MCP servers in the cloud, as of the last Cloud environment answer. */
-  private mcpNames: { website: string; userId: string; names: string[] } | null = null;
+  private readonly mcpNames = new Map<string | null, AccountKey & { names: string[] }>();
   private mcpAt = 0;
   private mcpDigest: { website: string; userId: string; digest: string } | null = null;
-  private cachedMcpNames(account: SandboxAccount): string[] | null {
-    return this.mcpNames && sameAccount(this.mcpNames, account) ? this.mcpNames.names : null;
+  private cachedMcpNames(account: SandboxAccount, envId: string | null = null): string[] | null {
+    const cached = this.mcpNames.get(envId);
+    return cached && sameAccount(cached, account) ? cached.names : null;
   }
   /** Adds MCP servers from this Mac to the Cloud environment, or removes them. */
   async setMacMcp(names: string[], cloud: boolean, envId?: string | null): Promise<CloudEnvironment> {
@@ -2737,16 +3253,28 @@ export class SandboxDirectory {
     }
     return this.signIns!.value;
   }
-  /** For each cloud MCP server that uses OAuth: whether the cloud has signed in to it yet. Others are left out. */
-  async mcpSignIns(servers: MacMcpServer[]): Promise<Record<string, "needed" | "done">> {
+  /** Cloud OAuth servers with a saved sign-in or a known need to sign in. */
+  async mcpSignIns(servers: MacMcpServer[], envId: string | null = null): Promise<Record<string, "needed" | "done">> {
     const only = await this.bind(this.session.signal, 401);
-    const inCloud = this.cachedMcpNames(only.account) ?? (await this.environment({ action: "get" }, only)).mcp;
+    if (!servers.some(({ server }) => isRemoteMcp(server))) return {};
+    let inCloud = this.cachedMcpNames(only.account, envId);
+    if (!inCloud) {
+      const environment = await this.environment({ action: "get", envId }, only);
+      if ((environment.envId ?? null) !== envId) return {};
+      inCloud = environment.mcp;
+    }
     const remote = servers.flatMap(({ name, server }) => inCloud.includes(name) && isRemoteMcp(server) ? [{ name, server }] : []);
     if (!remote.length) return {};
     const saved = Object.values(await this.cloudMcpSignIns(false, only)) as Partial<McpSignIn>[];
-    const states = await Promise.all(remote.map(async ({ name, server }) =>
-      saved.some(signIn => signIn?.serverName === name && (signIn.accessToken || signIn.refreshToken)) ? "done" as const
-        : await needsMcpSignIn(server) ? "needed" as const : null));
+    const states = await Promise.all(remote.map(async ({ name, server }) => {
+      // Servers with their own key can still have an old OAuth record under the same name.
+      if (Object.keys(server.headers).length) return null;
+      const records = saved.filter(signIn => signIn?.serverName === name);
+      if (!records.length) return await needsMcpSignIn(server) ? "needed" as const : null;
+      const usable = records.some(({ accessToken, refreshToken, expiresAt }) =>
+        refreshToken || (accessToken && (expiresAt == null || expiresAt > Date.now())));
+      return usable ? "done" as const : "needed" as const;
+    }));
     return Object.fromEntries(remote.flatMap(({ name }, i) => states[i] ? [[name, states[i]]] : []));
   }
   /** Adds a new MCP sign-in to the account's others, replacing that server's old one. Awake sandboxes get it at once. */
@@ -2767,7 +3295,7 @@ export class SandboxDirectory {
   /** Which logins the website holds for this account's sandboxes. */
   async logins(only?: AccountRequest): Promise<Record<SandboxLogin, boolean>> {
     // Missing names mean an older website that cannot hold that login yet.
-    return z.object({ claude: z.boolean(), codex: z.boolean(), pi: z.boolean(), github: z.boolean(), cursor: z.boolean().default(false), opencode: z.boolean().default(false), mcp: z.boolean().default(false), hermes: z.boolean().default(false), devin: z.boolean().default(false), kimi: z.boolean().default(false), antigravity: z.boolean().default(false), openclaw: z.boolean().default(false), "agent-zero": z.boolean().default(false) }).parse(await this.call({ action: "status" }, "logins", only));
+    return z.object({ claude: z.boolean(), codex: z.boolean(), pi: z.boolean(), github: z.boolean(), cursor: z.boolean().default(false), opencode: z.boolean().default(false), mcp: z.boolean().default(false), hermes: z.boolean().default(false), devin: z.boolean().default(false), kimi: z.boolean().default(false), antigravity: z.boolean().default(false), openclaw: z.boolean().default(false), "agent-zero": z.boolean().default(false), omp: z.boolean().default(false), a0lite: z.boolean().default(false) }).parse(await this.call({ action: "status" }, "logins", only));
   }
 
   /** Who the account's GitHub login belongs to, or null when GitHub or an older website can't tell. */
@@ -2822,27 +3350,37 @@ export class SandboxDirectory {
   }
 
   private copiedAt = 0;
+  private activeCopy: Promise<void> | null = null;
   get loginsCopied(): boolean { return this.copiedAt > 0; }
   /** Copies this Mac's Codex, Pi, opencode, Hermes, Devin, Kimi Code, OpenClaw, Agent Zero, and Cursor logins when the user allowed it (ADRs 0128, 0130).
-   *  At most once a minute, unless the user just clicked Connect. */
+   *  At most once a minute, unless the user just clicked Connect. Callers joining an in-flight copy wait for it so a first wake never races ahead of slow exports like OpenCode 2. */
   copyMacLogins(force = false): Promise<void> {
+    if (!force && this.activeCopy) return this.activeCopy;
     if (!force && Date.now() - this.copiedAt < RECHECK_MS) return Promise.resolve();
-    this.copiedAt = Date.now();
     const signal = this.session.signal;
-    return this.withLogins(async () => this.uploadMacLogins(await this.bind(signal)));
+    const run = this.withLogins(async () => {
+      // A finished copy counts even when one login failed, or every wake would wait for the next full copy again.
+      try { await this.uploadMacLogins(await this.bind(signal)); } finally { if (!signal.aborted) this.copiedAt = Date.now(); }
+    }).finally(() => {
+      if (this.activeCopy === run) this.activeCopy = null;
+    });
+    this.activeCopy = run;
+    return run;
   }
 
   /** Sends this Mac's Codex login again, even unchanged: Cloud's copy may have died while this one still works.
-   *  Answers the digest it sent, or null when there was nothing to send (no login, or Disconnect stopped it). */
-  resendMacCodexLogin(): Promise<string | null> {
+   *  Answers the digest it sent, or null when there was nothing to send (no login, account switched, or Disconnect stopped it). */
+  resendMacCodexLogin(expectedUserId?: string): Promise<string | null> {
     const signal = this.session.signal;
     return this.withLogins(async () => {
       if ((await this.skipLogins()).has("codex")) return null;
+      const only = await this.bind(signal);
+      if (expectedUserId && only.account.userId !== expectedUserId) return null;
       const value = await readFile(codexAuthPath(), "utf8").catch(() => null);
       try { if (!value || !JSON.parse(value)) return null; } catch { return null; }
       const digest = createHash("sha256").update(value).digest("hex");
       this.uploaded.delete("codex");
-      await this.putLogin("codex", value, await this.bind(signal));
+      await this.putLogin("codex", value, only, true);
       return digest;
     });
   }
@@ -2853,7 +3391,7 @@ export class SandboxDirectory {
     const files = [["codex", codexAuthPath()], ["pi", join(piHome, "auth.json")]] as const;
     // One failed login never stops the others; all failures are reported together.
     const failed: string[] = [];
-    const save = (name: "codex" | "pi" | "opencode" | "hermes" | "devin" | "kimi" | "openclaw" | "agent-zero" | "cursor", value: string) => this.putLogin(name, value, only).catch((error: unknown) => { failed.push(`${name}: ${error instanceof Error ? error.message : String(error)}`); });
+    const save = (name: "codex" | "pi" | "opencode" | "hermes" | "devin" | "kimi" | "openclaw" | "agent-zero" | "omp" | "a0lite" | "cursor", value: string) => this.putLogin(name, value, only).catch((error: unknown) => { failed.push(`${name}: ${error instanceof Error ? error.message : String(error)}`); });
     for (const [name, path] of files) {
       if (skip.has(name)) continue;
       const value = await readFile(path, "utf8").catch(() => null);
@@ -2861,7 +3399,7 @@ export class SandboxDirectory {
       try { JSON.parse(value); } catch { continue; }
       await save(name, value);
     }
-    const copy = async (name: "opencode" | "hermes" | "devin" | "kimi" | "openclaw" | "agent-zero" | "cursor", read: () => Promise<string | null>) => {
+    const copy = async (name: "opencode" | "hermes" | "devin" | "kimi" | "openclaw" | "agent-zero" | "omp" | "a0lite" | "cursor", read: () => Promise<string | null>) => {
       if (skip.has(name)) return;
       const value = await read().catch((error: unknown) => { failed.push(`${name}: ${error instanceof Error ? error.message : String(error)}`); return null; });
       if (value) await save(name, value);
@@ -2872,6 +3410,8 @@ export class SandboxDirectory {
     await copy("kimi", macKimiLogin);
     await copy("openclaw", macOpenclawLogin);
     await copy("agent-zero", macAgentZeroLogin);
+    await copy("omp", macOmpLogin);
+    await copy("a0lite", macA0liteLogin);
     await copy("cursor", macCursorLogin);
     if (failed.length) throw new CloudroomError(`Some logins could not be copied to cloud sandboxes. ${failed.join("; ")}`);
   }
@@ -2962,7 +3502,8 @@ export class SandboxDirectory {
     }
     // The key goes into shell files, so only the letters of a DeepAPI key are accepted.
     const answer = z.object({ key: z.string().regex(/^[\w-]+$/).nullable(), enabled: z.boolean().optional() })
-      .parse(await this.call({ action: "deepapi", ...(enabled === undefined ? {} : { enabled }) }, "logins", only));
+      .parse(await this.call({ action: "deepapi", ...(enabled === undefined ? {} : { enabled }) }, "logins", only,
+        undefined, undefined, this.deepapi?.enabled ? undefined : { "X-Cloudroom-DeepAPI": "4" }));
     this.deepapi = answer.enabled === undefined || theirs ? null : { enabled: answer.enabled };
     this.deepapiKey = answer.key;
     this.deepapiNext = Date.now() + DEEPAPI_RECHECK_MS;

@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router";
 import { RouteNavigationProvider } from "@/components/ui/app-route-anchor";
-import { AppNavigationHostProvider } from "@/lib/app-navigation-host";
+import { AppNavigationHostProvider } from "@/lib/shell/navigation";
 import { ExperimentalFileLink } from "./ExperimentalFileLink";
 
 afterEach(cleanup);

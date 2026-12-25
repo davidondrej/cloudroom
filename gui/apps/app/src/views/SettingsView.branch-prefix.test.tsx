@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   cleanup,
   render,
@@ -19,12 +20,14 @@ function renderSection(overrides?: {
   onManagedBranchPrefixChange?: (prefix: string) => void;
 }) {
   return render(
-    <>
+    <QueryClientProvider client={new QueryClient()}>
       <GeneralSettingsSection
+        collapseFinishedTurns
         desktopBrowserAvailable={false}
         generalSettingsDisabled={false}
         managedBranchPrefix={overrides?.managedBranchPrefix ?? "bb/"}
         navigateToThreadAfterCreate={false}
+        onCollapseFinishedTurnsChange={vi.fn()}
         onManagedBranchPrefixChange={
           overrides?.onManagedBranchPrefixChange ?? vi.fn()
         }
@@ -33,7 +36,7 @@ function renderSection(overrides?: {
         onRewriteLocalhostLinksChange={vi.fn()}
         onRichTextEditingChange={vi.fn()}
         onSteerActiveThreadOnEnterChange={vi.fn()}
-        openLinksInAppBrowser={false}
+        openLinksInAppBrowser="localhost"
         rewriteLocalhostLinks={false}
         richTextEditing={false}
         steerActiveThreadOnEnter={false}
@@ -42,8 +45,6 @@ function renderSection(overrides?: {
         disabled={false}
         enabled={false}
         onEnabledChange={vi.fn()}
-        onStreamerModeChange={vi.fn()}
-        streamerMode={false}
         telemetryAllowed={overrides?.telemetryAllowed ?? true}
         telemetryEnabled={overrides?.telemetryEnabled ?? true}
         onTelemetryEnabledChange={
@@ -52,7 +53,7 @@ function renderSection(overrides?: {
         bugReportsEnabled
         onBugReportsEnabledChange={vi.fn()}
       />
-    </>,
+    </QueryClientProvider>,
   );
 }
 

@@ -1,14 +1,30 @@
-import {
-  USER_QUESTION_MAX_OPTIONS,
-  USER_QUESTION_MAX_QUESTIONS,
-  type PendingInteractionGrantedPermissionProfile,
-  type PendingInteractionGrantablePermissionProfile,
-  type RuntimePermissionPolicy,
+import type {
+  PendingInteractionGrantablePermissionProfile,
+  PendingInteractionGrantedPermissionProfile,
+  RuntimePermissionPolicy,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
+import {
+  CLAUDE_USER_QUESTION_TOOL_NAME,
+  claudeUserQuestionInputSchema,
+  claudeUserQuestionOutputSchema,
+  type ClaudeUserQuestion,
+  type ClaudeUserQuestionInput,
+  type ClaudeUserQuestionOutput,
+  type ClaudeUserQuestionRequestParams,
+} from "./user-question-schema.js";
 
-export const CLAUDE_USER_QUESTION_TOOL_NAME = "AskUserQuestion";
+export {
+  CLAUDE_USER_QUESTION_TOOL_NAME,
+  claudeUserQuestionInputSchema,
+  type ClaudeUserQuestion,
+  type ClaudeUserQuestionInput,
+  type ClaudeUserQuestionOutput,
+  type ClaudeUserQuestionRequestParams,
+};
+
 export const CLAUDE_EXIT_PLAN_MODE_TOOL_NAME = "ExitPlanMode";
+export const CLAUDE_SANDBOX_NETWORK_TOOL_NAME = "SandboxNetworkAccess";
 
 export const claudeExitPlanModeInputSchema = z.object({
   plan: z.string().min(1),
@@ -28,40 +44,27 @@ export const claudePermissionModeSchema = z.enum([
 ]);
 export type ClaudePermissionMode = z.infer<typeof claudePermissionModeSchema>;
 
+const RUNTIME_TO_CLAUDE_MODE = new Map<
+  RuntimePermissionPolicy["permissionMode"],
+  ClaudePermissionMode
+>([
+  ["accept-edits", "acceptEdits"],
+  ["auto", "auto"],
+  ["full", "bypassPermissions"],
+]);
+
 export function toClaudePermissionMode(
   policy: RuntimePermissionPolicy,
 ): ClaudePermissionMode {
-  switch (policy.permissionMode) {
-    case "accept-edits":
-      return "acceptEdits";
-    case "auto":
-      return "auto";
-    case "full":
-      return "bypassPermissions";
-  }
+  return RUNTIME_TO_CLAUDE_MODE.get(policy.permissionMode) ?? "default";
 }
 
-const claudePermissionRuleValueSchema = z.object({
-  toolName: z.string(),
+const permissionRuleSchema = z.object({
   ruleContent: z.string().optional(),
+  toolName: z.string(),
 });
 
-const claudePermissionUpdateSchema = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("addRules"),
-    rules: z.array(claudePermissionRuleValueSchema).min(1),
-    behavior: z.literal("allow"),
-    destination: z.literal("session"),
-  }),
-  z.object({
-    type: z.literal("addDirectories"),
-    directories: z.array(z.string()).min(1),
-    destination: z.literal("session"),
-  }),
-]);
-type ClaudePermissionUpdate = z.infer<typeof claudePermissionUpdateSchema>;
-
-const claudePermissionUpdateDestinationSchema = z.enum([
+const permissionDestinationSchema = z.enum([
   "userSettings",
   "projectSettings",
   "localSettings",
@@ -69,106 +72,101 @@ const claudePermissionUpdateDestinationSchema = z.enum([
   "cliArg",
 ]);
 
-export const claudeSuggestedPermissionUpdateSchema = z.discriminatedUnion(
-  "type",
-  [
+function makePermissionUpdateUnion<Dest extends z.ZodTypeAny>(
+  destination: Dest,
+) {
+  return z.discriminatedUnion("type", [
     z.object({
-      type: z.literal("addRules"),
-      rules: z.array(claudePermissionRuleValueSchema).min(1),
       behavior: z.literal("allow"),
-      destination: claudePermissionUpdateDestinationSchema,
+      destination,
+      rules: z.array(permissionRuleSchema).min(1),
+      type: z.literal("addRules"),
     }),
     z.object({
-      type: z.literal("addDirectories"),
+      destination,
       directories: z.array(z.string()).min(1),
-      destination: claudePermissionUpdateDestinationSchema,
+      type: z.literal("addDirectories"),
     }),
-  ],
+  ]);
+}
+
+const sessionPermissionUpdateSchema = makePermissionUpdateUnion(
+  z.literal("session"),
+);
+type ClaudeSessionPermissionUpdate = z.infer<
+  typeof sessionPermissionUpdateSchema
+>;
+
+export const claudeSuggestedPermissionUpdateSchema = makePermissionUpdateUnion(
+  permissionDestinationSchema,
 );
 export type ClaudeSuggestedPermissionUpdate = z.infer<
   typeof claudeSuggestedPermissionUpdateSchema
 >;
 
-interface ClaudePermissionRequestProfileArgs {
-  suggestions: ClaudeSuggestedPermissionUpdate[] | undefined;
-  toolName: string;
-}
+type ToolFileAccessClass = "read" | "write" | "read_write";
 
-type ClaudeFilePermissionKind = "read" | "write" | "read_write";
-
-const CLAUDE_FILE_PERMISSION_KIND_BY_TOOL_NAME = new Map<
-  string,
-  ClaudeFilePermissionKind
->([
-  ["Read", "read"],
-  ["Grep", "read"],
-  ["Glob", "read"],
-  ["LS", "read"],
-  ["Edit", "write"],
-  ["Write", "write"],
-  ["NotebookEdit", "write"],
+const FILE_TOOL_CLASS = new Map<string, ToolFileAccessClass>([
   ["Bash", "read_write"],
+  ["Edit", "write"],
+  ["Glob", "read"],
+  ["Grep", "read"],
+  ["LS", "read"],
+  ["NotebookEdit", "write"],
+  ["Read", "read"],
+  ["Write", "write"],
 ]);
 
-export const CLAUDE_SANDBOX_NETWORK_TOOL_NAME = "SandboxNetworkAccess";
-
-function getClaudeFilePermissionKind(
-  toolName: string,
-): ClaudeFilePermissionKind | null {
-  return CLAUDE_FILE_PERMISSION_KIND_BY_TOOL_NAME.get(toolName) ?? null;
-}
-
 export function isClaudeConcreteFileChangeToolName(toolName: string): boolean {
-  return getClaudeFilePermissionKind(toolName) === "write";
+  return FILE_TOOL_CLASS.get(toolName) === "write";
 }
 
-function getSuggestedDirectories(
-  suggestions: ClaudeSuggestedPermissionUpdate[] | undefined,
+function collectSuggestedDirectories(
+  suggestions: readonly ClaudeSuggestedPermissionUpdate[] | undefined,
 ): string[] {
-  return (suggestions ?? []).flatMap((suggestion) =>
-    suggestion.type === "addDirectories" ? suggestion.directories : [],
-  );
+  if (!suggestions) return [];
+  const unique = new Set<string>();
+  for (const item of suggestions) {
+    if (item.type === "addDirectories") {
+      for (const dir of item.directories) unique.add(dir);
+    }
+  }
+  return [...unique];
 }
 
-export function toPendingInteractionPermissionProfile(
-  args: ClaudePermissionRequestProfileArgs,
-): PendingInteractionGrantablePermissionProfile {
-  // Allow for session sends back a tool-wide rule, so only a suggestion that is
-  // already tool-wide qualifies; a scoped one (Bash "ls:*", WebFetch
-  // "domain:x") gets Allow once (#3014, #3082).
-  const hasToolWideRuleSuggestion = (args.suggestions ?? []).some(
-    (suggestion) =>
-      suggestion.type === "addRules" &&
-      suggestion.rules.every(
-        (rule) =>
-          rule.toolName === args.toolName && rule.ruleContent === undefined,
+function offersToolWideRule(
+  toolName: string,
+  suggestions: readonly ClaudeSuggestedPermissionUpdate[] | undefined,
+): boolean {
+  if (!suggestions) return false;
+  return suggestions.some(
+    (item) =>
+      item.type === "addRules" &&
+      item.rules.every(
+        (rule) => rule.toolName === toolName && rule.ruleContent === undefined,
       ),
   );
-  // Only Claude's own directory suggestions: blockedPath is what Claude
-  // blocked, not a scope it offered to allow (#3082).
-  const uniqueDirectories = [
-    ...new Set(getSuggestedDirectories(args.suggestions)),
-  ];
-  const filePermissionKind = getClaudeFilePermissionKind(args.toolName);
-  // addDirectories opens each folder for reads and writes alike, whatever the
-  // tool, so the grant says both (#3082).
-  const fileSystem =
-    uniqueDirectories.length === 0
-      ? null
-      : { read: uniqueDirectories, write: uniqueDirectories };
+}
 
-  // The bridge keeps sandbox network grants per host. A tool-wide Bash or file
-  // tool rule would read as "Network access" on a card that shows one command
-  // or file, so those tools only get directory grants (#3082).
-  const network =
+export function toPendingInteractionPermissionProfile(args: {
+  suggestions: ClaudeSuggestedPermissionUpdate[] | undefined;
+  toolName: string;
+}): PendingInteractionGrantablePermissionProfile {
+  // Only Claude's explicit directory suggestions become filesystem grants,
+  // and addDirectories unlocks both reads and writes (#3082).
+  const dirs = collectSuggestedDirectories(args.suggestions);
+  const fileSystem = dirs.length > 0 ? { read: dirs, write: dirs } : null;
+
+  // Tool-wide rules qualify only for non-file tools; scoped rules stay
+  // Allow-once (#3014, #3082). SandboxNetworkAccess uses per-host grants.
+  const isFileTool = FILE_TOOL_CLASS.has(args.toolName);
+  const canGrantNetworkOrWholeTool =
     args.toolName === CLAUDE_SANDBOX_NETWORK_TOOL_NAME ||
-    (hasToolWideRuleSuggestion && filePermissionKind === null)
-      ? { enabled: true }
-      : null;
+    (!isFileTool && offersToolWideRule(args.toolName, args.suggestions));
 
   return {
-    network,
     fileSystem,
+    network: canGrantNetworkOrWholeTool ? { enabled: true } : null,
   };
 }
 
@@ -183,152 +181,75 @@ export interface ClaudePermissionRequestApprovalParams {
   permissions: PendingInteractionGrantablePermissionProfile;
 }
 
-const claudeUserQuestionOptionSchema = z.object({
-  label: z.string().min(1),
-  // A Claude Code mod's $.ui.ask sends every option with an empty description (#2687).
-  description: z.string(),
-  preview: z.string().optional(),
-});
-
-const claudeUserQuestionSchema = z.object({
-  question: z.string().min(1),
-  header: z.string().min(1),
-  options: z
-    .array(claudeUserQuestionOptionSchema)
-    .min(2)
-    .max(USER_QUESTION_MAX_OPTIONS),
-  multiSelect: z.boolean(),
-});
-export type ClaudeUserQuestion = z.infer<typeof claudeUserQuestionSchema>;
-
-const claudeUserQuestionListSchema = z
-  .array(claudeUserQuestionSchema)
-  .min(1)
-  .max(USER_QUESTION_MAX_QUESTIONS)
-  .superRefine((questions, context) => {
-    const prompts = new Set<string>();
-    questions.forEach((question, index) => {
-      if (prompts.has(question.question)) {
-        context.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "Claude user-question prompts must be unique",
-          path: [index, "question"],
-        });
-        return;
-      }
-      prompts.add(question.question);
-    });
-  });
-
-export const claudeUserQuestionInputSchema = z.object({
-  questions: claudeUserQuestionListSchema,
-});
-export type ClaudeUserQuestionInput = z.infer<
-  typeof claudeUserQuestionInputSchema
->;
-
-export interface ClaudeUserQuestionRequestParams {
-  threadId: string;
-  providerThreadId: string;
-  turnId: string | null;
-  itemId: string;
-  questions: ClaudeUserQuestion[];
-}
-
-const claudeUserQuestionAnnotationSchema = z.object({
-  preview: z.string().optional(),
-  notes: z.string().optional(),
-});
-
-const claudeUserQuestionOutputSchema = z.object({
-  questions: claudeUserQuestionListSchema,
-  answers: z.record(z.string().min(1), z.string().min(1)),
-  annotations: z
-    .record(z.string().min(1), claudeUserQuestionAnnotationSchema)
-    .optional(),
-});
-export type ClaudeUserQuestionOutput = z.infer<
-  typeof claudeUserQuestionOutputSchema
->;
-
-const claudePermissionDecisionClassificationSchema = z.enum([
+const decisionClassSchema = z.enum([
   "user_temporary",
   "user_permanent",
   "user_reject",
 ]);
 
-const claudePermissionApprovalResponseSchema = z.discriminatedUnion(
-  "behavior",
-  [
-    z.object({
-      kind: z.literal("permission_request"),
-      behavior: z.literal("allow"),
-      updatedPermissions: z.array(claudePermissionUpdateSchema).optional(),
-      decisionClassification:
-        claudePermissionDecisionClassificationSchema.optional(),
-    }),
-    z.object({
-      kind: z.literal("permission_request"),
-      behavior: z.literal("deny"),
-      message: z.string(),
-      interrupt: z.boolean().optional(),
-      decisionClassification:
-        claudePermissionDecisionClassificationSchema.optional(),
-    }),
-  ],
-);
+const permissionResponseSchema = z.discriminatedUnion("behavior", [
+  z.object({
+    behavior: z.literal("allow"),
+    decisionClassification: decisionClassSchema.optional(),
+    kind: z.literal("permission_request"),
+    updatedPermissions: z.array(sessionPermissionUpdateSchema).optional(),
+  }),
+  z.object({
+    behavior: z.literal("deny"),
+    decisionClassification: decisionClassSchema.optional(),
+    interrupt: z.boolean().optional(),
+    kind: z.literal("permission_request"),
+    message: z.string(),
+  }),
+]);
 
-const claudeUserQuestionResponseSchema = z.object({
-  kind: z.literal("user_question"),
+const userQuestionResponseSchema = z.object({
   behavior: z.literal("allow"),
+  kind: z.literal("user_question"),
   updatedInput: claudeUserQuestionOutputSchema,
 });
 
-const claudeInteractiveResponseSchema = z.union([
-  claudePermissionApprovalResponseSchema,
-  claudeUserQuestionResponseSchema,
+const interactiveResponseSchema = z.union([
+  permissionResponseSchema,
+  userQuestionResponseSchema,
 ]);
 export type ClaudeInteractiveResponse = z.infer<
-  typeof claudeInteractiveResponseSchema
+  typeof interactiveResponseSchema
 >;
 
-interface BuildClaudePermissionUpdatesArgs {
+export function buildClaudeSessionPermissionUpdates(args: {
   permissions: PendingInteractionGrantedPermissionProfile;
   toolName: string | null | undefined;
-}
-
-export function buildClaudeSessionPermissionUpdates(
-  args: BuildClaudePermissionUpdatesArgs,
-): ClaudePermissionUpdate[] | undefined {
-  const updates: ClaudePermissionUpdate[] = [];
-  const directories = [
-    ...(args.permissions.fileSystem?.read ?? []),
-    ...(args.permissions.fileSystem?.write ?? []),
+}): ClaudeSessionPermissionUpdate[] | undefined {
+  const result: ClaudeSessionPermissionUpdate[] = [];
+  const mergedDirs = [
+    ...new Set([
+      ...(args.permissions.fileSystem?.read ?? []),
+      ...(args.permissions.fileSystem?.write ?? []),
+    ]),
   ];
-  const uniqueDirectories = [...new Set(directories)];
-
-  if (uniqueDirectories.length > 0) {
-    updates.push({
-      type: "addDirectories",
-      directories: uniqueDirectories,
+  if (mergedDirs.length > 0) {
+    result.push({
       destination: "session",
+      directories: mergedDirs,
+      type: "addDirectories",
     });
   }
 
-  // Claude keeps sandbox hosts itself; a SandboxNetworkAccess rule would only
-  // read as a whole-tool grant (#3082).
+  // Claude tracks sandbox hosts internally; avoid turning a host approval into
+  // a whole-tool SandboxNetworkAccess rule (#3082).
   if (
     args.toolName &&
     args.toolName !== CLAUDE_SANDBOX_NETWORK_TOOL_NAME &&
     args.permissions.network?.enabled === true
   ) {
-    updates.push({
-      type: "addRules",
-      rules: [{ toolName: args.toolName }],
+    result.push({
       behavior: "allow",
       destination: "session",
+      rules: [{ toolName: args.toolName }],
+      type: "addRules",
     });
   }
 
-  return updates.length > 0 ? updates : undefined;
+  return result.length > 0 ? result : undefined;
 }

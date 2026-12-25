@@ -57,14 +57,12 @@
     "@radix-ui/react-dialog": "^1.1.19",
     "@radix-ui/react-dropdown-menu": "^2.1.20",
     "@tiptap/core": "^3.35.0",
-    "@tiptap/extension-bubble-menu": "^3.35.0",
     "@tiptap/extension-image": "^3.35.0",
     "@tiptap/extension-list": "^3.35.0",
     "@tiptap/extension-placeholder": "^3.35.0",
     "@tiptap/extension-table": "^3.35.0",
     "@tiptap/pm": "^3.35.0",
     "@tiptap/starter-kit": "^3.35.0",
-    "@tiptap/suggestion": "^3.35.0",
     "zod": "^4.3.6"
   }
 }

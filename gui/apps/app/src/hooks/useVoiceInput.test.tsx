@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PromptBoxHandle } from "@/components/promptbox/PromptBoxInternal";
 import { usePromptVoice } from "@/components/promptbox/usePromptVoice";
 import { appToast } from "@/components/ui/app-toast";
-import { transcribeVoiceInput } from "@/lib/api";
+import { transcribeVoiceInput } from "@/lib/net/voice";
 import { getPromptDraftAccessor } from "./usePromptDraftStorage";
 import {
   deleteVoiceRecording,
@@ -14,15 +14,17 @@ import {
   loadVoiceRecordings,
   markVoiceRecordingKept,
   startVoiceRecording,
-  type SavedVoiceRecording,
 } from "@/lib/voice-recording-backup";
 import {
-  useDismissedVoiceRecordings,
-  useGlobalVoiceRecordingRecovery,
-  useVoiceInput,
-} from "./useVoiceInput";
+  discardVoice,
+  downloadVoice,
+  retryVoice,
+  useUnsentVoice,
+  useUnsentVoiceRecovery,
+} from "./useUnsentVoice";
+import { useVoiceInput } from "./useVoiceInput";
 
-vi.mock("@/lib/api", () => ({
+vi.mock("@/lib/net/voice", () => ({
   transcribeVoiceInput: vi.fn(),
 }));
 
@@ -32,25 +34,21 @@ vi.mock("@/components/ui/app-toast", () => ({
     message: vi.fn(),
     success: vi.fn(),
     warning: vi.fn(),
-    isOpen: vi.fn(() => false),
   },
 }));
 
-vi.mock("@/lib/audio-input-device-preference", () => ({
+vi.mock("@/lib/settings/preferences", async (original) => ({ ...(await original<object>()),
   buildAudioInputConstraints: vi.fn(() => ({ audio: true })),
   useAudioInputDevicePreferenceValue: vi.fn(() => null),
 }));
 
 vi.mock("@/lib/voice-recording-backup", () => ({
-  acquireVoiceRecording: vi.fn(),
   createRecordingFile: vi.fn(
     (chunks: BlobPart[], mimeType: string) =>
       new File(chunks, "recording.webm", { type: mimeType }),
   ),
   deleteVoiceRecording: vi.fn(async () => {}),
   downloadVoiceRecording: vi.fn(),
-  isVoiceInputBusy: vi.fn(() => false),
-  loadVoiceRecording: vi.fn(async () => null),
   loadVoiceRecordings: vi.fn(async () => []),
   markVoiceRecordingActive: vi.fn(),
   markVoiceRecordingKept: vi.fn(async () => {}),
@@ -58,6 +56,7 @@ vi.mock("@/lib/voice-recording-backup", () => ({
   saveVoiceChunk: vi.fn(async () => {}),
   saveVoiceRecordingMeta: vi.fn(async () => {}),
   startVoiceRecording: vi.fn(() => 1_763_731_200_000),
+  VOICE_CHUNK_MS: 2_000,
 }));
 
 vi.mock("./voice-input-support", () => ({
@@ -108,146 +107,118 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  for (const { id } of [...unsentIn("t1"), ...unsentIn(null)]) discardVoice(id);
+  cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
 
 describe("useVoiceInput", () => {
-  it("preserves IndexedDB and shows Transcribe, Download, and Discard when cancelled while transcribing", async () => {
-    vi.mocked(loadVoiceRecordings).mockResolvedValue([]);
-    let capturedSignal: AbortSignal | undefined;
-    let capturedClientId: string | undefined;
-    const onTranscribe = vi.fn(
-      ({ signal, clientId }: { signal?: AbortSignal; clientId?: string }) => {
-        capturedSignal = signal;
-        capturedClientId = clientId;
-        return new Promise<{ text: string }>((_resolve, reject) => {
-          signal?.addEventListener("abort", () => {
-            reject(new DOMException("Aborted", "AbortError"));
-          });
-        });
-      },
-    );
+  it("a recording cancelled while transcribing stays in its own chat, until Discard, even mid-retry", async () => {
+    const voice = renderThreadVoice();
+    await recordAndSend(voice);
+    expect(voice.result.current.state).toBe("transcribing");
+    const [, , signal, clientId] =
+      vi.mocked(transcribeVoiceInput).mock.calls[0] ?? [];
+    expect(clientId).toBe("1763731200000");
 
-    const { result } = renderHook(() =>
-      useVoiceInput({ onTranscript: vi.fn(), onTranscribe }),
-    );
-
+    act(() => voice.result.current.cancel());
+    expect(signal?.aborted).toBe(true);
+    expect(voice.result.current.state).toBe("idle");
+    // A result that still arrives changes nothing.
     await act(async () => {
-      await result.current.start();
+      voice.finish("too late");
+      await vi.runAllTimersAsync();
     });
-    expect(result.current.state).toBe("recording");
+    expect(originDraftText()).toBe("");
+    expect(unsentIn("t1")).toMatchObject([{ status: "failed", seconds: 2 }]);
+    expect(unsentIn("t2")).toEqual([]);
+    expect(unsentIn(null)).toEqual([]);
+    expect(appToast.warning).not.toHaveBeenCalled();
 
-    // Advance past the 1 s minimum recording duration, then stop to begin transcribing.
-    vi.advanceTimersByTime(1_500);
-    await act(async () => {
-      result.current.stop();
-      await Promise.resolve();
-    });
-    expect(result.current.state).toBe("transcribing");
-    expect(capturedClientId).toBe("1763731200000");
-
-    // Cancel while transcribing: aborts the request, keeps IndexedDB intact, and offers recovery actions.
-    await act(async () => {
-      result.current.cancel();
-      await Promise.resolve();
-    });
-
-    expect(capturedSignal?.aborted).toBe(true);
-    expect(result.current.state).toBe("idle");
-    expect(deleteVoiceRecording).not.toHaveBeenCalled();
-
-    expect(appToast.warning).toHaveBeenCalledWith(
-      "Voice recording saved on this device",
-      expect.objectContaining({
-        duration: Infinity,
-        action: expect.objectContaining({ label: "Transcribe" }),
-        extraActions: [expect.objectContaining({ label: "Download" })],
-        cancel: expect.objectContaining({ label: "Discard" }),
-      }),
-    );
-
-    const toastOptions = vi.mocked(appToast.warning).mock.calls[0]?.[1];
-
-    // Clicking Download keeps the toast open (preventDefault) and downloads the recording.
-    const preventDefault = vi.fn();
-    const download = () =>
-      toastOptions?.extraActions?.[0]?.onClick({
-        preventDefault,
-      } as unknown as React.MouseEvent<HTMLButtonElement>);
-    download();
-    expect(preventDefault).toHaveBeenCalledOnce();
+    downloadVoice(1_763_731_200_000);
     expect(downloadVoiceRecording).toHaveBeenCalledOnce();
     expect(deleteVoiceRecording).not.toHaveBeenCalled();
 
-    // A swipe (or X) lets go of the in-memory audio but keeps IndexedDB, which a reload offers again.
-    expect(toastOptions?.onClose).toBeDefined();
-    toastOptions?.onDismiss?.({} as never);
-    download();
-    expect(downloadVoiceRecording).toHaveBeenCalledOnce();
-    expect(deleteVoiceRecording).not.toHaveBeenCalled();
+    act(() => retryVoice(1_763_731_200_000));
+    expect(unsentIn("t1")).toMatchObject([{ status: "retrying" }]);
+    act(() => discardVoice(1_763_731_200_000));
+    expect(deleteVoiceRecording).toHaveBeenCalledWith(1_763_731_200_000);
+    await act(async () => {
+      voice.finish("too late");
+      await vi.runAllTimersAsync();
+    });
+    expect(originDraftText()).toBe("");
+    expect(unsentIn("t1")).toEqual([]);
+  });
 
-    // Only explicit Discard deletes the recording from IndexedDB.
-    toastOptions?.cancel?.onClick({} as React.MouseEvent<HTMLButtonElement>);
+  it("retries quietly while the network is down, then says Not sent, and sends when the network is back", async () => {
+    renderHook(() => useUnsentVoiceRecovery());
+    const voice = renderThreadVoice();
+    vi.mocked(transcribeVoiceInput).mockRejectedValue(
+      new TypeError("Failed to fetch"),
+    );
+    await recordAndSend(voice);
+    // The composer rides out a blip by itself, then lets go: the user can type and record again.
+    expect(voice.result.current.state).toBe("transcribing");
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+    expect(transcribeVoiceInput).toHaveBeenCalledTimes(3);
+    expect(voice.result.current.state).toBe("idle");
+    expect(unsentIn("t1")).toMatchObject([{ status: "retrying" }]);
+    await act(() => vi.advanceTimersByTimeAsync(85_000));
+    expect(transcribeVoiceInput).toHaveBeenCalledTimes(6);
+    expect(unsentIn("t1")).toMatchObject([{ status: "failed" }]);
+    expect(appToast.error).not.toHaveBeenCalled();
+
+    // The thread was still loading when the recording stopped, so its send did nothing yet. It has loaded since.
+    const loadedSend = vi.fn(async () => true);
+    voice.rerender({ threadId: "t1", send: loadedSend });
+    vi.mocked(transcribeVoiceInput).mockResolvedValue({
+      text: "ship it",
+      source: "primary",
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await vi.runAllTimersAsync();
+    });
+    expect(originDraftText()).toBe("ship it");
+    expect(loadedSend).toHaveBeenCalledOnce();
+    expect(voice.send).not.toHaveBeenCalled();
+    expect(unsentIn("t1")).toEqual([]);
     expect(deleteVoiceRecording).toHaveBeenCalledWith(1_763_731_200_000);
   });
 
-  it("says a recovered recording whose start was not saved likely can't be transcribed, also after Transcribe then Cancel", async () => {
-    vi.mocked(loadVoiceRecordings).mockResolvedValue([
-      { id: 2_444, file: new File(["tail"], "recording.webm"), missingStart: true },
-    ]);
-    const onTranscribe = vi.fn(({ signal }: { signal?: AbortSignal }) =>
-      new Promise<{ text: string }>((_resolve, reject) =>
-        signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError"))),
-      ),
-    );
-    const { result } = renderHook(() => useVoiceInput({ onTranscript: vi.fn(), onTranscribe }));
-    await act(() => Promise.resolve());
-
-    await act(async () => {
-      vi.mocked(appToast.warning).mock.calls[0]?.[1]?.action?.onClick(
-        {} as React.MouseEvent<HTMLButtonElement>,
-      );
-      await Promise.resolve();
-    });
-    expect(result.current.state).toBe("transcribing");
-    await act(async () => result.current.cancel());
-
-    const descriptions = vi.mocked(appToast.warning).mock.calls.map((call) => call[1]?.description);
-    expect(descriptions).toEqual([expect.stringMatching(/start was not saved/), expect.stringMatching(/start was not saved/)]);
-  });
-
-  it("frees the audio for good when the cancel toast closes during an automatic upload retry", async () => {
-    vi.mocked(startVoiceRecording).mockReturnValueOnce(7);
-    // A network blip, then the re-upload sees the cancel.
-    const onTranscribe = vi.fn(({ signal }: { signal?: AbortSignal }) =>
-      Promise.reject(
-        signal?.aborted
-          ? new DOMException("Aborted", "AbortError")
-          : new TypeError("Failed to fetch"),
-      ),
-    );
-    const { result } = renderHook(() =>
-      useVoiceInput({ onTranscript: vi.fn(), onTranscribe }),
-    );
-    await act(() => result.current.start());
-    vi.advanceTimersByTime(1_500);
-    await act(async () => {
-      result.current.stop();
-      await Promise.resolve();
-    });
-    act(() => result.current.cancel());
-    const toast = vi.mocked(appToast.warning).mock.calls.at(-1)?.[1];
-    toast?.onClose?.();
-    await act(() => vi.runAllTimersAsync());
-
-    expect(onTranscribe).toHaveBeenCalledTimes(2);
-    toast?.extraActions?.[0]?.onClick({
-      preventDefault: vi.fn(),
-    } as unknown as React.MouseEvent<HTMLButtonElement>);
-    expect(downloadVoiceRecording).not.toHaveBeenCalled();
-    expect(deleteVoiceRecording).not.toHaveBeenCalled();
+  it.each([
+    ["message box", false, { status: 502, body: { retryable: true } }],
+    // The server restarted and lost the job.
+    ["inline edit", true, { status: 404, code: "voice_job_not_found" }],
+  ])("a late retry in the %s adds its text after what the user typed since, and never sends it half-written", async (_where, inline, error) => {
+    const voice = renderThreadVoice({ inline });
+    vi.mocked(transcribeVoiceInput)
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Unavailable"), { ...error, retryable: false }),
+      )
+      .mockResolvedValueOnce({ text: "ship it", source: "primary" });
+    await recordAndSend(voice);
+    expect(unsentIn("t1")).toMatchObject([{ status: "retrying" }]);
+    // What the user types in an inline edit never reaches the thread's stored draft.
+    if (!inline) {
+      getPromptDraftAccessor(ORIGIN).setDraft({
+        ...emptyPromptDraftState(),
+        text: "half a thou",
+      });
+    }
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(unsentIn("t1")).toEqual([]);
+    expect(voice.send).not.toHaveBeenCalled();
+    expect(voice.promptBox.submit).not.toHaveBeenCalled();
+    if (inline) {
+      expect(voice.promptBox.insertTextAtCursor).toHaveBeenCalledWith("ship it", { atEnd: true });
+    } else {
+      expect(originDraftText()).toBe("half a thou ship it");
+      expect(voice.promptBox.insertTextAtCursor).not.toHaveBeenCalled();
+    }
   });
 
   it.each(["closes", "moves to another thread"])(
@@ -289,7 +260,7 @@ describe("useVoiceInput", () => {
     const retry = async (text: string, result: VoiceResult) => {
       const [title, toast] =
         vi.mocked(appToast.warning).mock.calls.at(-1) ?? [];
-      expect(title).toBe("Check the voice text");
+      expect(title).toBe("Check your voice text");
       expect(toast?.duration).toBe(Infinity);
       await act(async () => {
         toast?.action?.onClick({} as React.MouseEvent<HTMLButtonElement>);
@@ -328,8 +299,8 @@ describe("useVoiceInput", () => {
     expect(deleteVoiceRecording).toHaveBeenCalledWith(1_763_731_200_000);
   });
 
-  it("with no stored draft (a queued-message edit), Retry on kept audio adds at the editor's end", async () => {
-    const voice = renderThreadVoice({ withDraft: false });
+  it("in a queued-message edit, which has no stored draft, Retry on kept audio adds at the editor's end", async () => {
+    const voice = renderThreadVoice({ inline: true });
     await act(() => voice.result.current.start());
     vi.advanceTimersByTime(1_500);
     await act(async () => {
@@ -355,23 +326,26 @@ describe("useVoiceInput", () => {
     );
   });
 
-  it("after a reload, Transcribe on kept audio runs fresh, swaps its old text, and still keeps the audio", async () => {
+  it("after a reload, kept audio waits in its own chat, and Try again runs fresh, swaps its old text, and still keeps the audio", async () => {
     vi.mocked(loadVoiceRecordings).mockResolvedValueOnce([
-      { id: 42, file: new File(["x"], "r.webm"), keptText: "old text" },
+      {
+        id: 42,
+        file: new File(["x"], "r.webm"),
+        keptText: "old text",
+        meta: { draftScope: ORIGIN },
+      },
     ]);
     const voice = renderThreadVoice();
     getPromptDraftAccessor(ORIGIN).setDraft({
       ...emptyPromptDraftState(),
       text: "old text",
     });
+    renderHook(() => useUnsentVoiceRecovery());
     await act(() => vi.runAllTimersAsync());
-    const [title, toast] = vi.mocked(appToast.warning).mock.calls.at(-1) ?? [];
-    expect(title).toBe("Voice recording saved on this device");
+    expect(unsentIn("t1")).toMatchObject([{ id: 42, status: "kept" }]);
     await act(async () => {
-      toast?.action?.onClick({} as React.MouseEvent<HTMLButtonElement>);
+      retryVoice(42);
       await Promise.resolve();
-    });
-    await act(async () => {
       voice.finish("new text", { source: "backup" });
       await vi.runAllTimersAsync();
     });
@@ -381,62 +355,10 @@ describe("useVoiceInput", () => {
     expect(originDraftText()).toBe("new text");
     expect(deleteVoiceRecording).not.toHaveBeenCalled();
     expect(markVoiceRecordingKept).toHaveBeenCalledWith(42, "new text");
-  });
-
-  it("reads saved audio once: composers mounting together share the read, and remounts never re-read an offered recording", async () => {
-    let finishLoad: (saved: SavedVoiceRecording[]) => void = () => {};
-    vi.mocked(loadVoiceRecordings).mockImplementationOnce(
-      () => new Promise((resolve) => (finishLoad = resolve)),
-    );
-    const mount = () =>
-      renderHook(() =>
-        useVoiceInput({ onTranscript: vi.fn(), onTranscribe: vi.fn() }),
-      );
-    mount();
-    mount();
-    await act(async () =>
-      finishLoad([{ id: 3_708, file: new File(["x"], "r.webm") }]),
-    );
-    expect(loadVoiceRecordings).toHaveBeenCalledOnce();
-    expect(appToast.warning).toHaveBeenCalledOnce();
-
-    // Its notice is still open: a new composer takes it over from memory and asks to read only new recordings.
-    vi.mocked(appToast.isOpen).mockImplementation(
-      (id) => id === "voice-recording-backup-3708",
-    );
-    mount();
-    expect(appToast.warning).toHaveBeenCalledTimes(2);
-    const wanted = vi.mocked(loadVoiceRecordings).mock.calls[1]?.[0];
-    expect(wanted?.(3_708)).toBe(false);
-    expect(wanted?.(9_999)).toBe(true);
-    // An open notice that let go of its audio reads it again; a closed one never does.
-    vi.mocked(appToast.warning).mock.calls.at(-1)?.[1]?.onDismiss?.({} as never);
-    expect(wanted?.(3_708)).toBe(true);
-    vi.mocked(appToast.isOpen).mockImplementation(() => false);
-    expect(wanted?.(3_708)).toBe(false);
-  });
-
-  it("app-level recovery and a composer offering the same recording share one open toast", async () => {
-    const open = new Set<string | number>();
-    vi.mocked(appToast.warning).mockImplementation((_title, options) => {
-      if (options?.id !== undefined) open.add(options.id);
-      return options?.id ?? "";
-    });
-    vi.mocked(appToast.isOpen).mockImplementation((id) => open.has(id));
-    let finishLoad: (saved: SavedVoiceRecording[]) => void = () => {};
-    vi.mocked(loadVoiceRecordings).mockImplementationOnce(
-      () => new Promise((resolve) => (finishLoad = resolve)),
-    );
-    renderHook(() => useGlobalVoiceRecordingRecovery());
-    renderHook(() =>
-      useVoiceInput({ onTranscript: vi.fn(), onTranscribe: vi.fn() }),
-    );
-    await act(async () =>
-      finishLoad([{ id: 5_150, file: new File(["x"], "r.webm") }]),
-    );
-    const ids = vi.mocked(appToast.warning).mock.calls.map((call) => call[1]?.id);
-    expect(ids.length).toBeGreaterThan(0);
-    expect(new Set(ids)).toEqual(new Set(["voice-recording-backup-5150"]));
+    // Its warning is open, so the chat doesn't show it too. Closing the warning brings it back.
+    expect(unsentIn("t1")).toEqual([]);
+    act(() => vi.mocked(appToast.warning).mock.calls[0]?.[1]?.onClose?.());
+    expect(unsentIn("t1")).toMatchObject([{ id: 42, status: "kept" }]);
   });
 
   it("finishes a recording in the background without touching the next thread's recording", async () => {
@@ -495,7 +417,7 @@ describe("useVoiceInput", () => {
     );
     const stopTrack = vi.fn();
     const { result } = renderHook(() =>
-      useVoiceInput({ onTranscript: vi.fn(), onTranscribe: vi.fn() }),
+      useVoiceInput({ onTranscript: vi.fn() }),
     );
     let starting: Promise<void> | undefined;
     act(() => {
@@ -533,7 +455,7 @@ describe("useVoiceInput", () => {
       getTracks: () => [{ stop: stopTrack }],
     } as unknown as MediaStream);
     const { result } = renderHook(() =>
-      useVoiceInput({ onTranscript: vi.fn(), onTranscribe: vi.fn() }),
+      useVoiceInput({ onTranscript: vi.fn() }),
     );
     await act(() => result.current.start());
     expect(result.current.state).toBe("starting");
@@ -557,13 +479,11 @@ describe("useVoiceInput", () => {
       },
     );
     const onTranscript = vi.fn();
-    const onTranscribe = vi.fn(async (_args: { file: File }) => ({
+    vi.mocked(transcribeVoiceInput).mockResolvedValue({
       text: "long talk",
-      source: "primary" as const,
-    }));
-    const { result } = renderHook(() =>
-      useVoiceInput({ onTranscript, onTranscribe }),
-    );
+      source: "primary",
+    });
+    const { result } = renderHook(() => useVoiceInput({ onTranscript }));
     await act(() => result.current.start());
     vi.advanceTimersByTime(1_500);
     const limit = 24 * 1024 * 1024;
@@ -575,13 +495,13 @@ describe("useVoiceInput", () => {
     // One byte short of the limit (start already sent "voice-bytes"): still recording.
     act(() => emit(limit - "voice-bytes".length - 1));
     expect(recorder?.state).toBe("recording");
-    expect(onTranscribe).not.toHaveBeenCalled();
+    expect(transcribeVoiceInput).not.toHaveBeenCalled();
 
     await act(async () => {
       emit(1);
       await vi.runAllTimersAsync();
     });
-    expect(onTranscribe.mock.calls[0]?.[0].file.size).toBe(limit);
+    expect(vi.mocked(transcribeVoiceInput).mock.calls[0]?.[0].size).toBe(limit);
     expect(onTranscript).toHaveBeenCalledWith(
       "long talk",
       expect.objectContaining({ submit: false }),
@@ -611,14 +531,12 @@ describe("useVoiceInput", () => {
           }
         },
       );
-      vi.mocked(startVoiceRecording).mockReturnValueOnce(
-        earlier ? 4_478 : 4_479,
-      );
-      const onTranscribe = vi.fn(async (_args: { file: File }) => ({
+      vi.mocked(transcribeVoiceInput).mockResolvedValue({
         text: "ok",
-      }));
+        source: "primary",
+      });
       const { result } = renderHook(() =>
-        useVoiceInput({ onTranscript: vi.fn(), onTranscribe }),
+        useVoiceInput({ onTranscript: vi.fn() }),
       );
       await act(() => result.current.start());
       // Spec: a fatal error makes the recorder inactive, then fires error, the last chunk, and stop.
@@ -630,57 +548,34 @@ describe("useVoiceInput", () => {
         if (stops) recorder.onstop?.();
       });
       if (!stops) {
-        expect(appToast.error).not.toHaveBeenCalled();
+        expect(unsentIn(null)).toEqual([]);
         act(() => vi.advanceTimersByTime(1_000));
       }
       expect(vi.getTimerCount()).toBe(0);
-      expect(appToast.error).toHaveBeenCalledOnce();
-      const toast = vi.mocked(appToast.error).mock.calls[0]?.[1];
-      expect(toast?.description).toBe(
-        "Voice recording was interrupted. Your partial audio was saved.",
-      );
+      expect(result.current.state).toBe("idle");
+      const [unsent] = unsentIn(null);
+      expect(unsent).toMatchObject({
+        status: "failed",
+        reason: "Voice recording was interrupted. Your partial audio was saved.",
+      });
       await act(async () => {
-        toast?.action?.onClick({} as never);
+        retryVoice(unsent!.id);
         await vi.runAllTimersAsync();
       });
-      expect(onTranscribe.mock.calls[0]?.[0].file.size).toBe(
+      expect(vi.mocked(transcribeVoiceInput).mock.calls[0]?.[0].size).toBe(
         (earlier ? "voice-bytes".length : 0) + "tail".length,
       );
     },
   );
 
-  it("transcribes a saved recording in the background while the mic opens", async () => {
-    vi.mocked(loadVoiceRecordings).mockResolvedValueOnce([
-      { id: 5, file: new File(["x"], "r.webm") },
-    ]);
-    vi.mocked(navigator.mediaDevices.getUserMedia).mockImplementationOnce(
-      () => new Promise(() => {}),
-    );
-    const onTranscribe = vi.fn(() => new Promise<{ text: string }>(() => {}));
-    const { result } = renderHook(() =>
-      useVoiceInput({ onTranscript: vi.fn(), onTranscribe }),
-    );
-    await act(() => Promise.resolve());
-    act(() => {
-      void result.current.start();
-    });
-    await act(async () => {
-      vi.mocked(appToast.warning).mock.calls[0]?.[1]?.action?.onClick(
-        {} as React.MouseEvent<HTMLButtonElement>,
-      );
-      await Promise.resolve();
-    });
-    expect(onTranscribe).toHaveBeenCalledOnce();
-    expect(result.current.state).toBe("starting");
-  });
-
-  it("recovers saved recordings globally without a composer, delivers to saved draftScope, and surfaces dismissed toasts inline", async () => {
+  it("after a reload, a recording waits in its own chat only, says if its start is missing, and saves its text there", async () => {
     const scope = { kind: "thread", projectId: "p1", threadId: "t-offline" } as const;
     getPromptDraftAccessor(scope).setDraft(emptyPromptDraftState());
     vi.mocked(loadVoiceRecordings).mockResolvedValueOnce([
       {
         id: 9_001,
         file: new File(["audio"], "recording.webm", { type: "audio/webm" }),
+        missingStart: true,
         meta: { draftScope: scope, label: "Offline thread" },
       },
     ]);
@@ -688,82 +583,60 @@ describe("useVoiceInput", () => {
       text: "saved from offline local thread",
       source: "backup",
     });
-
-    const dismissed = renderHook(() => useDismissedVoiceRecordings());
-    renderHook(() => useGlobalVoiceRecordingRecovery());
+    renderHook(() => useUnsentVoiceRecovery());
     await act(() => Promise.resolve());
 
-    const toast = vi.mocked(appToast.warning).mock.calls.at(-1)?.[1];
-    expect(toast?.action?.label).toBe("Transcribe");
+    expect(unsentIn("t-offline")).toMatchObject([
+      { id: 9_001, status: "failed", reason: expect.stringMatching(/start wasn't saved/) },
+    ]);
+    expect(unsentIn("t1")).toEqual([]);
+    expect(unsentIn(null)).toEqual([]);
 
-    // Swiping the toast away surfaces the inline recovery bar without losing the recording.
-    act(() => {
-      toast?.onDismiss?.({} as never);
-    });
-    expect(dismissed.result.current.recordings.map((r) => r.id)).toContain(9_001);
-
-    // Transcribing from global recovery saves directly to the original thread's draft.
-    const { loadVoiceRecording } = await import("@/lib/voice-recording-backup");
-    vi.mocked(loadVoiceRecording).mockResolvedValueOnce({
-      id: 9_001,
-      file: new File(["audio"], "recording.webm", { type: "audio/webm" }),
-      meta: { draftScope: scope, label: "Offline thread" },
-    });
     await act(async () => {
-      dismissed.result.current.transcribe(9_001);
+      retryVoice(9_001);
       await vi.runAllTimersAsync();
     });
-
     expect(getPromptDraftAccessor(scope).getCurrent().text).toBe(
       "saved from offline local thread",
     );
-    expect(dismissed.result.current.recordings.map((r) => r.id)).not.toContain(9_001);
+    expect(appToast.message).toHaveBeenCalledWith("Voice text saved to draft", {
+      description: "Offline thread",
+    });
+    expect(unsentIn("t-offline")).toEqual([]);
     expect(deleteVoiceRecording).toHaveBeenCalledWith(9_001);
   });
 
-  it("keeps Retry and Download working when a fast retry fails before the old toast finishes dismissing", async () => {
-    vi.mocked(startVoiceRecording).mockReturnValueOnce(8_001);
-    let attempt = 0;
-    const onTranscribe = vi.fn(async () => {
-      attempt += 1;
-      if (attempt <= 2) {
-        throw Object.assign(new Error("Timed out"), { retryable: false });
-      }
-      return { text: "recovered on third try", source: "primary" as const };
-    });
-    const onTranscript = vi.fn();
-    const { result } = renderHook(() =>
-      useVoiceInput({ onTranscript, onTranscribe }),
+  it.each([
+    [
+      "a plan limit",
+      { status: 429, body: { retryable: false } },
+      "You've used all 10 free voice clips",
+    ],
+    [
+      "a rejected OpenAI key",
+      { status: 502, code: "ai_service_auth_required", body: {} },
+      "Incorrect API key provided",
+    ],
+  ])("%s says why at once and isn't retried, and Try again still works", async (_case, error, reason) => {
+    const voice = renderThreadVoice();
+    vi.mocked(transcribeVoiceInput).mockRejectedValueOnce(
+      Object.assign(new Error(`HTTP ${error.status}: ${reason}`), {
+        ...error,
+        retryable: false,
+      }),
     );
-    await act(() => result.current.start());
-    vi.advanceTimersByTime(1_500);
+    await recordAndSend(voice);
+    await act(() => vi.advanceTimersByTimeAsync(100_000));
+    expect(transcribeVoiceInput).toHaveBeenCalledOnce();
+    expect(unsentIn("t1")).toMatchObject([{ status: "failed", reason }]);
     await act(async () => {
-      result.current.stop();
+      retryVoice(1_763_731_200_000);
+      await Promise.resolve();
+      voice.finish("ship it");
       await vi.runAllTimersAsync();
     });
-    const firstToast = vi.mocked(appToast.error).mock.calls.at(-1)?.[1];
-    // Retry fails immediately, opening a new toast before the old toast's onDismiss fires.
-    await act(async () => {
-      firstToast?.action?.onClick({} as React.MouseEvent<HTMLButtonElement>);
-      await vi.runAllTimersAsync();
-    });
-    firstToast?.onDismiss?.({} as never);
-
-    const secondToast = vi.mocked(appToast.error).mock.calls.at(-1)?.[1];
-    expect(secondToast?.id).not.toBe(firstToast?.id);
-    secondToast?.extraActions?.[0]?.onClick({
-      preventDefault: vi.fn(),
-    } as unknown as React.MouseEvent<HTMLButtonElement>);
-    expect(downloadVoiceRecording).toHaveBeenCalledOnce();
-
-    await act(async () => {
-      secondToast?.action?.onClick({} as React.MouseEvent<HTMLButtonElement>);
-      await vi.runAllTimersAsync();
-    });
-    expect(onTranscript).toHaveBeenCalledWith(
-      "recovered on third try",
-      expect.objectContaining({ submit: false }),
-    );
+    expect(voice.send).toHaveBeenCalledOnce();
+    expect(unsentIn("t1")).toEqual([]);
   });
 });
 
@@ -771,10 +644,18 @@ const ORIGIN = { kind: "thread", projectId: "p1", threadId: "t1" } as const;
 
 const originDraftText = () => getPromptDraftAccessor(ORIGIN).getCurrent().text;
 
+/** What a thread's chat shows as unsent, or a new thread's message box for null. */
+const unsentIn = (threadId: string | null) =>
+  renderHook(() =>
+    useUnsentVoice(
+      threadId === null ? { kind: "new-thread" } : { kind: "thread", threadId },
+    ),
+  ).result.current;
+
 type VoiceResult = { source: "primary" | "backup"; warn?: true };
 
 /** A thread composer's voice input, with a transcription that waits for `finish`. */
-function renderThreadVoice({ withDraft = true } = {}) {
+function renderThreadVoice({ inline = false } = {}) {
   let resolveTranscript: (text: string, result: VoiceResult) => void = () => {};
   vi.mocked(transcribeVoiceInput).mockImplementation(
     () =>
@@ -802,18 +683,22 @@ function renderThreadVoice({ withDraft = true } = {}) {
     current: promptBox,
   };
   const hook = renderHook(
-    ({ threadId }) =>
+    ({ threadId, send: threadSend = send }) =>
       usePromptVoice(
         promptBoxRef,
-        withDraft
-          ? {
-              draftScope: { ...ORIGIN, threadId },
-              send:
-                threadId === ORIGIN.threadId ? send : vi.fn(async () => true),
-            }
-          : undefined,
+        {
+          draftScope: { ...ORIGIN, threadId },
+          inline,
+          send:
+            threadId === ORIGIN.threadId ? threadSend : vi.fn(async () => true),
+        },
       ),
-    { initialProps: { threadId: ORIGIN.threadId as string } },
+    {
+      initialProps: { threadId: ORIGIN.threadId } as {
+        threadId: string;
+        send?: typeof send;
+      },
+    },
   );
   return {
     ...hook,

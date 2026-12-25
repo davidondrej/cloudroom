@@ -8,18 +8,52 @@ const MAX_CURSOR_COORDINATE = 1_000;
 
 export const NO_TERMINAL = "Claude sign-in needs the `script` command, which this computer doesn't have. Install it (on Fedora: `sudo dnf install util-linux-script`) and try again, or use an API key.";
 
+export interface SpawnInTerminalOptions {
+  platform?: NodeJS.Platform;
+  scriptPath?: string;
+  pythonPath?: string;
+}
+
+const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
 /**
- * Starts `command` in a terminal, which Claude's sign-in needs; `stdout` carries the screen. Null when this computer can't make one.
- * macOS and Linux `script` take the command differently, and `script` needs a real pipe as input. `kill 0` ends the `sleep` if Claude exits early.
- * Fedora ships `script` in a separate package (util-linux-script), so Linux without it uses Python's pty module, with its errors on the screen.
+ * Starts `command` in a terminal, which Claude's sign-in needs; `stdout` carries the screen, and `stdin` stays open so
+ * `script` never sees EOF early and callers can feed a pasted sign-in code if needed.
+ * macOS `/usr/bin/script` rejects Node's Unix socket stdin (`Operation not supported on socket`), so non-Linux Unix
+ * pipes `stdin` through `cat` (giving `script` a real FIFO pipe) and ends `cat` with `kill 0` on exit.
+ * Linux `script` and Python's `pty` module accept the socket directly via `exec`, adding no wrapper shells.
  */
-export function spawnInTerminal(command: string, env: NodeJS.ProcessEnv) {
-  const tty = process.platform !== "linux" ? `/usr/bin/script -q /dev/null /bin/sh -c '${command}'`
-    : existsSync("/usr/bin/script") ? `/usr/bin/script -q -c '${command}' /dev/null`
-    : existsSync("/usr/bin/python3") ? `/usr/bin/python3 -c 'import pty,sys; pty.spawn(sys.argv[1:])' /bin/sh -c '${command}' 2>&1`
-    : null;
+export function spawnInTerminal(
+  command: string,
+  env: NodeJS.ProcessEnv,
+  options: SpawnInTerminalOptions = {},
+) {
+  const platform = options.platform ?? process.platform;
+  if (platform === "win32") return null;
+  const scriptPath = options.scriptPath ?? "/usr/bin/script";
+  const pythonPath = options.pythonPath ?? "/usr/bin/python3";
+  const tty =
+    platform !== "linux"
+      ? existsSync(scriptPath)
+        ? `${shellQuote(scriptPath)} -q /dev/null /bin/sh -c ${shellQuote(command)}`
+        : null
+      : existsSync(scriptPath)
+        ? `${shellQuote(scriptPath)} -q -c ${shellQuote(command)} /dev/null`
+        : existsSync(pythonPath)
+          ? `${shellQuote(pythonPath)} -c 'import pty,sys; pty.spawn(sys.argv[1:])' /bin/sh -c ${shellQuote(command)}`
+          : null;
   if (tty === null) return null;
-  return spawn("/bin/sh", ["-c", `sleep 600 | { ${tty}; kill 0; }`], { env: { ...env, SHELL: "/bin/sh" }, stdio: ["ignore", "pipe", "ignore"], detached: true });
+  const shellCommand =
+    platform !== "linux"
+      ? `${existsSync("/bin/cat") ? "/bin/cat" : "cat"} | { ${tty}; kill 0; }`
+      : `exec ${tty}`;
+  const child = spawn("/bin/sh", ["-c", shellCommand], {
+    env: { ...env, SHELL: "/bin/sh" },
+    stdio: ["pipe", "pipe", "ignore"],
+    detached: true,
+  });
+  child.stdin?.on("error", () => {});
+  return child;
 }
 
 /** Rebuilds the terminal screen from raw `script` output, applying cursor moves and line clears. `conpty`: Windows'

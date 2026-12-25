@@ -17,7 +17,7 @@ import {
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { Input } from "@cloudroom/shared-ui/input";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { browserPlatform, presentAppShortcut } from "@/lib/app-keybindings";
+import { browserPlatform, presentAppShortcut } from "@/lib/settings/shortcuts";
 import { EmojiPicker } from "../ui/emoji-picker";
 
 const EMOJI_SHORTCUT = {
@@ -28,11 +28,6 @@ const EMOJI_SHORTCUT = {
   alt: false,
   shift: false,
 };
-
-// Dark mode: a lighter neutral card with a black drop shadow instead of the
-// lime-tinted theme border, so the dialog's edge reads without an outline.
-export const RENAME_DIALOG_DARK_SHELL_CLASS =
-  "dark:border-transparent dark:bg-[color-mix(in_oklab,var(--ink)_10.5%,var(--canvas))] dark:shadow-[0_24px_60px_-12px_rgb(0_0_0/0.7)]";
 
 function capitalize(value: string): string {
   return value.charAt(0).toUpperCase() + value.slice(1);
@@ -97,7 +92,7 @@ export function RenameDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         ref={contentRef}
-        className={cn(RENAME_DIALOG_DARK_SHELL_CLASS, shellClassName)}
+        className={shellClassName}
         hideCloseButton
         onOpenAutoFocus={handleOpenAutoFocus}
         onAfterCloseAutoFocus={handleAfterCloseAutoFocus}
@@ -114,6 +109,9 @@ interface RenameDialogContentProps {
   pending: boolean;
   autoCapitalize: "words" | "sentences";
   compact?: boolean;
+  maxLength?: number;
+  /** Why the last save failed. Typing hides it. */
+  errorMessage?: string | null;
   onRename: (name: string) => void;
 }
 
@@ -123,12 +121,17 @@ export function RenameDialogContent({
   pending,
   autoCapitalize,
   compact = false,
+  maxLength,
+  errorMessage = null,
   onRename,
 }: RenameDialogContentProps) {
   const [nextName, setNextName] = useState(initialName);
   const [validationMessage, setValidationMessage] = useState<string | null>(
     null,
   );
+  const [hiddenError, setHiddenError] = useState<string | null>(null);
+  const shownMessage =
+    validationMessage ?? (errorMessage === hiddenError ? null : errorMessage);
   const capitalizedLabel = capitalize(entityLabel);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const emojiSearchRef = useRef<HTMLInputElement | null>(null);
@@ -169,6 +172,7 @@ export function RenameDialogContent({
       return;
     }
 
+    setHiddenError(null);
     onRename(trimmedName);
   };
 
@@ -213,13 +217,15 @@ export function RenameDialogContent({
             autoCorrect="off"
             spellCheck={false}
             disabled={pending}
+            maxLength={maxLength}
             onChange={(event) => {
               setNextName(event.target.value);
               setValidationMessage(null);
+              setHiddenError(errorMessage);
             }}
           />
-          {validationMessage ? (
-            <p className="text-sm text-destructive">{validationMessage}</p>
+          {shownMessage ? (
+            <p className="text-sm text-destructive">{shownMessage}</p>
           ) : null}
         </div>
         <div className="flex items-center gap-2">

@@ -66,7 +66,10 @@ it finishes. When a running agent moves itself, Cloudroom resumes it in the new
 worktree automatically once the move completes (unless you stopped the thread or
 queued a message). Uncommitted files stay behind unless the agent names them with
 `--carry`, since other agents may share the checkout. Carried files land before
-`.bb-env-setup.sh` runs, so it can read them. The hooks themselves come from
+`.bb-env-setup.sh` runs, so it can read them. A carried symlink stays a
+symlink. A carried file with more than one name (a hard link), or one reached
+through a symlinked folder, fails the move with a message, and the thread stays
+where it was. The hooks themselves come from
 where the thread branched off its base branch, not from its commits or carried
 files (see below). It works for every agent. Claude Code and Codex keep their
 native session. Any other agent starts a fresh session in the worktree and gets
@@ -106,7 +109,10 @@ Contract:
 - bb never replaces anything the worktree already has. If the branch tracks a
   file at that path, the tracked file wins and bb reports the skip.
 - bb skips symlinks in the source checkout rather than copying their targets,
-  and it never writes through a symlink in the worktree.
+  including files under a symlinked folder, and it never writes through a
+  symlink in the worktree. It also skips a file with more than one name (a
+  hard link) and anything that isn't a regular file, like a FIFO. An agent can
+  write the checkout, so a link could otherwise copy a file its sandbox hides.
 - A pattern that matches nothing, an unreadable file, or a failed copy is
   reported in the provisioning transcript. Provisioning continues.
 - Large directories such as `node_modules` are copied file by file, which is

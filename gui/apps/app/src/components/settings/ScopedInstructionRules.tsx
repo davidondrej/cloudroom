@@ -5,7 +5,7 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { ModelReasoningPicker } from "@/components/pickers/ModelReasoningPicker";
 import type { ModelPickerOption } from "@/components/pickers/model-picker-option";
-import { getProviderIconInfo } from "@/lib/provider-icon";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 import { resolveModelCatalogSelection } from "@/hooks/thread-creation-options/model-catalog-selection";
 import { formatModelLabel } from "@/hooks/useThreadCreationOptions";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
@@ -21,8 +21,8 @@ import {
   cloudHarnessOption,
 } from "@/hooks/queries/cloudroom-queries";
 import { usePluginSettingsView } from "@/hooks/queries/plugin-settings-queries";
-import { getSettingsRoutePath } from "@/lib/route-paths";
-import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
+import { getSettingsRoutePath } from "@cloudroom/client-core";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
 import {
   lengthError,
   type InstructionRule,
@@ -109,8 +109,6 @@ export function ScopedInstructionRules() {
     selectedOnlyModels: local.data?.selectedOnlyModels ?? [],
     selectedModel: draft?.model ?? "",
     provider: providers.data?.find((p) => p.id === pickerProvider),
-    catalogIsVerified:
-      local.isSuccess && !local.isPlaceholderData && !local.data.modelLoadError,
     formatModelLabel,
   });
   function scopeOptions(

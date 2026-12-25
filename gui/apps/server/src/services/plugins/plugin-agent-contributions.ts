@@ -13,7 +13,7 @@ import type {
   PluginSkillRootContribution,
 } from "./plugin-service.js";
 
-type PluginAgentContributions = Pick<
+type PluginAgentBridge = Pick<
   PluginService,
   | "listSkillRootContributions"
   | "listAgentTools"
@@ -31,39 +31,50 @@ type PluginAgentContributions = Pick<
     >
   >;
 
-let contributions: PluginAgentContributions | undefined;
+let activeBridge: PluginAgentBridge | undefined;
 
 export function setPluginAgentContributions(
-  next: PluginAgentContributions | undefined,
+  next: PluginAgentBridge | undefined,
 ): void {
-  contributions = next;
+  activeBridge = next;
 }
 
 export function getPluginSkillRootContributions(): PluginSkillRootContribution[] {
-  return contributions?.listSkillRootContributions() ?? [];
+  return activeBridge ? activeBridge.listSkillRootContributions() : [];
 }
 
 export function listPluginAgentTools(): PluginAgentToolContribution[] {
-  return contributions?.listAgentTools() ?? [];
+  return activeBridge ? activeBridge.listAgentTools() : [];
+}
+
+export function listPluginInstructionContributions() {
+  return activeBridge ? activeBridge.listInstructionContributions() : [];
+}
+
+export function findPluginAgentTool(
+  name: string,
+): { pluginId: string; record: PluginAgentToolRecord } | undefined {
+  return activeBridge?.findAgentTool(name);
 }
 
 export async function resolvePluginAgentConfiguration(args: {
   context: Omit<PluginAgentConfigurationContext, "pluginMetadata">;
   skillIdsByPlugin: ReadonlyMap<string, readonly string[]>;
+  pluginId?: string;
 }) {
-  const active = contributions;
-  if (!active?.resolveAgentConfiguration) {
+  const bridge = activeBridge;
+  if (!bridge?.resolveAgentConfiguration) {
+    const tools = bridge ? bridge.listAgentTools() : [];
     return {
-      tools: active?.listAgentTools() ?? [],
+      tools:
+        args.pluginId === undefined
+          ? tools
+          : tools.filter((entry) => entry.pluginId === args.pluginId),
       selectedSkillIdsByPlugin: new Map<string, ReadonlySet<string>>(),
       dynamicInstructions: [] as Array<{ pluginId: string; text: string }>,
     };
   }
-  return active.resolveAgentConfiguration(args);
-}
-
-export function listPluginInstructionContributions() {
-  return contributions?.listInstructionContributions() ?? [];
+  return bridge.resolveAgentConfiguration(args);
 }
 
 export async function resolvePluginProviderEnv(args: {
@@ -71,13 +82,14 @@ export async function resolvePluginProviderEnv(args: {
   context: ExperimentalPluginProviderEnvContext;
   pluginId?: string;
 }): Promise<HostDaemonContributedEnvEntry[]> {
-  const active = contributions;
-  if (!active?.resolveProviderEnv) return [];
-  return (await active.resolveProviderEnv(args)).entries.map((entry) => ({
-    name: entry.name,
-    value: entry.value,
-    source: entry.source,
-    reason: entry.reason,
+  const bridge = activeBridge;
+  if (!bridge?.resolveProviderEnv) return [];
+  const resolved = await bridge.resolveProviderEnv(args);
+  return resolved.entries.map(({ name, value, source, reason }) => ({
+    name,
+    value,
+    source,
+    reason,
   }));
 }
 
@@ -85,42 +97,34 @@ export async function resolvePluginProviderEnvHealth(args: {
   providerId: string;
   hostId: string;
 }) {
-  const active = contributions;
-  if (!active?.resolveProviderEnvHealth) return null;
-  return active.resolveProviderEnvHealth({
+  const bridge = activeBridge;
+  if (!bridge?.resolveProviderEnvHealth) return null;
+  return bridge.resolveProviderEnvHealth({
     providerId: args.providerId,
-    context: {
-      hostId: args.hostId,
-    },
+    context: { hostId: args.hostId },
   });
-}
-
-export function findPluginAgentTool(
-  name: string,
-): { pluginId: string; record: PluginAgentToolRecord } | undefined {
-  return contributions?.findAgentTool(name);
 }
 
 export async function resolvePluginMention(args: {
   pluginId: string;
   itemId: string;
 }): Promise<PluginMentionResolveResult> {
-  const active = contributions;
-  if (!active) {
+  const bridge = activeBridge;
+  if (!bridge) {
     return {
       ok: false,
       error: "plugin mention resolution is unavailable on this server",
     };
   }
-  return active.resolveMention(args);
+  return bridge.resolveMention(args);
 }
 
 export async function invokePluginAgentTool(
   tool: { pluginId: string; record: PluginAgentToolRecord },
   args: { input: unknown; ctx: PluginAgentToolContext },
 ): Promise<ToolCallResponse> {
-  const active = contributions;
-  if (!active) {
+  const bridge = activeBridge;
+  if (!bridge) {
     return {
       success: false,
       contentItems: [
@@ -128,7 +132,7 @@ export async function invokePluginAgentTool(
       ],
     };
   }
-  return active.invokeAgentTool({
+  return bridge.invokeAgentTool({
     pluginId: tool.pluginId,
     record: tool.record,
     input: args.input,

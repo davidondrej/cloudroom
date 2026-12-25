@@ -12,7 +12,7 @@ import type { Host } from "@cloudroom/domain";
 import { makeHost } from "@cloudroom/test-helpers/domain-fixtures";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeSystemConfig } from "@/test/fixtures/system-config";
 import {
@@ -39,7 +39,7 @@ vi.mock("./sortable-settings-rows", async (importOriginal) => {
   };
 });
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     hosts: { list: vi.fn(), pickFolder: vi.fn() },
     projects: {
@@ -52,7 +52,7 @@ vi.mock("@/lib/sdk", () => ({
   },
 }));
 
-vi.mock("@/lib/ws", () => ({
+vi.mock("@/lib/net/socket", () => ({
   wsManager: { subscribe: vi.fn(), unsubscribe: vi.fn() },
 }));
 

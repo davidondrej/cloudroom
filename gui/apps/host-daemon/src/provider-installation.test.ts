@@ -100,7 +100,7 @@ describe("streamProviderInstallation", () => {
     });
   });
 
-  it("allows only one installation process at a time", async () => {
+  it("locks installations per provider so other providers run in parallel", async () => {
     const firstProcess = fakeProcess();
     const first = streamProviderInstallation({
       providerId: "first",
@@ -109,13 +109,11 @@ describe("streamProviderInstallation", () => {
     });
     expect(() =>
       streamProviderInstallation({
-        providerId: "second",
-        plan: { command: "two", args: [], displayCommand: "two" },
+        providerId: "first",
+        plan: { command: "one", args: [], displayCommand: "one" },
         processSpawner: { spawn: () => fakeProcess() },
       }),
     ).toThrow(ProviderInstallationInProgressError);
-    firstProcess.close(0);
-    await readEvents(first);
 
     const secondProcess = fakeProcess();
     const second = streamProviderInstallation({
@@ -125,6 +123,9 @@ describe("streamProviderInstallation", () => {
     });
     secondProcess.close(0);
     await readEvents(second);
+
+    firstProcess.close(0);
+    await readEvents(first);
   });
 });
 

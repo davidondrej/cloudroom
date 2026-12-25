@@ -3,7 +3,6 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "./dialog";
@@ -92,7 +91,7 @@ export function ScanPlanConfirmDialog({
           </span>
         </label>
 
-        <DialogFooter className="items-center gap-2.5 pt-1 sm:space-x-0">
+        <div className="flex flex-col-reverse items-center gap-2.5 pt-1 sm:flex-row sm:justify-end">
           <button
             type="button"
             onClick={() => onOpenChange(false)}
@@ -118,7 +117,7 @@ export function ScanPlanConfirmDialog({
             Start scan anyway
             <Icon name="ArrowRight" className="size-4" aria-hidden />
           </button>
-        </DialogFooter>
+        </div>
       </DialogContent>
     </Dialog>
   );

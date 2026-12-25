@@ -126,6 +126,30 @@ linux("never writes through a clone's symlink into .git", async () => {
   expect(readFileSync(join(child, "alias/config"), "utf8")).toBe("x");
 });
 
+linux("a fork stops before staging files if Git cannot list submodules", async () => {
+  const parent = clone({ "a.txt": "a" }, "parent");
+  const home = join(root, "parent-home");
+  const gitStub = `git() {
+    if [ "$1" = ls-files ]; then return 1; fi
+    if [ "$1" = add ]; then touch "$HOME/staged"; fi
+    command git "$@"
+  }
+  `;
+  await expect(sourceCode(sandbox(home, parent, undefined, gitStub), parent, "child_list")).rejects.toThrow();
+  expect(existsSync(join(home, "staged"))).toBe(false);
+});
+
+linux("packing a tracked file replaced by a nested repo never starts Git inside it", async () => {
+  const parent = clone({ lib: "old" }, "parent");
+  rmSync(join(parent, "lib"));
+  clone({ "index.ts": "new" }, "parent/lib");
+  const home = join(root, "parent-home");
+  const vm = sandbox(home, parent, undefined, 'export GIT_TRACE2_EVENT="$HOME/git.json"\n');
+  expect(await sourceCode(vm, parent, "child_nested")).not.toBeNull();
+  const trace = readFileSync(join(home, "git.json"), "utf8");
+  expect(trace.split("\n").filter((line) => line.includes('"cd":"lib"'))).toEqual([]);
+});
+
 linux("a failed pack leaves no archive on the parent's disk, and clears day-old ones a cut-off transfer left", async () => {
   const parent = folder("parent", {});
   writeFileSync(join(parent, "big.bin"), randomBytes(2 * 1024 * 1024));

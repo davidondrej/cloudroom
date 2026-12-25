@@ -7,11 +7,11 @@ import { HEADER_PANE_ACTION_ICON_BUTTON_CLASS } from "@/components/layout/AppPag
 import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import { useHoverPopover } from "@/components/ui/hooks/use-hover-popover";
 import { useBrowserDimmingOverlay } from "@/hooks/useBrowserDimmingModal";
-import type { AppShortcutPresentation } from "@/lib/app-keybindings";
+import type { AppShortcutPresentation } from "@/lib/settings/shortcuts";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useRef } from "react";
-import type { SplitSide } from "@/lib/split-layout";
+import type { SplitSide } from "@/lib/split/layout";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { usePaneContext } from "./PaneContext";
 

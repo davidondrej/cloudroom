@@ -5,30 +5,28 @@ import type {
 } from "@cloudroom/host-daemon-contract";
 import { ApiError } from "../../errors.js";
 
-type WorkspaceStatusCommandResult =
-  HostDaemonOnlineRpcResult<"workspace.status">;
-type WorkspaceDiffCommandResult = HostDaemonOnlineRpcResult<"workspace.diff">;
-
-function throwWorkspaceUnavailable(failure: WorkspaceResolutionFailure): never {
+function unwrapAvailable<
+  TResult extends
+    | { outcome: "available" }
+    | { failure: WorkspaceResolutionFailure; outcome: "unavailable" },
+>(result: TResult): Extract<TResult, { outcome: "available" }> {
+  if (result.outcome === "available") {
+    return result as Extract<TResult, { outcome: "available" }>;
+  }
+  const { failure } = result;
   throw new ApiError(409, "workspace_unavailable", failure.message, {
-    details: { kind: "workspace_unavailable", failure },
+    details: { failure, kind: "workspace_unavailable" },
   });
 }
 
 export function requireAvailableWorkspaceStatus(
-  result: WorkspaceStatusCommandResult,
+  result: HostDaemonOnlineRpcResult<"workspace.status">,
 ): WorkspaceStatus {
-  if (result.outcome === "available") {
-    return result.workspaceStatus;
-  }
-  throwWorkspaceUnavailable(result.failure);
+  return unwrapAvailable(result).workspaceStatus;
 }
 
 export function requireAvailableWorkspaceDiff(
-  result: WorkspaceDiffCommandResult,
+  result: HostDaemonOnlineRpcResult<"workspace.diff">,
 ): ThreadGitDiffResponse {
-  if (result.outcome === "available") {
-    return result.diff;
-  }
-  throwWorkspaceUnavailable(result.failure);
+  return unwrapAvailable(result).diff;
 }

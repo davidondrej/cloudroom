@@ -8,14 +8,14 @@ import {
   DropdownMenuTrigger,
 } from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
-import { hideEmail, usePrivacyMode } from "@cloudroom/shared-ui/lib/privacy-mode";
+import { hideEmail, useStreamerMode } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { CreditsBar } from "@/components/CloudQueue";
 import { useCloseMobileSidebar } from "@/components/ui/sidebar.js";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { CLOUD_CREDITS_SETTINGS_PATH } from "@/lib/route-paths";
+import { CLOUD_CREDITS_SETTINGS_PATH } from "@/lib/links/routes";
 import { inNativeApp, openUpgrade } from "@/lib/upgrade-prompt";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { SignOutDialog } from "./CloudroomAccountSettings";
 import { getSettingsSectionRoutePath } from "./settings-sections";
 
@@ -88,7 +88,7 @@ export function SettingsAccountMenu() {
   const navigate = useNavigate();
   const closeOnMobile = useCloseMobileSidebar();
   const [signOutOpen, setSignOutOpen] = useState(false);
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
   const email = status?.signingIn ? undefined : status?.account?.email;
   const account = getSettingsSectionRoutePath("account");
 
@@ -117,7 +117,7 @@ export function SettingsAccountMenu() {
     );
   }
 
-  // Privacy mode hides the email here too, and the avatar's first letter with it.
+  // Streamer mode hides the email here too, and the avatar's first letter with it.
   const shown = hideEmail(email, privacy);
   const ready = status?.ready === true;
   const plan = status?.plan
@@ -189,7 +189,7 @@ export function SettingsAccountMenu() {
                 </span>
                 {!inNativeApp() && <button
                   type="button"
-                  className="shrink-0 border border-primary/60 px-1.5 leading-5 text-primary-text hover:bg-primary/10"
+                  className="shrink-0 border border-border px-1.5 leading-5 text-primary-text hover:bg-primary/10"
                   onClick={() => openUpgrade("account_menu_buy")}
                 >
                   + buy more

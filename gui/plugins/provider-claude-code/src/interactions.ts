@@ -1,19 +1,37 @@
 import {
+  ProviderResponseEncodeError,
+  approvalInteractionOutcomeSchema,
+  isApprovalInteractionOutcome,
+  userQuestionInteractionOutcomeSchema,
+  type ApprovalInteractionOutcome,
   type ApprovalPendingInteractionPayload,
   type PendingInteractionApprovalDecision,
   type PendingInteractionApprovalSubject,
   type PendingInteractionGrantedPermissionProfile,
-  type PendingInteractionUserQuestionQuestion,
-  type ApprovalInteractionOutcome,
   type UserQuestionInteractionOutcome,
-  type UserQuestionPendingInteractionPayload,
-  type UserQuestionPendingInteractionResolution,
-  approvalInteractionOutcomeSchema,
-  isApprovalInteractionOutcome,
-  userQuestionInteractionOutcomeSchema,
-  ProviderResponseEncodeError,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
+import {
+  CLAUDE_EXIT_PLAN_MODE_TOOL_NAME,
+  CLAUDE_SANDBOX_NETWORK_TOOL_NAME,
+  buildClaudePlanRejectionMessage,
+  buildClaudeSessionPermissionUpdates,
+  claudeExitPlanModeInputSchema,
+  isClaudeConcreteFileChangeToolName,
+  type ClaudeInteractiveResponse,
+  type ClaudePermissionRequestApprovalParams,
+} from "./interactive-contract.js";
+import { claudeFileEditArgsSchema } from "./schemas.js";
+import {
+  getClaudeFileEditPath,
+  parseClaudeBashCommand,
+} from "./tool-classification.js";
+import {
+  buildClaudeUserQuestionPayload,
+  encodeClaudeUserQuestionOutput,
+} from "./user-question-codec.js";
+
+export { buildClaudeUserQuestionPayload };
 
 export const claudeInteractionOutcomeSchema = z.union([
   approvalInteractionOutcomeSchema,
@@ -22,323 +40,150 @@ export const claudeInteractionOutcomeSchema = z.union([
 export type ClaudeInteractionOutcome =
   | ApprovalInteractionOutcome
   | UserQuestionInteractionOutcome;
-import {
-  buildClaudePlanRejectionMessage,
-  buildClaudeSessionPermissionUpdates,
-  CLAUDE_EXIT_PLAN_MODE_TOOL_NAME,
-  CLAUDE_SANDBOX_NETWORK_TOOL_NAME,
-  claudeExitPlanModeInputSchema,
-  isClaudeConcreteFileChangeToolName,
-  type ClaudeInteractiveResponse,
-  type ClaudePermissionRequestApprovalParams,
-  type ClaudeUserQuestion,
-  type ClaudeUserQuestionOutput,
-  type ClaudeUserQuestionRequestParams,
-} from "./interactive-contract.js";
-import { claudeFileEditArgsSchema } from "./schemas.js";
-import {
-  getClaudeFileEditPath,
-  parseClaudeBashCommand,
-} from "./tool-classification.js";
 
-function hasClaudeSessionPermissionUpdate(
-  args: ClaudePermissionRequestApprovalParams,
-): boolean {
-  return (
-    buildClaudeSessionPermissionUpdates({
-      permissions: args.permissions,
-      toolName: args.toolName,
-    }) !== undefined
-  );
-}
-
-function buildClaudeApprovalAvailableDecisions(
-  args: ClaudePermissionRequestApprovalParams,
-): PendingInteractionApprovalDecision[] {
-  if (args.toolName === CLAUDE_EXIT_PLAN_MODE_TOOL_NAME) {
-    return ["allow_once", "deny"];
-  }
-  // Claude adds the host to its session allowlist on every allow, so a sandbox
-  // network ask has no real "once" (#3082).
-  if (args.toolName === CLAUDE_SANDBOX_NETWORK_TOOL_NAME) {
-    return ["allow_for_session", "deny"];
-  }
-  return hasClaudeSessionPermissionUpdate(args)
-    ? ["allow_once", "allow_for_session", "deny"]
-    : ["allow_once", "deny"];
-}
-
-function buildClaudeApprovalSubject(
-  args: ClaudePermissionRequestApprovalParams,
+function classifyApprovalSubject(
+  params: ClaudePermissionRequestApprovalParams,
 ): PendingInteractionApprovalSubject {
-  if (args.toolName === CLAUDE_EXIT_PLAN_MODE_TOOL_NAME) {
-    const parsed = claudeExitPlanModeInputSchema.safeParse(args.input);
-    if (parsed.success) {
+  if (params.toolName === CLAUDE_EXIT_PLAN_MODE_TOOL_NAME) {
+    const planParsed = claudeExitPlanModeInputSchema.safeParse(params.input);
+    if (planParsed.success) {
       return {
+        itemId: params.itemId,
         kind: "plan",
-        itemId: args.itemId,
-        plan: parsed.data.plan,
-        planFilePath: parsed.data.planFilePath ?? null,
+        plan: planParsed.data.plan,
+        planFilePath: planParsed.data.planFilePath ?? null,
       };
     }
   }
 
-  if (args.toolName === "Bash") {
-    const bashCommand = parseClaudeBashCommand(args.input);
-    if (bashCommand) {
+  if (params.toolName === "Bash") {
+    const cmd = parseClaudeBashCommand(params.input);
+    if (cmd) {
       return {
+        actions: [{ command: cmd.command, type: "unknown" }],
+        command: cmd.command,
+        cwd: cmd.cwd,
+        itemId: params.itemId,
         kind: "command",
-        itemId: args.itemId,
-        command: bashCommand.command,
-        cwd: bashCommand.cwd,
-        actions: [
-          {
-            type: "unknown",
-            command: bashCommand.command,
-          },
-        ],
-        sessionGrant: args.permissions,
+        sessionGrant: params.permissions,
       };
     }
   }
 
-  if (isClaudeConcreteFileChangeToolName(args.toolName)) {
-    const parsed = claudeFileEditArgsSchema.safeParse(args.input);
-    if (parsed.success && getClaudeFileEditPath(parsed.data)) {
+  if (isClaudeConcreteFileChangeToolName(params.toolName)) {
+    const edit = claudeFileEditArgsSchema.safeParse(params.input);
+    if (edit.success && getClaudeFileEditPath(edit.data)) {
       return {
+        itemId: params.itemId,
         kind: "file_change",
-        itemId: args.itemId,
+        sessionGrant: params.permissions,
         writeScope: null,
-        sessionGrant: args.permissions,
       };
     }
   }
 
   return {
+    itemId: params.itemId,
     kind: "permission_grant",
-    itemId: args.itemId,
-    toolName: args.toolName,
-    permissions: args.permissions,
+    permissions: params.permissions,
+    toolName: params.toolName,
   };
 }
 
-// Names exactly what Allow for session hands Claude: addDirectories opens the
-// whole folder for reads and writes, a rule allows every call to the tool (#3082).
-function buildClaudeSessionGrantLabel(
-  args: ClaudePermissionRequestApprovalParams,
-): string {
-  if (args.toolName === CLAUDE_SANDBOX_NETWORK_TOOL_NAME) {
-    const host = typeof args.input.host === "string" ? args.input.host : null;
-    return `Allow ${host ?? "this host"} for this session`;
+function resolveAvailableDecisions(
+  params: ClaudePermissionRequestApprovalParams,
+): PendingInteractionApprovalDecision[] {
+  if (params.toolName === CLAUDE_EXIT_PLAN_MODE_TOOL_NAME) {
+    return ["allow_once", "deny"];
   }
-  const directories = [
+  // Sandbox network approvals always persist for the session in Claude (#3082).
+  if (params.toolName === CLAUDE_SANDBOX_NETWORK_TOOL_NAME) {
+    return ["allow_for_session", "deny"];
+  }
+  const hasSessionGrant =
+    buildClaudeSessionPermissionUpdates({
+      permissions: params.permissions,
+      toolName: params.toolName,
+    }) !== undefined;
+  return hasSessionGrant
+    ? ["allow_once", "allow_for_session", "deny"]
+    : ["allow_once", "deny"];
+}
+
+// Describe the exact scope granted by "Allow for session" (#3082).
+function formatSessionGrantDescription(
+  params: ClaudePermissionRequestApprovalParams,
+): string {
+  if (params.toolName === CLAUDE_SANDBOX_NETWORK_TOOL_NAME) {
+    const host =
+      typeof params.input.host === "string" ? params.input.host : "this host";
+    return `Allow ${host} for this session`;
+  }
+  const clauses: string[] = [];
+  const dirs = [
     ...new Set([
-      ...(args.permissions.fileSystem?.read ?? []),
-      ...(args.permissions.fileSystem?.write ?? []),
+      ...(params.permissions.fileSystem?.read ?? []),
+      ...(params.permissions.fileSystem?.write ?? []),
     ]),
   ];
-  return [
-    ...(directories.length > 0
-      ? [
-          `Read and write anything in ${directories.join(", ")} for this session`,
-        ]
-      : []),
-    ...(args.permissions.network?.enabled === true
-      ? [`Allow all calls to ${args.toolName} for this session`]
-      : []),
-  ].join("; ");
+  if (dirs.length > 0) {
+    clauses.push(
+      `Read and write anything in ${dirs.join(", ")} for this session`,
+    );
+  }
+  if (params.permissions.network?.enabled === true) {
+    clauses.push(`Allow all calls to ${params.toolName} for this session`);
+  }
+  return clauses.join("; ");
 }
 
 export function buildClaudeApprovalInteractionPayload(
   args: ClaudePermissionRequestApprovalParams,
 ): ApprovalPendingInteractionPayload {
-  const availableDecisions = buildClaudeApprovalAvailableDecisions(args);
-  const sessionGrantLabel = availableDecisions.includes("allow_for_session")
-    ? buildClaudeSessionGrantLabel(args)
+  const availableDecisions = resolveAvailableDecisions(args);
+  const label = availableDecisions.includes("allow_for_session")
+    ? formatSessionGrantDescription(args)
     : "";
   return {
-    kind: "approval",
-    subject: buildClaudeApprovalSubject(args),
-    reason: args.reason,
     availableDecisions,
-    ...(sessionGrantLabel ? { sessionGrantLabel } : {}),
+    kind: "approval",
+    reason: args.reason,
+    subject: classifyApprovalSubject(args),
+    ...(label ? { sessionGrantLabel: label } : {}),
   };
 }
 
-function buildClaudeUserQuestionId(
-  itemId: string,
-  questionIndex: number,
-): string {
-  return `${itemId}:question-${questionIndex + 1}`;
-}
-
-function buildClaudeUserQuestionOptionValue(
-  questionId: string,
-  optionIndex: number,
-): string {
-  return `${questionId}:option-${optionIndex + 1}`;
-}
-
-export function buildClaudeUserQuestionPayload(
-  args: ClaudeUserQuestionRequestParams,
-): UserQuestionPendingInteractionPayload {
-  return {
-    kind: "user_question",
-    questions: args.questions.map((question, questionIndex) => {
-      const questionId = buildClaudeUserQuestionId(args.itemId, questionIndex);
-      return {
-        id: questionId,
-        prompt: question.question,
-        shortLabel: question.header,
-        multiSelect: question.multiSelect,
-        options: question.options.map((option, optionIndex) => ({
-          value: buildClaudeUserQuestionOptionValue(questionId, optionIndex),
-          label: option.label,
-          ...(option.description.trim()
-            ? { description: option.description }
-            : {}),
-        })),
-        allowFreeText: true,
-      };
-    }),
-  };
-}
-
-function buildClaudeUserQuestion(
-  question: PendingInteractionUserQuestionQuestion,
-): ClaudeUserQuestion {
-  if (!question.options || question.options.length === 0) {
-    throw new ProviderResponseEncodeError(
-      `User question '${question.id}' has no options to return to Claude`,
-    );
-  }
-  return {
-    question: question.prompt,
-    header: question.shortLabel ?? question.prompt.slice(0, 12),
-    options: question.options.map((option) => ({
-      label: option.label,
-      description: option.description ?? option.label,
-    })),
-    multiSelect: question.multiSelect,
-  };
-}
-
-function buildClaudeUserQuestionAnswerText(
-  question: PendingInteractionUserQuestionQuestion,
-  resolution: UserQuestionPendingInteractionResolution,
-): string {
-  const answer = resolution.answers[question.id];
-  if (!answer) {
-    throw new ProviderResponseEncodeError(
-      `Missing answer for user question '${question.id}'`,
-    );
-  }
-  const options = question.options ?? [];
-  const selectedLabels = answer.selected.map((selectedValue) => {
-    const option = options.find(
-      (candidate) => candidate.value === selectedValue,
-    );
-    if (!option) {
-      throw new ProviderResponseEncodeError(
-        `Unknown selected option '${selectedValue}' for user question '${question.id}'`,
-      );
-    }
-    return option.label;
-  });
-  if (selectedLabels.length > 0) {
-    const selectedText = selectedLabels.join(", ");
-    return answer.freeText
-      ? `${selectedText}; ${answer.freeText}`
-      : selectedText;
-  }
-  if (answer.freeText) {
-    return answer.freeText;
-  }
-  throw new ProviderResponseEncodeError(
-    `Answer for user question '${question.id}' is empty`,
-  );
-}
-
-function buildClaudeUserQuestionAnnotations(
-  payload: UserQuestionPendingInteractionPayload,
-  resolution: UserQuestionPendingInteractionResolution,
-): ClaudeUserQuestionOutput["annotations"] {
-  const annotations: NonNullable<ClaudeUserQuestionOutput["annotations"]> = {};
-  for (const question of payload.questions) {
-    const answer = resolution.answers[question.id];
-    if (answer && answer.selected.length > 0 && answer.freeText !== undefined) {
-      annotations[question.prompt] = { notes: answer.freeText };
-    }
-  }
-  return Object.keys(annotations).length > 0 ? annotations : undefined;
-}
-
-function validateUniqueClaudeUserQuestionPrompts(
-  payload: UserQuestionPendingInteractionPayload,
-): void {
-  const prompts = new Set<string>();
-  for (const question of payload.questions) {
-    if (prompts.has(question.prompt)) {
-      throw new ProviderResponseEncodeError(
-        `Claude user-question prompts must be unique; duplicate prompt '${question.prompt}'`,
-      );
-    }
-    prompts.add(question.prompt);
-  }
-}
-
-function buildClaudeUserQuestionOutput(
-  payload: UserQuestionPendingInteractionPayload,
-  resolution: UserQuestionPendingInteractionResolution,
-): ClaudeUserQuestionOutput {
-  validateUniqueClaudeUserQuestionPrompts(payload);
-  const answers: ClaudeUserQuestionOutput["answers"] = {};
-  for (const question of payload.questions) {
-    answers[question.prompt] = buildClaudeUserQuestionAnswerText(
-      question,
-      resolution,
-    );
-  }
-  const annotations = buildClaudeUserQuestionAnnotations(payload, resolution);
-  return {
-    questions: payload.questions.map(buildClaudeUserQuestion),
-    answers,
-    ...(annotations ? { annotations } : {}),
-  };
-}
-
-function resolveClaudeGrantedPermissions(
-  grantedPermissions: PendingInteractionGrantedPermissionProfile | null,
+function verifySymmetricDirectoryGrant(
+  granted: PendingInteractionGrantedPermissionProfile | null,
 ): PendingInteractionGrantedPermissionProfile {
-  if (grantedPermissions === null) {
+  if (granted === null) {
     throw new ProviderResponseEncodeError(
       "Session approval resolution must include granted permissions",
     );
   }
-  // Claude's addDirectories can't grant one direction, so each folder must be
-  // approved for both reads and writes (#3082).
-  const fileSystem = grantedPermissions.fileSystem;
-  const read = new Set(fileSystem?.read);
-  const write = new Set(fileSystem?.write);
-  if (read.size !== write.size || [...read].some((path) => !write.has(path))) {
+  // Claude's addDirectories always opens both read and write (#3082).
+  const readSet = new Set(granted.fileSystem?.read);
+  const writeSet = new Set(granted.fileSystem?.write);
+  const mismatch =
+    readSet.size !== writeSet.size ||
+    [...readSet].some((dir) => !writeSet.has(dir));
+  if (mismatch) {
     throw new ProviderResponseEncodeError(
       "Claude session directory grants must allow both reads and writes",
     );
   }
-
-  return grantedPermissions;
+  return granted;
 }
 
-function getClaudePermissionUpdateToolName(
-  payload: ApprovalPendingInteractionPayload,
+function toolNameForApprovalSubject(
+  subject: ApprovalPendingInteractionPayload["subject"],
 ): string | null {
-  switch (payload.subject.kind) {
+  switch (subject.kind) {
     case "command":
       return "Bash";
-    case "file_change":
-      return null;
     case "permission_grant":
-      return payload.subject.toolName;
+      return subject.toolName;
+    case "file_change":
     case "plan":
       return null;
     case "tool_use":
@@ -353,46 +198,47 @@ export function buildClaudeInteractiveResponse(
 ): ClaudeInteractiveResponse {
   if (!isApprovalInteractionOutcome(args)) {
     return {
-      kind: "user_question",
       behavior: "allow",
-      updatedInput: buildClaudeUserQuestionOutput(
+      kind: "user_question",
+      updatedInput: encodeClaudeUserQuestionOutput(
         args.payload,
         args.resolution,
       ),
     };
   }
 
-  if (args.resolution.decision === "deny") {
+  const { decision } = args.resolution;
+  if (decision === "deny") {
     return {
-      kind: "permission_request",
       behavior: "deny",
+      decisionClassification: "user_reject",
+      kind: "permission_request",
       message:
         args.payload.subject.kind === "plan"
           ? buildClaudePlanRejectionMessage()
           : "Permission request denied",
-      decisionClassification: "user_reject",
     };
   }
 
-  if (args.resolution.decision === "allow_once") {
+  if (decision === "allow_once") {
     return {
-      kind: "permission_request",
       behavior: "allow",
       decisionClassification: "user_temporary",
+      kind: "permission_request",
     };
   }
 
+  const verifiedPermissions = verifySymmetricDirectoryGrant(
+    args.resolution.grantedPermissions,
+  );
   const updatedPermissions = buildClaudeSessionPermissionUpdates({
-    permissions: resolveClaudeGrantedPermissions(
-      args.resolution.grantedPermissions,
-    ),
-    toolName: getClaudePermissionUpdateToolName(args.payload),
+    permissions: verifiedPermissions,
+    toolName: toolNameForApprovalSubject(args.payload.subject),
   });
-
   return {
-    kind: "permission_request",
     behavior: "allow",
     decisionClassification: "user_permanent",
-    ...(updatedPermissions === undefined ? {} : { updatedPermissions }),
+    kind: "permission_request",
+    ...(updatedPermissions !== undefined ? { updatedPermissions } : {}),
   };
 }

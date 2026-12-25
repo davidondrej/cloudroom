@@ -1,12 +1,14 @@
 // The Cloudroom app (phone roadmap Phase 5): one WebView around the phone app, plus native sign-in, links and a small
 // bridge. Native screens only where the web can't do the job: sign-in and a page that didn't load.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AccessibilityInfo, ActivityIndicator, Animated, BackHandler, Easing, Linking, Platform, Pressable, Share, StatusBar, StyleSheet, Text, View, useColorScheme } from "react-native";
+import { AccessibilityInfo, ActivityIndicator, Animated, AppState, BackHandler, Easing, Linking, Platform, Pressable, Share, StatusBar, StyleSheet, Text, View, useColorScheme } from "react-native";
 import Constants from "expo-constants";
 import * as Haptics from "expo-haptics";
+import * as Notifications from "expo-notifications";
 import * as SplashScreen from "expo-splash-screen";
 import { WebView, type WebViewMessageEvent, type WebViewNavigation } from "react-native-webview";
-import { bridgeMessage, bridgeScript, decide, originOf, rateLimit, signInError, signInReturn, type Haptic } from "./src/rules";
+import { bridgeMessage, bridgeScript, decide, openThreadScript, originOf, pathScript, pushScript, pushStateScript, pushThread, pushAccount, rateLimit, serial, signInError, signInReturn, type Haptic } from "./src/rules";
+import { dropPushOnScreen, pushPlan, save as savePush, saved } from "./src/push";
 import * as Crypto from "expo-crypto";
 import { clearVerifier, finishFromLink, firstLoad, giveConsent, hasConsent, signIn } from "./src/signin";
 
@@ -42,6 +44,9 @@ type Web = WebView<{}>;
 type Source = { uri: string; method?: string; body?: string; headers?: Record<string, string> };
 type Screen = { kind: "web" } | { kind: "sign-in"; error?: string } | { kind: "failed"; detail: string };
 
+const AI_CONSENT_TEXT =
+  "Your messages, files and photos go to the AI provider behind the agent you pick (Anthropic, OpenAI, Google, Venice AI, Abliterator, Silk Compute, Morph, or Cloudroom GPUs) to do the work. By continuing, you agree to send them.";
+
 const haptic = (kind: Haptic) => {
   if (kind === "selection") return Haptics.selectionAsync();
   if (kind === "success" || kind === "warning" || kind === "error") {
@@ -70,6 +75,13 @@ export default function App() {
   const [working, setWorking] = useState(false);
   const [intro, setIntro] = useState(true);
   const introOpacity = useRef(new Animated.Value(1)).current;
+  /** The app's own page has loaded since load(): scripts for push can run in it. Not cleared by onLoadStart, which also
+   *  fires for hash links, downloads and swipes back, where no new page loads. */
+  const ready = useRef(false);
+  /** A tapped push's thread, opened once the page has loaded. */
+  const pendingThread = useRef<{ thread: string; account: string } | null>(null);
+  const pathWaiters = useRef(new Map<number, (path: string) => void>()).current;
+  const pathId = useRef(0);
   const logoScale = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
@@ -90,10 +102,67 @@ export default function App() {
   }, [introOpacity, logoScale]);
 
   const load = useCallback((next: Source) => {
+    ready.current = false;
     setSource(next);
     setKey((value) => value + 1);
     setScreen({ kind: "web" });
   }, []);
+
+  // Push (phone roadmap 5b): after each page load and each return to the app, the page registers this phone's token
+  // with the website (or removes it, when turned off) and learns the state for its Settings switch.
+  const pushQueue = useRef(serial()).current;
+  const syncPush = useCallback((ask: boolean, error?: string) => pushQueue(async () => {
+    const plan = await pushPlan(ask);
+    const page = web.current;
+    if (!page || !ready.current) return;
+    // A script that talks to the website tells the page's switch itself, once the website answered.
+    if (plan.register) page.injectJavaScript(pushScript("subscribe", plan.register.token, SECRET, originOf(APP), plan.register.last));
+    else if (plan.remove) page.injectJavaScript(pushScript("unsubscribe", plan.remove, SECRET, originOf(APP)));
+    else page.injectJavaScript(pushStateScript(plan.state, SECRET, plan.state === "denied" ? error : undefined));
+  }), [pushQueue]);
+
+  /** The path the app's page shows, or null without an answer in time: iOS dropped the page, or a file shows in its place. */
+  const pagePath = useCallback((ms: number) => new Promise<string | null>((resolve) => {
+    if (!ready.current || !web.current) return resolve(null);
+    const id = ++pathId.current;
+    const timer = setTimeout(() => { pathWaiters.delete(id); resolve(null); }, ms);
+    pathWaiters.set(id, (path) => { clearTimeout(timer); pathWaiters.delete(id); resolve(path); });
+    web.current.injectJavaScript(pathScript(id, SECRET));
+  }), [pathWaiters]);
+
+  // The push's account goes along: the page opens the thread only if it is still signed in to that account.
+  const openThread = useCallback(async (thread: string | null, account: string | null) => {
+    if (!thread || !account) return;
+    const tap = (pendingThread.current = { thread, account });
+    if (!ready.current || !web.current) return;
+    web.current.injectJavaScript(openThreadScript(thread, account));
+    const path = await pagePath(2000);
+    // A page that loaded meanwhile opened it. With no page to answer, a fresh one does.
+    if (pendingThread.current !== tap) return;
+    if (path !== null) pendingThread.current = null;
+    else load({ uri: `${APP}/` });
+  }, [load, pagePath]);
+
+  useEffect(() => {
+    dropPushOnScreen(() => pagePath(1000));
+    const opened = new Set<string>();
+    const tapped = (response: Notifications.NotificationResponse | null) => {
+      const id = response && `${response.notification.request.identifier}:${response.notification.date}`;
+      if (!response || !id || opened.has(id)) return;
+      opened.add(id);
+      // Handled once: a later launch without a tap must not open it again.
+      Notifications.clearLastNotificationResponse();
+      // A tap on another account's push opens the app, not that thread.
+      void openThread(pushThread(response.notification.request), pushAccount(response.notification.request));
+    };
+    tapped(Notifications.getLastNotificationResponse());
+    const tap = Notifications.addNotificationResponseReceivedListener(tapped);
+    const active = AppState.addEventListener("change", (next) => { if (next === "active") void syncPush(false); });
+    return () => {
+      tap.remove();
+      active.remove();
+    };
+  }, [openThread, pagePath, syncPush]);
 
   // A code (from the sheet, or a link after Android restarted the app) becomes the WebView's first load.
   const finish = useCallback(async (result: Awaited<ReturnType<typeof signIn>>) => {
@@ -101,6 +170,8 @@ export default function App() {
       if (handled.has(result.code)) return;
       handled.add(result.code);
       exchanging.current = true;
+      // A new sign-in is a new relay session: the token is saved again for it, even for the same account.
+      await savePush({ account: undefined });
       load(firstLoad(APP, result.code, result.verifier));
     }
     else if ("error" in result) setScreen({ kind: "sign-in", error: signInError(result.error) });
@@ -129,8 +200,15 @@ export default function App() {
     if (screen.kind !== "web") {
       canGoBack.current = false;
       hideSplash();
+    } else if (consent === false) {
+      hideSplash();
     }
-  }, [screen.kind]);
+    // Signed out: iOS takes no more alerts for the old account and clears the shown ones. The next sign-in registers again.
+    if (screen.kind === "sign-in") {
+      void Notifications.unregisterForNotificationsAsync().catch(() => undefined);
+      void Notifications.dismissAllNotificationsAsync().catch(() => undefined);
+    }
+  }, [consent, screen.kind]);
 
   useEffect(() => {
     void hasConsent().then(setConsent);
@@ -185,6 +263,14 @@ export default function App() {
     const message = bridgeMessage(event.nativeEvent.data, event.nativeEvent.url, APP, SITE, SECRET);
     if (!message) return;
     if (message.type === "painted") hideSplash();
+    if (message.type === "loaded") {
+      // Only the app's own documents have the bridge: a sandboxed preview opened in place never gets push scripts.
+      ready.current = true;
+      void syncPush(true);
+      const pending = pendingThread.current;
+      pendingThread.current = null;
+      if (pending) web.current?.injectJavaScript(openThreadScript(pending.thread, pending.account));
+    }
     if (message.type === "haptic" && hapticAllowed()) void haptic(message.kind).catch(() => undefined);
     if (message.type === "share" && !sharing.current && shareAllowed()) {
       sharing.current = true;
@@ -196,6 +282,15 @@ export default function App() {
         });
     }
     if (message.type === "open") void Linking.openURL(message.url).catch(() => undefined);
+    // The Settings switch: on asks iOS (again, if it never did); off makes the website forget this phone.
+    if (message.type === "push") {
+      void savePush(message.on ? { off: false } : { off: true }).then(() =>
+        syncPush(message.on, "Notifications are off for Cloudroom. Allow them in your iPhone's Settings, then try again."));
+    }
+    // A registration that finished after the user turned push off is removed again.
+    if (message.type === "push-saved") void savePush({ token: message.token, account: message.account, at: Date.now() }).then(saved).then((was) => (was?.off ? syncPush(false) : undefined));
+    if (message.type === "push-removed") void savePush({ account: undefined });
+    if (message.type === "path") pathWaiters.get(message.id)?.(message.path);
   };
 
   const colors = dark ? { bg: "#000000", fg: "#ffffff", muted: "#a1a1aa", button: "#BFFF00", buttonText: "#000000" } : { bg: "#ffffff", fg: "#0a0a0a", muted: "#52525b", button: "#457500", buttonText: "#ffffff" };
@@ -233,7 +328,8 @@ export default function App() {
           // If the bridge never says "painted" (Android can miss the early script), the app's own page having loaded
           // is enough: the launch screen goes 1.5 s later instead of after 10.
           onLoadEnd={(event) => {
-            if (originOf(event.nativeEvent.url) === originOf(APP)) setTimeout(hideSplash, 1500);
+            if (originOf(event.nativeEvent.url) !== originOf(APP)) return;
+            setTimeout(hideSplash, 1500);
           }}
           // `target=_blank` on the app's own address (an attachment) opens in place; anything else goes through route().
           onOpenWindow={(event) => {
@@ -260,15 +356,26 @@ export default function App() {
           onRenderProcessGone={() => load({ uri: `${APP}/` })}
         />
       )}
+      {screen.kind === "web" && consent === false && (
+        <View style={[StyleSheet.absoluteFill, styles.center, { backgroundColor: dark ? "#000000" : "#ffffff" }]}>
+          <Text style={[styles.title, { color: colors.fg }]}>AI data sharing</Text>
+          <Text style={[styles.small, { color: colors.muted }]}>{AI_CONSENT_TEXT}</Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => void giveConsent().catch(() => undefined).then(() => setConsent(true))}
+            style={[styles.button, { backgroundColor: colors.button }]}
+          >
+            <Text style={[styles.buttonText, { color: colors.buttonText }]}>Agree and continue</Text>
+          </Pressable>
+        </View>
+      )}
       {screen.kind === "sign-in" && (
         <View style={styles.center}>
           <Text style={[styles.title, { color: colors.fg }]}>Cloudroom</Text>
           <Text style={[styles.body, { color: colors.muted }]}>Sign in with the account you use on your Mac.</Text>
           {screen.error && <Text style={[styles.body, styles.error]}>{screen.error}</Text>}
           {consent === false && (
-            <Text style={[styles.small, { color: colors.muted }]}>
-              Your messages, files and photos go to the AI agent you pick (Anthropic&apos;s Claude or OpenAI&apos;s Codex) to do the work. By continuing, you agree to send them.
-            </Text>
+            <Text style={[styles.small, { color: colors.muted }]}>{AI_CONSENT_TEXT}</Text>
           )}
           <Pressable accessibilityRole="button" disabled={working || consent === null} onPress={() => void startSignIn()} style={[styles.button, { backgroundColor: colors.button, opacity: working ? 0.5 : 1 }]}>
             {working ? <ActivityIndicator color={colors.buttonText} /> : <Text style={[styles.buttonText, { color: colors.buttonText }]}>{consent === false ? "Agree and sign in" : "Sign in"}</Text>}

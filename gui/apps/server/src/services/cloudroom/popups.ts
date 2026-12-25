@@ -1,10 +1,11 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, isNotNull, isNull, ne, notInArray } from "drizzle-orm";
-import { threads } from "@cloudroom/db";
-import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
+import { getInstalledPlugin, getPluginKvValue, getPluginSafeMode, threads } from "@cloudroom/db";
+import { DIRECTOR_PLUGIN_ID, PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { z } from "zod";
 import type { AppDeps } from "../../types.js";
+import { noteKnowsRoomCli } from "../system/agent-starts.js";
 import { firstAgentThreadId } from "../system/first-agent.js";
 import { POPUPS, type CornerAnswer, type CornerCard, type Popup, type PopupDetail } from "../system/telemetry.js";
 import { cloudroom, importedThreadIds } from "./commands.js";
@@ -22,9 +23,9 @@ export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day:
 /** `cards`: when each budgeted card above the chat input showed (the star card and the Cloud cards).
  *  `corner`: the account's last 12 showings of the cards at the top right, oldest first. */
 /** The account's first hard Uncensored strike that it has not confirmed yet: the banner's text (docs/scopes/uncensored.md). */
-export type Strike = { at: number; label: string; detail: string };
+export type Strike = { at: number; label: string; detail: string; step?: string };
 export type LocalHandoff = { at: number; threadId: string | null; kind: "uncensored" | "firewall"; reason: string };
-export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[]; planLoops: PlanLoopsOffer | null; strike: Strike | null; softStrike: Strike | null; localHandoff: LocalHandoff | null };
+export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[]; planLoops: PlanLoopsOffer | null; strike: Strike | null; softStrike: Strike | null; localHandoff: LocalHandoff | null; directorTrial?: boolean; halfOff?: boolean };
 const DAY = 86_400_000;
 // One weekly budget for the cards above the chat input, per account (ADR 20261111-222457). The database enforces it too.
 const CARD_BUDGET = 3;
@@ -38,18 +39,27 @@ const BUDGETED: readonly Popup[] = ["star_card", "cloud_card"];
 // The call ticket comes back 3 days after it was closed or clicked, while the website still says the account is owed one.
 // `afterOpenWaitDays`: after an `opened` answer, wait that many days before showing again.
 // `maxCloses`: stop showing once the user has closed this card that many times (distinct days).
-// `build` is the note on the chat input: once per round, its key (docs/scopes/build-next.md).
-const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; afterOpenDays?: number; afterOpenWaitDays?: number; maxCloses?: number }> = {
+// `build` is the note on the chat input: once per round, its key (docs/scopes/build-next.md). `sites` is a card there
+// too: it offers the Sites & files plugin once (docs/scopes/hosting-offering.md#sites--files).
+// `friend` is the invite ticket above the sidebar's credits (docs/scopes/invites.md). The website shows it twice at most.
+// `apart`: the Partner card and the invite ticket both ask to bring people, so one waits APART_DAYS after the other. Not
+// longer: the Partner card is back after 14 days, and the ticket would never get a turn.
+// `page` is the bubble at the first page the agent makes, once (docs/scopes/hosting-offering.md#a-page-the-agent-made).
+const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; afterOpenDays?: number; afterOpenWaitDays?: number; maxCloses?: number; apart?: CornerCard }> = {
   invite: {},
   call: { everyDays: 3 },
   checklist: {},
   wrapped: {},
   loop: { everyDays: 10, afterOpenWaitDays: 14, maxCloses: 4 },
   scan: { quiet: true, everyDays: 45 },
-  partner: { everyDays: 14, afterOpenDays: 30 },
+  partner: { everyDays: 14, afterOpenDays: 30, apart: "friend" },
   build: {},
+  sites: {},
+  friend: { everyDays: 14, apart: "partner" },
+  page: {},
 };
 const QUIET_DAYS = 3;
+const APART_DAYS = 7;
 const CORNER_KEPT = 12;
 const RECHECK_MS = 10 * 60_000;
 // A `fresh` read skips that memory, at most this often: the app asks once after an Uncensored turn ends.
@@ -61,9 +71,9 @@ const asksSchema = z.array(z.object({ surface: z.enum(["popup", "card"]), at: z.
 const cardsSchema = z.array(z.string()).catch([]);
 const cornerSchema = z.array(z.object({ card: z.string(), key: z.string(), at: z.string(), answer: z.string().nullable().catch(null), answered_at: z.string().nullable().catch(null) })).catch([]);
 const planLoopsSchema = z.object({ mode: z.enum(["new-paid", "existing-paid", "free"]), day: z.number().int().min(1), zeroOnly: z.boolean().optional() }).nullable().catch(null);
-const strikeSchema = z.object({ at: z.string(), label: z.string().max(80), detail: z.string().max(300) }).nullable().catch(null);
+const strikeSchema = z.object({ at: z.string(), label: z.string().max(80), detail: z.string().max(300), step: z.string().max(20).optional() }).nullable().catch(null);
 const localHandoffSchema = z.object({ at: z.string(), threadId: z.string().max(80).nullable(), kind: z.enum(["uncensored", "firewall"]), reason: z.string().max(60) }).nullable().catch(null);
-const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema, plan_loops: planLoopsSchema, strike: strikeSchema, soft_strike: strikeSchema, local_handoff: localHandoffSchema });
+const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema, plan_loops: planLoopsSchema, strike: strikeSchema, soft_strike: strikeSchema, local_handoff: localHandoffSchema, director_trial: z.boolean().catch(false).default(false), half_off: z.boolean().catch(false).default(false) });
 const savedSchema = z.object({ closed: z.record(z.string(), z.string()).catch({}), shown_at: z.string().nullable().catch(null), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema })
   .catch({ closed: {}, shown_at: null, star_asks: [], cards: [], corner: [] });
 const localFile = (deps: AppDeps) => join(deps.config.dataDir, "cloudroom-popups.json");
@@ -84,10 +94,12 @@ const toState = (value: z.infer<typeof stateSchema>): PopupState => ({
   strike: value.strike ? { ...value.strike, at: Date.parse(value.strike.at) } : null,
   softStrike: value.soft_strike ? { ...value.soft_strike, at: Date.parse(value.soft_strike.at) } : null,
   localHandoff: value.local_handoff ? { ...value.local_handoff, at: Date.parse(value.local_handoff.at) } : null,
+  directorTrial: value.director_trial,
+  halfOff: value.half_off,
 });
 const readLocal = async (deps: AppDeps) => savedSchema.parse(await readFile(localFile(deps), "utf8").then(JSON.parse, () => ({})));
 const localState = (saved: z.infer<typeof savedSchema>) =>
-  toState({ closed: Object.keys(saved.closed), shown_at: saved.shown_at, credits: false, checklist_hides: 0, star_asks: saved.star_asks, cards: saved.cards, corner: saved.corner, plan_loops: null, strike: null, soft_strike: null, local_handoff: null });
+  toState({ closed: Object.keys(saved.closed), shown_at: saved.shown_at, credits: false, checklist_hides: 0, star_asks: saved.star_asks, cards: saved.cards, corner: saved.corner, plan_loops: null, strike: null, soft_strike: null, local_handoff: null, director_trial: false, half_off: false });
 const starSurface = (popup: Popup): StarSurface | null => popup === "star" ? "popup" : popup === "star_card" ? "card" : null;
 
 export const starDone = (state: PopupState) => state.starAsks.some((ask) => FINAL.has(ask.answer));
@@ -114,8 +126,10 @@ export function nextStarAsk(state: PopupState, due: { card: boolean; popup: bool
  *  A showing that is still open may show. An `afterOpenDays` card shows once more that many days after its first
  *  `opened` answer, then stops once that showing is answered. Otherwise a new showing must pass `everyDays` (or once per key). */
 export function cornerMay(log: CornerEntry[], card: CornerCard, key: string, now = Date.now()): boolean {
-  const { quiet, everyDays, afterOpenDays, afterOpenWaitDays, maxCloses } = CORNER_RULES[card];
+  const { quiet, everyDays, afterOpenDays, afterOpenWaitDays, maxCloses, apart } = CORNER_RULES[card];
   if (quiet && log.some((entry) => entry.answeredAt !== null && now - entry.answeredAt < QUIET_DAYS * DAY)) return false;
+  // An open Partner card is on screen until it's answered. An open ticket may be an old one that went away by itself.
+  if (apart && log.some((entry) => entry.card === apart && ((apart === "partner" && entry.answer === null) || now - (entry.answeredAt ?? entry.at) < APART_DAYS * DAY))) return false;
   const mine = log.filter((entry) => entry.card === card), same = mine.filter((entry) => entry.key === key);
   if (same.some((entry) => entry.answer === null)) return true;
   if (maxCloses !== undefined) {
@@ -198,9 +212,18 @@ export async function freePlanLoopsReady(deps: AppDeps): Promise<boolean> {
   return hasFinishedRepoThread(deps);
 }
 
+/** The Director trial (docs/scopes/director.md#trial): true while the Director is off here and never ran on this
+ *  computer. Its first start saves its own settings, so the trial can switch it on once and never back on. */
+export function directorTrialOpen(deps: AppDeps): boolean {
+  const plugin = getInstalledPlugin(deps.db, DIRECTOR_PLUGIN_ID);
+  return plugin !== undefined && !plugin.enabled && getPluginKvValue(deps.db, DIRECTOR_PLUGIN_ID, "look") === undefined && !getPluginSafeMode(deps.db);
+}
+
 async function load(deps: AppDeps, signedIn: boolean): Promise<PopupState | null> {
   if (signedIn) {
-    const parsed = stateSchema.safeParse(await cloudroom(deps).sandboxes.popups({}, { "x-cloudroom-plan-loops": "2" }).catch(() => null));
+    const headers: Record<string, string> = { "x-cloudroom-plan-loops": "2", "x-cloudroom-half-off": "1" };
+    if (directorTrialOpen(deps)) headers["x-cloudroom-director-trial"] = "1";
+    const parsed = stateSchema.safeParse(await cloudroom(deps).sandboxes.popups({}, headers).catch(() => null));
     return parsed.success ? toState(parsed.data) : null;
   }
   return localState(await readLocal(deps));
@@ -269,6 +292,8 @@ export async function recordPopup(deps: AppDeps, popup: Popup, event: "shown" | 
     : await saveLocal(deps, popup, event, detail);
   // A refused show means another device got there first: read the account again instead of guessing.
   if (cache?.key === cacheKey(deps, account?.userId ?? null)) cache = ok ? { ...cache, value: applyPopupEvent(cache.value, popup, event, detail, Date.now()) } : null;
+  // Seen once is enough here: the account keeps only its last 12 corner showings, this one among them.
+  if (ok && popup === "room_cli") noteKnowsRoomCli(deps.db);
   if (ok) deps.telemetry.capture({ name: "popup", properties: { popup, action: detail ?? (event === "shown" ? "viewed" : "closed") } });
   return ok;
 }
@@ -286,7 +311,7 @@ export async function recordPlanLoops(deps: AppDeps, event: "enabled" | "skipped
   const account = await cloudroom(deps).sandboxes.account();
   if (!account) return false;
   const { ok } = z.object({ ok: z.boolean() }).parse(await cloudroom(deps).sandboxes.popups({ plan_loops: event }));
-  if (ok && cache?.key === cacheKey(deps, account.userId)) cache.value = { ...cache.value, planLoops: null };
+  if (ok && cache?.key === cacheKey(deps, account.userId)) cache.value = { ...cache.value, planLoops: null, shownAt: Date.now() };
   return ok;
 }
 
@@ -327,6 +352,24 @@ export async function callTicket(deps: AppDeps): Promise<CallTicket | null> {
   return ticket.value;
 }
 
+export type InviteOffer = { credits: number; friendCredits: number };
+let invite: { key: string; at: number; value: InviteOffer | null } | null = null;
+
+/** The friend invite ticket for this account, or null (docs/scopes/invites.md). The website decides who gets it. It is
+ *  asked at most once a day, and only when the ticket may show, so an account that said "Not now" costs it nothing. */
+export async function inviteTicket(deps: AppDeps): Promise<InviteOffer | null> {
+  const sandboxes = cloudroom(deps).sandboxes, account = await sandboxes.account();
+  const state = account && await popupState(deps);
+  if (!state || !cornerMay(state.corner, "friend", "")) return null;
+  if (invite?.key !== account.userId || Date.now() - invite.at > DAY) {
+    const value = await sandboxes.inviteTicket().catch(() => undefined);
+    // A failed ask is not an answer: the next one tries again.
+    if (value === undefined) return null;
+    invite = { key: account.userId, at: Date.now(), value };
+  }
+  return invite.value;
+}
+
 /** Claims a showing of a card at the top right, or saves the user's answer to it (docs/scopes/corner-cards.md).
  *  False: the card may not show now. The website is asked only when the record read earlier allows it, so a card
  *  that keeps asking costs nothing. A showing that is already open is not saved twice. */
@@ -334,6 +377,8 @@ export async function recordCorner(deps: AppDeps, card: CornerCard, key: string,
   const state = await popupState(deps), now = Date.now();
   if (!state) return false;
   if (event === "shown") {
+    // The website hands out the invite ticket for a day at a time, so it may still be on screen.
+    if (card === "partner" && invite?.value && now - invite.at < 2 * DAY) return false;
     if (!cornerMay(state.corner, card, key, now)) return false;
     if (state.corner.some((entry) => entry.card === card && entry.key === key && entry.answer === null)) return true;
   }

@@ -12,6 +12,11 @@ import {
 } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { useComposedRefs } from "@/hooks/useComposedRefs";
+import { PublishPagesContext } from "@/components/ui/markdown-link-routing";
+import { linkedPages } from "@/components/ui/markdown-local-file-link";
+import { useIsCloudThread } from "@/hooks/queries/thread-queries";
+import { localPages } from "@/lib/links/addresses";
+import { useSlowRenderSpan } from "@/lib/perf";
 import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "react-router";
 import { TimelineImageGallery } from "./TimelineImageGallery";
@@ -55,6 +60,7 @@ import {
   collectTimelineAutoExpansionRowIds,
   isNonExpandableSummary,
   isRowExpandable,
+  getThreadRoutePath,
 } from "@cloudroom/client-core";
 import { isRunningThreadRuntimeDisplayStatus } from "@cloudroom/client-core";
 import type {
@@ -83,21 +89,36 @@ import type { MessageProseSelection } from "./SelectableMessageProse.js";
 import { TimelineReasoningDetail } from "./TimelineReasoningDetail.js";
 import { ComputerUseChapterRow } from "./ComputerUseChapterRow.js";
 import { ExpandableTimelineRow } from "./ExpandableTimelineRow.js";
+import { GpuOffer } from "./GpuOffer.js";
 import { GoogleVerifyRow, isGoogleVerifyRow } from "./GoogleVerifyRow.js";
 import {
-  MissingProviderCliRow,
-  missingProviderCli,
-} from "./MissingProviderCliRow.js";
+  ProviderCliProblemRow,
+  providerCliProblem,
+} from "./ProviderCliProblemRow.js";
 import {
+  NeverStopReturnRow,
   PlanLimitAccountSwitchedRow,
   PlanLimitPastRow,
   PlanLimitRow,
   PlanLimitSwitchedRow,
 } from "./PlanLimitRow.js";
+import {
+  AgentSwitchRow,
+  agentSwitchOf,
+  findWaitingAgentSwitchRowId,
+  WaitingAgentSwitchRowIdContext,
+} from "./AgentSwitchRow.js";
 import { OutageRow } from "./OutageRow.js";
+import {
+  findLatestLocalModelErrorRowId,
+  isLocalModelLoadErrorRow,
+  LatestLocalModelErrorRowIdContext,
+  LocalModelErrorRow,
+} from "./LocalModelErrorRow.js";
 import { isBackgroundCommandTaskType } from "@cloudroom/domain";
 import { BackgroundCommandBubble } from "./BackgroundCommandBubble.js";
 import { LoopRunMarker, loopRun } from "./LoopRunMarker.js";
+import { SandboxResizeNotice, sandboxResize } from "./SandboxResizeNotice.js";
 import {
   HermesLoginRow,
   hermesLoginRow,
@@ -110,6 +131,12 @@ import {
   LatestCloudLoginRowIdContext,
   ThreadRunningContext,
 } from "./CloudLoginRow.js";
+import {
+  ErrorRecoveryRow,
+  findLatestErrorRecoveryRowId,
+  LatestErrorRecoveryRowIdContext,
+  matchErrorRecovery,
+} from "./ErrorRecoveryRow.js";
 import {
   AuthFailureRow,
   findLatestAuthFailureRowId,
@@ -137,7 +164,7 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { AutoHeightContainer } from "../../ui/height-transition.js";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { presentationTintStyle } from "./presentation-display.js";
-import { usePluginIconUrl } from "@/lib/plugin-logos";
+import { usePluginIconUrl } from "@/lib/plugins/branding";
 import {
   PluginTimelineRendererBody,
   isPluginRenderableWorkRow,
@@ -164,7 +191,6 @@ import {
   useArmTopLevelTimelineRowContainment,
 } from "./timeline-row-containment.js";
 import { NESTED_TIMELINE_GROUP_LINE_CLASS_NAME } from "./timeline-nested-group-line.js";
-import { getThreadRoutePath } from "@/lib/route-paths";
 import { recordThreadScrollEvent } from "@/lib/perf";
 import {
   fetchThreadConversationOutline,
@@ -179,8 +205,8 @@ import {
   getPluginSlotSnapshot,
   subscribePluginSlots,
   type PluginMessageActionSlot,
-} from "@/lib/plugin-slots.js";
-import { runPluginMessageAction } from "@/lib/plugin-message-actions.js";
+} from "@/lib/plugins/slots";
+import { runPluginMessageAction } from "@/lib/plugins/message-actions";
 import {
   buildMessageDirectiveRegistry,
   MessageDirectiveRegistryProvider,
@@ -397,6 +423,7 @@ interface ConversationRowProps {
 }
 
 interface ConversationRowContentProps extends ConversationRowProps {
+  isLatestMessage: boolean;
   mobileActionDisplay: "inline" | "overflow";
   streaming: boolean;
 }
@@ -409,7 +436,9 @@ const LatestActionableAssistantMessageIdContext = createContext<string | null>(
   null,
 );
 const LatestActionableUserMessageIdContext = createContext<string | null>(null);
+const LatestConversationRowIdContext = createContext<string | null>(null);
 const StreamingAssistantMessageIdContext = createContext<string | null>(null);
+const PagesContext = createContext<ReturnType<typeof findPages> | null>(null);
 const EMPTY_ROW_ID_SET: ReadonlySet<string> = new Set<string>();
 const TimelineSearchExpansionContext =
   createContext<ReadonlySet<string>>(EMPTY_ROW_ID_SET);
@@ -824,6 +853,68 @@ function isForkSeedAnchorRow(row: TimelineConversationViewRow): boolean {
   );
 }
 
+function findLastConversationRowId(
+  rows: readonly ThreadTimelineViewRow[],
+): string | null {
+  let lastRowId: string | null = null;
+  const visitRows = (candidateRows: readonly ThreadTimelineViewRow[]): void => {
+    for (const row of candidateRows) {
+      if (row.kind === "conversation") {
+        lastRowId = row.id;
+        continue;
+      }
+      if (row.kind === "turn" && row.children !== null) {
+        visitRows(row.children);
+      }
+    }
+  };
+  visitRows(rows);
+  return lastRowId;
+}
+
+/** The newest reply in which `find` finds pages. */
+function findReply(
+  rows: readonly ThreadTimelineViewRow[],
+  find: (text: string) => string[],
+): { row: ThreadTimelineViewRow; links: string[] } | null {
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index]!;
+    if (row.kind === "turn" && row.children !== null) {
+      const found = findReply(row.children, find);
+      if (found) return found;
+    } else if (row.kind === "conversation" && row.role === "assistant") {
+      const links = find(row.text);
+      if (links.length > 0) return { row, links };
+    }
+  }
+  return null;
+}
+
+/** What the Publish pill may go on, by reply: the localhost pages of the newest one that links to any (in a Cloud thread,
+ *  its sandbox's preview links), and the HTML files of the newest one that links to those. Newest first. */
+function findPages(
+  rows: readonly ThreadTimelineViewRow[],
+  cloud: boolean | undefined,
+) {
+  const replies = [
+    findReply(rows, (text) => localPages(text, cloud)),
+    findReply(rows, linkedPages),
+  ]
+    .flatMap((reply) => reply ?? [])
+    .sort((a, b) => b.row.sourceSeqStart - a.row.sourceSeqStart);
+  const pages = replies.flatMap((reply) => reply.links);
+  return new Map(
+    replies.map(({ row: { id, threadId } }) => [
+      id,
+      {
+        threadId,
+        pages,
+        links: replies.flatMap((reply) => (reply.row.id === id ? reply.links : [])),
+      },
+    ]),
+  );
+}
+
 function findLastActionableAssistantMessageId(
   rows: readonly ThreadTimelineViewRow[],
 ): string | null {
@@ -999,6 +1090,7 @@ function ConversationRow({
   const latestActionableUserMessageId = useContext(
     LatestActionableUserMessageIdContext,
   );
+  const latestConversationRowId = useContext(LatestConversationRowIdContext);
   const streamingAssistantMessageId = useContext(
     StreamingAssistantMessageIdContext,
   );
@@ -1006,18 +1098,22 @@ function ConversationRow({
     row.role === "user"
       ? latestActionableUserMessageId
       : latestActionableAssistantMessageId;
+  const pages = useContext(PagesContext);
   return (
-    <ConversationRowContent
-      isFinalAssistantMessage={isFinalAssistantMessage}
-      row={row}
-      showAssistantMessageActions={showAssistantMessageActions}
-      mobileActionDisplay={
-        row.id === latestActionableMessageId ? "inline" : "overflow"
-      }
-      streaming={
-        row.role === "assistant" && row.id === streamingAssistantMessageId
-      }
-    />
+    <PublishPagesContext.Provider value={pages?.get(row.id) ?? null}>
+      <ConversationRowContent
+        isFinalAssistantMessage={isFinalAssistantMessage}
+        isLatestMessage={row.id === latestConversationRowId}
+        row={row}
+        showAssistantMessageActions={showAssistantMessageActions}
+        mobileActionDisplay={
+          row.id === latestActionableMessageId ? "inline" : "overflow"
+        }
+        streaming={
+          row.role === "assistant" && row.id === streamingAssistantMessageId
+        }
+      />
+    </PublishPagesContext.Provider>
   );
 }
 
@@ -1044,6 +1140,7 @@ function InlineMessageEditorHost({
 
 const ConversationRowContent = memo(function ConversationRowContent({
   isFinalAssistantMessage,
+  isLatestMessage,
   row,
   showAssistantMessageActions,
   mobileActionDisplay,
@@ -1108,6 +1205,10 @@ const ConversationRowContent = memo(function ConversationRowContent({
   const loop = row.role === "user" ? loopRun(row.text) : null;
   if (loop !== null) {
     return <LoopRunMarker run={loop} createdAt={row.createdAt} />;
+  }
+  const resize = row.role === "user" ? sandboxResize(row.text) : null;
+  if (resize !== null) {
+    return <SandboxResizeNotice resize={resize} />;
   }
   if (row.role === "user") {
     const originKind = isForkSeedAnchorRow(row) ? threadOriginKind : null;
@@ -1220,6 +1321,7 @@ const ConversationRowContent = memo(function ConversationRowContent({
       role="assistant"
       showActions={showAssistantMessageActions}
       isFinalMessage={isFinalAssistantMessage}
+      isLatestMessage={isLatestMessage}
       mobileActionDisplay={mobileActionDisplay}
       streaming={streaming}
       text={row.text}
@@ -1292,7 +1394,6 @@ function TimelineSystemDetailBlock({
       size="base"
       streaming={streaming}
       contentKey={detail}
-      // Neutral hairline, not --border: the Default theme tints --border lime (olive on dark).
       className="overflow-hidden rounded-lg border border-[color:color-mix(in_oklch,var(--ink)_11%,var(--canvas))] bg-card"
     >
       <pre className="whitespace-pre-wrap break-words px-4 py-3 font-mono text-xs leading-tight text-subtle-foreground opacity-70">
@@ -1678,17 +1779,48 @@ function TimelineRowView({
   );
   const staticLeadingIconUrl = useLeadingIconUrlForRow(row);
   const latestPlanLimitRowId = useContext(LatestPlanLimitRowIdContext);
+  const latestLocalModelErrorRowId = useContext(
+    LatestLocalModelErrorRowIdContext,
+  );
   const latestCloudLoginRowId = useContext(LatestCloudLoginRowIdContext);
   const latestAuthFailureRowId = useContext(LatestAuthFailureRowIdContext);
+  const latestErrorRecoveryRowId = useContext(LatestErrorRecoveryRowIdContext);
+  const waitingAgentSwitchRowId = useContext(WaitingAgentSwitchRowIdContext);
   // An older failed start stays out of sight while the thread runs or starts again; it comes back as history after.
   const threadRunning = useContext(ThreadRunningContext);
   const newerStart = useContext(NewerStartContext);
   const runningAgain = threadRunning || newerStart;
   if (runningAgain && failedStart(row)) return null;
 
+  const agentSwitch = agentSwitchOf(row);
+  if (agentSwitch) {
+    return (
+      <AgentSwitchRow
+        threadId={row.threadId}
+        agentSwitch={agentSwitch}
+        waiting={row.id === waitingAgentSwitchRowId}
+        className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
+      />
+    );
+  }
+  if (
+    row.kind === "system" &&
+    row.systemKind === "operation" &&
+    row.operationKind !== "parent-change" &&
+    row.neverStopReturn
+  ) {
+    return (
+      <NeverStopReturnRow
+        toProvider={row.neverStopReturn.toProvider}
+        className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
+      />
+    );
+  }
+
   const errorRow =
     row.kind === "system" && row.systemKind === "error" ? row : null;
   const planLimitSwitch = errorRow?.planLimitSwitch;
+  const creditsTitle = errorRow?.usageCreditsRequired ? errorRow.title : undefined;
   if (
     row.kind === "system" &&
     row.systemKind === "error" &&
@@ -1696,6 +1828,7 @@ function TimelineRowView({
   ) {
     return (
       <PlanLimitAccountSwitchedRow
+        creditsTitle={creditsTitle}
         switched={row.planLimitAccountSwitch}
         detail={row.detail ?? row.title}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
@@ -1720,6 +1853,20 @@ function TimelineRowView({
       />
     );
   }
+  const localModelRow =
+    errorRow ?? (failedStart(row) && row.kind === "system" ? row : null);
+  if (localModelRow && isLocalModelLoadErrorRow(localModelRow)) {
+    return (
+      <LocalModelErrorRow
+        threadId={row.threadId}
+        title={localModelRow.title}
+        detail={localModelRow.detail}
+        errorProvider={errorRow?.errorProvider}
+        latest={row.id === latestLocalModelErrorRowId}
+        className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
+      />
+    );
+  }
   const cloudLogin = cloudLoginRowProvider(row);
   if (cloudLogin) {
     return (
@@ -1734,12 +1881,14 @@ function TimelineRowView({
   if (row.id === latestPlanLimitRowId) {
     return (
       <PlanLimitRow
+        creditsTitle={creditsTitle}
         rowId={row.id}
         rowAt={row.createdAt}
         threadId={row.threadId}
         limitProvider={errorRow?.planLimitProvider}
         switched={planLimitSwitch}
         refusal={errorRow?.refusal}
+        refusalModel={errorRow?.refusalModel}
         title={errorRow?.title}
         detail={errorRow?.detail ?? (errorRow?.refusal ? null : errorRow?.title)}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
@@ -1749,19 +1898,23 @@ function TimelineRowView({
   if (planLimitSwitch) {
     return (
       <PlanLimitSwitchedRow
+        creditsTitle={creditsTitle}
         switched={planLimitSwitch}
         refusal={errorRow?.refusal}
+        refusalModel={errorRow?.refusalModel}
         detail={errorRow?.detail ?? errorRow?.title}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />
     );
   }
-  if (errorRow?.planLimit || errorRow?.refusal) {
+  if (errorRow?.planLimit || errorRow?.refusal || errorRow?.usageCreditsRequired) {
     return (
       <PlanLimitPastRow
+        creditsTitle={creditsTitle}
         provider={errorRow.planLimitProvider}
         rowAt={row.createdAt}
         refusal={errorRow.refusal}
+        refusalModel={errorRow.refusalModel}
         title={errorRow.title}
         detail={errorRow.detail ?? (errorRow.refusal ? null : errorRow.title)}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
@@ -1793,6 +1946,17 @@ function TimelineRowView({
       <AuthFailureRow
         row={row}
         latest={row.id === latestAuthFailureRowId}
+        className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
+      />
+    );
+  }
+  const errorRecovery = matchErrorRecovery(row);
+  if (errorRecovery) {
+    return (
+      <ErrorRecoveryRow
+        row={row}
+        match={errorRecovery}
+        latest={row.id === latestErrorRecoveryRowId}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />
     );
@@ -1860,17 +2024,17 @@ function TimelineRowView({
     );
   }
 
-  const missingCli =
+  const errorText =
     row.kind === "system" && row.systemKind === "error"
-      ? missingProviderCli(row.detail ?? row.title)
+      ? (row.detail ?? row.title)
       : null;
-  if (missingCli) {
+  const cliProblem = providerCliProblem(errorText);
+  if (cliProblem) {
     return (
-      <MissingProviderCliRow
+      <ProviderCliProblemRow
         threadId={row.threadId}
-        name={missingCli.name}
-        provider={missingCli.provider}
-        installUrl={missingCli.installUrl}
+        problem={cliProblem}
+        detail={errorText}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />
     );
@@ -2021,6 +2185,26 @@ function TimelineExpandableRowView({
           : undefined
       }
       title={title}
+      titleContent={
+        row.kind === "work" &&
+        row.workKind === "command" &&
+        row.status === "pending" &&
+        row.approvalStatus !== "waiting_for_approval" ? (
+          <>
+            <TimelineTitleView
+              title={title}
+              onTitleAction={onTitleAction}
+              resolveSegmentLinkHref={resolveSegmentLinkHref}
+            />
+            <GpuOffer
+              threadId={row.threadId}
+              itemId={row.callId}
+              startedAt={row.startedAt}
+              className="ml-0.5"
+            />
+          </>
+        ) : undefined
+      }
       summaryClassName={pastRowDimClassName({
         activeLatestBundleId,
         row,
@@ -2275,6 +2459,13 @@ function TimelineRowItemWrapper({
     <div
       ref={composedRef}
       data-timeline-row-id={row.id}
+      data-timeline-row-kind={
+        row.kind === "conversation"
+          ? row.role
+          : row.kind === "work"
+            ? row.workKind
+            : row.kind
+      }
       data-timeline-row-seq={row.sourceSeqStart}
       data-timeline-window-key={row.id}
       data-index={windowedState.itemIndex}
@@ -2295,21 +2486,60 @@ function TimelineRowItemWrapper({
   );
 }
 
+const MAX_MEASUREMENT_THREADS = 32;
+const timelineMeasurementsByThread = new Map<string, Map<string, number>>();
+
+function getThreadWindowingMeasurements(
+  threadId: string | undefined,
+): Map<string, number> {
+  if (!threadId) return new Map();
+  const existing = timelineMeasurementsByThread.get(threadId);
+  if (existing !== undefined) {
+    timelineMeasurementsByThread.delete(threadId);
+    timelineMeasurementsByThread.set(threadId, existing);
+    return existing;
+  }
+  const next = new Map<string, number>();
+  timelineMeasurementsByThread.set(threadId, next);
+  if (timelineMeasurementsByThread.size > MAX_MEASUREMENT_THREADS) {
+    const oldest = timelineMeasurementsByThread.keys().next().value;
+    if (oldest !== undefined) timelineMeasurementsByThread.delete(oldest);
+  }
+  return next;
+}
+
 function estimateTimelineWindowedRowHeight(
   row: ThreadTimelineViewRow,
   spacing: TimelineRowsListSpacing,
 ): number {
   if (row.kind !== "conversation") {
-    return spacing === "top-level" ? 20 : spacing === "bundle" ? 24 : 28;
+    if (
+      row.kind === "work" &&
+      (row.workKind === "image-view" || row.workKind === "image-generation")
+    ) {
+      return 260;
+    }
+    return spacing === "top-level" ? 28 : spacing === "bundle" ? 24 : 28;
   }
   const charsPerLine =
     spacing === "top-level" ? (row.role === "user" ? 76 : 95) : 64;
-  let lineCount = Math.max(1, Math.ceil(row.text.length / charsPerLine));
-  if (row.role === "user") {
-    lineCount = Math.min(lineCount, 15);
-    return 50 + lineCount * 23;
+  let lineCount = 0;
+  for (const line of row.text.split("\n")) {
+    lineCount += Math.max(1, Math.ceil(line.length / charsPerLine));
   }
-  return 20 + lineCount * 23;
+  if (row.role === "user") {
+    lineCount = Math.min(lineCount, 22);
+    const attachmentHeight =
+      row.attachments &&
+      (row.attachments.imageUrls.length > 0 ||
+        row.attachments.localImagePaths.length > 0)
+        ? 88
+        : 0;
+    return 50 + lineCount * 23 + attachmentHeight;
+  }
+  const imageMatches = row.text.match(/!\[/g);
+  const imageHeight = imageMatches ? imageMatches.length * 240 : 0;
+  return 20 + lineCount * 23 + imageHeight;
 }
 
 function TimelineRowsList({
@@ -2538,8 +2768,11 @@ function ThreadTimelineRowsComponent(props: ThreadTimelineRowsProps) {
 }
 
 function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
+  useSlowRenderSpan("timeline_rows");
   const getViewRows = useTimelineViewRowsCache(props.threadId);
-  const [windowingMeasurements] = useState(() => new Map<string, number>());
+  const [windowingMeasurements] = useState(() =>
+    getThreadWindowingMeasurements(props.threadId),
+  );
   const rows = useMemo(
     () => getViewRows(props.timelineRows),
     [getViewRows, props.timelineRows],
@@ -2554,6 +2787,12 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
     () => findLastActionableAssistantMessageId(rows),
     [rows],
   );
+  const latestConversationRowId = useMemo(
+    () => findLastConversationRowId(rows),
+    [rows],
+  );
+  const cloud = useIsCloudThread(props.threadId);
+  const pages = useMemo(() => findPages(rows, cloud), [rows, cloud]);
   const latestActionableUserMessageId = useMemo(
     () =>
       findLastActionableUserMessageId(
@@ -2566,12 +2805,28 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
   const scopeActive = isRunningThreadRuntimeDisplayStatus(
     props.threadRuntimeDisplayStatus,
   );
+  const waitingAgentSwitchRowId = useMemo(
+    () => findWaitingAgentSwitchRowId(rows),
+    [rows],
+  );
+  // A model picked mid-turn waits below the turn that still runs.
+  const workRows = useMemo(
+    () =>
+      waitingAgentSwitchRowId === null
+        ? rows
+        : rows.filter((row) => row.id !== waitingAgentSwitchRowId),
+    [rows, waitingAgentSwitchRowId],
+  );
   const streamingAssistantMessageId = useMemo(
-    () => (scopeActive ? findStreamingAssistantMessageId(rows) : null),
-    [rows, scopeActive],
+    () => (scopeActive ? findStreamingAssistantMessageId(workRows) : null),
+    [workRows, scopeActive],
   );
   const latestPlanLimitRowId = useMemo(
     () => findLatestPlanLimitRowId(rows, scopeActive),
+    [rows, scopeActive],
+  );
+  const latestLocalModelErrorRowId = useMemo(
+    () => findLatestLocalModelErrorRowId(rows, scopeActive),
     [rows, scopeActive],
   );
   const latestCloudLoginRowId = useMemo(
@@ -2583,9 +2838,13 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
     () => findLatestAuthFailureRowId(rows, scopeActive),
     [rows, scopeActive],
   );
-  const computedAutoExpansionRowIds = useMemo(
-    () => collectTimelineAutoExpansionRowIds({ rows, scopeActive }),
+  const latestErrorRecoveryRowId = useMemo(
+    () => findLatestErrorRecoveryRowId(rows, scopeActive),
     [rows, scopeActive],
+  );
+  const computedAutoExpansionRowIds = useMemo(
+    () => collectTimelineAutoExpansionRowIds({ rows: workRows, scopeActive }),
+    [workRows, scopeActive],
   );
   const liveAutoExpandedRowIds = useStableReadonlySet(
     computedAutoExpansionRowIds.liveExpandedRowIds,
@@ -2835,6 +3094,10 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
             <LatestActionableUserMessageIdContext.Provider
               value={latestActionableUserMessageId}
             >
+              <LatestConversationRowIdContext.Provider
+                value={latestConversationRowId}
+              >
+              <PagesContext.Provider value={pages}>
               <StreamingAssistantMessageIdContext.Provider
                 value={streamingAssistantMessageId}
               >
@@ -2856,8 +3119,17 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                         <LatestAuthFailureRowIdContext.Provider
                           value={latestAuthFailureRowId}
                         >
+                        <LatestErrorRecoveryRowIdContext.Provider
+                          value={latestErrorRecoveryRowId}
+                        >
                         <LatestPlanLimitRowIdContext.Provider
                           value={latestPlanLimitRowId}
+                        >
+                        <LatestLocalModelErrorRowIdContext.Provider
+                          value={latestLocalModelErrorRowId}
+                        >
+                        <WaitingAgentSwitchRowIdContext.Provider
+                          value={waitingAgentSwitchRowId}
                         >
                           <TimelineRowsList
                             hasOlderTimelineRows={props.hasOlderTimelineRows}
@@ -2880,7 +3152,10 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                               props.unreadDividerPlacement ?? null
                             }
                           />
+                        </WaitingAgentSwitchRowIdContext.Provider>
+                        </LatestLocalModelErrorRowIdContext.Provider>
                         </LatestPlanLimitRowIdContext.Provider>
+                        </LatestErrorRecoveryRowIdContext.Provider>
                         </LatestAuthFailureRowIdContext.Provider>
                         </LatestCloudLoginRowIdContext.Provider>
                         </NewerStartContext.Provider>
@@ -2907,6 +3182,8 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
                   ) : null}
                 </TimelineTurnStateContext.Provider>
               </StreamingAssistantMessageIdContext.Provider>
+              </PagesContext.Provider>
+              </LatestConversationRowIdContext.Provider>
             </LatestActionableUserMessageIdContext.Provider>
           </LatestActionableAssistantMessageIdContext.Provider>
       </TimelineRendererStaticContext.Provider>

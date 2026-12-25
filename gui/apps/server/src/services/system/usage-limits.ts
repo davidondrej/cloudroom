@@ -1,3 +1,8 @@
+import {
+  listRecentStoredRateLimitsEventsForProvider,
+  type DbQueryConnection,
+} from "@cloudroom/db";
+import { providerRateLimitStateSchema } from "@cloudroom/domain";
 import type {
   HostDaemonContributedEnvEntry,
   ProviderUsage,
@@ -69,6 +74,17 @@ export async function getProviderUsageLimits(
         });
         if (!result.supported) return null;
         const usage = result.usage;
+        if (
+          provider.id === "claude-code" &&
+          usage.status === "error" &&
+          usage.message.includes("long-lived token that can't read usage")
+        ) {
+          const cached = cachedClaudeTurnUsage(deps.db, hostId, {
+            accountEmail: usage.accountEmail,
+            planLabel: usage.planLabel,
+          });
+          if (cached !== null) return [provider.id, cached];
+        }
         if (usage.status !== "unauthenticated" && usage.status !== "expired")
           return [provider.id, usage];
         const contributed = await resolvePluginProviderEnvHealth({
@@ -91,7 +107,7 @@ export async function getProviderUsageLimits(
         });
         return [
           provider.id,
-          cloud.length ? await cloudClaudeUsage(cloud) : usage,
+          cloud.length ? cloudClaudeUsage(cloud, deps.db, hostId) : usage,
         ];
       } catch {
         return [
@@ -198,36 +214,103 @@ async function savedAccountUsage(
   };
 }
 
-const LIMITS = "anthropic-ratelimit-unified";
+export const CLAUDE_UPDATES_AFTER_TURN =
+  "Usage updates after your next Claude turn.";
 
-function claudeCreditsInUse(
-  headers: Headers,
-  windows: readonly { usedPercent: number }[],
-): boolean {
-  if (headers.get(`${LIMITS}-overage-in-use`) === "true") return true;
-  const overage = headers.get(`${LIMITS}-overage-status`);
-  return (
-    (overage === "allowed" || overage === "allowed_warning") &&
-    (headers.get(`${LIMITS}-status`) === "rejected" ||
-      windows.some((window) => window.usedPercent >= 100))
-  );
+const storedRateLimitsDataSchema = z.object({
+  rateLimits: providerRateLimitStateSchema,
+});
+
+function cachedClaudeTurnUsage(
+  db: DbQueryConnection,
+  hostId: string,
+  known: { accountEmail: string | null; planLabel: string | null },
+  now = Date.now(),
+): Extract<ProviderUsage, { status: "ok" }> | null {
+  const rows = listRecentStoredRateLimitsEventsForProvider(db, {
+    providerId: "claude-code",
+    hostId,
+  });
+  type UsageWin = NonNullable<
+    Extract<ProviderUsage, { status: "ok" }>["windows"]
+  >[number];
+  const byLabel = new Map<string, UsageWin>();
+  let hasActiveWindow = false;
+  let latestCredits: boolean | null = null;
+  for (const row of rows) {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(row.data);
+    } catch {
+      continue;
+    }
+    const parsed = storedRateLimitsDataSchema.safeParse(parsedJson);
+    if (!parsed.success) continue;
+    const state = parsed.data.rateLimits;
+    let rowHasUsage = false;
+    for (const win of state.windows) {
+      if (win.usedPercent === undefined) continue;
+      rowHasUsage = true;
+      const mapped =
+        win.providerKey === "five_hour"
+          ? { label: "Current session", kind: "five-hour" as const }
+          : win.providerKey === "seven_day"
+            ? { label: "Weekly limit", kind: "weekly" as const }
+            : win.model
+              ? {
+                  label:
+                    win.label ??
+                    `Weekly · ${win.model.charAt(0).toUpperCase()}${win.model.slice(1)}`,
+                  model: win.model,
+                }
+              : null;
+      if (!mapped || byLabel.has(mapped.label)) continue;
+      const expired = win.resetsAtMs !== null && win.resetsAtMs <= now;
+      if (expired && "model" in mapped) continue;
+      if (!expired) hasActiveWindow = true;
+      byLabel.set(mapped.label, {
+        ...mapped,
+        usedPercent: expired ? 0 : Math.min(100, Math.max(0, win.usedPercent)),
+        resetsAt:
+          expired || win.resetsAtMs === null
+            ? null
+            : new Date(win.resetsAtMs).toISOString(),
+      });
+    }
+    if (rowHasUsage && latestCredits === null) {
+      const overageAllowed =
+        state.overageStatus === "allowed" || state.overageStatus === "warning";
+      const allWindowsExpired =
+        state.windows.length > 0 &&
+        state.windows.every(
+          (w) => w.resetsAtMs !== null && w.resetsAtMs <= now,
+        );
+      latestCredits = allWindowsExpired
+        ? false
+        : state.isUsingOverage === true ||
+          (overageAllowed &&
+            (state.status === "blocked" ||
+              state.windows.some((w) => (w.usedPercent ?? 0) >= 100)));
+    }
+  }
+  const windows = [...byLabel.values()];
+  if ((!hasActiveWindow || windows.length === 0) && !latestCredits) return null;
+  return {
+    status: "ok",
+    ...known,
+    windows,
+    credits: latestCredits ? { detail: null } : null,
+  };
 }
 
-function resetIso(value: string | null): string | null {
-  if (!value) return null;
-  const numeric = Number(value);
-  const date = Number.isFinite(numeric)
-    ? new Date(numeric < 1e12 ? numeric * 1000 : numeric)
-    : new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
-}
-
-/** A signed-out Mac's Claude threads use the account's cloud Claude login (ADR 0175), so its usage comes from that login.
- *  One-year setup tokens can't read /api/oauth/usage, but every Claude reply carries the limits in its headers, even a 429.
- *  OAuth replies need the Claude Code system prompt, or Anthropic answers 429. */
-export async function cloudClaudeUsage(
+/** A signed-out Mac's Claude threads use the account's cloud Claude login (ADR 0175).
+ *  One-year setup tokens can't read /api/oauth/usage, so we read the live rate-limit snapshots
+ *  Claude Code streams on real turns instead of sending synthetic /v1/messages requests. */
+export function cloudClaudeUsage(
   environment: readonly HostDaemonContributedEnvEntry[],
-): Promise<ProviderUsage> {
+  db?: DbQueryConnection,
+  hostId?: string,
+): ProviderUsage {
   const env = new Map(
     environment.flatMap((entry) =>
       typeof entry.value === "string" ? [[entry.name, entry.value]] : [],
@@ -246,63 +329,13 @@ export async function cloudClaudeUsage(
         "Using your cloud Claude API key. API keys have no usage limits to show.",
       ...known,
     };
-  try {
-    const response = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token}`,
-        "anthropic-beta": "oauth-2025-04-20",
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "claude-haiku-5-5",
-        max_tokens: 1,
-        system: "You are Claude Code, Anthropic's official CLI for Claude.",
-        messages: [{ role: "user", content: "hi" }],
-      }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    await response.body?.cancel();
-    if (response.status === 401) return { status: "expired" };
-    const windows = (
-      [
-        ["Current session", "5h", "five-hour"],
-        ["Weekly limit", "7d", "weekly"],
-      ] as const
-    ).flatMap(([label, key, kind]) => {
-      const used = Number(
-        response.headers.get(`${LIMITS}-${key}-utilization`) ?? NaN,
-      );
-      if (!Number.isFinite(used)) return [];
-      return [
-        {
-          label,
-          kind,
-          usedPercent: Math.min(100, Math.max(0, used * 100)),
-          resetsAt: resetIso(response.headers.get(`${LIMITS}-${key}-reset`)),
-        },
-      ];
-    });
-    return windows.length
-      ? {
-          status: "ok",
-          ...known,
-          windows,
-          credits: claudeCreditsInUse(response.headers, windows)
-            ? { detail: null }
-            : null,
-        }
-      : {
-          status: "error",
-          message: `Claude usage request failed (HTTP ${response.status}).`,
-          ...known,
-        };
-  } catch {
-    return {
-      status: "error",
-      message: "Claude usage could not be loaded.",
-      ...known,
-    };
+  if (db && hostId) {
+    const cached = cachedClaudeTurnUsage(db, hostId, known);
+    if (cached !== null) return cached;
   }
+  return {
+    status: "error",
+    message: CLAUDE_UPDATES_AFTER_TURN,
+    ...known,
+  };
 }

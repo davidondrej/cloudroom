@@ -1,14 +1,13 @@
-import { browserRequestProblem } from "../browser-request-guard.js";
-import type { Hono } from "hono";
 import {
-  desktopBrowserCreateRequestSchema,
   desktopBrowserAcquireRequestSchema,
+  desktopBrowserCreateRequestSchema,
   desktopBrowserImportCookiesRequestSchema,
   publicApiRoutes,
   typedRoutes,
   type PublicApiSchema,
 } from "@cloudroom/server-contract";
-import type { AppDeps } from "../types.js";
+import type { Context, Hono } from "hono";
+import { browserRequestProblem } from "../browser-request-guard.js";
 import { ApiError } from "../errors.js";
 import {
   acquireDesktopBrowserControl,
@@ -22,78 +21,100 @@ import {
   openDesktopBrowserConnection,
   releaseDesktopBrowserControl,
 } from "../services/desktop-browsers.js";
+import type { AppDeps } from "../types.js";
 
-export function registerDesktopBrowserRoutes(app: Hono, deps: AppDeps) {
-  const { post } = typedRoutes<PublicApiSchema>(app, {
+function installBrowserOriginGuard(
+  app: Hono,
+  deps: AppDeps,
+  paths: readonly string[],
+): void {
+  const middleware = async (context: Context, next: () => Promise<void>) => {
+    const issue = browserRequestProblem(context, deps, {
+      requireJsonForMutation: true,
+    });
+    if (issue) {
+      const code =
+        issue.status === 403 ? "forbidden_origin" : "unsupported_media_type";
+      throw new ApiError(issue.status, code, issue.error);
+    }
+    await next();
+  };
+  for (const routePath of paths) {
+    app.use(routePath, middleware);
+  }
+}
+
+export function registerDesktopBrowserRoutes(app: Hono, deps: AppDeps): void {
+  const endpoints = publicApiRoutes.desktopBrowsers;
+  installBrowserOriginGuard(
+    app,
+    deps,
+    Object.values(endpoints).map((entry) => entry.path),
+  );
+
+  const router = typedRoutes<PublicApiSchema>(app, {
     onValidationError: (message) =>
       new ApiError(400, "invalid_request", message),
   });
-  const routes = publicApiRoutes.desktopBrowsers;
-  for (const route of Object.values(routes)) {
-    app.use(route.path, async (context, next) => {
-      const problem = browserRequestProblem(context, deps, {
-        requireJsonForMutation: true,
-      });
-      if (problem)
-        throw new ApiError(
-          problem.status,
-          problem.status === 403
-            ? "forbidden_origin"
-            : "unsupported_media_type",
-          problem.error,
-        );
-      await next();
-    });
-  }
-  post(routes.listInstances, async (c, input) =>
-    c.json(await listDesktopBrowserInstances(deps, input.hostId)),
+
+  const respondNoStore = async <T>(
+    context: {
+      header(name: string, value: string): void;
+      json(body: T): Response;
+    },
+    work: Promise<T>,
+  ) => {
+    context.header("Cache-Control", "no-store");
+    return context.json(await work);
+  };
+
+  router.post(endpoints.listInstances, async (c, body) =>
+    c.json(await listDesktopBrowserInstances(deps, body.hostId)),
   );
-  post(routes.listTabs, async (c, input) =>
-    c.json(await listDesktopBrowserTabs(deps, input)),
+  router.post(endpoints.listTabs, async (c, body) =>
+    c.json(await listDesktopBrowserTabs(deps, body)),
   );
-  post(routes.createTab, async (c, input) =>
+  router.post(endpoints.createTab, async (c, body) =>
     c.json(
       await createDesktopBrowserTab(
         deps,
-        desktopBrowserCreateRequestSchema.parse(input),
+        desktopBrowserCreateRequestSchema.parse(body),
       ),
     ),
   );
-  post(routes.acquireControl, async (c, input) =>
+  router.post(endpoints.acquireControl, async (c, body) =>
     c.json(
       await acquireDesktopBrowserControl(
         deps,
-        desktopBrowserAcquireRequestSchema.parse(input),
+        desktopBrowserAcquireRequestSchema.parse(body),
       ),
     ),
   );
-  post(routes.openConnection, async (c, input) => {
-    c.header("Cache-Control", "no-store");
-    return c.json(await openDesktopBrowserConnection(deps, input));
-  });
-  post(routes.releaseControl, async (c, input) =>
-    c.json(await releaseDesktopBrowserControl(deps, input, true)),
+  router.post(endpoints.openConnection, (c, body) =>
+    respondNoStore(c, openDesktopBrowserConnection(deps, body)),
   );
-  post(routes.captureTab, async (c, input) => {
-    c.header("Cache-Control", "no-store");
-    return c.json(await captureDesktopBrowserTab(deps, input));
-  });
-  post(routes.revealTab, async (c, input) =>
-    c.json(await desktopBrowserTabAction(deps, input, "reveal")),
+  router.post(endpoints.releaseControl, async (c, body) =>
+    c.json(await releaseDesktopBrowserControl(deps, body, true)),
   );
-  post(routes.closeTab, async (c, input) =>
-    c.json(await desktopBrowserTabAction(deps, input, "close")),
+  router.post(endpoints.captureTab, (c, body) =>
+    respondNoStore(c, captureDesktopBrowserTab(deps, body)),
   );
-  post(routes.listImportSources, async (c, input) =>
-    c.json(await listDesktopBrowserImportSources(deps, input)),
+  router.post(endpoints.revealTab, async (c, body) =>
+    c.json(await desktopBrowserTabAction(deps, body, "reveal")),
   );
-  post(routes.importCookies, async (c, input) => {
-    c.header("Cache-Control", "no-store");
-    return c.json(
-      await importDesktopBrowserCookies(
+  router.post(endpoints.closeTab, async (c, body) =>
+    c.json(await desktopBrowserTabAction(deps, body, "close")),
+  );
+  router.post(endpoints.listImportSources, async (c, body) =>
+    c.json(await listDesktopBrowserImportSources(deps, body)),
+  );
+  router.post(endpoints.importCookies, (c, body) =>
+    respondNoStore(
+      c,
+      importDesktopBrowserCookies(
         deps,
-        desktopBrowserImportCookiesRequestSchema.parse(input),
+        desktopBrowserImportCookiesRequestSchema.parse(body),
       ),
-    );
-  });
+    ),
+  );
 }

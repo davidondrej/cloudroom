@@ -25,7 +25,6 @@ async function harness() {
   });
   const machineAuth = await createMachineAuthService({
     db,
-    dataDir,
     logger: { debug() {}, info() {}, warn() {}, error() {} },
   });
   const serverAccess = {

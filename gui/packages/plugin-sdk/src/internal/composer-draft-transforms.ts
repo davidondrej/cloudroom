@@ -41,11 +41,13 @@ export function setComposerText<Draft extends ComposerDraft>(
     mentions: reconcileComposerMentions(draft.text, text, draft.mentions),
   };
 }
-export function reconcileComposerMentions(
+export function reconcileComposerMentions<
+  Mention extends Pick<ComposerMention, "from" | "to">,
+>(
   currentText: string,
   nextText: string,
-  mentions: readonly ComposerMention[],
-): ComposerMention[] {
+  mentions: readonly Mention[],
+): Mention[] {
   if (currentText === nextText) return [...mentions];
 
   let unchangedPrefixLength = 0;

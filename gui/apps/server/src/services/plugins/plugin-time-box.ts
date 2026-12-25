@@ -1,49 +1,61 @@
 import { CronExpressionParser } from "cron-parser";
 
-export function nextCronRunAt(cron: string, now: number): number {
-  return CronExpressionParser.parse(cron, { currentDate: new Date(now) })
-    .next()
-    .getTime();
+export class TimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TimeoutError";
+  }
 }
 
-export class TimeoutError extends Error {}
+export function nextCronRunAt(cron: string, now: number): number {
+  const parsed = CronExpressionParser.parse(cron, {
+    currentDate: new Date(now),
+  });
+  return parsed.next().getTime();
+}
 
-export async function raceTimeout<T>(
+function withUnrefTimer<T>(
+  timeoutMs: number,
+  run: (schedule: (onExpire: () => void) => void) => Promise<T>,
+): Promise<T> {
+  let handle: NodeJS.Timeout | undefined;
+  const schedule = (onExpire: () => void): void => {
+    handle = setTimeout(onExpire, timeoutMs);
+    handle.unref?.();
+  };
+  return run(schedule).finally(() => {
+    if (handle !== undefined) clearTimeout(handle);
+  });
+}
+
+export function raceTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
   message: string,
 ): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
+  return withUnrefTimer(timeoutMs, (schedule) =>
+    Promise.race([
       promise,
       new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new TimeoutError(message)), timeoutMs);
-        timer.unref?.();
+        schedule(() => reject(new TimeoutError(message)));
       }),
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
+    ]),
+  );
 }
 
-export async function settledWithin(
+export function settledWithin(
   promise: Promise<unknown>,
   timeoutMs: number,
 ): Promise<boolean> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
+  return withUnrefTimer(timeoutMs, (schedule) =>
+    Promise.race([
       promise.then(
         () => true,
         () => true,
       ),
-      new Promise<boolean>((resolvePromise) => {
-        timer = setTimeout(() => resolvePromise(false), timeoutMs);
-        timer.unref?.();
+      new Promise<boolean>((resolve) => {
+        schedule(() => resolve(false));
       }),
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
+    ]),
+  );
 }

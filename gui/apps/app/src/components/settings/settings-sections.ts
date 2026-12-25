@@ -3,7 +3,7 @@ import {
   SETTINGS_ROUTE_PATH,
   getPluginConfigurationRoutePath,
   getSettingsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import type { PluginSettingsEntry } from "./plugin-settings-entries";
 
 export const SETTINGS_NAV_SECTIONS = [
@@ -18,6 +18,7 @@ export const SETTINGS_NAV_SECTIONS = [
   { icon: "Clock", id: "auto-delete", label: "Auto-delete" },
   { icon: "MessageSquare", id: "thread-access", label: "Thread access" },
   { icon: "Bot", id: "providers", label: "Harness" },
+  { icon: "ElectricPlugs", id: "connectors", label: "Connectors" },
   { icon: "Download", id: "import", label: "Import chats" },
   { icon: "FolderOpen", id: "export", label: "Export chats" },
   { icon: "Palette", id: "appearance", label: "Appearance" },
@@ -101,6 +102,7 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroup[] = [
       section("files"),
       plugin("push-notifications", "Notifications"),
       plugin("keep-awake", "Keep Awake"),
+      plugin("streamer-mode", "Streamer mode"),
       section("changelog"),
     ],
   },
@@ -114,6 +116,12 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroup[] = [
       section("defaults"),
       section("limits"),
     ],
+  },
+  {
+    icon: "ElectricPlugs",
+    id: "connectors",
+    label: "Connectors",
+    members: [section("connectors")],
   },
   {
     icon: "Edit",

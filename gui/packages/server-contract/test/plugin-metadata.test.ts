@@ -1,12 +1,7 @@
 import { PLUGIN_METADATA_MAX_BYTES } from "@cloudroom/domain";
 import { describe, expect, it } from "vitest";
 import type { z } from "zod";
-import {
-  createThreadRequestSchema,
-  forkThreadRequestSchema,
-  threadPluginMetadataQuerySchema,
-  updateThreadPluginMetadataRequestSchema,
-} from "../src/api/threads.js";
+import { createThreadRequestSchema, forkThreadRequestSchema, threadPluginMetadataQuerySchema, updateThreadPluginMetadataRequestSchema } from "../src/threads.js";
 
 const createBase = {
   projectId: "project",

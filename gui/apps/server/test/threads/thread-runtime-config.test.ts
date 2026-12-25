@@ -945,7 +945,7 @@ describe("thread runtime config", () => {
           { threadId: thread.id },
         ),
       ).rejects.toThrow(
-        "Provider codex does not support ultracode reasoning level. Supported reasoning levels: low, medium, high, xhigh, max, ultra.",
+        "Provider codex does not support ultracode reasoning level. Supported reasoning levels: low, medium, high, xhigh, max, ultra, persistent.",
       );
     });
   });
@@ -1014,7 +1014,7 @@ describe("thread runtime config", () => {
         entryPath: "SKILL.md",
       });
       expect(command.injectedSkillSources).toEqual([
-        ...["adr-verbatim", "browser-harness", "create-loop", "decisions", "deepapi", "file-tree", "malware-scan"].map(
+        ...["adr-verbatim", "browser-harness", "create-loop", "decisions", "deepapi", "file-tree", "hosting", "malware-scan"].map(
           sharedSkill,
         ),
         {
@@ -1033,7 +1033,7 @@ describe("thread runtime config", () => {
           treeHash: readSkillTreeManifest(sourceRootPath).treeHash,
           entryPath: "SKILL.md",
         },
-        ...["risky-changes", "self-archive", "setup-help"].map(sharedSkill),
+        ...["risky-changes", "self-archive", "setup-help", "storage"].map(sharedSkill),
       ]);
     });
   });
@@ -2045,6 +2045,7 @@ describe("thread runtime config", () => {
       await withTestHarness(async (harness) => {
         const hostId = "host-runtime-plugin-instr";
         seedHostSession(harness.deps, { id: hostId });
+        seedPrimaryHost(harness.deps, hostId);
         const workspacePath = path.join(
           harness.config.dataDir,
           "plugin-instr-workspace",

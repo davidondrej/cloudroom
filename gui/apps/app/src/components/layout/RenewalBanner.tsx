@@ -2,9 +2,9 @@ import { useEffect, useState } from "react";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { billingUrl, reportUpgradePromptClick, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
+import { billingUrl, inNativeApp, reportUpgradePromptClick, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { publishBannerHeight } from "./DesktopUpdateBanner";
 
 const plans = { pro: "Pro", super: "Super", ultra: "Ultra", business: "Business", subscription: "Subscription" };
@@ -43,7 +43,7 @@ function AccountBanner({ plan, failed }: { plan: string; failed: keyof typeof pl
             <strong className="mr-1 text-[16px] font-semibold">{plans[failed]} payment failed.</strong>{" "}
             You’re on Free until your payment goes through.
           </p>
-          <UpdateCard />
+          {!inNativeApp() && <UpdateCard />}
         </div>
       ) : <strong className="text-[16px] font-semibold">{plans[shown]} is active again.</strong>}
     </div>

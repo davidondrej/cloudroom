@@ -116,6 +116,13 @@ export interface AutomationRow {
   updatedAt: number;
 }
 
+/** A wake event fires once and continues its own thread: a timer (`room-cli wake`) or a plan-limit retry. Every other
+ *  automation is a loop. The website's isWakeEvent says the same of Cloud ones. */
+export const isWakeEvent = (
+  row: Pick<AutomationRow, "triggerType" | "runMode" | "targetThreadId">,
+): boolean =>
+  row.triggerType === "once" && row.runMode === "agent" && row.targetThreadId !== null;
+
 export interface AutomationRunRow {
   id: string;
   automationId: string;
@@ -1995,7 +2002,7 @@ export function isAutomationSpawnedThread(db: Db, threadId: string): boolean {
   );
 }
 
-/** A thread's wakes that have not fired yet: one-time loops it made to re-prompt itself. */
+/** How many wake events a thread set for itself have not fired yet. */
 export function countWaitingWakes(db: Db, threadId: string): number {
   const row = stmt(
     db,
@@ -2006,7 +2013,19 @@ export function countWaitingWakes(db: Db, threadId: string): number {
   return row.waiting;
 }
 
-/** The same wake still waiting: a one-time loop that is on, for the same thread, with everything `createAutomation`
+/** A thread's wake events still waiting, soonest first. */
+export function listWaitingWakes(db: Db, threadId: string): AutomationRow[] {
+  return stmt(
+    db,
+    `SELECT ${AUTOMATION_COLUMNS} FROM automations
+      WHERE target_thread_id = ? AND enabled = 1 ORDER BY next_run_at`,
+  )
+    .all(threadId)
+    .map(requiredAutomationRow)
+    .filter(isWakeEvent);
+}
+
+/** The same wake event still waiting: on, for the same thread, with everything `createAutomation`
  *  would store for `input` the same (#3497). */
 export function findWaitingWake(
   db: Db,
@@ -2176,9 +2195,22 @@ export function getThreadReportRun(
                AND NOT EXISTS (
                  SELECT 1 FROM automation_runs o WHERE o.thread_id = @threadId AND o.id <> r.id)
                AND NOT EXISTS (SELECT 1 FROM automations a WHERE a.target_thread_id = @threadId))
-        ORDER BY r.status = 'running' DESC, r.started_at DESC, r.id DESC
+        ORDER BY r.status = 'running' DESC,
+                 EXISTS (SELECT 1 FROM automations a WHERE a.id = r.automation_id AND a.trigger_type = 'once'),
+                 r.started_at DESC, r.id DESC
         LIMIT 1`,
     ).get({ threadId }),
+  );
+}
+
+/** The loop run that started this thread, which a wake event there continues: the wake has no report of its own. */
+export function getStartingRun(db: Db, threadId: string): AutomationRunRow | null {
+  return optionalRunRow(
+    stmt(
+      db,
+      `SELECT ${AUTOMATION_RUN_COLUMNS} FROM automation_runs
+        WHERE id = (SELECT run_id FROM automation_thread_marks WHERE thread_id = ?)`,
+    ).get(threadId),
   );
 }
 
@@ -2306,6 +2338,7 @@ export function listReviewRuns(
        a.name, a.project_id AS projectId, a.target_thread_id AS targetThreadId
      FROM automation_runs r JOIN automations a ON a.id = r.automation_id
      WHERE r.started_at >= ? AND r.status != 'skipped'
+       AND NOT (a.trigger_type = 'once' AND a.run_mode = 'agent' AND a.target_thread_id IS NOT NULL)
      ORDER BY r.started_at DESC, r.id DESC
      LIMIT ?`,
   ).all(args.since, args.limit) as ReviewRunRow[];
@@ -2415,4 +2448,26 @@ export function setReviewed(
       else statement.run(itemId);
     }
   })();
+}
+
+/** Returns the automation ID for a fresh-thread Local run, or null if not spawned by a Local loop. */
+export function getAutomationIdForRunThread(db: Db, threadId: string): string | null {
+  const row = stmt(
+    db,
+    `SELECT automation_id AS automationId FROM automation_thread_marks WHERE thread_id = ?`,
+  ).get(threadId) as { automationId: string } | undefined;
+  return row?.automationId ?? null;
+}
+
+/** Thread IDs spawned by other runs of `automationId`, excluding `keepThreadId`. */
+export function listOtherAutomationRunThreadIds(
+  db: Db,
+  automationId: string,
+  keepThreadId: string,
+): Set<string> {
+  const rows = stmt(
+    db,
+    `SELECT thread_id AS threadId FROM automation_thread_marks WHERE automation_id = ? AND thread_id != ?`,
+  ).all(automationId, keepThreadId) as { threadId: string }[];
+  return new Set(rows.map((row) => row.threadId));
 }

@@ -1,5 +1,12 @@
 import { execFile } from "node:child_process";
-import { constants, createReadStream, existsSync, readdirSync } from "node:fs";
+import {
+  accessSync,
+  constants,
+  createReadStream,
+  existsSync,
+  readdirSync,
+  statSync,
+} from "node:fs";
 import { copyFile, mkdir, open, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, win32 } from "node:path";
@@ -21,12 +28,14 @@ import { assertUsableHostId } from "../hosts/primary-host.js";
 import { parseStoredEvent } from "../threads/thread-data.js";
 import { createClientTurnRequestId } from "../threads/thread-events.js";
 import { requireThisComputer, waitForStart } from "./bb-import.js";
-import { conductorClaims, conductorExport, createMoreThread, isMoreHarness, linkExportFolder, moreSessions, moreTurns, scanT3, type MoreHarness } from "./session-import-more.js";
+import { folderExists, missingDir, scanFiles, type FileScan } from "./session-files.js";
+import { conductorClaims, conductorExport, createMoreThread, isMoreHarness, linkExportFolder, conductorSessions, hermesSessions, moreTurns, piSessions, scanT3, type MoreHarness } from "./session-import-more.js";
+import { antigravitySessions, cursorSessions, opencodeSessions } from "./session-import-agents.js";
 
 export type SessionHarness = "claude-code" | "codex" | MoreHarness;
 export interface NativeSession { harness: SessionHarness; id: string; title: string; cwd: string; updatedAt: number }
 export interface SessionImportResult {
-  imported: { harness: SessionHarness; id: string; threadId: string; title: string }[];
+  imported: { harness: SessionHarness; id: string; threadId: string; projectId: string; title: string }[];
   skipped: { harness: SessionHarness; id: string; title: string; reason: string }[];
 }
 
@@ -45,6 +54,8 @@ export const claudeHome = () => process.env.CLAUDE_CONFIG_DIR || join(homedir(),
 const codexHome = () => process.env.CODEX_HOME || join(homedir(), ".codex");
 const OWN_CODEX_ORIGINATORS = /^(bb|cloudroom|cloud_agents|codex_exec|teleport)/;
 const execFileAsync = promisify(execFile);
+// The Codex app gives each chat without a project its own folder in here. They share one project (#4189).
+const CODEX_SCRATCH = /^(.*[\\/]Documents[\\/]Codex)[\\/]\d{4}-\d\d-\d\d[\\/][^\\/]+$/;
 // Codex's model history adds these to user messages: setup context, AGENTS.md, shell commands, interrupts, image tags.
 const CODEX_CONTEXT = /^(<(environment_context|user_instructions|user_shell_command|user_action|turn_aborted|subagent_notification|skill)>[\s\S]*<\/\2>|# AGENTS\.md instructions for [\s\S]*<\/INSTRUCTIONS>|<\/?image\b[^>]*>)$/i;
 const SCRIPT = "run by a script or another app, Cloudroom included", EMPTY = "with no messages";
@@ -55,7 +66,7 @@ interface CodexLine { at: number; model?: string; user: string | null; reply: st
 let queue: Promise<unknown> = Promise.resolve();
 
 export async function listNativeSessions(deps: AppDeps, claudeDir?: string, left?: LeftOut): Promise<NativeSession[]> {
-  const { sessions: found, t3Error } = await findSessions(deps, await claudeSource(claudeDir), left);
+  const { sessions: found, t3Error } = await findSessions(deps, await claudeSource(claudeDir), { left });
   if (left && t3Error) left.t3Error = t3Error;
   left?.skipped.sort((a, b) => b.updatedAt - a.updatedAt);
   left?.leftOut.sort((a, b) => b.count - a.count);
@@ -77,7 +88,7 @@ function oneAtATime(task: () => Promise<SessionImportResult>): Promise<SessionIm
 
 // `allOrNothing` (`room-cli import --id`): if any chosen chat is gone after the rescan, create nothing.
 export function importNativeSessions(deps: AppDeps, hostId: string, wanted: { harness: SessionHarness; id: string }[], claudeDir?: string, allOrNothing = false): Promise<SessionImportResult> {
-  return oneAtATime(() => run(deps, hostId, wanted, async () => findSessions(deps, await claudeSource(claudeDir)), allOrNothing));
+  return oneAtATime(() => run(deps, hostId, wanted, async () => findSessions(deps, await claudeSource(claudeDir), { wanted }), allOrNothing));
 }
 
 // `room-cli import claude-code --config-dir`: another Claude Code config folder (a CLAUDE_CONFIG_DIR) on this computer.
@@ -110,14 +121,14 @@ async function stageClaudeSession(path: string, copy = true): Promise<string | u
 export async function listConductorExport(deps: AppDeps, path: string): Promise<NativeSession[]> {
   const { sessions, cleanup } = await conductorExport(deps, path);
   await cleanup();
-  return (await unimported(deps, sessions)).map(({ path: _path, native: _native, project: _project, projectName: _projectName, repo: _repo, ...session }) => session);
+  return sessions.filter(await importFilter(deps)).map(({ path: _path, native: _native, project: _project, projectName: _projectName, repo: _repo, ...session }) => session);
 }
 
 export function importConductorExport(deps: AppDeps, hostId: string, path: string): Promise<SessionImportResult> {
   return oneAtATime(async () => {
     const { sessions, cleanup } = await conductorExport(deps, path);
     try {
-      const fresh = await unimported(deps, sessions);
+      const fresh = sessions.filter(await importFilter(deps));
       return await run(deps, hostId, fresh.map(({ harness, id }) => ({ harness, id })), async () => ({ sessions: fresh }));
     } finally {
       await cleanup();
@@ -161,7 +172,7 @@ async function run(deps: AppDeps, hostId: string, wanted: { harness: SessionHarn
       if (session.native?.id) map[`${session.native.harness}:${session.native.id}`] = thread.id;
       await writeFile(mapPath, JSON.stringify(map, null, 2), { mode: 0o600 });
       if (await waitForStart(deps, thread.id) === "error") skip(`Copied to ${thread.id}, but it could not be set up. Open it to retry.`);
-      else result.imported.push({ harness, id, threadId: thread.id, title: session.title });
+      else result.imported.push({ harness, id, threadId: thread.id, projectId: thread.projectId, title: session.title });
     } catch (error) {
       skip(error instanceof Error ? error.message : String(error));
     }
@@ -179,37 +190,79 @@ async function prepare(session: Found, copy: boolean): Promise<{ reason: string 
   return conflict ? { reason: conflict } : { turns };
 }
 
-async function findSessions(deps: AppDeps, claudeDir: string, left?: LeftOut) {
-  const [claude, codex] = await Promise.all([claudeFiles(claudeDir), codexFiles()]);
-  const files = new Map<string, string>([
-    ...claude.map((path) => [`claude-code:${basename(path, ".jsonl")}`, path] as const),
-    ...codex.map((path) => [`codex:${basename(path.replace(/\.zst$/, ""), ".jsonl").slice(-36)}`, path] as const),
+interface ScanOptions {
+  left?: LeftOut;
+  wanted?: { harness: SessionHarness; id: string }[];
+  signal?: AbortSignal;
+  report?: (harness: SessionHarness, sessions: Found[], error?: string) => void;
+}
+
+export async function findSessions(deps: AppDeps, claudeDir: string, { left, wanted, report, signal }: ScanOptions) {
+  const exists: FileScan["exists"] = (folder, look) => folderExists(folder, wanted !== undefined, look);
+  // Resolve cross-app ownership before publishing any counts.
+  const t3 = scanT3(deps, !wanted || wanted.some(item => item.harness === "t3code"), exists);
+  const claimed = new Set([...t3.claimed, ...conductorClaims(deps)]);
+  const fresh = await importFilter(deps);
+  const scan = async (harness: SessionHarness, read: (options: FileScan) => Found[] | Promise<Found[]>) => {
+    const ids = wanted && new Set(wanted.filter(item => item.harness === harness).map(item => item.id));
+    if (ids?.size === 0) return [];
+    let found: Found[];
+    try {
+      const needsProvider = harness === "pi" || harness === "acp-hermes-agent";
+      if (needsProvider) await deps.providerRegistry.whenRegistrationsSettled();
+      found = needsProvider && !deps.providerRegistry.get(harness) ? [] : await read({ harness, ids, signal, exists, exclude: reason => leaveOut(left, harness, reason) });
+    } catch (error) {
+      if (!report && (harness === "claude-code" || harness === "codex")) throw error;
+      deps.logger.warn({ error, harness }, "Chat import scan failed");
+      report?.(harness, [], "Couldn’t read these chats.");
+      return [];
+    }
+    const available = uniqueSessions(ids ? found.filter(chat => ids.has(chat.id)) : found, exists).filter(session => {
+      if (!fresh(session)) return leaveOut(left, harness, "already in Cloudroom");
+      if (claimed.has(`${harness}:${session.id}`)) return leaveOut(left, harness, "listed under T3 Code or Conductor");
+      if (session.skip) left?.skipped.push({ harness, id: session.id, title: session.title, reason: session.skip, updatedAt: session.updatedAt });
+      return !session.skip;
+    });
+    report?.(harness, available, harness === "t3code" ? t3.error : undefined);
+    return available;
+  };
+  const groups = await Promise.all([
+    scan("claude-code", async options => claudeSessions(await claudeFiles(claudeDir), options)),
+    scan("codex", async options => codexSessions(await codexFiles(), options, t3.error)),
+    scan("t3code", () => t3.sessions),
+    scan("pi", piSessions),
+    scan("acp-hermes-agent", hermesSessions),
+    scan("conductor", conductorSessions),
+    scan("acp-antigravity", antigravitySessions),
+    scan("acp-opencode", opencodeSessions),
+    scan("acp-cursor", cursorSessions),
   ]);
-  const t3 = scanT3(deps);
-  const sessions = [...await claudeSessions(claude, left), ...await codexSessions(codex, left, t3.error), ...t3.sessions, ...await moreSessions(deps)];
-  for (const { native } of sessions) if (native?.id) native.path = files.get(`${native.harness}:${native.id}`);
+  if (report) return { sessions: [], t3Error: t3.error };
+  const sessions = groups.flat();
+  if (wanted && sessions.some(chat => chat.native?.id && !chat.native.path)) {
+    const files = new Map<string, string>();
+    const [claude, codex] = await Promise.all([claudeFiles(claudeDir), codexFiles()]);
+    for (const path of claude) files.set(`claude-code:${basename(path, ".jsonl")}`, path);
+    for (const path of codex) files.set(`codex:${basename(path.replace(/\.zst$/, ""), ".jsonl").slice(-36)}`, path);
+    for (const { native } of sessions) if (native?.id && !native.path) native.path = files.get(`${native.harness}:${native.id}`);
+  }
+  return { sessions: sessions.sort((a, b) => b.updatedAt - a.updatedAt), t3Error: t3.error };
+}
+
+function uniqueSessions(sessions: Found[], exists: FileScan["exists"]) {
   // Claude can keep one session under a folder alias and its real path. Keep one copy: one with a typed message, then the
   // newest whose folder still exists. Each chat then gets exactly one outcome, counted once.
-  const better = (a: Found, b: Found) => (!a.skip !== !b.skip ? !a.skip : !existsSync(b.cwd) && existsSync(a.cwd));
+  const better = (a: Found, b: Found) => (!a.skip !== !b.skip ? !a.skip : !exists(b.cwd) && exists(a.cwd));
   const once = new Map<string, Found>();
   for (const session of sessions.sort((a, b) => b.updatedAt - a.updatedAt)) {
-    const key = `${session.harness}:${session.id}`;
+    const key = session.id;
     const kept = once.get(key);
     if (!kept || better(session, kept)) once.set(key, session);
   }
-  const unique = [...once.values()];
-  const claimed = new Set([...t3.claimed, ...conductorClaims(deps)]);
-  const fresh = new Set(await unimported(deps, unique));
-  const available = unique.filter((session) => {
-    if (!fresh.has(session)) return leaveOut(left, session.harness, "already in Cloudroom");
-    if (claimed.has(`${session.harness}:${session.id}`)) return leaveOut(left, session.harness, "listed under T3 Code or Conductor");
-    if (session.skip) left?.skipped.push({ harness: session.harness, id: session.id, title: session.title, reason: session.skip, updatedAt: session.updatedAt });
-    return !session.skip;
-  });
-  return { sessions: available, t3Error: t3.error };
+  return [...once.values()];
 }
 
-async function unimported(deps: AppDeps, sessions: Found[]): Promise<Found[]> {
+async function importFilter(deps: AppDeps) {
   const mapPath = join(deps.config.dataDir, "session-imports.json");
   const map: Record<string, string> = existsSync(mapPath) ? JSON.parse(await readFile(mapPath, "utf8")) : {};
   const known = new Set(deps.db.selectDistinct({ id: events.providerThreadId }).from(events).where(isNotNull(events.providerThreadId)).all().map((row) => row.id));
@@ -217,49 +270,58 @@ async function unimported(deps: AppDeps, sessions: Found[]): Promise<Found[]> {
     const threadId = map[`${harness}:${id}`];
     return threadId !== undefined && getThread(deps.db, threadId)?.deletedAt === null;
   };
-  return sessions.filter((session) => !known.has(session.id) && !imported(session) && !(session.native?.id && imported(session.native)));
+  return (session: Found) => !known.has(session.id) && !imported(session) && !(session.native?.id && imported(session.native));
 }
 
 async function claudeFiles(home: string): Promise<string[]> {
   const root = join(home, "projects");
-  const folders = await readdir(root).catch(() => [] as string[]);
+  const folders = await readdir(root).catch(missingDir);
   return (await Promise.all(folders.map(async (folder) =>
-    (await readdir(join(root, folder)).catch(() => [] as string[])).filter((file) => file.endsWith(".jsonl")).map((file) => join(root, folder, file)))))
+    (await readdir(join(root, folder)).catch(missingDir)).filter((file) => file.endsWith(".jsonl")).map((file) => join(root, folder, file)))))
     .flat();
 }
 
 async function codexFiles(): Promise<string[]> {
   const root = join(codexHome(), "sessions");
-  const files = (await readdir(root, { recursive: true }).catch(() => [] as string[])).filter((file) => /rollout-.*\.jsonl(\.zst)?$/.test(file));
+  const files = (await readdir(root, { recursive: true }).catch(missingDir)).filter((file) => /rollout-.*\.jsonl(\.zst)?$/.test(file));
   const plain = new Set(files);
   return files.filter((file) => !file.endsWith(".zst") || !plain.has(file.slice(0, -4))).map((file) => join(root, file));
 }
 
-async function claudeSessions(files: string[], left?: LeftOut): Promise<Found[]> {
-  return compact(await mapLimit(files, async (path): Promise<Found | null> => {
-    if (basename(path).startsWith("agent-")) return leaveOut(left, "claude-code", "from subagents");
+async function claudeSessions(files: string[], options: FileScan): Promise<Found[]> {
+  const chats = await scanFiles(files, options, async (path, info) => {
+    if (basename(path).startsWith("agent-")) return "from subagents";
     // Stream until the first human message: newer Claude Code can write hundreds of KB of api-request lines before it, a
     // pasted image can make it many MB, and in a chat another session started it can come after MBs of agent work.
     let cwd: string | undefined, first: string | undefined, replied = false;
     for await (const line of readLines(path)) {
-      if (line.isSidechain === true) return leaveOut(left, "claude-code", "from subagents");
-      if (/^sdk/.test(line.entrypoint ?? "")) return leaveOut(left, "claude-code", SCRIPT);
+      if (line.isSidechain === true) return "from subagents";
+      if (/^sdk/.test(line.entrypoint ?? "")) return SCRIPT;
       cwd ??= typeof line.cwd === "string" ? line.cwd : undefined;
       first ??= claudeUserText(line) ?? undefined;
       replied ||= line.type === "assistant" && !String(line.message?.model ?? "").startsWith("<");
       if (cwd && first) break;
     }
-    if (!cwd || (!first && !replied)) return leaveOut(left, "claude-code", EMPTY);
-    if (first?.startsWith(CLAUDE_SUMMARY)) return leaveOut(left, "claude-code", "that summarize other chats");
-    const id = basename(path, ".jsonl"), tail = await tailLines(path, 64 * 1024);
+    if (!cwd || (!first && !replied)) return EMPTY;
+    if (first?.startsWith(CLAUDE_SUMMARY)) return "that summarize other chats";
+    const id = basename(path, ".jsonl"), tail = await tailLines(path, 64 * 1024, info.size);
+    // Claude Desktop can move a chat to another folder: it moves the file under that folder's name and newer lines carry the
+    // new cwd (#4690). Use the newest such cwd while it is still a folder we can open; otherwise the first cwd, as before.
+    const own = (dir: unknown) => typeof dir === "string" && dir.replace(/[^a-zA-Z0-9]/g, "-") === basename(dirname(path));
+    const moved = own(cwd) ? undefined : [...tail].reverse().find((line) => own(line.cwd))?.cwd as string | undefined;
     const named = (type: string, field: string) => [...tail].reverse().find((line) => line.type === type && typeof line[field] === "string" && line[field] !== "New session")?.[field] as string | undefined;
     const title = named("custom-title", "customTitle") ?? named("ai-title", "aiTitle") ?? named("summary", "summary");
     // Claude rewrites the file with bookkeeping lines on exit and reopen, so its mtime can be days after the chat.
-    const updatedAt = await lastMessageAt(path, (line) => line.isSidechain !== true && (line.type === "assistant" || claudeUserText(line) !== null));
+    const updatedAt = await lastMessageAt(path, info, (line) => line.isSidechain !== true && (line.type === "assistant" || claudeUserText(line) !== null), tail);
     // Claude replied, but to slash commands, images, or other agents only: the import would bring over nothing, so say why.
     const skip = first ? undefined : "No message typed by a person, only slash commands, images, or messages from other agents or apps.";
-    return { harness: "claude-code", id, title: shorten(title ?? first ?? id), cwd: movedClaudeFolder(stripWindowsVerbatimPrefix(cwd)), updatedAt, path, ...skip ? { skip } : {} };
-  }));
+    return { id, title: shorten(title ?? first ?? id), cwd, moved, updatedAt, path, ...skip ? { skip } : {} };
+  });
+  return chats.map(({ moved, ...chat }) => ({ ...chat, cwd: movedClaudeFolder(stripWindowsVerbatimPrefix(moved && options.exists(moved, canOpen) ? moved : chat.cwd)) }));
+}
+
+function canOpen(folder: string): boolean {
+  try { accessSync(folder, constants.R_OK | constants.X_OK); return statSync(folder).isDirectory(); } catch { return false; }
 }
 
 // Rust's fs::canonicalize() (used by Codex on Windows) writes \\?\C:\... paths, which host-path validation rejects.
@@ -270,36 +332,62 @@ export function stripWindowsVerbatimPrefix(path: string): string {
 // Claude Desktop on Windows moved its folders from %APPDATA%\Claude to %LOCALAPPDATA%\Claude-Data\<package>, so older chats
 // name a folder that is gone (#2314). Use the same folder in its new place when exactly one exists. Claude resumes a session
 // from any project folder, so the chat keeps its history there. Tests pass `fs`, as Windows paths can't exist elsewhere.
-const disk = { exists: (path: string) => existsSync(path), list: (dir: string) => { try { return readdirSync(dir); } catch { return []; } } };
+const disk = {
+  stat: (path: string) => statSync(path, { throwIfNoEntry: false }),
+  list: (dir: string) => readdirSync(dir),
+};
 export function movedClaudeFolder(cwd: string, platform = process.platform, env = process.env, fs = disk): string {
   if (platform !== "win32" || !env.APPDATA || !env.LOCALAPPDATA) return cwd;
   const old = win32.join(env.APPDATA, "Claude", "\\"), path = win32.normalize(cwd), base = win32.join(env.LOCALAPPDATA, "Claude-Data");
-  if (path.length <= old.length || !path.toLowerCase().startsWith(old.toLowerCase()) || fs.exists(cwd)) return cwd;
-  const found = fs.list(base).map((name) => win32.join(base, name, path.slice(old.length))).filter((folder) => fs.exists(folder));
-  return found.length === 1 ? found[0]! : cwd;
+  if (
+    path.length <= old.length ||
+    !path.toLowerCase().startsWith(old.toLowerCase())
+  )
+    return cwd;
+  try {
+    if (fs.stat(cwd)?.isDirectory()) return cwd;
+    const found = fs
+      .list(base)
+      .map((name) => win32.join(base, name, path.slice(old.length)))
+      .filter((folder) => fs.stat(folder)?.isDirectory());
+    return found.length === 1 ? found[0]! : cwd;
+  } catch {
+    return cwd;
+  }
 }
 
-async function codexSessions(files: string[], left?: LeftOut, t3Error?: string): Promise<Found[]> {
+async function codexSessions(files: string[], options: FileScan, t3Error?: string): Promise<Found[]> {
   const names = new Map<string, string>();
   for (const line of (await readFile(join(codexHome(), "session_index.jsonl"), "utf8").catch(() => "")).split("\n")) {
     const entry = parseLine(line);
     if (typeof entry?.id === "string" && typeof entry.thread_name === "string") names.set(entry.id, entry.thread_name);
   }
-  return compact(await mapLimit(files, async (path): Promise<Found | null> => {
-    let lines = await headLines(path, 512 * 1024);
+  const chats = await scanFiles(files, options, async (path, info) => {
+    const compressed = path.endsWith(".zst");
+    let lines = await headLines(path, 96 * 1024, info.size);
+    const truncated = compressed || info.size >= 96 * 1024;
+    const largeHeader = truncated && !lines.length;
+    if (largeHeader) lines = await headLines(path, 512 * 1024, info.size);
     const meta = lines[0]?.type === "session_meta" ? lines[0].payload : null;
-    if (!meta?.id || typeof meta.cwd !== "string" || !meta.cwd) return leaveOut(left, "codex", EMPTY);
-    if (!["cli", "vscode", "appServer"].includes(meta.source) || OWN_CODEX_ORIGINATORS.test(meta.originator ?? "")) return leaveOut(left, "codex", SCRIPT);
-    // Without T3's database we can't tell which of its transcripts belong to deleted chats or subagents.
-    if (t3Error && /^t3[ _-]?code$/i.test(meta.originator ?? "")) return leaveOut(left, "codex", "from T3 Code while its database is unreadable");
+    if (!meta?.id || typeof meta.cwd !== "string" || !meta.cwd) return EMPTY;
+    if (!["cli", "vscode", "appServer"].includes(meta.source) || OWN_CODEX_ORIGINATORS.test(meta.originator ?? "")) return SCRIPT;
+    // Response-only text can be superseded by a canonical event later in the same turn.
+    if (truncated && !largeHeader && !lines.some(line => codexMessage(line, "UserMessage", "event"))) {
+      lines = await headLines(path, 512 * 1024, info.size);
+    }
     let first = await firstCodexUser(lines);
-    // A big pasted image or log can push the first message past the short head, so retry with up to 4 MB.
-    if (!first && (path.endsWith(".zst") || (await stat(path)).size > 512 * 1024)) { lines = await headLines(path, 4 * 1024 * 1024); first = await firstCodexUser(lines); }
+    if (!first && (compressed || info.size > 512 * 1024)) { lines = await headLines(path, 4 * 1024 * 1024, info.size); first = await firstCodexUser(lines); }
     // A turn ran but no message is readable: still list it, so the import says why instead of hiding it.
-    if (!first && !lines.some((line) => line.type === "turn_context")) return leaveOut(left, "codex", EMPTY);
+    if (!first && !lines.some((line) => line.type === "turn_context")) return EMPTY;
     // On Windows the mtime often stays at the session start while Codex appends. Compressed files fall back to it.
-    const updatedAt = await lastMessageAt(path, (line) => (["event", "response"] as const).some((format) => codexMessage(line, "UserMessage", format) || codexMessage(line, "AgentMessage", format)));
-    return { harness: "codex", id: meta.id, title: shorten(names.get(meta.id) ?? first ?? "Untitled Codex chat"), cwd: stripWindowsVerbatimPrefix(meta.cwd), updatedAt, path };
+    const updatedAt = await lastMessageAt(path, info, (line) => (["event", "response"] as const).some((format) => codexMessage(line, "UserMessage", format) || codexMessage(line, "AgentMessage", format)));
+    const cwd = stripWindowsVerbatimPrefix(meta.cwd), project = cwd.match(CODEX_SCRATCH)?.[1];
+    return { id: meta.id, title: shorten(first ?? "Untitled Codex chat"), cwd, ...project ? { project, projectName: "Codex chats" } : {}, updatedAt, path, fromT3: /^t3[ _-]?code$/i.test(meta.originator ?? "") };
+  });
+  return compact(chats.map(({ fromT3, ...chat }) => {
+    if (t3Error && fromT3) return options.exclude("from T3 Code while its database is unreadable");
+    const name = names.get(chat.id);
+    return name === undefined ? chat : { ...chat, title: shorten(name) };
   }));
 }
 
@@ -371,12 +459,19 @@ async function firstCodexUser(lines: Line[]): Promise<string | null> {
   return null;
 }
 // The last message's time; a big /compact summary or tool output can push it out of the short tail, so retry with 4 MB.
-async function lastMessageAt(path: string, isMessage: (line: Line) => boolean): Promise<number> {
-  for (const bytes of path.endsWith(".zst") ? [] : [64 * 1024, 4 * 1024 * 1024]) {
-    const at = (await tailLines(path, bytes)).filter(isMessage).map((line) => Date.parse(line.timestamp)).filter((time) => !Number.isNaN(time)).at(-1);
-    if (at !== undefined) return at;
+async function lastMessageAt(path: string, info: { size: number; mtimeMs: number }, isMessage: (line: Line) => boolean, tail?: Line[]): Promise<number> {
+  if (path.endsWith(".zst")) return info.mtimeMs;
+  for (const bytes of [64 * 1024, 4 * 1024 * 1024]) {
+    const lines = tail ?? await tailLines(path, bytes, info.size);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i]!;
+      const time = isMessage(line) ? Date.parse(line.timestamp) : NaN;
+      if (!Number.isNaN(time)) return time;
+    }
+    if (info.size <= bytes) break;
+    tail = undefined;
   }
-  return (await stat(path)).mtimeMs;
+  return info.mtimeMs;
 }
 
 // Scan complete pairs once. A regex retries from every opening tag when the closing tag is missing.
@@ -511,13 +606,12 @@ export async function* readLines(path: string): AsyncGenerator<Line> {
   }
 }
 
-export async function headLines(path: string, bytes: number): Promise<Line[]> {
-  const text = path.endsWith(".zst") ? await zstdHead(path, bytes).catch(() => "") : await readSlice(path, 0, bytes);
+export async function headLines(path: string, bytes: number, size: number): Promise<Line[]> {
+  const text = path.endsWith(".zst") ? await zstdHead(path, bytes).catch(() => "") : await readSlice(path, 0, Math.min(bytes, size));
   return compact(text.split("\n").slice(0, text.length < bytes ? undefined : -1).map(parseLine));
 }
 
-export async function tailLines(path: string, bytes: number): Promise<Line[]> {
-  const size = (await stat(path)).size;
+export async function tailLines(path: string, bytes: number, size: number): Promise<Line[]> {
   const text = await readSlice(path, Math.max(0, size - bytes), Math.min(size, bytes));
   return compact(text.split("\n").slice(size > bytes ? 1 : 0).map(parseLine));
 }
@@ -525,7 +619,7 @@ export async function tailLines(path: string, bytes: number): Promise<Line[]> {
 async function readSlice(path: string, start: number, bytes: number): Promise<string> {
   const file = await open(path, "r");
   try {
-    const buffer = Buffer.alloc(Math.max(0, Math.min(bytes, (await file.stat()).size - start)));
+    const buffer = Buffer.alloc(bytes);
     const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
     return buffer.subarray(0, bytesRead).toString("utf8");
   } finally {
@@ -552,15 +646,6 @@ export function shorten(text: string): string {
   const line = text.split("\n").map((part) => part.trim()).find(Boolean)?.replace(/( \(fork\))+$/, "") ?? "Imported chat";
   return line.length > 80 ? `${line.slice(0, 77)}…` : line;
 }
-export async function mapLimit<T, R>(items: T[], task: (item: T) => Promise<R>, limit = 16): Promise<R[]> {
-  const results: R[] = new Array(items.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) { const index = next++; results[index] = await task(items[index]!); }
-  }));
-  return results;
-}
-
 export function compact<T>(items: (T | null | undefined)[]): T[] {
   return items.filter((item): item is T => item != null);
 }

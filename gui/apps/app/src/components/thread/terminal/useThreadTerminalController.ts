@@ -27,7 +27,7 @@ import {
 import {
   shouldCloseUnretainedDisconnectedTerminalSession,
   shouldShowRetainedTerminalSession,
-} from "@/lib/terminal-session-visibility";
+} from "@/lib/threads/threads";
 import { normalizeTerminalTitle } from "./thread-terminal-title";
 import type { TerminalCreateTarget } from "@cloudroom/server-contract";
 

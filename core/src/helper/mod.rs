@@ -734,6 +734,10 @@ async fn run(folder: PathBuf) -> Result<()> {
 impl Previews {
     /// One check; returns how long to rest before the next.
     async fn pass(&mut self) -> Duration {
+        if jobs::dark_wake().await {
+            let _ = status(&self.folder, json!({"state": "offline"}));
+            return Duration::from_secs(5);
+        }
         match self.check().await {
             Ok(()) => {
                 self.delay = 2;

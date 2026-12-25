@@ -12,7 +12,7 @@ script Run a stored server-side script and capture stdout/stderr/exit.
 
 Use the top-level `room-cli loop` command; `room-cli automation` is the same command. The CLI routes it to this plugin.
 
-A timer or reminder for the current thread needs one line: `room-cli wake <when> "<prompt>"`. It re-prompts this thread once, on its own agent; `<when>` is a delay (`5m`, `2h`, `24h`) or a time, and it fires within about a minute of then. Late? `loop show` says why it waits. It makes a one-time loop, so `list`, `update`, and `delete` work on it; a week after it ran with no error, it leaves the list. A thread a loop started can wake itself too, with up to 5 wakes waiting.
+A timer or reminder is a wake event, not a loop: `room-cli wake <when> "<prompt>"`. It re-prompts this thread once, on its own agent; `<when>` is a delay (`5m`, `2h`, `24h`) or a time, and it fires within about a minute of then. `room-cli wake list` shows the ones still waiting, and why one is late; `room-cli wake cancel <id>` cancels one. A thread a loop started can wake itself too, with up to 5 waiting.
 
 Pass `--project` explicitly for every automation command. Inside a thread, automations are stamped origin `agent` and record the creating thread automatically. Automation-spawned threads cannot create automations.
 
@@ -27,7 +27,7 @@ The project's repo follows its template, and each Cloud thread started from this
 A cloud `--script`/`--script-file` runs first, as the agent in the project folder, for up to 60 seconds, with bash unless its `#!` line names another program (say, `python3`): in the automation's own sandbox with fresh threads (set up once, asleep between checks), else in the thread's sandbox. Empty output skips the run with no agent turn; any output is added to the prompt; a non-zero exit is a failed run. The script keeps its own state (say, a cursor file) in that sandbox, in the folder `$ROOM_LOOP_STATE` (exit 2 if it is unset), and needs its logins there too. Never keep state in `~/.cache` or `/tmp`: a sandbox rebuilt from its saved copy loses them.
 
 ```bash
-room-cli loop create --cloud --project <id> --name "..." --prompt "..." --provider <id> --model <model> [--reasoning <level>] (--cron "<expr>" --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]]
+room-cli loop create --cloud --project <id> --name "..." --prompt "..." --provider <id> --model <model> [--reasoning <level>] (--cron "<expr>" --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--single-pin]
 room-cli loop create --cloud --thread <cloudThreadId> --same-thread --name "..." --prompt "..." (--cron ... | --at ... | --in ...)
 room-cli loop list --cloud [--thread <cloudThreadId>] [--active]
 ```
@@ -39,6 +39,7 @@ One loop can take turns between agents: repeat `--agent provider,model[,level]` 
 Optional controls (scheduled agent loops, Local and Cloud):
 - `--if-changed [branch]` (`--no-if-changed` on `update`): check remote `HEAD` before waking any sandbox or spawning a thread. Skips silently when unchanged; injects new commits in `<git_changes>` when changed. Cloud allows schedules down to every 5 minutes with `--if-changed`.
 - `--backoff [--max-interval 24h]` (`--no-backoff` on `update`): after 3 consecutive quiet `done` reports, double the interval up to `max-interval`; resets on `acted`/`needs-you` or manual `run`.
+- `--single-pin` (`--no-single-pin` on `update`): fresh-thread agent loops only (off by default). When a run pins itself, Cloudroom automatically unpins earlier pinned threads from that same loop; old threads stay unarchived in Review.
 - `room-cli loop report ... --next 15m|24h`: override only the next run of a scheduled loop, then snap back to its normal cron.
 
 `list --project <id>` also shows that project's Cloud loops; `list --cloud` shows them for every project.
@@ -83,7 +84,7 @@ injected variables, or diagnose retries, timeouts, restarts, and silent runs.
 Managing:
 
 ```bash
-room-cli loop list --project <id> [--active]   # --active: leave out paused and finished loops, like done wakes
+room-cli loop list --project <id> [--active]   # --active: leave out paused and finished loops
 room-cli loop show <loopId> --project <id>
 room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [agent or script execution flags] (omitted settings are kept)
 room-cli loop pause <loopId> --project <id>
@@ -93,10 +94,10 @@ room-cli loop runs <loopId> --project <id> [--limit <count>] [--output <runId>]
 room-cli loop delete <loopId> --project <id> --yes
 room-cli loop templates
 room-cli loop create --template <id> --project <id> [--local]
-room-cli loop settings [--stop-at-limit on|off] [--fallback on|off]
+room-cli loop settings [--stop-at-limit on|off] [--fallback on|off] [--agent <provider,model[,level]>...]   # at a plan limit, loops run on the first connected, free one of these agents
 ```
 
-Priority is P1 (essential) to P4 (niche); `--priority` works on `create` and `update`, Local and Cloud, and loops start at P3. A fresh-thread Cloud loop gets only the API keys picked with `--secrets KEY,.env|none|all` (`.env` is the project's .env files): pick only what its prompt and script need. Any picked list, even `.env` or `none`, blocks `room-cli mac` in its runs, so a job that needs the Mac keeps all keys: make or widen it from a Cloud thread with all keys or the desktop CLI, since a thread with picked keys passes them on and can't widen a loop. A template makes a Cloud loop on paid plans and a Local loop by default on Free (override with `--cloud` or `--local`), and fills in its name, prompt, schedule, agent (the project's default when its own isn't set up), and priority; any flag you pass wins. A Cloud one runs from the project's newest Cloud thread, else a new one. `runs <cloudLoopId>` lists what each Cloud run reported. `settings` reads or sets whether Cloud loops wait at their agent's plan limit, and whether a fresh-thread loop at a Claude or Codex limit runs on the other one with the model of the same level (both on by default).
+Priority is P1 (essential) to P4 (niche); `--priority` works on `create` and `update`, Local and Cloud, and loops start at P3. A fresh-thread Cloud loop gets only the API keys picked with `--secrets KEY,.env|none|all` (`.env` is the project's .env files): pick only what its prompt and script need. Mac access is separate: off once keys are picked, `--allow-mac` turns it on. Named environments never get it, and a thread can't give a loop keys or Mac access it lacks. A template makes a Cloud loop on paid plans and a Local loop by default on Free (override with `--cloud` or `--local`), and fills in its name, prompt, schedule, agent (the project's default when its own isn't set up), and priority; a schedule or priority of the template's other copies that differs from the template's wins over it, and any flag you pass wins. A Cloud one runs from the project's newest Cloud thread, else a new one. `runs <cloudLoopId>` lists what each Cloud run reported. `settings` reads or sets whether Cloud loops wait at their agent's plan limit, and whether a fresh-thread loop at a Claude or Codex limit runs on the other one with the model of the same level (both on by default).
 
 For partial updates, mode replacement, execution targets, or damaged records,
 read [references/updates.md](references/updates.md). Every command supports `--json`.

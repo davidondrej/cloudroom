@@ -4,8 +4,8 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { PromptStackCard, PROMPT_STACK_CARD_ROW_HEIGHT, PROMPT_STACK_INLAY_SEGMENT_CLASS } from "@/components/promptbox/banner/PromptStackCard";
 import { BannerActionSlot, PromptBannerActionButton } from "@/components/promptbox/banner/prompt-banner-actions";
 import type { ModelPickerOption } from "@/components/pickers/model-picker-option";
-import { reasoningLevelLabel } from "@/lib/reasoning-labels";
-import { RoomHttpError } from "@/lib/sdk";
+import { reasoningLevelLabel } from "@/lib/composer/labels";
+import { RoomHttpError } from "@/lib/net/sdk";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 
 type Choice = { model: string; reasoning: string };

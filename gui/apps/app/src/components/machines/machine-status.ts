@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Host, MachineLifecycle } from "@cloudroom/domain";
 import type { HostPlatform } from "@cloudroom/host-daemon-contract";
-import { formatRelativeTime } from "@/lib/relative-time";
+import { formatRelativeTime } from "@/lib/threads/time";
 
 export type MachineStatusTone = "online" | "attention" | "failed" | "offline";
 

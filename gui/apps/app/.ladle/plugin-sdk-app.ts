@@ -1,5 +1,5 @@
 export { experimental_THREAD_ACTION_GROUPS } from "../../../packages/plugin-sdk/src/thread-action-groups";
-import { pluginSdkAppImplementation } from "../src/lib/plugin-sdk-app-impl";
+import { pluginSdkAppImplementation } from "@/lib/plugins/sdk-app";
 
 export type * from "@cloudroom/plugin-sdk";
 
@@ -12,6 +12,7 @@ export const {
   experimental_FileLink,
   UrlLink,
   experimental_NewThreadComposer,
+  experimental_useThreadVoice,
   experimental_ProviderModelPicker,
   experimental_PermissionModePicker,
   experimental_BranchPicker,

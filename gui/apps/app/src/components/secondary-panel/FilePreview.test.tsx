@@ -19,7 +19,7 @@ import { SecondaryPanelFilePreview } from "@/components/right-panel/tabs/file-pr
 import {
   PierreWorkerPoolGateContext,
   type PierreWorkerPoolGate,
-} from "@/lib/pierre-worker-pool-gate";
+} from "@/lib/diffs/worker-gate";
 
 interface MockPierreFileProps {
   file: {

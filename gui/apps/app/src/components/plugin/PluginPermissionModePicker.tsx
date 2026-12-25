@@ -13,48 +13,41 @@ export function PluginPermissionModePicker({
   disabled,
   className,
 }: ExperimentalPermissionModePickerProps) {
-  const resolvedRouting = useMemo(
+  const executionRouting = useMemo(
     () => resolvePluginExecutionRouting(routing),
     [routing],
   );
-  const controlledKey = `${resolvedRouting.key}\0${providerId}\0${value}`;
-  const controller = useThreadCreationOptions({
+  const resetKey = `${executionRouting.key}\0${providerId}\0${value}`;
+
+  const optionsState = useThreadCreationOptions({
     scope: "component-local",
     initialProviderId: providerId,
     initialPermissionMode: value,
-    resetKey: controlledKey,
-    resolveProviderRouting: () => resolvedRouting.query,
+    resetKey,
+    resolveProviderRouting: () => executionRouting.query,
   });
-  const providerMatches =
-    providerId.length > 0 && controller.selectedProviderId === providerId;
+
+  const isTargetProvider =
+    providerId.length > 0 && optionsState.selectedProviderId === providerId;
+  const resolvedMode = optionsState.permissionMode;
+  const isVerified = optionsState.permissionModeIsVerified;
 
   useEffect(() => {
-    if (
-      providerMatches &&
-      controller.permissionModeIsVerified &&
-      controller.permissionMode !== value
-    ) {
-      onChange(controller.permissionMode);
-    }
-  }, [
-    controller.permissionMode,
-    controller.permissionModeIsVerified,
-    onChange,
-    providerMatches,
-    value,
-  ]);
+    if (!isTargetProvider || !isVerified || resolvedMode === value) return;
+    onChange(resolvedMode);
+  }, [isTargetProvider, isVerified, onChange, resolvedMode, value]);
 
-  if (!providerMatches) return null;
+  if (!isTargetProvider) return null;
 
   return (
     <PermissionModePicker
-      value={controller.permissionMode}
-      options={controller.permissionModeOptions}
+      value={resolvedMode}
+      options={optionsState.permissionModeOptions}
       onChange={onChange}
-      supported={controller.permissionModeOptions.length > 0}
+      supported={optionsState.permissionModeOptions.length > 0}
       showWhenSingleOption
       align={align}
-      disabled={disabled || !controller.permissionModeIsVerified}
+      disabled={Boolean(disabled) || !isVerified}
       className={className}
     />
   );

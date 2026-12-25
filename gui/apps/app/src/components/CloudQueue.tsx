@@ -7,6 +7,7 @@ import { SidebarMenuItem } from "@/components/ui/sidebar";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
+import { InviteTicket, useInviteOffer } from "@/components/InviteTicket";
 import { UpgradeTip } from "@/components/UpgradeTip";
 import { inNativeApp, openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
 import { useCreditsCohort, useHiddenUntil, usePopup } from "@/lib/popups";
@@ -66,10 +67,12 @@ export function CloudLimitCard({ limit, onUseLocal }: { limit: { kind: "credits"
       <Icon name="Cloud" className="mt-0.5 size-4 shrink-0 text-warning-text" aria-hidden />
       <div className="min-w-0 flex-1">
         <p className="text-sm font-medium text-foreground">
-          {limit.kind === "threads" ? "You used Free's 10 Cloud threads this month" : "You used Free's Cloud Credits this month"}
+          {limit.kind === "threads"
+            ? day ? "You used Free's 10 Cloud threads this month" : "You used Free's 10 Cloud threads"
+            : day ? "You used Free's Cloud Credits this month" : "You used Free's Cloud Credits"}
         </p>
         <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-          {day ? `Cloud starts again on ${day}.` : "Cloud starts again when your credits refill."} Local threads are free and unlimited, so you can keep going right now.
+          {day ? `Cloud starts again on ${day}.` : !inNativeApp() && "Add credits or upgrade to keep running Cloud threads."} Local threads are free and unlimited, so you can keep going right now.
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">
           {!inNativeApp() && <Button type="button" size="sm" onClick={() => openUpgrade("limit_notice")}>
@@ -80,7 +83,7 @@ export function CloudLimitCard({ limit, onUseLocal }: { limit: { kind: "credits"
             <Icon name="Laptop" aria-hidden />
             Run it on Local
           </Button>
-          <span className="text-xs text-muted-foreground">Pro is $50/month</span>
+          {!inNativeApp() && <span className="text-xs text-muted-foreground">Pro is $50/month</span>}
         </div>
       </div>
     </section>
@@ -133,10 +136,11 @@ const share = (used: number, limit: number) => limit > 0 ? Math.min(used / limit
  *  right, so extra reads as used last, as it is (ADR 0317). Without extra credits it is the plan's bar alone. */
 /** When plan credits refill, all at once (ADR 20261108-142517). A paid plan's wait for that payment, charged during
  *  the day, so it's late only once the day is over. Older websites send none. */
-export function refillText(resetsAt: string | null | undefined, now = Date.now()) {
+export function refillText(resetsAt: string | null | undefined, now = Date.now(), plan?: string | null) {
   const date = refillDate(resetsAt, now);
   if (date) return `Your credits refill on ${date}.`;
-  return resetsAt ? "Your credits refill once your next payment goes through." : "Your credits refill every month.";
+  if (resetsAt) return "Your credits refill once your next payment goes through.";
+  return plan === "free" ? "One-time starter credits." : "Your credits refill every month.";
 }
 
 /** The refill day, like "Dec 24"; null when unknown or that payment is late. */
@@ -159,7 +163,9 @@ export function CreditsBar({ plan, limit, extra, extraTotal, className, planClas
  *  20261118-090000): a new user isn't greeted by a meter. Then the chevron shrinks the card to the one-line meter for
  *  72 hours on this Mac, then it opens again. It also opens once credits run low (80% used, no extra credits): a shrink
  *  from before then doesn't count, but one made while low survives a refill. Extra credits (ADR 0328) count like
- *  Settings. Paid plans see the meter once plan + extra credits left drop under 25% of the plan, so a big pack hides it. */
+ *  Settings. Paid plans see the meter once plan + extra credits left drop under 25% of the plan, so a big pack hides it.
+ *  Happy users also get the friend invite ticket right above it (docs/scopes/invites.md). Free's card is its one-line
+ *  meter meanwhile, so both fit a small window. */
 const SHRUNK_KEY = "cloudroom.planCard.shrunkUntil", SHRUNK_LOW_KEY = "cloudroom.planCard.shrunkLowUntil";
 const SHRINK_MS = 72 * 3_600_000;
 
@@ -170,11 +176,12 @@ export function PlanCard() {
   const free = usage?.plan === "free";
   const hidden = !usage || used === null || Math.max(0, limit - used) + Math.max(0, usage.extraCredits ?? 0) > (free ? 0.2 : 0.25) * limit;
   useUpgradePromptViewed(hidden ? null : "plan_card");
+  const offer = useInviteOffer(!hidden), ticket = offer && <InviteTicket {...offer} />;
   if (!usage || used === null || hidden) return null;
-  if (!free) return <PlanMeter plan={usage.plan} used={used} limit={limit} extra={usage.extraCredits ?? 0} extraTotal={usage.extraCreditsTotal ?? 0} />;
+  if (!free) return <>{ticket}<PlanMeter plan={usage.plan} used={used} limit={limit} extra={usage.extraCredits ?? 0} extraTotal={usage.extraCreditsTotal ?? 0} /></>;
   const extra = Math.max(0, usage.extraCredits ?? 0), extraTotal = usage.extraCreditsTotal ?? 0, planLeft = Math.max(0, limit - used);
   const low = extra === 0 && share(used, limit) >= 0.8, shrunk = low ? lowShrink : calmShrink;
-  if (shrunk.hidden) return <PlanMeter plan="free" used={used} limit={limit} extra={extra} extraTotal={extraTotal} onExpand={shrunk.show} />;
+  if (ticket || shrunk.hidden) return <>{ticket}<PlanMeter plan="free" used={used} limit={limit} extra={extra} extraTotal={extraTotal} onExpand={ticket ? undefined : shrunk.show} /></>;
   return (
     <section aria-label="Free plan" className="rounded-lg border border-border bg-surface-raised-solid p-3">
       <p className="flex items-center justify-between text-xs text-muted-foreground">
@@ -192,7 +199,7 @@ export function PlanCard() {
         <p className="mb-1.5 text-sm text-foreground"><span className={cn("font-semibold", low && "text-warning")}>{Math.floor(planLeft + extra).toLocaleString("en-US")}</span> Cloud Credits left</p>
         {extra > 0
           ? <CreditsBar className="h-1 bg-foreground/10" plan={planLeft} limit={limit} extra={extra} extraTotal={extraTotal} planClassName="bg-primary" edgeClassName="border-surface-raised-solid" />
-          : <div className="h-1 overflow-hidden rounded-full bg-foreground/10"><div className={cn("h-full rounded-full", low ? "bg-warning" : "bg-primary")} style={{ width: `${share(planLeft, limit) * 100}%` }} /></div>}
+          : <div className="h-1 overflow-hidden rounded-full bg-foreground/10"><div className={cn("h-full rounded-full", low ? "bg-warning" : "bg-primary")} style={{ width: `${limit > 0 ? share(planLeft, limit) * 100 : 0}%` }} /></div>}
       </div>
       {!inNativeApp() && <div className="mt-3 flex justify-end">
         <Button type="button" size="sm" className="h-7 gap-1 px-2.5 text-xs" onClick={() => openUpgrade("plan_card")}>Get more credits<Icon name="ArrowRight" aria-hidden /></Button>
@@ -221,7 +228,7 @@ function PlanMeter({ plan, used, limit, extra, extraTotal, onExpand }: { plan: s
       {extra > 0
         ? <CreditsBar className="mt-1.5 h-1 bg-foreground/10" plan={planLeft} limit={limit} extra={extra} extraTotal={extraTotal} planClassName={calm ? "bg-primary" : "bg-warning"} edgeClassName="border-sidebar" />
         : <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-foreground/10">
-          <div className={cn("h-full rounded-full", out ? "bg-destructive" : calm ? "bg-primary" : "bg-warning")} style={{ width: `${share(planLeft, limit) * 100}%` }} />
+          <div className={cn("h-full rounded-full", out ? "bg-destructive" : calm ? "bg-primary" : "bg-warning")} style={{ width: `${limit > 0 ? share(planLeft, limit) * 100 : 0}%` }} />
         </div>}
     </div>
   );
@@ -278,7 +285,7 @@ export function CreditsExplainer() {
 }
 
 const PRO_REASONS = [
-  "Pro gives you 55,000 Cloud Credits a month. Free gives you 1,000.",
+  "Pro gives you 55,000 Cloud Credits a month. Free gives you 1,000 one-time.",
   "Pro runs up to 50 concurrent Cloud agents and 20 active Loops. Free runs 5 and 2.",
   "Pro gets priority ahead of Free accounts when Cloud servers get busy.",
   "Pro keeps your chat history up to 1 year. Free keeps 7 days.",

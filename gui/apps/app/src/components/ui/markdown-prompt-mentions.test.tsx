@@ -185,4 +185,56 @@ describe("MarkdownPreview prompt mentions", () => {
       Array.from(container.querySelectorAll("p"), (p) => p.textContent),
     ).toEqual(["deploy and /deploy", "/deploy and deploy"]);
   });
+
+  it("keeps the saved occurrence after frontmatter and thematic breaks", () => {
+    const part = "---\n> q\n/deploy";
+    const text = `---\na: 1\n---\n${part}\n---\n${part}`;
+    const start = text.lastIndexOf("/deploy");
+    const { container } = renderMarkdown(
+      <MarkdownPreview
+        content={text}
+        promptMentions={{
+          mentions: [{ start, end: text.length, resource: COMMAND_RESOURCE }],
+          resolveLinkHref: resolveThreadLink,
+        }}
+      />,
+    );
+
+    expect(
+      Array.from(
+        container.querySelectorAll("p,h2"),
+        (node) => node.textContent,
+      ).filter((text) => text.includes("deploy")),
+    ).toEqual(["/deploy", "deploy"]);
+  });
+
+  it("does not move saved occurrences across repaired math fences", () => {
+    const text = `$$${" ".repeat(21)}\n/first\n$$\n> q\n/deploy\n$$\nx\n$$\n> q\n/deploy`;
+    const first = mentionAt(text, "/first", {
+      ...COMMAND_RESOURCE,
+      name: "first",
+      label: "first",
+    });
+    const deployStart = text.indexOf("/deploy");
+    const { container } = renderMarkdown(
+      <MarkdownPreview
+        content={text}
+        promptMentions={{
+          mentions: [
+            first,
+            {
+              start: deployStart,
+              end: deployStart + "/deploy".length,
+              resource: COMMAND_RESOURCE,
+            },
+          ],
+          resolveLinkHref: resolveThreadLink,
+        }}
+      />,
+    );
+
+    expect(container.textContent).toContain("/first");
+    expect(screen.getByText("deploy")).toBeTruthy();
+    expect(container.textContent).toContain("/deploy");
+  });
 });

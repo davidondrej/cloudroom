@@ -1,71 +1,109 @@
-import { resolveHostEnvironment } from "../hosts/host-environment.js";
 import { randomUUID } from "node:crypto";
 import { listPublicHosts } from "@cloudroom/db";
+import type { JsonValue } from "@cloudroom/domain";
 import type {
   PluginRpcContract,
   StandardSchemaV1,
   StandardSchemaV1Result,
 } from "@cloudroom/plugin-sdk";
-import type { JsonValue } from "@cloudroom/domain";
 import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";
 import type { WorkSessionDeps } from "../../types.js";
+import { resolveHostEnvironment } from "../hosts/host-environment.js";
 import { callHostOnlineRpc } from "../hosts/online-rpc.js";
+import { errorMessage } from "../lib/error-log-fields.js";
 import type { PluginHostArtifactSnapshot } from "./plugin-service-internal.js";
 
-const HOST_RPC_TRANSPORT_GRACE_MS = 6_000;
-const HOST_RPC_PAYLOAD_MAX_BYTES = 8 * 1024 * 1024;
+const TRANSPORT_GRACE_MS = 6_000;
+const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 
-async function validateValue(
+async function validateSchemaPayload(
   schema: StandardSchemaV1,
-  value: unknown,
-  phase: "input" | "output",
+  payload: unknown,
+  direction: "input" | "output",
 ): Promise<unknown> {
-  let result: StandardSchemaV1Result<unknown>;
+  let outcome: StandardSchemaV1Result<unknown>;
   try {
-    result = await schema["~standard"].validate(value);
-  } catch (error) {
+    outcome = await schema["~standard"].validate(payload);
+  } catch (err) {
     throw new Error(
-      `host rpc ${phase} validator failed: ${error instanceof Error ? error.message : String(error)}`,
+      `host rpc ${direction} validator failed: ${errorMessage(err)}`,
     );
   }
-  if (result.issues !== undefined) {
-    throw new Error(
-      `host rpc ${phase} validation failed: ${result.issues.map((issue) => issue.message).join("; ")}`,
-    );
+  if (outcome.issues !== undefined) {
+    const summary = outcome.issues.map((item) => item.message).join("; ");
+    throw new Error(`host rpc ${direction} validation failed: ${summary}`);
   }
-  return result.value;
+  return outcome.value;
 }
 
-function normalizeJson(value: unknown, label: string): JsonValue {
-  let serialized: string | undefined;
+function serializeAndBoundJson(value: unknown, description: string): JsonValue {
+  let encoded: string | undefined;
   try {
-    serialized = JSON.stringify(value);
+    encoded = JSON.stringify(value);
   } catch {
-    serialized = undefined;
+    encoded = undefined;
   }
-  if (serialized === undefined) {
-    throw new Error(`${label} is not JSON-serializable`);
+  if (encoded === undefined) {
+    throw new Error(`${description} is not JSON-serializable`);
   }
-  if (Buffer.byteLength(serialized) > HOST_RPC_PAYLOAD_MAX_BYTES) {
-    throw new Error(`${label} exceeds ${HOST_RPC_PAYLOAD_MAX_BYTES} bytes`);
+  if (Buffer.byteLength(encoded) > MAX_PAYLOAD_BYTES) {
+    throw new Error(`${description} exceeds ${MAX_PAYLOAD_BYTES} bytes`);
   }
-  return JSON.parse(serialized) as JsonValue;
+  return JSON.parse(encoded) as JsonValue;
 }
 
-function abortError(): Error {
-  return Object.assign(new Error("Host plugin call was cancelled"), {
-    name: "AbortError",
-  });
+function createCancelError(): Error {
+  const err = new Error("Host plugin call was cancelled");
+  err.name = "AbortError";
+  return err;
 }
 
-// The host never answered, so a cancelled call may still be running there.
-function isUnansweredHostCall(error: unknown): boolean {
+function isTransportDrop(err: unknown): boolean {
   return (
-    error instanceof ApiError &&
-    (error.body.code === "host_unavailable" ||
-      error.body.code === "command_timeout")
+    err instanceof ApiError &&
+    (err.body.code === "host_unavailable" ||
+      err.body.code === "command_timeout")
   );
+}
+
+function awaitWithCancelSignal<T>(
+  pending: Promise<T>,
+  signal: AbortSignal,
+  sendCancel: () => void,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let done = false;
+    let cancelled = false;
+
+    const complete = (action: () => void): void => {
+      if (done) return;
+      done = true;
+      signal.removeEventListener("abort", handleAbort);
+      action();
+    };
+
+    const handleAbort = (): void => {
+      cancelled = true;
+      sendCancel();
+    };
+
+    signal.addEventListener("abort", handleAbort, { once: true });
+    if (signal.aborted) handleAbort();
+
+    pending.then(
+      (value) =>
+        complete(() =>
+          cancelled ? reject(createCancelError()) : resolve(value),
+        ),
+      (err) =>
+        complete(() =>
+          reject(
+            cancelled && !isTransportDrop(err) ? createCancelError() : err,
+          ),
+        ),
+    );
+  });
 }
 
 export async function callPluginHostRpc(
@@ -81,26 +119,36 @@ export async function callPluginHostRpc(
     artifact: PluginHostArtifactSnapshot;
   },
 ): Promise<unknown> {
-  const method = args.contract[args.method];
-  if (method === undefined) {
+  const endpoint = args.contract[args.method];
+  if (endpoint === undefined) {
     throw new Error(`unknown host rpc method "${args.method}"`);
   }
-  if (args.signal?.aborted) throw abortError();
-  const input = normalizeJson(
-    await validateValue(method.input, args.input, "input"),
+  if (args.signal?.aborted) {
+    throw createCancelError();
+  }
+
+  const validatedInput = await validateSchemaPayload(
+    endpoint.input,
+    args.input,
+    "input",
+  );
+  const encodedInput = serializeAndBoundJson(
+    validatedInput,
     `host rpc input for ${args.method}`,
   );
   const callId = randomUUID();
   const timeoutMs = args.timeoutMs ?? COMMAND_TIMEOUT_MS;
-  const rpc = callHostOnlineRpc(deps, {
+  const contributedEnv = await resolveHostEnvironment(deps, {
     hostId: args.hostId,
-    timeoutMs: timeoutMs + HOST_RPC_TRANSPORT_GRACE_MS,
+    projectId: null,
+  });
+
+  const inflight = callHostOnlineRpc(deps, {
+    hostId: args.hostId,
+    timeoutMs: timeoutMs + TRANSPORT_GRACE_MS,
     command: {
       type: "plugin.host.call",
-      contributedEnv: await resolveHostEnvironment(deps, {
-        hostId: args.hostId,
-        projectId: null,
-      }),
+      contributedEnv,
       pluginId: args.pluginId,
       generation: args.artifact.generation,
       artifact: {
@@ -109,73 +157,48 @@ export async function callPluginHostRpc(
       },
       callId,
       method: args.method,
-      input,
+      input: encodedInput,
       timeoutMs,
     },
   });
-  const signal = args.signal;
-  const result =
-    signal === undefined
-      ? await rpc
-      : await new Promise<Awaited<typeof rpc>>((resolve, reject) => {
-          let settled = false;
-          let aborted = false;
-          const finish = (fn: () => void): void => {
-            if (settled) return;
-            settled = true;
-            signal.removeEventListener("abort", onAbort);
-            fn();
-          };
-          const onAbort = (): void => {
-            aborted = true;
-            void callHostOnlineRpc(deps, {
-              hostId: args.hostId,
-              timeoutMs: HOST_RPC_TRANSPORT_GRACE_MS,
-              command: {
-                type: "plugin.host.cancel",
-                pluginId: args.pluginId,
-                generation: args.artifact.generation,
-                callId,
-              },
-            }).catch(() => undefined);
-          };
-          signal.addEventListener("abort", onAbort, { once: true });
-          if (signal.aborted) onAbort();
-          rpc.then(
-            (value) =>
-              finish(() => (aborted ? reject(abortError()) : resolve(value))),
-            // Only the host's own answer confirms the cancel; a dropped
-            // connection stays a transport error for the caller (#1366).
-            (error) =>
-              finish(() =>
-                reject(
-                  aborted && !isUnansweredHostCall(error)
-                    ? abortError()
-                    : error,
-                ),
-              ),
-          );
+
+  const response =
+    args.signal === undefined
+      ? await inflight
+      : await awaitWithCancelSignal(inflight, args.signal, () => {
+          void callHostOnlineRpc(deps, {
+            hostId: args.hostId,
+            timeoutMs: TRANSPORT_GRACE_MS,
+            command: {
+              type: "plugin.host.cancel",
+              pluginId: args.pluginId,
+              generation: args.artifact.generation,
+              callId,
+            },
+          }).catch(() => undefined);
         });
-  const output = await validateValue(method.output, result.output, "output");
-  return output;
+
+  return validateSchemaPayload(endpoint.output, response.output, "output");
 }
 
 export async function disposePluginHostWorkers(
   deps: WorkSessionDeps,
   args: { pluginId: string; generation: string },
 ): Promise<void> {
-  const calls = listPublicHosts(deps.db)
-    .filter((host) => deps.hub.hasDaemonForHost(host.id))
-    .map((host) =>
+  const connectedHosts = listPublicHosts(deps.db).filter((host) =>
+    deps.hub.hasDaemonForHost(host.id),
+  );
+  await Promise.allSettled(
+    connectedHosts.map((host) =>
       callHostOnlineRpc(deps, {
         hostId: host.id,
-        timeoutMs: HOST_RPC_TRANSPORT_GRACE_MS,
+        timeoutMs: TRANSPORT_GRACE_MS,
         command: {
           type: "plugin.host.dispose",
           pluginId: args.pluginId,
           generation: args.generation,
         },
       }),
-    );
-  await Promise.allSettled(calls);
+    ),
+  );
 }

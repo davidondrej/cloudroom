@@ -17,7 +17,7 @@ import { SourceCodeHost } from "@/components/code/SourceCodeHost";
 import { ImageLightbox } from "@/components/ui/image-lightbox.js";
 import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing.js";
 import { MarkdownPreview } from "@/components/ui/markdown-preview.js";
-import type { CodeOverflowMode } from "@/lib/code-overflow-mode";
+import type { CodeOverflowMode } from "@/lib/diffs/worker-gate";
 import { formatFileSize } from "@/lib/format-file-size";
 import { AgentEditCursor } from "./agent-file-edit";
 import { useImageTabLightbox } from "./image-lightbox";

@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
+import { readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -23,6 +24,7 @@ import {
   formatCommand,
   installationRunUnavailable,
   npmGlobalInstallCommand,
+  npmLatestVersion,
   probeCliVersion,
   resolveExecutablePath,
   versionFrom,
@@ -38,6 +40,8 @@ import {
 } from "@cloudroom/process-utils/antigravity-status";
 import { z } from "zod";
 import { killDescendants } from "./agent-connection.js";
+import { dshNodeError } from "../dsh.js";
+import { probeAcpAgent } from "../probe.js";
 
 const execFileAsync = promisify(execFile);
 const USAGE_FETCH_TIMEOUT_MS = 15_000;
@@ -339,8 +343,12 @@ export interface AcpMaintenanceTarget {
     | ((installedExecutable: string | null) => ProviderInstallationCommand)
     | undefined;
   command: string | null;
+  /** The agent's sign-in, for agents without a maintenance dialect (Grok). */
+  loginCommand?: string;
   /** Older CLIs lack the ACP launch (legacy Kilo 0.x has no `kilo acp`, #1156). */
   minimumVersion?: string;
+  /** Version installed by a pinned installer, exposed as latestVersion for auto-update. */
+  pinnedVersion?: string;
 }
 
 /** Only a version Cloudroom could read can be too old. */
@@ -356,7 +364,8 @@ function versionUnsupported(
 }
 
 function loginCommandFor(target: AcpMaintenanceTarget): string | null {
-  const login = target.maintenance?.loginCommand ?? null;
+  const login =
+    target.maintenance?.loginCommand ?? target.loginCommand ?? null;
   const { command } = target;
   if (login === null || command === null || !path.isAbsolute(command)) {
     return login;
@@ -372,7 +381,8 @@ function loginCommandFor(target: AcpMaintenanceTarget): string | null {
     ? formatCommand(command, [])
     : /^[\w.:\\~-]+$/u.test(command)
       ? command
-      : `& '${command.replaceAll("'", "''")}'`;
+      : // PowerShell also closes '...' on typographic single quotes.
+        `& '${command.replace(/['‘-‛]/gu, "$&$&")}'`;
   return `${shown}${login.slice(name.length)}`;
 }
 
@@ -407,9 +417,57 @@ function healthResult(args: {
 
 // `hermes --version` also runs Hermes's update check (`git fetch` on git
 // installs). `hermes-acp --version` skips it, but still repairs a half-done
-// update at startup and is missing on older installs. Routine checks only
-// confirm Hermes is installed (#929).
-const CLIS_WITHOUT_SAFE_VERSION = new Set(["hermes"]);
+// update at startup and is missing on older installs. Read Hermes's version
+// from install-stamp.json beside its checkout instead (#929, #4693).
+async function readHermesStampVersion(
+  executable: string,
+): Promise<string | null> {
+  const resolved = await realpath(executable).catch(() => executable);
+  const dirs = new Set<string>();
+  const info = await stat(resolved).catch(() => null);
+  if (info && info.size <= 4096) {
+    const text = await readFile(resolved, "utf8").catch(() => "");
+    const m =
+      /"([^"\r\n]+?[/\\]hermes-agent)(?:[/\\][^"\r\n]*)?"|'((?:[^'\r\n]|'\\'')+?[/\\]hermes-agent)(?:[/\\](?:[^'\r\n]|'\\'')*)?'|((?:\\[ '"`]|[^\s"'`])+?[/\\]hermes-agent)(?:[/\\]|$)/u.exec(
+        text,
+      );
+    const target =
+      m?.[1] ??
+      m?.[2]?.replaceAll("'\\''", "'") ??
+      m?.[3]?.replace(/\\([ '"`])/gu, "$1");
+    if (target) dirs.add(target);
+  }
+  for (const start of [resolved, executable]) {
+    for (let dir = path.dirname(start), i = 0; i < 4; i++) {
+      dirs.add(dir);
+      dirs.add(path.join(dir, "hermes-agent"));
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  for (const dir of dirs) {
+    try {
+      const raw = JSON.parse(
+        (await readFile(path.join(dir, "install-stamp.json"), "utf8")).replace(
+          /^\uFEFF/u,
+          "",
+        ),
+      ) as { baseVersion?: unknown; displayVersion?: unknown };
+      const parsed = versionFrom(
+        typeof raw.baseVersion === "string"
+          ? raw.baseVersion
+          : typeof raw.displayVersion === "string"
+            ? raw.displayVersion
+            : null,
+      );
+      if (parsed !== null) return parsed;
+    } catch {
+      // Not at this path.
+    }
+  }
+  return null;
+}
 
 // cmux's `grok` wrapper prints "grok not found in PATH" when the real CLI is
 // missing (#1823). Only that counts as missing, not an unreadable version or
@@ -417,10 +475,21 @@ const CLIS_WITHOUT_SAFE_VERSION = new Set(["hermes"]);
 const GROK_WRAPPER_MISSING = /(?:^|[^\w.-])grok not found in PATH/u;
 async function probeAcpCli(
   command: string,
+  executable: string,
 ): Promise<{ version: string | null; missing: boolean }> {
   const name = path.parse(command).name.toLowerCase();
-  if (CLIS_WITHOUT_SAFE_VERSION.has(name)) {
-    return { version: null, missing: false };
+  if (name === "hermes") {
+    return {
+      version: await readHermesStampVersion(executable),
+      missing: false,
+    };
+  }
+  // A0 Lite's installer also takes the name `a0` when it is free. That is another agent, not Agent Zero.
+  if (
+    name === "a0" &&
+    (await readFile(executable, "latin1").catch(() => "")).includes("a0lite")
+  ) {
+    return { version: null, missing: true };
   }
   const { version, failedOutput } = await probeCliVersion(command);
   return {
@@ -444,14 +513,22 @@ export async function getAcpProviderHealth(
   if (executable === null) {
     return healthResult({ target, status: "not_installed" });
   }
-  const { version, missing } = await probeAcpCli(command);
+  const { version, missing } = await probeAcpCli(command, executable);
   if (missing) return healthResult({ target, status: "not_installed" });
+  if (path.parse(command).name === "dsh") {
+    const problem = await dshNodeError();
+    if (problem) return healthResult({ target, status: "unsupported_version", statusMessage: problem, installedVersion: version });
+    const check = await probeAcpAgent({
+      command: executable, args: ["--profile", "acp"], cwd: os.homedir(), env: { DSH_TELEMETRY_DISABLED: "1" },
+    });
+    if (!check.reachable) return healthResult({ target, status: "unknown", statusMessage: "DeepSeek Harness could not start ACP. Check your dsh installation." });
+  }
   if (versionUnsupported(version, target.minimumVersion)) {
     return healthResult({
       target,
       status: "unsupported_version",
       installedVersion: version,
-      statusMessage: `${command} ${version} is too old for ACP. Update it to ${target.minimumVersion} or newer.`,
+      statusMessage: `${command} ${version} is unsupported. Update it to ${target.minimumVersion} or newer.`,
     });
   }
   if (maintenance === undefined) {
@@ -488,14 +565,24 @@ export async function getAcpProviderInstallationStatus(
   const { version: currentVersion, missing } =
     found === null || args.command === null
       ? { version: null, missing: true }
-      : await probeAcpCli(args.command);
+      : await probeAcpCli(args.command, found);
   const resolvedExecutable = missing ? null : found;
   const installed = resolvedExecutable !== null;
   const unsupported = versionUnsupported(currentVersion, args.minimumVersion);
+  const pinnedVersion =
+    args.installer !== undefined && args.pinnedVersion !== undefined
+      ? versionFrom(args.pinnedVersion)
+      : null;
+  const lookup = path.parse(executableName).name === "dsh" ? latestDshVersion : args.maintenance?.latestVersion;
   const latestVersion =
     currentVersion === null
       ? null
-      : ((await args.maintenance?.latestVersion?.()) ?? null);
+      : ((await lookup?.()) ??
+        (pinnedVersion === null
+          ? null
+          : compareVersions(pinnedVersion, currentVersion) > 0
+            ? pinnedVersion
+            : currentVersion));
   const needsUpdate =
     currentVersion !== null &&
     latestVersion !== null &&
@@ -537,6 +624,10 @@ export async function getAcpProviderInstallationStatus(
 export async function getAcpProviderInstallationRun(
   args: AcpMaintenanceTarget & { action: "install" | "update" },
 ): Promise<ProviderInstallationRunResult> {
+  if (args.command && path.parse(args.command).name === "dsh") {
+    const message = await dshNodeError();
+    if (message) return { available: false, message };
+  }
   const status = await getAcpProviderInstallationStatus(args);
   return buildAcpProviderInstallationRun(status, args);
 }
@@ -732,6 +823,8 @@ async function fetchText(url: string): Promise<string | null> {
   });
   return response.ok ? response.text() : null;
 }
+
+const latestDshVersion = hourlyLatestVersion(() => npmLatestVersion("@deepseek-ai/dsh"));
 
 /** Cursor's install script names the version it installs. */
 const readCursorLatestVersion = hourlyLatestVersion(

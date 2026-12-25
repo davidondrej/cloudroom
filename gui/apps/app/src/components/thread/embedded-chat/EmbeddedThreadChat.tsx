@@ -12,12 +12,14 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import {
+  COMPUTER,
   defaultAppSettings,
   reasoningLevelSchema,
   reconcileReasoningLevel,
   type PromptInput,
   type ReasoningLevel,
 } from "@cloudroom/domain";
+import { macIsOff } from "@/cloud/cloud-mode";
 import type {
   SendMessageDelivery,
   ThreadTimelineResponse,
@@ -33,6 +35,7 @@ import type {
   HistoryConfig,
 } from "@/components/promptbox/PromptBoxInternal";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
+import { useTooBigFiles } from "@/components/promptbox/TooBigFiles";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Button } from "@cloudroom/shared-ui/button";
 import { BottomAnchoredScrollBody } from "@/components/ui/bottom-anchored-scroll-body";
@@ -41,12 +44,13 @@ import {
   FollowUpPromptBox,
   type FollowUpComposerProps,
 } from "@/components/promptbox/FollowUpPromptBox";
+import { useLocalThreadAuthGate } from "@/components/promptbox/banner/CloudClaudeStrip";
 import {
   useComposerHostDraftNotifier,
   type PluginComposerHost,
 } from "@/components/plugin/plugin-composer-host";
 import { ThreadPendingInteractionBanner } from "@/components/thread/pending-interactions/ThreadPendingInteractionBanner";
-import { isChatCardPluginInteraction } from "@/lib/plugin-slot-resolvers";
+import { isChatCardPluginInteraction } from "@/lib/plugins/resolvers";
 import {
   QueuedMessagesList,
   type QueuedMessageInlineEditor,
@@ -84,6 +88,7 @@ import {
 import {
   useMarkThreadRead,
   useSaveThreadModel,
+  useThreadSpeed,
   useUpdateThread,
 } from "@/hooks/mutations/thread-state-mutations";
 import {
@@ -104,8 +109,11 @@ import {
 import { resolveModelReasoningLevel } from "@/hooks/thread-creation-options/model-catalog-selection";
 import { plainError } from "@/lib/fix-prompts";
 import { useThreadReadTracking } from "@/hooks/useThreadReadTracking";
-import { useComposerTextEffects } from "@/lib/composer-text-effects";
-import { isDefiniteRejection, showMutationErrorToast } from "@/lib/mutation-errors";
+import { useComposerTextEffects } from "@/lib/composer/registry";
+import {
+  isDefiniteRejection,
+  showMutationErrorToast,
+} from "@/lib/display/errors";
 import { FailedMessageNotice } from "@/components/promptbox/banner/FailedMessageNotice";
 import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
 import { appToast } from "@/components/ui/app-toast";
@@ -298,7 +306,7 @@ function EmbeddedThreadChatWithComposer({
   const activePendingInteraction = getLatestPendingInteraction(
     pendingInteractionsQuery.data,
   );
-  // Like the main thread: a plugin request (the Secrets form) replaces the composer; chat cards (GPU, browser setup) keep it.
+  // Like the main thread: a plugin request replaces the composer; chat cards (the Secrets form, GPU) sit at the end of the chat.
   const hasComposerBlockingPendingInteraction =
     activePendingInteraction !== null &&
     !(
@@ -366,13 +374,18 @@ function EmbeddedThreadChatWithComposer({
     threadProviderId,
     cloudState.data?.sessionId,
   );
+  const macOff = macIsOff();
   const providerSwitchDisabledReason = isThreadBusyForSwitch
     ? "Wait until the agent finishes to switch agents."
-    : undefined;
+    : macOff
+      ? `Open Cloudroom on your ${COMPUTER} to switch agents.`
+      : undefined;
   const modelSwitchDisabledReason =
     isThreadBusyForSwitch && isCloud && !canQueueCloudModelChange
       ? "Wait until the agent finishes to switch models."
-      : undefined;
+      : macOff && threadProviderId !== "claude-code"
+        ? `Open Cloudroom on your ${COMPUTER} to switch models for this agent.`
+        : undefined;
   const isCloudSessionModelSwitchPending =
     isCloud &&
     Boolean(cloudState.data?.sessionId) &&
@@ -434,8 +447,7 @@ function EmbeddedThreadChatWithComposer({
     selectedProviderComposerActions,
     selectedModel,
     setSelectedModel,
-    serviceTier: selectedServiceTier,
-    setServiceTier,
+    serviceTier: savedServiceTier,
     reasoningLevel,
     setReasoningLevel,
     permissionMode,
@@ -456,6 +468,7 @@ function EmbeddedThreadChatWithComposer({
     isLoadingModels,
   } = threadCreationOptions;
   const { save: saveModel, pendingModel } = useSaveThreadModel(threadId, setSelectedModel);
+  const [selectedServiceTier, setServiceTier] = useThreadSpeed(threadId, savedServiceTier);
   const activeCloudProviderId = pendingSwitch?.providerId ?? threadProviderId;
   const cloudProviderOptions = useMemo(
     () => providerOptions.filter((option) => cloudCanRunHarness(option.value)),
@@ -498,7 +511,7 @@ function EmbeddedThreadChatWithComposer({
       ? cloudHarness(cloudConnection.data, threadProviderId)
       : undefined;
   const selectedExecutionModel =
-    pendingSwitch?.model ?? pendingModel ?? activeModel?.model ?? selectedModel;
+    pendingSwitch?.model ?? pendingModel ?? selectedModel;
   const followUpReasoningLevel = isCloud
     ? cloudReasoning
     : pendingSwitch?.reasoningLevel ??
@@ -518,20 +531,9 @@ function EmbeddedThreadChatWithComposer({
       saveReasoning.mutate({
         id: threadId,
         reasoningLevel: level,
-        ...(selectedExecutionModel !== defaultExecutionOptions?.model
-          ? { model: selectedExecutionModel }
-          : {}),
       });
     },
-    [
-      defaultExecutionOptions?.model,
-      isCloud,
-      saveReasoning,
-      selectedExecutionModel,
-      setCloudReasoning,
-      setReasoningLevel,
-      threadId,
-    ],
+    [isCloud, saveReasoning, setCloudReasoning, setReasoningLevel, threadId],
   );
   // Picking another harness or a Cloud model switches the side chat in place (ADR 0211).
   const handleSelectModel = useCallback(
@@ -701,6 +703,13 @@ function EmbeddedThreadChatWithComposer({
     inlineDraft: inlineEditingQueuedMessage?.draft ?? null,
     inlineSessionRef: inlineDraftSessionRef,
   });
+  const tooBigFiles = useTooBigFiles({
+    draft: promptDraft.storageKey,
+    projectId,
+    agent: activeCloudProviderId,
+    cloud: isCloud && !cloudState.data?.vps,
+    add: promptDraft.addAttachment,
+  });
   const {
     bottomAttachmentFailures,
     dismissBottomAttachmentFailures,
@@ -713,6 +722,7 @@ function EmbeddedThreadChatWithComposer({
   } = useComposerAttachmentUploads({
     projectId,
     addDraftAttachment: promptDraft.addAttachment,
+    tooBigFiles,
     inlineEditSessionId: queuedMessageDraftSession?.editSessionId ?? null,
     inlineSessionRef: inlineDraftSessionRef,
   });
@@ -818,9 +828,25 @@ function EmbeddedThreadChatWithComposer({
   } = useUncensoredSubmitGate(
     isCloud ? activeCloudProviderId : (pendingSwitch?.providerId ?? selectedProviderId),
   );
+  const localEnvironmentId = threadQuery.data?.environmentId ?? null;
+  const { blockedReason: localAuthBlockedReason, header: localAuthHeader } =
+    useLocalThreadAuthGate({
+      active: !isCloud,
+      providerId: pendingSwitch?.providerId ?? selectedProviderId,
+      environmentId: localEnvironmentId,
+      hostId:
+        localEnvironmentId === null
+          ? executionOptionsRouting?.hostId
+          : undefined,
+      canSwitchProvider:
+        !isCloud && !providerSwitchDisabledReason && !isHarnessSwitchPending,
+      offeredProviderIds: providerOptions.map((option) => option.value),
+      onSelectProviderModel: handleSelectModel,
+    });
   // Reads the stored draft, not this render's copy: a voice message can send after the chat closes.
   // Resolves true once the message is sent or queued.
   const handleSubmit = useCallback(async (): Promise<boolean> => {
+    if (localAuthBlockedReason !== null) return false;
     const submittedDraft = promptDraft.getCurrent();
     const submittedInput = promptDraftToInput(submittedDraft);
     if (runCopyCommand(submittedDraft)) return false;
@@ -853,6 +879,7 @@ function EmbeddedThreadChatWithComposer({
     checkUncensoredBeforeSubmit,
     defaultSendOrQueueInput,
     displayStatus,
+    localAuthBlockedReason,
     promptDraft,
     runCopyCommand,
     dismissBottomAttachmentFailures,
@@ -880,7 +907,7 @@ function EmbeddedThreadChatWithComposer({
     submitModeKind: submitMode.kind,
   });
   const handleModifierSubmit = useCallback(() => {
-    if (!canSubmitModifierShortcut) {
+    if (!canSubmitModifierShortcut || localAuthBlockedReason !== null) {
       return;
     }
 
@@ -932,6 +959,7 @@ function EmbeddedThreadChatWithComposer({
     currentPromptDraft,
     currentPromptDraftInput,
     executionRequestFields,
+    localAuthBlockedReason,
     promptDraft,
     queuedMessages,
     sendQueuedMessageById,
@@ -1100,6 +1128,7 @@ function EmbeddedThreadChatWithComposer({
           isCurrentQueuedEdit(current) ? { ...current, draft } : current,
         );
       },
+      isOpen: () => activeQueuedComposerIdentityRef.current === identity,
       focus: () => {
         if (activeQueuedComposerIdentityRef.current === identity) {
           setInlineComposerFocusNonce((nonce) => nonce + 1);
@@ -1129,6 +1158,10 @@ function EmbeddedThreadChatWithComposer({
   const voiceTarget = useMemo(
     () => ({ draftScope: composer.draftScope, send: handleSubmit }),
     [composer.draftScope, handleSubmit],
+  );
+  const inlineVoiceTarget = useMemo(
+    () => ({ draftScope: composer.draftScope, inline: true }),
+    [composer.draftScope],
   );
   const bottomComposerConfig = useMemo<FollowUpComposerProps>(
     () => ({
@@ -1188,6 +1221,7 @@ function EmbeddedThreadChatWithComposer({
             steerActiveThreadOnEnter: false,
             submitMode: { kind: "ready" },
             threadRuntimeDisplayStatus: displayStatus,
+            voiceTarget: inlineVoiceTarget,
           }
         : null,
     [
@@ -1198,6 +1232,7 @@ function EmbeddedThreadChatWithComposer({
       handleChangeMessage,
       handleInlineComposerSubmit,
       inlineEditingQueuedMessage,
+      inlineVoiceTarget,
       isUpdateQueuedMessagePending,
       setActiveComposerDraft,
     ],
@@ -1212,6 +1247,7 @@ function EmbeddedThreadChatWithComposer({
       onDismissFailure: dismissBottomAttachmentFailures,
       onAttachFiles: handleAttachBottomFiles,
       onRemove: promptDraft.removeAttachment,
+      tooBig: tooBigFiles.config,
     }),
     [
       bottomAttachmentFailures,
@@ -1221,6 +1257,7 @@ function EmbeddedThreadChatWithComposer({
       isAttachingBottomFiles,
       projectId,
       promptDraft.removeAttachment,
+      tooBigFiles.config,
     ],
   );
   const inlineAttachmentsConfig = useMemo<AttachmentsConfig>(
@@ -1521,6 +1558,8 @@ function EmbeddedThreadChatWithComposer({
         )}
         <PromptDraftContextsContext.Provider value={currentPromptDraft.contexts}>
         <FollowUpPromptBox
+          header={localAuthHeader}
+          submitBlockedReason={localAuthBlockedReason}
           threadProviderId={
             isCloud ||
             (canPickLocalModel &&
@@ -1617,6 +1656,16 @@ function EmbeddedThreadChatWithComposer({
       projectId={projectId}
       resolveMentionLink={resolveMentionLink}
       threadId={threadId}
+      trailingContent={
+        activePendingInteraction && !hasComposerBlockingPendingInteraction ? (
+          <div className="pt-2">
+            <ThreadPendingInteractionBanner
+              interaction={activePendingInteraction}
+              threadId={threadId}
+            />
+          </div>
+        ) : null
+      }
       workspaceRootPath={workspaceRootPath}
     />
   );
@@ -1627,7 +1676,7 @@ function EmbeddedThreadChatWithComposer({
         key={surfaceKey}
         data-thread-window=""
         data-surface-tone={surfaceTone}
-        className={cn("flex min-w-0 flex-col", surfaceClassName)}
+        className={cn("flex min-w-0 flex-col overflow-x-clip", surfaceClassName)}
       >
         <div
           className={cn(

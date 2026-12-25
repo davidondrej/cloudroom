@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 use tokio::{process::Command, sync::mpsc};
+mod a0lite;
 mod agent_zero;
 pub(crate) mod antigravity;
 pub(crate) mod auth;
@@ -18,6 +19,7 @@ pub(crate) mod claude_auth;
 pub(crate) mod claude_login;
 mod claude_skills;
 pub(crate) mod claude_version;
+pub(crate) mod cloudroom_inference;
 mod codex;
 mod command_guard;
 pub(crate) mod cursor;
@@ -26,11 +28,13 @@ pub(crate) mod cursor_models;
 pub mod cursor_print;
 mod devin;
 mod droid;
+mod dsh;
 mod files;
 mod fx;
 pub(crate) mod hermes;
 mod kimi;
 pub(crate) mod linux;
+mod omp;
 mod openclaw;
 pub(crate) mod opencode;
 pub(crate) mod pi;
@@ -76,6 +80,10 @@ pub enum Kind {
     OpenClaw,
     #[serde(rename = "agent-zero")]
     AgentZero,
+    Omp,
+    Dsh,
+    #[serde(rename = "a0lite")]
+    A0Lite,
 }
 impl Kind {
     /// A harness as Core or the app names it: `cursor` or `acp-cursor`, `hermes` or `acp-hermes-agent`.
@@ -111,16 +119,25 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Model {
     pub model: String,
+    /// The agent's own label for it, when it gives one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub reasoning_levels: Vec<String>,
     /// Speeds beside the standard one: `fast`, `ultrafast`. Codex only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub service_tiers: Vec<String>,
-    /// Codex lists it but hides it from pickers (an older or internal model): it runs when asked, never as a newest.
-    #[serde(skip)]
+    /// Kept out of pickers: a model Codex hides (older or internal), or a Claude alias beside the exact model it means.
+    /// It runs when asked, never as a newest.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+}
+
+/// Model IDs a session start accepts. The limit is in UTF-8 bytes.
+pub(crate) fn valid_model_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
 }
 
 /// A model ID's family, version and 1M flag: `gpt-6.2-astra`, `gemini-4-neon`, `claude-opus-5-5[1m]`, or a bare `astra`
@@ -234,11 +251,15 @@ pub const PI_REASONING_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "
 pub fn pi_reasoning_accepted(level: &str) -> bool {
     level == "max" || PI_REASONING_LEVELS.contains(&level)
 }
+pub use a0lite::REASONING_LEVELS as A0LITE_REASONING_LEVELS;
 pub use agent_zero::REASONING_LEVELS as AGENT_ZERO_REASONING_LEVELS;
+pub use claude::keep_sessions as keep_claude_sessions;
 pub use devin::REASONING_LEVELS as DEVIN_REASONING_LEVELS;
 pub use droid::REASONING_LEVELS as DROID_REASONING_LEVELS;
+pub use dsh::REASONING_LEVELS as DSH_REASONING_LEVELS;
 pub use hermes::REASONING_LEVELS as HERMES_REASONING_LEVELS;
 pub use kimi::REASONING_LEVELS as KIMI_REASONING_LEVELS;
+pub use omp::REASONING_LEVELS as OMP_REASONING_LEVELS;
 pub use openclaw::REASONING_LEVELS as OPENCLAW_REASONING_LEVELS;
 pub use opencode::REASONING_LEVELS as OPENCODE_REASONING_LEVELS;
 pub use opencode::import as import_opencode;
@@ -602,7 +623,7 @@ pub struct Handle {
     system_prompt: Option<String>,
     room_env: RoomEnv,
     controls: Arc<tokio::sync::Mutex<()>>,
-    /// Claude's login when it started; it reads the login only then.
+    /// Claude's, Antigravity's or Codex's login when it started; each keeps that login until it restarts.
     login: Option<u64>,
     /// Claude's cloud MCP sign-ins when it started; it connects MCP servers only then.
     mcp_login: Option<u64>,
@@ -719,6 +740,7 @@ impl Handle {
         let login = match kind {
             Kind::Claude => Some(claude::login(config)),
             Kind::Antigravity => Some(antigravity::login(config)),
+            Kind::Codex => codex::login(config),
             _ => None,
         };
         let mcp_login = matches!(kind, Kind::Claude).then(|| claude::mcp_login(config));
@@ -834,6 +856,28 @@ impl Handle {
                     &profile,
                     resume.as_ref(),
                     agent_zero::AGENT_ZERO,
+                )),
+                None,
+                None,
+            ),
+            Kind::Dsh => (
+                dsh::command(config, &profile)?,
+                Box::new(cursor::Protocol::new(&profile, resume.as_ref(), dsh::DSH)),
+                None,
+                None,
+            ),
+            Kind::Omp => (
+                omp::command(config, &profile)?,
+                Box::new(cursor::Protocol::new(&profile, resume.as_ref(), omp::OMP)),
+                None,
+                None,
+            ),
+            Kind::A0Lite => (
+                a0lite::command(config, &profile)?,
+                Box::new(cursor::Protocol::new(
+                    &profile,
+                    resume.as_ref(),
+                    a0lite::A0LITE,
                 )),
                 None,
                 None,
@@ -965,14 +1009,16 @@ impl Handle {
     pub(super) fn stderr_tail(&self) -> String {
         self.process.stderr_tail()
     }
-    /// A new Claude or Antigravity sign-in or API key was saved after this agent started.
+    /// A new Claude, Antigravity or Codex sign-in or API key was saved after this agent started.
     pub fn login_changed(&self, config: &Config) -> bool {
         let current = match self.kind {
-            Kind::Claude => claude::login(config),
-            Kind::Antigravity => antigravity::login(config),
+            Kind::Claude => Some(claude::login(config)),
+            Kind::Antigravity => Some(antigravity::login(config)),
+            Kind::Codex => codex::login(config),
             _ => return false,
         };
-        self.login.is_some_and(|login| login != current)
+        // Only a known login that differs counts; an unknown one (Codex mid-write) is no switch.
+        self.login.zip(current).is_some_and(|(old, new)| old != new)
     }
     /// A new cloud MCP sign-in was saved after this agent started.
     pub fn mcp_login_changed(&self, config: &Config) -> bool {
@@ -1021,6 +1067,9 @@ impl Handle {
                 | Kind::Antigravity
                 | Kind::OpenClaw
                 | Kind::AgentZero
+                | Kind::Dsh
+                | Kind::Omp
+                | Kind::A0Lite
         ) {
             return cursor::capabilities(self.kind);
         }
@@ -1045,6 +1094,9 @@ impl Handle {
             Kind::Antigravity => antigravity::start(&startup).await,
             Kind::OpenClaw => openclaw::start(&startup).await,
             Kind::AgentZero => agent_zero::start(&startup).await,
+            Kind::Dsh => dsh::start(&startup).await,
+            Kind::Omp => omp::start(&startup).await,
+            Kind::A0Lite => a0lite::start(&startup).await,
         }
     }
     /// Starts a `spawn_fork` harness and returns the side chat's new native ID.
@@ -1056,7 +1108,7 @@ impl Handle {
         startup.rpc_timeout = self.rpc_timeout * STARTUP_RPC_MULTIPLIER;
         codex::start(&startup, Some(fork)).await
     }
-    /// Pi confirms the turn's thinking level; fx and Antigravity switch their effort before the prompt.
+    /// Pi confirms the turn's thinking level; fx, Antigravity, and A0 Lite switch their effort before the prompt.
     /// Codex sends effort with turn/start.
     pub async fn prepare_turn(&self) -> io::Result<()> {
         if self.kind == Kind::OpenClaw {
@@ -1070,6 +1122,12 @@ impl Handle {
         }
         if self.kind == Kind::Antigravity {
             return antigravity::prepare_turn(self).await;
+        }
+        if self.kind == Kind::Dsh {
+            return dsh::prepare_turn(self).await;
+        }
+        if self.kind == Kind::A0Lite {
+            return a0lite::prepare_turn(self).await;
         }
         if self.kind == Kind::Pi
             && let Some(reasoning) = &self.reasoning
@@ -1099,7 +1157,10 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => cursor::send(self, request, input)
+            | Kind::AgentZero
+            | Kind::Dsh
+            | Kind::Omp
+            | Kind::A0Lite => cursor::send(self, request, input)
                 .await
                 .map(|()| Vec::new()),
             Kind::Fx => fx::send(self, request, input).await.map(|()| Vec::new()),
@@ -1125,7 +1186,10 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => cursor::steer(self, request, text).await,
+            | Kind::AgentZero
+            | Kind::Dsh
+            | Kind::Omp
+            | Kind::A0Lite => cursor::steer(self, request, text).await,
             Kind::Fx => fx::steer(self, request, text).await,
         }
     }
@@ -1134,7 +1198,7 @@ impl Handle {
             Kind::Codex => codex::compact(self).await,
             Kind::Pi => pi::compact(self).await,
             Kind::Claude => claude::compact(self).await,
-            Kind::Antigravity => cursor::compact(self).await,
+            Kind::Antigravity | Kind::Omp | Kind::A0Lite => cursor::compact(self).await,
             Kind::Cursor
             | Kind::Fx
             | Kind::OpenCode
@@ -1143,6 +1207,7 @@ impl Handle {
             | Kind::Droid
             | Kind::Kimi
             | Kind::OpenClaw
+            | Kind::Dsh
             | Kind::AgentZero => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "ACP compaction is not supported",
@@ -1158,6 +1223,12 @@ impl Handle {
                 "goal controls are only supported for Codex",
             )),
         }
+    }
+    /// The speed of turns Codex starts itself, like a goal's. Prompts carry their own.
+    pub async fn set_service_tier(&self, tier: &str) -> io::Result<Value> {
+        let tier = codex::service_tier_for_turn(&json!({"service_tier":tier}));
+        let params = json!({"threadId":self.native()?,"serviceTier":tier});
+        self.call("thread/settings/update", params).await
     }
     pub async fn rewind(&self, input: &Value) -> io::Result<Value> {
         match self.kind {
@@ -1175,7 +1246,10 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => Err(io::Error::new(
+            | Kind::AgentZero
+            | Kind::Dsh
+            | Kind::Omp
+            | Kind::A0Lite => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "ACP rewind is not supported",
             )),
@@ -1304,7 +1378,10 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => Ok(None),
+            | Kind::AgentZero
+            | Kind::Dsh
+            | Kind::Omp
+            | Kind::A0Lite => Ok(None),
         }
     }
     pub async fn interrupt(&self, request: &str) -> io::Result<()> {
@@ -1328,7 +1405,10 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => cursor::interrupt(self, state).await,
+            | Kind::AgentZero
+            | Kind::Dsh
+            | Kind::Omp
+            | Kind::A0Lite => cursor::interrupt(self, state).await,
         }
     }
     pub async fn system_message(&self, text: &str) -> io::Result<()> {
@@ -1345,7 +1425,10 @@ impl Handle {
             | Kind::Kimi
             | Kind::Antigravity
             | Kind::OpenClaw
-            | Kind::AgentZero => Err(io::Error::new(
+            | Kind::AgentZero
+            | Kind::Dsh
+            | Kind::Omp
+            | Kind::A0Lite => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "ACP context-only notices are unavailable",
             )),
@@ -1398,6 +1481,9 @@ pub fn check_resume_history(
         Kind::Kimi => return kimi::validate(profile, saved, identity),
         Kind::OpenClaw => return openclaw::validate(profile, saved, identity),
         Kind::AgentZero => return agent_zero::validate(profile, saved, identity),
+        Kind::Dsh => return dsh::validate(profile, saved, identity),
+        Kind::Omp => return omp::validate(profile, saved, identity),
+        Kind::A0Lite => return a0lite::validate(profile, saved, identity),
         _ => {}
     }
     let file = files::open(
@@ -1449,6 +1535,11 @@ pub fn recover_records(
         }
         Kind::AgentZero => {
             agent_zero::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid)))
+        }
+        Kind::Dsh => dsh::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid))),
+        Kind::Omp => omp::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid))),
+        Kind::A0Lite => {
+            a0lite::validate(profile, saved, policy.map(|p| (p.agent_uid, p.agent_gid)))
         }
         Kind::Codex => codex::recover(
             profile,
@@ -1521,7 +1612,10 @@ pub fn checkpoint(
         | Kind::Kimi
         | Kind::Antigravity
         | Kind::OpenClaw
-        | Kind::AgentZero => Err(io::Error::other("ACP stream has no native records")),
+        | Kind::AgentZero
+        | Kind::Dsh
+        | Kind::Omp
+        | Kind::A0Lite => Err(io::Error::other("ACP stream has no native records")),
     }
 }
 
@@ -1585,6 +1679,21 @@ pub async fn reconcile(config: &Config) -> io::Result<()> {
         linux::Workload::clear(policy).await?;
     }
     Ok(())
+}
+
+/// True when `/bin/ps` confirms `pid` no longer exists or is already a zombie.
+pub fn process_exited(pid: u32) -> bool {
+    let Ok(output) = std::process::Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "stat="])
+        .output()
+    else {
+        return false;
+    };
+    (output.status.code() == Some(1) && output.stderr.is_empty() && output.stdout.is_empty())
+        || (output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .trim_start()
+                .starts_with('Z'))
 }
 
 /// Unprotected tests never signal a saved PID: ownership cannot be proved after restart.
@@ -1701,9 +1810,8 @@ mod tests {
         let list = |ids: &[&str]| -> Vec<super::Model> {
             let model = |id: &&str| super::Model {
                 model: (*id).into(),
-                reasoning_levels: vec![],
-                service_tiers: vec![],
                 hidden: *id == "gpt-6.4-astra",
+                ..Default::default()
             };
             ids.iter().map(model).collect()
         };

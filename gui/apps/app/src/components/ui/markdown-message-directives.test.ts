@@ -9,7 +9,7 @@ import {
   remarkMessageDirectives,
   type MountedMessageDirective,
 } from "./markdown-message-directives";
-import type { PluginMessageDirectiveSlot } from "@/lib/plugin-slots";
+import type { PluginMessageDirectiveSlot } from "@/lib/plugins/slots";
 
 function DirectiveStub(_props: PluginMessageDirectiveProps) {
   return null;

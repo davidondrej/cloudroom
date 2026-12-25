@@ -3,8 +3,8 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { useCorner } from "@cloudroom/shared-ui/lib/corner";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 // The call ticket at the top right (docs/scopes/calls.md#the-ticket-in-the-app): an account that pays and has no call
 // booked sees it until it books one, and again 30 days after a call. The website decides who is owed it and gives the

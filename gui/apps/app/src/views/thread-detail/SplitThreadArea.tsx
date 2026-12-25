@@ -1,5 +1,8 @@
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { disableGlobalCursorStyles } from "@cloudroom/shared-ui/lib/resizable-panels";
 import { PANE_FOCUS_APP_COMMAND_IDS } from "@cloudroom/domain";
+
+disableGlobalCursorStyles();
 import { useAtom, useAtomValue, useStore } from "jotai";
 import {
   Activity,
@@ -22,9 +25,9 @@ import { useRouteState } from "@/hooks/useRouteState";
 import {
   getThreadRoutePath,
   type ThreadRoutePathArgs,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import { useIsMutating } from "@tanstack/react-query";
-import { RoomHttpError } from "@/lib/sdk";
+import { RoomHttpError } from "@/lib/net/sdk";
 import { useThread } from "@/hooks/queries/thread-queries";
 import { useSplitWorkspaceActive } from "@/hooks/useSplitWorkspaceActive";
 import {
@@ -32,7 +35,7 @@ import {
   maximizedPaneIdAtom,
   splitLayoutAtom,
   warmDirectorThreadAtom,
-} from "@/lib/split-layout/atoms";
+} from "@/lib/split/state";
 import {
   computePaneRects,
   countPanes,
@@ -44,11 +47,11 @@ import {
   resizeSplit,
   setFocus,
   swapPanes,
-} from "@/lib/split-layout";
+} from "@/lib/split/layout";
 import {
   createSplitResizeFlexPair,
   createSplitResizeSnapSession,
-} from "@/lib/split-resize-snap";
+} from "@/lib/split/resize";
 import type {
   LayoutNode,
   PaneContent,
@@ -56,12 +59,12 @@ import type {
   SplitLayout,
   SplitPath,
   SplitSide,
-} from "@/lib/split-layout";
+} from "@/lib/split/layout";
 import {
   beginSplitDrag,
   decidePaneDrop,
   SPLIT_PANE_DATA_ATTR,
-} from "@/lib/split-drag";
+} from "@/lib/split/drag";
 import {
   useAppCommandContext,
   useAppCommandHandler,
@@ -89,8 +92,8 @@ import { resolveAutomationBreadcrumbs } from "@/components/tools/tools-navigatio
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
-import { usePluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { usePluginNavPanelChrome } from "@/lib/plugins/nav-panels";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import {
   PluginPanelHeaderActions,
   PluginPanelHeaderCenter,
@@ -117,7 +120,7 @@ import {
   CONTEXT_SELECTION_SURFACE_CLASS,
 } from "@/components/ui/context-selection";
 import { PaneMaximizeButton } from "./PaneMaximizeButton";
-import { wsManager } from "@/lib/ws";
+import { wsManager } from "@/lib/net/socket";
 import { setPerfUiState, useSlowRenderSpan } from "@/lib/perf";
 
 const LazyPluginPanelRightPanelHost = lazy(() =>
@@ -1690,7 +1693,7 @@ function SplitDivider({
       className={cn(
         "group relative z-[25] flex-shrink-0 transition-colors",
         "bg-border-seam",
-        "hover:bg-ring/40 data-[dragging]:bg-ring/40",
+        "hover:bg-foreground/40 data-[dragging]:bg-foreground/40",
         hidden && "invisible pointer-events-none",
         horizontal ? "w-px cursor-col-resize" : "h-px cursor-row-resize",
       )}

@@ -67,6 +67,7 @@ import {
   holdUnconfirmedQueuedMessage,
   recordQueuedMessageWait,
   settleQueueRowDispatched,
+  waitsBehindHardQueue,
   waitsForScheduledStart,
   type QueuedDispatchMessage,
 } from "./queue-waits.js";
@@ -712,6 +713,25 @@ async function runDispatchAttempt(
         claimed?.id ?? null,
         queuePayload.kind === "inline" && queuePayload.fromComposer === true,
         listQueuedThreadMessages(deps.db, thread.id, { includeClaimed: true }),
+      )
+    ) {
+      continued.outcome = waitOn({ kind: "thread-busy" }, null);
+      return;
+    }
+
+    // Later user messages wait in FIFO order behind a held Hard Queue head; Send now and steer override.
+    if (
+      !sendNow &&
+      attempt === "start-turn" &&
+      waitsBehindHardQueue(
+        {
+          id: claimed?.id ?? null,
+          payloadKind: queuePayload.kind,
+          senderThreadId,
+          systemNotice: null,
+        },
+        listQueuedThreadMessages(deps.db, thread.id, { includeClaimed: true }),
+        () => isHardQueueHeld(deps.db, thread),
       )
     ) {
       continued.outcome = waitOn({ kind: "thread-busy" }, null);

@@ -18,4 +18,6 @@ export const CLOUDROOM_CORE_PATH = process.env.CLOUDROOM_HELPER_BINARY || fileUR
   new URL("./assets/cloudroom-core/cloudroom", import.meta.url),
 );
 
+export const CLOUDROOM_PUBLISH_SITE_SCRIPT_PATH = fileURLToPath(new URL("./assets/publish-site.mjs", import.meta.url));
+
 export const CLOUDROOM_SYNC_SCRIPT_PATH = coreHelper("cloudroom-sync/client.py", "sync/client.py");

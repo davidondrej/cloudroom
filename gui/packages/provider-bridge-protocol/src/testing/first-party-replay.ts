@@ -1,22 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { formatConformanceReport } from "../conformance/index.js";
 import {
   checkRecordedCellReplay,
   RECORDED_CONFORMANCE_CELLS,
 } from "../conformance/recorded.js";
-import { formatConformanceReport } from "../conformance/index.js";
 import { createBridgeDeltaEventCollector } from "./bridge-delta-assembly.js";
 import {
-  replayRecordedCells,
-  resolveProviderBridgeLaunch,
   type ProviderBridgeLaunch,
   type ReplayProviderProfile,
+  replayRecordedCells,
+  resolveProviderBridgeLaunch,
 } from "./parity.js";
 import {
+  type BridgeRecording,
   COMMITTED_RECORDINGS_ROOT,
   RECORDINGS_CHECKOUT_ROOT,
-  type BridgeRecording,
 } from "./recording.js";
 
 export const FIRST_PARTY_BRIDGE_MODULES: Readonly<
@@ -45,7 +45,7 @@ export const FIRST_PARTY_BRIDGE_MODULES: Readonly<
   },
 };
 
-const BRIDGE_WORKER_ENTRY =
+const WORKER_ENTRY_REL_PATH =
   "packages/provider-bridge-protocol/src/bridge-worker-entry.ts";
 
 export class UnreplayableProviderError extends Error {
@@ -55,233 +55,211 @@ export class UnreplayableProviderError extends Error {
   }
 }
 
-type FirstPartyReplayProfile = ReplayProviderProfile & {
-  bridgeFamily: keyof typeof FIRST_PARTY_BRIDGE_MODULES;
+type ProviderFamily = keyof typeof FIRST_PARTY_BRIDGE_MODULES;
+type BoundReplayProfile = ReplayProviderProfile & {
+  bridgeFamily: ProviderFamily;
 };
 
-export function resolveReplayProfile(
-  providerId: string,
-): FirstPartyReplayProfile {
-  if (providerId === "codex") {
-    return {
-      dialect: "json-rpc",
-      bridgeFamily: "codex",
-      env: ({ replayCommand }) => ({
-        ROOM_CODEX_BRIDGE_APP_SERVER_COMMAND: replayCommand[0],
-        ROOM_CODEX_BRIDGE_APP_SERVER_ARGS: JSON.stringify(replayCommand.slice(1)),
-      }),
-    };
-  }
-  if (providerId === "claude-code") {
-    return {
-      dialect: "claude-cli",
-      bridgeFamily: "claude-code",
-      env: ({ wrapperPath, stateDir }) => ({
-        ROOM_CLAUDE_CODE_EXECUTABLE: wrapperPath,
-        CLAUDE_CONFIG_DIR: claudeConfigDir(stateDir),
-      }),
-      prepareState: seedClaudeForkTranscripts,
-    };
-  }
-  if (providerId.startsWith("acp-")) {
-    return {
-      dialect: "json-rpc",
-      bridgeFamily: "acp",
-      env: () => ({}),
-      rewriteRuntimeLine: (line, { replayCommand }) =>
-        rewriteAcpLaunchSpec(line, replayCommand),
-    };
-  }
-  if (providerId === "pi") {
-    return {
-      dialect: "pi-rpc",
-      bridgeFamily: "pi",
-      env: ({ replayCommand, stateDir }) => ({
-        ROOM_PI_BRIDGE_COMMAND: replayCommand[0],
-        ROOM_PI_BRIDGE_ARGS: JSON.stringify(replayCommand.slice(1)),
-        ROOM_PI_BRIDGE_SESSION_DIR: piSessionDir(stateDir),
-      }),
-      prepareState: seedPiSessionFiles,
-    };
-  }
-  throw new UnreplayableProviderError(providerId, "no replay profile");
+interface ForkRequestSeed {
+  readonly sourceThreadId: string;
+  readonly checkpointId: string | undefined;
 }
 
-function claudeConfigDir(stateDir: string): string {
-  return join(stateDir, "claude-config");
-}
-
-function piSessionDir(stateDir: string): string {
-  return join(stateDir, "pi-sessions");
-}
-
-function recordedForkRequestParams(
-  recording: BridgeRecording,
-): Record<string, unknown>[] {
-  const forkParams: Record<string, unknown>[] = [];
-  for (const entry of recording.entries) {
-    if (entry.dir !== "runtime→bridge") continue;
-    const message = parseWire(entry.line);
-    if (message === null || message.method !== "thread/fork") continue;
-    const params = message.params;
-    if (typeof params !== "object" || params === null) continue;
-    forkParams.push(params as Record<string, unknown>);
-  }
-  return forkParams;
-}
-
-function seedPiSessionFiles(args: {
-  recording: BridgeRecording;
-  stateDir: string;
-}): void {
-  const sessionDir = piSessionDir(args.stateDir);
-  mkdirSync(sessionDir, { recursive: true });
-  for (const params of recordedForkRequestParams(args.recording)) {
-    const sourceThreadId = params.sourceProviderThreadId;
-    if (typeof sourceThreadId !== "string") continue;
-    writeFileSync(
-      join(
-        sessionDir,
-        `${sourceThreadId.replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`,
-      ),
-      "",
-    );
-  }
-}
-
-function claudeProjectDirName(workspaceDir: string): string {
-  return workspaceDir.replace(/[^a-zA-Z0-9]/g, "-");
-}
-
-function seedClaudeForkTranscripts(args: {
-  recording: BridgeRecording;
-  stateDir: string;
-  workspaceDir: string;
-}): void {
-  const projectDir = join(
-    claudeConfigDir(args.stateDir),
-    "projects",
-    claudeProjectDirName(args.workspaceDir),
-  );
-  for (const params of recordedForkRequestParams(args.recording)) {
-    const sessionId = params.sourceProviderThreadId;
-    if (typeof sessionId !== "string") continue;
-    const checkpointId =
-      typeof params.sourceProviderCheckpointId === "string"
-        ? params.sourceProviderCheckpointId
-        : randomUUID();
-    const userUuid = randomUUID();
-    const timestamp = "2026-01-01T00:00:00.000Z";
-    const transcript = [
-      {
-        type: "user",
-        uuid: userUuid,
-        parentUuid: null,
-        sessionId,
-        timestamp,
-        cwd: args.workspaceDir,
-        message: { role: "user", content: "recorded source session" },
-      },
-      {
-        type: "assistant",
-        uuid: checkpointId,
-        parentUuid: userUuid,
-        sessionId,
-        timestamp,
-        cwd: args.workspaceDir,
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "ready" }],
-        },
-      },
-    ];
-    mkdirSync(projectDir, { recursive: true });
-    writeFileSync(
-      join(projectDir, `${sessionId}.jsonl`),
-      `${transcript.map((line) => JSON.stringify(line)).join("\n")}\n`,
-    );
-  }
-}
-
-function rewriteAcpLaunchSpec(line: string, replayCommand: string[]): string {
-  let parsed: unknown;
+function decodeLineRecord(line: string): Record<string, unknown> | null {
   try {
-    parsed = JSON.parse(line);
-  } catch {
-    return line;
-  }
-  if (typeof parsed !== "object" || parsed === null) {
-    return line;
-  }
-  const message = parsed as {
-    params?: { options?: { providerOptions?: Record<string, unknown> } };
-  };
-  const providerOptions = message.params?.options?.providerOptions;
-  const spec = providerOptions?.acpLaunchSpec;
-  if (
-    providerOptions === undefined ||
-    typeof spec !== "object" ||
-    spec === null
-  ) {
-    return line;
-  }
-  const { modelCli: _modelCli, ...rest } = spec as Record<string, unknown>;
-  providerOptions.acpLaunchSpec = {
-    ...rest,
-    command: replayCommand[0],
-    args: replayCommand.slice(1),
-    env: {},
-  };
-  return JSON.stringify(parsed);
-}
-
-function parseWire(line: string): { method?: string; params?: unknown } | null {
-  try {
-    const parsed: unknown = JSON.parse(line);
-    return typeof parsed === "object" && parsed !== null
-      ? (parsed as { method?: string; params?: unknown })
+    const val: unknown = JSON.parse(line);
+    return val && typeof val === "object" && !Array.isArray(val)
+      ? (val as Record<string, unknown>)
       : null;
   } catch {
     return null;
   }
 }
 
+function extractForkSeeds(recording: BridgeRecording): ForkRequestSeed[] {
+  const seeds: ForkRequestSeed[] = [];
+  for (const entry of recording.entries) {
+    if (entry.dir !== "runtime→bridge") continue;
+    const frame = decodeLineRecord(entry.line);
+    if (frame?.method !== "thread/fork") continue;
+    const params = frame.params;
+    if (!params || typeof params !== "object") continue;
+    const sourceThreadId = Reflect.get(params, "sourceProviderThreadId");
+    if (typeof sourceThreadId !== "string") continue;
+    const cp = Reflect.get(params, "sourceProviderCheckpointId");
+    seeds.push({
+      sourceThreadId,
+      checkpointId: typeof cp === "string" ? cp : undefined,
+    });
+  }
+  return seeds;
+}
+
+function preparePiState(args: {
+  recording: BridgeRecording;
+  stateDir: string;
+}): void {
+  const sessionsDir = join(args.stateDir, "pi-sessions");
+  mkdirSync(sessionsDir, { recursive: true });
+  for (const seed of extractForkSeeds(args.recording)) {
+    const filename = `${seed.sourceThreadId.replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`;
+    writeFileSync(join(sessionsDir, filename), "");
+  }
+}
+
+function buildClaudeStubTranscript(
+  sessionId: string,
+  checkpointId: string,
+  cwd: string,
+): string {
+  const userId = randomUUID();
+  const stamp = "2026-01-01T00:00:00.000Z";
+  const userLine = JSON.stringify({
+    type: "user",
+    uuid: userId,
+    parentUuid: null,
+    sessionId,
+    timestamp: stamp,
+    cwd,
+    message: { role: "user", content: "recorded source session" },
+  });
+  const assistantLine = JSON.stringify({
+    type: "assistant",
+    uuid: checkpointId,
+    parentUuid: userId,
+    sessionId,
+    timestamp: stamp,
+    cwd,
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "ready" }],
+    },
+  });
+  return `${userLine}\n${assistantLine}\n`;
+}
+
+function prepareClaudeState(args: {
+  recording: BridgeRecording;
+  stateDir: string;
+  workspaceDir: string;
+}): void {
+  const slug = args.workspaceDir.replace(/[^a-zA-Z0-9]/g, "-");
+  const targetDir = join(args.stateDir, "claude-config", "projects", slug);
+  for (const seed of extractForkSeeds(args.recording)) {
+    mkdirSync(targetDir, { recursive: true });
+    writeFileSync(
+      join(targetDir, `${seed.sourceThreadId}.jsonl`),
+      buildClaudeStubTranscript(
+        seed.sourceThreadId,
+        seed.checkpointId ?? randomUUID(),
+        args.workspaceDir,
+      ),
+    );
+  }
+}
+
+function patchAcpLaunchSpec(line: string, replayCommand: string[]): string {
+  const frame = decodeLineRecord(line);
+  const params = frame?.params as Record<string, unknown> | undefined;
+  const opts = params?.options as Record<string, unknown> | undefined;
+  const providerOpts = opts?.providerOptions as
+    | Record<string, unknown>
+    | undefined;
+  const spec = providerOpts?.acpLaunchSpec;
+  if (!providerOpts || !spec || typeof spec !== "object") return line;
+
+  const updatedSpec: Record<string, unknown> = {
+    ...(spec as Record<string, unknown>),
+    command: replayCommand[0],
+    args: replayCommand.slice(1),
+    env: {},
+  };
+  delete updatedSpec.modelCli;
+  providerOpts.acpLaunchSpec = updatedSpec;
+  return JSON.stringify(frame);
+}
+
+const EXACT_PROFILES: ReadonlyMap<string, BoundReplayProfile> = new Map<
+  string,
+  BoundReplayProfile
+>([
+  [
+    "codex",
+    {
+      dialect: "json-rpc",
+      bridgeFamily: "codex",
+      env: ({ replayCommand }) => ({
+        ROOM_CODEX_BRIDGE_APP_SERVER_COMMAND: replayCommand[0]!,
+        ROOM_CODEX_BRIDGE_APP_SERVER_ARGS: JSON.stringify(
+          replayCommand.slice(1),
+        ),
+      }),
+    },
+  ],
+  [
+    "claude-code",
+    {
+      dialect: "claude-cli",
+      bridgeFamily: "claude-code",
+      env: ({ wrapperPath, stateDir }) => ({
+        ROOM_CLAUDE_CODE_EXECUTABLE: wrapperPath,
+        CLAUDE_CONFIG_DIR: join(stateDir, "claude-config"),
+      }),
+      prepareState: prepareClaudeState,
+    },
+  ],
+  [
+    "pi",
+    {
+      dialect: "pi-rpc",
+      bridgeFamily: "pi",
+      env: ({ replayCommand, stateDir }) => ({
+        ROOM_PI_BRIDGE_COMMAND: replayCommand[0]!,
+        ROOM_PI_BRIDGE_ARGS: JSON.stringify(replayCommand.slice(1)),
+        ROOM_PI_BRIDGE_SESSION_DIR: join(stateDir, "pi-sessions"),
+      }),
+      prepareState: preparePiState,
+    },
+  ],
+]);
+
+const ACP_PROFILE: BoundReplayProfile = {
+  dialect: "json-rpc",
+  bridgeFamily: "acp",
+  env: () => ({}),
+  rewriteRuntimeLine: (line, ctx) =>
+    patchAcpLaunchSpec(line, ctx.replayCommand),
+};
+
+export function resolveReplayProfile(providerId: string): BoundReplayProfile {
+  const exact = EXACT_PROFILES.get(providerId);
+  if (exact !== undefined) return exact;
+  if (providerId.startsWith("acp-")) return ACP_PROFILE;
+  throw new UnreplayableProviderError(providerId, "no replay profile");
+}
+
 export function resolveFirstPartyBridgeModulePath(
   checkoutRoot: string,
   entry: { modulePath: string; legacyModulePaths?: string[] },
 ): string | null {
-  for (const candidate of [
-    entry.modulePath,
-    ...(entry.legacyModulePaths ?? []),
-  ]) {
-    if (existsSync(join(checkoutRoot, candidate))) {
-      return candidate;
-    }
-  }
-  return null;
-}
-
-function resolveModulePath(
-  checkoutRoot: string,
-  entry: { modulePath: string; legacyModulePaths?: string[] },
-): string {
-  return (
-    resolveFirstPartyBridgeModulePath(checkoutRoot, entry) ?? entry.modulePath
-  );
+  const searchList = [entry.modulePath, ...(entry.legacyModulePaths ?? [])];
+  return searchList.find((rel) => existsSync(join(checkoutRoot, rel))) ?? null;
 }
 
 export function resolveBridgeLaunch(
   checkoutRoot: string,
   providerId: string,
 ): ProviderBridgeLaunch {
-  const root = resolve(checkoutRoot);
-  const profile = resolveReplayProfile(providerId);
-  const defaults = FIRST_PARTY_BRIDGE_MODULES[profile.bridgeFamily];
+  const absRoot = resolve(checkoutRoot);
+  const { bridgeFamily } = resolveReplayProfile(providerId);
+  const meta = FIRST_PARTY_BRIDGE_MODULES[bridgeFamily]!;
+  const relPath =
+    resolveFirstPartyBridgeModulePath(absRoot, meta) ?? meta.modulePath;
   return resolveProviderBridgeLaunch({
-    modulePath: join(root, resolveModulePath(root, defaults)),
-    pluginId: defaults.pluginId,
-    bootstrapPath: join(root, BRIDGE_WORKER_ENTRY),
-    cwd: root,
+    modulePath: join(absRoot, relPath),
+    pluginId: meta.pluginId,
+    bootstrapPath: join(absRoot, WORKER_ENTRY_REL_PATH),
+    cwd: absRoot,
   });
 }
 
@@ -309,31 +287,28 @@ export interface FirstPartyRecordedConformanceRun {
 export async function runFirstPartyRecordedConformance(
   options: FirstPartyRecordedConformanceOptions,
 ): Promise<FirstPartyRecordedConformanceRun> {
-  const replays = await replayRecordedCells({
+  const replayedCells = await replayRecordedCells({
     servesProvider: options.servesProvider,
     cells: RECORDED_CONFORMANCE_CELLS,
-    createAssembler: (providerId) => {
-      const collector = createBridgeDeltaEventCollector(providerId);
-      return {
-        assembleMessage: (message) => collector.assembleMessage(message),
-      };
-    },
+    createAssembler: (providerId) =>
+      createBridgeDeltaEventCollector(providerId),
     timeoutMs: 60_000,
-    onStderr: (text) => process.stderr.write(`[bridge] ${text}`),
+    onStderr: (chunk) => process.stderr.write(`[bridge] ${chunk}`),
     recordingsRoot: COMMITTED_RECORDINGS_ROOT,
     bridge: (cell) =>
       firstPartyReplayBridge(cell.provider, RECORDINGS_CHECKOUT_ROOT),
   });
-  const results = replays.flatMap((replay) => checkRecordedCellReplay(replay));
-  const report = formatConformanceReport({
-    results,
-    passed: results.every((result) => result.status === "pass"),
+
+  const checks = replayedCells.flatMap(checkRecordedCellReplay);
+  const failedChecks = checks.filter((check) => check.status !== "pass");
+  const rendered = formatConformanceReport({
+    results: checks,
+    passed: failedChecks.length === 0,
   });
+
   return {
-    cells: replays.map((replay) => replay.cell).sort(),
-    failures: results
-      .filter((result) => result.status !== "pass")
-      .map((result) => `${result.id}: ${result.detail}`),
-    report: `${options.label} recorded conformance:\n${report}`,
+    cells: replayedCells.map((item) => item.cell).sort(),
+    failures: failedChecks.map((check) => `${check.id}: ${check.detail}`),
+    report: `${options.label} recorded conformance:\n${rendered}`,
   };
 }

@@ -13,6 +13,10 @@ packages:
 
 # Supply-chain rule (ADR 20261101-000509): resolve only versions at least 48 hours old.
 minimumReleaseAge: 2880
+# One-version hotfix exceptions, approved by David. Remove each after its date.
+minimumReleaseAgeExclude:
+  # V8 JSON.parse UAF backport (c00d450dc609 / CVE-2026-143945) + Node 24.24.0, approved by David 2026-12-18; remove after 2026-12-20T07:54:45Z.
+  - "electron@44.13.3"
 # pnpm 10 runs no dependency install scripts by default. These are the ones pnpm 9 ran; a new one needs review.
 onlyBuiltDependencies:
   - "@google/genai"

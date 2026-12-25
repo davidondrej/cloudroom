@@ -5,7 +5,7 @@ import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import * as gitlabHooks from "@/hooks/useGitlabConnection";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { ProjectSelector } from "./ProjectSelector";
 
 // Folder listings for the Windows path tests: path → listing, or "missing" when the host has no such folder.

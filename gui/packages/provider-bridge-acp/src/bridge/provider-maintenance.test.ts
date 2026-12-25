@@ -309,6 +309,56 @@ describe("ACP provider maintenance", () => {
     },
   );
 
+  it.skipIf(process.platform === "win32")(
+    "reads Hermes's version from install-stamp.json and gates old versions (#4693)",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-hermes-stamp-"));
+      try {
+        const checkout = path.join(dir, "O'Brien's dir", "hermes-agent");
+        await mkdir(checkout, { recursive: true });
+        const stamp = path.join(checkout, "install-stamp.json");
+        await writeFile(stamp, `\uFEFF{"baseVersion":"0.23.5"}\n`);
+        const command = path.join(dir, "hermes");
+        const escaped = checkout.replace(/([ '])/gu, "\\$1");
+        await writeFile(
+          command,
+          `#!/bin/sh\ntouch "${dir}/ran"\nexec ${escaped}/.hermes/bin/hermes "$@"\n`,
+        );
+        await chmod(command, 0o755);
+        const target = {
+          maintenance: undefined,
+          installer: () => ({
+            command: "sh",
+            args: [],
+            displayCommand: "update-hermes",
+          }),
+          command,
+          minimumVersion: "0.23.6",
+        };
+        expect(await getAcpProviderHealth(target)).toMatchObject({
+          health: { status: "unsupported_version", installedVersion: "0.23.5" },
+        });
+        expect(await getAcpProviderInstallationStatus(target)).toMatchObject({
+          installed: true,
+          currentVersion: "0.23.5",
+          versionUnsupported: true,
+          installAction: { kind: "update" },
+        });
+        await writeFile(stamp, `{"displayVersion":"0.23.6"}\n`);
+        expect(await getAcpProviderHealth(target)).toMatchObject({
+          health: { status: "ready", installedVersion: "0.23.6" },
+        });
+        expect(await getAcpProviderInstallationStatus(target)).toMatchObject({
+          versionUnsupported: false,
+          installAction: null,
+        });
+        expect(existsSync(path.join(dir, "ran"))).toBe(false);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   // #3040: agy's self-update runs the new agy in a visible console window on Windows; agy skips it only for "true".
   it.skipIf(process.platform === "win32")(
     "checks the Antigravity sign-in with agy's self-update off",

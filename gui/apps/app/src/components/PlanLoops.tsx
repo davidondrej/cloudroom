@@ -4,16 +4,19 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { Dialog, DialogContent, DialogTitle } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { useOnboardingOpen } from "@/components/Onboarding";
 import { ProviderIcon } from "@/components/plugin/ProviderIcon";
 import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
-import { getAppSurface } from "@/lib/app-surface";
+import { getAppSurface } from "@/lib/shell/surface";
 import { CLOUD_LOGIN_FIXED_EVENT } from "@/lib/cloud-reconnect";
-import { callPluginRpc, useProviders, useRoomContext } from "@/lib/plugin-sdk-hooks";
-import { usePlanLoopsPopup, usePopupSlot } from "@/lib/popups";
-import { getPluginPanelRoutePath } from "@/lib/route-paths";
+import {
+  callPluginRpc,
+  useProviders,
+  useRoomContext,
+} from "@/lib/plugins/sdk-hooks";
+import { useOnboardingOpen, usePlanLoopsPopup, usePopupSlot } from "@/lib/popups";
+import { getPluginPanelRoutePath } from "@cloudroom/client-core";
 import { openUpgrade, splitUpgradeLink } from "@/lib/upgrade-prompt";
 
 // The 1-click Loops pop-up (ADR 20261201-134030, docs/scopes/loops.md#after-buying-a-plan):
@@ -283,7 +286,7 @@ function Tickets({ data, save, done, refetch, checking }: {
             <>
               <span className="-rotate-[4deg] border-2 border-[#29251e]/70 px-1.5 font-black tracking-[0.15em] text-[#29251e]">FREE</span>
               <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="Check" className="size-3 text-[#3d7a00]" aria-hidden="true" />Unlimited Local loops</span>
-              <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="Check" className="size-3 text-[#3d7a00]" aria-hidden="true" />10 Cloud threads every month</span>
+              <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="Check" className="size-3 text-[#3d7a00]" aria-hidden="true" />10 Cloud threads included</span>
               <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="Check" className="size-3 text-[#3d7a00]" aria-hidden="true" />Upgrade to Pro for 24/7 Cloud loops</span>
             </>
           ) : (

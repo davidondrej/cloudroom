@@ -15,7 +15,8 @@ Agent mode flags:
 --provider <id>                Provider ID
 --model <model>                Model ID, or its family alone (astra, opus): a loop runs the newest of its family
 --pin-model                    Keep the exact model (--no-pin-model follows again)
---reasoning <level>            none, low, medium, high, xhigh, ultracode, max, or ultra
+--fallback off                 At its agent's plan limit, wait for the reset instead of running on a fallback agent
+--reasoning <level>            none, low, medium, high, xhigh, ultracode, max, ultra, or persistent
 --agent <provider,model[,level]> Repeat 2-8 times: agents that take turns, one per run, in
                                order; one that can't run is skipped. Replaces the three above
 --service-tier <tier>          default or fast (update also accepts none to clear)

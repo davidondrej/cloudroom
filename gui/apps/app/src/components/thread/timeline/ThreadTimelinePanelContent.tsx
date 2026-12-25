@@ -5,7 +5,7 @@ import { Skeleton } from "@cloudroom/shared-ui/skeleton";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import { ConversationTimeline } from "@/components/ui/conversation.js";
 import { useThread } from "@/hooks/queries/thread-queries";
-import { RoomHttpError } from "@/lib/sdk";
+import { RoomHttpError } from "@/lib/net/sdk";
 import { BackgroundCommandBubbles } from "./BackgroundCommandBubble.js";
 import {
   ThreadTimelineSurface,
@@ -30,6 +30,7 @@ interface ThreadTimelinePanelContentProps {
   surfaceKey?: string;
   threadId: string;
   timeline?: UseThreadTimelineControllerResult;
+  trailingContent?: ReactNode;
   workspaceRootPath?: string;
 }
 
@@ -47,6 +48,7 @@ export function ThreadTimelinePanelContent({
   surfaceKey,
   threadId,
   timeline,
+  trailingContent,
   workspaceRootPath,
 }: ThreadTimelinePanelContentProps) {
   const threadQuery = useThread(threadId);
@@ -122,9 +124,12 @@ export function ThreadTimelinePanelContent({
       projectId={projectId}
       resolveMentionLink={resolveMentionLink}
       trailingContent={
-        <BackgroundCommandBubbles
-          rows={resolvedTimeline.activeBackgroundCommands}
-        />
+        <>
+          <BackgroundCommandBubbles
+            rows={resolvedTimeline.activeBackgroundCommands}
+          />
+          {trailingContent}
+        </>
       }
       showOngoingIndicator={showOngoingIndicator}
       ongoingIndicatorLabel={ongoingIndicatorLabel}

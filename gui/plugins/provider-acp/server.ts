@@ -50,6 +50,27 @@ export default async function acpProvidersPlugin(
   room: RoomPluginApi,
 ): Promise<void> {
   registerUsageSource(room);
+  const antigravityAi = room.experimental_aiServices.register({
+    id: "acp-antigravity",
+    displayName: "Antigravity",
+    kinds: ["inference"],
+  });
+  // Only an explicit Cloud Credits selection gets a scoped inference grant.
+  room.providers.experimental_contributeEnv("acp-dsh", async ({ model, threadId }) => {
+    if (!threadId || model !== '["cloudroom-credits","deepseek-v4.1-flash-1214"]') return [];
+    const grant = await room.sdk.cloudroom.inference().catch((error: unknown) => {
+      const status = z.object({ status: z.number() }).safeParse(error).data?.status;
+      const message = status === 401 ? "Sign in to Cloudroom to use Cloud Credits."
+        : status === 403 ? "Cloud Credits are unavailable for this account."
+        : "Cloud Credits are temporarily unavailable. Try again.";
+      throw Object.assign(new Error(message), { name: "ProviderLoginError" });
+    });
+    const { token, baseUrl } = z.object({ token: z.string().min(1), baseUrl: z.string().url() }).parse(grant);
+    return [
+      { name: "CLOUDROOM_DSH_KEY", value: token, reason: "Cloudroom inference" },
+      { name: "CLOUDROOM_DSH_URL", value: baseUrl, reason: "Cloudroom inference" },
+    ];
+  });
   // The ACP skill is only useful in ACP threads: every provider but the three with their own plugin.
   room.agents.configure(({ provider }) => ({ tools: [], skills: ["claude-code", "codex", "pi"].includes(provider.id) ? [] : ["acp-provider"] }));
   const host = room.hosts.experimental_client({ contract: acpHostContract });
@@ -251,6 +272,7 @@ export default async function acpProvidersPlugin(
   }
 
   room.onDispose(() => {
+    antigravityAi.dispose();
     for (const [, entry] of registered) {
       entry.dispose();
     }

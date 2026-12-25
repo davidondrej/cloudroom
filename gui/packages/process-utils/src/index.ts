@@ -1,12 +1,15 @@
 export * from "./cli-locations.js";
 export * from "./event-loop-delay.js";
+export * from "./files-without-links.js";
 export * from "./plugin-process-paths.js";
 export * from "./process-info.js";
 export * from "./socket-type-of-service.js";
 export * from "./windows.js";
 import {
   execFile,
+  spawn,
   type ChildProcess,
+  type SpawnOptions,
   type StdioOptions,
 } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -25,7 +28,12 @@ import {
 import type { Readable, Writable } from "node:stream";
 import { promisify } from "node:util";
 import crossSpawn from "cross-spawn";
-import { normalizeWindowsEnv, resolveWindowsShim } from "./windows.js";
+import {
+  installWindowsProgramSearchGuard,
+  normalizeWindowsEnv,
+  resolvePortableCommand,
+  resolveWindowsShim,
+} from "./windows.js";
 
 interface PortableSpawnRequest {
   command: string;
@@ -155,17 +163,10 @@ export function spawnPortableProcess(
   // shim is cmd.exe; on Windows the whole tree ends first instead.
   const treeTimeout =
     process.platform === "win32" ? request.timeout : undefined;
-  const env = request.env && normalizeWindowsEnv(request.env);
-  const launch = resolveWindowsShim({
-    command: request.command,
-    args: request.args,
-    cwd: request.cwd,
-    env,
-  });
-  const child = crossSpawn(launch.command, launch.args, {
+  const child = startPortableProcess(request.command, request.args, {
     cwd: request.cwd,
     detached: request.detached,
-    env,
+    env: request.env,
     stdio: request.stdio,
     timeout: treeTimeout === undefined ? request.timeout : undefined,
     windowsHide: request.windowsHide,
@@ -178,6 +179,28 @@ export function spawnPortableProcess(
     child.once("exit", () => clearTimeout(timer));
   }
   return child;
+}
+
+function startPortableProcess(
+  command: string,
+  args: string[],
+  options: SpawnOptions,
+): PortableChildProcess {
+  if (process.platform !== "win32") return crossSpawn(command, args, options);
+  installWindowsProgramSearchGuard();
+  const env = normalizeWindowsEnv(options.env ?? process.env);
+  const resolve = (name: string) =>
+    /[\\/]/u.test(name) ? name : resolvePortableCommand(name, { env });
+  const file = resolve(command);
+  if (file === undefined) {
+    return spawn(command, args, { ...options, env: { ...env, PATH: "" } });
+  }
+  // An npm shim's target runs directly; its bare `node` resolves through PATH too.
+  const launch = resolveWindowsShim({ command: file, args, env });
+  const target = resolve(launch.command);
+  return target === undefined
+    ? spawn(launch.command, launch.args, { ...options, env: { ...env, PATH: "" } })
+    : crossSpawn(target, launch.args, { ...options, env });
 }
 
 function assertPortablePipedProcess(

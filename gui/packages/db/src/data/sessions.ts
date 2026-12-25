@@ -1,11 +1,18 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import type { DbConnection, DbTransaction } from "../connection.js";
+import { desc, eq, inArray, sql } from "drizzle-orm";
+import type { DbConnection, DbQueryConnection } from "../connection.js";
+import { createHostDaemonSessionId } from "../ids.js";
 import type { DbNotifier } from "../notifier.js";
 import { hostDaemonSessions } from "../schema.js";
-import { createHostDaemonSessionId } from "../ids.js";
 import { markHostSeen } from "./hosts.js";
+import {
+  allOf,
+  findManyRows,
+  findOneRow,
+  insertOneRow,
+  updateManyRows,
+  updateOneRow,
+} from "./table-ops.js";
 
-type SessionReadConnection = DbConnection | DbTransaction;
 export type HostDaemonSessionRow = typeof hostDaemonSessions.$inferSelect;
 
 export interface GetSessionByIdArgs {
@@ -21,62 +28,63 @@ export interface ListLatestSessionsForHostsArgs {
 }
 
 export interface OpenSessionInput {
-  hostId: string;
-  instanceId: string;
-  hostName: string;
   dataDir: string;
-  protocolVersion: number;
   heartbeatIntervalMs: number;
+  hostId: string;
+  hostName: string;
+  instanceId: string;
   leaseTimeoutMs: number;
+  protocolVersion: number;
 }
+
+const LATEST_SESSION_ORDER = [
+  desc(hostDaemonSessions.updatedAt),
+  desc(hostDaemonSessions.createdAt),
+  desc(
+    sql<number>`CASE WHEN ${hostDaemonSessions.status} = 'active' THEN 1 ELSE 0 END`,
+  ),
+  desc(hostDaemonSessions.id),
+] as const;
 
 export function openSession(
   db: DbConnection,
   input: OpenSessionInput,
-) {
+): HostDaemonSessionRow {
   const now = Date.now();
   const id = createHostDaemonSessionId();
 
-  db.update(hostDaemonSessions)
-    .set({
+  updateManyRows(
+    db,
+    hostDaemonSessions,
+    allOf(
+      eq(hostDaemonSessions.hostId, input.hostId),
+      eq(hostDaemonSessions.status, "active"),
+    ),
+    {
       status: "closed",
       closedAt: now,
       closeReason: "replaced",
       updatedAt: now,
-    })
-    .where(
-      and(
-        eq(hostDaemonSessions.hostId, input.hostId),
-        eq(hostDaemonSessions.status, "active"),
-      ),
-    )
-    .run();
+    },
+  );
 
-  const leaseExpiresAt = now + input.leaseTimeoutMs;
-
-  const row = db
-    .insert(hostDaemonSessions)
-    .values({
-      id,
-      hostId: input.hostId,
-      instanceId: input.instanceId,
-      hostName: input.hostName,
-      dataDir: input.dataDir,
-      protocolVersion: input.protocolVersion,
-      heartbeatIntervalMs: input.heartbeatIntervalMs,
-      leaseTimeoutMs: input.leaseTimeoutMs,
-      status: "active",
-      leaseExpiresAt,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .returning()
-    .get();
+  const session = insertOneRow(db, hostDaemonSessions, {
+    id,
+    hostId: input.hostId,
+    instanceId: input.instanceId,
+    hostName: input.hostName,
+    dataDir: input.dataDir,
+    protocolVersion: input.protocolVersion,
+    heartbeatIntervalMs: input.heartbeatIntervalMs,
+    leaseTimeoutMs: input.leaseTimeoutMs,
+    status: "active",
+    leaseExpiresAt: now + input.leaseTimeoutMs,
+    createdAt: now,
+    updatedAt: now,
+  });
 
   markHostSeen(db, input.hostId, now);
-
-
-  return row;
+  return session;
 }
 
 export function closeSession(
@@ -84,102 +92,83 @@ export function closeSession(
   notifier: DbNotifier,
   sessionId: string,
   closeReason: string,
-) {
-  const existing = db
-    .select()
-    .from(hostDaemonSessions)
-    .where(eq(hostDaemonSessions.id, sessionId))
-    .get();
-  if (!existing) {
-    return null;
-  }
-  if (existing.status !== "active") {
+): HostDaemonSessionRow | null {
+  const existing = findOneRow(
+    db,
+    hostDaemonSessions,
+    eq(hostDaemonSessions.id, sessionId),
+  );
+  if (!existing || existing.status !== "active") {
     return existing;
   }
 
   const now = Date.now();
-  const updated = db
-    .update(hostDaemonSessions)
-    .set({
+  const updated = updateOneRow(
+    db,
+    hostDaemonSessions,
+    eq(hostDaemonSessions.id, sessionId),
+    {
       status: "closed",
       closedAt: now,
       closeReason,
       updatedAt: now,
-    })
-    .where(eq(hostDaemonSessions.id, sessionId))
-    .returning()
-    .get();
+    },
+  );
 
   markHostSeen(db, existing.hostId, now);
-
   notifier.notifyHost(existing.hostId, ["host-disconnected"]);
-
-  return updated ?? null;
+  return updated;
 }
 
 export function getLatestSessionForHost(
-  db: SessionReadConnection,
+  db: DbQueryConnection,
   args: GetLatestSessionForHostArgs,
 ): HostDaemonSessionRow | null {
-  return (
-    db
-      .select()
-      .from(hostDaemonSessions)
-      .where(eq(hostDaemonSessions.hostId, args.hostId))
-      .orderBy(
-        desc(hostDaemonSessions.updatedAt),
-        desc(hostDaemonSessions.createdAt),
-        desc(
-          sql<number>`CASE WHEN ${hostDaemonSessions.status} = 'active' THEN 1 ELSE 0 END`,
-        ),
-        desc(hostDaemonSessions.id),
-      )
-      .limit(1)
-      .get() ?? null
+  return findOneRow(
+    db,
+    hostDaemonSessions,
+    eq(hostDaemonSessions.hostId, args.hostId),
+    LATEST_SESSION_ORDER,
   );
 }
 
 export function listLatestSessionsForHosts(
-  db: SessionReadConnection,
+  db: DbQueryConnection,
   args: ListLatestSessionsForHostsArgs,
 ): HostDaemonSessionRow[] {
-  const hostIds = [...new Set(args.hostIds)];
-  if (hostIds.length === 0) {
+  const distinctHostIds = [...new Set(args.hostIds)];
+  if (distinctHostIds.length === 0) {
     return [];
   }
 
-  return db
-    .select()
-    .from(hostDaemonSessions)
-    .where(
-      and(
-        inArray(hostDaemonSessions.hostId, hostIds),
-        sql`${hostDaemonSessions.id} = (
-          SELECT latest.id
-          FROM host_daemon_sessions AS latest
-          WHERE latest.host_id = ${hostDaemonSessions.hostId}
-          ORDER BY
-            latest.updated_at DESC,
-            latest.created_at DESC,
-            CASE WHEN latest.status = 'active' THEN 1 ELSE 0 END DESC,
-            latest.id DESC
-          LIMIT 1
-        )`,
-      ),
-    )
-    .all();
+  const newestForHost = sql`${hostDaemonSessions.id} = (
+    SELECT s.id
+    FROM host_daemon_sessions AS s
+    WHERE s.host_id = ${hostDaemonSessions.hostId}
+    ORDER BY
+      s.updated_at DESC,
+      s.created_at DESC,
+      (s.status = 'active') DESC,
+      s.id DESC
+    LIMIT 1
+  )`;
+
+  return findManyRows(db, hostDaemonSessions, {
+    where: allOf(
+      inArray(hostDaemonSessions.hostId, distinctHostIds),
+      newestForHost,
+    ),
+  });
 }
 
 export function getSessionById(
-  db: SessionReadConnection,
+  db: DbQueryConnection,
   args: GetSessionByIdArgs,
-) {
-  return (
-    db
-      .select()
-      .from(hostDaemonSessions)
-      .where(eq(hostDaemonSessions.id, args.sessionId))
-      .get() ?? null
+): HostDaemonSessionRow | null {
+  return findOneRow(
+    db,
+    hostDaemonSessions,
+    eq(hostDaemonSessions.id, args.sessionId),
   );
 }
 
@@ -187,18 +176,14 @@ export function heartbeatSession(
   db: DbConnection,
   sessionId: string,
   leaseExpiresAt: number,
-) {
+): HostDaemonSessionRow | null {
   const now = Date.now();
-  const updated =
-    db
-      .update(hostDaemonSessions)
-      .set({
-        leaseExpiresAt,
-        updatedAt: now,
-      })
-      .where(eq(hostDaemonSessions.id, sessionId))
-      .returning()
-      .get() ?? null;
+  const updated = updateOneRow(
+    db,
+    hostDaemonSessions,
+    eq(hostDaemonSessions.id, sessionId),
+    { leaseExpiresAt, updatedAt: now },
+  );
   if (updated) {
     markHostSeen(db, updated.hostId, now);
   }

@@ -1,37 +1,25 @@
-import type {
-  AvailableModel,
-  ProviderCapabilities,
-  ProviderFork,
-  ThreadEvent,
-} from "@cloudroom/domain";
-import { PROVIDER_FORK_VALUES } from "@cloudroom/domain";
 import {
-  BRIDGE_INBOUND_REQUEST_METHODS,
+  PROVIDER_FORK_VALUES,
+  type AvailableModel,
+  type ProviderCapabilities,
+  type ProviderFork,
+  type ThreadEvent,
+} from "@cloudroom/domain";
+import {
   BRIDGE_NOTIFICATION_METHODS,
   BRIDGE_REQUEST_METHODS,
-  bridgeCapabilitiesSchema,
-  errorNotificationSchema,
-  initializeResultSchema,
-  interactionRequestParamsSchema,
-  negotiateGrammarVersion,
   PROVIDER_BRIDGE_PROTOCOL_VERSION,
-  THREAD_DELTA_NOTIFICATION_METHOD,
+  bridgeCapabilitiesSchema,
   providerRecoveryNotificationSchema,
-  sessionReplacedNotificationSchema,
-  threadDeltaNotificationParamsSchema,
-  threadIdentityNotificationSchema,
   type BridgeCapabilities,
 } from "@cloudroom/provider-bridge-protocol";
 import {
   ASSEMBLER_GRAMMAR_VERSIONS,
   createDeltaAssembler,
+  type DeltaAssembler,
 } from "@cloudroom/provider-bridge-protocol/assembler";
-import { z } from "zod";
 import type {
-  AdapterCommand,
-  ProviderExecutionContext,
-} from "./provider-adapter.js";
-import type {
+  BuildInteractiveResponseArgs,
   DecodedInteractiveRequest,
   DecodedToolCallRequest,
   ProviderCommandPlan,
@@ -39,9 +27,15 @@ import type {
   ProviderInteractiveResponse,
   ProviderPostInitializeRequest,
   ProviderRuntimeEvent,
-  BuildInteractiveResponseArgs,
 } from "@cloudroom/provider-bridge-protocol/bridge-kit";
-import { decodeNormalizedProviderToolCallRequest } from "@cloudroom/provider-bridge-protocol/bridge-kit";
+import {
+  decodeInboundInteraction,
+  decodeInboundToolCall,
+  encodeWireExecutionOptions,
+  translateBridgeNotification,
+  validateInitializeHandshake,
+} from "./bridge-wire-codec.js";
+import type { AdapterCommand } from "./provider-adapter.js";
 import { parseAvailableModelList } from "./shared/available-models.js";
 import type { AgentRuntimeProviderRecoveryHint } from "./types.js";
 
@@ -50,14 +44,35 @@ export type ProviderRecoveryHint = Omit<
   "providerId"
 >;
 
+export type BridgeEnforcedCapabilities = Pick<
+  ProviderCapabilities,
+  | "permissionModes"
+  | "supportsFork"
+  | "supportsServiceTier"
+  | "supportsThreadArchive"
+  | "supportsThreadRename"
+>;
+
 export interface BridgeProtocolAdapter {
-  id: string;
+  readonly approvalEnforcedBy: "provider" | "runtime";
   capabilities: BridgeEnforcedCapabilities;
-  readonly approvalEnforcedBy: "runtime" | "provider";
+  id: string;
+  process: { args: string[]; command: string; env?: Record<string, string> };
   readonly stopsUnopenedTurns: boolean;
-  process: { command: string; args: string[]; env?: Record<string, string> };
   buildCommandPlan(command: AdapterCommand): ProviderCommandPlan;
+  buildInteractiveResponse(
+    args: BuildInteractiveResponseArgs,
+  ): ProviderInteractiveResponse;
   buildPostInitializeRequests(): readonly ProviderPostInitializeRequest[];
+  decodeInteractiveRequest(
+    request: ProviderInboundRequest,
+  ): DecodedInteractiveRequest | null;
+  decodeRecoveryHint(event: ProviderRuntimeEvent): ProviderRecoveryHint | null;
+  decodeToolCallRequest(
+    request: ProviderInboundRequest,
+  ): DecodedToolCallRequest | null;
+  getBbItemId: DeltaAssembler["getBbItemId"];
+  getBbTurnId: DeltaAssembler["getBbTurnId"];
   parseModelListResult(result: unknown): {
     models: AvailableModel[];
     selectedOnlyModels: AvailableModel[];
@@ -65,28 +80,9 @@ export interface BridgeProtocolAdapter {
     warnings: string[];
   };
   translateEvent(event: ProviderRuntimeEvent): ThreadEvent[];
-  decodeRecoveryHint(event: ProviderRuntimeEvent): ProviderRecoveryHint | null;
-  decodeToolCallRequest(
-    request: ProviderInboundRequest,
-  ): DecodedToolCallRequest | null;
-  decodeInteractiveRequest(
-    request: ProviderInboundRequest,
-  ): DecodedInteractiveRequest | null;
-  buildInteractiveResponse(
-    args: BuildInteractiveResponseArgs,
-  ): ProviderInteractiveResponse;
 }
 
-export type BridgeEnforcedCapabilities = Pick<
-  ProviderCapabilities,
-  | "supportsServiceTier"
-  | "permissionModes"
-  | "supportsFork"
-  | "supportsThreadArchive"
-  | "supportsThreadRename"
->;
-
-type BridgeAdapterCapabilities = Omit<
+type BridgeDeclaredCapabilities = Omit<
   BridgeEnforcedCapabilities,
   "supportsFork"
 > & {
@@ -94,595 +90,379 @@ type BridgeAdapterCapabilities = Omit<
 };
 
 interface BridgeProtocolAdapterOptions {
+  capabilities: BridgeDeclaredCapabilities;
   id: string;
-  capabilities: BridgeAdapterCapabilities;
-  process: { command: string; args: string[]; env?: Record<string, string> };
+  process: { args: string[]; command: string; env?: Record<string, string> };
   staticProviderOptions?: Record<string, unknown>;
 }
 
-const providerNativeIdsParamsSchema = z
-  .object({ providerNativeIds: z.boolean().optional() })
-  .passthrough();
+interface PlannerEnv {
+  readonly assembler: DeltaAssembler;
+  readonly declaredFork: ProviderFork;
+  readonly handshake: BridgeCapabilities;
+  readonly providerId: string;
+  readonly staticProviderOptions: Record<string, unknown> | undefined;
+}
 
-function toBridgeWireOptions(
-  options: ProviderExecutionContext,
-  staticProviderOptions?: Record<string, unknown>,
+type CommandPlanner<TType extends AdapterCommand["type"]> = (
+  cmd: Extract<AdapterCommand, { type: TType }>,
+  env: PlannerEnv,
+) => ProviderCommandPlan;
+
+type CommandPlannerTable = {
+  [K in AdapterCommand["type"]]: CommandPlanner<K>;
+};
+
+type BooleanCapabilityKey =
+  | "threadArchive"
+  | "threadGoalClear"
+  | "threadGoalSet"
+  | "threadRename";
+
+function rpcRequest(
+  method: string,
+  params: Record<string, unknown>,
+): ProviderCommandPlan {
+  return { kind: "request", method, params };
+}
+
+function gatedRpcRequest(
+  env: PlannerEnv,
+  cap: BooleanCapabilityKey,
+  method: string,
+  params: Record<string, unknown>,
+): ProviderCommandPlan {
+  return env.handshake[cap]
+    ? rpcRequest(method, params)
+    : { kind: "noop", reason: `${cap} not advertised` };
+}
+
+function pickDefined(
+  entries: ReadonlyArray<readonly [string, unknown]>,
 ): Record<string, unknown> {
-  const {
-    model,
-    serviceTier,
-    reasoningLevel,
-    promptMode,
-    instructions,
-    envVars,
-    permissionMode,
-    permissionScope,
-    approvalReviewer,
-    permissionEscalation,
-  } = options;
-  const providerOptions = {
-    ...staticProviderOptions,
-    ...options.providerOptions,
-  };
+  return Object.fromEntries(entries.filter(([, value]) => value !== undefined));
+}
+
+function maintenancePayload(
+  env: PlannerEnv,
+  cwd: string | undefined,
+  includeProviderId: boolean,
+  extra: ReadonlyArray<readonly [string, unknown]> = [],
+): Record<string, unknown> {
+  return pickDefined([
+    ...(includeProviderId ? ([["providerId", env.providerId]] as const) : []),
+    ["cwd", cwd],
+    ["providerOptions", env.staticProviderOptions],
+    ...extra,
+  ]);
+}
+
+function sessionPayload(
+  cmd: Extract<
+    AdapterCommand,
+    { type: "thread/fork" | "thread/resume" | "thread/start" }
+  >,
+  env: PlannerEnv,
+  extra: ReadonlyArray<readonly [string, unknown]> = [],
+): Record<string, unknown> {
   return {
-    ...(model !== undefined ? { model } : {}),
-    ...(serviceTier !== undefined ? { serviceTier } : {}),
-    ...(reasoningLevel !== undefined ? { reasoningLevel } : {}),
-    ...(promptMode !== undefined ? { promptMode } : {}),
-    ...(instructions !== undefined ? { instructions } : {}),
-    ...(envVars !== undefined ? { envVars } : {}),
-    permissionMode,
-    permissionScope,
-    approvalReviewer,
-    permissionEscalation,
-    ...(Object.keys(providerOptions).length > 0 ? { providerOptions } : {}),
+    cwd: cmd.cwd,
+    instructionMode: cmd.instructionMode,
+    options: encodeWireExecutionOptions(cmd.options, env.staticProviderOptions),
+    threadId: cmd.threadId,
+    ...pickDefined([
+      ["dynamicTools", cmd.dynamicTools],
+      ["disallowedTools", cmd.disallowedTools],
+      ...extra,
+    ]),
   };
+}
+
+function threadTarget(cmd: {
+  providerThreadId: string;
+  threadId: string;
+}): Record<string, unknown> {
+  return { providerThreadId: cmd.providerThreadId, threadId: cmd.threadId };
+}
+
+function mapProviderTurnId(
+  assembler: DeltaAssembler,
+  threadId: string,
+  bbTurnId: string,
+): string {
+  return assembler.getProviderTurnId(threadId, bbTurnId) ?? bbTurnId;
+}
+
+function effectiveForkMode(
+  declared: ProviderFork,
+  advertised: ProviderFork,
+): ProviderFork {
+  return PROVIDER_FORK_VALUES.indexOf(advertised) <
+    PROVIDER_FORK_VALUES.indexOf(declared)
+    ? advertised
+    : declared;
+}
+
+const COMMAND_PLANNERS: CommandPlannerTable = {
+  "skills/configure": (cmd, env) =>
+    env.handshake.skills.configure
+      ? rpcRequest(BRIDGE_REQUEST_METHODS.skillsConfigure, {
+          roots: cmd.skillRoots,
+        })
+      : { kind: "noop", reason: "skills.configure not advertised" },
+
+  "model/list": (cmd, env) =>
+    rpcRequest(
+      BRIDGE_REQUEST_METHODS.modelList,
+      maintenancePayload(env, cmd.cwd, false, [
+        ["fresh", cmd.fresh ? true : undefined],
+        ["env", cmd.env],
+      ]),
+    ),
+
+  "provider/health": (cmd, env) =>
+    rpcRequest(
+      BRIDGE_REQUEST_METHODS.providerHealth,
+      maintenancePayload(env, cmd.cwd, true),
+    ),
+
+  "provider/usage": (cmd, env) =>
+    rpcRequest(
+      BRIDGE_REQUEST_METHODS.providerUsage,
+      maintenancePayload(env, cmd.cwd, true),
+    ),
+
+  "provider/installation/status": (cmd, env) =>
+    rpcRequest(
+      BRIDGE_REQUEST_METHODS.providerInstallationStatus,
+      maintenancePayload(env, cmd.cwd, true, [
+        ["requirement", cmd.requirement],
+      ]),
+    ),
+
+  "provider/installation/run": (cmd, env) =>
+    rpcRequest(
+      BRIDGE_REQUEST_METHODS.providerInstallationRun,
+      maintenancePayload(env, cmd.cwd, true, [["action", cmd.action]]),
+    ),
+
+  "thread/start": (cmd, env) =>
+    rpcRequest(
+      BRIDGE_REQUEST_METHODS.threadStart,
+      sessionPayload(cmd, env, [
+        ["replacesProviderThreadId", cmd.replacesProviderThreadId],
+      ]),
+    ),
+
+  "thread/resume": (cmd, env) =>
+    rpcRequest(
+      BRIDGE_REQUEST_METHODS.threadResume,
+      sessionPayload(cmd, env, [["providerThreadId", cmd.providerThreadId]]),
+    ),
+
+  "thread/fork": (cmd, env) => {
+    const forkMode = effectiveForkMode(env.declaredFork, env.handshake.fork);
+    if (forkMode === "none") {
+      throw new Error(
+        `Provider "${env.providerId}" does not support forking a thread`,
+      );
+    }
+    if (forkMode === "tip" && cmd.sourceProviderCheckpointId !== undefined) {
+      throw new Error(
+        `Provider "${env.providerId}" can only fork at the end of a session, not from an earlier point in it`,
+      );
+    }
+    return rpcRequest(
+      BRIDGE_REQUEST_METHODS.threadFork,
+      sessionPayload(cmd, env, [
+        ["sourceProviderThreadId", cmd.sourceProviderThreadId],
+        ["sourceProviderCheckpointId", cmd.sourceProviderCheckpointId],
+        ["replacesProviderThreadId", cmd.replacesProviderThreadId],
+      ]),
+    );
+  },
+
+  "turn/start": (cmd, env) =>
+    rpcRequest(BRIDGE_REQUEST_METHODS.turnStart, {
+      ...threadTarget(cmd),
+      clientRequestId: cmd.clientRequestId,
+      input: cmd.input,
+      options: encodeWireExecutionOptions(
+        cmd.options,
+        env.staticProviderOptions,
+      ),
+    }),
+
+  "turn/steer": (cmd, env) =>
+    rpcRequest(BRIDGE_REQUEST_METHODS.turnSteer, {
+      ...threadTarget(cmd),
+      clientRequestId: cmd.clientRequestId,
+      expectedTurnId: mapProviderTurnId(
+        env.assembler,
+        cmd.threadId,
+        cmd.expectedTurnId,
+      ),
+      input: cmd.input,
+      options: encodeWireExecutionOptions(
+        cmd.options,
+        env.staticProviderOptions,
+      ),
+      ...pickDefined([["interrupt", cmd.interrupt ? true : undefined]]),
+    }),
+
+  "thread/stop": (cmd, env) =>
+    rpcRequest(BRIDGE_REQUEST_METHODS.threadStop, {
+      ...threadTarget(cmd),
+      activeTurnId:
+        cmd.activeTurnId === null
+          ? null
+          : mapProviderTurnId(env.assembler, cmd.threadId, cmd.activeTurnId),
+      intent: cmd.activeTurnId === null ? "release" : "interrupt",
+      ...pickDefined([["keepSession", cmd.keepSession ? true : undefined]]),
+    }),
+
+  "thread/discard": (cmd) =>
+    rpcRequest(BRIDGE_REQUEST_METHODS.threadDiscard, threadTarget(cmd)),
+
+  "thread/name/set": (cmd, env) =>
+    gatedRpcRequest(env, "threadRename", BRIDGE_REQUEST_METHODS.threadNameSet, {
+      ...threadTarget(cmd),
+      title: cmd.title,
+    }),
+
+  "thread/archive": (cmd, env) =>
+    gatedRpcRequest(
+      env,
+      "threadArchive",
+      BRIDGE_REQUEST_METHODS.threadArchive,
+      threadTarget(cmd),
+    ),
+
+  "thread/unarchive": (cmd, env) =>
+    gatedRpcRequest(
+      env,
+      "threadArchive",
+      BRIDGE_REQUEST_METHODS.threadUnarchive,
+      threadTarget(cmd),
+    ),
+
+  "thread/goal/clear": (cmd, env) =>
+    gatedRpcRequest(
+      env,
+      "threadGoalClear",
+      BRIDGE_REQUEST_METHODS.threadGoalClear,
+      threadTarget(cmd),
+    ),
+
+  "thread/goal/set": (cmd, env) =>
+    gatedRpcRequest(
+      env,
+      "threadGoalSet",
+      BRIDGE_REQUEST_METHODS.threadGoalSet,
+      {
+        ...threadTarget(cmd),
+        ...pickDefined([
+          ["status", cmd.status || undefined],
+          ["objective", cmd.objective || undefined],
+        ]),
+      },
+    ),
+};
+
+class BridgeAdapterState {
+  readonly assembler: DeltaAssembler;
+  readonly capabilities: BridgeEnforcedCapabilities;
+  readonly declaredFork: ProviderFork;
+  handshake: BridgeCapabilities = bridgeCapabilitiesSchema.parse({});
+  readonly id: string;
+  readonly process: {
+    args: string[];
+    command: string;
+    env?: Record<string, string>;
+  };
+  readonly staticProviderOptions: Record<string, unknown> | undefined;
+
+  constructor(options: BridgeProtocolAdapterOptions) {
+    this.id = options.id;
+    this.process = options.process;
+    this.declaredFork = options.capabilities.fork;
+    this.staticProviderOptions = options.staticProviderOptions;
+    this.assembler = createDeltaAssembler({ providerId: options.id });
+    const { fork: _ignoredFork, ...rest } = options.capabilities;
+    this.capabilities = {
+      ...rest,
+      supportsFork: this.declaredFork !== "none",
+    };
+  }
+
+  plan(command: AdapterCommand): ProviderCommandPlan {
+    const planner = COMMAND_PLANNERS[command.type] as (
+      cmd: AdapterCommand,
+      env: PlannerEnv,
+    ) => ProviderCommandPlan;
+    return planner(command, {
+      assembler: this.assembler,
+      declaredFork: this.declaredFork,
+      handshake: this.handshake,
+      providerId: this.id,
+      staticProviderOptions: this.staticProviderOptions,
+    });
+  }
+
+  initializeRequests(): readonly ProviderPostInitializeRequest[] {
+    return [
+      {
+        onResult: (rawResult) => {
+          this.handshake = validateInitializeHandshake(this.id, rawResult);
+        },
+        plan: rpcRequest(BRIDGE_REQUEST_METHODS.initialize, {
+          client: { name: "bb", version: "1.0.0" },
+          grammarVersions: ASSEMBLER_GRAMMAR_VERSIONS,
+          protocolVersion: PROVIDER_BRIDGE_PROTOCOL_VERSION,
+        }) as Extract<ProviderCommandPlan, { kind: "request" }>,
+        required: true,
+      },
+    ];
+  }
+
+  parseRecoveryHint(event: ProviderRuntimeEvent): ProviderRecoveryHint | null {
+    if (event.method !== BRIDGE_NOTIFICATION_METHODS.providerRecovery) {
+      return null;
+    }
+    const parsed = providerRecoveryNotificationSchema.safeParse(event.params);
+    if (!parsed.success) return null;
+    const { kind, message, retryable, threadId } = parsed.data;
+    return threadId === undefined
+      ? { kind, message, retryable }
+      : { kind, message, retryable, threadId };
+  }
 }
 
 export function createBridgeProtocolAdapter(
   options: BridgeProtocolAdapterOptions,
 ): BridgeProtocolAdapter {
-  let handshake: BridgeCapabilities = bridgeCapabilitiesSchema.parse({});
-  const { fork: declaredFork, ...declaredCapabilities } = options.capabilities;
-  const capabilities: BridgeEnforcedCapabilities = {
-    ...declaredCapabilities,
-    supportsFork: declaredFork !== "none",
-  };
-  function effectiveFork(): ProviderFork {
-    return PROVIDER_FORK_VALUES.indexOf(handshake.fork) <
-      PROVIDER_FORK_VALUES.indexOf(declaredFork)
-      ? handshake.fork
-      : declaredFork;
-  }
-  const deltaAssembler = createDeltaAssembler({ providerId: options.id });
-
-  function gate(
-    capability: keyof BridgeCapabilities & string,
-    plan: ProviderCommandPlan,
-  ): ProviderCommandPlan {
-    if (handshake[capability] === true) {
-      return plan;
-    }
-    return { kind: "noop", reason: `${capability} not advertised` };
-  }
-
-  function cwdAndStaticProviderOptions(cwd: string | undefined) {
-    return {
-      ...(cwd !== undefined ? { cwd } : {}),
-      ...(options.staticProviderOptions !== undefined
-        ? { providerOptions: options.staticProviderOptions }
-        : {}),
-    };
-  }
-
-  function sessionConstructionParams(
-    command: Extract<
-      AdapterCommand,
-      { type: "thread/start" | "thread/resume" | "thread/fork" }
-    >,
-  ) {
-    return {
-      options: toBridgeWireOptions(
-        command.options,
-        options.staticProviderOptions,
-      ),
-      ...(command.dynamicTools !== undefined
-        ? { dynamicTools: command.dynamicTools }
-        : {}),
-      ...(command.disallowedTools !== undefined
-        ? { disallowedTools: command.disallowedTools }
-        : {}),
-      instructionMode: command.instructionMode,
-    };
-  }
-
-  const adapter: BridgeProtocolAdapter = {
-    id: options.id,
-    capabilities,
+  const state = new BridgeAdapterState(options);
+  return {
     get approvalEnforcedBy() {
-      return handshake.approvalEnforcedBy;
+      return state.handshake.approvalEnforcedBy;
     },
-    get stopsUnopenedTurns() {
-      return handshake.stopsUnopenedTurns;
-    },
-    process: options.process,
-
-    buildCommandPlan(command: AdapterCommand): ProviderCommandPlan {
-      switch (command.type) {
-        case "model/list":
-          return {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.modelList,
-            params: {
-              ...cwdAndStaticProviderOptions(command.cwd),
-              ...(command.fresh ? { fresh: true } : {}),
-              ...(command.env ? { env: command.env } : {}),
-            },
-          };
-        case "provider/health":
-          return {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.providerHealth,
-            params: {
-              providerId: options.id,
-              ...cwdAndStaticProviderOptions(command.cwd),
-            },
-          };
-        case "provider/usage":
-          return {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.providerUsage,
-            params: {
-              providerId: options.id,
-              ...cwdAndStaticProviderOptions(command.cwd),
-            },
-          };
-        case "provider/installation/status":
-          return {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.providerInstallationStatus,
-            params: {
-              providerId: options.id,
-              ...(command.requirement !== undefined
-                ? { requirement: command.requirement }
-                : {}),
-              ...cwdAndStaticProviderOptions(command.cwd),
-            },
-          };
-        case "provider/installation/run":
-          return {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.providerInstallationRun,
-            params: {
-              providerId: options.id,
-              action: command.action,
-              ...cwdAndStaticProviderOptions(command.cwd),
-            },
-          };
-        case "skills/configure":
-          if (!handshake.skills.configure) {
-            return { kind: "noop", reason: "skills.configure not advertised" };
-          }
-          return {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.skillsConfigure,
-            params: { roots: command.skillRoots },
-          };
-        case "thread/start":
-          return {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.threadStart,
-            params: {
-              threadId: command.threadId,
-              cwd: command.cwd,
-              ...(command.replacesProviderThreadId !== undefined
-                ? { replacesProviderThreadId: command.replacesProviderThreadId }
-                : {}),
-              ...sessionConstructionParams(command),
-            },
-          };
-        case "thread/resume":
-          return {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.threadResume,
-            params: {
-              threadId: command.threadId,
-              cwd: command.cwd,
-              providerThreadId: command.providerThreadId,
-              ...sessionConstructionParams(command),
-            },
-          };
-        case "thread/fork": {
-          const fork = effectiveFork();
-          if (fork === "none") {
-            throw new Error(
-              `Provider "${options.id}" does not support forking a thread`,
-            );
-          }
-          if (
-            fork === "tip" &&
-            command.sourceProviderCheckpointId !== undefined
-          ) {
-            throw new Error(
-              `Provider "${options.id}" can only fork at the end of a session, not from an earlier point in it`,
-            );
-          }
-          return {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.threadFork,
-            params: {
-              threadId: command.threadId,
-              cwd: command.cwd,
-              sourceProviderThreadId: command.sourceProviderThreadId,
-              ...(command.sourceProviderCheckpointId !== undefined
-                ? {
-                    sourceProviderCheckpointId:
-                      command.sourceProviderCheckpointId,
-                  }
-                : {}),
-              ...(command.replacesProviderThreadId !== undefined
-                ? { replacesProviderThreadId: command.replacesProviderThreadId }
-                : {}),
-              ...sessionConstructionParams(command),
-            },
-          };
-        }
-        case "turn/start":
-          return {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.turnStart,
-            params: {
-              threadId: command.threadId,
-              providerThreadId: command.providerThreadId,
-              input: command.input,
-              clientRequestId: command.clientRequestId,
-              options: toBridgeWireOptions(
-                command.options,
-                options.staticProviderOptions,
-              ),
-            },
-          };
-        case "turn/steer":
-          return {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.turnSteer,
-            params: {
-              threadId: command.threadId,
-              providerThreadId: command.providerThreadId,
-              expectedTurnId:
-                deltaAssembler.getProviderTurnId(
-                  command.threadId,
-                  command.expectedTurnId,
-                ) ?? command.expectedTurnId,
-              input: command.input,
-              clientRequestId: command.clientRequestId,
-              ...(command.interrupt ? { interrupt: true } : {}),
-              options: toBridgeWireOptions(
-                command.options,
-                options.staticProviderOptions,
-              ),
-            },
-          };
-        case "thread/stop":
-          return {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.threadStop,
-            params: {
-              threadId: command.threadId,
-              providerThreadId: command.providerThreadId,
-              intent: command.activeTurnId !== null ? "interrupt" : "release",
-              activeTurnId:
-                command.activeTurnId === null
-                  ? null
-                  : (deltaAssembler.getProviderTurnId(
-                      command.threadId,
-                      command.activeTurnId,
-                    ) ?? command.activeTurnId),
-              ...(command.keepSession ? { keepSession: true } : {}),
-            },
-          };
-        case "thread/discard":
-          return {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.threadDiscard,
-            params: {
-              threadId: command.threadId,
-              providerThreadId: command.providerThreadId,
-            },
-          };
-        case "thread/name/set":
-          return gate("threadRename", {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.threadNameSet,
-            params: {
-              threadId: command.threadId,
-              providerThreadId: command.providerThreadId,
-              title: command.title,
-            },
-          });
-        case "thread/archive":
-          return gate("threadArchive", {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.threadArchive,
-            params: {
-              threadId: command.threadId,
-              providerThreadId: command.providerThreadId,
-            },
-          });
-        case "thread/unarchive":
-          return gate("threadArchive", {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.threadUnarchive,
-            params: {
-              threadId: command.threadId,
-              providerThreadId: command.providerThreadId,
-            },
-          });
-        case "thread/goal/clear":
-          return gate("threadGoalClear", {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.threadGoalClear,
-            params: {
-              threadId: command.threadId,
-              providerThreadId: command.providerThreadId,
-            },
-          });
-        case "thread/goal/set":
-          return gate("threadGoalSet", {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.threadGoalSet,
-            params: {
-              threadId: command.threadId,
-              providerThreadId: command.providerThreadId,
-              ...(command.status ? { status: command.status } : {}),
-              ...(command.objective ? { objective: command.objective } : {}),
-            },
-          });
-      }
-    },
-
-    buildPostInitializeRequests(): readonly ProviderPostInitializeRequest[] {
-      return [
-        {
-          required: true,
-          plan: {
-            kind: "request",
-            method: BRIDGE_REQUEST_METHODS.initialize,
-            params: {
-              protocolVersion: PROVIDER_BRIDGE_PROTOCOL_VERSION,
-              client: { name: "bb", version: "1.0.0" },
-              grammarVersions: ASSEMBLER_GRAMMAR_VERSIONS,
-            },
-          },
-          onResult(result) {
-            const parsed = initializeResultSchema.safeParse(result);
-            if (!parsed.success) {
-              throw new Error(
-                `Provider bridge "${options.id}" answered initialize with a malformed result (${parsed.error.issues
-                  .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
-                  .join(
-                    "; ",
-                  )}). The bridge and this runtime cannot negotiate a handshake; update or fix the "${options.id}" provider plugin.`,
-              );
-            }
-            if (
-              parsed.data.protocolVersion !== PROVIDER_BRIDGE_PROTOCOL_VERSION
-            ) {
-              throw new Error(
-                `Provider bridge "${options.id}" speaks Provider Bridge Protocol version ${parsed.data.protocolVersion}, but this runtime requires version ${PROVIDER_BRIDGE_PROTOCOL_VERSION}. Update the "${options.id}" provider plugin to a build published for protocol version ${PROVIDER_BRIDGE_PROTOCOL_VERSION}.`,
-              );
-            }
-            const grammarVersion = negotiateGrammarVersion(
-              ASSEMBLER_GRAMMAR_VERSIONS,
-              parsed.data.capabilities.grammarVersions,
-            );
-            if (grammarVersion === null) {
-              const [bridgeMin, bridgeMax] =
-                parsed.data.capabilities.grammarVersions;
-              const [runtimeMin, runtimeMax] = ASSEMBLER_GRAMMAR_VERSIONS;
-              throw new Error(
-                `Provider bridge "${options.id}" speaks thread/delta grammar versions ${bridgeMin}-${bridgeMax}, but this runtime assembles versions ${runtimeMin}-${runtimeMax}. Update the "${options.id}" provider plugin or Cloudroom so the two ranges overlap.`,
-              );
-            }
-            handshake = parsed.data.capabilities;
-          },
-        },
-      ];
-    },
-
+    buildCommandPlan: (cmd) => state.plan(cmd),
+    buildInteractiveResponse: ({ resolution }) =>
+      resolution as unknown as ProviderInteractiveResponse,
+    buildPostInitializeRequests: () => state.initializeRequests(),
+    capabilities: state.capabilities,
+    decodeInteractiveRequest: (req) =>
+      decodeInboundInteraction(state.assembler, req),
+    decodeRecoveryHint: (evt) => state.parseRecoveryHint(evt),
+    decodeToolCallRequest: (req) => decodeInboundToolCall(state.assembler, req),
+    getBbItemId: state.assembler.getBbItemId,
+    getBbTurnId: state.assembler.getBbTurnId,
+    id: state.id,
     parseModelListResult: parseAvailableModelList,
-
-    translateEvent(event: ProviderRuntimeEvent): ThreadEvent[] {
-      const method = event.method;
-      if (method === THREAD_DELTA_NOTIFICATION_METHOD) {
-        const parsed = threadDeltaNotificationParamsSchema.safeParse(
-          event.params,
-        );
-        if (!parsed.success) {
-          return [];
-        }
-        return deltaAssembler.assemble({
-          threadId: parsed.data.threadId,
-          deltas: parsed.data.deltas,
-        });
-      }
-      if (method === BRIDGE_NOTIFICATION_METHODS.threadIdentity) {
-        const parsed = threadIdentityNotificationSchema.safeParse(event.params);
-        if (!parsed.success) {
-          return [];
-        }
-        return [
-          {
-            type: "thread/identity",
-            threadId: parsed.data.threadId,
-            providerThreadId: parsed.data.providerThreadId,
-            scope: { kind: "thread" },
-          },
-        ];
-      }
-      if (method === BRIDGE_NOTIFICATION_METHODS.sessionReplaced) {
-        const parsed = sessionReplacedNotificationSchema.safeParse(
-          event.params,
-        );
-        if (
-          !parsed.success ||
-          parsed.data.providerThreadId === null ||
-          (!parsed.data.contextLost && !parsed.data.showRuntimeNote)
-        ) {
-          return [];
-        }
-        if (!parsed.data.contextLost) {
-          return [
-            {
-              type: "provider/warning",
-              threadId: parsed.data.threadId,
-              providerThreadId: parsed.data.providerThreadId,
-              category: "general",
-              summary: parsed.data.reason,
-              scope: { kind: "thread" },
-            },
-          ];
-        }
-        return [
-          {
-            type: "provider/warning",
-            threadId: parsed.data.threadId,
-            providerThreadId: parsed.data.providerThreadId,
-            category: "general",
-            summary:
-              "Provider session was replaced; provider-side context was lost.",
-            details: parsed.data.reason,
-            scope: { kind: "thread" },
-          },
-        ];
-      }
-      if (method === BRIDGE_NOTIFICATION_METHODS.error) {
-        const parsed = errorNotificationSchema.safeParse(event.params);
-        if (
-          !parsed.success ||
-          parsed.data.threadId === undefined ||
-          parsed.data.providerThreadId === undefined
-        ) {
-          return [];
-        }
-        return [
-          {
-            type: "provider/warning",
-            threadId: parsed.data.threadId,
-            providerThreadId: parsed.data.providerThreadId,
-            category: "general",
-            summary: parsed.data.message,
-            scope: { kind: "thread" },
-          },
-        ];
-      }
-      return [];
+    process: state.process,
+    get stopsUnopenedTurns() {
+      return state.handshake.stopsUnopenedTurns;
     },
-
-    decodeRecoveryHint(
-      event: ProviderRuntimeEvent,
-    ): ProviderRecoveryHint | null {
-      if (event.method !== BRIDGE_NOTIFICATION_METHODS.providerRecovery) {
-        return null;
-      }
-      const parsed = providerRecoveryNotificationSchema.safeParse(event.params);
-      if (!parsed.success) {
-        return null;
-      }
-      return {
-        ...(parsed.data.threadId === undefined
-          ? {}
-          : { threadId: parsed.data.threadId }),
-        kind: parsed.data.kind,
-        message: parsed.data.message,
-        retryable: parsed.data.retryable,
-      };
-    },
-
-    decodeToolCallRequest(
-      request: ProviderInboundRequest,
-    ): DecodedToolCallRequest | null {
-      if (typeof request.id !== "string" && typeof request.id !== "number") {
-        return null;
-      }
-      const decoded = decodeNormalizedProviderToolCallRequest(
-        request.id,
-        request.method,
-        request.params,
-      );
-      if (decoded === null) {
-        return decoded;
-      }
-      const marker = providerNativeIdsParamsSchema.safeParse(request.params);
-      if (
-        marker.success !== true ||
-        marker.data.providerNativeIds !== true ||
-        decoded.threadId === undefined
-      ) {
-        return decoded;
-      }
-      return {
-        ...decoded,
-        turnId:
-          decoded.turnId === null
-            ? null
-            : (deltaAssembler.getBbTurnId(decoded.threadId, decoded.turnId) ??
-              decoded.turnId),
-        callId:
-          deltaAssembler.getBbItemId(decoded.threadId, decoded.callId) ??
-          decoded.callId,
-      };
-    },
-
-    decodeInteractiveRequest(
-      request: ProviderInboundRequest,
-    ): DecodedInteractiveRequest | null {
-      if (
-        request.method !== BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest ||
-        (typeof request.id !== "string" && typeof request.id !== "number")
-      ) {
-        return null;
-      }
-      const parsed = interactionRequestParamsSchema.safeParse(request.params);
-      if (!parsed.success) {
-        return null;
-      }
-      const { providerNativeIds, threadId, ...decoded } = parsed.data;
-      let turnId = decoded.turnId;
-      let payload = decoded.payload;
-      if (providerNativeIds === true && threadId !== undefined) {
-        turnId =
-          turnId === null
-            ? null
-            : (deltaAssembler.getBbTurnId(threadId, turnId) ?? turnId);
-        if (payload.kind === "approval") {
-          payload = {
-            ...payload,
-            subject: {
-              ...payload.subject,
-              itemId:
-                deltaAssembler.getBbItemId(threadId, payload.subject.itemId) ??
-                payload.subject.itemId,
-            },
-          };
-        }
-      }
-      return {
-        requestId: request.id,
-        method: request.method,
-        providerThreadId: decoded.providerThreadId,
-        turnId,
-        payload,
-        ...(threadId ? { threadId } : {}),
-      };
-    },
-
-    buildInteractiveResponse(
-      args: BuildInteractiveResponseArgs,
-    ): ProviderInteractiveResponse {
-      return args.resolution as unknown as ProviderInteractiveResponse;
-    },
+    translateEvent: (evt) => translateBridgeNotification(state.assembler, evt),
   };
-
-  return adapter;
 }

@@ -17,7 +17,7 @@ import { useConnectionAwareQueryState } from "@/hooks/queries/connection-aware-q
 import { threadTimelineQueryKey } from "@/hooks/queries/query-keys";
 import { isTransientReadError } from "@/hooks/queries/query-helpers";
 import { useThreadTimeline } from "@/hooks/queries/thread-queries";
-import { RoomHttpError, sdk } from "@/lib/sdk";
+import { RoomHttpError, sdk } from "@/lib/net/sdk";
 
 type TimelineQueryResultProp =
   keyof QueryObserverResult<ThreadTimelineResponse>;

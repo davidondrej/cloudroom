@@ -12,9 +12,9 @@ import { useNavigate } from "react-router";
 import {
   getThreadRoutePath,
   type ThreadRoutePathArgs,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import type { PluginComposerHost } from "@/components/plugin/plugin-composer-host";
-import type { SplitSide } from "@/lib/split-layout";
+import type { SplitSide } from "@/lib/split/layout";
 
 export interface PaneContextValue {
   paneId: string;

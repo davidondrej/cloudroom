@@ -1,8 +1,16 @@
 import { createHash } from "node:crypto";
 import { expect, it, vi } from "vitest";
-import { createThread, getThread } from "@cloudroom/db";
+import {
+  cloudroomCommands,
+  cloudroomThreads,
+  createThread,
+  getThread,
+} from "@cloudroom/db";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
-import { saveTeleportProgress } from "../../src/services/cloudroom/store.js";
+import {
+  command,
+  saveTeleportProgress,
+} from "../../src/services/cloudroom/store.js";
 import { withTestHarness } from "../helpers/test-app.js";
 import { seedHostSession, seedProjectWithSource, seedThread } from "../helpers/seed.js";
 
@@ -67,5 +75,63 @@ it("answers a retried agent fork with its first thread after Teleport and 200 la
     expect(answerChild).toHaveBeenCalledTimes(1);
     expect(answerChild).toHaveBeenCalledWith("cr_parent", "fork_first", { thread: fork.id });
     expect(getThread(harness.db, fork.id)?.archivedAt).toBeNull();
+  });
+});
+
+it("keeps an unattended loop's mark on its agent fork's first message, and only then (#5005)", async () => {
+  await withTestHarness(async (harness) => {
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, {
+      hostId: host.id,
+    });
+    const parent = seedThread(harness.deps, { projectId: project.id });
+    const service = cloudroom(harness.deps) as unknown as Internals;
+    try {
+      for (const [id, unattended] of [
+        ["fork_left", true],
+        ["fork_user", undefined],
+      ] as const) {
+        const fork = seedThread(harness.deps, { projectId: project.id });
+        await service.children.saveAgentFork(
+          `fork_${createHash("sha256").update(`${parent.id}:${id}`).digest("hex").slice(0, 40)}`,
+          fork.id,
+        );
+        harness.db
+          .insert(cloudroomThreads)
+          .values({
+            threadId: fork.id,
+            coreUrl: `sandbox://${fork.id}`,
+            startRequestId: id,
+            model: "test",
+            reasoning: "low",
+          })
+          .run();
+        harness.db
+          .insert(cloudroomCommands)
+          .values({
+            id: `first_${fork.id}`,
+            threadId: fork.id,
+            command: "prompt",
+            input: JSON.stringify({ text: "go", awaiting_core: true }),
+            createdAt: Date.now(),
+          })
+          .run();
+        const data = {
+          id,
+          prompt: "go",
+          ...(unattended ? { unattended } : {}),
+        };
+        await service.children.agentFork(
+          { threadId: parent.id, sessionId: "cr_parent" },
+          { answerChild: vi.fn(async () => ({})) },
+          { kind: "fork_request", sequence: 1, timestamp_ms: Date.now(), data },
+        );
+        expect(
+          JSON.parse(command(harness.db, `first_${fork.id}`)!.input),
+        ).toEqual({ text: "go", ...(unattended ? { unattended } : {}) });
+      }
+    } finally {
+      service.stop();
+    }
   });
 });

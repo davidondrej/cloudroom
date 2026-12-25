@@ -33,20 +33,20 @@ import {
   getComposerInputLock,
   useComposer,
   useComposerView,
-} from "@/lib/plugin-sdk-hooks";
+} from "@/lib/plugins/composer";
 import {
   getComposerTextEffects,
   useComposerTextEffects,
-} from "@/lib/composer-text-effects";
+} from "@/lib/composer/registry";
 import {
   getPluginThreadRowStatus,
   resetPluginThreadRowStatusesForTest,
-} from "@/lib/plugin-thread-row-status";
+} from "@/lib/plugins/row-status";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   type PluginRegistrationSet,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   PluginComposerHostProvider,
   type PluginComposerHost,
@@ -56,7 +56,7 @@ import { QueuedEditorTypeaheadLayoutContext } from "@/components/promptbox/queue
 import {
   resetPluginLogoStoreForTest,
   setPluginLogoUrls,
-} from "@/lib/plugin-logos";
+} from "@/lib/plugins/branding";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 import {
   AUTOMATION_PROMPT_ACTION,
@@ -1029,7 +1029,7 @@ describe("PromptBoxInternal controlled value sync", () => {
         expect(getPromptEditorElement()).toBeInstanceOf(HTMLElement),
       );
       expect(screen.queryByText("Tab to accept")).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "Tap to use" }));
+      fireEvent.click(screen.getByRole("button", { name: "Space to accept" }));
 
       await waitFor(() =>
         expect(getPromptEditorElement().textContent).toBe("Run the tests"),
@@ -1055,7 +1055,7 @@ describe("PromptBoxInternal controlled value sync", () => {
       expect(
         screen.queryByRole("button", { name: "Tab to accept" }),
       ).toBeNull();
-      expect(screen.queryByText("Tap to use")).toBeNull();
+      expect(screen.queryByText("Space to accept")).toBeNull();
     } finally {
       restoreMatchMedia();
     }
@@ -4899,6 +4899,72 @@ describe("PromptBoxInternal command typeahead submit", () => {
     await act(async () => {});
 
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("auto-chips /swarm on Space only outside quotes, code, and blockquotes", async () => {
+    const swarmSuggestion: ProviderCommandSuggestion = {
+      kind: "command",
+      name: "swarm",
+      source: "command",
+      origin: "builtin",
+      description: "Run a team of agents on one task",
+      argumentHint: "<task>",
+      pluginId: "swarm",
+    };
+
+    for (const ignored of [
+      'Explain "run /swarm',
+      "Explain `run /swarm",
+      "```\n/swarm",
+      "> /swarm",
+    ]) {
+      const { changes, promptBoxRef } = renderCommandPromptBox(swarmSuggestion);
+      await openCommandMenu(promptBoxRef, ignored, "swarm");
+      await act(async () => {
+        fireEvent.keyDown(getPromptEditorElement(), { key: " " });
+      });
+      await act(async () => {});
+      expect(latestChange(changes)?.mentions ?? []).toEqual([]);
+      cleanup();
+    }
+
+    // Inside a Tiptap blockquote node.
+    {
+      const { changes, promptBoxRef } = renderCommandPromptBox(swarmSuggestion);
+      await focusPromptEnd(promptBoxRef);
+      const editor = getPromptEditorElement();
+      await act(async () => {
+        fireEvent.paste(editor, {
+          clipboardData: {
+            getData: (type: string) =>
+              type === "text/html" ? "<blockquote><p>/swarm</p></blockquote>" : "/swarm",
+            files: [],
+            items: [],
+            types: ["text/html", "text/plain"],
+          },
+        });
+      });
+      await act(async () => {});
+      await act(async () => {
+        fireEvent.keyDown(editor, { key: " " });
+      });
+      await act(async () => {});
+      expect(latestChange(changes)?.mentions ?? []).toEqual([]);
+      cleanup();
+    }
+
+    for (const intentional of ["/swarm", "run /swarm", "don't skip /swarm"]) {
+      const { changes, promptBoxRef } = renderCommandPromptBox(swarmSuggestion);
+      await openCommandMenu(promptBoxRef, intentional, "swarm");
+      await act(async () => {
+        fireEvent.keyDown(getPromptEditorElement(), { key: " " });
+      });
+      await act(async () => {});
+      expect(latestChange(changes)?.mentions).toMatchObject([
+        { resource: { kind: "command", name: "swarm", origin: "builtin" } },
+      ]);
+      cleanup();
+    }
   });
 });
 

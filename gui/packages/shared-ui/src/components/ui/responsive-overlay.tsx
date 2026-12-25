@@ -285,6 +285,13 @@ export function useResponsiveDrawerRealization({
   return { isContentRealized: enabled && realized, realizeContent };
 }
 
+/**
+ * The surface of every popup: a lighter card with a neutral edge, quiet like the chat input. The theme's lime-tinted
+ * lines and field rings turn gray inside it, and a secondary button shows on it. Lime stays on the main button.
+ */
+export const POPUP_SURFACE_CLASS =
+  "border-menu-border bg-composer shadow-menu [--border:color-mix(in_oklab,var(--ink)_13%,transparent)] [--border-hairline:color-mix(in_oklab,var(--ink)_13%,transparent)] [--input:color-mix(in_oklab,var(--ink)_20%,transparent)] [--secondary:color-mix(in_oklab,var(--ink)_9%,transparent)] [&_:is(input,textarea,[role=combobox])]:[--ring:color-mix(in_oklab,var(--ink)_45%,transparent)]";
+
 interface DrawerShellBaseProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;

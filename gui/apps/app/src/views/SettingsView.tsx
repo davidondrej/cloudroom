@@ -1,12 +1,15 @@
 import { AgentTip } from "@/components/settings/AgentTip";
 import { AutoDeleteSettingsSection } from "@/components/settings/AutoDeleteSettingsSection";
 import { ThreadAccessSettingsSection } from "@/components/settings/ThreadAccessSettingsSection";
+import { ConnectorsSettingsSection } from "@/components/settings/ConnectorsSettingsSection";
 import { CloudEnvironmentSettingsSection } from "@/components/settings/CloudEnvironmentSettingsSection";
 import { CodexContextWindowSection } from "@/components/settings/CodexContextWindowSection";
+import { NeverStopSettingsSection } from "@/components/settings/NeverStopSettingsSection";
 import { DefaultsSettingsSection } from "@/components/settings/DefaultsSettingsSection";
 import { MachineEnvironmentSettings } from "@/components/settings/MachineEnvironmentSettings";
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import { COMPUTER_TITLE } from "@cloudroom/domain";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
+import { useSlowRenderSpan } from "@/lib/perf";
 import {
   Link,
   Navigate,
@@ -65,10 +68,7 @@ import {
 } from "@/hooks/useCloudIconStyle";
 import { useProjectLogos } from "@/components/pickers/ProjectLogo";
 import { useCorners, type Corners } from "@/hooks/useCorners";
-import {
-  ProviderTurnDisplaySection,
-  ProvidersSettingsSection,
-} from "@/components/settings/ProvidersSettingsSection";
+import { ProvidersSettingsSection } from "@/components/settings/ProvidersSettingsSection";
 import { CodeRendererSettings } from "@/components/settings/CodeRendererSettings";
 import {
   AutoLiftActiveProjectsSetting,
@@ -96,9 +96,14 @@ import {
 } from "@/components/settings/settings-sections";
 import { PluginsOverview } from "@/components/plugin/PluginsOverview";
 import { PluginDetailPaneView } from "@/views/ToolsView";
-import { SETTINGS_PLUGIN_ROUTE_PATH } from "@/lib/route-paths";
+import {
+  SETTINGS_PLUGIN_ROUTE_PATH,
+  SETTINGS_ROUTE_PATH,
+  getRootComposeRoutePath,
+} from "@cloudroom/client-core";
 import { PluginSettingsForm } from "@/components/plugin/PluginSettings";
 import { PluginSettingsSections } from "@/components/plugin/PluginSettingsSections";
+import { CloudStorageSettingsSection } from "@/components/settings/CloudStorageSettingsSection";
 import { FileOpenersSettingsSection } from "@/components/settings/FileOpenersSettingsSection";
 import { VoiceInputSettingsSection } from "@/components/settings/VoiceInputSettingsSection";
 import {
@@ -135,18 +140,16 @@ import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { WorktreeDiskUse } from "@/components/layout/LowDiskBanner";
 import { useWorkspaceOpenTargets } from "@/hooks/useWorkspaceOpenTargets";
 import { isDesktopBrowserAvailable } from "@/lib/room-desktop";
+import { FAVICON_COLOR_VALUES, getFaviconGlyphHref } from "@/lib/theme/favicon";
 import {
-  FAVICON_COLOR_VALUES,
-  getFaviconGlyphHref,
-} from "@/lib/favicon-color-preference";
-import { useOpenLinksInAppBrowserPreference } from "@/lib/in-app-browser-link-preference";
-import { useRewriteLocalhostLinksPreference } from "@/lib/localhost-link-rewrite-preference";
-import { useRichTextEditingPreference } from "@/lib/rich-text-editing-preference";
+  useOpenLinksInAppBrowserPreference,
+  type OpenLinksInAppBrowser,
+  useRewriteLocalhostLinksPreference,
+} from "@/lib/links/link-target";
 import {
-  SETTINGS_ROUTE_PATH,
-  getRootComposeRoutePath,
-} from "@/lib/route-paths";
-import { useNavigateToThreadAfterCreatePreference } from "@/lib/root-compose-create-preference";
+  useRichTextEditingPreference,
+  useNavigateToThreadAfterCreatePreference,
+} from "@/lib/settings/preferences";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   resolvePreferredWorkspaceOpenTarget,
@@ -155,9 +158,9 @@ import {
   useWorkspaceOpenTargetPreference,
   type StoredWorkspaceOpenTargetPreference,
   type WorkspaceOpenTargetCapability,
-} from "@/lib/workspace-open-target-preference";
+} from "@/lib/links/open-in";
 import { getWorkspaceOpenTargetFallbackLabel } from "@/components/workspace-open-target/workspace-open-target-display";
-import type { LocalHostDaemonAccessState } from "@/lib/local-host-daemon-access";
+import type { LocalHostDaemonAccessState } from "@/lib/net/local-helper";
 
 interface ThemePreferenceOption {
   label: string;
@@ -218,17 +221,19 @@ interface AppearanceSettingsSectionProps {
 }
 
 interface GeneralSettingsSectionProps {
+  collapseFinishedTurns: boolean;
   desktopBrowserAvailable: boolean;
   generalSettingsDisabled: boolean;
   managedBranchPrefix: string;
   navigateToThreadAfterCreate: boolean;
+  onCollapseFinishedTurnsChange: (enabled: boolean) => void;
   onManagedBranchPrefixChange: (prefix: string) => Promise<void> | void;
   onNavigateToThreadAfterCreateChange: (enabled: boolean) => void;
-  onOpenLinksInAppBrowserChange: (enabled: boolean) => void;
+  onOpenLinksInAppBrowserChange: (links: OpenLinksInAppBrowser) => void;
   onRewriteLocalhostLinksChange: (enabled: boolean) => void;
   onRichTextEditingChange: (enabled: boolean) => void;
   onSteerActiveThreadOnEnterChange: (enabled: boolean) => void;
-  openLinksInAppBrowser: boolean;
+  openLinksInAppBrowser: OpenLinksInAppBrowser;
   rewriteLocalhostLinks: boolean;
   richTextEditing: boolean;
   steerActiveThreadOnEnter: boolean;
@@ -236,8 +241,6 @@ interface GeneralSettingsSectionProps {
 }
 
 interface PrivacySettingsSectionProps {
-  onStreamerModeChange: (enabled: boolean) => void;
-  streamerMode: boolean;
   telemetryAllowed?: boolean;
   telemetryEnabled: boolean;
   onTelemetryEnabledChange: (enabled: boolean) => void;
@@ -647,6 +650,14 @@ export function LocalOpenTargetSettingsSection({
 }
 
 const IN_APP_BROWSER_LINK_SETTING_LABEL = "Open links in the in-app browser";
+const IN_APP_BROWSER_LINK_OPTIONS: {
+  value: OpenLinksInAppBrowser;
+  label: string;
+}[] = [
+  { value: "localhost", label: "Localhost links" },
+  { value: "all", label: "All links" },
+  { value: "none", label: "Never" },
+];
 const REWRITE_LOCALHOST_LINKS_SETTING_LABEL = "Rewrite localhost links";
 const NAVIGATE_TO_THREAD_AFTER_CREATE_SETTING_LABEL =
   "Navigate to threads on creation";
@@ -667,7 +678,6 @@ const FOLLOW_UP_BEHAVIOR_OPTIONS = [
       "Enter steers the run now. Command+Enter (Ctrl+Enter on Windows and Linux) adds a follow-up for later.",
   },
 ] as const;
-const STREAMER_MODE_SETTING_LABEL = "Streamer mode";
 const MANAGED_BRANCH_PREFIX_SETTING_LABEL = "New branch prefix";
 const MANAGED_BRANCH_PREFIX_EXAMPLE_SLUG = "fix-login-flow-thr_ab12cd34ef";
 
@@ -932,10 +942,12 @@ function OpenAtLoginSettingsSection() {
 }
 
 export function GeneralSettingsSection({
+  collapseFinishedTurns,
   desktopBrowserAvailable,
   generalSettingsDisabled,
   managedBranchPrefix,
   navigateToThreadAfterCreate,
+  onCollapseFinishedTurnsChange,
   onManagedBranchPrefixChange,
   onNavigateToThreadAfterCreateChange,
   onOpenLinksInAppBrowserChange,
@@ -976,6 +988,18 @@ export function GeneralSettingsSection({
           <SkillSuggestionsSetting />
 
           <SettingsWithControl
+            label="Collapse finished turns"
+            description="When a turn finishes, fold its work into one Worked for row and keep the final answer visible."
+          >
+            <Switch
+              checked={collapseFinishedTurns}
+              disabled={generalSettingsDisabled}
+              onCheckedChange={onCollapseFinishedTurnsChange}
+              aria-label="Collapse finished turns"
+            />
+          </SettingsWithControl>
+
+          <SettingsWithControl
             label={FOLLOW_UP_BEHAVIOR_SETTING_LABEL}
             description="What Enter does in the prompt box while the thread runs."
           >
@@ -998,12 +1022,14 @@ export function GeneralSettingsSection({
           {desktopBrowserAvailable ? (
             <SettingsWithControl
               label={IN_APP_BROWSER_LINK_SETTING_LABEL}
-              description="Open web links inside Cloudroom."
+              description="Other links open in your default browser."
             >
-              <Switch
-                checked={openLinksInAppBrowser}
-                onCheckedChange={onOpenLinksInAppBrowserChange}
-                aria-label={IN_APP_BROWSER_LINK_SETTING_LABEL}
+              <SettingsDropdown
+                label={IN_APP_BROWSER_LINK_SETTING_LABEL}
+                triggerClassName={SETTINGS_VIEW_DROPDOWN_TRIGGER_CLASS}
+                options={IN_APP_BROWSER_LINK_OPTIONS}
+                selected={openLinksInAppBrowser}
+                onSelect={onOpenLinksInAppBrowserChange}
               />
             </SettingsWithControl>
           ) : null}
@@ -1042,8 +1068,6 @@ export function PrivacySettingsSection({
   disabled,
   enabled,
   onEnabledChange,
-  streamerMode,
-  onStreamerModeChange,
   telemetryAllowed = true,
   telemetryEnabled,
   onTelemetryEnabledChange,
@@ -1055,34 +1079,89 @@ export function PrivacySettingsSection({
   return (
     <SettingsSection title="Privacy & diagnostics">
       <div className="space-y-5">
-        <SettingsWithControl
-          label={STREAMER_MODE_SETTING_LABEL}
-          description="Hide custom models from config.json and models that aren't public yet in every model picker, so a screen share does not show them."
-        >
-          <Switch
-            checked={streamerMode}
-            disabled={disabled}
-            onCheckedChange={onStreamerModeChange}
-            aria-label={STREAMER_MODE_SETTING_LABEL}
-          />
-        </SettingsWithControl>
+        <div className="space-y-1.5">
+          <SettingsWithControl
+            label="Share usage data and setup errors"
+            description={
+              telemetryAllowed
+                ? "Send usage counts, performance data, and error reports without your prompts or code. Also lets Cloudroom remind you of a thread you left waiting. DeepAPI approval support and spending choices sync separately."
+                : "An environment variable disables sharing on this server. No usage data or setup errors are sent."
+            }
+          >
+            <Switch
+              checked={telemetryAllowed && telemetryEnabled}
+              disabled={disabled || !telemetryAllowed}
+              onCheckedChange={onTelemetryEnabledChange}
+              aria-label="Share usage data and setup errors"
+            />
+          </SettingsWithControl>
 
-        <SettingsWithControl
-          label="Share usage data and setup errors"
-          description={
-            (telemetryAllowed
-              ? `Send app starts, visible thread, message (with public model, reasoning, fast/permission mode, and starter type), skill, and hourly composer/workspace feature category counts (slash/mention types, voice, attachments, command palette, panels, fork/rewind/stop — counts only, never names or text), hourly app responsiveness numbers (window freezes, memory use, thread open times), reply times, Local token totals, daily Local and Cloud agent hours, active days and minutes, plugin installs, Director counts (pings, actions by type, clicks, mode changes, and a daily settings summary — never lessons, prompts, or thread names), background browser control counts (browser name only, never URLs or page content), Computer Use driver setup, startup, crash, and call outcomes (bare app name, tool, route, fixed failure code, timing, and scrubbed setup errors — never screenshots, window titles, typed text, or private paths), Pi sign-in attempts, cancellations, results and model loading problems (fixed codes only), agent CLI install and auto-update outcomes (public agent name, versions, exit/failure code, timing, and scrubbed error output — custom agents are masked with no error text), agent/model switch and Local/Cloud teleport outcomes (with timing, conflict count, and scrubbed errors on failure), a cause label for failed or silent turns (Cloudroom, provider, setup or unknown) and the stage and provider error code of Local and Cloud failures when available, scrubbed turn and Cloud command errors (with the Core command name, startup step times when a new Codex thread times out starting, elapsed time, attempt number, public model and recognized local engine for Local Hermes failures, or, when Cloudroom's background process is replaced during a Local turn, what restarted (computer, app, or that process), how long it was gone, its connection's close code, and, if it died, its exit code or signal, exit reason, uptime, and free and total memory) and crash logs (with recent renderer/GPU memory, renderer count, app uptime, and free and total memory when a window or helper crashes), setup summaries, fixed codes with the install ID and time since first launch (no error text) when the ${COMPUTER_TITLE} access helper can't start or connect, short letters-only settings searches that find nothing, and which upgrade offers, failed renewal warnings, and billing buttons you see and click. Failures are saved with your account. Never your prompts, code, or other tools' auth files (shared thread links upload scrubbed messages separately, and new links auto-update after replies until turned off in Share). Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. You can manage emails separately in Settings on the web.`
-              : "Turned off by environment variable (CLOUDROOM_TELEMETRY, ROOM_TELEMETRY, or DO_NOT_TRACK). No usage data or setup errors are sent from this server.") +
-            " Cloud servers separately record why cached skills and instructions needed a refresh, download speeds, install times, overlapping installs, and bandwidth use during startup. When computer access is on, Cloudroom sends a code based on a local random value to list your computer once. The code differs by account and works independently of usage reporting. See cloudroom.dev/privacy."
-          }
-        >
-          <Switch
-            checked={telemetryAllowed && telemetryEnabled}
-            disabled={disabled || !telemetryAllowed}
-            onCheckedChange={onTelemetryEnabledChange}
-            aria-label="Share usage data and setup errors"
-          />
-        </SettingsWithControl>
+          <details className="group text-xs text-subtle-foreground">
+            <summary className="flex w-fit cursor-pointer list-none items-center gap-1 hover:text-foreground [&::-webkit-details-marker]:hidden">
+              <Icon
+                name="ChevronRight"
+                className="size-3.5 transition-transform group-open:rotate-90"
+                aria-hidden
+              />
+              What’s shared?
+            </summary>
+            <div className="mt-2 space-y-2 pl-4.5 leading-relaxed [overflow-wrap:anywhere]">
+              <p>
+                <strong className="font-medium text-foreground">Usage.</strong>{" "}
+                When sharing is on, Cloudroom counts threads, messages, tokens,
+                and feature use.
+                Reports include your agent and public model, clicks on offers,
+                and short, letters-only settings searches that find no matches.
+                The iOS and Android apps also report one open a day, and with each
+                Cloud message whether your computer was on.
+                Custom model names are hidden.
+              </p>
+              <p>
+                <strong className="font-medium text-foreground">Diagnostics.</strong>{" "}
+                Reports include setup details, response times, UI freezes,
+                unexpected scroll jumps, memory and CPU use, whether known
+                malware was found, and error and crash logs with sensitive
+                details removed.
+                When you sign in, Cloudroom links reports to your account.
+              </p>
+              <p>
+                <strong className="font-medium text-foreground">How to opt out.</strong>{" "}
+                Turn off the switch above to stop reports immediately. You can
+                also set <code>CLOUDROOM_TELEMETRY=false</code>,{" "}
+                <code>ROOM_TELEMETRY=false</code>, or <code>DO_NOT_TRACK=1</code>.
+              </p>
+              <p>
+                <strong className="font-medium text-foreground">Separate services.</strong>{" "}
+                This switch doesn’t affect data sent for Cloud operations,
+                model billing, computer access, Compute CLI sign-in, shared
+                threads, or the sites and files you publish or upload. Approved GPU
+                volumes keep files in private cloud storage after a GPU stops.
+                DeepSeek Harness uses your key directly. If you choose Cloud Credits,
+                requests go through Cloudroom and Vercel AI Gateway.
+                Connectors store encrypted credentials on our servers and route
+                Local and Cloud tool calls through cloudroom.dev without logging
+                tool payloads.
+                Short replies that look like refusals, slow or repeated Cloud
+                commands that look like GPU work, parts of finished Cloud
+                threads (to suggest loops), and files checked by room-cli
+                decide, go to AI models that keep nothing. On the logged-in web
+                dashboard, we record which pages, tabs, and buttons you click
+                and how far you scroll, never typed text, prompts, or
+                credentials.
+              </p>
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 hover:text-foreground hover:underline"
+                onClick={() =>
+                  openUrlInExternalBrowser("https://cloudroom.dev/privacy")
+                }
+              >
+                Read the privacy policy
+                <Icon name="ExternalLink" className="size-3" aria-hidden />
+              </button>
+            </div>
+          </details>
+        </div>
 
         <SettingsWithControl
           label="Send agent feedback"
@@ -1135,30 +1214,7 @@ function SettingsPluginPage({
   /** Flows inside a Settings tab instead of scrolling on its own. */
   inFlow?: boolean;
 }) {
-  const systemConfigQuery = useSystemConfig();
-  const updateGeneralSettingsMutation = useUpdateGeneralSettings();
-  return (
-    <PluginDetailPaneView
-      key={pluginId}
-      pluginId={pluginId}
-      inFlow={inFlow}
-      settings={
-        <ProviderTurnDisplaySection
-          disabled={
-            systemConfigQuery.data === undefined ||
-            updateGeneralSettingsMutation.isPending
-          }
-          generalSettings={
-            systemConfigQuery.data?.generalSettings ?? defaultAppSettings
-          }
-          onGeneralSettingsChange={(next) =>
-            updateGeneralSettingsMutation.mutateAsync(next)
-          }
-          pluginId={pluginId}
-        />
-      }
-    />
-  );
+  return <PluginDetailPaneView key={pluginId} pluginId={pluginId} inFlow={inFlow} />;
 }
 
 export function SettingsPluginsContent() {
@@ -1180,6 +1236,7 @@ export function SettingsPluginsContent() {
 }
 
 export function SettingsView() {
+  useSlowRenderSpan("settings");
   const navigate = useNavigate();
   const themePreference = useThemePreference();
   const systemConfigQuery = useSystemConfig();
@@ -1277,6 +1334,17 @@ export function SettingsView() {
   } else if (activeSection === "limits") {
     content = (
       <>
+        <NeverStopSettingsSection />
+        <SettingsSection
+          title="Fallback for loops"
+          description="For Local and Cloud loops."
+          plain
+        >
+          <PluginSettingsSections
+            pluginId="provider-retry"
+            showHeadings={false}
+          />
+        </SettingsSection>
         <CodexContextWindowSection />
         <SettingsSection
           title="Auto-compact"
@@ -1289,20 +1357,17 @@ export function SettingsView() {
           title="Retry"
           description="Retry turns after transient provider overloads and subscription limits reset."
           plain
-          bodyClassName="space-y-4"
         >
           <div className="rounded-lg bg-surface-recessed px-4 py-3.5">
             <PluginSettingsForm pluginId="provider-retry" />
           </div>
-          <PluginSettingsSections
-            pluginId="provider-retry"
-            showHeadings={false}
-          />
         </SettingsSection>
       </>
     );
   } else if (activeSection === "cloud-environment") {
     content = <CloudEnvironmentSettingsSection />;
+  } else if (activeSection === "connectors") {
+    content = <ConnectorsSettingsSection />;
   } else if (activeSection === "auto-delete") {
     content = <AutoDeleteSettingsSection />;
   } else if (activeSection === "thread-access") {
@@ -1383,6 +1448,12 @@ export function SettingsView() {
           targets={workspaceOpenTargets}
         />
         <FileOpenersSettingsSection />
+        <CloudStorageSettingsSection
+          enabled={generalSettings.autoSaveUploadsToCloud}
+          disabled={generalSettingsDisabled}
+          error={updateGeneralSettingsMutation.error?.message ?? null}
+          onChange={setGeneralSetting("autoSaveUploadsToCloud")}
+        />
       </>
     );
   } else if (activeSection === "projects") {
@@ -1425,9 +1496,13 @@ export function SettingsView() {
     content = (
       <>
         <GeneralSettingsSection
+          collapseFinishedTurns={generalSettings.collapseFinishedTurns}
           desktopBrowserAvailable={desktopBrowserAvailable}
           generalSettingsDisabled={generalSettingsDisabled}
           managedBranchPrefix={generalSettings.managedBranchPrefix}
+          onCollapseFinishedTurnsChange={setGeneralSetting(
+            "collapseFinishedTurns",
+          )}
           onManagedBranchPrefixChange={async (prefix) => {
             await updateGeneralSettingsMutation.mutateAsync({
               ...generalSettings,
@@ -1465,8 +1540,6 @@ export function SettingsView() {
           onMacCommandReviewEnabledChange={setGeneralSetting(
             "macCommandReviewEnabled",
           )}
-          streamerMode={generalSettings.streamerMode}
-          onStreamerModeChange={setGeneralSetting("streamerMode")}
           enabled={generalSettings.showDiagnosticEvents}
           disabled={generalSettingsDisabled}
           onEnabledChange={setGeneralSetting("showDiagnosticEvents")}

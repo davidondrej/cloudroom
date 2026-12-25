@@ -1,7 +1,6 @@
-import { useMemo } from "react";
-import { atom, useAtomValue } from "jotai";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
+import { atom, useAtomValue } from "jotai";
+import { useMemo } from "react";
 import {
   computePaneRects,
   countPanes,
@@ -10,7 +9,8 @@ import {
   type PaneContent,
   type PaneRect,
   type SplitLayout,
-} from "@/lib/split-layout";
+} from "@/lib/split/layout";
+import { splitLayoutAtom } from "@/lib/split/state";
 
 export interface MiniMapSlot {
   paneId: string;
@@ -19,62 +19,63 @@ export interface MiniMapSlot {
   isFocused: boolean;
 }
 
-interface PaneContentSplitIndicator {
-  isOpenInSplit: boolean;
-  miniMap: MiniMapSlot[] | null;
-}
-
-const NO_INDICATOR: PaneContentSplitIndicator = {
-  isOpenInSplit: false,
-  miniMap: null,
-};
-
-const NULL_LAYOUT_ATOM = atom<SplitLayout | null>(null);
-const MULTI_PANE_SPLIT_LAYOUT_ATOM = atom<SplitLayout | null>((get) => {
-  const layout = get(splitLayoutAtom);
-  return layout !== null && countPanes(layout.root) >= 2 ? layout : null;
-});
-
-function useSplitLayoutForIndicator(enabled: boolean): {
-  layout: SplitLayout | null;
-  isCompact: boolean;
-} {
-  const isCompact = useIsCompactViewport();
-  const layout = useAtomValue(
-    enabled && !isCompact ? MULTI_PANE_SPLIT_LAYOUT_ATOM : NULL_LAYOUT_ATOM,
-  );
-  return { layout, isCompact };
-}
-
 export interface ThreadSplitIndicatorTarget {
   id: string;
   projectId: string;
 }
 
-function buildSplitIndicator(
-  layout: SplitLayout,
-  matchingPaneIds: ReadonlySet<string>,
-): PaneContentSplitIndicator {
-  if (matchingPaneIds.size === 0) {
-    return NO_INDICATOR;
+interface PaneContentSplitIndicator {
+  isOpenInSplit: boolean;
+  miniMap: MiniMapSlot[] | null;
+}
+
+const EMPTY_SPLIT_INDICATOR: PaneContentSplitIndicator = Object.freeze({
+  isOpenInSplit: false,
+  miniMap: null,
+});
+
+const INACTIVE_LAYOUT_ATOM = atom<SplitLayout | null>(null);
+
+const ACTIVE_MULTI_PANE_LAYOUT_ATOM = atom<SplitLayout | null>((get) => {
+  const current = get(splitLayoutAtom);
+  if (current === null || countPanes(current.root) < 2) {
+    return null;
   }
-  const rects = computePaneRects(layout.root);
-  const miniMap: MiniMapSlot[] = listPanes(layout.root).flatMap((entry) => {
-    const rect = rects.get(entry.paneId);
-    return rect === undefined
-      ? []
-      : [
-          {
-            paneId: entry.paneId,
-            rect,
-            isMe: matchingPaneIds.has(entry.paneId),
-            isFocused: entry.paneId === layout.focusedPaneId,
-          },
-        ];
-  });
+  return current;
+});
+
+function useActiveSplitLayout(enabled: boolean): SplitLayout | null {
+  const compactViewport = useIsCompactViewport();
+  const shouldSubscribe = enabled && !compactViewport;
+  return useAtomValue(
+    shouldSubscribe ? ACTIVE_MULTI_PANE_LAYOUT_ATOM : INACTIVE_LAYOUT_ATOM,
+  );
+}
+
+function projectMiniMap(
+  layout: SplitLayout,
+  highlightedPaneIds: ReadonlySet<string>,
+): PaneContentSplitIndicator {
+  if (highlightedPaneIds.size === 0) {
+    return EMPTY_SPLIT_INDICATOR;
+  }
+
+  const paneRects = computePaneRects(layout.root);
+  const slots: MiniMapSlot[] = [];
+  for (const leaf of listPanes(layout.root)) {
+    const rect = paneRects.get(leaf.paneId);
+    if (!rect) continue;
+    slots.push({
+      paneId: leaf.paneId,
+      rect,
+      isMe: highlightedPaneIds.has(leaf.paneId),
+      isFocused: leaf.paneId === layout.focusedPaneId,
+    });
+  }
+
   return {
     isOpenInSplit: true,
-    miniMap,
+    miniMap: slots,
   };
 }
 
@@ -82,51 +83,40 @@ export function usePaneContentSplitIndicator(
   content: PaneContent,
   enabled: boolean,
 ): PaneContentSplitIndicator {
-  const { layout, isCompact } = useSplitLayoutForIndicator(enabled);
+  const layout = useActiveSplitLayout(enabled);
 
   return useMemo<PaneContentSplitIndicator>(() => {
-    if (
-      !enabled ||
-      layout === null ||
-      isCompact ||
-      countPanes(layout.root) < 2
-    ) {
-      return NO_INDICATOR;
+    if (!layout) {
+      return EMPTY_SPLIT_INDICATOR;
     }
-    const pane = findPaneByContent(layout.root, content);
-    if (pane === null) {
-      return NO_INDICATOR;
+    const matchedPane = findPaneByContent(layout.root, content);
+    if (!matchedPane) {
+      return EMPTY_SPLIT_INDICATOR;
     }
-    return buildSplitIndicator(layout, new Set([pane.paneId]));
-  }, [content, enabled, isCompact, layout]);
+    return projectMiniMap(layout, new Set([matchedPane.paneId]));
+  }, [content, layout]);
 }
 
 export function useThreadGroupSplitIndicator(
   threads: readonly ThreadSplitIndicatorTarget[],
   enabled: boolean,
 ): PaneContentSplitIndicator {
-  const { layout, isCompact } = useSplitLayoutForIndicator(enabled);
+  const layout = useActiveSplitLayout(enabled);
 
   return useMemo<PaneContentSplitIndicator>(() => {
-    if (
-      !enabled ||
-      threads.length === 0 ||
-      layout === null ||
-      isCompact ||
-      countPanes(layout.root) < 2
-    ) {
-      return NO_INDICATOR;
+    if (!layout || threads.length === 0) {
+      return EMPTY_SPLIT_INDICATOR;
     }
-    const threadIds = new Set(threads.map((thread) => thread.id));
-    const matchingPaneIds = new Set<string>();
-    for (const pane of listPanes(layout.root)) {
+    const memberIds = new Set(threads.map((entry) => entry.id));
+    const matchedPaneIds = new Set<string>();
+    for (const leaf of listPanes(layout.root)) {
       if (
-        pane.content.kind === "thread" &&
-        threadIds.has(pane.content.threadId)
+        leaf.content.kind === "thread" &&
+        memberIds.has(leaf.content.threadId)
       ) {
-        matchingPaneIds.add(pane.paneId);
+        matchedPaneIds.add(leaf.paneId);
       }
     }
-    return buildSplitIndicator(layout, matchingPaneIds);
-  }, [enabled, isCompact, layout, threads]);
+    return projectMiniMap(layout, matchedPaneIds);
+  }, [layout, threads]);
 }

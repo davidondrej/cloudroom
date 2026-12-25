@@ -11,13 +11,6 @@
         "argumentHint": null
       },
       {
-        "name": "cwd-agents-skill",
-        "source": "skill",
-        "origin": "project",
-        "description": "cwd-agents-skill skill",
-        "argumentHint": null
-      },
-      {
         "name": "cwd-claude-skill",
         "source": "skill",
         "origin": "project",
@@ -64,13 +57,6 @@
         "source": "skill",
         "origin": "user",
         "description": "home-nested-cursor-skill skill",
-        "argumentHint": null
-      },
-      {
-        "name": "nested-agents-skill",
-        "source": "skill",
-        "origin": "project",
-        "description": "nested-agents-skill skill",
         "argumentHint": null
       },
       {

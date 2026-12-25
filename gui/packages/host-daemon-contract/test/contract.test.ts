@@ -254,6 +254,7 @@ const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
     truncated: false,
   },
   "host.mkdir": { ok: true },
+  "host.run_script": { stdout: '{"ok":true}\n' },
   "claude.setup_token": { state: "running", url: null, token: null, screen: [] },
   "host.move_path": { ok: true },
   "host.remove_path": { ok: true },
@@ -2027,6 +2028,7 @@ describe("host-daemon command schemas", () => {
       bridgeLaunch: ACP_BRIDGE_LAUNCH,
       providerId: "acp-local",
       cwd: "/tmp/workspace",
+      env: {},
     };
     const providerListModelsRoundTrip = JSON.parse(
       JSON.stringify(providerListModelsCommand),
@@ -2154,6 +2156,7 @@ describe("host-daemon command schemas", () => {
       providerId: "echo-agent",
       bridgeLaunch,
       cwd: "/tmp/workspace",
+      env: {},
     };
     expect(
       hostDaemonOnlineRpcCommandSchema.parse(
@@ -3528,6 +3531,7 @@ describe("host-daemon session schemas", () => {
         type: "provider.list_models",
         providerId: "codex",
         bridgeLaunch: BRIDGE_LAUNCH,
+        env: {},
       },
     });
 

@@ -5,8 +5,8 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { appToast } from "@/components/ui/app-toast";
 import { useUnarchiveThread } from "@/hooks/mutations/thread-state-mutations";
-import { getThreadRoutePath } from "@/lib/route-paths";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getThreadRoutePath } from "@cloudroom/client-core";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 
 /** As long as the Archived toast's Undo, so there is time to click Open. */
 const RESTORED_TOAST_DURATION_MS = 8_000;

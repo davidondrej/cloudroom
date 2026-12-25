@@ -732,6 +732,7 @@ export function foldEvents(
 ): {
   rows: TimelineSourceRow[];
   parentByRow: Map<TimelineSourceRow, string>;
+  referencedParents: Set<string>;
   legacyAssistantIds: Set<string>;
   activeThinking: ActiveThinking | null;
   activeWorkflows: TimelineWorkflowWorkRow[];
@@ -1231,6 +1232,7 @@ export function foldEvents(
           seen.row.title = `${op.row.title} ×${seen.count}`;
         }
       } else {
+        if (effectiveParent) state.parentByRow.set(op.row, effectiveParent);
         state.rows.push(op.row);
       }
       continue;
@@ -1243,13 +1245,17 @@ export function foldEvents(
     }
   }
 
-  // Finalize interrupted turns
-  for (const [turnId, completedAt] of state.interruptedTurnCompletedAt) {
-    const set = new Set([turnId]);
-    interruptPendingTools(state.tools, completedAt, set);
-    interruptPendingFileEdits(state.tools, set);
+  // Finalize interrupted turns in one pass rather than re-scanning all rows per turn.
+  if (state.interruptedTurnCompletedAt.size > 0) {
+    interruptPendingTools(state.tools, null, state.interruptedTurnCompletedAt);
+    interruptPendingFileEdits(state.tools, state.interruptedTurnCompletedAt);
     for (const row of state.rows) {
-      if (row.turnId !== turnId) continue;
+      if (
+        row.turnId === null ||
+        !state.interruptedTurnCompletedAt.has(row.turnId)
+      ) {
+        continue;
+      }
       if (row.kind === "system" && row.systemKind === "operation") {
         interruptOperationRow(row, state.provisioningStateByRow);
       } else if (
@@ -1348,6 +1354,11 @@ export function foldEvents(
   const { activeWorkflows, activeBackgroundCommands } =
     selectActiveBackgroundLists(state, visibleRows);
   unlinkFinishedBackgroundCommands(state, visibleRows);
+  const { referencedParents } = state.tools;
+  for (const parent of state.parentByRow.values()) {
+    referencedParents.add(parent);
+  }
+
   // A running background command shows as a bubble at the end of the chat, not where it started.
   const waiting = new Set(
     activeBackgroundCommands.filter((row) =>
@@ -1363,6 +1374,7 @@ export function foldEvents(
             (row) => !(row.kind === "work" && row.workKind === "workflow" && waiting.has(row)),
           ),
     parentByRow: state.parentByRow,
+    referencedParents,
     legacyAssistantIds: state.legacyAssistantIds,
     activeThinking: opts.includeActiveThinking
       ? buildActiveThinking(state, opts.threadStatus)
@@ -1417,6 +1429,7 @@ export function buildThreadTimelineFromEvents(
       ? {
           rows: [],
           parentByRow: new Map<TimelineSourceRow, string>(),
+          referencedParents: new Set<string>(),
           legacyAssistantIds: new Set<string>(),
           activeThinking: null,
           activeWorkflows: [],
@@ -1437,6 +1450,7 @@ export function buildThreadTimelineFromEvents(
     rows: folded.rows,
     events: ordered,
     parentByRow: folded.parentByRow,
+    referencedParents: folded.referencedParents,
     legacyAssistantIds: folded.legacyAssistantIds,
     completedTurnDisplay: args.options.completedTurnDisplay,
     includeNestedRows: args.options.includeNestedRows,
@@ -1509,6 +1523,7 @@ export function buildThreadTimelineTurnDetailsFromEvents(
       ? {
           rows: [],
           parentByRow: new Map<TimelineSourceRow, string>(),
+          referencedParents: new Set<string>(),
           legacyAssistantIds: new Set<string>(),
         }
       : foldEvents(ordered, {
@@ -1525,6 +1540,7 @@ export function buildThreadTimelineTurnDetailsFromEvents(
     rows: folded.rows,
     events: ordered,
     parentByRow: folded.parentByRow,
+    referencedParents: folded.referencedParents,
     legacyAssistantIds: folded.legacyAssistantIds,
     completedTurnDisplay: args.options.completedTurnDisplay,
     includeNestedRows: true,

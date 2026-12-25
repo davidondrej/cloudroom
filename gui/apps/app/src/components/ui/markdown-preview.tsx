@@ -3,7 +3,9 @@ import {
   cloneElement,
   createContext,
   isValidElement,
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useContext,
   useEffect,
@@ -61,16 +63,21 @@ import {
   DraftEditor,
   useDraftMessage,
 } from "@/components/thread/timeline/DraftEditor";
+import { useCloudImageRetry } from "@/cloud/cloud-image-retry";
+import {
+  ChoiceList,
+  parseChoices,
+  useChoiceMessage,
+} from "@/components/thread/timeline/MessageChoices";
 import type { TimelineTitleLinkResolver } from "@/components/thread/timeline/TimelineTitleView.js";
 import { useThreadFileExists } from "@/hooks/queries/host-path-queries";
 import { useBrowserDimmingOverlay } from "@/hooks/useBrowserDimmingModal";
 import { usePreferredTheme, type Theme } from "@/hooks/useTheme";
-import { useClipboardCopy } from "@/lib/clipboard";
-import {
-  rewriteLocalhostLinkHref,
-  useRewriteLocalhostLinksPreference,
-} from "@/lib/localhost-link-rewrite-preference";
-import { resolveRouteHref } from "@/lib/route-paths";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
+import { rewriteLocalhostLinkHref } from "@cloudroom/client-core";
+import { useRewriteLocalhostLinksPreference } from "@/lib/links/link-target";
+import { localPages } from "@/lib/links/addresses";
+import { resolveRouteHref } from "@/lib/links/routes";
 import { RouteAnchor } from "./app-route-anchor.js";
 import { CopyButton } from "./copy-button.js";
 import { ImageLightbox, getWrappedImageIndex } from "./image-lightbox.js";
@@ -104,6 +111,7 @@ import {
 import { remarkLineBreaks } from "./markdown-line-breaks.js";
 import {
   MarkdownLocalFileContextMenuContext,
+  PublishPagesContext,
   type MarkdownLinkRouting,
   type MarkdownLocalFileContextMenuItem,
   type MarkdownLocalFileLinkRouting,
@@ -112,6 +120,7 @@ import {
 import { normalizeLocalFileMarkdownLinks } from "./markdown-local-file-link-normalize.js";
 import {
   buildLocalFileAnchorHref,
+  linkedPage,
   parseLocalFileHref,
   resolveRelativeLocalFileHref,
   type MarkdownAbsoluteLocalFileLinkRouting,
@@ -134,9 +143,14 @@ import {
 } from "./markdown-message-directives.js";
 import { normalizePromptBlockquoteBoundaries } from "./markdown-prompt-blockquote-boundaries.js";
 import {
+  getImageDimensions,
+  rememberImageDimensions,
+} from "@/lib/composer/image-previews";
+import {
   PromptMentionView,
   remarkPromptMentions,
   indexPromptMentions,
+  markdownNormalizationOffsets,
   type PromptMentionIndex,
   type MarkdownPromptMentions,
   type PromptMentionElementProps,
@@ -500,7 +514,32 @@ function renderLocalFileContextMenuItem(
   );
 }
 
-function MarkdownAnchor({
+const PublishSite = lazy(() =>
+  import("@/components/right-panel/tabs/PublishSite").then((m) => ({
+    default: m.PublishSite,
+  })),
+);
+
+function MarkdownAnchor({ children, ...props }: TagProps<"a">) {
+  const reply = useContext(PublishPagesContext);
+  const url = reply && (localPages(props.href)[0] ?? linkedPage(props.href));
+  /** `to`: for the Publish pill, where an address gets as short as it can. */
+  const link = (to?: string) => (
+    <PlainAnchor {...props} href={to ?? props.href}>
+      {to && /^(?:https?:\/\/)?[^\s/]+:\d+\/?$|\.html?$/i.test(flattenLinkLabel(children).text)
+        ? new URL(to).host.replace(/^p(\d+)-\w+\.localhost:\d+$/, "localhost:$1")
+        : children}
+    </PlainAnchor>
+  );
+  if (!reply || !url || !reply.links.includes(url)) return link();
+  return (
+    <Suspense fallback={link()}>
+      <PublishSite {...reply} url={url} link={link} />
+    </Suspense>
+  );
+}
+
+function PlainAnchor({
   children,
   href,
   node: _node,
@@ -773,6 +812,10 @@ function MarkdownLink({ children, ...anchorProps }: TagProps<"a">) {
 // Code blocks, inline code, draft editor, and Mermaid diagrams
 // ---------------------------------------------------------------------------
 
+// One gray for the copy button and its label; --copy-fill sets its strength.
+const CODE_COPY_FILL =
+  "bg-[color-mix(in_oklab,var(--foreground)_var(--copy-fill),var(--surface-recessed-solid))]";
+
 function MarkdownCodeCopyButton({ codeText }: { codeText: string }) {
   const { copied, copy } = useClipboardCopy({ text: codeText });
   const [hovered, setHovered] = useState(false);
@@ -797,21 +840,34 @@ function MarkdownCodeCopyButton({ codeText }: { codeText: string }) {
             ref={buttonRef}
             data-code-copy=""
             type="button"
-            aria-label="Copy code"
+            aria-label="Copy"
             onClick={copy}
-            className="absolute right-2 top-0 inline-flex size-5.5 cursor-pointer items-center justify-center rounded-md border border-transparent bg-surface-recessed-solid text-subtle-foreground transition-[width,height,color,background-color,border-color,box-shadow] duration-200 ease-out group-hover/codeblock:size-7 group-hover/codeblock:border-border group-hover/codeblock:text-muted-foreground group-hover/codeblock:shadow-sm hover:bg-muted hover:text-foreground pointer-coarse:size-7 pointer-coarse:border-border pointer-coarse:shadow-sm"
+            // A click must not leave focus here: the next key press would light
+            // up the focus ring.
+            onMouseDown={(event) => event.preventDefault()}
+            className={cn(
+              CODE_COPY_FILL,
+              "absolute right-2 top-0 inline-flex size-5.5 cursor-pointer items-center justify-center rounded-md text-subtle-foreground transition-[width,height,color,background-color] duration-200 ease-out [--copy-fill:0%] group-hover/codeblock:size-7 group-hover/codeblock:text-muted-foreground group-hover/codeblock:[--copy-fill:7%] hover:text-foreground hover:[--copy-fill:14%] focus-visible:outline-1 focus-visible:outline-foreground/50 active:[--copy-fill:21%] pointer-coarse:size-7 pointer-coarse:[--copy-fill:7%]",
+            )}
           >
             <Icon
               name={copied ? "Check" : "Copy"}
               className={cn(
                 "size-3.5 transition-[width,height] duration-200 ease-out group-hover/codeblock:size-4 pointer-coarse:size-4",
-                copied && "text-success",
+                copied &&
+                  "text-[color-mix(in_oklab,var(--success)_72%,var(--ink))] dark:text-success animate-in fade-in-0 zoom-in-75 duration-150",
               )}
             />
           </button>
         </TooltipTrigger>
-        <TooltipContent side={besidePrompt ? "bottom" : "left"}>
-          {copied ? "Copied" : "Copy code"}
+        <TooltipContent
+          side={besidePrompt ? "bottom" : "left"}
+          className={cn(
+            CODE_COPY_FILL,
+            "px-2.5 text-foreground [--copy-fill:7%]",
+          )}
+        >
+          {copied ? "Copied" : "Copy"}
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>
@@ -1004,8 +1060,14 @@ function MarkdownCode({
   const language = getMarkdownCodeLanguage({ className: codeClassName });
   const isBlock = isMarkdownCodeBlock({ codeText, language });
   const draftMessage = useDraftMessage();
+  const choiceMessage = useChoiceMessage();
   const isDraft = isBlock && language === "draft" && draftMessage !== null;
-  const shouldHighlight = isBlock && !isDraft && language !== "mermaid";
+  const choices =
+    isBlock && language === "choices" && choiceMessage !== null
+      ? parseChoices(codeText, choiceMessage.streaming)
+      : null;
+  const shouldHighlight =
+    isBlock && !isDraft && choices === null && language !== "mermaid";
 
   const syncHighlightedHtml = useMemo(() => {
     if (!shouldHighlight) return null;
@@ -1059,6 +1121,10 @@ function MarkdownCode({
         message={draftMessage}
       />
     );
+  }
+
+  if (choices !== null && choiceMessage !== null) {
+    return <ChoiceList choices={choices} message={choiceMessage} />;
   }
 
   if (isBlock) {
@@ -1197,7 +1263,7 @@ function MarkdownParagraph({
 const MarkdownBlockquote = ({ children }: TagProps<"blockquote">) => (
   <blockquote
     dir="auto"
-    className="my-2 border-s-2 border-surface-selected-border ps-3 text-muted-foreground"
+    className="my-2 border-s-2 border-foreground/20 ps-3 text-muted-foreground"
   >
     <DirectionBlockContext.Provider value={true}>
       {children}
@@ -1552,28 +1618,75 @@ function MarkdownRenderedImage({
   const openGallery = useContext(InlineImageGalleryContext);
   const { setExpandedImage } = useContext(RuntimeContext);
   const imageUrl = typeof src === "string" ? src : "";
+  const cloudImage = useCloudImageRetry(imageUrl);
+  const cachedDims = imageUrl ? getImageDimensions(imageUrl) : null;
   const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
   if (!imageUrl) return null;
 
-  const loading = loadedUrl !== imageUrl;
+  if (cloudImage.waitingForWake) {
+    return (
+      <span
+        className="my-2 inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-recessed px-2.5 py-1.5 text-xs text-muted-foreground"
+        data-markdown-image-asleep=""
+      >
+        <Icon name="Cloud" className="size-3.5 shrink-0" aria-hidden />
+        <span>Image loads when thread wakes</span>
+      </span>
+    );
+  }
+
+  const activeUrl = cloudImage.src;
+  const decoded = loadedUrl === activeUrl;
+  const loading = !decoded && cachedDims === null;
+  const reserveCached =
+    !decoded &&
+    cachedDims !== null &&
+    imageAttributes.width === undefined &&
+    imageAttributes.height === undefined;
+  const markLoaded = (element: HTMLImageElement | null) => {
+    if (element && element.naturalWidth > 0 && element.naturalHeight > 0) {
+      rememberImageDimensions(
+        imageUrl,
+        element.naturalWidth,
+        element.naturalHeight,
+      );
+    }
+    cloudImage.onLoad();
+    setLoadedUrl(activeUrl);
+  };
   const img = (
     <img
       {...imageAttributes}
+      width={reserveCached ? cachedDims.width : imageAttributes.width}
+      height={reserveCached ? cachedDims.height : imageAttributes.height}
+      style={
+        reserveCached
+          ? {
+              ...imageAttributes.style,
+              aspectRatio: `${cachedDims.width} / ${cachedDims.height}`,
+            }
+          : imageAttributes.style
+      }
       ref={(element) => {
         if (element?.complete && element.naturalWidth > 0) {
-          setLoadedUrl(imageUrl);
+          markLoaded(element);
         }
       }}
-      onLoad={() => setLoadedUrl(imageUrl)}
-      onError={() => setLoadedUrl(imageUrl)}
-      src={imageUrl}
+      onLoad={(event) => markLoaded(event.currentTarget)}
+      onError={() => {
+        cloudImage.onError();
+        setLoadedUrl(activeUrl);
+      }}
+      src={activeUrl}
       alt={typeof alt === "string" ? alt : "Image"}
       className={
         loading
           ? "absolute inset-0 size-full opacity-0"
-          : "my-2 max-h-[max(384px,50vh)] max-w-full cursor-zoom-in object-contain"
+          : reserveCached
+            ? "my-2 h-auto max-h-[max(384px,50vh)] max-w-full cursor-zoom-in object-contain"
+            : "my-2 max-h-[max(384px,50vh)] max-w-full cursor-zoom-in object-contain"
       }
-      loading="lazy"
+      loading={cachedDims ? undefined : "lazy"}
       data-markdown-image=""
       data-markdown-image-offset={sourceOffset}
       onClick={(event) => {
@@ -1588,7 +1701,7 @@ function MarkdownRenderedImage({
             (item) => item.getAttribute("src") ?? item.src,
           ),
           index: images.indexOf(event.currentTarget),
-          url: event.currentTarget.getAttribute("src") ?? imageUrl,
+          url: event.currentTarget.getAttribute("src") ?? activeUrl,
         });
       }}
     />
@@ -2029,7 +2142,12 @@ function MarkdownPreviewComponent({
           content,
           promptMentions.mentions,
           parsed.body,
-          (prefix) => normalize(prefix).body,
+          () =>
+            markdownNormalizationOffsets(
+              content,
+              normalizeLinks,
+              hasPromptMentions,
+            ),
           parsed.frontmatter === null
             ? 0
             : FRONTMATTER_RE.exec(content)?.[0].length,

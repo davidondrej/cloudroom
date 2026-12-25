@@ -6,7 +6,7 @@ import {
 import { atom, useAtomValue, useSetAtom, type useStore } from "jotai";
 import { useQuery } from "@tanstack/react-query";
 import { z } from "zod";
-import { durationToCompactString } from "@cloudroom/thread-view";
+import { durationToCompactString } from "@cloudroom/thread-view/utils";
 import {
   HoverCard,
   HoverCardContent,
@@ -15,9 +15,9 @@ import {
 import type { ThreadPurpose } from "@cloudroom/domain";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { formatRelativeTime } from "@/lib/relative-time";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import { formatRelativeTime } from "@/lib/threads/time";
+import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 import { useLoopLines, type LoopLine } from "@/lib/loop-threads";
 import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
 

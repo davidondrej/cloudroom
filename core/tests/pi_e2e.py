@@ -157,13 +157,25 @@ export default function(pi) {
       const text = typeof user?.content === 'string' ? user.content : JSON.stringify(user?.content);
       const child = context.messages.find(m => m.role === 'toolResult' && m.toolName === 'cloudroom_subagent');
       const delegate = text?.includes('PARENT_TASK') && !child;
+      const holdParent = text?.includes('PARENT_INTERRUPT_TASK') && !child;
+      const holdChild = text?.includes('CHILD_HOLD_TASK');
       // Like MiniMax (#2839): every tool result must answer a call of the latest reply.
       const unmatched = context.messages.some((m, i) => m.role === 'toolResult' && !context.messages.slice(0, i).findLast(p => p.role === 'assistant')?.content.some(c => c.type === 'toolCall' && c.id === m.toolCallId));
       const message = {
         role: 'assistant', api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
-        content: unmatched ? [{ type: 'text', text: 'UNMATCHED_TOOL_RESULT' }] : delegate ? [{ type: 'toolCall', id: 'fixture-call', name: 'cloudroom_subagent', arguments: { prompt: 'CHILD_TASK' } }] : [{ type: 'text', text: child ? 'PARENT_RECEIVED_CHILD: ' + JSON.stringify(child.content) : 'CHILD_RESULT' }],
-        stopReason: delegate && !unmatched ? 'toolUse' : 'stop',
-        usage: { input: 128, output: 16, cacheRead: 0, cacheWrite: 0, totalTokens: 144, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        content: unmatched
+          ? [{ type: 'text', text: 'UNMATCHED_TOOL_RESULT' }]
+          : holdParent
+            ? [{ type: 'toolCall', id: 'hold-child-call', name: 'cloudroom_subagent', arguments: { prompt: 'CHILD_HOLD_TASK' } }]
+            : holdChild
+              ? [{ type: 'toolCall', id: 'hold-bash-call', name: 'bash', arguments: { command: 'touch child-holding && sleep 30' } }]
+              : delegate
+                ? [{ type: 'toolCall', id: 'fixture-call', name: 'cloudroom_subagent', arguments: { prompt: 'CHILD_TASK' } }]
+                : [{ type: 'text', text: child ? 'PARENT_RECEIVED_CHILD: ' + JSON.stringify(child.content) : 'CHILD_RESULT' }],
+        stopReason: (delegate || holdParent || holdChild) && !unmatched ? 'toolUse' : 'stop',
+        usage: holdChild
+          ? { input: 500, output: 80, cacheRead: 200, cacheWrite: 0, totalTokens: 780, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
+          : { input: 128, output: 16, cacheRead: 0, cacheWrite: 0, totalTokens: 144, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
       };
       queueMicrotask(() => { stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: message.stopReason, message }); stream.end(); });
       return stream;
@@ -197,6 +209,10 @@ export default function(pi) {
         assert [r['state'] for r in links] == ['started','completed'], links
         assert service.session(links[0]['id'])['parent_session'] == 'cr_pi'
         assert any('PARENT_RECEIVED_CHILD' in r.get('native','') for r in records)
+        # Completed turns keep one usage record per LLM step with no duplicate turn-end snapshot.
+        until(lambda: len([r for r in service.records(links[0]['id']) if r['kind'] == 'usage']) == 1, 'completed child usage', 5)
+        parent_done_usage = [r['data'] for r in service.records('cr_pi') if r['kind'] == 'usage']
+        assert len(parent_done_usage) == 2 and parent_done_usage[-1]['tokens'] == {'input': 256, 'output': 32, 'cacheRead': 0, 'cacheWrite': 0, 'total': 288}, parent_done_usage
         print('PASS: real Pi tool executes through a core-owned child and receives its result, without an orphaned tool result')
         checkpoint = next(r['data']['id'] for r in records if r['kind'] == 'checkpoint' and r['data']['request_id'] == 'parent')
         body = {'request_id':'rewind','before':checkpoint,'replacement':{'request_id':'corrected','text':'CORRECTED_TASK'}}
@@ -217,6 +233,22 @@ export default function(pi) {
         service.request('POST','/v1/sessions/cr_pi/rewind',body,202)
         assert fork.read_text().count('CORRECTED_TASK') == 1
         print('PASS: context usage, replay and exactly-once replacement survive restart')
+        # A Core restart mid-turn must keep usage already spent by both parent and Pi subagent before interruption.
+        parent_usage_before = len([r for r in service.records('cr_pi') if r['kind'] == 'usage'])
+        service.request('POST','/v1/sessions/cr_pi/prompts',{'request_id':'interrupt-parent','text':'PARENT_INTERRUPT_TASK'},202)
+        until(lambda: (test.repo / 'child-holding').exists(), 'real Pi child holding mid-turn', 30)
+        held_child = [r['data']['id'] for r in service.records('cr_pi') if r['kind'] == 'child'][-1]
+        until(lambda: len([r for r in service.records('cr_pi') if r['kind'] == 'usage']) > parent_usage_before, 'mid-turn parent usage', 10)
+        until(lambda: any(r['kind']=='usage' and r['data'].get('tokens',{}).get('input') == 500 for r in service.records(held_child)), 'mid-turn child usage', 10)
+        service.stop(); service.start()
+        until(lambda: service.session('cr_pi')['state'] in ('idle', 'process_lost', 'suspended'), 'restart after interrupted child', 30)
+        parent_usage_after = [r['data'] for r in service.records('cr_pi') if r['kind'] == 'usage']
+        assert len(parent_usage_after) == parent_usage_before + 1 and parent_usage_after[-1]['tokens'] == {'input': 256, 'output': 32, 'cacheRead': 0, 'cacheWrite': 0, 'total': 288}, parent_usage_after
+        child_usage = [r['data'] for r in service.records(held_child) if r['kind'] == 'usage']
+        assert len(child_usage) == 1 and child_usage[0]['tokens'] == {'input': 500, 'output': 80, 'cacheRead': 200, 'cacheWrite': 0, 'total': 780}, child_usage
+        diags = [json.loads(line) for line in (test.state / 'diagnostics.jsonl').read_text().splitlines()]
+        assert any(d.get('kind') == 'tokens' and d.get('child') is True and d.get('input') == 500 and d.get('output') == 80 and d.get('cached') == 200 for d in diags), diags
+        print('PASS: interrupted Pi parent and subagent keep mid-turn usage records and token diagnostics across restart')
     finally:
         test.tearDown()
 

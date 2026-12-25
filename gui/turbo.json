@@ -54,6 +54,7 @@
         "$TURBO_ROOT$/scripts/build-utils.mjs",
         "$TURBO_ROOT$/scripts/precompress-app-dist.mjs",
         "$TURBO_ROOT$/assets/room-logo.png",
+        "$TURBO_ROOT$/plugins/provider-claude-code/src/model-catalog-data.ts",
         "$TURBO_ROOT$/plugins/provider-*/icons/*.svg",
         "$TURBO_ROOT$/turbo.json"
       ],
@@ -425,9 +426,8 @@
         "scripts/generate-official-marketplace.ts",
         "src/services/plugin-catalog/bundled-marketplace-paths.ts",
         "src/services/plugins/builtin-registry.ts",
-        "$TURBO_ROOT$/packages/domain/src/plugin-catalog-category.ts",
-        "$TURBO_ROOT$/packages/domain/src/plugin-id.ts",
-        "$TURBO_ROOT$/packages/domain/src/plugin-manifest.ts",
+        "$TURBO_ROOT$/packages/domain/src/plugin-store.ts",
+        "$TURBO_ROOT$/packages/domain/src/plugins.ts",
         "$TURBO_ROOT$/plugins/*/package.json",
         "$TURBO_ROOT$/plugins/*/PLUGIN_OVERVIEW.md",
         "$TURBO_ROOT$/plugins/room-official.json"
@@ -485,6 +485,7 @@
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/plugins/custom-instructions/rules.ts",
         "$TURBO_ROOT$/plugins/director/src/**",
+        "$TURBO_ROOT$/plugins/provider-claude-code/src/model-catalog-data.ts",
         "$TURBO_ROOT$/plugins/secrets/app.tsx",
         "$TURBO_ROOT$/plugins/secrets/src/**"
       ]
@@ -903,6 +904,14 @@
     "room-plugin-pdf-preview#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
+    // It bundles the A0 Lite plugin Core also uses.
+    "room-plugin-provider-a0lite#topo": {
+      "dependsOn": ["^topo"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/../core/src/runtime/a0lite.py"]
+    },
+    "room-plugin-provider-a0lite#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
+    },
     "room-plugin-provider-acp#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
@@ -944,6 +953,15 @@
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
     "room-plugin-wallpaper#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
+    },
+    "room-plugin-streamer-mode#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
+    },
+    "room-plugin-sites#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
+    },
+    "room-plugin-swarm#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
     "room-plugin-secrets#typecheck": {

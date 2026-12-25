@@ -1,81 +1,47 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, stat } from "node:fs/promises";
-import { dirname, join, relative, sep } from "node:path";
+import * as Db from "@cloudroom/db";
 import { derivePluginId } from "@cloudroom/domain";
-import {
-  createPluginArtifact,
-  getInstalledPlugin,
-  getPluginArtifactByResolution,
-  listPluginArtifactsAtOrUnderPath,
-  listPluginArtifactsUnderPath,
-  setPluginArtifactGitCheckoutRoot,
-  setPluginArtifactValidation,
-  type InstalledPluginRow,
-  type PluginArtifactRow,
-  type PluginExactResolution,
-  type PluginGitSelector,
-  type PluginProvenance,
-  type PluginSourceIntent,
-} from "@cloudroom/db";
 import {
   buildPluginApp,
   buildPluginHost,
   buildPluginServer,
 } from "@cloudroom/plugin-build";
-import {
-  assertPublicMarketplaceUrl,
-  boundedResponseJson,
-  publicMarketplaceFetch,
-  MARKETPLACE_FETCH_TIMEOUT_MS,
-  MARKETPLACE_PACKUMENT_MAX_BYTES,
-} from "../plugin-catalog/marketplace-http.js";
-import { installGitDependencies } from "./git-plugin-dependencies.js";
-import { getPluginBuildToolchain } from "./build-toolchain.js";
-import { validatePluginArtifactMeta } from "./app-bundle.js";
 import type {
   InstalledPlugin,
   PluginSourceSelection,
 } from "@cloudroom/server-contract";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rm, stat } from "node:fs/promises";
+import { dirname, join, relative, sep } from "node:path";
+import { errorMessage } from "../lib/error-log-fields.js";
+import {
+  MARKETPLACE_FETCH_TIMEOUT_MS,
+  MARKETPLACE_PACKUMENT_MAX_BYTES,
+  assertPublicMarketplaceUrl,
+  boundedResponseJson,
+  publicMarketplaceFetch,
+} from "../plugin-catalog/marketplace-http.js";
+import { validatePluginArtifactMeta } from "./app-bundle.js";
+import { getPluginBuildToolchain } from "./build-toolchain.js";
 import { resolveSelectedSubdirectory } from "./collection-manifest.js";
-import {
-  gitArtifactCacheDir,
-  hashInstallDir,
-  nestedPluginRoots,
-  npmArtifactCacheDir,
-  npmPackageRoot,
-  parsePluginSource,
-  pluginRootDir,
-  promoteGitPluginArtifact,
-  promoteImmutableDir,
-  realPathInside,
-  runInstallCommand,
-} from "./install-sources.js";
+import { installGitDependencies } from "./git-plugin-dependencies.js";
 import { gitSelectorRefName } from "./git-source-intent.js";
+import * as Sources from "./install-sources.js";
 import { readPluginManifest, type PluginManifest } from "./manifest.js";
+import type { ActivateManagedUpdateArgs } from "./plugin-activation.js";
+import type { PluginRegistration } from "./plugin-registration.js";
+import type { PluginRuntime } from "./plugin-runtime.js";
 import type { PluginServiceDeps } from "./plugin-service-internal.js";
-import {
-  createNpmResolverRun,
-  evaluateCompatibility,
-  resolveGitRange,
-  resolveGitRef,
-  selectNpmCandidate,
-  type CompatibilityProblem,
-  type GitCandidateProbeResult,
-  type GitSemverTag,
-  type NpmResolvedCandidate,
-  type NpmSourceIntentForResolution,
-  type NpmSpecKind,
-} from "./update-resolver.js";
+import * as Resolver from "./update-resolver.js";
 
 export interface InstallRegistrationIdentity {
-  provenance: PluginProvenance;
-  sourceIntent: PluginSourceIntent;
+  provenance: Db.PluginProvenance;
+  sourceIntent: Db.PluginSourceIntent;
 }
 
 export interface RegisterInstalledArgs extends InstallRegistrationIdentity {
   rootDir: string;
   source: string;
-  exactResolution: PluginExactResolution;
+  exactResolution: Db.PluginExactResolution;
   refuseEngineMismatch: boolean;
   validated: boolean;
   activeArtifactId?: string;
@@ -84,7 +50,7 @@ export interface RegisterInstalledArgs extends InstallRegistrationIdentity {
 }
 
 export interface InstallContext {
-  provenance: PluginProvenance;
+  provenance: Db.PluginProvenance;
   expectedPluginId?: string;
   expectedGitCommit?: string;
   npmRegistry?: string;
@@ -92,80 +58,127 @@ export interface InstallContext {
   expectedNpmIntegrity?: string;
 }
 
-interface ActivateManagedUpdateArgs {
-  row: InstalledPluginRow;
-  rootDir: string;
-  manifest: PluginManifest;
-  source: string;
-  sourceIntent: PluginSourceIntent;
-  exactResolution: PluginExactResolution;
-  artifactId: string;
-  beforePersist?: () => Promise<void>;
-}
-
 interface ManagedPluginArtifactsContext {
   deps: PluginServiceDeps;
-  withArtifactLock: <T>(key: string, fn: () => Promise<T>) => Promise<T>;
-  sourceKind: (source: string) => "path" | "git" | "npm" | "builtin";
-  checkPluginSdkRange: (manifest: PluginManifest) => string | undefined;
-  isPackagedBuiltinEntry: (args: {
-    kind: "path" | "git" | "npm" | "builtin";
-    manifest: PluginManifest;
-    rootDir: string;
-    artifact: "app" | "server" | "host";
-  }) => boolean;
-  registerInstalled: (args: RegisterInstalledArgs) => Promise<InstalledPlugin>;
-  assertInstallRegistrationAvailable: (
-    existing: InstalledPluginRow | undefined,
-    identity: InstallRegistrationIdentity,
-    pluginId: string,
-  ) => void;
-  refuseBuiltinShadow: (pluginId: string) => void;
+  runtime: PluginRuntime;
+  registration: Pick<
+    PluginRegistration,
+    | "assertInstallRegistrationAvailable"
+    | "refuseBuiltinShadow"
+    | "registerInstalled"
+  >;
   activateManagedUpdate: (args: ActivateManagedUpdateArgs) => Promise<void>;
 }
 
-async function installNpmCandidate(args: {
-  stagingPrefix: string;
-  registry: string;
-  packageName: string;
-  candidate: NpmResolvedCandidate;
-}): Promise<void> {
-  await runInstallCommand("npm", [
+interface ArtifactsRuntime extends ManagedPluginArtifactsContext {
+  probeMemo: Map<string, Promise<Resolver.GitCandidateProbeResult>>;
+}
+
+type ParsedGitSource = Extract<
+  ReturnType<typeof Sources.parsePluginSource>,
+  { kind: "git" }
+>;
+type ParsedNpmSource = Extract<
+  ReturnType<typeof Sources.parsePluginSource>,
+  { kind: "npm" }
+>;
+
+type GitStageOutcome =
+  | {
+      outcome: "valid";
+      manifest: PluginManifest;
+      devMode: boolean;
+      rootDir: string | null;
+      artifactId: string | null;
+    }
+  | {
+      outcome: "incompatible";
+      manifest: PluginManifest;
+      devMode: boolean;
+      reasons: Resolver.CompatibilityProblem[];
+    }
+  | { outcome: "invalid"; detail: string };
+
+const PROBE_CACHE_CAP = 256;
+const FULL_SHA_RE = /^[0-9a-f]{40}$/u;
+const DEFAULT_INSTALL_CONTEXT: InstallContext = {
+  provenance: { kind: "direct" },
+};
+
+function formatNpmSource(
+  intent: Resolver.NpmSourceIntentForResolution,
+): string {
+  return intent.specKind === "default"
+    ? `npm:${intent.packageName}`
+    : `npm:${intent.packageName}@${intent.requestedSpec}`;
+}
+
+function findGitArtifact(
+  rt: ArtifactsRuntime,
+  pluginId: string,
+  path: string,
+  commit: string,
+): Db.PluginArtifactRow | undefined {
+  return Db.getPluginArtifactByResolution(rt.deps.db, {
+    sourceKind: "git",
+    pluginId,
+    path,
+    commit,
+  });
+}
+
+function findNpmArtifact(
+  rt: ArtifactsRuntime,
+  pluginId: string,
+  path: string,
+  candidate: Resolver.NpmResolvedCandidate,
+): Db.PluginArtifactRow | undefined {
+  return Db.getPluginArtifactByResolution(rt.deps.db, {
+    sourceKind: "npm",
+    pluginId,
+    path,
+    version: candidate.version,
+    integrity: candidate.integrity,
+  });
+}
+
+async function runNpmInstallIntoStaging(
+  stagingPrefix: string,
+  registry: string,
+  packageName: string,
+  version: string,
+): Promise<void> {
+  await Sources.runInstallCommand("npm", [
     "install",
     "--prefix",
-    args.stagingPrefix,
+    stagingPrefix,
     "--ignore-scripts",
     "--omit=optional",
     "--no-audit",
     "--no-fund",
     "--registry",
-    args.registry,
+    registry,
     "--",
-    `${args.packageName}@${args.candidate.version}`,
+    `${packageName}@${version}`,
   ]);
 }
 
-const MAX_KEPT_GIT_PROBES = 256;
-const FULL_GIT_COMMIT_PATTERN = /^[0-9a-f]{40}$/u;
-
-async function cloneGitCommit(
+async function checkoutGitCommit(
   url: string,
-  stagingDir: string,
+  destDir: string,
   commit: string,
   notFoundHint?: string,
 ): Promise<void> {
-  // Enable long paths before Git creates the repo, then persist the setting
-  // for the checkout below. The clone option alone applies after repo setup.
-  const longPaths =
+  const winFlags =
     process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
-  await runInstallCommand(
+  await Sources.runInstallCommand(
     "git",
-    [...longPaths, "clone", "--quiet", ...longPaths, url, stagingDir],
+    [...winFlags, "clone", "--quiet", ...winFlags, url, destDir],
     { notFoundHint },
   );
-  await runInstallCommand("git", [
+  await Sources.runInstallCommand("git", [
     "-C",
-    stagingDir,
+    destDir,
     "checkout",
     "--quiet",
     "--detach",
@@ -173,14 +186,58 @@ async function cloneGitCommit(
   ]);
 }
 
-function npmSourceString(intent: NpmSourceIntentForResolution): string {
-  return intent.specKind === "default"
-    ? `npm:${intent.packageName}`
-    : `npm:${intent.packageName}@${intent.requestedSpec}`;
+async function extractLockfileIntegrity(
+  prefix: string,
+  packageName: string,
+): Promise<string | null> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await readFile(join(prefix, "package-lock.json"), "utf8"));
+  } catch {
+    return null;
+  }
+  if (typeof raw !== "object" || raw === null) return null;
+  const lock = raw as Record<string, unknown>;
+  const lookup = (bag: unknown, key: string): string | null => {
+    if (typeof bag !== "object" || bag === null) return null;
+    const entry = (bag as Record<string, unknown>)[key];
+    return typeof entry === "object" &&
+      entry !== null &&
+      "integrity" in entry &&
+      typeof entry.integrity === "string"
+      ? entry.integrity
+      : null;
+  };
+  return (
+    lookup(lock.packages, `node_modules/${packageName}`) ??
+    lookup(lock.dependencies, packageName)
+  );
+}
+
+async function queryNpmRegistry(
+  probeDir: string,
+  packageName: string,
+): Promise<string> {
+  const scope = packageName.startsWith("@")
+    ? packageName.slice(0, packageName.indexOf("/"))
+    : null;
+  for (const key of scope ? [`${scope}:registry`, "registry"] : ["registry"]) {
+    const value = await Sources.runInstallCommand("npm", [
+      "config",
+      "get",
+      key,
+      "--prefix",
+      probeDir,
+    ]);
+    if (value.length > 0 && value !== "undefined" && value !== "null") {
+      return value;
+    }
+  }
+  throw new Error(`npm did not resolve a registry for ${packageName}`);
 }
 
 export function createListedRegistryNpmResolverRun(listedRegistry: string) {
-  return createNpmResolverRun({
+  return Resolver.createNpmResolverRun({
     fetch: (input, init) => {
       assertPublicMarketplaceUrl(listedRegistry);
       return publicMarketplaceFetch(input, {
@@ -198,1352 +255,1389 @@ export function createListedRegistryNpmResolverRun(listedRegistry: string) {
   });
 }
 
-export function createManagedPluginArtifacts(
-  context: ManagedPluginArtifactsContext,
-) {
-  const {
-    deps,
-    withArtifactLock,
-    sourceKind,
-    checkPluginSdkRange,
-    isPackagedBuiltinEntry,
-    registerInstalled,
-    assertInstallRegistrationAvailable,
-    refuseBuiltinShadow,
-    activateManagedUpdate,
-  } = context;
-  const directInstallContext: InstallContext = {
-    provenance: { kind: "direct" },
-  };
+function npmRunForRegistry(listedRegistry: string | undefined) {
+  if (listedRegistry === undefined) return Resolver.createNpmResolverRun();
+  assertPublicMarketplaceUrl(listedRegistry);
+  return createListedRegistryNpmResolverRun(listedRegistry);
+}
 
-  function npmResolverRun(listedRegistry: string | undefined) {
-    if (listedRegistry === undefined) return createNpmResolverRun();
-    assertPublicMarketplaceUrl(listedRegistry);
-    return createListedRegistryNpmResolverRun(listedRegistry);
+function verifyExpectedPluginId(
+  ctx: InstallContext,
+  manifestId: string,
+  source: string,
+): void {
+  if (
+    ctx.expectedPluginId !== undefined &&
+    ctx.expectedPluginId !== manifestId
+  ) {
+    throw new Error(
+      `install refused: ${source} declares plugin id "${manifestId}" but the catalog entry expects "${ctx.expectedPluginId}"`,
+    );
   }
+}
 
-  function assertExpectedPluginId(
-    context: InstallContext,
-    manifestId: string,
-    source: string,
-  ): void {
-    if (
-      context.expectedPluginId !== undefined &&
-      context.expectedPluginId !== manifestId
-    ) {
+async function validateManifestOnly(
+  rt: ArtifactsRuntime,
+  rootDir: string,
+  refuseEngineMismatch: boolean,
+): Promise<PluginManifest> {
+  const manifest = await readPluginManifest(rootDir);
+  if (refuseEngineMismatch) {
+    const problem = rt.runtime.checkPluginSdkRange(manifest);
+    if (problem) {
+      throw new Error(`install refused: plugin "${manifest.id}" ${problem}`);
+    }
+  }
+  return manifest;
+}
+
+async function verifyBundleMetadata(
+  rootDir: string,
+  manifest: PluginManifest,
+  artifact: "server" | "app" | "host",
+  required: boolean,
+): Promise<void> {
+  let raw: string;
+  try {
+    raw = await readFile(
+      join(rootDir, "dist", `${artifact}.meta.json`),
+      "utf8",
+    );
+  } catch {
+    if (required) {
       throw new Error(
-        `install refused: ${source} declares plugin id "${manifestId}" but the catalog entry expects "${context.expectedPluginId}"`,
+        `install refused: ${artifact} artifact for plugin "${manifest.id}" is missing dist/${artifact}.meta.json`,
       );
     }
+    return;
   }
+  const problem = validatePluginArtifactMeta({
+    artifact,
+    raw,
+    pluginId: manifest.id,
+    pluginVersion: manifest.version,
+  });
+  if (problem !== null) throw new Error(`install refused: ${problem}`);
+}
 
-  async function validateManifestOnly(args: {
-    rootDir: string;
-    source: string;
-    refuseEngineMismatch: boolean;
-  }): Promise<PluginManifest> {
-    const manifest = await readPluginManifest(args.rootDir);
-    if (args.refuseEngineMismatch) {
-      const engineProblem = checkPluginSdkRange(manifest);
-      if (engineProblem) {
+async function buildBundleOrThrow(
+  label: string,
+  pluginId: string,
+  run: () => Promise<unknown>,
+): Promise<void> {
+  try {
+    await run();
+  } catch (err) {
+    throw new Error(
+      `install failed: ${label} bundle build for "${pluginId}" failed: ${errorMessage(err)}`,
+    );
+  }
+}
+
+async function validateInstallDir(
+  rt: ArtifactsRuntime,
+  args: { rootDir: string; source: string; refuseEngineMismatch: boolean },
+): Promise<PluginManifest> {
+  const manifest = await validateManifestOnly(
+    rt,
+    args.rootDir,
+    args.refuseEngineMismatch,
+  );
+  const kind = rt.runtime.sourceKind(args.source);
+  if (kind === "git") await installGitDependencies(args.rootDir);
+  if (manifest.appEntry !== undefined) {
+    if (kind === "npm") {
+      const hasAppJs = await stat(join(args.rootDir, "dist", "app.js"))
+        .then(() => true)
+        .catch(() => false);
+      if (!hasAppJs) {
         throw new Error(
-          `install refused: plugin "${manifest.id}" ${engineProblem}`,
+          `install refused: npm plugins with a frontend (bb.app) must publish a prebuilt bundle — "${manifest.id}" is missing dist/app.js + dist/app.meta.json`,
         );
       }
-    }
-    return manifest;
-  }
-
-  async function validateInstallDir(args: {
-    rootDir: string;
-    source: string;
-    refuseEngineMismatch: boolean;
-  }): Promise<PluginManifest> {
-    const manifest = await validateManifestOnly(args);
-    const kind = sourceKind(args.source);
-    const managed = kind === "git" || kind === "npm";
-    if (kind === "git") {
-      await installGitDependencies(args.rootDir);
-    }
-    if (manifest.appEntry !== undefined) {
-      if (kind === "npm") {
-        const jsPresent = await stat(join(args.rootDir, "dist", "app.js"))
-          .then(() => true)
-          .catch(() => false);
-        if (!jsPresent) {
-          throw new Error(
-            `install refused: npm plugins with a frontend (bb.app) must publish a prebuilt bundle — "${manifest.id}" is missing dist/app.js + dist/app.meta.json`,
-          );
-        }
-      } else if (
-        !isPackagedBuiltinEntry({
-          kind,
-          manifest,
-          rootDir: args.rootDir,
-          artifact: "app",
-        })
-      ) {
-        try {
-          await buildPluginApp(
-            args.rootDir,
-            deps.appVersion,
-            await getPluginBuildToolchain(deps),
-          );
-        } catch (error) {
-          throw new Error(
-            `install failed: frontend bundle build for "${manifest.id}" failed: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      }
-    }
-    if (kind === "git") {
-      try {
-        await buildPluginServer(
-          args.rootDir,
-          deps.appVersion,
-          await getPluginBuildToolchain(deps),
-        );
-      } catch (error) {
-        throw new Error(
-          `install failed: server bundle build for "${manifest.id}" failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-      if (manifest.hostEntry !== undefined) {
-        try {
-          await buildPluginHost(
-            args.rootDir,
-            deps.appVersion,
-            await getPluginBuildToolchain(deps),
-          );
-        } catch (error) {
-          throw new Error(
-            `install failed: host bundle build for "${manifest.id}" failed: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      }
-    }
-    async function validateArtifact(
-      artifact: "server" | "app" | "host",
-      required: boolean,
-    ): Promise<void> {
-      const metaPath = join(args.rootDir, "dist", `${artifact}.meta.json`);
-      let raw: string;
-      try {
-        raw = await readFile(metaPath, "utf8");
-      } catch {
-        if (required) {
-          throw new Error(
-            `install refused: ${artifact} artifact for plugin "${manifest.id}" is missing dist/${artifact}.meta.json`,
-          );
-        }
-        return;
-      }
-      const problem = validatePluginArtifactMeta({
-        artifact,
-        raw,
-        pluginId: manifest.id,
-        pluginVersion: manifest.version,
-      });
-      if (problem !== null) {
-        throw new Error(`install refused: ${problem}`);
-      }
-    }
-
-    if (managed) {
-      await validateArtifact("server", kind === "git");
-      if (manifest.appEntry !== undefined) {
-        await validateArtifact("app", kind === "npm");
-      }
-      if (manifest.hostEntry !== undefined) {
-        await validateArtifact("host", true);
-      }
-    }
-    return manifest;
-  }
-
-  async function readNpmIntegrity(
-    prefix: string,
-    packageName: string,
-  ): Promise<string | null> {
-    let value: unknown;
-    try {
-      value = JSON.parse(
-        await readFile(join(prefix, "package-lock.json"), "utf8"),
-      );
-    } catch {
-      return null;
-    }
-    if (typeof value !== "object" || value === null) return null;
-    const lock = value as Record<string, unknown>;
-    const packages = lock.packages;
-    if (typeof packages === "object" && packages !== null) {
-      const entry = (packages as Record<string, unknown>)[
-        `node_modules/${packageName}`
-      ];
-      if (typeof entry === "object" && entry !== null && "integrity" in entry) {
-        if (typeof entry.integrity === "string") return entry.integrity;
-      }
-    }
-    const dependencies = lock.dependencies;
-    if (typeof dependencies !== "object" || dependencies === null) return null;
-    const dependency = (dependencies as Record<string, unknown>)[packageName];
-    if (
-      typeof dependency !== "object" ||
-      dependency === null ||
-      !("integrity" in dependency)
-    ) {
-      return null;
-    }
-    return typeof dependency.integrity === "string"
-      ? dependency.integrity
-      : null;
-  }
-
-  async function resolveNpmRegistry(
-    prefix: string,
-    packageName: string,
-  ): Promise<string> {
-    const scope = packageName.startsWith("@")
-      ? packageName.slice(0, packageName.indexOf("/"))
-      : null;
-    const keys =
-      scope === null ? ["registry"] : [`${scope}:registry`, "registry"];
-    for (const key of keys) {
-      const value = await runInstallCommand("npm", [
-        "config",
-        "get",
-        key,
-        "--prefix",
-        prefix,
-      ]);
-      if (value.length > 0 && value !== "undefined" && value !== "null") {
-        return value;
-      }
-    }
-    throw new Error(`npm did not resolve a registry for ${packageName}`);
-  }
-
-  async function npmRegistryFor(
-    listed: string | undefined,
-    packageName: string,
-  ): Promise<string> {
-    const registryProbe = join(deps.dataDir, "plugins", "npm", ".registry");
-    await mkdir(registryProbe, { recursive: true });
-    return listed ?? (await resolveNpmRegistry(registryProbe, packageName));
-  }
-
-  async function reusableArtifact(
-    existing: PluginArtifactRow | undefined,
-    hashRoot: string,
-  ): Promise<PluginArtifactRow | undefined> {
-    if (
-      (existing?.validationResult !== "valid" &&
-        existing?.validationResult !== "pending") ||
-      existing.contentHash === null ||
-      (await hashInstallDir(hashRoot).catch(() => null)) !==
-        existing.contentHash
-    ) {
-      return undefined;
-    }
-    if (existing.validationResult === "pending") {
-      setPluginArtifactValidation(deps.db, existing.id, {
-        contentHash: existing.contentHash,
-        validationResult: "valid",
-        validatedAt: Date.now(),
-      });
-    }
-    return existing;
-  }
-
-  function markArtifactValid(artifactId: string, contentHash: string): void {
-    if (
-      !setPluginArtifactValidation(deps.db, artifactId, {
-        contentHash,
-        validationResult: "valid",
-        validatedAt: Date.now(),
+    } else if (
+      !rt.runtime.isPackagedBuiltinEntry({
+        kind,
+        manifest,
+        rootDir: args.rootDir,
+        artifact: "app",
       })
     ) {
-      throw new Error(`plugin artifact disappeared: ${artifactId}`);
+      const toolchain = await getPluginBuildToolchain(rt.deps);
+      await buildBundleOrThrow("frontend", manifest.id, () =>
+        buildPluginApp(args.rootDir, rt.deps.appVersion, toolchain),
+      );
     }
   }
-
-  function ownedOrCreatedArtifact(args: {
-    owned: PluginArtifactRow | undefined;
-    create: Parameters<typeof createPluginArtifact>[1] & {
-      contentHash: string;
-    };
-    resetExisting: boolean;
-  }): PluginArtifactRow {
-    if (args.owned === undefined) {
-      return createPluginArtifact(deps.db, args.create);
-    }
-    if (args.resetExisting) {
-      if (args.create.gitCheckoutRoot !== null) {
-        setPluginArtifactGitCheckoutRoot(
-          deps.db,
-          args.owned.id,
-          args.create.gitCheckoutRoot,
-        );
-      }
-      setPluginArtifactValidation(deps.db, args.owned.id, {
-        contentHash: args.create.contentHash,
-        validationResult: "pending",
-        validatedAt: null,
-      });
-    }
-    return args.owned;
-  }
-
-  function preservedNestedRoots(root: string): string[] {
-    return nestedPluginRoots(
-      root,
-      listPluginArtifactsUnderPath(deps.db, root, sep).map(
-        (artifact) => artifact.path,
-      ),
+  if (kind === "git") {
+    const toolchain = await getPluginBuildToolchain(rt.deps);
+    await buildBundleOrThrow("server", manifest.id, () =>
+      buildPluginServer(args.rootDir, rt.deps.appVersion, toolchain),
     );
+    if (manifest.hostEntry !== undefined) {
+      await buildBundleOrThrow("host", manifest.id, () =>
+        buildPluginHost(args.rootDir, rt.deps.appVersion, toolchain),
+      );
+    }
   }
-
-  async function refreshAncestorArtifactHashes(args: {
-    checkoutRoot: string;
-    changedRoot: string;
-    changedArtifactId: string;
-  }): Promise<void> {
-    const artifacts = listPluginArtifactsAtOrUnderPath(
-      deps.db,
-      args.checkoutRoot,
-      sep,
+  if (kind === "git" || kind === "npm") {
+    await verifyBundleMetadata(
+      args.rootDir,
+      manifest,
+      "server",
+      kind === "git",
     );
-    for (const artifact of artifacts) {
-      if (artifact.id === args.changedArtifactId) continue;
-      const pathFromArtifact = relative(artifact.path, args.changedRoot);
-      if (
-        pathFromArtifact.length === 0 ||
-        pathFromArtifact === ".." ||
-        pathFromArtifact.startsWith(`..${sep}`)
-      ) {
-        continue;
-      }
-      const contentHash = await hashInstallDir(artifact.path);
-      if (
-        !setPluginArtifactValidation(
-          deps.db,
-          artifact.id,
-          artifact.validationResult === "pending"
-            ? { contentHash, validationResult: "pending", validatedAt: null }
-            : {
-                contentHash,
-                validationResult: "valid",
-                validatedAt: artifact.validatedAt ?? Date.now(),
-              },
-        )
-      ) {
-        throw new Error(`plugin artifact disappeared: ${artifact.id}`);
-      }
+    if (manifest.appEntry !== undefined) {
+      await verifyBundleMetadata(args.rootDir, manifest, "app", kind === "npm");
+    }
+    if (manifest.hostEntry !== undefined) {
+      await verifyBundleMetadata(args.rootDir, manifest, "host", true);
     }
   }
+  return manifest;
+}
 
-  async function resolveGitSelector(
-    parsed: Extract<ReturnType<typeof parsePluginSource>, { kind: "git" }>,
-    source: string,
-    selection: PluginSourceSelection,
-    context: InstallContext,
-  ): Promise<{ selector: PluginGitSelector; commit: string }> {
-    const { selector } = parsed;
-    if (selector.kind !== "range") {
-      const literal = await resolveGitRef({
-        url: parsed.url,
-        ref: selector.ref,
-      });
-      if (selector.kind === "ref") {
-        if (literal.outcome === "unavailable") {
-          throw new Error(`install failed: ${literal.detail}`);
-        }
-        return {
-          selector: {
-            kind: "ref",
-            ref: selector.ref,
-            refKind: literal.refKind,
-          },
-          commit: literal.commit,
-        };
-      }
-      if (literal.outcome === "resolved") {
-        throw new Error(
-          `install refused: "${selector.ref}" is both a semver range and a ${literal.refKind} of ${parsed.url}. ` +
-            `Install \`git:${parsed.url}@ref:${selector.ref}\` for the ${literal.refKind}, or ` +
-            `\`git:${parsed.url}@semver:${selector.range}\` to resolve the range over release tags`,
-        );
-      }
-    }
-    return resolveGitRangeSelector({
-      url: parsed.url,
-      range: selector.range,
-      tagPrefix: selector.kind === "range" ? selector.tagPrefix : "",
-      probeCandidate: (candidate) =>
-        probeGitInstallCandidateOnce({
-          parsed,
-          source,
-          selection,
-          context,
-          candidate,
-        }),
+async function resolveRegistryUrl(
+  rt: ArtifactsRuntime,
+  listed: string | undefined,
+  packageName: string,
+): Promise<string> {
+  const probeDir = join(rt.deps.dataDir, "plugins", "npm", ".registry");
+  await mkdir(probeDir, { recursive: true });
+  return listed ?? (await queryNpmRegistry(probeDir, packageName));
+}
+
+async function matchesReusableArtifact(
+  existing: Db.PluginArtifactRow | undefined,
+  hashDir: string,
+): Promise<Db.PluginArtifactRow | undefined> {
+  if (
+    !existing ||
+    (existing.validationResult !== "valid" &&
+      existing.validationResult !== "pending") ||
+    existing.contentHash === null
+  ) {
+    return undefined;
+  }
+  return (await Sources.hashInstallDir(hashDir).catch(() => null)) ===
+    existing.contentHash
+    ? existing
+    : undefined;
+}
+
+function markPendingArtifactValid(
+  rt: ArtifactsRuntime,
+  artifact: Db.PluginArtifactRow,
+): void {
+  if (
+    artifact.validationResult === "pending" &&
+    artifact.contentHash !== null
+  ) {
+    Db.setPluginArtifactValidation(rt.deps.db, artifact.id, {
+      contentHash: artifact.contentHash,
+      validationResult: "valid",
+      validatedAt: Date.now(),
     });
   }
+}
 
-  type GitInstallProbeArgs = {
-    parsed: Extract<ReturnType<typeof parsePluginSource>, { kind: "git" }>;
-    source: string;
-    selection: PluginSourceSelection;
-    context: InstallContext;
-    candidate: GitSemverTag;
-  };
+async function checkReusableArtifact(
+  rt: ArtifactsRuntime,
+  existing: Db.PluginArtifactRow | undefined,
+  hashDir: string,
+): Promise<Db.PluginArtifactRow | undefined> {
+  const matched = await matchesReusableArtifact(existing, hashDir);
+  if (matched) markPendingArtifactValid(rt, matched);
+  return matched;
+}
 
-  // A release's manifest never changes, so an install plan, its confirmation, and the install clone each candidate
-  // once, and parallel asks share one clone. A probe that failed (a network error, say) is tried again next time.
-  const probeOutcomes = new Map<string, Promise<GitCandidateProbeResult>>();
-
-  function probeGitInstallCandidateOnce(
-    args: GitInstallProbeArgs,
-  ): Promise<GitCandidateProbeResult> {
-    const key = JSON.stringify([
-      args.parsed.url,
-      args.candidate.commit,
-      args.selection,
-      args.context.expectedPluginId ?? null,
-    ]);
-    const known = probeOutcomes.get(key);
-    if (known !== undefined) return known;
-    const probe = probeGitInstallCandidate(args);
-    probeOutcomes.set(key, probe);
-    const oldest = probeOutcomes.keys().next().value;
-    if (probeOutcomes.size > MAX_KEPT_GIT_PROBES && oldest !== undefined) {
-      probeOutcomes.delete(oldest);
-    }
-    const forget = (): void => {
-      if (probeOutcomes.get(key) === probe) probeOutcomes.delete(key);
-    };
-    void probe.then((result) => {
-      if (result.outcome === "invalid") forget();
-    }, forget);
-    return probe;
+function finalizeArtifactValidation(
+  rt: ArtifactsRuntime,
+  artifactId: string,
+  contentHash: string,
+): void {
+  if (
+    !Db.setPluginArtifactValidation(rt.deps.db, artifactId, {
+      contentHash,
+      validationResult: "valid",
+      validatedAt: Date.now(),
+    })
+  ) {
+    throw new Error(`plugin artifact disappeared: ${artifactId}`);
   }
+}
 
-  async function probeGitInstallCandidate(
-    args: GitInstallProbeArgs,
-  ): Promise<GitCandidateProbeResult> {
-    const targetDir = gitArtifactCacheDir(
-      deps.dataDir,
-      args.parsed.cachePath,
-      args.candidate.commit,
-    );
-    const stagingDir = `${targetDir}.install-probe-${randomUUID()}`;
-    await mkdir(dirname(stagingDir), { recursive: true });
-    try {
-      deps.onArtifactMaterialize?.({ path: targetDir });
-      await cloneGitCommit(args.parsed.url, stagingDir, args.candidate.commit);
-      const subdirectory = await resolveSelectedSubdirectory({
-        checkoutDir: stagingDir,
-        selection: args.selection,
-        sourceLabel: args.source,
-      });
-      const root = pluginRootDir(stagingDir, subdirectory);
-      const realRoot = await realPathInside(
-        stagingDir,
-        root,
-        "git plugin subdirectory",
-        subdirectory === null,
-      );
-      const manifest = await readPluginManifest(realRoot);
-      assertExpectedPluginId(args.context, manifest.id, args.source);
-      const compatibility = evaluateCompatibility({
-        sdkRange: manifest.pluginSdkRange,
-        appVersion: deps.appVersion,
-      });
-      return compatibility.effective.length > 0
+function upsertPendingGitArtifact(
+  rt: ArtifactsRuntime,
+  owned: Db.PluginArtifactRow | undefined,
+  pluginId: string,
+  commit: string,
+  checkoutRoot: string,
+  path: string,
+  contentHash: string,
+): Db.PluginArtifactRow {
+  if (!owned) {
+    return Db.createPluginArtifact(rt.deps.db, {
+      id: randomUUID(),
+      pluginId,
+      sourceKind: "git",
+      npmResolvedVersion: null,
+      gitResolvedCommit: commit,
+      gitCheckoutRoot: checkoutRoot,
+      path,
+      integrity: null,
+      contentHash,
+      validationResult: "pending",
+      validatedAt: null,
+    });
+  }
+  Db.setPluginArtifactGitCheckoutRoot(rt.deps.db, owned.id, checkoutRoot);
+  Db.setPluginArtifactValidation(rt.deps.db, owned.id, {
+    contentHash,
+    validationResult: "pending",
+    validatedAt: null,
+  });
+  return owned;
+}
+
+function upsertPendingNpmArtifact(
+  rt: ArtifactsRuntime,
+  owned: Db.PluginArtifactRow | undefined,
+  pluginId: string,
+  candidate: Resolver.NpmResolvedCandidate,
+  path: string,
+  contentHash: string,
+  resetExisting: boolean,
+): Db.PluginArtifactRow {
+  if (!owned) {
+    return Db.createPluginArtifact(rt.deps.db, {
+      id: randomUUID(),
+      pluginId,
+      sourceKind: "npm",
+      npmResolvedVersion: candidate.version,
+      gitResolvedCommit: null,
+      gitCheckoutRoot: null,
+      path,
+      integrity: candidate.integrity,
+      contentHash,
+      validationResult: "pending",
+      validatedAt: null,
+    });
+  }
+  if (resetExisting) {
+    Db.setPluginArtifactValidation(rt.deps.db, owned.id, {
+      contentHash,
+      validationResult: "pending",
+      validatedAt: null,
+    });
+  }
+  return owned;
+}
+
+async function recomputeAncestorHashes(
+  rt: ArtifactsRuntime,
+  checkoutRoot: string,
+  changedRoot: string,
+  changedArtifactId: string,
+): Promise<void> {
+  const all = Db.listPluginArtifactsAtOrUnderPath(
+    rt.deps.db,
+    checkoutRoot,
+    sep,
+  );
+  for (const art of all) {
+    if (art.id === changedArtifactId) continue;
+    const rel = relative(art.path, changedRoot);
+    if (!rel || rel === ".." || rel.startsWith(`..${sep}`)) continue;
+    const nextHash = await Sources.hashInstallDir(art.path);
+    const ok = Db.setPluginArtifactValidation(
+      rt.deps.db,
+      art.id,
+      art.validationResult === "pending"
         ? {
-            outcome: "incompatible",
-            reasons: compatibility.effective,
-            devMode: compatibility.devMode,
+            contentHash: nextHash,
+            validationResult: "pending",
+            validatedAt: null,
           }
         : {
-            outcome: "compatible",
-            devMode: compatibility.devMode,
-          };
-    } catch (error) {
-      return {
-        outcome: "invalid",
-        detail: error instanceof Error ? error.message : String(error),
-      };
-    } finally {
-      await rm(stagingDir, { recursive: true, force: true });
-    }
-  }
-
-  async function resolveGitRangeSelector(args: {
-    url: string;
-    range: string;
-    tagPrefix: string;
-    probeCandidate: (
-      candidate: GitSemverTag,
-    ) => Promise<GitCandidateProbeResult>;
-  }): Promise<{ selector: PluginGitSelector; commit: string }> {
-    const resolved = await resolveGitRange(args);
-    if (resolved.outcome === "unavailable") {
-      throw new Error(`install failed: ${resolved.detail}`);
-    }
-    return {
-      selector: {
-        kind: "range",
-        range: args.range,
-        tagPrefix: args.tagPrefix,
-        resolvedTag: resolved.tag,
-      },
-      commit: resolved.commit,
-    };
-  }
-
-  async function installGitSource(
-    parsed: Extract<ReturnType<typeof parsePluginSource>, { kind: "git" }>,
-    source: string,
-    selection: PluginSourceSelection,
-    context: InstallContext = directInstallContext,
-  ): Promise<InstalledPlugin> {
-    const resolution = await resolveGitSelector(
-      parsed,
-      source,
-      selection,
-      context,
+            contentHash: nextHash,
+            validationResult: "valid",
+            validatedAt: art.validatedAt ?? Date.now(),
+          },
     );
-    const resolvedCommit = resolution.commit;
-    if (
-      context.expectedGitCommit !== undefined &&
-      resolvedCommit !== context.expectedGitCommit
-    ) {
+    if (!ok) throw new Error(`plugin artifact disappeared: ${art.id}`);
+  }
+}
+
+async function promoteAndFinalizeGitArtifact(
+  rt: ArtifactsRuntime,
+  args: {
+    pluginId: string;
+    artifactId: string;
+    stagingDir: string;
+    targetDir: string;
+    targetRoot: string;
+    subdirectory: string | null;
+    contentHash: string;
+  },
+): Promise<void> {
+  const preserveNestedRoots = Sources.nestedPluginRoots(
+    args.targetRoot,
+    Db.listPluginArtifactsUnderPath(rt.deps.db, args.targetRoot, sep).map(
+      (art) => art.path,
+    ),
+  );
+  const finalHash = await Sources.promoteGitPluginArtifact({
+    stagingDir: args.stagingDir,
+    targetDir: args.targetDir,
+    subdirectory: args.subdirectory,
+    contentHash: args.contentHash,
+    preserveNestedRoots,
+  });
+  await recomputeAncestorHashes(
+    rt,
+    args.targetDir,
+    args.targetRoot,
+    args.artifactId,
+  );
+  await rt.deps.afterArtifactPromoted?.({
+    pluginId: args.pluginId,
+    artifactId: args.artifactId,
+    path: args.targetRoot,
+  });
+  finalizeArtifactValidation(rt, args.artifactId, finalHash);
+}
+
+async function promoteAndFinalizeNpmArtifact(
+  rt: ArtifactsRuntime,
+  pluginId: string,
+  artifactId: string,
+  stagingPrefix: string,
+  targetPrefix: string,
+  targetRoot: string,
+  contentHash: string,
+): Promise<void> {
+  await Sources.promoteImmutableDir({
+    stagingDir: stagingPrefix,
+    targetDir: targetPrefix,
+    contentHash,
+  });
+  await rt.deps.afterArtifactPromoted?.({
+    pluginId,
+    artifactId,
+    path: targetRoot,
+  });
+  finalizeArtifactValidation(rt, artifactId, contentHash);
+}
+
+async function probeGitTagCheckout(
+  rt: ArtifactsRuntime,
+  parsed: ParsedGitSource,
+  source: string,
+  selection: PluginSourceSelection,
+  context: InstallContext,
+  candidate: Resolver.GitSemverTag,
+): Promise<Resolver.GitCandidateProbeResult> {
+  const targetDir = Sources.gitArtifactCacheDir(
+    rt.deps.dataDir,
+    parsed.cachePath,
+    candidate.commit,
+  );
+  const probeDir = `${targetDir}.install-probe-${randomUUID()}`;
+  await mkdir(dirname(probeDir), { recursive: true });
+  try {
+    rt.deps.onArtifactMaterialize?.({ path: targetDir });
+    await checkoutGitCommit(parsed.url, probeDir, candidate.commit);
+    const subdir = await resolveSelectedSubdirectory({
+      checkoutDir: probeDir,
+      selection,
+      sourceLabel: source,
+    });
+    const realRoot = await Sources.realPathInside(
+      probeDir,
+      Sources.pluginRootDir(probeDir, subdir),
+      "git plugin subdirectory",
+      subdir === null,
+    );
+    const manifest = await readPluginManifest(realRoot);
+    verifyExpectedPluginId(context, manifest.id, source);
+    const compat = Resolver.evaluateCompatibility({
+      sdkRange: manifest.pluginSdkRange,
+      appVersion: rt.deps.appVersion,
+    });
+    return compat.effective.length > 0
+      ? {
+          outcome: "incompatible",
+          reasons: compat.effective,
+          devMode: compat.devMode,
+        }
+      : { outcome: "compatible", devMode: compat.devMode };
+  } catch (err) {
+    return { outcome: "invalid", detail: errorMessage(err) };
+  } finally {
+    await rm(probeDir, { recursive: true, force: true });
+  }
+}
+
+function probeGitTagMemoized(
+  rt: ArtifactsRuntime,
+  parsed: ParsedGitSource,
+  source: string,
+  selection: PluginSourceSelection,
+  context: InstallContext,
+  candidate: Resolver.GitSemverTag,
+): Promise<Resolver.GitCandidateProbeResult> {
+  const key = JSON.stringify([
+    parsed.url,
+    candidate.commit,
+    selection,
+    context.expectedPluginId ?? null,
+  ]);
+  const hit = rt.probeMemo.get(key);
+  if (hit) return hit;
+  const pending = probeGitTagCheckout(
+    rt,
+    parsed,
+    source,
+    selection,
+    context,
+    candidate,
+  );
+  rt.probeMemo.set(key, pending);
+  if (rt.probeMemo.size > PROBE_CACHE_CAP) {
+    const oldest = rt.probeMemo.keys().next();
+    if (!oldest.done) rt.probeMemo.delete(oldest.value);
+  }
+  const evict = () => {
+    if (rt.probeMemo.get(key) === pending) rt.probeMemo.delete(key);
+  };
+  void pending.then((outcome) => {
+    if (outcome.outcome === "invalid") evict();
+  }, evict);
+  return pending;
+}
+
+async function resolveGitInstallSelector(
+  rt: ArtifactsRuntime,
+  parsed: ParsedGitSource,
+  source: string,
+  selection: PluginSourceSelection,
+  ctx: InstallContext,
+): Promise<{ selector: Db.PluginGitSelector; commit: string }> {
+  const { selector } = parsed;
+  if (selector.kind !== "range") {
+    const literal = await Resolver.resolveGitRef({
+      url: parsed.url,
+      ref: selector.ref,
+    });
+    if (selector.kind === "ref") {
+      if (literal.outcome === "unavailable") {
+        throw new Error(`install failed: ${literal.detail}`);
+      }
+      return {
+        selector: { kind: "ref", ref: selector.ref, refKind: literal.refKind },
+        commit: literal.commit,
+      };
+    }
+    if (literal.outcome === "resolved") {
       throw new Error(
-        `install refused: the git source changed after confirmation; expected ${context.expectedGitCommit}, resolved ${resolvedCommit}`,
+        `install refused: "${selector.ref}" is both a semver range and a ${literal.refKind} of ${parsed.url}. ` +
+          `Install \`git:${parsed.url}@ref:${selector.ref}\` for the ${literal.refKind}, or ` +
+          `\`git:${parsed.url}@semver:${selector.range}\` to resolve the range over release tags`,
       );
     }
-    const resolvedSelector = resolution.selector;
-    const checkoutRef = gitSelectorRefName(resolvedSelector);
-    function identityFor(
-      subdirectory: string | null,
-    ): InstallRegistrationIdentity {
-      return {
-        provenance: context.provenance,
-        sourceIntent: {
-          kind: "git",
-          url: parsed.url,
-          subdirectory,
-          selector: resolvedSelector,
-        },
-      };
-    }
-    const targetDir = gitArtifactCacheDir(
-      deps.dataDir,
-      parsed.cachePath,
-      resolvedCommit,
-    );
-    return withArtifactLock(targetDir, async () => {
-      const stagingDir = `${targetDir}.staging`;
-      await rm(stagingDir, { recursive: true, force: true });
-      const cachedSubdirectory = await resolveSelectedSubdirectory({
-        checkoutDir: targetDir,
-        selection,
-        sourceLabel: source,
-      }).catch(() => undefined);
-      const cachedRegistrationIdentity =
-        cachedSubdirectory === undefined
-          ? null
-          : identityFor(cachedSubdirectory);
-      const targetRoot =
-        cachedSubdirectory === undefined
-          ? targetDir
-          : pluginRootDir(targetDir, cachedSubdirectory);
-      const cachedRealRoot =
-        cachedSubdirectory === undefined
-          ? null
-          : await realPathInside(
-              targetDir,
-              targetRoot,
-              "git plugin subdirectory",
-              cachedSubdirectory === null,
-            ).catch(() => null);
-      const cachedManifest =
-        cachedRealRoot === null
-          ? null
-          : await readPluginManifest(cachedRealRoot).catch(() => null);
-      if (cachedManifest !== null && cachedRegistrationIdentity !== null) {
-        assertExpectedPluginId(context, cachedManifest.id, source);
-        assertInstallRegistrationAvailable(
-          getInstalledPlugin(deps.db, cachedManifest.id),
-          cachedRegistrationIdentity,
-          cachedManifest.id,
-        );
-      }
-      const existingArtifact =
-        cachedManifest === null
-          ? undefined
-          : getPluginArtifactByResolution(deps.db, {
-              sourceKind: "git",
-              pluginId: cachedManifest.id,
-              path: targetRoot,
-              commit: resolvedCommit,
-            });
-      if (cachedRegistrationIdentity !== null) {
-        const reusable = await reusableArtifact(existingArtifact, targetRoot);
-        if (reusable !== undefined) {
-          return registerInstalled({
-            rootDir: targetRoot,
-            source,
-            ...cachedRegistrationIdentity,
-            exactResolution: { kind: "git", commit: resolvedCommit },
-            refuseEngineMismatch: true,
-            validated: true,
-            activeArtifactId: reusable.id,
-          });
-        }
-      }
-      await mkdir(dirname(targetDir), { recursive: true });
-      try {
-        deps.onArtifactMaterialize?.({ path: targetDir });
-        await cloneGitCommit(
-          parsed.url,
-          stagingDir,
-          resolvedCommit,
-          '"git" was not found on PATH — git: plugin installs require git',
-        );
-        const stagedSubdirectory = await resolveSelectedSubdirectory({
-          checkoutDir: stagingDir,
-          selection,
-          sourceLabel: source,
-        });
-        const stagedRegistrationIdentity = identityFor(stagedSubdirectory);
-        const stagedTargetRoot = pluginRootDir(targetDir, stagedSubdirectory);
-        const stagedRealRoot = await realPathInside(
-          stagingDir,
-          pluginRootDir(stagingDir, stagedSubdirectory),
-          "git plugin subdirectory",
-          stagedSubdirectory === null,
-        );
-        const stagedManifest = await readPluginManifest(stagedRealRoot);
-        assertExpectedPluginId(context, stagedManifest.id, source);
-        assertInstallRegistrationAvailable(
-          getInstalledPlugin(deps.db, stagedManifest.id),
-          stagedRegistrationIdentity,
-          stagedManifest.id,
-        );
-        refuseBuiltinShadow(stagedManifest.id);
-        const checkedOutCommit = await runInstallCommand("git", [
-          "-C",
-          stagingDir,
-          "rev-parse",
-          "HEAD",
-        ]);
-        if (!checkedOutCommit.startsWith(resolvedCommit)) {
-          throw new Error(
-            `git resolved ${checkoutRef} to ${resolvedCommit}, but checked out ${checkedOutCommit}`,
-          );
-        }
-        await validateInstallDir({
-          rootDir: stagedRealRoot,
-          source,
-          refuseEngineMismatch: true,
-        });
-        const contentHash = await hashInstallDir(stagedRealRoot);
-        const artifact = ownedOrCreatedArtifact({
-          owned: getPluginArtifactByResolution(deps.db, {
-            sourceKind: "git",
-            pluginId: stagedManifest.id,
-            path: stagedTargetRoot,
-            commit: resolvedCommit,
-          }),
-          create: {
-            id: randomUUID(),
-            pluginId: stagedManifest.id,
-            sourceKind: "git",
-            npmResolvedVersion: null,
-            gitResolvedCommit: resolvedCommit,
-            gitCheckoutRoot: targetDir,
-            path: stagedTargetRoot,
-            integrity: null,
-            contentHash,
-            validationResult: "pending",
-            validatedAt: null,
-          },
-          resetExisting: true,
-        });
-        return registerInstalled({
-          rootDir: stagedTargetRoot,
-          source,
-          ...stagedRegistrationIdentity,
-          exactResolution: { kind: "git", commit: resolvedCommit },
-          refuseEngineMismatch: true,
-          validated: true,
-          activeArtifactId: artifact.id,
-          preparedManifest: stagedManifest,
-          beforePersist: async () => {
-            const promotedHash = await promoteGitPluginArtifact({
-              stagingDir,
-              targetDir,
-              subdirectory: stagedSubdirectory,
-              contentHash,
-              preserveNestedRoots: preservedNestedRoots(stagedTargetRoot),
-            });
-            await refreshAncestorArtifactHashes({
-              checkoutRoot: targetDir,
-              changedRoot: stagedTargetRoot,
-              changedArtifactId: artifact.id,
-            });
-            await deps.afterArtifactPromoted?.({
-              pluginId: stagedManifest.id,
-              artifactId: artifact.id,
-              path: stagedTargetRoot,
-            });
-            markArtifactValid(artifact.id, promotedHash);
-          },
-        });
-      } catch (error) {
-        await rm(stagingDir, { recursive: true, force: true });
-        throw error;
-      }
-    });
   }
-
-  async function resolveNpmCandidateForPlan(args: {
-    packageName: string;
-    registry?: string;
-    requestedSpec: string;
-    specKind: NpmSpecKind;
-  }): Promise<
-    | { outcome: "resolved"; version: string; integrity: string }
-    | { outcome: "unavailable"; detail: string }
-  > {
-    const registry = await npmRegistryFor(args.registry, args.packageName);
-    const selected = await selectNpmCandidate({
-      intent: {
-        packageName: args.packageName,
-        registry,
-        requestedSpec: args.requestedSpec,
-        specKind: args.specKind,
-      },
-      appVersion: deps.appVersion,
-      run: npmResolverRun(args.registry),
-    });
-    if (selected.outcome === "selected") {
-      return {
-        outcome: "resolved",
-        version: selected.candidate.version,
-        integrity: selected.candidate.integrity,
-      };
-    }
-    return {
-      outcome: "unavailable",
-      detail:
-        selected.outcome === "unavailable"
-          ? selected.detail
-          : `${selected.newest.display} ${selected.reasons.map((problem) => problem.message).join("; ")}`,
-    };
+  const tagPrefix = selector.kind === "range" ? selector.tagPrefix : "";
+  const resolved = await Resolver.resolveGitRange({
+    url: parsed.url,
+    range: selector.range,
+    tagPrefix,
+    probeCandidate: (candidate) =>
+      probeGitTagMemoized(rt, parsed, source, selection, ctx, candidate),
+  });
+  if (resolved.outcome === "unavailable") {
+    throw new Error(`install failed: ${resolved.detail}`);
   }
+  return {
+    selector: {
+      kind: "range",
+      range: selector.range,
+      tagPrefix,
+      resolvedTag: resolved.tag,
+    },
+    commit: resolved.commit,
+  };
+}
 
-  /** Resolves a catalog git source the way its install will, so the commit a person confirms is the one installed. */
-  async function resolveGitCandidateForPlan(args: {
+async function tryReuseCachedGitInstall(
+  rt: ArtifactsRuntime,
+  targetDir: string,
+  source: string,
+  selection: PluginSourceSelection,
+  resolvedCommit: string,
+  context: InstallContext,
+  identityFor: (subdir: string | null) => InstallRegistrationIdentity,
+): Promise<InstalledPlugin | null> {
+  const cachedSubdir = await resolveSelectedSubdirectory({
+    checkoutDir: targetDir,
+    selection,
+    sourceLabel: source,
+  }).catch(() => undefined);
+  if (cachedSubdir === undefined) return null;
+  const identity = identityFor(cachedSubdir);
+  const targetRoot = Sources.pluginRootDir(targetDir, cachedSubdir);
+  const realRoot = await Sources.realPathInside(
+    targetDir,
+    targetRoot,
+    "git plugin subdirectory",
+    cachedSubdir === null,
+  ).catch(() => null);
+  const manifest = realRoot
+    ? await readPluginManifest(realRoot).catch(() => null)
+    : null;
+  if (!manifest) return null;
+  verifyExpectedPluginId(context, manifest.id, source);
+  rt.registration.assertInstallRegistrationAvailable(
+    Db.getInstalledPlugin(rt.deps.db, manifest.id),
+    identity,
+    manifest.id,
+  );
+  const reusable = await checkReusableArtifact(
+    rt,
+    findGitArtifact(rt, manifest.id, targetRoot, resolvedCommit),
+    targetRoot,
+  );
+  if (!reusable) return null;
+  return rt.registration.registerInstalled({
+    rootDir: targetRoot,
+    source,
+    ...identity,
+    exactResolution: { kind: "git", commit: resolvedCommit },
+    refuseEngineMismatch: true,
+    validated: true,
+    activeArtifactId: reusable.id,
+  });
+}
+
+async function materializeAndRegisterGitInstall(
+  rt: ArtifactsRuntime,
+  args: {
+    parsed: ParsedGitSource;
     source: string;
     selection: PluginSourceSelection;
+    resolvedCommit: string;
+    checkoutRef: string;
+    targetDir: string;
+    stagingDir: string;
     context: InstallContext;
-  }): Promise<
-    | { outcome: "resolved"; commit: string; tag?: string }
-    | { outcome: "unavailable"; detail: string }
-  > {
+    identityFor: (subdir: string | null) => InstallRegistrationIdentity;
+  },
+): Promise<InstalledPlugin> {
+  rt.deps.onArtifactMaterialize?.({ path: args.targetDir });
+  await checkoutGitCommit(
+    args.parsed.url,
+    args.stagingDir,
+    args.resolvedCommit,
+    '"git" was not found on PATH — git: plugin installs require git',
+  );
+  const subdir = await resolveSelectedSubdirectory({
+    checkoutDir: args.stagingDir,
+    selection: args.selection,
+    sourceLabel: args.source,
+  });
+  const identity = args.identityFor(subdir);
+  const targetRoot = Sources.pluginRootDir(args.targetDir, subdir);
+  const stagedRealRoot = await Sources.realPathInside(
+    args.stagingDir,
+    Sources.pluginRootDir(args.stagingDir, subdir),
+    "git plugin subdirectory",
+    subdir === null,
+  );
+  const manifest = await readPluginManifest(stagedRealRoot);
+  verifyExpectedPluginId(args.context, manifest.id, args.source);
+  rt.registration.assertInstallRegistrationAvailable(
+    Db.getInstalledPlugin(rt.deps.db, manifest.id),
+    identity,
+    manifest.id,
+  );
+  rt.registration.refuseBuiltinShadow(manifest.id);
+  const checkedOutOid = await Sources.runInstallCommand("git", [
+    "-C",
+    args.stagingDir,
+    "rev-parse",
+    "HEAD",
+  ]);
+  if (!checkedOutOid.startsWith(args.resolvedCommit)) {
+    throw new Error(
+      `git resolved ${args.checkoutRef} to ${args.resolvedCommit}, but checked out ${checkedOutOid}`,
+    );
+  }
+  await validateInstallDir(rt, {
+    rootDir: stagedRealRoot,
+    source: args.source,
+    refuseEngineMismatch: true,
+  });
+  const contentHash = await Sources.hashInstallDir(stagedRealRoot);
+  const artifact = upsertPendingGitArtifact(
+    rt,
+    findGitArtifact(rt, manifest.id, targetRoot, args.resolvedCommit),
+    manifest.id,
+    args.resolvedCommit,
+    args.targetDir,
+    targetRoot,
+    contentHash,
+  );
+  return rt.registration.registerInstalled({
+    rootDir: targetRoot,
+    source: args.source,
+    ...identity,
+    exactResolution: { kind: "git", commit: args.resolvedCommit },
+    refuseEngineMismatch: true,
+    validated: true,
+    activeArtifactId: artifact.id,
+    preparedManifest: manifest,
+    beforePersist: () =>
+      promoteAndFinalizeGitArtifact(rt, {
+        pluginId: manifest.id,
+        artifactId: artifact.id,
+        stagingDir: args.stagingDir,
+        targetDir: args.targetDir,
+        targetRoot,
+        subdirectory: subdir,
+        contentHash,
+      }),
+  });
+}
+
+async function installGitSource(
+  rt: ArtifactsRuntime,
+  parsed: ParsedGitSource,
+  source: string,
+  selection: PluginSourceSelection,
+  ctx: InstallContext = DEFAULT_INSTALL_CONTEXT,
+): Promise<InstalledPlugin> {
+  const { selector, commit } = await resolveGitInstallSelector(
+    rt,
+    parsed,
+    source,
+    selection,
+    ctx,
+  );
+  if (ctx.expectedGitCommit !== undefined && commit !== ctx.expectedGitCommit) {
+    throw new Error(
+      `install refused: the git source changed after confirmation; expected ${ctx.expectedGitCommit}, resolved ${commit}`,
+    );
+  }
+  const identityFor = (
+    subdirectory: string | null,
+  ): InstallRegistrationIdentity => ({
+    provenance: ctx.provenance,
+    sourceIntent: { kind: "git", url: parsed.url, subdirectory, selector },
+  });
+  const targetDir = Sources.gitArtifactCacheDir(
+    rt.deps.dataDir,
+    parsed.cachePath,
+    commit,
+  );
+  return rt.runtime.locks.withArtifact(targetDir, async () => {
+    const stagingDir = `${targetDir}.staging`;
+    await rm(stagingDir, { recursive: true, force: true });
+    const reused = await tryReuseCachedGitInstall(
+      rt,
+      targetDir,
+      source,
+      selection,
+      commit,
+      ctx,
+      identityFor,
+    );
+    if (reused) return reused;
+    await mkdir(dirname(targetDir), { recursive: true });
     try {
-      const parsed = parsePluginSource(args.source);
-      if (parsed.kind !== "git") {
-        throw new Error(`${args.source} is not a git source`);
-      }
-      const { selector, commit } = await resolveGitSelector(
+      return await materializeAndRegisterGitInstall(rt, {
         parsed,
-        args.source,
-        args.selection,
-        args.context,
-      );
-      // Git checks out any commit that starts with a short id, so only a full one names the release a person approves.
-      if (!FULL_GIT_COMMIT_PATTERN.test(commit)) {
-        return {
-          outcome: "unavailable",
-          detail: `the listing names the abbreviated commit "${commit}"; a listing must name a full 40-character commit`,
-        };
-      }
-      return {
-        outcome: "resolved",
-        commit,
-        ...(selector.kind === "range" ? { tag: selector.resolvedTag } : {}),
-      };
-    } catch (error) {
-      return {
-        outcome: "unavailable",
-        detail: error instanceof Error ? error.message : String(error),
-      };
+        source,
+        selection,
+        resolvedCommit: commit,
+        checkoutRef: gitSelectorRefName(selector),
+        targetDir,
+        stagingDir,
+        context: ctx,
+        identityFor,
+      });
+    } catch (err) {
+      await rm(stagingDir, { recursive: true, force: true });
+      throw err;
     }
-  }
+  });
+}
 
-  async function installNpmSource(
-    parsed: Extract<ReturnType<typeof parsePluginSource>, { kind: "npm" }>,
-    source: string,
-    context: InstallContext = directInstallContext,
-  ): Promise<InstalledPlugin> {
-    const listedRegistry = context.npmRegistry;
-    const registry = await npmRegistryFor(listedRegistry, parsed.name);
-    const intent: NpmSourceIntentForResolution = {
-      packageName: parsed.name,
+async function selectConfirmedNpmCandidate(
+  rt: ArtifactsRuntime,
+  parsed: ParsedNpmSource,
+  intent: Resolver.NpmSourceIntentForResolution,
+  context: InstallContext,
+): Promise<Resolver.NpmResolvedCandidate> {
+  const pick = await Resolver.selectNpmCandidate({
+    intent,
+    appVersion: rt.deps.appVersion,
+    run: npmRunForRegistry(context.npmRegistry),
+  });
+  if (pick.outcome === "unavailable") {
+    throw new Error(`install failed: ${pick.detail}`);
+  }
+  if (pick.outcome === "incompatible") {
+    throw new Error(
+      `install refused: ${pick.newest.display} ${pick.reasons.map((p) => p.message).join("; ")}`,
+    );
+  }
+  const { candidate } = pick;
+  if (
+    context.expectedNpmVersion !== undefined &&
+    candidate.version !== context.expectedNpmVersion
+  ) {
+    throw new Error(
+      `install refused: the npm source changed after confirmation; expected ${parsed.name}@${context.expectedNpmVersion}, resolved ${candidate.display}`,
+    );
+  }
+  if (
+    context.expectedNpmIntegrity !== undefined &&
+    candidate.integrity !== context.expectedNpmIntegrity
+  ) {
+    throw new Error(
+      `install refused: the npm integrity changed after confirmation; expected ${context.expectedNpmIntegrity}, resolved ${candidate.integrity}`,
+    );
+  }
+  return candidate;
+}
+
+async function stageAndValidateNpmPackage(
+  rt: ArtifactsRuntime,
+  args: {
+    stagingPrefix: string;
+    targetRoot: string;
+    registry: string;
+    packageName: string;
+    source: string;
+    candidate: Resolver.NpmResolvedCandidate;
+    integrityErrorPrefix: string;
+    expectedManifestId?: string;
+  },
+): Promise<{ manifest: PluginManifest; contentHash: string }> {
+  rt.deps.onArtifactMaterialize?.({ path: args.targetRoot });
+  await runNpmInstallIntoStaging(
+    args.stagingPrefix,
+    args.registry,
+    args.packageName,
+    args.candidate.version,
+  );
+  const manifest = await validateInstallDir(rt, {
+    rootDir: Sources.npmPackageRoot(args.stagingPrefix, args.packageName),
+    source: args.source,
+    refuseEngineMismatch: true,
+  });
+  if (
+    args.expectedManifestId !== undefined &&
+    manifest.id !== args.expectedManifestId
+  ) {
+    throw new Error(
+      `update refused: candidate manifest id changed from "${args.expectedManifestId}" to "${manifest.id}"`,
+    );
+  }
+  const installedIntegrity = await extractLockfileIntegrity(
+    args.stagingPrefix,
+    args.packageName,
+  );
+  if (
+    args.candidate.integrity.length > 0 &&
+    installedIntegrity !== null &&
+    installedIntegrity !== args.candidate.integrity
+  ) {
+    throw new Error(
+      `${args.integrityErrorPrefix}: integrity for ${args.candidate.display} did not match registry metadata`,
+    );
+  }
+  return {
+    manifest,
+    contentHash: await Sources.hashInstallDir(args.stagingPrefix),
+  };
+}
+
+async function materializeAndRegisterNpmInstall(
+  rt: ArtifactsRuntime,
+  args: {
+    parsed: ParsedNpmSource;
+    source: string;
+    registry: string;
+    identity: InstallRegistrationIdentity;
+    candidate: Resolver.NpmResolvedCandidate;
+    exactResolution: Db.PluginExactResolution;
+    prefix: string;
+    rootDir: string;
+    stagingPrefix: string;
+    existing: Db.PluginArtifactRow | undefined;
+  },
+): Promise<InstalledPlugin> {
+  await mkdir(args.stagingPrefix, { recursive: true });
+  try {
+    const { manifest, contentHash } = await stageAndValidateNpmPackage(rt, {
+      stagingPrefix: args.stagingPrefix,
+      targetRoot: args.rootDir,
+      registry: args.registry,
+      packageName: args.parsed.name,
+      source: args.source,
+      candidate: args.candidate,
+      integrityErrorPrefix: "install failed",
+    });
+    const owned =
+      args.existing ??
+      findNpmArtifact(rt, manifest.id, args.rootDir, args.candidate);
+    const artifact = upsertPendingNpmArtifact(
+      rt,
+      owned,
+      manifest.id,
+      args.candidate,
+      args.rootDir,
+      contentHash,
+      true,
+    );
+    return await rt.registration.registerInstalled({
+      rootDir: args.rootDir,
+      source: args.source,
+      ...args.identity,
+      exactResolution: args.exactResolution,
+      refuseEngineMismatch: true,
+      validated: true,
+      activeArtifactId: artifact.id,
+      preparedManifest: manifest,
+      beforePersist: () =>
+        promoteAndFinalizeNpmArtifact(
+          rt,
+          manifest.id,
+          artifact.id,
+          args.stagingPrefix,
+          args.prefix,
+          args.rootDir,
+          contentHash,
+        ),
+    });
+  } catch (err) {
+    await rm(args.stagingPrefix, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+async function installNpmSource(
+  rt: ArtifactsRuntime,
+  parsed: ParsedNpmSource,
+  source: string,
+  ctx: InstallContext = DEFAULT_INSTALL_CONTEXT,
+): Promise<InstalledPlugin> {
+  const registry = await resolveRegistryUrl(rt, ctx.npmRegistry, parsed.name);
+  const intent: Resolver.NpmSourceIntentForResolution = {
+    packageName: parsed.name,
+    registry,
+    requestedSpec: parsed.spec,
+    specKind: parsed.specKind,
+  };
+  const identity: InstallRegistrationIdentity = {
+    provenance: ctx.provenance,
+    sourceIntent: { kind: "npm", ...intent },
+  };
+  const pluginId = derivePluginId(parsed.name);
+  verifyExpectedPluginId(ctx, pluginId, source);
+  rt.registration.assertInstallRegistrationAvailable(
+    Db.getInstalledPlugin(rt.deps.db, pluginId),
+    identity,
+    pluginId,
+  );
+  const candidate = await selectConfirmedNpmCandidate(rt, parsed, intent, ctx);
+  const prefix = Sources.npmArtifactCacheDir(
+    rt.deps.dataDir,
+    parsed.name,
+    candidate.version,
+  );
+  const rootDir = Sources.npmPackageRoot(prefix, parsed.name);
+  const exactResolution: Db.PluginExactResolution = {
+    kind: "npm",
+    version: candidate.version,
+    integrity: candidate.integrity,
+  };
+  return rt.runtime.locks.withArtifact(prefix, async () => {
+    const stagingPrefix = `${prefix}.staging`;
+    await rm(stagingPrefix, { recursive: true, force: true });
+    const cachedManifest = await readPluginManifest(rootDir).catch(() => null);
+    const existing = cachedManifest
+      ? findNpmArtifact(rt, cachedManifest.id, rootDir, candidate)
+      : undefined;
+    const reusable = await checkReusableArtifact(rt, existing, prefix);
+    if (reusable) {
+      return rt.registration.registerInstalled({
+        rootDir,
+        source,
+        ...identity,
+        exactResolution,
+        refuseEngineMismatch: true,
+        validated: true,
+        activeArtifactId: reusable.id,
+      });
+    }
+    return materializeAndRegisterNpmInstall(rt, {
+      parsed,
+      source,
       registry,
-      requestedSpec: parsed.spec,
-      specKind: parsed.specKind,
-    };
-    const registrationIdentity: InstallRegistrationIdentity = {
-      provenance: context.provenance,
-      sourceIntent: { kind: "npm", ...intent },
-    };
-    const pluginId = derivePluginId(parsed.name);
-    assertExpectedPluginId(context, pluginId, source);
-    assertInstallRegistrationAvailable(
-      getInstalledPlugin(deps.db, pluginId),
-      registrationIdentity,
-      pluginId,
-    );
-    const selected = await selectNpmCandidate({
-      intent,
-      appVersion: deps.appVersion,
-      run: npmResolverRun(listedRegistry),
+      identity,
+      candidate,
+      exactResolution,
+      prefix,
+      rootDir,
+      stagingPrefix,
+      existing,
     });
-    if (selected.outcome === "unavailable") {
-      throw new Error(`install failed: ${selected.detail}`);
-    }
-    if (selected.outcome === "incompatible") {
-      throw new Error(
-        `install refused: ${selected.newest.display} ${selected.reasons.map((problem) => problem.message).join("; ")}`,
-      );
-    }
-    const candidate = selected.candidate;
-    if (
-      context.expectedNpmVersion !== undefined &&
-      candidate.version !== context.expectedNpmVersion
-    ) {
-      throw new Error(
-        `install refused: the npm source changed after confirmation; expected ${parsed.name}@${context.expectedNpmVersion}, resolved ${candidate.display}`,
-      );
-    }
-    if (
-      context.expectedNpmIntegrity !== undefined &&
-      candidate.integrity !== context.expectedNpmIntegrity
-    ) {
-      throw new Error(
-        `install refused: the npm integrity changed after confirmation; expected ${context.expectedNpmIntegrity}, resolved ${candidate.integrity}`,
-      );
-    }
-    const prefix = npmArtifactCacheDir(
-      deps.dataDir,
-      parsed.name,
-      candidate.version,
-    );
-    const rootDir = npmPackageRoot(prefix, parsed.name);
-    return withArtifactLock(prefix, async () => {
-      const stagingPrefix = `${prefix}.staging`;
-      await rm(stagingPrefix, { recursive: true, force: true });
-      const cachedManifest = await readPluginManifest(rootDir).catch(
-        () => null,
-      );
-      const existingArtifact =
-        cachedManifest === null
-          ? undefined
-          : getPluginArtifactByResolution(deps.db, {
-              sourceKind: "npm",
-              pluginId: cachedManifest.id,
-              path: rootDir,
-              version: candidate.version,
-              integrity: candidate.integrity,
-            });
-      const reusable = await reusableArtifact(existingArtifact, prefix);
-      if (reusable !== undefined) {
-        return registerInstalled({
-          rootDir,
-          source,
-          ...registrationIdentity,
-          exactResolution: {
-            kind: "npm",
-            version: candidate.version,
-            integrity: candidate.integrity,
-          },
-          refuseEngineMismatch: true,
-          validated: true,
-          activeArtifactId: reusable.id,
-        });
-      }
-      await mkdir(stagingPrefix, { recursive: true });
-      try {
-        deps.onArtifactMaterialize?.({ path: rootDir });
-        await installNpmCandidate({
-          stagingPrefix,
-          registry,
-          packageName: parsed.name,
-          candidate,
-        });
-        const stagedRoot = npmPackageRoot(stagingPrefix, parsed.name);
-        await validateInstallDir({
-          rootDir: stagedRoot,
-          source,
-          refuseEngineMismatch: true,
-        });
-        const installedIntegrity = await readNpmIntegrity(
-          stagingPrefix,
-          parsed.name,
-        );
-        if (
-          candidate.integrity.length > 0 &&
-          installedIntegrity !== null &&
-          installedIntegrity !== candidate.integrity
-        ) {
-          throw new Error(
-            `install failed: integrity for ${candidate.display} did not match registry metadata`,
-          );
-        }
-        const manifest = await readPluginManifest(stagedRoot);
-        const contentHash = await hashInstallDir(stagingPrefix);
-        const artifact = ownedOrCreatedArtifact({
-          owned:
-            existingArtifact ??
-            getPluginArtifactByResolution(deps.db, {
-              sourceKind: "npm",
-              pluginId: manifest.id,
-              path: rootDir,
-              version: candidate.version,
-              integrity: candidate.integrity,
-            }),
-          create: {
-            id: randomUUID(),
-            pluginId: manifest.id,
-            sourceKind: "npm",
-            npmResolvedVersion: candidate.version,
-            gitResolvedCommit: null,
-            gitCheckoutRoot: null,
-            path: rootDir,
-            integrity: candidate.integrity,
-            contentHash,
-            validationResult: "pending",
-            validatedAt: null,
-          },
-          resetExisting: true,
-        });
-        return registerInstalled({
-          rootDir,
-          source,
-          ...registrationIdentity,
-          exactResolution: {
-            kind: "npm",
-            version: candidate.version,
-            integrity: candidate.integrity,
-          },
-          refuseEngineMismatch: true,
-          validated: true,
-          activeArtifactId: artifact.id,
-          preparedManifest: manifest,
-          beforePersist: async () => {
-            await promoteImmutableDir({
-              stagingDir: stagingPrefix,
-              targetDir: prefix,
-              contentHash,
-            });
-            await deps.afterArtifactPromoted?.({
-              pluginId: manifest.id,
-              artifactId: artifact.id,
-              path: rootDir,
-            });
-            markArtifactValid(artifact.id, contentHash);
-          },
-        });
-      } catch (error) {
-        await rm(stagingPrefix, { recursive: true, force: true });
-        throw error;
-      }
-    });
-  }
+  });
+}
 
-  async function stageGitCandidate(args: {
-    row: InstalledPluginRow;
+async function activateGitUpdate(
+  rt: ArtifactsRuntime,
+  args: {
+    row: Db.InstalledPluginRow;
+    url: string;
+    commit: string;
+    targetRoot: string;
+    manifest: PluginManifest;
+    artifactId: string;
+    activationSelector: Db.PluginGitSelector;
+    beforePersist?: () => Promise<void>;
+  },
+): Promise<void> {
+  await rt.activateManagedUpdate({
+    row: args.row,
+    rootDir: args.targetRoot,
+    manifest: args.manifest,
+    source: args.row.source,
+    sourceIntent: {
+      kind: "git",
+      url: args.url,
+      subdirectory: args.row.sourceGitSubdirectory,
+      selector: args.activationSelector,
+    },
+    exactResolution: { kind: "git", commit: args.commit },
+    artifactId: args.artifactId,
+    ...(args.beforePersist !== undefined && {
+      beforePersist: args.beforePersist,
+    }),
+  });
+}
+
+async function tryReuseCachedGitUpdate(
+  rt: ArtifactsRuntime,
+  row: Db.InstalledPluginRow,
+  url: string,
+  commit: string,
+  targetDir: string,
+  targetRoot: string,
+  existing: Db.PluginArtifactRow | undefined,
+  activationSelector: Db.PluginGitSelector | undefined,
+): Promise<GitStageOutcome | null> {
+  const reusable = await matchesReusableArtifact(existing, targetRoot);
+  if (!reusable) return null;
+  const realRoot = await Sources.realPathInside(
+    targetDir,
+    targetRoot,
+    "git plugin subdirectory",
+    row.sourceGitSubdirectory === null,
+  );
+  const manifest = await readPluginManifest(realRoot);
+  const compat = Resolver.evaluateCompatibility({
+    sdkRange: manifest.pluginSdkRange,
+    appVersion: rt.deps.appVersion,
+  });
+  if (activationSelector === undefined) {
+    throw new Error(`plugin "${row.id}" update lacks git intent`);
+  }
+  markPendingArtifactValid(rt, reusable);
+  await activateGitUpdate(rt, {
+    row,
+    url,
+    commit,
+    targetRoot,
+    manifest,
+    artifactId: reusable.id,
+    activationSelector,
+  });
+  return {
+    outcome: "valid",
+    manifest,
+    devMode: compat.devMode,
+    rootDir: targetRoot,
+    artifactId: reusable.id,
+  };
+}
+
+async function promoteStagedGitUpdate(
+  rt: ArtifactsRuntime,
+  row: Db.InstalledPluginRow,
+  url: string,
+  commit: string,
+  paths: {
+    stagingDir: string;
+    realPluginRoot: string;
+    targetDir: string;
+    targetRoot: string;
+  },
+  manifest: PluginManifest,
+  existing: Db.PluginArtifactRow | undefined,
+  activationSelector: Db.PluginGitSelector | undefined,
+): Promise<string> {
+  if (activationSelector === undefined) {
+    throw new Error(`plugin "${row.id}" update lacks git intent`);
+  }
+  const contentHash = await Sources.hashInstallDir(paths.realPluginRoot);
+  const artifact = upsertPendingGitArtifact(
+    rt,
+    existing,
+    row.id,
+    commit,
+    paths.targetDir,
+    paths.targetRoot,
+    contentHash,
+  );
+  await activateGitUpdate(rt, {
+    row,
+    url,
+    commit,
+    targetRoot: paths.targetRoot,
+    manifest,
+    artifactId: artifact.id,
+    activationSelector,
+    beforePersist: () =>
+      promoteAndFinalizeGitArtifact(rt, {
+        pluginId: row.id,
+        artifactId: artifact.id,
+        stagingDir: paths.stagingDir,
+        targetDir: paths.targetDir,
+        targetRoot: paths.targetRoot,
+        subdirectory: row.sourceGitSubdirectory,
+        contentHash,
+      }),
+  });
+  return artifact.id;
+}
+
+async function stageGitCandidate(
+  rt: ArtifactsRuntime,
+  args: {
+    row: Db.InstalledPluginRow;
     commit: string;
     promote: boolean;
-    activationSelector?: PluginGitSelector;
+    activationSelector?: Db.PluginGitSelector;
     artifactLocked?: boolean;
-  }): Promise<
-    | {
-        outcome: "valid";
-        manifest: PluginManifest;
-        devMode: boolean;
-        rootDir: string | null;
-        artifactId: string | null;
-      }
-    | {
-        outcome: "incompatible";
-        manifest: PluginManifest;
-        devMode: boolean;
-        reasons: CompatibilityProblem[];
-      }
-    | { outcome: "invalid"; detail: string }
-  > {
-    if (args.row.sourceGitUrl === null) {
-      throw new Error(
-        `plugin "${args.row.id}" has corrupt normalized git state`,
-      );
-    }
-    const url = args.row.sourceGitUrl;
-    const cacheSource = parsePluginSource(`git:${url}@${args.commit}`);
-    if (cacheSource.kind !== "git") {
-      throw new Error(`plugin "${args.row.id}" has corrupt git source`);
-    }
-    const targetDir = gitArtifactCacheDir(
-      deps.dataDir,
-      cacheSource.cachePath,
-      args.commit,
+  },
+): Promise<GitStageOutcome> {
+  if (args.row.sourceGitUrl === null) {
+    throw new Error(`plugin "${args.row.id}" has corrupt normalized git state`);
+  }
+  const url = args.row.sourceGitUrl;
+  const cacheSource = Sources.parsePluginSource(`git:${url}@${args.commit}`);
+  if (cacheSource.kind !== "git") {
+    throw new Error(`plugin "${args.row.id}" has corrupt git source`);
+  }
+  const targetDir = Sources.gitArtifactCacheDir(
+    rt.deps.dataDir,
+    cacheSource.cachePath,
+    args.commit,
+  );
+  const targetRoot = Sources.pluginRootDir(
+    targetDir,
+    args.row.sourceGitSubdirectory,
+  );
+  if (args.promote && !args.artifactLocked) {
+    return rt.runtime.locks.withArtifact(targetDir, () =>
+      stageGitCandidate(rt, { ...args, artifactLocked: true }),
     );
-    const targetRoot = pluginRootDir(targetDir, args.row.sourceGitSubdirectory);
-    if (args.promote && !args.artifactLocked) {
-      return withArtifactLock(targetDir, () =>
-        stageGitCandidate({ ...args, artifactLocked: true }),
-      );
-    }
-    const existingArtifact = getPluginArtifactByResolution(deps.db, {
-      sourceKind: "git",
-      pluginId: args.row.id,
-      path: targetRoot,
-      commit: args.commit,
-    });
-    if (
-      args.promote &&
-      (existingArtifact?.validationResult === "valid" ||
-        existingArtifact?.validationResult === "pending") &&
-      existingArtifact.contentHash !== null &&
-      (await hashInstallDir(targetRoot).catch(() => null)) ===
-        existingArtifact.contentHash
-    ) {
-      const targetRealRoot = await realPathInside(
-        targetDir,
-        targetRoot,
+  }
+  const existing = findGitArtifact(rt, args.row.id, targetRoot, args.commit);
+  if (args.promote) {
+    const reused = await tryReuseCachedGitUpdate(
+      rt,
+      args.row,
+      url,
+      args.commit,
+      targetDir,
+      targetRoot,
+      existing,
+      args.activationSelector,
+    );
+    if (reused) return reused;
+  }
+  const stagingDir = args.promote
+    ? `${targetDir}.staging`
+    : `${targetDir}.update-staging-${randomUUID()}`;
+  await rm(stagingDir, { recursive: true, force: true });
+  await mkdir(dirname(stagingDir), { recursive: true });
+  try {
+    rt.deps.onArtifactMaterialize?.({ path: targetRoot });
+    await checkoutGitCommit(
+      url,
+      stagingDir,
+      args.commit,
+      '"git" was not found on PATH — git plugin updates require git',
+    );
+    let realPluginRoot: string;
+    let manifest: PluginManifest;
+    try {
+      realPluginRoot = await Sources.realPathInside(
+        stagingDir,
+        Sources.pluginRootDir(stagingDir, args.row.sourceGitSubdirectory),
         "git plugin subdirectory",
         args.row.sourceGitSubdirectory === null,
       );
-      const manifest = await readPluginManifest(targetRealRoot);
-      const compatibility = evaluateCompatibility({
-        sdkRange: manifest.pluginSdkRange,
-        appVersion: deps.appVersion,
-      });
-      if (args.activationSelector === undefined) {
-        throw new Error(`plugin "${args.row.id}" update lacks git intent`);
-      }
-      if (existingArtifact.validationResult === "pending") {
-        setPluginArtifactValidation(deps.db, existingArtifact.id, {
-          contentHash: existingArtifact.contentHash,
-          validationResult: "valid",
-          validatedAt: Date.now(),
-        });
-      }
-      await activateManagedUpdate({
-        row: args.row,
-        rootDir: targetRoot,
-        manifest,
-        source: args.row.source,
-        sourceIntent: {
-          kind: "git",
-          url,
-          subdirectory: args.row.sourceGitSubdirectory,
-          selector: args.activationSelector,
-        },
-        exactResolution: { kind: "git", commit: args.commit },
-        artifactId: existingArtifact.id,
-      });
+      manifest = await readPluginManifest(realPluginRoot);
+    } catch (err) {
+      return { outcome: "invalid", detail: errorMessage(err) };
+    }
+    if (manifest.id !== args.row.id) {
       return {
-        outcome: "valid",
-        manifest,
-        devMode: compatibility.devMode,
-        rootDir: targetRoot,
-        artifactId: existingArtifact.id,
+        outcome: "invalid",
+        detail: `candidate manifest id changed from "${args.row.id}" to "${manifest.id}"`,
       };
     }
-    const stagingDir = args.promote
-      ? `${targetDir}.staging`
-      : `${targetDir}.update-staging-${randomUUID()}`;
-    await rm(stagingDir, { recursive: true, force: true });
-    await mkdir(dirname(stagingDir), { recursive: true });
+    const compat = Resolver.evaluateCompatibility({
+      sdkRange: manifest.pluginSdkRange,
+      appVersion: rt.deps.appVersion,
+    });
+    if (compat.effective.length > 0) {
+      return {
+        outcome: "incompatible",
+        manifest,
+        devMode: compat.devMode,
+        reasons: compat.effective,
+      };
+    }
     try {
-      deps.onArtifactMaterialize?.({ path: targetRoot });
-      await cloneGitCommit(
-        url,
-        stagingDir,
-        args.commit,
-        '"git" was not found on PATH — git plugin updates require git',
-      );
-      const pluginRoot = pluginRootDir(
-        stagingDir,
-        args.row.sourceGitSubdirectory,
-      );
-      let realPluginRoot: string;
-      try {
-        realPluginRoot = await realPathInside(
-          stagingDir,
-          pluginRoot,
-          "git plugin subdirectory",
-          args.row.sourceGitSubdirectory === null,
-        );
-      } catch (error) {
-        return {
-          outcome: "invalid",
-          detail: error instanceof Error ? error.message : String(error),
-        };
-      }
-      let manifest: PluginManifest;
-      try {
-        manifest = await readPluginManifest(realPluginRoot);
-      } catch (error) {
-        return {
-          outcome: "invalid",
-          detail: error instanceof Error ? error.message : String(error),
-        };
-      }
-      if (manifest.id !== args.row.id) {
-        return {
-          outcome: "invalid",
-          detail: `candidate manifest id changed from "${args.row.id}" to "${manifest.id}"`,
-        };
-      }
-      const compatibility = evaluateCompatibility({
-        sdkRange: manifest.pluginSdkRange,
-        appVersion: deps.appVersion,
-      });
-      if (compatibility.effective.length > 0) {
-        return {
-          outcome: "incompatible",
-          manifest,
-          devMode: compatibility.devMode,
-          reasons: compatibility.effective,
-        };
-      }
-      try {
-        await (args.promote ? validateInstallDir : validateManifestOnly)({
+      if (args.promote) {
+        await validateInstallDir(rt, {
           rootDir: realPluginRoot,
           source: args.row.source,
           refuseEngineMismatch: true,
         });
-      } catch (error) {
-        return {
-          outcome: "invalid",
-          detail: error instanceof Error ? error.message : String(error),
-        };
+      } else {
+        await validateManifestOnly(rt, realPluginRoot, true);
       }
-      let artifactId: string | null = null;
-      if (args.promote) {
-        if (args.activationSelector === undefined) {
-          throw new Error(`plugin "${args.row.id}" update lacks git intent`);
-        }
-        const activationSelector = args.activationSelector;
-        const contentHash = await hashInstallDir(realPluginRoot);
-        const artifact = ownedOrCreatedArtifact({
-          owned: existingArtifact,
-          create: {
-            id: randomUUID(),
-            pluginId: args.row.id,
-            sourceKind: "git",
-            npmResolvedVersion: null,
-            gitResolvedCommit: args.commit,
-            gitCheckoutRoot: targetDir,
-            path: targetRoot,
-            integrity: null,
-            contentHash,
-            validationResult: "pending",
-            validatedAt: null,
-          },
-          resetExisting: true,
-        });
-        await activateManagedUpdate({
-          row: args.row,
-          rootDir: targetRoot,
-          manifest,
-          source: args.row.source,
-          sourceIntent: {
-            kind: "git",
-            url,
-            subdirectory: args.row.sourceGitSubdirectory,
-            selector: activationSelector,
-          },
-          exactResolution: { kind: "git", commit: args.commit },
-          artifactId: artifact.id,
-          beforePersist: async () => {
-            const promotedHash = await promoteGitPluginArtifact({
-              stagingDir,
-              targetDir,
-              subdirectory: args.row.sourceGitSubdirectory,
-              contentHash,
-              preserveNestedRoots: preservedNestedRoots(targetRoot),
-            });
-            await refreshAncestorArtifactHashes({
-              checkoutRoot: targetDir,
-              changedRoot: targetRoot,
-              changedArtifactId: artifact.id,
-            });
-            await deps.afterArtifactPromoted?.({
-              pluginId: args.row.id,
-              artifactId: artifact.id,
-              path: targetRoot,
-            });
-            markArtifactValid(artifact.id, promotedHash);
-          },
-        });
-        artifactId = artifact.id;
-      }
-      return {
-        outcome: "valid",
-        manifest,
-        devMode: compatibility.devMode,
-        rootDir: args.promote ? targetRoot : null,
-        artifactId,
-      };
-    } finally {
-      await rm(stagingDir, { recursive: true, force: true });
+    } catch (err) {
+      return { outcome: "invalid", detail: errorMessage(err) };
     }
+    const artifactId = args.promote
+      ? await promoteStagedGitUpdate(
+          rt,
+          args.row,
+          url,
+          args.commit,
+          { stagingDir, realPluginRoot, targetDir, targetRoot },
+          manifest,
+          existing,
+          args.activationSelector,
+        )
+      : null;
+    return {
+      outcome: "valid",
+      manifest,
+      devMode: compat.devMode,
+      rootDir: args.promote ? targetRoot : null,
+      artifactId,
+    };
+  } finally {
+    await rm(stagingDir, { recursive: true, force: true });
   }
+}
 
-  async function applyNpmCandidate(args: {
-    row: InstalledPluginRow;
-    selectionIntent: NpmSourceIntentForResolution;
-    candidate: NpmResolvedCandidate;
-  }): Promise<void> {
-    const targetPrefix = npmArtifactCacheDir(
-      deps.dataDir,
-      args.selectionIntent.packageName,
-      args.candidate.version,
-    );
-    const targetRoot = npmPackageRoot(
-      targetPrefix,
-      args.selectionIntent.packageName,
-    );
-    return withArtifactLock(targetPrefix, async () => {
-      const existingArtifact = getPluginArtifactByResolution(deps.db, {
-        sourceKind: "npm",
-        pluginId: args.row.id,
-        path: targetRoot,
+async function applyNpmCandidate(
+  rt: ArtifactsRuntime,
+  args: {
+    row: Db.InstalledPluginRow;
+    selectionIntent: Resolver.NpmSourceIntentForResolution;
+    candidate: Resolver.NpmResolvedCandidate;
+  },
+): Promise<void> {
+  const targetPrefix = Sources.npmArtifactCacheDir(
+    rt.deps.dataDir,
+    args.selectionIntent.packageName,
+    args.candidate.version,
+  );
+  const targetRoot = Sources.npmPackageRoot(
+    targetPrefix,
+    args.selectionIntent.packageName,
+  );
+  const activate = (
+    manifest: PluginManifest,
+    artifactId: string,
+    beforePersist?: () => Promise<void>,
+  ) =>
+    rt.activateManagedUpdate({
+      row: args.row,
+      rootDir: targetRoot,
+      manifest,
+      source: formatNpmSource(args.selectionIntent),
+      sourceIntent: { kind: "npm", ...args.selectionIntent },
+      exactResolution: {
+        kind: "npm",
         version: args.candidate.version,
         integrity: args.candidate.integrity,
-      });
-      const reusable = await reusableArtifact(existingArtifact, targetPrefix);
-      if (reusable !== undefined) {
-        const manifest = await readPluginManifest(targetRoot);
-        await activateManagedUpdate({
-          row: args.row,
-          rootDir: targetRoot,
-          manifest,
-          source: npmSourceString(args.selectionIntent),
-          sourceIntent: { kind: "npm", ...args.selectionIntent },
-          exactResolution: {
-            kind: "npm",
-            version: args.candidate.version,
-            integrity: args.candidate.integrity,
-          },
-          artifactId: reusable.id,
-        });
-        return;
-      }
-      const stagingPrefix = `${targetPrefix}.staging`;
-      await rm(stagingPrefix, { recursive: true, force: true });
-      await mkdir(stagingPrefix, { recursive: true });
-      try {
-        deps.onArtifactMaterialize?.({ path: targetRoot });
-        await installNpmCandidate({
-          stagingPrefix,
-          registry: args.selectionIntent.registry,
-          packageName: args.selectionIntent.packageName,
-          candidate: args.candidate,
-        });
-        const stagedRoot = npmPackageRoot(
-          stagingPrefix,
-          args.selectionIntent.packageName,
-        );
-        const manifest = await validateInstallDir({
-          rootDir: stagedRoot,
-          source: args.row.source,
-          refuseEngineMismatch: true,
-        });
-        if (manifest.id !== args.row.id) {
-          throw new Error(
-            `update refused: candidate manifest id changed from "${args.row.id}" to "${manifest.id}"`,
-          );
-        }
-        const installedIntegrity = await readNpmIntegrity(
-          stagingPrefix,
-          args.selectionIntent.packageName,
-        );
-        if (
-          args.candidate.integrity.length > 0 &&
-          installedIntegrity !== null &&
-          installedIntegrity !== args.candidate.integrity
-        ) {
-          throw new Error(
-            `update refused: integrity for ${args.candidate.display} did not match registry metadata`,
-          );
-        }
-        const contentHash = await hashInstallDir(stagingPrefix);
-        const artifact = ownedOrCreatedArtifact({
-          owned: existingArtifact,
-          create: {
-            id: randomUUID(),
-            pluginId: args.row.id,
-            sourceKind: "npm",
-            npmResolvedVersion: args.candidate.version,
-            gitResolvedCommit: null,
-            gitCheckoutRoot: null,
-            path: targetRoot,
-            integrity: args.candidate.integrity,
-            contentHash,
-            validationResult: "pending",
-            validatedAt: null,
-          },
-          resetExisting: false,
-        });
-        await activateManagedUpdate({
-          row: args.row,
-          rootDir: targetRoot,
-          manifest,
-          source: npmSourceString(args.selectionIntent),
-          sourceIntent: { kind: "npm", ...args.selectionIntent },
-          exactResolution: {
-            kind: "npm",
-            version: args.candidate.version,
-            integrity: args.candidate.integrity,
-          },
-          artifactId: artifact.id,
-          beforePersist: async () => {
-            await promoteImmutableDir({
-              stagingDir: stagingPrefix,
-              targetDir: targetPrefix,
-              contentHash,
-            });
-            await deps.afterArtifactPromoted?.({
-              pluginId: args.row.id,
-              artifactId: artifact.id,
-              path: targetRoot,
-            });
-            markArtifactValid(artifact.id, contentHash);
-          },
-        });
-      } catch (error) {
-        await rm(stagingPrefix, { recursive: true, force: true });
-        throw error;
-      }
+      },
+      artifactId,
+      ...(beforePersist !== undefined && { beforePersist }),
     });
-  }
+  return rt.runtime.locks.withArtifact(targetPrefix, async () => {
+    const existing = findNpmArtifact(
+      rt,
+      args.row.id,
+      targetRoot,
+      args.candidate,
+    );
+    const reusable = await checkReusableArtifact(rt, existing, targetPrefix);
+    if (reusable) {
+      await activate(await readPluginManifest(targetRoot), reusable.id);
+      return;
+    }
+    const stagingPrefix = `${targetPrefix}.staging`;
+    await rm(stagingPrefix, { recursive: true, force: true });
+    await mkdir(stagingPrefix, { recursive: true });
+    try {
+      const { manifest, contentHash } = await stageAndValidateNpmPackage(rt, {
+        stagingPrefix,
+        targetRoot,
+        registry: args.selectionIntent.registry,
+        packageName: args.selectionIntent.packageName,
+        source: args.row.source,
+        candidate: args.candidate,
+        integrityErrorPrefix: "update refused",
+        expectedManifestId: args.row.id,
+      });
+      const artifact = upsertPendingNpmArtifact(
+        rt,
+        existing,
+        args.row.id,
+        args.candidate,
+        targetRoot,
+        contentHash,
+        false,
+      );
+      await activate(manifest, artifact.id, () =>
+        promoteAndFinalizeNpmArtifact(
+          rt,
+          args.row.id,
+          artifact.id,
+          stagingPrefix,
+          targetPrefix,
+          targetRoot,
+          contentHash,
+        ),
+      );
+    } finally {
+      await rm(stagingPrefix, { recursive: true, force: true });
+    }
+  });
+}
 
+export function createManagedPluginArtifacts(
+  context: ManagedPluginArtifactsContext,
+) {
+  const rt: ArtifactsRuntime = { ...context, probeMemo: new Map() };
   return {
-    applyNpmCandidate,
-    installGitSource,
-    installNpmSource,
-    resolveGitCandidateForPlan,
-    resolveNpmCandidateForPlan,
-    stageGitCandidate,
-    validateInstallDir,
+    validateInstallDir: (args: Parameters<typeof validateInstallDir>[1]) =>
+      validateInstallDir(rt, args),
+    installGitSource: (
+      parsed: ParsedGitSource,
+      source: string,
+      selection: PluginSourceSelection,
+      ctx?: InstallContext,
+    ) => installGitSource(rt, parsed, source, selection, ctx),
+    installNpmSource: (
+      parsed: ParsedNpmSource,
+      source: string,
+      ctx?: InstallContext,
+    ) => installNpmSource(rt, parsed, source, ctx),
+    async resolveNpmCandidateForPlan(args: {
+      packageName: string;
+      registry?: string;
+      requestedSpec: string;
+      specKind: Resolver.NpmSpecKind;
+    }): Promise<
+      | { outcome: "resolved"; version: string; integrity: string }
+      | { outcome: "unavailable"; detail: string }
+    > {
+      const registry = await resolveRegistryUrl(
+        rt,
+        args.registry,
+        args.packageName,
+      );
+      const pick = await Resolver.selectNpmCandidate({
+        intent: {
+          packageName: args.packageName,
+          registry,
+          requestedSpec: args.requestedSpec,
+          specKind: args.specKind,
+        },
+        appVersion: rt.deps.appVersion,
+        run: npmRunForRegistry(args.registry),
+      });
+      if (pick.outcome === "selected") {
+        return {
+          outcome: "resolved",
+          version: pick.candidate.version,
+          integrity: pick.candidate.integrity,
+        };
+      }
+      return {
+        outcome: "unavailable",
+        detail:
+          pick.outcome === "unavailable"
+            ? pick.detail
+            : `${pick.newest.display} ${pick.reasons.map((p) => p.message).join("; ")}`,
+      };
+    },
+    async resolveGitCandidateForPlan(args: {
+      source: string;
+      selection: PluginSourceSelection;
+      context: InstallContext;
+    }): Promise<
+      | { outcome: "resolved"; commit: string; tag?: string }
+      | { outcome: "unavailable"; detail: string }
+    > {
+      try {
+        const parsed = Sources.parsePluginSource(args.source);
+        if (parsed.kind !== "git") {
+          throw new Error(`${args.source} is not a git source`);
+        }
+        const { selector, commit } = await resolveGitInstallSelector(
+          rt,
+          parsed,
+          args.source,
+          args.selection,
+          args.context,
+        );
+        if (!FULL_SHA_RE.test(commit)) {
+          return {
+            outcome: "unavailable",
+            detail: `the listing names the abbreviated commit "${commit}"; a listing must name a full 40-character commit`,
+          };
+        }
+        return {
+          outcome: "resolved",
+          commit,
+          ...(selector.kind === "range" && { tag: selector.resolvedTag }),
+        };
+      } catch (err) {
+        return { outcome: "unavailable", detail: errorMessage(err) };
+      }
+    },
+    stageGitCandidate: (args: {
+      row: Db.InstalledPluginRow;
+      commit: string;
+      promote: boolean;
+      activationSelector?: Db.PluginGitSelector;
+    }) => stageGitCandidate(rt, args),
+    applyNpmCandidate: (args: Parameters<typeof applyNpmCandidate>[1]) =>
+      applyNpmCandidate(rt, args),
   };
 }

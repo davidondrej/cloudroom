@@ -3,7 +3,7 @@
 //! learning counts stay once-per-turn and restricted to the Director's own Cloud thread.
 use super::{
     Manager,
-    thread::{Failure, caller, fail},
+    thread::{Failure, caller, fail, website},
 };
 use crate::preview::Peer;
 use axum::{
@@ -41,25 +41,8 @@ async fn director(
     if input.argv.len() > 50 {
         return Err(fail(StatusCode::BAD_REQUEST, "Too many words"));
     }
-    let Some(api) = &m.history.api else {
-        return Err(fail(
-            StatusCode::CONFLICT,
-            "Run room-cli director from a Cloudroom cloud thread",
-        ));
-    };
-    api.post_waking("director", &json!({"argv": input.argv, "session": session}))
-        .await
-        .map(Json)
-        .map_err(|error| match error {
-            super::history::ApiError::Status(status, message) => fail(
-                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                &message,
-            ),
-            error => fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &format!("Could not reach Cloudroom: {error}"),
-            ),
-        })
+    let body = json!({"argv": input.argv, "session": session});
+    website(&m, "director", &body).await.map(Json)
 }
 
 /// Returns the process exit code.

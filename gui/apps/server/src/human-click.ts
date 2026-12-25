@@ -5,6 +5,7 @@
 // server checks the request and says what it would do, the app shows that, and
 // a click there runs it.
 import { randomUUID } from "node:crypto";
+import { basename, join } from "node:path";
 import { CALLER_TOKEN_HEADER } from "@cloudroom/config/caller-proof";
 import {
   createHumanClickVerifier,
@@ -15,20 +16,41 @@ import {
   type HumanClickAction,
 } from "@cloudroom/config/human-click";
 import { getThread } from "@cloudroom/db";
-import { pluginIdSchema } from "@cloudroom/domain";
 import {
-  CURATED_PLUGIN_MARKETPLACE_NAME,
+  derivePluginId,
+  PLUGIN_ICON_MAX_BYTES,
+  pluginIdSchema,
+} from "@cloudroom/domain";
+import {
+  catalogPluginRows,
+  describedPlugin,
+  detailRows as rows,
+  listedPluginSource,
   pluginCatalogInstallRequestSchema,
   pluginInstallRequestSchema,
   registrySkillInstallRequestSchema,
-  type PluginCatalogResolvedSource,
+  shortVersion,
+  type DescribedPlugin,
+  type DetailRow,
+  type PluginCatalogInstallPlan,
+  type PluginSourceSelection,
+  type PluginWords,
 } from "@cloudroom/server-contract";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { ApiError } from "./errors.js";
 import { getGateAuthKind } from "./request-context.js";
 import type { PluginCatalogService } from "./services/plugin-catalog/plugin-catalog-service.js";
-import type { PluginService } from "./services/plugins/plugin-service.js";
+import { loadPluginBrandingAssets } from "./services/plugins/app-bundle.js";
+import {
+  normalizePluginSubdirectory,
+  parsePluginSource,
+} from "./services/plugins/install-sources.js";
+import { readPluginManifest } from "./services/plugins/manifest.js";
+import {
+  compactPath,
+  type PluginService,
+} from "./services/plugins/plugin-service.js";
 import { packageRefForSource } from "./services/skills/registry-parse.js";
 import { resolveRegistrySkillById } from "./services/skills/registry-proxy.js";
 import { describeSetupApply, MAX_SETUP_BUNDLE_BYTES } from "./services/cloudroom/setup-bundle.js";
@@ -59,16 +81,13 @@ const TOO_MANY_MESSAGE =
 type Status = "waiting" | "running" | "done" | "declined" | "expired";
 type ClickRequestAction = HumanClickAction | "teleport-local";
 
-interface Row {
-  label: string;
-  value: string;
-}
-
 /** What a kept request would do, worked out here: the app prints it as is. */
 interface Described {
   title: string;
   verb: "Install" | "Update" | "Teleport" | "Apply" | "Allow" | "Save" | "Disconnect";
-  rows: Row[];
+  rows: DetailRow[];
+  /** Plugin installs and updates only. */
+  plugin?: DescribedPlugin;
   /** The checked request a click runs, never the asker's raw path or body. */
   path: string;
   body: unknown;
@@ -142,29 +161,94 @@ export function assertHumanClick(context: HumanClickReader): void {
   }
 }
 
-const rows = (pairs: Array<[string, string | undefined | null]>): Row[] =>
-  pairs.flatMap(([label, value]) => (value ? [{ label, value }] : []));
+/** What a folder's manifest says. A folder that is no plugin keeps its folder name: the install then says what is wrong. */
+async function folderWords(folder: string): Promise<PluginWords> {
+  try {
+    const manifest = await readPluginManifest(folder);
+    const { compactIcon } = await loadPluginBrandingAssets(
+      manifest.id,
+      manifest,
+    );
+    return {
+      name: manifest.name,
+      description: manifest.description,
+      icon: manifest.branding.icon ?? null,
+      // Not installed yet, so no address serves its icon: the picture itself goes along.
+      iconUrl:
+        compactIcon !== null &&
+        compactIcon.bytes.byteLength <= PLUGIN_ICON_MAX_BYTES
+          ? `data:image/svg+xml;base64,${Buffer.from(compactIcon.bytes).toString("base64")}`
+          : null,
+    };
+  } catch {
+    return { name: basename(folder) };
+  }
+}
 
-function sourceRows(source: PluginCatalogResolvedSource): Row[] {
-  return source.kind === "npm"
-    ? rows([
-        ["npm package", source.package],
-        ["version", source.resolvedVersion ?? source.range ?? source.tag],
-        ["registry", source.registry],
-        ["not resolved", source.unresolvedReason],
-      ])
-    : rows([
-        ["repository", source.url],
-        ["subdirectory", source.subdir],
-        ["ref", source.ref ?? source.range],
-        ["tag", source.resolvedTag],
-        ["commit", source.resolvedCommit],
-        ["not resolved", source.unresolvedReason],
-      ]);
+/** A plugin installed straight from a folder, a repository, or npm. Only a folder can be read before the click. */
+async function directPlugin(
+  source: string,
+  selection: PluginSourceSelection | undefined,
+): Promise<DescribedPlugin> {
+  const parsed = parsePluginSource(source);
+  const entry = selection?.kind === "entry" ? selection.name : null;
+  const subdirectory =
+    selection?.kind === "subdirectory"
+      ? normalizePluginSubdirectory(selection.path)
+      : null;
+  if (parsed.kind === "path") {
+    const folder =
+      subdirectory === null ? parsed.path : join(parsed.path, subdirectory);
+    return describedPlugin(
+      entry === null ? await folderWords(folder) : { name: entry },
+      compactPath(folder),
+      false,
+    );
+  }
+  if (parsed.kind === "git") {
+    const picked = subdirectory === null ? "" : `#${subdirectory}`;
+    return describedPlugin(
+      { name: entry ?? basename(subdirectory ?? parsed.cachePath) },
+      source.replace(/^git:/u, "").replace(/^https:\/\//iu, "") + picked,
+      false,
+    );
+  }
+  return describedPlugin(
+    {
+      name: parsed.kind === "npm" ? derivePluginId(parsed.name) : parsed.name,
+    },
+    source,
+    parsed.kind === "builtin",
+  );
+}
+
+/** A catalog plugin. The plan has no description or icon, so they come from its listing. */
+async function catalogPlugin(
+  plan: PluginCatalogInstallPlan,
+  catalog: HumanClickServices["catalog"],
+): Promise<DescribedPlugin> {
+  const listings = await catalog.search(plan.entryId).catch(() => []);
+  const listing = listings.find(
+    (entry) =>
+      entry.pluginId === plan.pluginId &&
+      (plan.kind === "bundled"
+        ? entry.official
+        : entry.marketplace === plan.marketplace),
+  );
+  const words = {
+    name: plan.displayName,
+    description: listing?.description,
+    icon: listing?.icon,
+    // Only a one-color icon can be printed.
+    iconUrl: listing?.iconTinted ? listing.iconUrl : null,
+  };
+  return plan.kind === "bundled"
+    ? describedPlugin(words, "bundled with Cloudroom", true)
+    : describedPlugin(words, listedPluginSource(plan), false);
 }
 
 interface HumanClickServices {
-  catalog: Pick<PluginCatalogService, "installPlan">;
+  catalog: Pick<PluginCatalogService, "installPlan" | "search">;
   plugins: Pick<PluginService, "list" | "listUpdateResults">;
 }
 
@@ -244,6 +328,11 @@ async function describe(
         ["installed", update?.installed.display ?? plugin.version],
         ["new version", update?.candidate?.display ?? "latest compatible"],
       ]),
+      plugin: describedPlugin(
+        { ...plugin, name: plugin.name ?? plugin.id },
+        `${shortVersion(update?.installed.version ?? plugin.version)} → ${shortVersion(update?.candidate?.version ?? "latest")}`,
+        null,
+      ),
       path: `/api/v1/plugins/${plugin.id}/update`,
       body: {},
     };
@@ -279,13 +368,8 @@ async function describe(
       return {
         title: "Install this plugin?",
         verb: "Install",
-        rows: rows([
-          ["plugin", plan.displayName],
-          ["catalog entry", plan.entryId],
-          ["marketplace", "bundled with Cloudroom"],
-          ["reviewed", "by Cloudroom"],
-          ["source", plan.source],
-        ]),
+        rows: catalogPluginRows(plan),
+        plugin: await catalogPlugin(plan, catalog),
         path,
         body: input.data,
       };
@@ -295,28 +379,11 @@ async function describe(
     if (unresolved !== undefined) {
       throw new Error(`the listed source could not be resolved: ${unresolved}`);
     }
-    // Only bundled plugins are reviewed. Anyone can publish to Cloudroom's own catalog (room-cli plugin publish).
     return {
       title: "Install this plugin?",
       verb: "Install",
-      rows: [
-        ...rows([
-          ["plugin", plan.displayName],
-          ["catalog entry", plan.entryId],
-          [
-            "marketplace",
-            `${plan.marketplaceDisplayName} (${plan.marketplace})`,
-          ],
-          [
-            "reviewed",
-            plan.marketplace === CURATED_PLUGIN_MARKETPLACE_NAME
-              ? "no: anyone can list a plugin in this catalog"
-              : "no: a third-party marketplace",
-          ],
-          ["author", plan.author.name],
-        ]),
-        ...sourceRows(plan.resolvedSource),
-      ],
+      rows: catalogPluginRows(plan),
+      plugin: await catalogPlugin(plan, catalog),
       path,
       // The marketplace and the exact commit or version shown here are the ones installed: a change is refused.
       body: {
@@ -340,6 +407,7 @@ async function describe(
       ],
       ["plugin", selection?.kind === "entry" ? selection.name : null],
     ]),
+    plugin: await directPlugin(input.data.source, selection),
     path,
     body: input.data,
   };

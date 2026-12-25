@@ -1,4 +1,3 @@
-import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { PluginProviderDeclaration } from "@cloudroom/plugin-sdk";
@@ -31,261 +30,174 @@ export interface ResolveCodexNativeRootsArgs {
   env: Readonly<Record<string, string | undefined>>;
 }
 
-const CODEX_PLUGIN_DIR_NAME = ".codex-plugin";
-const CODEX_PLUGIN_MANIFEST_FILE_NAME = "plugin.json";
-const CODEX_CONFIG_FILE_NAME = "config.toml";
+const MANIFEST_SEGMENTS = [".codex-plugin", "plugin.json"] as const;
+const PLUGIN_SECTION_RE =
+  /^\s*\[plugins\.(?:"((?:\\.|[^"\\])*)"|([^\]\s]+))\]\s*(?:#.*)?$/u;
+const ANY_SECTION_RE = /^\s*\[/u;
+const ENABLED_LINE_RE = /^\s*enabled\s*=\s*(true|false)\s*(?:#.*)?$/u;
 
-const pluginPathListSchema = z.union([z.string(), z.array(z.string())]);
-
-const codexPluginManifestSchema = z
+const manifestSchema = z
   .object({
     name: z.string().min(1).optional(),
-    skills: pluginPathListSchema.optional(),
+    skills: z.union([z.string(), z.array(z.string())]).optional(),
   })
   .passthrough();
-type CodexPluginManifest = z.infer<typeof codexPluginManifestSchema>;
 
-interface PluginCacheCandidate {
-  modifiedAtMs: number;
-  rootPath: string;
+const TOML_ESCAPES: Readonly<Record<string, string>> = {
+  n: "\n",
+  r: "\r",
+  t: "\t",
+};
+
+function unescapeTomlString(raw: string): string {
+  return raw.replace(/\\(.)/gu, (_, ch: string) => TOML_ESCAPES[ch] ?? ch);
+}
+
+export function readCodexEnabledPluginSettingsFromToml(
+  content: string,
+): ReadonlyMap<string, boolean> {
+  const flags = new Map<string, boolean>();
+  let activePlugin: string | null = null;
+
+  for (const line of content.split(/\r?\n/u)) {
+    const header = PLUGIN_SECTION_RE.exec(line);
+    if (header) {
+      activePlugin =
+        header[1] !== undefined
+          ? unescapeTomlString(header[1])
+          : (header[2] ?? null);
+      continue;
+    }
+    if (ANY_SECTION_RE.test(line)) {
+      activePlugin = null;
+      continue;
+    }
+    if (activePlugin === null) continue;
+
+    const setting = ENABLED_LINE_RE.exec(line);
+    if (setting) {
+      flags.set(activePlugin, setting[1] === "true");
+    }
+  }
+
+  return flags;
+}
+
+async function listSortedSubdirs(dirPath: string): Promise<string[]> {
+  try {
+    const entries = await fs.readdir(dirPath, { withFileTypes: true });
+    return entries
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b));
+  } catch {
+    return [];
+  }
+}
+
+async function readManifestFile(pluginRoot: string) {
+  const manifestPath = path.join(pluginRoot, ...MANIFEST_SEGMENTS);
+  try {
+    const info = await fs.lstat(manifestPath);
+    if (!info.isFile()) return null;
+    const raw = await fs.readFile(manifestPath, "utf8");
+    const parsed = manifestSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+async function pickNewestCachedVersion(
+  pluginCacheDir: string,
+): Promise<string | null> {
+  const versionDirs = await listSortedSubdirs(pluginCacheDir);
+  let bestPath: string | null = null;
+  let bestMtime = -Infinity;
+
+  for (const versionName of versionDirs) {
+    const candidateRoot = path.join(pluginCacheDir, versionName);
+    const manifestPath = path.join(candidateRoot, ...MANIFEST_SEGMENTS);
+    try {
+      const manifestStat = await fs.lstat(manifestPath);
+      if (!manifestStat.isFile()) continue;
+      const rootStat = await fs.stat(candidateRoot);
+      if (rootStat.mtimeMs > bestMtime) {
+        bestMtime = rootStat.mtimeMs;
+        bestPath = candidateRoot;
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  return bestPath;
+}
+
+async function collectEnabledVendorPlugins(
+  codexHome: string,
+): Promise<ExperimentalVendorPlugin[]> {
+  let enabledByPlugin: ReadonlyMap<string, boolean>;
+  try {
+    const toml = await fs.readFile(path.join(codexHome, "config.toml"), "utf8");
+    enabledByPlugin = readCodexEnabledPluginSettingsFromToml(toml);
+  } catch {
+    enabledByPlugin = new Map();
+  }
+
+  const cacheBase = path.join(codexHome, "plugins", "cache");
+  const resolved: ExperimentalVendorPlugin[] = [];
+
+  for (const marketplace of await listSortedSubdirs(cacheBase)) {
+    const marketplaceDir = path.join(cacheBase, marketplace);
+    for (const pluginName of await listSortedSubdirs(marketplaceDir)) {
+      const qualifiedId = `${pluginName}@${marketplace}`;
+      if (enabledByPlugin.get(qualifiedId) === false) continue;
+
+      const rootPath = await pickNewestCachedVersion(
+        path.join(marketplaceDir, pluginName),
+      );
+      if (rootPath === null) continue;
+
+      const manifest = await readManifestFile(rootPath);
+      if (!manifest) continue;
+
+      resolved.push({
+        rootPath,
+        name: manifest.name ?? pluginName,
+        origin: "user",
+        skills: manifest.skills,
+      });
+    }
+  }
+
+  return resolved;
 }
 
 export async function resolveCodexNativeRoots(
   args: ResolveCodexNativeRootsArgs,
 ): Promise<ExperimentalNativeRootsResolveAnswer> {
   const codexHome = resolveCodexHome(args.homeDir, args.env);
-  const skillsRootPath = path.join(codexHome, "skills");
-  const skills: CodexResolvedSkillRoot[] = [
-    { path: skillsRootPath, origin: "user", shape: "skills" },
+  const userSkillsDir = path.join(codexHome, "skills");
+  const vendorPlugins = await collectEnabledVendorPlugins(codexHome);
+  const vendorRoots = await experimental_resolveVendorPluginRoots({
+    plugins: vendorPlugins,
+    layout: "claude",
+  });
+
+  const allSkills: CodexResolvedSkillRoot[] = [
+    { path: userSkillsDir, origin: "user", shape: "skills" },
     {
-      path: path.join(skillsRootPath, ".system"),
+      path: path.join(userSkillsDir, ".system"),
       origin: "user",
       shape: "skills",
     },
-    ...(await resolveCodexPluginSkillRoots(codexHome)),
+    ...vendorRoots.skills,
   ];
-  return {
-    skills: experimental_filterResolvedNativeRoots(
-      { skills },
-      { warn: console.warn },
-    ).answer.skills,
-  };
-}
 
-function decodeTomlBasicString(value: string): string {
-  let decoded = "";
-  for (let index = 0; index < value.length; index += 1) {
-    const character = value[index];
-    if (character !== "\\" || index === value.length - 1) {
-      decoded += character;
-      continue;
-    }
-    index += 1;
-    const escaped = value[index];
-    if (escaped === "n") {
-      decoded += "\n";
-      continue;
-    }
-    if (escaped === "r") {
-      decoded += "\r";
-      continue;
-    }
-    if (escaped === "t") {
-      decoded += "\t";
-      continue;
-    }
-    decoded += escaped;
-  }
-  return decoded;
-}
-
-export function readCodexEnabledPluginSettingsFromToml(
-  content: string,
-): ReadonlyMap<string, boolean> {
-  const enabledPlugins = new Map<string, boolean>();
-  let currentPluginId: string | null = null;
-
-  for (const line of content.split(/\r?\n/u)) {
-    const sectionMatch = line.match(
-      /^\s*\[plugins\.(?:"((?:\\.|[^"\\])*)"|([^\]\s]+))\]\s*(?:#.*)?$/u,
-    );
-    if (sectionMatch) {
-      currentPluginId =
-        sectionMatch[1] !== undefined
-          ? decodeTomlBasicString(sectionMatch[1])
-          : (sectionMatch[2] ?? null);
-      continue;
-    }
-
-    if (/^\s*\[/u.test(line)) {
-      currentPluginId = null;
-      continue;
-    }
-
-    if (currentPluginId === null) {
-      continue;
-    }
-    const enabledMatch = line.match(
-      /^\s*enabled\s*=\s*(true|false)\s*(?:#.*)?$/u,
-    );
-    if (enabledMatch) {
-      enabledPlugins.set(currentPluginId, enabledMatch[1] === "true");
-    }
-  }
-
-  return enabledPlugins;
-}
-
-async function readCodexEnabledPluginSettings(
-  codexHome: string,
-): Promise<ReadonlyMap<string, boolean>> {
-  try {
-    return readCodexEnabledPluginSettingsFromToml(
-      await fs.readFile(path.join(codexHome, CODEX_CONFIG_FILE_NAME), "utf8"),
-    );
-  } catch {
-    return new Map<string, boolean>();
-  }
-}
-
-async function directoryHasCodexPluginManifest(
-  directoryPath: string,
-): Promise<boolean> {
-  try {
-    const stat = await fs.lstat(
-      path.join(
-        directoryPath,
-        CODEX_PLUGIN_DIR_NAME,
-        CODEX_PLUGIN_MANIFEST_FILE_NAME,
-      ),
-    );
-    return stat.isFile();
-  } catch {
-    return false;
-  }
-}
-
-async function readCodexPluginManifest(
-  pluginRootPath: string,
-): Promise<CodexPluginManifest | null> {
-  let content: string;
-  try {
-    content = await fs.readFile(
-      path.join(
-        pluginRootPath,
-        CODEX_PLUGIN_DIR_NAME,
-        CODEX_PLUGIN_MANIFEST_FILE_NAME,
-      ),
-      "utf8",
-    );
-  } catch {
-    return null;
-  }
-  let parsedJson: unknown;
-  try {
-    parsedJson = JSON.parse(content);
-  } catch {
-    return null;
-  }
-  const parsed = codexPluginManifestSchema.safeParse(parsedJson);
-  return parsed.success ? parsed.data : null;
-}
-
-async function statCodexPluginCacheCandidate(
-  rootPath: string,
-): Promise<PluginCacheCandidate | null> {
-  if (!(await directoryHasCodexPluginManifest(rootPath))) {
-    return null;
-  }
-  try {
-    const stat = await fs.stat(rootPath);
-    return { rootPath, modifiedAtMs: stat.mtimeMs };
-  } catch {
-    return null;
-  }
-}
-
-async function resolveLatestPluginCacheRoot(
-  pluginCacheRootPath: string,
-): Promise<string | null> {
-  let entries: Dirent[];
-  try {
-    entries = await fs.readdir(pluginCacheRootPath, { withFileTypes: true });
-  } catch {
-    return null;
-  }
-
-  const candidates: PluginCacheCandidate[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const candidate = await statCodexPluginCacheCandidate(
-      path.join(pluginCacheRootPath, entry.name),
-    );
-    if (candidate) {
-      candidates.push(candidate);
-    }
-  }
-
-  return (
-    candidates.sort((left, right) => right.modifiedAtMs - left.modifiedAtMs)[0]
-      ?.rootPath ?? null
+  const filtered = experimental_filterResolvedNativeRoots(
+    { skills: allSkills },
+    { warn: console.warn },
   );
-}
-
-async function readDirectoryEntries(directoryPath: string): Promise<Dirent[]> {
-  try {
-    const entries = await fs.readdir(directoryPath, { withFileTypes: true });
-    return entries
-      .filter((entry) => entry.isDirectory())
-      .sort((left, right) => left.name.localeCompare(right.name));
-  } catch {
-    return [];
-  }
-}
-
-async function resolveEnabledCodexPlugins(
-  codexHome: string,
-): Promise<ExperimentalVendorPlugin[]> {
-  const enabledPlugins = await readCodexEnabledPluginSettings(codexHome);
-  const cacheRootPath = path.join(codexHome, "plugins", "cache");
-  const plugins: ExperimentalVendorPlugin[] = [];
-
-  for (const marketplaceEntry of await readDirectoryEntries(cacheRootPath)) {
-    const marketplacePath = path.join(cacheRootPath, marketplaceEntry.name);
-    for (const pluginEntry of await readDirectoryEntries(marketplacePath)) {
-      const pluginId = `${pluginEntry.name}@${marketplaceEntry.name}`;
-      if (enabledPlugins.get(pluginId) === false) {
-        continue;
-      }
-      const rootPath = await resolveLatestPluginCacheRoot(
-        path.join(marketplacePath, pluginEntry.name),
-      );
-      if (rootPath === null) {
-        continue;
-      }
-      const manifest = await readCodexPluginManifest(rootPath);
-      if (!manifest) {
-        continue;
-      }
-      plugins.push({
-        rootPath,
-        name: manifest.name ?? pluginEntry.name,
-        origin: "user",
-        skills: manifest.skills,
-      });
-    }
-  }
-  return plugins;
-}
-
-async function resolveCodexPluginSkillRoots(
-  codexHome: string,
-): Promise<CodexResolvedSkillRoot[]> {
-  const roots = await experimental_resolveVendorPluginRoots({
-    plugins: await resolveEnabledCodexPlugins(codexHome),
-    layout: "claude",
-  });
-  return roots.skills;
+  return { skills: filtered.answer.skills };
 }

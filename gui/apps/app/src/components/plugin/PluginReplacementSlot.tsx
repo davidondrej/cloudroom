@@ -4,23 +4,21 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
-import type { ResolvedReplacement } from "@/lib/plugin-slot-resolvers";
+import type { ResolvedReplacement } from "@/lib/plugins/resolvers";
 import { PluginSlotMount } from "./PluginSlotMount";
+import {
+  createPluginRemountKey,
+  type PluginRemountDescriptor,
+} from "./plugin-runtime-helpers";
 
-interface PluginReplacementRegistration {
-  id: string;
-  pluginId: string;
-  generation: number;
-}
+const OriginalSlotNodeContext = createContext<ReactNode>(null);
 
-const PluginOwnerRendererContext = createContext<ReactNode>(null);
-
-function PluginOwnerRenderer() {
-  return useContext(PluginOwnerRendererContext);
+function RenderOriginalSlot() {
+  return useContext(OriginalSlotNodeContext);
 }
 
 export function PluginReplacementSlot<
-  Registration extends PluginReplacementRegistration,
+  TRegistration extends PluginRemountDescriptor,
 >({
   children,
   onCrash,
@@ -28,27 +26,29 @@ export function PluginReplacementSlot<
   replacement,
   slotKind,
 }: {
-  children: (registration: Registration, Original: ComponentType) => ReactNode;
+  children: (registration: TRegistration, Original: ComponentType) => ReactNode;
   onCrash?: (pluginId: string) => void;
   original: ReactNode;
-  replacement: ResolvedReplacement<Registration>;
+  replacement: ResolvedReplacement<TRegistration>;
   slotKind: string;
 }) {
-  if (replacement.kind === "owner") return original;
+  if (replacement.kind === "owner") {
+    return original;
+  }
 
-  const registration = replacement.registration;
+  const slot = replacement.registration;
   return (
-    <PluginOwnerRendererContext.Provider value={original}>
+    <OriginalSlotNodeContext.Provider value={original}>
       <PluginSlotMount
-        key={`${registration.pluginId}/${registration.id}/${registration.generation}`}
-        pluginId={registration.pluginId}
+        key={createPluginRemountKey(slot)}
+        pluginId={slot.pluginId}
         slotKind={slotKind}
-        slotId={registration.id}
-        crashFallback={<PluginOwnerRenderer />}
-        {...(onCrash === undefined ? {} : { onCrash })}
+        slotId={slot.id}
+        crashFallback={<RenderOriginalSlot />}
+        onCrash={onCrash}
       >
-        {children(registration, PluginOwnerRenderer)}
+        {children(slot, RenderOriginalSlot)}
       </PluginSlotMount>
-    </PluginOwnerRendererContext.Provider>
+    </OriginalSlotNodeContext.Provider>
   );
 }

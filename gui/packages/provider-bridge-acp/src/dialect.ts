@@ -21,6 +21,7 @@ import {
   type AcpMaintenanceDialect,
 } from "./bridge/provider-maintenance.js";
 import { OPENCLAW_ACP_DIALECT } from "./openclaw.js";
+import { DSH_DIALECT } from "./dsh.js";
 import { delegationPresentation } from "./presentation.js";
 import {
   commandRawOutputSchema,
@@ -147,6 +148,8 @@ export interface AcpDialect {
   // It answers a prompt before sending the reply's last text; the turn stays open this long for it.
   lateTextMs?: number;
   isBusySession?(message: string): boolean;
+  // Also retry transient busy rejections on session/prompt before any output arrives (e.g. omp post-cancel).
+  retryBusyPrompt?: true;
   // It asks for approval before sending rawInput; a call titled just this has its command only in the streamed args.
   streamedArgsTitle?: string;
   // A command it names only in a Markdown title comes in code ticks, which its approval drops (#3094).
@@ -538,6 +541,9 @@ export const OMP_ACP_DIALECT: AcpDialect = {
   limitNotices: ["429 ", "Codex error event", "Codex response failed"],
   limitError: ompLimitError,
   mayBeLimitNotice: ompMayBeLimitNotice,
+  isBusySession: (message) =>
+    /Agent is already processing|\bsession_busy\b/i.test(message),
+  retryBusyPrompt: true,
 };
 
 const openCodeCommandRawOutputSchema = z
@@ -829,6 +835,7 @@ export const HERMES_ACP_DIALECT: AcpDialect = {
 };
 
 const DIALECTS_BY_ID: ReadonlyMap<string, AcpDialect> = new Map([
+  [DSH_DIALECT.id, DSH_DIALECT],
   [CURSOR_ACP_DIALECT.id, CURSOR_ACP_DIALECT],
   [GROK_ACP_DIALECT.id, GROK_ACP_DIALECT],
   [FX_ACP_DIALECT.id, FX_ACP_DIALECT],

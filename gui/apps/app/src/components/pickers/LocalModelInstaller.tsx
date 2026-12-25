@@ -1,6 +1,5 @@
 import { useEffect, useRef } from "react";
-import { refreshPiHealth } from "@/hooks/queries/system-queries";
-import { SYSTEM_EXECUTION_OPTIONS_QUERY_KEY } from "@/hooks/queries/query-keys";
+import { LOCAL_MODEL_DOWNLOADS_QUERY_KEY } from "@/hooks/queries/query-keys";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { SystemExecutionOptionsQuery } from "@cloudroom/server-contract";
 import type {
@@ -11,7 +10,7 @@ import type {
 } from "@cloudroom/sdk";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { restartProviderModels } from "./ModelUnavailable";
 
 export const LOCAL_CAPABLE_PROVIDER_IDS = new Set(["pi", "acp-hermes-agent"]);
@@ -45,50 +44,6 @@ export function describeDownloadSpeed(job: LocalModelDownloadSnapshot): string |
   if (!job.bytesPerSecond) return null;
   const speed = formatSpeed(job.bytesPerSecond);
   return job.secondsLeft == null ? speed : `${speed} · ${formatTimeLeft(job.secondsLeft)}`;
-}
-
-const LOCAL_MODEL_DOWNLOADS_QUERY_KEY = ["cloudroom-local-model-downloads"] as const;
-
-/**
- * The download to show outside the picker (the top bar): the running one, else a
- * failed one, else one that just finished. Polls only while a download is pending.
- */
-export function useBackgroundLocalDownload(): LocalModelDownloadSnapshot | undefined {
-  const queryClient = useQueryClient();
-  const { data = NO_DOWNLOADS } = useQuery({
-    queryKey: LOCAL_MODEL_DOWNLOADS_QUERY_KEY,
-    queryFn: ({ signal }) =>
-      typeof sdk.cloudroom?.localModelDownloads === "function"
-        ? sdk.cloudroom.localModelDownloads(signal)
-        : NO_DOWNLOADS,
-    refetchInterval: (query) => (query.state.data?.some(isPendingDownload) ? 1_000 : false),
-  });
-  const finishedId = data.find((item) => item.status === "done")?.modelId;
-
-  // With the picker closed nobody else picks up a finished download: reload the
-  // local harnesses' model lists, show "ready" for a moment, then forget it.
-  useEffect(() => {
-    if (!finishedId) return;
-    void refreshPiHealth(queryClient, undefined, true);
-    void queryClient.invalidateQueries({
-      predicate: ({ queryKey }) =>
-        queryKey[0] === SYSTEM_EXECUTION_OPTIONS_QUERY_KEY &&
-        LOCAL_CAPABLE_PROVIDER_IDS.has(String(queryKey[3])),
-    });
-    const timer = setTimeout(() => {
-      void sdk.cloudroom
-        .ackLocalModelDownload(finishedId)
-        .then((next) => queryClient.setQueryData(LOCAL_MODEL_DOWNLOADS_QUERY_KEY, next))
-        .catch(() => {});
-    }, 4_000);
-    return () => clearTimeout(timer);
-  }, [finishedId, queryClient]);
-
-  return (
-    data.find((item) => item.status === "starting_engine" || item.status === "downloading") ??
-    data.find((item) => item.status === "error") ??
-    data.find((item) => item.status === "done")
-  );
 }
 
 /** The detected local model that is this starter model, if it is already downloaded. Prefers built-in llama.cpp. */

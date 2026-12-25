@@ -22,6 +22,8 @@ Disconnect and remove change the user's logins. Run them only when the user asks
 
 Cloud Codex uses a separate VM login. Check it with `room-cli cloud codex status --json`; start official device-code sign-in with `room-cli cloud codex login --request-id ID`, or cancel that attempt with `room-cli cloud codex cancel ID`. Keep the temporary code private. Verify `connected` before retrying a saved task. This does not authenticate Pi or switch local accounts.
 
+Cloud Antigravity uses its own Cloud login (local `agy` logins do not sync to Cloud automatically). Check it with `room-cli cloud antigravity status --json`; start Google sign-in with `room-cli cloud antigravity login`, pipe Google's code into `room-cli cloud antigravity complete <ticket>` (or cancel with `cancel <ticket>`), pipe a Gemini API key into `room-cli cloud antigravity key`, or remove the Cloud login with `room-cli cloud antigravity disconnect` (on the computer running the Cloudroom app). You can also connect it in Settings → Agents → Harness → Antigravity.
+
 Use these before spawning threads if you are unsure which provider or model to use.
 `--host` is an alias for `--machine`. Machine and environment selectors are
 mutually exclusive because an environment already selects its machine. When no
@@ -105,6 +107,10 @@ default. Enable them with
 the Chrome extension and a claude.ai login. A change restarts the thread's
 Claude process before its next turn and keeps the conversation.
 
+DeepSeek Harness is `acp-dsh` (`dsh` in Core). Pass the ACP model ID as one argument,
+e.g. `--model '["deepseek-official","deepseek-flash"]'`. The Cloud Credits model
+`'["cloudroom-credits","deepseek-v4.1-flash-1214"]'` bills your Cloudroom balance.
+
 Known ACP agents can appear automatically when their CLI is installed on the
 host. For example, opencode, omp, Grok Build's grok CLI, Hermes' hermes CLI, or
 the openclaw CLI on PATH appears as provider acp-opencode, acp-omp, acp-grok,
@@ -143,9 +149,8 @@ in the model picker, but the provider must still accept the id: claude-code
 and codex accept unlisted ids, while an ACP agent can reject an id it does
 not know at session start. OpenCode rejects unlisted ids, so add an OpenCode
 model to the OpenCode config instead. Edit the JSON and restart the app;
-there is no set/unset CLI surface. The streamerMode
-General setting hides every entry from these lists; see the customization
-chapter.
+there is no set/unset CLI surface. While Streamer mode is on, only the first
+letter of their names shows on screen; see the customization chapter.
 
 Custom ACP agents live in the ACP providers plugin's customAgents setting, a
 JSON array. Set it with room-cli plugin config provider-acp set customAgents '[...]'.

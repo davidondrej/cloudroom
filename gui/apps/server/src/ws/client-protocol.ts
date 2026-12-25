@@ -3,61 +3,64 @@ import { parseSocketMessage } from "./decode-payload.js";
 import type { NotificationHub } from "./hub.js";
 import type { WatchInterestCoordinator } from "./watch-interests.js";
 
-const PONG_MESSAGE: PongMessage = { type: "pong" };
+const SERIALIZED_PONG = JSON.stringify({ type: "pong" } satisfies PongMessage);
 
-interface ClientSocket {
+interface ClientTransportSocket {
   close(code?: number, reason?: string): void;
   send(data: string): void;
 }
 
+interface ClientProtocolDependencies {
+  hub: NotificationHub;
+  watchInterests: Pick<
+    WatchInterestCoordinator,
+    "subscribe" | "unsubscribe" | "releaseSocket"
+  >;
+}
+
 export function onClientSocketOpen(
   hub: NotificationHub,
-  socket: ClientSocket,
+  socket: ClientTransportSocket,
 ): void {
   hub.registerClient(socket);
 }
 
 export function onClientSocketMessage(
-  deps: {
-    hub: NotificationHub;
-    watchInterests: Pick<
-      WatchInterestCoordinator,
-      "subscribe" | "unsubscribe" | "releaseSocket"
-    >;
-  },
-  socket: ClientSocket,
+  deps: ClientProtocolDependencies,
+  socket: ClientTransportSocket,
   raw: unknown,
 ): void {
-  const parsed = parseSocketMessage(socket, raw, clientMessageSchema);
-  if (parsed === null) {
+  const frame = parseSocketMessage(socket, raw, clientMessageSchema);
+  if (frame === null) {
     return;
   }
 
-  switch (parsed.type) {
-    case "subscribe":
-      deps.hub.subscribe(socket, parsed.target);
-      deps.watchInterests.subscribe(socket, parsed.target);
-      break;
-    case "unsubscribe":
-      deps.hub.unsubscribe(socket, parsed.target);
-      deps.watchInterests.unsubscribe(socket, parsed.target);
-      break;
-    case "ping":
-      socket.send(JSON.stringify(PONG_MESSAGE));
-      break;
-    default: {
-      const _exhaustive: never = parsed;
-      throw new Error(`Unhandled client message: ${_exhaustive}`);
-    }
+  if (frame.type === "ping") {
+    socket.send(SERIALIZED_PONG);
+    return;
   }
+  if (frame.type === "subscribe") {
+    deps.hub.subscribe(socket, frame.target);
+    deps.watchInterests.subscribe(socket, frame.target);
+    return;
+  }
+  if (frame.type === "unsubscribe") {
+    deps.hub.unsubscribe(socket, frame.target);
+    deps.watchInterests.unsubscribe(socket, frame.target);
+    return;
+  }
+
+  const unexpected: never = frame;
+  throw new Error(
+    `Unsupported client WebSocket message: ${String(unexpected)}`,
+  );
 }
 
 export function onClientSocketClose(
-  deps: {
-    hub: NotificationHub;
+  deps: Pick<ClientProtocolDependencies, "hub"> & {
     watchInterests: Pick<WatchInterestCoordinator, "releaseSocket">;
   },
-  socket: ClientSocket,
+  socket: ClientTransportSocket,
 ): void {
   deps.watchInterests.releaseSocket(socket);
   deps.hub.unregisterClient(socket);

@@ -3,7 +3,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultResolvedCodeTheme } from "@cloudroom/domain";
-import { applyResolvedCodeTheme } from "@/lib/code-theme";
+import { applyResolvedCodeTheme } from "@/lib/theme/code-theme";
 import { parseGitDiffFiles } from "@/components/diff/patch-utils";
 import RoomDiff from "./RoomDiff";
 

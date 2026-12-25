@@ -1,11 +1,13 @@
-import type { Thread } from "@cloudroom/domain";
+import type { Thread, ThreadQueuedMessage } from "@cloudroom/domain";
 import { z } from "zod";
+import { ApiError } from "../../errors.js";
 
 export const threadAccessSchema = z.enum(["off", "read", "full"]);
 export type ThreadAccess = z.infer<typeof threadAccessSchema>;
 export const threadAccessSettingSchema = z.object({ level: threadAccessSchema });
 
 export const THREAD_REQUEST_MS = 20_000;
+export const THREAD_STOP_REQUEST_MS = 25_000;
 export const THREAD_MESSAGES = 2_000;
 export const SEARCH_LIMIT = 50;
 const id = z.string().min(1).max(80);
@@ -13,7 +15,11 @@ const thread = z.string().regex(/^thr_[A-Za-z0-9_-]{1,60}$/);
 export const threadRequestSchema = z.discriminatedUnion("action", [
   z.object({ id, action: z.literal("read"), thread, all: z.boolean().default(false) }),
   z.object({ id, action: z.literal("tell"), thread, text: z.string().min(1).max(262_144), key: z.string().max(64).optional() }),
+  z.object({ id, action: z.literal("stop"), thread }),
   z.object({ id, action: z.literal("search"), search: z.string().min(1).transform((words) => words.slice(0, 200)), archived: z.boolean().default(false) }),
+  z.object({ id, action: z.literal("queue_list"), thread }),
+  z.object({ id, action: z.literal("queue_delete"), thread, messageId: z.string().min(1).max(120) }),
+  z.object({ id, action: z.literal("queue_clear"), thread }),
 ]);
 export type ThreadRequest = z.infer<typeof threadRequestSchema>;
 
@@ -30,15 +36,20 @@ export const threadTitle = (row: { title: string | null; titleFallback: string |
  *  the data it reads, and these threads may hold every key and the Mac (#1239). A named Cloud environment never has the
  *  Mac, but reaches only its own environment's threads, which never have it either: only its keys count there. Like the
  *  Mac helper's (core/src/helper/jobs.rs `scope`) and the website's (web/lib/mobile.ts `limitedReach`). */
+export function isThreadWriteAction(action: ThreadRequest["action"]): boolean {
+  return action === "tell" || action === "stop" || action === "queue_delete" || action === "queue_clear";
+}
+
 export function accessRefusal(level: ThreadAccess, action: ThreadRequest["action"], reach: { keys: string[] | null; environment: string | null; allowMac: boolean } | undefined): string | null {
   if (level === "off") return "The user turned off thread access in Settings > Cloud: agents can't read or message their other threads.";
-  if (level === "read" && action === "tell") return "The user allows reading other threads, not messaging them (Settings > Cloud > Thread access).";
+  if (level === "read" && action === "stop") return "The user allows reading other threads, not stopping them (Settings > Cloud > Thread access).";
+  if (level === "read" && isThreadWriteAction(action)) return "The user allows reading other threads, not messaging or changing them (Settings > Cloud > Thread access).";
   if (!reach) return "Cloudroom couldn't confirm this sandbox's API keys and Mac access, so it didn't reach the other thread. Try again.";
   const keys = reach.keys !== null, mac = !reach.environment && !reach.allowMac;
   if (!keys && !mac) return null;
-  const why = keys ? `This sandbox has only the API keys picked for its Cloud loop${mac ? " and no Mac access" : ""}` : "Mac access is turned off for this sandbox's Cloud loop";
+  const why = keys ? `This sandbox has only the API keys picked for it${mac ? " and no Mac access" : ""}` : "Mac access is turned off for this sandbox";
   const fix = [keys && "give it all secrets in its Secrets row", mac && "turn on its Mac access in its loop settings"].filter(Boolean).join(" and ");
-  return `${why}, so it can't read, search or message the user's other threads. Do not retry. Its own subagents and \`room-cli thread tell --parent\` still work. If the loop needs other threads, the user can ${fix}. That applies from its next run.`;
+  return `${why}, so it can't read, search or message the user's other threads. Do not retry. Its own subagents and \`room-cli thread tell --parent\` still work. If a loop needs other threads, the user can ${fix}. That applies from its next run. A child thread keeps what it was started with.`;
 }
 
 /** Why a Cloud agent may not reach a thread outside its own Cloud environment past its parent (ADR 20261201-163000).
@@ -46,42 +57,155 @@ export function accessRefusal(level: ThreadAccess, action: ThreadRequest["action
 export const OTHER_ENVIRONMENT = "That thread is in another Cloud environment, or on the user's computer, so this thread can't read or message it: each Cloud environment keeps its own GitHub login and API keys. Do not retry. Its own subagents, its parent (`room-cli thread tell --parent`) and the other threads of its own Cloud environment still work.";
 export const UNCONFIRMED_ENVIRONMENT = "Cloudroom couldn't confirm which Cloud environment that thread is in, so it didn't reach it. Try again.";
 
-const SIGN_IN = "Its agent isn't signed in, or its login expired";
-const LIMIT = "Its agent hit a usage, rate or billing limit";
-const CLI = "Its agent's CLI is missing, outdated or couldn't start";
+const SIGN_IN = "Its agent isn't signed in, or its login expired. Needs the user to sign in; do not retry";
+const LIMIT = "Its agent hit a usage, rate or billing limit. Wait or switch accounts before retrying";
+const OVERLOADED = "Its agent's provider was overloaded";
+const INTERNAL = "Its agent's provider returned a server error";
+const BAD_REQUEST = "Its agent's provider rejected the request";
+const MODEL = "Its agent rejected this thread's model. Needs another model; do not retry as is";
+const CLI = "Its agent's CLI is missing, outdated or couldn't start. Needs the user; do not retry";
 const LOST = "Its agent lost its connection";
 const LATE = "Its agent didn't start in time";
-/** Fixed text for a failure's codes: a provider's category, or the code Cloudroom or the host saved (#3195). */
+const STALLED = "Its agent stopped responding";
+const WORKSPACE = "This thread's workspace or worktree folder is missing or couldn't be prepared. Needs the user; do not retry";
+const SESSION_LOST = "This thread's local agent session was lost or closed";
+/** Fixed text for a failure's codes: a provider's category/code/HTTP status, or the code Cloudroom or the host saved (#3195). */
 const ISSUES = new Map(Object.entries({
-  unauthorized: SIGN_IN, "auth-required": SIGN_IN,
-  "rate-limit": LIMIT, "rate-limited": LIMIT, billing: LIMIT, "budget-exceeded": LIMIT,
-  overloaded: "Its agent's provider was overloaded",
-  "connection-failed": LOST, "stream-disconnected": LOST, "host-connection-lost": LOST,
-  "context-window-exceeded": "Its chat outgrew the model's context window",
-  "missing-executable": CLI, "cli-missing": CLI, "provider-cli-unsupported-version": CLI, "provider-cli-check-failed": CLI, "provider-bridge-unavailable": CLI,
+  unauthorized: SIGN_IN, "auth-required": SIGN_IN, "authentication-failed": SIGN_IN, "oauth-org-not-allowed": SIGN_IN, "http-401": SIGN_IN, "http-403": SIGN_IN,
+  "rate-limit": LIMIT, "rate-limited": LIMIT, billing: LIMIT, "billing-error": LIMIT, "budget-exceeded": LIMIT, "cloud-plan-limit": LIMIT, "http-402": LIMIT, "http-429": LIMIT,
+  overloaded: OVERLOADED, "http-503": OVERLOADED, "http-529": OVERLOADED,
+  internal: INTERNAL, "http-500": INTERNAL, "http-502": INTERNAL, "http-504": INTERNAL,
+  "bad-request": BAD_REQUEST, "http-400": BAD_REQUEST, "http-404": BAD_REQUEST, "http-422": BAD_REQUEST,
+  "model-not-found": MODEL, "model-rejected": MODEL,
+  policy: "Its agent's provider blocked the request under its data or safety policy. Do not retry as is",
+  sandbox: "Its agent hit a local sandbox error",
+  "max-output-tokens": "Its agent hit the model's max output token limit",
+  "max-turns": "Its agent hit its maximum turn limit",
+  "structured-output-retries": "Its agent failed structured output validation",
+  "too-many-failed-attempts": "Its agent failed after too many attempts",
+  "active-turn-not-steerable": "Its agent couldn't steer the active turn",
+  "thread-rollback-failed": "Its agent couldn't roll back the thread",
+  "connection-failed": LOST, "stream-disconnected": LOST, "host-connection-lost": LOST, "host-connection-interrupted": LOST, "agent-unreachable": LOST,
+  "llamacpp-disconnected": "Its local model server isn't reachable",
+  "host-daemon-restarted": "Cloudroom or its local host restarted during the turn",
+  "host-unavailable": "The user's computer or local host wasn't ready",
+  "context-window-exceeded": "Its chat outgrew the model's context window. Needs compaction or a new thread; do not retry as is",
+  "missing-executable": CLI, "cli-missing": CLI, "cli-placeholder": CLI, "provider-cli-unsupported-version": CLI, "provider-cli-check-failed": CLI, "provider-bridge-unavailable": CLI,
+  "path-not-found": WORKSPACE, "worktree-checkout-missing": WORKSPACE, "thread-provisioning-failed": WORKSPACE, "workspace-type-mismatch": WORKSPACE,
+  "not-git-repo": WORKSPACE, "git-command-failed": WORKSPACE, "git-command-timeout": WORKSPACE, "git-host-command-failed": WORKSPACE,
+  "permission-denied": "Its agent lacked permission to access the workspace or files. Needs the user; do not retry",
+  "unknown-thread-runtime": SESSION_LOST, "session-closed": SESSION_LOST, "no-active-session": SESSION_LOST,
+  "thread-busy-in-other-environment": "This thread is still running in another environment",
   "provider-process-exited": "Its agent's process exited",
   "provider-turn-start-failed": "Its agent couldn't start its turn",
-  "provider-turn-start-timeout": LATE, "rpc-timeout": LATE,
-  "provider-turn-silent": "Its agent stopped responding",
+  "provider-turn-start-timeout": LATE, "rpc-timeout": LATE, "command-timeout": LATE,
+  "provider-turn-silent": STALLED, "provider-turn-idle": STALLED,
+  "provider-error": "Its agent's provider returned an unclassified error",
+  "command-failed": "Running the local agent command failed",
+  "turn-failed": "Its agent ended the turn with an error",
 }));
+
+const normalizeCode = (code: string) =>
+  code.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase().replaceAll("_", "-");
 
 /** Why a thread failed, for another thread's agent: fixed text for the first code it knows, never the error's own words. */
 export function failureIssue(codes: unknown[]): string {
-  const known = codes.map((code) => (typeof code === "string" ? ISSUES.get(code.replaceAll("_", "-")) : undefined)).find(Boolean);
+  const known = codes.map((code) => (typeof code === "string" ? ISSUES.get(normalizeCode(code)) : undefined)).find(Boolean);
   return `${known ?? "It failed"}. See the thread on the user's computer for details.`;
 }
 
 /** A thread's chat for another thread's agent. `issue` says why it failed, only while its state is `error`; Core uses the
  *  same name for a child's failed start (#3195). */
-export function chatAnswer(target: Thread, messages: { role: string; text: string }[], cut: boolean, all: boolean, issue: string | null = null) {
+export function chatAnswer(target: Thread, messages: { role: string; text: string }[], cut: boolean, all: boolean, issue: string | null = null, queuedMessageCount?: number) {
   const latest = [...messages].reverse().find((message) => message.role === "agent")?.text;
   const state = target.archivedAt ? "archived" : target.status;
-  const head = { id: target.id, title: threadTitle(target), state, reply: latest === undefined ? null : clip(latest, all ? 4_000 : REPLY_BYTES), truncated: cut, ...(issue && state === "error" ? { issue } : {}) };
+  const head = { id: target.id, title: threadTitle(target), state, reply: latest === undefined ? null : clip(latest, all ? 4_000 : REPLY_BYTES), truncated: cut, ...(queuedMessageCount !== undefined ? { queuedMessageCount } : {}), ...(issue && state === "error" ? { issue } : {}) };
   if (!all) return head;
   const clipped = messages.map((message) => ({ role: message.role, text: clip(message.text, MESSAGE_BYTES) }));
   let room = ANSWER_BYTES - bytes(head), start = clipped.length;
   while (start > 0 && room - bytes(clipped[start - 1]) - 1 > 0) room -= bytes(clipped[--start]) + 1;
   return { ...head, truncated: cut || start > 0, messages: clipped.slice(start) };
+}
+
+function queuedMessagePreview(message: ThreadQueuedMessage): string {
+  return message.content
+    .map((part) => (part.type === "text" ? part.text : part.type === "image" ? `[image: ${part.url}]` : `[file: ${part.path}]`))
+    .join("\n")
+    .trim();
+}
+
+export function queueListAnswer(target: Thread, messages: ThreadQueuedMessage[], paused: boolean) {
+  const state = target.archivedAt ? "archived" : target.status;
+  const head = { id: target.id, title: threadTitle(target), state, paused };
+  const items = messages.map((m) => ({
+    id: m.id,
+    text: clip(queuedMessagePreview(m), 4_000),
+    initiator: m.initiator,
+    ...(m.senderThreadId ? { senderThreadId: m.senderThreadId } : {}),
+    ...(m.pausedByStop ? { pausedByStop: true } : {}),
+    ...(m.waitingOn ? { waitingOn: m.waitingOn } : {}),
+    ...(m.failureReason ? { failureReason: clip(m.failureReason, 500) } : {}),
+    ...(m.sendAt !== null ? { sendAt: m.sendAt } : {}),
+    createdAt: m.createdAt,
+  }));
+  let room = ANSWER_BYTES - bytes(head) - 64;
+  const kept: typeof items = [];
+  for (const item of items) {
+    const size = bytes(item) + 1;
+    if (size > room) break;
+    room -= size;
+    kept.push(item);
+  }
+  return { ...head, queuedMessages: kept, truncated: kept.length < items.length };
+}
+
+export interface CloudQueueAccess {
+  queue: (threadId: string) => ThreadQueuedMessage[];
+  paused: (threadId: string) => boolean;
+  cancelQueued: (thread: Thread, queuedMessageId: string) => Promise<void>;
+}
+
+export async function handleThreadQueueRequest(
+  host: {
+    getThread: (id: string) => Thread | null;
+    queuedMessages: (id: string) => { paused: boolean; messages: ThreadQueuedMessage[] };
+    deleteQueuedLocal: (id: string, messageId: string) => void;
+    clearQueuedLocal: (id: string) => { deleted: string[]; count: number };
+  },
+  cloudQueue: CloudQueueAccess,
+  held: Thread,
+  request: Extract<ThreadRequest, { action: "queue_list" | "queue_delete" | "queue_clear" }>,
+) {
+  const target = host.getThread(held.id) ?? held;
+  if (request.action === "queue_list") {
+    if (target.executionTarget === "cloud") return queueListAnswer(target, cloudQueue.queue(target.id), cloudQueue.paused(target.id));
+    const { paused, messages } = host.queuedMessages(target.id);
+    return queueListAnswer(target, messages, paused);
+  }
+  if (target.archivedAt) throw new ApiError(409, "thread_archived", "That thread is archived: agents can read it, not change its queue.");
+  if (target.executionTarget === "cloud") {
+    if (request.action === "queue_delete") {
+      await cloudQueue.cancelQueued(target, request.messageId);
+      return { id: target.id, deleted: request.messageId };
+    }
+    const deleted: string[] = [];
+    const rows = cloudQueue.queue(target.id);
+    if (rows.some(row => !row.id?.trim())) throw new ApiError(400, "invalid_request", "A queued message is missing its ID. Refresh the queue and try again.");
+    // Cancelling a held Hard Queue head can immediately start its successor.
+    for (const row of [...rows].reverse()) {
+      try { await cloudQueue.cancelQueued(target, row.id); deleted.push(row.id); }
+      catch (error) {
+        if (error instanceof ApiError && (error.status === 404 || error.body.code === "queued_message_started")) continue;
+        throw error;
+      }
+    }
+    return { id: target.id, deleted: deleted.reverse(), count: deleted.length };
+  }
+  if (request.action === "queue_delete") {
+    host.deleteQueuedLocal(target.id, request.messageId);
+    return { id: target.id, deleted: request.messageId };
+  }
+  return { id: target.id, ...host.clearQueuedLocal(target.id) };
 }
 
 export function searchAnswer(rows: { id: string; title: string | null; titleFallback: string | null; status: string; parent: string | null; archivedAt: number | null }[]) {

@@ -53,3 +53,15 @@ export {
   spawnPortableOutputProcess as experimental_spawnPortableOutputProcess,
 } from "@cloudroom/process-utils";
 export type { SanitizeInheritedChildProcessEnvArgs as ExperimentalSanitizeInheritedChildProcessEnvArgs } from "@cloudroom/process-utils";
+
+/**
+ * Copies a file an agent named out of a folder it can write, from one handle
+ * that followed no link and holds the file's only name.
+ * Experimental: see docs/api_to_audit.md.
+ */
+export { copyWithoutLinks as experimental_copyWithoutLinks } from "@cloudroom/process-utils";
+export type {
+  CopySkipReason as ExperimentalCopySkipReason,
+  CopyWithoutLinksArgs as ExperimentalCopyWithoutLinksArgs,
+  CopyWithoutLinksResult as ExperimentalCopyWithoutLinksResult,
+} from "@cloudroom/process-utils";

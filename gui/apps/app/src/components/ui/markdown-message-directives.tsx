@@ -9,8 +9,8 @@ import { PluginThreadPanelNavigationProvider } from "@/components/plugin/plugin-
 import {
   resolveMessageDirectiveRegistry,
   type ResolvedMessageDirective,
-} from "@/lib/plugin-slot-resolvers.js";
-import type { PluginMessageDirectiveSlot } from "@/lib/plugin-slots.js";
+} from "@/lib/plugins/resolvers";
+import type { PluginMessageDirectiveSlot } from "@/lib/plugins/slots";
 import { isWindowsDriveLocalFilePath } from "./markdown-local-file-link.js";
 
 export const MESSAGE_DIRECTIVE_MOUNT_LIMIT = 32;

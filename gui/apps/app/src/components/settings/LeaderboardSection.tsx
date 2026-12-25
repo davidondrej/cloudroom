@@ -9,8 +9,8 @@ import { RangeToggle, Stat } from "@/components/settings/UsageSection";
 import { curve } from "@/components/settings/WavePlot";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { getLocalStorage } from "@/lib/browser-storage";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { getLocalStorage } from "@/lib/settings/storage";
 import { getSettingsSectionRoutePath } from "./settings-sections";
 
 export type LeaderboardRange = "day" | "week" | "month";

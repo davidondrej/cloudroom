@@ -940,6 +940,7 @@ class MacJobTests(unittest.TestCase):
             disk / 'profile', support / 'Cloudroom Nightly', support / 'Cloudroom Dev',
             # Security fix: the `cloudroom` CLI's config folder holds the user's Compute API key, hidden even before it exists.
             home / '.config' / 'cloudroom',
+            *(home / name for name in preview.USER_KEYS),
         })
         profile = args[args.index('-p') + 1]
         # #1933: writes only in its own temp folder and copy staging, not other programs' temp files or sockets.
@@ -951,8 +952,8 @@ class MacJobTests(unittest.TestCase):
         self.assertTrue(all(f'(subpath (param "{key}"))' in profile for key in params if key.startswith(('FOLDER_', 'MACHINE_'))))
         # The tools exception reopens only this app's tools. Machine installs, desktop profiles and old key copies come last,
         # so neither the tools nor the temp-folder write exception can reopen them, and they can't be rewritten either.
-        order = [profile.index(rule) for rule in ('(deny file-read* (subpath (param "FOLDER_0"))', preview.READ_ONLY_TOOLS,
-                                                    '(deny file-read* file-write* (subpath (param "MACHINE_0"))')]
+        order = [profile.index(rule) for rule in ('(deny file-read-data (subpath (param "FOLDER_0"))', preview.READ_ONLY_TOOLS,
+                                                    '(deny file-read-data file-write* (subpath (param "MACHINE_0"))')]
         self.assertEqual(order, sorted(order))
         self.assertTrue(profile.endswith(f' {preview.READ_ONLY_OLD_KEYS})'))
         # The marks that let the helper end everything the command starts (end).

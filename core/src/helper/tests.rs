@@ -739,6 +739,7 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
     }
     // Security fix: the `cloudroom` CLI's config folder holds the user's Compute API key, hidden even before it exists.
     installs.push(home.join(".config/cloudroom"));
+    installs.extend(jobs::USER_KEYS.split(' ').map(|name| home.join(name)));
     assert_eq!(group("MACHINE_"), sorted(installs));
     let profile = &args[args.iter().position(|arg| arg == "-p").unwrap() + 1];
     // #1933: writes only in its own temp folder and copy staging, not other programs' temp files or sockets.
@@ -760,9 +761,9 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
     // The tools exception reopens only this app's tools. Machine installs, desktop profiles and old key copies come last,
     // so neither the tools nor the temp-folder write exception can reopen them, and they can't be rewritten either.
     let order: Vec<usize> = [
-        r#"(deny file-read* (subpath (param "FOLDER_0"))"#,
+        r#"(deny file-read-data (subpath (param "FOLDER_0"))"#,
         jobs::READ_ONLY_TOOLS,
-        r#"(deny file-read* file-write* (subpath (param "MACHINE_0"))"#,
+        r#"(deny file-read-data file-write* (subpath (param "MACHINE_0"))"#,
     ]
     .iter()
     .map(|rule| profile.find(rule).unwrap())
@@ -1145,7 +1146,7 @@ async fn a_fake_core_gets_no_more_kept_than_core_sends() {
                     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     seen.lock().unwrap().push((line.clone(), body));
                     if line.starts_with("get /v1/mac/jobs?") {
-                        assert!(!line.contains("&computer="));
+                        assert!(!line.contains("&computer=") && line.contains("&back=true"));
                         assert!(head.contains("x-cloudroom-picker: abc"));
                         // The longest job a real Core sends (up to 0.1.75, with its input inside), then a line longer
                         // than any job.
@@ -1162,7 +1163,7 @@ async fn a_fake_core_gets_no_more_kept_than_core_sends() {
                         std::future::pending::<()>().await;
                     } else {
                         let _ = stream
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}")
                             .await;
                     }
                 });
@@ -1230,7 +1231,10 @@ async fn a_fake_core_gets_no_more_kept_than_core_sends() {
     );
     // The longest real job is taken, and a line longer than any job ends the stream.
     let ended = jobs.stream(&core, "mac", Some("abc"), &mut false).await;
-    assert!(matches!(ended, Err(super::net::Error::Value(text)) if text == "Mac job is too large"));
+    assert!(
+        matches!(&ended, Err(super::net::Error::Value(text)) if text == "Mac job is too large"),
+        "{ended:?}"
+    );
     let taken = || {
         seen.lock().unwrap().iter().any(|(line, body)| {
             line.starts_with("post /v1/mac/results/streamed") && body["state"] == "running"

@@ -1,16 +1,16 @@
 import type { ServerAccessStatus } from "@cloudroom/server-contract";
-import { isLocalOnlyUrl } from "@/lib/loopback-hostname";
+import { isLocalOnlyUrl } from "@/lib/links/addresses";
 import { useState } from "react";
 import { Link } from "react-router";
 import { Button } from "@cloudroom/shared-ui/button";
-import { getPluginConfigurationRoutePath } from "@/lib/route-paths";
+import { getPluginConfigurationRoutePath } from "@cloudroom/client-core";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { COARSE_POINTER_INPUT_HEIGHT_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
 import { OptionPicker } from "@/components/pickers/OptionPicker";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { getMutationErrorMessage } from "@/lib/display/errors";
 import { SettingsWithControl } from "@/components/ui/settings-section";
 import { machineServerAccessBlockedReason } from "@/components/machines/machine-server-access";
 
@@ -270,8 +270,8 @@ export function MachineAccessControlsContent({
         </p>
       ) : (
         <div className="@container">
-          <div className="flex flex-col gap-4 @lg:flex-row @lg:items-center @lg:justify-between @lg:gap-3">
-            <div className="min-w-0 space-y-1 @lg:flex-1">
+          <div className="flex flex-col gap-4 @md:flex-row @md:items-center @md:justify-between @md:gap-3">
+            <div className="min-w-0 space-y-1 @md:flex-1">
               <p className="flex items-center gap-2 text-xs font-medium">
                 {ready ? (
                   <span
@@ -297,7 +297,7 @@ export function MachineAccessControlsContent({
               <Button
                 variant={ready ? "outline" : "default"}
                 size="sm"
-                className="w-full @lg:w-auto"
+                className="w-full @md:w-auto"
                 asChild
               >
                 <Link

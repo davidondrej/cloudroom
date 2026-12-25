@@ -26,6 +26,7 @@ import {
   requestActiveRuntimeThreadStopIfNeeded,
   requestThreadStopForCurrentState,
 } from "./thread-lifecycle.js";
+import { discardHeldChildThreadReport } from "./child-thread-notifications.js";
 import { unconfirmedThreadStops } from "./lifecycle-outcome.js";
 import { tellSendersOfArchivedThreadQueue } from "./queue-drain-failure.js";
 import { archiveThreadAndReleaseChildren } from "./thread-ownership.js";
@@ -101,6 +102,7 @@ function archiveThreadWithLifecycleEffects(
   if (!archivedThread) {
     return null;
   }
+  discardHeldChildThreadReport(deps, archivedThread.id);
   unconfirmedThreadStops.delete(archivedThread.id);
   teleports(deps).abandon(archivedThread.id);
   // Archived threads give up browser control; the release closes pages the lease opened (#1383).
@@ -442,6 +444,6 @@ function isLiveThread(
       listQueuedThreadMessages(deps.db, thread.id).some((message) => message.failureReason === null)) ||
     (!binding(deps.db, thread.id)?.queuePaused &&
       queuedPrompts(deps.db, thread.id).length > 0) ||
-    commands(deps.db, thread.id, "sending").some((command) => command.command !== "unarchive_session")
+    commands(deps.db, thread.id, "sending").some((command) => !["unarchive_session", "model"].includes(command.command))
   );
 }

@@ -14,11 +14,11 @@ import {
   useSonner,
   type ExternalToast,
 } from "@cloudroom/shared-ui/lib/sonner";
-import { installPluginRuntime } from "@/lib/plugin-frontend";
+import { installPluginRuntime } from "@/lib/plugins/loader";
 import {
   getNotifications,
   resetNotificationStore,
-} from "@/lib/notifications/notification-store";
+} from "@/lib/shell/notifications";
 
 afterEach(() => {
   toast.dismiss();

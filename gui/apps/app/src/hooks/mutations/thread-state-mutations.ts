@@ -1,81 +1,84 @@
 import { useCallback } from "react";
-import {
-  useMutation,
-  useQueryClient,
-  type QueryClient,
-} from "@tanstack/react-query";
-import type { Thread } from "@cloudroom/domain";
+import type { QueryClient } from "@tanstack/react-query";
+import type { ServiceTier, Thread } from "@cloudroom/domain";
 import type {
-  ReorderPinnedThreadRequest,
-  ThreadArchiveAllResponse,
   ThreadResponse,
   UpdateThreadRequest,
 } from "@cloudroom/server-contract";
 import { useCommittedRef } from "@/hooks/useLatestRef";
-import { sdk } from "@/lib/sdk";
-import type { LifecycleErrorOperation } from "@/lib/lifecycle-errors";
+import type { LifecycleErrorOperation } from "@/lib/display/errors";
+import { sdk } from "@/lib/net/sdk";
 import {
-  applyReorderPinnedThreadResult,
-  applyThreadPinStateResult,
   applyThreadReadStateResult,
   applyThreadReasoningResult,
   applyThreadUpdateResult,
-  beginArchiveThreadAndChildrenTransaction,
-  beginDeleteThreadTransaction,
-  beginPinThreadTransaction,
-  beginThreadReadStateTransaction,
   beginThreadMetadataTransaction,
-  beginReorderPinnedThreadTransaction,
-  beginUnarchiveThreadTransaction,
-  beginUnpinAndMoveThreadTransaction,
-  beginUnpinThreadTransaction,
-  rollbackArchiveThreadsTransaction,
-  rollbackDeleteThreadTransaction,
-  rollbackReorderPinnedThreadTransaction,
+  beginThreadReadStateTransaction,
   rollbackThreadListMutationTransaction,
   rollbackThreadReadStateTransaction,
-  rollbackUnarchiveThreadTransaction,
-  type ThreadReadStateTransaction,
-  settleArchiveThreadsTransaction,
-  settleDeleteThreadTransaction,
-  settleThreadListMembershipMutation,
-  type ArchiveThreadsTransaction,
-  type DeleteThreadTransaction,
-  type PinnedThreadOrderTransaction,
-  type PinThreadPosition,
   type ThreadListMutationTransaction,
+  type ThreadReadStateTransaction,
 } from "../cache-owners/thread-state-cache-owner";
-import { applyArchivedThreadIds } from "../cache-owners/thread-archive-cache";
 import { threadReasoningSaveKey } from "../queries/query-keys";
+import { useScopedMutation } from "./mutation-helpers";
+import {
+  useUnpinAndMoveThread,
+  useUnpinThread,
+} from "./thread-membership-mutations";
 
-interface ThreadMutationRequest {
+export {
+  useArchiveThreadAndChildren,
+  useDeleteThread,
+  usePinThread,
+  useReorderPinnedThread,
+  useUnarchiveThread,
+  useUnpinAndMoveThread,
+  useUnpinThread,
+} from "./thread-membership-mutations";
+
+interface ThreadUpdateInput extends UpdateThreadRequest {
   id: string;
 }
 
-type UpdateThreadMutationRequest = ThreadMutationRequest & UpdateThreadRequest;
-type PinThreadMutationRequest = ThreadMutationRequest & {
-  position?: PinThreadPosition;
-  onOptimisticApplied?: () => void;
-};
-type ReorderPinnedThreadMutationRequest = ThreadMutationRequest &
-  ReorderPinnedThreadRequest;
-type UnpinAndMoveThreadMutationRequest = ThreadMutationRequest & {
-  sectionId: string | null;
-};
-
-interface MoveThreadToSectionRequest {
+interface MoveToSectionInput {
   sectionId: string | null;
   thread: Pick<Thread, "id" | "pinnedAt" | "sectionId">;
 }
 
-interface UpdateThreadMutationOptions {
-  threadId?: string;
+interface ThreadUpdateHookOptions {
   errorMessage?: string | undefined;
   lifecycleOperation?: LifecycleErrorOperation | undefined;
   reasoning?: boolean;
+  threadId?: string;
+}
+
+interface ReadStateInput {
+  signal?: AbortSignal;
+  threadId: string;
 }
 
 export const THREAD_STOP_MUTATION_KEY = ["thread-stop"];
+
+function buildThreadUpdateMutationKey(threadId: string | undefined) {
+  return ["thread-update", threadId];
+}
+
+function didModelOrProviderSwitchFail(
+  watched: ReadonlyArray<{
+    state: { status: string; variables: unknown };
+  }>,
+): boolean {
+  for (const mutation of watched) {
+    if (mutation.state.status !== "error") {
+      continue;
+    }
+    const vars = mutation.state.variables as UpdateThreadRequest | undefined;
+    if (vars?.model !== undefined || vars?.providerId !== undefined) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * A send waits for the thread's pending reasoning, model, or agent save, so a pick never blocks the composer.
@@ -86,119 +89,124 @@ export function waitForThreadExecutionSave(
   queryClient: QueryClient,
   threadId: string,
 ): Promise<void> {
-  const keys = [threadReasoningSaveKey(threadId), threadUpdateKey(threadId)];
   const cache = queryClient.getMutationCache();
-  const watched = keys.flatMap((mutationKey) =>
-    cache.findAll({ mutationKey, exact: true, status: "pending" }),
-  );
-  if (watched.length === 0) return Promise.resolve();
-  const waitingSince = Date.now();
-  const stopped = () =>
+  const watched = [
+    ...cache.findAll({
+      exact: true,
+      mutationKey: threadReasoningSaveKey(threadId),
+      status: "pending",
+    }),
+    ...cache.findAll({
+      exact: true,
+      mutationKey: buildThreadUpdateMutationKey(threadId),
+      status: "pending",
+    }),
+  ];
+  if (watched.length === 0) {
+    return Promise.resolve();
+  }
+
+  const startedWaitingAt = Date.now();
+  const wasStoppedSinceWaitStart = (): boolean =>
     cache
-      .findAll({ mutationKey: THREAD_STOP_MUTATION_KEY, exact: true })
+      .findAll({ exact: true, mutationKey: THREAD_STOP_MUTATION_KEY })
       .some(
         (mutation) =>
           mutation.state.variables === threadId &&
-          mutation.state.submittedAt >= waitingSince,
+          mutation.state.submittedAt >= startedWaitingAt,
       );
-  return new Promise((resolve, reject) => {
-    let unsubscribe = () => {};
-    const settle = () => {
-      if (stopped()) {
-        unsubscribe();
+
+  return new Promise<void>((resolve, reject) => {
+    let stopListening = () => {};
+    const evaluate = (): void => {
+      if (wasStoppedSinceWaitStart()) {
+        stopListening();
         reject(new Error("Stopped before it was sent."));
         return;
       }
-      if (watched.some((mutation) => mutation.state.status === "pending"))
+      if (watched.some((mutation) => mutation.state.status === "pending")) {
         return;
-      unsubscribe();
-      const switchFailed = watched.some((mutation) => {
-        const variables = mutation.state.variables as
-          | UpdateThreadRequest
-          | undefined;
-        return (
-          mutation.state.status === "error" &&
-          (variables?.model !== undefined ||
-            variables?.providerId !== undefined)
+      }
+      stopListening();
+      if (didModelOrProviderSwitchFail(watched)) {
+        reject(
+          new Error("The model switch failed, so this message wasn't sent."),
         );
-      });
-      if (switchFailed) {
-        reject(new Error("The model switch failed, so this message wasn't sent."));
       } else {
         resolve();
       }
     };
-    unsubscribe = cache.subscribe(settle);
-    settle();
+    stopListening = cache.subscribe(evaluate);
+    evaluate();
   });
-}
-
-function threadUpdateKey(threadId: string | undefined) {
-  return ["thread-update", threadId];
-}
-
-interface ArchiveThreadAndChildrenMutationRequest {
-  id: string;
-  /** Default true: running children are stopped and archived too. False keeps them open. */
-  includeLive?: boolean;
-}
-
-interface DeleteThreadMutationRequest {
-  id: string;
-  childThreadsConfirmed: boolean;
-}
-
-interface ThreadReadMutationInput {
-  signal?: AbortSignal;
-  threadId: string;
 }
 
 /** A Local picker or a same-session shortcut saves through the queue that follow-up sends already wait for. */
-export function useSaveThreadModel(threadId: string, onSaved: (model: string) => void) {
-  const { mutateAsync, isPending, variables } = useUpdateThread({
-    threadId,
+export function useSaveThreadModel(
+  threadId: string,
+  onSaved: (model: string) => void,
+) {
+  const { isPending, mutateAsync, variables } = useUpdateThread({
     errorMessage: "Failed to save the thread model.",
+    threadId,
   });
-  const currentThread = useCommittedRef(threadId);
-  const save = useCallback(async (model: string, shortcutProvider?: string) => {
-    await mutateAsync(
-      { id: threadId, model, ...(shortcutProvider ? { providerId: shortcutProvider, idleSessionOnly: true } : {}) },
-      { onSuccess: () => { if (currentThread.current === threadId) onSaved(model); } },
-    );
-  }, [currentThread, mutateAsync, onSaved, threadId]);
-  return { save, pendingModel: isPending && variables.id === threadId ? variables.model : null };
+  const activeThreadRef = useCommittedRef(threadId);
+  const save = useCallback(
+    async (model: string, shortcutProvider?: string) => {
+      const payload: ThreadUpdateInput = shortcutProvider
+        ? {
+            id: threadId,
+            idleSessionOnly: true,
+            model,
+            providerId: shortcutProvider,
+          }
+        : { id: threadId, model };
+      await mutateAsync(payload, {
+        onSuccess: () => {
+          if (activeThreadRef.current === threadId) {
+            onSaved(model);
+          }
+        },
+      });
+    },
+    [activeThreadRef, mutateAsync, onSaved, threadId],
+  );
+  return {
+    pendingModel:
+      isPending && variables.id === threadId ? variables.model : null,
+    save,
+  };
 }
 
-export function useUpdateThread(options?: UpdateThreadMutationOptions) {
-  const queryClient = useQueryClient();
+export function useUpdateThread(options?: ThreadUpdateHookOptions) {
+  const threadId = options?.threadId;
+  const isReasoning = options?.reasoning === true;
 
-  return useMutation<
+  return useScopedMutation<
     ThreadResponse,
-    Error,
-    UpdateThreadMutationRequest,
+    ThreadUpdateInput,
     ThreadListMutationTransaction | undefined
   >({
-    mutationKey:
-      options?.reasoning && options.threadId
-        ? threadReasoningSaveKey(options.threadId)
-        : threadUpdateKey(options?.threadId),
-    ...(options?.threadId
-      ? { scope: { id: `thread-update:${options.threadId}` } }
-      : {}),
     meta: {
       errorMessage: options?.errorMessage ?? "Failed to update thread.",
       ...(options?.lifecycleOperation
         ? { lifecycleOperation: options.lifecycleOperation }
         : {}),
     },
-    mutationFn: ({ id, ...request }: UpdateThreadMutationRequest) =>
-      sdk.threads.update({ threadId: id, ...request }),
-    onMutate: ({
-      parentThreadId,
-      sectionId,
-      id,
-      title,
-    }): Promise<ThreadListMutationTransaction | undefined> | undefined => {
+    mutationFn: ({ id, ...fields }) =>
+      sdk.threads.update({ threadId: id, ...fields }),
+    mutationKey:
+      isReasoning && threadId
+        ? threadReasoningSaveKey(threadId)
+        : buildThreadUpdateMutationKey(threadId),
+    onError: (_error, variables, transaction, queryClient) => {
+      rollbackThreadListMutationTransaction({
+        queryClient,
+        threadId: variables.id,
+        transaction,
+      });
+    },
+    onMutate: ({ id, parentThreadId, sectionId, title }, queryClient) => {
       if (
         title === undefined &&
         sectionId === undefined &&
@@ -206,163 +214,41 @@ export function useUpdateThread(options?: UpdateThreadMutationOptions) {
       ) {
         return undefined;
       }
-
       return beginThreadMetadataTransaction({
         parentThreadId,
-        sectionId,
         queryClient,
+        sectionId,
         threadId: id,
         title,
       });
     },
-    onError: (_error, variables, context) => {
-      rollbackThreadListMutationTransaction({
-        queryClient,
-        threadId: variables.id,
-        transaction: context,
-      });
-    },
-    onSuccess: (thread, request) =>
-      options?.reasoning
-        ? applyThreadReasoningResult({ queryClient, thread, request })
+    onSuccess: (thread, request, _context, queryClient) =>
+      isReasoning
+        ? applyThreadReasoningResult({ queryClient, request, thread })
         : applyThreadUpdateResult({
+            executionOptionsChanged:
+              "model" in request ||
+              "reasoningLevel" in request ||
+              "serviceTier" in request,
             queryClient,
             thread,
-            executionOptionsChanged:
-              "model" in request || "reasoningLevel" in request,
           }),
+    ...(threadId ? { scope: { id: `thread-update:${threadId}` } } : {}),
   });
 }
 
-export function usePinThread() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to pin thread.",
-    },
-    mutationFn: async ({ id, position }: PinThreadMutationRequest) => {
-      const thread = await sdk.threads.pin({ threadId: id });
-      const orderedRoots = position
-        ? await sdk.threads
-            .reorderPinned({ threadId: id, ...position })
-            .catch(() => null)
-        : null;
-      return { orderedRoots, thread };
-    },
-    onMutate: async ({
-      id,
-      position,
-      onOptimisticApplied,
-    }): Promise<ThreadListMutationTransaction> => {
-      try {
-        return await beginPinThreadTransaction({
-          pinnedAt: Date.now(),
-          position,
-          queryClient,
-          threadId: id,
-        });
-      } finally {
-        onOptimisticApplied?.();
-      }
-    },
-    onError: (_error, variables, context) => {
-      rollbackThreadListMutationTransaction({
-        queryClient,
-        threadId: variables.id,
-        transaction: context,
-      });
-    },
-    onSuccess: ({ orderedRoots, thread }) => {
-      applyThreadPinStateResult({
-        queryClient,
-        thread,
-        pinSortKey:
-          orderedRoots?.find((root) => root.id === thread.id)?.pinSortKey ??
-          null,
-      });
-      if (orderedRoots) {
-        applyReorderPinnedThreadResult({ orderedRoots, queryClient });
-      }
-    },
-    onSettled: (_data, _error, variables) => {
-      settleThreadListMembershipMutation({
-        queryClient,
-        threadId: variables.id,
-      });
-    },
+/** Fast belongs to the thread, like effort: a pick shows at once, and sends wait until it is saved. */
+export function useThreadSpeed(threadId: string, saved: ServiceTier | undefined) {
+  const { isPending, mutate, variables } = useUpdateThread({
+    errorMessage: "Failed to save the thread's speed.",
+    threadId,
   });
-}
-
-export function useUnpinThread() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to unpin thread.",
-    },
-    mutationFn: ({ id }: ThreadMutationRequest) =>
-      sdk.threads.unpin({ threadId: id }),
-    onMutate: async ({ id }): Promise<ThreadListMutationTransaction> =>
-      beginUnpinThreadTransaction({ queryClient, threadId: id }),
-    onError: (_error, variables, context) => {
-      rollbackThreadListMutationTransaction({
-        queryClient,
-        threadId: variables.id,
-        transaction: context,
-      });
-    },
-    onSuccess: (thread) => {
-      applyThreadPinStateResult({ queryClient, thread, pinSortKey: null });
-    },
-    onSettled: (_data, _error, variables) => {
-      settleThreadListMembershipMutation({
-        queryClient,
-        threadId: variables.id,
-      });
-    },
-  });
-}
-
-export function useUnpinAndMoveThread() {
-  const queryClient = useQueryClient();
-
-  return useMutation<
-    ThreadResponse,
-    Error,
-    UnpinAndMoveThreadMutationRequest,
-    ThreadListMutationTransaction
-  >({
-    meta: {
-      errorMessage: "Failed to unpin and move thread.",
-    },
-    mutationFn: async ({ sectionId, id }) => {
-      await sdk.threads.unpin({ threadId: id });
-      return sdk.threads.update({ sectionId, threadId: id });
-    },
-    onMutate: async ({ sectionId, id }) =>
-      beginUnpinAndMoveThreadTransaction({
-        sectionId,
-        queryClient,
-        threadId: id,
-      }),
-    onError: (_error, variables, context) => {
-      rollbackThreadListMutationTransaction({
-        queryClient,
-        threadId: variables.id,
-        transaction: context,
-      });
-    },
-    onSuccess: (thread) => {
-      applyThreadPinStateResult({ queryClient, thread, pinSortKey: null });
-    },
-    onSettled: (_data, _error, variables) => {
-      settleThreadListMembershipMutation({
-        queryClient,
-        threadId: variables.id,
-      });
-    },
-  });
+  const pick = useCallback(
+    (serviceTier: ServiceTier = "default") => mutate({ id: threadId, serviceTier }),
+    [mutate, threadId],
+  );
+  const picking = isPending && variables.id === threadId;
+  return [picking ? variables.serviceTier : saved, pick] as const;
 }
 
 export function useMoveThreadToSection() {
@@ -371,213 +257,67 @@ export function useMoveThreadToSection() {
   const { mutate: unpinAndMoveThread } = useUnpinAndMoveThread();
 
   return useCallback(
-    ({ thread, sectionId }: MoveThreadToSectionRequest) => {
-      if (thread.pinnedAt !== null) {
-        if (thread.sectionId === sectionId) {
-          unpinThread({ id: thread.id });
-        } else {
-          unpinAndMoveThread({ id: thread.id, sectionId });
+    ({ sectionId, thread }: MoveToSectionInput) => {
+      if (thread.pinnedAt === null) {
+        if (thread.sectionId !== sectionId) {
+          updateThread({ id: thread.id, sectionId });
         }
-      } else if (thread.sectionId !== sectionId) {
-        updateThread({ id: thread.id, sectionId });
+        return;
+      }
+      if (thread.sectionId === sectionId) {
+        unpinThread({ id: thread.id });
+      } else {
+        unpinAndMoveThread({ id: thread.id, sectionId });
       }
     },
     [unpinAndMoveThread, unpinThread, updateThread],
   );
 }
 
-export function useReorderPinnedThread() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
+function useThreadReadStateMutation(
+  mode: "read" | "unread",
+  mutationFn: (input: ReadStateInput) => Promise<ThreadResponse>,
+) {
+  return useScopedMutation<
+    ThreadResponse,
+    ReadStateInput,
+    ThreadReadStateTransaction
+  >({
     meta: {
-      errorMessage: "Failed to reorder pinned threads.",
+      errorMessage:
+        mode === "read"
+          ? "Failed to mark thread read."
+          : "Failed to mark thread unread.",
       showErrorToast: false,
     },
-    mutationFn: ({
-      id,
-      previousThreadId,
-      nextThreadId,
-    }: ReorderPinnedThreadMutationRequest) =>
-      sdk.threads.reorderPinned({
-        threadId: id,
-        previousThreadId,
-        nextThreadId,
+    mutationFn: (input) => mutationFn(input),
+    onError: (_error, input, transaction, queryClient) => {
+      rollbackThreadReadStateTransaction({
+        queryClient,
+        threadId: input.threadId,
+        transaction,
+      });
+    },
+    onMutate: (input, queryClient) =>
+      beginThreadReadStateTransaction({
+        lastReadAt: mode === "read" ? Date.now() : null,
+        queryClient,
+        threadId: input.threadId,
       }),
-    onMutate: async (request): Promise<PinnedThreadOrderTransaction> =>
-      beginReorderPinnedThreadTransaction({ queryClient, request }),
-    onError: (_error, _variables, context) => {
-      rollbackReorderPinnedThreadTransaction({
-        queryClient,
-        transaction: context,
-      });
-    },
-    onSuccess: (orderedRoots) => {
-      applyReorderPinnedThreadResult({ orderedRoots, queryClient });
-    },
-  });
-}
-
-export function useArchiveThreadAndChildren({
-  sidebarAlreadyHidden = false,
-} = {}) {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to archive thread and children.",
-      lifecycleOperation: "archive_thread",
-      showErrorToast: false,
-    },
-    mutationFn: ({
-      id,
-      includeLive = true,
-    }: ArchiveThreadAndChildrenMutationRequest): Promise<ThreadArchiveAllResponse> =>
-      sdk.threads.archiveAll({ threadId: id, includeLive }),
-    onMutate: async ({ id, includeLive }): Promise<ArchiveThreadsTransaction | undefined> => {
-      // The sidebar hides each pending family separately. Its rollback only removes that family's filter.
-      if (sidebarAlreadyHidden) return;
-      return beginArchiveThreadAndChildrenTransaction({
-        queryClient,
-        threadId: id,
-        includeLive,
-      });
-    },
-    onError: (_error, _variables, context) => {
-      rollbackArchiveThreadsTransaction({ queryClient, transaction: context });
-    },
-    onSuccess: ({ archivedThreadIds }) => {
-      if (!sidebarAlreadyHidden) return;
-      applyArchivedThreadIds({ queryClient, threadIds: archivedThreadIds });
-    },
-    onSettled: (data, _error, _variables, context) => {
-      settleArchiveThreadsTransaction({
-        queryClient,
-        response: data,
-        transaction: context,
-      });
-    },
-  });
-}
-
-export function useUnarchiveThread() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to unarchive thread.",
-    },
-    mutationFn: ({
-      id,
-      keepParent,
-      withChildren,
-    }: ThreadMutationRequest & {
-      keepParent?: boolean;
-      withChildren?: boolean;
-    }) => sdk.threads.unarchive({ threadId: id, keepParent, withChildren }),
-    onMutate: async ({ id }): Promise<ThreadListMutationTransaction> =>
-      beginUnarchiveThreadTransaction({ queryClient, threadId: id }),
-    onError: (_error, variables, context) => {
-      rollbackUnarchiveThreadTransaction({
-        queryClient,
-        threadId: variables.id,
-        transaction: context,
-      });
-    },
-    onSettled: (_data, _error, variables) => {
-      settleThreadListMembershipMutation({
-        queryClient,
-        threadId: variables.id,
-      });
-    },
-  });
-}
-
-export function useDeleteThread() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to delete thread.",
-    },
-    mutationFn: async ({
-      childThreadsConfirmed,
-      id,
-    }: DeleteThreadMutationRequest) => {
-      await sdk.threads.delete({ childThreadsConfirmed, threadId: id });
-    },
-    onMutate: async ({ id }): Promise<DeleteThreadTransaction> =>
-      beginDeleteThreadTransaction({ queryClient, threadId: id }),
-    onError: (_error, variables, context) => {
-      rollbackDeleteThreadTransaction({
-        queryClient,
-        threadId: variables.id,
-        transaction: context,
-      });
-    },
-    onSettled: (_data, _error, variables, context) => {
-      settleDeleteThreadTransaction({
-        queryClient,
-        threadId: variables.id,
-        transaction: context,
-      });
+    onSuccess: (thread, _input, _context, queryClient) => {
+      applyThreadReadStateResult({ queryClient, thread });
     },
   });
 }
 
 export function useMarkThreadRead() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to mark thread read.",
-      showErrorToast: false,
-    },
-    mutationFn: (input: ThreadReadMutationInput) => sdk.threads.markRead(input),
-    onMutate: (input): Promise<ThreadReadStateTransaction> =>
-      beginThreadReadStateTransaction({
-        lastReadAt: Date.now(),
-        queryClient,
-        threadId: input.threadId,
-      }),
-    onError: (_error, input, context) => {
-      rollbackThreadReadStateTransaction({
-        queryClient,
-        threadId: input.threadId,
-        transaction: context,
-      });
-    },
-    onSuccess: (thread) => {
-      applyThreadReadStateResult({ queryClient, thread });
-    },
-  });
+  return useThreadReadStateMutation("read", (input) =>
+    sdk.threads.markRead(input),
+  );
 }
 
 export function useMarkThreadUnread() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to mark thread unread.",
-      showErrorToast: false,
-    },
-    mutationFn: (input: ThreadReadMutationInput) =>
-      sdk.threads.markUnread(input),
-    onMutate: (input): Promise<ThreadListMutationTransaction> =>
-      beginThreadReadStateTransaction({
-        lastReadAt: null,
-        queryClient,
-        threadId: input.threadId,
-      }),
-    onError: (_error, input, context) => {
-      rollbackThreadListMutationTransaction({
-        queryClient,
-        threadId: input.threadId,
-        transaction: context,
-      });
-    },
-    onSuccess: (thread) => {
-      applyThreadReadStateResult({ queryClient, thread });
-    },
-  });
+  return useThreadReadStateMutation("unread", (input) =>
+    sdk.threads.markUnread(input),
+  );
 }

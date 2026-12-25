@@ -28,14 +28,14 @@ import type {
   SecondaryPanelTabReorderHandler,
 } from "@/components/right-panel/store/tab-ops";
 import { TabPill } from "@/components/ui/tab-pill";
-import type { AppShortcutPresentation } from "@/lib/app-keybindings";
+import type { AppShortcutPresentation } from "@/lib/settings/shortcuts";
 import {
   CHROME_ROW_CLASS,
   MACOS_CHROME_CONTROL_AXIS_CLASS,
   MACOS_WINDOW_DRAG_CLASS,
   MACOS_WINDOW_NO_DRAG_CLASS,
 } from "@/lib/room-desktop";
-import type { SplitSide } from "@/lib/split-layout";
+import type { SplitSide } from "@/lib/split/layout";
 import { PaneArrangementButton } from "@/views/thread-detail/PaneMaximizeButton";
 import {
   PANEL_COLLAPSE_TRANSITION_CLASS,
@@ -99,11 +99,11 @@ export function PanelEdgeResizeHandle({
         isConversationCollapsed ? "cursor-default" : "cursor-col-resize",
         matchesSplitDividers
           ? [
-              "bg-border-seam hover:bg-ring/40",
+              "bg-border-seam hover:bg-foreground/40",
               interactive
                 ? "w-px opacity-100"
                 : "pointer-events-none w-0 opacity-0",
-              resizing && "bg-ring/40",
+              resizing && "bg-foreground/40",
             ]
           : [
               "bg-transparent",

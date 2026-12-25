@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { drizzle } from "drizzle-orm/better-sqlite3";
+import { registerEventStatusSqlFunctions } from "./data/event-status-sql.js";
 import { registerHostPathSqlFunctions } from "./data/host-path-sql.js";
 import * as schema from "./schema.js";
 
@@ -54,7 +55,8 @@ interface TimedStatementOperationArgs<TValue> {
 }
 
 const DEFAULT_SLOW_DB_QUERY_LOG_THRESHOLD_MS = 100;
-export const SQLITE_CACHE_SIZE_KIB = 262_144;
+export const SQLITE_CACHE_SIZE_KIB =
+  process.platform === "linux" ? 32_768 : 262_144;
 export const SQLITE_MMAP_SIZE_BYTES = 1_073_741_824;
 export const SQLITE_BUSY_TIMEOUT_MS = 5_000;
 export const SQLITE_WAL_AUTOCHECKPOINT_PAGES = 4_000;
@@ -592,6 +594,7 @@ export function createConnection(
   } catch {
     sqlite.pragma("optimize");
   }
+  registerEventStatusSqlFunctions(sqlite);
   registerHostPathSqlFunctions(sqlite);
   instrumentSqliteClient(sqlite, options);
 

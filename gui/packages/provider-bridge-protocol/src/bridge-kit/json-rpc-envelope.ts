@@ -1,12 +1,12 @@
 import { z } from "zod";
 
-const recordSchema = z.record(z.string(), z.unknown());
+const anyRecordSchema = z.record(z.string(), z.unknown());
 
 export const jsonRpcEnvelopeSchema = z
   .object({
     jsonrpc: z.literal("2.0"),
     method: z.string(),
-    params: recordSchema.optional(),
+    params: anyRecordSchema.optional(),
   })
   .passthrough();
 
@@ -37,6 +37,12 @@ export const threadIdentityEnvelopeSchema = z
   })
   .passthrough();
 
+const contextWindowUsageBodySchema = z.object({
+  usedTokens: z.number().nullable(),
+  modelContextWindow: z.number().nullable(),
+  estimated: z.boolean(),
+});
+
 export const threadContextWindowUsageEnvelopeSchema = z
   .object({
     jsonrpc: z.literal("2.0"),
@@ -44,11 +50,7 @@ export const threadContextWindowUsageEnvelopeSchema = z
     params: z
       .object({
         threadId: z.string().optional(),
-        contextWindowUsage: z.object({
-          usedTokens: z.number().nullable(),
-          modelContextWindow: z.number().nullable(),
-          estimated: z.boolean(),
-        }),
+        contextWindowUsage: contextWindowUsageBodySchema,
       })
       .passthrough(),
   })

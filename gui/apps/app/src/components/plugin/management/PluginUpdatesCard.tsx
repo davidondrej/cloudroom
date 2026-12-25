@@ -1,34 +1,91 @@
-import { useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useState, type ReactNode } from "react";
 import { UPDATE_ACTION_ICON } from "@cloudroom/domain/update-state";
 import { Button } from "@cloudroom/shared-ui/button";
-import { Icon } from "@cloudroom/shared-ui/icon";
-import { pluginToast } from "@/components/plugin/PluginNotificationDescription";
+import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { invalidatePluginList } from "@/hooks/cache-owners/plugin-cache-owner";
 import { applyPluginUpdate } from "@/hooks/queries/plugin-catalog-queries";
 import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
-import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
+import { pluginAdminErrorMessage } from "@/lib/display/errors";
+import { pluginToast } from "../PluginNotificationDescription";
 import { DetailsDisclosure, displayPluginVersion } from "./plugin-ui";
 import { UpdatePluginDialog } from "./UpdatePluginDialog";
 
 export function pluginHasUpdateSurfaces(plugin: PluginListItem): boolean {
-  if (plugin.source.startsWith("builtin:")) return false;
-  return plugin.provenance === "direct" || plugin.provenance === "catalog";
+  return (
+    !plugin.source.startsWith("builtin:") &&
+    (plugin.provenance === "direct" || plugin.provenance === "catalog")
+  );
 }
 
-function pluginCompatibilityBlockedVersion(
-  plugin: PluginListItem,
-): string | null {
-  if (!pluginHasUpdateSurfaces(plugin)) return null;
-  return plugin.updateState.availableVersion === null
-    ? plugin.updateState.blockedVersion
-    : null;
+function formatSentence(text: string): string {
+  const trimmed = text.trim();
+  const titled = trimmed.slice(0, 1).toUpperCase() + trimmed.slice(1);
+  return /[.!?]$/u.test(titled) ? titled : `${titled}.`;
 }
 
-function sentence(value: string): string {
-  const trimmed = value.trim();
-  const capitalized = `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}`;
-  return /[.!?]$/u.test(capitalized) ? capitalized : `${capitalized}.`;
+function useRetryPluginUpdate(plugin: PluginListItem) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    meta: { showErrorToast: false },
+    mutationFn: () => applyPluginUpdate(fetch, plugin.id),
+    onSuccess: (result) => {
+      invalidatePluginList({ queryClient });
+      if (result.outcome === "rolled-back") {
+        const fallback = `${displayPluginVersion(plugin.version)} was restored.`;
+        pluginToast.error(
+          "Plugin update failed",
+          plugin,
+          "installed",
+          result.detail ?? fallback,
+        );
+      } else if (result.applied) {
+        const detail =
+          result.to === null
+            ? undefined
+            : `Now running ${displayPluginVersion(result.to.display)}.`;
+        pluginToast.success("Plugin updated", plugin, "installed", detail);
+      } else {
+        pluginToast.message("Plugin is up to date", plugin, "installed");
+      }
+    },
+    onError: (err) => {
+      pluginToast.error(
+        "Plugin update failed",
+        plugin,
+        "installed",
+        pluginAdminErrorMessage(err),
+      );
+    },
+  });
+}
+
+function StatusRow({
+  ariaLabel,
+  icon,
+  iconToneClass,
+  children,
+}: {
+  ariaLabel: string;
+  icon: IconName;
+  iconToneClass: string;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      role="status"
+      aria-label={ariaLabel}
+      className="flex min-w-0 items-start gap-2.5"
+    >
+      <Icon
+        name={icon}
+        className={cn("mt-0.5 size-4 shrink-0", iconToneClass)}
+        aria-hidden
+      />
+      <div className="min-w-0">{children}</div>
+    </div>
+  );
 }
 
 export function PluginDetailReleaseControl({
@@ -36,70 +93,16 @@ export function PluginDetailReleaseControl({
 }: {
   plugin: PluginListItem;
 }) {
-  const [detailsOpen, setDetailsOpen] = useState(false);
-  const queryClient = useQueryClient();
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const retry = useRetryPluginUpdate(plugin);
   const availableVersion = plugin.updateState.availableVersion;
-  const failure = plugin.updateState.lastFailure;
-  const retry = useMutation({
-    meta: { showErrorToast: false },
-    mutationFn: () => applyPluginUpdate(fetch, plugin.id),
-    onSuccess: (result) => {
-      invalidatePluginList({ queryClient });
-      if (result.outcome === "rolled-back") {
-        pluginToast.error(
-          "Plugin update failed",
-          plugin,
-          "installed",
-          result.detail ??
-            `${displayPluginVersion(plugin.version)} was restored.`,
-        );
-      } else if (result.applied) {
-        pluginToast.success(
-          "Plugin updated",
-          plugin,
-          "installed",
-          result.to === null
-            ? undefined
-            : `Now running ${displayPluginVersion(result.to.display)}.`,
-        );
-      } else {
-        pluginToast.message("Plugin is up to date", plugin, "installed");
-      }
-    },
-    onError: (error) => {
-      pluginToast.error(
-        "Plugin update failed",
-        plugin,
-        "installed",
-        pluginAdminErrorMessage(error),
-      );
-    },
-  });
 
-  if (!pluginHasUpdateSurfaces(plugin)) return null;
-  if (availableVersion === null) return null;
-
-  if (failure !== null) {
-    return (
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        className="h-6 px-2 text-xs"
-        disabled={retry.isPending}
-        aria-busy={retry.isPending}
-        aria-label={`Retry update to ${displayPluginVersion(availableVersion)}`}
-        onClick={() => retry.mutate()}
-      >
-        {retry.isPending ? (
-          <Icon name="Spinner" className="size-3.5 animate-spin" aria-hidden />
-        ) : (
-          <Icon name="RotateCcw" className="size-3.5" aria-hidden />
-        )}
-        Retry
-      </Button>
-    );
+  if (!pluginHasUpdateSurfaces(plugin) || availableVersion === null) {
+    return null;
   }
+
+  const targetLabel = displayPluginVersion(availableVersion);
+  const isRetry = plugin.updateState.lastFailure !== null;
 
   return (
     <>
@@ -108,17 +111,38 @@ export function PluginDetailReleaseControl({
         variant="outline"
         size="sm"
         className="h-6 px-2 text-xs"
-        aria-label={`Update ${plugin.name ?? plugin.id} to ${displayPluginVersion(availableVersion)}`}
-        onClick={() => setDetailsOpen(true)}
+        disabled={isRetry ? retry.isPending : false}
+        aria-busy={isRetry ? retry.isPending : undefined}
+        aria-label={
+          isRetry
+            ? `Retry update to ${targetLabel}`
+            : `Update ${plugin.name ?? plugin.id} to ${targetLabel}`
+        }
+        onClick={isRetry ? () => retry.mutate() : () => setDialogOpen(true)}
       >
-        <Icon name={UPDATE_ACTION_ICON} className="size-3.5" aria-hidden />
-        Update
+        <Icon
+          name={
+            isRetry
+              ? retry.isPending
+                ? "Spinner"
+                : "RotateCcw"
+              : UPDATE_ACTION_ICON
+          }
+          className={cn(
+            "size-3.5",
+            isRetry && retry.isPending && "animate-spin",
+          )}
+          aria-hidden
+        />
+        {isRetry ? "Retry" : "Update"}
       </Button>
-      <UpdatePluginDialog
-        plugin={plugin}
-        open={detailsOpen}
-        onOpenChange={setDetailsOpen}
-      />
+      {!isRetry ? (
+        <UpdatePluginDialog
+          plugin={plugin}
+          open={dialogOpen}
+          onOpenChange={setDialogOpen}
+        />
+      ) : null}
     </>
   );
 }
@@ -128,60 +152,52 @@ export function PluginDetailReleaseStatus({
 }: {
   plugin: PluginListItem;
 }) {
-  const failure = plugin.updateState.lastFailure;
-  const blockedVersion = pluginCompatibilityBlockedVersion(plugin);
-  const blockedReasons = plugin.updateState.blockedReasons;
-
   if (!pluginHasUpdateSurfaces(plugin)) return null;
 
-  if (failure !== null) {
+  const {
+    availableVersion,
+    blockedReasons,
+    blockedVersion,
+    detail,
+    lastFailure,
+    outcome,
+  } = plugin.updateState;
+
+  if (lastFailure !== null) {
     return (
-      <div
-        role="status"
-        aria-label="Update failed"
-        className="flex min-w-0 items-start gap-2.5"
+      <StatusRow
+        ariaLabel="Update failed"
+        icon="CircleX"
+        iconToneClass="text-destructive"
       >
-        <Icon
-          name="CircleX"
-          className="mt-0.5 size-4 shrink-0 text-destructive"
-          aria-hidden
-        />
-        <p className="min-w-0 text-xs leading-relaxed text-muted-foreground">
+        <p className="text-xs leading-relaxed text-muted-foreground">
           Cloudroom couldn&rsquo;t activate{" "}
-          {displayPluginVersion(failure.version)}. It restored{" "}
+          {displayPluginVersion(lastFailure.version)}. It restored{" "}
           {displayPluginVersion(plugin.version)} and its data.
         </p>
-      </div>
+      </StatusRow>
     );
   }
 
-  if (
-    plugin.updateState.outcome === "unavailable" &&
-    plugin.updateState.detail !== null
-  ) {
+  if (outcome === "unavailable" && detail !== null) {
     return (
-      <div
-        role="status"
-        aria-label="Update needs attention"
-        className="flex min-w-0 items-start gap-2.5"
+      <StatusRow
+        ariaLabel="Update needs attention"
+        icon="AlertTriangle"
+        iconToneClass="text-warning"
       >
-        <Icon
-          name="AlertTriangle"
-          className="mt-0.5 size-4 shrink-0 text-warning"
-          aria-hidden
-        />
-        <p className="min-w-0 text-xs leading-relaxed text-muted-foreground">
-          {plugin.updateState.detail}
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          {detail}
         </p>
-      </div>
+      </StatusRow>
     );
   }
 
-  if (plugin.updateState.availableVersion !== null) {
+  if (availableVersion !== null) {
     return (
       <div role="status" className="flex min-w-0 items-baseline gap-2">
         <span className="font-mono text-xs text-foreground">
-          {displayPluginVersion(plugin.updateState.availableVersion)}
+          {displayPluginVersion(availableVersion)}
         </span>
         <span className="text-xs text-muted-foreground">Available</span>
       </div>
@@ -189,37 +205,35 @@ export function PluginDetailReleaseStatus({
   }
 
   if (blockedVersion === null) return null;
+
+  const [firstReason, ...extraReasons] = blockedReasons;
+  const headline =
+    firstReason !== undefined
+      ? formatSentence(firstReason)
+      : `${displayPluginVersion(blockedVersion)} isn’t compatible with this Cloudroom version.`;
+
   return (
-    <div
-      role="status"
-      aria-label="Update blocked"
-      className="flex min-w-0 items-start gap-2.5"
+    <StatusRow
+      ariaLabel="Update blocked"
+      icon="AlertTriangle"
+      iconToneClass="text-warning"
     >
-      <Icon
-        name="AlertTriangle"
-        className="mt-0.5 size-4 shrink-0 text-warning"
-        aria-hidden
-      />
-      <div className="min-w-0">
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          {blockedReasons[0] === undefined
-            ? `${displayPluginVersion(blockedVersion)} isn’t compatible with this Cloudroom version.`
-            : sentence(blockedReasons[0])}{" "}
-          {displayPluginVersion(plugin.version)} remains installed. Keep using
-          it and check again when a compatible plugin version is available.
-        </p>
-        {blockedReasons.length > 1 ? (
-          <div className="mt-1.5">
-            <DetailsDisclosure summary="Other requirements">
-              <ul className="space-y-1 text-foreground">
-                {blockedReasons.slice(1).map((reason) => (
-                  <li key={reason}>{sentence(reason)}</li>
-                ))}
-              </ul>
-            </DetailsDisclosure>
-          </div>
-        ) : null}
-      </div>
-    </div>
+      <p className="text-xs leading-relaxed text-muted-foreground">
+        {headline} {displayPluginVersion(plugin.version)} remains installed.
+        Keep using it and check again when a compatible plugin version is
+        available.
+      </p>
+      {extraReasons.length > 0 ? (
+        <div className="mt-1.5">
+          <DetailsDisclosure summary="Other requirements">
+            <ul className="space-y-1 text-foreground">
+              {extraReasons.map((reason) => (
+                <li key={reason}>{formatSentence(reason)}</li>
+              ))}
+            </ul>
+          </DetailsDisclosure>
+        </div>
+      ) : null}
+    </StatusRow>
   );
 }

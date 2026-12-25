@@ -8,16 +8,17 @@ import type {
   PendingInteractionPayload,
   PendingInteractionResolution,
 } from "@cloudroom/domain";
+import type { AcpDialect } from "./dialect.js";
 import { toolKindPresentation } from "./presentation.js";
 import {
+  classifyAcpToolCall as classifyOperation,
+  extractAcpCommand,
+  extractAcpToolCallPaths,
+  resolveAcpFileChangeWriteScope,
   type AcpToolCallOperation,
   type AcpToolCallOperationInput,
   type AcpToolCallOperationOptions,
   type AcpToolCallPathOptions,
-  classifyAcpToolCall as classifyAcpToolCallOperation,
-  extractAcpCommand,
-  extractAcpToolCallPaths,
-  resolveAcpFileChangeWriteScope,
 } from "./tool-call-operation.js";
 import {
   classifyAcpToolCall,
@@ -30,20 +31,18 @@ import {
   type AcpToolCallUpdateEvent,
   type AcpToolKind,
 } from "./wire.js";
-import type { AcpDialect } from "./dialect.js";
 
-type AcpDialectToolCallClassifier = NonNullable<AcpDialect["classifyToolCall"]>;
-
-type ToolUseApprovalSubject = Extract<
+type DialectClassifier = NonNullable<AcpDialect["classifyToolCall"]>;
+type ToolUseSubject = Extract<
   PendingInteractionApprovalSubject,
   { kind: "tool_use" }
 >;
 
-interface AcpPermissionResponse {
+interface PermissionDecisionPayload {
   decision: "allow_once" | "allow_for_session" | "deny";
 }
 
-interface AcpPermissionToolCall extends AcpToolCallOperationInput {
+interface PermissionToolCallContext extends AcpToolCallOperationInput {
   toolCallId: string;
   kind?: AcpToolKind | undefined;
   rawKind?: string | undefined;
@@ -51,86 +50,100 @@ interface AcpPermissionToolCall extends AcpToolCallOperationInput {
   injectedTool?: AcpInjectedTool | undefined;
 }
 
-function rawInputCommand(rawInput: unknown): string | undefined {
-  return extractAcpCommand({ rawInput });
-}
-
-// The args JSON the agent streamed into a call that has not run yet; never its output.
-function streamedArgsCommand(
+function parseStreamedCommandArgs(
   started: AcpToolCallUpdateEvent,
 ): string | undefined {
-  const entry = started.content?.length === 1 ? started.content[0] : undefined;
   if (
-    entry?.type !== "content" ||
     started.rawOutput !== undefined ||
     started.status === "completed" ||
-    started.status === "failed"
+    started.status === "failed" ||
+    started.content?.length !== 1
   ) {
     return undefined;
   }
-  const text = extractAcpContentText(entry.content);
+  const block = started.content[0];
+  if (block?.type !== "content") {
+    return undefined;
+  }
+  const rawText = extractAcpContentText(block.content);
+  if (rawText === undefined) {
+    return undefined;
+  }
   try {
-    return text === undefined ? undefined : rawInputCommand(JSON.parse(text));
+    return extractAcpCommand({ rawInput: JSON.parse(rawText) });
   } catch {
     return undefined;
   }
 }
 
-function classifyAcpPermission(
-  toolCall: AcpPermissionToolCall,
-  options: AcpToolCallOperationOptions | undefined,
+function resolvePermissionOperation(
+  toolCall: PermissionToolCallContext,
+  options: AcpToolCallOperationOptions,
   streamedArgsTitle: string | undefined,
 ): AcpToolCallOperation {
-  const own = classifyAcpToolCallOperation(toolCall, options);
+  const direct = classifyOperation(toolCall, options);
   const started = toolCall.startedToolCall;
-  const operation =
-    own.kind !== "generic" || !started
-      ? own
-      : classifyAcpToolCallOperation(started, options);
+  const chosen =
+    direct.kind === "generic" && started
+      ? classifyOperation(started, options)
+      : direct;
+
   if (
     !started ||
-    operation.kind !== "command" ||
-    operation.command !== streamedArgsTitle
+    chosen.kind !== "command" ||
+    chosen.command !== streamedArgsTitle
   ) {
-    return operation;
+    return chosen;
   }
-  const source = operation === own ? toolCall : started;
-  if (rawInputCommand(source.rawInput) !== undefined) {
-    return operation;
+
+  const origin = chosen === direct ? toolCall : started;
+  if (extractAcpCommand({ rawInput: origin.rawInput }) !== undefined) {
+    return chosen;
   }
-  // Kimi asks before it sends rawInput, so the title is just "Bash" and the command is only in the streamed args (#2433).
-  const command =
-    rawInputCommand(toolCall.rawInput) ??
-    rawInputCommand(started.rawInput) ??
-    streamedArgsCommand(started);
-  return command === undefined ? operation : { kind: "command", command };
+
+  const recoveredCommand =
+    extractAcpCommand({ rawInput: toolCall.rawInput }) ??
+    extractAcpCommand({ rawInput: started.rawInput }) ??
+    parseStreamedCommandArgs(started);
+  return recoveredCommand !== undefined
+    ? { kind: "command", command: recoveredCommand }
+    : chosen;
 }
 
-function permissionToolCallEvent(
-  toolCall: AcpPermissionToolCall,
+function toSyntheticToolEvent(
+  toolCall: PermissionToolCallContext,
 ): AcpToolCallUpdateEvent {
-  return {
+  const event: AcpToolCallUpdateEvent = {
     sessionUpdate: "tool_call",
     toolCallId: toolCall.toolCallId,
-    ...(toolCall.title !== undefined ? { title: toolCall.title } : {}),
-    ...(toolCall.kind !== undefined ? { kind: toolCall.kind } : {}),
-    ...(toolCall.rawKind !== undefined ? { rawKind: toolCall.rawKind } : {}),
-    ...(toolCall.content !== undefined
-      ? { content: [...toolCall.content] }
-      : {}),
-    ...(toolCall.locations !== undefined
-      ? { locations: [...toolCall.locations] }
-      : {}),
-    ...(toolCall.rawInput !== undefined ? { rawInput: toolCall.rawInput } : {}),
   };
+  if (toolCall.title !== undefined) {
+    event.title = toolCall.title;
+  }
+  if (toolCall.kind !== undefined) {
+    event.kind = toolCall.kind;
+  }
+  if (toolCall.rawKind !== undefined) {
+    event.rawKind = toolCall.rawKind;
+  }
+  if (toolCall.content !== undefined) {
+    event.content = [...toolCall.content];
+  }
+  if (toolCall.locations !== undefined) {
+    event.locations = [...toolCall.locations];
+  }
+  if (toolCall.rawInput !== undefined) {
+    event.rawInput = toolCall.rawInput;
+  }
+  return event;
 }
 
-function buildToolUseSubject(
-  toolCall: AcpPermissionToolCall | undefined,
-  options: AcpToolCallPathOptions | undefined,
-  dialectClassify: AcpDialectToolCallClassifier | undefined,
-): ToolUseApprovalSubject {
-  if (toolCall === undefined) {
+function describeToolUseSubject(
+  toolCall: PermissionToolCallContext | undefined,
+  pathOptions: AcpToolCallPathOptions,
+  dialectClassifier: DialectClassifier | undefined,
+): ToolUseSubject {
+  if (!toolCall) {
     return {
       kind: "tool_use",
       itemId: "acp-permission",
@@ -141,98 +154,119 @@ function buildToolUseSubject(
       }),
     };
   }
-  const classify = (event: AcpToolCallUpdateEvent) =>
-    (toolCall.injectedTool === undefined
-      ? dialectClassify?.(event)
-      : undefined) ??
-    classifyAcpToolCall(event, toolCall.injectedTool, options);
-  const own = classify(permissionToolCallEvent(toolCall));
-  const described =
-    own.presentation.title === undefined && toolCall.startedToolCall
-      ? classify(toolCall.startedToolCall)
-      : own;
+  const classifyOne = (event: AcpToolCallUpdateEvent) => {
+    const dialectHit =
+      toolCall.injectedTool === undefined
+        ? dialectClassifier?.(event)
+        : undefined;
+    return (
+      dialectHit ??
+      classifyAcpToolCall(event, toolCall.injectedTool, pathOptions)
+    );
+  };
+  const primary = classifyOne(toSyntheticToolEvent(toolCall));
+  const resolved =
+    primary.presentation.title === undefined && toolCall.startedToolCall
+      ? classifyOne(toolCall.startedToolCall)
+      : primary;
+  const toolName =
+    resolved.item.type === "tool"
+      ? resolved.item.tool
+      : (toolCall.kind ?? toolCall.startedToolCall?.kind ?? resolved.item.type);
   return {
     kind: "tool_use",
     itemId: toolCall.toolCallId,
-    tool:
-      described.item.type === "tool"
-        ? described.item.tool
-        : (toolCall.kind ??
-          toolCall.startedToolCall?.kind ??
-          described.item.type),
-    presentation: described.presentation,
+    tool: toolName,
+    presentation: resolved.presentation,
   };
 }
 
-function permissionReason(
-  toolCall: AcpPermissionToolCall | undefined,
-): string | undefined {
-  if (toolCall === undefined || toolCall.content === undefined) {
-    return undefined;
+function extractPermissionReason(
+  toolCall: PermissionToolCallContext | undefined,
+): string | null {
+  if (!toolCall?.content) {
+    return null;
   }
-  return extractAcpToolCallOutputText({
-    sessionUpdate: "tool_call",
-    toolCallId: toolCall.toolCallId,
-    content: [...toolCall.content],
-  });
+  return (
+    extractAcpToolCallOutputText({
+      sessionUpdate: "tool_call",
+      toolCallId: toolCall.toolCallId,
+      content: [...toolCall.content],
+    }) ?? null
+  );
 }
 
 export function buildAcpApprovalDecisions(
   options: readonly { kind: AcpPermissionOptionKind }[],
 ): PendingInteractionApprovalDecision[] {
-  const kinds = new Set(options.map((option) => option.kind));
-  const decisions: PendingInteractionApprovalDecision[] = [];
-  if (kinds.has("allow_once")) {
-    decisions.push("allow_once");
+  let hasAllowOnce = false;
+  let hasAllowAlways = false;
+  let hasReject = false;
+  for (const option of options) {
+    if (option.kind === "allow_once") {
+      hasAllowOnce = true;
+    } else if (option.kind === "allow_always") {
+      hasAllowAlways = true;
+    } else if (
+      option.kind === "reject_once" ||
+      option.kind === "reject_always"
+    ) {
+      hasReject = true;
+    }
   }
-  if (kinds.has("allow_always")) {
-    decisions.push("allow_for_session");
+  const out: PendingInteractionApprovalDecision[] = [];
+  if (hasAllowOnce) {
+    out.push("allow_once");
   }
-  if (kinds.has("reject_once") || kinds.has("reject_always")) {
-    decisions.push("deny");
+  if (hasAllowAlways) {
+    out.push("allow_for_session");
   }
-  return decisions.length > 0 ? decisions : ["deny"];
+  if (hasReject) {
+    out.push("deny");
+  }
+  return out.length > 0 ? out : ["deny"];
 }
 
 export function buildAcpPermissionInteractionPayload(args: {
-  toolCall: AcpPermissionToolCall | undefined;
+  toolCall: PermissionToolCallContext | undefined;
   options: readonly { kind: AcpPermissionOptionKind }[];
   cwd?: string | undefined;
-  classifyToolCall?: AcpDialectToolCallClassifier | undefined;
-  // The bare title of the agent's own call that has its command only in the streamed args.
+  classifyToolCall?: DialectClassifier | undefined;
   streamedArgsTitle?: string | undefined;
   commandTitleInCodeTicks?: boolean | undefined;
 }): PendingInteractionPayload {
-  const toolCall = args.toolCall;
-  const pathOptions = { cwd: args.cwd };
+  const { toolCall } = args;
+  const pathOptions: AcpToolCallPathOptions = { cwd: args.cwd };
   const availableDecisions = buildAcpApprovalDecisions(args.options);
-  const reason = permissionReason(toolCall) ?? null;
+  const reason = extractPermissionReason(toolCall);
+
   const operation = toolCall
-    ? classifyAcpPermission(
+    ? resolvePermissionOperation(
         toolCall,
         {
-          ...pathOptions,
+          cwd: args.cwd,
           commandTitleInCodeTicks: args.commandTitleInCodeTicks,
         },
         args.streamedArgsTitle,
       )
     : undefined;
+
   if (toolCall && operation?.kind === "file_change") {
-    const ownPaths = extractAcpToolCallPaths(toolCall, pathOptions);
+    const directPaths = extractAcpToolCallPaths(toolCall, pathOptions);
+    const scopePaths = directPaths.length > 0 ? directPaths : operation.paths;
     return {
       kind: "approval",
       subject: {
         kind: "file_change",
         itemId: toolCall.toolCallId,
-        writeScope: resolveAcpFileChangeWriteScope(
-          ownPaths.length > 0 ? ownPaths : operation.paths,
-        ),
+        writeScope: resolveAcpFileChangeWriteScope(scopePaths),
         sessionGrant: null,
       },
       reason,
       availableDecisions,
     };
   }
+
   if (toolCall && operation?.kind === "command") {
     return {
       kind: "approval",
@@ -248,9 +282,14 @@ export function buildAcpPermissionInteractionPayload(args: {
       availableDecisions,
     };
   }
+
   return {
     kind: "approval",
-    subject: buildToolUseSubject(toolCall, pathOptions, args.classifyToolCall),
+    subject: describeToolUseSubject(
+      toolCall,
+      pathOptions,
+      args.classifyToolCall,
+    ),
     reason,
     availableDecisions,
   };
@@ -259,7 +298,7 @@ export function buildAcpPermissionInteractionPayload(args: {
 export function resolveAcpPermissionDecision(args: {
   payload: PendingInteractionPayload;
   resolution: PendingInteractionResolution;
-}): AcpPermissionResponse | null {
+}): PermissionDecisionPayload | null {
   if (
     !isApprovalPendingInteractionPayload(args.payload) ||
     !isApprovalPendingInteractionResolution(args.resolution)

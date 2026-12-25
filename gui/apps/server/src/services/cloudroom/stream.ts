@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { reasoningLevelSchema, type Thread, type ThreadEventType } from "@cloudroom/domain";
 import { CloudroomClient, CloudroomConnectionError, CloudroomError, type Session, type SessionRecord } from "./client.js";
@@ -18,13 +19,14 @@ import {
 import { codexOutage } from "./openai-status.js";
 import { connectionFailure, connectionOrReplayFailed, continuedFrom, sessionNotFound, young } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
-import { openHostedBrowserTab } from "./hosting-tab.js";
+import { hostedSiteSchema, openHostedBrowserTab } from "./hosting-tab.js";
 import { sandboxThread } from "./sandboxes.js";
 import { binding, bindings, commands, saveBinding, saveStatus, statusOf, unstartedTurn, type Binding } from "./store.js";
 import { saveCloudImages } from "./teleport-local.js";
 import type { CloudTransfers } from "./transfers.js";
 
 export interface StreamHooks {
+  deepapiConsent: (thread: string, id: string, signal: AbortSignal) => Promise<boolean>;
   currentUserArchive: (saved: Binding, client: CloudroomClient, sessionId: string, signal: AbortSignal) => Promise<Thread | null>;
 }
 
@@ -185,18 +187,22 @@ export class CloudStream {
     if (state !== "awake" || tries >= 5) { const s = this.rt.peek(threadId); if (s) s.cutOffTries = undefined; }
   }
 
-  /** The disk pill from Core's own measurement: a full disk shows it, a disk with space clears it. A refusal alone never
-   *  does, because older Cores also refuse uploads as "storage unsafe" while a sandbox stops. */
-  measureDisk(threadId: string, client: CloudroomClient): void {
-    this.rt.storage(client).then((storage) => {
-      if (!storage?.enabled) return;
-      const entry = this.rt.state(threadId);
-      if (storage.level === "normal") entry.disk = undefined;
-      else if (storage.level === "blocked" && storage.reason === "disk_capacity" && storage.workspace_total_bytes !== null && storage.workspace_available_bytes !== null) {
-        entry.disk = { paused: true, reason: "disk_capacity", usedBytes: storage.workspace_total_bytes - storage.workspace_available_bytes, totalBytes: storage.workspace_total_bytes };
-      } else return;
-      this.rt.notify(threadId);
-    }, () => {});
+  /** The disk notice from Core's own measurement: a low or full disk shows it, a disk with space clears it. A refusal alone
+   *  never does, because older Cores also refuse uploads as "storage unsafe" while a sandbox stops. Core measures once a
+   *  second and answers with its last reading, so once files left the disk (`freed`) this waits for the next one: with its
+   *  agent asleep, no record would correct an old one. */
+  async measureDisk(threadId: string, client: CloudroomClient, freed = false): Promise<void> {
+    const read = () => this.rt.storage(client).catch(() => null), until = Date.now() + 6_000;
+    let storage = await read();
+    const old = storage?.sampled_at;
+    while (freed && storage?.sampled_at === old && Date.now() < until) { await sleep(500); storage = await read(); }
+    if (!storage?.enabled) return;
+    const entry = this.rt.state(threadId);
+    if (storage.level === "normal") entry.disk = undefined;
+    else if (storage.reason === "disk_capacity" && storage.workspace_total_bytes !== null && storage.workspace_available_bytes !== null) {
+      entry.disk = { paused: storage.level === "blocked", reason: "disk_capacity", usedBytes: storage.workspace_total_bytes - storage.workspace_available_bytes, totalBytes: storage.workspace_total_bytes };
+    } else return;
+    this.rt.notify(threadId);
   }
 
   /** Records only say paused or not, so each one also reads the disk size for the card's meter. */
@@ -500,9 +506,18 @@ export class CloudStream {
     }
     if (move && move.success) this.rt.host.hooks.moveRequest?.(saved.threadId, move.data.project);
     if (teleportLocal) this.rt.host.hooks.teleportLocalRequest?.(saved.threadId, { expired: teleportLocalExpired });
+    if (record.kind === "deepapi_request" && fresh && acts(record) && this.rt.isHome(saved.threadId)) {
+      const request = z.object({ id: z.string(), card: z.string().uuid() }).safeParse(record.data);
+      if (request.success && /^consent_[0-9a-f]{24}$/.test(request.data.id)) {
+        const { id, card } = request.data;
+        void this.hooks.deepapiConsent(saved.threadId, card, signal).catch(() => false)
+          .then(output => client.answerChild(record.session_id, id, { output })).catch(() => {});
+      }
+    }
     if (record.kind === "secret_request") this.rt.secrets.follow(client, saved.threadId, record);
     if (record.kind === "computer_pick") this.rt.computerPicks.follow(client, saved.threadId, record);
     if (record.kind === "mac_access_request") this.rt.computerPicks.followMacAccess(client, saved.threadId, record);
+    if (record.kind === "access_unlock_request") this.rt.computerPicks.followAccessUnlock(client, saved.threadId, record);
     if (record.kind === "gpu_request" && fresh && acts(record)) this.rt.gpuApprovals.follow(saved.threadId, record);
     if (record.kind === "sandbox_resize_request" && fresh && acts(record)) this.rt.gpuApprovals.followResize(saved.threadId, record);
     if (record.kind === "hosted_deploy" && fresh && acts(record)) {
@@ -512,8 +527,8 @@ export class CloudStream {
       const deployed = z.object({ slug: z.string().min(1) }).safeParse(record.data);
       if (deployed.success) {
         void this.rt.sandboxes.hosting({ action: "list" }).then((reply) => {
-          const site = z.object({ sites: z.array(z.object({ slug: z.string(), url: z.string() })) }).parse(reply).sites.find((s) => s.slug === deployed.data.slug);
-          if (site) show(() => openHostedBrowserTab(this.rt.host.db, (id, revealTabId) => this.rt.host.notifyThread(id, ["tabs-changed"], { revealTabId }), saved.threadId, site.slug, site.url));
+          const site = z.object({ sites: z.array(hostedSiteSchema) }).parse(reply).sites.find((s) => s.slug === deployed.data.slug);
+          if (site) show(() => openHostedBrowserTab(this.rt.host.db, (id, revealTabId) => this.rt.host.notifyThread(id, ["tabs-changed"], { revealTabId }), saved.threadId, site));
         }).catch((error: unknown) => this.rt.host.warn("A deployed site's tab could not be opened", error, { threadId: saved.threadId }));
       }
     }

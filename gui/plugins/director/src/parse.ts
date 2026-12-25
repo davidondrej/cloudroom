@@ -29,7 +29,7 @@ const cleanId = (v: string | null | undefined) => {
   return /^thr_[a-zA-Z0-9_-]+$/.test(id) ? id : null;
 };
 
-const stripMd = (s: string) =>
+export const stripMd = (s: string) =>
   s.replace(/\*\*([^*]+)\*\*|__([^_]+)__|`([^`]+)`/g, (_, a, b, c) => a ?? b ?? c).replace(/\s+/g, " ").trim();
 
 const SHELL_WORD = /&&|\|\||[;|\n]|\d*>&\d+|\d*>>?|<|(?:[^\s'"|;&<>\\]|\\.|'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*")+/g;

@@ -5,8 +5,8 @@ import {
   listPanes,
   MAX_PANES,
   splitPane,
-} from "@/lib/split-layout";
-import type { SplitLayout } from "@/lib/split-layout";
+} from "@/lib/split/layout";
+import type { SplitLayout } from "@/lib/split/layout";
 import {
   applyThreadOpenToLayout,
   applyThreadPaneActionToLayout,

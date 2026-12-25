@@ -13,7 +13,7 @@ import type {
   ProviderUsageResponse,
 } from "@cloudroom/host-daemon-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import {
   hostProviderCliStatusQueryKey,
@@ -31,7 +31,7 @@ import {
   useSystemProviderStates,
 } from "./system-queries";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   RoomHttpError: class RoomHttpError extends Error {},
   sdk: {
     hosts: { providerCliStatus: vi.fn() },

@@ -10,20 +10,21 @@ import {
 import type { Host } from "@cloudroom/domain";
 import { makeHost as makeHostFixture } from "@cloudroom/test-helpers/domain-fixtures";
 import type { SystemConfigResponse } from "@cloudroom/server-contract";
-import type {
-  ProviderCliKey,
-  ProviderCliStatus,
-  ProviderCliStatusResponse,
+import {
+  HOST_DAEMON_PROTOCOL_VERSION,
+  type ProviderCliKey,
+  type ProviderCliStatus,
+  type ProviderCliStatusResponse,
 } from "@cloudroom/host-daemon-contract";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeSystemConfig } from "@/test/fixtures/system-config";
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
 import { MachineSettingsView } from "./MachineSettingsView";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     hosts: {
       delete: vi.fn(),
@@ -41,7 +42,7 @@ vi.mock("@/lib/sdk", () => ({
   },
 }));
 
-vi.mock("@/lib/ws", () => ({
+vi.mock("@/lib/net/socket", () => ({
   wsManager: { subscribe: vi.fn(), unsubscribe: vi.fn() },
 }));
 
@@ -272,6 +273,49 @@ describe("MachineSettingsView", () => {
 
     expect(await screen.findByText(/^Offline · last seen/u)).toBeDefined();
     expect(screen.queryByRole("img", { name: "Offline" })).toBeNull();
+  });
+
+  it("shows the repair command once a retrying machine's update stalls (#3421)", async () => {
+    vi.mocked(sdk.system.config).mockResolvedValue(
+      makeSystemConfig({
+        primaryHostId: "host_primary",
+        serverAccess: {
+          providers: [
+            {
+              id: "direct",
+              displayName: "Manual",
+              description: "",
+              pluginId: null,
+              availability: null,
+            },
+          ],
+          defaultProviderId: "direct",
+          effectiveUrl: "https://room.example.com",
+          urlSource: "setting",
+        },
+      }),
+    );
+    // Each rejected retry keeps updatedAt fresh; the last working session was 10 minutes ago.
+    vi.mocked(sdk.hosts.list).mockResolvedValue([
+      host({
+        status: "disconnected",
+        lastRejectedProtocolVersion: HOST_DAEMON_PROTOCOL_VERSION - 1,
+        lastSeenAt: Date.now() - 10 * 60_000,
+        updatedAt: Date.now(),
+      }),
+    ]);
+    stubSupportingFetches();
+
+    renderView();
+
+    expect(
+      await screen.findByText(
+        "curl -q -fsSg 'https://room.example.com/install.sh' | sh -s -- --repair --host-id 'host_remote'",
+      ),
+    ).toBeDefined();
+    expect(
+      screen.getByRole("button", { name: "Copy repair command" }),
+    ).toBeDefined();
   });
 
   it("shows an Update button for outdated provider CLIs on remote machines", async () => {

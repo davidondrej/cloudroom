@@ -23,11 +23,11 @@ import {
 } from "@/components/right-panel/store/tab-model";
 import { PluginPanelRightPanelHost } from "./PluginPanelRightPanelHost";
 import { getPluginPagePanelStateId } from "./plugin-page-panel-state";
-import { useAppNavigationHost } from "@/lib/app-navigation-host";
 import {
+  useAppNavigationHost,
   getPluginFixedTabOwnerId,
   useAppFixedTabTarget,
-} from "@/lib/app-fixed-tab-navigation";
+} from "@/lib/shell/navigation";
 import { RouteNavigationProvider } from "@/components/ui/app-route-anchor";
 
 interface TestFixedTabRegistration {
@@ -131,12 +131,12 @@ const secondaryPanelState = vi.hoisted(() => ({
   tabKinds: [] as string[],
 }));
 
-vi.mock("@/lib/split-layout/openPaneContentInSplit", () => ({
+vi.mock("@/lib/split/open", async (original) => ({ ...(await original<object>()),
   openPaneContentInSplit: vi.fn(),
 }));
 
-vi.mock("@/lib/sdk", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/sdk")>();
+vi.mock("@/lib/net/sdk", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/net/sdk")>();
   return {
     ...actual,
     sdk: {
@@ -158,7 +158,7 @@ vi.mock("@/components/commands/AppCommandProvider", () => ({
   useAppCommandShortcut: () => null,
 }));
 
-vi.mock("@/lib/plugin-slots", () => ({
+vi.mock("@/lib/plugins/slots", async (original) => ({ ...(await original<object>()),
   usePluginSlots: () => ({
     fileOpeners: fixedTabState.fileOpeners,
     newThreadPanelActions: fixedTabState.newThreadPanelActions,
@@ -179,7 +179,7 @@ vi.mock("@/lib/plugin-slots", () => ({
   }),
 }));
 
-vi.mock("@/lib/file-opener-preference", () => ({
+vi.mock("@/lib/plugins/resolvers", async (original) => ({ ...(await original<object>()),
   useFileOpenerPreferenceValue: () => ({ kind: "automatic" }),
 }));
 

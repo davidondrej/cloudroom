@@ -1,25 +1,31 @@
-import { insecureMachineUrlAllowed } from "./server-access.js";
 import type { EnrollmentBootstrap } from "./enrollments.js";
+import { insecureMachineUrlAllowed } from "./server-access.js";
 
-function quote(value: string): string {
-  return "'" + value.replaceAll("'", "'\"'\"'") + "'";
+function shSingleQuote(raw: string): string {
+  return `'${raw.replaceAll("'", "'\"'\"'")}'`;
 }
 
 export function manualEnrollmentCommand(
   bootstrap: EnrollmentBootstrap,
 ): string {
-  const header = `X-Room-Enrollment: ${bootstrap.credential}`;
-  const installerUrl = new URL("/install.sh", bootstrap.serverUrl).href;
-  const optIn = insecureMachineUrlAllowed(installerUrl)
+  const installerEndpoint = new URL("/install.sh", bootstrap.serverUrl).href;
+  const headerArg = shSingleQuote(`X-Room-Enrollment: ${bootstrap.credential}`);
+  const urlArg = shSingleQuote(installerEndpoint);
+  const envPrefix = insecureMachineUrlAllowed(installerEndpoint)
     ? "ROOM_ALLOW_INSECURE_SERVER_URL=1 "
     : "";
   // -q (first) ignores ~/.curlrc and no -L: a redirect could carry the enrollment header elsewhere (#2194).
-  return `curl -q -fsS -H ${quote(header)} ${quote(installerUrl)} | ${optIn}sh`;
+  return `curl -q -fsS -H ${headerArg} ${urlArg} | ${envPrefix}sh`;
 }
 
 export function enrolledInstallerScript(
   script: string,
   bootstrap: EnrollmentBootstrap,
 ): string {
-  return `export ROOM_ENROLLMENT=${quote(JSON.stringify(bootstrap))}\nset -- --bootstrap-env ROOM_ENROLLMENT\n${script}`;
+  const serialized = shSingleQuote(JSON.stringify(bootstrap));
+  return [
+    `export ROOM_ENROLLMENT=${serialized}`,
+    "set -- --bootstrap-env ROOM_ENROLLMENT",
+    script,
+  ].join("\n");
 }

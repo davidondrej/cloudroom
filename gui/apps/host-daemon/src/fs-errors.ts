@@ -1,6 +1,9 @@
 export function isFsErrorWithCode(
-  error: unknown,
-  code: string,
-): error is NodeJS.ErrnoException {
-  return error instanceof Error && "code" in error && error.code === code;
+  thrown: unknown,
+  expectedCode: string,
+): thrown is NodeJS.ErrnoException {
+  if (!(thrown instanceof Error)) {
+    return false;
+  }
+  return (thrown as NodeJS.ErrnoException).code === expectedCode;
 }

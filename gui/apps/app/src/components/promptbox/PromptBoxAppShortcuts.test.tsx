@@ -89,8 +89,8 @@ vi.mock("@/lib/room-desktop", () => ({
   getRoomDesktopInfo: () => null,
 }));
 
-vi.mock("@/lib/plugin-sdk-hooks", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/plugin-sdk-hooks")>()),
+vi.mock("@/lib/plugins/composer", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/plugins/sdk-hooks")>()),
   useComposerInputLock: () => testState.composerInputLocked,
 }));
 

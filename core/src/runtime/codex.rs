@@ -20,6 +20,63 @@ pub(super) fn command(config: &Config, profile: &HarnessConfig) -> Command {
     command
 }
 
+/// Fingerprint of the Codex account (ChatGPT workspace and user, or API key). `codex app-server` reloads a refreshed login on
+/// its own but skips another account's, so only an account switch restarts an idle agent (#4068). A missing or
+/// unreadable login is unknown (`None`), never a switch: a file briefly gone mid-write restarts nothing.
+pub(super) fn login(config: &Config) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::os::unix::fs::OpenOptionsExt;
+    // The agent owns this file and Core reads it under the session lock: never wait on a FIFO or read a device or
+    // a huge file.
+    #[cfg(target_os = "macos")]
+    const NONBLOCK: i32 = 0x4;
+    #[cfg(not(target_os = "macos"))]
+    const NONBLOCK: i32 = 0x800;
+    let home = &config.harnesses.get(&super::Kind::Codex)?.home;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(NONBLOCK)
+        .open(home.join("auth.json"))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(65_537).read_to_end(&mut bytes).ok()?;
+    let auth: Value = serde_json::from_slice(&bytes).ok()?;
+    let known = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let account = (
+        known(&auth["tokens"]["account_id"]),
+        known(&auth["OPENAI_API_KEY"]),
+    );
+    if account == (None, None) {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    account.hash(&mut hasher);
+    // Every seat of a ChatGPT Business workspace shares its `account_id`: only who signed in tells them apart (#4109).
+    user(&auth["tokens"]["id_token"]).hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Match the website's order of preference for identifying a seat, including email-only logins.
+fn user(id_token: &Value) -> Option<String> {
+    let payload = id_token.as_str()?.split('.').nth(1)?;
+    let claims: Value = serde_json::from_slice(&crate::fs::unbase64(payload)).ok()?;
+    let auth = &claims["https://api.openai.com/auth"];
+    let id = [&auth["chatgpt_user_id"], &auth["user_id"], &claims["sub"]]
+        .into_iter()
+        .find_map(|value| value.as_str().filter(|s| !s.is_empty()));
+    if let Some(id) = id {
+        return Some(id.to_owned());
+    }
+    let profile = &claims["https://api.openai.com/profile"];
+    [&claims["email"], &profile["email"]]
+        .into_iter()
+        .find_map(|value| value.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_lowercase)
+}
+
 pub(super) async fn initialize(handle: &Handle) -> io::Result<()> {
     handle.call("initialize",json!({"clientInfo":{"name":"cloudroom","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
     handle.process.notify("initialized").await
@@ -65,6 +122,7 @@ pub(super) async fn models(handle: &Handle) -> io::Result<Vec<super::Model>> {
                 .collect();
             models.push(super::Model {
                 model: model.into(),
+                name: entry["displayName"].as_str().map(str::to_owned),
                 reasoning_levels,
                 service_tiers,
                 hidden: entry["hidden"] == true,
@@ -197,7 +255,7 @@ fn prompt_items(input: &Value) -> Vec<Value> {
 }
 
 // serviceTierForTurn takes Codex's own tier id: it drops "fast" and samples at the default tier (#1851).
-fn service_tier_for_turn(input: &Value) -> &'static str {
+pub(super) fn service_tier_for_turn(input: &Value) -> &'static str {
     match input["service_tier"].as_str() {
         Some("fast") => "priority",
         Some("ultrafast") => "ultrafast",

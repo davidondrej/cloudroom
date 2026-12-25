@@ -78,6 +78,8 @@ const AGENTS: Record<string, { login: Exclude<SandboxLogin, "mcp" | "github">; s
   "acp-antigravity": { login: "antigravity", macSignOut: { run: signOutAgy, signedIn: macAgySignedIn } },
   "acp-openclaw": { login: "openclaw" },
   "acp-agent-zero": { login: "agent-zero" },
+  "acp-omp": { login: "omp" },
+  "acp-a0lite": { login: "a0lite" },
   "acp-cursor": { login: "cursor", signOut: { command: ["cursor-agent", "--disable-auto-update", "logout"], signedIn: async () => (await macCursorLogin()) !== null } },
 };
 
@@ -103,6 +105,7 @@ export function disconnectAgent(deps: AppDeps, plugins: PluginService, providerI
       await sandboxes.withLogins(async () => {
         const before = (await loginMarkers(deps))[agent.login] ?? null;
         await markLogin(deps, agent.login, "blocked");
+        if (agent.login === "codex") cloudroom(deps).codexAccounts.cancelBrowserSignIn();
         if (await sandboxes.account()) {
           await sandboxes.removeLogin(agent.login).catch(async (error: unknown) => {
             await markLogin(deps, agent.login, before);

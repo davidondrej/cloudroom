@@ -911,12 +911,16 @@ for (const command of [
   "sudo -- rm -rf /",
   "command -- rm -rf /",
   "mke2fs /dev/sda",
-  "room-cli mac run 'rm -rf ~'",
   "room-cli mac run \"diskutil eraseDisk APFS X disk2\"",
+  // Harmless prefixes first, under both names of the Mac command (`local` is the new one), and inside its quote.
+  ...["mac", "local"].flatMap(name => ["", "timeout 60 "].flatMap(before => ["'rm -rf ~'", "--cwd /tmp 'rm -rf ~'", "--cwd ~/code --write 'env A=1 rm -rf ~'", "--cwd \"/a b\" -- 'sudo -u root rm -rf /'", "-- rm -rf /", "rm -rf /", "\"bash -c 'nice -n 5 rm -rf ~'\""].map(rest => `${before}room-cli ${name} run ${rest}`))),
+  "timeout 60 rm -rf ~", "env A=1 rm -rf ~", "A=1 rm -rf ~", "nohup time nice -n 5 rm -rf ~", "sudo timeout 5 rm -rf /", "sudo -u root rm -rf /", "bash -c 'rm -rf ~'",
 ]) {
   if (checkCommand(command) === null) throw new Error(`Allowed dangerous command: ${command}`);
 }
-for (const command of ["command -v mkfs", "command -V mke2fs", "rg -F \"mac run 'diskutil eraseDisk\" docs", "sudo " + "-- ".repeat(26) + "true"]) {
+for (const command of ["command -v mkfs", "command -V mke2fs", "rg -F \"mac run 'diskutil eraseDisk\" docs", "sudo " + "-- ".repeat(26) + "true",
+  "timeout 60 rm -rf ./build", "room-cli local run --cwd ~/code 'rm -rf ./dist'", "bash -c 'rm -rf node_modules'", "rm -rf ~/code/app/dist", "git commit -m \"timeout 60 rm -rf ~\"", "rg \"bash -c 'rm -rf ~'\" docs",
+  ..."A=1 |timeout 1 |sudo -u sudo -u |bash -c '|room-cli mac run --cwd x |\n".split("|").map(piece => piece.repeat(20000) + "true"), "cat <<'EOF'\n" + "timeout 60 rm -rf ./build\n".repeat(8000) + "EOF"]) {
   const started = performance.now();
   if (checkCommand(command) !== null) throw new Error(`Blocked safe command: ${command}`);
   if (performance.now() - started > 1000) throw new Error(`Slow check: ${command}`);
@@ -932,4 +936,112 @@ for (const command of ["command -v mkfs", "command -V mke2fs", "rg -F \"mac run 
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[tokio::test]
+async fn a_codex_account_switch_restarts_an_idle_agent_but_a_token_refresh_does_not() {
+    // #4068: `codex app-server` keeps the account it started with and skips reloading another account's login.
+    let (dir, config) = fixture();
+    let auth_path = dir.0.join(".codex/auth.json");
+    let login = |account: &str, token: &str| {
+        let auth =
+            format!(r#"{{"tokens":{{"refresh_token":"{token}","account_id":"{account}"}}}}"#);
+        fs::write(&auth_path, auth).unwrap();
+    };
+    login("fake-account-a", "fake-1");
+    let (handle, _events) = runtime::Handle::spawn_guarded(
+        &config,
+        runtime::Kind::Codex,
+        None,
+        false,
+        false,
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    login("fake-account-a", "fake-2");
+    assert!(!handle.login_changed(&config));
+    // A file briefly missing or half-written is unknown, not a switch.
+    fs::remove_file(&auth_path).unwrap();
+    assert!(!handle.login_changed(&config));
+    fs::write(&auth_path, "{\"tokens\":").unwrap();
+    assert!(!handle.login_changed(&config));
+    login("fake-account-a", "fake-3");
+    assert!(!handle.login_changed(&config));
+    // The agent owns the file: a FIFO, a device link, or a huge file is unknown and never blocks Core.
+    fs::remove_file(&auth_path).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&auth_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!handle.login_changed(&config));
+    fs::remove_file(&auth_path).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", &auth_path).unwrap();
+    assert!(!handle.login_changed(&config));
+    fs::remove_file(&auth_path).unwrap();
+    let huge = format!(
+        r#"{{"tokens":{{"account_id":"fake-account-b"}},"pad":"{}"}}"#,
+        "x".repeat(70_000)
+    );
+    fs::write(&auth_path, huge).unwrap();
+    assert!(!handle.login_changed(&config));
+    login("fake-account-b", "fake-4");
+    assert!(handle.login_changed(&config));
+    handle.request_shutdown();
+}
+
+#[tokio::test]
+async fn another_seat_of_the_same_codex_workspace_restarts_an_idle_agent() {
+    // #4109: every seat of a ChatGPT Business workspace shares its `account_id`.
+    let (dir, config) = fixture();
+    let auth_path = dir.0.join(".codex/auth.json");
+    // ID token payloads: `{"sub":"auth0|user-a","https://api.openai.com/auth":{"chatgpt_user_id":"user-a"}}`, and user-b's.
+    let (user_a, user_b) = (
+        "eyJzdWIiOiJhdXRoMHx1c2VyLWEiLCJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlci1hIn19",
+        "eyJzdWIiOiJhdXRoMHx1c2VyLWIiLCJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlci1iIn19",
+    );
+    let login = |user: &str, token: &str| {
+        let auth = format!(
+            r#"{{"tokens":{{"id_token":"e30.{user}.sig","refresh_token":"{token}","account_id":"fake-workspace"}}}}"#
+        );
+        fs::write(&auth_path, auth).unwrap();
+    };
+    // With only an email, a change in case is still the same seat (A@corp.test, a@corp.test, b@corp.test).
+    for (user_a, renewed, user_b) in [
+        (user_a, user_a, user_b),
+        (
+            "eyJlbWFpbCI6IkFAY29ycC50ZXN0In0",
+            "eyJlbWFpbCI6ImFAY29ycC50ZXN0In0",
+            "eyJlbWFpbCI6ImJAY29ycC50ZXN0In0",
+        ),
+    ] {
+        login(user_a, "fake-1");
+        let (handle, _events) = runtime::Handle::spawn_guarded(
+            &config,
+            runtime::Kind::Codex,
+            None,
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        login(renewed, "fake-2");
+        assert!(!handle.login_changed(&config));
+        login(user_b, "fake-3");
+        assert!(handle.login_changed(&config));
+        handle.request_shutdown();
+    }
+}
+
+#[test]
+fn process_exited_tells_a_live_pid_from_a_reaped_one() {
+    assert!(!runtime::process_exited(std::process::id()));
+    let mut child = Command::new("/bin/true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    assert!(runtime::process_exited(pid));
 }

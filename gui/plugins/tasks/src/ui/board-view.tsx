@@ -139,7 +139,7 @@ export function TaskBoardView({ projectId }: { projectId: string }) {
               void handleDrop(status);
             }}
             className={`flex w-72 shrink-0 flex-col rounded-lg border ${
-              isTarget ? "border-primary bg-primary/5" : "border-border bg-muted/20"
+              isTarget ? "border-foreground/40 bg-foreground/5" : "border-border bg-muted/20"
             }`}
           >
             <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2 text-xs">

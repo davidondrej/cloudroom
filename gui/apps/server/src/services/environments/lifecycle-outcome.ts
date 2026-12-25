@@ -12,59 +12,51 @@ import {
 } from "@cloudroom/db/internal-environment-lifecycle";
 import type { ServerLogger } from "../../types.js";
 
-interface ApplyLoggedEnvironmentLifecycleEventDeps {
-  db: DbQueryConnection;
-  hub: DbNotifier;
-  logger: ServerLogger;
-}
-
-interface ApplyLoggedEnvironmentLifecycleEventTransactionDeps {
-  db: DbTransaction;
-  logger: ServerLogger;
-}
-
-function logUnappliedEnvironmentLifecycleEvent(
+function logIfSkipped(
   logger: ServerLogger,
-  args: ApplyEnvironmentLifecycleEventArgs,
-  outcome: ApplyEnvironmentLifecycleEventOutcome,
-): void {
-  if (outcome.applied) {
-    return;
+  input: ApplyEnvironmentLifecycleEventArgs,
+  result: ApplyEnvironmentLifecycleEventOutcome,
+): ApplyEnvironmentLifecycleEventOutcome {
+  if (!result.applied) {
+    logger.info(
+      {
+        detail: result.detail,
+        environmentId: input.environmentId,
+        event: input.event.type,
+        reason: result.reason,
+      },
+      "Environment lifecycle event not applied",
+    );
   }
-  logger.info(
-    {
-      detail: outcome.detail,
-      environmentId: args.environmentId,
-      event: args.event.type,
-      reason: outcome.reason,
-    },
-    "Environment lifecycle event not applied",
-  );
-}
-
-function isDbConnection(db: DbQueryConnection): db is DbConnection {
-  return "$client" in db;
+  return result;
 }
 
 export function applyLoggedEnvironmentLifecycleEvent(
-  deps: ApplyLoggedEnvironmentLifecycleEventDeps,
+  deps: { db: DbQueryConnection; hub: DbNotifier; logger: ServerLogger },
   args: ApplyEnvironmentLifecycleEventArgs,
 ): ApplyEnvironmentLifecycleEventOutcome {
-  const outcome = isDbConnection(deps.db)
-    ? applyEnvironmentLifecycleEvent(deps.db, deps.hub, args)
-    : applyEnvironmentLifecycleEventInTransaction(deps.db, args);
-  if (!isDbConnection(deps.db) && outcome.applied) {
+  if ("$client" in deps.db) {
+    const outcome = applyEnvironmentLifecycleEvent(
+      deps.db as DbConnection,
+      deps.hub,
+      args,
+    );
+    return logIfSkipped(deps.logger, args, outcome);
+  }
+  const outcome = applyEnvironmentLifecycleEventInTransaction(deps.db, args);
+  if (outcome.applied) {
     deps.hub.notifyEnvironment(args.environmentId, outcome.changes);
   }
-  logUnappliedEnvironmentLifecycleEvent(deps.logger, args, outcome);
-  return outcome;
+  return logIfSkipped(deps.logger, args, outcome);
 }
 
 export function applyLoggedEnvironmentLifecycleEventInTransaction(
-  deps: ApplyLoggedEnvironmentLifecycleEventTransactionDeps,
+  deps: { db: DbTransaction; logger: ServerLogger },
   args: ApplyEnvironmentLifecycleEventArgs,
 ): ApplyEnvironmentLifecycleEventOutcome {
-  const outcome = applyEnvironmentLifecycleEventInTransaction(deps.db, args);
-  logUnappliedEnvironmentLifecycleEvent(deps.logger, args, outcome);
-  return outcome;
+  return logIfSkipped(
+    deps.logger,
+    args,
+    applyEnvironmentLifecycleEventInTransaction(deps.db, args),
+  );
 }

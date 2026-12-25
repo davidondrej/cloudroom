@@ -58,6 +58,36 @@ const MIGRATIONS = [
   `ALTER TABLE director_log_cursors ADD COLUMN last_mode TEXT`,
   `DELETE FROM director_log_cursors`,
   `DELETE FROM director_logs`,
+  `CREATE TABLE IF NOT EXISTS director_usage_events (
+    thread_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    provider_id TEXT NOT NULL,
+    tokens REAL NOT NULL,
+    weighted REAL NOT NULL,
+    turns INTEGER NOT NULL,
+    credits REAL,
+    PRIMARY KEY (thread_id, seq)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_director_usage_events_at ON director_usage_events(at)`,
+  `CREATE TABLE IF NOT EXISTS director_usage_cursors (
+    thread_id TEXT PRIMARY KEY,
+    last_seq INTEGER NOT NULL,
+    provider_id TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    last_fresh REAL NOT NULL DEFAULT 0,
+    last_cached REAL NOT NULL DEFAULT 0,
+    last_cache_write REAL NOT NULL DEFAULT 0,
+    last_output REAL NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  )`,
+  `ALTER TABLE director_usage_events ADD COLUMN model TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE director_usage_events ADD COLUMN fresh REAL NOT NULL DEFAULT 0`,
+  `ALTER TABLE director_usage_events ADD COLUMN cached REAL NOT NULL DEFAULT 0`,
+  `ALTER TABLE director_usage_events ADD COLUMN cache_write REAL NOT NULL DEFAULT 0`,
+  `ALTER TABLE director_usage_events ADD COLUMN output REAL NOT NULL DEFAULT 0`,
+  `DELETE FROM director_usage_cursors WHERE thread_id IN (SELECT DISTINCT thread_id FROM director_usage_events WHERE provider_id = 'uncensored')`,
+  `DELETE FROM director_usage_events WHERE provider_id = 'uncensored'`,
 ];
 
 export function initLogStore(room: RoomPluginApi, onChecked: LogStore["onChecked"]): LogStore {

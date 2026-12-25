@@ -1,6 +1,6 @@
 import type { ComponentType } from "react";
 import type { ProviderInfo } from "@cloudroom/domain";
-import { getProviderIconTintStyle } from "@/lib/provider-icon";
+import { getProviderIconTintStyle } from "@/lib/display/provider-icons";
 
 interface ProviderIconMarkProps {
   provider: Pick<ProviderInfo, "id" | "strings">;

@@ -32,6 +32,7 @@ const REASONING_LEVEL_LABELS: Readonly<Record<string, string>> = {
   ultracode: "Ultracode",
   max: "Max",
   ultra: "Ultra",
+  persistent: "Persistent",
 };
 
 const DEFAULT_SERVICE_TIERS: readonly ProviderOptionDescriptor[] = [

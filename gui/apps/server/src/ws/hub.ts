@@ -1,801 +1,238 @@
-import { emitPluginThreadEvents } from "../services/plugins/plugin-thread-events.js";
-import { Buffer } from "node:buffer";
-import {
-  realtimeSubscriptionTargetKey as subscriptionKey,
-  type RealtimeSubscriptionTarget,
-  type ChangedMessage,
-  type EnvironmentChangeKind,
-  type HostChangeKind,
-  type ProjectChangeKind,
-  type SystemChangeKind,
-  type ThreadChangeKind,
-  type ThreadChangeMetadata,
-  type ThreadEventType,
-} from "@cloudroom/domain";
 import type { DbNotifier } from "@cloudroom/db";
 import type {
-  HostPlatform,
+  EnvironmentChangeKind,
+  HostChangeKind,
+  ProjectChangeKind,
+  RealtimeSubscriptionTarget,
+  SystemChangeKind,
+  ThreadChangeKind,
+  ThreadChangeMetadata,
+} from "@cloudroom/domain";
+import type {
   HostDaemonOnlineRpcRequestMessage,
   HostDaemonOnlineRpcResponseMessage,
   HostDaemonServerWsMessage,
   HostDaemonSessionCloseReason,
+  HostPlatform,
 } from "@cloudroom/host-daemon-contract";
-import {
-  pluginSignalSchema,
-  serverMessageSchema,
-  terminalServerMessageSchema,
-  threadOpenSignalSchema,
-  threadPaneActionSignalSchema,
-  type ThreadOpenFile,
-  type ThreadOpenSplit,
-  type ThreadPaneAction,
-  type TerminalServerMessage,
+import type {
+  TerminalServerMessage,
+  ThreadOpenFile,
+  ThreadOpenSplit,
+  ThreadPaneAction,
 } from "@cloudroom/server-contract";
+import { ClientNotificationBroker } from "./hub/client-broker.js";
+import { DaemonSessionRegistry } from "./hub/daemon-registry.js";
+import { HostRpcBroker } from "./hub/host-rpc-broker.js";
+import { TerminalClientBroker } from "./hub/terminal-broker.js";
+import {
+  HostOnlineRpcCancelledError,
+  HostOnlineRpcTimeoutError,
+  HostOnlineRpcUnavailableError,
+  type ChangedMessageListener,
+  type DaemonHeartbeatState,
+  type HostDisconnectDeadlineKind,
+  type HostOnlineRpcResponseDisposition,
+  type HubSocket,
+  type RecordHostOnlineRpcResponseArgs,
+  type ServerChangedMessage,
+} from "./hub/types.js";
 
-const TERMINAL_SOCKET_HIGH_WATER_BYTES = 1024 * 1024;
-const TERMINAL_SOCKET_MAX_QUEUE_BYTES = 32 * 1024 * 1024;
-const TERMINAL_SOCKET_DRAIN_POLL_MS = 10;
-const THREAD_LIST_EVENTS_APPENDED_COALESCE_MS = 1_000;
-const LIST_RELEVANT_THREAD_EVENT_TYPES: ReadonlySet<ThreadEventType> =
-  new Set<ThreadEventType>(["client/turn/requested", "turn/completed"]);
-
-interface HubSocket {
-  close(code?: number, reason?: string): void;
-  raw?: { bufferedAmount: number };
-  send(data: string): void;
-}
-
-interface TerminalSocketSendQueue {
-  bytes: number;
-  payloads: string[];
-  timeout: ReturnType<typeof setTimeout> | null;
-}
-
-export type ServerChangedMessage =
-  | (Extract<
-      ChangedMessage,
-      { entity: "thread" | "project" | "environment" | "host" }
-    > & { id: string })
-  | Extract<ChangedMessage, { entity: "system" }>;
-
-type ChangedMessageListener = (message: ServerChangedMessage) => void;
-
-interface PendingThreadListEventsAppended {
-  eventTypes: Set<ThreadEventType>;
-  merged: boolean;
-  timeout: ReturnType<typeof setTimeout>;
-}
-
-type ThreadChangedMessage = Extract<ServerChangedMessage, { entity: "thread" }>;
-
-function isThreadListRelevantChange(
-  message: Pick<ThreadChangedMessage, "changes" | "metadata">,
-): boolean {
-  if (message.changes.some((change) => change !== "events-appended")) {
-    return true;
-  }
-  const metadata = message.metadata;
-  if (metadata === undefined) {
-    return false;
-  }
-  return (
-    metadata.backgroundActivityChanged === true ||
-    metadata.hasPendingInteraction !== undefined ||
-    metadata.projectId !== undefined ||
-    (metadata.eventTypes?.some((eventType) =>
-      LIST_RELEVANT_THREAD_EVENT_TYPES.has(eventType),
-    ) ??
-      false)
-  );
-}
-
-function subscriptionKeysForMessage(message: ServerChangedMessage): string[] {
-  switch (message.entity) {
-    case "thread":
-      return [
-        subscriptionKey({ kind: "thread-list" }),
-        subscriptionKey({ kind: "thread-detail", threadId: message.id }),
-      ];
-    case "project":
-      return [
-        subscriptionKey({ kind: "project-list" }),
-        subscriptionKey({ kind: "project-detail", projectId: message.id }),
-      ];
-    case "environment":
-      return [
-        subscriptionKey({ kind: "environment-list" }),
-        subscriptionKey({
-          kind: "environment-detail",
-          environmentId: message.id,
-        }),
-      ];
-    case "host":
-      return [
-        subscriptionKey({ kind: "host-list" }),
-        subscriptionKey({ kind: "host-detail", hostId: message.id }),
-      ];
-    case "system":
-      return [subscriptionKey({ kind: "system" })];
-  }
-}
-
-function serializeServerMessage(message: ServerChangedMessage): string | null {
-  const parseResult = serverMessageSchema.safeParse(message);
-  if (!parseResult.success) {
-    console.error("Skipping invalid realtime broadcast", parseResult.error);
-    return null;
-  }
-  return JSON.stringify(parseResult.data);
-}
-
-type SessionTimers = Map<string, ReturnType<typeof setTimeout>>;
-const HOST_DISCONNECT_DEADLINE_KINDS = ["setup", "work"] as const;
-type HostDisconnectDeadlineKind =
-  (typeof HOST_DISCONNECT_DEADLINE_KINDS)[number];
-
-function cancelTimer(timers: SessionTimers, sessionId: string): void {
-  const timeout = timers.get(sessionId);
-  if (!timeout) {
-    return;
-  }
-  clearTimeout(timeout);
-  timers.delete(sessionId);
-}
-
-function scheduleTimer(
-  timers: SessionTimers,
-  sessionId: string,
-  delayMs: number,
-  callback: () => void,
-): void {
-  cancelTimer(timers, sessionId);
-  const timeout = setTimeout(() => {
-    timers.delete(sessionId);
-    callback();
-  }, delayMs);
-  timers.set(sessionId, timeout);
-}
-
-interface ThreadEventWaiter {
-  resolve: (notified: boolean) => void;
-  timeout: ReturnType<typeof setTimeout>;
-}
-
-interface DaemonRegistrationWaiter {
-  removeAbortListener?: () => void;
-  resolve: (registered: boolean) => void;
-  timeout: ReturnType<typeof setTimeout>;
-}
-
-interface DaemonSessionCloseWaiter {
-  resolve: (closed: boolean) => void;
-  timeout: ReturnType<typeof setTimeout>;
-}
-
-interface HostOnlineRpcWaiter {
-  reject: (reason?: Error) => void;
-  resolve: (message: HostDaemonOnlineRpcResponseMessage) => void;
-  sessionId: string;
-  timeout: ReturnType<typeof setTimeout>;
-}
-
-interface RecordHostOnlineRpcResponseArgs {
-  message: HostDaemonOnlineRpcResponseMessage;
-  sessionId: string;
-}
-
-type HostOnlineRpcResponseDisposition =
-  | { handled: true }
-  | { handled: false; reason: "stale" }
-  | {
-      expectedSessionId: string;
-      handled: false;
-      reason: "session_mismatch";
-    };
-
-export class HostOnlineRpcCancelledError extends Error {
-  constructor() {
-    super("Host RPC cancelled");
-    this.name = "HostOnlineRpcCancelledError";
-  }
-}
-
-export class HostOnlineRpcTimeoutError extends Error {
-  constructor() {
-    super("Timed out waiting for host RPC response");
-    this.name = "HostOnlineRpcTimeoutError";
-  }
-}
-
-export class HostOnlineRpcUnavailableError extends Error {
-  constructor() {
-    super("Host daemon is not connected");
-    this.name = "HostOnlineRpcUnavailableError";
-  }
-}
-
-interface DaemonHeartbeatState {
-  leaseExpiresAt: number;
-  leaseTimeoutMs: number;
-  persistedAt: number;
-}
+export {
+  HostOnlineRpcCancelledError,
+  HostOnlineRpcTimeoutError,
+  HostOnlineRpcUnavailableError,
+  type ServerChangedMessage,
+};
 
 export class NotificationHub implements DbNotifier {
-  private readonly clientKeysBySocket = new Map<HubSocket, Set<string>>();
-  private readonly clientSocketsByKey = new Map<string, Set<HubSocket>>();
-  private readonly daemonSessions = new Map<
-    string,
-    {
-      heartbeat: DaemonHeartbeatState | null;
-      hostId: string;
-      localApiPort: number | null;
-      platform: HostPlatform;
-      socket: HubSocket;
-    }
-  >();
-  private readonly daemonSessionLocalApiPortsBySessionId = new Map<
-    string,
-    number | null
-  >();
-  private readonly daemonSessionPlatformsBySessionId = new Map<
-    string,
-    HostPlatform
-  >();
-  private readonly daemonRegistrationWaiters = new Map<
-    string,
-    Set<DaemonRegistrationWaiter>
-  >();
-  private readonly daemonSessionCloseWaiters = new Map<
-    string,
-    Set<DaemonSessionCloseWaiter>
-  >();
-  private readonly daemonSessionIdsByHost = new Map<string, string>();
-  // When each host's daemon last dropped. Memory only: after a restart no
-  // host counts as just dropped (#879).
-  private readonly daemonDisconnectedAtByHost = new Map<string, number>();
-  private readonly hostOnlineRpcWaiters = new Map<
-    string,
-    HostOnlineRpcWaiter
-  >();
-  private readonly hostProtocolUpdateRetryRequests = new Set<string>();
-  private readonly changedMessageListeners = new Set<ChangedMessageListener>();
-  private readonly threadWatchedListeners = new Set<(threadId: string) => void>();
-  private readonly pendingDaemonDisconnects = new Map<
-    string,
-    ReturnType<typeof setTimeout>
-  >();
-  // Keyed by host, not session: a session open whose socket never arrives
-  // must not cancel the deadline. Only a registered socket does (#1956).
-  private readonly pendingHostDisconnectDeadlines = new Map<
-    string,
-    ReturnType<typeof setTimeout>
-  >();
-  // Setup deadlines that already fired in this outage; not started again in
-  // it. A running-turn deadline re-arms, since a reopen can revive a turn.
-  private readonly firedHostDisconnectDeadlines = new Set<string>();
-  private readonly terminalClientSocketsById = new Map<
-    string,
-    Set<HubSocket>
-  >();
-  private readonly terminalSocketSendQueues = new Map<
-    HubSocket,
-    TerminalSocketSendQueue
-  >();
-  private readonly terminalIdsByClientSocket = new Map<
-    HubSocket,
-    Set<string>
-  >();
-  private readonly terminalResizeOwnerById = new Map<string, HubSocket>();
-  private readonly threadEventWaiters = new Map<
-    string,
-    Set<ThreadEventWaiter>
-  >();
-  private readonly pendingThreadListEventsAppendedByThread = new Map<
-    string,
-    PendingThreadListEventsAppended
-  >();
+  private readonly clients = new ClientNotificationBroker();
+  private readonly terminals = new TerminalClientBroker();
+  private readonly daemons: DaemonSessionRegistry;
+  private readonly hostRpcs: HostRpcBroker;
+
+  constructor() {
+    this.daemons = new DaemonSessionRegistry({
+      onHostConnected: (hostId) => {
+        this.clients.notifyHost(hostId, ["host-connected"]);
+      },
+      onSessionUnregistered: (sessionId) => {
+        this.hostRpcs.failSessionRequests(sessionId);
+      },
+    });
+    this.hostRpcs = new HostRpcBroker(this.daemons);
+  }
 
   registerClient(socket: HubSocket): void {
-    if (!this.clientKeysBySocket.has(socket)) {
-      this.clientKeysBySocket.set(socket, new Set());
-    }
+    this.clients.attachClient(socket);
   }
 
   unregisterClient(socket: HubSocket): void {
-    this.unregisterTerminalClientSocket(socket);
-    const keys = this.clientKeysBySocket.get(socket);
-    if (!keys) {
-      return;
-    }
-
-    for (const key of keys) {
-      const sockets = this.clientSocketsByKey.get(key);
-      if (!sockets) {
-        continue;
-      }
-      sockets.delete(socket);
-      if (sockets.size === 0) {
-        this.clientSocketsByKey.delete(key);
-      }
-    }
-
-    this.clientKeysBySocket.delete(socket);
+    this.terminals.detachAllForSocket(socket);
+    this.clients.detachClient(socket);
   }
 
   onChangedMessage(listener: ChangedMessageListener): () => void {
-    this.changedMessageListeners.add(listener);
-    return () => {
-      this.changedMessageListeners.delete(listener);
-    };
+    return this.clients.addChangedMessageListener(listener);
+  }
+
+  onThreadWatched(listener: (threadId: string) => void): () => void {
+    return this.clients.addThreadWatchedListener(listener);
+  }
+
+  /** Server-side services hear thread changes too. Returns the unsubscribe function. */
+  onThreadChanged(
+    listener: (threadId: string, changes: ThreadChangeKind[]) => void,
+  ): () => void {
+    return this.clients.addThreadChangedListener(listener);
+  }
+
+  subscribe(socket: HubSocket, target: RealtimeSubscriptionTarget): void {
+    this.clients.subscribe(socket, target);
+  }
+
+  unsubscribe(socket: HubSocket, target: RealtimeSubscriptionTarget): void {
+    this.clients.unsubscribe(socket, target);
+  }
+
+  /** Whether a thread is open on a screen here, so its Cloud stream runs (#237). */
+  watching(threadId: string): boolean {
+    return this.clients.isThreadWatched(threadId);
   }
 
   registerTerminalClient(terminalId: string, socket: HubSocket): void {
-    const sockets =
-      this.terminalClientSocketsById.get(terminalId) ?? new Set<HubSocket>();
-    sockets.add(socket);
-    this.terminalClientSocketsById.set(terminalId, sockets);
-
-    const terminalIds =
-      this.terminalIdsByClientSocket.get(socket) ?? new Set<string>();
-    terminalIds.add(terminalId);
-    this.terminalIdsByClientSocket.set(socket, terminalIds);
+    this.terminals.attachClient(terminalId, socket);
   }
 
   claimTerminalResizeOwnership(terminalId: string, socket: HubSocket): void {
-    this.terminalResizeOwnerById.set(terminalId, socket);
+    this.terminals.claimResizeOwnership(terminalId, socket);
   }
 
   isTerminalResizeOwner(terminalId: string, socket: HubSocket): boolean {
-    return this.terminalResizeOwnerById.get(terminalId) === socket;
+    return this.terminals.isResizeOwner(terminalId, socket);
   }
 
   unregisterTerminalClient(terminalId: string, socket: HubSocket): void {
-    const sockets = this.terminalClientSocketsById.get(terminalId);
-    if (sockets) {
-      sockets.delete(socket);
-      if (sockets.size === 0) {
-        this.terminalClientSocketsById.delete(terminalId);
-      }
-    }
-    this.releaseTerminalResizeOwnership(terminalId, socket, sockets);
-
-    const terminalIds = this.terminalIdsByClientSocket.get(socket);
-    if (!terminalIds) {
-      return;
-    }
-    terminalIds.delete(terminalId);
-    if (terminalIds.size === 0) {
-      this.terminalIdsByClientSocket.delete(socket);
-      this.clearTerminalSocketSendQueue(socket);
-    }
+    this.terminals.detachClient(terminalId, socket);
   }
 
   unregisterTerminalClientSocket(socket: HubSocket): void {
-    const terminalIds = this.terminalIdsByClientSocket.get(socket);
-    if (!terminalIds) {
-      return;
-    }
-
-    for (const terminalId of terminalIds) {
-      const sockets = this.terminalClientSocketsById.get(terminalId);
-      if (!sockets) {
-        continue;
-      }
-      sockets.delete(socket);
-      if (sockets.size === 0) {
-        this.terminalClientSocketsById.delete(terminalId);
-      }
-      this.releaseTerminalResizeOwnership(terminalId, socket, sockets);
-    }
-
-    this.terminalIdsByClientSocket.delete(socket);
-    this.clearTerminalSocketSendQueue(socket);
-  }
-
-  private releaseTerminalResizeOwnership(
-    terminalId: string,
-    socket: HubSocket,
-    sockets: Set<HubSocket> | undefined,
-  ): void {
-    if (this.terminalResizeOwnerById.get(terminalId) !== socket) {
-      return;
-    }
-    let replacement: HubSocket | undefined;
-    for (const candidate of sockets ?? []) {
-      replacement = candidate;
-    }
-    if (replacement === undefined) {
-      this.terminalResizeOwnerById.delete(terminalId);
-    } else {
-      this.terminalResizeOwnerById.set(terminalId, replacement);
-    }
+    this.terminals.detachAllForSocket(socket);
   }
 
   sendTerminalSocketMessage(
     socket: HubSocket,
     message: TerminalServerMessage,
   ): void {
-    this.sendOrQueueTerminalPayload(
-      socket,
-      JSON.stringify(terminalServerMessageSchema.parse(message)),
-    );
+    this.terminals.sendToSocket(socket, message);
   }
 
   sendTerminalClientMessage(
     terminalId: string,
     message: TerminalServerMessage,
   ): void {
-    const sockets = this.terminalClientSocketsById.get(terminalId);
-    if (!sockets) {
-      return;
-    }
-
-    const payload = JSON.stringify(terminalServerMessageSchema.parse(message));
-    for (const socket of [...sockets]) {
-      this.sendOrQueueTerminalPayload(socket, payload);
-    }
-  }
-
-  private sendOrQueueTerminalPayload(socket: HubSocket, payload: string): void {
-    const existingQueue = this.terminalSocketSendQueues.get(socket);
-    if (
-      !existingQueue &&
-      (socket.raw?.bufferedAmount ?? 0) <= TERMINAL_SOCKET_HIGH_WATER_BYTES
-    ) {
-      try {
-        socket.send(payload);
-        return;
-      } catch {
-        this.dropTerminalSocket(socket, "terminal-send-failed");
-        return;
-      }
-    }
-
-    const queue = existingQueue ?? {
-      bytes: 0,
-      payloads: [],
-      timeout: null,
-    };
-    const payloadBytes = Buffer.byteLength(payload, "utf8");
-    if (queue.bytes + payloadBytes > TERMINAL_SOCKET_MAX_QUEUE_BYTES) {
-      this.dropTerminalSocket(socket, "terminal-backpressure");
-      return;
-    }
-    queue.payloads.push(payload);
-    queue.bytes += payloadBytes;
-    this.terminalSocketSendQueues.set(socket, queue);
-    this.scheduleTerminalSocketDrain(socket, queue);
-  }
-
-  private scheduleTerminalSocketDrain(
-    socket: HubSocket,
-    queue: TerminalSocketSendQueue,
-  ): void {
-    if (queue.timeout !== null) {
-      return;
-    }
-    queue.timeout = setTimeout(() => {
-      queue.timeout = null;
-      this.flushTerminalSocketQueue(socket, queue);
-    }, TERMINAL_SOCKET_DRAIN_POLL_MS);
-  }
-
-  private flushTerminalSocketQueue(
-    socket: HubSocket,
-    queue: TerminalSocketSendQueue,
-  ): void {
-    if (this.terminalSocketSendQueues.get(socket) !== queue) {
-      return;
-    }
-    while (
-      queue.payloads.length > 0 &&
-      (socket.raw?.bufferedAmount ?? 0) <= TERMINAL_SOCKET_HIGH_WATER_BYTES
-    ) {
-      const payload = queue.payloads[0];
-      if (payload === undefined) {
-        break;
-      }
-      try {
-        socket.send(payload);
-      } catch {
-        this.dropTerminalSocket(socket, "terminal-send-failed");
-        return;
-      }
-      queue.payloads.shift();
-      queue.bytes -= Buffer.byteLength(payload, "utf8");
-    }
-    if (queue.payloads.length === 0) {
-      this.clearTerminalSocketSendQueue(socket);
-      return;
-    }
-    this.scheduleTerminalSocketDrain(socket, queue);
-  }
-
-  private dropTerminalSocket(socket: HubSocket, reason: string): void {
-    this.unregisterTerminalClientSocket(socket);
-    try {
-      socket.close(1013, reason);
-    } catch {}
-  }
-
-  private clearTerminalSocketSendQueue(socket: HubSocket): void {
-    const queue = this.terminalSocketSendQueues.get(socket);
-    if (!queue) {
-      return;
-    }
-    if (queue.timeout !== null) {
-      clearTimeout(queue.timeout);
-    }
-    this.terminalSocketSendQueues.delete(socket);
-  }
-
-  onThreadWatched(listener: (threadId: string) => void): () => void {
-    this.threadWatchedListeners.add(listener);
-    return () => {
-      this.threadWatchedListeners.delete(listener);
-    };
-  }
-
-  subscribe(socket: HubSocket, target: RealtimeSubscriptionTarget): void {
-    this.registerClient(socket);
-    const key = subscriptionKey(target);
-    this.clientKeysBySocket.get(socket)?.add(key);
-
-    const existing = this.clientSocketsByKey.get(key);
-    const firstWatcher = existing === undefined;
-    const sockets = existing ?? new Set<HubSocket>();
-    sockets.add(socket);
-    this.clientSocketsByKey.set(key, sockets);
-    if (firstWatcher && target.kind === "thread-detail") {
-      for (const listener of this.threadWatchedListeners) {
-        listener(target.threadId);
-      }
-    }
-  }
-
-  /** Whether a thread is open on a screen here, so its Cloud stream runs (#237). */
-  watching(threadId: string): boolean {
-    return this.clientSocketsByKey.has(subscriptionKey({ kind: "thread-detail", threadId }));
-  }
-
-  unsubscribe(socket: HubSocket, target: RealtimeSubscriptionTarget): void {
-    const key = subscriptionKey(target);
-    this.clientKeysBySocket.get(socket)?.delete(key);
-
-    const sockets = this.clientSocketsByKey.get(key);
-    if (!sockets) {
-      return;
-    }
-    sockets.delete(socket);
-    if (sockets.size === 0) {
-      this.clientSocketsByKey.delete(key);
-    }
+    this.terminals.broadcastToTerminal(terminalId, message);
   }
 
   recordDaemonSessionPlatform(sessionId: string, platform: HostPlatform): void {
-    this.daemonSessionPlatformsBySessionId.set(sessionId, platform);
+    this.daemons.setSessionPlatform(sessionId, platform);
   }
 
   recordDaemonSessionLocalApiPort(
     sessionId: string,
     localApiPort: number | null,
   ): void {
-    this.daemonSessionLocalApiPortsBySessionId.set(sessionId, localApiPort);
+    this.daemons.setSessionLocalApiPort(sessionId, localApiPort);
   }
 
   registerDaemon(sessionId: string, hostId: string, socket: HubSocket): void {
-    this.cancelPendingDaemonDisconnect(sessionId);
-    const existingSessionId = this.daemonSessionIdsByHost.get(hostId);
-    if (existingSessionId && existingSessionId !== sessionId) {
-      this.cancelPendingDaemonDisconnect(existingSessionId);
-      this.unregisterDaemon(existingSessionId);
-    }
-    for (const kind of HOST_DISCONNECT_DEADLINE_KINDS) {
-      cancelTimer(this.pendingHostDisconnectDeadlines, `${kind}:${hostId}`);
-      this.firedHostDisconnectDeadlines.delete(`${kind}:${hostId}`);
-    }
-    this.daemonSessions.set(sessionId, {
-      heartbeat: null,
-      hostId,
-      localApiPort:
-        this.daemonSessionLocalApiPortsBySessionId.get(sessionId) ?? null,
-      platform:
-        this.daemonSessionPlatformsBySessionId.get(sessionId) ?? "unknown",
-      socket,
-    });
-    this.daemonDisconnectedAtByHost.delete(hostId);
-    this.daemonSessionIdsByHost.set(hostId, sessionId);
-    this.resolveDaemonRegistrationWaiters(hostId);
-    this.notifyHost(hostId, ["host-connected"]);
+    this.daemons.register(sessionId, hostId, socket);
   }
 
-  unregisterDaemon(sessionId: string): void {
-    const entry = this.daemonSessions.get(sessionId);
-    if (!entry) {
-      return;
-    }
-    this.daemonSessions.delete(sessionId);
-    this.daemonSessionLocalApiPortsBySessionId.delete(sessionId);
-    this.daemonSessionPlatformsBySessionId.delete(sessionId);
-    this.rejectHostOnlineRpcWaitersForSession(sessionId);
-    if (this.daemonSessionIdsByHost.get(entry.hostId) === sessionId) {
-      this.daemonSessionIdsByHost.delete(entry.hostId);
-      this.daemonDisconnectedAtByHost.set(entry.hostId, Date.now());
-    }
-    const waiters = this.daemonSessionCloseWaiters.get(sessionId);
-    if (waiters !== undefined) {
-      this.daemonSessionCloseWaiters.delete(sessionId);
-      for (const waiter of waiters) {
-        clearTimeout(waiter.timeout);
-        waiter.resolve(true);
-      }
-    }
+  unregisterDaemon(sessionId: string, expectedSocket?: HubSocket): void {
+    this.daemons.unregister(sessionId, expectedSocket);
+  }
+
+  isActiveDaemonSocket(sessionId: string, socket: HubSocket): boolean {
+    return this.daemons.isActiveSocket(sessionId, socket);
   }
 
   hasDaemonForHost(hostId: string): boolean {
-    const sessionId = this.daemonSessionIdsByHost.get(hostId);
-    return sessionId !== undefined && this.daemonSessions.has(sessionId);
+    return this.daemons.hasHost(hostId);
   }
 
   getDaemonDisconnectedAt(hostId: string): number | null {
-    return this.daemonDisconnectedAtByHost.get(hostId) ?? null;
+    return this.daemons.getDisconnectedAt(hostId);
   }
 
   getDaemonSessionIdForHost(hostId: string): string | null {
-    const sessionId = this.daemonSessionIdsByHost.get(hostId);
-    if (!sessionId || !this.daemonSessions.has(sessionId)) {
-      return null;
-    }
-    return sessionId;
+    return this.daemons.getSessionIdForHost(hostId);
   }
 
   getDaemonPlatformForHost(hostId: string): HostPlatform | null {
-    const sessionId = this.daemonSessionIdsByHost.get(hostId);
-    if (!sessionId) {
-      return null;
-    }
-    return this.daemonSessions.get(sessionId)?.platform ?? null;
+    return this.daemons.getPlatformForHost(hostId);
   }
 
   getDaemonHeartbeat(
     sessionId: string,
     hostId: string,
   ): DaemonHeartbeatState | null {
-    const entry = this.daemonSessions.get(sessionId);
-    return entry?.hostId === hostId ? entry.heartbeat : null;
+    return this.daemons.getHeartbeat(sessionId, hostId);
   }
 
   recordDaemonHeartbeat(
     sessionId: string,
     heartbeat: DaemonHeartbeatState,
   ): void {
-    const entry = this.daemonSessions.get(sessionId);
-    if (entry) {
-      entry.heartbeat = heartbeat;
-    }
+    this.daemons.recordHeartbeat(sessionId, heartbeat);
   }
 
   getEffectiveDaemonLeaseExpiresAt(
     sessionId: string,
     dbLeaseExpiresAt: number,
   ): number {
-    const cached =
-      this.daemonSessions.get(sessionId)?.heartbeat?.leaseExpiresAt;
-    return cached !== undefined && cached > dbLeaseExpiresAt
-      ? cached
-      : dbLeaseExpiresAt;
+    return this.daemons.getEffectiveLeaseExpiresAt(sessionId, dbLeaseExpiresAt);
   }
 
   listDaemonLocalApiPorts(): number[] {
-    const ports = new Set<number>();
-    for (const session of this.daemonSessions.values()) {
-      if (session.localApiPort !== null) {
-        ports.add(session.localApiPort);
-      }
-    }
-    return [...ports].sort((left, right) => left - right);
+    return this.daemons.listLocalApiPorts();
   }
 
   listConnectedHostIds(): string[] {
-    return [...this.daemonSessionIdsByHost.keys()];
+    return this.daemons.listConnectedHostIds();
   }
 
-  async waitForDaemonForHost(
+  waitForDaemonForHost(
     hostId: string,
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    if (signal?.aborted) {
-      return false;
-    }
-    if (this.hasDaemonForHost(hostId)) {
-      return true;
-    }
-
-    return new Promise<boolean>((resolve) => {
-      const waiter: DaemonRegistrationWaiter = {
-        resolve,
-        timeout: setTimeout(() => {
-          this.deleteDaemonRegistrationWaiter(hostId, waiter);
-          resolve(false);
-        }, timeoutMs),
-      };
-      if (signal) {
-        const onAbort = () => {
-          this.deleteDaemonRegistrationWaiter(hostId, waiter);
-          resolve(false);
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        waiter.removeAbortListener = () => {
-          signal.removeEventListener("abort", onAbort);
-        };
-      }
-      const waiters =
-        this.daemonRegistrationWaiters.get(hostId) ??
-        new Set<DaemonRegistrationWaiter>();
-      waiters.add(waiter);
-      this.daemonRegistrationWaiters.set(hostId, waiters);
-    });
+    return this.daemons.waitForHost(hostId, timeoutMs, signal);
   }
 
-  async waitForDaemonSessionClose(
+  waitForDaemonSessionClose(
     sessionId: string,
     timeoutMs: number,
   ): Promise<boolean> {
-    if (!this.daemonSessions.has(sessionId)) {
-      return true;
-    }
-    return new Promise<boolean>((resolve) => {
-      const waiter: DaemonSessionCloseWaiter = {
-        resolve,
-        timeout: setTimeout(() => {
-          const waiters = this.daemonSessionCloseWaiters.get(sessionId);
-          waiters?.delete(waiter);
-          if (waiters?.size === 0) {
-            this.daemonSessionCloseWaiters.delete(sessionId);
-          }
-          resolve(false);
-        }, timeoutMs),
-      };
-      const waiters =
-        this.daemonSessionCloseWaiters.get(sessionId) ??
-        new Set<DaemonSessionCloseWaiter>();
-      waiters.add(waiter);
-      this.daemonSessionCloseWaiters.set(sessionId, waiters);
-    });
+    return this.daemons.waitForSessionClose(sessionId, timeoutMs);
   }
 
   requestDaemonShutdown(sessionId: string): boolean {
-    const entry = this.daemonSessions.get(sessionId);
-    if (entry === undefined) {
-      return false;
-    }
-    entry.socket.send(JSON.stringify({ type: "machine.shutdown" }));
-    return true;
+    return this.daemons.requestShutdown(sessionId);
   }
 
   closeDaemonSession(
     sessionId: string,
     reason: HostDaemonSessionCloseReason,
   ): void {
-    const entry = this.daemonSessions.get(sessionId);
-    if (entry) {
-      entry.socket.send(JSON.stringify({ type: "session-close", reason }));
-    }
-    this.closeDaemonSessionSocket(sessionId, reason);
+    this.daemons.closeSession(sessionId, reason);
   }
 
   closeDaemonSessionSocket(
     sessionId: string,
     reason: HostDaemonSessionCloseReason,
   ): void {
-    this.cancelPendingDaemonDisconnect(sessionId);
-    const entry = this.daemonSessions.get(sessionId);
-    if (!entry) {
-      return;
-    }
-    entry.socket.close(1000, reason);
-    this.unregisterDaemon(sessionId);
+    this.daemons.closeSocket(sessionId, reason);
   }
 
   scheduleDaemonDisconnect(
@@ -803,30 +240,25 @@ export class NotificationHub implements DbNotifier {
     delayMs: number,
     callback: () => void,
   ): void {
-    scheduleTimer(this.pendingDaemonDisconnects, sessionId, delayMs, callback);
+    this.daemons.scheduleDisconnectTimer(sessionId, delayMs, callback);
   }
 
-  /** Keeps a running deadline; only a registered socket cancels it. */
   scheduleHostDisconnectDeadline(
     hostId: string,
     kind: HostDisconnectDeadlineKind,
     delayMs: number,
     callback: () => void,
   ): void {
-    const key = `${kind}:${hostId}`;
-    if (
-      this.pendingHostDisconnectDeadlines.has(key) ||
-      this.firedHostDisconnectDeadlines.has(key)
-    )
-      return;
-    scheduleTimer(this.pendingHostDisconnectDeadlines, key, delayMs, () => {
-      if (kind === "setup") this.firedHostDisconnectDeadlines.add(key);
-      callback();
-    });
+    this.daemons.scheduleHostDisconnectDeadline(
+      hostId,
+      kind,
+      delayMs,
+      callback,
+    );
   }
 
   cancelPendingDaemonDisconnect(sessionId: string): void {
-    cancelTimer(this.pendingDaemonDisconnects, sessionId);
+    this.daemons.cancelDisconnectTimer(sessionId);
   }
 
   requestHostOnlineRpc(args: {
@@ -836,125 +268,29 @@ export class NotificationHub implements DbNotifier {
     signal?: AbortSignal;
     timeoutMs: number;
   }): Promise<HostDaemonOnlineRpcResponseMessage> {
-    if (args.signal?.aborted) {
-      return Promise.reject(new HostOnlineRpcCancelledError());
-    }
-    const sessionId = this.daemonSessionIdsByHost.get(args.hostId);
-    if (!sessionId) {
-      return Promise.reject(new HostOnlineRpcUnavailableError());
-    }
-    const session = this.daemonSessions.get(sessionId);
-    if (!session) {
-      return Promise.reject(new HostOnlineRpcUnavailableError());
-    }
-
-    return new Promise<HostDaemonOnlineRpcResponseMessage>(
-      (resolve, reject) => {
-        const waiter: HostOnlineRpcWaiter = {
-          reject,
-          resolve,
-          sessionId,
-          timeout: setTimeout(() => {
-            this.deleteHostOnlineRpcWaiter(args.message.requestId, waiter);
-            reject(new HostOnlineRpcTimeoutError());
-          }, args.timeoutMs),
-        };
-        this.hostOnlineRpcWaiters.set(args.message.requestId, waiter);
-        try {
-          session.socket.send(JSON.stringify(args.message));
-        } catch (error) {
-          this.deleteHostOnlineRpcWaiter(args.message.requestId, waiter);
-          reject(error instanceof Error ? error : new Error(String(error)));
-          return;
-        }
-        args.onSent?.(sessionId);
-      },
-    );
+    return this.hostRpcs.request(args);
   }
 
-  /** Waits for a reply to a request already sent, without sending it again. */
   waitForHostOnlineRpcReply(args: {
     sessionId: string;
     requestId: string;
     signal: AbortSignal;
     timeoutMs: number;
   }): Promise<HostDaemonOnlineRpcResponseMessage> {
-    if (!this.daemonSessions.has(args.sessionId))
-      return Promise.reject(new HostOnlineRpcUnavailableError());
-    return new Promise((resolve, reject) => {
-      const waiter: HostOnlineRpcWaiter = {
-        reject,
-        resolve,
-        sessionId: args.sessionId,
-        timeout: setTimeout(() => {
-          this.deleteHostOnlineRpcWaiter(args.requestId, waiter);
-          reject(new HostOnlineRpcTimeoutError());
-        }, args.timeoutMs),
-      };
-      this.hostOnlineRpcWaiters.set(args.requestId, waiter);
-      args.signal.addEventListener(
-        "abort",
-        () => {
-          this.deleteHostOnlineRpcWaiter(args.requestId, waiter);
-          reject(new HostOnlineRpcCancelledError());
-        },
-        { once: true },
-      );
-    });
+    return this.hostRpcs.waitForReply(args);
   }
 
   recordHostOnlineRpcResponse(
     args: RecordHostOnlineRpcResponseArgs,
   ): HostOnlineRpcResponseDisposition {
-    const waiter = this.hostOnlineRpcWaiters.get(args.message.requestId);
-    if (!waiter) {
-      return { handled: false, reason: "stale" };
-    }
-    if (waiter.sessionId !== args.sessionId) {
-      return {
-        expectedSessionId: waiter.sessionId,
-        handled: false,
-        reason: "session_mismatch",
-      };
-    }
-    this.deleteHostOnlineRpcWaiter(args.message.requestId, waiter);
-    waiter.resolve(args.message);
-    return { handled: true };
+    return this.hostRpcs.deliverResponse(args);
   }
 
   registerThreadEventWaiter(
     threadId: string,
     timeoutMs: number,
   ): { promise: Promise<boolean>; cancel: () => void } {
-    let waiter: ThreadEventWaiter;
-    const promise = new Promise<boolean>((resolve) => {
-      waiter = {
-        resolve: (notified) => resolve(notified),
-        timeout: setTimeout(() => {
-          this.deleteThreadEventWaiter(threadId, waiter);
-          resolve(false);
-        }, timeoutMs),
-      };
-      const waiters =
-        this.threadEventWaiters.get(threadId) ?? new Set<ThreadEventWaiter>();
-      waiters.add(waiter);
-      this.threadEventWaiters.set(threadId, waiters);
-    });
-    const cancel = () => {
-      this.deleteThreadEventWaiter(threadId, waiter!);
-    };
-    return { promise, cancel };
-  }
-
-  private readonly threadListeners = new Set<
-    (threadId: string, changes: ThreadChangeKind[]) => void
-  >();
-  /** Server-side services hear thread changes too. Returns the unsubscribe function. */
-  onThreadChanged(
-    listener: (threadId: string, changes: ThreadChangeKind[]) => void,
-  ): () => void {
-    this.threadListeners.add(listener);
-    return () => this.threadListeners.delete(listener);
+    return this.clients.awaitThreadEvent(threadId, timeoutMs);
   }
 
   notifyThread(
@@ -962,67 +298,21 @@ export class NotificationHub implements DbNotifier {
     changes: ThreadChangeKind[],
     metadata?: ThreadChangeMetadata,
   ): void {
-    if (
-      changes.includes("events-appended") ||
-      changes.includes("execution-options-changed")
-    ) {
-      emitPluginThreadEvents(threadId);
-    }
-    for (const listener of this.threadListeners) listener(threadId, changes);
-    const message: ThreadChangedMessage = {
-      type: "changed",
-      entity: "thread",
-      id: threadId,
-      ...(metadata ? { metadata } : {}),
-      changes,
-    };
-    if (isThreadListRelevantChange(message)) {
-      this.notifyClients(message);
-    } else {
-      this.notifyThreadEventsAppendedCoalesced(threadId, message);
-    }
-
-    const threadEventWaiters = this.threadEventWaiters.get(threadId);
-    if (threadEventWaiters) {
-      for (const waiter of threadEventWaiters) {
-        clearTimeout(waiter.timeout);
-        waiter.resolve(true);
-      }
-      this.threadEventWaiters.delete(threadId);
-    }
+    this.clients.notifyThread(threadId, changes, metadata);
   }
 
   notifyThreadOpen(
     thread: { projectId: string; threadId: string },
     request: { split: ThreadOpenSplit; file: ThreadOpenFile | null },
   ): number {
-    return this.broadcastToAllClients(
-      JSON.stringify(
-        threadOpenSignalSchema.parse({
-          type: "thread-open",
-          projectId: thread.projectId,
-          threadId: thread.threadId,
-          split: request.split,
-          file: request.file,
-        }),
-      ),
-    );
+    return this.clients.broadcastThreadOpen(thread, request);
   }
 
   notifyThreadPaneAction(
     thread: { projectId: string; threadId: string },
     action: ThreadPaneAction,
   ): number {
-    return this.broadcastToAllClients(
-      JSON.stringify(
-        threadPaneActionSignalSchema.parse({
-          type: "thread-pane-action",
-          projectId: thread.projectId,
-          threadId: thread.threadId,
-          action,
-        }),
-      ),
-    );
+    return this.clients.broadcastThreadPaneAction(thread, action);
   }
 
   notifyPluginSignal(
@@ -1030,275 +320,47 @@ export class NotificationHub implements DbNotifier {
     channel: string,
     payload: unknown,
   ): number {
-    return this.broadcastToAllClients(
-      JSON.stringify(
-        pluginSignalSchema.parse({
-          type: "plugin-signal",
-          pluginId,
-          channel,
-          payload,
-        }),
-      ),
-    );
-  }
-
-  private broadcastToAllClients(payload: string): number {
-    let delivered = 0;
-    for (const socket of this.clientKeysBySocket.keys()) {
-      socket.send(payload);
-      delivered += 1;
-    }
-    return delivered;
+    return this.clients.broadcastPluginSignal(pluginId, channel, payload);
   }
 
   notifyProject(projectId: string, changes: ProjectChangeKind[]): void {
-    this.notifyClients({
-      type: "changed",
-      entity: "project",
-      id: projectId,
-      changes,
-    });
+    this.clients.notifyProject(projectId, changes);
   }
 
   notifyEnvironment(
     environmentId: string,
     changes: EnvironmentChangeKind[],
   ): void {
-    this.notifyClients({
-      type: "changed",
-      entity: "environment",
-      id: environmentId,
-      changes,
-    });
+    this.clients.notifyEnvironment(environmentId, changes);
   }
 
   notifyHost(hostId: string, changes: HostChangeKind[]): void {
-    this.notifyClients({
-      type: "changed",
-      entity: "host",
-      id: hostId,
-      changes,
-    });
-  }
-
-  requestHostProtocolUpdateRetry(hostId: string): void {
-    this.hostProtocolUpdateRetryRequests.add(hostId);
-  }
-
-  takeHostProtocolUpdateRetry(hostId: string): boolean {
-    if (!this.hostProtocolUpdateRetryRequests.has(hostId)) {
-      return false;
-    }
-    this.hostProtocolUpdateRetryRequests.delete(hostId);
-    return true;
+    this.clients.notifyHost(hostId, changes);
   }
 
   notifySystem(changes: SystemChangeKind[]): void {
-    this.notifyClients({
-      type: "changed",
-      entity: "system",
-      changes,
-    });
+    this.clients.notifySystem(changes);
   }
 
-  private deleteThreadEventWaiter(
-    threadId: string,
-    waiter: ThreadEventWaiter,
-  ): void {
-    const waiters = this.threadEventWaiters.get(threadId);
-    if (!waiters) {
-      return;
-    }
-    clearTimeout(waiter.timeout);
-    waiters.delete(waiter);
-    if (waiters.size === 0) {
-      this.threadEventWaiters.delete(threadId);
-    }
+  requestHostProtocolUpdateRetry(hostId: string): void {
+    this.daemons.markProtocolUpdateRetry(hostId);
   }
 
-  private deleteHostOnlineRpcWaiter(
-    requestId: string,
-    waiter: HostOnlineRpcWaiter,
-  ): void {
-    clearTimeout(waiter.timeout);
-    if (this.hostOnlineRpcWaiters.get(requestId) === waiter) {
-      this.hostOnlineRpcWaiters.delete(requestId);
-    }
-  }
-
-  private rejectHostOnlineRpcWaitersForSession(sessionId: string): void {
-    for (const [requestId, waiter] of this.hostOnlineRpcWaiters) {
-      if (waiter.sessionId !== sessionId) {
-        continue;
-      }
-      this.deleteHostOnlineRpcWaiter(requestId, waiter);
-      waiter.reject(new HostOnlineRpcUnavailableError());
-    }
-  }
-
-  private deleteDaemonRegistrationWaiter(
-    hostId: string,
-    waiter: DaemonRegistrationWaiter,
-  ): void {
-    clearTimeout(waiter.timeout);
-    waiter.removeAbortListener?.();
-    const waiters = this.daemonRegistrationWaiters.get(hostId);
-    if (!waiters) {
-      return;
-    }
-    waiters.delete(waiter);
-    if (waiters.size === 0) {
-      this.daemonRegistrationWaiters.delete(hostId);
-    }
-  }
-
-  private resolveDaemonRegistrationWaiters(hostId: string): void {
-    const waiters = this.daemonRegistrationWaiters.get(hostId);
-    if (!waiters) {
-      return;
-    }
-    for (const waiter of waiters) {
-      clearTimeout(waiter.timeout);
-      waiter.removeAbortListener?.();
-      waiter.resolve(true);
-    }
-    this.daemonRegistrationWaiters.delete(hostId);
-  }
-
-  private notifyThreadEventsAppendedCoalesced(
-    threadId: string,
-    message: ThreadChangedMessage,
-  ): void {
-    const payload = serializeServerMessage(message);
-    if (payload === null) {
-      return;
-    }
-    const detailSockets = this.clientSocketsByKey.get(
-      subscriptionKey({ kind: "thread-detail", threadId }),
-    );
-    if (detailSockets) {
-      this.notifyClientsByKeySet(detailSockets, payload);
-    }
-    this.notifyChangedMessageListeners(message);
-
-    const eventTypes = message.metadata?.eventTypes ?? [];
-    const pending = this.pendingThreadListEventsAppendedByThread.get(threadId);
-    if (pending) {
-      for (const eventType of eventTypes) {
-        pending.eventTypes.add(eventType);
-      }
-      pending.merged = true;
-      return;
-    }
-
-    this.notifyThreadListOnlySockets(threadId, payload);
-    const timeout = setTimeout(() => {
-      this.flushPendingThreadListEventsAppended(threadId);
-    }, THREAD_LIST_EVENTS_APPENDED_COALESCE_MS);
-    timeout.unref?.();
-    this.pendingThreadListEventsAppendedByThread.set(threadId, {
-      eventTypes: new Set(eventTypes),
-      merged: false,
-      timeout,
-    });
-  }
-
-  private flushPendingThreadListEventsAppended(threadId: string): void {
-    const pending = this.pendingThreadListEventsAppendedByThread.get(threadId);
-    if (!pending) {
-      return;
-    }
-    this.pendingThreadListEventsAppendedByThread.delete(threadId);
-    if (!pending.merged) {
-      return;
-    }
-    const message: ThreadChangedMessage = {
-      type: "changed",
-      entity: "thread",
-      id: threadId,
-      ...(pending.eventTypes.size > 0
-        ? { metadata: { eventTypes: [...pending.eventTypes] } }
-        : {}),
-      changes: ["events-appended"],
-    };
-    const payload = serializeServerMessage(message);
-    if (payload === null) {
-      return;
-    }
-    this.notifyThreadListOnlySockets(threadId, payload);
-  }
-
-  private notifyThreadListOnlySockets(threadId: string, payload: string): void {
-    const listSockets = this.clientSocketsByKey.get(
-      subscriptionKey({ kind: "thread-list" }),
-    );
-    if (!listSockets) {
-      return;
-    }
-    const detailKey = subscriptionKey({ kind: "thread-detail", threadId });
-    for (const socket of listSockets) {
-      if (this.clientKeysBySocket.get(socket)?.has(detailKey)) {
-        continue;
-      }
-      socket.send(payload);
-    }
-  }
-
-  private notifyClients(message: ServerChangedMessage): void {
-    const sockets = new Set<HubSocket>();
-    for (const key of subscriptionKeysForMessage(message)) {
-      const specificSockets = this.clientSocketsByKey.get(key);
-      if (!specificSockets) {
-        continue;
-      }
-      for (const socket of specificSockets) {
-        sockets.add(socket);
-      }
-    }
-
-    const payload = serializeServerMessage(message);
-    if (payload === null) {
-      return;
-    }
-    this.notifyClientsByKeySet(sockets, payload);
-    this.notifyChangedMessageListeners(message);
-  }
-
-  private notifyClientsByKeySet(
-    sockets: Iterable<HubSocket>,
-    payload: string,
-  ): void {
-    for (const socket of sockets) {
-      socket.send(payload);
-    }
-  }
-
-  private notifyChangedMessageListeners(message: ServerChangedMessage): void {
-    for (const listener of this.changedMessageListeners) {
-      listener(message);
-    }
+  takeHostProtocolUpdateRetry(hostId: string): boolean {
+    return this.daemons.consumeProtocolUpdateRetry(hostId);
   }
 
   sendDaemonMessage(
     hostId: string,
     message: HostDaemonServerWsMessage,
   ): boolean {
-    const sessionId = this.daemonSessionIdsByHost.get(hostId);
-    if (!sessionId) {
-      return false;
-    }
-    return this.sendDaemonSessionMessage(sessionId, message);
+    return this.daemons.sendToHost(hostId, message);
   }
 
   sendDaemonSessionMessage(
     sessionId: string,
     message: HostDaemonServerWsMessage,
   ): boolean {
-    const session = this.daemonSessions.get(sessionId);
-    if (!session) {
-      return false;
-    }
-    session.socket.send(JSON.stringify(message));
-    return true;
+    return this.daemons.sendToSession(sessionId, message);
   }
 }

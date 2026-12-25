@@ -2,7 +2,7 @@ import {
   ActionMenuItem,
   ActionMenuSeparator,
 } from "@/components/ui/action-menu-items";
-import { isMentionableHiddenThread, type Thread } from "@cloudroom/domain";
+import { DIRECTOR_PLUGIN_ID, isMentionableHiddenThread, type Thread } from "@cloudroom/domain";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   ContextMenu,
@@ -32,14 +32,14 @@ import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-vie
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { CompactLongPressMenu } from "@/components/ui/compact-long-press-menu";
 import { isThreadRead } from "@cloudroom/client-core";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
 import { promptMentionClipboardHtml } from "@/components/promptbox/mentions/prompt-mention-clipboard";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 import { useThreadActions } from "./ThreadActionsProvider";
 import { useThreadSectionMove } from "./ThreadSectionMoveProvider";
-import { sdk } from "@/lib/sdk";
-import { openTeleportLogin } from "@/components/CodexConnectionPanel";
-import { showMutationErrorToast } from "@/lib/mutation-errors";
+import { sdk } from "@/lib/net/sdk";
+import { openTeleportLogin } from "@/lib/cloud-reconnect";
+import { showMutationErrorToast } from "@/lib/display/errors";
 import { useTeleportDirection, useTeleportLocal, useTeleportThread } from "@/hooks/queries/cloudroom-queries";
 import { showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";
 import { appToast } from "@/components/ui/app-toast";
@@ -80,7 +80,7 @@ interface ThreadActionsMenuItemsProps extends ThreadActionsMenuBaseProps {
 }
 
 export function canTeleportLocalThread(thread: Thread): boolean {
-  return thread.executionTarget === "cloud" && !thread.parentThreadId && thread.archivedAt == null && ["codex", "pi", "uncensored", "claude-code", "acp-cursor", "acp-opencode", "acp-antigravity"].includes(thread.providerId) && (!thread.teleport || ["complete", "cancelled", "error"].includes(thread.teleport.phase));
+  return thread.executionTarget === "cloud" && !thread.parentThreadId && thread.originPluginId !== DIRECTOR_PLUGIN_ID && thread.archivedAt == null && ["codex", "pi", "uncensored", "cloudroom-agent", "claude-code", "acp-cursor", "acp-opencode", "acp-antigravity"].includes(thread.providerId) && (!thread.teleport || ["complete", "cancelled", "error"].includes(thread.teleport.phase));
 }
 
 /** Each cloud thread works on its own branch; the user decides how the work comes back (docs/scopes/sandboxes.md). */
@@ -99,7 +99,7 @@ export function teleportLocalLabel(thread: Pick<Thread, "providerId">): string {
 }
 
 export function canTeleportThread(thread: Thread): boolean {
-  return thread.executionTarget !== "cloud" && !thread.parentThreadId && thread.archivedAt == null && ["codex", "pi", "claude-code", "acp-opencode", "acp-antigravity"].includes(thread.providerId) && (!thread.teleport || ["cancelled", "error"].includes(thread.teleport.phase));
+  return thread.executionTarget !== "cloud" && !thread.parentThreadId && thread.originPluginId !== DIRECTOR_PLUGIN_ID && thread.archivedAt == null && ["codex", "pi", "claude-code", "acp-opencode", "acp-antigravity"].includes(thread.providerId) && (!thread.teleport || ["cancelled", "error"].includes(thread.teleport.phase));
 }
 
 function ThreadSectionMoveMenu({

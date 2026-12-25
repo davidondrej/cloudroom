@@ -210,6 +210,7 @@ async function recovered(
 ): Promise<boolean> {
   if (
     run.failureKind === "reported" ||
+    run.failureKind === "refused" ||
     recoverableRun(db, run.id) === null ||
     (await savedReports(room, [run.id], [])).runs.get(run.id)?.status ===
       "failed" ||
@@ -268,7 +269,8 @@ async function targetThreadHolds(
   const rows = queuedRowsSchema.safeParse(
     await room.sdk.threads.queue?.list({ threadId }).catch(() => null),
   );
-  // A limit's retry too: a same-thread loop has no other agent to hand its run to. A row Stop paused waits for the user.
+  // A limit's retry too: it holds the run's own work, which the thread's next agent would redo. A row Stop paused waits
+  // for the user.
   return (rows.data ?? []).some(
     (row) =>
       row.threadId === threadId &&
@@ -613,7 +615,7 @@ export async function sweepDueAutomations(
 
   for (const automation of due) {
     const nextRunAt = automation.nextRunAt ?? now;
-    // A one-time loop (a wake) has no later slot: it runs at once, never queued behind missed loops (#4321).
+    // A one-time run, such as a wake event, has no later slot: it runs at once, never queued behind missed loops (#4321).
     const overdue =
       automation.triggerType !== "once" &&
       now - nextRunAt > OVERDUE_MS &&

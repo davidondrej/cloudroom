@@ -10,34 +10,35 @@ export interface ServerAccessBridge {
   invoke<T>(pluginId: string, run: () => Promise<T>): Promise<T>;
 }
 
-let bridge: ServerAccessBridge | undefined;
+let activeBridge: ServerAccessBridge | undefined;
+let activeRecheckHandler: ((pluginId: string) => void) | undefined;
 
 export function setServerAccessBridge(
   value: ServerAccessBridge | undefined,
 ): void {
-  bridge = value;
+  activeBridge = value;
 }
 
 export function listServerAccessProviders(): ServerAccessProviderRecord[] {
-  return bridge?.list() ?? [];
+  return activeBridge ? activeBridge.list() : [];
 }
 
 export async function invokeServerAccessProvider<T>(
   record: ServerAccessProviderRecord,
   run: () => Promise<T>,
 ): Promise<T> {
-  if (!bridge) throw new Error("Server access provider is unavailable");
-  return bridge.invoke(record.pluginId, run);
+  if (activeBridge === undefined) {
+    throw new Error("Server access provider is unavailable");
+  }
+  return activeBridge.invoke(record.pluginId, run);
 }
-
-let recheckHandler: ((pluginId: string) => void) | undefined;
 
 export function setServerAccessRecheckHandler(
   handler: ((pluginId: string) => void) | undefined,
 ): void {
-  recheckHandler = handler;
+  activeRecheckHandler = handler;
 }
 
 export function requestServerAccessRecheck(pluginId: string): void {
-  recheckHandler?.(pluginId);
+  activeRecheckHandler?.(pluginId);
 }

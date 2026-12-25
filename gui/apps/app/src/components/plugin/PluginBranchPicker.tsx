@@ -15,30 +15,33 @@ export function PluginBranchPicker({
   placeholder,
   disabled,
 }: BranchPickerProps) {
-  const [searchQuery, setSearchQuery] = useState("");
+  const [filterText, setFilterText] = useState("");
   const { branches, remoteBranches, isLoading, refresh } = usePluginBranches({
     hostId,
     projectId,
-    query: searchQuery,
+    query: filterText,
   });
-  const resolvedDefaultBase = usePluginDefaultWorktreeBaseBranch({
-    hostId,
-    projectId,
-  });
-  const enabled = hostId !== null && projectId !== null;
-  const prefix = label === undefined ? "" : `${label} `;
-  const defaultBase = resolvedDefaultBase ?? "default";
-  const triggerLabel =
-    value === null
-      ? (placeholder ?? `${prefix}${defaultBase}`)
-      : `${prefix}${value}`;
-  const handleChange = useCallback(
-    (branch: string) => onChange(branch),
+  const baseBranchFallback =
+    usePluginDefaultWorktreeBaseBranch({ hostId, projectId }) ?? "default";
+
+  const labelPrefix = label !== undefined ? `${label} ` : "";
+  const effectivePlaceholder =
+    placeholder ?? `${labelPrefix}${baseBranchFallback}`;
+  const buttonText =
+    value === null ? effectivePlaceholder : `${labelPrefix}${value}`;
+  const isDisabled = hostId === null || projectId === null || disabled === true;
+
+  const selectBranch = useCallback(
+    (nextBranch: string) => {
+      onChange(nextBranch);
+    },
     [onChange],
   );
-  const handleOpenChange = useCallback(
-    (open: boolean) => {
-      if (open) void refresh().catch(() => undefined);
+
+  const handleMenuVisibility = useCallback(
+    (isOpen: boolean) => {
+      if (!isOpen) return;
+      void refresh().catch(() => undefined);
     },
     [refresh],
   );
@@ -51,14 +54,14 @@ export function PluginBranchPicker({
       options={branches}
       remoteOptions={remoteBranches}
       loading={isLoading}
-      placeholder={placeholder ?? `${prefix}${defaultBase}`}
-      triggerLabel={triggerLabel}
-      triggerTitle={triggerLabel}
+      placeholder={effectivePlaceholder}
+      triggerLabel={buttonText}
+      triggerTitle={buttonText}
       menuKind="base"
-      disabled={!enabled || disabled === true}
-      onChange={handleChange}
-      onOpenChange={handleOpenChange}
-      onSearchQueryChange={setSearchQuery}
+      disabled={isDisabled}
+      onChange={selectBranch}
+      onOpenChange={handleMenuVisibility}
+      onSearchQueryChange={setFilterText}
     />
   );
 }

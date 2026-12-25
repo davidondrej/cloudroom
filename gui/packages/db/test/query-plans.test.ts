@@ -21,6 +21,7 @@ import {
   appendDaemonEventsInTransaction,
   countContextCompactions,
   getFirstParentedTimelineBoundarySequence,
+  getLatestStoredConversationOutlineSequence,
   hasTimelineGroupingContextRowsInRange,
   listStoredEventRowsInSequenceRange,
   insertEvents,
@@ -30,6 +31,8 @@ import {
   listOpenTurnInputAcceptedRowsByThreadIds,
   listLatestThreadStateEventRowsByThreadIds,
   listLatestOpenBackgroundTaskStateRowsForThread,
+  listOpenBackgroundTaskItemRowsForHost,
+  listOpenBackgroundTaskItemRowsForThread,
   listStoredConversationOutlineEventRows,
   listStoredEventRows,
   listStoredEventRowsByParentToolCallIds,
@@ -54,6 +57,7 @@ import { getDatabaseMaintenanceActivity } from "../src/data/maintenance.js";
 import { replaceStoredProviderModelCatalog } from "../src/data/provider-model-catalogs.js";
 import { openSession } from "../src/data/sessions.js";
 import {
+  isThreadQueueAutoSendPaused,
   listDueScheduledQueuedThreadMessages,
   listQueuedThreadMessagesByWaitHolder,
 } from "../src/data/queued-thread-messages.js";
@@ -415,6 +419,18 @@ describe("slow query index plans", () => {
       expect(details).toMatch(/USING INDEX events_thread_type_sequence_idx/u);
       expect(details).not.toMatch(/events_thread_sequence_idx/u);
     }
+
+    db.$client.close();
+  });
+
+  it("finds the queue pause's interruption through the thread/type index, not every event (#4950)", () => {
+    const { db, thread } = setup();
+    const captured = captureStatements(db, () => {
+      expect(isThreadQueueAutoSendPaused(db, thread.id)).toBe(false);
+    });
+    const details = captured.map((query) => queryPlanDetails({ db, ...query })).join("\n");
+    expect(details).toMatch(/SEARCH queue_pause_interruption USING INDEX events_thread_type_sequence_idx/u);
+    expect(details).not.toMatch(/queue_pause_interruption USING INDEX events_thread_sequence_idx/u);
 
     db.$client.close();
   });
@@ -817,7 +833,46 @@ describe("slow query index plans", () => {
     expect(details).toMatch(
       /USING COVERING INDEX events_background_task_thread_type_item_sequence_idx/u,
     );
+    expect(details.indexOf("newer_task_state")).toBeLessThan(
+      details.indexOf("earlier_structural_start"),
+    );
     expect(details).not.toMatch(/SCAN events/u);
+
+    db.$client.close();
+  });
+
+  it("bounds conversation-outline sequence context-clear checks past the indexed max", () => {
+    const { db, thread } = setup();
+
+    const captured = captureStatements(db, () => {
+      expect(
+        getLatestStoredConversationOutlineSequence(db, {
+          threadId: thread.id,
+        }),
+      ).toBe(0);
+    });
+    const outlineSeqQueries = captured.filter((query) =>
+      query.sql.includes("indexed_max"),
+    );
+    expect(outlineSeqQueries).toHaveLength(1);
+    const [query] = outlineSeqQueries;
+    const details = queryPlanDetails({
+      db,
+      params: query?.params ?? [],
+      sql: query?.sql ?? "",
+    });
+    expect(
+      details.match(/USING COVERING INDEX events_thread_type_sequence_idx/gu),
+    ).toHaveLength(1);
+    expect(
+      details.match(
+        /USING COVERING INDEX events_thread_type_item_kind_sequence_idx/gu,
+      ),
+    ).toHaveLength(2);
+    expect(details).toMatch(
+      /SEARCH events USING INDEX events_thread_type_sequence_idx \(thread_id=\? AND type=\? AND sequence>\?\)/u,
+    );
+    expect(details).not.toMatch(/SCAN events|TEMP B-TREE/u);
 
     db.$client.close();
   });
@@ -880,6 +935,35 @@ describe("slow query index plans", () => {
 
     db.$client.close();
   });
+
+  it.each(["thread", "host"] as const)(
+    "seeks each open %s background task's done and latest rows by kind",
+    (scope) => {
+      const { db, host, thread } = setup();
+      const captured = captureStatements(db, () => {
+        if (scope === "thread") {
+          listOpenBackgroundTaskItemRowsForThread(db, { threadId: thread.id });
+        } else {
+          listOpenBackgroundTaskItemRowsForHost(db, { hostId: host.id });
+        }
+      });
+      const query = captured.find((entry) =>
+        entry.sql.includes("done_bg_task"),
+      );
+      if (!query) {
+        throw new Error("Expected the open background-task SQL");
+      }
+      const details = queryPlanDetails({ db, ...query });
+      // Without the kind, each subquery walked the whole thread per row (#2742).
+      for (const table of ["done_bg_task", "cur"]) {
+        expect(details).toContain(
+          `SEARCH ${table} USING COVERING INDEX events_background_task_thread_type_item_sequence_idx (thread_id=? AND type=? AND item_id=?)`,
+        );
+      }
+
+      db.$client.close();
+    },
+  );
 
   it("uses the closed-session prune index for emitted delete SQL", () => {
     const { db, host, logger } = setup();
@@ -1663,6 +1747,44 @@ describe("slow query index plans", () => {
 
     db.$client.close();
   });
+
+  it.each([
+    ["every thread", {}],
+    ["open threads", { archived: false }],
+    ["one status", { status: "idle" as const }],
+  ])(
+    "pages %s by ID on the primary key, never sorting the matches (#4656)",
+    (_label, filter) => {
+      const { db } = setup();
+
+      const captured = captureStatements(db, () => {
+        listThreadsWithPendingInteractionState(db, {
+          ...filter,
+          sort: "id",
+          beforeId: "thr_z",
+          limit: 500,
+        });
+      });
+      const statement = captured.find((entry) =>
+        entry.sql.includes('from "threads"'),
+      );
+      if (!statement) {
+        throw new Error("Expected the thread-list SQL");
+      }
+
+      const details = queryPlanDetails({
+        db,
+        params: statement.params,
+        sql: statement.sql,
+      });
+      expect(details).toMatch(
+        /SEARCH threads USING INDEX sqlite_autoindex_threads_1 \(id<\?\)/u,
+      );
+      expect(details).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+
+      db.$client.close();
+    },
+  );
 
   it("drops redundant events indexes after creating their consolidated replacement", () => {
     const { db } = setup();

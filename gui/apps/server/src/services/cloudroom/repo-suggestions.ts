@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { gitlabRepository } from "@cloudroom/domain";
+import { parseGithubRemote } from "@cloudroom/domain/github-remote";
 import { ApiError } from "../../errors.js";
 import { z } from "zod";
 import { createRemoteProject, getProject, listProjectSourcesByProjectIds, listPublicProjects, setProjectGithubRepo, setProjectHidden, type ProjectRow } from "@cloudroom/db";
@@ -7,7 +8,7 @@ import type { AppDeps } from "../../types.js";
 import { CloudroomError } from "./client.js";
 import { cloudroom } from "./commands.js";
 import { localRepos, type LocalRepo } from "./local-repos.js";
-import { githubRepository, ownFolders } from "./project-copy.js";
+import { ownFolders } from "./project-copy.js";
 import { macGithubToken } from "./sandboxes.js";
 
 /** A repo the user works on that is not a Cloudroom project yet: a Git folder on this Mac, or an `owner/name` GitHub repo.
@@ -23,7 +24,7 @@ const LIMIT = 20;
 const repoSchema = z.object({ id: z.number(), full_name: z.string() });
 const listSchema = z.array(repoSchema.extend({ pushed_at: z.string().nullable() }));
 /** `owner/name` in lower case, so SSH, HTTPS, and `.git` remotes of one repo match. */
-const repoName = (remote: string | null) => githubRepository(remote)?.slice("https://github.com/".length).replace(/\.git$/, "").toLowerCase() ?? null;
+const repoName = (remote: string | null) => parseGithubRemote(remote)?.toLowerCase() ?? null;
 
 /** GitHub's answers by `owner/name` or `#id`, kept until the app restarts. Network failures are asked again next time. */
 const known = new Map<string, Promise<GithubRepo | null>>();
@@ -183,10 +184,10 @@ export async function projectBranches(projectId: string, deps: AppDeps): Promise
   const remote = getProject(deps.db, projectId)?.gitRemoteUrl ?? null;
   const lab = gitlabRepository(remote);
   if (lab) return cloudroom(deps).sandboxes.gitlabBranches(lab);
-  const repo = githubRepository(remote)?.replace(/\.git$/, "");
+  const repo = parseGithubRemote(remote);
   if (!repo) return { defaultBranch: null, branches: [] };
   const token = await macGithubToken();
-  const read = (path: string) => fetch(repo.replace("https://github.com/", "https://api.github.com/repos/") + path, {
+  const read = (path: string) => fetch(`https://api.github.com/repos/${repo}${path}`, {
     headers: { Accept: "application/vnd.github+json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }, signal: AbortSignal.timeout(10_000),
   }).then((response) => response.ok ? response.json().catch(() => null) : null, () => null);
   const listBranches = async () => {

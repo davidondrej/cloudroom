@@ -2,6 +2,8 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
 import { createEventId, events, getProject, getThread } from "@cloudroom/db";
 import {
+  DIRECTOR_PLUGIN_ID,
+  DIRECTOR_TELEPORT_MESSAGE,
   THREAD_TELEPORT_LOCAL_OPERATION,
   threadScope,
   type TeleportProgress,
@@ -16,7 +18,7 @@ import type { AppDeps } from "../../types.js";
 import { cloudroom, isCloudThread } from "../cloudroom/commands.js";
 import { macAccess } from "../cloudroom/previews.js";
 import { binding, teleportProgress } from "../cloudroom/store.js";
-import { teleports } from "../cloudroom/teleport.js";
+import { assertTeleportAllowed, teleports } from "../cloudroom/teleport.js";
 import {
   teleportingToLocal,
   teleportToLocal,
@@ -140,6 +142,7 @@ export async function requestDeferredTeleportToCloud(
   if (!thread || thread.deletedAt !== null) {
     throw new ApiError(404, "thread_not_found", "Thread not found");
   }
+  assertTeleportAllowed(thread);
   if (isSettled(thread)) {
     toCloudMap(deps.db).delete(threadId);
     return teleports(deps).begin(threadId, choice);
@@ -164,6 +167,7 @@ export function scheduleDeferredTeleportToLocal(
   if (!thread || thread.deletedAt !== null) {
     throw new ApiError(404, "thread_not_found", "Thread not found");
   }
+  assertTeleportAllowed(thread);
   if (thread.archivedAt !== null) {
     throw new ApiError(
       409,
@@ -241,7 +245,7 @@ export function cancelPendingThreadTeleport(
 // Why a Cloud agent's own Teleport to Local needs the user's click (approvalReason): a Local thread gets everything on
 // this computer, so only a sandbox with every key in Default moves without one.
 const TELEPORT_LIMITED = {
-  keys: "This sandbox has only the API keys picked for its Cloud loop",
+  keys: "This sandbox has only the API keys picked for it",
   environment: "This thread runs in a named Cloud environment",
   unchecked: "Cloudroom couldn't confirm this sandbox's API keys",
 };
@@ -292,6 +296,16 @@ export async function handleCloudAgentTeleportToLocal(
       THREAD_TELEPORT_LOCAL_OPERATION,
       "failed",
       "Teleport to Local only works on a top-level Cloud thread, not a subagent.",
+    );
+    return;
+  }
+  if (thread.originPluginId === DIRECTOR_PLUGIN_ID) {
+    appendTeleportOperation(
+      deps,
+      thread,
+      THREAD_TELEPORT_LOCAL_OPERATION,
+      "failed",
+      DIRECTOR_TELEPORT_MESSAGE,
     );
     return;
   }

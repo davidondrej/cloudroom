@@ -8,11 +8,11 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { useCorner } from "@cloudroom/shared-ui/lib/corner";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import cloudUrl from "../../../../assets/room-cloud.png";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { getLocalStorage } from "@/lib/browser-storage";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { getLocalStorage } from "@/lib/settings/storage";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { wsManager } from "@/lib/ws";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { wsManager } from "@/lib/net/socket";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import {
   drawWrappedCard,
   isWrappedYear,

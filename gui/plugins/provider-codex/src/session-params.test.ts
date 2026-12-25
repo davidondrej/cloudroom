@@ -817,6 +817,9 @@ describe("buildCodexConfig", () => {
     expect(
       configFor({ ...FULL_OPTIONS, reasoningLevel: "ultra" }),
     ).toMatchObject({ model_reasoning_effort: "ultra" });
+    expect(
+      configFor({ ...FULL_OPTIONS, reasoningLevel: "persistent" }),
+    ).toMatchObject({ model_reasoning_effort: "persistent" });
   });
 
   it("omits the writable-roots key for a full-access session", () => {

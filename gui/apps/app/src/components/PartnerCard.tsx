@@ -12,10 +12,10 @@ import {
 } from "@/components/settings/ReferralsSettingsSection";
 import { getSettingsSectionRoutePath } from "@/components/settings/settings-sections";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { getLocalStorage } from "@/lib/browser-storage";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { getLocalStorage } from "@/lib/settings/storage";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 // The Partner card at the top right (docs/scopes/affiliate.md, ADR 20261126-170245): shown to paying users (paid
 // plan or bought Cloud Credits) and active Free users (10+ lifetime started threads). Same size and place as the

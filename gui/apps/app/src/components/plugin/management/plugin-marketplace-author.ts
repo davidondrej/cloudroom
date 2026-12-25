@@ -1,8 +1,10 @@
 import type { PluginCatalogAuthor } from "@cloudroom/server-contract";
 import type { PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-queries";
 
-const GITHUB_AUTHOR_PREFIX = "github:";
-const NAME_AUTHOR_PREFIX = "name:";
+type MarketplaceAuthorEntry = Pick<
+  PluginCatalogSearchEntry,
+  "author" | "marketplace"
+>;
 
 export function pluginAuthorGithub(
   author: PluginCatalogAuthor | null,
@@ -11,29 +13,27 @@ export function pluginAuthorGithub(
 }
 
 export function pluginMarketplaceAuthorKey(
-  entry: Pick<PluginCatalogSearchEntry, "author" | "marketplace">,
+  entry: MarketplaceAuthorEntry,
 ): string | null {
-  if (entry.author === null) return null;
-  const github = pluginAuthorGithub(entry.author);
-  const identity =
-    github !== null
-      ? `${GITHUB_AUTHOR_PREFIX}${github.toLowerCase()}`
-      : `${NAME_AUTHOR_PREFIX}${entry.author.name}`;
-  return `${entry.marketplace.length}:${entry.marketplace}:${identity}`;
+  const author = entry.author;
+  if (!author) return null;
+  const handle = pluginAuthorGithub(author);
+  const qualifier =
+    handle !== null ? `github:${handle.toLowerCase()}` : `name:${author.name}`;
+  return `${entry.marketplace.length}:${entry.marketplace}:${qualifier}`;
 }
 
 export function entriesByMarketplaceAuthor<
-  Entry extends Pick<PluginCatalogSearchEntry, "author" | "marketplace">,
->(entries: readonly Entry[], authorKey: string): Entry[] {
+  TEntry extends MarketplaceAuthorEntry,
+>(entries: readonly TEntry[], authorKey: string): TEntry[] {
   return entries.filter(
-    (entry) => pluginMarketplaceAuthorKey(entry) === authorKey,
+    (candidate) => pluginMarketplaceAuthorKey(candidate) === authorKey,
   );
 }
 
-// A bundled plugin Cloudroom adapted from another author, such as BB, credits
-// both: "Created by" that author and "Improved by" Cloudroom.
+/** True for official marketplace plugins adapted from an external author. */
 export function pluginImprovedByCloudroom(
-  entry: Pick<PluginCatalogSearchEntry, "author" | "marketplace">,
+  entry: MarketplaceAuthorEntry,
 ): boolean {
   return (
     entry.marketplace === "room-official" &&

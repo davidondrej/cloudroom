@@ -3,11 +3,10 @@ const HANDLE_ALPHABET = "abcdefghjkmnpqrstvwxyz23456789";
 const SERVER_CACHE_MS = 15_000;
 const SEEN_WRITE_INTERVAL_MS = 60_000;
 const SESSION_SEEN_WRITE_INTERVAL_MS = 5 * 60_000;
-export const PHONE_CODE_TTL_MS = 10 * 60_000;
 export const SHARE_CODE_TTL_MS = 60_000;
 /** The native app's one-time sign-in code (phone roadmap Phase 5): the browser sheet hands it to the app at once. */
 export const APP_CODE_TTL_MS = 60_000;
-/** An app code's `target`: never a port, so `/pair` and share redeeming never match one. */
+/** Native app codes never use a port as their target. */
 const APP_TARGET = "app";
 export const SESSION_TTL_MS = 365 * 24 * 60 * 60_000;
 export const DESKTOP_SESSION_TTL_MS = 30 * 24 * 60 * 60_000;
@@ -27,25 +26,12 @@ export const KEEP = {
   phones: { table: "session", rows: "user_id = ? AND target IS NULL AND revoked_at IS NULL", newest: 100 },
   /** Port-share sign-ins, per account. Share codes carry the account (migration 0004). */
   shares: { table: "session", rows: "user_id = ? AND target IS NOT NULL AND revoked_at IS NULL", newest: 200 },
-  /** Phones paired with a code from an older desktop app, per Mac. */
-  pairedPhones: {
-    table: "session",
-    rows: `server_id = ? AND target IS NULL AND user_id IS NULL AND revoked_at IS NULL AND expires_at - created_at > ${DESKTOP_SESSION_TTL_MS}`,
-    newest: 50,
-  },
   /** The desktop app's sign-ins to another Mac, per Mac. Each desktop only uses the newest one it made, so another
    *  desktop's sign-in ends only after 200 newer ones to the same Mac. Then the desktop signs in again by itself. */
   macToMac: {
     table: "session",
     rows: `server_id = ? AND target IS NULL AND user_id IS NULL AND revoked_at IS NULL AND expires_at - created_at <= ${DESKTOP_SESSION_TTL_MS}`,
     newest: 200,
-  },
-  /** Unused phone codes, per account, so the code table (no owner index) stays small to scan. They carry no account, so
-   *  it comes from their Mac. */
-  phoneCodes: {
-    table: "code",
-    rows: "server_id IN (SELECT id FROM server WHERE user_id = ?) AND target IS NULL",
-    newest: 20,
   },
   /** Unused native app sign-in codes, per account. */
   appCodes: { table: "code", rows: "user_id = ? AND target = 'app'", newest: 20 },
@@ -94,6 +80,11 @@ export interface Session {
 
 export type SessionLookup =
   | { status: "active"; session: Session }
+  | { status: "revoked" }
+  | { status: "missing" };
+
+export type SessionWithServerLookup =
+  | { status: "active"; session: Session; server: Server | null }
   | { status: "revoked" }
   | { status: "missing" };
 
@@ -165,17 +156,6 @@ export async function sha256Hex(value: string): Promise<string> {
   return [...new Uint8Array(digest)]
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");
-}
-
-export function normalizeCode(raw: string): string | null {
-  const code = raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
-  return code.length === 8 && [...code].every((c) => CODE_ALPHABET.includes(c))
-    ? code
-    : null;
-}
-
-export function formatCode(code: string): string {
-  return `${code.slice(0, 4)}-${code.slice(4)}`;
 }
 
 interface ServerRow {
@@ -362,7 +342,7 @@ export async function retireKey(db: D1Database, credential: string): Promise<str
 }
 
 /** Retires every Mac key on the account (#1920). Each Mac registers again once its desktop app is signed in again.
- *  Remote hosts and the VPS keep theirs: the Mac or the website gave those out, not a desktop sign-in. */
+ *  Mac-owned remote hosts keep theirs; password reset disconnects any BYO VPS separately via `/api/vps/revoke` (#4677). */
 export function retireAccountMacs(db: D1Database, userId: string): Promise<string[]> {
   return retire(db, "user_id = ? AND owner_server_id IS NULL AND kind IS NULL", userId);
 }
@@ -525,25 +505,6 @@ export async function markServerSeen(
  *  (password reset, #1920) makes nothing. Binds the Mac's ID and key hash. */
 const KEY_CURRENT = "EXISTS (SELECT 1 FROM server WHERE id = ? AND credential_hash = ?)";
 
-/** A phone code for an older desktop app to show. Its phone signs in to this Mac only. Null if its key was retired. */
-export async function createPhoneCode(
-  db: D1Database,
-  mac: Server,
-): Promise<{ code: string; expiresAt: number } | null> {
-  const now = Date.now();
-  const code = randomString(CODE_ALPHABET, 8);
-  const codeHash = await sha256Hex(code);
-  const expiresAt = now + PHONE_CODE_TTL_MS;
-  const [, created] = await db.batch([
-    db.prepare("DELETE FROM code WHERE expires_at < ?").bind(now),
-    db
-      .prepare(`INSERT INTO code (code_hash, server_id, target, expires_at) SELECT ?, ?, NULL, ? WHERE ${KEY_CURRENT}`)
-      .bind(codeHash, mac.id, expiresAt, mac.id, mac.credentialHash),
-    keepNewest(db, "phoneCodes", mac.userId, codeHash),
-  ]);
-  return created?.meta.changes === 1 ? { code, expiresAt } : null;
-}
-
 export async function createShareCode(
   db: D1Database,
   hostId: string,
@@ -621,19 +582,6 @@ export async function dropAppCode(db: D1Database, code: string, challenge: strin
   await db.prepare("DELETE FROM code WHERE code_hash = ? AND target = ?").bind(await sha256Hex(`${code}:${challenge}`), APP_TARGET).run();
 }
 
-export async function codeHandle(
-  db: D1Database,
-  code: string,
-): Promise<string | null> {
-  const row = await db
-    .prepare(
-      "SELECT server.handle FROM code JOIN server ON server.id = code.server_id WHERE code.code_hash = ? AND code.target IS NULL AND code.expires_at > ?",
-    )
-    .bind(await sha256Hex(code), Date.now())
-    .first<{ handle: string }>();
-  return row?.handle ?? null;
-}
-
 /** Short, human-readable device label from User-Agent (never raw UA strings), max 64 chars. */
 export function deviceLabelFromUserAgent(userAgent: string | null, fallback = "Phone"): string {
   const ua = userAgent ?? "";
@@ -656,29 +604,26 @@ export function deviceLabelFromUserAgent(userAgent: string | null, fallback = "P
   return device ?? browser ?? fallback;
 }
 
-/** Turns a code into a session on `server`: a phone paired with this Mac, or a port share on the code's account. */
-export async function redeemCode(
+/** A share ticket can only create a session for its specific port. */
+export async function redeemShareCode(
   db: D1Database,
   code: string,
   server: Server,
-  target: string | null,
-  label: string | null = null,
+  port: string,
 ): Promise<string | null> {
+  if (code.length !== 8 || ![...code].every((c) => CODE_ALPHABET.includes(c))) return null;
   const now = Date.now();
-  const id = crypto.randomUUID();
   const token = randomToken();
   const tokenHash = await sha256Hex(token);
   const codeHash = await sha256Hex(code);
   const [created] = await db.batch([
     db
       .prepare(
-        "INSERT INTO session (token_hash, server_id, target, expires_at, created_at, user_id, id, label, last_seen_at, parent_session_id) SELECT ?, server_id, target, ?, ?, user_id, ?, ?, ?, parent_session_id FROM code WHERE code_hash = ? AND server_id = ? AND target IS ? AND expires_at > ?",
+        "INSERT INTO session (token_hash, server_id, target, expires_at, created_at, user_id, id, last_seen_at, parent_session_id) SELECT ?, server_id, target, ?, ?, user_id, ?, ?, parent_session_id FROM code WHERE code_hash = ? AND server_id = ? AND target = ? AND expires_at > ?",
       )
-      .bind(tokenHash, now + SESSION_TTL_MS, now, id, label, now, codeHash, server.id, target, now),
-    db.prepare("DELETE FROM code WHERE code_hash = ? AND server_id = ? AND target IS ?").bind(codeHash, server.id, target),
-    target === null
-      ? keepNewest(db, "pairedPhones", server.id, tokenHash)
-      : keepNewest(db, "shares", server.userId, tokenHash),
+      .bind(tokenHash, now + SESSION_TTL_MS, now, crypto.randomUUID(), now, codeHash, server.id, port, now),
+    db.prepare("DELETE FROM code WHERE code_hash = ? AND server_id = ? AND target = ?").bind(codeHash, server.id, port),
+    keepNewest(db, "shares", server.userId, tokenHash),
   ]);
   return created?.meta.changes === 1 ? token : null;
 }
@@ -762,6 +707,20 @@ export async function endSession(db: D1Database, token: string): Promise<void> {
   await db.prepare("DELETE FROM session WHERE token_hash = ?").bind(await sha256Hex(token)).run();
 }
 
+function toSession(
+  tokenHash: string,
+  row: { id: string | null; server_id: string; target: string | null; user_id: string | null; created_at: number; expires_at: number },
+): Session {
+  return {
+    id: row.id ?? tokenHash.slice(0, 16),
+    tokenHash,
+    serverId: row.server_id,
+    target: row.target,
+    userId: row.user_id,
+    isPhone: row.target === null && (row.user_id !== null || row.expires_at - row.created_at > DESKTOP_SESSION_TTL_MS),
+  };
+}
+
 export async function sessionLookup(
   db: D1Database,
   token: string,
@@ -775,17 +734,60 @@ export async function sessionLookup(
     .first<{ id: string | null; server_id: string; target: string | null; user_id: string | null; created_at: number; expires_at: number; revoked_at: number | null }>();
   if (!row) return { status: "missing" };
   if (row.revoked_at !== null) return { status: "revoked" };
-  return {
-    status: "active",
-    session: {
-      id: row.id ?? tokenHash.slice(0, 16),
-      tokenHash,
-      serverId: row.server_id,
-      target: row.target,
-      userId: row.user_id,
-      isPhone: row.target === null && (row.user_id !== null || row.expires_at - row.created_at > DESKTOP_SESSION_TTL_MS),
-    },
-  };
+  return { status: "active", session: toSession(tokenHash, row) };
+}
+
+/** Single-query auth + picked server lookup for app.cloudroom.run (replaces sequential sessionLookup + serverById). */
+export async function sessionWithServerLookup(
+  db: D1Database,
+  token: string,
+): Promise<SessionWithServerLookup> {
+  const tokenHash = await sha256Hex(token);
+  const row = await db
+    .prepare(
+      `SELECT
+         session.id, session.server_id, session.target, session.user_id, session.created_at, session.expires_at, session.revoked_at,
+         server.id AS srv_id, server.user_id AS srv_user_id, server.handle AS srv_handle,
+         server.credential_hash AS srv_credential_hash, server.last_seen_at AS srv_last_seen_at,
+         server.name AS srv_name, server.owner_server_id AS srv_owner_server_id, server.kind AS srv_kind
+       FROM session
+       LEFT JOIN server ON server.id = session.server_id
+       WHERE session.token_hash = ? AND session.expires_at > ?`,
+    )
+    .bind(tokenHash, Date.now())
+    .first<{
+      id: string | null;
+      server_id: string;
+      target: string | null;
+      user_id: string | null;
+      created_at: number;
+      expires_at: number;
+      revoked_at: number | null;
+      srv_id: string | null;
+      srv_user_id: string | null;
+      srv_handle: string | null;
+      srv_credential_hash: string | null;
+      srv_last_seen_at: number | null;
+      srv_name: string | null;
+      srv_owner_server_id: string | null;
+      srv_kind: string | null;
+    }>();
+  if (!row) return { status: "missing" };
+  if (row.revoked_at !== null) return { status: "revoked" };
+  const server =
+    row.srv_id !== null && row.srv_user_id !== null && row.srv_handle !== null && row.srv_credential_hash !== null
+      ? toServer({
+          id: row.srv_id,
+          user_id: row.srv_user_id,
+          handle: row.srv_handle,
+          credential_hash: row.srv_credential_hash,
+          last_seen_at: row.srv_last_seen_at,
+          name: row.srv_name,
+          owner_server_id: row.srv_owner_server_id,
+          kind: row.srv_kind,
+        })
+      : null;
+  return { status: "active", session: toSession(tokenHash, row), server };
 }
 
 export async function sessionByToken(

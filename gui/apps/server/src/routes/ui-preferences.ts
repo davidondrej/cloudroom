@@ -18,54 +18,79 @@ import {
 } from "../services/system/ui-preferences.js";
 import type { AppDeps } from "../types.js";
 
-function requireUiPreferenceKey(key: string): UiPreferenceKey {
-  if (isUiPreferenceKey(key)) return key;
-  throw new ApiError(
-    404,
-    "ui_preference_not_found",
-    `Unknown UI preference '${key}'. Known preferences: ${UI_PREFERENCE_KEYS.join(", ")}.`,
-  );
-}
+class UiPreferencesController {
+  constructor(private readonly deps: AppDeps) {}
 
-export function registerUiPreferenceRoutes(app: Hono, deps: AppDeps): void {
-  const { del, get, put } = typedRoutes<PublicApiSchema>(app, {
-    onValidationError: (message) =>
-      new ApiError(400, "invalid_request", message),
-  });
-  const routes = publicApiRoutes.system;
+  listAll() {
+    return { preferences: readUiPreferences(this.deps) };
+  }
 
-  get(routes.uiPreferences, (context) =>
-    context.json({ preferences: readUiPreferences(deps) }),
-  );
-
-  put(routes.updateUiPreference, (context, payload) => {
-    const key = requireUiPreferenceKey(context.req.param("key"));
-    const parsed = parseUiPreferenceValue(key, payload.value);
-    if (!parsed.success) {
+  update(rawKey: string, value: unknown, expectedRevision: number) {
+    const key = this.requireKey(rawKey);
+    const validated = parseUiPreferenceValue(key, value);
+    if (!validated.success) {
       throw new ApiError(
         400,
         "invalid_request",
-        `Invalid value for UI preference '${key}': ${parsed.message}`,
+        `Invalid value for UI preference '${key}': ${validated.message}`,
       );
     }
-    const result = writeUiPreference(deps, {
-      expectedRevision: payload.expectedRevision,
+    const outcome = writeUiPreference(this.deps, {
+      expectedRevision,
       key,
-      value: parsed.value,
+      value: validated.value,
     });
-    if (result.outcome === "conflict") {
+    if (outcome.outcome === "conflict") {
       throw new ApiError(
         409,
         "ui_preference_conflict",
         "UI preference changed on another client",
-        { details: { currentRevision: result.revision } },
+        { details: { currentRevision: outcome.revision } },
       );
     }
-    return context.json({ key, ...result.entry });
-  });
+    return { key, ...outcome.entry };
+  }
 
-  del(routes.resetUiPreference, (context) => {
-    const key = requireUiPreferenceKey(context.req.param("key"));
-    return context.json({ key, ...resetUiPreference(deps, key) });
+  reset(rawKey: string) {
+    const key = this.requireKey(rawKey);
+    return { key, ...resetUiPreference(this.deps, key) };
+  }
+
+  private requireKey(rawKey: string): UiPreferenceKey {
+    if (isUiPreferenceKey(rawKey)) {
+      return rawKey;
+    }
+    throw new ApiError(
+      404,
+      "ui_preference_not_found",
+      `Unknown UI preference '${rawKey}'. Known preferences: ${UI_PREFERENCE_KEYS.join(", ")}.`,
+    );
+  }
+}
+
+export function registerUiPreferenceRoutes(app: Hono, deps: AppDeps): void {
+  const router = typedRoutes<PublicApiSchema>(app, {
+    onValidationError: (message) =>
+      new ApiError(400, "invalid_request", message),
   });
+  const controller = new UiPreferencesController(deps);
+  const {
+    resetUiPreference: resetRoute,
+    uiPreferences,
+    updateUiPreference,
+  } = publicApiRoutes.system;
+
+  router.get(uiPreferences, (context) => context.json(controller.listAll()));
+  router.put(updateUiPreference, (context, payload) =>
+    context.json(
+      controller.update(
+        context.req.param("key"),
+        payload.value,
+        payload.expectedRevision,
+      ),
+    ),
+  );
+  router.del(resetRoute, (context) =>
+    context.json(controller.reset(context.req.param("key"))),
+  );
 }

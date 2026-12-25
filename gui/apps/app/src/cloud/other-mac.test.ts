@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { keepOtherMacOnScreen } from "./other-mac";
 
-vi.mock("@/lib/ws", () => ({
+vi.mock("@/lib/net/socket", () => ({
   wsManager: { getConnectionState: () => "connected" },
 }));
 

@@ -217,6 +217,17 @@ function sortedRangesContain(
   return found !== -1 && position < index.ends[found]!;
 }
 
+function sortedRangesOverlap(
+  index: SortedRangeIndex,
+  start: number,
+  end: number,
+): boolean {
+  for (let position = start; position < end; position += 1) {
+    if (sortedRangesContain(index, position)) return true;
+  }
+  return false;
+}
+
 function findClosingMarkdownMarker({
   canUseMarker,
   marker,
@@ -234,10 +245,13 @@ function findClosingMarkdownMarker({
   while (index < text.length) {
     const next = text.indexOf(marker, index);
     if (next === -1) return -1;
-    if (!sortedRangesContain(blocked, next) && canUseMarker(next)) {
+    if (
+      !sortedRangesOverlap(blocked, next, next + marker.length) &&
+      canUseMarker(next)
+    ) {
       return next;
     }
-    index = next + marker.length;
+    index = next + 1;
   }
   return -1;
 }
@@ -253,10 +267,13 @@ function isItalicMarkerPosition(text: string, position: number): boolean {
   );
 }
 
-function collectMarkdownMarkRanges(text: string): MarkdownParseRanges {
+function collectMarkdownMarkRanges(
+  text: string,
+  initialProtectedRanges: readonly MarkdownMarkerRange[] = [],
+): MarkdownParseRanges {
   const markers: MarkdownMarkerRange[] = [];
   const marks: MarkdownMarkRange[] = [];
-  const protectedRanges: MarkdownMarkerRange[] = [];
+  const protectedRanges: MarkdownMarkerRange[] = [...initialProtectedRanges];
 
   const collectPairs = (
     marker: string,
@@ -268,8 +285,11 @@ function collectMarkdownMarkRanges(text: string): MarkdownParseRanges {
     while (index < text.length) {
       const open = text.indexOf(marker, index);
       if (open === -1) break;
-      if (sortedRangesContain(blocked, open) || !canUseMarker(open)) {
-        index = open + marker.length;
+      if (
+        sortedRangesOverlap(blocked, open, open + marker.length) ||
+        !canUseMarker(open)
+      ) {
+        index = open + 1;
         continue;
       }
       const close = findClosingMarkdownMarker({
@@ -408,7 +428,10 @@ function promptEditorInlineMarkdownContentFromValue(
   value: PromptEditorContentValue,
 ): JSONContent[] {
   const mentions = inlineAtoms(value);
-  const ranges = collectMarkdownMarkRanges(value.text);
+  const ranges = collectMarkdownMarkRanges(
+    value.text,
+    mentions.map(({ start, end }) => ({ start, end })),
+  );
   const content: JSONContent[] = [];
   let cursor = 0;
   let mentionIndex = 0;

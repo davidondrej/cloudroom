@@ -34,7 +34,7 @@ import { OpenInEditorButton } from "@/components/ui/open-in-editor-button.js";
 import { TruncateStart } from "@/components/ui/truncate-start.js";
 import { useIntersectionObserver } from "@/hooks/useElementObservers";
 import type { DiffPatchState } from "@/hooks/queries/use-environment-diff-patches";
-import { resolveAbsoluteFilePath } from "@/lib/absolute-file-path";
+import { resolveAbsoluteFilePath } from "@/lib/links/paths";
 import type {
   DiffFileContentsResult,
   RequestDiffFileContents,

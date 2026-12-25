@@ -265,19 +265,20 @@ describe("acpProviderDeclaration", () => {
         powershellUrl: "https://code.kimi.ai/kimi-code/install.ps1",
       },
     });
-    const hermesCommit = "a428f5344f777ccafe389c79d5b09384abef1437";
+    const hermesCommit = "a6d60eda2aa6d0bf59189a79647ca8e35600a141";
     const hermesScripts = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${hermesCommit}/scripts`;
     expect(
       byId.get("acp-hermes-agent")?.experimental_bridgeOptions,
     ).toMatchObject({
+      acpMinimumVersion: "0.23.6",
       // Pinned and hash-checked, with the same commit passed on (#3823).
       acpInstaller: {
         scriptUrl: `${hermesScripts}/install.sh`,
         scriptSha256:
-          "c73dad4dcf7c9ecadb98578e28cc763d23d7be3fa1b513545319038795493214",
+          "8d965a522cc93defb2690c3928591fb0a2a8b85e8ed727efe385cf868a89068a",
         powershellUrl: `${hermesScripts}/install.ps1`,
         powershellSha256:
-          "9bd2c1402427414a2ac9a3c3f33c66d78073ba81bb2d15634c13a52e9615d2d7",
+          "956ffc4d1268ea470bfbbd610666fa3190caaeb7ccd1395a05ee33832775dca5",
         args: [
           "--non-interactive",
           "--skip-browser",

@@ -97,7 +97,7 @@ fn note_child(m: &Manager, parent: &str, child: &str, state: &str, late: &Value)
 /// Notes a start's outcome for `child` only while the parent knows it as starting, checked and written under one lock:
 /// a late start answer never undoes a reply, stop or archive it heard since (#1058). False when it heard one.
 fn note_start(m: &Manager, parent: &str, child: &str, state: &str) -> bool {
-    note_unless(m, parent, child, state, |s| {
+    note_unless(m, parent, child, state, None, |s| {
         s.child_states.get(child).is_some_and(|s| s != "starting")
     })
 }
@@ -108,6 +108,7 @@ fn note_unless(
     parent: &str,
     child: &str,
     state: &str,
+    notice: Option<&str>,
     kept: impl FnOnce(&super::Session) -> bool,
 ) -> bool {
     let mut local = m.local.lock().unwrap();
@@ -117,7 +118,7 @@ fn note_unless(
     let _ = local.append(
         parent,
         "child_state",
-        json!({"child":child,"state":state}),
+        json!({"child":child,"state":state,"notice":notice}),
         None,
     );
     true
@@ -258,7 +259,21 @@ pub(super) async fn command(
     };
     let body = json!({"action":action,"thread":id,"text":text,"request_id":request,"label":other,"parent":to_parent});
     let failed = start_error(m, caller, id).filter(|_| action != "archive");
-    let mut answer = match api.post_waking("relay", &body).await {
+    let unlock_session = (!(shared && !up)).then_some(caller);
+    let unlock_action = match action {
+        "stop" => "stop another thread",
+        "archive" => "archive another thread",
+        _ => "message another thread",
+    };
+    let mut answer = match super::history::with_unlock(
+        m,
+        unlock_session,
+        unlock_action,
+        Some(id),
+        || api.post_waking("relay", &body),
+    )
+    .await
+    {
         // The website may not know a child that just started yet (#317).
         Err(ApiError::Status(404, _)) if starting(m, caller, true).iter().any(|c| c == id) => {
             let why = waiting_start(m, caller, id).map(|why| format!("{why} Retry later."));
@@ -436,6 +451,8 @@ struct Relayed {
     action: String,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    target_request_id: Option<String>,
     /// A report: the child's thread ID and title, from the website's records, and how its turn ended.
     #[serde(default)]
     child: Option<String>,
@@ -447,6 +464,134 @@ struct Relayed {
     error: Option<String>,
     #[serde(default)]
     reply: Option<String>,
+}
+
+/// Whether a prompt ID is protected as an initial or teleport handoff prompt.
+fn is_protected_prompt(session: &Session, id: &str) -> bool {
+    session.first_prompt.as_deref() == Some(id)
+        || session.receipts.get(id).is_some_and(|r| {
+            r.input["teleport_handoff"] == true || r.input["retry_of_first"] == true
+        })
+}
+
+/// Whether a queued request ID is a cancellable follow-up prompt (not active, initial, handoff, or cancelled).
+fn is_queued_follow_up(session: &Session, id: &str) -> bool {
+    session.current_request.as_deref() != Some(id)
+        && !is_protected_prompt(session, id)
+        && !session.prompts.get(id).is_some_and(|p| p.cancelled)
+        && session
+            .receipts
+            .get(id)
+            .is_some_and(|r| r.command == "prompt")
+}
+
+/// Cancels one pending queued follow-up prompt on a local Core session, preserving initial/handoff prompts.
+pub(super) fn delete_session_queued(
+    m: &Arc<Manager>,
+    session_id: &str,
+    request_id: String,
+    target: &str,
+) -> Result<(), Failure> {
+    {
+        let local = m.local.lock().unwrap();
+        let Some(session) = local.sessions.get(session_id) else {
+            return Err(fail(StatusCode::NOT_FOUND, "Unknown session"));
+        };
+        if is_protected_prompt(session, target) {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "Initial or handoff prompt cannot be deleted from the queue.",
+            ));
+        }
+    }
+    let _ = m
+        .command(
+            session_id,
+            request_id,
+            "cancel",
+            json!({"target_request_id": target}),
+        )
+        .map_err(session_failure)?;
+    Ok(())
+}
+
+/// Pending queued prompts of a local Core session, with Cloudroom's own instructions stripped.
+pub(super) fn session_queue_json(session: &Session) -> Value {
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for id in &session.queue {
+        if !seen.insert(id.as_str()) || !is_queued_follow_up(session, id) {
+            continue;
+        }
+        let raw = super::prompt::latest(&session.prompts, &session.receipts, id)
+            .map(super::prompt::text)
+            .unwrap_or_default();
+        let text: String = super::prompt::visible_text(&raw)
+            .chars()
+            .take(4_000)
+            .collect();
+        let sent = session
+            .receipts
+            .get(id)
+            .and_then(|r| r.input["sent"].as_u64());
+        let mut entry = json!({
+            "id": id,
+            "text": text,
+            "pausedByStop": session.queue_paused,
+        });
+        if session.hard_queued(id) {
+            entry["hardQueue"] = json!(true);
+        }
+        if let Some(sent) = sent {
+            entry["createdAt"] = json!(sent);
+        }
+        items.push(entry);
+    }
+    json!({
+        "state": session.state,
+        "paused": session.queue_paused,
+        "queuedMessages": items,
+        "truncated": false,
+    })
+}
+
+/// Cancels every pending queued prompt on a local Core session, skipping any that started concurrently.
+pub(super) fn clear_session_queue(
+    m: &Arc<Manager>,
+    session_id: &str,
+    request_prefix: &str,
+) -> Result<Value, Failure> {
+    let pending: Vec<String> = {
+        let local = m.local.lock().unwrap();
+        let Some(session) = local.sessions.get(session_id) else {
+            return Err(fail(StatusCode::NOT_FOUND, "Unknown session"));
+        };
+        let mut seen = HashSet::new();
+        session
+            .queue
+            .iter()
+            .filter(|id| seen.insert(id.as_str()) && is_queued_follow_up(session, id))
+            .cloned()
+            .collect()
+    };
+    let mut deleted = Vec::new();
+    for (index, target) in pending.into_iter().rev().enumerate() {
+        let req_id = format!("{request_prefix}_{index}");
+        match m.command(
+            session_id,
+            req_id,
+            "cancel",
+            json!({"target_request_id": target}),
+        ) {
+            Ok(_) => deleted.push(target),
+            Err(super::Error::Conflict(
+                "queued message is no longer pending" | "queued message is already being sent",
+            )) => continue,
+            Err(error) => return Err(session_failure(error)),
+        }
+    }
+    deleted.reverse();
+    Ok(json!({ "deleted": deleted, "count": deleted.len() }))
 }
 
 /// A message for this session from a related thread in another sandbox. A retried request does nothing new.
@@ -518,11 +663,21 @@ async fn receive(
                     || s.receipts.contains_key(&format!("{request}_steer"))
             };
             if earlier.is_none() {
-                note_unless(&m, &id, &child, known, |s| {
+                note_unless(&m, &id, &child, known, Some(&request), |s| {
                     holds_archive(s, &child, &request, now) || took(s)
                 });
             }
-            notice(&child, input.title, state, input.error, input.reply)
+            let background = headers
+                .get("x-cloudroom-background")
+                .is_some_and(|v| v == "1");
+            notice(
+                &child,
+                input.title,
+                state,
+                input.error,
+                input.reply,
+                background,
+            )
         }
         // Then its agent exits with everything it started, like `thread stop` in one sandbox (#607), Codex aside.
         "stop" => {
@@ -544,6 +699,26 @@ async fn receive(
             let receipt = (m.compact_then(&id, request, then)).map_err(session_failure)?;
             let note = compact_note(&receipt);
             return Ok(Json(json!({"id":id,"state":receipt.state,"note":note})));
+        }
+        "queue_list" => {
+            let local = m.local.lock().unwrap();
+            let Some(session) = local.sessions.get(&id) else {
+                return Err(fail(StatusCode::NOT_FOUND, "Unknown session"));
+            };
+            return Ok(Json(session_queue_json(session)));
+        }
+        "queue_delete" => {
+            let target = input
+                .target_request_id
+                .filter(|t| !t.is_empty() && t.len() <= 120)
+                .ok_or_else(|| bad("invalid target_request_id"))?;
+            delete_session_queued(&m, &id, request, &target)?;
+            return Ok(Json(json!({"id": id, "deleted": target})));
+        }
+        "queue_clear" => {
+            let mut cleared = clear_session_queue(&m, &id, &request)?;
+            cleared["id"] = json!(id);
+            return Ok(Json(cleared));
         }
         // Like `thread archive --self`: the app archives it whenever it next reads the thread.
         "archive" => {
@@ -630,8 +805,11 @@ async fn receive(
         return Err(session_failure(refused));
     }
     // Its own child's report restarts a lost agent too, as its parent's tell does: it waits for that child.
+    // A non-parent tell only revives a failed start (never a ProcessLost session, #1629).
     if report || from.is_none() {
         revive(&m, &id, &request, None, !report);
+    } else if input.action == "tell" {
+        super::thread::revive_failed_start(&m, &id, &request, None);
     }
     let answer = deliver(&m, &id, &request, prompt.clone(), true, None, queue).await?;
     let steering = m.receipt(&id, &format!("{request}_steer"));
@@ -711,7 +889,11 @@ fn next_report(local: &Local, now: u64) -> Option<(String, String, Value, Option
                 .map(|(_, text)| text.chars().take(NOTICE_REPLY_CHARS + 1).collect::<String>());
             let (_, queued) = notice_ids(&s.session_id, &r.request_id);
             let error = r.error.as_ref().map(|e| e.chars().take(2000).collect::<String>());
-            let body = json!({"action":"report","request_id":queued,"state":r.state,"error":error,"reply":reply});
+            let mut body = json!({"action":"report","request_id":queued,"state":r.state,"error":error,"reply":reply});
+            // The website passes it on as a header, since older Cores refuse unknown body fields (`receive`).
+            if r.input["background"] == true {
+                body["background"] = json!(true);
+            }
             let key = super::children::report_key(s, r);
             Some((s.session_id.clone(), r.request_id.clone(), body, key))
         })
@@ -985,7 +1167,18 @@ fn next_thread_report(local: &Local) -> Option<(String, Value)> {
                 .values()
                 .any(|o| o.session_id != s.session_id && visible(o))
         };
-        (!waiting && s.parent_session.is_none() && !(archive && (s.busy() || others())))
+        let active = s.current_request.is_some()
+            || matches!(
+                s.state,
+                SessionState::Pending
+                    | SessionState::WaitingForFiles
+                    | SessionState::Starting
+                    | SessionState::Resuming
+                    | SessionState::StartingTurn
+                    | SessionState::Running
+                    | SessionState::Interrupting
+            );
+        (!waiting && s.parent_session.is_none() && !(archive && (active || others())))
             .then(|| (s.session_id.clone(), report.clone()))
     })
 }
@@ -1010,6 +1203,16 @@ fn next_turn_state(
             return None;
         }
         let state = s.live_turn_state(secrets.has_pending(&s.session_id));
+        // A remote ancestor can only see this sandbox's state. Do not announce idle
+        // between a child's turn and its report, or while shared descendants still work.
+        if matches!(state, "idle" | "error")
+            && s.parent_thread().is_some()
+            && (s.has_work()
+                || owed(s).next().is_some()
+                || super::children::shared_work(local, &s.session_id))
+        {
+            return None;
+        }
         if s.reported_turn_state == Some(state) {
             return None;
         }
@@ -1114,7 +1317,14 @@ async fn drive_start(
         if m.is_stopping() || !still_pending(&m, &session, &request) {
             break None;
         }
-        let answer = api.post_waking("child", &body).await;
+        let answer = super::history::with_unlock(
+            &m,
+            Some(&session),
+            "start a thread in another project",
+            body["project"].as_str(),
+            || api.post_waking("child", &body),
+        )
+        .await;
         {
             let mut failing = STARTS_FAILING.lock().unwrap();
             *failing = match &answer {
@@ -2172,6 +2382,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A turn that ended with background tasks still running says so in its report, from its receipt: a retry after
+    /// they finished still does (F#8425). Others send no such field, as on main.
+    #[test]
+    fn a_report_says_its_turn_ended_with_background_tasks_running() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let start = json!({"request_id":"s","command":"start","state":"completed","input":{"parent_thread":"thr_p"}});
+        local.append("kid", "receipt", start, None).unwrap();
+        for (id, input) in [
+            ("p1", json!({"ended":1,"background":true})),
+            ("p2", json!({"ended":2})),
+        ] {
+            let receipt =
+                json!({"request_id":id,"command":"prompt","state":"completed","input":input});
+            local.append("kid", "receipt", receipt, None).unwrap();
+        }
+        let mut sent = vec![];
+        while let Some((_, turn, body, _)) = next_report(&local, 10) {
+            sent.push((turn.clone(), body.get("background").cloned()));
+            let done = json!({"request_id":turn});
+            local.append("kid", "parent_report", done, None).unwrap();
+        }
+        assert_eq!(
+            sent,
+            [
+                ("p1".to_owned(), Some(json!(true))),
+                ("p2".to_owned(), None)
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #217: a turn the child's harness began itself reports at once if it failed. One that replied waits until the
     /// child is quiet; then only the newest reports, also once later replies pushed it out of the cache and after a
     /// restart, unless a newer prompt's answer went first. An empty one, or one from before the update (no `report`
@@ -2464,5 +2707,91 @@ mod tests {
         assert_eq!(shown("asleep", Some("archived"), false, true), "archived");
         assert_eq!(shown("asleep", Some("archived"), false, false), "asleep");
         assert_eq!(shown("asleep", Some("replied"), false, false), "asleep");
+    }
+
+    /// `room-cli thread queue list|clear` (#4950): only pending follow-ups show, without Cloudroom's own instructions;
+    /// the first prompt, a teleport handoff, the running prompt and a cancelled one never do.
+    #[test]
+    fn queue_lists_only_pending_follow_ups_without_hidden_instructions() {
+        let receipt = |id: &str, input: Value| super::super::Receipt {
+            request_id: id.into(),
+            command: "prompt".into(),
+            input,
+            state: "accepted".into(),
+            model: None,
+            provider: None,
+            workspace: None,
+            error: None,
+        };
+        let mut session = Session {
+            first_prompt: Some("first".into()),
+            current_request: Some("running".into()),
+            queue: ["first", "handoff", "running", "follow", "follow"]
+                .map(String::from)
+                .to_vec(),
+            ..Session::default()
+        };
+        for (id, input) in [
+            ("first", json!({"text": "start"})),
+            (
+                "handoff",
+                json!({"text": "moved", "teleport_handoff": true}),
+            ),
+            ("running", json!({"text": "busy"})),
+            (
+                "follow",
+                json!({"text": "next<cloudroom_custom_instructions>secret</cloudroom_custom_instructions>", "sent": 7}),
+            ),
+        ] {
+            session.receipts.insert(id.into(), receipt(id, input));
+        }
+        let listed = session_queue_json(&session);
+        let items = listed["queuedMessages"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{listed}");
+        assert_eq!(items[0]["id"], "follow");
+        assert_eq!(items[0]["text"], "next");
+        assert_eq!(items[0]["createdAt"], 7);
+        assert!(is_protected_prompt(&session, "first"));
+        assert!(is_protected_prompt(&session, "handoff"));
+        assert!(!is_queued_follow_up(&session, "running"));
+    }
+
+    #[test]
+    fn self_archive_reports_with_held_hard_queue_prompt_once_turn_ends() {
+        let dir =
+            std::env::temp_dir().join(format!("cloudroom-self-archive-hq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
+        local.append("main", "receipt", start, None).unwrap();
+        let hard = json!({"request_id":"h1","command":"prompt","state":"accepted","input":{"text":"later","hard_queue":true}});
+        local.append("main", "receipt", hard, None).unwrap();
+        local
+            .append(
+                "main",
+                "state",
+                json!({"state":"running","request_id":"p1"}),
+                None,
+            )
+            .unwrap();
+        local
+            .append(
+                "main",
+                "archive",
+                json!({"archived":true,"self":true,"wake":"w1"}),
+                None,
+            )
+            .unwrap();
+        // While the turn itself is still active, self-archive waits for the turn to end.
+        assert!(next_thread_report(&local).is_none());
+        // Once the turn ends and the session is idle, a held Hard Queue prompt must not block reporting self-archive.
+        local
+            .append("main", "state", json!({"state":"idle"}), None)
+            .unwrap();
+        let (sid, report) = next_thread_report(&local).expect("archive report due");
+        assert_eq!(sid, "main");
+        assert_eq!(report["kind"], "archived");
+        assert_eq!(report["wake"], "w1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

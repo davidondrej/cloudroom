@@ -58,6 +58,8 @@ import {
 } from "./marketplace-http.js";
 import {
   BUNDLED_MARKETPLACE_NAME,
+  CLOUDROOM_MARKETPLACE_V2_URL,
+  LEGACY_CLOUDROOM_MARKETPLACE_V2_URL,
   catalogEntryMetadata,
   entryIconName,
   entryIconTinted,
@@ -269,18 +271,20 @@ export function createPluginCatalogService(deps: {
     const isCurrentSource =
       existing?.sourceKind === "https" &&
       existing.manifestUrl === curatedManifestUrls.primary;
-    const isFallbackSource =
+    const isMigratedSource =
       existing?.sourceKind === "https" &&
-      curatedManifestUrls.fallback !== null &&
-      existing.manifestUrl === curatedManifestUrls.fallback;
-    if (existing !== undefined && (isCurrentSource || isFallbackSource)) {
+      ((curatedManifestUrls.fallback !== null &&
+        existing.manifestUrl === curatedManifestUrls.fallback) ||
+        (curatedManifestUrls.primary === CLOUDROOM_MARKETPLACE_V2_URL &&
+          existing.manifestUrl === LEGACY_CLOUDROOM_MARKETPLACE_V2_URL));
+    if (existing !== undefined && (isCurrentSource || isMigratedSource)) {
       try {
         parseMarketplaceManifestJson(
           existing.manifestJson,
           "stored marketplace catalog",
           deps.warn,
         );
-        if (isFallbackSource) {
+        if (isMigratedSource) {
           saveMarketplace(deps.db, {
             name: CURATED_PLUGIN_MARKETPLACE_NAME,
             sourceKind: "https",

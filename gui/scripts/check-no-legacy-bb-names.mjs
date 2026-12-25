@@ -89,7 +89,7 @@ const ALLOWED = new Map([
     new Set(["bb.thread.fixedPanelTabsState"]),
   ],
   [
-    "gui/apps/app/src/lib/ui-preferences/legacy-local-preferences.ts",
+    "gui/apps/app/src/lib/settings/synced.ts",
     new Set([
       "bb.sidebar.folderSectionOrder",
       "bb.sidebar.collapsedFolders",
@@ -139,11 +139,11 @@ const ALLOWED = new Map([
     "gui/apps/app/src/components/ui/theme.test.ts",
     new Set(["data-bb-portaled-overlay"]),
   ],
-  ["gui/apps/app/src/lib/app-surface.ts", new Set(["bbDesktop"])],
-  ["gui/apps/app/src/lib/plugin-frontend.ts", new Set(["__bbPluginRuntime"])],
-  ["gui/apps/app/src/lib/plugin-sdk-app-impl.tsx", new Set(["useBbNavigate"])],
+  ["gui/apps/app/src/lib/shell/surface.ts", new Set(["bbDesktop"])],
+  ["gui/apps/app/src/lib/plugins/loader.ts", new Set(["__bbPluginRuntime"])],
+  ["gui/apps/app/src/lib/plugins/sdk-app.tsx", new Set(["useBbNavigate"])],
   [
-    "gui/apps/app/src/lib/portal-scope.ts",
+    "gui/apps/app/src/lib/shell/overlay-scope.ts",
     new Set(["data-bb-plugin-root", "data-bb-plugin"]),
   ],
   ["gui/apps/app/src/lib/room-desktop.ts", new Set(["bbDesktop"])],
@@ -236,9 +236,12 @@ const ALLOWED = new Map([
     "gui/apps/server/src/request-context.ts",
     new Set(["x-bb-gate-auth", "x-bb-gate-machine-id"]),
   ],
-  ["gui/apps/server/src/routes/plugins.ts", new Set(["x-bb-plugin-token"])],
   [
-    "gui/apps/server/src/routes/projects.ts",
+    "gui/apps/server/src/routes/plugins/wire-auth.ts",
+    new Set(["x-bb-plugin-token"]),
+  ],
+  [
+    "gui/apps/server/src/routes/projects/workspace-routes.ts",
     new Set(["x-bb-content-encoding"]),
   ],
   [
@@ -438,7 +441,7 @@ const ALLOWED = new Map([
     "gui/packages/shared-ui/src/lib/portal-scope.ts",
     new Set(["data-bb-plugin-root", "data-bb-plugin"]),
   ],
-  ["gui/packages/domain/src/plugin-id.ts", new Set(["bb-plugin-linear"])],
+  ["gui/packages/domain/src/plugins.ts", new Set(["bb-plugin-linear"])],
   [
     "gui/packages/host-daemon-contract/src/commands.ts",
     new Set(["bb-builtin", "bb-data-dir", "bb-project", "bb-user"]),
@@ -478,14 +481,28 @@ const ALLOWED = new Map([
     "gui/plugins/provider-pi/src/declaration.ts",
     new Set(["BB_PI_BRIDGE_ARGS", "BB_PI_BRIDGE_COMMAND"]),
   ],
+  // Older installs the guides still explain
+  [
+    "gui/packages/templates/src/templates/room-guide-machines.md",
+    new Set([".bb-machines"]),
+  ],
+  [
+    "gui/plugins/cloudroom-guide/skills/room-cli/references/thread-creation.md",
+    new Set([".bb-machines"]),
+  ],
+  [
+    "gui/plugins/cloudroom-guide/skills/room-cli/references/thread-operation.md",
+    new Set(["bb-host-daemon-"]),
+  ],
   ["gui/plugins/tasks/src/cli.ts", new Set(["bb-project"])],
   ["gui/plugins/tasks/src/schema.ts", new Set(["linked_bb_project_id"])],
 ]);
 
 const SKIP =
   /(^|\/)(dist|node_modules|__fixtures__|recordings|drizzle)\/|\/fixtures\/|scripts\/check-no-legacy-bb-names\.mjs$|pnpm-lock\.yaml$/;
+// Agents and users read the plugin skills and `room-cli guide` text, so those count as product files.
 const IS_TEST_OR_DOC =
-  /(?:^|\/)(?:test|tests|__tests__)\/|\.(?:test|spec)\.|\/tests\.rs$|\.md$/;
+  /(?:^|\/)(?:test|tests|__tests__)\/|\.(?:test|spec)\.|\/tests\.rs$|^(?!gui\/plugins\/[^/]+\/skills\/|gui\/packages\/templates\/src\/).*\.md$/;
 const EXT = /\.(?:[cm]?[jt]sx?|css|json|md|html|ya?ml|sh|ps1|rs|py|nsh)$/;
 
 const files = execFileSync(

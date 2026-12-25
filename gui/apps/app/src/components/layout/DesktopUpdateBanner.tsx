@@ -13,12 +13,12 @@ import {
 import { useHostDesktopUpdate } from "@/hooks/queries/cloudroom-queries";
 import { useSidebarNavigationThreadSelection } from "@/hooks/queries/sidebar-navigation-query";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { rawStringLocalStorage } from "@/lib/browser-storage";
+import { rawStringLocalStorage } from "@/lib/settings/storage";
 import { useCard } from "@/lib/popups";
-import { observeSharedResize } from "@/lib/shared-resize-observer";
-import { localHostStatusAtom } from "@/lib/system-config-atoms";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
-import { useAsyncAtomValue } from "@/lib/use-async-atom-value";
+import { observeSharedResize } from "@/lib/shell/resize-observer";
+import { localHostStatusAtom } from "@/lib/settings/system-config";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
+import { useAsyncAtomValue } from "@/lib/settings/async-atom";
 
 const DISMISSED_VERSION_KEY = "cloudroom.update-banner.dismissed-version";
 const DISMISSED_AT_KEY = "cloudroom.update-banner.dismissed-at";
@@ -302,7 +302,7 @@ export function DesktopUpdateCard({ attached }: { attached: boolean }) {
     <PromptStackCard
       ariaLabel="Update Cloudroom"
       className={cn(
-        "mx-3 overflow-hidden rounded-xl border-primary/40 bg-[color-mix(in_oklab,var(--primary)_10%,var(--surface-raised-solid))] sm:mx-4",
+        "mx-3 overflow-hidden rounded-xl border-border bg-[color-mix(in_oklab,var(--primary)_10%,var(--surface-raised-solid))] sm:mx-4",
         attached && PROMPT_STACK_ON_INPUT_CLASS,
       )}
     >

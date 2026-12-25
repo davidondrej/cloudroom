@@ -4,7 +4,7 @@
 // first page only, so a frame that navigates away gets nothing. A broken
 // file falls back to the text view.
 import { useEffect, useState, type ReactNode } from "react";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 export type OfficeDocumentFormat = "docx" | "pptx";
 

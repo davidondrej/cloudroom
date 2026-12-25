@@ -316,6 +316,15 @@ describe("mobile recents hierarchy interaction", () => {
     );
   }
 
+  /** Each row's provider tile. Its parent is the row's content, which lies over the link. */
+  function getTiles(): HTMLElement[] {
+    return screen.getAllByRole("listitem").map((row) => {
+      const tile = row.querySelector<HTMLElement>("[data-launch-icon]");
+      if (!tile) throw new Error("Expected a provider tile on every row");
+      return tile;
+    });
+  }
+
   it("collapses and expands children from the parent row chevron", () => {
     const { container } = renderTree();
 
@@ -349,18 +358,7 @@ describe("mobile recents hierarchy interaction", () => {
       }),
     },
     {
-      label: "Plan mode active",
-      child: makeIdleThread({
-        id: "thr_child",
-        parentThreadId: "thr_parent",
-        activity: {
-          ...IDLE_ACTIVITY,
-          activePlanModeCount: 1,
-        },
-      }),
-    },
-    {
-      label: "Thread working",
+      label: "Waiting on subagents",
       child: makeThread({
         id: "thr_child",
         parentThreadId: "thr_parent",
@@ -470,13 +468,8 @@ describe("mobile recents hierarchy interaction", () => {
   it("de-emphasizes the provider tile on child rows only", () => {
     renderTree();
 
-    const [parentRow, childRow] = screen.getAllByRole("link");
-    const parentTile = parentRow?.firstElementChild;
-    const childTile = childRow?.firstElementChild;
-    if (
-      !(parentTile instanceof HTMLElement) ||
-      !(childTile instanceof HTMLElement)
-    ) {
+    const [parentTile, childTile] = getTiles();
+    if (!parentTile || !childTile) {
       throw new Error("Expected a tile on both rows");
     }
 
@@ -484,7 +477,7 @@ describe("mobile recents hierarchy interaction", () => {
     expect(childTile.className).toContain("opacity-60");
 
     for (const tile of [parentTile, childTile]) {
-      expect(tile.className).toContain("border-border-seam");
+      expect(tile.className).toContain("border-foreground/10");
       expect(tile.className).toContain("bg-surface-raised");
     }
 
@@ -497,13 +490,8 @@ describe("mobile recents hierarchy interaction", () => {
   it("centers provider tiles against the title and metadata block", () => {
     renderTree();
 
-    const rows = screen.getAllByRole("link");
-    for (const row of rows) {
-      const tile = row.firstElementChild;
-      if (!(tile instanceof HTMLElement)) {
-        throw new Error("Expected a leading provider tile");
-      }
-      expect(row.className).toContain("items-center");
+    for (const tile of getTiles()) {
+      expect(tile.parentElement?.className).toContain("items-center");
       expect(tile.className).not.toContain("self-start");
       expect(tile.className).not.toContain("mt-1");
     }
@@ -513,12 +501,9 @@ describe("mobile recents hierarchy interaction", () => {
     renderTree();
 
     expect(screen.getAllByRole("button")).toHaveLength(1);
-    const [parentRow, childRow] = screen.getAllByRole("link");
-    if (!parentRow || !childRow) {
-      throw new Error("Expected a parent and a child row");
-    }
-    expect(parentRow.style.paddingLeft).toBe("8px");
-    expect(childRow.style.paddingLeft).toBe("32px");
+    expect(
+      getTiles().map((tile) => tile.parentElement?.style.paddingLeft),
+    ).toEqual(["8px", "32px"]);
   });
 });
 
@@ -674,7 +659,7 @@ describe("mobile recent thread rows", () => {
     expect(screen.queryByLabelText("Plan mode active")).toBeNull();
     expect(screen.queryByLabelText("Thread working")).toBeNull();
     expect(
-      screen.getByRole("link").querySelectorAll("span.size-6"),
+      screen.getByRole("listitem").querySelectorAll("span.size-6"),
     ).toHaveLength(0);
   });
 });

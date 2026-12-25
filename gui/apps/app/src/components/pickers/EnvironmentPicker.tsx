@@ -34,7 +34,7 @@ import {
   CLOUDROOM_CLOUD_PRIMARY,
   cloudroomEnvironmentPresentation,
 } from "@/lib/cloudroom-environment-label";
-import { REUSE_ENVIRONMENT_ICON_NAME } from "@/lib/environment-workspace-display";
+import { REUSE_ENVIRONMENT_ICON_NAME } from "@/lib/display/workspaces";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   OPTION_BASE_CLASS_NAME,
@@ -49,8 +49,8 @@ import {
   parseEnvironmentValue,
   type ParsedEnvironmentValue,
 } from "./environment-picker-value";
-import { formatHostUpdateStatus } from "@/lib/host-update-status";
-import { formatRelativeTime } from "@/lib/relative-time";
+import { formatHostUpdateStatus } from "@/lib/display/machines";
+import { formatRelativeTime } from "@/lib/threads/time";
 import { selectHosts } from "@/hooks/queries/host-queries";
 import { providerInputsControlRequired } from "./environment-provider-inputs";
 import { PickerLoadingRows } from "./PickerLoadingRows";
@@ -115,6 +115,13 @@ function orderLocalHostFirst(
   );
 }
 
+type CloudEnvironmentChoice = { id: string; name: string };
+
+const cloudLabel = (environment: CloudEnvironmentChoice | null | undefined) =>
+  environment
+    ? `${CLOUDROOM_CLOUD_PRIMARY} · ${environment.name}`
+    : CLOUDROOM_CLOUD_PRIMARY;
+
 export interface EnvironmentPickerMachines {
   hosts: readonly Host[];
   localDaemonHostId: string | null;
@@ -139,7 +146,12 @@ export interface EnvironmentPickerUIProps {
     selected: boolean;
     unavailableReason: string | null;
     note?: string;
-    onSelect: () => void;
+    /** Named Cloud environments, one row each. Most accounts have none and see only "Cloud". */
+    environments?: readonly CloudEnvironmentChoice[];
+    /** The one the thread starts in. Null or missing is Default, shown as plain "Cloud". */
+    environment?: CloudEnvironmentChoice | null;
+    /** Null picks Default. The typed `/cloud` command passes nothing, which keeps the environment. */
+    onSelect: (environmentId?: string | null) => void;
     vps?: {
       selected: boolean;
       busy: boolean;
@@ -273,8 +285,8 @@ function resolveSelectedEnvironment(args: {
 
   if (cloud?.selected) {
     return {
-      modeLabel: CLOUDROOM_CLOUD_PRIMARY,
-      compactModeLabel: CLOUDROOM_CLOUD_PRIMARY,
+      modeLabel: cloudLabel(cloud.environment),
+      compactModeLabel: cloud.environment?.name ?? CLOUDROOM_CLOUD_PRIMARY,
       icon: "Cloud",
       usePlaceIcon: true,
     };
@@ -591,19 +603,26 @@ export function EnvironmentPickerUI({
         )}
         {separator}
         <CommandGroup>
-          <EnvironmentMenuItem
-            value="cloud:primary-checkout"
-            label={CLOUDROOM_CLOUD_PRIMARY}
-            icon="Cloud"
-            selected={cloud.selected}
-            description={cloud.unavailableReason ?? cloud.note}
-            disabled={cloud.unavailableReason !== null}
-            compact={isCompactViewport}
-            onSelect={() => {
-              cloud.onSelect();
-              closeMenu();
-            }}
-          />
+          {[null, ...(cloud.environments ?? [])].map((environment) => (
+            <EnvironmentMenuItem
+              key={environment?.id ?? "default"}
+              value={`cloud:${environment?.id ?? "primary-checkout"}`}
+              label={cloudLabel(environment)}
+              icon="Cloud"
+              selected={
+                cloud.selected && cloud.environment?.id === environment?.id
+              }
+              description={
+                environment ? undefined : (cloud.unavailableReason ?? cloud.note)
+              }
+              disabled={cloud.unavailableReason !== null}
+              compact={isCompactViewport}
+              onSelect={() => {
+                cloud.onSelect(environment?.id ?? null);
+                closeMenu();
+              }}
+            />
+          ))}
           {cloud.vps ? (
             <EnvironmentMenuItem
               value="cloud:vps"
@@ -869,7 +888,13 @@ export function EnvironmentPickerUI({
               </>
             ) : (
               <>
-                <span className="min-w-0 truncate" data-promptbox-full-label="">
+                <span
+                  className={cn(
+                    "min-w-0 truncate",
+                    cloud?.selected && "max-w-48",
+                  )}
+                  data-promptbox-full-label=""
+                >
                   {selected.modeLabel}
                 </span>
                 <span

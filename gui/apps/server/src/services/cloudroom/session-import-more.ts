@@ -2,12 +2,12 @@ import Database from "better-sqlite3";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { createProjectSource, listProjectSourcesByProjectIds, listPublicProjects, setProjectHidden, type StoredEventRow } from "@cloudroom/db";
-import { hermesHome, tarCommand } from "@cloudroom/process-utils";
+import { ensureDataTempDir, hermesHome, tarCommand } from "@cloudroom/process-utils";
 import type { AppDeps } from "../../types.js";
 import { resolveSystemProviderModels } from "../system/execution-options.js";
 import { getProviderInstallations } from "../system/provider-installations.js";
@@ -15,11 +15,16 @@ import { createThreadFromRequest } from "../threads/thread-create.js";
 import { messagesSeed } from "../threads/thread-harness-switch.js";
 import { localRepos } from "./local-repos.js";
 import { remoteKey } from "./project-copy.js";
-import { claudeHome, compact, headLines, historyRows, mapLimit, parseLine, readLines, shorten, tailLines, type Found, type Line, type Turn } from "./session-import.js";
+import { missingDir, scanFiles, type FileScan } from "./session-files.js";
+import { claudeHome, compact, headLines, historyRows, parseLine, readLines, shorten, tailLines, type Found, type Line, type Turn } from "./session-import.js";
+import { agentTurns, isAgentHarness, type AgentHarness } from "./session-import-agents.js";
 
-export type MoreHarness = "pi" | "acp-hermes-agent" | "t3code" | "conductor";
+export type MoreHarness = "pi" | "acp-hermes-agent" | "t3code" | "conductor" | AgentHarness;
 
-const APPS: Record<MoreHarness, string> = { pi: "Pi", "acp-hermes-agent": "Hermes Agent", t3code: "T3 Code", conductor: "Conductor" };
+const APPS: Record<MoreHarness, string> = {
+  pi: "Pi", "acp-hermes-agent": "Hermes Agent", t3code: "T3 Code", conductor: "Conductor",
+  "acp-antigravity": "Antigravity", "acp-opencode": "OpenCode", "acp-cursor": "Cursor",
+};
 const piAgentDir = () => process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
 const piBridgeDir = () =>
   process.env.ROOM_PI_BRIDGE_SESSION_DIR?.trim() ||
@@ -39,19 +44,8 @@ const execFileAsync = promisify(execFile);
 export const isMoreHarness = (harness: string): harness is MoreHarness => harness in APPS;
 export const conductorAppFound = () => existsSync(dirname(conductorDb()));
 
-export async function moreSessions(deps: AppDeps): Promise<Found[]> {
-  await deps.providerRegistry.whenRegistrationsSettled();
-  const scan = async (harness: MoreHarness, find: () => Promise<Found[]>) => {
-    if ((harness === "pi" || harness === "acp-hermes-agent") && !deps.providerRegistry.get(harness)) return [];
-    return find().catch((error: unknown) => {
-      deps.logger.warn({ error, harness }, "Chat import scan failed");
-      return [];
-    });
-  };
-  return [...await scan("pi", piSessions), ...await scan("acp-hermes-agent", async () => hermesSessions()), ...await scan("conductor", async () => conductorSessions())];
-}
-
 export async function moreTurns(session: Found): Promise<Turn[]> {
+  if (isAgentHarness(session.harness)) return agentTurns(session);
   if (session.harness === "pi") return piTurns(session.path);
   if (session.harness === "conductor") return conductorTurns(await conductorEvents(session));
   if (session.harness !== "t3code") return hermesTurns(session.path, session.id);
@@ -65,11 +59,15 @@ export async function moreTurns(session: Found): Promise<Turn[]> {
 export async function createMoreThread(deps: AppDeps, args: { hostId: string; projectId: string; session: Found; turns: Turn[]; history: StoredEventRow[] }) {
   const { session } = args;
   const app = APPS[session.harness as MoreHarness];
-  const agent = session.harness === "conductor" ? await conductorAgent(deps, args.hostId, session) : null;
+  const usesFallback = session.harness === "conductor" || isAgentHarness(session.harness);
+  const agent = usesFallback ? await resolveTargetAgent(deps, args.hostId, session) : null;
   const providerId = agent?.providerId ?? (session.harness === "t3code" ? nativeHarness(deps, session) : session.harness);
-  const sourceProviderThreadId = session.harness === "pi" ? await stagePiSession(session) : nativeFork(session, providerId) ?? (session.harness === "conductor" && session.native?.harness === providerId && providerId === "claude-code" ? await rebuildClaudeSession(deps, session) : undefined);
+  const canForkNative = (id: string | undefined) => (id && deps.providerRegistry.supportsFork(providerId) ? id : undefined);
+  const sourceProviderThreadId = session.harness === "pi"
+    ? await stagePiSession(session)
+    : canForkNative(nativeFork(session, providerId)) ?? (session.harness === "conductor" && session.native?.harness === providerId && providerId === "claude-code" ? await rebuildClaudeSession(deps, session) : undefined);
   const textOnly = sourceProviderThreadId === undefined;
-  const turns = agent ? await conductorModels(deps, args.hostId, session, providerId, args.turns) : args.turns;
+  const turns = agent ? await resolveTargetModels(deps, args.hostId, session, providerId, args.turns) : args.turns;
   const history = { kind: "rows" as const, rows: turns === args.turns ? args.history : historyRows(session, turns) };
   const messages = turns.flatMap((turn) => [{ role: "user" as const, text: turn.text }, ...turn.replies.map((reply) => ({ role: "agent" as const, text: reply.text }))]);
   const seed = textOnly ? await messagesSeed(deps.config.dataDir, args.projectId, messages, `[Cloudroom] This chat was imported from ${app} as text only. You are continuing it in a fresh session.`) : [];
@@ -95,19 +93,17 @@ async function stagePiSession(session: Found): Promise<string> {
   return staged;
 }
 
-async function piSessions(): Promise<Found[]> {
+export async function piSessions(options: FileScan): Promise<Found[]> {
   const root = join(piAgentDir(), "sessions");
-  const files = (await readdir(root, { recursive: true }).catch(() => [] as string[])).filter((file) => file.endsWith(".jsonl"));
-  return compact(await mapLimit(files, async (file): Promise<Found | null> => {
-    const path = join(root, file);
-    const lines = await headLines(path, 256 * 1024).catch(() => []);
+  const files = (await readdir(root, { recursive: true }).catch(missingDir)).filter((file) => file.endsWith(".jsonl"));
+  return scanFiles(files.map(file => join(root, file)), options, async (path, info) => {
+    const lines = await headLines(path, 256 * 1024, info.size);
     const header = lines[0];
     const first = lines.map(piUserText).find(Boolean);
     if (header?.type !== "session" || typeof header.id !== "string" || !SAFE_ID.test(header.id) || typeof header.cwd !== "string" || !first) return null;
-    const name = [...await tailLines(path, 64 * 1024).catch(() => [])].reverse().find((line) => line.type === "session_info" && typeof line.name === "string")?.name as string | undefined;
-    const updatedAt = (await stat(path).catch(() => null))?.mtimeMs;
-    return updatedAt === undefined ? null : { harness: "pi", id: header.id, title: shorten(name || first), cwd: header.cwd, updatedAt, path };
-  }));
+    const name = [...await tailLines(path, 64 * 1024, info.size)].reverse().find((line) => line.type === "session_info" && typeof line.name === "string")?.name as string | undefined;
+    return { id: header.id, title: shorten(name || first), cwd: header.cwd, updatedAt: info.mtimeMs, path };
+  }, 4);
 }
 
 async function piTurns(path: string): Promise<Turn[]> {
@@ -138,7 +134,7 @@ function piUserText(line: Line): string | null {
   return line.type === "message" && line.message?.role === "user" ? contentText(line.message.content) : null;
 }
 
-function hermesSessions(): Found[] {
+export function hermesSessions({ exists }: FileScan): Found[] {
   const path = hermesDb();
   if (!existsSync(path)) return [];
   return withDb(path, (db) => {
@@ -154,7 +150,7 @@ function hermesSessions(): Found[] {
     return compact(rows.map((row): Found | null => {
       const first = hermesText(row.first);
       if (!first || row.lastAt === null) return null;
-      const cwd = row.cwd && existsSync(row.cwd) ? row.cwd : homedir();
+      const cwd = row.cwd && exists(row.cwd) ? row.cwd : homedir();
       return { harness: "acp-hermes-agent", id: row.id, title: shorten(row.title || first), cwd, updatedAt: row.lastAt * 1000, path };
     }));
   });
@@ -180,6 +176,7 @@ function nativeHarness(deps: AppDeps, session: Found): string {
 }
 
 function agentInstalled(deps: AppDeps, hostId: string, providerId: string): Promise<boolean> {
+  if (!deps.providerRegistry.get(providerId)) return Promise.resolve(false);
   const key = `${hostId}:${providerId}`;
   const cached = agentChecks.get(key);
   if (cached && Date.now() - cached.at < 60_000) return cached.installed;
@@ -188,16 +185,19 @@ function agentInstalled(deps: AppDeps, hostId: string, providerId: string): Prom
   return installed;
 }
 
-async function conductorAgent(deps: AppDeps, hostId: string, session: Found): Promise<{ providerId: string; installed: boolean }> {
-  const own = nativeHarness(deps, session);
+async function resolveTargetAgent(deps: AppDeps, hostId: string, session: Found): Promise<{ providerId: string; installed: boolean }> {
+  const own = isAgentHarness(session.harness)
+    ? (deps.providerRegistry.get(session.harness) ? session.harness : "claude-code")
+    : nativeHarness(deps, session);
   for (const providerId of new Set([own, ...CONDUCTOR_FALLBACKS])) {
     if (await agentInstalled(deps, hostId, providerId)) return { providerId, installed: true };
   }
   return { providerId: CONDUCTOR_FALLBACKS.includes(own) ? own : "claude-code", installed: false };
 }
 
-async function conductorModels(deps: AppDeps, hostId: string, session: Found, providerId: string, turns: Turn[]): Promise<Turn[]> {
-  const moved = session.native?.harness !== providerId;
+async function resolveTargetModels(deps: AppDeps, hostId: string, session: Found, providerId: string, turns: Turn[]): Promise<Turn[]> {
+  const own = session.native?.harness ?? session.harness;
+  const moved = own !== providerId;
   if (!moved && turns.every((turn) => turn.model !== "unknown")) return turns;
   const models = (await resolveSystemProviderModels(deps, { hostId, providerId }).catch(() => null))?.models ?? [];
   const model = (models.find((entry) => entry.isDefault) ?? models[0] ?? deps.providerRegistry.get(providerId)?.fallbackModels[0])?.model ?? "unknown";
@@ -219,7 +219,7 @@ function t3ReadError(error: unknown): string {
   return "Cloudroom couldn’t read your T3 Code chats. Check that T3 Code can open them.";
 }
 
-export function scanT3(deps: AppDeps): { sessions: Found[]; claimed: string[]; error?: string } {
+export function scanT3(deps: AppDeps, includeSessions: boolean, exists: FileScan["exists"]): { sessions: Found[]; claimed: string[]; error?: string } {
   const dir = join(process.env.T3CODE_HOME?.trim() || join(homedir(), ".t3"), "userdata");
   try {
     // T3 upgrades by copying state.sqlite. Its old copy can still contain chats deleted since then.
@@ -232,7 +232,7 @@ export function scanT3(deps: AppDeps): { sessions: Found[]; claimed: string[]; e
         ${legacy ? "" : `UNION ALL SELECT json_extract(payload_json, '$.driver'), json_extract(payload_json, '$.nativeThreadRef.nativeId') FROM orchestration_v2_projection_provider_threads`}
       `).all() as { driver: string | null; id: string | null }[];
       const claimed = rows.flatMap(({ driver, id }) => (driver && id && T3_HARNESSES[driver] ? [`${T3_HARNESSES[driver]}:${id}`] : []));
-      return { sessions: t3Sessions(db, path, legacy), claimed };
+      return { sessions: includeSessions ? t3Sessions(db, path, legacy, exists) : [], claimed };
     }, T3_READ_OPTIONS);
   } catch (error) {
     deps.logger.warn({ error }, "T3 Code chat scan failed");
@@ -240,7 +240,7 @@ export function scanT3(deps: AppDeps): { sessions: Found[]; claimed: string[]; e
   }
 }
 
-function t3Sessions(db: Database.Database, path: string, legacy: boolean): Found[] {
+function t3Sessions(db: Database.Database, path: string, legacy: boolean, exists: FileScan["exists"]): Found[] {
   const first = (table: string, text: string) => `(SELECT ${text} FROM ${table} m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at, m.message_id LIMIT 1)`;
   const rows = db.prepare(legacy ? `
     SELECT t.thread_id AS id, t.title, t.updated_at AS updatedAt, p.workspace_root AS root,
@@ -271,7 +271,7 @@ function t3Sessions(db: Database.Database, path: string, legacy: boolean): Found
     if (!first || Number.isNaN(updatedAt)) return null;
     const [driver, nativeId] = row.driver ? [row.driver, row.nativeId] : [row.legacyDriver, row.legacyNativeId];
     const harness = driver ? T3_HARNESSES[driver] : undefined;
-    const moved = row.worktree !== null && !existsSync(row.worktree);
+    const moved = row.worktree !== null && !exists(row.worktree);
     const native = harness ? { harness, ...(nativeId ? { id: nativeId } : {}), ...(moved ? { moved } : {}) } : undefined;
     return { harness: "t3code", id: row.id, title: shorten(row.title || first), cwd: moved ? row.root : row.worktree ?? row.root, updatedAt, path, ...(native ? { native } : {}) };
   }));
@@ -322,7 +322,7 @@ function conductorSql(db: Database.Database) {
   };
 }
 
-function conductorSessions(): Found[] {
+export function conductorSessions({ exists }: FileScan): Found[] {
   const path = conductorDb();
   if (!existsSync(path)) return [];
   return withDb(path, (db) => {
@@ -345,9 +345,9 @@ function conductorSessions(): Found[] {
       const first = conductorUserText(row.first);
       const updatedAt = conductorTime(row.lastAt);
       if (!first || updatedAt === null || sessions.has(row.id)) continue;
-      const base = row.root && existsSync(row.root) ? row.root : null;
+      const base = row.root && exists(row.root) ? row.root : null;
       const worktree = [row.worktree, row.repo && row.dir && join(root, "workspaces", row.repo, row.dir), base && row.dir && join(base, ".conductor", row.dir)]
-        .find((dir): dir is string => typeof dir === "string" && existsSync(dir));
+        .find((dir): dir is string => typeof dir === "string" && exists(dir));
       const repo = row.root ?? row.repo;
       if (worktree && !base && repo && !orphans.has(repo)) orphans.set(repo, worktree);
       const home = base ?? (repo ? orphans.get(repo) : undefined);
@@ -414,7 +414,7 @@ async function rebuildClaudeSession(deps: AppDeps, session: Found): Promise<stri
 }
 
 export async function conductorExport(deps: AppDeps, input: string): Promise<{ sessions: Found[]; cleanup: () => Promise<void> }> {
-  const unzipped = /\.zip$/i.test(input) ? await unzipExport(input) : null;
+  const unzipped = /\.zip$/i.test(input) ? await unzipExport(input, deps.config.dataDir) : null;
   const cleanup = async () => { if (unzipped) await rm(unzipped, { recursive: true, force: true }); };
   try {
     const root = await exportRoot(unzipped ?? input);
@@ -531,8 +531,8 @@ async function readExportJson(path: string): Promise<Line | null> {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 
-async function unzipExport(file: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "conductor-export-"));
+async function unzipExport(file: string, dataDir: string): Promise<string> {
+  const dir = await mkdtemp(join(ensureDataTempDir(dataDir), "conductor-export-"));
   const [command, args] = process.platform === "linux" ? ["unzip", ["-q", file, "-d", dir]] : [tarCommand(), ["-xf", file, "-C", dir]];
   try {
     await execFileAsync(command, args, { timeout: 120_000, windowsHide: true });

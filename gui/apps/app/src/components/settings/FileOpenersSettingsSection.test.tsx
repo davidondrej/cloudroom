@@ -5,8 +5,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
-import { BUILT_IN_FILE_OPENER_PREFERENCE } from "@/lib/file-opener-preference";
+} from "@/lib/plugins/slots";
+import { BUILT_IN_FILE_OPENER_PREFERENCE } from "@/lib/plugins/resolvers";
 import { FileOpenersSettingsSection } from "./FileOpenersSettingsSection";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 

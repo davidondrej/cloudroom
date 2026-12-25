@@ -17,7 +17,7 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   openNotificationCenter,
   recordNotification,
-} from "@/lib/notifications/notification-store";
+} from "@/lib/shell/notifications";
 
 export type AppToastTone =
   | "message"
@@ -50,6 +50,8 @@ export interface AppToastOptions extends Pick<
   extraActions?: readonly Action[];
   /** One row: dot, title, muted description, actions. No close button. */
   compact?: boolean;
+  /** A raised card: this icon in a circle, a larger title, one short line, and only `action`, as a pill. */
+  cardIcon?: IconName;
   description?: ReactNode;
   /** Runs only when the user clicks X, unlike Sonner's onDismiss, which also fires on programmatic dismissals. */
   onClose?: () => void;
@@ -60,6 +62,7 @@ interface AppToastContentProps {
   cancel?: Action;
   extraActions?: readonly Action[];
   compact?: boolean;
+  cardIcon?: IconName;
   description?: ReactNode;
   dismissible?: boolean;
   id?: number | string;
@@ -86,9 +89,16 @@ interface ShowAppToastParams {
 
 interface AppToastActionButtonProps {
   action: Action;
+  className?: string;
   compact?: boolean;
   id?: number | string;
   priority: "primary" | "secondary";
+}
+
+interface AppToastCloseButtonProps {
+  className: string;
+  id?: number | string;
+  onDismiss?: () => void;
 }
 
 type AppToastMethod = (
@@ -123,6 +133,7 @@ function dismissToast(id: number | string | undefined): void {
 
 function AppToastActionButton({
   action,
+  className,
   compact = false,
   id,
   priority,
@@ -140,16 +151,36 @@ function AppToastActionButton({
       type="button"
       variant={compact || priority === "secondary" ? "ghost" : "secondary"}
       size="sm"
-      className={
+      className={cn(
         compact
           ? "h-7 shrink-0 px-2.5 text-[13px] font-medium text-primary-text hover:text-primary-text"
           : priority === "primary"
             ? "h-7 shrink-0 px-2.5 text-xs font-medium"
-            : "h-7 shrink-0 px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
-      }
+            : "h-7 shrink-0 px-2 text-xs font-medium text-muted-foreground hover:text-foreground",
+        className,
+      )}
       onClick={handleClick}
     >
       {action.label}
+    </Button>
+  );
+}
+
+function AppToastCloseButton({
+  className,
+  id,
+  onDismiss,
+}: AppToastCloseButtonProps) {
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      className={cn("shrink-0 text-muted-foreground", className)}
+      aria-label="Dismiss notification"
+      onClick={() => (onDismiss ? onDismiss() : dismissToast(id))}
+    >
+      <Icon name="X" className="size-3.5" style={{ margin: 0 }} aria-hidden />
     </Button>
   );
 }
@@ -213,6 +244,7 @@ export function AppToastContent({
   cancel,
   extraActions,
   compact = false,
+  cardIcon,
   description,
   dismissible = true,
   id,
@@ -221,6 +253,51 @@ export function AppToastContent({
   title,
   tone,
 }: AppToastContentProps) {
+  if (cardIcon) {
+    return (
+      <div className="room-toast-card flex w-[calc(100vw-32px)] items-center gap-3 rounded-2xl bg-secondary py-3 pl-3 pr-2.5 font-sans text-foreground shadow-[0_10px_30px_-8px_rgb(0_0_0/0.25)] dark:shadow-[0_10px_30px_-8px_rgb(0_0_0/0.7)] max-[410px]:gap-2 max-[410px]:pr-1.5 min-[601px]:w-96">
+        {/* The smallest phones need this room for the text. */}
+        <span className="grid size-10 shrink-0 place-items-center rounded-full bg-foreground/10 max-[380px]:hidden">
+          <Icon
+            name={cardIcon}
+            className="size-[18px]"
+            style={{ margin: 0 }}
+            aria-hidden
+          />
+        </span>
+        <div className="min-w-0 flex-1">
+          <p
+            className="truncate text-base font-semibold"
+            data-testid="app-toast-title"
+          >
+            {title}
+          </p>
+          <p
+            className="mt-0.5 text-balance text-xs leading-[18px] text-muted-foreground max-md:text-[13px]"
+            data-testid="app-toast-description"
+          >
+            {description}
+          </p>
+        </div>
+        {action ? (
+          <AppToastActionButton
+            action={action}
+            className="h-8 rounded-full bg-foreground/10 px-3.5 text-[13px] hover:bg-foreground/15 max-[410px]:px-3"
+            id={id}
+            priority="primary"
+          />
+        ) : null}
+        {dismissible ? (
+          <AppToastCloseButton
+            className="-ml-1.5 size-8 rounded-full"
+            id={id}
+            onDismiss={onDismiss}
+          />
+        ) : null}
+      </div>
+    );
+  }
+
   const hasActions =
     action !== undefined ||
     cancel !== undefined ||
@@ -321,21 +398,11 @@ export function AppToastContent({
           ) : null}
         </div>
         {dismissible ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="-mt-0.5 size-6 shrink-0 text-muted-foreground"
-            aria-label="Dismiss notification"
-            onClick={() => (onDismiss ? onDismiss() : dismissToast(id))}
-          >
-            <Icon
-              name="X"
-              className="size-3.5"
-              style={{ margin: 0 }}
-              aria-hidden
-            />
-          </Button>
+          <AppToastCloseButton
+            className="-mt-0.5 size-6"
+            id={id}
+            onDismiss={onDismiss}
+          />
         ) : null}
       </div>
     </div>
@@ -373,6 +440,7 @@ function showAppToast({
     extraActions,
     className,
     compact,
+    cardIcon,
     description,
     dismissible = true,
     duration,
@@ -404,6 +472,7 @@ function showAppToast({
         cancel={cancel}
         extraActions={extraActions}
         compact={compact}
+        cardIcon={cardIcon}
         description={description}
         dismissible={dismissible}
         id={id}
@@ -447,8 +516,6 @@ const showLoadingToast: AppToastMethod = (title, options) =>
 export const appToast = {
   copied: () => showAppToast(copiedToast),
   dismiss: sonnerToast.dismiss,
-  isOpen: (id: number | string) =>
-    sonnerToast.getToasts().some((toast) => toast.id === id),
   error: showErrorToast,
   loading: showLoadingToast,
   message: showMessageToast,

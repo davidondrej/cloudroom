@@ -221,6 +221,19 @@ describe("room-cli project command output", () => {
     expect(get).toHaveBeenCalledWith({ query: {} });
   });
 
+  it("room-cli project update sends --git-remote-url (#4657)", async () => {
+    const updated = { id: "proj-1", gitRemoteUrl: "https://github.com/acme/widgets" };
+    const patch = vi.fn(async () => updated);
+    stubServerApi({ "v1.projects.:id.$patch": patch });
+
+    await runCommand(["project", "update", "proj-1", "--git-remote-url", "https://github.com/acme/widgets", "--json"], register);
+
+    expect(patch).toHaveBeenCalledWith({
+      param: { id: "proj-1" },
+      json: { gitRemoteUrl: "https://github.com/acme/widgets" },
+    });
+  });
+
   it("room-cli project list can include the personal project", async () => {
     const projects = [{ id: "proj_personal", name: "Personal" }];
     const get = vi.fn(async () => projects);

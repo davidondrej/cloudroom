@@ -180,6 +180,9 @@ pub(super) struct Awake {
     key: Option<(String, String)>,
     list: Vec<Entry>,
     pub blocked: u32,
+    /// The last good check, and when the website last heard this computer is back (`tell_back`).
+    seen: SystemTime,
+    told: SystemTime,
 }
 
 /// State every part of the helper shares, as client.py's module globals.
@@ -217,6 +220,8 @@ impl Shared {
                 key: None,
                 list: Vec::new(),
                 blocked: 0,
+                seen: UNIX_EPOCH,
+                told: UNIX_EPOCH,
             }),
             problems: Mutex::default(),
             issuers: Mutex::default(),
@@ -561,6 +566,39 @@ impl Core {
     }
 }
 
+/// After a good check: tells the website once this computer has been awake and online for a minute, as client.py's
+/// `tell_back`.
+async fn tell_back(
+    shared: &Shared,
+    awake: &mut Awake,
+    config: &Value,
+    connection: &Value,
+    token: &str,
+) {
+    let now = SystemTime::now();
+    // A clock set back counts as a break.
+    let ago = |at: SystemTime| now.duration_since(at).unwrap_or(Duration::MAX);
+    let gap = ago(awake.seen);
+    if gap < Duration::from_secs(45) {
+        return;
+    }
+    awake.seen = now;
+    if gap >= 2 * AWAKE {
+        awake.told = UNIX_EPOCH;
+    } else if ago(awake.told) >= Duration::from_secs(3600)
+        && !super::jobs::dark_wake().await
+        && let (Ok(site), Some(headers)) = (website(config, connection), basic(connection, token))
+    {
+        let url = format!("{site}/api/desktop/automations");
+        let body = json!({"action": "back", "device": config["device"]});
+        let limit = Duration::from_secs(5);
+        let told = shared.control(&url, Some(&body), Some("POST"), &headers, limit);
+        if told.await.is_ok() {
+            awake.told = now;
+        }
+    }
+}
+
 /// The paired VM's core, if any, then every awake cloud sandbox's core (docs/scopes/sandboxes.md).
 pub(super) async fn cores(shared: &Shared, config: &Value) -> Result<Vec<Core>> {
     let connection_file =
@@ -646,6 +684,7 @@ pub(super) async fn cores(shared: &Shared, config: &Value) -> Result<Vec<Core>> 
                     awake.next = Instant::now() + every;
                     (awake.list, awake.blocked) = (list, 0);
                     shared.problems.lock().unwrap().remove("sandboxes");
+                    tell_back(shared, &mut awake, config, &connection, token).await;
                 }
                 Err(error) => {
                     // Keep the last list. A request that never reached our servers is retried in 10-20 s, at random so

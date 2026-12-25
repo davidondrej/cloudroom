@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { CustomProviderModel } from "@cloudroom/config/app-managed-config";
 import { DEFAULTS } from "@cloudroom/config/defaults";
 import { getInstalledPlugin, type DbConnection } from "@cloudroom/db";
+import { isPublicModel } from "@cloudroom/domain";
 import type { DownloadableLocalEngineId } from "@cloudroom/process-utils/local-models";
 import type { PiSetupEvent } from "@cloudroom/server-contract";
 import { readOrCreateSecretFile } from "@cloudroom/secret-storage";
@@ -36,15 +37,15 @@ export type TelemetryExecution = "local" | "cloud_sandbox" | "cloud_vm";
 /** The desktop app's first-run setup funnel: which step people see, act on, finish, skip, or leave. */
 export const SETUP_STEPS = ["account", "agent", "github", "project", "first_agent"] as const;
 export const SETUP_ACTIONS = ["viewed", "started", "done", "skipped", "closed", "detected", "waitlist"] as const;
-export const SETUP_AGENTS = ["pi", "opencode", "cursor", "hermes", "grok", "devin", "droid", "kimi", "antigravity", "fx", "openclaw", "agent-zero"] as const;
-export const SETUP_DETAILS = ["github", "gitlab", "google", "email", "claude", "codex", "both", "none", "existing", "found", "folder", "recent_folder", "bb_import", "chat_import", "auto", "manual", "repos", "mac", "cloud", "local", "blocked", "cancelled", "failed", ...SETUP_AGENTS] as const;
+export const SETUP_AGENTS = ["pi", "opencode", "cursor", "hermes", "grok", "devin", "droid", "kimi", "antigravity", "fx", "openclaw", "agent-zero", "omp", "a0lite"] as const;
+export const SETUP_DETAILS = ["github", "gitlab", "google", "email", "claude", "codex", "both", "none", "existing", "found", "folder", "recent_folder", "bb_import", "chat_import", "auto", "manual", "repos", "mac", "cloudroom", "cloud", "local", "blocked", "cancelled", "failed", ...SETUP_AGENTS] as const;
 
 export type TelemetryValue = string | number | boolean | null;
 
 export type TelemetryEvent =
   | { name: "app_started"; properties?: { update_needs_password: boolean } }
   /** Onboarding telemetry (ADR 0198); built in services/cloudroom/setup-telemetry.ts. */
-  | { name: "setup_snapshot" | "agent_connect" | "cli_install" | "account_sign_in_failed" | "update_install" | "update_ready" | "app_crash" | "windows_install"; properties: Record<string, TelemetryValue> }
+  | { name: "setup_snapshot" | "agent_connect" | "cli_install" | "account_sign_in_failed" | "update_install" | "update_ready" | "app_crash" | "windows_install" | "malware_found"; properties: Record<string, TelemetryValue> }
   | {
       name: "thread_created";
       properties: {
@@ -225,6 +226,8 @@ export type TelemetryEvent =
   | { name: "limit_card"; properties: { provider: string; execution: TelemetryExecution; can_switch_account: boolean; other_agents: number } }
   | { name: "upgrade_prompt"; properties: { where: (typeof UPGRADE_PROMPTS)[number]; action: "viewed" | "clicked"; detail?: UpgradePromptDetail } }
   | { name: "activation_step"; properties: { step: ActivationStep; action: "clicked" | "done" | "hidden" } }
+  /** The sidebar's import and sign-in offers for new users (docs/scopes/ghost-chats.md). `held_out`: one install in five gets none. */
+  | { name: "ghost_chats"; properties: { ask: "import" | "connect"; action: (typeof GHOST_ACTIONS)[number]; agent?: string } }
   | { name: "popup"; properties: { popup: Popup; action: "viewed" | "closed" | PopupDetail } }
   /** A card at the top right (docs/scopes/corner-cards.md). `viewed`: a new showing started. `key` names the showing; `variant` is its design. */
   | { name: "corner"; properties: { card: CornerCard; key: string; action: "viewed" | CornerAnswer; variant?: string } }
@@ -233,11 +236,14 @@ export type TelemetryEvent =
   | { name: "prompt_suggestion"; properties: { action: "shown" | "accepted"; provider: string } }
   /** The "save as skill" card on a thread that repeats a job (docs/scopes/skill-suggestions.md). */
   | { name: "skill_suggestion"; properties: { action: "shown" | "accepted" | "dismissed" } }
+  /** "Do this every day at 9:00?" under a finished Cloud thread (docs/scopes/loops.md). */
+  | { name: "loop_offer"; properties: { action: "shown" | "accepted" | "dismissed" } }
   | { name: "cloud_choice"; properties: { action: (typeof CLOUD_CHOICE_ACTIONS)[number]; reason: (typeof CLOUD_CHOICE_REASONS)[number] | null } }
   /** Hourly counts of composer & IDE feature use per execution target; numbers only, never text or names. */
   | { name: "feature_usage"; properties: { execution: FeatureUsageExecution } & Partial<Record<FeatureUsageKey, number>> }
-  /** Hourly app responsiveness per surface, added up from the window's reports (routes/ui-perf.ts); numbers only. */
-  | { name: "ui_health"; properties: UiHealthSample }
+  /** Hourly app responsiveness per surface, added up from the window's reports (routes/ui-perf.ts); numbers and fixed tags only. */
+  | { name: "ui_health"; properties: UiHealthSample & UiHealthEnv }
+  | { name: "desktop_cpu"; properties: { avg_pct: number; peak_pct: number; high_s: number; sampled_s: number } }
   /** A Local message the queue failed or dropped (services/threads/queue-drain-failure.ts). */
   | { name: "queue_delivery"; properties: { outcome: "failed" | "dropped"; message: string; waiting_on: string | null; thread_status: string | null; error: string | null; detail: string | null } };
 
@@ -247,20 +253,23 @@ export type ShareAction = (typeof SHARE_CLICKS)[number] | "created" | "updated" 
 /** `viewed`: the card showed. `opened`: the Story opened. `closed`: the card's X. Then the Story's three buttons. */
 export const WRAPPED_ACTIONS = ["viewed", "opened", "closed", "saved", "copied", "shared"] as const;
 export const CLOUD_CHOICE_ACTIONS = ["picked_local", "cloud_blocked", "forced_local", "switched_agent"] as const;
-export const CLOUD_CHOICE_REASONS = ["signed_out", "agent_unsupported", "agent_not_in_cloud", "claude_not_connected", "queue", "region"] as const;
-export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "renewal_banner", "uncensored_gate"] as const;
+export const CLOUD_CHOICE_REASONS = ["signed_out", "agent_unsupported", "agent_not_in_cloud", "claude_not_connected", "codex_not_connected", "queue", "region"] as const;
+export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "renewal_banner", "uncensored_gate", "publish_site", "cloud_disk", "credits_empty"] as const;
 export const UPGRADE_PROMPT_DETAILS = ["ineligible", "confirm", "signed_out", "credits", "plan", "confirmed", "dismissed"] as const;
 export type UpgradePromptDetail = (typeof UPGRADE_PROMPT_DETAILS)[number];
 export const ACTIVATION_STEPS = ["cloud", "skill", "loop", "subagents", "phone"] as const;
 export type ActivationStep = (typeof ACTIVATION_STEPS)[number];
-export const POPUPS = ["credits", "star", "install", "star_card", "cloud_card"] as const;
+export const GHOST_ACTIONS = ["viewed", "clicked", "closed", "done", "held_out"] as const;
+export const POPUPS = ["credits", "half_off", "room_cli", "star", "install", "star_card", "cloud_card"] as const;
 export type Popup = (typeof POPUPS)[number];
 export const POPUP_DETAILS = ["starred", "opened", "already", "migrated"] as const;
 export type PopupDetail = (typeof POPUP_DETAILS)[number];
 /** The cards at the top right, as the app's corner module lists them (packages/shared-ui/src/lib/corner.ts).
  *  `build` is the "build next" note on the chat input (docs/scopes/build-next.md): it never shows at the top right,
- *  and only keeps its showings and answers in the same record. Its `variant` is the bet the user ticked. */
-export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "loop", "scan", "partner", "build"] as const;
+ *  and only keeps its showings and answers in the same record. Its `variant` is the bet the user ticked. `friend` is the
+ *  invite ticket above the sidebar's credits (docs/scopes/invites.md), saved the same way. `page` is the bubble at the
+ *  first page the agent makes (docs/scopes/hosting-offering.md#a-page-the-agent-made). */
+export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "loop", "scan", "partner", "build", "sites", "friend", "page"] as const;
 export type CornerCard = (typeof CORNER_CARDS)[number];
 export const CORNER_ANSWERS = ["opened", "closed"] as const;
 export type CornerAnswer = (typeof CORNER_ANSWERS)[number];
@@ -268,17 +277,29 @@ export const FEATURE_USAGE_KEYS = [
   "slash_skill", "slash_fast", "slash_reasoning", "slash_model", "slash_location",
   "mention_file", "mention_thread", "mention_plugin", "snippet", "voice", "attachment",
   "cmd_k", "panel_diff", "panel_files", "panel_terminal", "panel_preview",
-  "thread_fork", "thread_rewind", "thread_stop", "permission_switch",
+  "thread_fork", "thread_rewind", "thread_stop", "permission_switch", "site_publish", "site_pill", "site_pill_click", "page_pill", "page_pill_click",
 ] as const;
 export type FeatureUsageKey = (typeof FEATURE_USAGE_KEYS)[number];
 export const FEATURE_USAGE_EXECUTIONS = ["local", "cloud_sandbox", "cloud_vm", "app"] as const;
 export type FeatureUsageExecution = (typeof FEATURE_USAGE_EXECUTIONS)[number];
 /** `ui_health` keeps the hour's highest value of these, and adds up the rest. */
-const UI_HEALTH_PEAKS: readonly string[] = ["max_freeze_ms", "heap_mb", "dom_nodes", "thread_open_max_ms"];
+const UI_HEALTH_PEAKS: readonly string[] = ["max_freeze_ms", "heap_mb", "dom_nodes", "thread_open_max_ms", "max_freeze_ws_msgs"];
 export type UiHealthKey =
-  | "minutes" | "freezes" | "freezes_1s" | "freeze_ms" | "jank_ms" | "page_loads" | "thread_opens" | "thread_open_ms"
-  | "max_freeze_ms" | "heap_mb" | "dom_nodes" | "thread_open_max_ms";
+  | "minutes" | "freezes" | "freezes_1s" | "freezes_1s_hidden" | "freeze_ms" | "jank_ms"
+  | "freeze_script_ms" | "freeze_layout_ms" | "freeze_forced_style_ms"
+  | "freeze_cause_thread_open" | "freeze_cause_timeline" | "freeze_cause_sidebar"
+  | "freeze_cause_composer" | "freeze_cause_ws" | "freeze_cause_panel"
+  | "freeze_cause_plugin" | "freeze_cause_terminal" | "freeze_cause_diff"
+  | "freeze_cause_settings" | "freeze_cause_compose" | "freeze_cause_query"
+  | "freeze_cause_react" | "freeze_cause_timer" | "freeze_cause_input"
+  | "freeze_cause_layout" | "freeze_cause_other"
+  | "page_loads" | "thread_opens" | "thread_open_ms" | "scroll_jumps"
+  | "max_freeze_ms" | "heap_mb" | "dom_nodes" | "thread_open_max_ms" | "max_freeze_ws_msgs";
 export type UiHealthSample = Partial<Record<UiHealthKey, number>>;
+export type UiHealthEnv = {
+  gpu_mode?: "hardware" | "software";
+  display_server?: "wayland" | "x11" | "other";
+};
 const PLANS = ["free", "pro", "super", "ultra"];
 
 export type PluginTelemetryProperties = Record<string, TelemetryValue>;
@@ -290,57 +311,6 @@ export type TelemetryTarget = { website: string; authorization?: string };
 export interface TelemetryPrivacyFilter {
   isPrivateModel(model: string): boolean;
   isPrivateProvider(provider: string): boolean;
-}
-
-const PUBLIC_MODEL_VENDORS = new Set([
-  "openrouter", "anthropic", "openai", "google", "google-ai", "google-vertex", "google-gemini-cli",
-  "xai", "x-ai", "grok", "moonshot", "moonshotai", "moonshotai-cn", "kimi", "kimi-for-coding",
-  "deepseek", "qwen", "qwen-portal", "alibaba", "alibaba-coding-plan", "dashscope",
-  "meta", "meta-llama", "mistral", "mistralai", "mistral-ai", "zhipu", "zhipuai", "zai", "z-ai",
-  "zai-coding-plan", "minimax", "minimax-cn", "cursor", "cohere", "perplexity",
-  "amazon", "amazon-bedrock", "aws-bedrock", "bedrock", "vertex", "azure", "azure-openai",
-  "nvidia", "microsoft", "huggingface", "together", "fireworks", "groq", "cerebras", "sambanova",
-  "vercel", "opencode", "opencode-go", "opencode-zen", "github-copilot", "copilot", "codex", "claude",
-  "gemini", "antigravity", "droid", "factory", "devin", "hermes", "fx", "amp",
-  "kilo", "kilo-auto", "cline", "openclaw", "agent-zero", "stepfun", "bytedance", "bytedance-seed",
-  "xiaomi", "ai21", "nousresearch", "nous", "allenai", "inflection", "inception", "arcee-ai",
-  "featherless", "chutes", "nebius", "novita", "deepinfra", "baseten", "replicate", "cloudflare",
-  "synthetic", "venice", "uncensored",
-]);
-const PUBLIC_MODEL_SENTINELS = new Set(["auto", "default", "best", "unknown", "opusplan"]);
-/** Built-in models that don't match PUBLIC_MODEL_FAMILY, raw and as `modelName` shows them in `token_usage`. */
-const BUILTIN_MODELS = new Set([
-  "cloudroom/cloudroom-agent",
-  "Cloudroom Agent",
-  "uncensored/e2ee-deepseek-v4-1-flash-1017-abliterated",
-  "e2ee-deepseek-v4-1-flash-1017-abliterated",
-  "DeepSeek V4.1 Flash Abliterated",
-  "uncensored/amazon-ergo-abliterated",
-  "amazon-ergo-abliterated",
-  "Amazon Ergo Abliterated",
-]);
-const KILO_AUTO_MODES = new Set(["free", "frontier", "balanced", "efficient"]);
-const PUBLIC_MODEL_SUFFIX = /:(?:free|thinking|beta|exacto|nitro|floor|online|extended|high|medium|low|max|fast)$/i;
-const PUBLIC_MODEL_FAMILY =
-  /^(?:(?:claude|opus|sonnet|haiku|fable|gpt|chatgpt|codex|gemini|gemma|grok|kimi|moonshot|deepseek|qwen|qwq|llama|muse|mistral|mixtral|codestral|devstral|pixtral|ministral|magistral|glm|minimax|composer|nova|command|sonar|phi|nemotron|granite|trinity|mercury|doubao|seed|step|swe|devin|jamba|hermes|mimo|big-pickle|tencent|hy4)(?:$|[0-9._ -])|o[134](?:$|[- .]))/;
-
-/** Allowlist for public model names (raw IDs or normalized display names). Anything else becomes "custom". */
-export function isPublicModel(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 120) return false;
-  if (BUILTIN_MODELS.has(trimmed)) return true;
-  const cleaned = trimmed.replace(/\[\d+[km]\]$/i, "").replace(PUBLIC_MODEL_SUFFIX, "");
-  // Reject ARNs, fine-tune IDs (`ft:...`), Ollama tags, or other private qualifiers.
-  if (cleaned.includes(":")) return false;
-  const parts = cleaned.split("/");
-  if (parts.length > 3 || parts.some((part) => !part)) return false;
-  const prefixes = parts.slice(0, -1).map((part) => part.toLowerCase());
-  if (!prefixes.every((prefix) => PUBLIC_MODEL_VENDORS.has(prefix))) return false;
-  const base = parts[parts.length - 1]!.toLowerCase();
-  if (!/^[a-z0-9][a-z0-9._ -]{0,80}$/.test(base)) return false;
-  if (PUBLIC_MODEL_SENTINELS.has(base)) return true;
-  if (prefixes[prefixes.length - 1] === "kilo-auto" && KILO_AUTO_MODES.has(base)) return true;
-  return PUBLIC_MODEL_FAMILY.test(base);
 }
 
 export function createTelemetryPrivacyFilter(args: {
@@ -427,7 +397,8 @@ export interface TelemetryService {
   capturePlugin(pluginId: string, name: string, properties: PluginTelemetryProperties): void;
   recordFeatureUsage(execution: FeatureUsageExecution, counts: Partial<Record<FeatureUsageKey, number>>): void;
   recordUiHealth(sample: UiHealthSample): void;
-  /** Sends the hour's `feature_usage` and `ui_health` counts now. */
+  recordDesktopCpu(percent: number, elapsedMs: number, env?: UiHealthEnv): void;
+  /** Sends the hour's usage and performance summaries now. */
   flushHourly(): void;
   flush(): Promise<void>;
   isEnabled(): boolean;
@@ -454,6 +425,7 @@ const noopTelemetryService: TelemetryService = {
   capturePlugin: () => {},
   recordFeatureUsage: () => {},
   recordUiHealth: () => {},
+  recordDesktopCpu: () => {},
   flushHourly: () => {},
   flush: () => Promise.resolve(),
   isEnabled: () => false,
@@ -468,7 +440,7 @@ export function createNoopTelemetryService(): TelemetryService {
   return noopTelemetryService;
 }
 
-/** The surface of the request being handled (`desktop`, `web`, `mobile`, `api`); undefined outside a request. */
+/** The surface of the request being handled (`desktop`, `web`, `mobile`, `ios_app`, `android_app`, `api`); undefined outside a request. */
 export function currentAppSurface(): RequestAppSurface | undefined {
   return telemetryAppSurfaceStorage.getStore();
 }
@@ -503,6 +475,9 @@ export async function createTelemetryService(
   const queue: { id: string; name: string; at: string; properties: object }[] = [];
   const featureCounts = new Map<FeatureUsageExecution, Partial<Record<FeatureUsageKey, number>>>();
   const uiHealth = new Map<RequestAppSurface, UiHealthSample>();
+  const emptyCpu = () => ({ percentMs: 0, peak: 0, highMs: 0, sampledMs: 0 });
+  let cpu = emptyCpu();
+  let desktopEnv: UiHealthEnv = {};
   let flushing: Promise<void> | null = null;
   let optOuts = 0;
   const sendBatches = async (): Promise<void> => {
@@ -561,12 +536,34 @@ export async function createTelemetryService(
     for (const [execution, counts] of pending) send("feature_usage", { execution, ...counts });
     const health = [...uiHealth.entries()];
     uiHealth.clear();
-    for (const [surface, totals] of health) telemetryAppSurfaceStorage.run(surface, () => send("ui_health", totals));
+    for (const [surface, totals] of health) {
+      const props = surface === "desktop" ? { ...totals, ...desktopEnv } : totals;
+      telemetryAppSurfaceStorage.run(surface, () => send("ui_health", props));
+    }
+    if (cpu.sampledMs > 0) {
+      runWithTelemetryAppSurface("desktop", () => send("desktop_cpu", {
+        avg_pct: Math.round(cpu.percentMs / cpu.sampledMs * 10) / 10,
+        peak_pct: Math.round(cpu.peak * 10) / 10,
+        high_s: Math.round(cpu.highMs / 1000),
+        sampled_s: Math.round(cpu.sampledMs / 1000),
+      }));
+      cpu = emptyCpu();
+    }
   };
   setInterval(flushHourly, FEATURE_FLUSH_MS).unref();
   return {
     flush,
     flushHourly,
+    recordDesktopCpu(percent, elapsedMs, env): void {
+      if (!telemetryEnabled) return;
+      cpu.percentMs += percent * elapsedMs;
+      cpu.peak = Math.max(cpu.peak, percent);
+      if (percent >= 10) cpu.highMs += elapsedMs;
+      cpu.sampledMs += elapsedMs;
+      if (env && (env.gpu_mode || env.display_server)) {
+        desktopEnv = { ...desktopEnv, ...env };
+      }
+    },
     recordUiHealth(sample): void {
       if (!telemetryEnabled) return;
       const surface = telemetryAppSurfaceStorage.getStore() ?? args.appSurface;
@@ -597,6 +594,8 @@ export async function createTelemetryService(
         queue.length = 0;
         featureCounts.clear();
         uiHealth.clear();
+        cpu = emptyCpu();
+        desktopEnv = {};
       }
     },
     setPlanSource(source): void {

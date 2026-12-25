@@ -66,6 +66,7 @@ import {
   switchedProviderSince,
 } from "./thread-events.js";
 import { attemptDispatch } from "./dispatch-attempt.js";
+import { maybeReturnNeverStopBridge } from "./never-stop.js";
 import {
   deliverQueuedParentNotice,
   isChildInteractionSettled,
@@ -80,6 +81,7 @@ import {
   isQueuedMessageNotDeliveredError,
   QUEUED_MESSAGE_CLAIM_LOST_CODE,
   settleQueueRowDispatched,
+  waitsBehindHardQueue,
   waitsForScheduledStart,
 } from "./queue-waits.js";
 import {
@@ -164,6 +166,8 @@ export function createAutomaticQueuedMessageEligibility(
   };
   let hardQueueHeld: boolean | undefined;
   let workflowHeld: boolean | undefined;
+  const checkHardQueueHeld = () =>
+    (hardQueueHeld ??= isHardQueueHeld(deps.db, args.thread));
   return (row, queue) => {
     if (row.failureReason !== null) return false;
     // A claim by ID lists no queue: its dispatch checks this instead.
@@ -173,10 +177,15 @@ export function createAutomaticQueuedMessageEligibility(
     ) {
       return false;
     }
+    if (
+      queue !== undefined &&
+      waitsBehindHardQueue(row, queue, checkHardQueueHeld)
+    ) {
+      return false;
+    }
     const failedAndReleasable = isFailedAndReleasable(row);
-    if (row.hardQueue) {
-      hardQueueHeld ??= isHardQueueHeld(deps.db, args.thread);
-      if (hardQueueHeld) return false;
+    if (row.hardQueue && checkHardQueueHeld()) {
+      return false;
     }
     const waitingOn = parseStoredQueuedThreadMessageWaitingOn(row);
     // A host-offline notice still goes, so delivery's workflow hold turns it
@@ -645,7 +654,8 @@ async function sendClaimedQueuedMessageForThread(
   }
   const queuedMessage = toThreadQueuedMessage(args.queuedMessage);
   const claimed = args.queuedMessage;
-  const switchedSince = switchedProviderSince(deps, claimed.threadId, {
+  let thread = args.thread;
+  let switchedSince = switchedProviderSince(deps, claimed.threadId, {
     at: claimed.createdAt,
   });
   // A retry queued before the switch only re-runs the old agent's turn, so it drops, as the switch's own cancel does
@@ -669,16 +679,25 @@ async function sendClaimedQueuedMessageForThread(
     }
     return queuedMessage;
   }
+  if (queuedMessage.payload.kind !== "retry") {
+    const returned = await maybeReturnNeverStopBridge(deps, thread, {
+      input: queuedMessage.content,
+    });
+    if (returned.returned) {
+      thread = returned.thread;
+      switchedSince = true;
+    }
+  }
   // A concurrent send must not turn an automatic new turn into a steer.
   // An explicit Send now on an active thread steers immediately.
   const mode =
-    args.mode === "auto" && !args.sendNow && args.thread.status !== "active"
+    args.mode === "auto" && !args.sendNow && thread.status !== "active"
       ? "queue-if-active"
-      : args.mode === "auto" && args.sendNow && args.thread.status === "active"
+      : args.mode === "auto" && args.sendNow && thread.status === "active"
         ? "steer-if-active"
         : args.mode;
   const outcome = await attemptDispatch(deps, {
-    thread: args.thread,
+    thread,
     payload: sendQueuedMessagePayload(
       queuedMessage,
       mode,
@@ -694,7 +713,7 @@ async function sendClaimedQueuedMessageForThread(
       sentTimeNote: sentTimeNote(
         claimed,
         queuedMessage,
-        args.thread.providerId,
+        thread.providerId,
         Date.now(),
       ),
     },

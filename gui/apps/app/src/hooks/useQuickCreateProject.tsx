@@ -17,8 +17,8 @@ import {
 import {
   APP_ROOT_ROUTE_PATH,
   getRootComposeRoutePath,
-} from "@/lib/route-paths";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+} from "@cloudroom/client-core";
+import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
 import type {
   ProjectPathDialogSubmitHandler,
   ProjectPathDialogTarget,

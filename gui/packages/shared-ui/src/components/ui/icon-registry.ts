@@ -6,6 +6,7 @@ export const EXTENDED_ICON_NAMES = [
   "AiBrowser",
   "AiContentGenerator01",
   "AlignLeft",
+  "AppleLogo",
   "AppWindow",
   "ArchiveRestore",
   "ArrowDown",

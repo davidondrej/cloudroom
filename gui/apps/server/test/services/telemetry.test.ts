@@ -436,6 +436,174 @@ describe("telemetry service", () => {
     expect(init.headers.authorization).toBe("Basic abc");
   });
 
+  it("sends one time-weighted desktop_cpu summary per hour and drops it on opt-out", async () => {
+    const telemetry = await createTelemetryService({
+      appSurface: "desktop",
+      appVersion: "1.2.3",
+      dataDir,
+      telemetryEnabled: true,
+      enabled: true,
+      logger: createTestLogger(),
+    });
+    telemetry.recordDesktopCpu(2, 30_000);
+    telemetry.recordDesktopCpu(20, 10_000);
+    telemetry.flushHourly();
+    telemetry.flushHourly(); // Nothing new: no second event.
+    const cpuEvents = async () => (await batches(telemetry)).flatMap((batch) => batch.events).filter((event) => event.name === "desktop_cpu");
+    const events = await cpuEvents();
+    telemetry.recordDesktopCpu(50, 30_000);
+    telemetry.setEnabled(false); // Pending samples are dropped.
+    telemetry.setEnabled(true);
+    telemetry.flushHourly();
+    expect(await cpuEvents()).toHaveLength(1);
+    expect(events.map((event) => event.properties)).toEqual([
+      expect.objectContaining({ avg_pct: 6.5, peak_pct: 20, high_s: 10, sampled_s: 40 }),
+    ]);
+  });
+
+  it("rolls up freeze attribution and attaches desktop graphics tags only to desktop ui_health", async () => {
+    const telemetry = await createTelemetryService({
+      appSurface: "desktop",
+      appVersion: "1.2.3",
+      dataDir,
+      telemetryEnabled: true,
+      enabled: true,
+      logger: createTestLogger(),
+    });
+    telemetry.recordDesktopCpu(5, 30_000, {
+      gpu_mode: "software",
+      display_server: "wayland",
+    });
+    runWithTelemetryAppSurface("desktop", () => {
+      telemetry.recordUiHealth({
+        freezes_1s: 1,
+        freezes_1s_hidden: 1,
+        freeze_script_ms: 400,
+        freeze_layout_ms: 800,
+        freeze_forced_style_ms: 150,
+        max_freeze_ws_msgs: 42,
+        freeze_cause_timeline: 1,
+      });
+      telemetry.recordUiHealth({
+        freezes_1s: 1,
+        freeze_script_ms: 900,
+        max_freeze_ws_msgs: 12,
+        freeze_cause_thread_open: 1,
+      });
+    });
+    runWithTelemetryAppSurface("mobile", () => {
+      telemetry.recordUiHealth({ freezes_1s: 1, freeze_cause_other: 1 });
+    });
+    telemetry.flushHourly();
+    const health = (await batches(telemetry))
+      .flatMap((batch) => batch.events)
+      .filter((event) => event.name === "ui_health");
+    expect(health).toHaveLength(2);
+    expect(health.find((e) => e.properties.app_surface === "desktop")?.properties).toMatchObject({
+      freezes_1s: 2,
+      freezes_1s_hidden: 1,
+      freeze_script_ms: 1300,
+      freeze_layout_ms: 800,
+      freeze_forced_style_ms: 150,
+      max_freeze_ws_msgs: 42,
+      freeze_cause_timeline: 1,
+      freeze_cause_thread_open: 1,
+      gpu_mode: "software",
+      display_server: "wayland",
+    });
+    const mobileProps = health.find((e) => e.properties.app_surface === "mobile")?.properties;
+    expect(mobileProps?.gpu_mode).toBeUndefined();
+    expect(mobileProps?.display_server).toBeUndefined();
+
+    // Opt-out clears desktopEnv and pending ui_health samples.
+    telemetry.setEnabled(false);
+    telemetry.setEnabled(true);
+    runWithTelemetryAppSurface("desktop", () => {
+      telemetry.recordUiHealth({ minutes: 1 });
+    });
+    telemetry.flushHourly();
+    const afterOptOut = (await batches(telemetry))
+      .flatMap((batch) => batch.events)
+      .filter((event) => event.name === "ui_health");
+    expect(afterOptOut.at(-1)?.properties.gpu_mode).toBeUndefined();
+  });
+
+  it("accepts freeze attribution and graphics tags on /api/v1/perf", async () => {
+    await withTestHarness({ seedFirstPartyProviders: false }, async (harness) => {
+      const cpuSpy = vi.spyOn(harness.deps.telemetry, "recordDesktopCpu");
+      const healthSpy = vi.spyOn(harness.deps.telemetry, "recordUiHealth");
+      const cpuRes = await harness.app.request("/api/v1/perf", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-room-app-surface": "desktop",
+        },
+        body: JSON.stringify({
+          desktopCpuPct: 8,
+          elapsedMs: 30_000,
+          gpuMode: "hardware",
+          displayServer: "x11",
+        }),
+      });
+      expect(cpuRes.status).toBe(204);
+      expect(cpuSpy).toHaveBeenCalledWith(8, 30_000, {
+        gpu_mode: "hardware",
+        display_server: "x11",
+      });
+
+      const freezeRes = await harness.app.request("/api/v1/perf", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-room-app-surface": "desktop",
+        },
+        body: JSON.stringify({
+          entries: [
+            {
+              metric: "ui_freeze",
+              ms: 1500,
+              hidden: false,
+              scriptMs: 300,
+              layoutMs: 700,
+              forcedStyleMs: 120,
+              wsMsgs: 55,
+              cause: "timeline",
+            },
+            {
+              metric: "ui_freeze",
+              ms: 1500,
+              hidden: true,
+              scriptMs: 10,
+              layoutMs: 0,
+              cause: "other",
+            },
+            {
+              metric: "ui_freeze",
+              ms: 3000,
+              hidden: false,
+              scriptMs: 5,
+              layoutMs: 0,
+              cause: "other",
+            },
+          ],
+        }),
+      });
+      expect(freezeRes.status).toBe(204);
+      expect(healthSpy).toHaveBeenCalledTimes(2);
+      expect(healthSpy).toHaveBeenNthCalledWith(1, {
+        freezes_1s: 1,
+        freeze_script_ms: 300,
+        freeze_layout_ms: 700,
+        freeze_forced_style_ms: 120,
+        max_freeze_ws_msgs: 55,
+        freeze_cause_timeline: 1,
+      });
+      expect(healthSpy).toHaveBeenNthCalledWith(2, {
+        freezes_1s_hidden: 1,
+      });
+    });
+  });
+
   it("logs and swallows send failures", async () => {
     const logger = createTestLogger();
     fetchMock.mockRejectedValue(new Error("offline"));

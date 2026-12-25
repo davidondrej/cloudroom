@@ -28,12 +28,12 @@ import { useThreadStorageFiles } from "@/hooks/queries/thread-queries";
 import {
   describeLifecycleError,
   formatLifecycleErrorDescription,
-} from "@/lib/lifecycle-errors";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { createRetryingModuleLoader } from "@/lib/plugin-frontend-lazy";
-import { sdk } from "@/lib/sdk";
-import { DEFAULT_THREAD_STORAGE_FILE_LIST_OPTIONS } from "@/lib/thread-storage-files";
-import { wsManager } from "@/lib/ws";
+  getMutationErrorMessage,
+} from "@/lib/display/errors";
+import { createRetryingModuleLoader } from "@/lib/plugins/boot";
+import { sdk } from "@/lib/net/sdk";
+import { wsManager } from "@/lib/net/socket";
+import { DEFAULT_THREAD_STORAGE_FILE_LIST_OPTIONS } from "@/lib/threads/threads";
 import type { ThreadStorageTreeModel } from "./ThreadStorageFileTree";
 
 const EMPTY_FILES: readonly WorkspaceFile[] = [];
@@ -315,6 +315,57 @@ export function ThreadStorageBrowser({
   );
 }
 
+function openSignalToTabRequest(
+  file: ThreadOpenFile,
+): OpenSecondaryPanelTabRequest {
+  const lineRange =
+    file.lineNumber === null
+      ? null
+      : createFilePreviewLineRange({
+          startLineNumber: file.lineNumber,
+          endLineNumber: file.lineNumber,
+        });
+
+  if (file.source === "workspace") {
+    return {
+      kind: "workspace-file-preview",
+      tab: {
+        lineRange,
+        path: file.path,
+        source: { kind: "working-tree" },
+        statusLabel: null,
+      },
+    };
+  }
+
+  return {
+    kind: "thread-storage-file-preview",
+    tab: { lineRange, path: file.path },
+  };
+}
+
+export function useThreadOpenFileSignal({
+  threadId,
+  environmentId,
+  openTab,
+}: {
+  threadId: string | null | undefined;
+  environmentId: string | null | undefined;
+  openTab: (request: OpenSecondaryPanelTabRequest) => void;
+}): void {
+  useEffect(() => {
+    if (threadId == null || environmentId === undefined) return;
+    const drain = () => {
+      const pending = wsManager.consumePendingOpenFile(threadId);
+      if (pending) openTab(openSignalToTabRequest(pending));
+    };
+    drain();
+    return wsManager.onThreadOpen((signal) => {
+      if (signal.threadId === threadId) drain();
+    });
+  }, [environmentId, openTab, threadId]);
+}
+
 export function shouldLoadThreadStorageFileList({
   hasThread,
   isSecondaryPanelOpen,
@@ -370,55 +421,4 @@ export function useThreadStorageViewer({
     threadStorageRootPath: threadStorageFiles?.storageRootPath ?? null,
     refetchThreadStorageFiles,
   };
-}
-
-function openSignalToTabRequest(
-  file: ThreadOpenFile,
-): OpenSecondaryPanelTabRequest {
-  const lineRange =
-    file.lineNumber === null
-      ? null
-      : createFilePreviewLineRange({
-          startLineNumber: file.lineNumber,
-          endLineNumber: file.lineNumber,
-        });
-
-  if (file.source === "workspace") {
-    return {
-      kind: "workspace-file-preview",
-      tab: {
-        lineRange,
-        path: file.path,
-        source: { kind: "working-tree" },
-        statusLabel: null,
-      },
-    };
-  }
-
-  return {
-    kind: "thread-storage-file-preview",
-    tab: { lineRange, path: file.path },
-  };
-}
-
-export function useThreadOpenFileSignal({
-  threadId,
-  environmentId,
-  openTab,
-}: {
-  threadId: string | null | undefined;
-  environmentId: string | null | undefined;
-  openTab: (request: OpenSecondaryPanelTabRequest) => void;
-}): void {
-  useEffect(() => {
-    if (threadId == null || environmentId === undefined) return;
-    const drain = () => {
-      const pending = wsManager.consumePendingOpenFile(threadId);
-      if (pending) openTab(openSignalToTabRequest(pending));
-    };
-    drain();
-    return wsManager.onThreadOpen((signal) => {
-      if (signal.threadId === threadId) drain();
-    });
-  }, [environmentId, openTab, threadId]);
 }

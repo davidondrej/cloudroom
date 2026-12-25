@@ -1,4 +1,12 @@
-import { chmod, cp, readdir, readFile, rename, rm } from "node:fs/promises";
+import {
+  chmod,
+  cp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { build } from "esbuild";
 
@@ -166,11 +174,41 @@ export async function pruneUnreferencedChunks({ chunkDir, entry }) {
   return removed;
 }
 
+/**
+ * Replaces code units above U+00FF with `\uXXXX` escapes so V8 stores the script
+ * source as 1-byte Latin-1 instead of 2-byte UTF-16 (which doubles the source
+ * string size in RAM). Works in strings, template literals, and regexes.
+ */
+function escapeAboveLatin1(source) {
+  let out = "";
+  let last = 0;
+  for (let i = 0; i < source.length; i += 1) {
+    const code = source.charCodeAt(i);
+    if (code <= 0xff) continue;
+    out += source.slice(last, i);
+    out += `\\u${code.toString(16).padStart(4, "0")}`;
+    last = i + 1;
+  }
+  return last === 0 ? source : out + source.slice(last);
+}
+
+async function rewriteFilesAsLatin1(files) {
+  for (const file of files) {
+    const source = await readFile(file, "utf8");
+    const escaped = escapeAboveLatin1(source);
+    if (escaped !== source) {
+      await writeFile(file, escaped, "utf8");
+    }
+  }
+}
+
 export async function buildNodeEsmEntry({
+  ascii = false,
   cleanDist,
   entryPoint,
   executable = false,
   external = [],
+  minify = false,
   outfile,
   packageRoot,
   sourcemap = true,
@@ -194,11 +232,13 @@ export async function buildNodeEsmEntry({
       js: NODE_ESM_REQUIRE_BANNER,
     },
     bundle: true,
+    ...(ascii ? { charset: "ascii" } : {}),
     conditions: ["source"],
     entryPoints: [entryPoint],
     external: [...createNativeExternalPatterns(), ...external],
     format: "esm",
     legalComments: "none",
+    ...(minify ? { minifySyntax: true, minifyWhitespace: true } : {}),
     ...(split ? split.esbuild : { outfile }),
     platform: "node",
     sourcemap,
@@ -207,6 +247,20 @@ export async function buildNodeEsmEntry({
 
   if (split) {
     await finalizeSplitOutput(outfile);
+  }
+  if (ascii) {
+    const filesToEscape = [outfile];
+    if (split) {
+      const chunkEntries = await readdir(split.chunkDir, {
+        withFileTypes: true,
+      }).catch(() => []);
+      for (const entry of chunkEntries) {
+        if (entry.isFile() && entry.name.endsWith(".js")) {
+          filesToEscape.push(path.join(split.chunkDir, entry.name));
+        }
+      }
+    }
+    await rewriteFilesAsLatin1(filesToEscape);
   }
   if (executable) {
     await chmod(outfile, 0o755);

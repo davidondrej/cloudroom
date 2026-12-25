@@ -15,10 +15,10 @@ import {
 } from "@/components/ui/settings-section";
 import { useCloseMobileSidebar } from "@/components/ui/sidebar.js";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { createBooleanPreferenceAtom } from "@/lib/browser-storage";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { createBooleanPreferenceAtom } from "@/lib/settings/storage";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { getSettingsSectionRoutePath } from "./settings-sections";
 
 const referralsSchema = z.object({

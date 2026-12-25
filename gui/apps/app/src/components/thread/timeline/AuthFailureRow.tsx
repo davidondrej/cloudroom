@@ -4,7 +4,7 @@ import { z } from "zod";
 import { PROVIDER_AUTH_FAILED_TITLE, type ThreadTimelineViewRow } from "@cloudroom/thread-view";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { hideEmail, usePrivacyMode } from "@cloudroom/shared-ui/lib/privacy-mode";
+import { hideEmail, useStreamerMode } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   ClaudeInlineSignIn,
@@ -17,12 +17,15 @@ import { useCloudroomThread, useRetryCloudStart } from "@/hooks/queries/cloudroo
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
-import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
-import { isLoopbackHostname } from "@/lib/loopback-hostname";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
+import { isLoopbackHostname } from "@/lib/links/addresses";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
+import {
+  getProviderIconInfo,
+  getProviderIconTintStyle,
+} from "@/lib/display/provider-icons";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import {
   nextAccount,
   switchAccount,
@@ -31,6 +34,7 @@ import {
 } from "./plan-limit-accounts";
 import { isGoogleVerifyRow } from "./GoogleVerifyRow";
 import { hermesLoginRow } from "./CloudLoginRow";
+import { FallbackAgentActions, useFallbackSwitch } from "./ErrorRecoveryRow";
 import { MenuRow, SplitButton } from "./PlanLimitRow";
 import { lastRowBeforeWarnings } from "./plan-limit-agents";
 
@@ -242,7 +246,7 @@ function AddedClaudeInlineSignIn({
   onContinue: () => void;
   continuing: boolean;
 }) {
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
   const remote = isRemoteBrowser();
   const [step, setStep] = useState<{ sessionId: string; url: string | null; second: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -449,9 +453,13 @@ export function AuthFailureRow({
     meta: { showErrorToast: false },
   });
   const [showDetail, setShowDetail] = useState(false);
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
 
-  const providerId = thread?.providerId ?? "claude-code";
+  const rowProvider =
+    row.kind === "system" && row.systemKind === "error"
+      ? row.errorProvider
+      : undefined;
+  const providerId = rowProvider ?? thread?.providerId ?? "claude-code";
   const provider = providers?.find((entry) => entry.id === providerId) ?? null;
   const name = SHORT_NAMES[providerId] ?? provider?.displayName ?? providerId;
   const Logo = getProviderIconInfo("agent", providerId, provider).icon;
@@ -466,6 +474,7 @@ export function AuthFailureRow({
   const stopped =
     !thread || thread.status === "idle" || thread.status === "error";
   const active = latest && stopped;
+  const sw = useFallbackSwitch(row.threadId, active);
   const checkAdded = active && isClaude && !isCloud;
   const claudeAccounts = usePlanLimitAccounts("claude-code", true, {
     enabled: checkAdded,
@@ -504,6 +513,10 @@ export function AuthFailureRow({
     (addedAccount
       ? !addedAccount.localSignedOut
       : claudeAuth.data?.state === "connected");
+
+  if (sw.switchingChecklist) {
+    return sw.switchingChecklist(`${name} login expired`, className);
+  }
 
   if (!active) {
     return (
@@ -548,52 +561,58 @@ export function AuthFailureRow({
         ) : null}
       </p>
       <div className="pl-7">
-        {isClaude && !remoteAccount ? (
-          addedAccount ? (
-            <AddedClaudeInlineSignIn
-              key={addedAccount.id}
-              account={addedAccount}
-              others={claudeAccounts.others}
-              threadId={row.threadId}
-              onContinue={onContinue}
-              continuing={continuing}
-            />
-          ) : isCloud || accountsReady ? (
-            <ClaudeInlineSignIn
-              target={claudeTarget}
-              onContinue={onContinue}
-              continuing={continuing}
-              fresh
-              rejected={isCloud}
-            />
-          ) : null
-        ) : providerId === "codex" && !isCloud ? (
-          <CodexInlineSignIn onSignedIn={onContinue} continuing={continuing} />
-        ) : (
-          <div className="flex flex-col gap-2">
-            {remoteAccount ? (
-              <p className="text-xs text-muted-foreground">
-                If Continue fails, sign in again in Settings → Agents → Accounts.
-              </p>
-            ) : command ? (
-              <p className="text-xs text-muted-foreground">
-                Run <code className="font-mono text-foreground">{command}</code> in your terminal, then continue.
-              </p>
-            ) : null}
-            <div>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={continuing}
-                onClick={onContinue}
-              >
-                <Icon name="RotateCcw" className="size-3.5" aria-hidden />
-                {continuing ? "Retrying…" : "Continue"}
-              </Button>
+        <div className="flex flex-wrap items-start gap-2">
+          {isClaude && !remoteAccount ? (
+            addedAccount ? (
+              <AddedClaudeInlineSignIn
+                key={addedAccount.id}
+                account={addedAccount}
+                others={claudeAccounts.others}
+                threadId={row.threadId}
+                onContinue={onContinue}
+                continuing={continuing}
+              />
+            ) : isCloud || accountsReady ? (
+              <ClaudeInlineSignIn
+                target={claudeTarget}
+                onContinue={onContinue}
+                continuing={continuing}
+                fresh
+                rejected={isCloud}
+              />
+            ) : null
+          ) : providerId === "codex" && !isCloud ? (
+            <CodexInlineSignIn onSignedIn={onContinue} continuing={continuing} />
+          ) : (
+            <div className="flex flex-col gap-2">
+              {remoteAccount ? (
+                <p className="text-xs text-muted-foreground">
+                  If Continue fails, sign in again in Settings → Agents → Accounts.
+                </p>
+              ) : command ? (
+                <p className="text-xs text-muted-foreground">
+                  Run <code className="font-mono text-foreground">{command}</code> in your terminal, then continue.
+                </p>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={continuing || sw.busy}
+                  onClick={onContinue}
+                >
+                  <Icon name="RotateCcw" className="size-3.5" aria-hidden />
+                  {continuing ? "Retrying…" : "Continue"}
+                </Button>
+                <FallbackAgentActions sw={sw} disabled={continuing} />
+              </div>
             </div>
-          </div>
-        )}
+          )}
+          {(isClaude && !remoteAccount) || (providerId === "codex" && !isCloud) ? (
+            <FallbackAgentActions sw={sw} disabled={continuing} />
+          ) : null}
+        </div>
         {retryError ? (
           <p role="alert" className="mt-2 text-xs text-destructive">
             {retryError.message.replace(/^HTTP \d+: /, "")}

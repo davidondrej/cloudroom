@@ -20,7 +20,7 @@ Spawning:
     --parent-self                  Parent to the current Local thread (ROOM_THREAD_ID)
     --provider <id>                Provider override
     --model <model>                Model override
-    --reasoning-level <level>      Reasoning level: low, medium, high, xhigh, max (provider-dependent)
+    --reasoning-level <level>      Reasoning level: low, medium, high, xhigh, max, ultra, persistent (model-dependent)
     --environment <id-or-path>     Attach to an existing environment (ID or workspace path)
     --new-environment <kind>       Create a fresh personal workspace or managed worktree
     --base-branch <branch>         Exact Git ref for a new managed worktree
@@ -431,12 +431,13 @@ Interactions:
 Queued messages:
 
   room-cli thread queue list [<thread-id>] [--wait-holder plugin:<plugin-id>]
-  room-cli thread queue create <thread-id> <message>
+  room-cli thread queue create <thread-id> <message> [--hard]
   room-cli thread queue update <thread-id> <message-id> <message> [--file <path>] [--image <path>]
   room-cli thread queue send <thread-id> <message-id> [--mode auto|steer]
   room-cli thread queue reorder <thread-id> <message-id> [--after <id>] [--before <id>]
   room-cli thread queue delete <thread-id> <message-id>
 
+  On Local and Cloud threads, `--hard` waits for child threads and their completion messages.
   The `Sender` column identifies agent threads and system notices; user messages
   leave it blank. The SDK and `--json` include `initiator` and `senderThreadId`.
 

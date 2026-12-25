@@ -2,8 +2,8 @@ import { useCloudroomSignIn } from "@/hooks/queries/cloudroom-queries";
 import { useQuery } from "@tanstack/react-query";
 import { useGitlabConnection } from "@/hooks/useGitlabConnection";
 import { appToast } from "@/components/ui/app-toast";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { sdk } from "@/lib/sdk";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
+import { sdk } from "@/lib/net/sdk";
 import { useThisComputer } from "@/hooks/useHostDaemon";
 import { COMPUTER_TITLE, gitlabRepository, getHostPathComparisonKey, getHostPathDirname } from "@cloudroom/domain";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
@@ -28,7 +28,7 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import { FLOATING_DRAWER_CLASS_NAME } from "@cloudroom/shared-ui/responsive-overlay";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import { formatRelativeTime } from "@/lib/relative-time";
+import { formatRelativeTime } from "@/lib/threads/time";
 import { folderValue, tildePath } from "./folder-path";
 import {
   COMPACT_PICKER_ROW_CLASS_NAME,

@@ -40,11 +40,8 @@ import {
   resolveEnvironmentOpenContext,
 } from "./thread-detail/threadWorkspaceOpenPath";
 import { getFilePreviewLineRangeStart } from "@cloudroom/client-core";
-import {
-  getAbsoluteDirname,
-  resolveAbsoluteFilePath,
-} from "@/lib/absolute-file-path";
-import { resolveThreadLocalFileLink } from "@/lib/thread-local-file-links";
+import { getAbsoluteDirname, resolveAbsoluteFilePath } from "@/lib/links/paths";
+import { resolveThreadLocalFileLink } from "@/lib/links/file-links";
 import { useAppCommandHandler } from "@/components/commands/AppCommandProvider";
 import type { MarkdownPreviewLinkHandler } from "@/components/ui/markdown-link";
 import type { MarkdownPreviewLocalFileLink } from "@/components/ui/markdown-local-file-link";
@@ -210,14 +207,10 @@ export function RootComposePanelTabContent({
             onSelectFileSearchResult(selection);
           }}
           recentItemsThreadId={ROOT_COMPOSE_FIXED_PANEL_STATE_ID}
-          onOpenBrowser={
-            rootPanelThreadId
-              ? () => {
-                  onActivateTab(tab.id);
-                  onOpenBrowser();
-                }
-              : undefined
-          }
+          onOpenBrowser={() => {
+            onActivateTab(tab.id);
+            onOpenBrowser();
+          }}
           onStartTerminal={
             canCreateTerminal
               ? () => {

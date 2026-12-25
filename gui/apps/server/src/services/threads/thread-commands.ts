@@ -21,6 +21,7 @@ import { ensureLocalEngineForModel } from "@cloudroom/process-utils/local-models
 import type { AppDeps, LoggedWorkSessionDeps } from "../../types.js";
 import type { CommandResultSideEffectsDeps } from "../../internal/command-result-side-effects.js";
 import { ApiError } from "../../errors.js";
+import { cloudroom } from "../cloudroom/commands.js";
 import {
   LIVE_DAEMON_COMMAND_TIMEOUT_MS,
   countThreadStartsSent,
@@ -129,7 +130,7 @@ export type PreparedTurnSubmitCommandPayload = Omit<
 >;
 
 interface RuntimeExecutionOptionsArgs {
-  deps: Pick<AppDeps, "db" | "providerRegistry">;
+  deps: Pick<AppDeps, "config" | "db" | "hub" | "providerRegistry">;
   execution: ResolvedThreadExecutionOptions;
   hostId: string;
   input: PromptInput[];
@@ -206,9 +207,9 @@ function resolvePromptMode(
     : undefined;
 }
 
-function toRuntimeExecutionOptions(
+async function toRuntimeExecutionOptions(
   args: RuntimeExecutionOptionsArgs,
-): RuntimeThreadExecutionOptions {
+): Promise<RuntimeThreadExecutionOptions> {
   const permissionMode = clampPermissionModeToHost(args.deps, {
     hostId: args.hostId,
     permissionMode: args.execution.permissionMode,
@@ -219,8 +220,9 @@ function toRuntimeExecutionOptions(
     providerId: args.providerId,
     threadId: args.threadId,
   });
+  const provider = args.deps.providerRegistry.get(args.providerId);
   const derivedProviderOptions =
-    args.deps.providerRegistry.get(args.providerId)?.deriveProviderOptions({
+    provider?.deriveProviderOptions({
       threadId: args.threadId,
       projectId: args.projectId,
       model: args.execution.model,
@@ -231,10 +233,13 @@ function toRuntimeExecutionOptions(
     args.providerId === "codex"
       ? getAppSettings(args.deps.db).codexContextWindow
       : null;
-  const providerOptions =
-    codexContextWindow !== null
-      ? { ...derivedProviderOptions, contextWindow: codexContextWindow }
-      : derivedProviderOptions;
+  const providerOptions = {
+    ...derivedProviderOptions,
+    ...(codexContextWindow !== null ? { contextWindow: codexContextWindow } : {}),
+    ...(provider?.pluginId === "provider-uncensored"
+      ? { uncensored: await cloudroom(args.deps).sandboxes.uncensoredForTurn() }
+      : {}),
+  };
   const base = {
     model: args.execution.model,
     serviceTier: args.execution.serviceTier,
@@ -336,7 +341,7 @@ export async function buildThreadStartCommand(
       args,
       true,
     ),
-    options: toRuntimeExecutionOptions({
+    options: await toRuntimeExecutionOptions({
       ...args,
       deps,
       hostId: args.environment.hostId,
@@ -354,9 +359,9 @@ export async function buildThreadStartCommand(
   };
 }
 
-function buildPreparedTurnSubmitCommandPayload(
+async function buildPreparedTurnSubmitCommandPayload(
   args: PreparedTurnSubmitCommandBuildArgs,
-): PreparedTurnSubmitCommandPayload {
+): Promise<PreparedTurnSubmitCommandPayload> {
   const bridgeLaunch = requireBridgeLaunchForProviderId(
     args.deps,
     args.runtimeContext.providerId,
@@ -372,7 +377,7 @@ function buildPreparedTurnSubmitCommandPayload(
       { threadId: args.threadId, projectId: args.runtimeContext.projectId, experimental_execution: { providerId: args.runtimeContext.providerId, model: args.execution.model } },
       args,
     ),
-    options: toRuntimeExecutionOptions({
+    options: await toRuntimeExecutionOptions({
       ...args,
       input: args.input,
       projectId: args.runtimeContext.projectId,

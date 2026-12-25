@@ -87,7 +87,7 @@ function model(
 // Cloudroom Agent (docs/scopes/cloudroom-agent.md): only the rows that test it list it here.
 const cloudroomAgent = makeProviderInfo({
   id: "cloudroom-agent",
-  displayName: "Cloudroom Agent",
+  displayName: "Cloudroom",
   icon: { glyph: "Cloud" },
   strings: {
     signInHint: "",
@@ -99,7 +99,7 @@ const cloudroomAgent = makeProviderInfo({
 
 const catalogs: Record<string, AvailableModel[]> = {
   "cloudroom-agent": [
-    model("cloudroom/cloudroom-agent", "Cloudroom Agent", [
+    model("cloudroom/cloudroom-agent", "Cloudroom", [
       "low",
       "medium",
       "high",
@@ -345,13 +345,13 @@ export function States() {
         <Preview othersUsedPercent={36} withAccounts cloudAgy />
       </StoryRow>
       <StoryRow
-        label="Cloudroom Agent on"
+        label="Cloudroom on"
         hint="its own button, after the account and agent buttons"
       >
         <Preview othersUsedPercent={36} withAccounts withCloudroomAgent />
       </StoryRow>
       <StoryRow
-        label="Cloudroom Agent is the only way on"
+        label="Cloudroom is the only way on"
         hint="its button, after the retry at the reset"
       >
         <Preview othersUsedPercent={100} withCloudroomAgent />

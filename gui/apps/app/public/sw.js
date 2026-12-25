@@ -37,9 +37,9 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (request.mode === "navigate") event.respondWith(page(request));
   else if (url.pathname.startsWith("/assets/"))
-    event.respondWith(asset(request, ASSETS));
+    event.respondWith(asset(request, ASSETS, event));
   else if (PLUGIN_ASSET.test(url.pathname) && url.searchParams.has("h"))
-    event.respondWith(asset(request, PLUGINS));
+    event.respondWith(asset(request, PLUGINS, event));
   else if (url.pathname === "/api/v1/system/version")
     event.respondWith(probe(request));
   else if (url.pathname.startsWith("/api/v1/") && !LIVE_API.test(url.pathname))
@@ -88,7 +88,7 @@ async function savedPlugin(request) {
   return saved && !noStore(saved) ? saved : undefined;
 }
 
-async function asset(request, name) {
+async function asset(request, name, event) {
   const assets = await caches.open(name);
   const saved = await storable(assets, request);
   if (saved) return saved;
@@ -116,7 +116,7 @@ async function asset(request, name) {
     }
     await assets.put(request, copy);
   };
-  await save().catch(() => undefined);
+  event.waitUntil(save().catch(() => undefined));
   return response;
 }
 

@@ -1,123 +1,99 @@
-import { z } from "zod";
 import {
   pendingInteractionRequestedPermissionProfileSchema,
   type PendingInteractionRequestedPermissionProfile,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 
-const nullToUndefined = (value: unknown): unknown =>
-  value === null ? undefined : value;
+type Nullable<T> = T | null | undefined;
+type MacOsAccessInput = Nullable<"none" | "read_only" | "read_write">;
 
-const nullableBooleanInputSchema = z.preprocess(
-  nullToUndefined,
-  z.boolean().optional(),
-);
+export interface PendingInteractionRequestedPermissionProfileInput {
+  network?: Nullable<{
+    enabled?: Nullable<boolean>;
+  }>;
+  fileSystem?: Nullable<{
+    read?: Nullable<string[]>;
+    write?: Nullable<string[]>;
+  }>;
+  macos?: Nullable<{
+    preferences?: MacOsAccessInput;
+    automations?: Nullable<
+      | "none"
+      | "all"
+      | {
+          bundleIds?: Nullable<string[]>;
+        }
+    >;
+    launchServices?: Nullable<boolean>;
+    accessibility?: Nullable<boolean>;
+    calendar?: Nullable<boolean>;
+    reminders?: Nullable<boolean>;
+    contacts?: MacOsAccessInput;
+  }>;
+}
 
-const nullableStringArrayInputSchema = z.preprocess(
-  nullToUndefined,
-  z.array(z.string()).optional(),
-);
+function normalizeAutomation(
+  raw: NonNullable<
+    PendingInteractionRequestedPermissionProfileInput["macos"]
+  >["automations"],
+): unknown {
+  if (raw == null) return "none";
+  if (raw === "none" || raw === "all") return raw;
+  if (typeof raw === "object") {
+    return {
+      kind: "bundle_ids" as const,
+      bundleIds: raw.bundleIds == null ? [] : raw.bundleIds,
+    };
+  }
+  return raw;
+}
 
-const nullableMacOsAccessInputSchema = z.preprocess(
-  nullToUndefined,
-  z.enum(["none", "read_only", "read_write"]).optional(),
-);
+function normalizeMacOs(
+  raw: PendingInteractionRequestedPermissionProfileInput["macos"],
+): unknown {
+  if (raw == null) return null;
+  if (typeof raw !== "object") return raw;
+  return {
+    preferences: raw.preferences == null ? "none" : raw.preferences,
+    automations: normalizeAutomation(raw.automations),
+    launchServices: raw.launchServices == null ? false : raw.launchServices,
+    accessibility: raw.accessibility == null ? false : raw.accessibility,
+    calendar: raw.calendar == null ? false : raw.calendar,
+    reminders: raw.reminders == null ? false : raw.reminders,
+    contacts: raw.contacts == null ? "none" : raw.contacts,
+  };
+}
 
-const pendingInteractionPermissionNetworkInputSchema = z
-  .object({
-    enabled: nullableBooleanInputSchema,
-  })
-  .transform((value) => ({
-    enabled: value.enabled ?? null,
-  }));
+function normalizeFileSystem(
+  raw: PendingInteractionRequestedPermissionProfileInput["fileSystem"],
+): unknown {
+  if (raw == null) return null;
+  if (typeof raw !== "object") return raw;
+  return {
+    read: raw.read == null ? [] : raw.read,
+    write: raw.write == null ? [] : raw.write,
+  };
+}
 
-const pendingInteractionPermissionFileSystemInputSchema = z
-  .object({
-    read: nullableStringArrayInputSchema,
-    write: nullableStringArrayInputSchema,
-  })
-  .transform((value) => ({
-    read: value.read ?? [],
-    write: value.write ?? [],
-  }));
-
-const pendingInteractionPermissionMacOsBundleIdsInputSchema = z
-  .object({
-    bundleIds: nullableStringArrayInputSchema,
-  })
-  .transform((value) => ({
-    kind: "bundle_ids" as const,
-    bundleIds: value.bundleIds ?? [],
-  }));
-
-const pendingInteractionPermissionMacOsAutomationInputSchema = z
-  .preprocess(
-    nullToUndefined,
-    z
-      .union([
-        z.literal("none"),
-        z.literal("all"),
-        pendingInteractionPermissionMacOsBundleIdsInputSchema,
-      ])
-      .optional(),
-  )
-  .transform((value) => {
-    if (value === undefined || value === "none" || value === "all") {
-      return value ?? "none";
-    }
-
-    return value;
-  });
-
-const pendingInteractionPermissionMacOsInputSchema = z
-  .object({
-    preferences: nullableMacOsAccessInputSchema,
-    automations:
-      pendingInteractionPermissionMacOsAutomationInputSchema.optional(),
-    launchServices: nullableBooleanInputSchema,
-    accessibility: nullableBooleanInputSchema,
-    calendar: nullableBooleanInputSchema,
-    reminders: nullableBooleanInputSchema,
-    contacts: nullableMacOsAccessInputSchema,
-  })
-  .transform((value) => ({
-    preferences: value.preferences ?? "none",
-    automations: value.automations ?? "none",
-    launchServices: value.launchServices ?? false,
-    accessibility: value.accessibility ?? false,
-    calendar: value.calendar ?? false,
-    reminders: value.reminders ?? false,
-    contacts: value.contacts ?? "none",
-  }));
-
-const pendingInteractionRequestedPermissionProfileInputSchema = z
-  .object({
-    network: z.preprocess(
-      nullToUndefined,
-      pendingInteractionPermissionNetworkInputSchema.optional(),
-    ),
-    fileSystem: z.preprocess(
-      nullToUndefined,
-      pendingInteractionPermissionFileSystemInputSchema.optional(),
-    ),
-    macos: z.preprocess(
-      nullToUndefined,
-      pendingInteractionPermissionMacOsInputSchema.optional(),
-    ),
-  })
-  .transform((value) => ({
-    network: value.network ?? null,
-    fileSystem: value.fileSystem ?? null,
-    macos: value.macos ?? null,
-  }));
-
-type PendingInteractionRequestedPermissionProfileInput = z.input<
-  typeof pendingInteractionRequestedPermissionProfileInputSchema
->;
+function normalizeNetwork(
+  raw: PendingInteractionRequestedPermissionProfileInput["network"],
+): unknown {
+  if (raw == null) return null;
+  if (typeof raw !== "object") return raw;
+  return {
+    enabled: raw.enabled == null ? null : raw.enabled,
+  };
+}
 
 export function normalizePendingInteractionRequestedPermissionProfile(
   input: PendingInteractionRequestedPermissionProfileInput,
 ): PendingInteractionRequestedPermissionProfile {
-  return pendingInteractionRequestedPermissionProfileSchema.parse(
-    pendingInteractionRequestedPermissionProfileInputSchema.parse(input),
-  );
+  const candidate =
+    input !== null && typeof input === "object"
+      ? {
+          network: normalizeNetwork(input.network),
+          fileSystem: normalizeFileSystem(input.fileSystem),
+          macos: normalizeMacOs(input.macos),
+        }
+      : input;
+  return pendingInteractionRequestedPermissionProfileSchema.parse(candidate);
 }

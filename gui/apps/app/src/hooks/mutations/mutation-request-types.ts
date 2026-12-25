@@ -1,18 +1,19 @@
 import type {
-  EnvironmentActionRequest,
   EditMessageRequest,
+  EnvironmentActionRequest,
   SendMessageRequest,
 } from "@cloudroom/server-contract";
 
-export type RequestEnvironmentActionMutationRequest = {
-  id: string;
-} & EnvironmentActionRequest;
-
-export interface SendThreadMessageMutationRequest extends SendMessageRequest {
-  recoverCloudDelivery?: boolean;
-  id: string;
-}
+export type RequestEnvironmentActionMutationRequest =
+  EnvironmentActionRequest & {
+    id: string;
+  };
 
 export interface EditMessageMutationRequest extends EditMessageRequest {
   id: string;
+}
+
+export interface SendThreadMessageMutationRequest extends SendMessageRequest {
+  id: string;
+  recoverCloudDelivery?: boolean;
 }

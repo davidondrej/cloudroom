@@ -9,7 +9,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import type { AvailableModel, ReasoningLevel } from "@cloudroom/domain";
+import { DSH, dshModels, type AvailableModel, type ReasoningLevel } from "@cloudroom/domain";
 import type {
   SystemExecutionOptionsModelLoadError,
   SystemExecutionOptionsResponse,
@@ -17,10 +17,12 @@ import type {
   SystemProvidersQuery,
   TerminalSession,
 } from "@cloudroom/server-contract";
+import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { systemExecutionOptionsQueryKey } from "@/hooks/queries/query-keys";
 import { mostUsedModels } from "@/lib/model-usage";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
+import { appToast } from "@/components/ui/app-toast";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { CompactViewportOverrideProvider } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import {
@@ -48,9 +50,9 @@ const commandHandlers = vi.hoisted(
   () => new Map<string, CapturedCommandHandler>(),
 );
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
-    system: { executionOptions: vi.fn(), providerStates: vi.fn() },
+    system: { executionOptions: vi.fn(async () => ({ providers: [], models: [], selectedOnlyModels: [] })), providerStates: vi.fn() },
     providers: { restartModelDiscovery: vi.fn() },
     terminals: { create: vi.fn(), close: vi.fn(async () => undefined) },
   },
@@ -66,6 +68,18 @@ vi.mock("@/components/settings/ProviderLoginButton", () => ({
     providerLogin.hostId = hostId;
     providerLogin.onDone = onDone;
     return { start: providerLogin.start, starting: false, drawer: null };
+  },
+}));
+
+const terminalView = vi.hoisted(() => ({
+  onSessionChange: (_: TerminalSession) => {},
+}));
+vi.mock("@/components/thread/terminal/ThreadTerminalView", () => ({
+  ThreadTerminalView: (props: {
+    onSessionChange: (next: TerminalSession) => void;
+  }) => {
+    terminalView.onSessionChange = props.onSessionChange;
+    return null;
   },
 }));
 
@@ -492,6 +506,23 @@ describe("ModelReasoningPicker", () => {
       );
     };
 
+    it("keeps sign-in and Cloud Credits separate when DeepSeek has no key", async () => {
+      const onSelectModel = vi.fn();
+      renderPicker({
+        pickerProviderOptions: [{ value: DSH.providerId, label: DSH.name, signInCommand: "dsh web" }],
+        selectedProviderId: DSH.providerId, providerRouting: { hostId: "host_dsh" }, modelValue: "", onSelectModel,
+        modelOptions: dshModels([]).map(({ id: value, displayName: label, modelInfo }) =>
+          ({ value, label, ...(modelInfo && { modelInfo }) })),
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Provider and model" }));
+      expect(screen.getByText(/1214 · Cloud Credits/)).toBeTruthy();
+      fireEvent.click(screen.getByText("Sign in to DeepSeek"));
+      await waitFor(() => expect(providerLogin.start).toHaveBeenCalledWith(
+        DSH.providerId, "dsh web", DSH.name, "host_dsh", undefined,
+      ));
+      expect(onSelectModel).not.toHaveBeenCalled();
+    });
+
     it("runs the provider's login on the machine that checks its models", async () => {
       openEmptyPiPicker();
 
@@ -652,6 +683,63 @@ describe("ModelReasoningPicker", () => {
       unmount();
       await act(async () => opens[2]!.resolve(terminal("term_late")));
       expect(closed()).toEqual(["term_old", "term_new", "term_late"]);
+    });
+
+    it("says a login that ends by itself was closed early, once per Done or dismiss (#3475)", async () => {
+      const { useProviderLogin } = await vi.importActual<
+        typeof import("@/components/settings/ProviderLoginButton")
+      >("@/components/settings/ProviderLoginButton");
+      const message = vi.spyOn(appToast, "message");
+      const running = { id: "term", status: "running" } as TerminalSession;
+      vi.mocked(sdk.terminals.create).mockResolvedValue(running);
+      // Settings and Connect agents refresh without a result.
+      const onDone = vi.fn();
+      let start: ReturnType<typeof useProviderLogin>["start"] = () => {};
+      function Login() {
+        const login = useProviderLogin("host_win", onDone);
+        useEffect(() => {
+          start = login.start;
+        });
+        return login.drawer;
+      }
+      const { wrapper: Wrapper } = createQueryClientTestHarness();
+      render(
+        <Wrapper>
+          <Login />
+        </Wrapper>,
+      );
+      const signIn = (id = "acp-antigravity", command = "agy acp --login") =>
+        act(async () => start(id, command, "Antigravity"));
+      const done = () =>
+        fireEvent.click(screen.getByRole("button", { name: "Done" }));
+      const exit = (exitCode: number) =>
+        act(async () =>
+          terminalView.onSessionChange({
+            ...running,
+            status: "exited",
+            exitCode,
+          }),
+        );
+
+      await signIn();
+      done();
+      await signIn();
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(message).toHaveBeenCalledTimes(2);
+      expect(message).toHaveBeenLastCalledWith(
+        "Antigravity sign-in was closed before it finished. If you're still signed out, sign in again and keep this window open until it closes by itself.",
+      );
+
+      // Ended by itself, or a login that stays open once signed in: nothing new.
+      await signIn();
+      await exit(0);
+      await signIn();
+      await exit(1);
+      done();
+      await signIn("claude-code", "claude /login");
+      done();
+      expect(message).toHaveBeenCalledTimes(2);
+      expect(onDone).toHaveBeenCalledTimes(5);
     });
 
     it("reloads models on that machine when the login ends", async () => {
@@ -868,6 +956,38 @@ describe("ModelReasoningPicker", () => {
       }),
     ).toBe(true);
     expect(onSelectedProviderChange).toHaveBeenCalledWith("cursor");
+  });
+
+  it("offers Persistent on a Cloud model that advertises it", () => {
+    const model = "gpt-6.3-astra";
+    const status = cloudroomStatusSchema.parse({
+      ready: true,
+      projectId: null,
+      repository: "/code/test",
+      model,
+      error: null,
+      harnesses: [
+        {
+          id: "codex",
+          reasoning_levels: ["medium"],
+          models: [{ model, reasoning_levels: ["medium", "persistent"] }],
+        },
+      ],
+    });
+    const { onReasoningChange } = renderPicker({
+      pickerReasoningOptions: resolveCloudFollowUpReasoningOptions({
+        status,
+        harness: "codex",
+        model,
+        current: "medium",
+      }),
+    });
+    fireEvent.keyDown(
+      screen.getByRole("button", { name: "Reasoning effort: Medium" }),
+      { key: "Enter" },
+    );
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Persistent" }));
+    expect(onReasoningChange).toHaveBeenCalledExactlyOnceWith("persistent");
   });
 
   it("changes effort from its own menu without touching the model", () => {

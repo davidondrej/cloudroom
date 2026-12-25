@@ -173,7 +173,8 @@ const notFirstAgent = (deps: AppDeps) => {
   return id ? ne(threads.id, id) : undefined;
 };
 
-async function startedThreads(deps: AppDeps): Promise<number> {
+/** Threads the user started here, archived ones too. Not subagents, loop runs, or imported chats. */
+export async function startedThreads(deps: AppDeps): Promise<number> {
   const imported = await importedThreadIds(deps);
   const [row] = deps.db.select({ n: sql<number>`count(*)` }).from(threads)
     .where(and(isNull(threads.parentThreadId), isNull(threads.originPluginId), notFirstAgent(deps), imported.length ? notInArray(threads.id, imported) : undefined)).all();

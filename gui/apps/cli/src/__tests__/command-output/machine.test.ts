@@ -438,6 +438,124 @@ describe("room-cli machine command output", () => {
     }
   });
 
+  it("room-cli cloud antigravity handles status, Google login/complete/cancel, API key, and disconnect (#4094)", async () => {
+    const cloud: CommandRegistrar = (program) =>
+      registerCloudCommands(program, () => "http://server");
+    const bodies: Array<Record<string, unknown>> = [];
+    let statusConnected = false;
+    let completeRestart = false;
+    let keyRestart = false;
+    vi.mocked(globalThis.fetch).mockImplementation(async (url, init) => {
+      expect(String(url)).toBe("http://server/api/v1/cloudroom/account/antigravity");
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      bodies.push(body);
+      if (body.action === "status") {
+        return Response.json(
+          statusConnected
+            ? { connected: true, email: "user@example.com", catalog: "gemini-4-neon\tNeon\thigh\thigh", refreshDue: false }
+            : { connected: false, email: null, catalog: null, refreshDue: false },
+        );
+      }
+      if (body.action === "begin") {
+        return Response.json({ url: "https://accounts.google.com/o/oauth2/auth?x=1", ticket: "sealedTicket==" });
+      }
+      if (body.action === "complete") {
+        return Response.json(completeRestart ? { restart: true } : { connected: true, email: "user@example.com", catalog: "gemini-4-neon\tNeon\thigh\thigh" });
+      }
+      if (body.action === "cancel") return Response.json({ cancelled: true });
+      if (body.action === "key") {
+        return Response.json(keyRestart ? { restart: true } : { connected: true, email: null, catalog: "gemini-4-neon\tNeon\thigh\thigh" });
+      }
+      if (body.action === "disconnect") return Response.json({ connected: false, catalog: null });
+      return Response.json({ ok: true });
+    });
+
+    const withPipedStdin = async (input: string, fn: () => Promise<void>) => {
+      const ttyDesc = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+      Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
+      const iter = vi.spyOn(process.stdin, Symbol.asyncIterator).mockImplementation(async function* () {
+        yield Buffer.from(input);
+      });
+      try {
+        await fn();
+      } finally {
+        iter.mockRestore();
+        if (ttyDesc) Object.defineProperty(process.stdin, "isTTY", ttyDesc);
+      }
+    };
+
+    try {
+      await runCommand(["cloud", "antigravity", "status"], cloud);
+      statusConnected = true;
+      await runCommand(["cloud", "antigravity", "status"], cloud);
+      await runCommand(["cloud", "antigravity", "status", "--json"], cloud);
+
+      // Explicit uppercase UUID is lowercased for the website's lowercase UUID check.
+      await runCommand(["cloud", "antigravity", "login", "--request-id", "11111111-1111-4111-8111-11111111111A"], cloud);
+      await withPipedStdin("4/google-oauth-code\n", () =>
+        runCommand(["cloud", "antigravity", "complete", "sealedTicket=="], cloud),
+      );
+      await runCommand(["cloud", "antigravity", "cancel", "sealedTicket=="], cloud);
+      await withPipedStdin("AIzaSy-test-key\n", () =>
+        runCommand(["cloud", "antigravity", "key", "--request-id", "22222222-2222-4222-8222-222222222222"], cloud),
+      );
+      await runCommand(["cloud", "antigravity", "disconnect"], cloud);
+
+      const outputs = collectLogPayloads(vi.mocked(console.log));
+      expect(outputs[0]).toContain("not connected");
+      expect(outputs[0]).toContain("Settings → Agents → Harness → Antigravity");
+      expect(outputs[1]).toBe("connected · user@example.com");
+      expect(JSON.parse(outputs[2]!)).toMatchObject({ connected: true, email: "user@example.com" });
+      expect(outputs[3]).toContain("Open https://accounts.google.com/o/oauth2/auth?x=1");
+      expect(outputs[3]).toContain("Ticket: sealedTicket==");
+      expect(outputs[3]).toContain("room-cli cloud antigravity complete sealedTicket==");
+      expect(outputs[4]).toBe("connected · user@example.com");
+      expect(outputs[5]).toBe("Sign-in cancelled.");
+      expect(outputs[6]).toBe("connected");
+      expect(outputs[7]).toBe("Antigravity disconnected in Cloud.");
+      expect(bodies).toEqual([
+        { action: "status" },
+        { action: "status" },
+        { action: "status" },
+        { action: "begin", requestId: "11111111-1111-4111-8111-11111111111a" },
+        { action: "complete", ticket: "sealedTicket==", code: "4/google-oauth-code" },
+        { action: "cancel", ticket: "sealedTicket==" },
+        { action: "key", requestId: "22222222-2222-4222-8222-222222222222", apiKey: "AIzaSy-test-key" },
+        { action: "disconnect" },
+      ]);
+
+      // Rejects invalid --request-id, TTY stdin, empty stdin, and overlong stdin without calling the server.
+      const beforeRejects = bodies.length;
+      await expect(runCommand(["cloud", "antigravity", "login", "--request-id", "not-a-uuid"], cloud)).rejects.toThrow("process.exit:1");
+      await expect(runCommand(["cloud", "antigravity", "key"], cloud)).rejects.toThrow("process.exit:1");
+      await expect(runCommand(["cloud", "antigravity", "complete", "sealedTicket=="], cloud)).rejects.toThrow("process.exit:1");
+      await withPipedStdin("   \n", async () => {
+        await expect(runCommand(["cloud", "antigravity", "key"], cloud)).rejects.toThrow("process.exit:1");
+      });
+      await withPipedStdin("x".repeat(4200), async () => {
+        await expect(runCommand(["cloud", "antigravity", "complete", "sealedTicket=="], cloud)).rejects.toThrow("process.exit:1");
+      });
+      expect(bodies.length).toBe(beforeRejects);
+
+      // Server `restart: true` reports failure and exits non-zero.
+      completeRestart = true;
+      await withPipedStdin("4/bad-code\n", () =>
+        runCommand(["cloud", "antigravity", "complete", "sealedTicket=="], cloud),
+      );
+      expect(process.exitCode).toBe(1);
+      process.exitCode = undefined;
+
+      keyRestart = true;
+      await withPipedStdin("bad-key\n", () =>
+        runCommand(["cloud", "antigravity", "key", "--json"], cloud),
+      );
+      expect(process.exitCode).toBe(1);
+      expect(JSON.parse(collectLogPayloads(vi.mocked(console.log)).at(-1)!)).toEqual({ restart: true });
+    } finally {
+      process.exitCode = undefined;
+    }
+  });
+
   it("room-cli machine retry-update resolves the machine and requests a retry", async () => {
     const retryUpdate = vi.fn(async () => ({ ok: true as const }));
     stubServerApi({

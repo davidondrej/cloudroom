@@ -4,12 +4,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { defaultResolvedCodeTheme, type AppTheme } from "@cloudroom/domain";
-import { applyAppThemeCss, clearAppThemePreview } from "@/lib/themes";
+import { applyAppThemeCss, clearAppThemePreview } from "@/lib/theme/app-theme";
 import { useAppThemePreview } from "./useAppThemePreview";
 
 const resolveMock = vi.hoisted(() => vi.fn());
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: { theme: { resolve: resolveMock } },
 }));
 

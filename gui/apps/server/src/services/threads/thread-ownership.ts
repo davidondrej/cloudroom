@@ -27,6 +27,7 @@ import {
   queueParentSystemMessage,
   UnsentParentSystemMessageError,
 } from "./parent-system-messages.js";
+import { discardHeldChildThreadReport } from "./child-thread-notifications.js";
 import { systemMessageKindForTemplate } from "./system-message-kind.js";
 import {
   appendThreadOwnershipChangeEvent,
@@ -247,6 +248,7 @@ export async function handleThreadOwnershipChange(
   ) {
     return;
   }
+  discardHeldChildThreadReport(deps, args.updatedThread.id);
   emitPluginThreadParentChanged(
     args.updatedThread,
     args.previousThread.parentThreadId,

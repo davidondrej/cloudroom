@@ -1,7 +1,16 @@
 use super::Receipt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, fs, path::Path, sync::Mutex};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    io::{self, Write},
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 /// Claiming, putting back and adding a note take turns, so a note added mid-claim is never lost.
 static NOTICE: Mutex<()> = Mutex::new(());
@@ -101,7 +110,12 @@ pub fn apply(prompts: &mut BTreeMap<String, PromptState>, receipt: &Receipt) {
             {
                 prompt.revision = prompt.revision.saturating_add(1);
                 let mut updated = prompt_payload(&receipt.input);
-                for key in ["reasoning", "service_tier", "auto_compact_window"] {
+                for key in [
+                    "reasoning",
+                    "service_tier",
+                    "auto_compact_window",
+                    "hard_queue",
+                ] {
                     if updated.get(key).is_none()
                         && let Some(value) = prompt.input.get(key)
                     {
@@ -109,6 +123,13 @@ pub fn apply(prompts: &mut BTreeMap<String, PromptState>, receipt: &Receipt) {
                     }
                 }
                 prompt.input = updated;
+            }
+        }
+        "resume" if receipt.state == "accepted" => {
+            if let Some(target) = receipt.input["send_now"].as_str()
+                && let Some(prompt) = prompts.get_mut(target)
+            {
+                prompt.input["hard_queue"] = Value::Bool(false);
             }
         }
         "cancel" if matches!(receipt.state.as_str(), "accepted" | "completed") => {
@@ -350,10 +371,556 @@ pub fn latest<'a>(
         .or_else(|| receipts.get(request).map(|receipt| &receipt.input))
 }
 
+/// A prompt's text as the user wrote it: Cloudroom's own instructions in it are left out.
+pub(super) fn visible_text(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(start) = rest.find("<cloudroom_custom_instructions>") {
+        out.push_str(&rest[..start]);
+        rest = rest[start..]
+            .find("</cloudroom_custom_instructions>")
+            .map_or("", |end| {
+                &rest[start + end + "</cloudroom_custom_instructions>".len()..]
+            });
+    }
+    out.push_str(rest);
+    out.trim().to_owned()
+}
+
+pub(super) fn prompt_text_of(
+    prompts: &BTreeMap<String, PromptState>,
+    receipts: &BTreeMap<String, Receipt>,
+    request: &str,
+) -> String {
+    let input = prompts
+        .get(request)
+        .map(|p| &p.input)
+        .or_else(|| receipts.get(request).map(|r| &r.input));
+    visible_text(input.and_then(|i| i["text"].as_str()).unwrap_or_default())
+}
+
+pub(super) const TRANSCRIPT_VERSION: u32 = 1;
+/// Cap cached transcripts in RAM and on disk; larger sessions fall back to an off-lock journal scan.
+pub(super) const MAX_TRANSCRIPT_BYTES: usize = 16 << 20;
+/// Cap total cached transcript bytes across all sessions in memory.
+pub(super) const MAX_TOTAL_TRANSCRIPT_BYTES: usize = 64 << 20;
+/// Advance saved transcript sequence at least every N records so tool-heavy turns aren't rescanned after wake.
+pub(super) const TRANSCRIPT_ADVANCE_EVERY: u64 = 500;
+
+static TRANSCRIPT_TMP: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub(super) enum TranscriptEntry {
+    Prompt { turn: String },
+    Steer { turn: String, text: String },
+    Agent { turn: String, text: String },
+}
+
+impl TranscriptEntry {
+    fn turn(&self) -> &str {
+        match self {
+            Self::Prompt { turn } | Self::Steer { turn, .. } | Self::Agent { turn, .. } => turn,
+        }
+    }
+
+    fn text_len(&self) -> usize {
+        match self {
+            Self::Prompt { .. } => 0,
+            Self::Steer { text, .. } | Self::Agent { text, .. } => text.len(),
+        }
+    }
+}
+
+/// Conversation-only projection of a session's journal through `sequence`, so agent switches and ACP rewinds
+/// don't have to rescan thousands of journal records (or trigger lazy R2 fetches after wake).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Transcript {
+    pub version: u32,
+    pub sequence: u64,
+    pub entries: Vec<TranscriptEntry>,
+    pub turn_starts: Vec<(String, usize)>,
+    pub active: String,
+    pub item: String,
+    pub cleared: bool,
+    pub started: HashSet<String>,
+    pub checkpoints: HashMap<String, String>,
+    #[serde(skip)]
+    text_bytes: usize,
+}
+
+impl Transcript {
+    pub(super) fn new() -> Self {
+        Self {
+            version: TRANSCRIPT_VERSION,
+            sequence: 0,
+            entries: Vec::new(),
+            turn_starts: Vec::new(),
+            active: String::new(),
+            item: String::new(),
+            cleared: false,
+            started: HashSet::new(),
+            checkpoints: HashMap::new(),
+            text_bytes: 0,
+        }
+    }
+
+    pub(super) fn cleared_at(sequence: u64) -> Self {
+        let mut t = Self::new();
+        t.sequence = sequence;
+        t.cleared = true;
+        t
+    }
+
+    pub(super) fn text_bytes(&self) -> usize {
+        self.text_bytes
+    }
+
+    pub(super) fn exceeds_cap(&self) -> bool {
+        self.text_bytes > MAX_TRANSCRIPT_BYTES
+    }
+
+    fn recompute_bytes(&mut self) {
+        self.text_bytes = self.entries.iter().map(TranscriptEntry::text_len).sum();
+    }
+
+    /// Applies one record's fields and returns whether conversation state changed.
+    pub(super) fn apply_fields(
+        &mut self,
+        sequence: u64,
+        kind: &str,
+        data: &Value,
+        prompts: &BTreeMap<String, PromptState>,
+        receipts: &BTreeMap<String, Receipt>,
+    ) -> bool {
+        self.sequence = self.sequence.max(sequence);
+        let request = data["request_id"].as_str().unwrap_or_default();
+        match kind {
+            "state"
+                if !request.is_empty()
+                    && matches!(data["state"].as_str(), Some("starting_turn" | "running")) =>
+            {
+                let mut changed = self.active != request;
+                self.active.clear();
+                self.active.push_str(request);
+                if self.started.insert(self.active.clone())
+                    && prompts.contains_key(request)
+                    && receipts
+                        .get(request)
+                        .is_none_or(|r| r.input["media_recovery"] != true)
+                {
+                    self.turn_starts
+                        .push((self.active.clone(), self.entries.len()));
+                    if !prompt_text_of(prompts, receipts, request).is_empty() {
+                        self.entries.push(TranscriptEntry::Prompt {
+                            turn: self.active.clone(),
+                        });
+                    }
+                    changed = true;
+                }
+                changed
+            }
+            "receipt"
+                if data["command"] == "steer"
+                    && data["state"] == "accepted"
+                    && self.started.insert(request.to_owned()) =>
+            {
+                let text = visible_text(data["input"]["text"].as_str().unwrap_or_default());
+                if !text.is_empty() {
+                    self.text_bytes += text.len();
+                    self.entries.push(TranscriptEntry::Steer {
+                        turn: self.active.clone(),
+                        text,
+                    });
+                }
+                true
+            }
+            "checkpoint" => {
+                if let Some(id) = data["id"].as_str() {
+                    self.checkpoints.insert(id.to_owned(), request.to_owned());
+                    return true;
+                }
+                false
+            }
+            "rewind" => {
+                // `before`: that turn and every later one were replaced; `last_turn_id`: the ones after it.
+                let Some(rewind) = receipts.get(request) else {
+                    return false;
+                };
+                let (turn, keep) = match rewind.input["before"].as_str() {
+                    Some(turn) => (turn, false),
+                    None => (
+                        rewind.input["last_turn_id"].as_str().unwrap_or_default(),
+                        true,
+                    ),
+                };
+                let cut = self
+                    .checkpoints
+                    .get(turn)
+                    .map(String::as_str)
+                    .unwrap_or(turn)
+                    .to_owned();
+                if keep {
+                    let pos = self.turn_starts.iter().rposition(|(t, _)| t == &cut);
+                    let at = self
+                        .entries
+                        .iter()
+                        .rposition(|e| e.turn() == cut)
+                        .map(|i| i + 1)
+                        .or_else(|| pos.map(|p| self.turn_starts[p].1));
+                    if let Some(at) = at {
+                        self.entries.truncate(at);
+                        if let Some(p) = pos {
+                            self.turn_starts.truncate(p + 1);
+                        } else {
+                            self.turn_starts.retain(|(_, start)| *start < at);
+                        }
+                    }
+                } else if let Some(pos) = self.turn_starts.iter().position(|(t, _)| t == &cut) {
+                    self.entries.truncate(self.turn_starts[pos].1);
+                    self.turn_starts.truncate(pos);
+                } else if let Some(at) = self.entries.iter().position(|e| e.turn() == cut) {
+                    self.entries.truncate(at);
+                    self.turn_starts.retain(|(_, start)| *start <= at);
+                }
+                self.recompute_bytes();
+                true
+            }
+            "context_cleared" => {
+                self.entries.clear();
+                self.turn_starts.clear();
+                self.started.clear();
+                self.checkpoints.clear();
+                self.active.clear();
+                self.item.clear();
+                self.cleared = true;
+                self.text_bytes = 0;
+                true
+            }
+            "text_delta" => {
+                let Some(delta) = data["delta"].as_str() else {
+                    return false;
+                };
+                let turn = if request.is_empty() {
+                    self.active.clone()
+                } else {
+                    request.to_owned()
+                };
+                let id = data["item_id"].as_str().unwrap_or_default();
+                match self.entries.last_mut() {
+                    Some(TranscriptEntry::Agent { turn: last, text }) if *last == turn => {
+                        if id != self.item {
+                            text.push_str("\n\n");
+                            self.text_bytes += 2;
+                        }
+                        text.push_str(delta);
+                        self.text_bytes += delta.len();
+                    }
+                    _ => {
+                        self.text_bytes += delta.len();
+                        self.entries.push(TranscriptEntry::Agent {
+                            turn,
+                            text: delta.to_owned(),
+                        });
+                    }
+                }
+                self.item.clear();
+                self.item.push_str(id);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_markdown(
+        &self,
+        prompts: &BTreeMap<String, PromptState>,
+        receipts: &BTreeMap<String, Receipt>,
+        saved_earlier: Option<String>,
+        before_target: Option<&str>,
+        history_chars: usize,
+        tail_chars: usize,
+        omit_last_reply: bool,
+    ) -> io::Result<Option<(String, String)>> {
+        let end = if let Some(target) = before_target {
+            let cut = self
+                .checkpoints
+                .get(target)
+                .map(String::as_str)
+                .unwrap_or(target);
+            let Some(pos) = self.turn_starts.iter().position(|(t, _)| t == cut) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "ACP rewind checkpoint not found",
+                ));
+            };
+            self.turn_starts[pos].1
+        } else {
+            self.entries.len()
+        };
+        let end = end.min(self.entries.len());
+        let entries = &self.entries[..end];
+        let before: Vec<String> = (!self.cleared)
+            .then_some(saved_earlier)
+            .flatten()
+            .map(|text| {
+                text.trim_start_matches("# Conversation so far")
+                    .trim()
+                    .split("\n\n## ")
+                    .filter(|b| !b.trim().is_empty())
+                    .map(|b| {
+                        if b.starts_with("## ") {
+                            b.to_owned()
+                        } else {
+                            format!("## {b}")
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if entries.is_empty() && before.is_empty() {
+            return Ok(None);
+        }
+        let mut blocks: Vec<String> = before
+            .into_iter()
+            .chain(entries.iter().filter_map(|entry| match entry {
+                TranscriptEntry::Prompt { turn } => {
+                    let text = prompt_text_of(prompts, receipts, turn);
+                    Some(format!("## You\n\n{}", text.trim()))
+                }
+                TranscriptEntry::Steer { text, .. } => Some(format!("## You\n\n{}", text.trim())),
+                TranscriptEntry::Agent { text, .. } => {
+                    if crate::runtime::antigravity::executor_error(text).is_some() {
+                        None
+                    } else {
+                        Some(format!("## Agent\n\n{}", text.trim()))
+                    }
+                }
+            }))
+            .collect();
+        if omit_last_reply
+            && blocks
+                .last()
+                .is_some_and(|block| block.starts_with("## Agent\n\n"))
+        {
+            blocks.pop();
+        }
+        if blocks.is_empty() {
+            return Ok(None);
+        }
+        // Newest first until the limit; a single block longer than what's left keeps its end.
+        let fit = |limit: usize| {
+            let (mut kept, mut size) = (Vec::new(), 0);
+            for block in blocks.iter().rev() {
+                if size + block.len() <= limit {
+                    size += block.len() + 2;
+                    kept.push(block.clone());
+                    continue;
+                }
+                if kept.is_empty() {
+                    let room = limit.saturating_sub(5);
+                    let mut cut = block.len() - room.min(block.len());
+                    while !block.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    kept.push(format!("…{}", &block[cut..]));
+                }
+                break;
+            }
+            kept.reverse();
+            kept.join("\n\n")
+        };
+        Ok(Some((
+            format!("# Conversation so far\n\n{}\n", fit(history_chars)),
+            fit(tail_chars),
+        )))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct TranscriptState {
+    pub transcript: Transcript,
+    pub dirty: bool,
+    pub saved_sequence: u64,
+}
+
+impl TranscriptState {
+    pub(super) fn new() -> Self {
+        Self {
+            transcript: Transcript::new(),
+            dirty: false,
+            saved_sequence: 0,
+        }
+    }
+
+    pub(super) fn cleared_at(sequence: u64) -> Self {
+        Self {
+            transcript: Transcript::cleared_at(sequence),
+            dirty: true,
+            saved_sequence: 0,
+        }
+    }
+
+    pub(super) fn from_loaded(transcript: Transcript, saved_sequence: u64) -> Self {
+        let dirty = transcript.sequence > saved_sequence;
+        Self {
+            transcript,
+            dirty,
+            saved_sequence,
+        }
+    }
+}
+
+/// Minimal journal record fields needed for transcript catch-up (skips parsing `native`).
+#[derive(Deserialize)]
+pub(super) struct HistoryRecord {
+    pub sequence: u64,
+    pub kind: String,
+    pub data: Value,
+}
+
+/// Fast byte pre-filter for compact JSON journal records so catch-up scans skip JSON parsing for
+/// non-conversation records (`native_record`, `thinking_delta`, `item_started`, `usage`, ...).
+/// Only inspects the header before `"data":` and falls back to `true` on any unexpected layout.
+pub(super) fn might_be_transcript_record(raw: &[u8]) -> bool {
+    let head_end = find_bytes(raw, br#""data":"#).unwrap_or(raw.len());
+    let head = &raw[..head_end];
+    let Some(pos) = find_bytes(head, br#""kind":""#) else {
+        return true;
+    };
+    let rest = &head[pos + br#""kind":""#.len()..];
+    let Some(end) = rest.iter().position(|&b| b == b'"') else {
+        return true;
+    };
+    matches!(
+        &rest[..end],
+        b"state" | b"receipt" | b"checkpoint" | b"rewind" | b"context_cleared" | b"text_delta"
+    )
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn transcript_path(state_dir: &Path, session: &str) -> Option<std::path::PathBuf> {
+    if session.is_empty()
+        || session == "."
+        || session == ".."
+        || session.contains('/')
+        || session.contains('\\')
+        || session.contains('\0')
+    {
+        return None;
+    }
+    Some(
+        state_dir
+            .join("transcripts")
+            .join(format!("{session}.json")),
+    )
+}
+
+pub(super) fn transcript_exists(state_dir: &Path, session: &str) -> bool {
+    transcript_path(state_dir, session).is_some_and(|path| path.is_file())
+}
+
+pub(super) fn load_transcript(state_dir: &Path, session: &str) -> Option<Transcript> {
+    let path = transcript_path(state_dir, session)?;
+    let bytes = fs::read(path).ok()?;
+    let mut transcript: Transcript = serde_json::from_slice(&bytes).ok()?;
+    if transcript.version != TRANSCRIPT_VERSION
+        || transcript
+            .turn_starts
+            .iter()
+            .any(|(_, idx)| *idx > transcript.entries.len())
+    {
+        return None;
+    }
+    transcript.recompute_bytes();
+    Some(transcript)
+}
+
+pub(super) fn save_transcript(
+    state_dir: &Path,
+    session: &str,
+    transcript: &Transcript,
+) -> io::Result<()> {
+    let Some(path) = transcript_path(state_dir, session) else {
+        return Ok(());
+    };
+    let dir = path.parent().unwrap();
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    let bytes = serde_json::to_vec(transcript).map_err(io::Error::other)?;
+    let n = TRANSCRIPT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{session}.{}.{n}.tmp", std::process::id()));
+    let written = (|| -> io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+pub(super) fn remove_transcript(state_dir: &Path, session: &str) {
+    if let Some(path) = transcript_path(state_dir, session) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
     const CODEX: crate::runtime::Kind = crate::runtime::Kind::Codex;
+
+    /// Hard Queue survives an edit of the held prompt; Send now on that prompt lifts it.
+    #[test]
+    fn hard_queue_survives_edits_until_send_now() {
+        let receipt = |request: &str, command: &str, input| super::super::Receipt {
+            request_id: request.into(),
+            command: command.into(),
+            input,
+            state: "accepted".into(),
+            model: None,
+            provider: None,
+            workspace: None,
+            error: None,
+        };
+        let mut prompts = std::collections::BTreeMap::new();
+        let held = json!({"text":"after","hard_queue":true});
+        super::apply(&mut prompts, &receipt("q", "prompt", held));
+        let edit = json!({"target_request_id":"q","text":"after all"});
+        super::apply(&mut prompts, &receipt("e", "edit", edit));
+        assert_eq!(prompts["q"].input["text"], "after all");
+        assert_eq!(prompts["q"].input["hard_queue"], true);
+        super::apply(&mut prompts, &receipt("r", "resume", json!({})));
+        assert_eq!(prompts["q"].input["hard_queue"], true);
+        super::apply(
+            &mut prompts,
+            &receipt("r2", "resume", json!({"send_now":"q"})),
+        );
+        assert_eq!(prompts["q"].input["hard_queue"], false);
+    }
 
     /// #3832: Cloudroom's own notice never expires, under either sender tag a relay reads; another thread's words do.
     #[test]
@@ -468,5 +1035,43 @@ mod tests {
             super::with_sent_time(json!({"text":"x"}), sent, CODEX),
             json!({"text":"x"})
         );
+    }
+
+    #[test]
+    fn transcript_record_prefilter_never_drops_needed_kinds_or_odd_layouts() {
+        for kind in [
+            "state",
+            "receipt",
+            "checkpoint",
+            "rewind",
+            "context_cleared",
+            "text_delta",
+        ] {
+            let raw = format!(
+                r#"{{"sequence":1,"session_id":"s1","kind":"{kind}","timestamp_ms":1,"data":{{}}}}"#
+            );
+            assert!(super::might_be_transcript_record(raw.as_bytes()), "{kind}");
+        }
+        // Non-transcript kinds are skipped even when `"kind":"state"` appears inside `data`.
+        for kind in [
+            "native_record",
+            "thinking_delta",
+            "item_started",
+            "item_completed",
+            "usage",
+            "native_event",
+        ] {
+            let raw = format!(
+                r#"{{"sequence":2,"session_id":"s1","kind":"{kind}","data":{{"kind":"state"}}}}"#
+            );
+            assert!(!super::might_be_transcript_record(raw.as_bytes()), "{kind}");
+        }
+        // Pretty-printed or reordered JSON safely falls back to parsing.
+        assert!(super::might_be_transcript_record(
+            br#"{ "sequence": 1, "kind": "native_record", "data": {} }"#
+        ));
+        assert!(super::might_be_transcript_record(
+            br#"{"sequence":1,"data":{},"kind":"state"}"#
+        ));
     }
 }

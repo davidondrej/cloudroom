@@ -27,10 +27,12 @@ import {
   type ExperimentalHostWorkerLease,
 } from "@cloudroom/plugin-sdk/host";
 import { z } from "zod";
-import { hostContract, type AppIdentity, type HostStatus } from "./contract.js";
+import { APP_CONTROL_STEPS, hostContract, type AppIdentity, type HostStatus } from "./contract.js";
 import { inspectBrowserControl, openBrowserInspectPage } from "./browser-control.js";
-import { DRIVER, SESSION_TOOLS, assetFor, withoutFilteredSince } from "./driver.js";
+import { DRIVER, SESSION_TOOLS, assetFor, parseDriverJson, withoutFilteredSince } from "./driver.js";
 import { createWindowsHostEntry } from "./host-windows.js";
+import { notePixelClicks, pixelApps, withScreenText } from "./screen-text.js";
+import { endRead } from "./steps.js";
 
 const run = promisify(execFile);
 const IDLE_STOP_MS = 2 * 60_000;
@@ -445,28 +447,64 @@ async function openWithUserHome(
   };
 }
 
-async function readPermissions(): Promise<HostStatus["permissions"]> {
+// Since macOS 27.3, AXIsProcessTrusted() is true once the user allows even one app. With `targetApp`, also ask about
+// all apps ("*"), then that one, where the prompt option lets macOS ask for an app set to Ask First. Older macOS
+// ignores the target key and answers like AXIsProcessTrusted().
+async function readPermissions(targetApp?: string): Promise<HostStatus["permissions"]> {
   if (process.platform !== "darwin") return { accessibility: null, screenRecording: null };
+  const allowed = targetApp
+    ? ` && ($.AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionTargetBundleIdentifier: "*"})) || $.AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionPrompt: true, AXTrustedCheckOptionTargetBundleIdentifier: ${JSON.stringify(targetApp)}})))`
+    : "";
   const result = JSON.parse(
     await osascript(
-      'ObjC.import("ApplicationServices"); ObjC.bindFunction("CGPreflightScreenCaptureAccess", ["bool", []]); JSON.stringify({accessibility: $.AXIsProcessTrusted(), screenRecording: $.CGPreflightScreenCaptureAccess()})',
+      `ObjC.import("ApplicationServices"); ObjC.bindFunction("CGPreflightScreenCaptureAccess", ["bool", []]); JSON.stringify({accessibility: $.AXIsProcessTrusted()${allowed}, screenRecording: $.CGPreflightScreenCaptureAccess()})`,
     ),
   ) as HostStatus["permissions"];
   return result;
 }
 
-// The driver can print raw control characters from screen text inside JSON strings.
-function parseDriverJson(stdout: string): unknown {
-  return JSON.parse(
-    stdout.replace(
-      /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,
-      (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
-    ),
-  );
+// Cua takes "true", " FALSE " and "0" as the boolean or integer its schema wants (coerce_string_scalars).
+const scalar = (value: unknown) => {
+  const text = typeof value === "string" ? value.trim() : null;
+  if (text === null) return value;
+  if (/^(true|false)$/i.test(text)) return text.toLowerCase() === "true";
+  return /^[+-]?\d+$/.test(text) ? Number(text) : value;
+};
+
+// Cua 0.79 sends an inline image through an 8 MiB slot, so a big screenshot failed with "Frame unavailable": a desktop
+// capture (full size by default on Linux and Windows), or a read with max_image_dimension 0. run_steps had acted by then
+// and lost its whole report. The driver writes each screenshot to a file instead, as Core does in Cloud.
+export async function shotToFile(tool: string, args: Record<string, unknown>, shotsDir: string) {
+  const steps = tool === "run_steps";
+  const target =
+    tool === "get_window_state" || tool === "get_desktop_state"
+      ? args
+      : steps && args.observe && typeof args.observe === "object"
+        ? (args.observe as Record<string, unknown>)
+        : null;
+  if (!target) return;
+  // run_steps reads its end read from a final get_window_state, screenshot or zoom step too. Ours wins over it.
+  const read = steps ? endRead(args) : target;
+  // The agent's own file gets every screenshot of this read, run_steps' recovery one too, so none comes inline.
+  if (read.screenshot_out_file) return;
+  if ((scalar(read.include_screenshot) ?? !steps) !== true) {
+    // A file forces a capture, so a read without one stays without one. But after a failed pixel step, run_steps' end
+    // read takes one anyway, inline, at the size given or the platform's default (1568 px with no pixel cap on
+    // Windows): keep its long edge where any image fits in 8 MiB (1366² pixels at 4 bytes).
+    // Cua takes a u32. Rewriting an overflowing string can turn a rejected batch into one that runs.
+    const edge = scalar(read.max_image_dimension);
+    const big = edge === undefined || edge === 0 ||
+      (typeof edge === "number" && Number.isInteger(edge) && edge > 1366 && edge <= 0xffff_ffff);
+    if (steps && big) target.max_image_dimension = 1366;
+    return;
+  }
+  await mkdir(shotsDir, { recursive: true, mode: 0o700 });
+  const ext = read.screenshot_format === "jpeg" ? "jpg" : "png";
+  target.screenshot_out_file = join(shotsDir, `screenshot-${randomUUID().slice(0, 8)}.${ext}`);
 }
 
 export async function saveImages(stdout: string, shotsDir: string) {
-  if (!stdout.includes("_b64")) return stdout;
+  if (!stdout.includes("_b64") && !stdout.includes("screenshot_file_path")) return stdout;
   let parsed: unknown;
   try {
     parsed = parseDriverJson(stdout);
@@ -474,6 +512,7 @@ export async function saveImages(stdout: string, shotsDir: string) {
     return stdout;
   }
   const writes: { file: string; data: Buffer }[] = [];
+  let renamed = false;
   const visit = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(visit);
     if (!value || typeof value !== "object") return value;
@@ -488,12 +527,16 @@ export async function saveImages(stdout: string, shotsDir: string) {
         const file = join(shotsDir, `${match[1]}-${randomUUID().slice(0, 8)}.${ext}`);
         writes.push({ file, data });
         out[`${match[1]}_file`] = file;
+      } else if (key === "screenshot_file_path" && typeof entry === "string") {
+        // Rust canonicalizes Windows paths with a verbatim prefix that file links reject. Strip it only for drives.
+        out.screenshot_file = entry.replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "");
+        renamed = true;
       } else out[key] = visit(entry);
     }
     return out;
   };
   const result = visit(parsed);
-  if (writes.length === 0) return stdout;
+  if (writes.length === 0) return renamed ? JSON.stringify(result, null, 2) : stdout;
   await mkdir(shotsDir, { recursive: true, mode: 0o700 });
   await Promise.all(writes.map(({ file, data }) => writeFile(file, data, { mode: 0o600 })));
   return JSON.stringify(result, null, 2);
@@ -814,14 +857,15 @@ function sheetElements(elements: z.infer<typeof rowSchema>[]) {
   return { rows, depth };
 }
 
-// Update `sheets` from an agent's successful get_window_state of one window.
+// Update `sheets` from an agent's read of one window: get_window_state, or the end read of run_steps.
 export function noteSheetWindow(
   sheets: Map<string, SheetWindow>,
   stdout: string,
 ) {
   if (sheets.size === 0 && !stdout.includes("AXSheet")) return;
   try {
-    const state = windowStateSchema.parse(parseDriverJson(stdout));
+    const read = parseDriverJson(stdout) as { observation?: { state?: unknown } };
+    const state = windowStateSchema.parse(read.observation?.state ?? read);
     if (!state.snapshot_id) return;
     const key = `${state.pid}:${state.window_id}`;
     const prev = sheets.get(key);
@@ -987,14 +1031,17 @@ export function createHostEntry() {
     return id;
   }
 
-  async function status(includeBrowser = false): Promise<HostStatus> {
+  async function status(includeBrowser = false, targetApp?: string): Promise<HostStatus> {
     const reason = unsupported();
     // One install snapshot for both fields, so the hint never contradicts `installed`.
     const installed = paths !== null && (await exists(join(dir(), "verified.json")));
-    const [permissions, browserControl, hint] = await Promise.all([
-      readPermissions().catch(() => ({ accessibility: null, screenRecording: null })),
+    const [permissions, browserControl, hint, macosVersion] = await Promise.all([
+      readPermissions(targetApp).catch(() => ({ accessibility: null, screenRecording: null })),
       includeBrowser ? inspectBrowserControl().catch(() => undefined) : Promise.resolve(undefined),
       waylandHint(installed),
+      process.platform === "darwin"
+        ? run("/usr/bin/sw_vers", ["-productVersion"]).then(({ stdout }) => stdout.trim() || null, () => null)
+        : null,
     ]);
     return {
       platform: process.platform,
@@ -1007,6 +1054,7 @@ export function createHostEntry() {
       ...(browserControl ? { browserControl } : {}),
       hint,
       selfBundleId: selfBundleId(),
+      macosVersion,
     };
   }
 
@@ -1042,6 +1090,7 @@ export function createHostEntry() {
     sessions.clear();
     ended.clear();
     sheets.clear();
+    pixelApps.clear();
     daemon = null;
     socket = null;
     void lease?.dispose();
@@ -1112,7 +1161,7 @@ export function createHostEntry() {
     handlers: {
       async status(input, context) {
         paths = context.experimental_paths;
-        return status(input.includeBrowser === true);
+        return status(input.includeBrowser === true, input.targetApp);
       },
       async prepare(_input, context) {
         paths = context.experimental_paths;
@@ -1135,6 +1184,10 @@ export function createHostEntry() {
         const args = withoutFilteredSince(input.tool, { ...input.args });
         delete args.session;
         if (SESSION_TOOLS.has(input.tool)) args.session = input.session;
+        const shotsDir = join(tmpdir(), "cloudroom-computer-use", input.shotsKey);
+        const mac = process.platform === "darwin";
+        if (mac) notePixelClicks(input.tool, args);
+        if (!input.inline) await shotToFile(input.tool, args, shotsDir);
         if (input.tool === "launch_app") {
           await withBundleId(args).catch(() => {});
           const prelaunch = await openWithUserHome(args, context.signal);
@@ -1178,7 +1231,7 @@ export function createHostEntry() {
             }),
           );
         const raw = await runTool(input.tool, args, 120_000);
-        if (input.tool === "get_window_state" && raw.exitCode === 0)
+        if (input.tool === "get_window_state" || input.tool === "run_steps")
           noteSheetWindow(sheets, raw.stdout);
         const fronted = await reconcileBringToFront(
           input.tool,
@@ -1196,8 +1249,8 @@ export function createHostEntry() {
         lastUsed = Date.now();
         const exits = driverExits;
         driverExits = 0;
-        const shotsDir = join(tmpdir(), "cloudroom-computer-use", input.shotsKey);
-        const stdout = input.inline ? result.stdout : await saveImages(result.stdout, shotsDir);
+        const reply = mac ? await withScreenText(result.stdout, args) : result.stdout;
+        const stdout = input.inline ? reply : await saveImages(reply, shotsDir);
         return { ...result, stdout, driverExits: exits };
       },
       async release({ session }) {
@@ -1258,15 +1311,17 @@ export function createHostEntry() {
           await osascript('ObjC.import("ApplicationServices"); $.AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionPrompt: true}))');
         else
           await osascript('ObjC.bindFunction("CGRequestScreenCaptureAccess", ["bool", []]); $.CGRequestScreenCaptureAccess()');
+        // From macOS 27.3 the request shows no prompt, but lists Cloudroom under + as recently requested, and
+        // Privacy_Accessibility opens System & App Protection Override.
         const pane = kind === "accessibility" ? "Privacy_Accessibility" : "Privacy_ScreenCapture";
         await run("/usr/bin/open", [`x-apple.systempreferences:com.apple.preference.security?${pane}`]).catch(() => {});
         stopDaemon();
         const next = await status();
-        // #2891: a toggle that looks on can belong to another Cloudroom build, so trust stays false.
         if (next.permissions.accessibility !== false) return next;
         return {
           ...next,
-          hint: "macOS still reports Accessibility off for Cloudroom. Tell the user to turn on Cloudroom in System Settings > Privacy & Security > Accessibility. Then recheck with the same computer-use status command you used for setup. Still off while the toggle is on? The entry may be stale. Tell the user to select Cloudroom, click - to remove it, then click + to add the Cloudroom app they run and turn it on. Recheck again before you retry.",
+          // #2891: a toggle that looks on can belong to another Cloudroom build, so trust stays false.
+          hint: `macOS still doesn't let Cloudroom control apps. Walk the user through this, and recheck with the same computer-use status command you used for setup before you retry.\n${APP_CONTROL_STEPS}`,
         };
       },
       async openBrowserInspect(_input, context) {
@@ -1291,5 +1346,5 @@ export function createHostEntry() {
 }
 
 export default process.platform === "win32"
-  ? createWindowsHostEntry({ saveImages, pruneOldVersions })
+  ? createWindowsHostEntry({ saveImages, shotToFile, pruneOldVersions })
   : createHostEntry();

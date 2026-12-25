@@ -1,127 +1,123 @@
 import { z } from "zod";
 
-export const claudeFileEditArgsSchema = z
-  .object({
-    file_path: z.string().optional(),
-    path: z.string().optional(),
-    old_string: z.string().optional(),
-    new_string: z.string().optional(),
-    content: z.string().optional(),
-  })
-  .passthrough();
+function openObject<Shape extends z.ZodRawShape>(shape: Shape) {
+  return z.object(shape).passthrough();
+}
+
+function systemEnvelope<
+  Subtype extends z.ZodTypeAny,
+  Extra extends z.ZodRawShape,
+>(subtype: Subtype, extra: Extra) {
+  return openObject({
+    type: z.literal("system"),
+    subtype,
+    ...extra,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Tool argument & content block schemas
+// ---------------------------------------------------------------------------
+
+export const claudeFileEditArgsSchema = openObject({
+  content: z.string().optional(),
+  file_path: z.string().optional(),
+  new_string: z.string().optional(),
+  old_string: z.string().optional(),
+  path: z.string().optional(),
+});
 export type ClaudeFileEditArgs = z.infer<typeof claudeFileEditArgsSchema>;
 
-export const claudeWebSearchArgsSchema = z
-  .object({
-    query: z.string().optional(),
-  })
-  .passthrough();
+export const claudeWebSearchArgsSchema = openObject({
+  query: z.string().optional(),
+});
 
-export const claudeWebFetchArgsSchema = z
-  .object({
-    url: z.string().optional(),
-    prompt: z.string().optional(),
-  })
-  .passthrough();
+export const claudeWebFetchArgsSchema = openObject({
+  prompt: z.string().optional(),
+  url: z.string().optional(),
+});
 
 export const toolUseBlockSchema = z.object({
-  type: z.literal("tool_use"),
   id: z.string(),
-  name: z.string(),
   input: z.unknown(),
+  name: z.string(),
+  type: z.literal("tool_use"),
 });
 
-const claudeToolUseProcessResultSchema = z
-  .object({
-    stdout: z.string().optional(),
-    stderr: z.string().optional(),
-  })
-  .passthrough();
+const processStreamsSchema = openObject({
+  stderr: z.string().optional(),
+  stdout: z.string().optional(),
+});
 
-const claudeToolUseResultSchema = z.union([
-  claudeToolUseProcessResultSchema,
-  z.string(),
-]);
-export type ClaudeToolUseResult = z.infer<typeof claudeToolUseResultSchema>;
+const toolUseResultPayloadSchema = z.union([processStreamsSchema, z.string()]);
+export type ClaudeToolUseResult = z.infer<typeof toolUseResultPayloadSchema>;
 
 export const toolResultBlockSchema = z.object({
-  type: z.literal("tool_result"),
-  tool_use_id: z.string(),
-  tool_name: z.string().optional(),
   content: z.unknown().optional(),
   is_error: z.boolean().optional(),
-  tool_use_result: claudeToolUseResultSchema.nullish(),
+  tool_name: z.string().optional(),
+  tool_use_id: z.string(),
+  tool_use_result: toolUseResultPayloadSchema.nullish(),
+  type: z.literal("tool_result"),
 });
 
-export const thinkingBlockSchema = z
-  .object({
-    type: z.literal("thinking"),
-    thinking: z.string(),
-  })
-  .passthrough();
+export const thinkingBlockSchema = openObject({
+  thinking: z.string(),
+  type: z.literal("thinking"),
+});
 
-export const messageContentSchema = z
-  .object({
-    content: z.array(z.object({ type: z.string() }).passthrough()).optional(),
-  })
-  .passthrough();
+export const messageContentSchema = openObject({
+  content: z.array(openObject({ type: z.string() })).optional(),
+});
 export type ClaudeMessageContentBlock = NonNullable<
   z.infer<typeof messageContentSchema>["content"]
 >[number];
 
-export const sdkUsageSchema = z
-  .object({
-    input_tokens: z.number().optional(),
-    output_tokens: z.number().optional(),
-    cache_read_input_tokens: z.number().nonnegative().optional(),
-    cache_creation_input_tokens: z.number().nonnegative().optional(),
-  })
-  .passthrough();
+// ---------------------------------------------------------------------------
+// Usage & streaming schemas
+// ---------------------------------------------------------------------------
+
+export const sdkUsageSchema = openObject({
+  cache_creation_input_tokens: z.number().nonnegative().optional(),
+  cache_read_input_tokens: z.number().nonnegative().optional(),
+  input_tokens: z.number().optional(),
+  output_tokens: z.number().optional(),
+});
 export type ClaudeSdkUsage = z.infer<typeof sdkUsageSchema>;
 
 export const claudeModelUsageSchema = z.record(
   z.string(),
-  z
-    .object({
-      contextWindow: z.number(),
-    })
-    .passthrough(),
+  openObject({ contextWindow: z.number() }),
 );
 
-const contentBlockDeltaSchema = z
-  .object({
-    type: z.literal("content_block_delta"),
-    index: z.number(),
-    delta: z.union([
-      z
-        .object({ type: z.literal("text_delta"), text: z.string() })
-        .passthrough(),
-      z
-        .object({ type: z.literal("thinking_delta"), thinking: z.string() })
-        .passthrough(),
-    ]),
-  })
-  .passthrough();
-
-const contentBlockStartSchema = z
-  .object({
-    type: z.literal("content_block_start"),
-    index: z.number(),
-    content_block: z.union([
-      z.object({ type: z.literal("text"), text: z.string() }).passthrough(),
-      z
-        .object({ type: z.literal("thinking"), thinking: z.string() })
-        .passthrough(),
-    ]),
-  })
-  .passthrough();
-
-export const streamEventSchema = z.union([
-  contentBlockDeltaSchema,
-  contentBlockStartSchema,
+const streamDeltaVariantSchema = z.union([
+  openObject({ text: z.string(), type: z.literal("text_delta") }),
+  openObject({ thinking: z.string(), type: z.literal("thinking_delta") }),
 ]);
 
-const claudeAssistantMessageErrorSchema = z.enum([
+const streamStartVariantSchema = z.union([
+  openObject({ text: z.string(), type: z.literal("text") }),
+  openObject({ thinking: z.string(), type: z.literal("thinking") }),
+]);
+
+export const streamEventSchema = z.union([
+  openObject({
+    delta: streamDeltaVariantSchema,
+    index: z.number(),
+    type: z.literal("content_block_delta"),
+  }),
+  openObject({
+    content_block: streamStartVariantSchema,
+    index: z.number(),
+    type: z.literal("content_block_start"),
+  }),
+]);
+
+// ---------------------------------------------------------------------------
+// Top-level SDK message envelopes
+// ---------------------------------------------------------------------------
+
+const assistantErrorKindSchema = z.enum([
   "authentication_failed",
   "oauth_org_not_allowed",
   "billing_error",
@@ -133,289 +129,278 @@ const claudeAssistantMessageErrorSchema = z.enum([
   "max_output_tokens",
 ]);
 export type ClaudeAssistantMessageError = z.infer<
-  typeof claudeAssistantMessageErrorSchema
+  typeof assistantErrorKindSchema
 >;
 
-export const claudeSdkMessageTypeSchema = z
-  .object({
-    type: z.enum([
-      "assistant",
-      "conversation_reset",
-      "rate_limit_event",
-      "result",
-      "stream_event",
-      "system",
-      "user",
-    ]),
-  })
-  .passthrough();
+export const claudeSdkMessageTypeSchema = openObject({
+  type: z.enum([
+    "assistant",
+    "conversation_reset",
+    "rate_limit_event",
+    "result",
+    "stream_event",
+    "system",
+    "user",
+  ]),
+});
 
-export const claudeConversationResetMessageSchema = z
-  .object({
-    type: z.literal("conversation_reset"),
-  })
-  .passthrough();
+export const claudeConversationResetMessageSchema = openObject({
+  type: z.literal("conversation_reset"),
+});
 
-export const claudeSystemMessageSchema = z
-  .object({
-    type: z.literal("system"),
-  })
-  .passthrough();
+export const claudeSystemMessageSchema = openObject({
+  type: z.literal("system"),
+});
 
-export const claudeApiRetryMessageSchema = claudeSystemMessageSchema
-  .extend({
-    subtype: z.literal("api_retry"),
+export const claudeApiRetryMessageSchema = systemEnvelope(
+  z.literal("api_retry"),
+  {
     attempt: z.number(),
+    error: assistantErrorKindSchema,
+    error_status: z.number().nullable(),
     max_retries: z.number(),
     retry_delay_ms: z.number(),
-    error_status: z.number().nullable(),
-    error: claudeAssistantMessageErrorSchema,
-  })
-  .passthrough();
+  },
+);
 export type ClaudeApiRetryMessage = z.infer<typeof claudeApiRetryMessageSchema>;
 
-export const claudeStatusSystemMessageSchema = claudeSystemMessageSchema
-  .extend({
-    subtype: z.literal("status"),
-    status: z.string().nullable().optional(),
-  })
-  .passthrough();
+export const claudeStatusSystemMessageSchema = systemEnvelope(
+  z.literal("status"),
+  { status: z.string().nullable().optional() },
+);
 
-export const claudePermissionDeniedSystemMessageSchema =
-  claudeSystemMessageSchema
-    .extend({
-      subtype: z.literal("permission_denied"),
-      tool_name: z.string(),
-      tool_use_id: z.string(),
-      decision_reason_type: z.string().optional(),
-      decision_reason: z.string().optional(),
-      message: z.string(),
-    })
-    .passthrough();
+export const claudePermissionDeniedSystemMessageSchema = systemEnvelope(
+  z.literal("permission_denied"),
+  {
+    decision_reason: z.string().optional(),
+    decision_reason_type: z.string().optional(),
+    message: z.string(),
+    tool_name: z.string(),
+    tool_use_id: z.string(),
+  },
+);
 
-export const claudeCompactBoundarySystemMessageSchema =
-  claudeSystemMessageSchema
-    .extend({
-      subtype: z.literal("compact_boundary"),
-    })
-    .passthrough();
+export const claudeCompactBoundarySystemMessageSchema = systemEnvelope(
+  z.literal("compact_boundary"),
+  {},
+);
 
-export const claudeModelFallbackSystemMessageSchema = claudeSystemMessageSchema
-  .extend({
-    subtype: z.enum(["model_fallback", "model_refusal_fallback"]),
-    original_model: z.string().min(1),
-    fallback_model: z.string().min(1),
+export const claudeModelFallbackSystemMessageSchema = systemEnvelope(
+  z.enum(["model_fallback", "model_refusal_fallback"]),
+  {
     content: z.string().optional(),
-  })
-  .passthrough();
+    fallback_model: z.string().min(1),
+    original_model: z.string().min(1),
+  },
+);
 
-export const claudeModelRefusalNoFallbackSystemMessageSchema =
-  claudeSystemMessageSchema
-    .extend({
-      subtype: z.literal("model_refusal_no_fallback"),
-      content: z.string().optional(),
-    })
-    .passthrough();
+export const claudeModelRefusalNoFallbackSystemMessageSchema = systemEnvelope(
+  z.literal("model_refusal_no_fallback"),
+  { content: z.string().optional() },
+);
 
-const claudeTaskUsageSchema = z
-  .object({
-    total_tokens: z.number(),
-    tool_uses: z.number(),
-    duration_ms: z.number(),
-  })
-  .passthrough();
-export type ClaudeTaskUsage = z.infer<typeof claudeTaskUsageSchema>;
+// ---------------------------------------------------------------------------
+// Background task & workflow progress schemas
+// ---------------------------------------------------------------------------
 
-export const claudeTaskStartedMessageSchema = claudeSystemMessageSchema
-  .extend({
-    subtype: z.literal("task_started"),
-    task_id: z.string(),
-    tool_use_id: z.string().optional(),
+const taskUsageMetricsSchema = openObject({
+  duration_ms: z.number(),
+  tool_uses: z.number(),
+  total_tokens: z.number(),
+});
+export type ClaudeTaskUsage = z.infer<typeof taskUsageMetricsSchema>;
+
+export const claudeTaskStartedMessageSchema = systemEnvelope(
+  z.literal("task_started"),
+  {
     description: z.string(),
-    subagent_type: z.string().optional(),
-    task_type: z.string().optional(),
-    workflow_name: z.string().optional(),
+    is_backgrounded: z.boolean().optional(),
     prompt: z.string().optional(),
     skip_transcript: z.boolean().optional(),
-  })
-  .passthrough();
-
-export const claudeTaskUpdatedMessageSchema = claudeSystemMessageSchema
-  .extend({
-    subtype: z.literal("task_updated"),
-    task_id: z.string(),
-    patch: z
-      .object({
-        status: z
-          .enum([
-            "pending",
-            "running",
-            "completed",
-            "failed",
-            "killed",
-            "paused",
-          ])
-          .optional(),
-        description: z.string().optional(),
-        end_time: z.number().optional(),
-        total_paused_ms: z.number().optional(),
-        error: z.string().optional(),
-        is_backgrounded: z.boolean().optional(),
-      })
-      .passthrough(),
-  })
-  .passthrough();
-
-export const claudeTaskProgressMessageSchema = claudeSystemMessageSchema
-  .extend({
-    subtype: z.literal("task_progress"),
-    task_id: z.string(),
-    tool_use_id: z.string().optional(),
-    description: z.string(),
     subagent_type: z.string().optional(),
-    usage: claudeTaskUsageSchema,
-    last_tool_name: z.string().optional(),
-    summary: z.string().optional(),
-    workflow_progress: z.array(z.unknown()).optional(),
-  })
-  .passthrough();
+    task_id: z.string(),
+    task_type: z.string().optional(),
+    tool_use_id: z.string().optional(),
+    workflow_name: z.string().optional(),
+  },
+);
 
-export const claudeTaskNotificationMessageSchema = claudeSystemMessageSchema
-  .extend({
-    subtype: z.literal("task_notification"),
+export const claudeTaskUpdatedMessageSchema = systemEnvelope(
+  z.literal("task_updated"),
+  {
+    patch: openObject({
+      description: z.string().optional(),
+      end_time: z.number().optional(),
+      error: z.string().optional(),
+      is_backgrounded: z.boolean().optional(),
+      status: z
+        .enum(["pending", "running", "completed", "failed", "killed", "paused"])
+        .optional(),
+      total_paused_ms: z.number().optional(),
+    }),
+    task_id: z.string(),
+  },
+);
+
+export const claudeTaskProgressMessageSchema = systemEnvelope(
+  z.literal("task_progress"),
+  {
+    description: z.string(),
+    last_tool_name: z.string().optional(),
+    subagent_type: z.string().optional(),
+    summary: z.string().optional(),
     task_id: z.string(),
     tool_use_id: z.string().optional(),
-    status: z.enum(["completed", "failed", "stopped"]),
-    output_file: z.string(),
-    summary: z.string(),
-    usage: claudeTaskUsageSchema.optional(),
-    skip_transcript: z.boolean().optional(),
-  })
-  .passthrough();
+    usage: taskUsageMetricsSchema,
+    workflow_progress: z.array(z.unknown()).optional(),
+  },
+);
 
-export const claudeWorkflowAgentRecordSchema = z
-  .object({
-    type: z.literal("workflow_agent"),
-    index: z.number(),
-    label: z.string(),
-    state: z.string(),
-    model: z.string().optional(),
-    phaseIndex: z.number().optional(),
-    phaseTitle: z.string().optional(),
-    agentId: z.string().optional(),
-    agentType: z.string().optional(),
-    isolation: z.string().optional(),
-    queuedAt: z.number().optional(),
-    startedAt: z.number().optional(),
-    lastProgressAt: z.number().optional(),
-    attempt: z.number().optional(),
-    lastAttemptReason: z.string().optional(),
-    lastToolName: z.string().optional(),
-    lastToolSummary: z.string().optional(),
-    promptPreview: z.string().optional(),
-    resultPreview: z.string().optional(),
-    error: z.string().optional(),
-    skipped: z.boolean().optional(),
-    cached: z.boolean().optional(),
-    tokens: z.number().optional(),
-    toolCalls: z.number().optional(),
-    durationMs: z.number().optional(),
-  })
-  .passthrough();
+export const claudeTaskNotificationMessageSchema = systemEnvelope(
+  z.literal("task_notification"),
+  {
+    output_file: z.string(),
+    skip_transcript: z.boolean().optional(),
+    status: z.enum(["completed", "failed", "stopped"]),
+    summary: z.string(),
+    task_id: z.string(),
+    tool_use_id: z.string().optional(),
+    usage: taskUsageMetricsSchema.optional(),
+  },
+);
+
+export const claudeWorkflowAgentRecordSchema = openObject({
+  agentId: z.string().optional(),
+  agentType: z.string().optional(),
+  attempt: z.number().optional(),
+  cached: z.boolean().optional(),
+  durationMs: z.number().optional(),
+  error: z.string().optional(),
+  index: z.number(),
+  isolation: z.string().optional(),
+  label: z.string(),
+  lastAttemptReason: z.string().optional(),
+  lastProgressAt: z.number().optional(),
+  lastToolName: z.string().optional(),
+  lastToolSummary: z.string().optional(),
+  model: z.string().optional(),
+  phaseIndex: z.number().optional(),
+  phaseTitle: z.string().optional(),
+  promptPreview: z.string().optional(),
+  queuedAt: z.number().optional(),
+  resultPreview: z.string().optional(),
+  skipped: z.boolean().optional(),
+  startedAt: z.number().optional(),
+  state: z.string(),
+  tokens: z.number().optional(),
+  toolCalls: z.number().optional(),
+  type: z.literal("workflow_agent"),
+});
 export type ClaudeWorkflowAgentRecord = z.infer<
   typeof claudeWorkflowAgentRecordSchema
 >;
 
-export const claudeWorkflowPhaseRecordSchema = z
-  .object({
-    type: z.literal("workflow_phase"),
-    index: z.number(),
-    title: z.string(),
-    kind: z.string().optional(),
-  })
-  .passthrough();
+export const claudeWorkflowPhaseRecordSchema = openObject({
+  index: z.number(),
+  kind: z.string().optional(),
+  title: z.string(),
+  type: z.literal("workflow_phase"),
+});
 
-export const claudeAssistantMessageSchema = z
-  .object({
-    type: z.literal("assistant"),
-    message: z.unknown(),
-    uuid: z.string().min(1).optional(),
-    error: claudeAssistantMessageErrorSchema.optional().catch(undefined),
-  })
-  .passthrough();
+// ---------------------------------------------------------------------------
+// Assistant, stream, user, result, and rate-limit schemas
+// ---------------------------------------------------------------------------
+
+export const claudeAssistantMessageSchema = openObject({
+  error: assistantErrorKindSchema.optional().catch(undefined),
+  message: z.unknown(),
+  type: z.literal("assistant"),
+  uuid: z.string().min(1).optional(),
+});
 export type ClaudeAssistantMessage = z.infer<
   typeof claudeAssistantMessageSchema
 >;
 
-export const claudeAssistantUsageMessageSchema = z
-  .object({
-    usage: sdkUsageSchema.optional(),
-  })
-  .passthrough();
+export const claudeAssistantUsageMessageSchema = openObject({
+  usage: sdkUsageSchema.optional(),
+});
 
-export const claudeStreamEventMessageSchema = z
-  .object({
-    type: z.literal("stream_event"),
-    event: z.unknown(),
-  })
-  .passthrough();
+export const claudeStreamEventMessageSchema = openObject({
+  event: z.unknown(),
+  type: z.literal("stream_event"),
+});
 export type ClaudeStreamEventMessage = z.infer<
   typeof claudeStreamEventMessageSchema
 >;
 
-export const claudeUserMessageSchema = z
-  .object({
-    type: z.literal("user"),
-    message: z.unknown(),
-  })
-  .passthrough();
+export const claudeUserMessageSchema = openObject({
+  message: z.unknown(),
+  type: z.literal("user"),
+});
 export type ClaudeUserMessage = z.infer<typeof claudeUserMessageSchema>;
 
-const claudeResultSubtypeSchema = z.enum([
+const resultSubtypeSchema = z.enum([
   "success",
   "error_during_execution",
   "error_max_turns",
   "error_max_budget_usd",
   "error_max_structured_output_retries",
 ]);
-export type ClaudeResultSubtype = z.infer<typeof claudeResultSubtypeSchema>;
+export type ClaudeResultSubtype = z.infer<typeof resultSubtypeSchema>;
 
-const claudeMessageOriginSchema = z
-  .object({
-    kind: z.string().min(1),
-  })
-  .passthrough();
-
-export const claudeResultMessageSchema = z
-  .object({
-    type: z.literal("result"),
-    subtype: z.string(),
-    is_error: z.boolean().optional(),
-    api_error_status: z.number().nullable().optional(),
-    errors: z.array(z.string()).optional(),
-    result: z.unknown().optional(),
-    terminal_reason: z.string().optional(),
-    usage: z.unknown().optional(),
-    modelUsage: z.unknown().optional(),
-    origin: claudeMessageOriginSchema.optional(),
-  })
-  .passthrough();
+export const claudeResultMessageSchema = openObject({
+  api_error_status: z.number().nullable().optional(),
+  errors: z.array(z.string()).optional(),
+  is_error: z.boolean().optional(),
+  modelUsage: z.unknown().optional(),
+  origin: openObject({ kind: z.string().min(1) }).optional(),
+  result: z.unknown().optional(),
+  subtype: z.string(),
+  terminal_reason: z.string().optional(),
+  type: z.literal("result"),
+  usage: z.unknown().optional(),
+});
 export type ClaudeResultMessage = z.infer<typeof claudeResultMessageSchema>;
 
-const claudeRateLimitInfoSchema = z
-  .object({
-    status: z.string().min(1),
-    resetsAt: z.number().optional(),
-    rateLimitType: z.string().min(1).optional(),
-    overageStatus: z.string().min(1).optional(),
-    overageDisabledReason: z.string().min(1).optional(),
-  })
-  .passthrough();
+const resetTimestampSchema = z.union([z.number(), z.string()]).nullish();
 
-export const claudeRateLimitEventSchema = z
-  .object({
-    type: z.literal("rate_limit_event"),
-    rate_limit_info: claudeRateLimitInfoSchema,
-  })
-  .passthrough();
+const unifiedRateLimitWindowSchema = openObject({
+  resetsAt: resetTimestampSchema,
+  resets_at: resetTimestampSchema,
+  status: z.string().min(1).optional(),
+  utilization: z.number().optional(),
+});
+
+const usageScopeWindowSchema = openObject({
+  display_name: z.string().optional(),
+  model: z.string().optional(),
+  resetsAt: resetTimestampSchema,
+  resets_at: resetTimestampSchema,
+  status: z.string().min(1).optional(),
+  usage_scope: z.string().optional(),
+  utilization: z.number().optional(),
+});
+
+const usageScopesSchema = openObject({
+  claimed: usageScopeWindowSchema.nullish(),
+  others: z.record(z.string(), usageScopeWindowSchema).nullish(),
+});
+
+export const claudeRateLimitEventSchema = openObject({
+  rate_limit_info: openObject({
+    isUsingOverage: z.boolean().optional(),
+    overageDisabledReason: z.string().min(1).optional(),
+    overageStatus: z.string().min(1).optional(),
+    rateLimitType: z.string().min(1).optional(),
+    resetsAt: resetTimestampSchema,
+    status: z.string().min(1),
+    unifiedWindows: z
+      .record(z.string(), unifiedRateLimitWindowSchema)
+      .optional(),
+    usageScopes: usageScopesSchema.optional(),
+    usage_scopes: usageScopesSchema.optional(),
+    utilization: z.number().optional(),
+  }),
+  type: z.literal("rate_limit_event"),
+});
 export type ClaudeRateLimitEvent = z.infer<typeof claudeRateLimitEventSchema>;

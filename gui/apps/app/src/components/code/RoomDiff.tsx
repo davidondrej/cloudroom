@@ -1,45 +1,45 @@
-import { DiffLoadingSkeleton } from "@/components/code/code-loading-skeletons";
-import { useCallback, useMemo, useRef, type CSSProperties } from "react";
+import { useMemo, useRef, type CSSProperties } from "react";
 import type { FileDiffOptions, SelectedLineRange } from "@pierre/diffs";
-import { FileDiff as DiffView } from "@pierre/diffs/react";
+import { FileDiff } from "@pierre/diffs/react";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { usePierreLineSelectionActions } from "@/components/diff/line-selection";
-import { PierreWorkerPoolBoundary } from "@/lib/pierre-worker-pool-boundary";
-import { useRequirePierreWorkerPool } from "@/lib/pierre-worker-pool-gate";
-import { usePierreStrictModeRecoveryOptions } from "@/lib/pierre-strict-mode-recovery";
 import {
-  buildFileDiffPatchText,
   buildDiffDomSelectionText,
   buildDiffLineCopyText,
   buildDiffLineSelectionText,
+  buildFileDiffPatchText,
+  enrichGitDiffFileForContext,
+  type ParsedGitDiffFile,
 } from "@/components/diff/patch-utils";
-import { enrichGitDiffFileForContext } from "@/components/diff/patch-utils";
-import { useResolvedCodeThemePair } from "@/lib/code-theme";
 import { usePreferredTheme } from "@/hooks/useTheme";
-import { cn } from "@cloudroom/shared-ui/lib/utils";
-import type { RoomDiffProps } from "./code-rendering";
+import { useResolvedCodeThemePair } from "@/lib/theme/code-theme";
+import {
+  usePierreStrictModeRecoveryOptions,
+  useRequirePierreWorkerPool,
+} from "@/lib/diffs/worker-gate";
+import { PierreWorkerPoolBoundary } from "@/lib/diffs/worker-boundary";
+import { DiffLoadingSkeleton } from "./code-loading-skeletons";
+import {
+  buildPierreInteractiveOptions,
+  type RoomDiffProps,
+} from "./code-rendering";
 
-const DIFF_VIEW_STYLE = {
+const DIFF_SURFACE_VARS = {
   "--diffs-font-size": "12px",
   "--diffs-line-height": "18px",
 } as CSSProperties;
 
-const DEFAULT_DIFF_EXPANSION_LINE_COUNT = 30;
+const EXPAND_CONTEXT_LINES = 30;
 
-function RoomDiff({
-  file,
-  patchText,
-  fullFileContents,
-  view,
-  overflow,
-  showLineNumbers,
-  className,
-  onSelectionAddToChat,
-}: RoomDiffProps) {
-  const oldPath = fullFileContents?.old.path;
-  const oldContent = fullFileContents?.old.content;
-  const newPath = fullFileContents?.new.path;
-  const newContent = fullFileContents?.new.content;
-  const resolvedFile = useMemo(() => {
+function useEnrichedDiffFile(
+  file: ParsedGitDiffFile,
+  patchText: string | undefined,
+  oldPath: string | undefined,
+  oldContent: string | undefined,
+  newPath: string | undefined,
+  newContent: string | undefined,
+): ParsedGitDiffFile {
+  return useMemo(() => {
     if (
       oldPath === undefined ||
       oldContent === undefined ||
@@ -50,112 +50,140 @@ function RoomDiff({
     }
     return enrichGitDiffFileForContext({
       fileDiff: file,
-      oldFile: { name: oldPath, contents: oldContent },
-      newFile: { name: newPath, contents: newContent },
+      newFile: { contents: newContent, name: newPath },
+      oldFile: { contents: oldContent, name: oldPath },
       patchText: patchText ?? buildFileDiffPatchText(file),
     });
   }, [file, newContent, newPath, oldContent, oldPath, patchText]);
-  const expansionLineCount =
-    resolvedFile !== file && resolvedFile.isPartial === false
-      ? DEFAULT_DIFF_EXPANSION_LINE_COUNT
-      : undefined;
-  const containerRef = useRef<HTMLDivElement>(null);
-  const codeTheme = useResolvedCodeThemePair();
-  const themeType = usePreferredTheme();
-  const buildSelectionText = useCallback(
-    (range: SelectedLineRange) =>
-      buildDiffLineSelectionText({
-        displayStyle: view,
-        fileDiff: resolvedFile,
-        range,
-      }),
-    [resolvedFile, view],
+}
+
+function RoomDiff({
+  className,
+  file,
+  fullFileContents,
+  onSelectionAddToChat,
+  overflow,
+  patchText,
+  showLineNumbers,
+  view,
+}: RoomDiffProps) {
+  const activeDiff = useEnrichedDiffFile(
+    file,
+    patchText,
+    fullFileContents?.old.path,
+    fullFileContents?.old.content,
+    fullFileContents?.new.path,
+    fullFileContents?.new.content,
   );
-  const buildCopyText = useCallback(
-    (range: SelectedLineRange) =>
-      buildDiffLineCopyText({
-        displayStyle: view,
-        fileDiff: resolvedFile,
-        range,
-      }),
-    [resolvedFile, view],
+  const expandable = activeDiff !== file && activeDiff.isPartial === false;
+  const interactive = onSelectionAddToChat !== undefined;
+
+  const rootRef = useRef<HTMLDivElement>(null);
+  const themePair = useResolvedCodeThemePair();
+  const colorScheme = usePreferredTheme();
+
+  const textFormatters = useMemo(
+    () => ({
+      copy: (range: SelectedLineRange) =>
+        buildDiffLineCopyText({
+          displayStyle: view,
+          fileDiff: activeDiff,
+          range,
+        }),
+      domFallback: ({
+        containerElement,
+      }: {
+        containerElement: HTMLElement | null;
+      }) =>
+        buildDiffDomSelectionText({ containerElement, fileDiff: activeDiff }),
+      selection: (range: SelectedLineRange) =>
+        buildDiffLineSelectionText({
+          displayStyle: view,
+          fileDiff: activeDiff,
+          range,
+        }),
+    }),
+    [activeDiff, view],
   );
-  const buildFallbackSelectionText = useCallback(
-    ({
-      containerElement,
-    }: {
-      containerElement: HTMLElement | null;
-      range: SelectedLineRange;
-    }) =>
-      buildDiffDomSelectionText({ containerElement, fileDiff: resolvedFile }),
-    [resolvedFile],
-  );
-  const lineSelectionActions = usePierreLineSelectionActions({
-    buildCopyText,
-    buildFallbackSelectionText,
-    buildSelectionText,
-    containerRef,
-    enabled: onSelectionAddToChat !== undefined,
+
+  const selection = usePierreLineSelectionActions({
+    buildCopyText: textFormatters.copy,
+    buildFallbackSelectionText: textFormatters.domFallback,
+    buildSelectionText: textFormatters.selection,
+    containerRef: rootRef,
+    enabled: interactive,
     onSelectionAddToChat,
   });
+
+  const {
+    onGutterUtilityClick,
+    onLineSelectionChange,
+    onLineSelectionEnd,
+    onLineSelectionStart,
+  } = selection;
+
   const baseOptions = useMemo<FileDiffOptions<undefined>>(
     () => ({
       diffStyle: view,
-      overflow,
-      disableLineNumbers: !showLineNumbers,
       disableFileHeader: true,
-      ...(expansionLineCount === undefined ? {} : { expansionLineCount }),
-      themeType,
-      theme: codeTheme,
-      enableGutterUtility: onSelectionAddToChat !== undefined,
-      enableLineSelection: onSelectionAddToChat !== undefined,
-      lineHoverHighlight:
-        onSelectionAddToChat === undefined ? "disabled" : "number",
-      onGutterUtilityClick:
-        onSelectionAddToChat === undefined
-          ? undefined
-          : lineSelectionActions.onGutterUtilityClick,
-      onLineSelectionChange: lineSelectionActions.onLineSelectionChange,
-      onLineSelectionEnd: lineSelectionActions.onLineSelectionEnd,
-      onLineSelectionStart: lineSelectionActions.onLineSelectionStart,
+      disableLineNumbers: !showLineNumbers,
+      ...(expandable ? { expansionLineCount: EXPAND_CONTEXT_LINES } : {}),
+      overflow,
+      theme: themePair,
+      themeType: colorScheme,
+      ...buildPierreInteractiveOptions(
+        {
+          onGutterUtilityClick,
+          onLineSelectionChange,
+          onLineSelectionEnd,
+          onLineSelectionStart,
+        },
+        {
+          allowLineSelection: interactive,
+          interactiveActions: interactive,
+        },
+      ),
     }),
     [
-      codeTheme,
-      expansionLineCount,
-      lineSelectionActions.onGutterUtilityClick,
-      lineSelectionActions.onLineSelectionChange,
-      lineSelectionActions.onLineSelectionEnd,
-      lineSelectionActions.onLineSelectionStart,
-      onSelectionAddToChat,
+      colorScheme,
+      expandable,
+      interactive,
+      onGutterUtilityClick,
+      onLineSelectionChange,
+      onLineSelectionEnd,
+      onLineSelectionStart,
       overflow,
       showLineNumbers,
-      themeType,
+      themePair,
       view,
     ],
   );
+
   const options = usePierreStrictModeRecoveryOptions(baseOptions);
-  const isWorkerPoolReady = useRequirePierreWorkerPool();
-  if (!isWorkerPoolReady) {
+  const poolReady = useRequirePierreWorkerPool();
+
+  if (!poolReady) {
     return <DiffLoadingSkeleton />;
   }
+
   return (
     <div
-      ref={containerRef}
+      ref={rootRef}
       className={cn("overflow-x-auto", className)}
-      onPointerDownCapture={lineSelectionActions.onPointerDownCapture}
-      onPointerMoveCapture={lineSelectionActions.onPointerMoveCapture}
-      onPointerUpCapture={lineSelectionActions.onPointerUpCapture}
+      onPointerDownCapture={selection.onPointerDownCapture}
+      onPointerMoveCapture={selection.onPointerMoveCapture}
+      onPointerUpCapture={selection.onPointerUpCapture}
     >
-      <div className="w-full max-w-full" style={DIFF_VIEW_STYLE}>
+      <div className="w-full max-w-full" style={DIFF_SURFACE_VARS}>
         <PierreWorkerPoolBoundary>
-          <DiffView
-            fileDiff={resolvedFile}
+          <FileDiff
+            fileDiff={activeDiff}
             options={options}
-            selectedLines={lineSelectionActions.selectedRange}
+            selectedLines={selection.selectedRange}
           />
         </PierreWorkerPoolBoundary>
       </div>
-      {lineSelectionActions.menu}
+      {selection.menu}
     </div>
   );
 }

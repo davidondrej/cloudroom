@@ -17,11 +17,11 @@ import {
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   resetPluginLogoStoreForTest,
   setPluginLogoUrls,
-} from "@/lib/plugin-logos";
+} from "@/lib/plugins/branding";
 import { resetAllCrashedPluginSlotsForTest } from "../../plugin/PluginSlotMount";
 import { ThreadProviderContext } from "../thread-provider-context";
 import { ThreadTimelineRows } from "./ThreadTimelineRows";

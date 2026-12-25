@@ -813,7 +813,8 @@ class Core:
         return control(url, body, method, headers, timeout)
 
 
-AWAKE = {'at': 0.0, 'checked': 0.0, 'key': None, 'list': [], 'blocked': 0, 'every': 60.0, 'lock': threading.Lock()}
+AWAKE = {'at': 0.0, 'checked': 0.0, 'key': None, 'list': [], 'blocked': 0, 'every': 60.0, 'lock': threading.Lock(),
+         'seen': 0.0, 'told': 0.0}
 # Default poll when the server omits recheck_ms; clamped to [30s, 30m]. Idle helpers with Mac access off back off to 15m.
 # The app touches `woke` after any wake, so new sandboxes still show up immediately.
 AWAKE_SECONDS = 60
@@ -890,6 +891,23 @@ def issuer(url):
     return ISSUERS[key]
 
 
+def tell_back(config, url, headers):
+    """After a good check: tells the website once this computer has been awake and online for a minute, so Cloud threads
+    waiting for it continue (ADR 20261217-233500). A sleeping laptop wakes only for seconds. Again each hour, in case one
+    was missed."""
+    now = time.time()
+    gap = now - AWAKE['seen']
+    if 0 <= gap < 45:
+        return
+    AWAKE['seen'] = now
+    if not 0 <= gap < 2 * AWAKE_SECONDS:  # It slept, was offline or just started.
+        AWAKE['told'] = 0.0
+    elif now - AWAKE['told'] >= 3600 and not dark_wake():
+        with contextlib.suppress(OSError, ValueError):
+            control(url, {'action': 'back', 'device': config['device']}, 'POST', headers)
+            AWAKE['told'] = now
+
+
 def cores(config):
     """The paired VM's core, if any, then every awake cloud sandbox's core (docs/scopes/sandboxes.md)."""
     connection = private_json(config['connectionFile'])
@@ -915,7 +933,8 @@ def cores(config):
             try:
                 uuid.UUID(account)
                 credential = base64.b64encode((account + ':' + token).encode()).decode()
-                listed = control(website(config, connection) + '/api/desktop/sandboxes', {'action': 'awake'}, 'POST', {'Authorization': 'Basic ' + credential})
+                url, headers = website(config, connection) + '/api/desktop/', {'Authorization': 'Basic ' + credential}
+                listed = control(url + 'sandboxes', {'action': 'awake'}, 'POST', headers)
                 parsed = []
                 for entry in listed['sandboxes']:
                     origin, secret, thread = entry['origin'], entry['token'], entry.get('thread')
@@ -928,6 +947,7 @@ def cores(config):
                     every = max(every, AWAKE_IDLE_SECONDS)
                 AWAKE.update(list=parsed, every=every, blocked=0)
                 PROBLEMS.pop('sandboxes', None)
+                tell_back(config, url + 'automations', headers)
             except (OSError, ValueError, KeyError, TypeError) as error:
                 # Keep the last list. A request that never reached our servers is retried in 10-20 s, at random so Macs
                 # never line up after an outage; that costs our servers nothing (db-load-budget). Others wait a minute.
@@ -1405,13 +1425,13 @@ MAC_LEVELS = ('off', 'read-only', 'ask', 'full')
 # (/tmp/cloudroom.*, a pull's /tmp/cloudroom-copy-*), so they can't take over other programs' temp files or sockets, like
 # tmux's (#1933). Apple's bash 3.2 ignores TMPDIR for here-documents, so it may also create and remove its own
 # /tmp/sh-thd-N, but never write into one that exists. They can listen on Unix sockets only in their own temp folder.
-# No signals to other processes, and no tools that drive apps or system settings. Beyond those named tools, they cannot
+# No signals to other processes, and no tools that drive apps, system settings or the Keychain. Beyond those, they cannot
 # run programs from the temp folders, open apps or URLs through Launch Services, send Apple Events, create launchd
 # jobs, or write preferences through cfprefsd.
 # Nothing they start outlives them (end). macOS also refuses setuid tools like ps and top here; pgrep and lsof still work.
 # They also cannot reach this Mac's own servers and sockets (the app's local API, ssh-agent, Docker; DNS still works) or
 # read Cloudroom's folders beyond its tools (hidden_folders), so they cannot act through the app, its tokens or its
-# browser's logins (ADR 0260). The internet works.
+# browser's logins (ADR 0260), nor the user's own keys (USER_KEYS). The internet works.
 READ_ONLY = ('(version 1)(allow default)(deny file-write*)'
              '(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\\.") (regex #"^/private/tmp/cloudroom-copy-")'
              ' (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))'
@@ -1425,7 +1445,8 @@ READ_ONLY = ('(version 1)(allow default)(deny file-write*)'
              '(allow file-write-data (literal "/private/tmp"))'
              '(deny signal (target others))'
              '(deny process-exec (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/shortcuts")'
-             ' (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults"))'
+             ' (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults")'
+             ' (literal "/usr/bin/security"))'
              '(deny process-exec (subpath "/private/tmp") (subpath "/private/var/folders"))'
              # System services act outside this sandbox, so block the routes rather than only the tools that use them.
              '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents")'
@@ -1448,6 +1469,9 @@ READ_ONLY_OLD_KEYS = '(regex #"/bb-app\\.[^/]+/access\\.curl$")'
 # other Macs, and a copy of the relay key. Names from the app's DESKTOP_RELEASE_INFO (desktop-update-provider.ts), and
 # main.ts for an unpackaged Cloudroom Dev, whose usual profile is in its data folder anyway (run-electron-dev.mjs).
 DESKTOP_APPS = ('Cloudroom', 'Cloudroom Nightly', 'Cloudroom Dev')
+# The user's own SSH, cloud, GitHub and Docker logins (ADR 20261223-132238). Not on Windows yet.
+USER_KEYS = () if WINDOWS else ('.ssh', '.aws', '.azure', '.gnupg', '.kube', '.netrc', '.git-credentials',
+                                '.config/gh', '.config/gcloud', '.docker/config.json')
 
 
 def desktop_profiles():
@@ -1487,9 +1511,9 @@ def hidden_folders(data):
     """Cloudroom's folders with keys, in two lists. First its data folders (this app's and any other copy's, like a dev
     build's), whose tools stay readable (READ_ONLY_TOOLS). Then those nothing reopens: each machine install here for
     another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, the desktop app's
-    profile on each release channel (DESKTOP_APPS), and the `cloudroom` CLI's config folder with its Compute API key
-    (cli_folder). An install or a profile can be a link. Older installs could use another folder; their LaunchAgent names
-    it."""
+    profile on each release channel (DESKTOP_APPS), the `cloudroom` CLI's config folder with its Compute API key
+    (cli_folder), and the user's own USER_KEYS. Any of them can be a link. Older installs could use another folder; their
+    LaunchAgent names it."""
     home = Path.home()
     roots = [home / '.cloudroom-machines', home / '.bb-machines']
     machines = list(roots)
@@ -1507,7 +1531,7 @@ def hidden_folders(data):
                         if folder.is_absolute():
                             machines.append(folder)
     return (real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev']),
-            real_paths([*machines, *desktop_profiles(), cli_folder()]))
+            real_paths([*machines, *desktop_profiles(), cli_folder(), *(home / name for name in USER_KEYS)]))
 
 
 def read_only(data, temp, *marks):
@@ -1521,11 +1545,11 @@ def read_only(data, temp, *marks):
               **{f'MACHINE_{n}': path for n, path in enumerate(machines)}}
     subpaths = lambda name, paths: ''.join(f' (subpath (param "{name}_{n}"))' for n in range(len(paths)))
     names = ''.join(f' (global-name "{mark}")' for mark in marks)  # Labels and hex only, so nothing to escape.
-    # Machine installs, desktop profiles and the CLI's config folder come last, after the tools and temp-folder exceptions,
-    # so neither can reopen them.
+    # The second list comes last, after the tools and temp-folder exceptions, so neither can reopen it. Only contents are
+    # hidden (file-read-data): without metadata, a plain `ls -la ~` fails.
     profile = (READ_ONLY + (f'(deny mach-lookup{names})' if names else '') +
-               f'(deny file-read*{subpaths("FOLDER", folders)}){READ_ONLY_TOOLS}'
-               f'(deny file-read* file-write*{subpaths("MACHINE", machines)} {READ_ONLY_OLD_KEYS})')
+               f'(deny file-read-data{subpaths("FOLDER", folders)}){READ_ONLY_TOOLS}'
+               f'(deny file-read-data file-write*{subpaths("MACHINE", machines)} {READ_ONLY_OLD_KEYS})')
     return ['/usr/bin/sandbox-exec', *(arg for key, path in params.items() for arg in ('-D', f'{key}={path}')), '-p', profile]
 
 
@@ -1675,26 +1699,43 @@ def computer_name():
     return socket.gethostname()[:64]
 
 
-def clamshell_sleeping(ioreg):
-    """True when `ioreg -r -d1 -c IOPMrootDomain` shows a closed laptop lid that sleeps the Mac (not docked clamshell
-    mode with an external monitor, and not a desktop Mac)."""
-    closed = sleeps = False
+def is_dark_wake(ioreg):
+    """True when `ioreg -r -d1 -c IOPMrootDomain` shows macOS is in Dark Wake / Power Nap rather than Full Wake.
+    Checks `System Capabilities` (`kIOPMSystemCapabilityGraphics`, 0x2) and `IOPMUserIsActive` instead of
+    `AppleClamshellState` + `AppleClamshellCausesSleep`, because Apple Silicon leaves `AppleClamshellCausesSleep = Yes`
+    even while docked to an external display in clamshell mode. Fails open if the field is missing or unparseable."""
+    caps = None
+    user_active = False
     for line in ioreg.splitlines():
-        line = line.strip()
-        if '"AppleClamshellState"' in line and line.endswith('= Yes'):
-            closed = True
-        elif '"AppleClamshellCausesSleep"' in line and line.endswith('= Yes'):
-            sleeps = True
-    return closed and sleeps
+        line = line.lstrip(' \t|')
+        if '=' not in line:
+            continue
+        key, value = line.split('=', 1)
+        key, value = key.strip(), value.strip()
+        if key == '"System Capabilities"':
+            if value.startswith(('0x', '0X')):
+                body, base = value[2:], 16
+            else:
+                body, base = value, 10
+            if body and body[0] not in '+-':
+                try:
+                    caps = int(body, base)
+                except ValueError:
+                    caps = None
+            else:
+                caps = None
+        elif key == '"IOPMUserIsActive"' and value == 'Yes':
+            user_active = True
+    return caps is not None and (caps & 0x2) == 0 and not user_active
 
 
-def lid_asleep():
+def dark_wake():
     if sys.platform != 'darwin':
         return False
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         done = subprocess.run(['/usr/sbin/ioreg', '-r', '-d1', '-c', 'IOPMrootDomain'],
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2)
-        return done.returncode == 0 and clamshell_sleeping(done.stdout)
+        return done.returncode == 0 and is_dark_wake(done.stdout)
     return False
 
 
@@ -2476,14 +2517,14 @@ class MacJobs:
     def follow(self, core, device, computer=None):
         delay = 2
         while core.key in self.wanted:
-            if lid_asleep():
+            if dark_wake():
                 with NUDGE:
                     NUDGE.wait(5)
                 continue
             opened = False
             try:
                 request = urllib.request.Request(core.url + '/v1/mac/jobs?device=' + device + '&boot=' + MAC_BOOT + '&fetch=true&name='
-                                                 + urllib.parse.quote(computer_name(), safe='') + '&os=' + MAC_OS + '&standby=true',
+                                                 + urllib.parse.quote(computer_name(), safe='') + '&os=' + MAC_OS + '&standby=true&back=true',
                                                  headers={**core.headers, 'Accept': 'text/event-stream'})
                 if computer:
                     request.add_header('X-Cloudroom-Picker', computer)
@@ -2496,17 +2537,17 @@ class MacJobs:
                         line = raw.decode().rstrip('\r\n')
                         if line.startswith('event:'):
                             event = line[6:].strip()
+                        elif line.startswith('data:') and event in ('job', 'ping', 'pair') and dark_wake():
+                            break
                         elif line.startswith('data:') and event == 'job':
                             self.take(core, device, json.loads(line[5:]))
                         elif line.startswith('data:') and event == 'cancel':
                             self.cancel(json.loads(line[5:])['id'])
                         elif line.startswith('data:') and event == 'ping':
-                            if lid_asleep():
-                                break
                             self.pong(core, device, json.loads(line[5:]).get('id') or '')
                         elif line.startswith('data:') and event == 'pair':
                             raise ControlError(403)
-                        elif line.startswith(':') and (not self.enabled() or core.key not in self.wanted or lid_asleep()):
+                        elif line.startswith(':') and (not self.enabled() or core.key not in self.wanted or dark_wake()):
                             break
             except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as error:
                 delay = min(delay * 2, 30)
@@ -2736,9 +2777,9 @@ class MacJobs:
             # Blocked local connections or writes fail as EPERM / Permission denied / Access is denied.
             ro_signs = (b'not permitted', b'eperm', b"couldn't connect", b'permission denied', b'access is denied') if WINDOWS else (b'not permitted', b'eperm', b"couldn't connect")
             if sandboxed and result['code'] and any(sign in output['stderr'].lower() for sign in ro_signs) and b'deadlock avoided' not in output['stderr'].lower():
-                output['stderr'] += PUSH_HINT if job.get('copy') else (b"\nCloudroom: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read Cloudroom's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
+                output['stderr'] += PUSH_HINT if job.get('copy') else (b"\nCloudroom: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read SSH and cloud keys, the Keychain or Cloudroom's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
                                      if mac_level(self.enabled() or {}) == 'read-only' else
-                                     b"\nCloudroom: this ran read-only, without this Mac's local servers, sockets, or Cloudroom's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, "
+                                     b"\nCloudroom: this ran read-only, without this Mac's local servers, sockets, SSH and cloud keys, Keychain, or Cloudroom's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, "
                                      b'rerun with `room-cli mac run --write ...`; the user approves it first.\n')
             # Reading an iCloud file that "Optimize Mac Storage" moved off the Mac downloads it, which the sandbox blocks (#144).
             if sandboxed and result['code'] and b'deadlock avoided' in output['stderr'].lower():
@@ -2857,6 +2898,11 @@ def run(folder):
         threading.Thread(target=jobs.serve, daemon=True).start()
         try:
             while True:
+                if dark_wake():
+                    with contextlib.suppress(OSError):
+                        save(folder / 'status.json', {'state': 'offline', 'checkedAt': int(time.time() * 1000)})
+                    rest(folder, 5)
+                    continue
                 try:
                     config = private_json(folder / 'config.json')
                     # Windows Task Scheduler starts without NODE_EXTRA_CA_CERTS; apply the saved extra CA if set.

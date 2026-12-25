@@ -3,52 +3,44 @@ import type { StandardSchemaV1 } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import type { PluginHookInvocation } from "../plugins/plugin-hook-registry.js";
 
-const providerAvailabilitySchema = z.discriminatedUnion("status", [
+const statusMessage = z.string().min(1).max(500);
+
+const availabilityResultSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("available") }).strict(),
   z
-    .object({
-      status: z.literal("setup-required"),
-      message: z.string().min(1).max(500),
-    })
+    .object({ message: statusMessage, status: z.literal("setup-required") })
     .strict(),
   z
-    .object({
-      status: z.literal("unavailable"),
-      message: z.string().min(1).max(500),
-    })
+    .object({ message: statusMessage, status: z.literal("unavailable") })
     .strict(),
 ]);
 
-type ProviderAvailabilityParseResult =
-  | { ok: true; availability: z.infer<typeof providerAvailabilitySchema> }
+type ParsedAvailability =
+  | { ok: true; availability: z.infer<typeof availabilityResultSchema> }
   | { ok: false; message: string };
 
-type ProviderInvoke = <T>(
+type ProbeRunner = <T>(
   run: () => Promise<T>,
 ) => Promise<PluginHookInvocation<T>>;
 
 export function parseProviderAvailabilityInvocation(
   pluginId: string,
   invocation: PluginHookInvocation<PluginHookInvocation<unknown>>,
-): ProviderAvailabilityParseResult {
-  const failure = !invocation.ok
-    ? invocation.error
-    : invocation.value.ok
-      ? null
-      : invocation.value.error;
-  if (failure !== null) {
+): ParsedAvailability {
+  if (!invocation.ok) {
     return {
       ok: false,
-      message: `Plugin "${pluginId}" could not determine availability: ${failure}`,
+      message: `Plugin "${pluginId}" could not determine availability: ${invocation.error}`,
     };
   }
-  if (!invocation.ok || !invocation.value.ok) {
+  if (!invocation.value.ok) {
     return {
       ok: false,
-      message: `Plugin "${pluginId}" could not determine availability.`,
+      message: `Plugin "${pluginId}" could not determine availability: ${invocation.value.error}`,
     };
   }
-  const parsed = providerAvailabilitySchema.safeParse(invocation.value.value);
+
+  const parsed = availabilityResultSchema.safeParse(invocation.value.value);
   if (!parsed.success) {
     return {
       ok: false,
@@ -58,26 +50,45 @@ export function parseProviderAvailabilityInvocation(
   return { ok: true, availability: parsed.data };
 }
 
-const emptyInputsCache = new WeakMap<object, Promise<boolean>>();
+const emptyInputProbes = new WeakMap<object, Promise<boolean>>();
+
+async function probeEmptyInputs(
+  provider: { inputs: StandardSchemaV1 | null },
+  invoke: ProbeRunner,
+): Promise<{ accepts: boolean; cacheable: boolean }> {
+  const schema = provider.inputs;
+  if (schema === null) return { accepts: true, cacheable: true };
+
+  const invocation = await invoke(async () => schema["~standard"].validate({}));
+  if (!invocation.ok) return { accepts: false, cacheable: false };
+
+  const accepts =
+    invocation.value.issues === undefined &&
+    jsonValueSchema.safeParse(invocation.value.value).success;
+  return { accepts, cacheable: true };
+}
 
 export function acceptsEmptyInputs(
   provider: { inputs: StandardSchemaV1 | null },
-  invoke: ProviderInvoke,
+  invoke: ProbeRunner,
 ): Promise<boolean> {
-  const cached = emptyInputsCache.get(provider);
+  const cached = emptyInputProbes.get(provider);
   if (cached !== undefined) return cached;
-  const resolved = resolveEmptyInputs(provider, invoke);
-  emptyInputsCache.set(provider, resolved);
-  return resolved;
-}
 
-async function resolveEmptyInputs(
-  provider: { inputs: StandardSchemaV1 | null },
-  invoke: ProviderInvoke,
-): Promise<boolean> {
-  const schema = provider.inputs;
-  if (schema === null) return true;
-  const invocation = await invoke(async () => schema["~standard"].validate({}));
-  if (!invocation.ok || invocation.value.issues !== undefined) return false;
-  return jsonValueSchema.safeParse(invocation.value.value).success;
+  const probe = probeEmptyInputs(provider, invoke).then(
+    (outcome) => {
+      if (!outcome.cacheable && emptyInputProbes.get(provider) === probe) {
+        emptyInputProbes.delete(provider);
+      }
+      return outcome.accepts;
+    },
+    (error: unknown) => {
+      if (emptyInputProbes.get(provider) === probe) {
+        emptyInputProbes.delete(provider);
+      }
+      throw error;
+    },
+  );
+  emptyInputProbes.set(provider, probe);
+  return probe;
 }

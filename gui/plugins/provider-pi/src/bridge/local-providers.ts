@@ -24,6 +24,7 @@ export async function buildPiLocalProvidersEnv(): Promise<string | undefined> {
       models: Array<{
         id: string;
         name: string;
+        tools: boolean;
         reasoning: boolean;
         input: string[];
         cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
@@ -39,9 +40,12 @@ export async function buildPiLocalProvidersEnv(): Promise<string | undefined> {
       apiKey: model.apiKey,
       models: [],
     };
+    // Ollama refuses every request with tools for these models. LM Studio has its own fallback.
+    const tools = model.tools || model.engine !== "ollama";
     entry.models.push({
       id: model.id,
-      name: model.name,
+      name: tools ? model.name : `${model.name} (chat only)`,
+      tools,
       reasoning: model.reasoning,
       input: model.vision ? ["text", "image"] : ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },

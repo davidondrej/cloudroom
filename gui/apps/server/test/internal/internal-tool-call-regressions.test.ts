@@ -8,6 +8,7 @@ import { readJson } from "../helpers/json.js";
 import {
   seedEnvironment,
   seedHostSession,
+  seedPrimaryHost,
   seedProjectWithSource,
   seedThread,
 } from "../helpers/seed.js";
@@ -69,6 +70,7 @@ it("interrupts a waiting interaction when the tool response body is cancelled an
     const { host, session } = seedHostSession(harness.deps, {
       id: "host-cancel-tool",
     });
+    seedPrimaryHost(harness.deps, host.id);
     const { project } = seedProjectWithSource(harness.deps, {
       hostId: host.id,
     });
@@ -91,7 +93,13 @@ it("interrupts a waiting interaction when the tool response body is cancelled an
     };
     setPluginAgentContributions({
       listSkillRootContributions: () => [],
-      listAgentTools: () => [],
+      listAgentTools: () => [
+        {
+          pluginId: "fixture",
+          tool: { name: record.name, description: "Wait", inputSchema: {} },
+          instructions: null,
+        },
+      ],
       listInstructionContributions: () => [],
       findAgentTool: (name) =>
         name === record.name ? { pluginId: "fixture", record } : undefined,

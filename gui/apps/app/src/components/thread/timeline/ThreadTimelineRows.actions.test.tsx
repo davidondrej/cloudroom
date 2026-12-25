@@ -25,7 +25,7 @@ import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   type PluginRegistrationSet,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { ThreadTimelineRows } from "./ThreadTimelineRows";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 
@@ -1327,7 +1327,7 @@ describe("ThreadTimelineRows actions", () => {
     expect(markup).not.toContain('aria-label="Summarize"');
   });
 
-  it("contains plugin message action errors without breaking the timeline", () => {
+  it("contains plugin message action errors without breaking the timeline", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     setPluginSlotRegistrations(
       "demo",
@@ -1362,11 +1362,13 @@ describe("ThreadTimelineRows actions", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Explodes" }));
-    expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining('messageAction "explodes" failed: kaboom'),
+    await waitFor(() =>
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('messageAction "explodes" failed: kaboom'),
+      ),
     );
     fireEvent.click(screen.getByRole("button", { name: "Rejects" }));
-    return waitFor(() =>
+    await waitFor(() =>
       expect(warn).toHaveBeenCalledWith(
         expect.stringContaining('messageAction "rejects" failed: async kaboom'),
       ),

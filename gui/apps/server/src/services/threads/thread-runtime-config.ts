@@ -3,7 +3,14 @@ import {
   resolveHostEnvironment,
   mergeHostAndProviderEnvironment,
 } from "../hosts/host-environment.js";
-import { getAppSettings, getEnvironment, getHost, getProject } from "@cloudroom/db";
+import {
+  getAppSettings,
+  getEnvironment,
+  getHost,
+  getProject,
+  type EnvironmentRow,
+  type ProjectRow,
+} from "@cloudroom/db";
 import { stripGitUrlCredentials } from "@cloudroom/domain";
 import type {
   DynamicTool,
@@ -20,7 +27,15 @@ import { cloudroom } from "../cloudroom/commands.js";
 import type { LoggedWorkSessionDeps } from "../../types.js";
 import { throwEnvironmentNotReady } from "../lib/lifecycle-api-errors.js";
 import { requireLiveThreadStoragePath } from "./thread-storage.js";
-import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
+import {
+  ASK_USER_QUESTION_TOOL_NAME,
+  isMachineAllowedPluginAgentTool,
+} from "../../machine-access-guard.js";
+import {
+  isPrimaryHost,
+  readPrimaryHostIdFromDataDir,
+} from "../hosts/primary-host.js";
+import type { PluginAgentConfigurationContext } from "../plugins/plugin-api.js";
 import { daemonSpokeSince, silentDaemonSession } from "../hosts/online-rpc.js";
 import {
   listPluginAgentTools,
@@ -33,6 +48,7 @@ import { discoverPluginSkillIds } from "../skills/injected-skills.js";
 import { resolveWorkspaceProjectSkills } from "../skills/workspace-skills.js";
 import { resolveSharedSkills } from "../skills/shared-skills.js";
 import { UPDATE_ENVIRONMENT_DIRECTORY_TOOL } from "./thread-environment-directory.js";
+import { buildConnectorToolContributions, resolveConnectedConnectorNames } from "./thread-connectors.js";
 import {
   DATA_DIR_AGENT_INSTRUCTIONS_RELATIVE_PATH,
   WORKSPACE_AGENT_INSTRUCTIONS_RELATIVE_PATH,
@@ -50,8 +66,57 @@ import {
 } from "./custom-instructions.js";
 
 // Claude Code's native question tool and the ask-user-question plugin tool
-// share this name, so one setting hides question cards for every provider.
-const ASK_USER_QUESTION_TOOL_NAME = "AskUserQuestion";
+// share ASK_USER_QUESTION_TOOL_NAME, so one setting hides question cards for every provider.
+
+export function buildPluginAgentConfigurationContext(args: {
+  environment: EnvironmentRow;
+  host: { id: string; name: string };
+  model: string;
+  project: ProjectRow;
+  providerRegistry: LoggedWorkSessionDeps["providerRegistry"];
+  thread: Thread;
+}): Omit<PluginAgentConfigurationContext, "pluginMetadata"> {
+  return {
+    thread: {
+      id: args.thread.id,
+      title: args.thread.title,
+      parentThreadId: args.thread.parentThreadId,
+      sourceThreadId: args.thread.sourceThreadId,
+    },
+    project: {
+      id: args.project.id,
+      kind: args.project.kind,
+      name: args.project.name,
+      // Plugins never see a legacy row's username or token (#2190).
+      gitRemoteUrl:
+        args.project.gitRemoteUrl &&
+        stripGitUrlCredentials(args.project.gitRemoteUrl),
+    },
+    environment: {
+      id: args.environment.id,
+      name: args.environment.name,
+      path: args.environment.path,
+      branchName: args.environment.branchName,
+      workspaceProvisionType: resolveDeprecatedWorkspaceProvisionType(
+        args.environment.environmentProviderId,
+      ),
+    },
+    host: { id: args.host.id, name: args.host.name },
+    provider: {
+      id: args.thread.providerId,
+      model: args.model,
+      capabilities: {
+        supportsNativeUserQuestion:
+          args.providerRegistry.get(args.thread.providerId)?.info.capabilities
+            .supportsNativeUserQuestion ?? false,
+      },
+    },
+    origin: {
+      kind: args.thread.originKind,
+      pluginId: args.thread.originPluginId,
+    },
+  };
+}
 
 const UPDATE_ENVIRONMENT_DIRECTORY_INSTRUCTIONS =
   "If the user asks you to move this thread to a new worktree, run `room-cli thread worktree --carry <the uncommitted files this thread changed>` and end your turn—Cloudroom moves the thread and resumes you there automatically (never carry other agents' files or create a worktree yourself). If they ask to move it to another existing checkout or directory, make sure it exists, then call `update_environment_directory` with its absolute path. After it succeeds, stop work in the current turn; future turns will run in the updated environment. If they ask to move it to another Cloudroom project, run `room-cli thread move --self --project PROJECT` and end your turn.";
@@ -111,6 +176,7 @@ interface DynamicToolContribution {
 
 function resolveDynamicTools(
   pluginTools: ReturnType<typeof listPluginAgentTools>,
+  connectedConnectors: string[],
 ): DynamicToolContribution[] {
   return [
     {
@@ -118,6 +184,7 @@ function resolveDynamicTools(
       instructions: UPDATE_ENVIRONMENT_DIRECTORY_INSTRUCTIONS,
       pluginId: null,
     },
+    ...buildConnectorToolContributions(connectedConnectors),
     ...pluginTools.map((contribution) => ({
       tool: contribution.tool,
       instructions: contribution.instructions,
@@ -220,45 +287,14 @@ async function readThreadRuntimeCommandConfig(
     skillTreeRegistry: deps.skillTreeRegistry,
   });
   const conditionalConfiguration = await resolvePluginAgentConfiguration({
-    context: {
-      thread: {
-        id: args.thread.id,
-        title: args.thread.title,
-        parentThreadId: args.thread.parentThreadId,
-        sourceThreadId: args.thread.sourceThreadId,
-      },
-      project: {
-        id: project.id,
-        kind: project.kind,
-        name: project.name,
-        // Plugins never see a legacy row's username or token (#2190).
-        gitRemoteUrl:
-          project.gitRemoteUrl && stripGitUrlCredentials(project.gitRemoteUrl),
-      },
-      environment: {
-        id: environment.id,
-        name: environment.name,
-        path: environment.path,
-        branchName: environment.branchName,
-        workspaceProvisionType: resolveDeprecatedWorkspaceProvisionType(
-          environment.environmentProviderId,
-        ),
-      },
-      host: { id: host.id, name: host.name },
-      provider: {
-        id: args.thread.providerId,
-        model: args.model,
-        capabilities: {
-          supportsNativeUserQuestion:
-            deps.providerRegistry.get(args.thread.providerId)?.info.capabilities
-              .supportsNativeUserQuestion ?? false,
-        },
-      },
-      origin: {
-        kind: args.thread.originKind,
-        pluginId: args.thread.originPluginId,
-      },
-    },
+    context: buildPluginAgentConfigurationContext({
+      environment,
+      host,
+      model: args.model,
+      project,
+      providerRegistry: deps.providerRegistry,
+      thread: args.thread,
+    }),
     skillIdsByPlugin,
   });
   const contributedEnv = mergeHostAndProviderEnvironment(
@@ -291,14 +327,34 @@ async function readThreadRuntimeCommandConfig(
     deps.logger,
     deps.config.dataDir,
   );
+  const primaryHost = isPrimaryHost(deps, host.id);
   const questionsEnabled = getAppSettings(deps.db).agentQuestionsEnabled;
+  const connectedConnectors = primaryHost
+    ? await resolveConnectedConnectorNames(deps)
+    : [];
+  const eligiblePluginTools = conditionalConfiguration.tools.filter(
+    (contribution) => {
+      if (
+        !primaryHost &&
+        !isMachineAllowedPluginAgentTool(
+          contribution.pluginId,
+          contribution.tool.name,
+        )
+      ) {
+        return false;
+      }
+      if (
+        !questionsEnabled &&
+        contribution.tool.name === ASK_USER_QUESTION_TOOL_NAME
+      ) {
+        return false;
+      }
+      return true;
+    },
+  );
   const dynamicToolContributions = resolveDynamicTools(
-    questionsEnabled
-      ? conditionalConfiguration.tools
-      : conditionalConfiguration.tools.filter(
-          (contribution) =>
-            contribution.tool.name !== ASK_USER_QUESTION_TOOL_NAME,
-        ),
+    eligiblePluginTools,
+    connectedConnectors,
   );
   const dynamicTools = dynamicToolContributions.map(
     (contribution) => contribution.tool,

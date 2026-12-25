@@ -4,6 +4,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import {
   getWrappedImageIndex,
@@ -11,7 +12,8 @@ import {
 } from "@/components/ui/image-lightbox.js";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import type { PromptDraftAttachment } from "@cloudroom/client-core";
-import { toUserAttachmentImageSrc } from "@/lib/user-attachment-images";
+import { formatStoredSize, storedFileKey } from "@cloudroom/domain";
+import { toUserAttachmentImageSrc } from "@/lib/links/content-urls";
 import {
   type AttachmentThumbnail,
   canMakeAttachmentThumbnails,
@@ -19,16 +21,18 @@ import {
   getLocalAttachmentPreviewSrc,
   releaseLocalAttachmentPreview,
   rememberLocalAttachmentAspectRatio,
-} from "@/lib/attachment-local-previews";
+} from "@/lib/composer/image-previews";
 import { formatFileSize } from "@/lib/format-file-size";
+import { noteStillStored } from "@/lib/stored-uploads";
 
 export function resolveAttachmentPreviewSrc(
   path: string,
   attachmentProjectId: string | undefined,
+  threadId?: string,
 ): string {
   return (
     getLocalAttachmentPreviewSrc(path) ??
-    toUserAttachmentImageSrc(path, attachmentProjectId)
+    toUserAttachmentImageSrc(path, attachmentProjectId, threadId)
   );
 }
 
@@ -129,10 +133,93 @@ export function AttachmentFileIcon({ name }: { name: string }) {
   );
 }
 
+/** A file in the chat box: attached, or on its way to cloud storage. */
+export function AttachmentChip({
+  name,
+  size,
+  removeLabel,
+  onRemove,
+  children,
+}: {
+  name: string;
+  size: string | null;
+  removeLabel: string;
+  onRemove?: () => void;
+  children?: ReactNode;
+}) {
+  return (
+    <span className="relative inline-flex h-7 max-w-full items-center gap-1.5 overflow-hidden rounded-lg border border-foreground/10 bg-surface-recessed pl-2 pr-1.5 text-xs text-foreground">
+      <AttachmentFileIcon name={name} />
+      <span className="truncate">{name}</span>
+      {size !== null ? (
+        <span className="shrink-0 text-subtle-foreground">{size}</span>
+      ) : null}
+      {children}
+      {onRemove ? (
+        <span className="relative size-4 shrink-0">
+          <button
+            type="button"
+            onClick={(event) => {
+              event.currentTarget.blur();
+              onRemove();
+            }}
+            className="group/attachment-remove-file absolute left-1/2 top-1/2 inline-flex size-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-md focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring max-md:pointer-coarse:size-7"
+            aria-label={removeLabel}
+          >
+            <span className="inline-flex size-4 items-center justify-center rounded transition-colors group-hover/attachment-remove-file:bg-state-hover">
+              <Icon name="X" className="size-3" />
+            </span>
+          </button>
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function FileAttachmentChip({
+  attachment,
+  onRemove,
+}: {
+  attachment: PromptDraftAttachment;
+  onRemove?: (path: string) => void;
+}) {
+  const { name, path, sizeBytes } = attachment;
+  const stored = storedFileKey(path);
+  return (
+    <AttachmentChip
+      name={name}
+      // A sent message being edited doesn't know its stored file's size.
+      size={
+        stored === null
+          ? formatFileSize(sizeBytes)
+          : sizeBytes > 0
+            ? formatStoredSize(sizeBytes)
+            : null
+      }
+      removeLabel={`Remove ${name}`}
+      onRemove={
+        onRemove &&
+        (() => {
+          onRemove(path);
+          if (stored !== null) noteStillStored(stored, name);
+        })
+      }
+    >
+      {stored !== null ? (
+        <span className="flex shrink-0 items-center gap-1 font-medium">
+          <Icon name="Cloud" className="size-3.5" aria-hidden />
+          In Cloud Storage
+        </span>
+      ) : null}
+    </AttachmentChip>
+  );
+}
+
 function isImageAttachment(attachment: PromptDraftAttachment): boolean {
   return (
-    attachment.type === "localImage" ||
-    attachment.mimeType?.toLowerCase().startsWith("image/") === true
+    storedFileKey(attachment.path) === null &&
+    (attachment.type === "localImage" ||
+      attachment.mimeType?.toLowerCase().startsWith("image/") === true)
   );
 }
 
@@ -180,6 +267,7 @@ interface AttachmentPreviewProps {
   uploadingImageCount?: number;
   compact?: boolean;
   attachmentProjectId?: string;
+  threadId?: string;
   expandedImageIndex: number | null;
   onExpandedImageIndexChange: (index: number | null) => void;
   onRemoveAttachment?: (path: string) => void;
@@ -190,6 +278,7 @@ export function AttachmentPreview({
   uploadingImageCount = 0,
   compact = false,
   attachmentProjectId,
+  threadId,
   expandedImageIndex,
   onExpandedImageIndexChange,
   onRemoveAttachment,
@@ -200,7 +289,11 @@ export function AttachmentPreview({
   );
   const attachmentImageItems = imageAttachments.map((attachment) => ({
     alt: attachment.name,
-    src: resolveAttachmentPreviewSrc(attachment.path, attachmentProjectId),
+    src: resolveAttachmentPreviewSrc(
+      attachment.path,
+      attachmentProjectId,
+      threadId,
+    ),
   }));
   const hasMultipleAttachmentImages = imageAttachments.length > 1;
   const currentAttachmentImage =
@@ -285,33 +378,11 @@ export function AttachmentPreview({
           {nonImageAttachments.length > 0 ? (
             <div className="flex flex-wrap gap-1.5">
               {nonImageAttachments.map((attachment) => (
-                <span
+                <FileAttachmentChip
                   key={attachment.path}
-                  className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-lg border border-foreground/10 bg-surface-recessed pl-2 pr-1.5 text-xs text-foreground"
-                >
-                  <AttachmentFileIcon name={attachment.name} />
-                  <span className="truncate">{attachment.name}</span>
-                  <span className="shrink-0 text-subtle-foreground">
-                    {formatFileSize(attachment.sizeBytes)}
-                  </span>
-                  {onRemoveAttachment ? (
-                    <span className="relative size-4 shrink-0">
-                      <button
-                        type="button"
-                        onClick={(event) => {
-                          event.currentTarget.blur();
-                          onRemoveAttachment(attachment.path);
-                        }}
-                        className="group/attachment-remove-file absolute left-1/2 top-1/2 inline-flex size-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-md focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring max-md:pointer-coarse:size-7"
-                        aria-label={`Remove ${attachment.name}`}
-                      >
-                        <span className="inline-flex size-4 items-center justify-center rounded transition-colors group-hover/attachment-remove-file:bg-state-hover">
-                          <Icon name="X" className="size-3" />
-                        </span>
-                      </button>
-                    </span>
-                  ) : null}
-                </span>
+                  attachment={attachment}
+                  onRemove={onRemoveAttachment}
+                />
               ))}
             </div>
           ) : null}

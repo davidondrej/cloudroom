@@ -4,6 +4,57 @@ import { PromptMentionPill } from "@/components/thread/timeline/ConversationMess
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import type { TimelineTitleLinkResolver } from "@/components/thread/timeline/TimelineTitleView.js";
 import type { Processor, Tokenizer } from "./markdown-gfm.js";
+import { normalizeLocalFileMarkdownLinks } from "./markdown-local-file-link-normalize.js";
+import { normalizeMathFences } from "./markdown-math-fences.js";
+import {
+  composeMarkdownOffsetMaps,
+  markdownOffsetMaps,
+  type MarkdownOffsetMaps,
+  type MarkdownTextEdit,
+} from "./markdown-normalization-edits.js";
+import { normalizePromptBlockquoteBoundaries } from "./markdown-prompt-blockquote-boundaries.js";
+
+const FRONTMATTER_RE = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+
+/** Maps unchanged saved mention text into the final preprocessed Markdown body. */
+export function markdownNormalizationOffsets(
+  source: string,
+  normalizeLinks: boolean,
+  normalizeBlockquotes: boolean,
+  normalizeBody = true,
+): MarkdownOffsetMaps {
+  // Stages without edits are identity maps, so skip allocating them.
+  let maps: MarkdownOffsetMaps | null = null;
+  const apply = (stageSource: string, edits: readonly MarkdownTextEdit[]) => {
+    if (edits.length === 0) return;
+    const stage = markdownOffsetMaps(stageSource, edits);
+    maps = maps ? composeMarkdownOffsetMaps(maps, stage) : stage;
+  };
+
+  const linkEdits: MarkdownTextEdit[] = [];
+  const linked = normalizeLinks
+    ? normalizeLocalFileMarkdownLinks(source, linkEdits)
+    : source;
+  apply(source, linkEdits);
+
+  const blockquoteEdits: MarkdownTextEdit[] = [];
+  const bounded = normalizeBlockquotes
+    ? normalizePromptBlockquoteBoundaries(linked, blockquoteEdits)
+    : linked;
+  apply(linked, blockquoteEdits);
+
+  if (normalizeBody) {
+    const frontmatter = FRONTMATTER_RE.exec(bounded)?.[0].length ?? 0;
+    if (frontmatter) {
+      apply(bounded, [{ start: 0, end: frontmatter, replacement: "" }]);
+    }
+    const bodySource = bounded.slice(frontmatter);
+    const mathEdits: MarkdownTextEdit[] = [];
+    normalizeMathFences(bodySource, mathEdits);
+    apply(bodySource, mathEdits);
+  }
+  return maps ?? markdownOffsetMaps(source, []);
+}
 
 interface PromptMention {
   resource: PromptTextMention["resource"];
@@ -34,13 +85,13 @@ export function indexPromptMentions(
   text: string,
   mentions: readonly PromptTextMention[],
   body: string,
-  normalize: (source: string) => string,
+  /** Called lazily, only when there is a mention to map. */
+  normalizedOffsets: () => MarkdownOffsetMaps,
   bodyStart = 0,
 ): PromptMentionIndex {
   const indexed = new Map<number, PromptMention>();
-  const changed = text !== body;
+  let offsets: MarkdownOffsetMaps | null = null;
   let cursor = bodyStart;
-  let shift = -bodyStart;
   for (const { start, end, resource } of normalizePromptTextMentions(
     mentions,
     text.length,
@@ -49,16 +100,21 @@ export function indexPromptMentions(
       continue;
     }
     const serializedText = text.slice(start, end);
-    // Link repairs, quote boundaries and frontmatter can move the saved range.
-    if (
-      changed &&
-      text.slice(cursor, end) !== body.slice(cursor + shift, end + shift)
-    ) {
-      shift = normalize(text.slice(0, end)).length - end;
+    offsets ??= normalizedOffsets();
+    let mappedStart = -1;
+    let mappedEnd = -1;
+    for (let offset = start; offset < end; offset++) {
+      const mapped = offsets.characters[offset] ?? -1;
+      if (mapped < 0 || (mappedEnd >= 0 && mapped !== mappedEnd)) {
+        mappedStart = -1;
+        break;
+      }
+      if (offset === start) mappedStart = mapped;
+      mappedEnd = mapped + 1;
     }
     cursor = end;
-    if (start + shift >= 0 && body.startsWith(serializedText, start + shift)) {
-      indexed.set(start + shift, { resource, serializedText });
+    if (mappedStart >= 0 && body.startsWith(serializedText, mappedStart)) {
+      indexed.set(mappedStart, { resource, serializedText });
     }
   }
   return indexed;

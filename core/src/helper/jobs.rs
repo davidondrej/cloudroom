@@ -143,14 +143,14 @@ const SIGKILL: i32 = 9;
 // /tmp/sh-thd-N, but never write into one that exists (another program's, while it reads it). bash picks that folder
 // with access(W_OK), which Seatbelt answers with file-write-data on the folder itself, so /private/tmp alone gets that:
 // it can't create, rename or remove anything there, since those check the entry's own path. They can listen on Unix
-// sockets only in their own temp folder. No signals to other processes, and no tools that drive apps or system
-// settings. Beyond those named tools, they cannot run programs from the temp folders, open apps or URLs through Launch
+// sockets only in their own temp folder. No signals to other processes, and no tools that drive apps, system settings
+// or the Keychain. Beyond those, they cannot run programs from the temp folders, open apps or URLs through Launch
 // Services, send Apple Events, create launchd jobs, or write preferences through cfprefsd.
 // Nothing they start outlives them (end). They also cannot reach this Mac's own servers and sockets or read Cloudroom's
 // folders beyond its tools (hidden_folders), so they cannot act through the app, its tokens or its browser's logins
-// (ADR 0260). The internet works. Seatbelt's localhost misses IPv4-mapped IPv6, so IPv6 is blocked outright and clients
-// fall back to IPv4.
-const READ_ONLY: &str = r##"(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))(deny signal (target others))(deny process-exec (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/shortcuts") (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults"))(deny process-exec (subpath "/private/tmp") (subpath "/private/var/folders"))(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.open") (global-name "com.apple.lsd.openurl") (global-name "com.apple.lsd.modifydb"))(deny appleevent-send)(deny job-creation)(deny user-preference-write)(deny network-outbound (remote ip4 "localhost:*") (remote ip6 "*:*") (remote unix-socket))(allow network-outbound (literal "/private/var/run/mDNSResponder"))(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))"##;
+// (ADR 0260), nor the user's own keys (USER_KEYS). The internet works. Seatbelt's localhost misses IPv4-mapped IPv6, so
+// IPv6 is blocked outright and clients fall back to IPv4.
+const READ_ONLY: &str = r##"(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))(deny signal (target others))(deny process-exec (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/shortcuts") (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults") (literal "/usr/bin/security"))(deny process-exec (subpath "/private/tmp") (subpath "/private/var/folders"))(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.open") (global-name "com.apple.lsd.openurl") (global-name "com.apple.lsd.modifydb"))(deny appleevent-send)(deny job-creation)(deny user-preference-write)(deny network-outbound (remote ip4 "localhost:*") (remote ip6 "*:*") (remote unix-socket))(allow network-outbound (literal "/private/var/run/mDNSResponder"))(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))"##;
 // Cloudroom's own tools stay readable in its hidden data folder.
 pub(super) const READ_ONLY_TOOLS: &str = r#"(allow file-read* (literal (param "DATA")) (subpath (param "DATA_BIN")) (subpath (param "DATA_HARNESS")))"#;
 // Older machine installers kept the relay key in a temp file, and an interrupted install left it behind.
@@ -158,6 +158,8 @@ pub(super) const READ_ONLY_OLD_KEYS: &str = r##"(regex #"/bb-app\.[^/]+/access\.
 // The desktop app's name on each release channel. Its Electron profile, ~/Library/Application Support/NAME, holds the
 // built-in browser's logins (Electron keeps cookies in plain text) and the app's own sessions. As client.py's.
 const DESKTOP_APPS: [&str; 3] = ["Cloudroom", "Cloudroom Nightly", "Cloudroom Dev"];
+// The user's own SSH, cloud, GitHub and Docker logins (ADR 20261223-132238). As client.py's.
+pub(super) const USER_KEYS: &str = ".ssh .aws .azure .gnupg .kube .netrc .git-credentials .config/gh .config/gcloud .docker/config.json";
 const ASK: &str = "on run argv\nactivate\ndisplay dialog (item 1 of argv) with title \"Cloudroom\" buttons {\"Allow\", \"Allow for this sandbox\", \"Deny\"} default button \"Deny\" cancel button \"Deny\" with icon caution giving up after 300\nreturn button returned of result\nend run";
 
 const OFF: &str = "Mac access is off.";
@@ -213,9 +215,13 @@ pub(super) fn scope(answer: &Value) -> Result<Option<&'static str>> {
     })
 }
 
+/// `NO_MAC` and `LIMITED` as Core tells the agent: a child started with `--secrets` is no loop.
+pub(crate) const KEPT_OFF: &str = "This thread has no access to the user's computer. Do not retry. A loop gets it in its settings (`room-cli loop update ID --allow-mac`) from its next run, a child thread when it starts (`room-cli thread spawn --allow-mac`).";
+
 /// `scope`'s refusal for Core's `mac status` and `mac run` while the Mac is away (#4152). None for an unconfirmed answer.
 pub(crate) fn refusal(answer: &Value) -> Option<&'static str> {
-    scope(answer).ok().flatten()
+    let why = scope(answer).ok().flatten()?;
+    Some(if why == ENVIRONMENT { why } else { KEPT_OFF })
 }
 
 /// Older setups stored on/off; on meant full access.
@@ -731,8 +737,8 @@ pub(super) fn staged_archive(
 /// build's), whose tools stay readable (READ_ONLY_TOOLS). Then those nothing reopens: each machine install here for
 /// another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, the desktop app's
 /// profile on each release channel (DESKTOP_APPS), and the `cloudroom` CLI's config folder with its Compute API key, the
-/// one fixed place its configPath() names (cli/src/cloudroom.ts). An install or a profile can be a link. Older installs could use another folder; their LaunchAgent
-/// names it.
+/// one fixed place its configPath() names (cli/src/cloudroom.ts), and the user's own USER_KEYS. Any of them can be a
+/// link. Older installs could use another folder; their LaunchAgent names it.
 fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut machines = vec![home.join(".cloudroom-machines"), home.join(".bb-machines")];
     for root in machines.clone() {
@@ -786,6 +792,7 @@ fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
             .map(|name| home.join("Library/Application Support").join(name)),
     );
     machines.push(home.join(".config/cloudroom"));
+    machines.extend(USER_KEYS.split(' ').map(|name| home.join(name)));
     (
         real(vec![
             data.to_owned(),
@@ -835,10 +842,10 @@ pub(super) fn read_only(data: &Path, home: &Path, temp: &Path, marks: &[&str]) -
     } else {
         format!("(deny mach-lookup{names})")
     };
-    // Machine installs, desktop profiles and the CLI's config folder come last, after the tools and temp-folder exceptions,
-    // so neither can reopen them.
+    // The second list comes last, after the tools and temp-folder exceptions, so neither can reopen it. Only contents are
+    // hidden (file-read-data): without metadata, a plain `ls -la ~` fails.
     let profile = format!(
-        "{READ_ONLY}{names}(deny file-read*{}){READ_ONLY_TOOLS}(deny file-read* file-write*{} {READ_ONLY_OLD_KEYS})",
+        "{READ_ONLY}{names}(deny file-read-data{}){READ_ONLY_TOOLS}(deny file-read-data file-write*{} {READ_ONLY_OLD_KEYS})",
         subpaths("FOLDER", folders.len()),
         subpaths("MACHINE", machines.len())
     );
@@ -912,23 +919,39 @@ fn computer_name() -> String {
     name.chars().take(64).collect()
 }
 
-/// True when `ioreg -r -d1 -c IOPMrootDomain` shows a closed laptop lid that puts the Mac to sleep (so Dark Wake /
-/// Power Nap doesn't advertise a closed laptop as available, while desktop Macs and docked clamshell mode stay on).
+/// True when `ioreg -r -d1 -c IOPMrootDomain` shows macOS is in Dark Wake / Power Nap rather than Full Wake.
+/// Checks `System Capabilities` (`kIOPMSystemCapabilityGraphics`, 0x2) and `IOPMUserIsActive` instead of
+/// `AppleClamshellState` + `AppleClamshellCausesSleep`, because Apple Silicon leaves `AppleClamshellCausesSleep = Yes`
+/// even while docked to an external display in clamshell mode. Fails open if the field is missing or unparseable.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) fn clamshell_sleeping(ioreg: &str) -> bool {
-    let (mut closed, mut sleeps) = (false, false);
+pub(super) fn is_dark_wake(ioreg: &str) -> bool {
+    const GRAPHICS: u64 = 0x2; // kIOPMSystemCapabilityGraphics (IOKit/pwr_mgt/IOPM.h)
+    let (mut caps, mut user_active) = (None, false);
     for line in ioreg.lines() {
-        let line = line.trim();
-        if line.contains("\"AppleClamshellState\"") && line.ends_with("= Yes") {
-            closed = true;
-        } else if line.contains("\"AppleClamshellCausesSleep\"") && line.ends_with("= Yes") {
-            sleeps = true;
+        let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '|');
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key == "\"System Capabilities\"" {
+            let (body, radix) = match value
+                .strip_prefix("0x")
+                .or_else(|| value.strip_prefix("0X"))
+            {
+                Some(hex) => (hex, 16),
+                None => (value, 10),
+            };
+            caps = (!body.is_empty() && !body.starts_with(['+', '-']))
+                .then(|| u64::from_str_radix(body, radix).ok())
+                .flatten();
+        } else if key == "\"IOPMUserIsActive\"" && value == "Yes" {
+            user_active = true;
         }
     }
-    closed && sleeps
+    caps.is_some_and(|bits| (bits & GRAPHICS) == 0) && !user_active
 }
 
-async fn lid_asleep() -> bool {
+pub(super) async fn dark_wake() -> bool {
     if !cfg!(target_os = "macos") {
         return false;
     }
@@ -942,7 +965,7 @@ async fn lid_asleep() -> bool {
     )
     .await;
     output.ok().and_then(|res| res.ok()).is_some_and(|out| {
-        out.status.success() && clamshell_sleeping(&String::from_utf8_lossy(&out.stdout))
+        out.status.success() && is_dark_wake(&String::from_utf8_lossy(&out.stdout))
     })
 }
 
@@ -1407,7 +1430,7 @@ impl Jobs {
     async fn follow(self: Arc<Self>, core: Core, device: String, computer: Option<String>) {
         let mut delay = 2;
         while self.wanted.lock().unwrap().contains(&core.key) {
-            if lid_asleep().await {
+            if dark_wake().await {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                     _ = self.shared.nudge.notified() => {}
@@ -1461,7 +1484,7 @@ impl Jobs {
             "linux"
         };
         let url = format!(
-            "{}/v1/mac/jobs?device={device}&boot={}&fetch=true&name={}&os={os}&standby=true",
+            "{}/v1/mac/jobs?device={device}&boot={}&fetch=true&name={}&os={os}&standby=true&back=true",
             core.url,
             self.shared.boot,
             quote_url(&self.name)
@@ -1511,13 +1534,15 @@ impl Jobs {
                 } else if let Some(data) = line.strip_prefix("data:") {
                     let data: Value = serde_json::from_str(data)
                         .map_err(|error| Error::value(error.to_string()))?;
+                    if matches!(event.as_deref(), Some("job" | "ping" | "pair"))
+                        && dark_wake().await
+                    {
+                        return Ok(());
+                    }
                     match event.as_deref() {
                         Some("job") => self.take(core, device, data),
                         Some("cancel") => self.cancel(data["id"].as_str().unwrap_or_default()),
                         Some("ping") => {
-                            if lid_asleep().await {
-                                return Ok(());
-                            }
                             self.pong(core, device, data["id"].as_str().unwrap_or_default());
                         }
                         Some("pair") => return Err(Error::Http(403)),
@@ -1526,7 +1551,7 @@ impl Jobs {
                 } else if line.starts_with(':')
                     && (self.enabled().is_none()
                         || !self.wanted.lock().unwrap().contains(&core.key)
-                        || lid_asleep().await)
+                        || dark_wake().await)
                 {
                     return Ok(());
                 }
@@ -2291,9 +2316,9 @@ impl Jobs {
             err.extend_from_slice(if truthy(&job["copy"]) {
                 PUSH_HINT
             } else if read_only {
-                b"\nCloudroom: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read Cloudroom's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
+                b"\nCloudroom: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read SSH and cloud keys, the Keychain or Cloudroom's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
             } else {
-                b"\nCloudroom: this ran read-only, without this Mac's local servers, sockets, or Cloudroom's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, rerun with `room-cli mac run --write ...`; the user approves it first.\n"
+                b"\nCloudroom: this ran read-only, without this Mac's local servers, sockets, SSH and cloud keys, Keychain, or Cloudroom's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, rerun with `room-cli mac run --write ...`; the user approves it first.\n"
             });
         }
         // Reading an iCloud file that "Optimize Mac Storage" moved off the Mac downloads it, which the sandbox blocks (#144).

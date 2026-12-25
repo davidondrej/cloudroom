@@ -6,7 +6,7 @@ usage() {
   cat >&2 <<'EOF'
 Usage: install.sh --join-code <code> --host-id <host-id> --server <url> [--host-daemon-port <port>]
        install.sh --bootstrap-env <NAME>
-       install.sh --start|--stop|--uninstall --host-id <host-id> [--server-url <url>] [--data-dir <path>]
+       install.sh --start|--stop|--uninstall|--repair --host-id <host-id> [--server-url <url>] [--data-dir <path>]
 
 The first three options are required.
 By default, the installer assigns this enrolled daemon its own local API port.
@@ -149,7 +149,7 @@ run_lifecycle() {
   ' "$HOME" "$lifecycle_data_dir" "$host_id" "$server_url") || {
     lifecycle_status=$?
     if [ "$lifecycle_status" -eq 3 ]; then
-      if [ "$lifecycle_action" = start ]; then fail_step "Machine installation was not found."; exit 1; fi
+      case "$lifecycle_action" in start|repair) fail_step "Machine installation was not found."; exit 1 ;; esac
       return 0
     fi
     exit "$lifecycle_status"
@@ -298,6 +298,7 @@ run_lifecycle() {
   done
   [ "$lifecycle_attempt" -lt 80 ] || { fail_step "Machine daemon did not stop within 20 seconds."; exit 1; }
   rm -f "$pid_file"
+  [ "$lifecycle_action" != repair ] || return 0
   if [ "$lifecycle_action" = uninstall ]; then
     # A detached install has no service file, and maybe no systemd (#1027).
     if [ -f "$service_file" ]; then
@@ -324,7 +325,7 @@ while [ "$#" -gt 0 ]; do
       esac
       shift 2
       ;;
-    --start|--stop|--uninstall)
+    --start|--stop|--uninstall|--repair)
       [ -z "$lifecycle_action" ] || usage
       lifecycle_action=${1#--}
       shift
@@ -374,7 +375,7 @@ fi
 [ -n "$host_id" ] || usage
 if [ -z "$lifecycle_action" ]; then [ -n "$server_url" ] || usage; fi
 printf '\n  %s\n\n' "$(bold "Cloudroom machine setup")"
-active_step "Setting up this machine as $host_id for $server_url"
+active_step "Setting up this machine as $host_id${server_url:+ for $server_url}"
 
 case "$(uname -s)" in
   Darwin) platform=darwin ;;
@@ -413,7 +414,13 @@ fi
 
 if [ -n "$lifecycle_action" ]; then
   run_lifecycle
-  exit 0
+  [ "$lifecycle_action" = repair ] || exit 0
+  # A repair stopped the daemon found above. It now reinstalls the server's
+  # package there with that machine's own server URL, then starts it again the
+  # way it ran before: as its service, or detached (#3421).
+  ROOM_DATA_DIR=$data_dir
+  [ -e "$service_file" ] || ROOM_INSTALL_SKIP_SERVICE=1
+  complete_step "Stopped $host_id's daemon for $server_url"
 fi
 
 require_npm() {
@@ -704,7 +711,7 @@ curl_output_mode=--progress-meter
 if [ ! -t 2 ]; then
   curl_output_mode=--silent
 fi
-active_step "Downloading the server's room-runtime package (timeout: 5 minutes)"
+active_step "Downloading the server's $package_name package (timeout: 5 minutes)"
 if [ -n "$installed_artifact_digest" ]; then
   package_status=$(access_headers | curl --config - "$curl_output_mode" --show-error --location \
     --connect-timeout "$CURL_CONNECT_TIMEOUT_SECONDS" \
@@ -756,16 +763,16 @@ elif [ "$package_status" -ge 200 ] && [ "$package_status" -lt 300 ]; then
     fi
   fi
   require_npm
-  complete_step "Downloaded the server's room-runtime package"
-  active_step "Installing the server's room-runtime build"
+  complete_step "Downloaded the server's $package_name package"
+  active_step "Installing the server's $package_name build"
   rm -f "$host_artifact_digest_file"
   if ! npm install -g "$room_runtime_allow_scripts" --prefix "$machine_npm_prefix" "$package_file"; then
     rm -rf "$package_dir"
-    fail_step "Could not install room-runtime for this machine. Check the npm error above, then rerun this command."
+    fail_step "Could not install $package_name for this machine. Check the npm error above, then rerun this command."
     exit 1
   fi
   room_runtime_npm_prefix=$machine_npm_prefix
-  complete_step "Installed the server's room-runtime build"
+  complete_step "Installed the server's $package_name build"
 else
   server_message=$(node -e '
     try {
@@ -774,7 +781,7 @@ else
     } catch {}
   ' "$package_file" 2>/dev/null) || server_message=
   rm -rf "$package_dir"
-  fail_step "Could not download the server's room-runtime package from $package_url (HTTP $package_status). Check that the server is running and up to date, then rerun this command."
+  fail_step "Could not download the server's $package_name package from $package_url (HTTP $package_status). Check that the server is running and up to date, then rerun this command."
   [ -z "$server_message" ] || detail "Server: $server_message" >&2
   exit 1
 fi
@@ -784,7 +791,7 @@ trap - EXIT HUP INT TERM
 if [ -n "$room_runtime_npm_prefix" ]; then
   room_runtime="$room_runtime_npm_prefix/bin/room-runtime"
   if [ ! -x "$room_runtime" ]; then
-    fail_step "npm installed room-runtime, but did not create the expected executable at $room_runtime."
+    fail_step "npm installed $package_name, but did not create the expected executable at $room_runtime."
     exit 1
   fi
   # Fail loudly if npm skipped the native add-on install scripts (npm >= 12
@@ -796,7 +803,7 @@ if [ -n "$room_runtime_npm_prefix" ]; then
     require(root + "/node_modules/node-pty");
     require(root + "/node_modules/@parcel/watcher");
   ' "$room_runtime_root" >/dev/null 2>&1; then
-    fail_step "npm installed room-runtime, but its host native add-ons (node-pty, @parcel/watcher) did not load."
+    fail_step "npm installed $package_name, but its host native add-ons (node-pty, @parcel/watcher) did not load."
     detail "npm did not run their install scripts. Check the npm warnings above. If they mention allowScripts or ignore-scripts, rerun this command with: npm_config_allow_scripts=$room_runtime_native_modules npm_config_ignore_scripts=false" >&2
     exit 1
   fi
@@ -847,6 +854,10 @@ if [ -f "$data_dir/auth.json" ]; then
 fi
 
 join_pid=
+if [ "$already_joined" = no ] && [ "$lifecycle_action" = repair ]; then
+  fail_step "$data_dir is not joined to $server_url, so there is nothing to repair."
+  exit 1
+fi
 if [ "$already_joined" = no ]; then
   join_log="$data_dir/install-join.log"
   active_step "Joining $server_url as $host_id"

@@ -6,7 +6,7 @@ import {
 } from "@cloudroom/domain";
 import { z } from "zod";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 
 const responseSchema = z.object({
   restart: z.boolean().optional(),

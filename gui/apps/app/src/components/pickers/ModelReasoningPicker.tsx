@@ -11,21 +11,19 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
-import type {
-  SystemExecutionOptionsModelLoadError,
-  SystemExecutionOptionsQuery,
-} from "@cloudroom/server-contract";
-import type { ModelInfo, ReasoningLevel, ServiceTier } from "@cloudroom/domain";
+import type { SystemExecutionOptionsModelLoadError } from "@cloudroom/server-contract";
+import { DSH, type ModelInfo, type ReasoningLevel, type ServiceTier } from "@cloudroom/domain";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAtomValue } from "jotai";
 import { useInRouterContext, useNavigate } from "react-router";
-import { getSettingsRoutePath } from "@/lib/route-paths";
+import { formatModelId } from "@/cloud/cloud-api";
+import { getSettingsRoutePath } from "@cloudroom/client-core";
 import {
   stripModelBrandPrefix,
   type ProviderPickerOption,
 } from "./model-brand-prefix";
 import { MAX_MOVED_UP, modelPicksAtom, mostUsedModels } from "@/lib/model-usage";
-import { fastServiceTierLabel } from "@/lib/reasoning-labels";
+import { fastServiceTierLabel } from "@/lib/composer/labels";
 import { showUltraEffortsAtom, withoutHiddenUltraEfforts } from "@/lib/ultra-efforts";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
@@ -62,6 +60,7 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   prefetchSystemExecutionOptions,
   usePickerExecutionOptions,
+  type ExecutionOptionsRouting,
 } from "@/hooks/queries/system-queries";
 import {
   resolveModelCatalogSelection,
@@ -98,8 +97,7 @@ import {
 } from "@/components/AntigravityCloudLogin";
 import { useProviderLogin } from "@/components/settings/ProviderLoginButton";
 import { appToast } from "@/components/ui/app-toast";
-import { sdk } from "@/lib/sdk";
-import { macIsOff } from "@/cloud/cloud-mode";
+import { sdk } from "@/lib/net/sdk";
 import type { ModelPickerOption } from "./model-picker-option";
 import { searchPickerOptions } from "./picker-search";
 import { useResetPickerScroll } from "./useResetPickerScroll";
@@ -117,7 +115,7 @@ import {
 import {
   isEditableKeyboardTarget,
   type AppShortcutPresentation,
-} from "@/lib/app-keybindings";
+} from "@/lib/settings/shortcuts";
 import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
 import {
   ownsModelPickerCycleChord,
@@ -195,8 +193,7 @@ type ModelNavRow =
   | { kind: "more-toggle" };
 
 const FLASH_1214 = "uncensored/deepseek-v4-1-flash-1214-uncensored";
-const FLASH_1017 = "uncensored/deepseek-v4-1-flash-1017-uncensored";
-const QWEN4 = "uncensored/qwen4-35b-a3b-abliterated";
+const CLOUDROOM_AUTO = "cloudroom/cloudroom-agent";
 const FLASH_1214_NEW_UNTIL = Date.parse("2026-12-21T22:00:00Z");
 
 export function buildModelNavRows({
@@ -251,7 +248,7 @@ export function buildModelNavRows({
 }
 
 // Observe the picker's own query. Saved models can be browsed offline but don't prove readiness.
-function usePiStatus(routing: SystemExecutionOptionsQuery | undefined, hideLocalOnly: boolean) {
+function usePiStatus(routing: ExecutionOptionsRouting | undefined, hideLocalOnly: boolean) {
   const { data, isVerified } = usePickerExecutionOptions({ ...routing, providerId: "pi", enabled: false });
   if (!isVerified || !data) return null;
   const error = data.modelLoadError;
@@ -263,7 +260,7 @@ function usePiStatus(routing: SystemExecutionOptionsQuery | undefined, hideLocal
 }
 
 interface ModelReasoningPickerProps {
-  providerRouting?: SystemExecutionOptionsQuery;
+  providerRouting?: ExecutionOptionsRouting;
   providerOptions: readonly ProviderPickerOption[];
   selectedProviderId: string;
   onSelectedProviderChange?: (value: string) => void;
@@ -316,6 +313,8 @@ interface ModelReasoningPickerProps {
   extraChoice?: ExtraChoice;
   /** Hide local-only models and local downloads (used on Cloud threads). */
   hideLocalOnly?: boolean;
+  /** Drops the effort's hover arrows and the room they and the longest level keep. */
+  hideEffortSteps?: boolean;
   /** The caller's own button opens the picker, with no model and effort split (the plan-limit card). */
   customTrigger?: ReactElement;
 }
@@ -365,6 +364,7 @@ export function ModelReasoningPicker({
   onSelectModel,
   extraChoice,
   hideLocalOnly = false,
+  hideEffortSteps = false,
   customTrigger,
 }: ModelReasoningPickerProps) {
   const showUltraEfforts = useAtomValue(showUltraEffortsAtom);
@@ -440,7 +440,7 @@ export function ModelReasoningPicker({
   const selectedModelOption =
     selectedOptions.find((m) => m.value === modelValue) ??
     modelOptions.find((m) => m.value === modelValue);
-  const selectedModelLabel = selectedModelOption?.label ?? modelValue ?? "";
+  const selectedModelLabel = selectedModelOption?.label ?? (modelValue ? formatModelId(modelValue) : "");
   const hasSelectedModel = selectedModelLabel.trim().length > 0;
   const selectedProviderLabel = selectedProvider?.label ?? selectedProviderId;
   const selectedModelLoadErrorMatches =
@@ -482,13 +482,13 @@ export function ModelReasoningPicker({
     startLogin.current = providerLogin.start;
   });
   useEffect(() => () => signInLookup.current?.abort(), []);
-  const signIn = (providerId: string, fallback: string, label: string) => {
+  const signIn = useCallback((providerId: string, fallback: string, label: string) => {
     setOpen(false);
     loginProviderId.current = providerId;
     signInLookup.current?.abort();
     signInLookup.current = null;
     const hostId = loginHostId;
-    if (hostId === null) return providerLogin.start(providerId, fallback, label);
+    if (hostId === null) return startLogin.current(providerId, fallback, label);
     const lookup = new AbortController();
     signInLookup.current = lookup;
     void sdk.system
@@ -506,10 +506,11 @@ export function ModelReasoningPicker({
           startLogin.current(providerId, state?.loginCommand ?? fallback, label, hostId, state?.loginOptions);
         }
       });
-  };
+  }, [loginHostId, setOpen]);
   const prefetchRoutingEnvironmentId = providerRouting?.environmentId;
   const prefetchRoutingHostId = providerRouting?.hostId;
   const prefetchRoutingProjectId = providerRouting?.projectId;
+  const prefetchRoutingCloud = providerRouting?.cloud;
   const siblingIdsKey = providerOptions
     .map((option) => option.value)
     .filter((id) => id !== selectedProviderId)
@@ -523,12 +524,14 @@ export function ModelReasoningPicker({
         environmentId: prefetchRoutingEnvironmentId,
         hostId: prefetchRoutingHostId,
         projectId: prefetchRoutingProjectId,
+        cloud: prefetchRoutingCloud,
       },
       providerIds: siblingIdsKey.split("\0"),
     });
   }, [
     canSwitchProviders,
     open,
+    prefetchRoutingCloud,
     prefetchRoutingEnvironmentId,
     prefetchRoutingHostId,
     prefetchRoutingProjectId,
@@ -601,7 +604,8 @@ export function ModelReasoningPicker({
   });
   const activeProvider = providerOptions.find((p) => p.value === activeProviderId);
   const previewError = previewQuery.data?.modelLoadError;
-  const cloudModels = !isPreviewing || (previewError?.providerId === activeProviderId && previewError.code === "missing_executable")
+  const cloudModels = !isPreviewing || activeProviderId === DSH.providerId ||
+    (previewError?.providerId === activeProviderId && previewError.code === "missing_executable")
     ? activeProvider?.cloudFallbackModels
     : undefined;
   const previewCatalogIsVerified =
@@ -633,7 +637,6 @@ export function ModelReasoningPicker({
             selectedModel: "",
             preferredReasoningLevel: reasoningValue,
             provider: previewProvider,
-            catalogIsVerified: previewCatalogIsVerified,
             formatModelLabel: formatModelLabel ?? preserveModelLabel,
           })
         : null,
@@ -642,7 +645,6 @@ export function ModelReasoningPicker({
       cloudModels,
       hideLocalOnly,
       isPreviewing,
-      previewCatalogIsVerified,
       previewProvider,
       previewQuery.data?.models,
       previewQuery.data?.selectedOnlyModels,
@@ -724,9 +726,9 @@ export function ModelReasoningPicker({
       getLabel: (option) =>
         stripModelBrandPrefix(option.label, activeBrandPrefix),
       getAliases: (option) =>
-        option.routeProviderId
-          ? [option.routeProviderId, option.value]
-          : [option.value],
+        [option.routeProviderId, option.modelInfo?.creator, option.value].filter(
+          (part): part is string => Boolean(part),
+        ),
     });
   }, [
     activeBrandPrefix,
@@ -742,6 +744,7 @@ export function ModelReasoningPicker({
   const modelPicks = useAtomValue(modelPicksAtom)[activeProviderId];
   const mostUsed = useMemo(() => mostUsedModels(modelPicks), [modelPicks]);
   const uncensored = activeProviderId === "uncensored";
+  const cloudroom = activeProviderId === "cloudroom-agent";
   const [flashIsNew, setFlashIsNew] = useState(() => Date.now() < FLASH_1214_NEW_UNTIL);
   useEffect(() => {
     if (!open || !uncensored || !flashIsNew) return;
@@ -749,6 +752,7 @@ export function ModelReasoningPicker({
     return () => clearTimeout(timer);
   }, [open, uncensored, flashIsNew]);
   const newModelId = uncensored && flashIsNew ? FLASH_1214 : null;
+  const pinnedModelId = uncensored ? FLASH_1214 : cloudroom ? CLOUDROOM_AUTO : null;
   const navRows = useMemo(() => {
     const rows = buildModelNavRows({
       modelOptions: filteredModelOptions,
@@ -757,14 +761,13 @@ export function ModelReasoningPicker({
       showMoreModels,
       mostUsed,
     });
-    if (!uncensored || isSearching) return rows;
-    // Apply after personal favorites, without changing the catalog default or selection.
+    if (!pinnedModelId || isSearching) return rows;
+    // Pin the harness's default model first (DeepSeek 1214 for Uncensored, Auto for Cloudroom).
     const rank = (row: ModelNavRow) => {
       if (row.kind === "more-toggle") return 0;
       if (!row.option.value) return -2;
-      if (row.option.value === newModelId) return -1;
-      if (row.option.value === QWEN4) return 2;
-      return row.option.value === FLASH_1017 ? 1 : 0;
+      if (row.option.value === pinnedModelId) return -1;
+      return 0;
     };
     return rows.sort((a, b) => rank(a) - rank(b));
   }, [
@@ -773,8 +776,7 @@ export function ModelReasoningPicker({
     filteredMoreModelOptions,
     isSearching,
     showMoreModels,
-    uncensored,
-    newModelId,
+    pinnedModelId,
   ]);
 
   const highlightedIndex =
@@ -876,6 +878,11 @@ export function ModelReasoningPicker({
       ) {
         return;
       }
+      if (activeProvider?.signInCommand &&
+          activeModelOptions.some((option) => option.value === model && option.modelInfo?.requiresSignIn)) {
+        signIn(activeProviderId, activeProvider.signInCommand, activeProviderLabel);
+        return;
+      }
       const selection: ModelReasoningPickerSelection & { close: boolean } = {
         providerId: activeProviderId,
         model,
@@ -895,8 +902,7 @@ export function ModelReasoningPicker({
       };
       if (
         activeProviderId !== "uncensored" ||
-        uncensoredReadyRef.current ||
-        macIsOff()
+        uncensoredReadyRef.current
       ) {
         commitModelSelect(selection);
         return;
@@ -916,7 +922,11 @@ export function ModelReasoningPicker({
     },
     [
       activeModelSwitchDisabledReason,
+      activeModelOptions,
+      activeProvider?.signInCommand,
       activeProviderId,
+      activeProviderLabel,
+      signIn,
       commitModelSelect,
       isPreviewing,
       lockModelSelection,
@@ -956,10 +966,6 @@ export function ModelReasoningPicker({
       pendingUncensoredModelRef.current = null;
       if (providerId !== "uncensored") {
         applyProviderSelect(providerId);
-        return;
-      }
-      if (macIsOff()) {
-        if (!alreadyActive) applyProviderSelect(providerId);
         return;
       }
       void checkUncensoredGate().then((result) => {
@@ -1229,7 +1235,10 @@ export function ModelReasoningPicker({
     />
   );
   const showReasoningStepper =
-    !effectiveDisabled && !isPreviewing && reasoningOptions.length > 1;
+    !hideEffortSteps &&
+    !effectiveDisabled &&
+    !isPreviewing &&
+    reasoningOptions.length > 1;
   // Every level shares one grid cell so the label keeps the widest level's
   // width and the step buttons stay put between clicks.
   const reasoningLabels = showReasoningStepper
@@ -1312,7 +1321,8 @@ export function ModelReasoningPicker({
             >
               {triggerModelBase}
             </span>
-            {triggerModelTag ? (
+            {/* A phone has no room for both, and the model's name matters more. */}
+            {triggerModelTag && !isCompactViewport ? (
               <span className="shrink-0 text-subtle-foreground">
                 {triggerModelTag}
               </span>
@@ -1340,7 +1350,12 @@ export function ModelReasoningPicker({
       className={cn(halfClassName, "min-w-0 shrink-[0.001] rounded-r-lg")}
     >
       <span
-        className="grid min-w-0 text-left text-subtle-foreground"
+        className={cn(
+          "grid min-w-0 text-left",
+          reasoningValue === "persistent"
+            ? PERSISTENT_EFFORT_CLASS_NAME
+            : "text-subtle-foreground",
+        )}
         title={`Reasoning effort: ${reasoningLabel}`}
       >
         {reasoningLabels.map((label) => (
@@ -1547,7 +1562,7 @@ export function ModelReasoningPicker({
                     <span className="min-w-0 truncate font-medium">
                       {triggerModelBase}
                       {triggerModelTag ? (
-                        <span className="ml-1.5 font-normal text-subtle-foreground">
+                        <span className="ml-1.5 inline-block font-normal text-subtle-foreground">
                           {triggerModelTag}
                         </span>
                       ) : null}
@@ -1661,10 +1676,12 @@ export function ModelReasoningPicker({
                                   option.label,
                                   activeBrandPrefix,
                                 )}
+                                lab={cloudroom ? option.modelInfo?.creator : undefined}
+                                emphasizeLabel={cloudroom}
                                 qualifier={option.routeProviderId}
-                                parameterCount={option.parameterCount}
+                                parameterCount={uncensored ? undefined : option.parameterCount}
                                 isNew={option.value === newModelId}
-                                modelInfo={option.modelInfo}
+                                modelInfo={cloudroom ? undefined : option.modelInfo}
                                 local={option.localOnly === true}
                                 selected={isSelected}
                                 disabled={modelRowDisabled}
@@ -1891,6 +1908,8 @@ function ResetBrowseStateOnContentUnmount({
 
 function MenuRowButton({
   label,
+  lab,
+  emphasizeLabel = false,
   isNew = false,
   qualifier,
   parameterCount,
@@ -1905,6 +1924,9 @@ function MenuRowButton({
   local = false,
 }: {
   label: string;
+  /** Lowercase lab shown faintly after the model name (Cloudroom Design #3). */
+  lab?: string;
+  emphasizeLabel?: boolean;
   isNew?: boolean;
   qualifier?: string;
   parameterCount?: string;
@@ -1948,8 +1970,19 @@ function MenuRowButton({
         isActive && "bg-state-active text-foreground",
         disabled && "cursor-not-allowed opacity-60",
         isCompactViewport
-          ? cn(COMPACT_ROW_CLASS_NAME, selected && "bg-foreground/5 font-medium")
-          : cn("rounded-lg", selected ? "text-foreground" : "text-muted-foreground"),
+          ? cn(
+              COMPACT_ROW_CLASS_NAME,
+              emphasizeLabel && "font-medium text-foreground",
+              selected && "bg-foreground/5 font-medium",
+            )
+          : cn(
+              "rounded-lg",
+              emphasizeLabel
+                ? "font-medium text-foreground"
+                : selected
+                  ? "text-foreground"
+                  : "text-muted-foreground",
+            ),
       )}
       {...hoverProps}
     >
@@ -1957,7 +1990,7 @@ function MenuRowButton({
         className="flex min-w-0 items-center gap-1.5"
         title={
           (disabled ? disabledTitle : undefined) ??
-          [label, qualifier, parameterCount].filter(Boolean).join(" · ")
+          [label, lab, qualifier, parameterCount].filter(Boolean).join(" · ")
         }
       >
         <span className="truncate">
@@ -1968,13 +2001,19 @@ function MenuRowButton({
             />
           ) : null}
           {base}
+          {lab ? (
+            <span className="ml-1.5 inline-block font-normal text-subtle-foreground/65">
+              {lab}
+            </span>
+          ) : null}
           {tag && !(isNew && isCompactViewport) ? (
-            <span className="ml-1.5 text-subtle-foreground">{tag}</span>
+            // A box of its own, so Streamer mode doesn't read the name and the tag as one word.
+            <span className="ml-1.5 inline-block text-subtle-foreground">{tag}</span>
           ) : null}
           {local ? (
-            <span className="ml-1.5 text-diff-added">Local</span>
+            <span className="ml-1.5 inline-block text-diff-added">Local</span>
           ) : qualifier ? (
-            <span className="ml-1.5 text-subtle-foreground">{qualifier}</span>
+            <span className="ml-1.5 inline-block text-subtle-foreground">{qualifier}</span>
           ) : null}
         </span>
         {isNew ? (
@@ -2005,6 +2044,10 @@ function MenuRowButton({
     </button>
   );
 }
+
+// Persistent is a separate mode that can run for hours, so it stands out while selected.
+const PERSISTENT_EFFORT_CLASS_NAME =
+  "font-medium text-[light-dark(oklch(0.52_0.22_300),oklch(0.79_0.14_304))]";
 
 function ReasoningEffortMenu({
   open,
@@ -2048,6 +2091,10 @@ function ReasoningEffortMenu({
         </DropdownMenuLabel>
         {options.map((option) => {
           const selected = option.value === value;
+          const persistentClassName =
+            selected &&
+            option.value === "persistent" &&
+            PERSISTENT_EFFORT_CLASS_NAME;
           return (
             <DropdownMenuItem
               key={option.value}
@@ -2066,12 +2113,13 @@ function ReasoningEffortMenu({
                     ),
               )}
             >
-              {option.label}
+              <span className={cn(persistentClassName)}>{option.label}</span>
               {isCompactViewport ? null : (
                 <Icon
                   name="Check"
                   className={cn(
-                    "size-3.5 shrink-0 text-foreground",
+                    "size-3.5 shrink-0",
+                    persistentClassName || "text-foreground",
                     selected ? "opacity-100" : "opacity-0",
                   )}
                 />

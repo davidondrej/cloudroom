@@ -12,7 +12,7 @@ import {
   useRpc,
   type PluginComposerApi,
 } from "@cloudroom/plugin-sdk/app";
-import { visibleLibrary, type Snippet } from "./library.ts";
+import { stripInvisible, visibleLibrary, type Snippet } from "./library.ts";
 import {
   argumentFields,
   compileLibrary,
@@ -44,6 +44,7 @@ interface Range {
 }
 interface Use {
   row: Snippet;
+  scope?: Scope;
   library: Snippet[];
   range?: Range;
   remove: number;
@@ -356,17 +357,23 @@ function SnippetsSettingsSection() {
   const handleCopy = useCallback(
     (row: Snippet, values?: Record<string, string>) =>
       action(async () => {
-        const needsClipboard = requiresClipboard(row.text, library);
+        const isTeam = !!view?.team.includes(row);
+        const refs = isTeam ? view!.team : library;
+        const needsClipboard = requiresClipboard(row.text, refs);
+        if (isTeam && needsClipboard)
+          throw new Error("Organization snippets cannot use {clipboard}.");
         const clipboard = needsClipboard
           ? await navigator.clipboard.readText()
           : "";
         if (!view || view.owner !== openOwner.current)
           throw new Error("The account changed. Reopen Snippets.");
-        const rendered = renderSnippet(row.text, library, {
+        const rendered = renderSnippet(row.text, refs, {
           values,
           clipboard,
         });
-        await navigator.clipboard.writeText(rendered.text);
+        await navigator.clipboard.writeText(
+          isTeam ? stripInvisible(rendered.text) : rendered.text,
+        );
       }),
     [action, library, view, openOwner],
   );
@@ -431,31 +438,35 @@ function Snippets() {
     setNotice("");
     setTypingError("");
   }, [setNotice, setProblem]);
+  // Only personal snippets auto-expand on typing; Organization snippets are picker-only (#5058).
   const compiled = useMemo(
     () =>
       view
         ? compileLibrary(
-            visibleLibrary(view.personal, view.team),
+            view.personal,
             view.mode,
             view.withinWords,
+            visibleLibrary(view.personal, view.team),
           )
         : null,
     [view],
   );
   const compiledRef = useRef<SnippetIndex | null>(compiled);
   const ownerRef = useRef<string | null>(view?.owner ?? null);
-  const library = useCallback(() => compiled?.library ?? [], [compiled]);
   const history = useClipboardHistory(
     view?.owner ?? null,
     view?.clipboardHistory ?? false,
   );
   async function perform(use: Use, args: Record<string, string>) {
-    const index = compiledRef.current;
+    const isTeam = use.scope === "organization";
+    const index = isTeam ? null : compiledRef.current;
     const meta = index?.compiledOf(use.row);
     const needsClipboard =
       meta && !meta.compileError
         ? meta.needsClipboard
         : requiresClipboard(use.row.text, use.library);
+    if (isTeam && needsClipboard)
+      throw new Error("Organization snippets cannot use {clipboard}.");
     const clipboard = needsClipboard
       ? await navigator.clipboard.readText()
       : "";
@@ -470,25 +481,24 @@ function Snippets() {
       meta && index
         ? index.renderSync(meta, context)
         : renderSnippet(use.row.text, use.library, context);
+    const text = isTeam ? stripInvisible(rendered.text) : rendered.text;
+    const cursor = isTeam ? undefined : rendered.cursor;
     if (needsClipboard) history.remember(clipboard);
     if (use.copy) {
-      await navigator.clipboard.writeText(rendered.text);
-      history.remember(rendered.text);
+      await navigator.clipboard.writeText(text);
+      history.remember(text);
     } else if (use.range) {
-      if (
-        !use.range.replace(
-          use.remove,
-          rendered.text + use.suffix,
-          rendered.cursor,
-        )
-      )
+      if (!use.range.replace(use.remove, text + use.suffix, cursor))
         throw new Error("The draft changed. Select the snippet again.");
     } else throw new Error("Open a chat to insert a snippet, or choose Copy.");
     close();
   }
   const begin = async (use: Use, fromTyping = false) => {
     try {
-      const meta = compiledRef.current?.compiledOf(use.row);
+      const meta =
+        use.scope === "organization"
+          ? undefined
+          : compiledRef.current?.compiledOf(use.row);
       if (meta && !meta.compileError && !meta.hasArgs) {
         await perform(use, {});
         return;
@@ -718,7 +728,8 @@ function Snippets() {
       role="dialog"
       aria-label="Snippets"
       onKeyDown={(e) => {
-        if (e.key === "Escape") {
+        // The delete popup sits outside this panel: Escape there closes only the popup.
+        if (e.key === "Escape" && e.currentTarget.contains(e.target as Node)) {
           e.stopPropagation();
           close();
         }
@@ -778,16 +789,23 @@ function Snippets() {
               setEditing(e);
               setScreen("create");
             }}
-            choose={(row, copy) =>
+            choose={(row, copy) => {
+              const scope: Scope = view.team.includes(row)
+                ? "organization"
+                : "personal";
               void begin({
                 row,
-                library: library(),
+                scope,
+                library:
+                  scope === "organization"
+                    ? view.team
+                    : visibleLibrary(view.personal, view.team),
                 range: target,
                 remove: 0,
                 suffix: "",
                 copy,
-              })
-            }
+              });
+            }}
           />
         ) : screen === "create" ? (
           <SnippetForm

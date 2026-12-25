@@ -4,6 +4,7 @@ import {
   getThread,
   hasRootStoredTurnStarted,
   listStoredTurnCompletedRowsByTurnIds,
+  listStoredTurnInputAcceptedRowsByClientRequestIds,
 } from "@cloudroom/db";
 import {
   requireThreadEventScopeTurnId,
@@ -17,6 +18,7 @@ import {
   resetActiveThreadEventPruningState,
 } from "../services/system/event-pruning.js";
 import { applyLoggedThreadLifecycleEvent } from "../services/threads/lifecycle-outcome.js";
+import { parseStoredTurnRequestEvent } from "../services/threads/thread-events.js";
 import { countHostInterruptionsAfter } from "../services/threads/thread-lifecycle.js";
 
 interface ApplyTurnCompletedEventResult {
@@ -64,10 +66,18 @@ function lifecycleEventForTurnCompletion(
 export function applyTurnCompletedEvent(
   deps: Pick<AppDeps, "db" | "hub" | "logger" | "providerRegistry">,
   payload: Extract<ThreadEvent, { type: "turn/completed" }>,
+  lostRequestSequence?: number,
 ): ApplyTurnCompletedEventResult {
   const thread = getThread(deps.db, payload.threadId);
-  if (!thread) {
-    return { isRootTurnCompletion: false, nextStatus: null, thread: null };
+  if (
+    !thread ||
+    (lostRequestSequence !== undefined &&
+      (thread.executionTarget !== "local" ||
+        thread.archivedAt !== null ||
+        thread.deletedAt !== null ||
+        (thread.status !== "active" && thread.status !== "error")))
+  ) {
+    return { isRootTurnCompletion: false, nextStatus: null, thread };
   }
 
   const turnId = requireThreadEventScopeTurnId({
@@ -88,16 +98,32 @@ export function applyTurnCompletedEvent(
   if (thread.status !== "stopping" && latest === null) {
     return { isRootTurnCompletion: false, nextStatus: null, thread };
   }
+  // A late start alone stays ignored (#2636). Only the turn that took the
+  // interrupted request can settle it once its success arrives (#3460).
+  if (lostRequestSequence !== undefined) {
+    const request = latest?.request;
+    if (
+      request?.sequence !== lostRequestSequence ||
+      !listStoredTurnInputAcceptedRowsByClientRequestIds(deps.db, {
+        threadId: thread.id,
+        clientRequestIds: [parseStoredTurnRequestEvent(request).requestId],
+        afterSequence: request.sequence,
+      }).some((row) => row.turnId === turnId)
+    ) {
+      return { isRootTurnCompletion: false, nextStatus: null, thread };
+    }
+  }
   // A lost host failed this turn, then its success landed late: it settles (#2636), whether or not a retry is queued.
   // `error` has no way out on a success. A queued retry of it then doesn't run (`isRetryOfLatestFailedTurn`).
   if (
     thread.status === "error" &&
     payload.status === "completed" &&
-    countHostInterruptionsAfter(
-      deps.db,
-      payload.threadId,
-      latest?.request?.sequence ?? 0,
-    ) > 0
+    (lostRequestSequence !== undefined ||
+      countHostInterruptionsAfter(
+        deps.db,
+        payload.threadId,
+        latest?.request?.sequence ?? 0,
+      ) > 0)
   ) {
     applyLoggedThreadLifecycleEvent(deps, {
       event: { type: "run.started" },

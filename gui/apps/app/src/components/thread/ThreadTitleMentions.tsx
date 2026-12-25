@@ -21,8 +21,8 @@ import {
 } from "@cloudroom/server-contract";
 import { useThread } from "@/hooks/queries/thread-queries";
 import { threadQueryKey } from "@/hooks/queries/query-keys";
-import { sdk } from "@/lib/sdk";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { sdk } from "@/lib/net/sdk";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
 
 type ThreadTitleMentionThread = Pick<
   ThreadListEntry,

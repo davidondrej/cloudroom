@@ -85,7 +85,7 @@ async function getProviderState(
     };
     // Cloudroom Agent writes a placeholder token so Pi boots before sign-in; don't report ready when signed out.
     if (args.provider.id === "cloudroom-agent" && health.status === "ready" && (await cloudroom(deps).sandboxes.account()) === null) {
-      return { ...health, status: "unauthenticated", statusMessage: "Sign in to Cloudroom to use Cloudroom Agent.", accountEmail: null, planLabel: null };
+      return { ...health, status: "unauthenticated", statusMessage: "Sign in to use Cloudroom.", accountEmail: null, planLabel: null };
     }
     if (health.status !== "unauthenticated" && health.status !== "expired") {
       return health;

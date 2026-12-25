@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { calculateExponentialBackoffDelay } from "../src/retry.js";
+import { calculateExponentialBackoffDelay } from "../src/threads.js";
 
 describe("calculateExponentialBackoffDelay", () => {
   it("uses the base delay for attempts zero and one", () => {

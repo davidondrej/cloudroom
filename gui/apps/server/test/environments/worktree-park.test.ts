@@ -13,6 +13,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  cloudroomCommands,
+  cloudroomThreads,
   environments,
   type EnvironmentRow,
   getEnvironment,
@@ -29,18 +31,26 @@ import {
 } from "@cloudroom/domain";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
+import type { CloudroomClient } from "../../src/services/cloudroom/client.js";
+import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { saveTeleportProgress } from "../../src/services/cloudroom/store.js";
+import { teleports } from "../../src/services/cloudroom/teleport.js";
 import {
   parkEmptiedWorktree,
   parkQuietWorktree,
+  refreshProviderRetirement,
   requestEnvironmentRemoval,
   restoreParkedWorktree,
-  shortenWorktreeRetirement,
+  startTeleportedWorktreeWait,
   sweepProviderEnvironment,
   sweepProviderLifecycles,
   worktreeRebuiltNote,
   worktreeRebuiltNoteSent,
 } from "../../src/services/environments/environment-engine.js";
+import { runLowDiskWorktreeCleanup } from "../../src/services/environments/low-disk-cleanup.js";
 import { saveWorktreeWork } from "../../src/services/environments/worktree-work.js";
+import { handleUpdateEnvironmentDirectoryToolCall } from "../../src/services/threads/thread-environment-directory.js";
+import { requireThreadCommandEnvironment } from "../../src/services/threads/thread-command-environment.js";
 import { finalizeStoppedThread } from "../../src/services/threads/thread-lifecycle.js";
 import { setPluginEnvironmentProviderBridge } from "../../src/services/plugins/plugin-environment-provider-registry.js";
 import { createThreadFromRequest } from "../../src/services/threads/thread-create.js";
@@ -48,6 +58,7 @@ import { runQueuedMessageDispatch } from "../../src/services/threads/queued-mess
 import {
   listQueuedThreadCommands,
   registerTestHostRpcCapture,
+  waitForQueuedCommand,
 } from "../helpers/commands.js";
 import { textInput } from "../helpers/prompt-input.js";
 import {
@@ -58,6 +69,7 @@ import {
   seedProjectWithSource,
   seedThread,
   seedThreadRuntimeState,
+  seedTurnStarted,
 } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
 
@@ -318,6 +330,67 @@ it("logs the error and surfaces a safe keepReason when saving an archived worktr
     );
   }));
 
+it.each([
+  ["keeps", "with untracked work"],
+  ["removes", "with no work"],
+])("%s a worktree its thread moves off %s (#5194)", (outcome, _work) =>
+  withWorktree(async ({ h, repo, tree, provider, project, host, environment, thread }) => {
+    if (outcome === "removes") rmSync(join(tree, "draft.txt"));
+    const checkout = seedEnvironment(h.deps, {
+      hostId: host.id,
+      projectId: project.id,
+      path: join(repo, "..", "checkout"),
+    });
+    seedTurnStarted(h.deps, {
+      environmentId: environment.id,
+      providerThreadId: "provider_move",
+      sequence: 1,
+      threadId: thread.id,
+      turnId: "turn_move",
+    });
+    const move = () =>
+      handleUpdateEnvironmentDirectoryToolCall(h.deps, {
+        currentEnvironment: getEnvironment(h.db, environment.id)!,
+        thread: getThread(h.db, thread.id)!,
+        turnId: "turn_move",
+        input: { path: checkout.path! },
+      });
+    // Cleanup retires the target while the move checks the worktree.
+    const setTarget = (fields: Partial<typeof environments.$inferInsert>) =>
+      h.db.update(environments).set(fields).where(eq(environments.id, checkout.id)).run();
+    const retired = move();
+    setTarget({ teardownStatus: "running" });
+    expect((await retired).success).toBe(false);
+    expect(getThread(h.db, thread.id)?.environmentId).toBe(environment.id);
+    setTarget({ teardownStatus: null, parkedAt: Date.now() });
+    // An archived thread stays on a kept worktree and works there when it comes back.
+    const archived =
+      outcome === "keeps"
+        ? seedThread(h.deps, { projectId: project.id, environmentId: environment.id, status: "idle" })
+        : null;
+    if (archived !== null)
+      h.db.update(threads).set({ archivedAt: Date.now() }).where(eq(threads.id, archived.id)).run();
+    // A rebuild that unparks the target meanwhile only makes it usable.
+    const moved = move();
+    setTarget({ parkedAt: null });
+    expect((await moved).success).toBe(true);
+    expect(getThread(h.db, thread.id)?.environmentId).toBe(checkout.id);
+    await sweepProviderLifecycles(h.deps);
+    if (archived !== null) {
+      const unarchived = await h.app.request(`/api/v1/threads/${archived.id}/unarchive`, { method: "POST" });
+      expect(unarchived.status).toBe(200);
+      const env = await requireThreadCommandEnvironment(h.deps, { thread: getThread(h.db, archived.id)! });
+      expect(env).toMatchObject({ id: environment.id, path: tree, parkedAt: null });
+      expect(git(tree, "status", "--porcelain")).toBe("?? draft.txt\n");
+    }
+
+    expect(existsSync(join(tree, "draft.txt"))).toBe(outcome === "keeps");
+    expect(provider.removed).toEqual(outcome === "keeps" ? [] : [tree]);
+    expect(getEnvironment(h.db, environment.id)?.status).toBe(
+      outcome === "keeps" ? "ready" : "destroyed",
+    );
+  }));
+
 it("reports a rebuild after unarchive as restoring, and a failed one as parked with its error until a retry", () =>
   withWorktree(async ({ h, tree, provider, environment, thread, archive }) => {
     archive();
@@ -382,7 +455,7 @@ it("keeps a rebuild's error and a removal's message apart", () =>
     ).rejects.toThrow("disk is full");
     expect((await lifecycle()).restoreError).toContain("disk is full");
     // A new removal time keeps it, and never shows it as why a folder is kept (#3991).
-    shortenWorktreeRetirement(h.deps, environment.id);
+    startTeleportedWorktreeWait(h.deps, environment.id);
     expect((await lifecycle()).keepReason).toBeUndefined();
     expect(getEnvironment(h.db, environment.id)?.teardownMessage).toContain(
       "disk is full",
@@ -784,8 +857,8 @@ it.each([
   }),
 );
 
-it("runs the teardown hook of an archived worktree that a refused park left counted (#2517)", () =>
-  withWorktree(async ({ h, tree, host, session, environment, archive }) => {
+it("runs the teardown hook of an archived worktree that a refused park left counted (#2517), never over a conflict (#5194)", () =>
+  withWorktree(async ({ h, repo, tree, host, session, environment, archive }) => {
     h.db
       .update(environments)
       .set({ providerOwnsPath: true, teardownAttempt: 1 })
@@ -798,8 +871,28 @@ it("runs the teardown hook of an archived worktree that a refused park left coun
       onEnvironmentHook: async (command) =>
         void resumeOnly.push(command.resumeOnly),
     });
+    const as = ["-c", "user.name=t", "-c", "user.email=t@t"];
+    for (const [folder, text] of [[repo, "theirs"], [tree, "ours"]]) {
+      writeFileSync(join(folder, "f.txt"), text);
+      git(folder, "add", "f.txt");
+      git(folder, ...as, "commit", "-qm", text);
+    }
+    const theirs = git(repo, "branch", "--show-current").trim();
+    expect(() => git(tree, ...as, "merge", "-q", theirs)).toThrow();
     archive();
+    const recheck = async () => {
+      h.db.update(environments).set({ retireAt: Date.now() }).where(eq(environments.id, environment.id)).run();
+      await sweepProviderLifecycles(h.deps);
+    };
+    // A conflict keeps the folder, and its recheck never runs the hook.
     await sweepProviderLifecycles(h.deps);
+    await recheck();
+    expect(resumeOnly).toEqual([]);
+    expect(getEnvironment(h.db, environment.id)?.teardownMessage).toBe(
+      "Its work could not be saved automatically: it has unresolved conflicts",
+    );
+    git(tree, "merge", "--abort");
+    await recheck();
     // Never sent before, so not a resume: the daemon would answer "unknown" and block removal for good.
     expect(resumeOnly).toEqual([false]);
     expect(existsSync(tree)).toBe(false);
@@ -1037,4 +1130,51 @@ it("fails a queued first turn of a new thread that reuses a worktree that lost i
     });
     expect(listQueuedThreadCommands(h, "thread.start", created.id)).toEqual([]);
     expect(existsSync(join(tree, "draft.txt"))).toBe(true);
+  }));
+
+// Only the low-disk cleanup reads this.
+vi.mock("../../src/services/environments/worktree-storage.js", async (original) => ({
+  ...(await original<object>()),
+  localFreeBytes: () => 10e9,
+}));
+
+it("keeps a teleported worktree for 2 days, whatever cleans up meanwhile (#4923)", () =>
+  withWorktree(async ({ h, tree, host, environment, thread }) => {
+    const id = "transfer", threadId = thread.id, model = "gpt-5", reasoning = "high";
+    const status = { request_id: id, session_id: `cr_teleport_${id}`, files: [{ offset: 0, complete: false }] };
+    vi.spyOn(cloudroom(h.deps), "followTeleport").mockReturnValue();
+    vi.spyOn(cloudroom(h.deps), "teleportClient").mockResolvedValue({
+      capabilities: async () => ({ teleport: true }),
+      workspace: async () => ({ path: "/project" }),
+      runOnVm: async () => ({ code: 4 }),
+      prepareTeleport: async () => status,
+      activateTeleport: async () => status,
+    } as unknown as CloudroomClient);
+    const input = JSON.stringify({
+      id, threadId, model, reasoning, hostId: host.id, environmentId: environment.id, workspacePath: tree,
+      sessions: [{ threadId }], queued: [], queuedIds: [], stopped: true,
+      manifest: { workspace: "project", files: [{ path: "draft.txt", size: 5, kind: "project" }] },
+    });
+    h.db.insert(cloudroomThreads).values({ threadId, coreUrl: "", startRequestId: id, model, reasoning }).run();
+    h.db.insert(cloudroomCommands).values({ id, threadId, command: "teleport", input, state: "transferring", createdAt: 0 }).run();
+    saveTeleportProgress(h.db, threadId, { id, owner: threadId, phase: "uploading", completed: 0, total: 1 });
+    const expectKept = async () => {
+      // Directly, like a cleanup queued before the takeover: the bulk sweep skips a worktree that waits.
+      await sweepProviderEnvironment(h.deps, environment.id);
+      expect(existsSync(tree)).toBe(true);
+    };
+
+    // Cloud took the thread over, and asks for a file that is still only here.
+    teleports(h.deps).recover();
+    await waitForQueuedCommand(h, ({ command }) => command.type === "thread.teleport");
+    await expectKept();
+    runLowDiskWorktreeCleanup(h.deps, Date.now());
+    await expectKept();
+    // Another thread of the folder was deleted.
+    refreshProviderRetirement(h.deps, environment.id);
+    await expectKept();
+    // Stop.
+    teleports(h.deps).abandon(threadId);
+    await expectKept();
+    expect(getEnvironment(h.db, environment.id)?.retireAt).toBeGreaterThan(Date.now() + 47 * 60 * 60_000);
   }));

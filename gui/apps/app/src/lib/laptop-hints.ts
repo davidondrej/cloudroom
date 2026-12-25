@@ -3,13 +3,13 @@ import { isBusyThread } from "@cloudroom/client-core";
 import type { RoomDesktopInfo, RoomDesktopVitals } from "@cloudroom/desktop-contract";
 import type { ThreadListEntry } from "@cloudroom/domain";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
-import { withLocalStorage } from "@/lib/browser-storage";
+import { withLocalStorage } from "@/lib/settings/storage";
 import { useCloudroomAccount, useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
 import { useSidebarNavigationThreadSelection } from "@/hooks/queries/sidebar-navigation-query";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import type { UpgradePrompt } from "@/lib/upgrade-prompt";
 
-// The first six are limits of the Mac. The last three are moments: they happen to everyone, with no limit hit (ADR 20261113-000129).
+// Windows and Linux support CPU, memory, and disk. The other hints are Mac-only.
 export type LaptopHint = "battery" | "memory" | "heat" | "cpu" | "network" | "disk" | "slept" | "quit" | "crowded";
 export type LaptopKind = "battery" | "load" | "network" | "disk" | "paused" | "crowded";
 export type LaptopPlace = "new-thread" | "running";
@@ -120,8 +120,10 @@ const countWorkingLocal = (threads: ThreadListEntry[]) => threads.filter((thread
 /** `commit` false only picks a hint. It counts as shown, and takes the one place a hint shows in, once `commit` is true. */
 export function useLaptopHint(place: LaptopPlace, { enabled, github = false, commit = true, threadId = null }: { enabled: boolean; github?: boolean; commit?: boolean; threadId?: string | null }) {
   const id = useId();
-  const working = useSidebarNavigationThreadSelection(countWorkingLocal).data ?? 0;
   const info = useDesktopInfo();
+  const isMac = info?.platform === "macos";
+  const localCount = useSidebarNavigationThreadSelection(countWorkingLocal).data ?? 0;
+  const working = isMac ? localCount : 0;
   const connectionQuery = useCloudroomConnection();
   const accountQuery = useCloudroomAccount();
   const configQuery = useSystemConfig();
@@ -131,7 +133,7 @@ export function useLaptopHint(place: LaptopPlace, { enabled, github = false, com
   const loading = info === undefined || connectionQuery.isPending || accountQuery.isPending || configQuery.isPending;
   const [now, setNow] = useState(Date.now);
   const vitals = info?.computers?.viewing ? undefined : info?.vitals;
-  // The clock must not restart on each new reading: a busy Mac sends one every 15 seconds, and it would never tick.
+  // The clock must not restart on each new reading: a busy computer sends one every 15 seconds, and it would never tick.
   const hasVitals = !!vitals;
   useEffect(() => {
     if (!hasVitals) return;
@@ -149,7 +151,7 @@ export function useLaptopHint(place: LaptopPlace, { enabled, github = false, com
   }, [hasVitals]);
   const usage = account?.planUsage;
   const outOfCredits = !!usage && usage.credits !== null && usage.credits >= usage.creditsLimit && !usage.extraCredits;
-  const dropsAt = dropTimes.filter((at) => now - at < DROP_WINDOW);
+  const dropsAt = isMac ? dropTimes.filter((at) => now - at < DROP_WINDOW) : [];
   const drops = dropsAt.length;
   const online = typeof navigator === "undefined" || navigator.onLine;
   const ready = !!vitals && enabled && !hidden && !!account && connection?.ready === true && !connection.cloudQueue && !connection.cloudCapacity

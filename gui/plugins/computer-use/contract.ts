@@ -5,6 +5,15 @@ export const APPROVAL_RENDERER_ID = "computer-use-approval";
 export const BROWSER_SETUP_RENDERER_ID = "computer-use-browser-setup";
 export const ACTIVE_CHANGED_CHANNEL = "active-changed";
 
+// macOS renamed this page twice and 27.3 made adding an app manual, so these steps fit every version. From 27.3 a
+// removed app must pass Apple's new warnings again, so nobody there may be told to remove it.
+export const APP_CONTROL_STEPS = `1. In System Settings → Privacy & Security, open System & App Protection Override. Older macOS calls it Device Control and Data Access, or Accessibility.
+2. Turn on Cloudroom, or click + to add it.
+3. If macOS asks, choose Override System Protections and click OK on each box. Already picked apps? Click ⓘ next to Cloudroom and turn on Control Your Entire Mac and All Apps.
+4. Recheck.
+
+Still off with Cloudroom turned on? On macOS 27.3 or later, don't remove it: quit and reopen Cloudroom. On older macOS, remove it with −, then add it again with +.`;
+
 export const permissionsSchema = z
   .object({
     accessibility: z.boolean().nullable(),
@@ -40,6 +49,7 @@ export const hostStatusSchema = z
     browserControl: browserControlStatusSchema.optional(),
     hint: z.string().nullish(),
     selfBundleId: z.string().nullish(),
+    macosVersion: z.string().nullish(),
   })
   .strict();
 export type HostStatus = z.infer<typeof hostStatusSchema>;
@@ -65,7 +75,8 @@ export type DriverDiag = z.infer<typeof driverDiagSchema>;
 
 export const hostContract = defineRpcContract({
   status: {
-    input: z.object({ includeBrowser: z.boolean().optional() }).strict(),
+    // `targetApp`: also check macOS's per-app permission (27.3+).
+    input: z.object({ includeBrowser: z.boolean().optional(), targetApp: z.string().optional() }).strict(),
     output: hostStatusSchema,
   },
   prepare: {

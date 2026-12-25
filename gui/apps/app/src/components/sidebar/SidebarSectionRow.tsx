@@ -42,7 +42,7 @@ import {
   type ThreadSplitIndicatorTarget,
 } from "./paneContentSplitIndicator";
 import { SplitPaneMiniMap } from "./SplitPaneMiniMap";
-import { usePluginThreadRowStatusForThreads } from "@/lib/plugin-thread-row-status";
+import { usePluginThreadRowStatusForThreads } from "@/lib/plugins/row-status";
 
 const EMPTY_SPLIT_INDICATOR_THREADS: readonly ThreadSplitIndicatorTarget[] = [];
 

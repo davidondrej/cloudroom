@@ -97,6 +97,11 @@ export interface ParentSystemMessageTaxonomy {
    * still queue: a queued child report is checked again at delivery (#2255).
    */
   stillAccurate?: () => boolean;
+  /**
+   * Runs once the host accepted the notice, or once it is durably queued.
+   * Never for one only sent and not yet acknowledged (#3574).
+   */
+  delivered?: () => void;
 }
 
 /** Nothing was sent or queued: the notice went stale, or a retry would queue. */
@@ -408,6 +413,9 @@ async function queueActiveParentSystemMessage(
         "Live active parent system message command failed",
       );
     },
+    onSettled: (error) => {
+      if (!error) args.delivered?.();
+    },
   });
   return true;
 }
@@ -542,6 +550,9 @@ async function queueReadyParentSystemMessage(
         "Live parent system message command failed",
       );
     },
+    onSettled: (error) => {
+      if (!error) args.delivered?.();
+    },
   });
   if (activeThread) {
     deps.hub.notifyThread(
@@ -595,6 +606,7 @@ export async function queueParentSystemMessage(
     try {
       const delivered = await deliverParentSystemMessage(deps, {
         childReport: args.childReport,
+        delivered: args.delivered,
         fresh: true,
         input: args.input,
         interactionId: args.interactionId,
@@ -674,6 +686,7 @@ export async function queueParentSystemMessage(
       toldRequest: args.toldRequest,
     },
   });
+  args.delivered?.();
   const current =
     behind || compacting ? getThread(deps.db, parentThread.id) : null;
   if (
@@ -793,6 +806,7 @@ async function deliverParentSystemMessageWithContextGuard(
   );
   return await queueReadyParentSystemMessage(deps, {
     childReport: args.childReport,
+    delivered: args.delivered,
     fresh: args.fresh,
     interactionId: args.interactionId,
     thread: parentThread,

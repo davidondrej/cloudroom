@@ -97,6 +97,40 @@ describe("parseOperationEvent operation titles", () => {
     },
   );
 
+  it("shows an agent's computer switch as a quiet row titled with its text", () => {
+    const { event, meta } = decodeThreadEventRow(
+      factory().systemOperation({ operation: "computer_switched", status: "completed", message: "Switched to Windows PC" }),
+    );
+    expect(parseOperationEvent(event, meta, { threadName: THREAD_NAME })).toMatchObject({
+      row: { title: "Switched to Windows PC", detail: null, status: "completed" },
+    });
+  });
+
+  it("hides the Teleport to Local handoff seed but shows a failed one with fixed text (#3565)", () => {
+    const parse = (status: "completed" | "failed", message: string) => {
+      const { event, meta } = decodeThreadEventRow(
+        factory().systemOperation({ operation: "teleport_local", status, message }),
+      );
+      return parseOperationEvent(event, meta, { threadName: THREAD_NAME });
+    };
+    expect(parse("completed", "Moved to Local")).toBeNull();
+    expect(
+      parse("failed", "Cloudroom couldn't move this thread to Local. git failed in /Users/fake/worktrees/demo"),
+    ).toMatchObject({
+      kind: "operation",
+      row: {
+        title: "Teleport local failed",
+        status: "error",
+        detail: "Teleport to Local failed. Try again, or check the app logs.",
+      },
+    });
+    expect(
+      parse("failed", "Declined the agent's request to move this thread to Local."),
+    ).toMatchObject({
+      row: { status: "error", detail: "Declined the agent's request to move this thread to Local." },
+    });
+  });
+
   it("renders provider environment provenance without revealing masked values", () => {
     const event: ThreadEvent = {
       type: "provider.env-resolved",

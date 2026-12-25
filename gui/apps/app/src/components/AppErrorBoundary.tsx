@@ -1,4 +1,4 @@
-import { Component, type ErrorInfo, type ReactNode } from "react";
+import { Component, Suspense, type ErrorInfo, type ReactNode } from "react";
 import { FixPrompt } from "@/components/ui/fix-prompt";
 import { isPhoneRelay, macIsOff } from "@/cloud/cloud-mode";
 import { crashFixPrompt, phoneCrashFixPrompt } from "@/lib/fix-prompts";
@@ -163,4 +163,32 @@ export class AppErrorBoundary extends Component<
       </div>
     );
   }
+}
+
+class OptionalErrorBoundary extends Component<
+  { children: ReactNode },
+  { failed: boolean }
+> {
+  override state = { failed: false };
+
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+
+  override componentDidCatch(error: Error): void {
+    console.warn("[Cloudroom] optional UI failed to load", error);
+  }
+
+  override render(): ReactNode {
+    return this.state.failed ? null : this.props.children;
+  }
+}
+
+/** Isolates non-essential lazy widgets so a dropped chunk never crashes the whole screen. */
+export function OptionalLazy({ children }: { children: ReactNode }) {
+  return (
+    <OptionalErrorBoundary>
+      <Suspense fallback={null}>{children}</Suspense>
+    </OptionalErrorBoundary>
+  );
 }

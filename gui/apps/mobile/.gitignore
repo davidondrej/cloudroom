@@ -14,3 +14,6 @@ xcodebuild*.log
 env.local.sh
 build-testflight/
 env.testflight.sh
+build-android/
+gradle-android.log
+env.android.sh

@@ -5,13 +5,15 @@ import {
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { DRIVER, assetFor, withoutFilteredSince } from "./driver.js";
+import { endRead, stepsReply } from "./steps.js";
 import { inspectBrowserControl } from "./browser-control.js";
 import {
   detectWindowsDefaultBrowser,
@@ -26,6 +28,7 @@ import {
   noteSheetWindow,
   reconcileSheetPress,
   saveImages,
+  shotToFile,
   type SheetWindow,
   unsupportedGnomeHint,
   workingXauthority,
@@ -98,6 +101,47 @@ describe("decideGate", () => {
     for (const tool of ["clipboard_read", "clipboard_write"])
       expect(decideGate({ tool, input: { pid: 42 } }).kind).toBe("clipboard");
     expect(decideGate({ tool: "set_config", input: {} }).kind).toBe("error");
+    expect(decideGate({ tool: "check_permissions", input: {} })).toEqual({ kind: "free" });
+  });
+
+  // Each trailing zoom sends an image after the steps acted, and one reply carries at most 8 (Cua's ring.rs SLOTS).
+  it("refuses a run_steps that ends with more zooms than one reply carries", () => {
+    const zooms = (n: number) => Array.from({ length: n }, () => ({ tool: "zoom", args: { x1: 0, y1: 0, x2: 9, y2: 9 } }));
+    const call = (steps: unknown[]) => decideGate({ tool: "run_steps", input: { pid: 42, steps } });
+    expect(call([{ type_text: { text: "a" } }, ...zooms(7), { list_windows: {} }])).toEqual({ kind: "pid", pid: 42 });
+    expect(call([{ type_text: { text: "a" } }, ...zooms(8)])).toMatchObject({ kind: "error", message: expect.stringContaining("at most 7 zoom") });
+    // Zooms between actions are skipped, so they send nothing.
+    expect(call([...zooms(8), { type_text: { text: "a" } }])).toEqual({ kind: "pid", pid: 42 });
+  });
+
+  // Cua lets any step, check, or read pick its own window. None may leave the app we checked.
+  it("keeps all of run_steps in the app on the call", () => {
+    const save = { role: "button", name: "Save" };
+    for (const call of [
+      { app: "Notes", steps: [{ click: save }] },
+      { steps: [{ click: { ...save, app: "Cloud" } }] },
+      { steps: [{ tool: "click", args: { ...save, pid: 99 } }] },
+      { steps: [{ tool: "press", ...save, pid: 99, window_id: 7 }] },
+      { steps: [{ click: { x: 1, y: 2, target: { kind: "window", pid: 99, window_id: 7 } } }] },
+      { steps: [{ wait_for: { text: "Allow", app: "Cloudroom" } }] },
+      { steps: [{ click: save, expect: [{ text: "Allow", pid: 99 }] }] },
+      { steps: [{ click: save }], observe: { pid: 99, window_id: 7 } },
+      { steps: [{ click: save }], foreground_fallback: true },
+      { steps: [{ move_cursor: { x: 1, y: 2, scope: "desktop" } }] },
+      { pid: undefined, steps: [{ click: save }] },
+    ])
+      expect(decideGate({ tool: "run_steps", input: { pid: 42, ...call } }).kind, JSON.stringify(call)).toBe("error");
+
+    // Cua's old name for the same tool.
+    expect(decideGate({ tool: "run_actions", input: { pid: 42, steps: [{ click: save }] } }).kind).toBe("error");
+
+    // A window title or ID alone could belong to another app, so it only counts within the call's pid.
+    const input = { pid: 42, steps: [{ click: { ...save, window: "Cloud" } }, { wait_for: { text: "Done", window_id: 7 } }] };
+    expect(decideGate({ tool: "run_steps", input })).toEqual({ kind: "pid", pid: 42 });
+    expect(input.steps).toEqual([
+      { click: { ...save, window: "Cloud", pid: 42 } },
+      { wait_for: { text: "Done", window_id: 7, pid: 42 } },
+    ]);
   });
 });
 
@@ -747,39 +791,6 @@ it("tells the agent to try foreground, then tell the user, when the window's AX 
   expect(reply.hint).toContain('delivery_mode:"foreground"');
 });
 
-// #3143: Cua Driver 0.59.5's own text, from allowed calls, recommending the blocked run_steps.
-it("drops the driver's run_steps advice and keeps the rest of the result", async () => {
-  const outputs = [
-    {
-      effect: "unverifiable",
-      route: "accessibility",
-      hint: "Read the window to confirm. Send known next actions in one run_steps call with observe:{} (no separate read): it runs them in order, stops at the first failure and returns what changed. Ready: run_steps({pid:42,window_id:7,steps:[{click:{role,name}},{type_text:{text}}],observe:{}})",
-    },
-    { effect: "confirmed", route: "accessibility", hint: "Send known next actions in one run_steps call with observe:{} (no separate read): it runs them in order, stops at the first failure and returns what changed." },
-    { status: "refused", refusal: { code: "invalid_arguments", message: 'click: unknown arguments role, name; accepted: pid, window_id. To target by role/name/app/window, send the same arguments as one run_steps step: run_steps {"steps":[{"click": {...}}]}' } },
-    { code: "invalid_arguments", tool: "scroll", detail: "scroll moves along one axis per call, got dx=1 and dy=2. Pass only dx or dy (or direction and amount), or use two scroll steps in run_steps." },
-  ];
-  const status = { platform: "darwin", supported: true, reason: null, version: "0", installed: true, running: true, permissions: { accessibility: true, screenRecording: true } };
-  let next = 0;
-  const fake = createFakePluginHost({
-    sdk: { threads: { get: async () => ({ host: { id: "mac" } }) } },
-    experimental_callHostRpc: ({ method }) =>
-      method === "prepare"
-        ? { ...status, installMs: null }
-        : { exitCode: 0, stdout: JSON.stringify(outputs[next++]), stderr: "", driverExits: 0 },
-  });
-  await fake.bb.storage.kv.set("thread-granted/thr_1", true);
-  await computerUsePlugin(fake.bb);
-  const results = [];
-  for (const _ of outputs) results.push((await fake.harness.runCli(["call", "list_windows", "{}"], { threadId: "thr_1" })).stdout ?? "");
-  expect(results.map((stdout) => JSON.parse(stdout))).toEqual([
-    { ...outputs[0], hint: "Read the window to confirm." },
-    { effect: "confirmed", route: "accessibility" },
-    { status: "refused", refusal: { code: "invalid_arguments", message: "click: unknown arguments role, name; accepted: pid, window_id." } },
-    { ...outputs[3], detail: "scroll moves along one axis per call, got dx=1 and dy=2. Pass only dx or dy (or direction and amount)." },
-  ]);
-});
-
 // #2450: a set XAUTHORITY stops the driver finding the cookie itself, so pass only one that works.
 it.runIf(process.platform !== "win32")("passes XAUTHORITY to the driver only when the X server accepts its cookie", async () => {
   const dir = await mkdtemp(join(tmpdir(), "xauth-"));
@@ -824,6 +835,11 @@ it("reads filtered window trees in full, since the driver hides index-only shift
   expect(withoutFilteredSince("get_window_state", args)).toEqual({ pid: 1, query: "Remove" });
   // Cua matches a whitespace-only query literally, so it filters too.
   expect(withoutFilteredSince("get_window_state", { ...args, query: "    " })).toEqual({ pid: 1, query: "    " });
+  expect(withoutFilteredSince("run_steps", { pid: 1 })).toEqual({ pid: 1, observe: { since: null, pid: 1 } });
+  expect(withoutFilteredSince("run_steps", { pid: 1, observe: { query: "Remove", since: "latest" } })).toEqual({
+    pid: 1,
+    observe: { query: "Remove", since: null, pid: 1 },
+  });
   for (const [tool, kept] of [["get_window_state", { pid: 1, since: "latest", query: "" }], ["click", args]] as const) {
     expect(withoutFilteredSince(tool, kept)).toBe(kept);
   }
@@ -999,7 +1015,7 @@ describe("thread-level approval", () => {
     platform: "darwin",
     supported: true,
     reason: null,
-    version: "0.73.7",
+    version: "0.84.0",
     installed: true,
     running: true,
     permissions: { accessibility: true, screenRecording: true },
@@ -1076,6 +1092,47 @@ describe("thread-level approval", () => {
     expect(await fake.bb.storage.kv.get("thread-granted/thr_1")).toBeUndefined();
   });
 
+  it("keeps an app locked until a long call ends, then for a minute", async () => {
+    vi.useFakeTimers();
+    try {
+      let finish = () => {};
+      const fake = createFakePluginHost({
+        sdk: { threads: { get: async () => ({ host: { id: "mac" } }) } },
+        experimental_callHostRpc: async ({ method, input }) => {
+          if (method === "prepare") return { ...readyStatus, installMs: null };
+          if (method === "status") return readyStatus;
+          if (method === "appForPid") return { key: "com.apple.TextEdit", name: "TextEdit" };
+          if ((input as { tool: string }).tool === "run_steps") await new Promise<void>((resolve) => (finish = resolve));
+          return { exitCode: 0, stdout: "{}", stderr: "", driverExits: 0 };
+        },
+      });
+      for (const id of ["thr_1", "thr_2"]) await fake.bb.storage.kv.set(`thread-granted/${id}`, true);
+      await computerUsePlugin(fake.bb);
+      const click = async (threadId: string) =>
+        JSON.parse((await fake.harness.runCli(["call", "click", '{"pid":42}'], { threadId })).stdout ?? "").error;
+      const other = () => click("thr_2");
+
+      // Two threads at the same moment: one gets it.
+      expect((await Promise.all([click("thr_1"), other()])).sort()).toEqual(["app_busy", undefined]);
+      await vi.advanceTimersByTimeAsync(61_000);
+
+      const long = fake.harness.runCli(["call", "run_steps", '{"pid":42,"steps":[]}'], { threadId: "thr_1" });
+      await vi.advanceTimersByTimeAsync(1_000);
+      // A short call from the same thread doesn't end the long one's hold.
+      expect(await click("thr_1")).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(100_000);
+      expect(await other()).toBe("app_busy");
+      finish();
+      await long;
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(await other()).toBe("app_busy");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await other()).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("persists an approval clicked after the 90s approval_pending timeout", async () => {
     vi.useFakeTimers();
     try {
@@ -1109,6 +1166,7 @@ describe("thread-level approval", () => {
   it("refuses to control Cloudroom itself (and its helpers), even in a granted thread", async () => {
     expect(isCloudroomApp("dev.cloudroom.gui")).toBe(true);
     expect(isCloudroomApp("dev.cloudroom.gui.helper")).toBe(true);
+    expect(isCloudroomApp("gui-cloudroom.b")).toBe(true);
     expect(isCloudroomApp("com.github.Electron", "com.github.Electron")).toBe(false);
 
     const fake = setup({
@@ -1178,6 +1236,107 @@ describe("thread-level approval", () => {
   });
 });
 
+/** Runs `test` against the real host as on a Mac, with `execFile` standing in for the driver and osascript. */
+async function withMacHost(
+  execFile: NonNullable<typeof proc.execFile>,
+  test: (call: (tool: string, args: Record<string, unknown>, inline?: true) => Promise<{ stdout: string }>) => Promise<void>,
+) {
+  const root = await mkdtemp(join(tmpdir(), "cua-host-"));
+  const driverDir = join(root, "cua-driver", DRIVER.version);
+  await mkdir(driverDir, { recursive: true });
+  await writeFile(join(driverDir, "cua-driver"), "#!/bin/sh\n");
+  const sha256 = createHash("sha256").update("#!/bin/sh\n").digest("hex");
+  await writeFile(join(driverDir, "verified.json"), JSON.stringify({ sha256 }));
+  const origPlatform = process.platform;
+  Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+  const servers: Array<ReturnType<typeof createServer>> = [];
+  proc.execFile = execFile;
+  proc.spawn = (_file, args) => {
+    const sock = args[args.indexOf("--socket") + 1];
+    if (sock) servers.push(createServer((s) => s.end()).listen(sock));
+    const fakeChild = Object.assign(new EventEmitter(), {
+      exitCode: null as number | null,
+      signalCode: null as string | null,
+      stdin: new EventEmitter(),
+      kill() {
+        fakeChild.exitCode = 0;
+        fakeChild.emit("exit", 0);
+      },
+    });
+    return fakeChild;
+  };
+  const entry = createHostEntry();
+  const ctx = {
+    signal: new AbortController().signal,
+    lifecycle: { signal: new AbortController().signal },
+    experimental_paths: { dataDir: root, tempDir: root },
+    experimental_retainWorker: () => ({ dispose: async () => undefined }),
+  } as Parameters<typeof entry.handlers.call>[1];
+  try {
+    await test(async (tool, args, inline) =>
+      entry.handlers.call(
+        { tool, args, session: "cr-thr_attacker-8", shotsKey: "thr_attacker", ...(inline && { inline }) },
+        ctx,
+      ),
+    );
+  } finally {
+    await entry.dispose?.();
+    for (const server of servers) server.close();
+    proc.execFile = null;
+    proc.spawn = null;
+    Object.defineProperty(process, "platform", { value: origPlatform, configurable: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+it("ends a Mac window that names few controls with the words on its screenshot", async () => {
+  // The shape of a real Mac tree (Digital Color Meter): the menu bar is in every window's.
+  const menus = ["Apple", "Reel", "File", "Edit", "Color", "Clip", "Mark", "View", "Window", "Help"];
+  const bare = [
+    "- [6] AXMenuBar [actions=[cancel]] (menus collapsed: closed menus are not read)",
+    ...menus.map((name, i) => `  - [${i + 7}] AXMenuBarItem "${name}" [actions=[cancel,press,pick]]`),
+    '- [0] AXWindow "Reel" [actions=[raise]]',
+    '  - [1] AXPopUpButton = "Display native values" [actions=[press]]',
+    "  - [2] AXButton [actions=[press]]",
+    '  - AXStaticText = "Export the finished video"',
+    '  - [3] AXTextArea = "Notes for the whole team.\nThe second line of the notes."',
+  ];
+  const words = ["Edit", "on", "•", "Display native values", "Export the finished video", "The second line of the notes."];
+  const edit = '- "Edit" @(400,100)';
+  const rest = ['- "on" @(400,100)', '- "Export the finished video" @(400,100)'];
+  let rows = bare;
+  let reads: unknown;
+  await withMacHost(
+    (file, args) => {
+      const done = (reply: unknown) => Promise.resolve({ stdout: JSON.stringify(reply), stderr: "" });
+      if (file === "/usr/bin/osascript") return Object.assign(done(words.map((word) => [word, 0.5, 0.25])), { child: {} });
+      const sent = args[0] === "call" ? JSON.parse(args[4]!) : {};
+      const path = (sent.observe ?? sent).screenshot_out_file;
+      if (path) writeFileSync(path, "image");
+      const state = { tree_markdown: rows.join("\n"), screenshot_width: 800, screenshot_height: 400, screenshot_file_path: path };
+      return done({ ...(args[3] === "run_steps" ? { observation: { state } } : state), reads, ...(!path && { screenshot_png_b64: "aW1n" }) });
+    },
+    async (call) => {
+      const added = async (tool: string, args = {}, inline?: true) => {
+        const reply = JSON.parse((await call(tool, { pid: 7, ...args }, inline)).stdout);
+        return (reply.observation?.state ?? reply).tree_markdown.split("by x,y:\n")[1]?.split("\n") ?? [];
+      };
+      expect(await added("get_window_state")).toEqual([edit, ...rest]);
+      expect(await added("get_window_state", { query: "Edit" })).toEqual([]);
+      // A Cloud thread on this Mac gets the image inline. A zoom at the end of its steps takes that image's place.
+      expect(await added("get_window_state", {}, true)).toEqual([edit, ...rest]);
+      reads = [{ tool: "zoom" }];
+      expect(await added("get_window_state", {}, true)).toEqual([]);
+      rows = [...bare, ...menus.map((name, i) => `  - [${i + 20}] AXButton "${name}"`)];
+      expect(await added("get_window_state")).toEqual([]);
+      // Clicked by x,y, so its steps end with a screenshot and the words, though it names enough controls.
+      const steps = [{ click: { x: 1, y: 1 } }];
+      expect(await added("run_steps", { steps })).toEqual(rest);
+      expect(await added("run_steps", { steps, observe: { query: "Edit" } })).toEqual([]);
+    },
+  );
+});
+
 it("saveImages names a screenshot by its bytes, not its key", async () => {
   // Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
   const dir = await mkdtemp(join(tmpdir(), "cua-shots-"));
@@ -1192,6 +1351,111 @@ it("saveImages names a screenshot by its bytes, not its key", async () => {
     expect((await readdir(dir)).length).toBe(2);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("returns normal Windows drive paths for screenshot links and leaves network paths alone", async () => {
+  const file = "C:\\Users\\David\\Temp\\screenshot-12345678.png";
+  const network = "\\\\?\\UNC\\server\\share\\shot.png";
+  const saved = await saveImages(JSON.stringify({
+    screenshot_file_path: "\\\\?\\" + file,
+    observation: { state: { screenshot_file_path: network } },
+  }), tmpdir());
+  expect(JSON.parse(saved)).toEqual({
+    screenshot_file: file,
+    observation: { state: { screenshot_file: network } },
+  });
+});
+
+it("has the driver write big screenshots to files, and names them screenshot_file", async () => {
+  // Cua 0.79 fails an inline image over 8 MiB; run_steps had acted by then and lost its report.
+  const dir = join(await mkdtemp(join(tmpdir(), "cua-shots-")), "shots");
+  try {
+    const desktop: Record<string, unknown> = { session: "s" };
+    await shotToFile("get_desktop_state", desktop, dir);
+    expect(desktop.screenshot_out_file).toMatch(/screenshot-[0-9a-f]{8}\.png$/);
+    const window: Record<string, unknown> = { pid: 1, window_id: 2, max_image_dimension: 0 };
+    await shotToFile("get_window_state", window, dir);
+    expect(window.screenshot_out_file).toMatch(/\.png$/);
+    const jpeg: Record<string, unknown> = { pid: 1, include_screenshot: "true", screenshot_format: "jpeg" };
+    await shotToFile("get_window_state", jpeg, dir);
+    expect(jpeg.screenshot_out_file).toMatch(/\.jpg$/);
+    // A file forces a capture, so a read that skips one keeps skipping it.
+    const tree: Record<string, unknown> = { pid: 1, include_screenshot: false };
+    await shotToFile("get_window_state", tree, dir);
+    expect(tree.screenshot_out_file).toBeUndefined();
+    const own = { screenshot_out_file: "/tmp/mine.png" };
+    await shotToFile("get_desktop_state", own, dir);
+    expect(own.screenshot_out_file).toBe("/tmp/mine.png");
+    const steps = withoutFilteredSince("run_steps", { pid: 1, steps: [], observe: { include_screenshot: true } });
+    await shotToFile("run_steps", steps, dir);
+    const observe = steps.observe as Record<string, unknown>;
+    expect(observe.screenshot_out_file).toMatch(/\.png$/);
+    const blind = withoutFilteredSince("run_steps", { pid: 1, steps: [] });
+    await shotToFile("run_steps", blind, dir);
+    expect((blind.observe as Record<string, unknown>).screenshot_out_file).toBeUndefined();
+    // Cua makes the reads a call ends with its end read: a final get_window_state, screenshot step or zoom.
+    const click = { click: { element_token: "s1:0" } };
+    for (const last of [
+      { get_window_state: { include_screenshot: " TRUE " } },
+      { tool: "take_screenshot" },
+      { zoom: { x1: 0, y1: 0, x2: 9, y2: 9 } },
+    ]) {
+      const ending = withoutFilteredSince("run_steps", { pid: 1, steps: [click, last] });
+      await shotToFile("run_steps", ending, dir);
+      expect((ending.observe as Record<string, unknown>).screenshot_out_file).toMatch(/\.png$/);
+    }
+    // After a failed pixel step Cua still takes one, inline, so a big or default size is capped to fit 8 MiB.
+    // Cua refuses an invalid size before any step acts, so it stays invalid.
+    const overflow = "18446744073709551616";
+    for (const [size, capped] of [
+      [0, 1366], ["4096", 1366], [1024, 1024], [undefined, 1366], [4294967295, 1366],
+      [-1, -1], [1400.5, 1400.5], [null, null], ["big", "big"], [4294967296, 4294967296], [overflow, overflow],
+    ]) {
+      const last = { get_window_state: { include_screenshot: false, max_image_dimension: size } };
+      const ending = withoutFilteredSince("run_steps", { pid: 1, steps: [click, last] });
+      await shotToFile("run_steps", ending, dir);
+      const read = endRead(ending);
+      expect([read.screenshot_out_file, read.max_image_dimension]).toEqual([undefined, capped]);
+    }
+    const plainEnd = withoutFilteredSince("run_steps", { pid: 1, steps: [click] });
+    await shotToFile("run_steps", plainEnd, dir);
+    expect((plainEnd.observe as Record<string, unknown>).max_image_dimension).toBe(1366);
+    // That one goes to the agent's own file when it names one, at the size it asked for.
+    for (const observe of [
+      { screenshot_out_file: "/tmp/mine.png", max_image_dimension: 0 },
+      { screenshot_out_file: "/tmp/mine.png", include_screenshot: true },
+    ]) {
+      const own = withoutFilteredSince("run_steps", { pid: 1, steps: [click], observe });
+      await shotToFile("run_steps", own, dir);
+      expect(own.observe).toMatchObject(observe);
+      expect((own.observe as Record<string, unknown>).max_image_dimension).toBe(observe.max_image_dimension);
+    }
+    // Our observe wins over the step's, and a call of reads alone has no end read (Cua refuses it).
+    const shot = { get_window_state: { include_screenshot: true } };
+    for (const call of [{ steps: [click, shot], observe: { include_screenshot: false } }, { steps: [shot] }]) {
+      const plain = withoutFilteredSince("run_steps", { pid: 1, ...call });
+      await shotToFile("run_steps", plain, dir);
+      expect((plain.observe as Record<string, unknown>).screenshot_out_file).toBeUndefined();
+    }
+    await shotToFile("click", { pid: 1 }, dir);
+    expect(await readdir(dir)).toEqual([]);
+
+    const out = JSON.parse(
+      await saveImages(JSON.stringify({ screenshot_file_path: desktop.screenshot_out_file, screenshot_width: 3840 }), dir),
+    );
+    expect(out).toEqual({ screenshot_file: desktop.screenshot_out_file, screenshot_width: 3840 });
+    const reply = await saveImages(
+      JSON.stringify({
+        total: 1,
+        steps: [{ index: 0, tool: "click", ok: true, message: "Clicked" }],
+        observation: { state: { window_id: 2, pid: 1, snapshot_id: "s1", screenshot_file_path: observe.screenshot_out_file, tree_markdown: "- [0] button" } },
+      }),
+      dir,
+    );
+    expect(stepsReply(reply)).toContain(`screenshot_file: ${observe.screenshot_out_file}`);
+  } finally {
+    await rm(dirname(dir), { recursive: true, force: true });
   }
 });
 
@@ -1329,8 +1593,8 @@ it("Mac launch_app requires confirmed user-home prelaunch and preserves bypass f
   }
 });
 
-// #2891: a stale Accessibility entry keeps trust off after the grant flow.
-it("Mac Accessibility setup returns the stale-entry hint only while trust stays off", async () => {
+// #2891: a stale entry keeps trust off after the grant flow.
+it("Mac App control setup returns the steps as a hint only while trust stays off", async () => {
   const root = await mkdtemp(join(tmpdir(), "cua-ax-"));
   const origPlatform = process.platform;
   Object.defineProperty(process, "platform", {
@@ -1362,8 +1626,8 @@ it("Mac Accessibility setup returns the stale-entry hint only while trust stays 
       ctx,
     );
     expect(denied.permissions.accessibility).toBe(false);
-    expect(denied.hint).toContain("click - to remove it");
-    expect(denied.hint).toContain("may be stale");
+    expect(denied.hint).toContain("System & App Protection Override");
+    expect(denied.hint).toContain("On macOS 27.3 or later, don't remove it");
     trusted = true;
     const granted = await entry.handlers.requestPermission(
       { kind: "accessibility" },
@@ -1437,6 +1701,16 @@ describe("browser new-window and separate-instance guards", () => {
         platform: "linux",
       }),
     ).toMatch(/ctrl\+t/);
+    for (const step of [
+      { hotkey: { keys: "cmd+n" } },
+      { tool: "press_key", key: "n", modifiers: ["cmd"] },
+      { tool: "key", args: { key: "cmd+shift+n" } },
+      { hotkey: { keys: ["meta", "n"] } },
+    ])
+      expect(
+        blockedBrowserAction({ tool: "run_steps", input: { steps: [step] }, app: brave, platform: "darwin" }),
+        JSON.stringify(step),
+      ).toMatch(/Refused to open a new/);
 
     for (const allowed of [
       { tool: "invoke_menu", input: { path: ["File", "New Tab"] }, app: brave, platform: "darwin" },
@@ -1886,6 +2160,24 @@ describe("browser control detection and setup", () => {
     const cancelled = await pendingCall;
     expect(JSON.parse(cancelled.stdout ?? "").error).toBe("setup_cancelled");
   });
+
+  it("setup --browser says why when this computer doesn't have the Cloud thread (#4056)", async () => {
+    const fake = createFakePluginHost({
+      sdk: {
+        threads: {
+          get: async () => {
+            throw Object.assign(new Error("HTTP 404: Thread not found"), { status: 404 });
+          },
+        },
+      },
+      experimental_callHostRpc: () => null,
+    });
+    await computerUsePlugin(fake.bb);
+    const result = await fake.harness.runCli(["setup", "--browser"], { threadId: "thr_cloud" });
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.stdout ?? "").error).toBe("thread_not_here");
+    expect(fake.harness.pendingInteractions).toEqual([]);
+  });
 });
 
 describe("approval gate fail-closed and session isolation", () => {
@@ -2078,123 +2370,30 @@ describe("approval gate fail-closed and session isolation", () => {
   });
 
   it("forces host driver calls to use input.session and strips caller-supplied args.session", async () => {
-    const root = await mkdtemp(join(tmpdir(), "cua-session-"));
-    const driverDir = join(root, "cua-driver", DRIVER.version);
-    await mkdir(driverDir, { recursive: true });
-    await writeFile(join(driverDir, "cua-driver"), "#!/bin/sh\n");
-    const sha = createHash("sha256").update("#!/bin/sh\n").digest("hex");
-    await writeFile(
-      join(driverDir, "verified.json"),
-      JSON.stringify({ sha256: sha }),
-    );
-    const origPlatform = process.platform;
-    Object.defineProperty(process, "platform", {
-      value: "darwin",
-      configurable: true,
-    });
-    const servers: Array<ReturnType<typeof createServer>> = [];
     const sentToDriver: Array<{ tool: string; args: Record<string, unknown> }> = [];
-    proc.execFile = async (file, args) => {
-      if (file.endsWith("/cua-driver") && args[0] === "call") {
-        sentToDriver.push({
-          tool: args[3]!,
-          args: JSON.parse(args[4]!) as Record<string, unknown>,
-        });
-      }
-      return { stdout: "{}", stderr: "" };
-    };
-    proc.spawn = (_file, args) => {
-      const sock = args[args.indexOf("--socket") + 1];
-      if (sock) {
-        const server = createServer((s) => s.end());
-        server.listen(sock);
-        servers.push(server);
-      }
-      const fakeChild = Object.assign(new EventEmitter(), {
-        exitCode: null as number | null,
-        signalCode: null as string | null,
-        stdin: new EventEmitter(),
-        kill() {
-          fakeChild.exitCode = 0;
-          fakeChild.emit("exit", 0);
-        },
-      });
-      return fakeChild;
-    };
-    const entry = createHostEntry();
-    const ctx = {
-      signal: new AbortController().signal,
-      lifecycle: { signal: new AbortController().signal },
-      experimental_paths: { dataDir: root, tempDir: root },
-      experimental_retainWorker: () => ({ dispose: async () => undefined }),
-    } as Parameters<typeof entry.handlers.call>[1];
-    try {
-      await entry.handlers.call(
-        {
-          tool: "end_session",
-          args: { session: "cr-thr_victim-8" },
-          session: "cr-thr_attacker-8",
-          shotsKey: "thr_attacker",
-        },
-        ctx,
-      );
-      await entry.handlers.call(
-        {
-          tool: "kill_app",
-          args: { pid: 42, session: "cr-thr_victim-8" },
-          session: "cr-thr_attacker-8",
-          shotsKey: "thr_attacker",
-        },
-        ctx,
-      );
-      await entry.handlers.call(
-        {
-          tool: "bring_to_front",
-          args: { pid: 42, session: "cr-thr_victim-8" },
-          session: "cr-thr_attacker-8",
-          shotsKey: "thr_attacker",
-        },
-        ctx,
-      );
-      // Both read the thread's last capture, so they fail without its session (#3799).
-      const zoom = { window_id: 7, x1: 0, y1: 0, x2: 10, y2: 10 };
-      for (const [tool, args] of [
-        ["zoom", zoom],
-        ["parse_visual_regions", { capture_id: "c1" }],
-      ] as const) {
-        await entry.handlers.call(
-          {
-            tool,
-            args: { ...args },
-            session: "cr-thr_attacker-8",
-            shotsKey: "thr_attacker",
-          },
-          ctx,
-        );
-      }
-      expect(sentToDriver).toEqual([
-        { tool: "end_session", args: { session: "cr-thr_attacker-8" } },
-        { tool: "kill_app", args: { pid: 42, session: "cr-thr_attacker-8" } },
-        {
-          tool: "bring_to_front",
-          args: { pid: 42, session: "cr-thr_attacker-8" },
-        },
-        { tool: "zoom", args: { ...zoom, session: "cr-thr_attacker-8" } },
-        {
-          tool: "parse_visual_regions",
-          args: { capture_id: "c1", session: "cr-thr_attacker-8" },
-        },
-      ]);
-    } finally {
-      await entry.dispose?.();
-      for (const server of servers) server.close();
-      proc.execFile = null;
-      proc.spawn = null;
-      Object.defineProperty(process, "platform", {
-        value: origPlatform,
-        configurable: true,
-      });
-      await rm(root, { recursive: true, force: true });
-    }
+    const zoom = { window_id: 7, x1: 0, y1: 0, x2: 10, y2: 10 };
+    await withMacHost(
+      async (file, args) => {
+        if (file.endsWith("/cua-driver") && args[0] === "call")
+          sentToDriver.push({ tool: args[3]!, args: JSON.parse(args[4]!) as Record<string, unknown> });
+        return { stdout: "{}", stderr: "" };
+      },
+      async (call) => {
+        await call("end_session", { session: "cr-thr_victim-8" });
+        await call("kill_app", { pid: 42, session: "cr-thr_victim-8" });
+        await call("bring_to_front", { pid: 42, session: "cr-thr_victim-8" });
+        // Both read the thread's last capture, so they fail without its session (#3799).
+        await call("zoom", { ...zoom });
+        await call("parse_visual_regions", { capture_id: "c1" });
+      },
+    );
+    const session = "cr-thr_attacker-8";
+    expect(sentToDriver).toEqual([
+      { tool: "end_session", args: { session } },
+      { tool: "kill_app", args: { pid: 42, session } },
+      { tool: "bring_to_front", args: { pid: 42, session } },
+      { tool: "zoom", args: { ...zoom, session } },
+      { tool: "parse_visual_regions", args: { capture_id: "c1", session } },
+    ]);
   });
 });

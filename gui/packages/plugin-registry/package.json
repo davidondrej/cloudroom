@@ -33,7 +33,6 @@
     "react": "^19.0.0",
     "react-day-picker": "^10.0.1",
     "react-hook-form": "^7.80.0",
-    "recharts": "^2.15.4",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vitest": "^4.1.1"
   }

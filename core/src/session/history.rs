@@ -22,6 +22,8 @@ pub struct Api {
 #[derive(Debug)]
 pub enum ApiError {
     Status(u16, String),
+    /// HTTP 403 `sandbox_restricted`: a Default-environment loop sandbox lacks keys or Mac access and can ask to unlock.
+    Restricted(String),
     Network(String),
     /// A saved file holds different records than this journal: never overwritten, never acknowledged.
     Conflict,
@@ -31,9 +33,45 @@ impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Status(status, message) => write!(f, "HTTP {status}: {message}"),
+            Self::Restricted(message) => write!(f, "HTTP 403: {message}"),
             Self::Network(message) => write!(f, "unreachable: {message}"),
             Self::Conflict => f.write_str("conflicting history record"),
         }
+    }
+}
+
+/// Runs a website call; if it fails with `sandbox_restricted` during an interactive human turn, asks the user in chat
+/// to unlock full access for this thread and retries once on approval. Always maps any remaining `Restricted` back to
+/// `Status(403, _)` so callers only handle normal status errors.
+pub(crate) async fn with_unlock<F, Fut>(
+    m: &super::Manager,
+    session: Option<&str>,
+    action: &str,
+    detail: Option<&str>,
+    mut run: F,
+) -> Result<Value, ApiError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, ApiError>>,
+{
+    match run().await {
+        Err(ApiError::Restricted(message)) => {
+            let Some(session) = session else {
+                return Err(ApiError::Status(403, message));
+            };
+            let Some(asked) = crate::mac::pick::ask_access_unlock(m, session, action, detail).await
+            else {
+                return Err(ApiError::Status(403, message));
+            };
+            match asked {
+                Ok(()) => run().await.map_err(|e| match e {
+                    ApiError::Restricted(msg) => ApiError::Status(403, msg),
+                    other => other,
+                }),
+                Err(crate::mac::Failure(_, err_msg)) => Err(ApiError::Status(409, err_msg)),
+            }
+        }
+        other => other,
     }
 }
 
@@ -109,6 +147,9 @@ impl Api {
             .as_str()
             .unwrap_or("request failed")
             .to_owned();
+        if status == 403 && body["code"].as_str() == Some("sandbox_restricted") {
+            return Err(ApiError::Restricted(message));
+        }
         Err(ApiError::Status(status, message))
     }
 

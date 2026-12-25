@@ -13,10 +13,10 @@ import {
 } from "@/components/thread/terminal/useThreadTerminalController";
 import { COMPUTER } from "@cloudroom/domain/computer-name";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
-import { fetchWithAppSurface } from "@/lib/app-surface";
-import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 
 // A login that just ended may be new: copy it to Cloud now, not at this computer's
 // next wake (#1708). An older server answers 404, which changes nothing.
@@ -40,6 +40,14 @@ function closeTerminal(terminalId: string | null): void {
 const ANTIGRAVITY_LOGIN = /^agy acp --login\b/;
 const WINDOWS = typeof navigator !== "undefined" && navigator.platform.startsWith("Win");
 const PI_LOGIN_TOAST = "pi-login";
+// Logins that end by themselves once signed in, so closing one that still runs stops it early (#3475). Pi, `dsh web`,
+// an older Claude's `claude /login` and the rest stay open after signing in, or aren't known to end.
+const ENDS_ITSELF: Record<string, string> = {
+  "acp-antigravity": " acp --login",
+  "claude-code": " auth login",
+  codex: " login",
+  "acp-cursor": " login",
+};
 
 type LoginOutcome = PiSetupEvent["outcome"];
 type LoginOption = NonNullable<SystemProviderState["loginOptions"]>[number];
@@ -72,7 +80,11 @@ export function useProviderLogin(hostId: string | null, onDone: LoginRefresh) {
   const terminalId = useRef<string | null>(null);
   // Each start, close, and unmount ends the attempt before it: a terminal
   // that opens after that is closed, never shown.
-  const attempt = useRef<{ providerId: string; checking?: boolean } | null>(null);
+  const attempt = useRef<{
+    providerId: string;
+    checking?: boolean;
+    endsItself?: boolean;
+  } | null>(null);
   function finish(outcome: LoginOutcome | Promise<LoginOutcome> | void, failedExit = false) {
     const current = attempt.current;
     attempt.current = null;
@@ -113,7 +125,11 @@ export function useProviderLogin(hostId: string | null, onDone: LoginRefresh) {
       appToast.dismiss(PI_LOGIN_TOAST);
       reportPiSetup("login", "started");
     }
-    const current = { providerId };
+    const ending = ENDS_ITSELF[providerId];
+    const current = {
+      providerId,
+      endsItself: ending !== undefined && command.endsWith(ending),
+    };
     attempt.current = current;
     closeTerminal(terminalId.current);
     terminalId.current = null;
@@ -156,7 +172,7 @@ export function useProviderLogin(hostId: string | null, onDone: LoginRefresh) {
     if (providerId === "pi" && options?.length) setChooser({ options, select });
     else select();
   };
-  const close = (dismissed = false) => {
+  const close = (dismissed = false, exited = session?.status === "exited") => {
     if (chooser) {
       setChooser(null);
       finish("cancelled");
@@ -168,6 +184,10 @@ export function useProviderLogin(hostId: string | null, onDone: LoginRefresh) {
     setSession(null);
     setStarting(false);
     if (attempt.current === null) return;
+    if (attempt.current.endsItself && !exited)
+      appToast.message(
+        `${displayName} sign-in was closed before it finished. If you're still signed out, sign in again and keep this window open until it closes by itself.`,
+      );
     copyLoginsToCloud();
     if (isPi && dismissed) {
       finish("cancelled");
@@ -234,7 +254,7 @@ export function useProviderLogin(hostId: string | null, onDone: LoginRefresh) {
                   if (next.status !== "exited" || attempt.current === null) return;
                   if (next.exitCode === 0) {
                     if (!isPi) appToast.success(`Logged in to ${displayName}`);
-                    close();
+                    close(false, true);
                     return;
                   }
                   // Keep Pi's Done action alive even after an unsuccessful exit.

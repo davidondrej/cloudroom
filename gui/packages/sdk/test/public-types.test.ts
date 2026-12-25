@@ -403,6 +403,7 @@ type ExpectedThreadsKey =
   | "markRead"
   | "markUnread"
   | "move"
+  | "open"
   | "output"
   | "paneAction"
   | "pin"

@@ -8,19 +8,19 @@ import type {
   PluginDiffRendererProps,
 } from "@cloudroom/plugin-sdk";
 import { defaultResolvedCodeTheme } from "@cloudroom/domain";
-import { applyResolvedCodeTheme } from "@/lib/code-theme";
+import { applyResolvedCodeTheme } from "@/lib/theme/code-theme";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { resetAllCrashedPluginSlotsForTest } from "@/components/plugin/PluginSlotMount";
-import { resetDeprecatedAliasWarningsForTests } from "@/lib/plugin-sdk-deprecated-aliases";
+import { resetDeprecatedAliasWarningsForTests } from "@/lib/plugins/old-names";
 import { parseGitDiffFiles } from "@/components/diff/patch-utils";
 import { PluginDiff } from "@/components/plugin/PluginDiff";
 import {
   BUILT_IN_REPLACEMENT_PROVIDER,
   replacementProviderKey,
-} from "@/lib/plugin-replacement-preference";
+} from "@/lib/plugins/resolvers";
 import { diffRendererProviderAtom } from "./codeRendererProvider";
 import { DiffHost } from "./DiffHost";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
@@ -38,8 +38,8 @@ vi.mock("./RoomDiff", async () => {
       roomDiff.lastProps = props;
       return React.createElement(
         "div",
-        { "data-testid": "bb-diff" },
-        `bb diff ${String(props.view)}/${String(props.overflow)}`,
+        { "data-testid": "room-diff" },
+        `room diff ${String(props.view)}/${String(props.overflow)}`,
       );
     },
   };
@@ -116,7 +116,7 @@ afterEach(() => {
 });
 
 describe("DiffHost", () => {
-  it("skips BB's renderer and full-file enrichment when a replacement never delegates", async () => {
+  it("skips Cloudroom's renderer and full-file enrichment when a replacement never delegates", async () => {
     registerDiffRenderer((props) => {
       receivedProps.push(props);
       return <div data-testid="plugin-diff">plugin diff</div>;
@@ -141,7 +141,7 @@ describe("DiffHost", () => {
     );
   });
 
-  it("hands the replacement resolved semantic props, not BB's host-only inputs", async () => {
+  it("hands the replacement resolved semantic props, not Cloudroom's host-only inputs", async () => {
     registerDiffRenderer((props) => {
       receivedProps.push(props);
       return <div data-testid="plugin-diff">plugin diff</div>;
@@ -191,7 +191,7 @@ describe("DiffHost", () => {
     expect(reparsed?.hunks).toHaveLength(1);
   });
 
-  it("loads BB's renderer only when the replacement delegates", async () => {
+  it("loads Cloudroom's renderer only when the replacement delegates", async () => {
     registerDiffRenderer(({ path, Original }) =>
       path.endsWith(".ts") ? <Original /> : <div>plugin diff</div>,
     );
@@ -204,12 +204,12 @@ describe("DiffHost", () => {
       />,
     );
 
-    expect(await screen.findByTestId("bb-diff")).toBeDefined();
+    expect(await screen.findByTestId("room-diff")).toBeDefined();
     expect(roomDiff.loaded).toBe(true);
     expect(roomDiff.lastProps?.file).toBeDefined();
   });
 
-  it("honours a pin to BB's renderer without disabling the plugin", async () => {
+  it("honours a pin to Cloudroom's renderer without disabling the plugin", async () => {
     registerDiffRenderer((props) => {
       receivedProps.push(props);
       return <div data-testid="plugin-diff">plugin diff</div>;
@@ -227,7 +227,7 @@ describe("DiffHost", () => {
       </JotaiProvider>,
     );
 
-    expect(await screen.findByTestId("bb-diff")).toBeDefined();
+    expect(await screen.findByTestId("room-diff")).toBeDefined();
     expect(receivedProps).toHaveLength(0);
   });
 
@@ -268,7 +268,7 @@ describe("DiffHost", () => {
     expect(screen.queryByTestId("aardvark-diff")).toBeNull();
   });
 
-  it("falls back to BB's renderer when the replacement crashes", async () => {
+  it("falls back to Cloudroom's renderer when the replacement crashes", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
     registerDiffRenderer(() => {
@@ -283,13 +283,13 @@ describe("DiffHost", () => {
       />,
     );
 
-    expect(await screen.findByTestId("bb-diff")).toBeDefined();
+    expect(await screen.findByTestId("room-diff")).toBeDefined();
   });
 
-  it("uses BB's renderer with resolved presentation defaults when nothing is registered", async () => {
+  it("uses Cloudroom's renderer with resolved presentation defaults when nothing is registered", async () => {
     render(<DiffHost file={parseFixture()} fullFileContents={null} />);
 
-    await screen.findByTestId("bb-diff");
+    await screen.findByTestId("room-diff");
     expect(roomDiff.lastProps?.view).toBe("unified");
     expect(roomDiff.lastProps?.overflow).toBe("scroll");
     expect(roomDiff.lastProps?.showLineNumbers).toBe(true);
@@ -297,7 +297,7 @@ describe("DiffHost", () => {
 });
 
 describe("experimental_Diff", () => {
-  it("shares the replacement with BB's own surfaces", async () => {
+  it("shares the replacement with Cloudroom's own surfaces", async () => {
     registerDiffRenderer((props) => {
       receivedProps.push(props);
       return <div data-testid="plugin-diff">plugin diff</div>;
@@ -332,7 +332,7 @@ describe("experimental_Diff", () => {
     expect(patch).not.toContain("\r");
   });
 
-  it("defers complete-file enrichment to BB's lazy renderer", async () => {
+  it("defers complete-file enrichment to Cloudroom's lazy renderer", async () => {
     render(
       <PluginDiff
         patch={PATCH}
@@ -341,7 +341,7 @@ describe("experimental_Diff", () => {
       />,
     );
 
-    await screen.findByTestId("bb-diff");
+    await screen.findByTestId("room-diff");
     const file = roomDiff.lastProps?.file as ReturnType<
       typeof parseFixture
     > | null;
@@ -355,13 +355,13 @@ describe("experimental_Diff", () => {
     render(<PluginDiff patch="not a patch at all" path="notes.txt" />);
 
     expect(screen.getByText("not a patch at all")).toBeDefined();
-    expect(screen.queryByTestId("bb-diff")).toBeNull();
+    expect(screen.queryByTestId("room-diff")).toBeNull();
     expect(roomDiff.loaded).toBe(false);
   });
 });
 
 describe("DiffHost experimental_Original alias", () => {
-  it("delegates to BB's renderer through the alias and warns once across renders", async () => {
+  it("delegates to Cloudroom's renderer through the alias and warns once across renders", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     let renders = 0;
     registerDiffRenderer(({ experimental_Original: LegacyOriginal }) => {
@@ -380,7 +380,7 @@ describe("DiffHost experimental_Original alias", () => {
         fullFileContents={null}
       />,
     );
-    expect(await screen.findByTestId("bb-diff")).toBeDefined();
+    expect(await screen.findByTestId("room-diff")).toBeDefined();
     expect(roomDiff.lastProps?.view).toBe("unified");
 
     rerender(
@@ -391,7 +391,7 @@ describe("DiffHost experimental_Original alias", () => {
         view="split"
       />,
     );
-    expect(await screen.findByText("bb diff split/scroll")).toBeDefined();
+    expect(await screen.findByText("room diff split/scroll")).toBeDefined();
     expect(renders).toBe(2);
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn).toHaveBeenCalledWith(
@@ -411,7 +411,7 @@ describe("DiffHost experimental_Original alias", () => {
       />,
     );
 
-    expect(await screen.findByTestId("bb-diff")).toBeDefined();
+    expect(await screen.findByTestId("room-diff")).toBeDefined();
     expect(warn).not.toHaveBeenCalled();
   });
 });

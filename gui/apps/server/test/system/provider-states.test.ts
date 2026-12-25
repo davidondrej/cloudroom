@@ -74,6 +74,7 @@ describe("getProviderStates", () => {
         "pi",
         "acp-hermes-agent",
         "acp-cursor",
+        "acp-dsh",
       ]);
       expect(result.providers).toEqual(
         expect.arrayContaining([
@@ -192,6 +193,7 @@ describe("getProviderStates", () => {
         "acp-hermes-agent",
         "acp-cursor",
         "acp-opencode",
+        "acp-dsh",
       ]);
       expect(result.providers[0]).toMatchObject({
         providerId: "claude-code",
@@ -345,7 +347,7 @@ describe("getProviderStates", () => {
         INSTALLED_ONLY_PROVIDER_IDS.size,
       );
       expect(healthCwds.filter((cwd) => cwd !== undefined)).toEqual(
-        Array(6).fill(environment.path),
+        Array(7).fill(environment.path),
       );
     });
   });

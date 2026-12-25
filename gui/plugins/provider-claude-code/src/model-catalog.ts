@@ -9,11 +9,7 @@ import {
   claudeModelLabel,
 } from "./model-catalog-data.js";
 
-export function cloneReasoningEfforts(
-  efforts: readonly ModelReasoningEffort[],
-): ModelReasoningEffort[] {
-  return efforts.map((effort) => ({ ...effort }));
-}
+export { DEFAULT_CLAUDE_CODE_MODEL };
 
 export interface ClaudeCodeCatalogEntry {
   id: string;
@@ -25,18 +21,22 @@ export interface ClaudeCodeCatalogEntry {
   minimumCliVersion?: string;
 }
 
-export const CLAUDE_XHIGH_CAPABLE_REASONING_EFFORTS: readonly ModelReasoningEffort[] =
-  CLAUDE_XHIGH_CAPABLE_REASONING_EFFORT_DATA.map((effort) => ({ ...effort }));
+export function cloneReasoningEfforts(
+  efforts: readonly ModelReasoningEffort[],
+): ModelReasoningEffort[] {
+  return efforts.map((item) => ({ ...item }));
+}
 
-export { DEFAULT_CLAUDE_CODE_MODEL };
+export const CLAUDE_XHIGH_CAPABLE_REASONING_EFFORTS: readonly ModelReasoningEffort[] =
+  cloneReasoningEfforts(CLAUDE_XHIGH_CAPABLE_REASONING_EFFORT_DATA);
 
 export const CLAUDE_CODE_ACTIVE_CATALOG: readonly ClaudeCodeCatalogEntry[] =
-  CLAUDE_CODE_ACTIVE_CATALOG_DATA.map((entry) => ({
-    id: entry.model,
-    model: entry.model,
-    displayName: claudeModelLabel(entry.model) ?? entry.model,
-    description: entry.description,
+  CLAUDE_CODE_ACTIVE_CATALOG_DATA.map((item) => ({
+    defaultReasoningEffort: item.defaultReasoningEffort,
+    description: item.description,
+    displayName: claudeModelLabel(item.model) ?? item.model,
+    id: item.model,
+    minimumCliVersion: item.minimumCliVersion,
+    model: item.model,
     supportedReasoningEfforts: CLAUDE_XHIGH_CAPABLE_REASONING_EFFORTS,
-    defaultReasoningEffort: entry.defaultReasoningEffort,
-    minimumCliVersion: entry.minimumCliVersion,
   }));

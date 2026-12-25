@@ -102,6 +102,9 @@ pub(crate) enum Signal {
         outcome: String,
         effect: Option<String>,
         duration_ms: u64,
+        steps: Option<u32>,
+        failed_step: Option<u32>,
+        phase: Option<String>,
     },
     /// Tokens one session spent since its last usage reading, about once a turn (session/tokens.rs). Counts only.
     Tokens {

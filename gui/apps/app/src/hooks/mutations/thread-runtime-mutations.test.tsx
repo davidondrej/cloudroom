@@ -10,8 +10,8 @@ import type {
 import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { makeThreadQueuedMessage as makeThreadQueuedMessageFixture } from "@cloudroom/test-helpers/domain-fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { RoomHttpError, sdk } from "@/lib/sdk";
-import { wsManager } from "@/lib/ws";
+import { RoomHttpError, sdk } from "@/lib/net/sdk";
+import { wsManager } from "@/lib/net/socket";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import {
   makeThreadResponse as makeThreadResponseFixture,
@@ -33,8 +33,8 @@ import {
   useSendThreadMessage,
 } from "./thread-runtime-mutations";
 
-vi.mock("@/lib/sdk", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/sdk")>();
+vi.mock("@/lib/net/sdk", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/net/sdk")>();
   return {
     ...actual,
     sdk: {
@@ -55,7 +55,7 @@ vi.mock("@/lib/sdk", async (importOriginal) => {
   };
 });
 
-vi.mock("@/lib/ws", () => ({
+vi.mock("@/lib/net/socket", () => ({
   wsManager: {
     getConnectionState: vi.fn(() => "connected"),
   },

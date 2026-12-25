@@ -38,15 +38,15 @@ import type {
   PromptDraftAttachment,
   PromptDraftContext,
 } from "@cloudroom/client-core";
-import { RoomHttpError, sdk } from "@/lib/sdk";
+import { RoomHttpError, sdk } from "@/lib/net/sdk";
 import { CURSOR_ONE_WAY, teleportLocalLabel } from "@/components/thread/ThreadActionsMenu";
 import type { TypeaheadConfig } from "@/components/promptbox/PromptBoxInternal";
 import type { PluginComposerHost } from "@/components/plugin/plugin-composer-host";
-import { setComposerTextEffect } from "@/lib/composer-text-effects";
+import { setComposerTextEffect } from "@/lib/composer/registry";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import type { ChildThreadPendingAttention } from "@/hooks/queries/child-thread-pending-interactions";
 import {
   ThreadDetailPromptArea,
@@ -149,6 +149,7 @@ vi.mock("@/components/promptbox/FollowUpPromptBox", async () => {
         message: string;
         onChangeMessage: (message: string, mentions: []) => void;
         onEscape?: () => void;
+        onHardQueueSubmit?: () => void;
         onModifierSubmit: () => void;
         onSubmit: () => void;
         submitLabel?: string;
@@ -345,6 +346,11 @@ vi.mock("@/components/promptbox/FollowUpPromptBox", async () => {
             {composer.canModifierSubmit ? (
               <button type="button" onClick={composer.onModifierSubmit}>
                 Modifier submit
+              </button>
+            ) : null}
+            {composer.onHardQueueSubmit ? (
+              <button type="button" onClick={composer.onHardQueueSubmit}>
+                Hard queue
               </button>
             ) : null}
             {composer.onEscape ? (
@@ -756,6 +762,7 @@ vi.mock("@/hooks/mutations/thread-runtime-mutations", () => ({
 
 vi.mock("@/hooks/mutations/thread-state-mutations", () => ({
   useSaveThreadModel: () => ({ save: mocks.saveThreadModel, pendingModel: null }),
+  useThreadSpeed: (_id: string, saved: unknown) => [saved, vi.fn()],
   useUpdateThread: () => ({ mutate: mocks.updateThreadMutate }),
   useUnarchiveThread: () => ({
     isPending: false,
@@ -786,6 +793,7 @@ vi.mock("@/hooks/queries/thread-default-execution-options-query", () => ({
 vi.mock("@/hooks/queries/thread-queries", () => ({
   getLatestPendingInteraction: (interactions: readonly PendingInteraction[]) =>
     interactions.at(-1) ?? null,
+  useThread: () => ({ data: undefined }),
   useThreadPromptHistory: (threadId: string, options: unknown) => {
     mocks.useThreadPromptHistory(threadId, options);
     return { data: [] };
@@ -1429,6 +1437,31 @@ describe("ThreadDetailPromptArea", () => {
     expect(stack.nextElementSibling).toBe(composer);
   });
 
+  it("hard-queues a Cloud follow-up with the Cloud model and settings, not this Mac's", async () => {
+    mocks.defaultExecutionOptions = {
+      model: "gpt-5", permissionMode: "auto", reasoningLevel: "medium",
+      serviceTier: "default", source: "client/turn/requested",
+    };
+    mocks.promptDraft.text = "After the children finish";
+    const thread = makeThread({ executionTarget: "cloud", status: "idle" });
+    const key = ["cloudroom-thread", thread.id];
+    testQueryClient.setQueryDefaults(key, { staleTime: Infinity });
+    testQueryClient.setQueryData(key, {
+      sessionId: "cloud-session", paused: false, failedStart: false,
+      model: "gpt-6-astra", reasoning: "high", error: null, pendingDelivery: 0,
+    });
+    renderPromptArea({ thread });
+
+    fireEvent.click(screen.getByRole("button", { name: "Hard queue" }));
+
+    await waitFor(() => {
+      expect(mocks.createQueuedMessageMutateAsync).toHaveBeenCalledWith(expect.objectContaining({
+        id: thread.id, model: "gpt-6-astra", reasoningLevel: "high", permissionMode: "full",
+        serviceTier: "default", hardQueue: true,
+      }));
+    });
+  });
+
   it("sends the next queued message with the modifier shortcut after a stopped thread becomes idle", async () => {
     mocks.queuedMessages = [makeQueuedMessage()];
 
@@ -1791,10 +1824,12 @@ describe("ThreadDetailPromptArea", () => {
       kind: "queued-message",
       queuedMessageId: "qmsg_1",
     });
+    expect(staleHost?.isOpen?.()).toBe(true);
 
     fireEvent.click(
       screen.getByRole("button", { name: "Edit queued message 2" }),
     );
+    expect(staleHost?.isOpen?.()).toBe(false);
     inlineEditor = within(screen.getByTestId("inline-queued-message-editor"));
     expect(inlineEditor.getByTestId("plugin-composer-scope").textContent).toBe(
       "queued-message:qmsg_2",
@@ -2185,7 +2220,7 @@ describe("ThreadDetailPromptArea", () => {
     expect(screen.getByTestId("selected-model").textContent).toBe(
       "claude-opus-4-8",
     );
-    expect(screen.getByText("Model fallback")).toBeTruthy();
+    expect(screen.getByText("Downgraded to Opus 4.8")).toBeTruthy();
   });
 
   it("switches the harness in place instead of starting a new thread (ADR 0211)", () => {
@@ -2399,14 +2434,13 @@ describe("ThreadDetailPromptArea", () => {
 
 describe("/teleport to Local (#4395)", () => {
   const spies: { mockRestore: () => void }[] = [];
-  const sendTeleport = (providerId: string, confirmed: boolean) => {
+  const sendTeleport = (providerId: string) => {
     const move = vi.spyOn(sdk.cloudroom, "teleportLocal").mockResolvedValue({ conflicts: 0 });
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(confirmed);
-    spies.push(move, confirm);
+    spies.push(move);
     mocks.promptDraft.text = "/teleport";
     renderPromptArea({ thread: makeThread({ executionTarget: "cloud", providerId }) });
     fireEvent.click(screen.getByRole("button", { name: "Submit composer" }));
-    return { move, confirm };
+    return move;
   };
   afterEach(() => spies.splice(0).forEach((spy) => spy.mockRestore()));
 
@@ -2415,22 +2449,25 @@ describe("/teleport to Local (#4395)", () => {
     expect(teleportLocalLabel({ providerId: "codex" })).toBe("Teleport to Local");
   });
 
-  it("asks first for a Cursor Cloud thread; cancel moves and sends nothing and keeps the draft", () => {
-    const { move, confirm } = sendTeleport("acp-cursor", false);
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining(CURSOR_ONE_WAY));
+  it("asks first for a Cursor Cloud thread; cancel moves and sends nothing and keeps the draft", async () => {
+    const move = sendTeleport("acp-cursor");
+    expect(await screen.findByText(CURSOR_ONE_WAY)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByText(CURSOR_ONE_WAY)).toBeNull());
     expect(move).not.toHaveBeenCalled();
     expect(mocks.promptDraft.clearIfCurrentMatches).not.toHaveBeenCalled();
     expect(mocks.sendMessageMutateAsync).not.toHaveBeenCalled();
   });
 
   it("moves a Cursor Cloud thread once confirmed", async () => {
-    const { move } = sendTeleport("acp-cursor", true);
+    const move = sendTeleport("acp-cursor");
+    fireEvent.click(await screen.findByRole("button", { name: "Teleport" }));
     await waitFor(() => expect(move).toHaveBeenCalledWith("thr_1"));
   });
 
   it("moves other agents' Cloud threads without asking, as before", async () => {
-    const { move, confirm } = sendTeleport("codex", true);
+    const move = sendTeleport("codex");
     await waitFor(() => expect(move).toHaveBeenCalledWith("thr_1"));
-    expect(confirm).not.toHaveBeenCalled();
+    expect(screen.queryByText(CURSOR_ONE_WAY)).toBeNull();
   });
 });

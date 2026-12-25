@@ -1,4 +1,4 @@
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, desc, eq, gt, sql } from "drizzle-orm";
 import {
   appendStoredThreadEventsInTransaction,
   createEventId,
@@ -23,6 +23,7 @@ import {
   getThreadEventScopeTurnId,
   isStandaloneBuiltinCompactCommand,
   parseStoredThreadEvent,
+  permissionModeSchema,
   resolveSystemErrorReconnectProgress,
   systemErrorEventDataSchema,
   THREAD_HARNESS_SWITCH_OPERATION,
@@ -1065,6 +1066,41 @@ export function switchedProviderSince(
   return firstProviderSwitch(deps, threadId, since) !== undefined;
 }
 
+function providerSwitch(threadId: string) {
+  return and(
+    eq(events.threadId, threadId),
+    eq(events.type, "system/operation"),
+    sql`json_extract(${events.data}, '$.operation') IN (${THREAD_HARNESS_SWITCH_OPERATION}, ${THREAD_MODEL_SELECTION_OPERATION})`,
+    sql`json_extract(${events.data}, '$.metadata.from') IS NOT json_extract(${events.data}, '$.metadata.to')`,
+  );
+}
+
+/** Before the first Local turn, the switch holds the mode the new agent was checked against (#2365). */
+export function initialSwitchPermissionMode(
+  deps: Pick<AppDeps, "db">,
+  thread: Pick<Thread, "id" | "executionTarget" | "providerId" | "status">,
+) {
+  if (thread.executionTarget === "cloud") return undefined;
+  if (thread.status === "pending") return undefined;
+  const row = deps.db
+    .select({
+      mode: sql`json_extract(${events.data}, '$.metadata.permissionMode')`,
+    })
+    .from(events)
+    .where(
+      and(
+        providerSwitch(thread.id),
+        sql`json_extract(${events.data}, '$.status') = 'completed'`,
+        sql`json_type(${events.data}, '$.metadata.from') = 'text'`,
+        sql`json_extract(${events.data}, '$.metadata.to') = ${thread.providerId}`,
+      ),
+    )
+    .orderBy(desc(events.sequence))
+    .limit(1)
+    .get();
+  return permissionModeSchema.safeParse(row?.mode).data;
+}
+
 function firstProviderSwitch(
   deps: Pick<AppDeps, "db">,
   threadId: string,
@@ -1077,13 +1113,10 @@ function firstProviderSwitch(
     .from(events)
     .where(
       and(
-        eq(events.threadId, threadId),
-        eq(events.type, "system/operation"),
+        providerSwitch(threadId),
         "sequence" in since
           ? gt(events.sequence, since.sequence)
           : gt(events.createdAt, since.at),
-        sql`json_extract(${events.data}, '$.operation') IN (${THREAD_HARNESS_SWITCH_OPERATION}, ${THREAD_MODEL_SELECTION_OPERATION})`,
-        sql`json_extract(${events.data}, '$.metadata.from') IS NOT json_extract(${events.data}, '$.metadata.to')`,
       ),
     )
     .orderBy(events.sequence)

@@ -21,17 +21,10 @@ export const syncedStateSchema = z.object({
 export const CLOUD_DIRECTOR_PROVIDERS = new Set([
   "codex",
   "pi",
+  "uncensored",
   "claude-code",
-  "acp-cursor",
-  "acp-fx",
-  "acp-opencode",
-  "acp-hermes-agent",
-  "acp-devin",
-  "acp-droid",
-  "acp-kimi",
-  "acp-antigravity",
-  "acp-openclaw",
-  "acp-agent-zero",
+  ...["cursor", "fx", "opencode", "hermes-agent", "devin", "droid", "kimi",
+    "antigravity", "openclaw", "agent-zero", "a0lite", "dsh"].map((id) => `acp-${id}`),
 ]);
 
 export interface CloudStatusLike {
@@ -40,25 +33,38 @@ export interface CloudStatusLike {
   signedOut?: boolean;
   selfHosted?: boolean;
   cloudPaused?: boolean;
-  cloudLimit?: unknown;
+  cloudLimit?: { kind: string } | null;
+  planUsage?: { credits: number | null; creditsLimit: number; extraCredits?: number } | null;
   cloudQueue?: unknown;
   cloudCapacity?: unknown;
 }
 
+export function outOfCredits(status: CloudStatusLike | null): boolean {
+  const usage = status?.planUsage;
+  return status?.cloudLimit?.kind === "credits" || Boolean(usage && usage.credits !== null && usage.credits >= usage.creditsLimit && !usage.extraCredits);
+}
+
 /** True when this account can run the Director in Cloud right now. Any missing requirement silently falls back to Local. */
-export function canRunDirectorInCloud(status: CloudStatusLike | null | undefined, providerId: string): boolean {
+export function canRunDirectorInCloud(
+  status: CloudStatusLike | null | undefined,
+  providerId: string,
+  cloudAuthOk = true,
+): boolean {
+  if (!cloudAuthOk) return false;
   if (!status || !status.account?.id || status.ready !== true) return false;
   if (status.signedOut || status.selfHosted || status.cloudPaused) return false;
   if (status.cloudLimit || status.cloudQueue || status.cloudCapacity) return false;
   return CLOUD_DIRECTOR_PROVIDERS.has(providerId);
 }
 
+export const creditRetrySchema = z.object({ at: z.number(), until: z.number() }).nullable().optional();
+
 const remoteStateSchema = z.object({
   role: z.string().nullable().optional(),
   spawnRole: z.string().nullable().optional(),
   seen: z.record(z.string(), z.number()).optional(),
   last: z.object({ at: z.number(), text: z.string() }).nullable().optional(),
-  subject: z.object({ threadId: z.string(), title: z.string(), project: z.string(), at: z.number(), open: z.boolean() }).nullable().optional(),
+  subject: z.object({ threadId: z.string(), title: z.string(), project: z.string(), at: z.number(), open: z.boolean(), listed: z.record(z.string(), z.number()).optional() }).nullable().optional(),
   spentTurn: z.union([z.string(), z.number()]).nullable().optional(),
   scanPending: z.object({ scannedThreads: z.number(), at: z.number(), projects: z.array(z.string()).optional() }).nullable().optional(),
   scans: scansMapSchema.optional(),
@@ -66,6 +72,7 @@ const remoteStateSchema = z.object({
   offeredMilestones: z.array(z.number().int().positive()).optional(),
   synced: syncedStateSchema.nullable().catch(null).optional(),
   activeAgent: agentSpecSchema.nullable().catch(null).optional(),
+  creditRetry: creditRetrySchema,
   limitedAgents: z.record(z.string(), z.number()).catch({}).optional(),
 }).passthrough();
 

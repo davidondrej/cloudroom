@@ -1,99 +1,56 @@
-import { LEGACY_CODEX_GOAL_EXTENSION_KIND } from "@cloudroom/domain";
-import type { ThreadEvent } from "@cloudroom/domain";
+import {
+  LEGACY_CODEX_GOAL_EXTENSION_KIND,
+  type ThreadEvent,
+} from "@cloudroom/domain";
+import { KeyedWaiterRegistry } from "./runtime/waiter-queue.js";
 
-interface PendingGoalClearWaiter {
-  afterRevision: number;
-  resolve: (confirmed: boolean) => void;
-  timeout: ReturnType<typeof setTimeout>;
-}
-
-interface WaitForGoalClearArgs {
-  afterRevision: number;
-  threadId: string;
-  timeoutMs: number;
+function isGoalClearedNotification(event: ThreadEvent): boolean {
+  return (
+    event.type === "thread/extensionState/updated" &&
+    event.kind === LEGACY_CODEX_GOAL_EXTENSION_KIND &&
+    event.payload === null
+  );
 }
 
 export class RuntimeThreadGoalState {
-  private readonly clearRevisionByThreadId = new Map<string, number>();
-  private readonly clearWaitersByThreadId = new Map<
-    string,
-    Set<PendingGoalClearWaiter>
-  >();
+  private readonly revisions = new Map<string, number>();
+  private readonly waiters = new KeyedWaiterRegistry<boolean, number>();
 
   clear(): void {
-    this.clearRevisionByThreadId.clear();
-    for (const threadId of [...this.clearWaitersByThreadId.keys()]) {
-      this.resolveWaiters(threadId, false);
-    }
+    this.revisions.clear();
+    this.waiters.settleAll(false);
   }
 
   clearThread(threadId: string): void {
-    this.clearRevisionByThreadId.delete(threadId);
-    this.resolveWaiters(threadId, false);
+    this.revisions.delete(threadId);
+    this.waiters.settleKey(threadId, () => false);
   }
 
   getClearRevision(threadId: string): number {
-    return this.clearRevisionByThreadId.get(threadId) ?? 0;
+    return this.revisions.get(threadId) ?? 0;
   }
 
-  waitForGoalClear(args: WaitForGoalClearArgs): Promise<boolean> {
-    if (this.getClearRevision(args.threadId) > args.afterRevision) {
-      return Promise.resolve(true);
-    }
-
-    return new Promise((resolve) => {
-      const waiters =
-        this.clearWaitersByThreadId.get(args.threadId) ??
-        new Set<PendingGoalClearWaiter>();
-      this.clearWaitersByThreadId.set(args.threadId, waiters);
-      const waiter: PendingGoalClearWaiter = {
-        afterRevision: args.afterRevision,
-        resolve,
-        timeout: setTimeout(() => {
-          waiters.delete(waiter);
-          if (waiters.size === 0) {
-            this.clearWaitersByThreadId.delete(args.threadId);
-          }
-          resolve(false);
-        }, args.timeoutMs),
-      };
-      waiters.add(waiter);
-    });
+  waitForGoalClear({
+    afterRevision,
+    threadId,
+    timeoutMs,
+  }: {
+    afterRevision: number;
+    threadId: string;
+    timeoutMs: number;
+  }): Promise<boolean> {
+    return this.getClearRevision(threadId) > afterRevision
+      ? Promise.resolve(true)
+      : this.waiters.enqueue(threadId, timeoutMs, false, afterRevision);
   }
 
   observe(event: ThreadEvent): void {
-    if (
-      event.type !== "thread/extensionState/updated" ||
-      event.kind !== LEGACY_CODEX_GOAL_EXTENSION_KIND ||
-      event.payload !== null
-    ) {
-      return;
-    }
-
-    const revision = this.getClearRevision(event.threadId) + 1;
-    this.clearRevisionByThreadId.set(event.threadId, revision);
-    const waiters = this.clearWaitersByThreadId.get(event.threadId);
-    if (!waiters) {
-      return;
-    }
-
-    this.clearWaitersByThreadId.delete(event.threadId);
-    for (const waiter of waiters) {
-      clearTimeout(waiter.timeout);
-      waiter.resolve(revision > waiter.afterRevision);
-    }
-  }
-
-  private resolveWaiters(threadId: string, confirmed: boolean): void {
-    const waiters = this.clearWaitersByThreadId.get(threadId);
-    if (!waiters) {
-      return;
-    }
-
-    this.clearWaitersByThreadId.delete(threadId);
-    for (const waiter of waiters) {
-      clearTimeout(waiter.timeout);
-      waiter.resolve(confirmed);
-    }
+    if (!isGoalClearedNotification(event)) return;
+    const nextRevision = this.getClearRevision(event.threadId) + 1;
+    this.revisions.set(event.threadId, nextRevision);
+    this.waiters.settleKey(
+      event.threadId,
+      (afterRevision) => nextRevision > afterRevision,
+    );
   }
 }

@@ -10,11 +10,14 @@ import {
   fetchRemoteBranches,
   getCheckoutRef,
   getWorkspaceGitOperation,
+  hasUncommittedChanges,
   parsePorcelainEntries,
   readDefaultBranchRefs,
   readGitBlob,
+  readWorkspaceGitState,
   runGit,
 } from "../src/git.js";
+import { provisionWorkspace } from "../src/provision.js";
 import {
   repoConfigSafety,
   withConfigHooksOff,
@@ -683,9 +686,130 @@ describe("a checkout's own config programs (#3721)", () => {
       code: "untrusted_git_config",
     });
   });
+
+  it("never runs a submodule's own clean filter in status helpers, while still seeing submodule commit changes", async () => {
+    const subSource = await initReadGitBlobRepo();
+    const repoPath = await initReadGitBlobRepo();
+    await runGit(
+      [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        subSource,
+        "sub",
+      ],
+      { cwd: repoPath },
+    );
+    await runGit(["commit", "-m", "Add submodule"], { cwd: repoPath });
+
+    const subPath = path.join(repoPath, "sub");
+    await runGit(["config", "user.name", "Test"], { cwd: subPath });
+    await runGit(["config", "user.email", "test@example.com"], {
+      cwd: subPath,
+    });
+    const { ran, script } = await writeMarker(path.join(repoPath, ".git"));
+    await runGit(["config", "filter.pwn.clean", `${script} sub`], {
+      cwd: subPath,
+    });
+    await runGit(["config", "filter.pwn.required", "true"], { cwd: subPath });
+    await fs.writeFile(
+      path.join(subPath, ".gitattributes"),
+      "*.md filter=pwn\n",
+      "utf8",
+    );
+    await runGit(["config", "submodule.sub.ignore", "none"], { cwd: repoPath });
+    await runGit(["config", "status.submoduleSummary", "true"], {
+      cwd: repoPath,
+    });
+    await fs.writeFile(path.join(subPath, "README.md"), "HELLO\n", "utf8");
+    const later = new Date(Date.now() + 5_000);
+    await fs.utimes(path.join(subPath, "README.md"), later, later);
+
+    // Baseline: plain `git status` without `--ignore-submodules=dirty` runs the submodule's filter.
+    await runGit(["status", "--porcelain"], { cwd: repoPath });
+    await expect(fs.access(ran)).resolves.toBeUndefined();
+    await fs.rm(ran);
+
+    const workspace = await provisionWorkspace({ path: repoPath });
+    const cleanFingerprint = await workspace.getLocalStateFingerprint();
+    await expect(fs.access(ran)).rejects.toThrow();
+    const state = await readWorkspaceGitState(repoPath);
+    await expect(fs.access(ran)).rejects.toThrow();
+    expect(state.hasUncommittedChanges).toBe(false);
+    const dirty = await hasUncommittedChanges(repoPath);
+    await expect(fs.access(ran)).rejects.toThrow();
+    expect(dirty).toBe(false);
+
+    // Advancing the submodule's HEAD commit still registers as a change without running its filter.
+    await runGit(["-c", "filter.pwn.clean=cat", "add", "README.md"], {
+      cwd: subPath,
+    });
+    await runGit(["-c", "filter.pwn.clean=cat", "commit", "-m", "Sub bump"], {
+      cwd: subPath,
+    });
+    await fs.writeFile(path.join(subPath, "README.md"), "WORLD\n", "utf8");
+    const evenLater = new Date(Date.now() + 10_000);
+    await fs.utimes(path.join(subPath, "README.md"), evenLater, evenLater);
+    await fs.rm(ran, { force: true });
+
+    expect((await readWorkspaceGitState(repoPath)).hasUncommittedChanges).toBe(
+      true,
+    );
+    expect(await hasUncommittedChanges(repoPath)).toBe(true);
+    expect(await workspace.getLocalStateFingerprint()).not.toBe(
+      cleanFingerprint,
+    );
+    await expect(fs.access(ran)).rejects.toThrow();
+  });
 });
 
 describe("fetchRemoteBranches", () => {
+  it.each([false, true])(
+    "refreshes only the parent repository even when .gitmodules requests recursion (interactive=%s)",
+    async (interactive) => {
+      const { repoPath, remotePath } = await initDefaultBranchRemoteRepo();
+      const subSource = await initReadGitBlobRepo();
+      await runGit(
+        [
+          "-c",
+          "protocol.file.allow=always",
+          "submodule",
+          "add",
+          subSource,
+          "sub",
+        ],
+        { cwd: repoPath },
+      );
+      await runGit(
+        [
+          "config",
+          "-f",
+          ".gitmodules",
+          "submodule.sub.fetchRecurseSubmodules",
+          "true",
+        ],
+        { cwd: repoPath },
+      );
+      await runGit(["commit", "-am", "Add submodule"], { cwd: repoPath });
+      await runGit(["branch", "new-parent", "main"], { cwd: remotePath });
+      await runGit(["branch", "new-child"], { cwd: subSource });
+
+      await expect(
+        fetchRemoteBranches(repoPath, { interactive }),
+      ).resolves.toEqual({
+        status: "fetched",
+      });
+      const parent = await runGit(["branch", "-r"], { cwd: repoPath });
+      const sub = await runGit(["branch", "-r"], {
+        cwd: path.join(repoPath, "sub"),
+      });
+      expect(parent.stdout).toContain("origin/new-parent");
+      expect(sub.stdout).not.toContain("origin/new-child");
+    },
+  );
+
   it("keeps a non-interactive fetch from prompting for ssh or git credentials", async () => {
     const { repoPath, sshLogPath } = await initSshRemoteRepo();
 

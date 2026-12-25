@@ -17,7 +17,9 @@ export const PI_RUNTIME_DEPS = [
   "typebox",
   "undici",
   "@silvia-odwyer/photon-node",
+  "quickjs-wasi", // codemode (MCP tool calls) loads quickjs-wasi/quickjs.wasm
 ];
+const piWasm = (pi) => join(pi, "node_modules/quickjs-wasi/quickjs.wasm");
 const gitCommit = "03b41523c576f26ad34085378717a0c1b287470f";
 const pythonRelease = "https://github.com/astral-sh/python-build-standalone/releases/download/20260510/";
 const archives = [
@@ -114,6 +116,7 @@ export async function preparePi() {
   if (
     existsSync(targetPkg) &&
     existsSync(cli) &&
+    existsSync(piWasm(target)) &&
     PI_RUNTIME_DEPS.every((dep) =>
       existsSync(join(target, "node_modules", dep, "package.json")),
     )
@@ -162,6 +165,7 @@ export async function preparePi() {
     await cp(from, join(target, "node_modules", dep), { recursive: true });
   }
   await rm(staging, { recursive: true, force: true });
+  if (!existsSync(piWasm(target))) throw new Error("Bundled Pi is missing quickjs-wasi/quickjs.wasm (codemode)");
   execFileSync(process.execPath, [cli, "--version"], { stdio: "inherit" });
   const rpcOut = execFileSync(
     process.execPath,

@@ -332,16 +332,18 @@ fn wal_torn_tail_recovers_and_mid_file_corruption_fails_closed() {
     assert_eq!(Journal::open(&dir.0).unwrap().last(), 5);
     assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len);
 
-    // 4. Corrupt checksum on the exact last frame above saved truncates that frame.
+    // 4. Corrupt checksum on a complete final frame fails closed without truncating it.
     let mut j = Journal::open(&dir.0).unwrap();
     j.set_wal(true);
     assert_eq!(j.append(b"r6-tail").unwrap(), 6);
     drop(j);
     let mut bytes = fs::read(&wal).unwrap();
+    let with_r6_len = bytes.len() as u64;
     *bytes.last_mut().unwrap() ^= 0xff;
     fs::write(&wal, &bytes).unwrap();
-    assert_eq!(Journal::open(&dir.0).unwrap().last(), 5);
-    assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len);
+    assert!(Journal::open(&dir.0).is_err());
+    assert_eq!(fs::metadata(&wal).unwrap().len(), with_r6_len);
+    fs::write(&wal, &bytes[..clean_len as usize]).unwrap();
 
     // 5. Corrupt byte in frame 2's length fails closed via hdr_crc without truncating frames 3..5.
     let clean_bytes = fs::read(&wal).unwrap();
@@ -353,16 +355,16 @@ fn wal_torn_tail_recovers_and_mid_file_corruption_fails_closed() {
     assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len);
     fs::write(&wal, &clean_bytes).unwrap();
 
-    // 6. Torn tail frame at or below saved or uploading cursor fails closed without truncating disk.
+    // 6. Incomplete tail frame at or below saved or uploading cursor fails closed without truncating disk.
     let mut j = Journal::open(&dir.0).unwrap();
     j.acknowledge(4).unwrap();
     j.begin_upload(5).unwrap();
     drop(j);
-    let mut bad_tail = clean_bytes.clone();
-    *bad_tail.last_mut().unwrap() ^= 0xff;
-    fs::write(&wal, &bad_tail).unwrap();
+    let mut short_tail = clean_bytes.clone();
+    short_tail.pop();
+    fs::write(&wal, &short_tail).unwrap();
     assert!(Journal::open(&dir.0).is_err());
-    assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len);
+    assert_eq!(fs::metadata(&wal).unwrap().len(), clean_len - 1);
     fs::write(&wal, &clean_bytes).unwrap();
 
     // 7. Mixed journal (WAL + 2 legacy .record files): snapshot open still rejects corrupted WAL.
@@ -390,6 +392,34 @@ fn wal_torn_tail_recovers_and_mid_file_corruption_fails_closed() {
         assert!(fs::metadata(&p).unwrap().len() <= 8 << 20);
     }
     assert_eq!(cap.read(4).unwrap().len(), 5 << 20);
+}
+
+#[test]
+fn wal_sequence_overflow_fails_closed() {
+    use flate2::Crc;
+    use std::io::Write;
+
+    let dir = Directory::new();
+    fs::create_dir(&dir.0).unwrap();
+    let wal = dir.0.join(format!("{}.wal", u64::MAX));
+    fs::write(dir.0.join(format!("{}.record", u64::MAX)), b"").unwrap();
+    let mut file = fs::File::create(&wal).unwrap();
+    for seq in [u64::MAX, 0] {
+        let mut prefix = [0u8; 16];
+        prefix[..4].copy_from_slice(b"CRW1");
+        prefix[4..12].copy_from_slice(&seq.to_le_bytes());
+        let mut crc = Crc::new();
+        crc.update(&prefix);
+        file.write_all(&prefix).unwrap();
+        file.write_all(&crc.sum().to_le_bytes()).unwrap();
+        let mut crc = Crc::new();
+        crc.update(&seq.to_le_bytes());
+        crc.update(&0u32.to_le_bytes());
+        file.write_all(&crc.sum().to_le_bytes()).unwrap();
+    }
+    drop(file);
+
+    assert!(Journal::open(&dir.0).is_err());
 }
 
 #[test]

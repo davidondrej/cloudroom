@@ -1917,6 +1917,24 @@ describe("createAgentRuntime process lifecycle", () => {
     expect(runtime.listRunningProviders()).toEqual(["fake"]);
     await runtime.shutdown();
   });
+
+  it("reports a missing workspace folder instead of spawn ENOENT (#391)", async () => {
+    const missingDir = join(tmpDir, "deleted-worktree");
+    const manager = createProviderProcessManager({
+      workspacePath: missingDir,
+      onProcessExit: vi.fn(),
+    });
+
+    await expect(
+      manager.ensureProvider(MANAGER_PROVIDER),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof Error &&
+        (error as { code?: unknown }).code === "path_not_found" &&
+        error.message.includes(missingDir) &&
+        !error.message.includes("ENOENT"),
+    );
+  });
 });
 
 function readLogLines(logPath: string): string[] {

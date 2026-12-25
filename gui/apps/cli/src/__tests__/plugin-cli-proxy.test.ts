@@ -660,7 +660,7 @@ describe("runPluginCliCommand", () => {
       ),
     ).toBe(1);
     expect(err).toContain(
-      "may already exist. Check room-cli loop list --project <id> for this thread's project",
+      "may already exist. Check room-cli wake list before",
     );
     // A wake is never sent twice, so a lost answer can't create a second one (#3506).
     expect(

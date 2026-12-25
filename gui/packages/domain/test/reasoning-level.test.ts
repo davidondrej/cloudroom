@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { reconcileReasoningLevel } from "../src/reasoning-level.js";
+import { reconcileReasoningLevel } from "../src/reasoning.js";
 
 describe("reconcileReasoningLevel", () => {
   it("reconciles ultracode down to xhigh on a model without ultracode", () => {
@@ -18,6 +18,14 @@ describe("reconcileReasoningLevel", () => {
     expect(
       reconcileReasoningLevel("ultracode", ["xhigh", "ultracode", "max"]),
     ).toBe("ultracode");
+  });
+
+  it("keeps Persistent only when selected and supported", () => {
+    expect(reconcileReasoningLevel("persistent", ["max", "persistent"])).toBe(
+      "persistent",
+    );
+    expect(reconcileReasoningLevel("persistent", ["max", "ultra"])).toBe("max");
+    expect(reconcileReasoningLevel("ultra", ["max", "persistent"])).toBe("max");
   });
 
   it("reconciles ultra down toward max when ultra is unavailable", () => {

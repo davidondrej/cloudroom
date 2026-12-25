@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { derivePluginId } from "../src/plugin-id.js";
+import { derivePluginId } from "../src/plugins.js";
 
 describe("derivePluginId", () => {
   it.each([

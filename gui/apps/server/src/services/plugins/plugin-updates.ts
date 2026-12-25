@@ -1,696 +1,686 @@
+import * as Db from "@cloudroom/db";
 import * as semver from "@cloudroom/domain/semver";
-import {
-  getInstalledPlugin,
-  listInstalledPlugins,
-  listRecentPluginArtifacts,
-  setInstalledPluginSourceClassification,
-  setInstalledPluginUpdateState,
-  type InstalledPluginRow,
-  type PluginGitSelector,
-} from "@cloudroom/db";
-import { gitSelectorForRow } from "./git-source-intent.js";
-import {
-  gitArtifactCacheDir,
-  parsePluginSource,
-  runInstallCommand,
-} from "./install-sources.js";
-import { readPluginManifest } from "./manifest.js";
-import {
-  createNpmResolverRun,
-  type NpmResolverRun,
-  resolveGitRef,
-  resolveGitUpdate,
-  resolveNpmUpdate,
-  selectNpmCandidate,
-  type CompatibilityProblem,
-  type GitCandidateProbe,
-  type GitCandidateProbeResult,
-  type NpmSourceIntentForResolution,
-  type PluginResolvedUpdateVersion,
-  type PluginUpdateResolution,
-} from "./update-resolver.js";
-import { PluginActivationRolledBackError } from "./plugin-activation.js";
-import type { createPluginActivation } from "./plugin-activation.js";
-import type { SafeModeActivationRefusalArgs } from "./plugin-runtime.js";
-import {
-  createListedRegistryNpmResolverRun,
-  type createManagedPluginArtifacts,
-} from "./managed-plugin-artifacts.js";
-import { MARKETPLACE_FETCH_TIMEOUT_MS } from "../plugin-catalog/marketplace-http.js";
 import {
   pluginUpdateCheckEntrySchema,
   type PluginSourceDetail,
   type PluginUpdateCheckEntry,
 } from "@cloudroom/server-contract";
+import { MARKETPLACE_FETCH_TIMEOUT_MS } from "../plugin-catalog/marketplace-http.js";
+import { gitSelectorForRow } from "./git-source-intent.js";
+import * as Sources from "./install-sources.js";
+import {
+  createListedRegistryNpmResolverRun,
+  type createManagedPluginArtifacts,
+} from "./managed-plugin-artifacts.js";
+import { readPluginManifest } from "./manifest.js";
+import {
+  PluginActivationRolledBackError,
+  type createPluginActivation,
+} from "./plugin-activation.js";
+import type { PluginRegistration } from "./plugin-registration.js";
+import type { PluginRuntime } from "./plugin-runtime.js";
 import type {
   PluginApplyUpdateOutcome,
   PluginServiceDeps,
 } from "./plugin-service-internal.js";
+import * as Resolver from "./update-resolver.js";
 
-const PLUGIN_UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1_000;
-const UPDATE_CHECK_CONCURRENCY = 4;
-
-function npmRunForRow(row: InstalledPluginRow): NpmResolverRun {
-  const registry = row.provenance === "catalog" ? row.sourceNpmRegistry : null;
-  return registry === null
-    ? createNpmResolverRun({
-        fetch: (input, init) =>
-          fetch(input, {
-            ...init,
-            signal: AbortSignal.timeout(MARKETPLACE_FETCH_TIMEOUT_MS),
-          }),
-      })
-    : createListedRegistryNpmResolverRun(registry);
-}
-
-export interface PluginUpdates {
-  checkForUpdates(id?: string): Promise<PluginUpdateCheckEntry[]>;
-  startPeriodicUpdateChecks(): void;
-  stopPeriodicUpdateChecks(): Promise<void>;
-  listUpdateResults(): PluginUpdateCheckEntry[];
-  getSource(id: string): Promise<PluginSourceDetail | undefined>;
-  applyUpdate(id: string): Promise<PluginApplyUpdateOutcome>;
-}
+const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1_000;
+const MAX_PARALLEL_CHECKS = 4;
 
 interface PluginUpdatesContext {
   deps: PluginServiceDeps;
-  registrationMutationKey: string;
-  withLifecycleLock: <T>(id: string, fn: () => Promise<T>) => Promise<T>;
-  withPluginOperationLock: <T>(id: string, fn: () => Promise<T>) => Promise<T>;
+  runtime: PluginRuntime;
+  registration: Pick<
+    PluginRegistration,
+    "installedUpdateVersion" | "npmIntentForRow"
+  >;
   notifyPluginsChanged: () => void;
-  installedUpdateVersion: (
-    row: InstalledPluginRow,
-  ) => PluginResolvedUpdateVersion;
-  npmIntentForRow: (row: InstalledPluginRow) => NpmSourceIntentForResolution;
   managedArtifacts: Pick<
     ReturnType<typeof createManagedPluginArtifacts>,
     "applyNpmCandidate" | "stageGitCandidate"
   >;
   runArtifactGc: ReturnType<typeof createPluginActivation>["runArtifactGc"];
-  safeModeActivationRefusal: (
-    args: SafeModeActivationRefusalArgs,
-  ) => string | null;
 }
 
-export function createPluginUpdates(
-  context: PluginUpdatesContext,
-): PluginUpdates {
-  const {
-    deps,
-    registrationMutationKey: REGISTRATION_MUTATION_KEY,
-    withLifecycleLock,
-    withPluginOperationLock,
-    notifyPluginsChanged,
-    installedUpdateVersion,
-    npmIntentForRow,
-    managedArtifacts: { applyNpmCandidate, stageGitCandidate },
-    runArtifactGc,
-    safeModeActivationRefusal,
-  } = context;
-  const now = deps.now ?? Date.now;
-  const gitCandidateProbeCache = new Map<string, GitCandidateProbeResult>();
+interface UpdatesState extends PluginUpdatesContext {
+  now: () => number;
+  gitProbeCache: Map<string, Resolver.GitCandidateProbeResult>;
+  scheduleCheck: (delayMs: number, cb: () => Promise<void>) => () => void;
+  cancelScheduledCheck: (() => void) | null;
+  periodicStopped: boolean;
+  activeSweep: Promise<PluginUpdateCheckEntry[]> | null;
+}
 
-  function problemMessages(problems: CompatibilityProblem[]): string[] {
-    return problems.map((problem) => problem.message);
-  }
+function buildNpmResolverForRow(
+  row: Db.InstalledPluginRow,
+): Resolver.NpmResolverRun {
+  const listed = row.provenance === "catalog" ? row.sourceNpmRegistry : null;
+  if (listed !== null) return createListedRegistryNpmResolverRun(listed);
+  return Resolver.createNpmResolverRun({
+    fetch: (input, init) =>
+      fetch(input, {
+        ...init,
+        signal: AbortSignal.timeout(MARKETPLACE_FETCH_TIMEOUT_MS),
+      }),
+  });
+}
 
-  function checkEntryFromResolution(
-    id: string,
-    installed: PluginResolvedUpdateVersion,
-    resolution: PluginUpdateResolution,
-  ): PluginUpdateCheckEntry {
-    const dev = resolution.devMode ? { devMode: true as const } : {};
-    const blocked =
-      resolution.outcome === "incompatible"
+function formatProblems(
+  problems: readonly Resolver.CompatibilityProblem[],
+): string[] {
+  return problems.map((p) => p.message);
+}
+
+function toCheckEntry(
+  id: string,
+  installed: Resolver.PluginResolvedUpdateVersion,
+  resolution: Resolver.PluginUpdateResolution,
+): PluginUpdateCheckEntry {
+  const blocked =
+    resolution.outcome === "incompatible"
+      ? {
+          version: resolution.newest.version,
+          reasons: formatProblems(resolution.reasons),
+        }
+      : resolution.blocked !== undefined
         ? {
-            version: resolution.newest.version,
-            reasons: problemMessages(resolution.reasons),
+            version: resolution.blocked.version.version,
+            reasons: formatProblems(resolution.blocked.reasons),
           }
-        : resolution.blocked !== undefined
-          ? {
-              version: resolution.blocked.version.version,
-              reasons: problemMessages(resolution.blocked.reasons),
-            }
-          : undefined;
-    const common = {
-      id,
-      outcome: resolution.outcome,
-      installed,
-      ...dev,
-      ...(blocked ? { blocked } : {}),
-    };
-    if (resolution.outcome === "update-available") {
-      return { ...common, candidate: resolution.candidate };
-    }
-    if (resolution.outcome === "unavailable") {
-      return { ...common, detail: resolution.detail };
-    }
-    return common;
+        : undefined;
+  const base = {
+    id,
+    outcome: resolution.outcome,
+    installed,
+    ...(resolution.devMode && { devMode: true as const }),
+    ...(blocked && { blocked }),
+  };
+  if (resolution.outcome === "update-available") {
+    return { ...base, candidate: resolution.candidate };
   }
-
-  function persistUpdateEntry(entry: PluginUpdateCheckEntry): void {
-    const changed = setInstalledPluginUpdateState(deps.db, entry.id, {
-      lastCheckAt: now(),
-      availableCompatibleVersion: entry.candidate?.version ?? null,
-      newestIncompatibleVersion: entry.blocked?.version ?? null,
-      statusDetail: JSON.stringify(entry),
-    });
-    if (!changed) {
-      throw new Error(`plugin "${entry.id}" disappeared during update check`);
-    }
+  if (resolution.outcome === "unavailable") {
+    return { ...base, detail: resolution.detail };
   }
+  return base;
+}
 
-  async function legacyGitRefEvidence(args: {
-    url: string;
-    commit: string | null;
-    ref: string;
-  }): Promise<"tag" | "branch" | "unknown"> {
-    if (args.commit === null) return "unknown";
-    const parsed = parsePluginSource(`git:${args.url}@${args.commit}`);
-    if (parsed.kind !== "git") return "unknown";
-    let checkoutDir: string;
-    try {
-      checkoutDir = gitArtifactCacheDir(
-        deps.dataDir,
-        parsed.cachePath,
-        args.commit,
-      );
-    } catch {
-      return "unknown";
-    }
-    const hasRef = async (candidate: string): Promise<boolean> => {
-      try {
-        await runInstallCommand("git", [
-          "-C",
-          checkoutDir,
-          "rev-parse",
-          "--verify",
-          "--quiet",
-          candidate,
-        ]);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    if (await hasRef(`refs/tags/${args.ref}`)) return "tag";
-    if (await hasRef(`refs/remotes/origin/${args.ref}`)) return "branch";
-    if (await hasRef(`refs/heads/${args.ref}`)) return "branch";
+async function inspectCachedGitRefKind(args: {
+  dataDir: string;
+  url: string;
+  commit: string | null;
+  ref: string;
+}): Promise<"tag" | "branch" | "unknown"> {
+  if (args.commit === null) return "unknown";
+  const parsed = Sources.parsePluginSource(`git:${args.url}@${args.commit}`);
+  if (parsed.kind !== "git") return "unknown";
+  let checkoutDir: string;
+  try {
+    checkoutDir = Sources.gitArtifactCacheDir(
+      args.dataDir,
+      parsed.cachePath,
+      args.commit,
+    );
+  } catch {
     return "unknown";
   }
+  const hasRef = async (fullRef: string) => {
+    try {
+      await Sources.runInstallCommand("git", [
+        "-C",
+        checkoutDir,
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        fullRef,
+      ]);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (await hasRef(`refs/tags/${args.ref}`)) return "tag";
+  if (
+    (await hasRef(`refs/remotes/origin/${args.ref}`)) ||
+    (await hasRef(`refs/heads/${args.ref}`))
+  ) {
+    return "branch";
+  }
+  return "unknown";
+}
 
-  async function classifiedGitIntentForRow(
-    row: InstalledPluginRow,
-  ): Promise<
-    | { outcome: "resolved"; url: string; selector: PluginGitSelector }
-    | { outcome: "unavailable"; detail: string }
-  > {
-    if (row.sourceGitUrl === null) {
-      throw new Error(`plugin "${row.id}" has corrupt normalized git state`);
-    }
-    const url = row.sourceGitUrl;
-    const selector = gitSelectorForRow(row);
-    if (selector !== null) return { outcome: "resolved", url, selector };
-    if (row.sourceGitRequestedRef === null) {
-      throw new Error(`plugin "${row.id}" has corrupt normalized git state`);
-    }
-    const ref = row.sourceGitRequestedRef;
-    const classified = await resolveGitRef({ url, ref });
-    if (classified.outcome === "unavailable") return classified;
-    if (classified.refKind === "branch") {
-      const evidence = await legacyGitRefEvidence({
-        url,
-        commit: row.gitResolvedCommit,
-        ref,
-      });
-      if (evidence !== "branch") {
-        return {
-          outcome: "unavailable",
-          detail:
-            `security check failed: ${url} now publishes "${ref}" as a branch, but this install ` +
-            `${evidence === "tag" ? "recorded it as a tag" : "has no local record of its ref kind"}. ` +
-            `Cloudroom keeps the plugin pinned to ${row.gitResolvedCommit ?? "its recorded commit"} rather than ` +
-            "tracking that branch. Remove the plugin and install it again to accept the new ref",
-        };
-      }
-    }
-    if (
-      !setInstalledPluginSourceClassification(deps.db, row.id, {
-        kind: "git",
-        refKind: classified.refKind,
-      })
-    ) {
-      throw new Error(`plugin "${row.id}" disappeared during normalization`);
-    }
+function selectGitActivationSelector(
+  selector: Db.PluginGitSelector,
+  commit: string,
+  tag: string | undefined,
+): Db.PluginGitSelector {
+  if (selector.kind === "ref") return selector;
+  if (tag === undefined) {
+    throw new Error(
+      `git candidate for ${commit} carries no resolved release tag`,
+    );
+  }
+  return { ...selector, resolvedTag: tag };
+}
+
+function parsePersistedUpdateEntry(
+  row: Db.InstalledPluginRow,
+  installed: Resolver.PluginResolvedUpdateVersion,
+): PluginUpdateCheckEntry {
+  if (row.lastUpdateCheckAt === null || row.updateStatusDetail === null) {
     return {
-      outcome: "resolved",
-      url,
-      selector: { kind: "ref", ref, refKind: classified.refKind },
+      id: row.id,
+      outcome: "unavailable",
+      installed,
+      detail: "updates have not been checked yet",
     };
   }
-
-  function activationSelectorForCandidate(args: {
-    selector: PluginGitSelector;
-    candidateCommit: string;
-    candidateTag: string | undefined;
-  }): PluginGitSelector {
-    if (args.selector.kind === "ref") return args.selector;
-    if (args.candidateTag === undefined) {
-      throw new Error(
-        `git candidate for ${args.candidateCommit} carries no resolved release tag`,
-      );
-    }
-    return { ...args.selector, resolvedTag: args.candidateTag };
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(row.updateStatusDetail);
+  } catch {
+    throw new Error(`plugin "${row.id}" has corrupt persisted update state`);
   }
+  const parsed = pluginUpdateCheckEntrySchema.safeParse(decoded);
+  if (!parsed.success || parsed.data.id !== row.id) {
+    throw new Error(`plugin "${row.id}" has corrupt persisted update state`);
+  }
+  return parsed.data;
+}
 
-  async function resolveUpdateForRow(args: {
-    row: InstalledPluginRow;
-    npmRun: NpmResolverRun;
-  }): Promise<PluginUpdateResolution> {
-    const installed = installedUpdateVersion(args.row);
-    if (args.row.sourceKind === "path" || args.row.sourceKind === "builtin") {
-      return { outcome: "pinned", current: installed };
+function saveUpdateEntry(
+  state: UpdatesState,
+  entry: PluginUpdateCheckEntry,
+): void {
+  const ok = Db.setInstalledPluginUpdateState(state.deps.db, entry.id, {
+    lastCheckAt: state.now(),
+    availableCompatibleVersion: entry.candidate?.version ?? null,
+    newestIncompatibleVersion: entry.blocked?.version ?? null,
+    statusDetail: JSON.stringify(entry),
+  });
+  if (!ok) {
+    throw new Error(`plugin "${entry.id}" disappeared during update check`);
+  }
+}
+
+async function classifyGitRowIntent(
+  state: UpdatesState,
+  row: Db.InstalledPluginRow,
+): Promise<
+  | { outcome: "resolved"; url: string; selector: Db.PluginGitSelector }
+  | { outcome: "unavailable"; detail: string }
+> {
+  if (row.sourceGitUrl === null) {
+    throw new Error(`plugin "${row.id}" has corrupt normalized git state`);
+  }
+  const url = row.sourceGitUrl;
+  const selector = gitSelectorForRow(row);
+  if (selector !== null) return { outcome: "resolved", url, selector };
+  if (row.sourceGitRequestedRef === null) {
+    throw new Error(`plugin "${row.id}" has corrupt normalized git state`);
+  }
+  const ref = row.sourceGitRequestedRef;
+  const remote = await Resolver.resolveGitRef({ url, ref });
+  if (remote.outcome === "unavailable") return remote;
+  if (remote.refKind === "branch") {
+    const localKind = await inspectCachedGitRefKind({
+      dataDir: state.deps.dataDir,
+      url,
+      commit: row.gitResolvedCommit,
+      ref,
+    });
+    if (localKind !== "branch") {
+      const originNote =
+        localKind === "tag"
+          ? "recorded it as a tag"
+          : "has no local record of its ref kind";
+      return {
+        outcome: "unavailable",
+        detail:
+          `security check failed: ${url} now publishes "${ref}" as a branch, but this install ` +
+          `${originNote}. Cloudroom keeps the plugin pinned to ${row.gitResolvedCommit ?? "its recorded commit"} rather than ` +
+          "tracking that branch. Remove the plugin and install it again to accept the new ref",
+      };
     }
-    if (
-      args.row.sourceKind === "npm" &&
-      args.row.sourceNpmRegistry?.includes("bb-source=github-release")
-    ) {
+  }
+  if (
+    !Db.setInstalledPluginSourceClassification(state.deps.db, row.id, {
+      kind: "git",
+      refKind: remote.refKind,
+    })
+  ) {
+    throw new Error(`plugin "${row.id}" disappeared during normalization`);
+  }
+  return {
+    outcome: "resolved",
+    url,
+    selector: { kind: "ref", ref, refKind: remote.refKind },
+  };
+}
+
+function makeGitProbe(
+  state: UpdatesState,
+  row: Db.InstalledPluginRow,
+): Resolver.GitCandidateProbe {
+  return async (candidate) => {
+    const cacheKey = JSON.stringify([
+      row.id,
+      row.sourceGitUrl,
+      row.sourceGitSubdirectory,
+      candidate.commit,
+      state.deps.appVersion,
+    ]);
+    const hit = state.gitProbeCache.get(cacheKey);
+    if (hit !== undefined) return hit;
+    const staged = await state.managedArtifacts.stageGitCandidate({
+      row,
+      commit: candidate.commit,
+      promote: false,
+    });
+    const result: Resolver.GitCandidateProbeResult =
+      staged.outcome === "valid"
+        ? { outcome: "compatible", devMode: staged.devMode }
+        : staged;
+    if (result.outcome !== "invalid") state.gitProbeCache.set(cacheKey, result);
+    return result;
+  };
+}
+
+async function resolveRowUpdate(
+  state: UpdatesState,
+  row: Db.InstalledPluginRow,
+  npmRun: Resolver.NpmResolverRun,
+): Promise<Resolver.PluginUpdateResolution> {
+  const current = state.registration.installedUpdateVersion(row);
+  if (row.sourceKind === "path" || row.sourceKind === "builtin") {
+    return { outcome: "pinned", current };
+  }
+  if (row.sourceKind === "npm") {
+    if (row.sourceNpmRegistry?.includes("bb-source=github-release")) {
       return {
         outcome: "unavailable",
         detail:
           "installed from the retired remote marketplace — remove it and reinstall from Plugins → Browse plugins to switch to the bundled copy",
       };
     }
-    if (args.row.sourceKind === "npm") {
-      return resolveNpmUpdate({
-        intent: npmIntentForRow(args.row),
-        current: installed,
-        appVersion: deps.appVersion,
-        run: args.npmRun,
-      });
-    }
-    if (args.row.gitResolvedCommit === null) {
-      throw new Error(
-        `plugin "${args.row.id}" has corrupt normalized git state`,
-      );
-    }
-    const intent = await classifiedGitIntentForRow(args.row);
-    if (intent.outcome === "unavailable") return intent;
-    const row = args.row;
-    const probeGitCandidate: GitCandidateProbe = async (candidate) => {
-      const cacheKey = JSON.stringify([
-        row.id,
-        row.sourceGitUrl,
-        row.sourceGitSubdirectory,
-        candidate.commit,
-        deps.appVersion,
-      ]);
-      const cached = gitCandidateProbeCache.get(cacheKey);
-      if (cached !== undefined) return cached;
-      const probed = await stageGitCandidate({
-        row,
-        commit: candidate.commit,
-        promote: false,
-      });
-      const result: GitCandidateProbeResult =
-        probed.outcome === "valid"
-          ? { outcome: "compatible", devMode: probed.devMode }
-          : probed;
-      if (result.outcome !== "invalid") {
-        gitCandidateProbeCache.set(cacheKey, result);
-      }
-      return result;
-    };
-    const remote = await resolveGitUpdate({
-      url: intent.url,
-      intent: intent.selector,
-      currentCommit: args.row.gitResolvedCommit,
-      probeCandidate: probeGitCandidate,
+    return Resolver.resolveNpmUpdate({
+      intent: state.registration.npmIntentForRow(row),
+      current,
+      appVersion: state.deps.appVersion,
+      run: npmRun,
     });
-    if (remote.outcome !== "update-available") return remote;
-    if (intent.selector.kind === "range") return remote;
-    const staged = await stageGitCandidate({
-      row: args.row,
-      commit: remote.candidate.version,
-      promote: false,
-    });
-    if (staged.outcome === "invalid") {
-      return { outcome: "unavailable", detail: staged.detail };
-    }
-    if (staged.outcome === "incompatible") {
-      return {
-        outcome: "incompatible",
-        current: remote.current,
-        newest: remote.candidate,
-        reasons: staged.reasons,
-        ...(staged.devMode ? { devMode: true } : {}),
-      };
-    }
+  }
+  if (row.gitResolvedCommit === null) {
+    throw new Error(`plugin "${row.id}" has corrupt normalized git state`);
+  }
+  const intent = await classifyGitRowIntent(state, row);
+  if (intent.outcome === "unavailable") return intent;
+  const remote = await Resolver.resolveGitUpdate({
+    url: intent.url,
+    intent: intent.selector,
+    currentCommit: row.gitResolvedCommit,
+    probeCandidate: makeGitProbe(state, row),
+  });
+  if (
+    remote.outcome !== "update-available" ||
+    intent.selector.kind === "range"
+  ) {
+    return remote;
+  }
+  const staged = await state.managedArtifacts.stageGitCandidate({
+    row,
+    commit: remote.candidate.version,
+    promote: false,
+  });
+  if (staged.outcome === "invalid") {
+    return { outcome: "unavailable", detail: staged.detail };
+  }
+  if (staged.outcome === "incompatible") {
     return {
-      ...remote,
-      ...(staged.devMode ? { devMode: true } : {}),
+      outcome: "incompatible",
+      current: remote.current,
+      newest: remote.candidate,
+      reasons: staged.reasons,
+      ...(staged.devMode && { devMode: true }),
     };
   }
+  return { ...remote, ...(staged.devMode && { devMode: true }) };
+}
 
-  const scheduleUpdateCheck =
-    deps.scheduleUpdateCheck ??
-    ((delayMs: number, onElapsed: () => void) => {
-      const timer = setTimeout(onElapsed, delayMs);
-      timer.unref();
-      return () => clearTimeout(timer);
-    });
-  let cancelPeriodicCheck: (() => void) | null = null;
-  let periodicChecksStopped = true;
-  let inFlightSweep: Promise<PluginUpdateCheckEntry[]> | null = null;
-
-  function periodicCheckDelay(): number {
-    const stamps = listInstalledPlugins(deps.db)
-      .filter(
-        (row) => row.sourceKind !== "path" && row.sourceKind !== "builtin",
-      )
-      .map((row) => row.lastUpdateCheckAt);
-    if (stamps.length === 0) return PLUGIN_UPDATE_CHECK_INTERVAL_MS;
-    if (stamps.includes(null)) return 0;
-    const oldest = Math.min(...stamps.filter((stamp) => stamp !== null));
-    return Math.max(0, PLUGIN_UPDATE_CHECK_INTERVAL_MS - (now() - oldest));
-  }
-
-  async function runPeriodicCheck(): Promise<void> {
-    if (periodicChecksStopped) return;
-    try {
-      await updates.checkForUpdates();
-    } catch (error: unknown) {
-      deps.logger.warn({ err: error }, "periodic plugin update check failed");
-    } finally {
-      if (!periodicChecksStopped) {
-        cancelPeriodicCheck = scheduleUpdateCheck(
-          PLUGIN_UPDATE_CHECK_INTERVAL_MS,
-          runPeriodicCheck,
-        );
-      }
-    }
-  }
-
-  async function checkRows(
-    rows: InstalledPluginRow[],
-  ): Promise<PluginUpdateCheckEntry[]> {
-    rows.sort((a, b) => a.id.localeCompare(b.id));
-    const results: PluginUpdateCheckEntry[] = [];
-    let next = 0;
-    const worker = async () => {
-      while (next < rows.length) {
-        const index = next++;
-        const row = rows[index] as InstalledPluginRow;
-        results[index] = await withLifecycleLock(row.id, async () => {
-          const current = getInstalledPlugin(deps.db, row.id);
-          if (!current) {
+async function checkBatch(
+  state: UpdatesState,
+  rows: Db.InstalledPluginRow[],
+): Promise<PluginUpdateCheckEntry[]> {
+  const sorted = [...rows].sort((a, b) => a.id.localeCompare(b.id));
+  const entries: PluginUpdateCheckEntry[] = [];
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < sorted.length) {
+      const idx = cursor++;
+      const row = sorted[idx]!;
+      entries[idx] = await state.runtime.locks.withLifecycle(
+        row.id,
+        async () => {
+          const fresh = Db.getInstalledPlugin(state.deps.db, row.id);
+          if (!fresh) {
             throw new Error(
               `plugin "${row.id}" disappeared during update check`,
             );
           }
-          const resolution = await resolveUpdateForRow({
-            row: current,
-            npmRun: npmRunForRow(current),
-          });
-          const checked = checkEntryFromResolution(
-            current.id,
-            installedUpdateVersion(current),
+          const resolution = await resolveRowUpdate(
+            state,
+            fresh,
+            buildNpmResolverForRow(fresh),
+          );
+          const entry = toCheckEntry(
+            fresh.id,
+            state.registration.installedUpdateVersion(fresh),
             resolution,
           );
-          persistUpdateEntry(checked);
-          return checked;
-        });
-      }
-    };
-    await Promise.all(
-      Array.from(
-        { length: Math.min(UPDATE_CHECK_CONCURRENCY, rows.length) },
-        worker,
-      ),
-    );
-    notifyPluginsChanged();
-    return results;
-  }
-
-  const updates: PluginUpdates = {
-    startPeriodicUpdateChecks() {
-      if (!periodicChecksStopped) return;
-      periodicChecksStopped = false;
-      cancelPeriodicCheck = scheduleUpdateCheck(
-        periodicCheckDelay(),
-        runPeriodicCheck,
-      );
-    },
-
-    async stopPeriodicUpdateChecks() {
-      periodicChecksStopped = true;
-      cancelPeriodicCheck?.();
-      cancelPeriodicCheck = null;
-      await inFlightSweep?.catch(() => undefined);
-    },
-
-    checkForUpdates(id) {
-      if (id !== undefined) {
-        const row = getInstalledPlugin(deps.db, id);
-        if (!row) throw new Error(`unknown plugin "${id}"`);
-        return checkRows([row]);
-      }
-      inFlightSweep ??= checkRows(listInstalledPlugins(deps.db)).finally(() => {
-        inFlightSweep = null;
-      });
-      return inFlightSweep;
-    },
-
-    listUpdateResults() {
-      return listInstalledPlugins(deps.db)
-        .sort((a, b) => a.id.localeCompare(b.id))
-        .map((row) => {
-          if (
-            row.lastUpdateCheckAt === null ||
-            row.updateStatusDetail === null
-          ) {
-            return {
-              id: row.id,
-              outcome: "unavailable" as const,
-              installed: installedUpdateVersion(row),
-              detail: "updates have not been checked yet",
-            };
-          }
-          let json: unknown;
-          try {
-            json = JSON.parse(row.updateStatusDetail);
-          } catch {
-            throw new Error(
-              `plugin "${row.id}" has corrupt persisted update state`,
-            );
-          }
-          const parsed = pluginUpdateCheckEntrySchema.safeParse(json);
-          if (!parsed.success || parsed.data.id !== row.id) {
-            throw new Error(
-              `plugin "${row.id}" has corrupt persisted update state`,
-            );
-          }
-          return parsed.data;
-        });
-    },
-
-    async getSource(id) {
-      const row = getInstalledPlugin(deps.db, id);
-      if (row === undefined) return undefined;
-      const manifest = await readPluginManifest(row.rootDir).catch(() => null);
-      const artifacts = listRecentPluginArtifacts(deps.db, id, 10);
-      return {
-        requested: row.source,
-        resolved: installedUpdateVersion(row).display,
-        ...(row.sourceGitSubdirectory === null
-          ? {}
-          : { subdirectory: row.sourceGitSubdirectory }),
-        ...(row.sourceGitRange === null ? {} : { range: row.sourceGitRange }),
-        ...(row.sourceGitTagPrefix === null ||
-        row.sourceGitTagPrefix.length === 0
-          ? {}
-          : { tagPrefix: row.sourceGitTagPrefix }),
-        ...(row.sourceGitResolvedTag === null
-          ? {}
-          : { resolvedTag: row.sourceGitResolvedTag }),
-        ...(row.npmIntegrity === null ? {} : { integrity: row.npmIntegrity }),
-        ...(row.sourceNpmRegistry === null
-          ? {}
-          : { registry: row.sourceNpmRegistry }),
-        engines: {
-          ...(manifest?.roomEngineRange === undefined
-            ? {}
-            : { room: manifest.roomEngineRange }),
-          ...(manifest?.pluginSdkRange === undefined
-            ? {}
-            : { roomPluginSdk: manifest.pluginSdkRange }),
+          saveUpdateEntry(state, entry);
+          return entry;
         },
-        installedAt: row.installedAt,
-        history: artifacts.map((artifact) => ({
-          version:
-            artifact.sourceKind === "npm"
-              ? (artifact.npmResolvedVersion ?? "unknown")
-              : (artifact.gitResolvedCommit ?? "unknown"),
-          activatedAt: artifact.validatedAt ?? artifact.updatedAt,
-        })),
-      };
-    },
+      );
+    }
+  };
+  await Promise.all(
+    Array.from(
+      { length: Math.min(MAX_PARALLEL_CHECKS, sorted.length) },
+      worker,
+    ),
+  );
+  state.notifyPluginsChanged();
+  return entries;
+}
 
-    async applyUpdate(id) {
-      return withPluginOperationLock(REGISTRATION_MUTATION_KEY, async () => {
-        const row = getInstalledPlugin(deps.db, id);
-        if (!row) return { ok: false, error: `unknown plugin "${id}"` };
-        const safeModeRefusal = safeModeActivationRefusal({
-          pluginId: id,
-          provenance: row.provenance,
-          builtinName:
-            row.sourceKind === "builtin" ? row.sourceBuiltinName : null,
-          action: "update",
-        });
-        if (safeModeRefusal !== null) {
-          return { ok: false, error: safeModeRefusal };
-        }
-        const from = installedUpdateVersion(row);
-        const npmRun = npmRunForRow(row);
-        const selectionNpmIntent =
-          row.sourceKind === "npm" ? npmIntentForRow(row) : undefined;
-        const resolution = await resolveUpdateForRow({
+async function applyResolvedUpdate(
+  state: UpdatesState,
+  args: {
+    id: string;
+    row: Db.InstalledPluginRow;
+    resolution: Extract<
+      Resolver.PluginUpdateResolution,
+      { outcome: "update-available" }
+    >;
+    npmRun: Resolver.NpmResolverRun;
+    npmIntent: Resolver.NpmSourceIntentForResolution | undefined;
+  },
+): Promise<string | null> {
+  const activationRow = Db.getInstalledPlugin(state.deps.db, args.id);
+  if (!activationRow) {
+    throw new Error(`plugin "${args.id}" disappeared before activation`);
+  }
+  if (args.row.sourceKind === "npm" && args.npmIntent !== undefined) {
+    const pick = await Resolver.selectNpmCandidate({
+      intent: args.npmIntent,
+      appVersion: state.deps.appVersion,
+      run: args.npmRun,
+    });
+    if (pick.outcome !== "selected") {
+      throw new Error(`npm candidate changed during update: ${pick.outcome}`);
+    }
+    if (pick.candidate.version !== args.resolution.candidate.version) {
+      throw new Error(
+        `npm candidate changed during update: resolved ${args.resolution.candidate.version}, selected ${pick.candidate.version}`,
+      );
+    }
+    await state.managedArtifacts.applyNpmCandidate({
+      row: activationRow,
+      selectionIntent: args.npmIntent,
+      candidate: pick.candidate,
+    });
+    return null;
+  }
+  if (args.row.sourceKind === "git") {
+    const intent = await classifyGitRowIntent(state, activationRow);
+    if (intent.outcome === "unavailable") return intent.detail;
+    const staged = await state.managedArtifacts.stageGitCandidate({
+      row: activationRow,
+      commit: args.resolution.candidate.version,
+      promote: true,
+      activationSelector: selectGitActivationSelector(
+        intent.selector,
+        args.resolution.candidate.version,
+        args.resolution.candidateGitTag,
+      ),
+    });
+    if (staged.outcome !== "valid") {
+      const detail =
+        staged.outcome === "invalid"
+          ? staged.detail
+          : formatProblems(staged.reasons).join("; ");
+      return `update refused: ${detail}`;
+    }
+  }
+  return null;
+}
+
+async function applyPluginUpdate(
+  state: UpdatesState,
+  id: string,
+): Promise<PluginApplyUpdateOutcome> {
+  return state.runtime.locks.withOperation(
+    state.runtime.locks.registrationKey,
+    async () => {
+      const row = Db.getInstalledPlugin(state.deps.db, id);
+      if (!row) return { ok: false, error: `unknown plugin "${id}"` };
+      const safeModeError = state.runtime.safeModeActivationRefusal({
+        pluginId: id,
+        provenance: row.provenance,
+        builtinName:
+          row.sourceKind === "builtin" ? row.sourceBuiltinName : null,
+        action: "update",
+      });
+      if (safeModeError !== null) return { ok: false, error: safeModeError };
+      const from = state.registration.installedUpdateVersion(row);
+      const npmRun = buildNpmResolverForRow(row);
+      const npmIntent =
+        row.sourceKind === "npm"
+          ? state.registration.npmIntentForRow(row)
+          : undefined;
+      const resolution = await resolveRowUpdate(state, row, npmRun);
+      saveUpdateEntry(state, toCheckEntry(id, from, resolution));
+      if (resolution.outcome === "pinned") {
+        return {
+          ok: false,
+          error:
+            row.sourceKind === "path"
+              ? `plugin "${id}" is a local path source with no update channel; edit it in place and run \`room-cli plugin reload ${id}\`, or move it with \`room-cli plugin install path:<new directory>\` (settings, secrets, and schedules are kept)`
+              : `plugin "${id}" is pinned by its source intent; remove and reinstall it with an npm range, a git branch, or a git semver range to track updates`,
+        };
+      }
+      if (resolution.outcome === "incompatible") {
+        return {
+          ok: false,
+          error: `${resolution.newest.display} is incompatible: ${formatProblems(resolution.reasons).join("; ")}`,
+        };
+      }
+      if (resolution.outcome === "unavailable") {
+        return { ok: false, error: resolution.detail };
+      }
+      if (resolution.outcome === "current") {
+        return {
+          ok: true,
+          result: { applied: false, from, outcome: "current" },
+        };
+      }
+      const to = resolution.candidate;
+      try {
+        const refused = await applyResolvedUpdate(state, {
+          id,
           row,
+          resolution,
           npmRun,
+          npmIntent,
         });
-        const checked = checkEntryFromResolution(id, from, resolution);
-        persistUpdateEntry(checked);
-
-        if (resolution.outcome === "pinned") {
-          return {
-            ok: false,
-            error:
-              row.sourceKind === "path"
-                ? `plugin "${id}" is a local path source with no update channel; edit it in place and run \`room-cli plugin reload ${id}\`, or move it with \`room-cli plugin install path:<new directory>\` (settings, secrets, and schedules are kept)`
-                : `plugin "${id}" is pinned by its source intent; remove and reinstall it with an npm range, a git branch, or a git semver range to track updates`,
-          };
-        }
-        if (resolution.outcome === "incompatible") {
-          return {
-            ok: false,
-            error: `${resolution.newest.display} is incompatible: ${problemMessages(resolution.reasons).join("; ")}`,
-          };
-        }
-        if (resolution.outcome === "unavailable") {
-          return { ok: false, error: resolution.detail };
-        }
-        const to =
-          resolution.outcome === "update-available"
-            ? resolution.candidate
-            : from;
-        if (resolution.outcome === "current") {
+        if (refused !== null) return { ok: false, error: refused };
+      } catch (err) {
+        if (err instanceof PluginActivationRolledBackError) {
           return {
             ok: true,
             result: {
               applied: false,
               from,
-              outcome: "current",
+              to,
+              outcome: "rolled-back",
+              detail: err.message,
             },
           };
         }
-
-        try {
-          if (row.sourceKind === "npm" && selectionNpmIntent !== undefined) {
-            const selected = await selectNpmCandidate({
-              intent: selectionNpmIntent,
-              appVersion: deps.appVersion,
-              run: npmRun,
-            });
-            if (selected.outcome !== "selected") {
-              throw new Error(
-                `npm candidate changed during update: ${selected.outcome}`,
-              );
-            }
-            if (selected.candidate.version !== to.version) {
-              throw new Error(
-                `npm candidate changed during update: resolved ${to.version}, selected ${selected.candidate.version}`,
-              );
-            }
-            const activationRow = getInstalledPlugin(deps.db, id);
-            if (activationRow === undefined) {
-              throw new Error(`plugin "${id}" disappeared before activation`);
-            }
-            await applyNpmCandidate({
-              row: activationRow,
-              selectionIntent: selectionNpmIntent,
-              candidate: selected.candidate,
-            });
-          } else if (
-            row.sourceKind === "git" &&
-            resolution.outcome === "update-available"
-          ) {
-            const activationRow = getInstalledPlugin(deps.db, id);
-            if (activationRow === undefined) {
-              throw new Error(`plugin "${id}" disappeared before activation`);
-            }
-            const intent = await classifiedGitIntentForRow(activationRow);
-            if (intent.outcome === "unavailable") {
-              return { ok: false, error: intent.detail };
-            }
-            const staged = await stageGitCandidate({
-              row: activationRow,
-              commit: resolution.candidate.version,
-              promote: true,
-              activationSelector: activationSelectorForCandidate({
-                selector: intent.selector,
-                candidateCommit: resolution.candidate.version,
-                candidateTag: resolution.candidateGitTag,
-              }),
-            });
-            if (staged.outcome !== "valid") {
-              const detail =
-                staged.outcome === "invalid"
-                  ? staged.detail
-                  : problemMessages(staged.reasons).join("; ");
-              return { ok: false, error: `update refused: ${detail}` };
-            }
-          }
-        } catch (error) {
-          if (error instanceof PluginActivationRolledBackError) {
-            return {
-              ok: true,
-              result: {
-                applied: false,
-                from,
-                to,
-                outcome: "rolled-back",
-                detail: error.message,
-              },
-            };
-          }
-          throw error;
-        }
-        await runArtifactGc();
-        const updatedRow = getInstalledPlugin(deps.db, id);
-        if (!updatedRow) {
-          throw new Error(`plugin "${id}" disappeared after update`);
-        }
-        const updatedVersion = installedUpdateVersion(updatedRow);
-        persistUpdateEntry(
-          checkEntryFromResolution(id, updatedVersion, {
-            outcome: "current",
-            current: updatedVersion,
-            ...(semver.coerce(deps.appVersion)?.version === "0.0.0"
-              ? { devMode: true }
-              : {}),
-          }),
-        );
-        return {
-          ok: true,
-          result: {
-            applied: true,
-            from,
-            to,
-            outcome: "updated",
-          },
-        };
-      });
+        throw err;
+      }
+      await state.runArtifactGc();
+      const refreshed = Db.getInstalledPlugin(state.deps.db, id);
+      if (!refreshed) {
+        throw new Error(`plugin "${id}" disappeared after update`);
+      }
+      const currentAfter = state.registration.installedUpdateVersion(refreshed);
+      const isDev = semver.coerce(state.deps.appVersion)?.version === "0.0.0";
+      saveUpdateEntry(
+        state,
+        toCheckEntry(id, currentAfter, {
+          outcome: "current",
+          current: currentAfter,
+          ...(isDev && { devMode: true }),
+        }),
+      );
+      return {
+        ok: true,
+        result: { applied: true, from, to, outcome: "updated" },
+      };
     },
-  };
-  return updates;
+  );
 }
+
+async function getPluginSourceDetail(
+  state: UpdatesState,
+  id: string,
+): Promise<PluginSourceDetail | undefined> {
+  const row = Db.getInstalledPlugin(state.deps.db, id);
+  if (!row) return undefined;
+  const manifest = await readPluginManifest(row.rootDir).catch(() => null);
+  const recent = Db.listRecentPluginArtifacts(state.deps.db, id, 10);
+  return {
+    requested: row.source,
+    resolved: state.registration.installedUpdateVersion(row).display,
+    ...(row.sourceGitSubdirectory !== null && {
+      subdirectory: row.sourceGitSubdirectory,
+    }),
+    ...(row.sourceGitRange !== null && { range: row.sourceGitRange }),
+    ...(row.sourceGitTagPrefix && { tagPrefix: row.sourceGitTagPrefix }),
+    ...(row.sourceGitResolvedTag !== null && {
+      resolvedTag: row.sourceGitResolvedTag,
+    }),
+    ...(row.npmIntegrity !== null && { integrity: row.npmIntegrity }),
+    ...(row.sourceNpmRegistry !== null && { registry: row.sourceNpmRegistry }),
+    engines: {
+      ...(manifest?.roomEngineRange !== undefined && {
+        room: manifest.roomEngineRange,
+      }),
+      ...(manifest?.pluginSdkRange !== undefined && {
+        roomPluginSdk: manifest.pluginSdkRange,
+      }),
+    },
+    installedAt: row.installedAt,
+    history: recent.map((art) => ({
+      version:
+        art.sourceKind === "npm"
+          ? (art.npmResolvedVersion ?? "unknown")
+          : (art.gitResolvedCommit ?? "unknown"),
+      activatedAt: art.validatedAt ?? art.updatedAt,
+    })),
+  };
+}
+
+function computeInitialCheckDelay(state: UpdatesState): number {
+  const checkable = Db.listInstalledPlugins(state.deps.db).filter(
+    (row) => row.sourceKind !== "path" && row.sourceKind !== "builtin",
+  );
+  if (checkable.length === 0) return CHECK_INTERVAL_MS;
+  let oldest = Number.POSITIVE_INFINITY;
+  for (const row of checkable) {
+    if (row.lastUpdateCheckAt === null) return 0;
+    if (row.lastUpdateCheckAt < oldest) oldest = row.lastUpdateCheckAt;
+  }
+  return Math.max(0, CHECK_INTERVAL_MS - (state.now() - oldest));
+}
+
+export function createPluginUpdates(context: PluginUpdatesContext) {
+  const state: UpdatesState = {
+    ...context,
+    now: context.deps.now ?? Date.now,
+    gitProbeCache: new Map(),
+    scheduleCheck:
+      context.deps.scheduleUpdateCheck ??
+      ((delayMs, cb) => {
+        const handle = setTimeout(() => void cb(), delayMs);
+        handle.unref();
+        return () => clearTimeout(handle);
+      }),
+    cancelScheduledCheck: null,
+    periodicStopped: true,
+    activeSweep: null,
+  };
+
+  const checkForUpdates = (id?: string) => {
+    if (id !== undefined) {
+      const row = Db.getInstalledPlugin(state.deps.db, id);
+      if (!row) throw new Error(`unknown plugin "${id}"`);
+      return checkBatch(state, [row]);
+    }
+    state.activeSweep ??= checkBatch(
+      state,
+      Db.listInstalledPlugins(state.deps.db),
+    ).finally(() => {
+      state.activeSweep = null;
+    });
+    return state.activeSweep;
+  };
+
+  const runPeriodicSweep = async () => {
+    if (state.periodicStopped) return;
+    try {
+      await checkForUpdates();
+    } catch (err: unknown) {
+      state.deps.logger.warn({ err }, "periodic plugin update check failed");
+    } finally {
+      if (!state.periodicStopped) {
+        state.cancelScheduledCheck = state.scheduleCheck(
+          CHECK_INTERVAL_MS,
+          runPeriodicSweep,
+        );
+      }
+    }
+  };
+
+  return {
+    startPeriodicUpdateChecks() {
+      if (!state.periodicStopped) return;
+      state.periodicStopped = false;
+      state.cancelScheduledCheck = state.scheduleCheck(
+        computeInitialCheckDelay(state),
+        runPeriodicSweep,
+      );
+    },
+    async stopPeriodicUpdateChecks() {
+      state.periodicStopped = true;
+      state.cancelScheduledCheck?.();
+      state.cancelScheduledCheck = null;
+      await state.activeSweep?.catch(() => undefined);
+    },
+    checkForUpdates,
+    listUpdateResults: () =>
+      Db.listInstalledPlugins(state.deps.db)
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map((row) =>
+          parsePersistedUpdateEntry(
+            row,
+            state.registration.installedUpdateVersion(row),
+          ),
+        ),
+    getSource: (id: string) => getPluginSourceDetail(state, id),
+    applyUpdate: (id: string) => applyPluginUpdate(state, id),
+  };
+}
+
+export type PluginUpdates = ReturnType<typeof createPluginUpdates>;

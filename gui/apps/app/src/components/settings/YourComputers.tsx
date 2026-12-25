@@ -17,10 +17,10 @@ import { SidebarMenu, SidebarMenuItem } from "@/components/ui/sidebar";
 import { appToast } from "@/components/ui/app-toast";
 import { DESKTOP_DOWNLOAD_URL, useDesktopUpdateInfo } from "@/hooks/useDesktopUpdateInfo";
 import { OsTile, type OsKind } from "@/components/machines/OsTile";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
-import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { sdk } from "@/lib/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
+import { getMutationErrorMessage } from "@/lib/display/errors";
+import { sdk } from "@/lib/net/sdk";
 import { isPhoneApp, openMacOnPhone } from "@/cloud/cloud-mode";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 
@@ -236,7 +236,7 @@ export function ViewingMacCard() {
       </span>
     </>
   );
-  let tone = "ring-primary/35";
+  let tone = "ring-border";
   let actions: ReactNode = switchMenu || (
     <Button
       variant="outline"

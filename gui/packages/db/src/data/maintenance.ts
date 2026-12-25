@@ -1,4 +1,4 @@
-import { and, count, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import type { DbConnection } from "../connection.js";
 import {
   environments,
@@ -6,46 +6,27 @@ import {
   projects,
   threads,
 } from "../schema.js";
+import { getCachedStatement } from "./statement-cache.js";
+import { allOf, countRows } from "./table-ops.js";
 
 export const DATABASE_COMPACTION_MIN_RECLAIMABLE_BYTES = 128 * 1024 * 1024;
 export const DATABASE_COMPACTION_MIN_RECLAIMABLE_RATIO = 0.15;
-
 export const DATABASE_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES = 1_024;
-// Keep each synchronous incremental_vacuum slice small (~8 MB at 4 KiB pages)
-// so hourly maintenance never stalls Node's event loop on multi-GB databases.
 export const DATABASE_INCREMENTAL_VACUUM_MAX_PAGES = 2_000;
 export const DATABASE_MAINTENANCE_BUSY_TIMEOUT_MS = 100;
 
-const ACTIVE_THREAD_STATUSES = ["active", "starting"] as const;
-const ACTIVE_PENDING_INTERACTION_STATUSES = ["pending", "resolving"] as const;
+const LEGACY_TABLES = [
+  "client_turn_requests",
+  "environment_operations",
+  "host_daemon_command_attempts",
+  "host_daemon_commands",
+  "project_operations",
+  "thread_operations",
+] as const;
+const LEGACY_TABLE_ALLOWLIST = new Set<string>(LEGACY_TABLES);
+const LEGACY_TABLE_IN_CLAUSE = LEGACY_TABLES.map((t) => `'${t}'`).join(", ");
 
-interface CountRow {
-  value: number;
-}
-
-interface PageCountRow {
-  page_count: number;
-}
-
-interface PageSizeRow {
-  page_size: number;
-}
-
-interface FreelistCountRow {
-  freelist_count: number;
-}
-
-interface BusyTimeoutRow {
-  timeout: number;
-}
-
-interface ForeignKeysRow {
-  foreign_keys: number;
-}
-
-interface SqliteTableNameRow {
-  name: string;
-}
+export type DatabaseAutoVacuumMode = "none" | "full" | "incremental";
 
 export interface DatabaseMaintenanceActivity {
   activeCommandCount: number;
@@ -56,18 +37,18 @@ export interface DatabaseMaintenanceActivity {
   activeThreadProvisioningCount: number;
 }
 
-export interface DatabaseCompactionDecisionArgs {
-  minReclaimableBytes: number;
-  minReclaimableRatio: number;
-  stats: DatabaseFreelistStats;
-}
-
 export interface DatabaseFreelistStats {
   databaseBytes: number;
   freelistBytes: number;
   freelistCount: number;
   pageCount: number;
   pageSize: number;
+}
+
+export interface DatabaseCompactionDecisionArgs {
+  minReclaimableBytes: number;
+  minReclaimableRatio: number;
+  stats: DatabaseFreelistStats;
 }
 
 export interface DatabaseIncrementalVacuumDecisionArgs {
@@ -93,238 +74,130 @@ export interface DropDeferredLegacyTablesResult {
   droppedTables: string[];
 }
 
-interface RunWithMaintenanceBusyTimeoutArgs<TValue> {
-  db: DbConnection;
-  work: () => TValue;
+function pragmaInt(db: DbConnection, pragma: string, col: string): number {
+  const row = getCachedStatement<[], Record<string, number>>(
+    db,
+    `PRAGMA ${pragma}`,
+  ).get();
+  return row?.[col] ?? 0;
 }
 
-const DEFERRED_LEGACY_TABLE_NAMES = [
-  "client_turn_requests",
-  "environment_operations",
-  "host_daemon_command_attempts",
-  "host_daemon_commands",
-  "project_operations",
-  "thread_operations",
-] as const;
-const DEFERRED_LEGACY_TABLE_NAME_SET = new Set<string>(
-  DEFERRED_LEGACY_TABLE_NAMES,
-);
-const DEFERRED_LEGACY_TABLE_NAME_LIST_SQL = DEFERRED_LEGACY_TABLE_NAMES.map(
-  quoteSqlString,
-).join(", ");
-
-function quoteSqlString(value: string): string {
-  return `'${value.replaceAll("'", "''")}'`;
-}
-
-function quoteSqlIdentifier(identifier: string): string {
-  return `"${identifier.replaceAll('"', '""')}"`;
-}
-
-function countValue(row: CountRow | undefined): number {
-  return row?.value ?? 0;
-}
-
-function readPageCount(db: DbConnection): number {
-  return (
-    db.$client.prepare<[], PageCountRow>("PRAGMA page_count").get()
-      ?.page_count ?? 0
-  );
-}
-
-function readPageSize(db: DbConnection): number {
-  return (
-    db.$client.prepare<[], PageSizeRow>("PRAGMA page_size").get()?.page_size ??
-    0
-  );
-}
-
-function readFreelistCount(db: DbConnection): number {
-  return (
-    db.$client
-      .prepare<[], FreelistCountRow>("PRAGMA freelist_count")
-      .get()?.freelist_count ?? 0
-  );
-}
-
-function readBusyTimeoutMs(db: DbConnection): number {
-  return (
-    db.$client.prepare<[], BusyTimeoutRow>("PRAGMA busy_timeout").get()
-      ?.timeout ?? 0
-  );
-}
-
-function readForeignKeysEnabled(db: DbConnection): boolean {
-  return (
-    db.$client.prepare<[], ForeignKeysRow>("PRAGMA foreign_keys").get()
-      ?.foreign_keys === 1
-  );
-}
-
-function runWithMaintenanceBusyTimeout<TValue>(
-  args: RunWithMaintenanceBusyTimeoutArgs<TValue>,
-): TValue {
-  const originalBusyTimeoutMs = readBusyTimeoutMs(args.db);
-  args.db.$client.exec(
-    `PRAGMA busy_timeout = ${DATABASE_MAINTENANCE_BUSY_TIMEOUT_MS}`,
-  );
+function runWithMaintenanceTimeout<T>(db: DbConnection, fn: () => T): T {
+  const saved = pragmaInt(db, "busy_timeout", "timeout");
+  db.$client.exec(`PRAGMA busy_timeout = ${DATABASE_MAINTENANCE_BUSY_TIMEOUT_MS}`);
   try {
-    return args.work();
+    return fn();
   } finally {
-    args.db.$client.exec(`PRAGMA busy_timeout = ${originalBusyTimeoutMs}`);
+    db.$client.exec(`PRAGMA busy_timeout = ${saved}`);
   }
+}
+
+function measureBeforeAfter(
+  db: DbConnection,
+  step: () => void,
+): { after: DatabaseFreelistStats; before: DatabaseFreelistStats } {
+  return runWithMaintenanceTimeout(db, () => {
+    const before = getDatabaseFreelistStats(db);
+    step();
+    return { before, after: getDatabaseFreelistStats(db) };
+  });
 }
 
 export function getDatabaseMaintenanceActivity(
   db: DbConnection,
 ): DatabaseMaintenanceActivity {
-  const activeCommandCount = 0;
-  const activeThreadCount = countValue(
-    db
-      .select({ value: count() })
-      .from(threads)
-      .where(
-        and(
-          inArray(threads.status, [...ACTIVE_THREAD_STATUSES]),
-          isNull(threads.deletedAt),
-        ),
-      )
-      .get(),
-  );
-  const activeProjectDeletionCount = countValue(
-    db
-      .select({ value: count() })
-      .from(projects)
-      .where(isNotNull(projects.deletedAt))
-      .get(),
-  );
-  const activeEnvironmentProvisioningCount = countValue(
-    db
-      .select({ value: count() })
-      .from(environments)
-      .where(eq(environments.status, "provisioning"))
-      .get(),
-  );
-  const activeThreadProvisioningCount = countValue(
-    db
-      .select({ value: count() })
-      .from(threads)
-      .where(eq(threads.status, "starting"))
-      .get(),
-  );
-  const activePendingInteractionCount = countValue(
-    db
-      .select({ value: count() })
-      .from(pendingInteractions)
-      .where(
-        inArray(pendingInteractions.status, [
-          ...ACTIVE_PENDING_INTERACTION_STATUSES,
-        ]),
-      )
-      .get(),
-  );
-
   return {
-    activeCommandCount,
-    activeEnvironmentProvisioningCount,
-    activePendingInteractionCount,
-    activeProjectDeletionCount,
-    activeThreadCount,
-    activeThreadProvisioningCount,
+    activeCommandCount: 0,
+    activeThreadCount: countRows(
+      db,
+      threads,
+      allOf(
+        inArray(threads.status, ["active", "starting"]),
+        isNull(threads.deletedAt),
+      ),
+    ),
+    activeProjectDeletionCount: countRows(
+      db,
+      projects,
+      isNotNull(projects.deletedAt),
+    ),
+    activeEnvironmentProvisioningCount: countRows(
+      db,
+      environments,
+      eq(environments.status, "provisioning"),
+    ),
+    activeThreadProvisioningCount: countRows(
+      db,
+      threads,
+      eq(threads.status, "starting"),
+    ),
+    activePendingInteractionCount: countRows(
+      db,
+      pendingInteractions,
+      inArray(pendingInteractions.status, ["pending", "resolving"]),
+    ),
   };
 }
 
 export function isDatabaseMaintenanceIdle(
   activity: DatabaseMaintenanceActivity,
 ): boolean {
-  return (
-    activity.activeCommandCount === 0 &&
-    activity.activeEnvironmentProvisioningCount === 0 &&
-    activity.activePendingInteractionCount === 0 &&
-    activity.activeProjectDeletionCount === 0 &&
-    activity.activeThreadCount === 0 &&
-    activity.activeThreadProvisioningCount === 0
-  );
+  return Object.values(activity).every((count) => count === 0);
 }
 
 export function listDeferredLegacyTables(db: DbConnection): string[] {
-  return db.$client
-    .prepare<[], SqliteTableNameRow>(
-      `
-        SELECT name
-        FROM sqlite_master
-        WHERE type = 'table'
-          AND name IN (${DEFERRED_LEGACY_TABLE_NAME_LIST_SQL})
-        ORDER BY name
-      `,
-    )
-    .all()
-    .map((row) => row.name)
-    .filter((name) => DEFERRED_LEGACY_TABLE_NAME_SET.has(name));
+  const rows = getCachedStatement<[], { name: string }>(
+    db,
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${LEGACY_TABLE_IN_CLAUSE}) ORDER BY name`,
+  ).all();
+  return rows.map((r) => r.name).filter((n) => LEGACY_TABLE_ALLOWLIST.has(n));
 }
 
 export function dropDeferredLegacyTables(
   db: DbConnection,
 ): DropDeferredLegacyTablesResult {
-  return runWithMaintenanceBusyTimeout({
-    db,
-    work: () => {
-      const droppedTables = listDeferredLegacyTables(db);
-      if (droppedTables.length === 0) {
-        return { droppedTables };
-      }
-
-      const foreignKeysEnabled = readForeignKeysEnabled(db);
-      db.$client.pragma("foreign_keys = OFF");
-      try {
-        for (const tableName of droppedTables) {
-          db.$client.prepare(
-            `DROP TABLE IF EXISTS ${quoteSqlIdentifier(tableName)}`,
-          ).run();
-        }
-      } finally {
-        db.$client.pragma(
-          `foreign_keys = ${foreignKeysEnabled ? "ON" : "OFF"}`,
-        );
-      }
-
+  return runWithMaintenanceTimeout(db, () => {
+    const droppedTables = listDeferredLegacyTables(db);
+    if (droppedTables.length === 0) {
       return { droppedTables };
-    },
+    }
+    const fkEnabled = pragmaInt(db, "foreign_keys", "foreign_keys") === 1;
+    db.$client.pragma("foreign_keys = OFF");
+    try {
+      for (const table of droppedTables) {
+        const quoted = `"${table.replaceAll('"', '""')}"`;
+        db.$client.prepare(`DROP TABLE IF EXISTS ${quoted}`).run();
+      }
+    } finally {
+      db.$client.pragma(`foreign_keys = ${fkEnabled ? "ON" : "OFF"}`);
+    }
+    return { droppedTables };
   });
 }
 
 export function getDatabaseFreelistStats(
   db: DbConnection,
 ): DatabaseFreelistStats {
-  const pageCount = readPageCount(db);
-  const pageSize = readPageSize(db);
-  const freelistCount = readFreelistCount(db);
-  const databaseBytes = pageCount * pageSize;
-  const freelistBytes = freelistCount * pageSize;
-
+  const pageCount = pragmaInt(db, "page_count", "page_count");
+  const pageSize = pragmaInt(db, "page_size", "page_size");
+  const freelistCount = pragmaInt(db, "freelist_count", "freelist_count");
   return {
-    databaseBytes,
-    freelistBytes,
+    databaseBytes: pageCount * pageSize,
+    freelistBytes: freelistCount * pageSize,
     freelistCount,
     pageCount,
     pageSize,
   };
 }
 
-// Decide from freelist pages only. Measuring in-page slack needs `dbstat`,
-// which reads every page synchronously and froze the server for up to 36 s
-// on multi-GB databases (#4567).
 export function shouldCompactDatabase(
   args: DatabaseCompactionDecisionArgs,
 ): boolean {
-  if (args.stats.databaseBytes <= 0) {
-    return false;
-  }
-
+  const { databaseBytes, freelistBytes } = args.stats;
   return (
-    args.stats.freelistBytes >= args.minReclaimableBytes &&
-    args.stats.freelistBytes / args.stats.databaseBytes >=
-      args.minReclaimableRatio
+    databaseBytes > 0 &&
+    freelistBytes >= args.minReclaimableBytes &&
+    freelistBytes / databaseBytes >= args.minReclaimableRatio
   );
 }
 
@@ -334,50 +207,27 @@ export function shouldRunIncrementalVacuum(
   return args.stats.freelistCount >= args.minFreelistPages;
 }
 
-export type DatabaseAutoVacuumMode = "none" | "full" | "incremental";
-
-interface AutoVacuumModeRow {
-  auto_vacuum: number;
-}
+const AUTO_VACUUM_LABELS: Record<number, DatabaseAutoVacuumMode> = {
+  1: "full",
+  2: "incremental",
+};
 
 export function getDatabaseAutoVacuumMode(
   db: DbConnection,
 ): DatabaseAutoVacuumMode {
-  const mode =
-    db.$client
-      .prepare<[], AutoVacuumModeRow>("PRAGMA auto_vacuum")
-      .get()?.auto_vacuum ?? 0;
-  switch (mode) {
-    case 1:
-      return "full";
-    case 2:
-      return "incremental";
-    default:
-      return "none";
-  }
+  return AUTO_VACUUM_LABELS[pragmaInt(db, "auto_vacuum", "auto_vacuum")] ?? "none";
 }
 
 export function compactDatabase(db: DbConnection): CompactDatabaseResult {
-  return runWithMaintenanceBusyTimeout({
-    db,
-    work: () => {
-      const before = getDatabaseFreelistStats(db);
-
-      db.$client.exec("PRAGMA auto_vacuum = INCREMENTAL");
-      db.$client.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-      db.$client.exec("VACUUM");
-      db.$client.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-      try {
-        db.$client.exec("PRAGMA optimize");
-      } catch {
-        // Best-effort planner refresh after compaction.
-      }
-
-      return {
-        after: getDatabaseFreelistStats(db),
-        before,
-      };
-    },
+  return measureBeforeAfter(db, () => {
+    db.$client.exec(
+      "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+    );
+    try {
+      db.$client.exec("PRAGMA optimize");
+    } catch {
+      // Ignore optimize errors during maintenance compaction.
+    }
   });
 }
 
@@ -385,18 +235,9 @@ export function runIncrementalVacuum(
   db: DbConnection,
   args: RunIncrementalVacuumArgs,
 ): IncrementalVacuumResult {
-  return runWithMaintenanceBusyTimeout({
-    db,
-    work: () => {
-      const before = getDatabaseFreelistStats(db);
-
-      db.$client.exec(`PRAGMA incremental_vacuum(${args.maxPages})`);
-      db.$client.exec("PRAGMA wal_checkpoint(PASSIVE)");
-
-      return {
-        after: getDatabaseFreelistStats(db),
-        before,
-      };
-    },
+  return measureBeforeAfter(db, () => {
+    db.$client.exec(
+      `PRAGMA incremental_vacuum(${args.maxPages}); PRAGMA wal_checkpoint(PASSIVE);`,
+    );
   });
 }

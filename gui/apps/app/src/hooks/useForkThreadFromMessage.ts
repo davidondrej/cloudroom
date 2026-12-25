@@ -2,17 +2,17 @@ import { useCallback, useLayoutEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { Thread } from "@cloudroom/domain";
 import { appToast } from "@/components/ui/app-toast";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import {
   FORK_THREAD_CREATE_SEED_LOCATION_STATE_KEY,
   isThreadForkable,
   type ForkThreadCreateSeed,
+  getRootComposeRoutePath,
 } from "@cloudroom/client-core";
-import { getRootComposeRoutePath } from "@/lib/route-paths";
 import { getPromptDraftAccessor } from "@/hooks/usePromptDraftStorage";
 import type { ThreadTimelineForkMessageHandler } from "@/components/thread/timeline/types";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
+import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
 import { threadDefaultExecutionOptionsQueryKey } from "@/hooks/queries/query-keys";
 import { useRouteNavigate } from "@/components/ui/app-route-anchor";
 

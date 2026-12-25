@@ -8,9 +8,8 @@ import { Popover, PopoverAnchor, PopoverContent } from "@cloudroom/shared-ui/pop
 import { Tooltip, TooltipContent, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { SidebarMenuItem, useSidebar } from "@/components/ui/sidebar";
-import { useOnboardingOpen } from "@/components/Onboarding";
 import { appToast } from "@/components/ui/app-toast";
-import { usePopupSlot } from "@/lib/popups";
+import { useOnboardingOpen, usePopupSlot } from "@/lib/popups";
 import { useIsMutating } from "@tanstack/react-query";
 import { MAC_ACCESS_MUTATION_KEY, useCloudroomAccount, useSetMacAccess } from "@/hooks/queries/cloudroom-queries";
 

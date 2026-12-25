@@ -1,4 +1,5 @@
 import {
+  isRecord,
   reasoningEffortsForLevels,
   reasoningLevelSchema,
   type AvailableModel,
@@ -6,152 +7,139 @@ import {
   type ReasoningLevel,
   type ServiceTier,
 } from "@cloudroom/plugin-sdk/provider-bridge";
-import { z } from "zod";
 
-const DEFAULT_REASONING_EFFORTS: readonly ModelReasoningEffort[] =
-  reasoningEffortsForLevels(["low", "medium", "high", "xhigh"]);
+const FALLBACK_LEVELS: readonly ReasoningLevel[] = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+];
+const FALLBACK_EFFORTS: readonly ModelReasoningEffort[] =
+  reasoningEffortsForLevels(FALLBACK_LEVELS);
 
-const codexModelIdentitySchema = z
-  .object({
-    id: z.string().min(1),
-    model: z.string().min(1),
-  })
-  .passthrough();
+const SUPPORTED_CODEX_LEVELS: ReadonlySet<ReasoningLevel> = new Set([
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "persistent",
+]);
+
+// Codex names the fast tier "priority"; tiers Cloudroom does not expose are ignored.
+const CODEX_TO_ROOM_TIER = new Map<string, ServiceTier>([
+  ["priority", "fast"],
+  ["ultrafast", "ultrafast"],
+]);
 
 export function mapCodexReasoningLevelToRoom(
   value: unknown,
 ): ReasoningLevel | null {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const parsed = reasoningLevelSchema.safeParse(value);
-  return parsed.success ? parsed.data : null;
+  if (typeof value !== "string") return null;
+  const result = reasoningLevelSchema.safeParse(value);
+  return result.success ? result.data : null;
 }
 
 export function mapRoomReasoningLevelToCodex(
   level: ReasoningLevel,
 ): string | null {
-  switch (level) {
-    case "none":
-    case "ultracode":
-      return null;
-    case "low":
-    case "medium":
-    case "high":
-    case "xhigh":
-    case "max":
-    case "ultra":
-      return level;
-  }
+  return SUPPORTED_CODEX_LEVELS.has(level) ? level : null;
 }
 
-function cloneDefaultReasoningEfforts(): ModelReasoningEffort[] {
-  return DEFAULT_REASONING_EFFORTS.map((effort) => ({ ...effort }));
+function defaultEffortsCopy(): ModelReasoningEffort[] {
+  return FALLBACK_EFFORTS.map((item) => ({ ...item }));
 }
 
-function parseReasoningEffortOption(raw: unknown): ModelReasoningEffort | null {
-  if (raw == null || typeof raw !== "object") {
-    return null;
-  }
-  const record = raw as Record<string, unknown>;
-  const level = mapCodexReasoningLevelToRoom(record.reasoningEffort);
-  if (!level) {
-    return null;
-  }
-  const description =
-    typeof record.description === "string" && record.description.length > 0
-      ? record.description
-      : reasoningEffortsForLevels([level])[0].description;
-  return {
-    reasoningEffort: level,
-    description,
-  };
-}
-
-function parseSupportedReasoningEfforts(raw: unknown): ModelReasoningEffort[] {
+function normalizeEffortEntries(raw: unknown): ModelReasoningEffort[] {
   if (!Array.isArray(raw) || raw.length === 0) {
-    return cloneDefaultReasoningEfforts();
+    return defaultEffortsCopy();
   }
 
-  const efforts: ModelReasoningEffort[] = [];
-  const seen = new Set<ReasoningLevel>();
-  for (const item of raw) {
-    const effort = parseReasoningEffortOption(item);
-    if (!effort || seen.has(effort.reasoningEffort)) {
-      continue;
-    }
-    seen.add(effort.reasoningEffort);
-    efforts.push(effort);
+  const collected: ModelReasoningEffort[] = [];
+  const seenLevels = new Set<ReasoningLevel>();
+
+  for (const candidate of raw) {
+    if (!isRecord(candidate)) continue;
+    const mapped = mapCodexReasoningLevelToRoom(candidate.reasoningEffort);
+    if (!mapped || seenLevels.has(mapped)) continue;
+    seenLevels.add(mapped);
+
+    const rawDesc = candidate.description;
+    const description =
+      typeof rawDesc === "string" && rawDesc.length > 0
+        ? rawDesc
+        : reasoningEffortsForLevels([mapped])[0].description;
+    collected.push({ reasoningEffort: mapped, description });
   }
 
-  return efforts.length > 0 ? efforts : cloneDefaultReasoningEfforts();
+  return collected.length > 0 ? collected : defaultEffortsCopy();
 }
 
-// Codex calls Fast "priority". Tiers Cloudroom has no name for are dropped.
-const CODEX_SERVICE_TIERS: Record<string, ServiceTier> = {
-  priority: "fast",
-  ultrafast: "ultrafast",
-};
-
-function parseServiceTiers(raw: unknown): ServiceTier[] | undefined {
+function normalizeServiceTiers(raw: unknown): ServiceTier[] | undefined {
   if (!Array.isArray(raw)) return undefined;
-  return raw.flatMap((tier: { id?: unknown } | null) => {
-    const id = typeof tier?.id === "string" ? tier.id : "";
-    return Object.hasOwn(CODEX_SERVICE_TIERS, id)
-      ? [CODEX_SERVICE_TIERS[id]]
-      : [];
-  });
+  const mapped: ServiceTier[] = [];
+  for (const tier of raw) {
+    if (!isRecord(tier) || typeof tier.id !== "string") continue;
+    const target = CODEX_TO_ROOM_TIER.get(tier.id);
+    if (target) mapped.push(target);
+  }
+  return mapped;
 }
 
-function toAvailableModel(
-  raw: z.infer<typeof codexModelIdentitySchema>,
-): AvailableModel {
-  const efforts = parseSupportedReasoningEfforts(raw.supportedReasoningEfforts);
-  const mappedDefault = mapCodexReasoningLevelToRoom(raw.defaultReasoningEffort);
-  const defaultReasoningEffort =
-    mappedDefault &&
-    efforts.some((effort) => effort.reasoningEffort === mappedDefault)
-      ? mappedDefault
-      : efforts[0].reasoningEffort;
+function normalizeModelRecord(entry: unknown): AvailableModel | null {
+  if (!isRecord(entry)) return null;
+  if (typeof entry.id !== "string" || entry.id.length === 0) return null;
+  if (typeof entry.model !== "string" || entry.model.length === 0) return null;
 
-  const serviceTiers = parseServiceTiers(raw.serviceTiers);
+  const supportedReasoningEfforts = normalizeEffortEntries(
+    entry.supportedReasoningEfforts,
+  );
+  const preferredDefault = mapCodexReasoningLevelToRoom(
+    entry.defaultReasoningEffort,
+  );
+  const defaultReasoningEffort =
+    preferredDefault &&
+    supportedReasoningEfforts.some(
+      (item) => item.reasoningEffort === preferredDefault,
+    )
+      ? preferredDefault
+      : supportedReasoningEfforts[0].reasoningEffort;
+
+  const displayName =
+    typeof entry.displayName === "string" && entry.displayName.length > 0
+      ? entry.displayName
+      : entry.model;
+  const description =
+    typeof entry.description === "string" ? entry.description : "";
+  const serviceTiers = normalizeServiceTiers(entry.serviceTiers);
+
   return {
-    id: raw.id,
-    model: raw.model,
-    displayName:
-      typeof raw.displayName === "string" && raw.displayName.length > 0
-        ? raw.displayName
-        : raw.model,
-    description: typeof raw.description === "string" ? raw.description : "",
-    supportedReasoningEfforts: efforts,
+    id: entry.id,
+    model: entry.model,
+    displayName,
+    description,
+    supportedReasoningEfforts,
     defaultReasoningEffort,
-    isDefault: raw.isDefault === true,
-    ...(serviceTiers ? { serviceTiers } : {}),
+    isDefault: entry.isDefault === true,
+    ...(serviceTiers !== undefined ? { serviceTiers } : {}),
   };
 }
 
 export function parseModelsResponse(result: unknown): AvailableModel[] {
-  if (result == null || typeof result !== "object") {
+  if (!isRecord(result) || !Array.isArray(result.data)) {
     throw new Error("Invalid response from codex model/list.");
   }
 
-  const data = (result as { data?: unknown }).data;
-  if (!Array.isArray(data)) {
-    throw new Error("Invalid response from codex model/list.");
+  const parsedModels: AvailableModel[] = [];
+  for (const item of result.data) {
+    const model = normalizeModelRecord(item);
+    if (model !== null) parsedModels.push(model);
   }
 
-  const models: AvailableModel[] = [];
-  for (const entry of data) {
-    const identity = codexModelIdentitySchema.safeParse(entry);
-    if (!identity.success) {
-      continue;
-    }
-    models.push(toAvailableModel(identity.data));
-  }
-
-  if (models.length === 0) {
+  if (parsedModels.length === 0) {
     throw new Error("Codex model/list returned no supported models.");
   }
 
-  return models;
+  return parsedModels;
 }

@@ -37,6 +37,7 @@ import {
   SettingsSection,
 } from "@/components/ui/settings-section";
 import { appToast } from "@/components/ui/app-toast";
+import { CopyButton } from "@/components/ui/copy-button";
 import { MachineRenameDialog } from "@/components/settings/MachineRenameDialog";
 import { MacAccessSection } from "@/components/settings/CloudroomAccountSettings";
 import {
@@ -67,16 +68,18 @@ import { useHostDaemon } from "@/hooks/useHostDaemon";
 import {
   formatHostUpdateStatus,
   hostCanRetryUpdate,
-} from "@/lib/host-update-status";
-import { showMutationErrorToast } from "@/lib/mutation-errors";
-import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
-import { formatRelativeTime } from "@/lib/relative-time";
+  hostRepairCommand,
+  hostUpdateIsStalled,
+} from "@/lib/display/machines";
+import { showMutationErrorToast } from "@/lib/display/errors";
+import { PERMISSION_MODE_OPTIONS } from "@/lib/composer/labels";
+import { formatRelativeTime } from "@/lib/threads/time";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
-import { getProviderIconInfo } from "@/lib/provider-icon";
+import { getProviderIconInfo } from "@/lib/display/provider-icons";
 import {
   getSettingsProjectRoutePath,
   getSettingsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 
 const PERMISSION_LIMIT_DESCRIPTION =
   "The most a Local thread on this machine may run with. Threads that ask for more resolve down to it, and a provider that supports nothing this low can't run here.";
@@ -437,6 +440,13 @@ function MachineSettingsContent({ hostId }: { hostId: string | undefined }) {
     (candidate) => candidate.host.id === host.id,
   );
   const updateStatus = formatHostUpdateStatus(host);
+  // The app's own daemon updates with the app, so only installer machines get the repair.
+  const repairCommand =
+    !isPrimary &&
+    host.id !== localDaemonHostId &&
+    hostUpdateIsStalled(host, now)
+      ? hostRepairCommand(host, systemConfig.data?.serverAccess)
+      : null;
 
   return (
     <MachinePageFrame
@@ -563,6 +573,19 @@ function MachineSettingsContent({ hostId }: { hostId: string | undefined }) {
               </Button>
             ) : null}
           </SettingsDetailRow>
+          {repairCommand === null ? null : (
+            <SettingsRow className="flex-col items-stretch gap-2">
+              <span className="text-subtle-foreground">
+                If this machine doesn't update in a few minutes, run this on it:
+              </span>
+              <div className="flex items-start gap-2 rounded-md border border-border bg-muted/30 p-3">
+                <code className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">
+                  {repairCommand}
+                </code>
+                <CopyButton text={repairCommand} label="Copy repair command" />
+              </div>
+            </SettingsRow>
+          )}
         </SettingsRowList>
       </SettingsSection>
 

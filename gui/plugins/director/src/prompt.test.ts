@@ -96,7 +96,7 @@ it("focusThreads skips busy parents, caps unpinned threads at 7d while keeping p
       row("thr_expired_unpin", 24 * 8),
       row("thr_old_pin", 24 * 10, true),
     ],
-    { now, seen: {}, pinnedOnly: false, projectIds: null, busyParentIds: new Set(["thr_busy"]) },
+    { now, minutes: 30, seen: {}, pinnedOnly: false, projectIds: null, busyParentIds: new Set(["thr_busy"]) },
   );
   // Busy parent and >7d unpinned excluded; recent (<48h) first, then pinned (>7d exempt) before 3d unpinned.
   expect(unseen.map((r) => r.id)).toEqual(["thr_recent", "thr_old_pin", "thr_old_unpin"]);

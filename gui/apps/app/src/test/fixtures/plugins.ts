@@ -1,6 +1,6 @@
 import type { InstalledPlugin } from "@cloudroom/server-contract";
 import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
-import type { PluginRegistrationSet } from "@/lib/plugin-slots";
+import type { PluginRegistrationSet } from "@/lib/plugins/slots";
 
 type PluginListItemOverrides = Omit<
   Partial<PluginListItem>,
@@ -57,6 +57,7 @@ export function makePluginListItem(
     version: "0.1.0",
     enabled: true,
     alwaysEnabled: false,
+    defaultEnabled: false,
     status: "running",
     statusDetail: null,
     description: null,
@@ -113,6 +114,7 @@ export function makeInstalledPlugin(
     updateState: {},
     enabled: true,
     alwaysEnabled: false,
+    defaultEnabled: false,
     description: null,
     name: "Test plugin",
     screenshots: [],

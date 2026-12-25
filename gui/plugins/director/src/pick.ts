@@ -19,6 +19,8 @@ export interface Row {
 
 export interface FocusOptions {
   now: number;
+  /** How often the Director wakes up, in minutes. It sets how long a thread must have been stopped. */
+  minutes: number;
   /** Each thread's last-checked timestamp (or when it was answered in learning mode). */
   seen: Readonly<Record<string, number>>;
   /** When true, only pinned threads are in focus. */
@@ -37,8 +39,8 @@ export interface FocusOptions {
   deprioritizeIds?: ReadonlySet<string> | undefined;
 }
 
-/** A thread must be stopped this long first: the user may still be typing to it. */
-export const QUIET_MS = 3 * 60_000;
+/** A thread must be stopped this long first: the user may still be typing to it. Someone who picks 2 minutes wants speed, so it waits 1 (David, 2026-12-17). */
+const quietMs = (minutes: number) => (minutes <= 2 ? 1 : 3) * 60_000;
 /** Recent tier window: threads stopped within 48h are prioritized first; older open threads (pinned, or unpinned within 7d) backfill remaining slots. */
 export const RECENT_MS = 48 * 60 * 60_000;
 /** Hard age cap for unpinned threads so idle accounts never wake weeks- or months-old threads. Pinned threads stay exempt. */
@@ -71,6 +73,19 @@ export function mergeSeen(seen: Record<string, number>, checked: Record<string, 
     merged[id] = at;
   }
   return merged === seen ? seen : pruneSeen(merged, now);
+}
+
+/** A ping that lists several threads saves each with the stop it was listed at (#3633). A bare skip marks exactly those,
+ *  so only a newer stop pings them again. */
+export const listedOf = (rows: readonly { id: string; stoppedAt: number }[], ids: readonly string[]): Record<string, number> =>
+  Object.fromEntries(rows.filter((row) => ids.includes(row.id)).slice(0, MAX_FOCUS_THREADS).map((row) => [row.id, row.stoppedAt]));
+
+/** An old pinned stop would be pruned immediately. Use the ping start for expired stops so a new turn
+ *  between the ping and the skip still counts. */
+export function skippedStops(subject: { at: number; listed?: Record<string, number> | undefined }, now: number) {
+  return Object.fromEntries(
+    Object.entries(subject.listed ?? {}).map(([id, stop]) => [id, stop < now - SEEN_TTL_MS ? subject.at : stop]),
+  );
 }
 
 function shuffle<T>(items: readonly T[]): T[] {
@@ -137,7 +152,7 @@ function pickFocus(
  */
 export function focusThreads(
   rows: readonly Row[],
-  { now, seen, pinnedOnly, projectIds, directorThreadId, blockedProviders, busyParentIds, excludeIds, deprioritizeIds }: FocusOptions,
+  { now, minutes, seen, pinnedOnly, projectIds, directorThreadId, blockedProviders, busyParentIds, excludeIds, deprioritizeIds }: FocusOptions,
 ): { all: Row[]; unseen: Row[] } {
   const eligible = rows.filter(
     (row) =>
@@ -154,7 +169,7 @@ export function focusThreads(
       (!pinnedOnly || row.pinnedAt != null) &&
       (projectIds === null || projectIds.includes(row.projectId)) &&
       row.latestAttentionAt > 0 &&
-      now - row.latestAttentionAt >= QUIET_MS &&
+      now - row.latestAttentionAt >= quietMs(minutes) &&
       (row.pinnedAt != null || now - row.latestAttentionAt <= MAX_UNPINNED_AGE_MS),
   );
   const all = pickFocus(eligible, now, pinnedOnly, deprioritizeIds);

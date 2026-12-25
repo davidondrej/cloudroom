@@ -1,80 +1,40 @@
+import { Buffer } from "node:buffer";
 import {
   CALLER_TOKEN_HEADER,
   callerTokenFor,
 } from "@cloudroom/config/caller-proof";
-import { Buffer } from "node:buffer";
 import {
-  HOST_DAEMON_PROTOCOL_VERSION,
   buildHostDaemonWebSocketAuthorizationHeader,
   buildHostDaemonWebSocketProtocols,
+  HOST_DAEMON_PROTOCOL_VERSION,
   hostDaemonDaemonWsMessageSchema,
   hostDaemonRpcCommandTypeSchema,
   hostDaemonServerWsMessageSchema,
+  type HostDaemonDaemonWsMessage,
+  type HostDaemonServerWsMessage,
   type HostDaemonSessionCloseReason,
   type HostDaemonSessionOpenResponse,
-  type HostDaemonDaemonWsMessage,
 } from "@cloudroom/host-daemon-contract";
+import { isLikelySystemSuspensionDelay } from "@cloudroom/process-utils";
 import { z } from "zod";
+import { normalizeCaughtError, runtimeErrorLogFields } from "./error-utils.js";
+import type { HostDaemonLogger } from "./logger.js";
+import { ServerResponseError } from "./server-client.js";
 import {
+  createDefaultReconnectingWebSocket,
+  decodeWebSocketMessageData,
   DEFAULT_CONNECTION_TIMEOUT_MS,
   DEFAULT_MAX_RECONNECTION_DELAY,
   DEFAULT_MIN_RECONNECTION_DELAY,
   DEFAULT_RECONNECTION_DELAY_GROW_FACTOR,
   DEFAULT_STARTUP_TIMEOUT_MS,
   OPEN_READY_STATE,
-  createDefaultReconnectingWebSocket,
-  decodeWebSocketMessageData,
   type CreateReconnectingWebSocket,
   type ReconnectingWebSocketLike,
   type ServerConnectionOptions,
 } from "./server-connection-support.js";
-import { isLikelySystemSuspensionDelay } from "@cloudroom/process-utils";
-import { normalizeCaughtError, runtimeErrorLogFields } from "./error-utils.js";
-import { ServerResponseError } from "./server-client.js";
 
 export type { CreateReconnectingWebSocket } from "./server-connection-support.js";
-
-const serverMessageTypes = new Set<unknown>(
-  hostDaemonServerWsMessageSchema.options.map(
-    (option) => option.shape.type.value,
-  ),
-);
-
-// Log only fixed values: the payload, its keys, and parse error text can hold env values or terminal output.
-function invalidServerMessageLogFields(
-  payloadLength: number,
-  decoded?: unknown,
-  error?: z.ZodError,
-) {
-  const message = decoded as {
-    type?: unknown;
-    command?: { type?: unknown } | null;
-  } | null;
-  const commandType = hostDaemonRpcCommandTypeSchema.safeParse(
-    message?.command?.type,
-  );
-  return {
-    commandType: commandType.success ? commandType.data : null,
-    issueCodes: error
-      ? [...new Set(error.issues.map((issue) => issue.code))]
-      : null,
-    messageType: serverMessageTypes.has(message?.type)
-      ? (message?.type as string)
-      : null,
-    payloadLength,
-  };
-}
-
-const STARTUP_TIMEOUT_TICK_MS = 1_000;
-const MAX_AWAKE_STARTUP_TICK_GAP_MS = 10_000;
-
-const invalidHostRpcRequestEnvelopeSchema = z
-  .object({
-    type: z.literal("host-rpc.request"),
-    requestId: z.string().min(1),
-    command: z.object({ type: hostDaemonRpcCommandTypeSchema }).passthrough(),
-  })
-  .passthrough();
 
 export type ServerSessionInvalidationSource =
   | "callTool"
@@ -86,50 +46,42 @@ export type ServerSessionInvalidationSource =
   | "registerInteractiveRequest";
 
 export interface HandleServerSessionInvalidatedArgs {
-  code: "inactive_session";
-  observedSessionId: string;
-  source: ServerSessionInvalidationSource;
+  readonly code: "inactive_session";
+  readonly observedSessionId: string;
+  readonly source: ServerSessionInvalidationSource;
 }
 
-type SessionCloseHandler = (
+type SessionCloseCallback = (
   reason: HostDaemonSessionCloseReason,
 ) => void | Promise<void>;
 
-const TERMINAL_SOCKET_HIGH_WATER_BYTES = 1024 * 1024;
-const TERMINAL_SOCKET_MAX_QUEUE_BYTES = 32 * 1024 * 1024;
-const TERMINAL_SOCKET_DRAIN_POLL_MS = 10;
-const MAX_ERROR_RECONNECT_DELAY_MS = 60_000;
+const LIMITS = {
+  startupPollMs: 1_000,
+  maxAwakeStepMs: 10_000,
+  terminalHighWaterBytes: 1024 * 1024,
+  terminalMaxQueueBytes: 32 * 1024 * 1024,
+  terminalDrainDelayMs: 10,
+  maxErrorBackoffMs: 60_000,
+} as const;
 
-interface PendingTerminalSocketPayload {
-  bytes: number;
-  payload: string;
-}
+const SERVER_MESSAGE_TAGS = new Set<unknown>(
+  hostDaemonServerWsMessageSchema.options.map(
+    (schema) => schema.shape.type.value,
+  ),
+);
 
-function recoverableMessageKey(
-  message: HostDaemonDaemonWsMessage,
-): string | null {
-  switch (message.type) {
-    case "connect-tunnel.identity":
-      return "connect-tunnel.identity";
-    case "environment-change":
-      return `environment-change\u0000${message.environmentId}\u0000${message.change}`;
-    case "environment-metadata-change":
-      return `environment-metadata-change\u0000${message.environmentId}`;
-    default:
-      return null;
-  }
-}
+const RPC_ENVELOPE_PROBE = z
+  .object({
+    type: z.literal("host-rpc.request"),
+    requestId: z.string().min(1),
+    command: z.object({ type: hostDaemonRpcCommandTypeSchema }).passthrough(),
+  })
+  .passthrough();
 
-function isTerminalDaemonOutputMessage(
-  message: HostDaemonDaemonWsMessage,
+function isTerminalControlFrame(
+  type: HostDaemonDaemonWsMessage["type"],
 ): boolean {
-  return message.type === "terminal.output";
-}
-
-function isTerminalDaemonLifecycleMessage(
-  message: HostDaemonDaemonWsMessage,
-): boolean {
-  switch (message.type) {
+  switch (type) {
     case "terminal.error":
     case "terminal.exited":
     case "terminal.opened":
@@ -140,237 +92,443 @@ function isTerminalDaemonLifecycleMessage(
   }
 }
 
-export class ServerConnection {
-  private readonly createWebSocket: CreateReconnectingWebSocket;
-  private readonly startupTimeoutMs: number;
+function recoverableMessageKey(
+  message: HostDaemonDaemonWsMessage,
+): string | null {
+  switch (message.type) {
+    case "connect-tunnel.identity":
+      return message.type;
+    case "environment-change":
+      return `${message.type}\0${message.environmentId}\0${message.change}`;
+    case "environment-metadata-change":
+      return `${message.type}\0${message.environmentId}`;
+    default:
+      return null;
+  }
+}
 
-  private session: HostDaemonSessionOpenResponse | null = null;
-  private machineEnvironmentRevision = -1;
-  private websocket: ReconnectingWebSocketLike | null = null;
-  private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
-  private lastHeartbeatAcknowledgedAt: number | null = null;
-  private lastHeartbeatTickAt: number | null = null;
-  private stopped = false;
-  private sessionCloseHandler: SessionCloseHandler | undefined;
-  private fatalConnectError: ServerResponseError | null = null;
-  private protocolMismatchObserved = false;
-  private sessionInvalidationInProgress = false;
-  private pendingTerminalSocketBytes = 0;
-  private readonly pendingTerminalSocketPayloads: PendingTerminalSocketPayload[] =
-    [];
-  private terminalSocketDrainTimeout: ReturnType<typeof setTimeout> | null =
-    null;
-  private connectionOpenedAt = 0;
-  private errorReconnectDelayMs = 0;
-  private errorReconnectTimeout: ReturnType<typeof setTimeout> | null = null;
-  private readonly pendingRecoverableMessages = new Map<
+function describeMalformedFrame(
+  payloadLength: number,
+  candidate?: unknown,
+  validationError?: z.ZodError,
+) {
+  const shape = candidate as {
+    type?: unknown;
+    command?: { type?: unknown } | null;
+  } | null;
+  const cmdProbe = hostDaemonRpcCommandTypeSchema.safeParse(
+    shape?.command?.type,
+  );
+  return {
+    commandType: cmdProbe.success ? cmdProbe.data : null,
+    issueCodes: validationError
+      ? [...new Set(validationError.issues.map((issue) => issue.code))]
+      : null,
+    messageType: SERVER_MESSAGE_TAGS.has(shape?.type)
+      ? (shape?.type as string)
+      : null,
+    payloadLength,
+  };
+}
+
+class ReconnectBackoffController {
+  private openedAtMs = 0;
+  private delayMs = 0;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  markConnected(nowMs = Date.now()): void {
+    this.openedAtMs = nowMs;
+  }
+
+  cancel(): void {
+    if (this.timer === null) return;
+    clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  trigger(
+    socket: ReconnectingWebSocketLike,
+    reason: string,
+    shouldReconnect: () => boolean,
+  ): void {
+    if (Date.now() - this.openedAtMs >= LIMITS.maxErrorBackoffMs) {
+      this.delayMs = 0;
+    }
+    this.delayMs = Math.min(
+      Math.max(this.delayMs * 2, 1_000),
+      LIMITS.maxErrorBackoffMs,
+    );
+    socket.close(1013, reason);
+    if (this.timer !== null) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      if (shouldReconnect()) {
+        socket.reconnect(1013, reason);
+      }
+    }, this.delayMs);
+  }
+}
+
+class TerminalOutputQueue {
+  private bytes = 0;
+  private readonly frames: { bytes: number; payload: string }[] = [];
+  private drainTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    private readonly logger: HostDaemonLogger,
+    private readonly getSocket: () => ReconnectingWebSocketLike | null,
+    private readonly onBackpressureOrSendError: (
+      socket: ReconnectingWebSocketLike,
+      reason: string,
+    ) => void,
+  ) {}
+
+  get hasPending(): boolean {
+    return this.frames.length > 0;
+  }
+
+  shouldQueueOutput(socket: ReconnectingWebSocketLike): boolean {
+    return (
+      this.frames.length > 0 ||
+      (socket.bufferedAmount ?? 0) > LIMITS.terminalHighWaterBytes
+    );
+  }
+
+  enqueue(payload: string): boolean {
+    const size = Buffer.byteLength(payload, "utf8");
+    if (this.bytes + size > LIMITS.terminalMaxQueueBytes) {
+      this.logger.warn(
+        {
+          maxQueueBytes: LIMITS.terminalMaxQueueBytes,
+          pendingBytes: this.bytes,
+        },
+        "Terminal websocket output queue exceeded its limit",
+      );
+      this.clear();
+      const socket = this.getSocket();
+      if (socket) {
+        this.onBackpressureOrSendError(socket, "terminal-backpressure");
+      }
+      return false;
+    }
+    this.frames.push({ bytes: size, payload });
+    this.bytes += size;
+    this.scheduleDrain();
+    return true;
+  }
+
+  flush(bypassHighWater: boolean): void {
+    const socket = this.getSocket();
+    if (!socket || socket.readyState !== OPEN_READY_STATE) {
+      this.clear();
+      return;
+    }
+    while (this.frames.length > 0) {
+      if (
+        !bypassHighWater &&
+        (socket.bufferedAmount ?? 0) > LIMITS.terminalHighWaterBytes
+      ) {
+        break;
+      }
+      const head = this.frames[0]!;
+      try {
+        socket.send(head.payload);
+      } catch (err) {
+        this.logger.warn(
+          { ...runtimeErrorLogFields(err) },
+          "Failed to drain terminal websocket output",
+        );
+        this.onBackpressureOrSendError(socket, "send-failed");
+        this.clear();
+        return;
+      }
+      this.frames.shift();
+      this.bytes -= head.bytes;
+    }
+
+    if (this.frames.length === 0) {
+      this.clear();
+    } else {
+      this.scheduleDrain();
+    }
+  }
+
+  clear(): void {
+    if (this.drainTimer !== null) {
+      clearTimeout(this.drainTimer);
+      this.drainTimer = null;
+    }
+    this.frames.length = 0;
+    this.bytes = 0;
+  }
+
+  private scheduleDrain(): void {
+    if (this.drainTimer !== null) return;
+    this.drainTimer = setTimeout(() => {
+      this.drainTimer = null;
+      this.flush(false);
+    }, LIMITS.terminalDrainDelayMs);
+  }
+}
+
+class SessionHeartbeatMonitor {
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private lastAckMs: number | null = null;
+  private lastTickMs: number | null = null;
+
+  constructor(private readonly logger: HostDaemonLogger) {}
+
+  start(
+    session: HostDaemonSessionOpenResponse,
+    hooks: {
+      getSocket: () => ReconnectingWebSocketLike | null;
+      onTimeout: (socket: ReconnectingWebSocketLike) => void;
+      sendBeat: () => void;
+    },
+  ): void {
+    this.stop();
+    const startedAt = Date.now();
+    this.lastAckMs = startedAt;
+    this.lastTickMs = startedAt;
+    this.timer = setInterval(() => {
+      this.tick(session, hooks);
+    }, session.heartbeatIntervalMs);
+  }
+
+  recordAck(): void {
+    this.lastAckMs = Date.now();
+  }
+
+  stop(): void {
+    if (this.timer !== null) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    this.lastAckMs = null;
+    this.lastTickMs = null;
+  }
+
+  private tick(
+    session: HostDaemonSessionOpenResponse,
+    hooks: {
+      getSocket: () => ReconnectingWebSocketLike | null;
+      onTimeout: (socket: ReconnectingWebSocketLike) => void;
+      sendBeat: () => void;
+    },
+  ): void {
+    const now = Date.now();
+    const socket = hooks.getSocket();
+    if (this.lastTickMs !== null) {
+      this.compensateForTimerGap(session, socket, now - this.lastTickMs, now);
+    }
+    this.lastTickMs = now;
+
+    if (!socket || socket.readyState !== OPEN_READY_STATE) return;
+
+    if (
+      this.lastAckMs !== null &&
+      now - this.lastAckMs > session.leaseTimeoutMs
+    ) {
+      this.logger.warn(
+        {
+          lastAcknowledgedAt: this.lastAckMs,
+          leaseTimeoutMs: session.leaseTimeoutMs,
+          sessionId: session.sessionId,
+        },
+        "Server heartbeat acknowledgements stopped; reconnecting",
+      );
+      this.stop();
+      hooks.onTimeout(socket);
+      return;
+    }
+
+    hooks.sendBeat();
+  }
+
+  private compensateForTimerGap(
+    session: HostDaemonSessionOpenResponse,
+    socket: ReconnectingWebSocketLike | null,
+    gapMs: number,
+    now: number,
+  ): void {
+    if (gapMs > session.leaseTimeoutMs) {
+      this.lastAckMs = now;
+    } else if (gapMs > session.heartbeatIntervalMs && this.lastAckMs !== null) {
+      this.lastAckMs = Math.min(
+        now,
+        this.lastAckMs + (gapMs - session.heartbeatIntervalMs),
+      );
+    }
+
+    const fields = {
+      gapMs,
+      heartbeatIntervalMs: session.heartbeatIntervalMs,
+      leaseTimeoutMs: session.leaseTimeoutMs,
+      sessionId: session.sessionId,
+      websocketReadyState: socket?.readyState ?? null,
+    };
+    if (
+      isLikelySystemSuspensionDelay({
+        gapMs,
+        intervalMs: session.heartbeatIntervalMs,
+      })
+    ) {
+      this.logger.info(
+        fields,
+        "Host daemon resumed after likely system suspension",
+      );
+    } else if (gapMs > session.leaseTimeoutMs / 2) {
+      this.logger.warn(fields, "Host daemon heartbeat timer delayed");
+    }
+  }
+}
+
+class AwakeStartupClock {
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private awakeMs = 0;
+  private lastSampleMs = 0;
+
+  start(timeoutMs: number, onDeadlineReached: () => void): void {
+    this.stop();
+    this.awakeMs = 0;
+    this.lastSampleMs = Date.now();
+    this.timer = setInterval(
+      () => {
+        const now = Date.now();
+        const step = now - this.lastSampleMs;
+        this.lastSampleMs = now;
+        if (step <= LIMITS.maxAwakeStepMs) {
+          this.awakeMs += step;
+        }
+        if (this.awakeMs >= timeoutMs) {
+          this.stop();
+          onDeadlineReached();
+        }
+      },
+      Math.min(LIMITS.startupPollMs, timeoutMs),
+    );
+  }
+
+  stop(): void {
+    if (this.timer === null) return;
+    clearInterval(this.timer);
+    this.timer = null;
+  }
+}
+
+export class ServerConnection {
+  private readonly socketFactory: CreateReconnectingWebSocket;
+  private readonly startupTimeoutMs: number;
+  private readonly backoff = new ReconnectBackoffController();
+  private readonly heartbeat: SessionHeartbeatMonitor;
+  private readonly terminalQueue: TerminalOutputQueue;
+  private readonly pendingRecoverable = new Map<
     string,
     HostDaemonDaemonWsMessage
   >();
 
+  private activeSession: HostDaemonSessionOpenResponse | null = null;
+  private machineEnvRevision = -1;
+  private socket: ReconnectingWebSocketLike | null = null;
+  private stopped = false;
+  private closeCallback: SessionCloseCallback | undefined;
+  private nonRetryableError: ServerResponseError | null = null;
+  private protocolMismatchPending = false;
+  private invalidating = false;
+
   constructor(private readonly options: ServerConnectionOptions) {
-    this.createWebSocket =
+    this.socketFactory =
       options.createWebSocket ?? createDefaultReconnectingWebSocket;
     this.startupTimeoutMs =
       options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+    this.heartbeat = new SessionHeartbeatMonitor(options.logger);
+    this.terminalQueue = new TerminalOutputQueue(
+      options.logger,
+      () => this.socket,
+      (ws, reason) => this.triggerBackoffReconnect(ws, reason),
+    );
   }
 
   get sessionId(): string | null {
-    return this.session?.sessionId ?? null;
+    return this.activeSession?.sessionId ?? null;
   }
 
-  async start(): Promise<HostDaemonSessionOpenResponse> {
+  setSessionCloseHandler(handler: SessionCloseCallback | undefined): void {
+    this.closeCallback = handler;
+  }
+
+  start(): Promise<HostDaemonSessionOpenResponse> {
     this.stopped = false;
-    return this.connectWebSocket(null);
+    return this.connectInitialSession();
   }
 
   async shutdown(): Promise<void> {
     this.stopped = true;
-    this.pendingRecoverableMessages.clear();
-    this.sessionInvalidationInProgress = false;
-    this.clearHeartbeat();
-    this.clearSession();
-    if (this.errorReconnectTimeout !== null) {
-      clearTimeout(this.errorReconnectTimeout);
-      this.errorReconnectTimeout = null;
-    }
+    this.invalidating = false;
+    this.pendingRecoverable.clear();
+    this.heartbeat.stop();
+    this.clearActiveSession();
+    this.backoff.cancel();
 
-    if (this.websocket) {
-      const websocket = this.websocket;
-      this.websocket = null;
-      websocket.onmessage = null;
-      websocket.onclose = null;
-      websocket.close();
+    const ws = this.socket;
+    this.socket = null;
+    if (ws) {
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.close();
     }
   }
 
   sendMessage(message: HostDaemonDaemonWsMessage): boolean {
-    const parsed = hostDaemonDaemonWsMessageSchema.parse(message);
-    const recoverableKey = recoverableMessageKey(parsed);
-    const websocket = this.websocket;
-    if (!websocket || websocket.readyState !== OPEN_READY_STATE) {
-      if (recoverableKey !== null) {
-        this.pendingRecoverableMessages.set(recoverableKey, parsed);
-      }
+    const frame = hostDaemonDaemonWsMessageSchema.parse(message);
+    const key = recoverableMessageKey(frame);
+    const ws = this.socket;
+
+    if (!ws || ws.readyState !== OPEN_READY_STATE) {
+      if (key !== null) this.pendingRecoverable.set(key, frame);
       return false;
     }
 
-    const payload = JSON.stringify(parsed);
+    const serialized = JSON.stringify(frame);
     if (
-      isTerminalDaemonOutputMessage(parsed) &&
-      (this.pendingTerminalSocketPayloads.length > 0 ||
-        (websocket.bufferedAmount ?? 0) > TERMINAL_SOCKET_HIGH_WATER_BYTES)
+      frame.type === "terminal.output" &&
+      this.terminalQueue.shouldQueueOutput(ws)
     ) {
-      return this.enqueueTerminalSocketPayload(payload);
+      return this.terminalQueue.enqueue(serialized);
     }
-    if (
-      isTerminalDaemonLifecycleMessage(parsed) &&
-      this.pendingTerminalSocketPayloads.length > 0
-    ) {
-      this.flushTerminalSocketPayloads(true);
-      if (
-        this.pendingTerminalSocketPayloads.length > 0 ||
-        websocket.readyState !== OPEN_READY_STATE
-      ) {
+
+    if (isTerminalControlFrame(frame.type) && this.terminalQueue.hasPending) {
+      this.terminalQueue.flush(true);
+      if (this.terminalQueue.hasPending || ws.readyState !== OPEN_READY_STATE) {
         return false;
       }
     }
+
     try {
-      websocket.send(payload);
-    } catch (error) {
+      ws.send(serialized);
+    } catch (err) {
       this.options.logger.warn(
-        { ...runtimeErrorLogFields(error), type: parsed.type },
+        { ...runtimeErrorLogFields(err), type: frame.type },
         "Failed to send websocket message",
       );
-      this.reconnectAfterError(websocket, "send-failed");
+      this.triggerBackoffReconnect(ws, "send-failed");
       return false;
     }
-    if (recoverableKey !== null) {
-      this.pendingRecoverableMessages.delete(recoverableKey);
-    }
+
+    if (key !== null) this.pendingRecoverable.delete(key);
     return true;
-  }
-
-  // close() stops the socket for good and its reconnect() retries at once, so
-  // drop the socket now and reconnect after our own growing delay. A connection
-  // that stayed up for the longest delay counts as healthy and resets it.
-  private reconnectAfterError(
-    websocket: ReconnectingWebSocketLike,
-    reason: string,
-  ): void {
-    if (Date.now() - this.connectionOpenedAt >= MAX_ERROR_RECONNECT_DELAY_MS) {
-      this.errorReconnectDelayMs = 0;
-    }
-    this.errorReconnectDelayMs = Math.min(
-      Math.max(this.errorReconnectDelayMs * 2, 1_000),
-      MAX_ERROR_RECONNECT_DELAY_MS,
-    );
-    websocket.close(1013, reason);
-    if (this.errorReconnectTimeout !== null) {
-      return;
-    }
-    this.errorReconnectTimeout = setTimeout(() => {
-      this.errorReconnectTimeout = null;
-      if (!this.stopped && this.websocket === websocket) {
-        websocket.reconnect(1013, reason);
-      }
-    }, this.errorReconnectDelayMs);
-  }
-
-  private enqueueTerminalSocketPayload(payload: string): boolean {
-    const bytes = Buffer.byteLength(payload, "utf8");
-    if (
-      this.pendingTerminalSocketBytes + bytes >
-      TERMINAL_SOCKET_MAX_QUEUE_BYTES
-    ) {
-      this.options.logger.warn(
-        {
-          maxQueueBytes: TERMINAL_SOCKET_MAX_QUEUE_BYTES,
-          pendingBytes: this.pendingTerminalSocketBytes,
-        },
-        "Terminal websocket output queue exceeded its limit",
-      );
-      this.clearTerminalSocketPayloads();
-      if (this.websocket) {
-        this.reconnectAfterError(this.websocket, "terminal-backpressure");
-      }
-      return false;
-    }
-    this.pendingTerminalSocketPayloads.push({ bytes, payload });
-    this.pendingTerminalSocketBytes += bytes;
-    this.scheduleTerminalSocketDrain();
-    return true;
-  }
-
-  private scheduleTerminalSocketDrain(): void {
-    if (this.terminalSocketDrainTimeout !== null) {
-      return;
-    }
-    this.terminalSocketDrainTimeout = setTimeout(() => {
-      this.terminalSocketDrainTimeout = null;
-      this.flushTerminalSocketPayloads(false);
-    }, TERMINAL_SOCKET_DRAIN_POLL_MS);
-  }
-
-  private flushTerminalSocketPayloads(ignoreHighWater: boolean): void {
-    const websocket = this.websocket;
-    if (!websocket || websocket.readyState !== OPEN_READY_STATE) {
-      this.clearTerminalSocketPayloads();
-      return;
-    }
-    while (
-      this.pendingTerminalSocketPayloads.length > 0 &&
-      (ignoreHighWater ||
-        (websocket.bufferedAmount ?? 0) <= TERMINAL_SOCKET_HIGH_WATER_BYTES)
-    ) {
-      const pending = this.pendingTerminalSocketPayloads[0];
-      if (!pending) {
-        break;
-      }
-      try {
-        websocket.send(pending.payload);
-      } catch (error) {
-        this.options.logger.warn(
-          { ...runtimeErrorLogFields(error) },
-          "Failed to drain terminal websocket output",
-        );
-        this.reconnectAfterError(websocket, "send-failed");
-        this.clearTerminalSocketPayloads();
-        return;
-      }
-      this.pendingTerminalSocketPayloads.shift();
-      this.pendingTerminalSocketBytes -= pending.bytes;
-    }
-    if (this.pendingTerminalSocketPayloads.length === 0) {
-      this.clearTerminalSocketPayloads();
-      return;
-    }
-    this.scheduleTerminalSocketDrain();
-  }
-
-  private clearTerminalSocketPayloads(): void {
-    if (this.terminalSocketDrainTimeout !== null) {
-      clearTimeout(this.terminalSocketDrainTimeout);
-      this.terminalSocketDrainTimeout = null;
-    }
-    this.pendingTerminalSocketPayloads.length = 0;
-    this.pendingTerminalSocketBytes = 0;
-  }
-
-  setSessionCloseHandler(handler: SessionCloseHandler | undefined): void {
-    this.sessionCloseHandler = handler;
   }
 
   handleSessionInvalidated(args: HandleServerSessionInvalidatedArgs): void {
-    if (this.stopped || this.sessionInvalidationInProgress) {
-      return;
-    }
-    const session = this.session;
-    if (!session || session.sessionId !== args.observedSessionId) {
+    if (
+      this.stopped ||
+      this.invalidating ||
+      this.activeSession?.sessionId !== args.observedSessionId
+    ) {
       return;
     }
 
-    this.sessionInvalidationInProgress = true;
+    this.invalidating = true;
     this.options.logger.info(
       {
         code: args.code,
@@ -379,15 +537,22 @@ export class ServerConnection {
       },
       "Server reported inactive daemon session; reconnecting",
     );
-    this.clearHeartbeat();
-    this.clearSession();
-    this.websocket?.reconnect(1000, "inactive-session");
+    this.heartbeat.stop();
+    this.clearActiveSession();
+    this.socket?.reconnect(1000, "inactive-session");
   }
 
-  private async openSession(): Promise<HostDaemonSessionOpenResponse> {
-    this.fatalConnectError = null;
+  private triggerBackoffReconnect(
+    ws: ReconnectingWebSocketLike,
+    reason: string,
+  ): void {
+    this.backoff.trigger(ws, reason, () => !this.stopped && this.socket === ws);
+  }
+
+  private async requestNewSession(): Promise<HostDaemonSessionOpenResponse> {
+    this.nonRetryableError = null;
     try {
-      const session = await this.options.serverClient.openSession({
+      const opened = await this.options.serverClient.openSession({
         hostId: this.options.hostId,
         instanceId: this.options.instanceId,
         hostName: this.options.hostName,
@@ -396,70 +561,64 @@ export class ServerConnection {
         activeThreads: this.options.getActiveThreads?.() ?? [],
         loadedEnvironments: this.options.getLoadedEnvironments?.() ?? [],
       });
-      this.session = session;
-      this.machineEnvironmentRevision = session.machineEnvironment.revision;
-      this.options.onMachineEnvironment?.(session.machineEnvironment);
-      return session;
-    } catch (error) {
-      if (
-        error instanceof ServerResponseError &&
-        error.code === "protocol_version_mismatch"
-      ) {
-        this.protocolMismatchObserved = true;
-        const result =
-          await this.options.protocolSelfUpdater?.handleProtocolMismatch({
-            force: error.protocolUpdateRetryRequested,
-          });
-        if (result === "updated") {
-          await this.options.onSelfUpdateInstalled?.();
-        }
-      }
-      if (
-        error instanceof ServerResponseError &&
-        !error.retryable &&
-        error.code !== "protocol_version_mismatch"
-      ) {
-        this.fatalConnectError = error;
-        this.logFatalConnectError(error);
-      }
-      throw error;
+      this.activeSession = opened;
+      this.machineEnvRevision = opened.machineEnvironment.revision;
+      this.options.onMachineEnvironment?.(opened.machineEnvironment);
+      return opened;
+    } catch (thrown) {
+      await this.classifyOpenSessionError(thrown);
+      throw thrown;
     }
   }
 
-  private logFatalConnectError(error: ServerResponseError): void {
-    const base = {
-      hostId: this.options.hostId,
-      serverUrl: this.options.serverUrl,
-      status: error.status,
-      code: error.code,
-      detail: error.bodyMessage,
-    };
-    if (error.status === 401 || error.status === 403) {
-      this.options.logger.error(
-        base,
-        "Server rejected host credentials — this host is not registered with the server.",
-      );
+  private async classifyOpenSessionError(thrown: unknown): Promise<void> {
+    if (!(thrown instanceof ServerResponseError)) return;
+    if (thrown.code === "protocol_version_mismatch") {
+      this.protocolMismatchPending = true;
+      const outcome =
+        await this.options.protocolSelfUpdater?.handleProtocolMismatch({
+          force: thrown.protocolUpdateRetryRequested,
+        });
+      if (outcome === "updated") {
+        await this.options.onSelfUpdateInstalled?.();
+      }
       return;
     }
+    if (!thrown.retryable) {
+      this.nonRetryableError = thrown;
+      this.reportRejectedSession(thrown);
+    }
+  }
+
+  private reportRejectedSession(err: ServerResponseError): void {
+    const fields = {
+      hostId: this.options.hostId,
+      serverUrl: this.options.serverUrl,
+      status: err.status,
+      code: err.code,
+      detail: err.bodyMessage,
+    };
+    const isAuthRejection = err.status === 401 || err.status === 403;
     this.options.logger.error(
-      { ...base, daemonProtocolVersion: HOST_DAEMON_PROTOCOL_VERSION },
-      "Server rejected the daemon session. This usually means the server is running an incompatible protocol version — restart it (e.g. `pnpm dev:restart`).",
+      isAuthRejection
+        ? fields
+        : { ...fields, daemonProtocolVersion: HOST_DAEMON_PROTOCOL_VERSION },
+      isAuthRejection
+        ? "Server rejected host credentials — this host is not registered with the server."
+        : "Server rejected the daemon session. This usually means the server is running an incompatible protocol version — restart it (e.g. `pnpm dev:restart`).",
     );
   }
 
-  private async connectWebSocket(
-    initialSessionId: string | null,
-  ): Promise<HostDaemonSessionOpenResponse> {
-    let nextSessionId: string | null = initialSessionId;
-    let callerToken: string | null = null;
-    const websocket = this.createWebSocket(
+  private connectInitialSession(): Promise<HostDaemonSessionOpenResponse> {
+    let stagedSessionId: string | null = null;
+    let callerProofToken: string | null = null;
+
+    const ws = this.socketFactory(
       async () => {
-        if (!nextSessionId) {
-          nextSessionId = (await this.openSession()).sessionId;
-        }
-        const sessionId = nextSessionId;
-        nextSessionId = null;
-        callerToken = await callerTokenFor(this.options.serverUrl);
+        const sessionId =
+          stagedSessionId ?? (await this.requestNewSession()).sessionId;
+        stagedSessionId = null;
+        callerProofToken = await callerTokenFor(this.options.serverUrl);
         return this.buildWebSocketUrl(sessionId);
       },
       {
@@ -472,125 +631,94 @@ export class ServerConnection {
             this.options.hostKey,
           ),
           ...this.options.serverHeaders,
-          ...(callerToken === null
+          ...(callerProofToken === null
             ? {}
-            : { [CALLER_TOKEN_HEADER]: callerToken }),
+            : { [CALLER_TOKEN_HEADER]: callerProofToken }),
         }),
         maxRetries: Number.POSITIVE_INFINITY,
         protocols: buildHostDaemonWebSocketProtocols(),
       },
     );
-    this.websocket = websocket;
+    this.socket = ws;
 
     return new Promise<HostDaemonSessionOpenResponse>((resolve, reject) => {
+      const startupClock = new AwakeStartupClock();
       let settled = false;
-      let hasOpened = false;
+      let openedOnce = false;
 
-      let awakeMs = 0;
-      let lastTickAt = Date.now();
-      const startupTimer = setInterval(
-        () => {
-          const now = Date.now();
-          const gapMs = now - lastTickAt;
-          lastTickAt = now;
-          if (gapMs <= MAX_AWAKE_STARTUP_TICK_GAP_MS) {
-            awakeMs += gapMs;
-          }
-          if (awakeMs < this.startupTimeoutMs) {
-            return;
-          }
-          clearInterval(startupTimer);
-          if (this.protocolMismatchObserved) {
-            return;
-          }
-          fail(
-            new Error(
-              `Server connection timed out after ${this.startupTimeoutMs}ms`,
-            ),
-          );
-        },
-        Math.min(STARTUP_TIMEOUT_TICK_MS, this.startupTimeoutMs),
-      );
-
-      const fail = (error: unknown) => {
-        if (settled) {
-          return;
-        }
+      const failStartup = (err: unknown): void => {
+        if (settled) return;
         settled = true;
-        clearInterval(startupTimer);
+        startupClock.stop();
         void this.shutdown();
-        reject(normalizeCaughtError(error));
+        reject(normalizeCaughtError(err));
       };
 
-      websocket.onopen = () => {
-        this.protocolMismatchObserved = false;
-        const session = this.session;
+      startupClock.start(this.startupTimeoutMs, () => {
+        if (this.protocolMismatchPending) return;
+        failStartup(
+          new Error(
+            `Server connection timed out after ${this.startupTimeoutMs}ms`,
+          ),
+        );
+      });
+
+      ws.onopen = () => {
+        this.protocolMismatchPending = false;
+        const session = this.activeSession;
         if (!session) {
-          fail(new Error("WebSocket opened before session was available"));
+          failStartup(
+            new Error("WebSocket opened before session was available"),
+          );
           return;
         }
+        startupClock.stop();
+        openedOnce = true;
+        void this.finalizeSocketOpen(session).then(
+          () => {
+            if (!settled) {
+              settled = true;
+              resolve(session);
+            }
+          },
+          (err) => {
+            if (!settled) {
+              failStartup(err);
+              return;
+            }
+            this.options.logger.error(
+              { err, sessionId: session.sessionId },
+              "Failed to finish websocket open handling",
+            );
+          },
+        );
+      };
 
-        const handleOpen = async () => {
-          hasOpened = true;
-          this.connectionOpenedAt = Date.now();
-          this.sessionInvalidationInProgress = false;
-          clearInterval(startupTimer);
-          this.resetHeartbeat();
-          this.options.setSession?.(session);
+      ws.onmessage = (event) => this.processIncomingData(event.data);
+
+      ws.onclose = (event) => {
+        this.heartbeat.stop();
+        this.clearActiveSession();
+        if (openedOnce) {
           this.options.logger.info(
-            { sessionId: session.sessionId },
-            "Connected to server",
+            { code: event.code, reason: event.reason },
+            "Disconnected from server",
           );
-          await this.options.onSessionOpened?.(session);
-          this.flushPendingRecoverableMessages();
-          if (!settled) {
-            settled = true;
-            resolve(session);
-          }
-        };
-
-        void handleOpen().catch((error) => {
-          if (!settled) {
-            fail(error);
-            return;
-          }
-          this.options.logger.error(
-            { err: error, sessionId: session.sessionId },
-            "Failed to finish websocket open handling",
-          );
-        });
-      };
-
-      websocket.onmessage = (event) => {
-        this.handleWebSocketMessage(event.data);
-      };
-
-      websocket.onclose = (event) => {
-        this.clearHeartbeat();
-        this.clearSession();
-        if (!hasOpened) {
+        } else {
           this.options.logger.warn(
             { code: event.code, reason: event.reason },
             "Waiting for server connection...",
           );
-          return;
-        }
-        this.options.logger.info(
-          { code: event.code, reason: event.reason },
-          "Disconnected from server",
-        );
-        if (this.stopped) {
-          return;
         }
       };
 
-      websocket.onerror = (error) => {
-        if (hasOpened) {
-          this.options.logger.warn({ err: error }, "WebSocket error");
+      ws.onerror = (err) => {
+        if (openedOnce) {
+          this.options.logger.warn({ err }, "WebSocket error");
           return;
         }
-        if (this.fatalConnectError) {
-          fail(this.fatalConnectError);
+        if (this.nonRetryableError) {
+          failStartup(this.nonRetryableError);
           return;
         }
         this.options.logger.info(
@@ -601,312 +729,193 @@ export class ServerConnection {
     });
   }
 
-  private flushPendingRecoverableMessages(): void {
-    for (const message of Array.from(
-      this.pendingRecoverableMessages.values(),
-    )) {
-      if (!this.sendMessage(message)) {
-        return;
-      }
+  private buildWebSocketUrl(sessionId: string): string {
+    const endpoint = new URL(this.options.serverUrl);
+    endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : "ws:";
+    endpoint.pathname = "/internal/ws";
+    endpoint.searchParams.set("sessionId", sessionId);
+    return endpoint.toString();
+  }
+
+  private async finalizeSocketOpen(
+    session: HostDaemonSessionOpenResponse,
+  ): Promise<void> {
+    this.backoff.markConnected();
+    this.invalidating = false;
+    this.heartbeat.start(session, {
+      getSocket: () => this.socket,
+      onTimeout: (ws) => ws.reconnect(1013, "heartbeat-ack-timeout"),
+      sendBeat: () => {
+        this.sendMessage({ type: "heartbeat" });
+      },
+    });
+    this.options.setSession?.(session);
+    this.options.logger.info(
+      { sessionId: session.sessionId },
+      "Connected to server",
+    );
+    await this.options.onSessionOpened?.(session);
+    this.flushRecoverableMessages();
+  }
+
+  private flushRecoverableMessages(): void {
+    for (const queued of [...this.pendingRecoverable.values()]) {
+      if (!this.sendMessage(queued)) return;
     }
   }
 
-  private handleWebSocketMessage(data: unknown): void {
-    const text = decodeWebSocketMessageData(data);
-    let decoded: unknown;
+  private processIncomingData(rawData: unknown): void {
+    const text = decodeWebSocketMessageData(rawData);
+    let parsed: unknown;
     try {
-      decoded = JSON.parse(text);
+      parsed = JSON.parse(text);
     } catch {
-      this.handleInvalidServerMessage(
-        invalidServerMessageLogFields(text.length),
-      );
+      this.abortForMalformedFrame(describeMalformedFrame(text.length));
       return;
     }
 
-    const message = hostDaemonServerWsMessageSchema.safeParse(decoded);
-    if (!message.success) {
-      const logFields = invalidServerMessageLogFields(
+    const decoded = hostDaemonServerWsMessageSchema.safeParse(parsed);
+    if (!decoded.success) {
+      const summary = describeMalformedFrame(
         text.length,
-        decoded,
-        message.error,
+        parsed,
+        decoded.error,
       );
-      const invalidRpcRequest =
-        invalidHostRpcRequestEnvelopeSchema.safeParse(decoded);
-      if (invalidRpcRequest.success) {
-        this.options.logger.warn(
-          logFields,
-          "Rejected invalid host RPC command",
-        );
+      const rpcEnvelope = RPC_ENVELOPE_PROBE.safeParse(parsed);
+      if (rpcEnvelope.success) {
+        this.options.logger.warn(summary, "Rejected invalid host RPC command");
         this.sendMessage({
           type: "host-rpc.response",
-          requestId: invalidRpcRequest.data.requestId,
-          commandType: invalidRpcRequest.data.command.type,
+          requestId: rpcEnvelope.data.requestId,
+          commandType: rpcEnvelope.data.command.type,
           ok: false,
           errorCode: "invalid_command",
           errorMessage: "Invalid host RPC command",
         });
         return;
       }
-      this.handleInvalidServerMessage(logFields);
+      this.abortForMalformedFrame(summary);
       return;
     }
 
-    if (message.data.type === "session-close") {
-      this.handleSessionCloseMessage(message.data.reason);
-      return;
-    }
+    this.routeServerFrame(decoded.data);
+  }
 
-    if (message.data.type === "machine.shutdown") {
-      void Promise.resolve(this.options.onMachineShutdown?.()).catch(
-        (error) => {
-          this.options.logger.error(
-            { ...runtimeErrorLogFields(error) },
-            "Machine shutdown failed",
-          );
-        },
-      );
-      return;
-    }
-
-    if (message.data.type === "machine-environment.replace") {
-      if (message.data.environment.revision > this.machineEnvironmentRevision) {
-        this.machineEnvironmentRevision = message.data.environment.revision;
-        this.options.onMachineEnvironment?.(message.data.environment);
-      }
-      return;
-    }
-
-    if (message.data.type === "heartbeat-ack") {
-      if (this.session !== null) {
-        this.lastHeartbeatAcknowledgedAt = Date.now();
-      }
-      return;
-    }
-
-    if (message.data.type === "host-rpc.request") {
-      const rpcRequest = message.data;
-      void Promise.resolve(this.options.onHostRpcRequest?.(rpcRequest)).catch(
-        (error) => {
-          this.options.logger.warn(
-            {
-              commandType: rpcRequest.command.type,
-              ...runtimeErrorLogFields(error),
-            },
-            "Online host RPC handler failed",
-          );
-        },
-      );
-      return;
-    }
-
-    if (message.data.type === "watch-set.replace") {
-      const watchSetMessage = message.data;
-      void Promise.resolve(
-        this.options.onWatchSetReplace?.(watchSetMessage),
-      ).catch((error) => {
-        this.options.logger.warn(
-          {
-            generation: watchSetMessage.generation,
-            ...runtimeErrorLogFields(error),
-          },
+  private routeServerFrame(frame: HostDaemonServerWsMessage): void {
+    switch (frame.type) {
+      case "session-close":
+        this.onServerCloseDirective(frame.reason);
+        return;
+      case "machine.shutdown":
+        this.runAsyncHandler(
+          () => this.options.onMachineShutdown?.(),
+          {},
+          "Machine shutdown failed",
+          "error",
+        );
+        return;
+      case "machine-environment.replace":
+        if (frame.environment.revision > this.machineEnvRevision) {
+          this.machineEnvRevision = frame.environment.revision;
+          this.options.onMachineEnvironment?.(frame.environment);
+        }
+        return;
+      case "heartbeat-ack":
+        if (this.activeSession !== null) this.heartbeat.recordAck();
+        return;
+      case "host-rpc.request":
+        this.runAsyncHandler(
+          () => this.options.onHostRpcRequest?.(frame),
+          { commandType: frame.command.type },
+          "Online host RPC handler failed",
+        );
+        return;
+      case "watch-set.replace":
+        this.runAsyncHandler(
+          () => this.options.onWatchSetReplace?.(frame),
+          { generation: frame.generation },
           "Watch set handler failed",
         );
-      });
-      return;
-    }
-
-    if (message.data.type === "connect-shares.replace") {
-      const sharesMessage = message.data;
-      void Promise.resolve(
-        this.options.onConnectSharesReplace?.(sharesMessage),
-      ).catch((error) => {
-        this.options.logger.warn(
-          {
-            generation: sharesMessage.generation,
-            ...runtimeErrorLogFields(error),
-          },
+        return;
+      case "connect-shares.replace":
+        this.runAsyncHandler(
+          () => this.options.onConnectSharesReplace?.(frame),
+          { generation: frame.generation },
           "Connect shares handler failed",
         );
-      });
-      return;
-    }
-
-    void Promise.resolve(this.options.onTerminalMessage?.(message.data)).catch(
-      (error) => {
-        this.options.logger.warn(
-          {
-            type: message.data.type,
-            ...runtimeErrorLogFields(error),
-          },
+        return;
+      default:
+        this.runAsyncHandler(
+          () => this.options.onTerminalMessage?.(frame),
+          { type: frame.type },
           "Terminal websocket message handler failed",
         );
-      },
-    );
+    }
   }
 
-  private handleSessionCloseMessage(
-    reason: HostDaemonSessionCloseReason,
+  private runAsyncHandler(
+    invoke: () => void | Promise<void>,
+    extraFields: Record<string, unknown>,
+    failureMessage: string,
+    severity: "warn" | "error" = "warn",
   ): void {
+    void Promise.resolve()
+      .then(invoke)
+      .catch((err) => {
+        this.options.logger[severity](
+          { ...extraFields, ...runtimeErrorLogFields(err) },
+          failureMessage,
+        );
+      });
+  }
+
+  private onServerCloseDirective(reason: HostDaemonSessionCloseReason): void {
     if (reason === "expired") {
       this.options.logger.info(
-        { sessionId: this.session?.sessionId ?? null },
+        { sessionId: this.activeSession?.sessionId ?? null },
         "Server expired host daemon session; reconnecting",
       );
-      this.clearHeartbeat();
-      this.clearSession();
-      this.websocket?.reconnect(1000, "expired");
+      this.heartbeat.stop();
+      this.clearActiveSession();
+      this.socket?.reconnect(1000, "expired");
       return;
     }
-
-    void Promise.resolve(this.sessionCloseHandler?.(reason)).catch(
-      () => undefined,
-    );
-    this.shutdownAfterServerMessage(
-      "Failed to close server-requested websocket connection",
-    );
+    void Promise.resolve(this.closeCallback?.(reason)).catch(() => undefined);
+    void this.shutdown().catch((err) => {
+      this.options.logger.error(
+        { err },
+        "Failed to close server-requested websocket connection",
+      );
+    });
   }
 
-  private handleInvalidServerMessage(
-    logFields: ReturnType<typeof invalidServerMessageLogFields>,
+  private abortForMalformedFrame(
+    summary: ReturnType<typeof describeMalformedFrame>,
   ): void {
     this.options.logger.error(
-      logFields,
+      summary,
       "Invalid server websocket message; closing connection",
     );
-
-    void Promise.resolve(this.sessionCloseHandler?.("daemon-disconnect")).catch(
-      (error) => {
+    void Promise.resolve(this.closeCallback?.("daemon-disconnect")).catch(
+      (err) => {
         this.options.logger.error(
-          { err: error },
+          { err },
           "Failed to handle invalid server message shutdown",
         );
       },
     );
-    this.shutdownAfterServerMessage(
-      "Failed to close invalid server websocket connection",
-    );
-  }
-
-  private shutdownAfterServerMessage(logMessage: string): void {
-    void this.shutdown().catch((error) => {
-      this.options.logger.error({ err: error }, logMessage);
+    void this.shutdown().catch((err) => {
+      this.options.logger.error(
+        { err },
+        "Failed to close invalid server websocket connection",
+      );
     });
   }
 
-  private resetHeartbeat(): void {
-    this.clearHeartbeat();
-
-    if (!this.session) {
-      return;
-    }
-
-    const startedAt = Date.now();
-    this.lastHeartbeatAcknowledgedAt = startedAt;
-    this.lastHeartbeatTickAt = startedAt;
-    this.heartbeatInterval = setInterval(() => {
-      const session = this.session;
-      if (!session) {
-        return;
-      }
-      const now = Date.now();
-      const lastTickAt = this.lastHeartbeatTickAt;
-      if (lastTickAt !== null) {
-        const gapMs = now - lastTickAt;
-        const thresholdMs = session.leaseTimeoutMs / 2;
-        if (gapMs > session.leaseTimeoutMs) {
-          this.lastHeartbeatAcknowledgedAt = now;
-        } else if (
-          gapMs > session.heartbeatIntervalMs &&
-          this.lastHeartbeatAcknowledgedAt !== null
-        ) {
-          // Local event-loop delay prevents reading already-buffered acks
-          // before the timers phase runs, so exclude our own stall time.
-          this.lastHeartbeatAcknowledgedAt = Math.min(
-            now,
-            this.lastHeartbeatAcknowledgedAt +
-              (gapMs - session.heartbeatIntervalMs),
-          );
-        }
-        const resumedAfterSuspension = isLikelySystemSuspensionDelay({
-          gapMs,
-          intervalMs: session.heartbeatIntervalMs,
-        });
-        if (resumedAfterSuspension) {
-          this.options.logger.info(
-            {
-              gapMs,
-              heartbeatIntervalMs: session.heartbeatIntervalMs,
-              leaseTimeoutMs: session.leaseTimeoutMs,
-              sessionId: session.sessionId,
-              websocketReadyState: this.websocket?.readyState ?? null,
-            },
-            "Host daemon resumed after likely system suspension",
-          );
-        } else if (gapMs > thresholdMs) {
-          this.options.logger.warn(
-            {
-              gapMs,
-              heartbeatIntervalMs: session.heartbeatIntervalMs,
-              leaseTimeoutMs: session.leaseTimeoutMs,
-              sessionId: session.sessionId,
-              websocketReadyState: this.websocket?.readyState ?? null,
-            },
-            "Host daemon heartbeat timer delayed",
-          );
-        }
-      }
-      this.lastHeartbeatTickAt = now;
-
-      if (!this.websocket || this.websocket.readyState !== OPEN_READY_STATE) {
-        return;
-      }
-
-      const lastAcknowledgedAt = this.lastHeartbeatAcknowledgedAt;
-      if (
-        lastAcknowledgedAt !== null &&
-        now - lastAcknowledgedAt > session.leaseTimeoutMs
-      ) {
-        this.options.logger.warn(
-          {
-            lastAcknowledgedAt,
-            leaseTimeoutMs: session.leaseTimeoutMs,
-            sessionId: session.sessionId,
-          },
-          "Server heartbeat acknowledgements stopped; reconnecting",
-        );
-        this.clearHeartbeat();
-        this.websocket.reconnect(1013, "heartbeat-ack-timeout");
-        return;
-      }
-
-      this.sendMessage({ type: "heartbeat" });
-    }, this.session.heartbeatIntervalMs);
-  }
-
-  private clearHeartbeat(): void {
-    if (this.heartbeatInterval) {
-      clearInterval(this.heartbeatInterval);
-      this.heartbeatInterval = null;
-    }
-    this.lastHeartbeatAcknowledgedAt = null;
-    this.lastHeartbeatTickAt = null;
-  }
-
-  private clearSession(): void {
-    this.clearTerminalSocketPayloads();
-    if (!this.session) {
-      return;
-    }
-
-    this.session = null;
+  private clearActiveSession(): void {
+    this.terminalQueue.clear();
+    if (this.activeSession === null) return;
+    this.activeSession = null;
     this.options.setSession?.(null);
-  }
-
-  private buildWebSocketUrl(sessionId: string): string {
-    const serverUrl = new URL(this.options.serverUrl);
-    serverUrl.protocol = serverUrl.protocol === "https:" ? "wss:" : "ws:";
-    serverUrl.pathname = "/internal/ws";
-    serverUrl.searchParams.set("sessionId", sessionId);
-    return serverUrl.toString();
   }
 }

@@ -243,7 +243,7 @@ export function PausedLoopsLabel() {
                 disabled={done[loop.key] === "resuming"}
                 title={done[loop.key] && done[loop.key] !== "resuming" ? done[loop.key] : undefined}
                 onClick={() => run([loop])}
-                className="flex h-[22px] shrink-0 items-center gap-1.5 rounded-md border border-primary/35 px-2 text-xs font-medium text-primary hover:border-primary/70 hover:bg-primary/15 disabled:opacity-50"
+                className="flex h-[22px] shrink-0 items-center gap-1.5 rounded-md border border-foreground/15 px-2 text-xs font-medium text-primary hover:border-foreground/40 hover:bg-primary/15 disabled:opacity-50"
               >
                 <Icon name="Play" className="size-2.5 fill-current" aria-hidden />
                 {done[loop.key] && done[loop.key] !== "resuming" ? "Retry" : "Resume"}
@@ -284,7 +284,7 @@ function ReconnectButton({ provider, reason }: { provider: CloudLoginProvider; r
       disabled={state.waiting}
       title={state.error ?? reason}
       onClick={() => reconnect(provider)}
-      className={`flex h-[22px] shrink-0 items-center rounded-md border px-2 text-xs font-medium hover:bg-primary/15 disabled:opacity-50 ${state.error ? "border-destructive/50 text-destructive-text" : "border-primary/35 text-primary hover:border-primary/70"}`}
+      className={`flex h-[22px] shrink-0 items-center rounded-md border px-2 text-xs font-medium hover:bg-primary/15 disabled:opacity-50 ${state.error ? "border-destructive/50 text-destructive-text" : "border-foreground/15 text-primary hover:border-foreground/40"}`}
     >
       {state.waiting ? "Waiting…" : state.error ? "Retry" : "Reconnect"}
     </button>

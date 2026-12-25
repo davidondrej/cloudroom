@@ -12,10 +12,12 @@ import {
   fetchStarterLocalModels,
   LocalModelLoadError,
   findDetectedStarterModel,
+  isLocalBaseUrl,
   isLocalProviderId,
   isValidStarterLocalModel,
   listOllamaManifestModels,
   localEngineForModel,
+  managedLlamaContextWindow,
   parseLmStudioRuntimes,
   startLocalEngine,
   stopManagedLlamaServer,
@@ -740,8 +742,47 @@ describe("local-models", () => {
     const state = await detectLocalInference();
     expect(state.models.find((m) => m.id === "gemma4:e4b")?.contextWindow).toBe(32768);
     expect(state.models.find((m) => m.id === "tiny:4k")?.contextWindow).toBe(4096);
+    // Ollama's output cap is half the context up to 16k, not a quarter of it (#4111, #4372).
+    expect(state.models.find((m) => m.id === "gemma4:e4b")?.maxTokens).toBe(
+      16384,
+    );
+    expect(state.models.find((m) => m.id === "tiny:4k")?.maxTokens).toBe(2048);
   });
 
+  it("leaves room for Pi's prompt in small local windows (#4372)", async () => {
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    const data = [2048, 4096, 8191, 8192, 16384, 32768, 131072].map((n_ctx) => ({
+      id: `model-${n_ctx}`,
+      meta: { n_ctx },
+    }));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      String(input).endsWith(":9931/v1/models")
+        ? Response.json({ data })
+        : new Response(null, { status: 404 }),
+    );
+    const { models } = await detectLocalInference();
+    const llama = models.filter((m) => m.engine === "llamacpp");
+    expect(llama.map((m) => m.maxTokens)).toEqual([
+      1024, 2048, 4095, 4096, 8192, 16384, 16384,
+    ]);
+  });
+
+  it("uses localModelMaxTokens in the LM Studio OpenAI-compatible fallback", async () => {
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.port === "1234" && url.pathname === "/v1/models") {
+        return Response.json({ data: [{ id: "qwen3-32b" }] });
+      }
+      return new Response(null, { status: 404 });
+    });
+    const { models } = await detectLocalInference();
+    const lm = models.find((m) => m.engine === "lmstudio" && m.id === "qwen3-32b");
+    expect(lm?.contextWindow).toBe(32768);
+    expect(lm?.maxTokens).toBe(16384);
+  });
+
+  const managedCtx = managedLlamaContextWindow();
   it("reports the context a local server runs with, not the model's trained size", async () => {
     vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
     const urls: string[] = [];
@@ -754,20 +795,42 @@ describe("local-models", () => {
         return Response.json({
           data: [
             { id: "new.gguf", meta: { n_ctx: 32768, n_ctx_train: 262144 } },
+            { id: "max.gguf", meta: { n_ctx: 0 }, max_model_len: 65536 },
+            { id: "mlx-model", owned_by: "mlx_lm", context_length: 1048576 },
+            { id: "vllm-8080", owned_by: "vllm", context_length: 65536 },
+            {
+              id: "vllm-zero",
+              owned_by: "vllm",
+              meta: { n_ctx: 0 },
+              context_length: 65536,
+            },
+            { id: "nomic-embed-text" },
+            { id: " " },
           ],
         });
       }
-      // An older llama-server: no meta.n_ctx, its -c size only in /props.
+      // Unloaded siblings need /props even when the loaded model lists a size.
       if (route === "9931/v1/models") {
         return Response.json({
-          data: [{ id: "old.gguf", meta: { n_ctx_train: 262144 } }],
+          data: [
+            { id: "loaded.gguf", meta: {}, max_model_len: 131072 },
+            { id: "unloaded.gguf", meta: null },
+            { id: "no-meta.gguf" },
+            { id: "other-mlx", owned_by: "MLX-community", meta: { n_ctx: 0 } },
+          ],
         });
       }
       if (route === "9931/props")
-        return Response.json({ default_generation_settings: { n_ctx: 8192 } });
+        return Response.json({ default_generation_settings: { n_ctx: 65536 } });
       if (route === "8000/v1/models") {
         return Response.json({
-          data: [{ id: "vllm-model", max_model_len: 16384 }],
+          data: [
+            { id: "vllm-model", max_model_len: 16384 },
+            { id: "vllm-2", context_length: 65536 },
+            { id: "vllm-3", max_model_len: 0, context_length: 65536 },
+            { id: "vllm-8000", owned_by: "vllm", context_length: 65536 },
+            { id: "mlx-8000", owned_by: "mlx_lm", context_length: 1048576 },
+          ],
         });
       }
       if (route === "1234/api/v1/models") {
@@ -791,15 +854,68 @@ describe("local-models", () => {
       state.models.find((m) => m.id === id)?.contextWindow;
     expect([
       ctx("new.gguf"),
-      ctx("old.gguf"),
+      ctx("max.gguf"),
+      ctx("loaded.gguf"),
+      ctx("unloaded.gguf"),
+      ctx("no-meta.gguf"),
       ctx("vllm-model"),
       ctx("lms-loaded"),
-    ]).toEqual([32768, 8192, 16384, 4096]);
-    expect(urls).not.toContain("8080/props");
+    ]).toEqual([32768, 65536, 131072, 65536, 65536, 16384, 4096]);
+    expect(urls.filter((url) => url.endsWith("/props"))).toEqual([
+      "9931/props",
+    ]);
+    expect(ctx("mlx-model")).toBe(262144);
+    expect(ctx("mlx-8000")).toBe(262144);
+    expect(ctx("vllm-8080")).toBe(65536);
+    expect(ctx("vllm-8000")).toBe(65536);
+    expect(ctx("vllm-zero")).toBe(managedCtx);
+    expect(ctx("other-mlx")).toBe(managedCtx);
+    expect(ctx("vllm-2")).toBe(65536);
+    expect(ctx("vllm-3")).toBe(managedCtx);
     // LM Studio reloads at another size, so only servers fixed at start mark their window.
     const marked = state.models.filter((m) => m.runtimeContext).map((m) => m.id);
-    expect(marked.sort()).toEqual(["new.gguf", "old.gguf", "vllm-model"]);
+    expect(marked.sort()).toEqual([
+      "loaded.gguf",
+      "max.gguf",
+      "new.gguf",
+      "no-meta.gguf",
+      "unloaded.gguf",
+      "vllm-model",
+    ]);
   });
+
+  it.each([
+    ["9931", 65536, 0, 65536, true],
+    ["9931", 0, 131072, 131072, true],
+    ["8080", undefined, 0, managedCtx, undefined],
+    ["8080", 0, 0, managedCtx, undefined],
+    ["8080", 0, 65536.5, 4096, undefined, 4096],
+    ["9931", undefined, 131072, 131072, true],
+    ["9931", undefined, 0, managedCtx, undefined],
+    ["9931", 65536.5, 0, managedCtx, undefined],
+  ])(
+    "discovers llama.cpp on %s with meta.n_ctx %s and /props n_ctx %s",
+    async (serverPort, n_ctx, props, expected, runtime, train = 1048576) => {
+      vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const { port, pathname } = new URL(String(input));
+        if (port === serverPort && pathname === "/v1/models") {
+          return Response.json({
+            data: [{ id: "test.gguf", meta: { n_ctx, n_ctx_train: train } }],
+          });
+        }
+        if (port === serverPort && pathname === "/props")
+          return Response.json({
+            default_generation_settings: { n_ctx: props },
+          });
+        return new Response(null, { status: 404 });
+      });
+      const { models } = await detectLocalInference();
+      const model = models.find((m) => m.id === "test.gguf");
+      expect(model?.contextWindow).toBe(expected);
+      expect(model?.runtimeContext).toBe(runtime);
+    },
+  );
 
   it("gives Hermes the llama.cpp window it runs with, but no guess and none it refuses on ours (#4279)", async () => {
     vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
@@ -827,11 +943,11 @@ describe("local-models", () => {
     );
 
     // The user restarts theirs with -c 32768 (Hermes then says how to fix it) and ours gets 64K+.
-    state.models = state.models.map((m) =>
-      m.id === "user.gguf"
-        ? { ...m, contextWindow: 32768, runtimeContext: true }
-        : { ...m, contextWindow: 65536 },
-    );
+    state.models = state.models.map((m) => ({
+      ...m,
+      contextWindow: m.id === "user.gguf" ? 32768 : 65536,
+      runtimeContext: true,
+    }));
     await syncHermesLocalProvidersConfig(state, file);
     expect(readFileSync(file, "utf8")).toContain(
       "      - id: managed.gguf\n        context_length: 65536\n      - id: user.gguf\n        context_length: 32768\n",
@@ -876,6 +992,15 @@ describe("local-models", () => {
       "lmstudio:google/gemma-3-12b": "Gemma 3 12B",
       "vllm:Gemma 3 12B": "Gemma 3 12B",
     });
+  });
+
+  it("recognizes LAN endpoints without treating numeric hostname prefixes as IP addresses", () => {
+    for (const host of ["gpu.local", "host.docker.internal", "10.1.2.3", "172.31.0.1", "[::ffff:127.0.0.1]", "[fd00::1]"]) {
+      expect(isLocalBaseUrl(`http://${host}/v1`), host).toBe(true);
+    }
+    for (const host of ["10.api.example.org", "127.api.example.org", "172.32.0.1"]) {
+      expect(isLocalBaseUrl(`https://${host}/v1`), host).toBe(false);
+    }
   });
 
   it("identifies local provider IDs accurately", () => {

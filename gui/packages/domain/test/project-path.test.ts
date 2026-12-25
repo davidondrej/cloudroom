@@ -1,13 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  deriveProjectNameFromPath,
-  getProjectPathValidationMessage,
-  INVALID_PROJECT_PATH_MESSAGE,
-  isAbsoluteProjectPath,
-  normalizeProjectPathInput,
-  PROJECT_PATH_ROOT_MESSAGE,
-  UNSUPPORTED_WINDOWS_NETWORK_PROJECT_PATH_MESSAGE,
-} from "../src/project-path.js";
+import { deriveProjectNameFromPath, getProjectPathValidationMessage, INVALID_PROJECT_PATH_MESSAGE, isAbsoluteProjectPath, normalizeProjectPathInput, PROJECT_PATH_ROOT_MESSAGE, UNSUPPORTED_WINDOWS_NETWORK_PROJECT_PATH_MESSAGE } from "../src/workspaces.js";
 
 describe("project-path", () => {
   const windowsProjectPath = "C:\\Users\\michael\\bb";

@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { focusManager } from "@tanstack/react-query";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeSystemConfig } from "@/test/fixtures/system-config";
-import { resetAppRouteHistoryForTest } from "@/lib/app-route-history";
+import { resetAppRouteHistoryForTest } from "@/lib/shell/history";
 import { PluginsOverview } from "./PluginsOverview";
 
 function responseJson(body: unknown, status = 200): Response {
@@ -372,9 +372,9 @@ describe("PluginsOverview", () => {
       await screen.findByRole("button", { name: "Install GitHub" }),
     );
     expect(
-      await screen.findByRole("heading", { name: "Install GitHub?" }),
+      await screen.findByRole("heading", { name: "Install plugin GitHub" }),
     ).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Install GitHub" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
 
     expect((await screen.findByTestId("location-path")).textContent).toBe(
       "/settings/plugins/github",

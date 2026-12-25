@@ -10,7 +10,7 @@ import {
   isDocumentAttended,
   subscribeToDocumentVisibility,
   useDocumentVisibilityRevision,
-} from "@/lib/document-visibility";
+} from "@/lib/shell/visibility";
 
 type ThreadReadTrackingState = ThreadReadState & Pick<Thread, "id">;
 

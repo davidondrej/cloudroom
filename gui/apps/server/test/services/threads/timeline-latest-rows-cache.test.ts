@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TimelineRow } from "@cloudroom/server-contract";
+import { estimateTimelinePayloadBytes } from "../../../src/services/threads/timeline-cache.js";
 import { createTimelineLatestRowsCache } from "../../../src/services/threads/timeline-latest-rows-cache.js";
 
 function rows(label: string): TimelineRow[] {
@@ -22,6 +23,18 @@ function rows(label: string): TimelineRow[] {
 }
 
 describe("createTimelineLatestRowsCache", () => {
+  it("drops the least recently used params keys past the byte budget", () => {
+    const one = estimateTimelinePayloadBytes(rows("r1"));
+    const cache = createTimelineLatestRowsCache({ maxBytes: one * 2 + 1 });
+    cache.set("thr_x", "a", { maxSeq: 1, rows: rows("r1") });
+    cache.set("thr_x", "b", { maxSeq: 1, rows: rows("r1") });
+    cache.set("thr_x", "c", { maxSeq: 1, rows: rows("r1") });
+
+    expect(cache.size).toBe(2);
+    expect(cache.get("thr_x", "a", 1)).toBeUndefined();
+    expect(cache.get("thr_x", "c", 1)?.rows).toEqual(rows("r1"));
+  });
+
   it("keeps a ring of recent revisions per params key and evicts the oldest", () => {
     const cache = createTimelineLatestRowsCache({ ringSize: 3 });
     for (const maxSeq of [1, 2, 3]) {

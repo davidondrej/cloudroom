@@ -10,6 +10,7 @@ import { readFile, stat } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 import { extname, join, resolve } from "node:path";
 import { Hono, type Context } from "hono";
+import { getAppSettings, setAppSettings } from "@cloudroom/db";
 import { terminalWebSocketQuerySchema } from "@cloudroom/server-contract";
 import { BROWSER_AUTH_PATH } from "@cloudroom/config/caller-proof";
 import { compress } from "hono/compress";
@@ -35,12 +36,15 @@ import {
   createPluginService,
   type PluginService,
 } from "./services/plugins/plugin-service.js";
+import { STREAMER_MODE_PLUGIN } from "./services/plugins/builtin-registry.js";
 import { roomCompatAppVersion } from "./services/plugins/sdk-compat.js";
 import { setPluginAgentContributions } from "./services/plugins/plugin-agent-contributions.js";
 import {
   setPluginThreadEventEmitter,
   setThreadIdleListener,
+  setTurnFailedListener,
 } from "./services/plugins/plugin-thread-events.js";
+import { handleNeverStopTurnFailed } from "./services/threads/never-stop.js";
 import { scheduleAutoUpdateShare } from "./services/cloudroom/shares.js";
 import { setPluginHookProvider } from "./services/plugins/plugin-hook-registry.js";
 import {
@@ -724,6 +728,10 @@ export function createApp(
         kind: "plugin-unregistered",
         pluginId,
       });
+      if (pluginId === STREAMER_MODE_PLUGIN) {
+        setAppSettings(deps.db, { ...getAppSettings(deps.db), streamerMode: false });
+        deps.hub.notifySystem(["config-changed"]);
+      }
     },
     // `bb.experimental_hooks.recheck()`: a plugin whose wait condition
     // may have changed asks core to re-attempt the plugin-queued rows. Core
@@ -745,6 +753,7 @@ export function createApp(
   });
   setPluginThreadEventEmitter(pluginService.events);
   setThreadIdleListener((threadId) => scheduleAutoUpdateShare(deps, threadId));
+  setTurnFailedListener((threadId) => handleNeverStopTurnFailed(deps, threadId));
   // Bridge the dispatch pipeline to this service's hooks. Until this runs
   // there are no hooks, which is exactly the zero-overhead path.
   setPluginHookProvider(pluginService.hooks);

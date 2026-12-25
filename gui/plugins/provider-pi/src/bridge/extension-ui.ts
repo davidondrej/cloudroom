@@ -10,7 +10,7 @@ import {
   type RuntimeInteractionUiResponse,
 } from "../extension-ui-contract.js";
 
-const FIRE_AND_FORGET_METHODS = new Set([
+const PASSIVE_UI_NOTIFICATIONS = new Set<string>([
   "notify",
   "setStatus",
   "setWidget",
@@ -18,13 +18,15 @@ const FIRE_AND_FORGET_METHODS = new Set([
   "set_editor_text",
 ]);
 
-interface PendingExtensionUiRequest {
-  scope: object;
-  request: PiExtensionUiRequest;
-  respond: (
-    requestId: string | number,
-    fields: PiExtensionUiResponseFields,
-  ) => void;
+type DialogResponder = (
+  requestId: string | number,
+  fields: PiExtensionUiResponseFields,
+) => void;
+
+interface ActiveDialog {
+  readonly scope: object;
+  readonly dialog: PiExtensionUiRequest;
+  readonly reply: DialogResponder;
 }
 
 export interface ExtensionUiCoordinatorOptions {
@@ -36,10 +38,7 @@ export interface HandleExtensionUiRequestArgs {
   request: Record<string, unknown>;
   threadId: string;
   providerThreadId: string;
-  respond: (
-    requestId: string | number,
-    fields: PiExtensionUiResponseFields,
-  ) => void;
+  respond: DialogResponder;
 }
 
 export interface ExtensionUiCoordinator {
@@ -48,98 +47,120 @@ export interface ExtensionUiCoordinator {
   cancelPendingForScope(scope: object): void;
 }
 
-function rawMethod(request: Record<string, unknown>): unknown {
-  return request.method;
+function extractRawDialogId(
+  raw: Record<string, unknown>,
+): string | number | null {
+  const candidate = raw["id"];
+  return typeof candidate === "string" || typeof candidate === "number"
+    ? candidate
+    : null;
 }
 
-function rawId(request: Record<string, unknown>): string | number | null {
-  const id = request.id;
-  return typeof id === "string" || typeof id === "number" ? id : null;
+class ExtensionUiBroker implements ExtensionUiCoordinator {
+  private readonly inflight = new Map<string, ActiveDialog>();
+  private sequence = 0;
+
+  constructor(
+    private readonly dispatch: (request: InteractionUiRequest) => void,
+  ) {}
+
+  handle(args: HandleExtensionUiRequestArgs): void {
+    const methodName = args.request["method"];
+    if (
+      typeof methodName === "string" &&
+      PASSIVE_UI_NOTIFICATIONS.has(methodName)
+    ) {
+      return;
+    }
+
+    const validated = piExtensionUiRequestSchema.safeParse(args.request);
+    if (!validated.success) {
+      const fallbackId = extractRawDialogId(args.request);
+      if (fallbackId !== null) {
+        args.respond(fallbackId, { cancelled: true });
+      }
+      return;
+    }
+
+    const dialog = validated.data;
+    const payloadData = piExtensionUiPayloadDataSchema.safeParse({
+      requestId: String(dialog.id),
+      method: dialog.method,
+      ...(dialog.options !== undefined ? { options: dialog.options } : {}),
+      ...(dialog.message !== undefined ? { message: dialog.message } : {}),
+      ...(dialog.placeholder !== undefined
+        ? { placeholder: dialog.placeholder }
+        : {}),
+      ...(dialog.prefill !== undefined ? { prefill: dialog.prefill } : {}),
+    });
+    if (!payloadData.success) {
+      args.respond(dialog.id, { cancelled: true });
+      return;
+    }
+
+    const interactionId = `pi-ui-${++this.sequence}`;
+    const envelope: InteractionUiRequest = {
+      jsonrpc: "2.0",
+      id: interactionId,
+      method: "interaction/request",
+      params: {
+        providerThreadId: args.providerThreadId,
+        threadId: args.threadId,
+        turnId: null,
+        payload: {
+          kind: PI_EXTENSION_UI_KIND,
+          title: dialog.title,
+          data: payloadData.data,
+        },
+      },
+    };
+
+    this.inflight.set(interactionId, {
+      scope: args.scope,
+      dialog,
+      reply: args.respond,
+    });
+
+    try {
+      this.dispatch(envelope);
+    } catch {
+      this.inflight.delete(interactionId);
+      args.respond(dialog.id, { cancelled: true });
+    }
+  }
+
+  handleRuntimeResponse(response: RuntimeInteractionUiResponse): boolean {
+    const key = String(response.id);
+    const active = this.inflight.get(key);
+    if (!active) {
+      return false;
+    }
+    this.inflight.delete(key);
+
+    const parsed = piExtensionUiResolutionSchema.safeParse(response.result);
+    const fields: PiExtensionUiResponseFields = parsed.success
+      ? resolveExtensionUiResponseFields(active.dialog, parsed.data)
+      : { cancelled: true };
+    active.reply(active.dialog.id, fields);
+    return true;
+  }
+
+  cancelPendingForScope(scope: object): void {
+    const toCancel: Array<[string, ActiveDialog]> = [];
+    for (const entry of this.inflight.entries()) {
+      if (entry[1].scope === scope) {
+        toCancel.push(entry);
+      }
+    }
+    for (const [key, active] of toCancel) {
+      this.inflight.delete(key);
+      active.reply(active.dialog.id, { cancelled: true });
+    }
+  }
 }
 
 export function createExtensionUiCoordinator(
   options: ExtensionUiCoordinatorOptions,
 ): ExtensionUiCoordinator {
-  const pending = new Map<string, PendingExtensionUiRequest>();
-  let nextRequestId = 0;
-
-  return {
-    handle(args) {
-      if (FIRE_AND_FORGET_METHODS.has(String(rawMethod(args.request)))) {
-        return;
-      }
-      const parsed = piExtensionUiRequestSchema.safeParse(args.request);
-      if (!parsed.success) {
-        const id = rawId(args.request);
-        if (id !== null) {
-          args.respond(id, { cancelled: true });
-        }
-        return;
-      }
-      const request: PiExtensionUiRequest = parsed.data;
-      const data = piExtensionUiPayloadDataSchema.parse({
-        requestId: String(request.id),
-        method: request.method,
-        ...(request.options ? { options: request.options } : {}),
-        ...(request.message !== undefined ? { message: request.message } : {}),
-        ...(request.placeholder !== undefined
-          ? { placeholder: request.placeholder }
-          : {}),
-        ...(request.prefill !== undefined ? { prefill: request.prefill } : {}),
-      });
-      nextRequestId += 1;
-      const interactionId = `pi-ui-${nextRequestId}`;
-      pending.set(interactionId, {
-        scope: args.scope,
-        request,
-        respond: args.respond,
-      });
-      try {
-        options.sendInteractionRequest({
-          jsonrpc: "2.0",
-          id: interactionId,
-          method: "interaction/request",
-          params: {
-            providerThreadId: args.providerThreadId,
-            threadId: args.threadId,
-            turnId: null,
-            payload: {
-              kind: PI_EXTENSION_UI_KIND,
-              title: request.title,
-              data,
-            },
-          },
-        });
-      } catch {
-        pending.delete(interactionId);
-        args.respond(request.id, { cancelled: true });
-      }
-    },
-
-    handleRuntimeResponse(response) {
-      const entry = pending.get(String(response.id));
-      if (!entry) {
-        return false;
-      }
-      pending.delete(String(response.id));
-      const parsed = piExtensionUiResolutionSchema.safeParse(response.result);
-      entry.respond(
-        entry.request.id,
-        parsed.success
-          ? resolveExtensionUiResponseFields(entry.request, parsed.data)
-          : { cancelled: true },
-      );
-      return true;
-    },
-
-    cancelPendingForScope(scope) {
-      for (const [interactionId, entry] of pending) {
-        if (entry.scope !== scope) {
-          continue;
-        }
-        pending.delete(interactionId);
-        entry.respond(entry.request.id, { cancelled: true });
-      }
-    },
-  };
+  return new ExtensionUiBroker(options.sendInteractionRequest);
 }

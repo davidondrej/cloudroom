@@ -52,7 +52,7 @@ vi.mock("@/hooks/useLocalPathPicker", () => ({
   }),
 }));
 
-vi.mock("@/lib/root-compose-selection", () => ({
+vi.mock("@/lib/composer/new-thread", () => ({
   useSetRootComposeProjectId: () => mocks.setRootComposeProjectId,
 }));
 

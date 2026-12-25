@@ -24,10 +24,12 @@ import {
   type CommandOf,
 } from "../command-dispatch-support.js";
 import {
+  ensureContainedRealDirectory,
   requireContainedPath,
   stagePromptAttachmentGroups,
   stagePromptAttachments,
 } from "./prompt-attachments.js";
+import { teleportStagingPath } from "./teleport.js";
 import {
   providerInstallationGateKey,
   untilAborted,
@@ -81,6 +83,11 @@ export async function deleteThreadStorage(
   );
   await fs.rm(storagePath, { recursive: true, force: true });
   await deleteChatFileCopies(options.dataDir, command.threadId);
+  if (/^[a-zA-Z0-9_-]+$/.test(command.threadId))
+    await fs.rm(teleportStagingPath(options.dataDir, command.threadId), {
+      recursive: true,
+      force: true,
+    });
 }
 
 type ThreadStartRuntimeCommand =
@@ -415,12 +422,11 @@ export async function startThread(
 ): Promise<HostDaemonCommandResult<"thread.start">> {
   await requireSupportedProviderCliForThreadStart({ command, options });
   if (command.threadStoragePath) {
-    const confined = requireContainedPath(
+    await ensureContainedRealDirectory(
       options.threadStorageRootPath,
       command.threadStoragePath,
       "Thread storage path escapes the storage root",
     );
-    await fs.mkdir(confined, { recursive: true });
   }
   const staged = await stageThreadCommandInput({
     command,

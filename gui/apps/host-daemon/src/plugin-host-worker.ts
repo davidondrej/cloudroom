@@ -2,76 +2,45 @@ import { isAbsolute } from "node:path";
 import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
 
-const HOST_WORKER_PROTOCOL_VERSION = 2;
-function createOperationEnvironmentScope(target: NodeJS.ProcessEnv) {
-  let active = 0;
-  let current: Record<string, string> = {};
-  let previous: NodeJS.ProcessEnv = {};
-  return (env: Record<string, string>): (() => void) => {
-    if (active === 0) {
-      current = env;
-      previous = {};
-      for (const [name, value] of Object.entries(env)) {
-        previous[name] = target[name];
-        target[name] = value;
-      }
-    }
-    active += 1;
-    return () => {
-      active -= 1;
-      if (active !== 0) return;
-      for (const name of Object.keys(current)) {
-        if (previous[name] === undefined) delete target[name];
-        else target[name] = previous[name];
-      }
-      current = {};
-      previous = {};
-    };
-  };
-}
+const PROTOCOL_VERSION = 2;
+const MAX_JSON_RESULT_BYTES = 8 * 1024 * 1024;
+const DEFAULT_DISPOSE_GRACE_MS = 5_000;
+const MAX_IGNORE_PATTERNS = 4_096;
+const MAX_PATH_BYTES = 16 * 1024;
+const MIN_DEBOUNCE_MS = 10;
+const MAX_DEBOUNCE_MS = 5_000;
+const MAX_WAIT_MS = 30_000;
+const VALID_ENV_KEY_RE = /^[^=\x00]+$/u;
 
-const acquireEnvironment = createOperationEnvironmentScope(process.env);
-const RESULT_MAX_BYTES = 8 * 1024 * 1024;
-const DEFAULT_DISPOSE_TIMEOUT_MS = 5_000;
+type SchemaOutcome =
+  | { readonly value: unknown; readonly issues?: undefined }
+  | { readonly issues: readonly { readonly message: string }[] };
 
-interface StandardSchema {
+interface StandardSchemaLike {
   readonly "~standard": {
     readonly validate: (
       value: unknown,
-    ) =>
-      | { readonly value: unknown; readonly issues?: undefined }
-      | { readonly issues: readonly { readonly message: string }[] }
-      | Promise<
-          | { readonly value: unknown; readonly issues?: undefined }
-          | { readonly issues: readonly { readonly message: string }[] }
-        >;
+    ) => SchemaOutcome | Promise<SchemaOutcome>;
   };
 }
 
-interface HostMethod {
-  readonly input: StandardSchema;
-  readonly output: StandardSchema;
+interface HostMethodSpec {
+  readonly input: StandardSchemaLike;
+  readonly output: StandardSchemaLike;
 }
 
-interface HostSignal {
-  readonly payload: StandardSchema;
+interface HostSignalSpec {
+  readonly payload: StandardSchemaLike;
 }
 
-interface HostWatchOptions {
+interface WatchRequestOptions {
   readonly rootPath: string;
   readonly ignoredPaths?: readonly string[];
   readonly debounceMs?: number;
   readonly maxWaitMs?: number;
 }
 
-interface ResolvedHostWatchOptions {
-  readonly rootPath: string;
-  readonly ignoredPaths: readonly string[];
-  readonly debounceMs: number;
-  readonly maxWaitMs: number;
-}
-
-type HostWatchEvent =
+type WatchEventPayload =
   | {
       readonly kind: "changed";
       readonly changes: readonly {
@@ -82,26 +51,13 @@ type HostWatchEvent =
   | { readonly kind: "rescan-required" }
   | { readonly kind: "watch-error"; readonly message: string };
 
-type HostWatchListener = (event: HostWatchEvent) => void | Promise<void>;
+type WatchCallback = (event: WatchEventPayload) => void | Promise<void>;
 
-interface HostWatchSubscription {
+interface DisposableHandle {
   dispose(): Promise<void>;
 }
 
-interface HostWorkerLease {
-  dispose(): Promise<void>;
-}
-
-interface WorkerWatchState {
-  readonly listener: HostWatchListener;
-  readonly subscription: HostWatchSubscription;
-  resolve: (subscription: HostWatchSubscription) => void;
-  reject: (error: Error) => void;
-  ready: boolean;
-  disposed: boolean;
-}
-
-interface HostContext {
+interface CallContext {
   readonly signal: AbortSignal;
   readonly lifecycle: { readonly signal: AbortSignal };
   readonly experimental_paths: {
@@ -110,23 +66,23 @@ interface HostContext {
   };
   experimental_emitSignal(signal: string, payload: unknown): Promise<void>;
   experimental_watch(
-    options: HostWatchOptions,
-    listener: HostWatchListener,
-  ): Promise<HostWatchSubscription>;
-  experimental_retainWorker(): HostWorkerLease;
+    options: WatchRequestOptions,
+    listener: WatchCallback,
+  ): Promise<DisposableHandle>;
+  experimental_retainWorker(): DisposableHandle;
 }
 
-interface HostEntry {
+interface LoadedHostEntry {
   readonly experimental_apiVersion: 1;
-  readonly contract: Readonly<Record<string, HostMethod>>;
-  readonly experimental_signals?: Readonly<Record<string, HostSignal>>;
+  readonly contract: Readonly<Record<string, HostMethodSpec>>;
+  readonly experimental_signals?: Readonly<Record<string, HostSignalSpec>>;
   readonly handlers: Readonly<
-    Record<string, (input: unknown, context: HostContext) => unknown>
+    Record<string, (input: unknown, context: CallContext) => unknown>
   >;
   readonly dispose?: () => void | Promise<void>;
 }
 
-type ParentMessage =
+type InboundMessage =
   | {
       readonly type: "call";
       readonly callId: string;
@@ -146,521 +102,688 @@ type ParentMessage =
       readonly type: "watch-event";
       readonly watchId: string;
       readonly sequence: number;
-      readonly event: HostWatchEvent;
+      readonly event: WatchEventPayload;
     };
 
-const MAX_WATCH_IGNORE_ENTRIES = 4_096;
-const MAX_WATCH_PATH_BYTES = 16 * 1024;
-const MIN_WATCH_DEBOUNCE_MS = 10;
-const MAX_WATCH_DEBOUNCE_MS = 5_000;
-const MAX_WATCH_WAIT_MS = 30_000;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+interface ActiveWatchHandle {
+  readonly listener: WatchCallback;
+  readonly subscription: DisposableHandle;
+  readonly resolve: (handle: DisposableHandle) => void;
+  readonly reject: (error: Error) => void;
+  ready: boolean;
+  disposed: boolean;
 }
 
-function isSchema(value: unknown): value is StandardSchema {
-  return (
-    isRecord(value) &&
-    isRecord(value["~standard"]) &&
-    typeof value["~standard"].validate === "function"
-  );
+interface WorkerArgs {
+  readonly artifactPath: string;
+  readonly pluginId: string;
+  readonly generation: string;
+  readonly dataDir: string;
+  readonly tempDir: string;
+  readonly disposeTimeoutMs: number;
 }
 
-function parseEntry(value: unknown): HostEntry {
-  if (
-    !isRecord(value) ||
-    value.experimental_apiVersion !== 1 ||
-    !isRecord(value.contract) ||
-    !isRecord(value.handlers) ||
-    (value.dispose !== undefined && typeof value.dispose !== "function")
-  ) {
-    throw new Error("host artifact does not export a valid host entry");
-  }
-  for (const [name, method] of Object.entries(value.contract)) {
-    if (
-      !isRecord(method) ||
-      !isSchema(method.input) ||
-      !isSchema(method.output) ||
-      typeof value.handlers[name] !== "function"
-    ) {
-      throw new Error(`host artifact has an invalid method "${name}"`);
-    }
-  }
-  if (value.experimental_signals !== undefined) {
-    if (!isRecord(value.experimental_signals)) {
-      throw new Error("host artifact signals must be an object");
-    }
-    for (const [name, signal] of Object.entries(value.experimental_signals)) {
-      if (!isRecord(signal) || !isSchema(signal.payload)) {
-        throw new Error(`host artifact has an invalid signal "${name}"`);
-      }
-    }
-  }
-  return value as unknown as HostEntry;
+function asObject(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : null;
 }
 
-function parseHostWatchEvent(value: unknown): HostWatchEvent | null {
-  if (!isRecord(value) || typeof value.kind !== "string") return null;
-  if (value.kind === "rescan-required") return { kind: value.kind };
-  if (value.kind === "watch-error" && typeof value.message === "string") {
-    return { kind: value.kind, message: value.message };
-  }
-  if (value.kind !== "changed" || !Array.isArray(value.changes)) return null;
-  const changes: Array<{
-    path: string;
-    type: "create" | "update" | "delete";
-  }> = [];
-  for (const change of value.changes) {
-    if (!isRecord(change) || typeof change.path !== "string") return null;
-    if (
-      change.type !== "create" &&
-      change.type !== "update" &&
-      change.type !== "delete"
-    ) {
-      return null;
-    }
-    changes.push({ path: change.path, type: change.type });
-  }
-  return { kind: value.kind, changes };
+function hasStandardSchema(value: unknown): value is StandardSchemaLike {
+  const rec = asObject(value);
+  if (rec === null) return false;
+  const standard = asObject(rec["~standard"]);
+  return standard !== null && typeof standard.validate === "function";
 }
 
-const ENV_NAME_PATTERN = /^[^=\x00]+$/u;
-
-function parseEnvVars(value: unknown): Record<string, string> | null {
-  const source = value ?? {};
-  if (!isRecord(source) || Array.isArray(source)) return null;
-  const parsed: Record<string, string> = Object.create(null);
-  for (const [key, entry] of Object.entries(source)) {
-    if (!ENV_NAME_PATTERN.test(key) || typeof entry !== "string") return null;
-    parsed[key] = entry;
-  }
-  return parsed;
-}
-
-function parseParentMessage(value: unknown): ParentMessage | null {
-  if (!isRecord(value) || typeof value.type !== "string") return null;
-  if (value.type === "dispose") return { type: "dispose" };
-  if (value.type === "watch-ready" && typeof value.watchId === "string") {
-    return { type: "watch-ready", watchId: value.watchId };
-  }
-  if (
-    value.type === "watch-start-error" &&
-    typeof value.watchId === "string" &&
-    typeof value.error === "string"
-  ) {
-    return {
-      type: "watch-start-error",
-      watchId: value.watchId,
-      error: value.error,
-    };
-  }
-  if (
-    value.type === "watch-event" &&
-    typeof value.watchId === "string" &&
-    typeof value.sequence === "number" &&
-    Number.isSafeInteger(value.sequence)
-  ) {
-    const event = parseHostWatchEvent(value.event);
-    if (event !== null) {
-      return {
-        type: "watch-event",
-        watchId: value.watchId,
-        sequence: value.sequence,
-        event,
-      };
-    }
-  }
-  if (value.type === "cancel" && typeof value.callId === "string") {
-    return { type: "cancel", callId: value.callId };
-  }
-  if (
-    value.type === "call" &&
-    typeof value.callId === "string" &&
-    typeof value.method === "string"
-  ) {
-    const envVars = parseEnvVars(value.envVars);
-    if (envVars === null) return null;
-    return {
-      type: "call",
-      callId: value.callId,
-      method: value.method,
-      input: value.input,
-      envVars,
-    };
-  }
-  return null;
-}
-
-function validateWatchOptions(
-  value: HostWatchOptions,
-): ResolvedHostWatchOptions {
-  if (!isRecord(value)) throw new Error("invalid host watch options");
-  const ignoredPaths = value.ignoredPaths ?? [];
-  const debounceMs = value.debounceMs ?? 75;
-  const maxWaitMs = value.maxWaitMs ?? 500;
-  if (
-    typeof value.rootPath !== "string" ||
-    !isAbsolute(value.rootPath) ||
-    Buffer.byteLength(value.rootPath) > MAX_WATCH_PATH_BYTES ||
-    !Array.isArray(ignoredPaths) ||
-    ignoredPaths.length > MAX_WATCH_IGNORE_ENTRIES ||
-    ignoredPaths.some(
-      (entry) =>
-        typeof entry !== "string" ||
-        Buffer.byteLength(entry) > MAX_WATCH_PATH_BYTES,
-    ) ||
-    !Number.isInteger(debounceMs) ||
-    debounceMs < MIN_WATCH_DEBOUNCE_MS ||
-    debounceMs > MAX_WATCH_DEBOUNCE_MS ||
-    !Number.isInteger(maxWaitMs) ||
-    maxWaitMs < debounceMs ||
-    maxWaitMs > MAX_WATCH_WAIT_MS
-  ) {
-    throw new Error("invalid host watch options");
-  }
-  return { rootPath: value.rootPath, ignoredPaths, debounceMs, maxWaitMs };
-}
-
-async function validate(
-  schema: StandardSchema,
-  value: unknown,
-): Promise<unknown> {
-  const result = await schema["~standard"].validate(value);
-  if (result.issues !== undefined) {
-    throw new Error(result.issues.map((issue) => issue.message).join("; "));
-  }
-  return result.value;
-}
-
-function normalizeJson(value: unknown, label: string): unknown {
-  let serialized: string | undefined;
-  try {
-    serialized = JSON.stringify(value);
-  } catch {
-    serialized = undefined;
-  }
-  if (serialized === undefined) {
-    throw new Error(`${label} is not JSON-serializable`);
-  }
-  if (Buffer.byteLength(serialized) > RESULT_MAX_BYTES) {
-    throw new Error(`${label} exceeds ${RESULT_MAX_BYTES} bytes`);
-  }
-  return JSON.parse(serialized);
-}
-
-function send(message: object): void {
-  if (!process.connected) return;
-  try {
-    process.send?.(message);
-  } catch {}
-}
-
-function errorMessage(error: unknown): string {
+function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-const [
-  artifactPath,
-  pluginId,
-  generation,
-  dataDir,
-  tempDir,
-  disposeTimeoutArg,
-] = process.argv.slice(2);
-const disposeTimeoutMs =
-  disposeTimeoutArg === undefined
-    ? DEFAULT_DISPOSE_TIMEOUT_MS
-    : Number(disposeTimeoutArg);
-if (
-  artifactPath === undefined ||
-  !isAbsolute(artifactPath) ||
-  pluginId === undefined ||
-  generation === undefined ||
-  dataDir === undefined ||
-  !isAbsolute(dataDir) ||
-  tempDir === undefined ||
-  !isAbsolute(tempDir) ||
-  !Number.isSafeInteger(disposeTimeoutMs) ||
-  disposeTimeoutMs <= 0
-) {
-  throw new Error("invalid host worker arguments");
+function postIpc(payload: object): void {
+  if (!process.connected) return;
+  try {
+    process.send?.(payload);
+  } catch {
+    // Parent IPC channel closed between check and send.
+  }
 }
 
-const lifecycleController = new AbortController();
-const activeCalls = new Map<string, AbortController>();
-const watches = new Map<string, WorkerWatchState>();
-let nextWatchId = 1;
-let nextLeaseId = 1;
-let entry: HostEntry | null = null;
-let disposing = false;
-
-function startWatch(
-  options: HostWatchOptions,
-  listener: HostWatchListener,
-  requestSignal: AbortSignal,
-): Promise<HostWatchSubscription> {
-  const validated = validateWatchOptions(options);
-  if (typeof listener !== "function") {
-    throw new Error("host watch listener must be a function");
+function parseWorkerArgs(argv: readonly string[]): WorkerArgs {
+  const [artifactPath, pluginId, generation, dataDir, tempDir, timeoutRaw] =
+    argv;
+  const disposeTimeoutMs =
+    timeoutRaw === undefined ? DEFAULT_DISPOSE_GRACE_MS : Number(timeoutRaw);
+  if (
+    artifactPath === undefined ||
+    !isAbsolute(artifactPath) ||
+    pluginId === undefined ||
+    generation === undefined ||
+    dataDir === undefined ||
+    !isAbsolute(dataDir) ||
+    tempDir === undefined ||
+    !isAbsolute(tempDir) ||
+    !Number.isSafeInteger(disposeTimeoutMs) ||
+    disposeTimeoutMs <= 0
+  ) {
+    throw new Error("invalid host worker arguments");
   }
-  if (disposing || lifecycleController.signal.aborted) {
-    throw new Error("host worker is disposing");
-  }
-  const watchId = String(nextWatchId++);
-  let resolve!: (subscription: HostWatchSubscription) => void;
-  let reject!: (error: Error) => void;
-  const pending = new Promise<HostWatchSubscription>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  const subscription: HostWatchSubscription = {
-    async dispose() {
-      const state = watches.get(watchId);
-      if (state === undefined || state.disposed) return;
-      state.disposed = true;
-      watches.delete(watchId);
-      send({ type: "watch-stop", watchId });
-      if (!state.ready) state.reject(new Error("host watch was disposed"));
-    },
+  return {
+    artifactPath,
+    pluginId,
+    generation,
+    dataDir,
+    tempDir,
+    disposeTimeoutMs,
   };
-  const state: WorkerWatchState = {
-    listener,
-    subscription,
-    resolve,
-    reject,
-    ready: false,
-    disposed: false,
-  };
-  watches.set(watchId, state);
-  const abort = (): void => void subscription.dispose();
-  requestSignal.addEventListener("abort", abort, { once: true });
-  lifecycleController.signal.addEventListener("abort", abort, { once: true });
-  const cleanup = (): void => {
-    requestSignal.removeEventListener("abort", abort);
-    lifecycleController.signal.removeEventListener("abort", abort);
-  };
-  void pending.then(cleanup, cleanup);
-  if (requestSignal.aborted || lifecycleController.signal.aborted) {
-    void subscription.dispose();
-    return pending;
+}
+
+function validateHostEntry(raw: unknown): LoadedHostEntry {
+  const obj = asObject(raw);
+  if (
+    obj === null ||
+    obj.experimental_apiVersion !== 1 ||
+    asObject(obj.contract) === null ||
+    asObject(obj.handlers) === null ||
+    (obj.dispose !== undefined && typeof obj.dispose !== "function")
+  ) {
+    throw new Error("host artifact does not export a valid host entry");
   }
-  send({
-    type: "watch-start",
-    watchId,
-    rootPath: validated.rootPath,
-    ignoredPaths: [...validated.ignoredPaths],
-    debounceMs: validated.debounceMs,
-    maxWaitMs: validated.maxWaitMs,
-  });
-  return pending;
-}
 
-function handleWatchReady(watchId: string): void {
-  const state = watches.get(watchId);
-  if (state === undefined || state.disposed || state.ready) return;
-  state.ready = true;
-  state.resolve(state.subscription);
-}
-
-function handleWatchStartError(watchId: string, error: string): void {
-  const state = watches.get(watchId);
-  if (state === undefined || state.disposed || state.ready) return;
-  state.disposed = true;
-  watches.delete(watchId);
-  state.reject(new Error(error));
-}
-
-function handleWatchEvent(
-  watchId: string,
-  sequence: number,
-  event: HostWatchEvent,
-): void {
-  const state = watches.get(watchId);
-  if (state === undefined || state.disposed) {
-    send({ type: "watch-ack", watchId, sequence });
-    return;
+  const contract = obj.contract as Record<string, unknown>;
+  const handlers = obj.handlers as Record<string, unknown>;
+  for (const [methodName, spec] of Object.entries(contract)) {
+    const specObj = asObject(spec);
+    if (
+      specObj === null ||
+      !hasStandardSchema(specObj.input) ||
+      !hasStandardSchema(specObj.output) ||
+      typeof handlers[methodName] !== "function"
+    ) {
+      throw new Error(`host artifact has an invalid method "${methodName}"`);
+    }
   }
-  void Promise.resolve()
-    .then(() => state.listener(event))
-    .catch((error) => {
-      process.stderr.write(
-        `Host watch listener failed: ${errorMessage(error)}\n`,
+
+  if (obj.experimental_signals !== undefined) {
+    const signals = asObject(obj.experimental_signals);
+    if (signals === null) {
+      throw new Error("host artifact signals must be an object");
+    }
+    for (const [signalName, spec] of Object.entries(signals)) {
+      const specObj = asObject(spec);
+      if (specObj === null || !hasStandardSchema(specObj.payload)) {
+        throw new Error(`host artifact has an invalid signal "${signalName}"`);
+      }
+    }
+  }
+
+  return obj as unknown as LoadedHostEntry;
+}
+
+function parseWatchEvent(raw: unknown): WatchEventPayload | null {
+  const obj = asObject(raw);
+  if (obj === null || typeof obj.kind !== "string") return null;
+  if (obj.kind === "rescan-required") return { kind: "rescan-required" };
+  if (obj.kind === "watch-error" && typeof obj.message === "string") {
+    return { kind: "watch-error", message: obj.message };
+  }
+  if (obj.kind !== "changed" || !Array.isArray(obj.changes)) return null;
+
+  const normalized: Array<{
+    path: string;
+    type: "create" | "update" | "delete";
+  }> = [];
+  for (const entry of obj.changes) {
+    const item = asObject(entry);
+    if (item === null || typeof item.path !== "string") return null;
+    if (
+      item.type !== "create" &&
+      item.type !== "update" &&
+      item.type !== "delete"
+    ) {
+      return null;
+    }
+    normalized.push({ path: item.path, type: item.type });
+  }
+  return { kind: "changed", changes: normalized };
+}
+
+function parseEnvDictionary(raw: unknown): Record<string, string> | null {
+  const target = raw ?? {};
+  const obj = asObject(target);
+  if (obj === null || Array.isArray(obj)) return null;
+  const clean: Record<string, string> = Object.create(null);
+  for (const [key, value] of Object.entries(obj)) {
+    if (!VALID_ENV_KEY_RE.test(key) || typeof value !== "string") return null;
+    clean[key] = value;
+  }
+  return clean;
+}
+
+function decodeInboundMessage(raw: unknown): InboundMessage | null {
+  const obj = asObject(raw);
+  if (obj === null || typeof obj.type !== "string") return null;
+
+  switch (obj.type) {
+    case "dispose":
+      return { type: "dispose" };
+    case "cancel":
+      return typeof obj.callId === "string"
+        ? { type: "cancel", callId: obj.callId }
+        : null;
+    case "watch-ready":
+      return typeof obj.watchId === "string"
+        ? { type: "watch-ready", watchId: obj.watchId }
+        : null;
+    case "watch-start-error":
+      return typeof obj.watchId === "string" && typeof obj.error === "string"
+        ? { type: "watch-start-error", watchId: obj.watchId, error: obj.error }
+        : null;
+    case "watch-event": {
+      if (
+        typeof obj.watchId !== "string" ||
+        typeof obj.sequence !== "number" ||
+        !Number.isSafeInteger(obj.sequence)
+      ) {
+        return null;
+      }
+      const event = parseWatchEvent(obj.event);
+      return event === null
+        ? null
+        : {
+            type: "watch-event",
+            watchId: obj.watchId,
+            sequence: obj.sequence,
+            event,
+          };
+    }
+    case "call": {
+      if (typeof obj.callId !== "string" || typeof obj.method !== "string") {
+        return null;
+      }
+      const envVars = parseEnvDictionary(obj.envVars);
+      if (envVars === null) return null;
+      return {
+        type: "call",
+        callId: obj.callId,
+        method: obj.method,
+        input: obj.input,
+        envVars,
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+function normalizeWatchRequest(options: WatchRequestOptions): {
+  readonly rootPath: string;
+  readonly ignoredPaths: readonly string[];
+  readonly debounceMs: number;
+  readonly maxWaitMs: number;
+} {
+  if (asObject(options) === null) {
+    throw new Error("invalid host watch options");
+  }
+  const ignoredPaths = options.ignoredPaths ?? [];
+  const debounceMs = options.debounceMs ?? 75;
+  const maxWaitMs = options.maxWaitMs ?? 500;
+  const invalid =
+    typeof options.rootPath !== "string" ||
+    !isAbsolute(options.rootPath) ||
+    Buffer.byteLength(options.rootPath) > MAX_PATH_BYTES ||
+    !Array.isArray(ignoredPaths) ||
+    ignoredPaths.length > MAX_IGNORE_PATTERNS ||
+    ignoredPaths.some(
+      (item) =>
+        typeof item !== "string" || Buffer.byteLength(item) > MAX_PATH_BYTES,
+    ) ||
+    !Number.isInteger(debounceMs) ||
+    debounceMs < MIN_DEBOUNCE_MS ||
+    debounceMs > MAX_DEBOUNCE_MS ||
+    !Number.isInteger(maxWaitMs) ||
+    maxWaitMs < debounceMs ||
+    maxWaitMs > MAX_WAIT_MS;
+  if (invalid) {
+    throw new Error("invalid host watch options");
+  }
+  return {
+    rootPath: options.rootPath,
+    ignoredPaths: [...ignoredPaths],
+    debounceMs,
+    maxWaitMs,
+  };
+}
+
+async function runSchemaValidation(
+  schema: StandardSchemaLike,
+  value: unknown,
+): Promise<unknown> {
+  const outcome = await schema["~standard"].validate(value);
+  if (outcome.issues !== undefined) {
+    throw new Error(outcome.issues.map((issue) => issue.message).join("; "));
+  }
+  return outcome.value;
+}
+
+function enforceJsonPayload(value: unknown, label: string): unknown {
+  let encoded: string | undefined;
+  try {
+    encoded = JSON.stringify(value);
+  } catch {
+    encoded = undefined;
+  }
+  if (encoded === undefined) {
+    throw new Error(`${label} is not JSON-serializable`);
+  }
+  if (Buffer.byteLength(encoded) > MAX_JSON_RESULT_BYTES) {
+    throw new Error(`${label} exceeds ${MAX_JSON_RESULT_BYTES} bytes`);
+  }
+  return JSON.parse(encoded);
+}
+
+/**
+ * Reference-counted overlay on `process.env`: the first active call applies
+ * its contributed env vars, overlapping calls keep that snapshot stable, and
+ * original values are restored once all overlapping calls finish.
+ */
+class ScopedProcessEnvOverlay {
+  private readonly target: NodeJS.ProcessEnv;
+  private activeDepth = 0;
+  private appliedKeys: string[] = [];
+  private savedValues = new Map<string, string | undefined>();
+
+  constructor(target: NodeJS.ProcessEnv) {
+    this.target = target;
+  }
+
+  acquire(overrides: Record<string, string>): () => void {
+    if (this.activeDepth === 0) {
+      this.appliedKeys = Object.keys(overrides);
+      this.savedValues.clear();
+      for (const key of this.appliedKeys) {
+        this.savedValues.set(key, this.target[key]);
+        this.target[key] = overrides[key];
+      }
+    }
+    this.activeDepth += 1;
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeDepth -= 1;
+      if (this.activeDepth !== 0) return;
+      for (const key of this.appliedKeys) {
+        const prior = this.savedValues.get(key);
+        if (prior === undefined) {
+          delete this.target[key];
+        } else {
+          this.target[key] = prior;
+        }
+      }
+      this.appliedKeys = [];
+      this.savedValues.clear();
+    };
+  }
+}
+
+class HostWorkerRuntime {
+  private readonly args: WorkerArgs;
+  private readonly envOverlay = new ScopedProcessEnvOverlay(process.env);
+  private readonly lifecycleController = new AbortController();
+  private readonly activeCalls = new Map<string, AbortController>();
+  private readonly watches = new Map<string, ActiveWatchHandle>();
+  private entry: LoadedHostEntry | null = null;
+  private nextWatchId = 1;
+  private nextLeaseId = 1;
+  private disposing = false;
+
+  constructor(args: WorkerArgs) {
+    this.args = args;
+  }
+
+  async start(): Promise<void> {
+    process.once("disconnect", () => {
+      void this.dispose();
+    });
+    if (!process.connected) {
+      void this.dispose();
+      return;
+    }
+
+    try {
+      postIpc({
+        type: "startup-stage",
+        stage: "importing",
+        protocolVersion: PROTOCOL_VERSION,
+        pluginId: this.args.pluginId,
+        generation: this.args.generation,
+      });
+      const startedAt = performance.now();
+      const loadedModule = await import(
+        pathToFileURL(this.args.artifactPath).href
       );
-    })
-    .finally(() => send({ type: "watch-ack", watchId, sequence }));
-}
+      if (this.disposing) {
+        process.exit(0);
+      }
+      this.entry = validateHostEntry(loadedModule.default);
+      const pluginLoadDurationMs = Math.max(
+        0,
+        Math.round(performance.now() - startedAt),
+      );
 
-async function dispose(): Promise<void> {
-  if (disposing) return;
-  disposing = true;
-  setTimeout(() => process.exit(1), disposeTimeoutMs);
-  lifecycleController.abort();
-  for (const controller of activeCalls.values()) controller.abort();
-  activeCalls.clear();
-  try {
-    await Promise.all(
-      [...watches.values()].map((watch) => watch.subscription.dispose()),
-    );
-    await entry?.dispose?.();
-  } finally {
-    if (process.connected) process.disconnect?.();
-    process.exit(0);
+      process.on("message", (raw: unknown) => {
+        this.onMessage(raw);
+      });
+      postIpc({
+        type: "ready",
+        protocolVersion: PROTOCOL_VERSION,
+        pluginId: this.args.pluginId,
+        generation: this.args.generation,
+        pluginLoadDurationMs,
+      });
+    } catch (error) {
+      if (this.disposing) {
+        process.exit(1);
+      }
+      this.reportStartupFailureAndExit(describeError(error));
+    }
   }
-}
 
-async function handleCall(
-  message: Extract<ParentMessage, { type: "call" }>,
-): Promise<void> {
-  if (disposing) return;
-  const currentEntry = entry;
-  if (currentEntry === null) return;
-  if (activeCalls.has(message.callId)) {
-    send({
-      type: "result",
-      callId: message.callId,
-      ok: false,
-      error: `duplicate host plugin call ${message.callId}`,
-    });
-    return;
+  private onMessage(raw: unknown): void {
+    const message = decodeInboundMessage(raw);
+    if (message === null) return;
+    switch (message.type) {
+      case "call":
+        void this.executeCall(message);
+        return;
+      case "cancel":
+        this.activeCalls.get(message.callId)?.abort();
+        return;
+      case "watch-ready":
+        this.markWatchReady(message.watchId);
+        return;
+      case "watch-start-error":
+        this.failWatchStart(message.watchId, message.error);
+        return;
+      case "watch-event":
+        this.deliverWatchEvent(
+          message.watchId,
+          message.sequence,
+          message.event,
+        );
+        return;
+      case "dispose":
+        void this.dispose();
+        return;
+    }
   }
-  const method = currentEntry.contract[message.method];
-  const handler = currentEntry.handlers[message.method];
-  if (method === undefined || handler === undefined) {
-    send({
-      type: "result",
-      callId: message.callId,
-      ok: false,
-      error: `unknown host method "${message.method}"`,
-    });
-    return;
+
+  private async executeCall(
+    message: Extract<InboundMessage, { type: "call" }>,
+  ): Promise<void> {
+    if (this.disposing || this.entry === null) return;
+    const activeEntry = this.entry;
+
+    if (this.activeCalls.has(message.callId)) {
+      postIpc({
+        type: "result",
+        callId: message.callId,
+        ok: false,
+        error: `duplicate host plugin call ${message.callId}`,
+      });
+      return;
+    }
+
+    const spec = activeEntry.contract[message.method];
+    const handler = activeEntry.handlers[message.method];
+    if (spec === undefined || handler === undefined) {
+      postIpc({
+        type: "result",
+        callId: message.callId,
+        ok: false,
+        error: `unknown host method "${message.method}"`,
+      });
+      return;
+    }
+
+    const callController = new AbortController();
+    this.activeCalls.set(message.callId, callController);
+    let contextActive = true;
+    let releaseEnv: (() => void) | undefined;
+
+    try {
+      releaseEnv = this.envOverlay.acquire(message.envVars);
+      callController.signal.throwIfAborted();
+      const validatedInput = await runSchemaValidation(
+        spec.input,
+        message.input,
+      );
+      const context = this.buildCallContext({
+        entry: activeEntry,
+        signal: callController.signal,
+        isContextActive: () => contextActive,
+      });
+      const rawOutput = await handler(validatedInput, context);
+      const validatedOutput = await runSchemaValidation(spec.output, rawOutput);
+      const output = enforceJsonPayload(
+        validatedOutput,
+        `host output for ${message.method}`,
+      );
+      postIpc({ type: "result", callId: message.callId, ok: true, output });
+    } catch (error) {
+      postIpc({
+        type: "result",
+        callId: message.callId,
+        ok: false,
+        error: describeError(error),
+      });
+    } finally {
+      contextActive = false;
+      this.activeCalls.delete(message.callId);
+      releaseEnv?.();
+    }
   }
-  const controller = new AbortController();
-  activeCalls.set(message.callId, controller);
-  let contextOpen = true;
-  let releaseEnvironment: (() => void) | undefined;
-  try {
-    releaseEnvironment = acquireEnvironment(message.envVars);
-    controller.signal.throwIfAborted();
-    const input = await validate(method.input, message.input);
-    const result = await handler(input, {
-      signal: controller.signal,
-      lifecycle: { signal: lifecycleController.signal },
-      experimental_paths: { dataDir, tempDir },
-      async experimental_emitSignal(signalName, payload) {
-        const signal = currentEntry.experimental_signals?.[signalName];
-        if (signal === undefined) {
+
+  private buildCallContext(args: {
+    readonly entry: LoadedHostEntry;
+    readonly signal: AbortSignal;
+    readonly isContextActive: () => boolean;
+  }): CallContext {
+    return {
+      signal: args.signal,
+      lifecycle: { signal: this.lifecycleController.signal },
+      experimental_paths: {
+        dataDir: this.args.dataDir,
+        tempDir: this.args.tempDir,
+      },
+      experimental_emitSignal: async (signalName, payload) => {
+        const signalSpec = args.entry.experimental_signals?.[signalName];
+        if (signalSpec === undefined) {
           throw new Error(`unknown host signal "${signalName}"`);
         }
-        const validated = await validate(signal.payload, payload);
-        send({
+        const validated = await runSchemaValidation(
+          signalSpec.payload,
+          payload,
+        );
+        postIpc({
           type: "signal",
           signal: signalName,
-          payload: normalizeJson(validated, `host signal ${signalName}`),
+          payload: enforceJsonPayload(validated, `host signal ${signalName}`),
         });
       },
       experimental_watch: (options, listener) =>
-        startWatch(options, listener, controller.signal),
-      experimental_retainWorker() {
+        this.openWatch(options, listener, args.signal),
+      experimental_retainWorker: () => {
         if (
-          !contextOpen ||
-          disposing ||
-          controller.signal.aborted ||
-          lifecycleController.signal.aborted
+          !args.isContextActive() ||
+          this.disposing ||
+          args.signal.aborted ||
+          this.lifecycleController.signal.aborted
         ) {
           throw new Error("host call context is no longer active");
         }
-        const leaseId = String(nextLeaseId++);
+        const leaseId = String(this.nextLeaseId++);
         let released = false;
-        send({ type: "lease-acquire", leaseId });
+        postIpc({ type: "lease-acquire", leaseId });
         return {
           async dispose() {
             if (released) return;
             released = true;
-            send({ type: "lease-release", leaseId });
+            postIpc({ type: "lease-release", leaseId });
           },
         };
       },
-    });
-    const output = normalizeJson(
-      await validate(method.output, result),
-      `host output for ${message.method}`,
-    );
-    send({ type: "result", callId: message.callId, ok: true, output });
-  } catch (error) {
-    send({
-      type: "result",
-      callId: message.callId,
-      ok: false,
-      error: errorMessage(error),
-    });
-  } finally {
-    contextOpen = false;
-    activeCalls.delete(message.callId);
-    releaseEnvironment?.();
+    };
   }
-}
 
-process.once("disconnect", () => void dispose());
-if (!process.connected) void dispose();
-
-function sendStartupErrorAndExit(error: string): void {
-  if (!process.connected || typeof process.send !== "function") {
-    process.exit(1);
-  }
-  const exitTimer = setTimeout(() => process.exit(1), 500);
-  try {
-    process.send({ type: "startup-error", error }, () => {
-      clearTimeout(exitTimer);
-      process.exit(1);
-    });
-  } catch {
-    clearTimeout(exitTimer);
-    process.exit(1);
-  }
-}
-
-try {
-  send({
-    type: "startup-stage",
-    stage: "importing",
-    protocolVersion: HOST_WORKER_PROTOCOL_VERSION,
-    pluginId,
-    generation,
-  });
-  const importStartedAtMs = performance.now();
-  const imported = await import(pathToFileURL(artifactPath).href);
-  if (disposing) process.exit(0);
-  entry = parseEntry(imported.default);
-  const pluginLoadDurationMs = Math.max(
-    0,
-    Math.round(performance.now() - importStartedAtMs),
-  );
-  process.on("message", (raw: unknown) => {
-    const message = parseParentMessage(raw);
-    if (message === null) return;
-    if (message.type === "call") {
-      void handleCall(message);
-    } else if (message.type === "cancel") {
-      activeCalls.get(message.callId)?.abort();
-    } else if (message.type === "watch-ready") {
-      handleWatchReady(message.watchId);
-    } else if (message.type === "watch-start-error") {
-      handleWatchStartError(message.watchId, message.error);
-    } else if (message.type === "watch-event") {
-      handleWatchEvent(message.watchId, message.sequence, message.event);
-    } else {
-      void dispose();
+  private openWatch(
+    options: WatchRequestOptions,
+    listener: WatchCallback,
+    callSignal: AbortSignal,
+  ): Promise<DisposableHandle> {
+    const validated = normalizeWatchRequest(options);
+    if (typeof listener !== "function") {
+      throw new Error("host watch listener must be a function");
     }
-  });
-  send({
-    type: "ready",
-    protocolVersion: HOST_WORKER_PROTOCOL_VERSION,
-    pluginId,
-    generation,
-    pluginLoadDurationMs,
-  });
-} catch (error) {
-  if (disposing) process.exit(1);
-  sendStartupErrorAndExit(errorMessage(error));
+    if (this.disposing || this.lifecycleController.signal.aborted) {
+      throw new Error("host worker is disposing");
+    }
+
+    const watchId = String(this.nextWatchId++);
+    let resolve!: (handle: DisposableHandle) => void;
+    let reject!: (error: Error) => void;
+    const readyPromise = new Promise<DisposableHandle>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+
+    const subscription: DisposableHandle = {
+      dispose: async () => {
+        const handle = this.watches.get(watchId);
+        if (handle === undefined || handle.disposed) return;
+        handle.disposed = true;
+        this.watches.delete(watchId);
+        postIpc({ type: "watch-stop", watchId });
+        if (!handle.ready) {
+          handle.reject(new Error("host watch was disposed"));
+        }
+      },
+    };
+
+    const handle: ActiveWatchHandle = {
+      listener,
+      subscription,
+      resolve,
+      reject,
+      ready: false,
+      disposed: false,
+    };
+    this.watches.set(watchId, handle);
+
+    const onAbort = (): void => {
+      void subscription.dispose();
+    };
+    callSignal.addEventListener("abort", onAbort, { once: true });
+    this.lifecycleController.signal.addEventListener("abort", onAbort, {
+      once: true,
+    });
+    const detachAbort = (): void => {
+      callSignal.removeEventListener("abort", onAbort);
+      this.lifecycleController.signal.removeEventListener("abort", onAbort);
+    };
+    void readyPromise.then(detachAbort, detachAbort);
+
+    if (callSignal.aborted || this.lifecycleController.signal.aborted) {
+      void subscription.dispose();
+      return readyPromise;
+    }
+
+    postIpc({
+      type: "watch-start",
+      watchId,
+      rootPath: validated.rootPath,
+      ignoredPaths: [...validated.ignoredPaths],
+      debounceMs: validated.debounceMs,
+      maxWaitMs: validated.maxWaitMs,
+    });
+    return readyPromise;
+  }
+
+  private markWatchReady(watchId: string): void {
+    const handle = this.watches.get(watchId);
+    if (handle === undefined || handle.disposed || handle.ready) return;
+    handle.ready = true;
+    handle.resolve(handle.subscription);
+  }
+
+  private failWatchStart(watchId: string, error: string): void {
+    const handle = this.watches.get(watchId);
+    if (handle === undefined || handle.disposed || handle.ready) return;
+    handle.disposed = true;
+    this.watches.delete(watchId);
+    handle.reject(new Error(error));
+  }
+
+  private deliverWatchEvent(
+    watchId: string,
+    sequence: number,
+    event: WatchEventPayload,
+  ): void {
+    const handle = this.watches.get(watchId);
+    if (handle === undefined || handle.disposed) {
+      postIpc({ type: "watch-ack", watchId, sequence });
+      return;
+    }
+    void Promise.resolve()
+      .then(() => handle.listener(event))
+      .catch((error) => {
+        process.stderr.write(
+          `Host watch listener failed: ${describeError(error)}\n`,
+        );
+      })
+      .finally(() => {
+        postIpc({ type: "watch-ack", watchId, sequence });
+      });
+  }
+
+  private async dispose(): Promise<void> {
+    if (this.disposing) return;
+    this.disposing = true;
+    setTimeout(() => process.exit(1), this.args.disposeTimeoutMs);
+    this.lifecycleController.abort();
+    for (const controller of this.activeCalls.values()) {
+      controller.abort();
+    }
+    this.activeCalls.clear();
+    try {
+      await Promise.all(
+        [...this.watches.values()].map((watch) => watch.subscription.dispose()),
+      );
+      await this.entry?.dispose?.();
+    } finally {
+      if (process.connected) process.disconnect?.();
+      process.exit(0);
+    }
+  }
+
+  private reportStartupFailureAndExit(error: string): void {
+    if (!process.connected || typeof process.send !== "function") {
+      process.exit(1);
+    }
+    const deadline = setTimeout(() => process.exit(1), 500);
+    try {
+      process.send({ type: "startup-error", error }, () => {
+        clearTimeout(deadline);
+        process.exit(1);
+      });
+    } catch {
+      clearTimeout(deadline);
+      process.exit(1);
+    }
+  }
 }
+
+const workerArgs = parseWorkerArgs(process.argv.slice(2));
+await new HostWorkerRuntime(workerArgs).start();

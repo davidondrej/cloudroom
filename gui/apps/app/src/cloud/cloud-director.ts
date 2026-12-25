@@ -1,5 +1,5 @@
 import { COMPUTER } from "@cloudroom/domain";
-import { DEFAULT_PING, DEFAULT_ROLE } from "../../../../plugins/director/src/prompt";
+import { DEFAULT_MINUTES, DEFAULT_PING, DEFAULT_ROLE } from "../../../../plugins/director/src/prompt";
 import { cloudApi, CloudError, type CloudThreadSummary } from "./cloud-api";
 
 type Json = Record<string, unknown>;
@@ -55,7 +55,7 @@ const EMPTY_UNREAD = { acted: 0, needsYou: 0, sinceAt: null, items: [] };
 
 const DEFAULT_CONFIG: DirectorConfig = {
   ping: false,
-  minutes: 60,
+  minutes: DEFAULT_MINUTES,
   role: DEFAULT_ROLE,
   prompt: DEFAULT_PING,
   agent: { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "high" },

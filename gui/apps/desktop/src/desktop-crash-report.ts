@@ -189,23 +189,35 @@ export function buildBackendCrashLogs(
   return sections.join("\n");
 }
 
+function processMemoryMb(m: ProcessMetric): number {
+  // Prefer privateBytes when Electron exposes it (Windows); fall back to workingSetSize.
+  return (m.memory.privateBytes ?? m.memory.workingSetSize) / 1024;
+}
+
 function summarizeProcessMetrics(metrics: readonly ProcessMetric[]) {
-  let rendererCpu = 0, rendererMb = 0, rendererCount = 0;
+  let rendererCpu = 0, rendererMb = 0, rendererSumMb = 0, rendererCount = 0;
   let gpuCpu = 0, gpuMb = 0;
   let browserCpu = 0, browserMb = 0;
+  let utilityMb = 0, utilityCount = 0;
+  let totalMb = 0;
   for (const m of metrics) {
     const cpu = m.cpu.percentCPUUsage;
-    const mb = m.memory.workingSetSize / 1024;
+    const mb = processMemoryMb(m);
+    totalMb += mb;
     if (m.type === "Tab") {
       rendererCount += 1;
       rendererCpu = Math.max(rendererCpu, cpu);
       rendererMb = Math.max(rendererMb, mb);
+      rendererSumMb += mb;
     } else if (m.type === "GPU") {
       gpuCpu += cpu;
       gpuMb += mb;
     } else if (m.type === "Browser") {
       browserCpu += cpu;
       browserMb += mb;
+    } else {
+      utilityCount += 1;
+      utilityMb += mb;
     }
   }
   lastMetrics = {
@@ -213,7 +225,19 @@ function summarizeProcessMetrics(metrics: readonly ProcessMetric[]) {
     gpu_mb: Math.round(gpuMb),
     renderer_count: rendererCount,
   };
-  return { rendererCpu, rendererMb, rendererCount, gpuCpu, gpuMb, browserCpu, browserMb };
+  return {
+    rendererCpu,
+    rendererMb,
+    rendererSumMb,
+    rendererCount,
+    gpuCpu,
+    gpuMb,
+    browserCpu,
+    browserMb,
+    utilityMb,
+    utilityCount,
+    totalMb,
+  };
 }
 
 function crashMemoryContext(): Pick<Crash, "renderer_mb" | "gpu_mb" | "renderer_count" | "free_mem_mb" | "total_mem_mb" | "uptime_s"> {
@@ -240,7 +264,7 @@ const clearRunningFile = () => {
 export function startCrashReports(dataDir: string, version: string, isQuitting: () => boolean): void {
   target = { dataDir, version, isQuitting };
   app.on("child-process-gone", (_event, details) => {
-    if (details.reason !== "clean-exit") {
+    if (details.reason !== "clean-exit" && details.reason !== "killed") {
       saveCrash({ what: (details.name ?? details.type).toLowerCase(), reason: details.reason, exit_code: details.exitCode, ...crashMemoryContext() });
     }
   });
@@ -309,9 +333,10 @@ function readHostCpuTimes() {
 /** Samples Electron process CPU/RAM every 30s; logs spikes immediately and a baseline every 5 min. */
 export function startProcessMetricsLog(
   log: (message: string) => void,
-  onMetrics?: (metrics: readonly ProcessMetric[]) => void,
+  onMetrics?: (metrics: readonly ProcessMetric[], elapsedMs: number) => void,
 ): () => void {
   let lastCpu = readHostCpuTimes();
+  let lastSample = Date.now();
   let ticks = 0;
   // Prime Chromium's per-process CPU counters and capture initial RAM so early crashes still have context.
   try { summarizeProcessMetrics(app.getAppMetrics()); } catch {}
@@ -323,19 +348,68 @@ export function startProcessMetricsLog(
       : 0;
     lastCpu = nowCpu;
     const metrics = app.getAppMetrics();
-    onMetrics?.(metrics);
-    const { rendererCpu, rendererMb, rendererCount, gpuCpu, gpuMb, browserCpu, browserMb } = summarizeProcessMetrics(metrics);
+    const now = Date.now();
+    onMetrics?.(metrics, now - lastSample);
+    lastSample = now;
+    const {
+      rendererCpu,
+      rendererMb,
+      rendererSumMb,
+      rendererCount,
+      gpuCpu,
+      gpuMb,
+      browserCpu,
+      browserMb,
+      utilityMb,
+      utilityCount,
+      totalMb,
+    } = summarizeProcessMetrics(metrics);
     const spike = rendererCpu >= RENDERER_CPU_SPIKE || gpuCpu >= GPU_CPU_SPIKE || rendererMb >= RENDERER_MB_SPIKE;
     if (!spike && ticks % BASELINE_EVERY_SAMPLES !== 0) return;
     log(
-      `[desktop-perf] ${spike ? "spike" : "baseline"} hostCpu=${hostCpuPct}% ` +
-      `renderer=${Math.round(rendererCpu)}%/${Math.round(rendererMb)}MB(${rendererCount}) ` +
+      `[desktop-perf] ${spike ? "spike" : "baseline"} hostCpu=${hostCpuPct}% total=${Math.round(totalMb)}MB ` +
+      `renderer=${Math.round(rendererCpu)}%/${Math.round(rendererMb)}MB(sum=${Math.round(rendererSumMb)}MB,n=${rendererCount}) ` +
       `gpu=${Math.round(gpuCpu)}%/${Math.round(gpuMb)}MB ` +
-      `browser=${Math.round(browserCpu)}%/${Math.round(browserMb)}MB`,
+      `browser=${Math.round(browserCpu)}%/${Math.round(browserMb)}MB ` +
+      `utility=${Math.round(utilityMb)}MB(n=${utilityCount})`,
     );
   }, METRICS_INTERVAL_MS);
   timer.unref();
   return () => clearInterval(timer);
+}
+
+export interface DesktopGraphicsEnv {
+  gpuMode?: "hardware" | "software";
+  displayServer?: "wayland" | "x11" | "other";
+}
+
+export function detectDesktopGraphicsEnv(
+  gpuStatus: { gpu_compositing?: string } | null | undefined,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): DesktopGraphicsEnv {
+  const compositing = gpuStatus?.gpu_compositing;
+  const gpuMode: DesktopGraphicsEnv["gpuMode"] =
+    typeof compositing === "string"
+      ? compositing.startsWith("enabled")
+        ? "hardware"
+        : "software"
+      : undefined;
+  let displayServer: DesktopGraphicsEnv["displayServer"];
+  if (platform === "linux") {
+    const session = env.XDG_SESSION_TYPE?.trim().toLowerCase();
+    if (session === "wayland" || (!session && Boolean(env.WAYLAND_DISPLAY))) {
+      displayServer = "wayland";
+    } else if (session === "x11" || (!session && Boolean(env.DISPLAY))) {
+      displayServer = "x11";
+    } else {
+      displayServer = "other";
+    }
+  }
+  return {
+    ...(gpuMode ? { gpuMode } : {}),
+    ...(displayServer ? { displayServer } : {}),
+  };
 }
 
 const TELEMETRY_OFF_VALUES = new Set(["0", "false", "no", "n", "off"]);

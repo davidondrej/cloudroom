@@ -13,8 +13,8 @@ export const CACHED_IN_INPUT = new Set(["codex", "acp-antigravity"]);
 export function weightedTokens(tokens: { input: number | null; cacheRead: number | null; cached: number | null; cacheWrite: number | null; output: number | null }, providerId = ""): number {
   const read = tokens.cacheRead ?? tokens.cached ?? 0;
   const input = tokens.input ?? 0;
-  // Codex and Antigravity count cache reads inside their input; Claude Code counts them apart, even when equal.
-  const fresh = input > read || (input === read && CACHED_IN_INPUT.has(providerId)) ? input - read : input;
+  // Codex and Antigravity count cache reads inside their input; Claude Code counts them apart.
+  const fresh = CACHED_IN_INPUT.has(providerId) ? Math.max(0, input - read) : input;
   return fresh + 0.1 * read + 1.25 * (tokens.cacheWrite ?? 0) + 5 * (tokens.output ?? 0);
 }
 
@@ -114,25 +114,34 @@ export function recentCloudRuns(account: string | null, ask: () => Promise<unkno
 }
 
 /** Weighted tokens each listed thread used since `threadsSince`, and all of the provider's threads since `totalSince`.
- *  A thread's totals only grow, so its use since a time is its highest total minus its highest total before then.
+ *  Sums positive deltas in sequence order (resetting baseline on drops, such as Antigravity restarts or compactions).
  *  A Cloud loop run this computer never opened has no events here: `cloud` says what it used, so it still counts. */
 export function tokenUsageSince(db: DbQueryConnection, input: { providerId: string; threadIds: string[]; threadsSince: number; totalSince: number }, cloud: readonly CloudRun[] = []) {
   // Through the thread index: scanning every event by type takes about a second on a big history.
   const read = (threadIds: ReturnType<typeof inArray>) => db
     .select({ threadId: events.threadId, at: events.createdAt, input: total("inputTokens"), cacheRead: total("cacheReadInputTokens"), cached: total("cachedInputTokens"), cacheWrite: total("cacheWriteInputTokens"), output: total("outputTokens") })
-    .from(events).where(and(eq(events.type, "thread/tokenUsage/updated"), threadIds)).all();
+    .from(events).where(and(eq(events.type, "thread/tokenUsage/updated"), threadIds)).orderBy(events.threadId, events.sequence).all();
   const totals = (rows: ReturnType<typeof read>) => {
-    const byThread = new Map<string, { at: number; tokens: number }[]>();
-    for (const row of rows) byThread.set(row.threadId, [...(byThread.get(row.threadId) ?? []), { at: row.at, tokens: weightedTokens(row, input.providerId) }]);
+    const byThread = new Map<string, { at: number; tokens: number; output: number }[]>();
+    for (const row of rows) {
+      let list = byThread.get(row.threadId);
+      if (!list) byThread.set(row.threadId, (list = []));
+      list.push({ at: row.at, tokens: weightedTokens(row, input.providerId), output: row.output ?? 0 });
+    }
     return byThread;
   };
-  const usedSince = (rows: { at: number; tokens: number }[] = [], at: number) => {
-    if (!rows.some((row) => row.at >= at)) return 0;
-    const before = Math.max(0, ...rows.filter((row) => row.at < at).map((row) => row.tokens));
-    return Math.max(0, Math.max(...rows.map((row) => row.tokens)) - before);
+  const usedSince = (rows: { at: number; tokens: number; output: number }[] = [], at: number) => {
+    let sum = 0, lastTokens = 0, lastOutput = 0;
+    for (const row of rows) {
+      const delta = row.output < lastOutput || row.tokens < lastTokens ? row.tokens : row.tokens - lastTokens;
+      lastTokens = row.tokens;
+      lastOutput = row.output;
+      if (row.at >= at) sum += delta;
+    }
+    return sum;
   };
   const provider = totals(read(inArray(events.threadId, db.select({ id: threads.id }).from(threads).where(and(eq(threads.providerId, input.providerId), gte(threads.updatedAt, input.totalSince))))));
-  const listed = input.threadIds.length ? totals(read(inArray(events.threadId, input.threadIds))) : new Map<string, { at: number; tokens: number }[]>();
+  const listed = input.threadIds.length ? totals(read(inArray(events.threadId, input.threadIds))) : new Map<string, { at: number; tokens: number; output: number }[]>();
   let sum = 0;
   for (const rows of provider.values()) sum += usedSince(rows, input.totalSince);
   // A Cloud run counts when it started after its thread's last reading here: earlier runs, this computer already

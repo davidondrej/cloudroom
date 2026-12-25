@@ -1,169 +1,135 @@
-import { z } from "zod";
 import type {
   ThreadEventItem,
   ThreadEventTokenUsageBreakdown,
 } from "@cloudroom/domain";
-import { textBlockSchema } from "./tool-arg-schemas.js";
+import { z } from "zod";
 import { getStringProperty, isRecord } from "./provider-visibility-helpers.js";
+import { textBlockSchema } from "./tool-arg-schemas.js";
 
-const contentWrapperSchema = z
+const wrappedContentSchema = z
   .object({
     content: z.array(z.unknown()),
   })
   .passthrough();
 
-const shellEnvironmentVariableKeySchema = z
-  .string()
-  .regex(/^[A-Z_][A-Z0-9_]*$/i);
+const VALID_SHELL_ENV_NAME = /^[A-Z_][A-Z0-9_]*$/i;
+const MAX_LCS_MATRIX_CELLS = 1_000_000;
 
-type LineDiffOperation =
-  | { type: "add"; line: string }
-  | { type: "remove"; line: string };
-
-const MAX_EXACT_LINE_DIFF_CELLS = 1_000_000;
-
-function splitComparableLines(text: string): string[] {
-  const normalized = text.replace(/\r\n?/gu, "\n");
-  if (normalized.length === 0) {
-    return [];
-  }
-  const lines = normalized.split("\n");
-  if (lines[lines.length - 1] === "") {
-    lines.pop();
-  }
-  return lines;
+interface DiffStep {
+  readonly kind: "add" | "remove";
+  readonly line: string;
 }
 
-function commonPrefixLength(
-  oldLines: readonly string[],
-  newLines: readonly string[],
-): number {
-  const limit = Math.min(oldLines.length, newLines.length);
-  let index = 0;
-  while (index < limit && oldLines[index] === newLines[index]) {
-    index += 1;
+function toNormalizedLines(text: string): string[] {
+  const unix = text.replace(/\r\n?/gu, "\n");
+  if (unix.length === 0) return [];
+  const parts = unix.split("\n");
+  if (parts[parts.length - 1] === "") {
+    parts.pop();
   }
-  return index;
+  return parts;
 }
 
-function commonSuffixLength(args: {
-  newLines: readonly string[];
-  oldLines: readonly string[];
-  prefixLength: number;
-}): number {
-  let oldIndex = args.oldLines.length - 1;
-  let newIndex = args.newLines.length - 1;
-  let length = 0;
+function trimSharedEdges(
+  before: readonly string[],
+  after: readonly string[],
+): { beforeSlice: readonly string[]; afterSlice: readonly string[] } {
+  const minLen = Math.min(before.length, after.length);
+  let prefix = 0;
+  while (prefix < minLen && before[prefix] === after[prefix]) {
+    prefix += 1;
+  }
+  let beforeEnd = before.length;
+  let afterEnd = after.length;
   while (
-    oldIndex >= args.prefixLength &&
-    newIndex >= args.prefixLength &&
-    args.oldLines[oldIndex] === args.newLines[newIndex]
+    beforeEnd > prefix &&
+    afterEnd > prefix &&
+    before[beforeEnd - 1] === after[afterEnd - 1]
   ) {
-    length += 1;
-    oldIndex -= 1;
-    newIndex -= 1;
+    beforeEnd -= 1;
+    afterEnd -= 1;
   }
-  return length;
+  return {
+    beforeSlice: before.slice(prefix, beforeEnd),
+    afterSlice: after.slice(prefix, afterEnd),
+  };
 }
 
-function buildReplacementLineDiff(
-  oldLines: readonly string[],
-  newLines: readonly string[],
-): LineDiffOperation[] {
-  return [
-    ...oldLines.map((line) => ({ type: "remove" as const, line })),
-    ...newLines.map((line) => ({ type: "add" as const, line })),
-  ];
-}
-
-function buildExactLineDiff(
-  oldLines: readonly string[],
-  newLines: readonly string[],
-): LineDiffOperation[] {
-  if (oldLines.length === 0) {
-    return newLines.map((line) => ({ type: "add" as const, line }));
+function computeLineDiffSteps(
+  before: readonly string[],
+  after: readonly string[],
+): DiffStep[] {
+  if (before.length === 0) {
+    return after.map((line) => ({ kind: "add", line }));
   }
-  if (newLines.length === 0) {
-    return oldLines.map((line) => ({ type: "remove" as const, line }));
+  if (after.length === 0) {
+    return before.map((line) => ({ kind: "remove", line }));
   }
 
-  const columnCount = newLines.length + 1;
-  const cellCount = (oldLines.length + 1) * columnCount;
-  if (cellCount > MAX_EXACT_LINE_DIFF_CELLS) {
-    return buildReplacementLineDiff(oldLines, newLines);
+  const rows = before.length + 1;
+  const cols = after.length + 1;
+  if (rows * cols > MAX_LCS_MATRIX_CELLS) {
+    return [
+      ...before.map((line): DiffStep => ({ kind: "remove", line })),
+      ...after.map((line): DiffStep => ({ kind: "add", line })),
+    ];
   }
 
-  const lcs = new Uint32Array(cellCount);
-  for (let oldIndex = oldLines.length - 1; oldIndex >= 0; oldIndex -= 1) {
-    const rowOffset = oldIndex * columnCount;
-    const nextRowOffset = (oldIndex + 1) * columnCount;
-    for (let newIndex = newLines.length - 1; newIndex >= 0; newIndex -= 1) {
-      lcs[rowOffset + newIndex] =
-        oldLines[oldIndex] === newLines[newIndex]
-          ? lcs[nextRowOffset + newIndex + 1] + 1
-          : Math.max(
-              lcs[nextRowOffset + newIndex],
-              lcs[rowOffset + newIndex + 1],
-            );
+  const dp = new Uint32Array(rows * cols);
+  for (let r = before.length - 1; r >= 0; r -= 1) {
+    const rowBase = r * cols;
+    const nextRowBase = (r + 1) * cols;
+    for (let c = after.length - 1; c >= 0; c -= 1) {
+      if (before[r] === after[c]) {
+        dp[rowBase + c] = dp[nextRowBase + c + 1]! + 1;
+      } else {
+        const skipBefore = dp[nextRowBase + c]!;
+        const skipAfter = dp[rowBase + c + 1]!;
+        dp[rowBase + c] = skipBefore >= skipAfter ? skipBefore : skipAfter;
+      }
     }
   }
 
-  const operations: LineDiffOperation[] = [];
-  let oldIndex = 0;
-  let newIndex = 0;
-  while (oldIndex < oldLines.length && newIndex < newLines.length) {
-    if (oldLines[oldIndex] === newLines[newIndex]) {
-      oldIndex += 1;
-      newIndex += 1;
+  const steps: DiffStep[] = [];
+  let r = 0;
+  let c = 0;
+  while (r < before.length && c < after.length) {
+    if (before[r] === after[c]) {
+      r += 1;
+      c += 1;
       continue;
     }
-    const removeScore = lcs[(oldIndex + 1) * columnCount + newIndex];
-    const addScore = lcs[oldIndex * columnCount + newIndex + 1];
-    if (removeScore >= addScore) {
-      operations.push({ type: "remove", line: oldLines[oldIndex] ?? "" });
-      oldIndex += 1;
+    const down = dp[(r + 1) * cols + c]!;
+    const right = dp[r * cols + c + 1]!;
+    if (down >= right) {
+      steps.push({ kind: "remove", line: before[r]! });
+      r += 1;
     } else {
-      operations.push({ type: "add", line: newLines[newIndex] ?? "" });
-      newIndex += 1;
+      steps.push({ kind: "add", line: after[c]! });
+      c += 1;
     }
   }
-  while (oldIndex < oldLines.length) {
-    operations.push({ type: "remove", line: oldLines[oldIndex] ?? "" });
-    oldIndex += 1;
+  while (r < before.length) {
+    steps.push({ kind: "remove", line: before[r]! });
+    r += 1;
   }
-  while (newIndex < newLines.length) {
-    operations.push({ type: "add", line: newLines[newIndex] ?? "" });
-    newIndex += 1;
+  while (c < after.length) {
+    steps.push({ kind: "add", line: after[c]! });
+    c += 1;
   }
-  return operations;
+  return steps;
 }
 
-function buildChangedLineDiff(
-  oldLines: readonly string[],
-  newLines: readonly string[],
-): LineDiffOperation[] {
-  const prefixLength = commonPrefixLength(oldLines, newLines);
-  const suffixLength = commonSuffixLength({
-    oldLines,
-    newLines,
-    prefixLength,
-  });
-  const oldEnd = oldLines.length - suffixLength;
-  const newEnd = newLines.length - suffixLength;
-  return buildExactLineDiff(
-    oldLines.slice(prefixLength, oldEnd),
-    newLines.slice(prefixLength, newEnd),
-  );
-}
-
-function formatLineDiff(args: {
-  headers: readonly string[];
-  operations: readonly LineDiffOperation[];
-}): string {
-  const body = args.operations.map((operation) =>
-    operation.type === "add" ? `+${operation.line}` : `-${operation.line}`,
-  );
-  return [...args.headers, ...body].join("\n") + "\n";
+function renderUnifiedLines(
+  fromHeader: string,
+  toHeader: string,
+  steps: readonly DiffStep[],
+): string {
+  const out = [fromHeader, toHeader];
+  for (const step of steps) {
+    out.push(step.kind === "add" ? `+${step.line}` : `-${step.line}`);
+  }
+  return `${out.join("\n")}\n`;
 }
 
 export function buildEditDiff(
@@ -171,39 +137,38 @@ export function buildEditDiff(
   oldString: string | undefined,
   newString: string | undefined,
 ): string | undefined {
-  const normalizedPath = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const cleanPath = filePath.replace(/\\/gu, "/").replace(/^\/+/u, "");
+
   if (oldString === undefined && newString !== undefined) {
-    return formatLineDiff({
-      headers: ["--- /dev/null", `+++ b/${normalizedPath}`],
-      operations: splitComparableLines(newString).map((line) => ({
-        type: "add",
-        line,
-      })),
-    });
+    const steps = toNormalizedLines(newString).map((line): DiffStep => ({
+      kind: "add",
+      line,
+    }));
+    return renderUnifiedLines("--- /dev/null", `+++ b/${cleanPath}`, steps);
   }
 
   if (oldString !== undefined && newString === undefined) {
-    return formatLineDiff({
-      headers: [`--- a/${normalizedPath}`, "+++ /dev/null"],
-      operations: splitComparableLines(oldString).map((line) => ({
-        type: "remove",
-        line,
-      })),
-    });
+    const steps = toNormalizedLines(oldString).map((line): DiffStep => ({
+      kind: "remove",
+      line,
+    }));
+    return renderUnifiedLines(`--- a/${cleanPath}`, "+++ /dev/null", steps);
   }
 
   if (oldString !== undefined && newString !== undefined) {
-    const oldLines = splitComparableLines(oldString);
-    const newLines = splitComparableLines(newString);
-    const operations = buildChangedLineDiff(oldLines, newLines);
-    if (operations.length === 0) {
-      return undefined;
-    }
-    return formatLineDiff({
-      headers: [`--- a/${normalizedPath}`, `+++ b/${normalizedPath}`],
-      operations,
-    });
+    const { beforeSlice, afterSlice } = trimSharedEdges(
+      toNormalizedLines(oldString),
+      toNormalizedLines(newString),
+    );
+    const steps = computeLineDiffSteps(beforeSlice, afterSlice);
+    if (steps.length === 0) return undefined;
+    return renderUnifiedLines(
+      `--- a/${cleanPath}`,
+      `+++ b/${cleanPath}`,
+      steps,
+    );
   }
+
   return undefined;
 }
 
@@ -221,26 +186,21 @@ export function withParentToolCallId<TItem extends ThreadEventItem>(
   item: TItem,
   parentToolCallId?: string,
 ): TItem {
-  if (!parentToolCallId) {
-    return item;
-  }
-  return {
-    ...item,
-    parentToolCallId,
-  };
+  if (!parentToolCallId) return item;
+  return { ...item, parentToolCallId };
 }
 
 export function buildShellEnvOverrides(
   envVars?: Record<string, string>,
 ): Record<string, string> {
-  const overrides: Record<string, string> = {};
-  for (const [key, value] of Object.entries(envVars ?? {})) {
-    if (!shellEnvironmentVariableKeySchema.safeParse(key).success) {
-      continue;
+  const filtered: Record<string, string> = {};
+  if (!envVars) return filtered;
+  for (const [key, val] of Object.entries(envVars)) {
+    if (VALID_SHELL_ENV_NAME.test(key)) {
+      filtered[key] = val;
     }
-    overrides[key] = value;
   }
-  return overrides;
+  return filtered;
 }
 
 export function toNonNegativeNumber(value: unknown): number {
@@ -253,96 +213,85 @@ export function normalizeProviderCommandOutput(args: {
   emptyPlaceholders: readonly string[];
   text: string;
 }): string | undefined {
-  const trimmedText = args.text.trim();
-  if (
-    args.emptyPlaceholders.some((placeholder) => placeholder === trimmedText)
-  ) {
+  if (args.text.length === 0) return undefined;
+  const trimmed = args.text.trim();
+  if (args.emptyPlaceholders.includes(trimmed)) {
     return undefined;
   }
-  return args.text.length > 0 ? args.text : undefined;
+  return args.text;
+}
+
+function summarizeToolReferenceArray(items: readonly unknown[]): string | null {
+  if (items.length === 0) return null;
+  const names: string[] = [];
+  for (const entry of items) {
+    if (
+      !isRecord(entry) ||
+      getStringProperty(entry, "type") !== "tool_reference"
+    ) {
+      return null;
+    }
+    const name = getStringProperty(entry, "tool_name");
+    if (!name) return null;
+    names.push(name);
+  }
+  return `Matched tools: ${names.join(", ")}`;
+}
+
+function formatFallbackContentBlock(entry: unknown): string | null {
+  if (!isRecord(entry)) return null;
+  const kind = getStringProperty(entry, "type");
+  if (!kind) return null;
+
+  const link =
+    getStringProperty(entry, "url") ?? getStringProperty(entry, "imageUrl");
+  const detail =
+    getStringProperty(entry, "path") ||
+    getStringProperty(entry, "tool_name") ||
+    link;
+
+  return detail ? `[${kind}: ${detail}]` : `[${kind}]`;
 }
 
 export function extractResultText(content: unknown): string {
   if (content === null || content === undefined) return "";
   if (typeof content === "string") return content;
   if (typeof content === "number" || typeof content === "boolean") {
-    return JSON.stringify(content);
+    return String(content);
   }
 
-  if (content && typeof content === "object" && !Array.isArray(content)) {
-    const wrapper = contentWrapperSchema.safeParse(content);
-    if (wrapper.success) {
-      return extractResultText(wrapper.data.content);
+  if (Array.isArray(content)) {
+    const toolSummary = summarizeToolReferenceArray(content);
+    if (toolSummary !== null) return toolSummary;
+
+    const parts: string[] = [];
+    for (const entry of content) {
+      const textParsed = textBlockSchema.safeParse(entry);
+      if (textParsed.success) {
+        parts.push(textParsed.data.text);
+        continue;
+      }
+      const fallback = formatFallbackContentBlock(entry);
+      if (fallback !== null) {
+        parts.push(fallback);
+      }
     }
-    return JSON.stringify(content);
+    return parts.join("\n");
   }
 
-  if (!Array.isArray(content)) return "";
-
-  const toolReferenceSummary = describeToolReferenceBlocks(content);
-  if (toolReferenceSummary) {
-    return toolReferenceSummary;
-  }
-
-  const chunks: string[] = [];
-  for (const block of content) {
-    const parsed = textBlockSchema.safeParse(block);
-    if (parsed.success) {
-      chunks.push(parsed.data.text);
-      continue;
+  if (typeof content === "object") {
+    const unwrapped = wrappedContentSchema.safeParse(content);
+    if (unwrapped.success) {
+      return extractResultText(unwrapped.data.content);
     }
-    const fallback = describeResultContentBlock(block);
-    if (fallback) {
-      chunks.push(fallback);
+    try {
+      return JSON.stringify(content);
+    } catch {
+      return "[unserializable result]";
     }
   }
-  return chunks.join("\n");
-}
 
-function describeToolReferenceBlocks(blocks: unknown[]): string | null {
-  const toolNames: string[] = [];
-  for (const block of blocks) {
-    if (
-      !isRecord(block) ||
-      getStringProperty(block, "type") !== "tool_reference"
-    ) {
-      return null;
-    }
-
-    const toolName = getStringProperty(block, "tool_name");
-    if (!toolName) {
-      return null;
-    }
-    toolNames.push(toolName);
-  }
-
-  return toolNames.length > 0 ? `Matched tools: ${toolNames.join(", ")}` : null;
-}
-
-function describeResultContentBlock(block: unknown): string | null {
-  if (!isRecord(block)) {
-    return null;
-  }
-
-  const type = getStringProperty(block, "type");
-  if (!type) {
-    return null;
-  }
-
-  const path = getStringProperty(block, "path");
-  const toolName = getStringProperty(block, "tool_name");
-  const url =
-    getStringProperty(block, "url") ?? getStringProperty(block, "imageUrl");
-  if (path) {
-    return `[${type}: ${path}]`;
-  }
-  if (toolName) {
-    return `[${type}: ${toolName}]`;
-  }
-  if (url) {
-    return `[${type}: ${url}]`;
-  }
-  return `[${type}]`;
+  return "";
 }
 
 export const ZERO_TOKEN_USAGE: ThreadEventTokenUsageBreakdown = {
@@ -353,30 +302,33 @@ export const ZERO_TOKEN_USAGE: ThreadEventTokenUsageBreakdown = {
   reasoningOutputTokens: 0,
 };
 
+function sumOptionalMetric(
+  left: number | undefined,
+  right: number | undefined,
+): number | undefined {
+  return left === undefined && right === undefined
+    ? undefined
+    : (left ?? 0) + (right ?? 0);
+}
+
 export function addTokenUsage(
   total: ThreadEventTokenUsageBreakdown,
   last: ThreadEventTokenUsageBreakdown,
 ): ThreadEventTokenUsageBreakdown {
+  const cacheRead = sumOptionalMetric(
+    total.cacheReadInputTokens,
+    last.cacheReadInputTokens,
+  );
+  const cacheWrite = sumOptionalMetric(
+    total.cacheWriteInputTokens,
+    last.cacheWriteInputTokens,
+  );
   return {
     totalTokens: total.totalTokens + last.totalTokens,
     inputTokens: total.inputTokens + last.inputTokens,
     cachedInputTokens: total.cachedInputTokens + last.cachedInputTokens,
-    ...(total.cacheReadInputTokens === undefined &&
-    last.cacheReadInputTokens === undefined
-      ? {}
-      : {
-          cacheReadInputTokens:
-            (total.cacheReadInputTokens ?? 0) +
-            (last.cacheReadInputTokens ?? 0),
-        }),
-    ...(total.cacheWriteInputTokens === undefined &&
-    last.cacheWriteInputTokens === undefined
-      ? {}
-      : {
-          cacheWriteInputTokens:
-            (total.cacheWriteInputTokens ?? 0) +
-            (last.cacheWriteInputTokens ?? 0),
-        }),
+    ...(cacheRead !== undefined ? { cacheReadInputTokens: cacheRead } : {}),
+    ...(cacheWrite !== undefined ? { cacheWriteInputTokens: cacheWrite } : {}),
     outputTokens: total.outputTokens + last.outputTokens,
     reasoningOutputTokens:
       total.reasoningOutputTokens + last.reasoningOutputTokens,

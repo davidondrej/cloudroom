@@ -2,9 +2,11 @@
 """Pi RPC fixture with real owned tools; no model or external credentials."""
 import base64
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import threading
@@ -126,6 +128,31 @@ try:
                     finish(text=proof)
                 elif text == 'child':
                     send({'type':'cloudroom_child_request','id':'fixture-child','tool_call_id':'child-tool','prompt':'hello'})
+                elif text.startswith(('switch computer ', 'run computer ', 'moved computer ')):  # Core knows a session by its agent's process.
+                    def call(method, path, body=None):
+                        connection = http.client.HTTPConnection('localhost')
+                        connection.sock = socket.socket(socket.AF_UNIX)
+                        connection.sock.connect(text.split(' ', 2)[2])
+                        connection.request(method, path, body and json.dumps(body), {'Content-Type':'application/json'})
+                        return json.loads(connection.getresponse().read())
+                    def switch():
+                        answers = {}
+                        while len(call('GET','/status').get('computers') or []) < 2:
+                            time.sleep(.1)
+                        body = {'command':'printf %s "$WHO"','stdin':'','write':False}
+                        job = threading.Thread(target=lambda:answers.update(job=call('POST','/jobs',body)),daemon=True)
+                        job.start()
+                        while not answers.get('line'):
+                            time.sleep(.1)
+                            answers.update(call('GET','/card'))
+                        answers['switch'] = call('POST','/switch',{'to':'windows pc'})
+                        job.join()
+                        finish(text=json.dumps(answers))
+                    run = lambda: finish(text=json.dumps(call('POST','/jobs',{'command':'printf %s "$WHO"','stdin':'','write':False})))
+                    def moved():  # The user switches while the command waits.
+                        job = threading.Timer(1,lambda:call('POST','/switch',{'to':'windows pc'})); job.start()
+                        run(); job.join()
+                    threading.Thread(target={'switch':switch,'run':run,'moved':moved}[text.split(' ')[0]],daemon=True).start()
                 elif text == 'retry':
                     def retry():
                         global compacting

@@ -1,28 +1,28 @@
 export const DRIVER = {
-  version: "0.73.7",
-  releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.73.7",
+  version: "0.84.0",
+  releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.84.0",
   macTeamId: "YCK386LBJ7",
   windowsPublisher: "Cua AI, Inc.",
   assets: {
     darwin: {
-      file: "cua-driver-rs-0.73.7-darwin-universal-binary.tar.gz",
-      sha256: "5a20e20d1decb87a411edbc9bacc5da3496761abd09033a50fba56fe5876c9b9",
+      file: "cua-driver-rs-0.84.0-darwin-universal-binary.tar.gz",
+      sha256: "fa45c90ef9b708ead7067df9355f41fa88bac322962d3e034ffadcded5108829",
     },
     "linux-x64": {
-      file: "cua-driver-rs-0.73.7-linux-x86_64-binary.tar.gz",
-      sha256: "dd1fe766084961b7b13117b87321d7fc501ace870eb2d50330ef94921ba1081e",
+      file: "cua-driver-rs-0.84.0-linux-x86_64-binary.tar.gz",
+      sha256: "bff496daa38840a077e5a08ee7e9e6649838386df5ec9ef17f732b71178b5376",
     },
     "linux-arm64": {
-      file: "cua-driver-rs-0.73.7-linux-arm64-binary.tar.gz",
-      sha256: "78fb9aa5808d9957a5d2fa1f6d65bd490ca1a724806760a71d38c51afd26d680",
+      file: "cua-driver-rs-0.84.0-linux-arm64-binary.tar.gz",
+      sha256: "bc8125db55883a3621b7386c18bbb16205c2f42d6b87e4650c9f8acd3134e637",
     },
     "win32-x64": {
-      file: "cua-driver-rs-0.73.7-windows-x86_64-binary.zip",
-      sha256: "6c631eabe1504c613d16567a2df245c441a7f37f11ca7818416e5085f9b2d8c3",
+      file: "cua-driver-rs-0.84.0-windows-x86_64-binary.zip",
+      sha256: "2a5851a2e7dc54d9d6704e62326e8e75b877baf9d23bef5449de6c224a411068",
     },
     "win32-arm64": {
-      file: "cua-driver-rs-0.73.7-windows-arm64-binary.zip",
-      sha256: "61699be20963de8b535d60717da7c5205e416656da2d4e112dd13ccf46590190",
+      file: "cua-driver-rs-0.84.0-windows-arm64-binary.zip",
+      sha256: "175d7233d53e0fb013babbe951d9e038055d9d1d4c5b48f9f31085b9aba723a6",
     },
   },
 } as const;
@@ -38,8 +38,8 @@ export function assetFor(platform: string, arch: string) {
 
 // Tools that act on or read this thread's screenshots, apps, cursor or recording. One label per thread keeps
 // screenshots valid for zoom and parse_visual_regions (#3799), and kill_app to its own launches (#1950).
-// list_apps, list_windows, get_accessibility_tree, get_config, health_report and check_permissions need no
-// session, so they go without one: an ended label would refuse them.
+// list_apps, list_windows, get_config, health_report and check_permissions need no session, so they go without
+// one: an ended label would refuse them.
 export const SESSION_TOOLS = new Set([
   "bring_to_front", "browser_click", "browser_dialog", "browser_download", "browser_motion_policy",
   "browser_navigate", "browser_pointer", "browser_prepare", "browser_select",
@@ -49,7 +49,7 @@ export const SESSION_TOOLS = new Set([
   "get_desktop_state", "get_guide", "get_recording_state", "get_screen_size", "get_session",
   "get_window_state", "hotkey", "invoke_menu", "kill_app", "launch_app",
   "mouse_button_down", "mouse_button_up", "mouse_drag", "move_cursor",
-  "page", "parallel_mouse_drag", "parse_visual_regions", "press_key", "right_click", "scroll",
+  "page", "parallel_mouse_drag", "parse_visual_regions", "press_key", "right_click", "run_steps", "scroll",
   "set_agent_cursor_badge", "set_agent_cursor_enabled", "set_agent_cursor_motion", "set_agent_cursor_theme",
   "set_value", "set_window_frame", "start_recording", "start_session", "stop_recording",
   "type_text", "verify_state", "zoom",
@@ -58,7 +58,7 @@ export const SESSION_TOOLS = new Set([
 export const PID_REQUIRED_TOOLS = new Set([
   "click", "double_click", "right_click", "drag", "hotkey", "press_key", "scroll", "type_text",
   "set_value", "get_window_state", "invoke_menu", "verify_state", "set_window_frame",
-  "bring_to_front", "kill_app",
+  "bring_to_front", "kill_app", "run_steps",
 ]);
 
 export const BROWSER_TOOLS = new Set([
@@ -71,13 +71,17 @@ export const BROWSER_TOOLS = new Set([
 export const FREE_TOOLS = new Set([
   "list_apps", "list_windows", "get_screen_size", "get_cursor_position",
   "get_agent_cursor_state", "get_session", "get_guide", "end_session",
+  "check_permissions", "health_report", "list_sessions", "get_config", "get_recording_state",
 ]);
 
-// run_script and run_steps can target apps by name inside one call, which would skip the per-app approval.
+// run_script can work out an app while it runs, so we can't check it first. run_steps can't: see steps.ts.
+// run_actions is Cua's old name for run_steps (gone since 0.82, but an alias never shows in list-tools), and would
+// skip its checks.
 // agent_display can list and remove any thread's virtual display, since threads share one driver.
+// parse_visual_regions needs an add-on we can't ship (AGPL). On a Mac, screen-text.ts reads the text instead.
 export const BLOCKED_TOOLS = new Set([
-  "set_config", "install_extension", "install_ffmpeg", "check_for_update", "replay_trajectory",
-  "run_script", "run_steps", "agent_display",
+  "set_config", "install_extension", "check_for_update", "run_script", "run_actions", "agent_display",
+  "parse_visual_regions",
 ]);
 
 export const LIME_CURSOR_SUFFIX = "-8";
@@ -86,10 +90,23 @@ export const WHOLE_SCREEN = { key: "whole-screen", name: "the whole screen" } as
 export const CLIPBOARD = { key: "clipboard", name: "the clipboard" } as const;
 export const ISOLATED_BROWSER = { key: "isolated-browser", name: "a separate browser instance" } as const;
 
-// Cua 0.59.5 calls a filtered diff "no change" when matching rows only shift index, so agents reuse a
-// stale [N] (#910). Read filtered trees in full until the driver counts index-only shifts.
+// Cua calls a filtered diff "no change" when matching rows only shift index, so agents reuse a stale [N]
+// (#910, still so in 0.84.0). Read filtered trees in full until the driver counts index-only shifts.
+// run_steps always ends with a read, so agents need no separate look. In full too: Cua would diff it against a read
+// made between the steps, which the agent never saw. On the call's pid: Cua would follow a row token to its own app.
 export function withoutFilteredSince(tool: string, args: Record<string, unknown>) {
+  if (tool === "run_steps") return { ...args, observe: { ...(args.observe as object), since: null, pid: args.pid } };
   if (tool !== "get_window_state" || typeof args.query !== "string" || !args.query) return args;
   const { since: _since, ...rest } = args;
   return rest;
+}
+
+// The driver can print raw control characters from screen text inside JSON strings.
+export function parseDriverJson(stdout: string): unknown {
+  return JSON.parse(
+    stdout.replace(
+      /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,
+      (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    ),
+  );
 }

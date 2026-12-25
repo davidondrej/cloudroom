@@ -41,8 +41,8 @@ function parseTagsInput(raw: string): string[] {
 function findConflictingKeywords(entries: readonly Entry[]): Set<string> {
   const firstTextByKeyword = new Map<string, string>();
   const conflicts = new Set<string>();
-  for (const { row } of entries) {
-    if (!row.keyword) continue;
+  for (const { row, scope } of entries) {
+    if (scope !== "personal" || !row.keyword) continue;
     const seen = firstTextByKeyword.get(row.keyword);
     if (seen === undefined) firstTextByKeyword.set(row.keyword, row.text);
     else if (seen !== row.text) conflicts.add(row.keyword);
@@ -539,11 +539,14 @@ export function SnippetsSettings({
     }, 1500);
   };
 
+  const refsFor = (scope: Scope) =>
+    scope === "organization" ? (view?.team ?? []) : library;
+
   async function handleCopyClick(entry: Entry) {
     const key = entryKey(entry);
     let fieldsCount = 0;
     try {
-      fieldsCount = argumentFields(entry.row.text, library).length;
+      fieldsCount = argumentFields(entry.row.text, refsFor(entry.scope)).length;
     } catch {
       fieldsCount = 0;
     }
@@ -933,6 +936,7 @@ export function SnippetsSettings({
                   const isPromptingCopy = copyPromptKey === key;
                   const isCopied = copiedKey === key;
                   const hasConflict =
+                    entry.scope === "personal" &&
                     row.keyword.length > 0 &&
                     conflictingKeywords.has(row.keyword);
                   const canShare =
@@ -1157,7 +1161,7 @@ export function SnippetsSettings({
                       {isPromptingCopy ? (
                         <CopyArgumentsBar
                           row={row}
-                          library={library}
+                          library={refsFor(entry.scope)}
                           busy={busy}
                           onSubmit={async (values) => {
                             const ok = await onCopy(row, values);

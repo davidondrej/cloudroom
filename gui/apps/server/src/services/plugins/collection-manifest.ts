@@ -2,83 +2,85 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import type { PluginSourceSelection } from "@cloudroom/server-contract";
+import { errorMessage } from "../lib/error-log-fields.js";
 import {
   normalizePluginSubdirectory,
   realPathInside,
 } from "./install-sources.js";
 import { readPluginManifest } from "./manifest.js";
 
-const COLLECTION_MANIFEST_PATH = ".cloudroom/plugins.json";
-const LEGACY_COLLECTION_MANIFEST_PATH = ".bb/plugins.json";
+const PRIMARY_MANIFEST_REL = ".cloudroom/plugins.json";
+const COMPAT_MANIFEST_REL = ".bb/plugins.json";
+
 export const CLOUDROOM_COLLECTION_SCHEMA_URL =
   "https://www.cloudroom.dev/marketplace/schemas/plugins.schema.json";
 export const COLLECTION_SCHEMA_URL =
   "https://cloudroom.dev/schemas/plugins.schema.json";
-const LEGACY_COLLECTION_SCHEMA_URL =
-  "https://getbb.app/schemas/plugins.schema.json";
+const COMPAT_SCHEMA_URL = "https://getbb.app/schemas/plugins.schema.json";
 
-const COLLECTION_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+const ENTRY_NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
 
-function subdirectoryFromCollectionSource(source: string): string {
-  if (!source.startsWith("./")) {
-    throw new Error(`source "${source}" must start with "./"`);
+function parseCollectionSubdir(sourcePath: string): string {
+  if (!sourcePath.startsWith("./")) {
+    throw new Error(`source "${sourcePath}" must start with "./"`);
   }
-  return normalizePluginSubdirectory(source);
+  return normalizePluginSubdirectory(sourcePath);
 }
 
-const collectionEntrySchema = z
+const pluginItemSchema = z
   .object({
-    name: z.string().regex(COLLECTION_NAME_PATTERN),
+    name: z.string().regex(ENTRY_NAME_RE),
     source: z.string(),
   })
   .strict()
-  .superRefine((entry, ctx) => {
+  .superRefine((item, ctx) => {
     try {
-      subdirectoryFromCollectionSource(entry.source);
-    } catch (error) {
+      parseCollectionSubdir(item.source);
+    } catch (err) {
       ctx.addIssue({
         code: "custom",
         path: ["source"],
-        message: error instanceof Error ? error.message : String(error),
+        message: errorMessage(err),
       });
     }
   });
 
-const pluginCollectionManifestSchema = z
+const collectionDocumentSchema = z
   .object({
     $schema: z
       .enum([
         CLOUDROOM_COLLECTION_SCHEMA_URL,
         COLLECTION_SCHEMA_URL,
-        LEGACY_COLLECTION_SCHEMA_URL,
+        COMPAT_SCHEMA_URL,
       ])
       .optional(),
     schemaVersion: z.literal(1),
-    name: z.string().regex(COLLECTION_NAME_PATTERN),
-    plugins: z.array(collectionEntrySchema).min(1),
+    name: z.string().regex(ENTRY_NAME_RE),
+    plugins: z.array(pluginItemSchema).min(1),
   })
   .strict()
-  .superRefine((manifest, ctx) => {
-    const seen = new Set<string>();
-    manifest.plugins.forEach((entry, index) => {
-      if (seen.has(entry.name)) {
+  .superRefine((doc, ctx) => {
+    const names = new Set<string>();
+    for (let i = 0; i < doc.plugins.length; i += 1) {
+      const entry = doc.plugins[i]!;
+      if (names.has(entry.name)) {
         ctx.addIssue({
           code: "custom",
-          path: ["plugins", index, "name"],
+          path: ["plugins", i, "name"],
           message: `duplicate plugin name "${entry.name}"`,
         });
       }
-      seen.add(entry.name);
-    });
+      names.add(entry.name);
+    }
   });
 
-type PluginCollectionManifest = z.infer<typeof pluginCollectionManifestSchema>;
+type PluginCollectionManifest = z.infer<typeof collectionDocumentSchema>;
 
 export function formatIssues(error: z.ZodError): string {
   return error.issues
     .map((issue) => {
-      const path = issue.path.join(".");
-      return path.length === 0 ? issue.message : `${path}: ${issue.message}`;
+      const field = issue.path.join(".");
+      return field.length > 0 ? `${field}: ${issue.message}` : issue.message;
     })
     .join("; ");
 }
@@ -86,9 +88,9 @@ export function formatIssues(error: z.ZodError): string {
 export function parseJsonDocument(raw: string, location: string): unknown {
   try {
     return JSON.parse(raw);
-  } catch (error) {
+  } catch (err) {
     throw new Error(
-      `invalid ${location}: not valid JSON (${error instanceof Error ? error.message : String(error)})`,
+      `invalid ${location}: not valid JSON (${errorMessage(err)})`,
     );
   }
 }
@@ -97,39 +99,43 @@ export function parsePluginCollectionManifest(
   raw: string,
   location: string,
 ): PluginCollectionManifest {
-  const json = parseJsonDocument(raw, location);
-  const parsed = pluginCollectionManifestSchema.safeParse(json);
-  if (!parsed.success) {
-    throw new Error(`invalid ${location}: ${formatIssues(parsed.error)}`);
+  const payload = parseJsonDocument(raw, location);
+  const result = collectionDocumentSchema.safeParse(payload);
+  if (!result.success) {
+    throw new Error(`invalid ${location}: ${formatIssues(result.error)}`);
   }
-  return parsed.data;
+  return result.data;
+}
+
+function isMissingPathError(err: unknown): boolean {
+  if (!(err instanceof Error) || !("code" in err)) return false;
+  return err.code === "ENOENT" || err.code === "ENOTDIR";
 }
 
 export async function readPluginCollectionManifest(
   checkoutDir: string,
 ): Promise<PluginCollectionManifest | null> {
-  for (const [segments, label] of [
-    [[".cloudroom", "plugins.json"], COLLECTION_MANIFEST_PATH],
-    [[".bb", "plugins.json"], LEGACY_COLLECTION_MANIFEST_PATH],
-  ] as const) {
-    let realPath: string;
+  const candidates: ReadonlyArray<
+    readonly [readonly [string, string], string]
+  > = [
+    [[".cloudroom", "plugins.json"], PRIMARY_MANIFEST_REL],
+    [[".bb", "plugins.json"], COMPAT_MANIFEST_REL],
+  ];
+
+  for (const [segments, label] of candidates) {
+    let safePath: string;
     try {
-      realPath = await realPathInside(
+      safePath = await realPathInside(
         checkoutDir,
-        join(checkoutDir, ...segments),
+        join(checkoutDir, segments[0], segments[1]),
         label,
       );
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        "code" in error &&
-        (error.code === "ENOENT" || error.code === "ENOTDIR")
-      ) {
-        continue;
-      }
-      throw error;
+    } catch (err) {
+      if (isMissingPathError(err)) continue;
+      throw err;
     }
-    return parsePluginCollectionManifest(await readFile(realPath, "utf8"), label);
+    const raw = await readFile(safePath, "utf8");
+    return parsePluginCollectionManifest(raw, label);
   }
   return null;
 }
@@ -138,15 +144,14 @@ export function subdirectoryForCollectionEntry(
   manifest: PluginCollectionManifest,
   name: string,
 ): string {
-  const entry = manifest.plugins.find((plugin) => plugin.name === name);
-  if (entry === undefined) {
+  const match = manifest.plugins.find((item) => item.name === name);
+  if (!match) {
+    const names = manifest.plugins.map((item) => item.name).join(", ");
     throw new Error(
-      `${COLLECTION_MANIFEST_PATH} has no plugin "${name}" — available: ${manifest.plugins
-        .map((plugin) => plugin.name)
-        .join(", ")}`,
+      `${PRIMARY_MANIFEST_REL} has no plugin "${name}" — available: ${names}`,
     );
   }
-  return subdirectoryFromCollectionSource(entry.source);
+  return parseCollectionSubdir(match.source);
 }
 
 export async function resolveSelectedSubdirectory(args: {
@@ -157,23 +162,26 @@ export async function resolveSelectedSubdirectory(args: {
   if (args.selection.kind === "subdirectory") {
     return normalizePluginSubdirectory(args.selection.path);
   }
+
   const manifest = await readPluginCollectionManifest(args.checkoutDir);
   if (args.selection.kind === "entry") {
-    if (manifest === null) {
+    if (!manifest) {
       throw new Error(
-        `${args.sourceLabel} has no ${COLLECTION_MANIFEST_PATH} collection manifest — install it with --subdirectory instead`,
+        `${args.sourceLabel} has no ${PRIMARY_MANIFEST_REL} collection manifest — install it with --subdirectory instead`,
       );
     }
     return subdirectoryForCollectionEntry(manifest, args.selection.name);
   }
-  if (manifest === null) return null;
-  const rootIsPlugin = await readPluginManifest(args.checkoutDir)
-    .then(() => true)
-    .catch(() => false);
-  if (rootIsPlugin) return null;
-  throw new Error(
-    `${args.sourceLabel} contains several plugins — select one with --plugin <name> (${manifest.plugins
-      .map((plugin) => plugin.name)
-      .join(", ")}) or --subdirectory <path>`,
-  );
+
+  if (!manifest) return null;
+
+  try {
+    await readPluginManifest(args.checkoutDir);
+    return null;
+  } catch {
+    const names = manifest.plugins.map((item) => item.name).join(", ");
+    throw new Error(
+      `${args.sourceLabel} contains several plugins — select one with --plugin <name> (${names}) or --subdirectory <path>`,
+    );
+  }
 }

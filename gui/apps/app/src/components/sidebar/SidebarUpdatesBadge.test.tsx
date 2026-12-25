@@ -46,7 +46,7 @@ vi.mock("@/components/provider-cli/provider-cli-install", () => ({
   }),
 }));
 
-vi.mock("@/lib/sdk", async () => {
+vi.mock("@/lib/net/sdk", async () => {
   const { makeProviderInfo: provider } =
     await import("@cloudroom/test-helpers/domain-fixtures");
   return {
@@ -64,7 +64,7 @@ vi.mock("@/lib/sdk", async () => {
   };
 });
 
-vi.mock("@/lib/ws", () => ({
+vi.mock("@/lib/net/socket", () => ({
   wsManager: { subscribe: vi.fn(), unsubscribe: vi.fn() },
 }));
 

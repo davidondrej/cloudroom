@@ -72,6 +72,8 @@ export interface ExecutionControlsProps {
   modelSwitchDisabledReason?: string | undefined;
   lockModelSelection?: boolean;
   hideLocalOnly?: boolean;
+  /** Something sits right next to the effort: drops its hover arrows, and the room they and the longest level keep. */
+  hideEffortSteps?: boolean;
 }
 
 export const ExecutionControls = memo(function ExecutionControls({
@@ -87,6 +89,7 @@ export const ExecutionControls = memo(function ExecutionControls({
   modelSwitchDisabledReason,
   lockModelSelection,
   hideLocalOnly,
+  hideEffortSteps,
 }: ExecutionControlsProps) {
   const handleServiceTierChange = serviceTier?.onChange ?? (() => {});
   const selectedProviderId = provider.selectedId ?? "";
@@ -138,6 +141,7 @@ export const ExecutionControls = memo(function ExecutionControls({
           modelSwitchDisabledReason={modelSwitchDisabledReason}
           lockModelSelection={lockModelSelection}
           hideLocalOnly={hideLocalOnly}
+          hideEffortSteps={hideEffortSteps}
           onSelectModel={onSelectModel}
         />
       ) : null}

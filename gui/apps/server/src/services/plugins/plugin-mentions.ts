@@ -1,71 +1,171 @@
-import type { PromptInput } from "@cloudroom/domain";
+import { storedFileNote, type PromptInput } from "@cloudroom/domain";
+import {
+  CLOUDROOM_COMMANDS,
+  findStandaloneSlashCommands,
+  isCloudroomCommand,
+} from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import { resolvePluginMention } from "./plugin-agent-contributions.js";
 
-type PluginMentionResource = Extract<
+type PluginMentionRef = Extract<
   Extract<PromptInput, { type: "text" }>["mentions"][number]["resource"],
   { kind: "plugin" }
 >;
 
-function collectPluginMentionResources(
-  input: readonly PromptInput[],
-): PluginMentionResource[] {
-  const seen = new Set<string>();
-  const resources: PluginMentionResource[] = [];
-  for (const item of input) {
-    if (item.type !== "text") continue;
-    for (const mention of item.mentions) {
-      const resource = mention.resource;
-      if (resource.kind !== "plugin") continue;
-      const key = `${resource.pluginId}::${resource.itemId}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      resources.push(resource);
+function extractUniquePluginMentions(
+  inputs: readonly PromptInput[],
+): PluginMentionRef[] {
+  const seenKeys = new Set<string>();
+  const unique: PluginMentionRef[] = [];
+
+  for (const part of inputs) {
+    if (part.type !== "text") continue;
+    for (const mention of part.mentions) {
+      if (mention.resource.kind !== "plugin") continue;
+      const dedupeKey = `${mention.resource.pluginId}::${mention.resource.itemId}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+      unique.push(mention.resource);
     }
   }
-  return resources;
+  return unique;
 }
 
+/** How the agent gets the message's files that are in cloud storage. A retry already carries this. */
+function storedFileInputs(input: readonly PromptInput[]): PromptInput[] {
+  const sent = new Set(
+    input.map((part) => (part.type === "text" ? part.text : null)),
+  );
+  return input.flatMap((part): PromptInput[] => {
+    const text = storedFileNote(part);
+    return text === null || sent.has(text)
+      ? []
+      : [{ type: "text", text, mentions: [], visibility: "agent-only" }];
+  });
+}
+
+/** What the agent alone reads after the message: its plugin mentions' context, then how to get its stored files. */
 export async function resolvePluginMentionContextInputs(
   input: readonly PromptInput[],
 ): Promise<PromptInput[]> {
-  const resources = collectPluginMentionResources(input);
-  if (resources.length === 0) return [];
-  const contextInputs: PromptInput[] = [];
-  for (const resource of resources) {
-    const result = await resolvePluginMention({
-      pluginId: resource.pluginId,
-      itemId: resource.itemId,
+  const refs = extractUniquePluginMentions(input);
+  if (refs.length === 0) return storedFileInputs(input);
+
+  const resolvedParts: PromptInput[] = [];
+  for (const ref of refs) {
+    const outcome = await resolvePluginMention({
+      pluginId: ref.pluginId,
+      itemId: ref.itemId,
     });
-    if (!result.ok) {
+    if (!outcome.ok) {
       throw new ApiError(
         422,
         "plugin_mention_resolve_failed",
-        `Could not resolve @${resource.label} (plugin "${resource.pluginId}"): ${result.error}`,
+        `Could not resolve @${ref.label} (plugin "${ref.pluginId}"): ${outcome.error}`,
       );
     }
-    contextInputs.push({
+
+    resolvedParts.push({
       type: "text",
-      text: `Context for @${resource.label} (resolved by plugin "${resource.pluginId}"):\n\n${result.context}`,
+      text: `Context for @${ref.label} (resolved by plugin "${ref.pluginId}"):\n\n${outcome.context}`,
       mentions: [],
       visibility: "agent-only",
     });
-    for (const image of result.images) {
-      if (image.context?.trim()) {
-        contextInputs.push({
+
+    for (const img of outcome.images) {
+      if (img.context !== undefined && img.context.trim().length > 0) {
+        resolvedParts.push({
           type: "text",
-          text: image.context,
+          text: img.context,
           mentions: [],
           visibility: "agent-only",
         });
       }
-      contextInputs.push({
-        ...(image.type === "image"
-          ? { type: "image" as const, url: image.url }
-          : { type: "localImage" as const, path: image.path }),
-        visibility: "agent-only",
-      });
+      if (img.type === "image") {
+        resolvedParts.push({
+          type: "image",
+          url: img.url,
+          visibility: "agent-only",
+        });
+      } else {
+        resolvedParts.push({
+          type: "localImage",
+          path: img.path,
+          visibility: "agent-only",
+        });
+      }
     }
   }
-  return contextInputs;
+  return [...resolvedParts, ...storedFileInputs(input)];
+}
+
+/** Leads a command's rules, so a failed message's rules are never carried to the next one. */
+const rulesHead = (name: string) =>
+  `[Cloudroom] The user sent /${name}. Rules for this message:\n\n`;
+
+export const isCommandRules = (part: PromptInput): boolean =>
+  part.type === "text" &&
+  part.visibility === "agent-only" &&
+  CLOUDROOM_COMMANDS.some(({ name }) => part.text.startsWith(rulesHead(name)));
+
+/**
+ * Cloudroom's own slash commands (`/swarm`): the rules their plugin holds, as hidden text.
+ * They go first, so no harness runs the typed `/swarm` as a command of its own.
+ * A message is one when it has the command's chip, or contains it as a standalone typed `/command`.
+ * A skill or the user's own command of the same name, picked as a chip, stays theirs.
+ */
+export async function resolvePluginCommandInputs(
+  input: readonly PromptInput[],
+): Promise<PromptInput[]> {
+  // A retry already carries the rules.
+  if (input.some(isCommandRules)) return [];
+  const texts = input.filter(
+    (part) => part.type === "text" && part.visibility !== "agent-only",
+  );
+  const chips = texts.flatMap((part) =>
+    part.type === "text" ? part.mentions.map(({ resource }) => resource) : [],
+  );
+  const typed = new Set<string>();
+  for (const part of texts) {
+    if (part.type !== "text") continue;
+    for (const command of findStandaloneSlashCommands(part.text)) {
+      typed.add(command.name);
+    }
+  }
+  const rules: PromptInput[] = [];
+  for (const command of CLOUDROOM_COMMANDS) {
+    const named = chips.filter(
+      (chip) => chip.kind === "command" && chip.name === command.name,
+    );
+    const used = named.length
+      ? named.some(isCloudroomCommand)
+      : typed.has(command.name);
+    if (!used) continue;
+    const outcome = await resolvePluginMention({
+      pluginId: command.pluginId,
+      itemId: `command:${command.name}`,
+    });
+    // Plugin off: the message goes as typed.
+    if (!outcome.ok) continue;
+    rules.push({
+      type: "text",
+      text: rulesHead(command.name) + outcome.context,
+      mentions: [],
+      visibility: "agent-only",
+    });
+  }
+  return rules;
+}
+
+/** A message with its plugins' hidden text: a command's rules first, mention context last. */
+export async function withPluginContext(
+  input: PromptInput[],
+): Promise<PromptInput[]> {
+  const [rules, context] = await Promise.all([
+    resolvePluginCommandInputs(input),
+    resolvePluginMentionContextInputs(input),
+  ]);
+  return rules.length + context.length
+    ? [...rules, ...input, ...context]
+    : input;
 }

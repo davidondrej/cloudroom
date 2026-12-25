@@ -29,7 +29,7 @@ import {
   matchesAppCommandContext,
   presentAppShortcut,
   type AppShortcutPresentation,
-} from "@/lib/app-keybindings";
+} from "@/lib/settings/shortcuts";
 
 interface AppCommandInvocation {
   target: EventTarget | null;

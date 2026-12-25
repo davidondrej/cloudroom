@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-// The website's answers to `room-cli gpu` (web/lib/gpu.ts) and the approval card's payload. The app's server shows the
+// The website's answers to `room-cli gpu` and `room-cli macos` (web/lib/gpu.ts) and the approval card's payload. The app's server shows the
 // card (apps/server/src/services/cloudroom/gpu.ts) with this plugin's renderer.
 export const APPROVAL_RENDERER_ID = "gpu-approval";
 export const SANDBOX_RESIZE_RENDERER_ID = "sandbox-resize-approval";
@@ -32,6 +32,7 @@ export const approvalPayloadSchema = z.object({
   credits_left: z.number().nullable(),
   /** What else approving allows: the thread's GPU budget (ADR 20261113-210000). */
   note: z.string().max(300).optional(),
+  volume: z.object({ name: z.string(), credits_per_gb_month: z.number() }).optional(),
 });
 export type ApprovalPayload = z.infer<typeof approvalPayloadSchema>;
 export const decisionSchema = z.object({ approve: z.boolean() });
@@ -41,7 +42,8 @@ export const replySchema = z.object({
   output: z.string(),
   exit_code: z.number().int(),
   approval: z.object({ id: z.string().uuid(), title: z.string(), payload: approvalPayloadSchema }).optional(),
-  upload: z.object({ url: link, path: z.string().min(1) }).optional(),
+  /** `PUT`: a plain upload, for a Mac. Without it, a multipart POST. */
+  upload: z.object({ url: link, path: z.string().min(1), method: z.literal("PUT").optional() }).optional(),
   download: z.object({ url: link, dir: z.string().min(1) }).optional(),
   next: z.object({ argv: z.array(z.string()), after_ms: z.number().int().min(0).max(60_000) }).optional(),
 });

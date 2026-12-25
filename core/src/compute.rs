@@ -1,19 +1,23 @@
 //! Native Compute API data-plane routes (`/v1/exec`, `/v1/files`).
 //! Workloads always run as the unprivileged agent account via `storage.spawn_operator` / `spawn_writer`,
 //! never inside the Core process itself.
-use crate::{mac::VmRun, session::Manager};
+use crate::session::Manager;
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Query, State},
-    http::{StatusCode, header},
-    response::{IntoResponse, Response},
+    http::{HeaderMap, StatusCode, header},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::{
@@ -34,18 +38,21 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
+    sync::mpsc,
 };
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
 const OUTPUT_BYTES: usize = 256 * 1024;
-const DEFAULT_FILE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
 const MAX_CMD_BYTES: usize = 65_536;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_ENV_VARS: usize = 64;
 const MAX_ENV_BYTES: usize = 64 * 1024;
 const MAX_TIMEOUT_SECS: u64 = 300;
+const MAX_STREAM_TIMEOUT_SECS: u64 = 3600;
+const KEEPALIVE_SECS: u64 = 15;
 const READY_SECS: u64 = 15;
-const FILE_IO_TIMEOUT: Duration = Duration::from_secs(60);
+const FILE_IO_TIMEOUT: Duration = Duration::from_secs(300);
 const COPYING_FRESH: Duration = Duration::from_secs(600);
 const KILL_GRACE: Duration = Duration::from_secs(5);
 const F_SETFD: i32 = 2;
@@ -60,6 +67,14 @@ unsafe extern "C" {
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Owned variant of `VmRun` so spawned SSE / streaming file tasks keep `vm_running > 0` until EOF or disconnect.
+struct OwnedVmRun(Arc<Manager>);
+impl Drop for OwnedVmRun {
+    fn drop(&mut self) {
+        self.0.mac.dec_vm_run();
+    }
+}
+
 pub(crate) fn routes() -> Router<Arc<Manager>> {
     Router::new()
         .route(
@@ -70,7 +85,7 @@ pub(crate) fn routes() -> Router<Arc<Manager>> {
             "/v1/files",
             get(read_file)
                 .put(write_file)
-                .layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
         )
 }
 
@@ -172,8 +187,11 @@ fn validate_env(env: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-async fn enter<'a>(m: &'a Manager, wait_secs: Option<u64>, sleeping: &str) -> Result<VmRun<'a>> {
-    let Some(run) = m.unless_draining(|| m.mac.start_vm_run()) else {
+async fn enter(m: &Arc<Manager>, wait_secs: Option<u64>, sleeping: &str) -> Result<OwnedVmRun> {
+    let Some(run) = m.unless_draining(|| {
+        m.mac.inc_vm_run();
+        OwnedVmRun(Arc::clone(m))
+    }) else {
         return Err(fail(StatusCode::CONFLICT, "sandbox_sleeping", sleeping));
     };
     wait_ready(m.workspaces.root(), wait_secs.unwrap_or(READY_SECS)).await?;
@@ -255,7 +273,7 @@ async fn read_capped(mut reader: impl AsyncRead + Unpin, limit: usize) -> (Vec<u
     (out, cut)
 }
 
-fn file_cmd(home: &Path, op: &str, path: &str, extra: Option<String>) -> Result<Command> {
+fn file_cmd(home: &Path, op: &str, path: &str, extra: &[String]) -> Result<Command> {
     let exe = std::env::current_exe().map_err(|_| {
         fail(
             StatusCode::BAD_GATEWAY,
@@ -272,13 +290,58 @@ fn file_cmd(home: &Path, op: &str, path: &str, extra: Option<String>) -> Result<
         .current_dir(home)
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    if let Some(arg) = extra {
+    for arg in extra {
         cmd.arg(arg);
     }
     Ok(cmd)
 }
 
-async fn exec(State(m): State<Arc<Manager>>, Json(req): Json<ExecRequest>) -> Result<Json<Value>> {
+async fn pump_sse(
+    mut reader: impl AsyncRead + Unpin,
+    event: &'static str,
+    tx: mpsc::Sender<std::result::Result<Event, Infallible>>,
+) {
+    let mut buf = [0u8; 16 * 1024];
+    let mut carry = Vec::new();
+    while let Ok(n) = reader.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        carry.extend_from_slice(&buf[..n]);
+        let emit_len = match std::str::from_utf8(&carry) {
+            Ok(_) => carry.len(),
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            Err(_) => carry.len(),
+        };
+        if emit_len == 0 {
+            continue;
+        }
+        let chunk = String::from_utf8_lossy(&carry[..emit_len]);
+        let ev = Event::default()
+            .event(event)
+            .data(json!({ "data": chunk }).to_string());
+        if tx.send(Ok(ev)).await.is_err() {
+            return;
+        }
+        carry.drain(..emit_len);
+    }
+    if !carry.is_empty() {
+        let ev = Event::default()
+            .event(event)
+            .data(json!({ "data": String::from_utf8_lossy(&carry) }).to_string());
+        let _ = tx.send(Ok(ev)).await;
+    }
+}
+
+async fn exec(
+    State(m): State<Arc<Manager>>,
+    headers: HeaderMap,
+    Json(req): Json<ExecRequest>,
+) -> Result<Response> {
+    let wants_stream = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/event-stream"));
     if req.command.trim().is_empty()
         || req.command.len() > MAX_CMD_BYTES
         || req.command.contains('\0')
@@ -295,14 +358,19 @@ async fn exec(State(m): State<Arc<Manager>>, Json(req): Json<ExecRequest>) -> Re
     if let Some(env) = &req.env {
         validate_env(env)?;
     }
+    let max_timeout = if wants_stream {
+        MAX_STREAM_TIMEOUT_SECS
+    } else {
+        MAX_TIMEOUT_SECS
+    };
     let timeout_secs = req.timeout_secs.unwrap_or(60);
-    if !(1..=MAX_TIMEOUT_SECS).contains(&timeout_secs) {
+    if !(1..=max_timeout).contains(&timeout_secs) {
         return Err(bad(format!(
-            "timeout_secs must be 1–{MAX_TIMEOUT_SECS} seconds."
+            "timeout_secs must be 1–{max_timeout} seconds."
         )));
     }
 
-    let _running = enter(
+    let running = enter(
         &m,
         req.ready_wait_secs,
         "This sandbox is going to sleep, so the command did not run. Try again.",
@@ -350,14 +418,14 @@ async fn exec(State(m): State<Arc<Manager>>, Json(req): Json<ExecRequest>) -> Re
         });
     }
 
-    let (mut child, _workload) = m
+    let (mut child, workload) = m
         .storage
         .spawn_operator(&mut command)
         .map_err(|_| start_err())?;
     drop(err_tx);
     let mut group = KillGroup(child.id().map(|id| id as i32));
-    let stdout_task = tokio::spawn(read_capped(child.stdout.take().unwrap(), OUTPUT_BYTES));
-    let stderr_task = tokio::spawn(read_capped(child.stderr.take().unwrap(), OUTPUT_BYTES));
+    let child_stdout = child.stdout.take().unwrap();
+    let child_stderr = child.stderr.take().unwrap();
 
     let startup = tokio::task::spawn_blocking(move || {
         let mut msg = String::new();
@@ -383,6 +451,61 @@ async fn exec(State(m): State<Arc<Manager>>, Json(req): Json<ExecRequest>) -> Re
             _ => start_err(),
         });
     }
+
+    if wants_stream {
+        let (tx, rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
+        tokio::spawn(async move {
+            let _running = running;
+            let _workload = workload;
+            let out_task = tokio::spawn(pump_sse(child_stdout, "stdout", tx.clone()));
+            let err_task = tokio::spawn(pump_sse(child_stderr, "stderr", tx.clone()));
+            let mut timed_out = false;
+            let status = tokio::select! {
+                _ = tx.closed() => {
+                    group.finish();
+                    let _ = child.wait().await;
+                    return;
+                }
+                res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()) => {
+                    match res {
+                        Ok(s) => s.ok(),
+                        Err(_) => {
+                            timed_out = true;
+                            group.signal(SIGTERM);
+                            match tokio::time::timeout(KILL_GRACE, child.wait()).await {
+                                Ok(s) => s.ok(),
+                                Err(_) => {
+                                    group.signal(SIGKILL);
+                                    child.wait().await.ok()
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            group.finish();
+            let _ = out_task.await;
+            let _ = err_task.await;
+            let exit_code =
+                status.and_then(|s| s.code().or_else(|| s.signal().map(|sig| 128 + sig)));
+            let ev = Event::default()
+                .event("exit")
+                .data(json!({ "exit_code": exit_code, "timed_out": timed_out }).to_string());
+            let _ = tx.send(Ok(ev)).await;
+        });
+        return Ok(Sse::new(ReceiverStream::new(rx))
+            .keep_alive(
+                KeepAlive::new()
+                    .interval(Duration::from_secs(KEEPALIVE_SECS))
+                    .text("keepalive"),
+            )
+            .into_response());
+    }
+
+    let _running = running;
+    let _workload = workload;
+    let stdout_task = tokio::spawn(read_capped(child_stdout, OUTPUT_BYTES));
+    let stderr_task = tokio::spawn(read_capped(child_stderr, OUTPUT_BYTES));
 
     let mut timed_out = false;
     let status =
@@ -423,16 +546,18 @@ async fn exec(State(m): State<Arc<Manager>>, Json(req): Json<ExecRequest>) -> Re
         "stderr": String::from_utf8_lossy(&err),
         "stdout_truncated": out_cut,
         "stderr_truncated": err_cut,
-    })))
+    }))
+    .into_response())
 }
 
 async fn read_file(State(m): State<Arc<Manager>>, Query(q): Query<FileQuery>) -> Result<Response> {
     validate_path(&q.path, false)?;
-    let max_bytes = q.max_bytes.unwrap_or(DEFAULT_FILE_BYTES);
-    if max_bytes == 0 || max_bytes > MAX_FILE_BYTES {
-        return Err(bad(format!("max_bytes must be 1–{MAX_FILE_BYTES}.")));
+    // `max_bytes` omitted => 0 (unlimited streaming download); explicit `max_bytes` enforces the cap (Vercel fallback).
+    let max_bytes = q.max_bytes.unwrap_or(0);
+    if q.max_bytes == Some(0) {
+        return Err(bad("max_bytes must be greater than 0."));
     }
-    let _running = enter(
+    let running = enter(
         &m,
         q.ready_wait_secs,
         "This sandbox is going to sleep, so the file was not read. Try again.",
@@ -446,50 +571,102 @@ async fn read_file(State(m): State<Arc<Manager>>, Query(q): Query<FileQuery>) ->
             "The file could not be read.",
         )
     };
+    let (mut err_rx, err_tx) = io::pipe().map_err(|_| read_err())?;
+    let raw_fd = err_tx.as_raw_fd();
     let mut cmd = file_cmd(
         &m.config.account_home,
         "read",
         &q.path,
-        Some(max_bytes.to_string()),
+        &[max_bytes.to_string(), raw_fd.to_string()],
     )?;
     cmd.stdin(Stdio::null()).stdout(Stdio::piped());
-    let (mut child, _workload) = m.storage.spawn_operator(&mut cmd).map_err(|_| read_err())?;
-    let reader = tokio::spawn(read_capped(child.stdout.take().unwrap(), max_bytes));
-    let status = tokio::time::timeout(FILE_IO_TIMEOUT, child.wait())
-        .await
-        .map_err(|_| read_err())?
-        .map_err(|_| read_err())?;
-    let (bytes, too_large) = reader.await.unwrap_or_default();
-
-    match status.code() {
-        Some(0) if !too_large => Ok((
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            bytes,
-        )
-            .into_response()),
-        Some(43) => Err(fail(
-            StatusCode::FORBIDDEN,
-            "permission_denied",
-            "The sandbox's user can't read that file.",
-        )),
-        Some(44) => Err(fail(StatusCode::NOT_FOUND, "not_found", "File not found.")),
-        Some(45) | Some(0) => Err(fail(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "file_too_large",
-            format!(
-                "Files over {} MB can't be read through the API. Use exec to split it.",
-                max_bytes / (1024 * 1024)
-            ),
-        )),
-        _ => Err(read_err()),
+    unsafe {
+        cmd.as_std_mut().pre_exec(move || {
+            if fcntl(raw_fd, F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
+    let (mut child, workload) = m.storage.spawn_operator(&mut cmd).map_err(|_| read_err())?;
+    drop(err_tx);
+    let mut stdout = child.stdout.take().unwrap();
+
+    // Wait for helper's open/stat/limit handshake BEFORE sending HTTP 200 headers.
+    let status_code = tokio::task::spawn_blocking(move || {
+        let mut msg = String::new();
+        let _ = err_rx.by_ref().take(16).read_to_string(&mut msg);
+        msg
+    })
+    .await
+    .unwrap_or_default();
+    if status_code != "ok" {
+        let _ = child.wait().await;
+        return Err(match status_code.as_str() {
+            "43" => fail(
+                StatusCode::FORBIDDEN,
+                "permission_denied",
+                "The sandbox's user can't read that file.",
+            ),
+            "44" => fail(StatusCode::NOT_FOUND, "not_found", "File not found."),
+            "45" => fail(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "file_too_large",
+                format!(
+                    "Files over {} MB can't be read through the API. Use exec to split it.",
+                    (max_bytes / (1024 * 1024)).max(1)
+                ),
+            ),
+            _ => read_err(),
+        });
+    }
+
+    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(16);
+    tokio::spawn(async move {
+        let _running = running;
+        let _workload = workload;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut client_gone = false;
+        loop {
+            match stdout.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx
+                        .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .await
+                        .is_err()
+                    {
+                        client_gone = true;
+                        let _ = child.kill().await;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return;
+                }
+            }
+        }
+        let ok = child.wait().await.is_ok_and(|s| s.success());
+        if !client_gone && !ok {
+            let _ = tx.send(Err(io::Error::other("file read failed"))).await;
+        }
+    });
+
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        Body::from_stream(ReceiverStream::new(rx)),
+    )
+        .into_response())
 }
 
 async fn write_file(
     State(m): State<Arc<Manager>>,
     Query(q): Query<FileQuery>,
-    body: Bytes,
+    body: Body,
 ) -> Result<Json<Value>> {
     validate_path(&q.path, true)?;
     let _running = enter(
@@ -513,8 +690,23 @@ async fn write_file(
             "The sandbox's disk is nearly full, so the file was not written. Free space with exec first.",
         )
     };
-    let mut cmd = file_cmd(&m.config.account_home, "write", &q.path, None)?;
+    let (commit_rx, commit_tx) = io::pipe().map_err(|_| write_err())?;
+    let raw_fd = commit_rx.as_raw_fd();
+    let mut cmd = file_cmd(
+        &m.config.account_home,
+        "write",
+        &q.path,
+        &[raw_fd.to_string()],
+    )?;
     cmd.stdin(Stdio::piped()).stdout(Stdio::null());
+    unsafe {
+        cmd.as_std_mut().pre_exec(move || {
+            if fcntl(raw_fd, F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let (mut child, _workload) = m.storage.spawn_writer(&mut cmd).map_err(|error| {
         if error.kind() == io::ErrorKind::WouldBlock
             || error.to_string().contains("file writes are blocked")
@@ -524,17 +716,70 @@ async fn write_file(
             write_err()
         }
     })?;
+    drop(commit_rx);
 
-    let bytes = body.len();
-    let mut stdin = child.stdin.take().unwrap();
-    let status = tokio::time::timeout(FILE_IO_TIMEOUT, async {
-        let _ = stdin.write_all(&body).await;
-        drop(stdin);
-        child.wait().await
+    let mut stdin = Some(child.stdin.take().unwrap());
+    let mut commit_tx = Some(commit_tx);
+    let mut stream = body.into_data_stream();
+    let mut bytes = 0u64;
+    let mut abort_err: Option<Fail> = None;
+    let mut pipe_broken = false;
+
+    let body_done = tokio::time::timeout(FILE_IO_TIMEOUT, async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(_) => {
+                    abort_err = Some(write_err());
+                    break;
+                }
+            };
+            bytes = bytes.saturating_add(chunk.len() as u64);
+            if bytes > MAX_UPLOAD_BYTES as u64 {
+                abort_err = Some(fail(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "file_too_large",
+                    format!(
+                        "Files over {} MB can't be written directly. Use exec to split or fetch them.",
+                        MAX_UPLOAD_BYTES / (1024 * 1024)
+                    ),
+                ));
+                break;
+            }
+            if stdin.as_mut().unwrap().write_all(&chunk).await.is_err() {
+                pipe_broken = true;
+                break;
+            }
+        }
     })
-    .await
-    .map_err(|_| write_err())?
-    .map_err(|_| write_err())?;
+    .await;
+
+    // Close stdin first; only send "ok" on commit_pipe when the entire HTTP body completed cleanly.
+    drop(stdin);
+    if body_done.is_err() {
+        abort_err = Some(write_err());
+    }
+    if abort_err.is_none()
+        && !pipe_broken
+        && let Some(mut tx) = commit_tx.take()
+    {
+        let _ = tx.write_all(b"ok");
+    }
+    drop(commit_tx);
+
+    // Wait briefly so TempGuard cleans up any temp file on abort instead of getting SIGKILLed.
+    let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(Ok(s)) => Some(s),
+        _ => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            None
+        }
+    };
+    if let Some(err) = abort_err {
+        return Err(err);
+    }
+    let status = status.ok_or_else(write_err)?;
 
     match status.code() {
         Some(0) => Ok(Json(json!({ "path": q.path, "bytes": bytes }))),
@@ -585,30 +830,69 @@ pub fn cli_exec(args: &[String]) -> i32 {
 /// Unprivileged child entrypoint for `GET`/`PUT /v1/files`: reads or atomically writes raw bytes as `cloudroom-agent`.
 pub fn cli_file(args: &[String]) -> i32 {
     match args {
-        [op, home, path, max] if op == "read" => max
-            .parse::<u64>()
-            .map_or(2, |limit| helper_read(&Path::new(home).join(path), limit)),
-        [op, home, path] if op == "write" => helper_write(&Path::new(home).join(path)),
+        [op, home, path, max, fd_str] if op == "read" => {
+            let (Ok(limit), Ok(fd)) = (max.parse::<u64>(), fd_str.parse::<i32>()) else {
+                return 2;
+            };
+            unsafe {
+                let _ = fcntl(fd, F_SETFD, FD_CLOEXEC);
+            }
+            let err_pipe = unsafe { fs::File::from_raw_fd(fd) };
+            helper_read(&Path::new(home).join(path), limit, Some(err_pipe))
+        }
+        [op, home, path, max] if op == "read" => max.parse::<u64>().map_or(2, |limit| {
+            helper_read(&Path::new(home).join(path), limit, None)
+        }),
+        [op, home, path, fd_str] if op == "write" => {
+            let Ok(fd) = fd_str.parse::<i32>() else {
+                return 2;
+            };
+            unsafe {
+                let _ = fcntl(fd, F_SETFD, FD_CLOEXEC);
+            }
+            let commit_pipe = unsafe { fs::File::from_raw_fd(fd) };
+            helper_write(
+                &Path::new(home).join(path),
+                &mut io::stdin().lock(),
+                Some(commit_pipe),
+            )
+        }
+        [op, home, path] if op == "write" => {
+            helper_write(&Path::new(home).join(path), &mut io::stdin().lock(), None)
+        }
         _ => 2,
     }
 }
 
-fn helper_read(target: &Path, max_bytes: u64) -> i32 {
+fn helper_read(target: &Path, max_bytes: u64, mut err_pipe: Option<fs::File>) -> i32 {
+    let mut fail_code = |code: i32| {
+        if let Some(ref mut pipe) = err_pipe {
+            let _ = write!(pipe, "{code}");
+        }
+        code
+    };
     let meta = match fs::metadata(target) {
         Ok(m) if m.is_file() => m,
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return 43,
-        _ => return 44,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return fail_code(43),
+        _ => return fail_code(44),
     };
-    if meta.len() > max_bytes {
-        return 45;
+    if max_bytes > 0 && meta.len() > max_bytes {
+        return fail_code(45);
     }
     let mut file = match fs::File::open(target) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return 43,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return 44,
-        Err(_) => return 94,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return fail_code(43),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return fail_code(44),
+        Err(_) => return fail_code(94),
     };
-    let (mut stdout, mut buf, mut total) = (io::stdout().lock(), [0u8; 32 * 1024], 0u64);
+    // Open & size check succeeded: send explicit "ok" handshake so HTTP 200 streaming begins immediately.
+    if let Some(ref mut pipe) = err_pipe
+        && pipe.write_all(b"ok").is_err()
+    {
+        return 94;
+    }
+    drop(err_pipe);
+    let (mut stdout, mut buf, mut total) = (io::stdout().lock(), [0u8; 64 * 1024], 0u64);
     loop {
         let n = match file.read(&mut buf) {
             Ok(0) => break,
@@ -616,7 +900,7 @@ fn helper_read(target: &Path, max_bytes: u64) -> i32 {
             Err(_) => return 94,
         };
         total += n as u64;
-        if total > max_bytes {
+        if max_bytes > 0 && total > max_bytes {
             return 45;
         }
         if stdout.write_all(&buf[..n]).is_err() {
@@ -673,7 +957,7 @@ fn io_write_code(e: &io::Error, fallback: i32) -> i32 {
     }
 }
 
-fn helper_write(initial: &Path) -> i32 {
+fn helper_write(initial: &Path, input: &mut impl Read, commit_pipe: Option<fs::File>) -> i32 {
     let target = match resolve_write_target(initial) {
         Ok(p) => p,
         Err(code) => return code,
@@ -711,7 +995,7 @@ fn helper_write(initial: &Path) -> i32 {
     };
     let mut guard = TempGuard(Some(temp_path.clone()));
 
-    if let Err(e) = io::copy(&mut io::stdin().lock(), &mut temp_file) {
+    if let Err(e) = io::copy(input, &mut temp_file) {
         return if e.kind() == io::ErrorKind::StorageFull {
             57
         } else {
@@ -719,6 +1003,13 @@ fn helper_write(initial: &Path) -> i32 {
         };
     }
     drop(temp_file);
+
+    if let Some(mut pipe) = commit_pipe {
+        let mut ack = [0u8; 2];
+        if pipe.read_exact(&mut ack).is_err() || &ack != b"ok" {
+            return 94;
+        }
+    }
 
     if let Some(mode) = existing_mode
         && fs::set_permissions(&temp_path, mode).is_err()
@@ -768,11 +1059,102 @@ mod tests {
         let link = dir.join("link.sh");
         std::os::unix::fs::symlink("script.sh", &link).unwrap();
         assert_eq!(resolve_write_target(&link).unwrap(), file);
-        assert_eq!(helper_read(&dir, 1024), 44);
-        assert_eq!(helper_read(&dir.join("missing"), 1024), 44);
-        assert_eq!(helper_read(&file, 2), 45);
-        assert_eq!(helper_read(&file, 10), 0);
+        assert_eq!(helper_read(&dir, 1024, None), 44);
+        assert_eq!(helper_read(&dir.join("missing"), 1024, None), 44);
+        assert_eq!(helper_read(&file, 2, None), 45);
+        assert_eq!(helper_read(&file, 10, None), 0);
+        assert_eq!(helper_read(&file, 0, None), 0);
+
+        // Verify err_pipe handshake emits status code on failure and stays empty on success.
+        let pipe_file = |tx: io::PipeWriter| fs::File::from(std::os::fd::OwnedFd::from(tx));
+        let (mut rx, tx) = io::pipe().unwrap();
+        assert_eq!(
+            helper_read(&dir.join("missing"), 0, Some(pipe_file(tx))),
+            44
+        );
+        let mut msg = String::new();
+        rx.read_to_string(&mut msg).unwrap();
+        assert_eq!(msg, "44");
+
+        let (mut rx, tx) = io::pipe().unwrap();
+        assert_eq!(helper_read(&file, 2, Some(pipe_file(tx))), 45);
+        let mut msg = String::new();
+        rx.read_to_string(&mut msg).unwrap();
+        assert_eq!(msg, "45");
+
+        let (mut rx, tx) = io::pipe().unwrap();
+        assert_eq!(helper_read(&file, 0, Some(pipe_file(tx))), 0);
+        let mut msg = String::new();
+        rx.read_to_string(&mut msg).unwrap();
+        assert_eq!(msg, "ok");
+
+        // Verify helper_write never commits partial data and removes temp files when commit_pipe closes without "ok".
+        let rx_file = |rx: io::PipeReader| fs::File::from(std::os::fd::OwnedFd::from(rx));
+        let (crx, ctx) = io::pipe().unwrap();
+        drop(ctx);
+        assert_eq!(
+            helper_write(&file, &mut io::Cursor::new(b"partial"), Some(rx_file(crx))),
+            94
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".cloudroom-write-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "aborted upload leaked temp files");
+
+        // Verify helper_write commits atomically and preserves permissions once "ok" arrives.
+        let (crx, mut ctx) = io::pipe().unwrap();
+        ctx.write_all(b"ok").unwrap();
+        drop(ctx);
+        assert_eq!(
+            helper_write(&file, &mut io::Cursor::new(b"updated"), Some(rx_file(crx))),
+            0
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"updated");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o751
+        );
+
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pump_sse_preserves_multibyte_utf8_across_reads() {
+        let (mut w, r) = tokio::io::duplex(64);
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(pump_sse(r, "stdout", tx));
+        // Split a 4-byte emoji ("🚀" = F0 9F 9A 80) across two writes.
+        let rocket = "hi 🚀!".as_bytes();
+        w.write_all(&rocket[..5]).await.unwrap();
+        tokio::task::yield_now().await;
+        w.write_all(&rocket[5..]).await.unwrap();
+        drop(w);
+        task.await.unwrap();
+
+        let body = Sse::new(ReceiverStream::new(rx))
+            .into_response()
+            .into_body();
+        let raw = axum::body::to_bytes(body, 4096).await.unwrap();
+        let text = String::from_utf8(raw.to_vec()).unwrap();
+        assert!(
+            text.contains("event: stdout"),
+            "expected stdout SSE event: {text}"
+        );
+        assert!(
+            text.contains("🚀"),
+            "expected intact emoji across chunk boundary: {text}"
+        );
+        assert!(
+            !text.contains('\u{fffd}'),
+            "unexpected UTF-8 replacement char: {text}"
+        );
     }
 
     #[tokio::test]

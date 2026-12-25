@@ -40,6 +40,15 @@ describe("readBoundedLines", () => {
     expect(overflows[0]).toBeGreaterThanOrEqual(100);
   });
 
+  it("discards an oversized line when its newline arrives in the same chunk", async () => {
+    const { lines, overflows } = await readAll(
+      [`${"🙂".repeat(17)}\nok\n`],
+      64,
+    );
+    expect(lines).toEqual(["ok"]);
+    expect(overflows).toEqual([68]);
+  });
+
   it("never emits an unterminated oversized tail at end of stream", async () => {
     const { lines, overflows } = await readAll(["z".repeat(500)], 64);
     expect(lines).toEqual([]);

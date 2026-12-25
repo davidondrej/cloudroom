@@ -1,6 +1,9 @@
-export function userExecutableProcessOptions(shellEnv: NodeJS.ProcessEnv): {
+export function userExecutableProcessOptions(environment: NodeJS.ProcessEnv): {
   shellPath?: string;
 } {
-  const shellPath = shellEnv.PATH;
-  return shellPath === undefined ? {} : { shellPath };
+  const resolvedPath = environment.PATH;
+  if (resolvedPath === undefined) {
+    return {};
+  }
+  return { shellPath: resolvedPath };
 }

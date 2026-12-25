@@ -24,7 +24,7 @@ import {
   isCompactSidebarDrawerShowing,
   subscribeCompactSidebarDrawerShowing,
 } from "@/components/ui/sidebar-mobile-drawer-visibility";
-import { dispatchBrowserViewBoundsSync } from "@/lib/browser-view-bounds-sync";
+import { dispatchBrowserViewBoundsSync } from "@/lib/shell/desktop-browser";
 import {
   useOptionalPaneContext,
   usePaneSecondaryPanelRegistration,

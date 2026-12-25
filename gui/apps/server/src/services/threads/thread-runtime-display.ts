@@ -358,6 +358,7 @@ function toThreadResponseWithHost(
 
 import { listThreadTransferProgress, localTeleports, projectCopyProgress, queuedPrompts as cloudQueuedPrompts, teleportProgress } from "../cloudroom/store.js";
 import { asleepSince } from "../cloudroom/cloud-sync.js";
+import { getActiveNeverStopBridge, NEVER_STOP_PROVIDER_ID } from "./never-stop.js";
 
 export function toThreadResponseFromThread(
   deps: ThreadRuntimeDisplayDeps,
@@ -376,6 +377,10 @@ export function toThreadResponseFromThread(
     ...(localTeleports.has(args.thread.id) ? { teleportLocalStep: localTeleports.get(args.thread.id)! } : {}),
     ...(projectCopyProgress(deps.db, args.thread.id) ? { projectCopy: projectCopyProgress(deps.db, args.thread.id)! } : {}),
     ...(asleepSince.has(args.thread.id) ? { asleepSince: asleepSince.get(args.thread.id)! } : {}),
+    neverStopBridge:
+      args.thread.providerId === NEVER_STOP_PROVIDER_ID
+        ? getActiveNeverStopBridge(deps.db, args.thread)
+        : null,
     activeBackgroundAgentCount: background?.activeBackgroundAgentCount ?? 0,
     activeBackgroundCommandCount: background?.activeBackgroundCommandCount ?? 0,
     activeWorkflowCount: background?.activeWorkflowCount ?? 0,

@@ -12,9 +12,8 @@ import {
   getPluginsRoutePath,
   getRegistrySkillsRoutePath,
   getSkillsRoutePath,
-  isPluginsRoutePath,
-  isSkillsRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
+import { isPluginsRoutePath, isSkillsRoutePath } from "@/lib/links/routes";
 
 export const TOOLS_PAGE_BAND_CLASSES = "mx-auto w-full max-w-5xl px-4 md:px-5";
 

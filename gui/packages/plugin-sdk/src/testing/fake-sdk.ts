@@ -3,25 +3,18 @@ import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 
 type RoomSdk = RoomPluginApi["sdk"];
 
-/** One recorded `bb.sdk` call. `path` is dot-joined, e.g. "threads.spawn". */
+/** Recorded call made against a fake `sdk` proxy, with dot-joined path. */
 export interface FakeSdkCall {
   path: string;
   args: unknown[];
 }
 
-/**
- * A stub keeps the real method's parameter types but may return anything —
- * tests usually only build the fields the plugin reads, not the full wire
- * response.
- */
+/** Stub signature preserving parameter types while permitting partial return values. */
 type LooseStub<F> = F extends (...args: infer A) => unknown
   ? (...args: A) => unknown
   : never;
 
-/**
- * Stub implementations keyed like `RoomSdk`: an object per area with a subset
- * of its methods, or a function for the root-level members (`on`).
- */
+/** Nested partial stub tree matching the shape of `RoomSdk`. */
 type FakeSdkOverrideTree<T> = {
   [K in keyof T]?: T[K] extends (...args: never[]) => unknown
     ? LooseStub<T[K]>
@@ -31,179 +24,160 @@ type FakeSdkOverrideTree<T> = {
 export type FakeSdkOverrides = FakeSdkOverrideTree<RoomSdk>;
 
 export interface FakeSdkHarness {
-  /**
-   * Every `bb.sdk` call in order, including ones whose stub threw. Calls
-   * rejected by argument validation are not recorded.
-   */
+  /** Recorded calls in invocation order (excluding argument-validation rejections). */
   readonly calls: FakeSdkCall[];
-  /** Argument lists of the calls to one dot-joined path. */
+  /** Argument tuples for every recorded call matching one dot-joined path. */
   callsTo(path: string): unknown[][];
-  /** Add or replace one method's implementation after creation. */
+  /** Register or replace a stub implementation for a dot-joined SDK path. */
   stub(path: string, implementation: (...args: never[]) => unknown): void;
 }
 
-/**
- * Mirrors the server's `wrapSdkForPlugin` attribution for `threads.spawn` and
- * `threads.fork`. A `pluginMetadata` seed is validated like the real SDK does
- * and always attributes the new thread to the plugin, overriding `origin` and
- * `originPluginId`. Without a seed, `origin` defaults to "plugin" and, for that
- * origin, `originPluginId` defaults to the plugin's id. Throws when the seed is
- * invalid.
- */
-function withThreadAttribution(pluginId: string, args: unknown[]): unknown[] {
-  const [first, ...rest] = args;
-  if (typeof first !== "object" || first === null) return args;
-  const threadArgs = first as {
+type StubFn = (...args: unknown[]) => unknown;
+type ArgNormalizer = (pluginId: string, args: unknown[]) => unknown[];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function normalizeThreadOriginCall(
+  pluginId: string,
+  args: unknown[],
+): unknown[] {
+  if (args.length === 0 || !isRecord(args[0])) return args;
+  const payload = args[0] as {
     origin?: string;
     originPluginId?: string;
     pluginMetadata?: unknown;
   };
-  if (threadArgs.pluginMetadata !== undefined) {
+  const rest = args.slice(1);
+  if (payload.pluginMetadata !== undefined) {
     return [
       {
-        ...threadArgs,
-        pluginMetadata: validatePluginMetadata(threadArgs.pluginMetadata),
+        ...payload,
+        pluginMetadata: validatePluginMetadata(payload.pluginMetadata),
         origin: "plugin",
         originPluginId: pluginId,
       },
       ...rest,
     ];
   }
-  const origin = threadArgs.origin ?? "plugin";
-  return [
-    {
-      ...threadArgs,
-      origin,
-      ...(origin === "plugin"
-        ? { originPluginId: threadArgs.originPluginId ?? pluginId }
-        : {}),
-    },
-    ...rest,
-  ];
+  const resolvedOrigin = payload.origin ?? "plugin";
+  const attributed: Record<string, unknown> = {
+    ...payload,
+    origin: resolvedOrigin,
+  };
+  if (resolvedOrigin === "plugin") {
+    attributed.originPluginId = payload.originPluginId ?? pluginId;
+  }
+  return [attributed, ...rest];
 }
 
-/**
- * Mirrors the server's `wrapSdkForPlugin` for `threads.getPluginMetadata` and
- * `threads.updatePluginMetadata`: `pluginId` defaults to the plugin's id. When
- * `validateSet` is true, `set` is validated like the real SDK does. Throws
- * when `set` is invalid.
- */
-function withPluginMetadataTarget(
-  pluginId: string,
-  args: unknown[],
-  validateSet: boolean,
-): unknown[] {
-  const [first, ...rest] = args;
-  if (typeof first !== "object" || first === null) return args;
-  const input = first as { pluginId?: string; set?: unknown };
-  return [
-    {
-      ...input,
-      pluginId: input.pluginId ?? pluginId,
-      ...(validateSet && input.set !== undefined
-        ? { set: validatePluginMetadata(input.set) }
-        : {}),
-    },
-    ...rest,
-  ];
+function createMetadataNormalizer(validateSet: boolean): ArgNormalizer {
+  return (pluginId, args) => {
+    if (args.length === 0 || !isRecord(args[0])) return args;
+    const payload = args[0] as { pluginId?: string; set?: unknown };
+    const normalized: Record<string, unknown> = {
+      ...payload,
+      pluginId: payload.pluginId ?? pluginId,
+    };
+    if (validateSet && payload.set !== undefined) {
+      normalized.set = validatePluginMetadata(payload.set);
+    }
+    return [normalized, ...args.slice(1)];
+  };
 }
 
-function normalizeCallArgs(
-  pluginId: string,
-  path: string,
-  args: unknown[],
-): unknown[] {
-  switch (path) {
-    case "threads.spawn":
-    case "threads.fork":
-      return withThreadAttribution(pluginId, args);
-    case "threads.getPluginMetadata":
-    case "threads.experimental_listPluginMetadata":
-      return withPluginMetadataTarget(pluginId, args, false);
-    case "threads.updatePluginMetadata":
-      return withPluginMetadataTarget(pluginId, args, true);
-    default:
-      return args;
+const CALL_NORMALIZERS: ReadonlyMap<string, ArgNormalizer> = new Map([
+  ["threads.spawn", normalizeThreadOriginCall],
+  ["threads.fork", normalizeThreadOriginCall],
+  ["threads.getPluginMetadata", createMetadataNormalizer(false)],
+  ["threads.experimental_listPluginMetadata", createMetadataNormalizer(false)],
+  ["threads.updatePluginMetadata", createMetadataNormalizer(true)],
+]);
+
+function flattenStubTree(root: unknown, target: Map<string, StubFn>): void {
+  const pending: Array<{ prefix: string; node: unknown }> = [
+    { prefix: "", node: root },
+  ];
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    if (typeof current.node === "function") {
+      target.set(current.prefix, current.node as StubFn);
+      continue;
+    }
+    if (!isRecord(current.node)) continue;
+    for (const [key, child] of Object.entries(current.node)) {
+      const path = current.prefix === "" ? key : `${current.prefix}.${key}`;
+      pending.push({ prefix: path, node: child });
+    }
   }
 }
 
 /**
- * Recordable `bb.sdk` stand-in for {@link createFakePluginHost}. Calls are
- * recorded after the plugin-bound normalization the server applies, so
- * assertions see what the server would receive. Arguments the real SDK
- * rejects before sending, such as invalid `pluginMetadata`, return a rejected
- * promise and are not recorded. Calls without a stubbed implementation throw
- * with a message naming the exact path to stub.
+ * Create a proxy-backed fake `RoomSdk` that mirrors server-side plugin
+ * argument attribution and records all accepted invocations for assertions.
  */
 export function createFakeSdk(options: {
   pluginId: string;
   overrides?: FakeSdkOverrides;
 }): { sdk: RoomSdk; harness: FakeSdkHarness } {
-  const calls: FakeSdkCall[] = [];
-  const stubs = new Map<string, (...args: unknown[]) => unknown>();
+  const recordedCalls: FakeSdkCall[] = [];
+  const stubTable = new Map<string, StubFn>();
+  const proxyCache = new Map<string, unknown>();
 
-  function addOverrides(prefix: string, value: unknown): void {
-    if (typeof value === "function") {
-      stubs.set(prefix, value as (...args: unknown[]) => unknown);
-      return;
-    }
-    if (typeof value !== "object" || value === null) return;
-    for (const [key, child] of Object.entries(value)) {
-      addOverrides(prefix.length === 0 ? key : `${prefix}.${key}`, child);
-    }
-  }
-  addOverrides("", options.overrides ?? {});
+  flattenStubTree(options.overrides ?? {}, stubTable);
 
-  function invoke(path: string, rawArgs: unknown[]): unknown {
-    let args: unknown[];
-    try {
-      args = normalizeCallArgs(options.pluginId, path, rawArgs);
-    } catch (error) {
-      return Promise.reject(error);
+  function dispatch(path: string, rawArgs: unknown[]): unknown {
+    const normalizer = CALL_NORMALIZERS.get(path);
+    let finalArgs = rawArgs;
+    if (normalizer !== undefined) {
+      try {
+        finalArgs = normalizer(options.pluginId, rawArgs);
+      } catch (error) {
+        return Promise.reject(error);
+      }
     }
-    calls.push({ path, args });
-    const stub = stubs.get(path);
-    if (!stub) {
+    recordedCalls.push({ path, args: finalArgs });
+    const implementation = stubTable.get(path);
+    if (implementation === undefined) {
       throw new Error(
         `bb.sdk.${path} is not stubbed — pass an implementation via ` +
           `createFakePluginHost({ sdk: { ... } }) or harness.sdk.stub("${path}", fn)`,
       );
     }
-    return stub(...args);
+    return implementation(...finalArgs);
   }
 
-  const nodes = new Map<string, unknown>();
-  /** Callable-and-traversable proxy: `sdk.threads.spawn(...)` and `sdk.subscribe(...)` both work. */
-  function node(path: string): unknown {
-    const cached = nodes.get(path);
-    if (cached) return cached;
-    const created = new Proxy(function () {}, {
-      get(_target, prop) {
-        // Not thenable: an accidentally awaited node must not hang.
+  function proxyFor(path: string): unknown {
+    const existing = proxyCache.get(path);
+    if (existing !== undefined) return existing;
+    const target = function sdkProxyMethod() {};
+    const created = new Proxy(target, {
+      get(_fn, prop) {
         if (typeof prop !== "string" || prop === "then") return undefined;
-        return node(path === "" ? prop : `${path}.${prop}`);
+        return proxyFor(path === "" ? prop : `${path}.${prop}`);
       },
-      apply(_target, _thisArg, args: unknown[]) {
-        return invoke(path, args);
+      apply(_fn, _thisArg, args: unknown[]) {
+        return dispatch(path, args);
       },
     });
-    nodes.set(path, created);
+    proxyCache.set(path, created);
     return created;
   }
 
   const harness: FakeSdkHarness = {
-    calls,
+    calls: recordedCalls,
     callsTo(path) {
-      return calls
-        .filter((call) => call.path === path)
-        .map((call) => call.args);
+      const matched: unknown[][] = [];
+      for (const entry of recordedCalls) {
+        if (entry.path === path) matched.push(entry.args);
+      }
+      return matched;
     },
     stub(path, implementation) {
-      stubs.set(path, implementation as (...args: unknown[]) => unknown);
+      stubTable.set(path, implementation as StubFn);
     },
   };
 
-  // The proxy is the genuinely unknowable boundary: it answers any RoomSdk
-  // shape at runtime, and the type is re-imposed here once.
-  return { sdk: node("") as RoomSdk, harness };
+  return { sdk: proxyFor("") as RoomSdk, harness };
 }

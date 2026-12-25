@@ -24,7 +24,7 @@ import { z } from "zod";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { AutomationService } from "./service.js";
-import type { Db } from "./data.js";
+import { listRunningAutomationRunsByThread, listWaitingWakes, type Db } from "./data.js";
 import type { TrackScan } from "./rpc-types.js";
 import { cloudLoopUsage, localLoopUsage, templateUsage } from "./usage.js";
 import { enablePlanLoops, planLoops, planLoopsEnableInputSchema, planLoopsEnableOutputSchema, planLoopsEventInputSchema, planLoopsEvent, planLoopsInputSchema, planLoopsSchema, type PlanLoopsDeps } from "./plan-loops.js";
@@ -33,6 +33,7 @@ import { cheapScanPlanSchema, readCheapScanPlan } from "./scan-plan.js";
 import { bundledTemplatesCatalog, type TemplatesCatalogReader } from "./templates-catalog.js";
 import { offeredAgent } from "../templates.js";
 import { readyAgents, UNCENSORED_DEEPSEEK_1214 } from "../lib/template-agents.js";
+import { cloudWakes, wakeText, type CloudWakeRow } from "../wake-events.js";
 import {
   forgetCloud,
   loopThreads,
@@ -139,6 +140,7 @@ const scanStartInputSchema = z.object({ kind: scanKindSchema, source: scanSource
 const scanStateSchema = z.object({ thread: z.string().nullable(), running: z.boolean(), used: z.boolean() }).strict();
 
 export const automationRpcContract = defineRpcContract({
+  running_in_thread: { input: z.object({ threadId: z.string() }), output: z.boolean() },
   automations_overview: {
     input: z.null(),
     output: automationsOverviewResponseSchema,
@@ -225,6 +227,13 @@ export const automationRpcContract = defineRpcContract({
         threads: z.record(z.string(), z.string()),
       })
       .strict(),
+  },
+  // A thread's wake events still waiting, for the line under its last message (docs/scopes/wake-events.md).
+  wake_events: {
+    input: z.object({ threadId: z.string() }).strict(),
+    output: z.array(
+      z.object({ id: z.string(), projectId: z.string().nullable(), at: z.number().nullable(), text: z.string() }).strict(),
+    ),
   },
   // Usage estimates (docs/scopes/loops.md): each schedule's rough share of the weekly Claude or Codex limit.
   automations_usage: {
@@ -313,7 +322,8 @@ async function cloudThreadAgent(
 
 async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
   const { automations = [] } = result as {
-    automations?: (Pick<CloudAutomation, "thread_id" | "agent" | "agents"> & {
+    automations?: (Pick<CloudAutomation, "kind" | "thread_id" | "agent" | "agents"> & {
+      thread_agent?: CloudAutomation["agent"];
       project_id?: string | null;
     })[];
   };
@@ -321,7 +331,8 @@ async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
     ...(result as object),
     // A fresh-thread loop's own saved agent; otherwise its thread's, which it uses. Its project is its thread's, or the website's once that thread is deleted.
     automations: await Promise.all(
-      automations.map(async (automation) => {
+      // The Loops panel shows only loops.
+      automations.filter((automation) => automation.kind !== "wake").map(async (automation) => {
         const summary = (agent: NonNullable<CloudAutomation["agent"]>) => ({
           providerId: agent.provider,
           model: agent.model,
@@ -343,8 +354,8 @@ async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
           ...(automation.agents?.length
             ? { agents: automation.agents.map(summary) }
             : {}),
-          agent: automation.agent
-            ? summary(automation.agent)
+          agent: (automation.agent ?? automation.thread_agent)
+            ? summary((automation.agent ?? automation.thread_agent)!)
             : thread
               ? await cloudThreadAgent(threads, thread)
               : null,
@@ -402,6 +413,9 @@ export function createRpcHandlers(
   catalog: TemplatesCatalogReader = bundledTemplatesCatalog,
 ) {
   return {
+    async running_in_thread({ threadId }: { threadId: string }) {
+      return !!db && listRunningAutomationRunsByThread(db, threadId).length > 0;
+    },
     async plan_loops(input: z.output<typeof planLoopsInputSchema>) {
       return plan ? planLoops(plan, input) : null;
     },
@@ -455,6 +469,18 @@ export function createRpcHandlers(
       if (input?.iconsOnly) return { threads };
       const loops = [...(db ? pausedLocal(db, now) : []), ...cloud.loops];
       return { loops: loops.sort((a, b) => b.at - a.at), threads };
+    },
+    async wake_events({ threadId }: { threadId: string }) {
+      const local = (db ? listWaitingWakes(db, threadId) : []).map((row) => ({
+        id: row.id,
+        projectId: row.projectId,
+        at: row.nextRunAt,
+        text: wakeText(row.name, (JSON.parse(row.execution) as { prompt: string }).prompt),
+      }));
+      const thread = await sdk?.threads.get({ threadId }).catch(() => null);
+      if (!sdk || !thread || !("executionTarget" in thread) || thread.executionTarget !== "cloud") return local;
+      const { automations = [] } = await sdk.cloudroom.automations({ action: "list", thread: threadId }).catch(() => ({ automations: [] }));
+      return [...local, ...cloudWakes(automations as CloudWakeRow[], threadId)];
     },
     async cloud_template_add(
       input: z.output<typeof cloudTemplateInputSchema>,
@@ -557,15 +583,17 @@ export function createRpcHandlers(
         trackScan("start_failed", { reason: month === 0 ? "threads" : "threads_hour", kind, ...source });
         const reset = Date.parse(usage?.resetsAt ?? "");
         const when = month > 0 ? "in about an hour (Free starts 5 Cloud threads an hour)"
-          : Number.isFinite(reset) ? `after ${new Date(reset).toLocaleDateString("en-US", { month: "short", day: "numeric" })}` : "when they reset";
-        throw new Error(`Your free Workflow scan needs Cloud threads, and none are left right now. Your free scan is still unused: try again ${when}, or upgrade at https://www.cloudroom.dev/billing`);
+          : Number.isFinite(reset) ? `after ${new Date(reset).toLocaleDateString("en-US", { month: "short", day: "numeric" })}` : null;
+        throw new Error(when
+          ? `Your free Workflow scan needs Cloud threads, and none are left right now. Your free scan is still unused: try again ${when}, or upgrade at https://www.cloudroom.dev/billing`
+          : "Your free Workflow scan needs Cloud threads, and none are left right now. Your free scan is still unused: add credits or upgrade at https://www.cloudroom.dev/billing");
       }
       const free = readers === null ? "" : ` Free plan: at most ${readers} readers, and Local loops.`;
       const [claude, codex] = await Promise.all([
         sdk.cloudroom.claudeAuth().catch(() => null),
         sdk.cloudroom.codexAuth().catch(() => null),
       ]);
-      // Prefer frontier models (Claude Code → Codex → Antigravity); fall back to Uncensored DeepSeek 1214 only if none is ready (ADR 20261215-173216).
+      // Prefer frontier models (Claude Code → Codex → Antigravity); fall back to Uncensored DeepSeek 1214 or built-in Cloudroom only if none is ready (ADR 20261215-173216).
       let preferred: { providerId: string; model: string; reasoningLevel: "high" | "xhigh" };
       if (connected(claude)) {
         preferred = { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "xhigh" };
@@ -577,7 +605,9 @@ export function createRpcHandlers(
           ? { providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "xhigh" }
           : ready.has("uncensored")
             ? { providerId: UNCENSORED_DEEPSEEK_1214.providerId, model: UNCENSORED_DEEPSEEK_1214.model, reasoningLevel: "high" }
-            : { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "xhigh" };
+            : ready.has("cloudroom-agent")
+              ? { providerId: "cloudroom-agent", model: "cloudroom/cloudroom-agent", reasoningLevel: "high" }
+              : { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "xhigh" };
       }
       const lead = await offeredAgent(
         preferred,

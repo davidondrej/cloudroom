@@ -3,12 +3,12 @@
 ## Environment Setup And Teardown Scripts
 
 - To make a repo work with cloudroom worktrees, run `room-cli guide environments`. It
-  documents the repo-level `.bb-env-setup.sh` and `.bb-env-teardown.sh` hooks,
+  documents the repo-level `.room-env-setup.sh` and `.room-env-teardown.sh` hooks,
   and the `.worktreeinclude` file.
 - A new worktree checks out tracked files only. Commit a `.worktreeinclude`
   file at the repo root to list untracked files, such as `.env`, that cloudroom must
   copy from the source checkout. It uses gitignore pattern syntax. cloudroom copies
-  the matches before it runs `.bb-env-setup.sh`.
+  the matches before it runs `.room-env-setup.sh`.
 - Hooks run as committed on the environment's base branch, read from Git at its
   first setup. cloudroom never runs the copy in the folder, so editing or
   adding a hook in a worktree changes nothing until it is committed to the base
@@ -40,21 +40,21 @@
 
 ## Agent Instructions
 
-- Add `AGENTS.md` to the cloudroom data dir (usually `~/.gui-cloudroom/AGENTS.md`) to inject
-  user-level default instructions for every provider-backed thread across all
-  projects.
-- Local threads only: add `.cloudroom/AGENTS.md` (or the older `.bb/AGENTS.md`)
-  at a workspace root to inject repo-specific instructions into every Local
-  thread that runs there. Track the workspace file with git so fresh managed
-  worktrees include it.
-- cloudroom appends data-dir instructions first, then workspace instructions, to the
-  thread system prompt for all providers when a provider session starts.
+- To set defaults for Local threads across projects, add `AGENTS.md` to the
+  Cloudroom data directory. The packaged app uses `~/.gui-cloudroom/AGENTS.md`
+  by default.
+- For repo-specific instructions in Local threads, add `.cloudroom/AGENTS.md`
+  at the workspace root. Cloudroom uses `.bb/AGENTS.md` only if that file is
+  missing. Track the file with git so fresh managed worktrees include it.
+- When a Local thread starts a provider session, Cloudroom appends user
+  instructions first, then workspace instructions, to the system prompt.
 - Only the plural `AGENTS.md` is read, only from those exact locations (no
   parent-directory walk); an empty file is ignored. Run
   `room-cli guide agent-configuration` for details (it also covers Local project
   skills in `.cloudroom/skills/` or `.bb/skills/`).
-- Cloud threads, shared-sandbox children included, never read a workspace's
-  `.cloudroom/` or `.bb/` files. Commit the harness's own files at the repo
+- For Cloud threads, including shared-sandbox children, Cloudroom skips
+  `<dataDir>/AGENTS.md` and the workspace instructions and skills in
+  `.cloudroom/` and `.bb/`. Commit the harness's own files at the repo
   root: Claude Code reads `CLAUDE.md` and `.claude/skills/<name>/SKILL.md`;
   Codex reads `AGENTS.md` and `.agents/skills/<name>/SKILL.md`. Put
   `@AGENTS.md` in `CLAUDE.md` to share one file.
@@ -73,9 +73,12 @@
 - `room-cli skill show <skill-id> --json` returns the revision. Pass that revision,
   plus `--file`, to `room-cli skill update <skill-id>`. Use update or delete only when
   the list says editable.
-- Use `room-cli skill search [query]` for live skills.sh results. With no query it
-  lists what is trending. The page defaults to zero, and the page size defaults
-  to 24. The `ranking` field names the selected leaderboard.
+- Use `room-cli skill search [query]` for live skills.sh results from publishers
+  Cloudroom trusts. With no query it lists what is trending. The page defaults
+  to zero, and the page size defaults to 24. The `ranking` field names the
+  selected leaderboard.
+- Add skills with `room-cli skill install`, not `npx skills add`: it refuses known
+  fakes that install malware.
 - In JSON, `installs` is the ranking-window count. `lifetimeInstalls` is the
   resolved lifetime count or `null`. Resolution covers at most 48 rows and can
   fail at any page size. Human output prints `—` for an unresolved lifetime
@@ -86,7 +89,7 @@
   source from a display name.
 - `room-cli skill install-cli-skills` copies Cloudroom's built-in CLI skills into a machine's
   global agent skill roots (`~/.agents/skills` and `~/.claude/skills`) so agents
-  outside cloudroom can drive bb. It targets every connected machine unless you pass
+  outside cloudroom can drive it. It targets every connected machine unless you pass
   the repeatable `--machine <id-or-name>`, and reports each machine's outcome.
   Settings → Skills has the same action; it confirms first, and asks which
   machines only when more than one is enrolled.
@@ -114,7 +117,7 @@ Preparation writes the checkout's build outputs; use a separate staging checkout
 to warm Turbo while a live instance serves its existing files, then prepare the
 stable serving checkout before launch. See `docs/debugging-and-qa.md` and
 `room-cli guide environments`. These source-maintenance commands are separate from
-installed `room-cli` commands and `.bb-env-setup.sh`.
+installed `room-cli` commands and `.room-env-setup.sh`.
 
 ## Machine access and isolated data
 

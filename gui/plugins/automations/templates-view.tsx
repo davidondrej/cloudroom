@@ -14,7 +14,7 @@ import type { templateAgents } from "./lib/template-agents.js";
 import type { AutomationResponse, AutomationsOverviewResponse, PermissionMode } from "./src/rpc-types.js";
 import type { TemplateUsage } from "./src/usage.js";
 import type { CloudAutomation } from "./cloud-view.js";
-import { cronCadence, formatModelName } from "./lib/format-schedule.js";
+import { cronCadence, formatModelName, PERSONAL_PROJECT_ID } from "./lib/format-schedule.js";
 import {
   BUNDLED_LOOP_TEMPLATES_CATALOG,
   TEMPLATE_PRIORITIES,
@@ -30,21 +30,29 @@ export interface TemplateProject {
   name: string;
   path: string | null;
   github: string | null;
+  /** Hidden from the sidebar. Its loops keep running, so they still get a chip, but no picker offers it. */
+  hidden?: boolean;
 }
 
 export type LoopTarget = "cloud" | "local";
 
-type TemplateRepo = { name: string; enabled: boolean };
+// failing: on, but its last run failed (a "Skipped: ..." Cloud run only waits, like the Overview's grey badge).
+export type TemplateRepo = { name: string; enabled: boolean; failing: boolean; hidden?: boolean };
+// A repo with several copies shows its best one: on and working, then on but failing, then off.
+export const repoRank = (repo: TemplateRepo | undefined) => !repo ? -1 : !repo.enabled ? 0 : repo.failing ? 1 : 2;
 type Choice = { label: string; agent: Awaited<ReturnType<typeof templateAgents>>; permissionMode: PermissionMode };
 type Choices = (template: LoopTemplate, projectId: string) => Choice;
 export interface LoopTemplatesState {
   repair?: (loop: AutomationResponse | CloudAutomation) => { label: string; switchAgent: () => Promise<void> } | undefined;
   preview?: (batch: readonly LoopTemplate[], ids: string[], target: LoopTarget) => Promise<Choices>;
   loginVersion?: number;
+  /** Visible projects, the ones a template can be added to. Null while they load. */
   projects: readonly TemplateProject[] | null;
+  /** Hidden projects: only used to name the loops that still run in them. */
+  hiddenProjects?: readonly TemplateProject[];
   /** Live catalog fetched from www.cloudroom.dev/loops/templates.json (falls back to bundled snapshot). */
   catalog?: LoopTemplatesCatalog;
-  /** Creates one loop per project, Cloud or Local, at the template's priority. Resolves once every create has settled. */
+  /** Creates one loop per project, Cloud or Local, with the schedule and priority of the template's other copies, else the template's (newCopySettings). Resolves once every create has settled. */
   onAdd: (
     template: LoopTemplate,
     projectIds: string[],
@@ -299,8 +307,8 @@ function TemplateRepoPicker({
                   {project.name}
                 </span>
                 {active ? (
-                  <span className={cn("shrink-0 pl-2 text-2xs", addedRepos.get(project.id)?.enabled ? "text-success" : "text-muted-foreground")}>
-                    {addedRepos.get(project.id)?.enabled ? "On" : "Off · See Overview"}
+                  <span className={cn("shrink-0 pl-2 text-2xs", ["text-muted-foreground", "text-destructive-text", "text-success"][repoRank(addedRepos.get(project.id))])}>
+                    {["Off · See Overview", "Failing · See Overview", "On"][repoRank(addedRepos.get(project.id))]}
                   </span>
                 ) : (
                   <span className="max-w-[45%] shrink-0 truncate pl-2 text-left font-mono text-2xs text-subtle-foreground [direction:rtl]">
@@ -371,7 +379,7 @@ function TemplateRepoPicker({
         {error && <p role="status" className="px-3 pb-2 text-xs text-muted-foreground">{error}</p>}
         {freePlan && target === "cloud" && !template.localOnly ? (
           <p className="border-t border-foreground/10 px-3 py-2 text-2xs text-subtle-foreground">
-            Cloud runs count toward your 10 free Cloud threads/month.
+            Cloud runs count toward your 10 free Cloud threads.
           </p>
         ) : null}
       </PopoverContent>
@@ -432,7 +440,7 @@ function TemplateCard({
   color: string;
   wide: boolean;
   category: TemplateCategoryItem | undefined;
-  repos: readonly { name: string; github: string | null }[];
+  repos: readonly { id: string; name: string; hidden: boolean; github: string | null }[];
   addedRepos: ReadonlyMap<string, TemplateRepo>;
   templates: LoopTemplatesState;
 }) {
@@ -519,7 +527,7 @@ function TemplateCard({
             <span className="flex flex-wrap gap-x-2 gap-y-1 text-xs text-foreground dark:text-primary-text">
               {repos.slice(0, 3).map((repo) => (
                 <span
-                  key={repo.name}
+                  key={repo.id}
                   className="inline-flex max-w-full items-center gap-1"
                 >
                   <Icon
@@ -530,6 +538,9 @@ function TemplateCard({
                   <span className="truncate" title={repo.name}>
                     {repo.name}
                   </span>
+                  {repo.hidden ? (
+                    <span className="shrink-0 text-subtle-foreground">hidden</span>
+                  ) : null}
                 </span>
               ))}
               {repos.length > 3 ? (
@@ -612,6 +623,42 @@ export function LoopSideMenu<T extends string>({
   );
 }
 
+/** Where each template runs: per loop name (a template's name or a prior one), each repo's best copy.
+ * `projects` is every project this Mac knows, hidden ones too; null while they load. */
+export function templateCopies(
+  entries: readonly OverviewEntry[] | null,
+  cloudRows: readonly Pick<CloudAutomation, "name" | "project_id" | "enabled" | "last_error">[],
+  projects: readonly TemplateProject[] | null,
+  catalog: readonly Pick<LoopTemplate, "name" | "previousNames" | "localOnly">[],
+): Map<string, Map<string, TemplateRepo>> {
+  const byName = new Map<string, Map<string, TemplateRepo>>();
+  const add = (name: string, projectId: string, repo: TemplateRepo) => {
+    const repos = byName.get(name) ?? new Map<string, TemplateRepo>();
+    if (repoRank(repo) > repoRank(repos.get(projectId))) repos.set(projectId, repo);
+    byName.set(name, repos);
+  };
+  for (const { automation, project } of entries ?? []) {
+    const enabled = "enabled" in automation && automation.enabled;
+    const failing = "lastRunStatus" in automation && automation.lastRunStatus === "failed";
+    const hidden = projects?.find((p) => p.id === project.id)?.hidden === true;
+    add(automation.name, project.id, { name: project.name, enabled, failing, ...(hidden ? { hidden: true } : {}) });
+  }
+  // Local-only templates' Cloud copies were retired on purpose (Thread cleanup), so they neither count nor block
+  // the repo's Local copy.
+  const localOnly = new Set(catalog.filter(t => t.localOnly).flatMap(templateNames));
+  for (const automation of cloudRows) {
+    if (localOnly.has(automation.name)) continue;
+    if (projects === null) continue;
+    const projectId = automation.project_id ?? "";
+    const project = projects.find((p) => p.id === projectId);
+    const failing = automation.last_error !== null && !automation.last_error.startsWith("Skipped: ");
+    // A project this Mac doesn't have (deleted, or another Mac's) reads as in the Overview's Repos menu.
+    const name = project?.name ?? (projectId === PERSONAL_PROJECT_ID ? "Personal" : "Other");
+    add(automation.name, projectId, { name, enabled: automation.enabled, failing, ...(project?.hidden ? { hidden: true } : {}) });
+  }
+  return byName;
+}
+
 export function LoopTemplatesView({
   entries,
   cloudRows,
@@ -628,24 +675,19 @@ export function LoopTemplatesView({
     catalog.categories.some((item) => item.id === category)
       ? category
       : "all";
+  // Every project a loop can live in: the visible ones and the hidden ones, whose loops keep running.
+  const known = useMemo(
+    () =>
+      templates.projects === null
+        ? null
+        : [...templates.projects, ...(templates.hiddenProjects ?? []).map((p) => ({ ...p, hidden: true }))],
+    [templates.projects, templates.hiddenProjects],
+  );
   // Where each template runs: Local and Cloud loops that kept its name (or a prior name), per project.
-  const running = useMemo(() => {
-    const byName = new Map<string, Map<string, TemplateRepo>>();
-    const add = (name: string, projectId: string, projectName: string, enabled: boolean) => {
-      const projects = byName.get(name) ?? new Map<string, TemplateRepo>();
-      if (!projects.get(projectId)?.enabled) projects.set(projectId, { name: projectName, enabled });
-      byName.set(name, projects);
-    };
-    for (const { automation, project } of entries ?? [])
-      add(automation.name, project.id, project.name, "enabled" in automation && automation.enabled);
-    for (const automation of cloudRows) {
-      const project = templates.projects?.find(
-        (p) => p.id === automation.project_id,
-      );
-      if (project) add(automation.name, project.id, project.name, automation.enabled);
-    }
-    return byName;
-  }, [entries, cloudRows, templates.projects]);
+  const running = useMemo(
+    () => templateCopies(entries, cloudRows, known, catalog.templates),
+    [entries, cloudRows, known, catalog.templates],
+  );
   const categoriesById = useMemo(
     () => new Map(catalog.categories.map((item) => [item.id, item])),
     [catalog.categories],
@@ -704,7 +746,7 @@ export function LoopTemplatesView({
                     const active = new Map<string, TemplateRepo>();
                     for (const name of templateNames(template)) {
                       for (const [id, project] of running.get(name) ?? []) {
-                        if (!active.get(id)?.enabled) active.set(id, project);
+                        if (repoRank(project) > repoRank(active.get(id))) active.set(id, project);
                       }
                     }
                     return (
@@ -714,11 +756,11 @@ export function LoopTemplatesView({
                         color={color}
                         template={template}
                         category={categoriesById.get(template.category)}
-                        repos={[...active].filter(([, p]) => p.enabled).map(([id, { name }]) => ({
+                        repos={[...active].filter(([, p]) => p.enabled).map(([id, { name, hidden }]) => ({
+                          id,
                           name,
-                          github:
-                            templates.projects?.find((p) => p.id === id)
-                              ?.github ?? null,
+                          hidden: hidden === true,
+                          github: known?.find((p) => p.id === id)?.github ?? null,
                         }))}
                         addedRepos={active}
                         templates={templates}

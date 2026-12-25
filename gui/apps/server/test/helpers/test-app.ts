@@ -215,7 +215,6 @@ export async function createTestAppHarness(
   }
   const lifecycleDedupers = createLifecycleDedupers();
   const machineAuth = await createMachineAuthService({
-    dataDir,
     db,
     logger,
   });

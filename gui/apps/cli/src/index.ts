@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { installWindowsProgramSearchGuard } from "@cloudroom/process-utils/windows";
 import { Command, CommanderError } from "commander";
 import {
   CORE_COMMAND_GROUPS,
@@ -11,6 +12,8 @@ import {
 import type { CliRuntimeContext } from "./context-env.js";
 import { maybeReexecViaRoomCli } from "./room-cli-reexec.js";
 import { formatCloudroomVersion, resolveRoomCliVersion } from "./version.js";
+
+installWindowsProgramSearchGuard();
 
 if (process.platform === "win32" && process.env.ROOM_CLI_ARGV !== undefined) {
   process.argv = [...process.argv.slice(0, 2), ...(JSON.parse(process.env.ROOM_CLI_ARGV) as string[])];
@@ -117,6 +120,8 @@ async function run(): Promise<void> {
     process.argv.splice(2, 2, helpArg, "--help");
   }
   if (process.argv[2] === "wake") process.argv.splice(2, 1, "loop", "wake");
+  // Cloud Macs are the GPU plugin's too (docs/scopes/cloud-macs.md).
+  if (process.argv[2] === "macos") process.argv.splice(2, 0, "gpu");
 
   const lead = process.argv[2];
   const selected = selectCommandGroups(lead);

@@ -1369,7 +1369,9 @@ describe("worktree host entry", () => {
             signal: undefined,
             noPrompt: true,
           }),
-        ).rejects.toThrow(/^git fetch --quiet origin [^]*prompts disabled/u);
+        ).rejects.toThrow(
+          /^git fetch --quiet --no-recurse-submodules origin [^]*prompts disabled/u,
+        );
         expect(await readFile(log, "utf8")).toBe("fixture-store get\n");
       } finally {
         vi.unstubAllEnvs();

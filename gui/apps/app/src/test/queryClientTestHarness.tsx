@@ -5,7 +5,7 @@ import {
   type QueryClientConfig,
 } from "@tanstack/react-query";
 import type { JSX, ReactNode } from "react";
-import { createAppQueryClient } from "@/lib/query-client";
+import { createAppQueryClient } from "@/lib/net/query";
 
 interface QueryClientTestWrapperProps {
   children: ReactNode;

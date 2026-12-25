@@ -10,7 +10,7 @@ import {
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { SettingsWithControl } from "@/components/ui/settings-section";
-import { createLocalStorageEnumStorage } from "@/lib/browser-storage";
+import { createLocalStorageEnumStorage } from "@/lib/settings/storage";
 import {
   SETTINGS_DROPDOWN_CONTENT_CLASS,
   SETTINGS_DROPDOWN_TRIGGER_CLASS,

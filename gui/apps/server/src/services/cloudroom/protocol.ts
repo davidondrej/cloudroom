@@ -1,22 +1,14 @@
 import { createHash } from "node:crypto";
-import { win32 } from "node:path";
+import { homedir } from "node:os";
+import { join, win32 } from "node:path";
 import { z } from "zod";
 import type { DbQueryConnection } from "@cloudroom/db";
-import {
-  cliSelectsModel,
-  encodeClientTurnRequestIdNumber,
-  promptInputSchema,
-  reasoningLevelSchema,
-  reconcileReasoningLevel,
-  type PromptInput,
-  type ReasoningLevel,
-  type Thread,
-} from "@cloudroom/domain";
-import { isLocalProviderId } from "@cloudroom/process-utils/local-models";
-import type { SendMessageRequest } from "@cloudroom/server-contract";
+import { cliSelectsModel, encodeClientTurnRequestIdNumber, isStoredFile, promptInputSchema, reasoningLevelSchema, reconcileReasoningLevel, serviceTierSchema, type PromptInput, type ReasoningLevel, type Thread } from "@cloudroom/domain";
+import { createPiLocalModelChecker, isLocalProviderId } from "@cloudroom/process-utils/local-models";
+import { isCloudroomCommand, type SendMessageRequest } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import { CloudroomConnectionError, CloudroomError, type CloudroomClient, type SessionRecord } from "./client.js";
-import { CLOUD_HARNESSES, HARNESS_NAMES, isAcpProvider, isCloudProvider, isPi, type CloudProvider, type StartStep } from "./events.js";
+import { CLOUD_HARNESSES, HARNESS_NAMES, isAcpProvider, isCloudProvider, isPi, unsupportedCloudProvider, type CloudProvider, type StartStep } from "./events.js";
 import { cloudPausedError, type SandboxAccount } from "./sandboxes.js";
 import { hedge } from "./hedge.js";
 import { binding, commands, isDead, statusOf, type Binding, type Command } from "./store.js";
@@ -152,6 +144,7 @@ export const capabilitiesSchema = z.object({
   relay: z.boolean().default(false),
   queue_cancel: z.boolean().default(false),
   queue_reorder: z.boolean().default(false),
+  hard_queue: z.boolean().default(false),
   resume_keep_paused: z.boolean().default(false),
   mac_device: z.boolean().default(false),
   steer: z.boolean().default(false),
@@ -174,7 +167,9 @@ export const capabilitiesSchema = z.object({
   subagents: z.boolean().default(false),
   long_prompts: z.boolean().default(false),
   cloud_threads: z.boolean().default(false),
+  continue_omit_last_reply: z.boolean().default(false),
   room_ids: z.boolean().default(false),
+  set_effort: z.boolean().default(false),
   harnesses: z.array(z.object({
     id: z.string(),
     model: z.string(),
@@ -184,6 +179,8 @@ export const capabilitiesSchema = z.object({
     reasoning_levels: z.array(z.string()).default(["none", "minimal", "low", "medium", "high", "xhigh"]),
     models: z.array(z.object({
       model: z.string(),
+      name: z.string().optional(),
+      hidden: z.boolean().optional(),
       reasoning_levels: z.array(z.string()),
       service_tiers: z.array(z.string()).optional(),
     })).nullable().optional(),
@@ -205,12 +202,15 @@ export const capabilitiesSchema = z.object({
 });
 export type Capabilities = z.infer<typeof capabilitiesSchema>;
 
-/** A queued model pick (changeModel), with what the thread ran before it for when Core doesn't take it. */
+/** A queued model or effort pick, with what the thread ran before it for when Core doesn't take it. Or a speed pick, with
+ *  the session it went to. */
 export const modelPickSchema = z.object({
   idleSessionId: z.string().optional(),
-  model: z.string(),
-  reasoning: z.string(),
-  before: z.object({ model: z.string(), reasoning: z.string(), override: reasoningLevelSchema.nullable() }),
+  model: z.string().optional(),
+  reasoning: z.string().optional(),
+  before: z.object({ model: z.string(), reasoning: z.string(), override: reasoningLevelSchema.nullable() }).optional(),
+  service_tier: serviceTierSchema.optional(),
+  session: z.string().optional(),
 });
 
 const storageBytes = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable().default(null);
@@ -240,10 +240,10 @@ export type Landed = (error?: string, client?: CloudroomClient, partial?: string
 export type LabelChange = "start" | "backfill" | "title" | "model" | "parent" | "project" | "pin" | "switch";
 
 export const LABEL_FIELDS: Record<LabelChange, string[]> = {
-  start: ["title", "project_name", "project", "session", "harness", "model", "parent", "hidden"],
+  start: ["title", "project_name", "project", "session", "harness", "model", "reasoning", "parent", "hidden", "pinned_at"],
   backfill: ["session", "hidden"],
   title: ["title"],
-  model: ["harness", "model"],
+  model: ["harness", "model", "reasoning"],
   parent: ["parent"],
   project: ["project", "project_name"],
   pin: ["pinned_at"],
@@ -290,7 +290,8 @@ export function copyWorkspace(input: string | undefined): string | null {
 }
 
 export function cloudTextContent(content: unknown): unknown {
-  return Array.isArray(content) ? content.filter(part => part?.type === "text") : content;
+  // A file in cloud storage has no upload to show it by on other devices, so it stays.
+  return Array.isArray(content) ? content.filter(part => part?.type === "text" || isStoredFile(part)) : content;
 }
 
 /** Start options that reopen a session's folder: a Core workspace by its ID, a legacy one by its path (#2934).
@@ -330,25 +331,43 @@ export function promptPayload(input: PromptInput[], harness: string, attachments
   const skills: { name: string; chunk: number; start: number; end: number }[] = [];
   const attachments: PromptAttachment[] = [];
   const chunks: string[] = [];
+  const content: PromptInput[] = [];
   for (const part of input) {
     if (part.type === "text") {
+      content.push(part);
       const chunk = chunks.push(part.text) - 1;
       for (const { resource, start, end } of part.mentions) {
         // Thread tags stay as plain `@thread:thr_...` text; the cloud agent reads that thread through Mac access.
         if (resource.kind === "thread") continue;
         // Project and folder tags stay as plain text too, like local threads; workspace paths are relative to the sandbox's project copy (#1253).
         if (resource.kind === "project" || (resource.kind === "path" && resource.source === "workspace")) continue;
+        // Plugin mentions are resolved on the desktop server into agent-only context blocks, keeping the mention chip in `content`.
+        if (resource.kind === "plugin") continue;
         // `/context` stays plain text; Claude Code runs it as its own command.
         if (harness === "claude-code" && resource.kind === "command" && resource.source === "command" && resource.origin === "builtin" && resource.name === "context") continue;
-        if (resource.kind !== "command" || resource.source !== "skill") throw new ApiError(400, "cloudroom_unsupported", "Cloud supports skill, thread, project, and folder tags, but other mentions and commands are not enabled.");
+        // Cloudroom's own command (`/swarm`) stays as typed: its plugin's rules already lead the message.
+        if (isCloudroomCommand(resource)) continue;
+        if (resource.kind !== "command" || resource.source !== "skill") throw new ApiError(400, "cloudroom_unsupported", "Cloud supports skill, thread, project, folder, and plugin tags, but other mentions and commands are not enabled.");
         if (!resource.name || /\s/.test(resource.name) || start >= end || end > part.text.length || part.text.slice(start, end) !== `/${resource.name}`) throw new ApiError(400, "invalid_request", "The selected skill tag is invalid. Remove it and select the skill again.");
         skills.push({ name: resource.name, chunk, start, end });
       }
       continue;
     }
+    if (part.type === "image" && part.visibility === "agent-only") {
+      const note = `[Attached image URL: ${part.url}]`;
+      chunks.push(note);
+      content.push({ type: "text", text: note, mentions: [], visibility: "agent-only" });
+      continue;
+    }
+    // It is in cloud storage: nothing to upload, and an agent-only note says how to get it.
+    if (isStoredFile(part)) {
+      content.push(part);
+      continue;
+    }
     if (!attachmentsEnabled) throw new ApiError(400, "cloudroom_unsupported", "Cloud attachments are not enabled.");
     if (part.type !== "localImage" && part.type !== "localFile") throw new ApiError(400, "cloudroom_unsupported", "Cloud attachments must be uploaded files.");
     if (typeof attachmentsEnabled === "object" && !(part.type === "localImage" ? attachmentsEnabled.images : attachmentsEnabled.files)) throw new ApiError(400, "cloudroom_unsupported", "This attachment type is not enabled for the cloud harness.");
+    content.push(part);
     attachments.push({
       name: (process.platform === "win32" ? win32.basename(part.path) : part.path.split("/").pop()) || "attachment",
       kind: part.type === "localImage" ? "image" : "file",
@@ -363,13 +382,22 @@ export function promptPayload(input: PromptInput[], harness: string, attachments
   if (!text.trim() && attachments.length === 0) throw new ApiError(400, "invalid_request", "Message is empty.");
   const bytes = Buffer.byteLength(text);
   if (bytes > limit) throw new ApiError(400, "invalid_request", `Message is too long (${Math.ceil(bytes / 1024)} KB). ${cloudLimitText(limit)} Shorten it or remove quoted messages.`);
-  return { text, content: input, attachments };
+  return { text, content, attachments };
+}
+
+export function assertCloudSwitchModel(harness: string, model: string): asserts harness is CloudProvider {
+  if (!isCloudProvider(harness)) throw unsupportedCloudProvider(harness);
+  assertCloudPiModel(harness, model);
 }
 
 export function assertCloudPiModel(harness: CloudProvider, model: string): void {
   if (!isPi(harness)) return;
   const slash = model.indexOf("/");
-  if (slash > 0 && isLocalProviderId(model.slice(0, slash))) {
+  if (slash <= 0) return;
+  const provider = model.slice(0, slash);
+  const modelId = model.slice(slash + 1);
+  const piHome = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+  if (isLocalProviderId(provider) || createPiLocalModelChecker(join(piHome, "models.json"))(provider, modelId)) {
     throw new ApiError(400, "cloudroom_model", "Local models run on your computer only. Start a Local thread or teleport this thread to Local.");
   }
 }
@@ -387,21 +415,35 @@ export function coreModel(harness: CloudProvider, model: string, capabilities: C
   return { model: model.slice(separator + 1), ...(profile.provider_selection ? { provider } : {}) };
 }
 
+// Core's Pi harness advertises levels such as medium and xhigh that Uncensored models reject.
+function uncensoredLevels(model: string, available?: string[]): ReasoningLevel[] {
+  const modelId = model.slice(model.indexOf("/") + 1);
+  const allowed: ReasoningLevel[] = modelId === "glm-5-3-flash-uncensored" ? ["low", "high", "max"] : ["none", "low", "high", "max"];
+  return available?.length ? allowed.filter(level => available.includes(level)) : allowed;
+}
+
+/** All current Uncensored models default to High. Only repair inherited values the model cannot take. */
+export function automaticReasoning(harness: string, model: string, reasoning: string, capabilities?: Capabilities | null): string {
+  if (harness !== "uncensored" || uncensoredLevels(model).some(level => level === reasoning)) return reasoning;
+  const levels = uncensoredLevels(model, capabilities ? harnessProfile(capabilities, harness)?.reasoning_levels : undefined);
+  return levels.length ? reconcileReasoningLevel("high", levels) : "high";
+}
+
 export function reasoningLevels(harness: string, model: string, capabilities: Capabilities): string[] | undefined {
   const profile = harnessProfile(capabilities, harness);
-  if (harness === "uncensored") {
-    // Core's `pi` harness advertises all Pi levels (including medium/xhigh), which Uncensored models reject (HTTP 409).
-    const modelId = model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;
-    const allowed = modelId === "glm-5-3-flash-uncensored"
-      ? ["low", "high", "max"]
-      : ["none", "low", "high", "max"];
+  if (harness === "cloudroom-agent") {
+    const allowed = ["low", "medium", "high"];
     return profile?.reasoning_levels?.length
       ? allowed.filter((level) => profile.reasoning_levels.includes(level))
       : allowed;
   }
+  if (harness === "uncensored") return uncensoredLevels(model, profile?.reasoning_levels);
   const resolved = isAcpProvider(harness) && model === "acp-default" ? "default" : model;
   if (harness === "acp-opencode" && (resolved === "default" || profile?.models === null)) return profile?.reasoning_levels;
-  return profile?.models ? profile.models.find((item) => item.model === resolved)?.reasoning_levels : profile?.reasoning_levels;
+  if (!profile?.models) return profile?.reasoning_levels;
+  const match = profile.models.find((item) => item.model === resolved)
+    ?? (harness === "acp-opencode" && !resolved.includes("/") ? profile.models.find((item) => item.model === `opencode/${resolved}`) : undefined);
+  return match?.reasoning_levels;
 }
 
 /** The model's own catalog row takes no effort, such as Claude's Haiku (#1059). */
@@ -410,7 +452,16 @@ export function takesNoEffort(capabilities: Capabilities | null, harness: string
   return row?.reasoning_levels.join() === "none";
 }
 
+const NON_CODEX_MODEL = /^(?:claude-|gemini|deepseek|kimi|grok)|[/:]/i;
+/** Rejects obvious non-Codex / placeholder model IDs even when Core's model catalog is absent. */
+export function assertCodexModel(harness: string, model: string, capabilities?: Capabilities | null): void {
+  if (harness !== "codex" || (model !== "MODEL" && !NON_CODEX_MODEL.test(model))) return;
+  const offers = capabilities ? harnessProfile(capabilities, harness)?.models?.slice(0, 4).map((item) => item.model).join(", ") : undefined;
+  throw new ApiError(400, "invalid_model", `${model} is not a Codex model on Cloud.${offers ? ` Codex offers ${offers}.` : ""}`);
+}
+
 export function validateReasoning(harness: string, model: string, reasoning: string, capabilities: Capabilities): void {
+  assertCodexModel(harness, model, capabilities);
   if (cliSelectsModel(harness)) return;
   const profile = harnessProfile(capabilities, harness);
   if (profile?.models === null && harness !== "acp-opencode") throw new ApiError(503, "model_catalog_unavailable", "Cloud model discovery is unavailable. Try again when the cloud harness is ready.");
@@ -445,7 +496,7 @@ export function cloudOffersTier(profile: ReturnType<typeof harnessProfile>, tier
 }
 
 export function validateFollowUpReasoning(harness: string, saved: Binding, reasoning: string, capabilities: Capabilities): void {
-  if (reasoning === saved.reasoning) return;
+  if (reasoning === saved.reasoning && (harness !== "uncensored" || uncensoredLevels(saved.model).some(level => level === reasoning))) return;
   if (isAcpProvider(harness)) {
     if (!harnessProfile(capabilities, harness)?.prompt_reasoning) {
       throw new ApiError(409, "cloudroom_launch_settings", `${HARNESS_NAMES[harness]} reasoning is fixed for this cloud session. Start a new thread to change it.`);
@@ -457,7 +508,12 @@ export function validateFollowUpReasoning(harness: string, saved: Binding, reaso
   validateReasoning(harness, coreModel(harness, saved.model, capabilities).model, reasoning, capabilities);
 }
 
-export function followUpPayload(harness: string, saved: Binding, payload: SendMessageRequest, reasoning: string | null, capabilities: Capabilities) {
+export type CloudMessageRequest = SendMessageRequest & { hardQueue?: boolean };
+
+export function followUpPayload(harness: string, saved: Binding, payload: CloudMessageRequest, reasoning: string | null, capabilities: Capabilities) {
+  if (payload.hardQueue && !feature(capabilities, "hard_queue")) {
+    throw new ApiError(409, "cloudroom_unsupported", "This Cloud thread needs a newer Cloud core for Hard Queue. Your prompt was not sent.");
+  }
   const profile = harnessProfile(capabilities, harness);
   if ((payload.mode === "steer" || payload.mode === "steer-if-active") && (!feature(capabilities, "steer") || profile?.steer === false)) {
     throw new ApiError(409, "cloudroom_unsupported", "Cloud steering is not enabled. Use --mode queue.");
@@ -474,8 +530,9 @@ export function sameStoredPrompt(previous: Command, threadId: string, payload: o
   try {
     const stored = JSON.parse(previous.input);
     const storedReasoning = typeof stored.reasoning === "string" ? stored.reasoning : launch;
-    const next = payload as { text?: string; service_tier?: string };
+    const next = payload as { text?: string; service_tier?: string; hard_queue?: boolean };
     return stored.text === next.text
+      && stored.hard_queue === next.hard_queue
       && storedReasoning === requested
       && (stored.service_tier ?? "default") === (next.service_tier ?? "default")
       && (stored.content === undefined || JSON.stringify(stored.content) === JSON.stringify((payload as { content?: unknown }).content ?? null));
@@ -491,6 +548,13 @@ export function roomIds(capabilities: Capabilities, threadId: string, projectId:
 
 export function hashedRequestId(id: string): string {
   return encodeClientTurnRequestIdNumber({ value: createHash("sha256").update(id).digest().readUIntBE(0, 6) });
+}
+
+export function startReasoning(harness: string, saved: Binding, initial: Command | null, recovering: boolean, capabilities: Capabilities): string | undefined {
+  if (recovering) return automaticReasoning(harness, saved.model, saved.reasoning, capabilities);
+  if (!initial || !JSON.parse(initial.input).default_reasoning) return saved.reasoning;
+  // Older Pi defaults omitted effort. Replay that exact start even if the binding has since changed.
+  return harness === "uncensored" ? commandReasoning(initial.input) : undefined;
 }
 
 export function commandReasoning(input: string): string | undefined {
@@ -591,9 +655,12 @@ export const continuedFrom = (records: SessionRecord[]) =>
 /** A record Core made within the last 90 s: an agent waits that long for its fork's or child's answer. */
 export const young = (record: SessionRecord) => record.timestamp_ms === undefined || Date.now() - record.timestamp_ms <= AGENT_FORK_WAIT;
 
-/** The sandbox whose API keys a new Cloud child or fork gets, saved with its first message (keyFields). */
+/** The sandbox whose API keys a new Cloud child or fork gets (`from`), or the fewer asked for it, saved with its first
+ *  message (keyFields). */
 export const keySourceOf = (input: string | undefined) =>
-  input ? z.object({ key_source: z.string().optional() }).safeParse(JSON.parse(input)).data?.key_source : undefined;
+  input ? z.object({ key_source: z.string().optional(), secrets: z.string().optional(), allow_mac: z.boolean().optional() })
+    .transform(({ key_source: from, ...asked }) => ({ from, ...asked })).safeParse(JSON.parse(input)).data : undefined;
+export type KeySource = ReturnType<typeof keySourceOf>;
 
 /** Commands that make the agent run. A goal's pause or clear doesn't. */
 export const startsWork = (item: Command) => ["prompt", "steer", "resume", "compact", "rewind"].includes(item.command)
@@ -710,7 +777,7 @@ export async function waitQuietSession(db: DbQueryConnection, client: CloudroomC
     signal.throwIfAborted();
     const session = await client.session(saved.sessionId!, signal);
     const caughtUp = (binding(db, saved.threadId)?.cursor ?? 0) >= session.last_sequence && !["pending", "starting"].includes(statusOf(session.state) ?? "");
-    const busy = ["active", "stopping"].includes(statusOf(session.state) ?? "") || session.current_request !== null || session.queue.length > 0 || commands(db, saved.threadId).some((c) => c.state === "sending");
+    const busy = ["active", "stopping"].includes(statusOf(session.state) ?? "") || session.current_request !== null || session.queue.length > 0 || commands(db, saved.threadId, "sending").some((c) => c.command !== "model");
     if (busy) throw new ApiError(409, "thread_busy", "Wait until the agent and its queued messages finish, then switch.");
     if (caughtUp) return session;
     const remaining = deadline - Date.now();

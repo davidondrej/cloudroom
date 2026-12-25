@@ -22,8 +22,8 @@ import {
   useSystemConfig,
   useSystemVersion,
 } from "@/hooks/queries/system-queries";
-import { hostCanRetryUpdate } from "@/lib/host-update-status";
-import { sdk } from "@/lib/sdk";
+import { hostCanRetryUpdate } from "@/lib/display/machines";
+import { sdk } from "@/lib/net/sdk";
 
 export interface UpdateInventoryMachine {
   host: Host;

@@ -28,6 +28,7 @@ interface ToastExample {
 }
 
 interface CurrentToast {
+  cardIcon?: string;
   content?: ReactNode;
   title: ReactNode;
   description?: ReactNode;
@@ -293,6 +294,20 @@ const TOAST_EXAMPLES: readonly ToastExample[] = [
     },
   },
   {
+    id: "voice-backup-text",
+    group: "Prompt",
+    label: "voice text from the backup",
+    source: "useUnsentVoice",
+    usage: ["The main transcription failed, so the backup model wrote the text"],
+    current: {
+      tone: "warning",
+      cardIcon: "Mic",
+      title: "Check your voice text",
+      description: "A backup model wrote this one",
+      primaryActionLabel: "Retry",
+    },
+  },
+  {
     id: "local-open-error",
     group: "Local files",
     label: "local open error",
@@ -443,6 +458,7 @@ function CurrentToastPreview({ onDismiss, toast }: CurrentToastPreviewProps) {
             }
           : undefined
       }
+      cardIcon={toast.cardIcon}
       description={toast.description}
       dismissible={toast.dismissible}
       onDismiss={dismiss}

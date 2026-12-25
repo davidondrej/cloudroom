@@ -9,6 +9,7 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import {
   APPROVAL_RENDERER_ID,
+  APP_CONTROL_STEPS,
   BROWSER_SETUP_RENDERER_ID,
   approvalPayloadSchema,
   browserSetupPayloadSchema,
@@ -22,6 +23,10 @@ type Permissions = NonNullable<Settings["status"]>["permissions"];
 const DOT_OK = "#22c55e";
 const DOT_WARN = "#f59e0b";
 const DOT_MUTED = "var(--muted-foreground)";
+
+// From macOS 27.3 the link stops at Privacy & Security, Cloudroom must be added with +, and "Quit Now" doesn't reopen it.
+const FULL_DISK_ACCESS_STEPS =
+  "In Privacy & Security → Full Disk Access, turn on Cloudroom, or click + to add it. If macOS asks, choose Bypass System Protections. Then quit Cloudroom and open it again yourself.";
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -73,7 +78,7 @@ function PermissionRows({
   const [error, setError] = useState<string | null>(null);
   const [askedAccessibility, setAskedAccessibility] = useState(false);
   const rows = [
-    { kind: "accessibility" as const, label: "Accessibility", need: "Required to see and control apps.", granted: permissions.accessibility },
+    { kind: "accessibility" as const, label: "App control", need: "Required to see and control apps.", granted: permissions.accessibility },
     { kind: "screenRecording" as const, label: "Screen Recording", need: "Needed for screenshots.", granted: permissions.screenRecording },
   ];
   const act = async (work: () => Promise<Settings>) => {
@@ -117,13 +122,9 @@ function PermissionRows({
         </div>
       ))}
       {askedAccessibility && permissions.accessibility === false ? (
-        // #2891: a toggle that looks on can belong to another Cloudroom build, so trust stays off.
         <div className="flex items-start justify-between gap-3">
-          <p className="text-xs text-muted-foreground">
-            Turned on Cloudroom in System Settings → Privacy & Security →
-            Accessibility? Click Recheck. Still off with the toggle on? Select
-            Cloudroom, click − to remove it, then click + to add Cloudroom again
-            and turn it on. Then click Recheck.
+          <p className="text-xs text-muted-foreground" style={{ whiteSpace: "pre-line" }}>
+            {APP_CONTROL_STEPS}
           </p>
           <Button
             type="button"
@@ -269,7 +270,7 @@ function BrowserControlSection({
                     {fdaOk
                       ? "Granted"
                       : openedFda
-                        ? "Turn Cloudroom on, then quit and reopen Cloudroom so macOS applies it"
+                        ? FULL_DISK_ACCESS_STEPS
                         : `Off · macOS blocks ${browserControl.shortName}'s debug port without it (requires reopening Cloudroom)`}
                   </span>
                 </span>
@@ -533,8 +534,8 @@ function BrowserSetupCard({ interaction, submit, cancel }: PluginPendingInteract
       } else if (parsed.data.platform === "darwin" && latest.fullDiskAccess === false) {
         setNote(
           openedFdaSettings
-            ? "macOS applies Full Disk Access only after restarting. Quit and reopen Cloudroom, then retry."
-            : "Turn on Full Disk Access in System Settings, then quit and reopen Cloudroom so macOS applies it.",
+            ? "macOS applies Full Disk Access only once Cloudroom restarts. Quit Cloudroom, open it again yourself, then retry."
+            : FULL_DISK_ACCESS_STEPS,
         );
       } else {
         setNote("Finish the highlighted step above, then click Check & retry.");

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitForWindowsBanner, publishBannerHeight } from "./DesktopUpdateBanner";
 
 const status = vi.hoisted(() => ({ value: null as { gitMissing?: boolean } | null }));
-vi.mock("@/lib/use-async-atom-value", () => ({ useAsyncAtomValue: () => status.value }));
+vi.mock("@/lib/settings/async-atom", () => ({ useAsyncAtomValue: () => status.value }));
 
 const HEIGHT = "--room-update-banner-height";
 const banner = (height: number) => {

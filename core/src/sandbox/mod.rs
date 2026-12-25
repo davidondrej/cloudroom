@@ -5,7 +5,7 @@ use crate::{
     preview::Peer,
     session::{
         Manager,
-        thread::{Failure, caller, fail},
+        thread::{Failure, caller, fail, website},
     },
 };
 use axum::{
@@ -41,25 +41,7 @@ async fn sandbox(
     if input.argv.len() > 50 {
         return Err(fail(StatusCode::BAD_REQUEST, "Too many words"));
     }
-    let Some(api) = &m.history.api else {
-        return Err(fail(
-            StatusCode::CONFLICT,
-            "Run room-cli sandbox from a Cloudroom cloud thread",
-        ));
-    };
-    let reply = api
-        .post_waking("sandbox", &json!({"argv": input.argv}))
-        .await
-        .map_err(|error| match error {
-            crate::session::history::ApiError::Status(status, message) => fail(
-                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                &message,
-            ),
-            error => fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &format!("Could not reach Cloudroom: {error}"),
-            ),
-        })?;
+    let reply = website(&m, "sandbox", &json!({"argv": input.argv})).await?;
     if let Some(approval) = reply.get("approval").filter(|a| a.is_object()) {
         m.note(&session, "sandbox_resize_request", approval.clone())
             .map_err(|error| {

@@ -4,12 +4,12 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { createStore, Provider } from "jotai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NO_COLLAPSED_CHILD_ACTIVITY } from "@cloudroom/client-core";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import { SPLIT_LAYOUT_STORAGE_KEY } from "@/lib/split-layout/persistence";
+import { splitLayoutAtom } from "@/lib/split/state";
+import { SPLIT_LAYOUT_STORAGE_KEY } from "@/lib/split/layout";
 import {
   resetPluginThreadRowStatusesForTest,
   setPluginThreadRowStatus,
-} from "@/lib/plugin-thread-row-status";
+} from "@/lib/plugins/row-status";
 import { SidebarSectionRow } from "./SidebarSectionRow";
 import {
   SIDEBAR_CONTROL_STATE_CLASS,

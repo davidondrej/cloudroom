@@ -24,11 +24,11 @@ import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-vie
 import { CompactLongPressMenu } from "@/components/ui/compact-long-press-menu";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
 import { PluginIcon } from "@/components/plugin/PluginIcon";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import {
   getPluginPanelRoutePath,
   getSettingsProjectRoutePath,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { macIsOff } from "@/cloud/cloud-mode";
 import { useProjectActions } from "./ProjectActionsProvider";

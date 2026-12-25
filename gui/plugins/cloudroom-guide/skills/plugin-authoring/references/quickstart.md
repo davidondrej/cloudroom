@@ -3,8 +3,8 @@
 ## Quickstart
 
 ```
-room-cli plugin new hello            # scaffolds ./bb-plugin-hello: a todo list with a sidebar page, `room-cli hello` CLI, and a skill
-cd bb-plugin-hello
+room-cli plugin new hello            # scaffolds ./room-plugin-hello: a todo list with a sidebar page, `room-cli hello` CLI, and a skill
+cd room-plugin-hello
 room-cli plugin install .            # registers the directory in place (--yes to skip the prompt)
 room-cli plugin dev                  # rebuild app/host bundles + reload on every save
 ```
@@ -16,10 +16,10 @@ the current engine values and the entries for its generated surfaces.
 
 ```json
 {
-  "name": "bb-plugin-hello",
+  "name": "room-plugin-hello",
   "version": "0.1.0",
   "type": "module",
-  "bb": {
+  "room": {
     "name": "Hello",
     "description": "A friendly example plugin.",
     "branding": { "icon": "Zap" },
@@ -30,11 +30,11 @@ the current engine values and the entries for its generated surfaces.
 }
 ```
 
-- `bb.server` (required) — backend entry. Path installs load it as
+- `room.server` (required) — backend entry. Path installs load it as
   TypeScript directly (no build step); `room-cli plugin build` also emits a
   `dist/server.js` + `server.js.map` + `server.meta.json`. The server bundle
-  externalizes the SDK and `better-sqlite3`; use `bb.storage.database()` for
-  plugin-owned SQLite. `bb.app` (optional) — frontend entry compiled by
+  externalizes the SDK and `better-sqlite3`; use `room.storage.database()` for
+  plugin-owned SQLite. `room.app` (optional) — frontend entry compiled by
   `room-cli plugin build` into minified `dist/app.js` + `app.css` + `app.meta.json`
   (`room-cli plugin dev` keeps them readable); path and git installs build it
   automatically at install time. Git installs also
@@ -52,7 +52,7 @@ the current engine values and the entries for its generated surfaces.
   needs a `devDependencies` entry at the host's version (`room-cli plugin new`
   writes all of them; `room-cli plugin types` repins them). Never put one in
   `dependencies` — that bundles a second copy beside the host's.
-- `bb.host` (optional, singular) — full-trust Node 22 ESM entry bundled into
+- `room.host` (optional, singular) — full-trust Node 22 ESM entry bundled into
   `dist/host.js` + source map + `host.meta.json`. Its owning server entry calls
   it through typed host RPC. The daemon downloads it lazily, verifies its
   digest, and reuses one worker per plugin generation. Pure JavaScript
@@ -63,28 +63,28 @@ the current engine values and the entries for its generated surfaces.
   installs build from dependencies you have already installed.
 - Git installs use npm, then build declared app, server, and host source. They
   validate server metadata and host metadata when a host exists. An npm plugin
-  with `bb.app` must publish `dist/app.js` and `dist/app.meta.json`. An npm
-  plugin with `bb.host` must publish its host bundle and metadata. Users of
+  with `room.app` must publish `dist/app.js` and `dist/app.meta.json`. An npm
+  plugin with `room.host` must publish its host bundle and metadata. Users of
   prebuilt artifacts need no npm, but managed Git and npm installs need npm on
   `PATH`.
 - Building yourself (CI, or verifying a build without a running Cloudroom): run
   `room-cli plugin build` with Cloudroom installed. It needs no running server,
-  but the manifest still needs `bb.server`. cloudroom downloads its build
+  but the manifest still needs `room.server`. cloudroom downloads its build
   toolchain on first use, so cache `<dataDir>/plugins/toolchain-*` in CI.
-- `bb.skills` (optional) — relocates the auto-imported skills directories
+- `room.skills` (optional) — relocates the auto-imported skills directories
   (default `skills/`; `[]` opts out). Every `skills/<name>/SKILL.md` is
   injected into agent threads as the plugin skills tier.
-- `bb.themes` (optional) — contributes palettes to Settings → Appearance and
+- `room.themes` (optional) — contributes palettes to Settings → Appearance and
   `room-cli theme list`. Each entry is
   `{ id, name, description?, css: "./themes/name.css", codeTheme? }`;
   `codeTheme` is `{ dark?, light? }` where each side is a bundled Shiki /
   Pierre name or a plugin-relative VS Code theme `.json` file. cloudroom namespaces
   its selectable id as `plugin:<plugin-id>:<id>`. Only loaded plugins
   contribute.
-- `bb.name` and `bb.description` (required) — non-empty human-facing plugin
+- `room.name` and `room.description` (required) — non-empty human-facing plugin
   identity. The top-level package `name` remains the package identity and
   source of the plugin id.
-- `bb.branding` (required) — declare `bb.branding.icon` as either the plugin's
+- `room.branding` (required) — declare `room.branding.icon` as either the plugin's
   canonical Cloudroom icon name, such as `Zap`, or a plugin-relative compact SVG path
   such as `./assets/icon.svg`. A namespaced `"<pluginId>/<name>"` glyph is
   refused here: that form is how tool presentations and provider declarations
@@ -115,7 +115,7 @@ the current engine values and the entries for its generated surfaces.
   should contain only the intended transparent glyph shape. Do not duplicate
   the same artwork across `icon` and `logo`; reserve logos for intentionally
   different branded artwork and provide a dark variant when needed.
-- `bb.branding.experimental_icons` (optional) — the plugin's own icon
+- `room.branding.experimental_icons` (optional) — the plugin's own icon
   vocabulary for timeline rows and provider marks: a map of declared name →
   plugin-relative SVG, such as `{ "receipt": "./icons/receipt.svg" }`. Names
   start with a lowercase letter or digit and then use lowercase letters,
@@ -132,14 +132,14 @@ the current engine values and the entries for its generated surfaces.
   violation fails the plugin load with a message naming the icon.
   Reference an entry by its namespaced glyph `"<pluginId>/<name>"` — in a
   bridge's `presentation.icon`,
-  in `bb.agents.registerTool`'s `presentation.icon`, or as a
-  `bb.providers.register` `icon`. Cloudroom serves each file hashed from
+  in `room.agents.registerTool`'s `presentation.icon`, or as a
+  `room.providers.register` `icon`. Cloudroom serves each file hashed from
   `/api/v1/plugins/<id>/assets/icons/<name>.svg`, lists them on the
   installed-plugin inventory as `icons`, and draws them as `currentColor`
   masks (web) or tinted SVG views (mobile), so ship monochrome shapes. A
   glyph naming another plugin or an undeclared name is refused at
   registration and, for rows, at ingest (the row persists as
-  `provider/unhandled`); a `server: "bb"` tool row is checked against the
+  `provider/unhandled`); a `server: "room"` tool row is checked against the
   plugin that registered the tool, not the thread's provider plugin, so a
   tool's declared icon survives on any provider's thread. Rows are never
   rewritten when the map changes: a
@@ -147,14 +147,14 @@ the current engine values and the entries for its generated surfaces.
   draws the per-kind fallback glyph.
 - `engines.room` — optional compatibility string checked during runtime and
   update selection against the Cloudroom app version.
-- `engines.bbPluginSdk` — optional SDK compatibility string. The scaffold uses
+- `engines.roomPluginSdk` — optional SDK compatibility string. The scaffold uses
   the repository SDK version. Cloudroom validates this range before use. Absent means
   a legacy manifest. Managed (`git:`/`npm:`) installs **refuse** a plugin that needs a
   newer SDK than the host provides, or one pinned to a different major; path
   installs surface it as `incompatible` at load.
   Compatible updates (`room-cli plugin outdated` / `room-cli plugin update`) only select
   candidates that satisfy these ranges; newer incompatible releases are
-  reported as blocked rather than applied. Dev builds (bb `0.0.0`) skip
+  reported as blocked rather than applied. Dev builds (`0.0.0`) skip
   enforcing `engines.room` and annotate that on check results.
 - **Manual updates:** `room-cli plugin outdated` checks tracking sources and
   `room-cli plugin update` applies compatible candidates (reinstall of an already
@@ -165,12 +165,12 @@ the current engine values and the entries for its generated surfaces.
 - `room-cli plugin build` stamps authoritative metadata into every declared
   artifact's `dist/*.meta.json`: `sdkMajor`, `sdkVersion`,
   `artifactFormatVersion` (currently `1`), `pluginId`, `pluginVersion`, and
-  `builtWith: { bbVersion, pluginSdkVersion }`. Managed installs reject
+  `builtWith: { roomVersion, pluginSdkVersion }`. Managed installs reject
   artifacts whose `pluginId`/`pluginVersion` disagree with the package
   manifest, or whose SDK major does not match the host.
-- Default to `bb-plugin-hello` for the package name. Scoped names such as
-  `@acme/bb-plugin-hello` are also supported. The plugin id is the final
-  package-name component minus the `bb-plugin-` prefix. Cloudroom lowercases it,
+- Default to `room-plugin-hello` for the package name. Scoped names such as
+  `@acme/room-plugin-hello` are also supported. The plugin id is the final
+  package-name component minus the `room-plugin-` prefix. Cloudroom lowercases it,
   replaces non-alphanumeric runs with `-`, and trims separators. An empty
   result is invalid. Every bundled plugin id is reserved for its bundled
   source. The id namespaces routes, storage, settings, and CLI commands.
@@ -178,8 +178,8 @@ the current engine values and the entries for its generated surfaces.
 Backend API imports normally stay type-only. The root runtime exports are
 `defineRpcContract`, `experimental_defineHostEntry`, and the numeric
 `PLUGIN_CLI_OUTPUT_MAX_BYTES` ceiling:
-`import { defineRpcContract, type BbPluginApi } from
-"@get-bb/plugin-sdk"`. Validator imports such as Zod are normal plugin runtime
+`import { defineRpcContract, type RoomPluginApi } from
+"@cloudroom-dev/plugin-sdk"`. Validator imports such as Zod are normal plugin runtime
 dependencies (and are bundled by `room-cli plugin build`).
 
 On-disk state per plugin: `<dataDir>/plugins/<id>/data.db` (its SQLite),

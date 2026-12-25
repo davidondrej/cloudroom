@@ -1,3 +1,5 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { CALLER_TOKEN_HEADER } from "@cloudroom/config/caller-proof";
 import { createDeferredPromise } from "@cloudroom/test-helpers";
@@ -7,8 +9,13 @@ import {
   cloudroomThreads,
   createThread,
   getThread,
+  threads,
 } from "@cloudroom/db";
+import { CloudroomError } from "../../src/services/cloudroom/client.js";
+import { CloudSync, type SyncHost } from "../../src/services/cloudroom/cloud-sync.js";
+import { CloudThreadStates } from "../../src/services/cloudroom/cloud-threads.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import type { SandboxDirectory, ThreadChange, ThreadPage } from "../../src/services/cloudroom/sandboxes.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
 import { seedHostSession, seedProjectWithSource } from "../helpers/seed.js";
 
@@ -62,7 +69,6 @@ it("checks each awake sandbox concurrently, drops cached addresses and cancels o
   let awake = [parent, child],
     directoryReads = 0;
   const sessions: AbortSignal[] = [];
-  let incomplete = false;
   vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
     if (input.startsWith(website)) {
       expect(JSON.parse(String(init.body)).action).toBe("awake");
@@ -76,7 +82,6 @@ it("checks each awake sandbox concurrently, drops cached addresses and cancels o
       });
     }
     expect(input).toMatch(/\/v1\/sessions$/);
-    if (incomplete) return Response.json({ total: 1001, sessions: [] });
     sessions.push(init.signal!);
     return new Promise<Response>((_, reject) =>
       init.signal!.addEventListener(
@@ -114,22 +119,18 @@ it("checks each awake sandbox concurrently, drops cached addresses and cancels o
     await vi.waitFor(() => expect(sessions).toHaveLength(2));
     controller.abort();
     expect(sessions.every((signal) => signal.aborted)).toBe(true);
-    expect(await (await answer).json()).toEqual({ running: null });
+    expect(await (await answer).json()).toEqual({ running: [] });
     expect(directoryReads).toBe(3);
     const deadline = new AbortController();
     const timeout = AbortSignal.timeout.bind(AbortSignal);
     vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
-      ms === 5_000 ? deadline.signal : timeout(ms),
+      ms === 8_000 ? deadline.signal : timeout(ms),
     );
     const slow = read();
     await vi.waitFor(() => expect(sessions).toHaveLength(4));
     deadline.abort();
-    expect(await (await slow).json()).toEqual({ running: null });
+    expect(await (await slow).json()).toEqual({ running: [] });
     expect(sessions.every((signal) => signal.aborted)).toBe(true);
-
-    vi.mocked(AbortSignal.timeout).mockRestore();
-    incomplete = true;
-    expect(await (await read()).json()).toEqual({ running: null });
   } finally {
     service.stop();
     await harness.cleanup();
@@ -301,6 +302,100 @@ it("an agent's own archive leaves children in their own sandboxes open, working 
     for (const thread of open) expect(getThread(harness.db, thread.id)?.archivedAt).toBeNull();
     await vi.waitFor(() => expect(archived).toHaveBeenCalledWith(parent.id));
     for (const thread of open) expect(archived).not.toHaveBeenCalledWith(thread.id);
+  } finally {
+    service.stop();
+    await harness.cleanup();
+  }
+});
+
+it("persists failed archives for retry, cancels on restore, drops permanent errors, and backfills old ghosts once", async () => {
+  const { harness, service, parent, child } = await archiveFixture(false);
+  try {
+    const syncPath = join(harness.deps.config.dataDir, "cloudroom-thread-sync.json");
+    const archivedAt = Date.parse("2026-12-16T22:00:00.000Z");
+    const extra = (id: string) => {
+      const made = createThread(harness.db, harness.hub, { id, projectId: parent.projectId, executionTarget: "cloud", providerId: "codex", status: "idle" });
+      harness.db.insert(cloudroomThreads).values({ threadId: made.id, coreUrl: `sandbox:${made.id}`, sessionId: `cr_${made.id}`, startRequestId: `first_${made.id}`, model: "test-model", reasoning: "medium" }).run();
+      harness.db.update(threads).set({ archivedAt }).where(eq(threads.id, made.id)).run();
+      return made;
+    };
+    const restored = extra("thr_restored"), vpsGone = extra("thr_vpsgone"), ghost = extra("thr_ghost"), usedLater = extra("thr_usedlater");
+    for (const id of [parent.id, child.id]) harness.db.update(threads).set({ archivedAt }).where(eq(threads.id, id)).run();
+
+    // Seed an upgraded install (`first: false`, `archivesSynced: false`) where `child` was confirmed archived earlier.
+    await writeFile(syncPath, JSON.stringify({ account: "test", cursor: "2026-12-17T00:00:00.000Z~", first: false, pinsSynced: true, archived: [child.id] }));
+
+    const archivedCalls: string[] = [];
+    let openOnlyCalls = 0, failParent = true;
+    const makeRow = (thread: string, woke_at: string | null): ThreadChange => ({
+      thread, session: `cr_${thread}`, project: parent.projectId, project_name: "App", repository: null,
+      title: null, state: "open", sandbox: "asleep", harness: "codex", model: "test-model", reasoning: "medium",
+      parent: null, parent_state: null, loop: false, pinned_at: null, created_at: "2026-12-16T21:00:00.000Z", woke_at, updated_at: "2026-12-16T22:30:00.000Z",
+    });
+    const hostOf = (): SyncHost => ({
+      sandboxes: {
+        account: async () => ({ userId: "test" }),
+        followsThreads: async () => true,
+        archive: async (id: string) => {
+          archivedCalls.push(id);
+          if (id === parent.id && failParent) throw new CloudroomError("Website unavailable", null);
+          if (id === vpsGone.id) throw new CloudroomError("VPS gone", 409, "vps_gone");
+        },
+        automations: async () => ({}),
+        threads: async (_since: string | null, opts?: { openOnly?: boolean }): Promise<ThreadPage> => {
+          if (opts?.openOnly) {
+            openOnlyCalls += 1;
+            return {
+              threads: [
+                makeRow(ghost.id, "2026-12-16T22:02:00.000Z"), // woke within 5 min -> backfill
+                makeRow(child.id, "2026-12-16T21:55:00.000Z"), // in state.archived -> remote restore, skip
+                makeRow(usedLater.id, "2026-12-16T23:00:00.000Z"), // woke 1 h later -> skip
+              ],
+              next: "2026-12-17T00:00:00.000Z~", more: false, recheck_ms: 3_600_000, recheck_offline_ms: 600_000,
+            };
+          }
+          return { threads: [], next: "2026-12-17T00:00:00.000Z~", more: false, recheck_ms: 3_600_000, recheck_offline_ms: 600_000 };
+        },
+      } as unknown as SandboxDirectory,
+      threadStates: new CloudThreadStates(join(harness.deps.config.dataDir, "cloudroom-thread-state.json")),
+      me: async () => "tag_1234567890ab", quietly: (_id, apply) => apply(), isHome: () => true, restoredSince: () => false, detach: () => {}, adopted: () => {}, resendLabel: () => {},
+    });
+
+    const firstSync = new CloudSync(harness.deps, hostOf());
+    // Transient 5xx stays queued on disk; permanent 409 `vps_gone` drops immediately.
+    await firstSync.archiveOnWebsite(parent.id);
+    await firstSync.archiveOnWebsite(vpsGone.id);
+    const savedBefore = JSON.parse(await readFile(syncPath, "utf8"));
+    expect(savedBefore.pendingArchivesByAccount.test).toEqual([parent.id]);
+
+    // Queue `restored`, then restore it locally and verify cancel drops it before a fresh restart sync runs.
+    failParent = false;
+    await writeFile(syncPath, JSON.stringify({ ...savedBefore, pendingArchivesByAccount: { test: [parent.id, restored.id] } }));
+    harness.db.update(threads).set({ archivedAt: null }).where(eq(threads.id, restored.id)).run();
+
+    const secondSync = new CloudSync(harness.deps, hostOf());
+    await secondSync.cancelArchive(restored.id);
+    archivedCalls.length = 0;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await secondSync.run();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.waitFor(() => expect(archivedCalls).toEqual([parent.id, ghost.id]));
+      expect(openOnlyCalls).toBe(1);
+
+      // Next sync does not re-run `open_only` backfill or re-archive anything.
+      await secondSync.run();
+      expect(openOnlyCalls).toBe(1);
+      expect(archivedCalls).toEqual([parent.id, ghost.id]);
+    } finally {
+      vi.useRealTimers();
+      firstSync.stop();
+      secondSync.stop();
+    }
+    const savedAfter = JSON.parse(await readFile(syncPath, "utf8"));
+    expect(savedAfter.archivesSynced).toBe(true);
+    expect(savedAfter.pendingArchivesByAccount).toEqual({});
+    expect(savedAfter.archived).toEqual(expect.arrayContaining([parent.id, ghost.id]));
   } finally {
     service.stop();
     await harness.cleanup();

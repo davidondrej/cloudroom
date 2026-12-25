@@ -5,7 +5,10 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { PluginClaudeSetupTokenRun } from "@cloudroom/plugin-sdk";
+import type {
+  PluginClaudeSetupTokenRun,
+  PluginTurnFailedEvent,
+} from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   execPortableFile,
@@ -25,10 +28,9 @@ import {
 } from "@cloudroom/process-utils/claude-token";
 import type { UsageWindow } from "./contract.js";
 import { readLogin } from "./profile.js";
-import { readReset, SignInAgainError, type Secret } from "./tokens.js";
+import { readReset, SignInAgainError } from "./tokens.js";
 
 const YEAR_MS = 365 * 24 * 60 * 60_000;
-const LIMITS = "anthropic-ratelimit-unified";
 const windows = process.platform === "win32";
 const USAGE_THROTTLE_MIN_MS = 15_000;
 const USAGE_THROTTLE_BASE_MS = 5 * 60_000;
@@ -423,9 +425,12 @@ export class ClaudeLogin {
       clearTimeout(timer);
       clearTimeout(urlTimer);
       clearInterval(poll);
-      try {
-        process.kill(-child.pid!);
-      } catch {}
+      child.stdin?.destroy();
+      if (child.pid && child.pid > 0) {
+        try {
+          process.kill(-child.pid);
+        } catch {}
+      }
       rmSync(dir, { recursive: true, force: true });
       onSettled?.(run);
     };
@@ -461,6 +466,7 @@ export class ClaudeLogin {
       finish(NO_SIGN_IN_PAGE);
     }, this.urlTimeoutMs);
     child.stdout.on("data", (chunk: Buffer) => {
+      if (done) return;
       output = (output + chunk.toString()).slice(-65536);
       if (profile) {
         signedIn ||= output.includes("Login successful");
@@ -474,7 +480,8 @@ export class ClaudeLogin {
     });
     child.on("error", () => finish("Could not start Claude Code."));
     child.on("close", () => {
-      if (!done) checkUrl();
+      if (done) return;
+      checkUrl();
       if (profile && signedIn) run.result ??= profile;
       if (run.result === null && run.error === null) {
         const diagnosis = diagnoseClaudeExit(output);
@@ -581,6 +588,104 @@ export function claudeWindowKey(window: UsageWindow): string | undefined {
   return undefined;
 }
 
+/** Converts a live `rate_limit_event` snapshot from a real Claude turn into `ClaudeUsage` (no API ping). */
+export function rateLimitsToClaudeUsage(
+  rateLimits: NonNullable<PluginTurnFailedEvent["rateLimits"]>,
+): ClaudeUsage | null {
+  if (rateLimits.providerId !== "claude-code") return null;
+  const windows: UsageWindow[] = [];
+  const allowedWindows: string[] = [];
+  let includedPercent: number | undefined;
+  const addWindow = (label: string, usedPercent: number, resetsAt: number | null, model?: string) => {
+    if (windows.some((window) => window.label === label)) return;
+    windows.push({
+      label,
+      usedPercent: Math.min(100, Math.max(0, usedPercent)),
+      resetsAt,
+      ...(model ? { model } : {}),
+    });
+  };
+  for (const win of rateLimits.windows) {
+    if (
+      win.providerKey &&
+      (win.status === "allowed" || win.status === "warning") &&
+      !allowedWindows.includes(win.providerKey)
+    ) {
+      allowedWindows.push(win.providerKey);
+    }
+    if (win.usedPercent === undefined) continue;
+    if (win.providerKey === "five_hour") {
+      addWindow("Five-hour limit", win.usedPercent, win.resetsAtMs);
+    } else if (win.providerKey === "seven_day") {
+      addWindow("Weekly limit", win.usedPercent, win.resetsAtMs);
+    } else if (win.providerKey === "seven_day_overage_included") {
+      includedPercent = win.usedPercent;
+    } else if (win.model) {
+      const label =
+        win.label ?? `Weekly · ${win.model.charAt(0).toUpperCase()}${win.model.slice(1)}`;
+      addWindow(label, win.usedPercent, win.resetsAtMs, win.model);
+    }
+  }
+  const overageAllowed =
+    rateLimits.overageStatus === "allowed" ||
+    rateLimits.overageStatus === "warning";
+  if (overageAllowed && !allowedWindows.includes("overage")) {
+    allowedWindows.push("overage");
+  }
+  if (windows.length === 0 && allowedWindows.length === 0 && includedPercent === undefined) {
+    return null;
+  }
+  const rejected = rateLimits.status === "blocked";
+  const credits =
+    rateLimits.isUsingOverage === true ||
+    (overageAllowed &&
+      (rejected || windows.some((window) => window.usedPercent >= 100)));
+  return {
+    windows,
+    credits: credits ? { detail: null } : null,
+    allowedWindows,
+    ...(includedPercent !== undefined ? { includedPercent } : {}),
+    ...(rejected || credits ? { unconfirmed: true as const } : {}),
+  };
+}
+
+/** Merges live turn windows into saved account windows without wiping per-model bars or letting older frames overwrite newer ones. */
+export function mergeClaudeTurnWindows(
+  previous: readonly UsageWindow[],
+  incoming: readonly UsageWindow[],
+  observedAtMs: number,
+  now = Date.now(),
+): UsageWindow[] {
+  const byLabel = new Map<string, UsageWindow>();
+  for (const window of previous) {
+    if (window.resetsAt !== null && window.resetsAt <= now) continue;
+    byLabel.set(window.label, window);
+  }
+  for (const next of incoming) {
+    if (next.resetsAt !== null && next.resetsAt <= now) continue;
+    const prev = byLabel.get(next.label);
+    if (prev) {
+      // Ignore a frame from an earlier reset window or an older parallel turn.
+      if (
+        prev.resetsAt !== null &&
+        next.resetsAt !== null &&
+        prev.resetsAt - next.resetsAt > 1_000
+      ) {
+        continue;
+      }
+      const sameWindow =
+        prev.resetsAt === null ||
+        next.resetsAt === null ||
+        Math.abs(prev.resetsAt - next.resetsAt) <= 1_000;
+      if (sameWindow && observedAtMs < (prev.checkedAt ?? 0)) {
+        continue;
+      }
+    }
+    byLabel.set(next.label, { ...next, checkedAt: observedAtMs });
+  }
+  return [...byLabel.values()];
+}
+
 const usageWindowSchema = z
   .object({ utilization: z.number().nullable(), resets_at: z.string().nullish() })
   .nullish();
@@ -624,19 +729,23 @@ const loginSchema = z.object({
     expiresAt: z.number().nullish(),
     refreshToken: z.string().nullish().catch(null),
     refreshTokenExpiresAt: z.number().nullish().catch(null),
+    scopes: z.array(z.string()).nullish().catch(null),
   }),
 });
 
-// A profile's full login, as Claude Code saved it (`readLogin`). Null when it can't be read, or its access token has
-// expired and Claude Code renews it on the account's next turn (#1206). False when Claude Code can't use or renew it:
-// its tokens saved as "", or both expired. Claude Code 2.1.318's own rule, as in provider-claude-code's loginState.
+// A profile's full login, as Claude Code saved it (`readLogin`). Null when it can't be read, lacks the `user:profile`
+// scope these reads need (a long-lived setup token, #4667), or its access token has expired and Claude Code renews it
+// on the account's next turn (#1206). False when Claude Code can't use or renew it: its tokens saved as "", or both
+// expired. Claude Code 2.1.318's own rule, as in provider-claude-code's loginState.
 async function profileToken(profile?: string): Promise<string | null | false> {
   const login = loginSchema.safeParse(await readLogin(profile)).data?.claudeAiOauth;
   if (!login) return null;
   if (!login.accessToken || login.refreshToken === "") return false;
   const now = Date.now();
   if (login.expiresAt == null || now < login.expiresAt)
-    return login.accessToken;
+    return login.scopes && !login.scopes.includes("user:profile")
+      ? null
+      : login.accessToken;
   return login.refreshToken &&
     (login.refreshTokenExpiresAt == null || now < login.refreshTokenExpiresAt)
     ? null
@@ -805,102 +914,27 @@ export async function profilePlan(
   return { plan, tier, org: organization.uuid ?? null };
 }
 
-// One-year setup tokens can't read /api/oauth/usage (it needs user:profile),
-// but every Claude reply carries the account's limits in its headers, even a 429.
-// OAuth replies need the Claude Code system prompt, or Anthropic answers 429.
-// An account with a full login (`profile`) reads /api/oauth/usage first.
-// A short error there keeps the last bars (`previous`): this check would drop each model's row.
-// A full login Claude Code can't renew still gets this check's bars, with `loginEnded`.
+// Full logins (`profile`) read /api/oauth/usage (including per-model limits like Fable).
+// Setup-token-only logins (no `profile`) and expired full logins never send fake /v1/messages pings:
+// their bars update passively from real turns (`rate_limit_event`) and keep saved bars in between.
 export async function claudeUsage(
-  secret: Secret,
   profile?: string,
   previous?: ClaudeUsage,
-): Promise<ClaudeUsage> {
-  const full: ClaudeUsage | null = profile
-    ? await profileUsage(profile).catch((error) => {
-        if (previous) {
-          return {
-            windows: previous.windows,
-            credits: previous.credits,
-            unconfirmed: true as const,
-          };
-        }
-        if (error instanceof ClaudeThrottledError) throw error;
-        return null;
-      })
-    : null;
-  if (full && !full.loginEnded) return full;
-  if (!full?.loginEnded) return tokenUsage(secret);
-  // Claude Code can't renew the full login: a failed check here must not hide that (#2678).
-  return {
-    ...(await tokenUsage(secret).catch(() => full)),
-    loginEnded: true,
-  };
-}
-
-async function tokenUsage(secret: Secret): Promise<ClaudeUsage> {
-  const response = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${secret.accessToken}`,
-      "anthropic-beta": "oauth-2025-04-20",
-      "anthropic-version": "2023-06-01",
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      model: "claude-haiku-5-5",
-      max_tokens: 1,
-      system: "You are Claude Code, Anthropic's official CLI for Claude.",
-      messages: [{ role: "user", content: "hi" }],
-    }),
-    signal: AbortSignal.timeout(15_000),
-  });
-  await response.body?.cancel();
-  if (response.status === 401)
-    throw new SignInAgainError("Claude rejected this login. Sign in again.");
-  const windows = (
-    [
-      ["Five-hour limit", "5h"],
-      ["Weekly limit", "7d"],
-    ] as const
-  ).flatMap(([label, key]) => {
-    const used = response.headers.get(`${LIMITS}-${key}-utilization`);
-    if (!used?.trim() || !Number.isFinite(Number(used))) return [];
-    return [
-      {
-        label,
-        usedPercent: Number(used) * 100,
-        resetsAt: readReset(response.headers.get(`${LIMITS}-${key}-reset`)),
-      },
-    ];
-  });
-  const overage = response.headers.get(`${LIMITS}-overage-status`);
-  const allowedWindows = response.ok
-    ? (
-        [
-          ["five_hour", "5h"],
-          ["seven_day", "7d"],
-          ["seven_day_overage_included", "7d_oi"],
-          ["overage", "overage"],
-        ] as const
-      ).flatMap(([windowKey, header]) => {
-        const status = response.headers.get(`${LIMITS}-${header}-status`);
-        return status === "allowed" || status === "allowed_warning" ? [windowKey] : [];
-      })
-    : [];
-  if (windows.length === 0 && !allowedWindows.length)
-    throw new Error(`Claude usage failed (HTTP ${response.status}).`);
-  const rejected = response.headers.get(`${LIMITS}-status`) === "rejected";
-  const credits =
-    response.headers.get(`${LIMITS}-overage-in-use`) === "true" ||
-    ((overage === "allowed" || overage === "allowed_warning") &&
-      (rejected || windows.some((window) => window.usedPercent >= 100)));
-  return {
-    windows,
-    credits: credits ? { detail: null } : null,
-    allowedWindows,
-    ...(!response.ok || rejected || credits ? { unconfirmed: true as const } : {}),
-  };
+): Promise<ClaudeUsage | null> {
+  if (!profile) return null;
+  try {
+    return await profileUsage(profile);
+  } catch (error) {
+    if (previous) {
+      return {
+        windows: previous.windows,
+        credits: previous.credits,
+        unconfirmed: true as const,
+      };
+    }
+    if (error instanceof ClaudeThrottledError) throw error;
+    return null;
+  }
 }
 
 export type MacClaude = { email: string; org: string | null };

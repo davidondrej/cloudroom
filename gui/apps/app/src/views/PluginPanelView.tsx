@@ -1,8 +1,8 @@
 import { PageShell } from "@/components/ui/page-shell.js";
 import { EmptyStatePanel } from "@cloudroom/shared-ui/empty-state";
 import { PluginSlotMount } from "@/components/plugin/PluginSlotMount";
-import { usePluginFrontendsSettled } from "@/lib/plugin-frontend-boot-state";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { usePluginFrontendsSettled } from "@/lib/plugins/boot-state";
+import { usePluginSlots } from "@/lib/plugins/slots";
 
 const PLUGIN_PANEL_TOP_PADDING_CLASS =
   "room-zoom pt-[calc(var(--room-app-chrome-row-height)/var(--room-desktop-zoom,1)+1rem)] md:pt-[calc(var(--room-app-chrome-row-height)/var(--room-desktop-zoom,1)+1.25rem)]";

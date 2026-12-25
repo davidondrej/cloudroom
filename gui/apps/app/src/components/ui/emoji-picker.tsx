@@ -1,43 +1,63 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
-import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   Popover,
   PopoverContent,
   PopoverTrigger,
 } from "@cloudroom/shared-ui/popover";
-import type { AppShortcutPresentation } from "../../lib/app-keybindings";
+import type { AppShortcutPresentation } from "@/lib/settings/shortcuts";
 import type { EMOJI_GROUPS } from "../../lib/emoji-data";
 
-type EmojiGroups = typeof EMOJI_GROUPS;
-type Emoji = EmojiGroups[number][1][number];
+type Emoji = (typeof EMOJI_GROUPS)[number][1][number];
 
-// One tab icon per Unicode group, in emoji-data.ts order.
-const GROUP_ICONS = ["😀", "👋", "🐻", "🍔", "✈️", "⚽", "💡", "🔣", "🏁"];
+// One full row of the grid.
+const MAX_RECENT_EMOJIS = 8;
+const RECENT_EMOJIS_STORAGE_KEY = "room.recentEmojis";
 
 // Loaded on first open so the 100 KB list stays out of the main bundle.
-let emojiGroupsPromise: Promise<EmojiGroups> | null = null;
-function loadEmojiGroups() {
-  emojiGroupsPromise ??= import("../../lib/emoji-data").then(
-    (module) => module.EMOJI_GROUPS,
+let emojisPromise: Promise<Emoji[]> | null = null;
+function loadEmojis() {
+  emojisPromise ??= import("../../lib/emoji-data").then((module) =>
+    module.EMOJI_GROUPS.flatMap(([, emojis]) => emojis),
   );
-  return emojiGroupsPromise;
+  return emojisPromise;
+}
+
+function readRecentEmojis(): string[] {
+  try {
+    const parsed: unknown = JSON.parse(
+      localStorage.getItem(RECENT_EMOJIS_STORAGE_KEY) ?? "[]",
+    );
+    return Array.isArray(parsed)
+      ? parsed.filter((item) => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentEmoji(emoji: string): void {
+  const recents = [
+    emoji,
+    ...readRecentEmojis().filter((item) => item !== emoji),
+  ].slice(0, MAX_RECENT_EMOJIS);
+  try {
+    localStorage.setItem(RECENT_EMOJIS_STORAGE_KEY, JSON.stringify(recents));
+  } catch {}
 }
 
 // Ranks exact names first, then name matches, then keyword matches.
-function searchEmojis(groups: EmojiGroups, query: string): Emoji[] {
+function searchEmojis(emojis: Emoji[], query: string): Emoji[] {
   const normalized = query.trim().toLowerCase();
   const terms = normalized.split(/\s+/);
   const tiers: Emoji[][] = [[], [], []];
-  for (const [, emojis] of groups) {
-    for (const emoji of emojis) {
-      const name = ` ${emoji[1].toLowerCase()}`;
-      const has = (text: string) =>
-        terms.every((term) => text.includes(` ${term}`));
-      if (!has(`${name} ${emoji[2]}`)) continue;
-      tiers[name === ` ${normalized}` ? 0 : has(name) ? 1 : 2]!.push(emoji);
-    }
+  for (const emoji of emojis) {
+    const name = ` ${emoji[1].toLowerCase()}`;
+    const has = (text: string) =>
+      terms.every((term) => text.includes(` ${term}`));
+    if (!has(`${name} ${emoji[2]}`)) continue;
+    tiers[name === ` ${normalized}` ? 0 : has(name) ? 1 : 2]!.push(emoji);
   }
   return tiers.flat();
 }
@@ -61,53 +81,35 @@ export function EmojiPicker({
   onPick,
   disabled,
 }: EmojiPickerProps) {
-  const [groups, setGroups] = useState<EmojiGroups | null>(null);
+  const [emojis, setEmojis] = useState<Emoji[] | null>(null);
   const [query, setQuery] = useState("");
-  const [hovered, setHovered] = useState<Emoji | null>(null);
-  const [activeGroup, setActiveGroup] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    if (open && !groups) void loadEmojiGroups().then(setGroups);
-  }, [open, groups]);
+    if (open && !emojis) void loadEmojis().then(setEmojis);
+  }, [open, emojis]);
 
-  const results = groups && query.trim() ? searchEmojis(groups, query) : null;
-  const preview = hovered ?? results?.[0] ?? null;
+  const results = emojis && query.trim() ? searchEmojis(emojis, query) : null;
+  const recents = useMemo(
+    () =>
+      open && emojis
+        ? readRecentEmojis().flatMap((recent) =>
+            emojis.filter((emoji) => emoji[0] === recent),
+          )
+        : [],
+    [open, emojis],
+  );
 
   const pick = (emoji: string) => {
+    saveRecentEmoji(emoji);
     onPick(emoji);
     handleOpenChange(false);
   };
 
   const handleOpenChange = (next: boolean) => {
     onOpenChange(next);
-    if (next) return;
-    setQuery("");
-    setHovered(null);
-    setActiveGroup(0);
-  };
-
-  const scrollToGroup = (index: number) => {
-    const section = scrollRef.current?.querySelector<HTMLElement>(
-      `[data-emoji-group="${index}"]`,
-    );
-    if (scrollRef.current && section) {
-      scrollRef.current.scrollTop = section.offsetTop;
-    }
-    setActiveGroup(index);
-  };
-
-  const handleScroll = () => {
-    const container = scrollRef.current;
-    if (!container || results) return;
-    const sections =
-      container.querySelectorAll<HTMLElement>("[data-emoji-group]");
-    let current = 0;
-    sections.forEach((section, index) => {
-      if (section.offsetTop <= container.scrollTop + 8) current = index;
-    });
-    setActiveGroup(current);
+    if (!next) setQuery("");
   };
 
   const renderEmoji = (emoji: Emoji) => (
@@ -115,8 +117,7 @@ export function EmojiPicker({
       key={emoji[0]}
       type="button"
       aria-label={emoji[1]}
-      className="flex h-9 items-center justify-center rounded-md text-[22px] leading-none transition-colors hover:bg-state-hover"
-      onMouseEnter={() => setHovered(emoji)}
+      className="flex h-8 items-center justify-center rounded-md text-[19px] leading-none transition-colors hover:bg-state-hover"
       onClick={() => pick(emoji[0])}
     >
       {emoji[0]}
@@ -155,13 +156,13 @@ export function EmojiPicker({
             searchRef.current?.focus();
           }
         }}
-        className="flex w-[348px] flex-col overflow-hidden rounded-xl p-0 sm:max-h-[max(12rem,50dvh-6rem)]"
+        className="flex w-[284px] flex-col overflow-hidden rounded-xl p-0 sm:max-h-[max(12rem,50dvh-6rem)]"
         onCloseAutoFocus={(event) => event.preventDefault()}
       >
-        <div className="relative border-b border-border p-1.5">
+        <div className="relative shrink-0 p-2 pb-1">
           <Icon
             name="Search"
-            className="pointer-events-none absolute left-4 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
+            className="pointer-events-none absolute left-4.5 top-1/2 mt-0.5 size-3.5 -translate-y-1/2 text-muted-foreground"
           />
           <Input
             ref={searchRef}
@@ -172,7 +173,6 @@ export function EmojiPicker({
             spellCheck={false}
             onChange={(event) => {
               setQuery(event.target.value);
-              setHovered(null);
               if (scrollRef.current) scrollRef.current.scrollTop = 0;
             }}
             onKeyDown={(event) => {
@@ -181,72 +181,31 @@ export function EmojiPicker({
               event.stopPropagation();
               if (results?.[0]) pick(results[0][0]);
             }}
-            className="h-8 border-0 bg-transparent pl-8 pr-2 text-sm shadow-none focus-visible:ring-0"
+            className="h-8 rounded-lg border-0 bg-state-hover pl-8 pr-2 text-sm shadow-none focus-visible:ring-0"
           />
         </div>
-        {results ? null : (
-          <div className="flex justify-between border-b border-border px-1.5 py-1">
-            {GROUP_ICONS.map((icon, index) => (
-              <button
-                key={icon}
-                type="button"
-                aria-label={groups?.[index]?.[0] ?? icon}
-                className={cn(
-                  "flex size-8 items-center justify-center rounded-md text-base leading-none opacity-50 grayscale transition hover:opacity-100 hover:grayscale-0",
-                  index === activeGroup &&
-                    "bg-state-hover opacity-100 grayscale-0",
-                )}
-                onClick={() => scrollToGroup(index)}
-              >
-                {icon}
-              </button>
-            ))}
+        {!results && recents.length ? (
+          <div
+            role="group"
+            aria-label="Recent emoji"
+            className="mx-2 grid shrink-0 grid-cols-8 border-b border-border py-1"
+          >
+            {recents.map(renderEmoji)}
           </div>
-        )}
+        ) : null}
         <div
           ref={scrollRef}
-          className="relative h-72 overflow-y-auto overflow-x-hidden overscroll-contain px-1.5 pb-1.5"
-          onScroll={handleScroll}
+          className="h-44 overflow-y-auto overflow-x-hidden overscroll-contain px-2 pb-1.5 pt-1"
           onWheel={(event) => event.stopPropagation()}
-          onMouseLeave={() => setHovered(null)}
         >
-          {!groups ? (
+          {!emojis || results?.length === 0 ? (
             <p className="py-10 text-center text-xs text-muted-foreground">
-              Loading emoji…
+              {emojis ? "No emoji found." : "Loading emoji…"}
             </p>
-          ) : results ? (
-            results.length ? (
-              <div className="grid grid-cols-9 pt-1.5">
-                {results.map(renderEmoji)}
-              </div>
-            ) : (
-              <p className="py-10 text-center text-xs text-muted-foreground">
-                No emoji found.
-              </p>
-            )
           ) : (
-            groups.map(([name, emojis], index) => (
-              <section key={name} data-emoji-group={index}>
-                <h3 className="sticky top-0 z-10 bg-popover px-1 pb-1 pt-2 text-[11px] font-medium text-muted-foreground">
-                  {name}
-                </h3>
-                <div className="grid grid-cols-9">
-                  {emojis.map(renderEmoji)}
-                </div>
-              </section>
-            ))
-          )}
-        </div>
-        <div className="flex h-11 shrink-0 items-center gap-2 border-t border-border px-3">
-          {preview ? (
-            <>
-              <span className="text-2xl leading-none">{preview[0]}</span>
-              <span className="truncate text-xs text-muted-foreground">
-                {preview[1]}
-              </span>
-            </>
-          ) : (
-            <span className="text-xs text-muted-foreground">Pick an emoji</span>
+            <div className="grid grid-cols-8">
+              {(results ?? emojis).map(renderEmoji)}
+            </div>
           )}
         </div>
       </PopoverContent>

@@ -1,6 +1,6 @@
 import { atom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
-import { createJsonLocalStorage } from "@/lib/browser-storage";
+import { createJsonLocalStorage } from "@/lib/settings/storage";
 
 const REMEMBERED_PICKS = 30;
 const MIN_PICKS_TO_MOVE_UP = 3;

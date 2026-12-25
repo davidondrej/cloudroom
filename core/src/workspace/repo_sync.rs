@@ -80,7 +80,8 @@ if [ "$mine" != "$(git rev-list --count HEAD "^$target")" ]; then
   say foreign "${other:-another branch}"
 fi
 g add -A >/dev/null 2>&1 || say busy add
-# Secrets by name (no content scan), and files GitHub refuses (100 MB; 50 MB leaves room), stay out.
+# Secrets by name (no content scan), and files GitHub refuses (100 MB; 50 MB leaves room), stay out. Take over leaves
+# out the same names (web/lib/handoff.ts); a web test keeps the two lists equal.
 git diff --cached --name-only -z --diff-filter=AMR | while IFS= read -r -d '' f; do
   case "/$f" in
     */.env.example|*/.env.sample|*/.env.template|*/.env.dist) continue ;;

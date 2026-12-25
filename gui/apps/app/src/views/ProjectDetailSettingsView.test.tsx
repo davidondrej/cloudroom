@@ -13,13 +13,13 @@ import type { Host, ProjectExecutionDefaults } from "@cloudroom/domain";
 import { makeHost } from "@cloudroom/test-helpers/domain-fixtures";
 import { MemoryRouter, Route, Router, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeSystemConfig } from "@/test/fixtures/system-config";
-import { SETTINGS_PROJECT_ROUTE_PATH } from "@/lib/route-paths";
+import { SETTINGS_PROJECT_ROUTE_PATH } from "@cloudroom/client-core";
 import { ProjectDetailSettingsView } from "./ProjectDetailSettingsView";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     hosts: {
       cloneDefaultPath: vi.fn(),
@@ -38,7 +38,7 @@ vi.mock("@/lib/sdk", () => ({
   },
 }));
 
-vi.mock("@/lib/ws", () => ({
+vi.mock("@/lib/net/socket", () => ({
   wsManager: { subscribe: vi.fn(), unsubscribe: vi.fn() },
 }));
 

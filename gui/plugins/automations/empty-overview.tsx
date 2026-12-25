@@ -68,7 +68,7 @@ function StarterCard({
       className={cn(
         "relative flex min-w-0 flex-col rounded-xl border bg-surface-raised px-4 pt-3.5 pb-3 transition-colors",
         highlight
-          ? "border-primary/45 hover:border-primary/70"
+          ? "border-foreground/25 hover:border-foreground/40"
           : "border-foreground/10 hover:border-foreground/20",
       )}
     >
@@ -90,7 +90,7 @@ function StarterCard({
                 className={cn(
                   "inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium",
                   badge.tone === "lime"
-                    ? "border-primary/35 bg-primary/10 text-primary-text"
+                    ? "border-foreground/15 bg-primary/10 text-primary-text"
                     : "border-[#5297ff]/35 bg-[#5297ff]/12 text-[#5297ff]",
                 )}
               >
@@ -414,7 +414,7 @@ export function EmptyLoopsOverview({
           {error && <p role="status" className="mt-2 text-xs text-muted-foreground">{error}</p>}
           {templates.freePlan && target === "cloud" && selectedProject ? (
             <p className="mt-2.5 text-[11.5px] text-subtle-foreground">
-              Cloud runs count toward your 10 free Cloud threads/month.
+              Cloud runs count toward your 10 free Cloud threads.
             </p>
           ) : null}
         </div>

@@ -1,14 +1,11 @@
-import { useContext, useState } from "react";
+import { useCallback, useContext, useState } from "react";
 import type {
-  NewThreadComposerProps as PluginComposerProps,
+  NewThreadComposerProps,
   NewThreadRequest,
 } from "@cloudroom/plugin-sdk";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import {
-  NewThreadComposer,
-  type NewThreadComposerSeed,
-} from "@/components/promptbox/NewThreadComposer";
-import { PluginContext } from "@/components/plugin/plugin-context";
+import { NewThreadComposer } from "@/components/promptbox/NewThreadComposer";
+import { PluginContext } from "./plugin-context";
 
 export function PluginNewThreadComposer({
   defaultProjectId,
@@ -25,62 +22,72 @@ export function PluginNewThreadComposer({
   className,
   draftKey,
   onSubmit,
-}: PluginComposerProps) {
+}: NewThreadComposerProps) {
   const pluginId = useContext(PluginContext);
-  const [pickedProjectId, setPickedProjectId] = useState<string | null>(
-    defaultProjectId ?? null,
-  );
-  const [seededDefaultProjectId, setSeededDefaultProjectId] =
-    useState(defaultProjectId);
-  if (seededDefaultProjectId !== defaultProjectId) {
-    setSeededDefaultProjectId(defaultProjectId);
-    setPickedProjectId(defaultProjectId ?? null);
-  }
+  const [projectChoice, setProjectChoice] = useState<{
+    baseDefault: string | null | undefined;
+    selected: string | null;
+  } | null>(null);
 
-  const seed: NewThreadComposerSeed = {
-    providerId: defaultProviderId,
-    model: defaultModel,
-    reasoningLevel: defaultReasoningLevel,
-    serviceTier: defaultServiceTier,
-    permissionMode: defaultPermissionMode,
-    environment: defaultEnvironment,
-    initialPrompt,
-  };
-  const composerKey = draftKey ?? pluginId ?? "default";
-  const handleSubmit = async (request: NewThreadRequest) => {
-    await onSubmit({
-      ...request,
-      executionInputSources: {
-        ...request.executionInputSources,
-        providerId: "explicit",
-      },
-    });
-  };
+  const projectId =
+    projectChoice !== null && projectChoice.baseDefault === defaultProjectId
+      ? projectChoice.selected
+      : (defaultProjectId ?? null);
+
+  const handleProjectChange = useCallback(
+    (nextProjectId: string | null) => {
+      setProjectChoice({
+        baseDefault: defaultProjectId,
+        selected: nextProjectId,
+      });
+    },
+    [defaultProjectId],
+  );
+
+  const handleSubmit = useCallback(
+    async (request: NewThreadRequest) => {
+      await onSubmit({
+        ...request,
+        executionInputSources: {
+          ...request.executionInputSources,
+          providerId: "explicit",
+        },
+      });
+    },
+    [onSubmit],
+  );
+
+  const containerClass = cn(
+    "flex flex-col",
+    layout === "contained" && "h-full min-h-0 justify-end",
+    className,
+  );
 
   return (
     <NewThreadComposer
-      projectId={pickedProjectId}
-      onProjectChange={setPickedProjectId}
-      draftStorage={{ kind: "plugin-new-thread", key: composerKey }}
+      projectId={projectId}
+      onProjectChange={handleProjectChange}
+      draftStorage={{
+        kind: "plugin-new-thread",
+        key: draftKey ?? pluginId ?? "default",
+      }}
       selectionScope="component-local"
-      seed={seed}
+      seed={{
+        environment: defaultEnvironment,
+        initialPrompt,
+        model: defaultModel,
+        permissionMode: defaultPermissionMode,
+        providerId: defaultProviderId,
+        reasoningLevel: defaultReasoningLevel,
+        serviceTier: defaultServiceTier,
+      }}
       resetKey={defaultProjectId ?? null}
       focusRequest={focusRequest}
       onSubmit={handleSubmit}
     >
       {({ renderPromptBox }) => (
-        <div
-          className={cn(
-            layout === "contained"
-              ? "flex h-full min-h-0 flex-col justify-end"
-              : "flex flex-col",
-            className,
-          )}
-        >
-          {renderPromptBox({
-            placeholder,
-            allowNoProject: true,
-          })}
+        <div className={containerClass}>
+          {renderPromptBox({ allowNoProject: true, placeholder })}
         </div>
       )}
     </NewThreadComposer>

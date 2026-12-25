@@ -28,9 +28,9 @@ import {
 } from "@/hooks/queries/thread-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { usePromptDraftHasInput } from "@/hooks/usePromptDraftStorage";
-import { formatRelativeTime } from "@/lib/relative-time";
-import { getThreadDisplayTitle } from "@/lib/thread-title";
-import { sdk } from "@/lib/sdk";
+import { formatRelativeTime } from "@/lib/threads/time";
+import { getThreadDisplayTitle } from "@/lib/threads/threads";
+import { sdk } from "@/lib/net/sdk";
 
 
 export interface ThreadPaletteNavigationItem {

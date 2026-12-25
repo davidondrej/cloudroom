@@ -1,8 +1,31 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { formatCatalogSnapshot } from "./bridge/catalog-metadata.js";
 import { createPiModelContextWindowResolverFrom } from "./delta-translation.js";
 import { buildPiAvailableModels } from "./model-list.js";
 
 describe("pi model list", () => {
+  it("marks custom Pi models local-only according to their effective endpoint", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-catalog-"));
+    try {
+      const file = join(dir, "models.json");
+      writeFileSync(file, JSON.stringify({ providers: {
+        custom: { baseUrl: "http://gpu.local", models: [{ id: "remote", baseUrl: "https://api.example.org" }] },
+      } }));
+      const { available } = formatCatalogSnapshot([
+        { provider: "custom", id: "local" },
+        { provider: "custom", id: "remote" },
+        { provider: "other", id: "rpc", baseUrl: "http://localhost:9000" },
+      ], file, undefined);
+      expect(available.models.filter((m) => m.localOnly).map((m) => m.id).sort()).toEqual(["custom/local", "other/rpc"]);
+      expect(available.models.find((m) => m.id === "custom/remote")).toBeDefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("exposes off as none without changing models that lack off", () => {
     const { models } = buildPiAvailableModels({
       models: [
@@ -47,6 +70,37 @@ describe("pi model list", () => {
       supportedReasoningEfforts: [{ reasoningEffort: "none" }],
       defaultReasoningEffort: "none",
     });
+  });
+
+  it("offers None and Medium only on Ollama reasoning models among local ones (#4111)", () => {
+    const local = (provider: string, id: string, reasoning: boolean) => ({
+      id,
+      name: id,
+      provider,
+      reasoning,
+      input: ["text"],
+      supportedThinkingLevels: ["off"],
+    });
+    const { models } = buildPiAvailableModels({
+      models: [
+        local("ollama", "qwen3:8b", true),
+        local("ollama", "llama3.2:3b", false),
+        local("llamacpp", "qwen3-8b", true),
+        local("lmstudio", "qwen3-8b", true),
+      ],
+    });
+
+    expect(
+      models.map((model) => [
+        model.supportedReasoningEfforts.map((effort) => effort.reasoningEffort),
+        model.defaultReasoningEffort,
+      ]),
+    ).toEqual([
+      [["none", "medium"], "medium"],
+      [["none"], "none"],
+      [["none"], "none"],
+      [["none"], "none"],
+    ]);
   });
 
   it("routes dated Pi versions to the selected-only bucket", () => {

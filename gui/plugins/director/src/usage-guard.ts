@@ -29,7 +29,7 @@ export interface GuardAccount {
 
 export const GUARDED_PROVIDERS = ["claude-code", "codex", "acp-antigravity"] as const;
 const GUARDED_SET = new Set<string>(GUARDED_PROVIDERS);
-const PROVIDER_LABELS: Record<string, string> = { "claude-code": "Claude", codex: "Codex", "acp-antigravity": "Antigravity" };
+const PROVIDER_LABELS: Record<string, string> = { "claude-code": "Claude", codex: "Codex", "acp-antigravity": "Antigravity", uncensored: "Uncensored" };
 const USAGE_MAX_AGE_MS = 15 * 60_000;
 const FALLBACK_CACHE_MS = 10 * 60_000;
 const RPC_TIMEOUT_MS = 5_000;

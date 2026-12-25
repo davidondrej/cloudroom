@@ -61,6 +61,6 @@ export const firstLoad = (app: string, code: string, verifier: string) => ({
   headers: { "content-type": "application/x-www-form-urlencoded", "x-cloudroom-app": "1" },
 });
 
-/** Messages go to Anthropic or OpenAI through the agent the user picks (App Review 5.1.2(i)): asked once. */
-export const hasConsent = async () => (await SecureStore.getItemAsync(CONSENT).catch(() => null)) === "1";
-export const giveConsent = () => SecureStore.setItemAsync(CONSENT, "1");
+/** Messages go to the picked agent's AI provider (App Review 5.1.2(i)): asked once per disclosure version. */
+export const hasConsent = async () => (await SecureStore.getItemAsync(CONSENT).catch(() => null)) === "2";
+export const giveConsent = () => SecureStore.setItemAsync(CONSENT, "2");

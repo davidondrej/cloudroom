@@ -9,8 +9,8 @@ import type {
   ThreadWithIncludesResponse,
 } from "@cloudroom/server-contract";
 import { COMPACT_VIEWPORT_QUERY } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import * as api from "@/lib/api";
-import { sdk } from "@/lib/sdk";
+import * as api from "@/lib/net/http";
+import { sdk } from "@/lib/net/sdk";
 import { makeThreadListEntry } from "@cloudroom/test-helpers/domain-fixtures";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { ARCHIVED_THREADS_PAGE_SIZE } from "./archived-threads-page-size";
@@ -47,15 +47,15 @@ import {
   makeThreadTimelineResponse,
 } from "@/test/fixtures/thread-responses";
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/lib/net/http", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/net/http")>();
   return {
     ...actual,
     getThreadHostFilePreview: vi.fn(),
   };
 });
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     threads: {
       get: vi.fn(),

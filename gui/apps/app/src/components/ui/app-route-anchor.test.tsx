@@ -30,7 +30,8 @@ import {
 const openPaneContentInSplit = vi.hoisted(() => vi.fn());
 const getDesktopBrowserApi = vi.hoisted(() => vi.fn<() => unknown>(() => null));
 
-vi.mock("@/lib/split-layout/openPaneContentInSplit", () => ({
+vi.mock("@/lib/split/open", async (original) => ({
+  ...(await original<object>()),
   openPaneContentInSplit,
 }));
 vi.mock("@/lib/room-desktop", () => ({

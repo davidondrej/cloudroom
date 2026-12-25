@@ -8,7 +8,7 @@ import type { ExecutionControlsProps } from "@/components/promptbox/ExecutionCon
 import type { FollowUpComposerProps } from "@/components/promptbox/FollowUpPromptBox";
 import type { PluginComposerHost } from "@/components/plugin/plugin-composer-host";
 import { getPromptDraftAccessor } from "@/hooks/usePromptDraftStorage";
-import { HttpError } from "@/lib/api";
+import { HttpError } from "@/lib/net/http";
 import { EmbeddedThreadChat } from "./EmbeddedThreadChat";
 
 const mocks = vi.hoisted(() => ({
@@ -206,6 +206,7 @@ vi.mock("@/components/thread/timeline", () => ({
             {row.text}
           </div>
         ))}
+        {props.trailingContent as ReactNode}
       </div>
     );
   },
@@ -216,9 +217,13 @@ vi.mock("@/components/ui/app-toast", () => ({
   appToast: { error: vi.fn() },
 }));
 
+vi.mock("@/components/promptbox/banner/CloudClaudeStrip", () => ({
+  useLocalThreadAuthGate: () => ({ blockedReason: null, header: undefined }),
+}));
+
 vi.mock("@/hooks/useThreadCreationOptions", () => ({
   useThreadCreationOptions: () => ({
-    executionOptionsRouting: undefined,
+    executionOptionsRouting: {},
     selectedProviderId: mocks.threadProviderId,
     setProviderModelReasoning: mocks.setProviderModelReasoning,
     providerOptions: mocks.providerOptions,
@@ -255,6 +260,7 @@ vi.mock("@/hooks/queries/cloudroom-queries", () => ({
     isLoading: false,
   }),
   useCloudroomConnection: () => ({ data: undefined }),
+  useStoringAccount: () => null,
   useRetryCloudStart: () => ({ mutate: vi.fn(), isPending: false, error: null }),
   useSetCloudReasoning: () => ({
     mutate: mocks.setCloudReasoningMutate,
@@ -407,6 +413,7 @@ vi.mock("@/hooks/mutations/thread-runtime-mutations", () => ({
 
 vi.mock("@/hooks/mutations/thread-state-mutations", () => ({
   useSaveThreadModel: () => ({ save: vi.fn().mockResolvedValue(undefined), pendingModel: null }),
+  useThreadSpeed: (_id: string, saved: unknown) => [saved, vi.fn()],
   useMarkThreadRead: () => ({ mutate: mocks.markThreadReadMutate }),
   useUpdateThread: () => ({
     mutate: mocks.updateThreadMutate,
@@ -767,7 +774,7 @@ describe("EmbeddedThreadChat", () => {
     expect(screen.getByTestId("embedded-chat-composer").hidden).toBe(true);
   });
 
-  it("keeps the composer and attached queue for a chat-card plugin request", () => {
+  it("shows a chat-card plugin request in the chat and keeps the composer and attached queue", () => {
     mocks.pendingInteractions = [
       {
         id: "int_2",
@@ -780,7 +787,9 @@ describe("EmbeddedThreadChat", () => {
 
     renderEmbeddedChat({ threadId: "thr_side_chat" });
 
-    expect(screen.queryByTestId("pending-interaction-banner")).toBeNull();
+    expect(screen.getByTestId("pending-interaction-banner").textContent).toBe(
+      "thr_side_chat",
+    );
     expect(screen.getByTestId("embedded-chat-composer").hidden).toBe(false);
     expect(
       screen

@@ -41,7 +41,9 @@ import { promises as originalFs } from "original-fs";
 import {
   APP_SURFACE_DESKTOP,
   APP_SURFACE_ENV_NAME,
+  APP_SURFACE_HEADER_NAME,
 } from "@cloudroom/config/app-surface";
+import { isLoopbackHostname } from "@cloudroom/config/loopback";
 import {
   createHumanClickSigner,
   HUMAN_CLICK_PUBLIC_KEY_ENV,
@@ -57,6 +59,7 @@ import {
   type RoomDesktopWindowState,
 } from "@cloudroom/desktop-contract";
 import { stopManagedLlamaServer } from "@cloudroom/process-utils/local-models";
+import { installWindowsProgramSearchGuard } from "@cloudroom/process-utils/windows";
 import {
   installSocketTypeOfServiceGuard,
   raiseAutoSelectFamilyAttemptTimeout,
@@ -106,7 +109,11 @@ import {
 } from "./desktop-app-window-policy.js";
 import { createLocalViewUrl, STARTUP_RETRY_CHANNEL } from "./local-view.js";
 import { installApplicationMenu } from "./menu.js";
-import { noteQuit, startMacVitals } from "./mac-vitals.js";
+import { noteQuit, startDesktopVitals } from "./desktop-vitals.js";
+import {
+  createRecordingAppDetector,
+  type RecordingAppDetector,
+} from "./recording-apps.js";
 import {
   DEFAULT_APPLICATION_MENU_ACCELERATORS,
   resolveApplicationMenuAccelerators,
@@ -180,7 +187,7 @@ import {
   type DesktopAboutFacts,
 } from "./desktop-about-panel.js";
 import { registerDesktopContextMenu } from "./desktop-context-menu.js";
-import { buildBackendCrashLogs, captureBackendLogStart, isSessionEnding, saveCrash, startCrashReports, startProcessMetricsLog, watchWindowCrashes } from "./desktop-crash-report.js";
+import { buildBackendCrashLogs, captureBackendLogStart, detectDesktopGraphicsEnv, isSessionEnding, saveCrash, startCrashReports, startProcessMetricsLog, watchWindowCrashes } from "./desktop-crash-report.js";
 import {
   getDesktopVersion,
   resolveRoomDesktopPlatform,
@@ -247,6 +254,7 @@ import {
   ROOM_DESKTOP_CLOSE_WINDOW_REQUEST_CHANNEL,
   ROOM_DESKTOP_CLOSE_WINDOW_RESPONSE_CHANNEL,
   ROOM_DESKTOP_REPORT_FREEZES_CHANNEL,
+  ROOM_DESKTOP_SET_RECORDING_DETECT_CHANNEL,
   ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL,
   ROOM_DESKTOP_GET_WINDOW_STATE_CHANNEL,
   ROOM_DESKTOP_OPEN_LINK_CHANNEL,
@@ -277,6 +285,7 @@ import {
   ROOM_DESKTOP_BROWSER_TARGET_CHANNEL,
   ROOM_DESKTOP_BROWSER_GET_CONTROL_CHANNEL,
   ROOM_DESKTOP_BROWSER_RELEASE_CONTROL_CHANNEL,
+  ROOM_DESKTOP_BROWSER_STILL_CHANNEL,
   ROOM_DESKTOP_BROWSER_LIST_IMPORT_SOURCES_CHANNEL,
   ROOM_DESKTOP_BROWSER_IMPORT_COOKIES_CHANNEL,
   ROOM_DESKTOP_BROWSER_OPEN_FULL_DISK_ACCESS_SETTINGS_CHANNEL,
@@ -325,6 +334,7 @@ import {
   type WindowStateKey,
 } from "./types.js";
 
+installWindowsProgramSearchGuard();
 installSocketTypeOfServiceGuard();
 raiseAutoSelectFamilyAttemptTimeout();
 
@@ -435,7 +445,9 @@ let desktopUpdateService: DesktopUpdateService | null = null;
 let desktopAutoUpdateService: DesktopAutoUpdateService | null = null;
 let openAtLoginState: boolean | undefined;
 let idleInstall: ReturnType<typeof startIdleInstall> | null = null;
-let macVitals: RoomDesktopVitals | undefined;
+let desktopVitals: RoomDesktopVitals | undefined;
+let detectedRecordingApp: string | null = null;
+let recordingAppDetector: RecordingAppDetector | null = null;
 let currentRuntime: DesktopRuntime | null = null;
 let shellPathReady: Promise<void> = Promise.resolve();
 
@@ -633,8 +645,9 @@ function getCurrentDesktopInfo(): RoomDesktopInfo | null {
     computers: describeComputers(),
     ...(updateNeedsMove ? { installNeedsMove: true } : {}),
     ...(openAtLoginState !== undefined ? { openAtLogin: openAtLoginState } : {}),
+    recordingApp: detectedRecordingApp,
     serverDaemonLogsAvailable: shouldEnableServerDaemonLogsMenu(),
-    ...(macVitals ? { vitals: macVitals } : {}),
+    ...(desktopVitals ? { vitals: desktopVitals } : {}),
   };
 }
 
@@ -2317,21 +2330,28 @@ function handleBeforeQuit(event: Event): void {
 }
 
 async function finishQuit(): Promise<void> {
-  desktopBrowserBrokerClient?.stop();
-  desktopBrowserBroker?.dispose();
-  stopSystemConfigSync();
-  stopLocalAlertSync();
-  desktopUpdateService?.stop();
-  desktopAutoUpdateService?.stop();
-  idleInstall?.stop();
-  desktopBrowserViewManager?.destroyAll();
-  await desktopWindowFactory?.persistOpenWindows();
-  // The next launch tells these threads how long the quit stopped them. Never holds the quit up for more than 2 s.
-  if (process.platform === "darwin" && currentRuntime?.ownership === "spawned") {
-    const working = runningLocalThreadIds(currentRuntime.serverUrl).then((threads) => noteQuit(quitFile(), threads));
-    await Promise.race([working, new Promise((resolve) => setTimeout(resolve, 2_000))]).catch(() => undefined);
+  try {
+    desktopBrowserBrokerClient?.stop();
+    desktopBrowserBroker?.dispose();
+    stopSystemConfigSync();
+    stopLocalAlertSync();
+    desktopUpdateService?.stop();
+    desktopAutoUpdateService?.stop();
+    idleInstall?.stop();
+    desktopBrowserViewManager?.destroyAll();
+    await desktopWindowFactory?.persistOpenWindows().catch((error: unknown) => {
+      desktopLogger.warn(
+        `Could not save window state during quit: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+    // The next launch tells these threads how long the quit stopped them. Never holds the quit up for more than 2 s.
+    if (process.platform === "darwin" && currentRuntime?.ownership === "spawned") {
+      const working = runningLocalThreadIds(currentRuntime.serverUrl).then((threads) => noteQuit(quitFile(), threads));
+      await Promise.race([working, new Promise((resolve) => setTimeout(resolve, 2_000))]).catch(() => undefined);
+    }
+  } finally {
+    await stopOwnedRuntime();
   }
-  await stopOwnedRuntime();
 }
 
 const quitFile = () => join(app.getPath("userData"), "quit-with-agents.json");
@@ -2688,6 +2708,10 @@ function registerDesktopUpdateIpc(): void {
     if (!isAppWindowMainFrameSender(event) || typeof payload !== "number" || !Number.isFinite(payload)) return;
     rendererAutoRefresh?.reportFreezes(event.sender.id, payload);
   });
+  ipcMain.on(ROOM_DESKTOP_SET_RECORDING_DETECT_CHANNEL, (event, payload) => {
+    if (!isAppWindowMainFrameSender(event) || typeof payload !== "boolean") return;
+    recordingAppDetector?.setEnabled(payload);
+  });
   ipcMain.on(ROOM_DESKTOP_VOICE_ACTIVE_CHANNEL, (event, payload) => {
     if (!isAppWindowMainFrameSender(event) || typeof payload !== "boolean") return;
     if (payload) activeVoiceWebContentsIds.add(event.sender.id);
@@ -2827,7 +2851,10 @@ async function startOwnedRuntime(
       return;
     }
     setCurrentRuntime(null);
-    saveCrash({ what: "backend", reason: formatExitResult(exit), exit_code: exit.code, logs: buildBackendCrashLogs(roomProcess.logs.text(), { offsets: backendLogOffsets }), attempt });
+    // Clean exits and Windows session-end termination (0x40010004) are not crashes.
+    if (exit.code !== 0 && exit.code !== 1073807364) {
+      saveCrash({ what: "backend", reason: formatExitResult(exit), exit_code: exit.code, logs: buildBackendCrashLogs(roomProcess.logs.text(), { offsets: backendLogOffsets }), attempt });
+    }
     // Before it was ready, the start below shows the error or tries again.
     if (!ready) return;
     // A crash while windows still restore shows once they exist.
@@ -3324,6 +3351,9 @@ async function runDesktopApp(): Promise<void> {
         const runtimeUrl = currentRuntime?.serverUrl ?? null;
         if (!canQuitNow(runtimeUrl, retry)) event.preventDefault();
       });
+      browserWindow.on("query-session-end", () => {
+        void desktopWindowFactory?.persistOpenWindows().catch(() => undefined);
+      });
       browserWindow.on("session-end", allowQuitWithoutAsking);
     }
     if (desktopBrowserViewManager === null) {
@@ -3345,6 +3375,7 @@ async function runDesktopApp(): Promise<void> {
     state: createDesktopShutdownState(),
     async stopOwnedRuntime() {
       quitting = true;
+      await desktopWindowFactory?.persistOpenWindows().catch(() => undefined);
       await stopOwnedRuntime();
     },
   });
@@ -3755,13 +3786,16 @@ async function runDesktopApp(): Promise<void> {
       },
     });
   }
+  recordingAppDetector = createRecordingAppDetector((name) => {
+    detectedRecordingApp = name;
+    sendDesktopInfoChanged();
+  });
+  app.once("will-quit", () => recordingAppDetector?.stop());
   registerDesktopUpdateIpc();
-  if (process.platform === "darwin") {
-    startMacVitals((vitals) => {
-      macVitals = vitals;
-      sendDesktopInfoChanged();
-    }, { working: async () => (currentRuntime ? runningLocalThreadIds(currentRuntime.serverUrl) : []), quitFile: quitFile() });
-  }
+  startDesktopVitals((vitals) => {
+    desktopVitals = vitals;
+    sendDesktopInfoChanged();
+  }, { working: async () => (currentRuntime ? runningLocalThreadIds(currentRuntime.serverUrl) : []), quitFile: quitFile() });
   desktopBrowserViewManager = createDesktopBrowserViewManager({
     sessionDataPath: app.getPath("sessionData"),
     dispatchAppShortcut(target) {
@@ -3867,6 +3901,19 @@ async function runDesktopApp(): Promise<void> {
         : null;
     },
   );
+  ipcMain.handle(
+    ROOM_DESKTOP_BROWSER_STILL_CHANNEL,
+    (event, payload: unknown) => {
+      const parsed = roomDesktopBrowserTabRefSchema.safeParse(payload);
+      const hostWindow = BrowserWindow.fromWebContents(event.sender);
+      return parsed.success && hostWindow && isPrivilegedAppSender(event)
+        ? (desktopBrowserViewManager?.captureStill({
+            hostWindow,
+            tabId: parsed.data.tabId,
+          }) ?? null)
+        : null;
+    },
+  );
   ipcMain.on(
     ROOM_DESKTOP_BROWSER_RELEASE_CONTROL_CHANNEL,
     (event, payload: unknown) => {
@@ -3914,9 +3961,26 @@ async function runDesktopApp(): Promise<void> {
     powerMonitor.on("lock-screen", () => rendererAutoRefresh?.onPowerEvent("lock-screen"));
     powerMonitor.on("resume", () => rendererAutoRefresh?.onPowerEvent("resume"));
   }
-  startProcessMetricsLog(writeDesktopLog, (metrics) =>
-    rendererAutoRefresh?.onMetrics(metrics),
-  );
+  startProcessMetricsLog(writeDesktopLog, (metrics, elapsedMs) => {
+    rendererAutoRefresh?.onMetrics(metrics);
+    // Skip gaps after sleep. Only the local backend aggregates Electron's share of total CPU.
+    if (!currentRuntime || !metrics.length || elapsedMs <= 0 || elapsedMs > 45_000) return;
+    const url = new URL("/api/v1/perf", currentRuntime.serverUrl);
+    if (!isLoopbackHostname(url.hostname)) return;
+    const cpu = metrics.reduce((sum, m) => sum + m.cpu.percentCPUUsage, 0);
+    if (!Number.isFinite(cpu) || cpu < 0) return;
+    let graphicsEnv = {};
+    try {
+      graphicsEnv = detectDesktopGraphicsEnv(app.getGPUFeatureStatus());
+    } catch {}
+    void localServerFetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", [APP_SURFACE_HEADER_NAME]: APP_SURFACE_DESKTOP },
+      body: JSON.stringify({ desktopCpuPct: Math.min(cpu, 100), elapsedMs, ...graphicsEnv }),
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    }).catch(() => {});
+  });
   const browserWindowCreator: DesktopBrowserWindowCreator = {
     create(options) {
       const window = new BrowserWindow(options);
@@ -3957,7 +4021,7 @@ async function runDesktopApp(): Promise<void> {
       platform: process.platform,
     }),
     isQuitting() {
-      return quitting;
+      return quitting || isSessionEnding();
     },
     // Only web and mail links. A cloudroom:// link clicked in the app would come straight back to it.
     openExternalUrl(openArgs) {

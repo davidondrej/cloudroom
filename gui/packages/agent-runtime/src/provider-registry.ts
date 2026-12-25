@@ -2,22 +2,29 @@ import {
   createBridgeProtocolAdapter,
   type BridgeProtocolAdapter,
 } from "./bridge-protocol-adapter.js";
-import { resolveBridgeWorkerProcessArgs } from "./shared/bridge-path.js";
 import type { CreateBridgeAdapterOptions } from "./provider-adapter.js";
+import { resolveBridgeWorkerProcessArgs } from "./shared/bridge-path.js";
 
-function buildPluginStaticProviderOptions(
-  options: CreateBridgeAdapterOptions,
-): { staticProviderOptions?: Record<string, unknown> } {
-  const additionalWorkspaceWriteRoots = options.additionalWorkspaceWriteRoots;
-  const staticProviderOptions = {
-    ...options.bridgeLaunch.providerOptions,
-    ...(additionalWorkspaceWriteRoots.length > 0
-      ? { additionalWorkspaceWriteRoots: [...additionalWorkspaceWriteRoots] }
-      : {}),
-  };
-  return Object.keys(staticProviderOptions).length > 0
-    ? { staticProviderOptions }
-    : {};
+function collectPassthroughEnv(
+  keys: readonly string[],
+  overrides: Record<string, string> | undefined,
+): Record<string, string> {
+  const picked = keys.flatMap((key): Array<readonly [string, string]> => {
+    const value = process.env[key];
+    return value ? [[key, value]] : [];
+  });
+  return Object.assign(Object.fromEntries(picked), overrides);
+}
+
+function assembleStaticProviderOptions(
+  launchOptions: Record<string, unknown>,
+  extraWriteRoots: readonly string[],
+): Record<string, unknown> | undefined {
+  const entries = Object.entries(launchOptions);
+  if (extraWriteRoots.length > 0) {
+    entries.push(["additionalWorkspaceWriteRoots", [...extraWriteRoots]]);
+  }
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
 export function createProviderForId(
@@ -25,44 +32,38 @@ export function createProviderForId(
   adapterOptions: CreateBridgeAdapterOptions,
 ): BridgeProtocolAdapter {
   const { bridgeLaunch } = adapterOptions;
-  return createBridgeProtocolAdapter({
-    id: providerId,
-    capabilities: {
-      ...bridgeLaunch.capabilities,
-      permissionModes: [...bridgeLaunch.capabilities.permissionModes],
-    },
-    process: {
-      command: adapterOptions.bridgeNodeExecutablePath ?? "node",
-      args: [
-        ...resolveBridgeWorkerProcessArgs({
-          ...(adapterOptions.bridgeBundleDir === undefined
-            ? {}
-            : { bridgeBundleDir: adapterOptions.bridgeBundleDir }),
-        }),
-        bridgeLaunch.source.artifactPath,
-        bridgeLaunch.pluginId,
-        bridgeLaunch.dataDir,
-        ...(adapterOptions.bridgeTempDir === undefined
-          ? []
-          : [adapterOptions.bridgeTempDir]),
-      ],
-      env: {
-        ...pickDeclaredEnv(process.env, bridgeLaunch.envPassthrough),
-        ...adapterOptions.bridgeNodeEnv,
-      },
-    },
-    ...buildPluginStaticProviderOptions(adapterOptions),
-  });
-}
+  const { capabilities, dataDir, envPassthrough, pluginId, source } =
+    bridgeLaunch;
+  const workerArgs = resolveBridgeWorkerProcessArgs(
+    adapterOptions.bridgeBundleDir === undefined
+      ? {}
+      : { bridgeBundleDir: adapterOptions.bridgeBundleDir },
+  );
+  const processArgs = workerArgs.concat(
+    [source.artifactPath, pluginId, dataDir],
+    adapterOptions.bridgeTempDir === undefined
+      ? []
+      : [adapterOptions.bridgeTempDir],
+  );
+  const staticProviderOptions = assembleStaticProviderOptions(
+    bridgeLaunch.providerOptions,
+    adapterOptions.additionalWorkspaceWriteRoots,
+  );
 
-function pickDeclaredEnv(
-  env: NodeJS.ProcessEnv,
-  names: readonly string[],
-): Record<string, string> {
-  const picked: Record<string, string> = {};
-  for (const name of names) {
-    const value = env[name];
-    if (value !== undefined && value !== "") picked[name] = value;
-  }
-  return picked;
+  return createBridgeProtocolAdapter({
+    capabilities: {
+      fork: capabilities.fork,
+      permissionModes: [...capabilities.permissionModes],
+      supportsServiceTier: capabilities.supportsServiceTier,
+      supportsThreadArchive: capabilities.supportsThreadArchive,
+      supportsThreadRename: capabilities.supportsThreadRename,
+    },
+    id: providerId,
+    process: {
+      args: processArgs,
+      command: adapterOptions.bridgeNodeExecutablePath ?? "node",
+      env: collectPassthroughEnv(envPassthrough, adapterOptions.bridgeNodeEnv),
+    },
+    ...(staticProviderOptions === undefined ? {} : { staticProviderOptions }),
+  });
 }

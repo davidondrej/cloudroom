@@ -1,4 +1,10 @@
 import type { DbQueryConnection } from "@cloudroom/db";
+import {
+  THREAD_CONTEXT_CLEAR_OPERATION,
+  THREAD_EDIT_MESSAGE_OPERATION,
+  THREAD_HARNESS_SWITCH_OPERATION,
+  THREAD_IMPORT_OPERATION,
+} from "@cloudroom/domain";
 import type {
   SystemUsageAnalyticsQuery,
   SystemUsageAnalyticsResponse,
@@ -65,6 +71,7 @@ export function agentHours(db: DbQueryConnection, range: Range) {
 }
 
 interface PromptRow {
+  thread: string;
   at: number;
   target: string;
   child: number;
@@ -79,7 +86,7 @@ interface PromptRow {
 export function readPrompts(db: DbQueryConnection, range: Range): PromptRow[] {
   const seen = new Set<string>();
   return db.all<PromptRow>(sql`
-    SELECT e.created_at AS at, t.execution_target AS target, t.parent_thread_id IS NOT NULL AS child,
+    SELECT e.thread_id AS thread, e.created_at AS at, t.execution_target AS target, t.parent_thread_id IS NOT NULL AS child,
       json_extract(e.data, '$.requestId') AS request,
       json_extract(e.data, '$.execution.model') AS model,
       json_extract(e.data, '$.initiator') AS initiator,
@@ -127,14 +134,17 @@ export function models(rows: readonly PromptRow[], range: Range) {
 }
 
 /**
- * Prompts you sent: not loop runs, not agent messages, not the prompt a child thread was started with.
+ * A prompt you sent: not a loop run, not an agent message, not the prompt a child thread was started with.
  * Known limit: most messages agents send with `room-cli` are saved as user prompts, so they count as yours.
  */
+export const byHand = (row: PromptRow) =>
+  row.initiator === "user" && !(row.child && row.source === "spawn") && !LOOP_PREFIXES.some((prefix) => row.text?.startsWith(prefix));
+
+/** Prompts you sent, per day and per hour of the week. */
 export function prompts(rows: readonly PromptRow[], range: Range) {
   const daily = zeros(range.days), hours = zeros(7 * 24);
   for (const row of rows) {
-    if (row.initiator !== "user" || (row.child && row.source === "spawn")) continue;
-    if (LOOP_PREFIXES.some((prefix) => row.text?.startsWith(prefix))) continue;
+    if (!byHand(row)) continue;
     const local = new Date(row.at + range.offset);
     daily[dayOf(range, row.at)]! += 1;
     hours[((local.getUTCDay() + 6) % 7) * 24 + local.getUTCHours()]! += 1;
@@ -147,12 +157,22 @@ interface TokenRow {
   type: string;
   at: number;
   provider: string;
+  providerThreadId: string | null;
+  forked: number;
   name: string | null;
   model: string | null;
+  operation: string | null;
+  switchFrom: string | null;
+  switchTo: string | null;
+  importSource: string | null;
   output: number | null;
   input: number | null;
   cacheRead: number | null;
   cacheWrite: number | null;
+  lastOutput: number | null;
+  lastInput: number | null;
+  lastCacheRead: number | null;
+  lastCacheWrite: number | null;
 }
 
 const TOKEN_KINDS = ["written", "read", "cached"] as const;
@@ -162,6 +182,160 @@ const TOKEN_THREADS_SHOWN = 8;
 const noTokens = (): TokenUse => ({ written: 0, read: 0, cached: 0 });
 const allTokens = (use: TokenUse) => use.written + use.read + use.cached;
 
+function tokenBreakdown(
+  provider: string,
+  input: number | null,
+  cacheRead: number | null,
+  cacheWrite: number | null,
+  output: number | null,
+): TokenUse {
+  const cached = Math.max(0, cacheRead ?? 0), rawInput = Math.max(0, input ?? 0);
+  // Codex and Antigravity count cache reads inside their input; Claude Code counts them apart, and cache writes too.
+  const read = CACHED_IN_INPUT.has(provider)
+    ? Math.max(0, rawInput - cached)
+    : rawInput + Math.max(0, cacheWrite ?? 0);
+  return { written: Math.max(0, output ?? 0), read, cached };
+}
+
+/**
+ * Walks per-thread token deltas from cumulative `thread/tokenUsage/updated` readings.
+ * Tracks event-time provider across `harness_switch` operations so historical Codex cache reads aren't miscounted
+ * after a switch, subtracts Codex pre-fork/import rollout baselines on the first reading, resets cleanly when the
+ * native session (`provider_thread_id`) changes, and re-anchors on in-session counter drops without recounting totals.
+ */
+function forEachTokenDelta(
+  db: DbQueryConnection,
+  from: number,
+  includeModels: boolean,
+  onDelta: (row: TokenRow, model: string, use: TokenUse) => void,
+) {
+  const types = includeModels
+    ? sql`('thread/tokenUsage/updated', 'client/turn/requested', 'system/operation')`
+    : sql`('thread/tokenUsage/updated', 'system/operation')`;
+  const rows = db.all<TokenRow>(sql`
+    SELECT e.thread_id AS thread, e.type AS type, e.created_at AS at,
+      t.provider_id AS provider,
+      e.provider_thread_id AS providerThreadId,
+      t.source_thread_id IS NOT NULL AS forked,
+      coalesce(t.title, t.title_fallback) AS name,
+      json_extract(e.data, '$.execution.model') AS model,
+      json_extract(e.data, '$.operation') AS operation,
+      json_extract(e.data, '$.metadata.from') AS switchFrom,
+      json_extract(e.data, '$.metadata.to') AS switchTo,
+      json_extract(e.data, '$.metadata.sourceProviderThreadId') AS importSource,
+      json_extract(e.data, '$.tokenUsage.total.outputTokens') AS output,
+      json_extract(e.data, '$.tokenUsage.total.inputTokens') AS input,
+      coalesce(json_extract(e.data, '$.tokenUsage.total.cacheReadInputTokens'),
+        json_extract(e.data, '$.tokenUsage.total.cachedInputTokens')) AS cacheRead,
+      json_extract(e.data, '$.tokenUsage.total.cacheWriteInputTokens') AS cacheWrite,
+      json_extract(e.data, '$.tokenUsage.last.outputTokens') AS lastOutput,
+      json_extract(e.data, '$.tokenUsage.last.inputTokens') AS lastInput,
+      coalesce(json_extract(e.data, '$.tokenUsage.last.cacheReadInputTokens'),
+        json_extract(e.data, '$.tokenUsage.last.cachedInputTokens')) AS lastCacheRead,
+      json_extract(e.data, '$.tokenUsage.last.cacheWriteInputTokens') AS lastCacheWrite
+    FROM threads AS t
+      CROSS JOIN events AS e ON e.thread_id = t.id AND e.type IN ${types}
+    WHERE t.updated_at >= ${from}
+      AND e.parent_tool_call_id IS NULL
+      AND (e.type != 'thread/tokenUsage/updated' OR NOT EXISTS (
+        SELECT 1 FROM events AS nested
+        WHERE nested.thread_id = e.thread_id
+          AND nested.turn_id = e.turn_id
+          AND nested.type = 'turn/started'
+          AND nested.parent_tool_call_id IS NOT NULL
+      ))
+      AND (e.type != 'system/operation'
+        OR json_extract(e.data, '$.operation') IN (${THREAD_HARNESS_SWITCH_OPERATION}, ${THREAD_CONTEXT_CLEAR_OPERATION}, ${THREAD_IMPORT_OPERATION}, ${THREAD_EDIT_MESSAGE_OPERATION}))
+    ORDER BY e.thread_id, e.sequence
+  `);
+
+  for (let start = 0; start < rows.length;) {
+    const threadId = rows[start]!.thread;
+    let end = start + 1;
+    while (end < rows.length && rows[end]!.thread === threadId) end += 1;
+
+    let provider = rows[start]!.provider;
+    for (let i = start; i < end; i += 1) {
+      const candidate = rows[i]!;
+      if (candidate.type === "system/operation" && candidate.operation === THREAD_HARNESS_SWITCH_OPERATION && candidate.switchFrom) {
+        provider = candidate.switchFrom;
+        break;
+      }
+    }
+
+    let last: TokenUse | null = null, sessionId: string | null = null, model = modelName(null);
+    let inheritedRollout = rows[start]!.forked === 1;
+    for (let i = start; i < end; i += 1) {
+      const row = rows[i]!;
+      if (row.type === "system/operation") {
+        if (row.operation === THREAD_HARNESS_SWITCH_OPERATION && row.switchTo) {
+          provider = row.switchTo;
+          model = modelName(null);
+          last = null;
+          sessionId = null;
+          inheritedRollout = false;
+        } else if (row.operation === THREAD_CONTEXT_CLEAR_OPERATION) {
+          last = null;
+          sessionId = null;
+          inheritedRollout = false;
+        } else if (row.operation === THREAD_IMPORT_OPERATION && row.importSource) {
+          inheritedRollout = true;
+        } else if (row.operation === THREAD_EDIT_MESSAGE_OPERATION) {
+          // An edit continues in a new native session forked from the kept turns: its first total repeats them.
+          last = null;
+          sessionId = null;
+          inheritedRollout = true;
+        }
+        continue;
+      }
+      if (row.type === "client/turn/requested") {
+        if (row.model) model = modelName(row.model);
+        continue;
+      }
+      if (row.providerThreadId) {
+        if (sessionId !== null && row.providerThreadId !== sessionId) {
+          last = null;
+          inheritedRollout = false;
+        }
+        sessionId = row.providerThreadId;
+      }
+      const total = tokenBreakdown(provider, row.input, row.cacheRead, row.cacheWrite, row.output);
+      const hasLast = row.lastInput !== null || row.lastOutput !== null || row.lastCacheRead !== null || row.lastCacheWrite !== null;
+      const lastTurn = hasLast
+        ? tokenBreakdown(provider, row.lastInput, row.lastCacheRead, row.lastCacheWrite, row.lastOutput)
+        : null;
+      const cappedLastTurn = () =>
+        lastTurn
+          ? {
+              written: Math.min(total.written, lastTurn.written),
+              read: Math.min(total.read, lastTurn.read),
+              cached: Math.min(total.cached, lastTurn.cached),
+            }
+          : noTokens();
+
+      let use: TokenUse;
+      if (last === null) {
+        use = inheritedRollout && provider === "codex" && lastTurn ? cappedLastTurn() : total;
+        last = total;
+      } else if (total.written < last.written) {
+        // In-session counter drop (e.g. process restart reusing the same session id): re-anchor and count only the
+        // turn's own `last` reading when available, never recounting the full cumulative total.
+        use = lastTurn && lastTurn.written <= total.written ? cappedLastTurn() : noTokens();
+        last = total;
+      } else {
+        use = {
+          written: total.written - last.written,
+          read: Math.max(0, total.read - last.read),
+          cached: Math.max(0, total.cached - last.cached),
+        };
+        last = total;
+      }
+      if (allTokens(use) > 0) onDelta(row, model, use);
+    }
+    start = end;
+  }
+}
+
 /** Month-level token totals from each thread's running totals. Returns null when no tokens were reported. */
 export function tokenTotals(db: DbQueryConnection, range: Range): TokenUse | null {
   return tokenTotalsDetailed(db, range).totals;
@@ -169,43 +343,23 @@ export function tokenTotals(db: DbQueryConnection, range: Range): TokenUse | nul
 
 /** Total tokens in `range`, plus written (output) tokens per day index of `range`. */
 export function tokenTotalsDetailed(db: DbQueryConnection, range: Range): { totals: TokenUse | null; dailyWritten: number[] } {
-  const rows = db.all<Pick<TokenRow, "thread" | "at" | "provider" | "output" | "input" | "cacheRead" | "cacheWrite">>(sql`
-    SELECT e.thread_id AS thread, e.created_at AS at, t.provider_id AS provider,
-      json_extract(e.data, '$.tokenUsage.total.outputTokens') AS output,
-      json_extract(e.data, '$.tokenUsage.total.inputTokens') AS input,
-      coalesce(json_extract(e.data, '$.tokenUsage.total.cacheReadInputTokens'),
-        json_extract(e.data, '$.tokenUsage.total.cachedInputTokens')) AS cacheRead,
-      json_extract(e.data, '$.tokenUsage.total.cacheWriteInputTokens') AS cacheWrite
-    FROM threads AS t
-      CROSS JOIN events AS e ON e.thread_id = t.id AND e.type = 'thread/tokenUsage/updated'
-    WHERE t.updated_at >= ${range.start}
-    ORDER BY e.thread_id, e.sequence
-  `);
   const sum = noTokens();
   const dailyWritten = zeros(range.days);
-  let thread = "", last = noTokens();
-  for (const row of rows) {
-    if (row.thread !== thread) { thread = row.thread; last = noTokens(); }
-    const cacheRead = row.cacheRead ?? 0, input = row.input ?? 0;
-    // Codex and Antigravity count cache reads inside their input; Claude Code counts them apart, and cache writes too.
-    const total = { written: row.output ?? 0, read: CACHED_IN_INPUT.has(row.provider) ? input - cacheRead : input + (row.cacheWrite ?? 0), cached: cacheRead };
-    const base = total.written >= last.written ? last : noTokens();
-    last = total;
+  forEachTokenDelta(db, range.start, false, (row, _model, use) => {
     const day = dayOf(range, row.at);
-    if (day < 0) continue;
-    const written = Math.max(0, total.written - base.written);
-    sum.written += written;
-    sum.read += Math.max(0, total.read - base.read);
-    sum.cached += Math.max(0, total.cached - base.cached);
-    dailyWritten[day]! += written;
-  }
+    if (day < 0) return;
+    sum.written += use.written;
+    sum.read += use.read;
+    sum.cached += use.cached;
+    dailyWritten[day]! += use.written;
+  });
   return { totals: allTokens(sum) > 0 ? sum : null, dailyWritten };
 }
 
 /**
  * Tokens per day, from each thread's running totals. Old token events are pruned (event-pruning.ts), so per-turn
  * numbers are gone, but a thread's total only grows: use between two saved events is the difference, dated by the
- * later one. A drop means the provider restarted its count. Rough: a restart inside a pruned gap loses tokens.
+ * later one. Counter drops re-anchor without recounting. Rough: a restart inside a pruned gap loses tokens.
  * Each difference counts for the model of the prompt before it, so a thread that switched models is split right.
  */
 function tokens(
@@ -215,49 +369,22 @@ function tokens(
 ) {
   // One range early, so this range can be compared with the one before.
   const from = range.start - range.days * DAY_MS, span = range.days * 2;
-  const rows = db.all<TokenRow>(sql`
-    SELECT e.thread_id AS thread, e.type AS type, e.created_at AS at, t.provider_id AS provider,
-      coalesce(t.title, t.title_fallback) AS name,
-      json_extract(e.data, '$.execution.model') AS model,
-      json_extract(e.data, '$.tokenUsage.total.outputTokens') AS output,
-      json_extract(e.data, '$.tokenUsage.total.inputTokens') AS input,
-      coalesce(json_extract(e.data, '$.tokenUsage.total.cacheReadInputTokens'),
-        json_extract(e.data, '$.tokenUsage.total.cachedInputTokens')) AS cacheRead,
-      json_extract(e.data, '$.tokenUsage.total.cacheWriteInputTokens') AS cacheWrite
-    FROM threads AS t
-      CROSS JOIN events AS e ON e.thread_id = t.id AND e.type IN ('thread/tokenUsage/updated', 'client/turn/requested')
-    WHERE t.updated_at >= ${from}
-    ORDER BY e.thread_id, e.sequence
-  `);
   const lists = () => ({ written: zeros(range.days), read: zeros(range.days), cached: zeros(range.days) });
   const daily = { written: zeros(span), read: zeros(span), cached: zeros(span) };
   const models = new Map<string, ReturnType<typeof lists>>();
   const threads = zeros(range.days).map(() => new Map<string, TokenUse & { name: string }>());
   const written = new Map<string, number>();
-  let thread = "", last = noTokens(), model = modelName(null);
-  for (const row of rows) {
-    if (row.thread !== thread) { thread = row.thread; last = noTokens(); model = modelName(null); }
-    if (row.type === "client/turn/requested") {
-      if (row.model) model = modelName(row.model);
-      continue;
-    }
-    const cacheRead = row.cacheRead ?? 0, input = row.input ?? 0;
-    // Codex and Antigravity count cache reads inside their input; Claude Code counts them apart, and cache writes too.
-    const total = { written: row.output ?? 0, read: CACHED_IN_INPUT.has(row.provider) ? input - cacheRead : input + (row.cacheWrite ?? 0), cached: cacheRead };
-    const base = total.written >= last.written ? last : noTokens();
-    last = total;
-    // Forks don't copy token events (thread-fork-history.ts), so each thread counts only its own.
+  forEachTokenDelta(db, from, true, (row, model, use) => {
     const at = Math.floor((row.at - from) / DAY_MS), day = at - range.days;
-    if (at < 0 || at >= span) continue;
-    const use = { written: total.written - base.written, read: Math.max(0, total.read - base.read), cached: Math.max(0, total.cached - base.cached) };
+    if (at < 0 || at >= span) return;
     for (const kind of TOKEN_KINDS) daily[kind][at]! += use[kind];
-    if (day < 0 || allTokens(use) === 0) continue;
-    const byModel = models.get(model) ?? lists(), byThread = threads[day]!.get(thread) ?? { name: row.name ?? "Untitled", ...noTokens() };
+    if (day < 0 || allTokens(use) === 0) return;
+    const byModel = models.get(model) ?? lists(), byThread = threads[day]!.get(row.thread) ?? { name: row.name ?? "Untitled", ...noTokens() };
     for (const kind of TOKEN_KINDS) { byModel[kind][day]! += use[kind]; byThread[kind] += use[kind]; }
     models.set(model, byModel);
-    threads[day]!.set(thread, byThread);
-    written.set(thread, (written.get(thread) ?? 0) + use.written);
-  }
+    threads[day]!.set(row.thread, byThread);
+    written.set(row.thread, (written.get(row.thread) ?? 0) + use.written);
+  });
   const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
   const list = [...models].map(([name, use]) => ({ name, ...use, total: sum(use.written) + sum(use.read) + sum(use.cached) }))
     .sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));

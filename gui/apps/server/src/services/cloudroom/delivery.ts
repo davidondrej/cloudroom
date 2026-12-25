@@ -9,37 +9,27 @@ import { antigravitySignInRequired, CloudroomClient, CloudroomError } from "./cl
 import type { CloudChildren } from "./children.js";
 import { appRequestId } from "./cloud-threads.js";
 import { CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, projectFollowUp, projectInitialPrompt, startStepRunning, type StartStep } from "./events.js";
-import { CHILD_HINT, cloudForkOf, codeFromOf, FORK_HINT, startCloudFork, threadCode } from "./fork.js";
+import { CHILD_HINT, cloudForkOf, codeFromOf, FORK_HINT, holdForkSource, isPermanentForkError, startCloudFork, threadCode } from "./fork.js";
 import { macHarnessVersions } from "./harness-versions.js";
 import { hedge } from "./hedge.js";
 import type { CloudLifecycle } from "./lifecycle.js";
 import type { CloudMessaging } from "./messaging.js";
 import { helperDevice } from "./previews.js";
-import { copyKey, localFilesNote, localProjectNote, localProjectPath, planNewProjectCopy, reportProjectCopy, workspaceId, workspaceName, writeFilesState } from "./project-copy.js";
+import { copyKey, localFilesNote, localProjectPath, planNewProjectCopy, reportProjectCopy, workspaceId, workspaceName, writeFilesState } from "./project-copy.js";
 import { syncLoopEnv } from "./project-loops.js";
 import { syncAllProjectsToCloud, syncProjectWithEnvToCloud } from "./project-sync.js";
 import {
   capabilitiesSchema,
-  cloudPromptLimit,
-  cloudStep,
-  cloudTextContent,
-  connectionFailure,
-  coreModel,
-  feature,
+  cloudPromptLimit, cloudStep, cloudTextContent,
+  connectionFailure, coreModel, feature,
   harnessProfile, isCloudThread,
   modelPickSchema,
-  publicError,
-  refusal,
-  refused,
-  requireClaudeSkillSupport,
-  roomIds,
-  ROOT_WORKSPACE,
-  sandboxTransition,
-  sessionNotFound,
-  slowSandbox,
+  publicError, refusal, refused,
+  requireClaudeSkillSupport, roomIds, ROOT_WORKSPACE,
+  sandboxTransition, sessionNotFound, slowSandbox,
   STALE_REWAKES,
   staleSandboxAddress,
-  startFailure,
+  startFailure, startReasoning,
   unreachableSandbox,
   unsentWork,
   WEBSITE_CHILD,
@@ -47,12 +37,12 @@ import {
 } from "./protocol.js";
 import type { CloudQueue } from "./queue.js";
 import type { CloudRuntime } from "./runtime.js";
-import { BUDGET_LIMIT, CLOUD_REGION, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
-import { forgetSentMessage, resolveClaudeAutoCompactWindowForCloud } from "./host-bridge.js";
+import { BUDGET_LIMIT, CLOUD_REGION, SANDBOX_PREFIX, SandboxAsleep, SIGNED_OUT, VPS_MISSING, sandboxThread, startRefused, wakeNotice } from "./sandboxes.js";
+import { forgetSentMessage } from "./host-bridge.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
-import { baseBranch, binding, bindings, command, commands, openBinding, projectCopyProgress, saveBinding, saveCommandState, TIMED_OUT, unsentDeletes, type Binding, type Command } from "./store.js";
+import { baseBranch, binding, bindings, command, commands, isRetryOfFirst, openBinding, projectCopyProgress, saveBinding, saveCommandState, saveSlowStartTold, slowStartTold, TIMED_OUT, unsentDeletes, type Binding, type Command } from "./store.js";
 import { needsDelivery, pickDeliveries } from "./delivery-pick.js";
-import { promptContext } from "./delivery-notes.js";
+import { autoCompactOption, promptContext, sessionSystemPrompt } from "./delivery-notes.js";
 import type { CloudStream } from "./stream.js";
 import { importCodexLogin, setupSync } from "./sync.js";
 import type { CloudTransfers } from "./transfers.js";
@@ -97,6 +87,8 @@ export class CloudDelivery {
   start(): void {
     if (this.timer) return;
     this.rt.stopped = false;
+    this.rt.sandboxes.startTimers();
+    if (this.rt.host.deps.providerRegistry.get("uncensored")) void this.rt.sandboxes.uncensored().catch(() => {});
     void macHarnessVersions(); // Warm, so the first Cloud wake does not wait on 5 CLIs.
     this.stopWatching = this.rt.host.onThreadWatched((threadId) => this.onThreadWatched(threadId));
     void this.rt.me().catch(() => {});
@@ -187,7 +179,7 @@ export class CloudDelivery {
     const epoch = this.rt.epoch;
     // `step` is the step that failed, sent with a never-started prompt's failure (#1398).
     // `releaseCopy`: a new thread's project copy waits until its first message is sent or fails (ADR 0160).
-    const ctx = { deliveringCommand: false, rejectedCommand: false, step: "wake", releaseCopy: undefined as (() => void) | undefined, client: undefined as CloudroomClient | undefined };
+    const ctx = { deliveringCommand: false, rejectedCommand: false, step: "wake", releaseCopy: undefined as (() => void) | undefined, releaseFork: undefined as (() => void) | undefined, client: undefined as CloudroomClient | undefined };
     try {
       const bound = saved;
       let catchUp = false;
@@ -207,7 +199,11 @@ export class CloudDelivery {
       if (epoch !== this.rt.epoch) return;
       if (!cached) await this.rt.rememberCapabilities(capabilities, Boolean(sandbox));
       // Tells the sandbox which Mac uses this thread, the only one a sleeping Mac's pairing may move to (#608).
-      if (sandbox && capabilities.mac_device) client.macDevice = await helperDevice(this.rt.host.deps) ?? undefined;
+      if (sandbox && capabilities.mac_device) {
+        client.macDevice = await helperDevice(this.rt.host.deps) ?? undefined;
+        // Hex, since a header takes only plain letters.
+        client.macName = Buffer.from((await this.rt.sandboxes.computerIdentity())?.name ?? "").toString("hex") || undefined;
+      }
       let recovered = false;
       if (!saved.sessionId) {
         const started = await this.ensureSession(threadId, saved, client, capabilities, sandbox, ctx);
@@ -236,7 +232,7 @@ export class CloudDelivery {
     } catch (error) {
       if (epoch !== this.rt.epoch) return;
       this.handleDeliveryError(threadId, saved, error, ctx);
-    } finally { ctx.releaseCopy?.(); }
+    } finally { ctx.releaseCopy?.(); ctx.releaseFork?.(); }
   }
 
   /** When a thread's own sandbox woke fresh without its old Core session (e.g. archived loop/subagent whose R2 backup
@@ -249,12 +245,13 @@ export class CloudDelivery {
     capabilities: Capabilities,
     sandbox: string,
     epoch: number,
-    ctx: { deliveringCommand: boolean; step: string; releaseCopy?: () => void },
+    ctx: { deliveringCommand: boolean; step: string; releaseCopy?: () => void; releaseFork?: () => void },
   ): Promise<Binding | null> {
     const oldSession = saved.sessionId;
     if (!oldSession) return null;
     const { sessions } = await client.listSessions();
     if (epoch !== this.rt.epoch || sessions.some((item) => item.session_id === oldSession)) return null;
+    this.rt.sandboxes.cancelTransferWake(threadId);
     this.rt.detach(threadId);
     this.rt.setConnectionIssue(threadId, "stream");
     const startRequestId = `${saved.startRequestId?.startsWith(WEBSITE_CHILD) ? WEBSITE_CHILD : ""}${randomUUID()}`;
@@ -275,7 +272,7 @@ export class CloudDelivery {
     client: CloudroomClient,
     capabilities: Capabilities,
     sandbox: string | null,
-    ctx: { deliveringCommand: boolean; step: string; releaseCopy?: () => void },
+    ctx: { deliveringCommand: boolean; step: string; releaseCopy?: () => void; releaseFork?: () => void },
     recovery = false,
   ): Promise<Binding | null> {
     if (this.messaging.mustNotStart(threadId)) return null;
@@ -306,7 +303,9 @@ export class CloudDelivery {
     let target: string | null;
     try {
       const { model, provider } = coreModel(harness, saved.model, capabilities);
-      const options = initial ? z.object({ workspace: z.string().optional(), workspace_name: z.string().optional(), provider: z.string().optional(), command_guard_enabled: z.boolean().optional(), strip_ai_co_authors: z.boolean().optional(), codex_context_window: z.number().int().min(100_000).max(872_000).optional(), system_prompt: z.string().optional() }).parse(JSON.parse(initial.input)) : {};
+      const rawInitial = initial ? JSON.parse(initial.input) as Record<string, unknown> : null;
+      const options = rawInitial ? z.object({ workspace: z.string().optional(), workspace_name: z.string().optional(), provider: z.string().optional(), command_guard_enabled: z.boolean().optional(), strip_ai_co_authors: z.boolean().optional(), codex_context_window: z.number().int().min(100_000).max(872_000).optional(), system_prompt: z.string().optional() }).parse(rawInitial) : {};
+      const sideChat = !recovering && initial?.command === "side_chat" ? z.object({ side_chat: z.string() }).parse(rawInitial).side_chat : null;
       if (recovering && thread) {
         const project = this.rt.host.getProject(thread.projectId);
         if (!options.workspace && project) Object.assign(options, project.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) });
@@ -314,10 +313,9 @@ export class CloudDelivery {
         options.command_guard_enabled ??= settings.commandGuardEnabled;
         options.strip_ai_co_authors ??= settings.stripAiCoAuthorsEnabled;
         options.codex_context_window ??= settings.codexContextWindow ?? undefined;
-        if (!options.system_prompt) {
-          const projectNote = project && project.id !== PERSONAL_PROJECT_ID ? await localProjectNote(this.rt.host.deps, project.id) : undefined;
-          options.system_prompt = this.rt.host.buildSystemPrompt(threadId, thread.projectId, this.rt.sandboxes.vpsConnected, projectNote);
-        }
+      }
+      if (capabilities.system_prompt && thread && !sideChat) {
+        options.system_prompt = await sessionSystemPrompt(this.rt, thread, sandbox, options.system_prompt, rawInitial, recovering);
       }
       if (!capabilities.command_guard) delete options.command_guard_enabled;
       if (!capabilities.strip_ai_co_authors) delete options.strip_ai_co_authors;
@@ -328,7 +326,6 @@ export class CloudDelivery {
       if (harness === "codex" && capabilities.codex_auth_import && !sandbox) await importCodexLogin(this.rt.host.deps);
       if (harness === "pi") await this.auth.copyPiSetup(client, Boolean(sandbox));
       const fork = recovering ? null : cloudForkOf(initial?.input);
-      const sideChat = !recovering && initial?.command === "side_chat" ? z.object({ side_chat: z.string() }).parse(JSON.parse(initial.input)).side_chat : null;
       const codeFrom = recovering ? undefined : codeFromOf(initial?.input);
       // A recovered session copies no code but keeps its parent: the app leaves a relayed child's turn reports to Core
       // (children.ts `noticeCloudParent`), so a new session that named none would report to nobody.
@@ -351,6 +348,8 @@ export class CloudDelivery {
         syncProjectWithEnvToCloud(this.rt.host.deps, thread?.projectId, this.rt.sandboxes);
       }
       const failure = (error: unknown) => error instanceof Error ? error : new Error(String(error));
+      const forkSource = fork && !fork.local ? fork.source_thread_id : thread?.originKind === "fork" ? codeFrom : undefined;
+      if (forkSource) ctx.releaseFork = holdForkSource(this.rt, forkSource);
       // A copy that can't be planned fails where the user and `room-cli files wait` see it, never as nothing to copy (#337).
       [planned, started] = await Promise.all([
         target ? planNewProjectCopy(this.rt.host.deps, client, threadId, target, plan).catch(failure) : null,
@@ -369,7 +368,7 @@ export class CloudDelivery {
                 const latest = command(this.rt.host.db, `first_${threadId}`)!;
                 this.rt.host.db.update(cloudroomCommands).set({ input: JSON.stringify({ ...JSON.parse(latest.input), fork: { ...fork, ...patch } }) }).where(eq(cloudroomCommands.id, latest.id)).run();
               })
-            : hedge((signal) => client.start(saved.startRequestId, CLOUD_HARNESSES[harness], { model, reasoning: !recovering && initial && JSON.parse(initial.input).default_reasoning ? undefined : saved.reasoning, ...options, ...parentThread, ...roomIds(capabilities, threadId, thread?.projectId), ...(provider ? { provider } : {}) }, signal), {
+            : hedge((signal) => client.start(saved.startRequestId, CLOUD_HARNESSES[harness], { model, reasoning: startReasoning(harness, saved, initial, recovering, capabilities), ...options, ...parentThread, ...roomIds(capabilities, threadId, thread?.projectId), ...(provider ? { provider } : {}) }, signal), {
                 onHedge: () => markSlow("retrying connection"),
               }).then((accepted) => {
                 const transfer = `child_${threadId}`;
@@ -442,6 +441,7 @@ export class CloudDelivery {
       throw new ApiError(400, "cloudroom_files", `Cloudroom could not prepare the project folder: ${error instanceof Error ? error.message : String(error)}`);
     });
     saveBinding(this.rt.host.db, threadId, { sessionId: started.sessionId, error: null });
+    if (ctx.releaseFork) { const done = ctx.releaseFork; ctx.releaseFork = undefined; void Promise.resolve(started.code).finally(done); }
     if (recovering) {
       const prev = this.rt.threadStates.get(threadId);
       this.rt.threadStates.set(threadId, { home: null, from: null, ...prev, session: started.sessionId, actFrom: 0, history: undefined });
@@ -453,7 +453,8 @@ export class CloudDelivery {
     if (copy) this.transfers.copy(client, started.code ? { ...copy, forkCode: true } : copy, landed, firstSent);
     else if (replan && workspace) reportProjectCopy(this.rt.host.deps, threadId, { phase: "waiting", completed: 0, total: 0, error: unplanned });
     else if (workspace || started.code) void landed(unplanned);
-    else if (sandbox) void this.transfers.ensureBranch(threadId, true);
+    // A project folder left unmarked had no checkout above (or isn't this sandbox's): one made later is the agent's (#1370).
+    else if (sandbox && !target) void this.transfers.ensureBranch(threadId, true);
     return updated;
   }
 
@@ -535,7 +536,7 @@ export class CloudDelivery {
         text: z.string(), reasoning: z.string().optional(), content: z.unknown().optional(),
         attachments: z.array(z.object({ name: z.string(), kind: z.enum(["image", "file"]), localPath: z.string().optional(), path: z.string().optional(), id: z.string().optional() })).optional(),
         service_tier: z.string().optional(), customInstructions: z.string().default(""), workspaceContext: z.string().nullable().optional(), modelPickId: z.string().optional(),
-        sender_thread_id: z.string().optional(),
+        hard_queue: z.literal(true).optional(), sender_thread_id: z.string().optional(), person: z.literal(true).optional(), unattended: z.literal(true).optional(),
       }).parse(JSON.parse(pending.input));
       requireClaudeSkillSupport(parsed.content, capabilities, harness);
       if (parsed.modelPickId && !["accepted", "completed"].includes(command(this.rt.host.db, parsed.modelPickId)?.state ?? "")) {
@@ -548,21 +549,21 @@ export class CloudDelivery {
       const enriched = this.rt.host.prepareInstructionInput({ text: parsed.text, content: cloudTextContent(parsed.content) }, parsed.customInstructions, cloudPromptLimit(capabilities));
       // A fork's first message is a native fork of the copied conversation (fork.ts).
       const fork = pending.id === `first_${threadId}` ? cloudForkOf(pending.input) : null;
-      const child = pending.id === `first_${threadId}` && Boolean(JSON.parse(pending.input).code_from);
+      const isInitial = pending.id === `first_${threadId}` || isRetryOfFirst(pending.input), child = isInitial && Boolean(JSON.parse(pending.input).code_from);
       let context = parsed.workspaceContext;
       if (context === undefined || (recovered && !context)) {
-        const copying = (pending.id === `first_${threadId}` || recovered) && ["cloning", "uploading", "waiting"].includes(projectCopyProgress(this.rt.host.db, threadId)?.phase ?? "");
+        const copying = (isInitial || recovered) && ["cloning", "uploading", "waiting"].includes(projectCopyProgress(this.rt.host.db, threadId)?.phase ?? "");
         const hint = fork || (child && this.rt.host.getThread(threadId)?.originKind === "fork") ? FORK_HINT : child ? CHILD_HINT : copying ? `[Cloud workspace context]\nThis project is new on the VM. Cloudroom is copying its files into this folder right now: a GitHub clone or an upload from the user's ${COMPUTER}, plus uncommitted edits and .env files. Run \`room-cli files wait\` before you rely on them; it returns once they land, or says why they won't. Never recreate missing files or instructions such as AGENTS.md.` : null;
         context = promptContext(this.rt, threadId, saved.coreUrl, capabilities, parsed.text, enriched.text, hint);
         this.rt.host.db.update(cloudroomCommands).set({ input: JSON.stringify({ ...JSON.parse(pending.input), workspaceContext: context }) }).where(eq(cloudroomCommands.id, pending.id)).run();
       }
       const text = context ? `${enriched.text}\n\n${context}` : enriched.text;
       const content = context && Array.isArray(enriched.content) ? [...enriched.content, { type: "text", text: `\n${context}` }] : enriched.content;
-      const options = { ...(capabilities.structured_prompt && content !== undefined ? { content: content as never } : {}), ...(attachments.length ? { attachments: attachments as never } : {}), ...(parsed.service_tier ? { service_tier: parsed.service_tier } : {}) };
-      const windowOption = await this.autoCompactOption(threadId, capabilities, harness, saved.model);
+      const options = { ...(capabilities.structured_prompt && content !== undefined ? { content: content as never } : {}), ...(attachments.length ? { attachments: attachments as never } : {}), service_tier: parsed.service_tier ?? this.queue.unsharedSpeed(threadId) };
+      const windowOption = await autoCompactOption(this.rt, threadId, capabilities, harness, saved.model);
       return fork
-        ? client.rewind(sessionId, `fork_${threadId}`, fork.before, fork.last_turn_id, { request_id: pending.id, text, ...(parsed.reasoning ? { reasoning: parsed.reasoning } : {}), ...options, ...windowOption }, true)
-        : hedge((signal) => client.prompt(sessionId, pending.id, text, parsed.reasoning, { ...options, ...windowOption, ...(parsed.sender_thread_id ? { sender: parsed.sender_thread_id } : {}) }, signal));
+        ? client.rewind(sessionId, `fork_${threadId}`, fork.before, fork.last_turn_id, { request_id: pending.id, text, ...(parsed.reasoning ? { reasoning: parsed.reasoning } : {}), ...options, ...windowOption }, true, parsed.person, parsed.unattended)
+        : hedge((signal) => client.prompt(sessionId, pending.id, text, parsed.reasoning, { ...options, ...windowOption, ...(parsed.hard_queue ? { hard_queue: true } : {}), ...(parsed.sender_thread_id ? { sender: parsed.sender_thread_id } : {}), person: parsed.person, unattended: parsed.unattended }, signal));
     }
     if (pending.command === "edit") {
       const parsed = z.object({
@@ -586,7 +587,8 @@ export class CloudDelivery {
       }
       const key = `${saved.coreUrl} ${harness}`;
       try {
-        const result = await client.setModel(sessionId, pending.id, parsed.model, parsed.reasoning, Boolean(parsed.idleSessionId));
+        if (parsed.service_tier) this.rt.host.db.update(cloudroomCommands).set({ input: JSON.stringify({ ...parsed, session: sessionId }) }).where(eq(cloudroomCommands.id, pending.id)).run();
+        const result = await client.setModel(sessionId, pending.id, parsed.model, parsed.reasoning, Boolean(parsed.idleSessionId), parsed.service_tier);
         this.rt.modelSwitchers.add(key);
         return result;
       } catch (error) {
@@ -619,14 +621,15 @@ export class CloudDelivery {
       requireClaudeSkillSupport(parsed.replacement.content, capabilities, harness);
       const enriched = this.rt.host.prepareInstructionInput({ text: parsed.replacement.text, content: cloudTextContent(parsed.replacement.content) }, parsed.customInstructions, cloudPromptLimit(capabilities));
       const attachments = await this.queue.uploadAttachments(client, sessionId, parsed.replacement.request_id, parsed.replacement.attachments ?? [], this.rt.host.getThread(threadId)!.projectId, capabilities.upload_parts);
-      const windowOption = await this.autoCompactOption(threadId, capabilities, harness, saved.model);
+      const windowOption = await autoCompactOption(this.rt, threadId, capabilities, harness, saved.model);
       return client.rewind(sessionId, pending.id, parsed.before, parsed.last_turn_id, { ...parsed.replacement, ...enriched, content: enriched.content as never, attachments: attachments as never, ...windowOption });
     }
     if (pending.command === "resume") {
-      const keepPaused = JSON.parse(pending.input).keep_paused === true;
+      const resume = JSON.parse(pending.input);
+      const keepPaused = resume.keep_paused === true;
       // Cached capabilities can describe another sandbox or an older Core; never fall back to releasing Stop.
       if (keepPaused && !feature(await this.rt.capabilities(client), "resume_keep_paused")) throw new ApiError(503, "cloudroom_update", "Update the cloud core to restart this stopped agent safely. Your message is saved.");
-      return hedge((signal) => client.resume(sessionId, pending.id, keepPaused, signal));
+      return hedge((signal) => client.resume(sessionId, pending.id, keepPaused, signal, resume.send_now));
     }
     if (pending.command === "stop" || pending.command === "sleep") {
       const { after, guarded } = pending.command === "stop" ? z.object({ after: z.string().optional(), guarded: z.boolean().optional() }).catch({}).parse(JSON.parse(pending.input)) : {};
@@ -668,6 +671,7 @@ export class CloudDelivery {
   }
 
   private handleDeliveryError(threadId: string, saved: Binding, error: unknown, ctx: { deliveringCommand: boolean; rejectedCommand: boolean; step: string; client?: CloudroomClient }): void {
+    if (error instanceof CloudroomError && error.code === SIGNED_OUT) return; // Not a failure: it waits for the next sign-in.
     // A stale sandbox address: forget it and wake it again, a few times, before failing the thread's start
     // (feedback #596, #1076). The 1.5 s delivery timer makes the next try.
     const sandbox = sandboxThread(saved.coreUrl), stale = Boolean(sandbox) && staleSandboxAddress(error);
@@ -679,38 +683,47 @@ export class CloudDelivery {
     }
     if (error instanceof SandboxAsleep) { this.stream.asleep(threadId); return; }
     // A Cloud start paused by a plan limit, credits, queue, or region block is not a silent failure.
-    if (startRefused(error) || (error instanceof CloudroomError && error.code === BUDGET_LIMIT)) forgetSentMessage(threadId);
-    if (ctx.client && error instanceof CloudroomError && error.code === "storage_blocked") this.stream.measureDisk(threadId, ctx.client);
+    if (startRefused(error) || (error instanceof CloudroomError && (error.code === BUDGET_LIMIT || error.code === VPS_MISSING))) forgetSentMessage(threadId);
+    if (ctx.client && error instanceof CloudroomError && error.code === "storage_blocked") void this.stream.measureDisk(threadId, ctx.client);
     // Core's own 404 (a codeless "session not found") keeps its words; only a stale address gets the plain ones.
     const message = stale && !(error as Error).message.endsWith("session not found") ? unreachableSandbox : publicError(error);
-    const permanent = error instanceof CloudroomError ? !error.retryable : error instanceof ApiError && error.status === 400;
-    if (!binding(this.rt.host.db, threadId)?.sessionId && permanent) this.messaging.failStart(threadId, message, error, ctx.step);
-    else if (((connectionFailure(error) || sandboxTransition(error)) && !ctx.rejectedCommand) || !ctx.deliveringCommand) this.rt.setConnectionIssue(threadId, "delivery", error);
-    else { saveBinding(this.rt.host.db, threadId, { error: message }); this.rt.setConnectionIssue(threadId, "delivery"); this.rt.notify(threadId); }
+    const permanent = error instanceof CloudroomError ? !error.retryable : error instanceof ApiError && (error.status === 400 || isPermanentForkError(error));
     // A start Core refuses "for now" (a failing login or model check) retries forever. After 2 minutes of that, its
     // Cloud parent hears why, once, so it doesn't wait blind or spawn a twin (#865).
     const unstarted = !binding(this.rt.host.db, threadId)?.sessionId, live = this.rt.host.getThread(threadId);
-    // Ten minutes after its first failed try, a parent on this computer hears why a start still waits, once. The start
-    // keeps going, and a Cloud parent hears from Core (ADR 20261128-121637).
-    const parent = live?.parentThreadId ? this.rt.host.getThread(live.parentThreadId) : undefined;
-    if (unstarted && !permanent && live && !live.archivedAt && !live.deletedAt && parent && !isCloudThread(parent)) {
-      entry.unstartedSince ??= Date.now(); if (!entry.slowStartTold && Date.now() - entry.unstartedSince >= SLOW_START_MS) { entry.slowStartTold = true; this.rt.host.hooks.childNotStarted?.(threadId, message); }
-    }
     // A refusal that lands after an archive or removal starts no clock: it would outlive an unarchive.
     const startingAntigravity = ctx.step === "start" && live?.providerId === "acp-antigravity";
     const refusing = unstarted && Boolean(live && !live.archivedAt && !live.deletedAt) && error instanceof CloudroomError && error.retryable && (error.status === 409 || startingAntigravity);
-    if (!refusing) entry.refusedSince = undefined;
-    else if (entry.refusedSince === undefined) entry.refusedSince = Date.now();
+    entry.refusedSince = refusing ? entry.refusedSince ?? Date.now() : undefined;
     const stuck = refusing && Date.now() - entry.refusedSince! >= 120_000;
+    // A cold sandbox still listing its agent's models (#3783) waits on the start step, not as a failed thread, until stuck.
+    // Only a first start: a thread that had a session, recovers one, or whose saved sessions aren't read yet keeps its error.
+    const listingModels = refusing && !stuck && error.code === "model_catalog_unavailable" && command(this.rt.host.db, `first_${threadId}`)?.state === "sending" && this.rt.threadStates.loaded && !this.rt.threadStates.get(threadId)?.before?.length;
+    if (unstarted && permanent) this.messaging.failStart(threadId, message, error, ctx.step);
+    // The wait replaces an earlier "for now" refusal's error, such as a login check's, never its own cutoff's.
+    else if (listingModels) { this.rt.setConnectionIssue(threadId, "delivery"); if ((binding(this.rt.host.db, threadId)?.error ?? message) !== message) { saveBinding(this.rt.host.db, threadId, { error: null }); this.rt.notify(threadId); } }
+    else if (((connectionFailure(error) || sandboxTransition(error)) && !ctx.rejectedCommand) || !ctx.deliveringCommand) this.rt.setConnectionIssue(threadId, "delivery", error);
+    else { saveBinding(this.rt.host.db, threadId, { error: message }); this.rt.setConnectionIssue(threadId, "delivery"); this.rt.notify(threadId); }
+    // Ten minutes after its first failed try, a parent on this computer hears why a start still waits, once. The start
+    // keeps going, and a Cloud parent hears from Core (ADR 20261128-121637). "Told" is saved for this start attempt and
+    // parent once the notice is accepted or queued; `since` marks this clock, so a late ack can't outlive a Retry (#3574).
+    const parent = live?.parentThreadId ? this.rt.host.getThread(live.parentThreadId) : undefined;
+    if (unstarted && !permanent && live && !live.archivedAt && !live.deletedAt && parent && !isCloudThread(parent)) {
+      entry.unstartedSince ??= Date.now(); if (!entry.slowStartTold && Date.now() - entry.unstartedSince >= SLOW_START_MS) { entry.slowStartTold = true; const attempt = { startRequestId: saved.startRequestId, parentThreadId: parent.id }, since = entry.unstartedSince; if (!slowStartTold(this.rt.host.db, threadId, attempt)) this.rt.host.hooks.childNotStarted?.(threadId, message, () => { const now = this.rt.peek(threadId); if (now?.slowStartTold && now.unstartedSince === since) saveSlowStartTold(this.rt.host.db, threadId, attempt); }); }
+    }
     // A start that can't reach Core, from its first check on, says why on the step it waits on, not only "Reconnecting…".
     // The cause stays until the start succeeds or fails for good, whatever fails in between (#865).
     if (!unstarted || permanent || (stuck && startingAntigravity)) entry.startIssue = undefined;
-    else if ((ctx.step === "capabilities" || ctx.step === "start") && connectionFailure(error)) entry.startIssue = message;
-    if (entry.startIssue && isCloudProvider(live?.providerId)) {
-      const cloud = cloudStep(Boolean(sandbox)), agent = startStepRunning(this.rt.host.db, threadId, "agent");
-      if (agent || startStepRunning(this.rt.host.db, threadId, "cloud")) this.messaging.progress(threadId, [agent
-        ? { key: "agent", text: `Starting ${HARNESS_NAMES[live.providerId]} (${entry.startIssue})`, status: "started" }
-        : { ...cloud, text: `${cloud.text} (${entry.startIssue})` }]);
+    else if ((ctx.step === "capabilities" || ctx.step === "start") && (connectionFailure(error) || listingModels)) entry.startIssue = message;
+    // A wake notice belongs only to the cloud step. Never carry it into the agent's slow-start timer.
+    const wake = unstarted && !permanent && sandbox && ctx.step === "wake" ? wakeNotice(error) : undefined;
+    if ((wake !== undefined || entry.startIssue) && isCloudProvider(live?.providerId)) {
+      if (entry.startIssue && startStepRunning(this.rt.host.db, threadId, "agent")) {
+        this.messaging.progress(threadId, [{ key: "agent", text: `Starting ${HARNESS_NAMES[live.providerId]} (${entry.startIssue})`, status: "started" }]);
+      } else if (startStepRunning(this.rt.host.db, threadId, "cloud")) {
+        const cloud = cloudStep(Boolean(sandbox)), issue = wake ?? entry.startIssue;
+        this.messaging.progress(threadId, [issue ? { ...cloud, text: `${cloud.text} (${issue})` } : cloud]);
+      }
     }
     if (stuck && startingAntigravity) {
       this.messaging.failStart(threadId, "Antigravity could not start. Your prompt is saved. Retry when ready.", error, ctx.step);
@@ -720,11 +733,5 @@ export class CloudDelivery {
     }
     // The cause tells a Stop whether anything answered (#1699).
     throw Object.assign(new ApiError(permanent ? 400 : 503, error instanceof CloudroomError ? error.code ?? "cloudroom_unavailable" : "cloudroom_unavailable", message), { cause: error });
-  }
-
-  private async autoCompactOption(threadId: string, capabilities: { auto_compact_window?: boolean }, harness: string | undefined, model: string): Promise<{ auto_compact_window?: number }> {
-    if (!capabilities.auto_compact_window || harness !== "claude-code") return {};
-    const window = await resolveClaudeAutoCompactWindowForCloud(threadId, this.rt.host.getThread(threadId)?.projectId, model, (m, e, meta) => this.rt.host.warn(m, e, meta));
-    return window === undefined ? {} : { auto_compact_window: window };
   }
 }

@@ -129,6 +129,7 @@ async function readStatusSnapshot(
       "--branch",
       "--no-ahead-behind",
       "--untracked-files=no",
+      ...(trustCheckoutConfig ? [] : ["--ignore-submodules=dirty"]),
     ],
     { cwd, trustCheckoutConfig, ...signalOpt(signal) },
   );

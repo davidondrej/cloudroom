@@ -14,7 +14,7 @@ import {
   AUTOMATIC_REPLACEMENT_PROVIDER,
   BUILT_IN_REPLACEMENT_PROVIDER,
   replacementProviderKey,
-} from "@/lib/plugin-replacement-preference";
+} from "@/lib/plugins/resolvers";
 
 interface ReplacementProviderSlot {
   pluginId: string;

@@ -41,6 +41,8 @@ export const MARKETPLACE_V2_SCHEMA_URL =
   "https://getbb.app/schemas/marketplace-v2.schema.json";
 
 export const CLOUDROOM_MARKETPLACE_V2_URL =
+  "https://marketplace.cloudroom.run/v2/marketplace.json";
+export const LEGACY_CLOUDROOM_MARKETPLACE_V2_URL =
   "https://www.cloudroom.dev/marketplace/v2/marketplace.json";
 export const CURATED_MARKETPLACE_V1_URL =
   "https://getbb.app/marketplace/v1/marketplace.json";

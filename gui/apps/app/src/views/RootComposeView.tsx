@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -45,7 +47,13 @@ import {
   autoStartProviderCliInstall,
   providerCliJobKey,
 } from "@/components/provider-cli/provider-cli-install-store";
-import { GIT_WORKTREE_ENVIRONMENT_PROVIDER_ID, PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID } from "@cloudroom/client-core";
+import {
+  GIT_WORKTREE_ENVIRONMENT_PROVIDER_ID,
+  PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
+  getThreadRoutePath,
+  getProjectComposeRoutePath,
+  getRootComposeRoutePath,
+} from "@cloudroom/client-core";
 import {
   encodeProviderValue,
   encodeReuseValue,
@@ -64,17 +72,17 @@ import {
   preloadThreadSecondaryPanel,
 } from "@/components/right-panel/shell/lazy-chunks";
 import type { BrowserAddressFocusRequest } from "@/components/right-panel/tabs/browser-tab";
+import { BrowserTabLifecycleObserver } from "@/components/right-panel/tabs/browser-visibility";
 import { EmptyStatePanel } from "@cloudroom/shared-ui/empty-state";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { PageShell } from "@/components/ui/page-shell.js";
-import { RouteLoadingSkeleton } from "@/components/ui/route-loading-skeleton";
 import { Button } from "@cloudroom/shared-ui/button";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
-import type { FileOpenerOverride } from "@/lib/plugin-slot-resolvers";
+import type { FileOpenerOverride } from "@/lib/plugins/resolvers";
 import { usePluginNewThreadPanelActions } from "@/components/plugin/PluginPanelActions";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { usePluginSlots } from "@/lib/plugins/slots";
 import { useCreateThread } from "@/hooks/mutations/thread-runtime-mutations";
 import {
   useCloseTerminal,
@@ -89,7 +97,7 @@ import { useHostProviderCliStatus } from "@/hooks/queries/system-queries";
 import {
   requestComposerFocus,
   subscribeComposerFocusRequests,
-} from "@/lib/composer-focus-requests";
+} from "@/lib/composer/registry";
 import { PluginComposerHostProvider } from "@/components/plugin/plugin-composer-host";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
@@ -100,17 +108,12 @@ import {
   type ForkThreadCreateSeed,
 } from "@cloudroom/client-core";
 import { recordModelPickAtom } from "@/lib/model-usage";
-import { useNavigateToThreadAfterCreatePreference } from "@/lib/root-compose-create-preference";
+import { useNavigateToThreadAfterCreatePreference } from "@/lib/settings/preferences";
 import {
   readInitialPromptFromSearch,
   stripInitialPromptFromSearch,
 } from "./root-compose-initial-prompt";
-import {
-  getThreadRoutePath,
-  getProjectComposeRoutePath,
-  getRootComposeRoutePath,
-  isRoutePath,
-} from "@/lib/route-paths";
+import { isRoutePath } from "@/lib/links/routes";
 import {
   getDesktopBrowserApi,
   isDesktopBrowserAvailable,
@@ -132,34 +135,30 @@ import type {
 import {
   resolveUrlOpenTarget,
   useOpenLinksInAppBrowserPreference,
-} from "@/lib/in-app-browser-link-preference";
+} from "@/lib/links/link-target";
 import type { MarkdownPreviewLinkHandler } from "@/components/ui/markdown-link";
-import { UrlOpenRoutingProvider } from "@/lib/url-open-routing";
+import { UrlOpenRoutingProvider } from "@/lib/links/open-url";
 import {
   AppNavigationHostProvider,
   type AppFilePreviewIntent,
   type AppFixedTabOpenIntent,
-} from "@/lib/app-navigation-host";
-import { openAppFixedTabFromDestinations } from "@/lib/app-fixed-tab-navigation";
-import {
-  normalizeExperimentalFileOpenOptions,
-  toFilePreviewLineRange,
-} from "@/lib/live-file-navigation";
-import { useNewThreadOpenTiming } from "@/lib/perf";
+  openAppFixedTabFromDestinations,
+} from "@/lib/shell/navigation";
+import { normalizeExperimentalFileOpenOptions } from "@cloudroom/plugin-sdk/internal/file-navigation-validation";
+import { toFilePreviewLineRange } from "@/lib/links/plugin-files";
+import { useNewThreadOpenTiming, useSlowRenderSpan } from "@/lib/perf";
 import {
   rootComposeIntentAtom,
   useRootComposeProjectId,
-  useSetRootComposeProjectId,
-} from "@/lib/root-compose-selection";
+} from "@/lib/composer/new-thread";
 import {
   ROOT_COMPOSE_PINNED_PANEL_TOGGLE_POSITION_CLASS,
   RootComposeSecondaryContent,
 } from "./RootComposeSecondaryContent";
 import { RootComposeWelcome } from "./RootComposeWelcome";
 import { prefetchThreadTimeline } from "@/hooks/queries/thread-queries";
-import { useCommittedRef } from "@/hooks/useLatestRef";
 import { RootComposeMobileRecents } from "./RootComposeMobileRecents";
-import { StartingThread, type StartingThreadMessage } from "./StartingThread";
+import type { StartingThread, StartingThreadMessage } from "./StartingThread";
 import {
   shouldLoadThreadStorageFileList,
   useThreadStorageViewer,
@@ -195,21 +194,21 @@ import {
 import { useOptionalPaneContext } from "./thread-detail/PaneContext";
 import { useNewThreadPinCommand } from "./thread-detail/ThreadPinCommandHandler";
 import { RootComposePanelCommandHandlers } from "./RootComposePanelCommandHandlers";
-import {
-  ROOT_COMPOSE_FIXED_PANEL_STATE_ID,
-  RootComposePanelTabContent,
-  type RootComposeTerminalTarget,
-} from "./RootComposePanelTabContent";
+import type { RootComposeTerminalTarget } from "./RootComposePanelTabContent";
+
+const ROOT_COMPOSE_FIXED_PANEL_STATE_ID = "root-compose";
+
+const LazyRootComposePanelTabContent = lazy(() =>
+  import("./RootComposePanelTabContent").then((m) => ({
+    default: m.RootComposePanelTabContent,
+  })),
+);
 
 const ROOT_COMPOSE_SIDEBAR_ACTION_ALIGNED_TOP_PADDING_CLASS = "pt-14";
 // How long a new thread waits for its messages before it opens without them.
-const STARTING_THREAD_MESSAGES_WAIT_MS = 1500;
+const STARTING_THREAD_MESSAGES_WAIT_MS = 5000;
 
 const EMPTY_TERMINAL_SESSIONS: readonly TerminalSession[] = [];
-
-interface LegacyProjectComposeRedirectProps {
-  projectId: string;
-}
 
 export function readSectionIdFromLocationState(state: unknown): string | null {
   if (typeof state !== "object" || state === null) {
@@ -503,24 +502,6 @@ export function buildRootComposeTerminalSessions({
   return undefined;
 }
 
-export function LegacyProjectComposeRedirect({
-  projectId,
-}: LegacyProjectComposeRedirectProps) {
-  const location = useLocation();
-  const navigate = useNavigate();
-  const setRootComposeProjectId = useSetRootComposeProjectId();
-
-  useEffect(() => {
-    setRootComposeProjectId(projectId);
-    navigate(getRootComposeRoutePath(), {
-      replace: true,
-      state: location.state,
-    });
-  }, [location.state, navigate, projectId, setRootComposeProjectId]);
-
-  return <RouteLoadingSkeleton isBoundedPane={false} />;
-}
-
 function ProjectsLoadError() {
   const { refetch, isFetching } = useSidebarNavigation();
   return (
@@ -543,7 +524,9 @@ function ProjectsLoadError() {
 }
 
 export function RootComposeView() {
-  const isHidden = useOptionalPaneContext()?.isHidden ?? false;
+  useSlowRenderSpan("compose");
+  const { isHidden = false, isSplitPane = false } =
+    useOptionalPaneContext() ?? {};
   useNewThreadOpenTiming(!isHidden);
   const [rootComposeProjectId, setRootComposeProjectId] =
     useRootComposeProjectId();
@@ -564,13 +547,24 @@ export function RootComposeView() {
   );
   const [navigateToThreadAfterCreate] =
     useNavigateToThreadAfterCreatePreference();
-  const isCompactViewport = useIsCompactViewport();
+  // Loaded before Send: React holds back a screen that loads late for 300 ms.
+  const [StartingScreen, setStartingScreen] = useState<
+    typeof StartingThread | null
+  >(null);
+  useEffect(() => {
+    import("./StartingThread").then(
+      (m) => setStartingScreen(() => m.StartingThread),
+      () => {},
+    );
+  }, []);
   // The starting screen belongs to the visit that sent the message. Going
   // anywhere else, even "New thread" at this same address, puts it away.
   const [startingThread, setStartingThread] = useState<
     (StartingThreadMessage & { visit: string }) | null
   >(null);
-  const latestVisit = useCommittedRef(location.key);
+  if (startingThread && (isHidden || startingThread.visit !== location.key)) {
+    setStartingThread(null);
+  }
   const [forkSeed, setForkSeed] = useState<ForkThreadCreateSeed | null>(() =>
     isHidden ? null : readForkThreadCreateSeedFromLocationState(location.state),
   );
@@ -639,15 +633,19 @@ export function RootComposeView() {
               reasoningLevel: request.reasoningLevel,
               serviceTier: request.serviceTier,
             });
-      // A phone shows the message in a thread at once, instead of a spinner on Send.
-      // Forks, scheduled sends, and plugin sends open on something else, so they wait as before.
+      // The message shows in a thread at once, instead of a spinner on Send. Split panes wait as before, and so do
+      // forks, scheduled sends, and plugin sends, which open on something else.
       const showsStartingThread =
         shouldNavigateToCreatedThread &&
-        isCompactViewport &&
+        !isSplitPane &&
         forkSeed === null &&
         sendAt === undefined &&
         request.pluginSubmission === undefined;
       const visit = location.key;
+      // Read from the browser: this screen may be hidden or gone by the time it asks.
+      const leftStartingThread = () =>
+        showsStartingThread &&
+        (window.history.state?.key ?? "default") !== visit;
       if (showsStartingThread) {
         setStartingThread({
           input: request.input,
@@ -673,21 +671,23 @@ export function RootComposeView() {
         }
         await pinIfRequested(thread.id, pinNewThread, thread.pinnedAt !== null);
         setLastCreatedThreadId(thread.id);
+        // The thread opens with its messages loaded, so the message never blinks out. Leaving ends the wait, because
+        // it holds back the next Send.
+        if (showsStartingThread) {
+          let loaded = false;
+          void prefetchThreadTimeline(queryClient, thread.id).then(() => {
+            loaded = true;
+          });
+          const end = Date.now() + STARTING_THREAD_MESSAGES_WAIT_MS;
+          while (!loaded && !leftStartingThread() && Date.now() < end) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+        }
+        // Whoever left the starting screen stays where they went, with what they began there; the thread is in Recent.
+        if (leftStartingThread()) return;
         setForkSeed(null);
         setRootComposeSectionId(null);
-        // Whoever left the starting screen stays where they went; the thread is in Recent.
-        const leftStartingThread =
-          showsStartingThread && latestVisit.current !== visit;
-        if (shouldNavigateToCreatedThread && !leftStartingThread) {
-          // The thread opens with its messages loaded, so the message never blinks out.
-          if (showsStartingThread) {
-            await Promise.race([
-              prefetchThreadTimeline(queryClient, thread.id),
-              new Promise((resolve) =>
-                setTimeout(resolve, STARTING_THREAD_MESSAGES_WAIT_MS),
-              ),
-            ]);
-          }
+        if (shouldNavigateToCreatedThread) {
           navigate(
             getThreadRoutePath({
               projectId: thread.projectId,
@@ -706,9 +706,8 @@ export function RootComposeView() {
     [
       createThread,
       forkSeed,
-      isCompactViewport,
+      isSplitPane,
       jotaiStore,
-      latestVisit,
       location.key,
       queryClient,
       navigate,
@@ -754,8 +753,8 @@ export function RootComposeView() {
       onSubmit={handleSubmit}
     >
       {(composer) =>
-        startingThread?.visit === location.key ? (
-          <StartingThread
+        StartingScreen && startingThread ? (
+          <StartingScreen
             input={startingThread.input}
             projectId={startingThread.projectId}
             sentAt={startingThread.sentAt}
@@ -946,6 +945,8 @@ function RootComposeSurface({
       setRootComposeSectionId(null);
     }
     setStartOn(nextStartOn);
+    // Counts as a pick, so an older send that finishes later leaves it alone.
+    if (nextStartOn ?? nextForkSeed) seedEnvironmentSelectionValue(null);
     if (reuseEnvironmentId !== null) {
       seedEnvironmentSelectionValue(encodeReuseValue(reuseEnvironmentId));
     }
@@ -1510,13 +1511,10 @@ function RootComposeSurface({
   );
   const openBrowserTabAndReveal = useCallback(
     (url?: string) => {
-      if (rootPanelThreadId === null) {
-        return;
-      }
       openBrowserTab(url);
       openCompactDrawer();
     },
-    [openBrowserTab, openCompactDrawer, rootPanelThreadId],
+    [openBrowserTab, openCompactDrawer],
   );
   const handleBrowserAddressFocusRequestConsumed = useCallback(
     (request: BrowserAddressFocusRequest) => {
@@ -1564,9 +1562,11 @@ function RootComposeSurface({
       canShowNativeBrowserView: boolean;
       onNativeFocus: () => void;
     }) => {
-      if (rootPanelThreadId === null) {
-        return null;
-      }
+      // Composer tabs survive environment changes. Keep their native owner and original environment stable.
+      const activeTab = browserTabs.find(
+        (tab) => tab.id === activeBrowserTabId,
+      );
+      if (!activeTab) return null;
       return (
         <LazyBrowserTabDeck
           browserTabs={browserTabs}
@@ -1575,11 +1575,11 @@ function RootComposeSurface({
           onAddressFocusRequestConsumed={
             handleBrowserAddressFocusRequestConsumed
           }
-          environmentId={rootPanelEnvironmentId}
+          environmentId={activeTab.environmentId}
           canShowNativeBrowserView={canShowNativeBrowserView}
           canHandleBrowserCommands={canHandleBrowserCommands}
           onNativeFocus={onNativeFocus}
-          threadId={rootPanelThreadId}
+          threadId={ROOT_COMPOSE_FIXED_PANEL_STATE_ID}
           onUpdate={updateBrowserTab}
         />
       );
@@ -1588,8 +1588,6 @@ function RootComposeSurface({
       browserAddressFocusRequest,
       browserTabs,
       handleBrowserAddressFocusRequestConsumed,
-      rootPanelEnvironmentId,
-      rootPanelThreadId,
       updateBrowserTab,
     ],
   );
@@ -1785,35 +1783,37 @@ function RootComposeSurface({
       tab: (typeof syncedOrderedSecondaryFileTabs)[number],
       pane: SecondaryPanelPaneRenderContext,
     ) => (
-      <RootComposePanelTabContent
-        activeTabId={activeFixedSecondaryTabId}
-        canCreateTerminal={canCreateRootTerminal}
-        currentProjectId={projectId}
-        isPanelOpen={isSecondaryPanelOpen}
-        isPanelPersistedOpen={isPersistedSecondaryPanelOpen}
-        isProjectless={isProjectless}
-        onActivateTab={activateTab}
-        onAutoFocusNewTabHandled={handleNewTabAutoFocusHandled}
-        onAutoFocusTerminalHandled={handleTerminalAutoFocusHandled}
-        onOpenBrowser={openBrowserTabAndReveal}
-        onOpenFileTab={openTab}
-        onOpenPanelLink={handleOpenPanelLink}
-        onSelectFileSearchResult={handleSelectFileSearchResult}
-        onSelectionAddToChat={handleRootPanelSelectionAddToChat}
-        onStartTerminal={handleStartTerminal}
-        pane={pane}
-        primaryHostId={primaryHostId}
-        pluginActions={rootPluginPanelActions}
-        projectSources={projectSources}
-        projects={projects}
-        rootPanelEnvironmentId={rootPanelEnvironmentId}
-        rootPanelThreadId={rootPanelThreadId}
-        rootProjectHostId={rootProjectHostId}
-        shouldAutoFocusNewTab={shouldAutoFocusNewTab}
-        shouldAutoFocusTerminal={shouldAutoFocusTerminal}
-        tab={tab}
-        terminalTarget={rootPanelTerminalTarget}
-      />
+      <Suspense fallback={null}>
+        <LazyRootComposePanelTabContent
+          activeTabId={activeFixedSecondaryTabId}
+          canCreateTerminal={canCreateRootTerminal}
+          currentProjectId={projectId}
+          isPanelOpen={isSecondaryPanelOpen}
+          isPanelPersistedOpen={isPersistedSecondaryPanelOpen}
+          isProjectless={isProjectless}
+          onActivateTab={activateTab}
+          onAutoFocusNewTabHandled={handleNewTabAutoFocusHandled}
+          onAutoFocusTerminalHandled={handleTerminalAutoFocusHandled}
+          onOpenBrowser={openBrowserTabAndReveal}
+          onOpenFileTab={openTab}
+          onOpenPanelLink={handleOpenPanelLink}
+          onSelectFileSearchResult={handleSelectFileSearchResult}
+          onSelectionAddToChat={handleRootPanelSelectionAddToChat}
+          onStartTerminal={handleStartTerminal}
+          pane={pane}
+          primaryHostId={primaryHostId}
+          pluginActions={rootPluginPanelActions}
+          projectSources={projectSources}
+          projects={projects}
+          rootPanelEnvironmentId={rootPanelEnvironmentId}
+          rootPanelThreadId={rootPanelThreadId}
+          rootProjectHostId={rootProjectHostId}
+          shouldAutoFocusNewTab={shouldAutoFocusNewTab}
+          shouldAutoFocusTerminal={shouldAutoFocusTerminal}
+          tab={tab}
+          terminalTarget={rootPanelTerminalTarget}
+        />
+      </Suspense>
     ),
     [
       activateTab,
@@ -2070,6 +2070,9 @@ function RootComposeSurface({
     getPromptText: getFirstAgentPromptText,
     setPromptText: setFirstAgentPromptText,
     clearPromptIfUnchanged: clearFirstAgentPromptIfUnchanged,
+    selectionKey: selectedProviderId
+      ? `${projectId ?? ""}\0${selectedProviderId}\0${parsedEnvironment?.type ?? ""}:${parsedEnvironment?.type === "provider" ? parsedEnvironment.environmentProviderId : parsedEnvironment?.type === "reuse" ? (parsedEnvironment.environmentId ?? "") : ""}`
+      : undefined,
   });
 
   if (!projects && sidebarNavigationError) {
@@ -2128,6 +2131,10 @@ function RootComposeSurface({
 
   return (
     <>
+      <BrowserTabLifecycleObserver
+        browserTabs={browserTabs}
+        threadId={ROOT_COMPOSE_FIXED_PANEL_STATE_ID}
+      />
       <RootComposePanelCommandHandlers
         isFocused={isFocusedPane}
         onClose={handleCloseWindowRequest}

@@ -16,170 +16,73 @@ import {
   THREAD_TIMELINE_QUERY_KEY,
 } from "./query-keys";
 
-type ThreadScopedQueryKeyPrefix =
-  | typeof THREAD_QUERY_KEY
-  | typeof ENVIRONMENT_WORK_STATUS_QUERY_KEY
-  | typeof ENVIRONMENT_DIFF_FILES_QUERY_KEY
-  | typeof THREAD_TIMELINE_QUERY_KEY;
+function matchSlots<TData>(
+  previousData: TData | undefined,
+  previousQueryKey: QueryKey | undefined,
+  slots: ReadonlyArray<readonly [number, unknown]>,
+): TData | undefined {
+  if (previousData === undefined || previousQueryKey === undefined) {
+    return undefined;
+  }
+  return slots.every(([pos, expected]) => previousQueryKey[pos] === expected)
+    ? previousData
+    : undefined;
+}
 
-interface ResolveProjectSourceBranchesPlaceholderArgs {
+function makeScopedIdPlaceholder<TData>(rootTag: string) {
+  return (
+    previousData: TData | undefined,
+    previousQueryKey: QueryKey | undefined,
+    entityId: string,
+  ): TData | undefined =>
+    matchSlots(previousData, previousQueryKey, [
+      [0, rootTag],
+      [1, entityId],
+    ]);
+}
+
+export const resolveEnvironmentWorkStatusPlaceholder =
+  makeScopedIdPlaceholder<EnvironmentStatusResponse>(
+    ENVIRONMENT_WORK_STATUS_QUERY_KEY,
+  );
+
+export const resolveEnvironmentDiffFilesPlaceholder =
+  makeScopedIdPlaceholder<EnvironmentDiffFilesResponse>(
+    ENVIRONMENT_DIFF_FILES_QUERY_KEY,
+  );
+
+export const resolveThreadPlaceholder =
+  makeScopedIdPlaceholder<ThreadResponse>(THREAD_QUERY_KEY);
+
+export const resolveThreadTimelinePlaceholder =
+  makeScopedIdPlaceholder<ThreadTimelineResponse>(THREAD_TIMELINE_QUERY_KEY);
+
+export const resolveProjectSourceBranchesPlaceholder = (input: {
+  hostId: string;
+  limit: number;
   previousData: ProjectBranchesResponse | undefined;
   previousQueryKey: QueryKey | undefined;
   projectId: string;
-  hostId: string;
-  limit: number;
   selectedBranch: string;
-}
+}): ProjectBranchesResponse | undefined =>
+  matchSlots(input.previousData, input.previousQueryKey, [
+    [0, PROJECT_SOURCE_BRANCHES_QUERY_KEY],
+    [1, input.projectId],
+    [2, input.hostId],
+    [4, input.limit],
+    [5, input.selectedBranch],
+  ]);
 
-interface ResolveEnvironmentMergeBaseBranchesPlaceholderArgs {
-  previousData: EnvironmentDiffBranchesResponse | undefined;
-  previousQueryKey: QueryKey | undefined;
+export const resolveEnvironmentMergeBaseBranchesPlaceholder = (input: {
   environmentId: string;
   limit: number;
+  previousData: EnvironmentDiffBranchesResponse | undefined;
+  previousQueryKey: QueryKey | undefined;
   selectedBranch: string;
-}
-
-function extractThreadIdFromThreadScopedQueryKey(
-  queryKey: QueryKey | undefined,
-  queryKeyPrefix: ThreadScopedQueryKeyPrefix,
-): string | undefined {
-  if (!queryKey || queryKey[0] !== queryKeyPrefix) {
-    return undefined;
-  }
-
-  const threadId = queryKey[1];
-  return typeof threadId === "string" ? threadId : undefined;
-}
-
-function resolveThreadScopedPlaceholder<TData>(
-  previousData: TData | undefined,
-  previousQueryKey: QueryKey | undefined,
-  nextThreadId: string,
-  queryKeyPrefix: ThreadScopedQueryKeyPrefix,
-): TData | undefined {
-  if (previousData === undefined) {
-    return undefined;
-  }
-
-  return extractThreadIdFromThreadScopedQueryKey(
-    previousQueryKey,
-    queryKeyPrefix,
-  ) === nextThreadId
-    ? previousData
-    : undefined;
-}
-
-export function resolveEnvironmentWorkStatusPlaceholder(
-  previousData: EnvironmentStatusResponse | undefined,
-  previousQueryKey: QueryKey | undefined,
-  nextEnvironmentId: string,
-): EnvironmentStatusResponse | undefined {
-  return resolveThreadScopedPlaceholder(
-    previousData,
-    previousQueryKey,
-    nextEnvironmentId,
-    ENVIRONMENT_WORK_STATUS_QUERY_KEY,
-  );
-}
-
-export function resolveEnvironmentDiffFilesPlaceholder(
-  previousData: EnvironmentDiffFilesResponse | undefined,
-  previousQueryKey: QueryKey | undefined,
-  nextEnvironmentId: string,
-): EnvironmentDiffFilesResponse | undefined {
-  return resolveThreadScopedPlaceholder(
-    previousData,
-    previousQueryKey,
-    nextEnvironmentId,
-    ENVIRONMENT_DIFF_FILES_QUERY_KEY,
-  );
-}
-
-export function resolveProjectSourceBranchesPlaceholder({
-  previousData,
-  previousQueryKey,
-  projectId,
-  hostId,
-  limit,
-  selectedBranch,
-}: ResolveProjectSourceBranchesPlaceholderArgs):
-  | ProjectBranchesResponse
-  | undefined {
-  if (
-    previousData === undefined ||
-    !previousQueryKey ||
-    previousQueryKey[0] !== PROJECT_SOURCE_BRANCHES_QUERY_KEY
-  ) {
-    return undefined;
-  }
-
-  const previousProjectId = previousQueryKey[1];
-  const previousHostId = previousQueryKey[2];
-  const previousLimit = previousQueryKey[4];
-  const previousSelectedBranch = previousQueryKey[5];
-
-  return previousProjectId === projectId &&
-    previousHostId === hostId &&
-    previousLimit === limit &&
-    previousSelectedBranch === selectedBranch
-    ? previousData
-    : undefined;
-}
-
-export function resolveEnvironmentMergeBaseBranchesPlaceholder({
-  previousData,
-  previousQueryKey,
-  environmentId,
-  limit,
-  selectedBranch,
-}: ResolveEnvironmentMergeBaseBranchesPlaceholderArgs):
-  | EnvironmentDiffBranchesResponse
-  | undefined {
-  if (
-    previousData === undefined ||
-    !previousQueryKey ||
-    previousQueryKey[0] !== ENVIRONMENT_MERGE_BASE_BRANCHES_QUERY_KEY
-  ) {
-    return undefined;
-  }
-
-  const previousEnvironmentId = previousQueryKey[1];
-  const previousLimit = previousQueryKey[3];
-  const previousSelectedBranch = previousQueryKey[4];
-
-  return previousEnvironmentId === environmentId &&
-    previousLimit === limit &&
-    previousSelectedBranch === selectedBranch
-    ? previousData
-    : undefined;
-}
-
-export function resolveThreadPlaceholder(
-  previousData: ThreadResponse | undefined,
-  previousQueryKey: QueryKey | undefined,
-  nextThreadId: string,
-): ThreadResponse | undefined {
-  return resolveThreadScopedPlaceholder(
-    previousData,
-    previousQueryKey,
-    nextThreadId,
-    THREAD_QUERY_KEY,
-  );
-}
-
-export function resolveThreadTimelinePlaceholder(
-  previousData: ThreadTimelineResponse | undefined,
-  previousQueryKey: QueryKey | undefined,
-  nextThreadId: string,
-): ThreadTimelineResponse | undefined {
-  if (previousData === undefined) {
-    return undefined;
-  }
-
-  const previousThreadId = extractThreadIdFromThreadScopedQueryKey(
-    previousQueryKey,
-    THREAD_TIMELINE_QUERY_KEY,
-  );
-
-  return previousThreadId === nextThreadId ? previousData : undefined;
-}
+}): EnvironmentDiffBranchesResponse | undefined =>
+  matchSlots(input.previousData, input.previousQueryKey, [
+    [0, ENVIRONMENT_MERGE_BASE_BRANCHES_QUERY_KEY],
+    [1, input.environmentId],
+    [3, input.limit],
+    [4, input.selectedBranch],
+  ]);

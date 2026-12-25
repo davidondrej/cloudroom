@@ -393,6 +393,9 @@ fn prompt_text(input: &Value) -> String {
     text
 }
 
+/// How long Pi may take to compact a full context, alone or before it accepts a prompt.
+const COMPACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::Result<()> {
     let mut params = json!({"message":prompt_text(input)});
     let reader = handle.clone();
@@ -426,7 +429,12 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
         }
         params["images"] = json!(images);
     }
-    handle.process.call("prompt", params, Some(request)).await?;
+    // Pi answers a prompt only after its pre-prompt auto-compaction, which takes minutes on a full context.
+    // At 30s, every message on a full thread failed with "harness response timed out; outcome uncertain".
+    handle
+        .process
+        .call_timeout("prompt", params, Some(request), COMPACTION_TIMEOUT)
+        .await?;
     Ok(())
 }
 
@@ -445,12 +453,7 @@ pub(super) async fn steer(handle: &Handle, request: &str, text: &str) -> io::Res
 pub(super) async fn compact(handle: &Handle) -> io::Result<()> {
     handle
         .process
-        .call_timeout(
-            "compact",
-            json!({}),
-            None,
-            std::time::Duration::from_secs(600),
-        )
+        .call_timeout("compact", json!({}), None, COMPACTION_TIMEOUT)
         .await?;
     Ok(())
 }
@@ -525,6 +528,8 @@ pub(super) struct Protocol {
     forking: bool,
     known_users: std::collections::HashSet<String>,
     close_mask: u8,
+    usage_seq: u64,
+    usage_probe: Option<(String, Value)>,
 }
 impl Protocol {
     pub fn new(
@@ -549,6 +554,8 @@ impl Protocol {
             forking: false,
             known_users: Default::default(),
             close_mask: 0,
+            usage_seq: 0,
+            usage_probe: None,
         })
     }
     fn probe(&self) -> Value {
@@ -569,12 +576,14 @@ impl Adapter for Protocol {
             self.accepted = false;
             self.interrupting = false;
             self.error = None;
+            self.usage_probe = None;
         }
         if method == "abort" {
             self.interrupting = true;
         }
         if method == "fork" {
             self.forking = true;
+            self.usage_probe = None;
         }
         if method == "compact" {
             self.compaction = Some(id);
@@ -585,6 +594,22 @@ impl Adapter for Protocol {
     }
     fn receive(&mut self, v: &Value, raw: String, s: &mut Progress) -> io::Result<Vec<Event>> {
         let t = v["type"].as_str().unwrap_or("");
+        // pi-context.ts left images out of a request over the size limit (#5166). Fixed text: never the frame's own.
+        if t == "cloudroom_images_omitted" {
+            let Some(count) = v["count"].as_u64().filter(|n| *n > 0) else {
+                return Ok(vec![]);
+            };
+            let images = if count == 1 {
+                "1 image was"
+            } else {
+                &format!("{count} images were")
+            };
+            return Ok(vec![Event::Record {
+                kind: "prompt_warning",
+                data: json!({"harness":"pi","request_id":s.request,"message":format!("{images} left out of the model request to fit its size limit. Your chat still has them; send fewer or smaller images if the model needs them.")}),
+                native: None,
+            }]);
+        }
         if t == "cloudroom_child_request" {
             let field = |name: &str| {
                 v[name]
@@ -611,6 +636,30 @@ impl Adapter for Protocol {
                 tool_call_id: field("tool_call_id")?.to_owned(),
                 prompt: prompt.to_owned(),
             })]);
+        }
+        // Mid-turn stats probe fired after each assistant message_end so interrupted sessions keep their usage.
+        if t == "response"
+            && v["command"] == "get_session_stats"
+            && v["id"].as_str().is_some_and(|id| id.starts_with("usage-"))
+        {
+            if v["success"] == true
+                && !self.forking
+                && let Some((expected_id, _)) = &self.usage_probe
+                && v["id"].as_str() == Some(expected_id.as_str())
+                && let Some(mut stats) = v.get("data").filter(|d| d.is_object()).cloned()
+                && stats["sessionId"]
+                    .as_str()
+                    .is_none_or(|id| self.expected.as_deref() == Some(id))
+            {
+                let (_, last_usage) = self.usage_probe.take().unwrap();
+                stats["lastUsage"] = last_usage;
+                return Ok(vec![Event::Record {
+                    kind: "usage",
+                    data: stats,
+                    native: None,
+                }]);
+            }
+            return Ok(vec![]);
         }
         let update = &v["assistantMessageEvent"];
         // Tool arguments arrive whole in tool_execution_start; nothing reads the per-token chunks.
@@ -727,6 +776,7 @@ impl Adapter for Protocol {
                 self.forking = false;
                 self.prompt = None;
                 self.accepted = false;
+                self.usage_probe = None;
                 *s = Progress {
                     native: Some(id.into()),
                     finished: true,
@@ -784,6 +834,11 @@ impl Adapter for Protocol {
             }
             "message_end" if v["message"]["role"] == "assistant" => {
                 s.last_usage = v["message"]["usage"].clone();
+                if !self.forking && has_tokens(&s.last_usage) {
+                    self.usage_seq += 1;
+                    self.usage_probe =
+                        Some((format!("usage-{}", self.usage_seq), s.last_usage.clone()));
+                }
                 let text = v["message"]["content"]
                     .as_array()
                     .into_iter()
@@ -869,6 +924,14 @@ impl Adapter for Protocol {
         {
             return vec![json!({"type":"extension_ui_response","id":v["id"],"cancelled":true})];
         }
+        if v["type"] == "message_end"
+            && v["message"]["role"] == "assistant"
+            && !self.forking
+            && has_tokens(&v["message"]["usage"])
+            && let Some((id, _)) = &self.usage_probe
+        {
+            return vec![json!({"type":"get_session_stats","id":id})];
+        }
         if self.prompt.is_some()
             && (v["type"] == "agent_settled"
                 || v["type"] == "response"
@@ -908,6 +971,12 @@ impl Adapter for Protocol {
         }
         self.close_mask == 7
     }
+}
+
+fn has_tokens(usage: &Value) -> bool {
+    ["input", "output", "cacheRead", "cacheWrite", "totalTokens"]
+        .iter()
+        .any(|key| usage[*key].as_u64().is_some_and(|n| n > 0))
 }
 
 fn validate(
@@ -1086,5 +1155,121 @@ pub(super) fn recover(
         for event in events {
             emit(event)?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn protocol() -> Protocol {
+        let profile = HarnessConfig {
+            binary: PathBuf::from("pi"),
+            home: PathBuf::from("/tmp"),
+            model: "fixture".into(),
+            provider: Some("fixture".into()),
+        };
+        let mut p =
+            Protocol::new(&profile, Path::new("/tmp/sessions/s.jsonl"), None, None).unwrap();
+        p.expected = Some("sess-1".into());
+        p
+    }
+
+    #[test]
+    fn omitted_images_show_a_fixed_warning() {
+        let mut p = protocol();
+        let mut state = Progress {
+            request: Some("req-1".into()),
+            ..Progress::default()
+        };
+        let frame = json!({"type":"cloudroom_images_omitted","count":2,"message":"<b>spoof</b>"});
+        match p
+            .receive(&frame, frame.to_string(), &mut state)
+            .unwrap()
+            .as_slice()
+        {
+            [
+                Event::Record {
+                    kind: "prompt_warning",
+                    data,
+                    native: None,
+                },
+            ] => {
+                assert_eq!(data["request_id"], "req-1");
+                assert!(
+                    data["message"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("2 images were left out")
+                );
+            }
+            _ => panic!("expected one prompt_warning"),
+        }
+        let bad = json!({"type":"cloudroom_images_omitted","count":"2"});
+        assert!(
+            p.receive(&bad, bad.to_string(), &mut state)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn mid_turn_usage_probe_tracks_assistant_messages_and_drops_stale_responses() {
+        let mut p = protocol();
+        let mut state = Progress {
+            native: Some("sess-1".into()),
+            request: Some("req-1".into()),
+            ..Progress::default()
+        };
+        let step1 = json!({"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[],"usage":{"input":100,"output":20,"cacheRead":50,"cacheWrite":0,"totalTokens":170}}});
+        p.receive(&step1, step1.to_string(), &mut state).unwrap();
+        assert_eq!(
+            p.respond(&step1),
+            vec![json!({"type":"get_session_stats","id":"usage-1"})]
+        );
+        // Zero-token error message does not probe or overwrite the in-flight probe's lastUsage.
+        let empty = json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","content":[],"usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0}}});
+        p.receive(&empty, empty.to_string(), &mut state).unwrap();
+        assert!(p.respond(&empty).is_empty());
+        // Mismatched sessionId is ignored without clearing the in-flight probe.
+        let wrong_session = json!({"type":"response","id":"usage-1","command":"get_session_stats","success":true,"data":{"sessionId":"other","tokens":{"input":100,"output":20,"cacheRead":50,"cacheWrite":0,"total":170},"contextUsage":{"tokens":170,"contextWindow":100000}}});
+        assert!(
+            p.receive(&wrong_session, wrong_session.to_string(), &mut state)
+                .unwrap()
+                .is_empty()
+        );
+        // Matching response emits a usage record paired with step1's lastUsage and no native_event.
+        let stats1 = json!({"type":"response","id":"usage-1","command":"get_session_stats","success":true,"data":{"sessionId":"sess-1","tokens":{"input":100,"output":20,"cacheRead":50,"cacheWrite":0,"total":170},"contextUsage":{"tokens":170,"contextWindow":100000}}});
+        let events = p.receive(&stats1, stats1.to_string(), &mut state).unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            Event::Record {
+                kind: "usage",
+                data,
+                native: None,
+            } => {
+                assert_eq!(data["tokens"]["input"], 100);
+                assert_eq!(data["lastUsage"]["output"], 20);
+            }
+            _ => panic!("expected usage record"),
+        }
+        // A newer probe supersedes an older in-flight probe; fork clears any pending probe.
+        let step2 = json!({"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[],"usage":{"input":200,"output":40,"cacheRead":0,"cacheWrite":0,"totalTokens":240}}});
+        let step3 = json!({"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[],"usage":{"input":300,"output":60,"cacheRead":0,"cacheWrite":0,"totalTokens":360}}});
+        p.receive(&step2, step2.to_string(), &mut state).unwrap();
+        p.receive(&step3, step3.to_string(), &mut state).unwrap();
+        let stale = json!({"type":"response","id":"usage-2","command":"get_session_stats","success":true,"data":{"sessionId":"sess-1","tokens":{"input":300,"output":60,"cacheRead":50,"cacheWrite":0,"total":410}}});
+        assert!(
+            p.receive(&stale, stale.to_string(), &mut state)
+                .unwrap()
+                .is_empty()
+        );
+        p.encode(99, "fork", json!({}), None, &mut state);
+        let during_fork = json!({"type":"response","id":"usage-3","command":"get_session_stats","success":true,"data":{"sessionId":"sess-1","tokens":{"input":600,"output":120,"cacheRead":50,"cacheWrite":0,"total":770}}});
+        assert!(
+            p.receive(&during_fork, during_fork.to_string(), &mut state)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

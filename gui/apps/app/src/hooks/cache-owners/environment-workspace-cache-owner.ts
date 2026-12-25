@@ -1,58 +1,35 @@
 import type { QueryClient } from "@tanstack/react-query";
-import type { Environment, ThreadListEntry } from "@cloudroom/domain";
+import type { Environment } from "@cloudroom/domain";
 import {
   environmentQueryKey,
   threadSearchQueryKeyPrefix,
 } from "../queries/query-keys";
 import { invalidateEnvironmentWorkspaceStateQueries } from "./environment-cache-effects";
-import {
-  applyToCachedThreadListsAndSidebarNavigation,
-  type CachedThreadListsAndSidebarNavigationMapper,
-} from "./query-cache";
-
-interface EnvironmentUpdateResultArgs {
-  environment: Environment;
-  queryClient: QueryClient;
-}
-
-interface ApplyEnvironmentNameToCachedThreadArgs {
-  environment: Environment;
-  thread: ThreadListEntry;
-}
-
-function applyEnvironmentNameToCachedThread({
-  environment,
-  thread,
-}: ApplyEnvironmentNameToCachedThreadArgs): ThreadListEntry {
-  if (thread.environmentId !== environment.id) {
-    return thread;
-  }
-
-  return {
-    ...thread,
-    environmentName: environment.name,
-  };
-}
+import { applyToCachedThreadListsAndSidebarNavigation } from "./query-cache";
 
 export function applyEnvironmentUpdateResult({
   environment,
   queryClient,
-}: EnvironmentUpdateResultArgs): void {
+}: {
+  environment: Environment;
+  queryClient: QueryClient;
+}): void {
   queryClient.setQueryData<Environment>(
     environmentQueryKey(environment.id),
     environment,
   );
-  const applyEnvironmentName: CachedThreadListsAndSidebarNavigationMapper = (
-    threads,
-  ) =>
-    threads.map((thread) =>
-      applyEnvironmentNameToCachedThread({ environment, thread }),
-    );
-  applyToCachedThreadListsAndSidebarNavigation(
-    queryClient,
-    applyEnvironmentName,
-  );
-  queryClient.invalidateQueries({ queryKey: threadSearchQueryKeyPrefix() });
+  applyToCachedThreadListsAndSidebarNavigation(queryClient, (rows) => {
+    let changed = false;
+    const next = rows.map((row) => {
+      if (row.environmentId !== environment.id) return row;
+      changed = true;
+      return { ...row, environmentName: environment.name };
+    });
+    return changed ? next : rows;
+  });
+  void queryClient.invalidateQueries({
+    queryKey: threadSearchQueryKeyPrefix(),
+  });
   invalidateEnvironmentWorkspaceStateQueries({
     environmentId: environment.id,
     queryClient,

@@ -3,11 +3,23 @@ import { createHash } from "node:crypto";
 /** Best-effort accident prevention for catastrophic shell commands, not a sandbox. Never block logins or credential copies. */
 export function checkCommand(command) {
   if (typeof command !== "string") throw new Error("Invalid shell command");
-  const start = String.raw`(?:^|[;&|()\n]|(?:^|[;&|()\n])\s*(?:\w+=\S*\s+)*(?:[^\s;&|()]*\/)?(?:room-cli|cloudroom)\s+mac\s+run(?:\s+--?\w+)*\s+['"])\s*(?:(?:sudo|command|exec)(?:\s+-(?![vV]\s)[^\s]+)*\s+)*(?:/(?:[^\s/]+/)*|)(?:`;
+  // Harmless prefixes before the command, each eating its own spaces: an assignment, a wrapper with its flags,
+  // `sh -c '`, or `room-cli local|mac run` with the flags Core takes (core/src/mac/mod.rs). A flag's value never
+  // starts another prefix, so each command has one reading and checks stay linear.
+  const word = String.raw`(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|()'"]+)`;
+  const path = String.raw`(?:[^\s;&|()'"]*/)?`;
+  const wrapper = String.raw`(?:sudo|doas|command|builtin|exec|env|nohup|time|nice|timeout|stdbuf|ionice|xargs|watch|then|do|else)`;
+  const [shell, cli] = [String.raw`(?:ba|da|k|z)?sh`, String.raw`(?:room-cli|cloudroom)`];
+  const value = String.raw`\s+(?![-\d]|\w+=|${path}(?:${wrapper}|${shell}|${cli})(?=\s))${word}`;
+  const prefix = String.raw`(?:\w+=${word}?\s+` +
+    String.raw`|${path}${wrapper}(?:\s+(?:-(?![vV](?:\s|$))[^\s;&|()'"]*(?:${value})?|\d[\w.]*))*\s+` +
+    String.raw`|${path}${shell}(?:\s+-[a-zA-Z]+)*\s+['"]\s*` +
+    String.raw`|${path}${cli}\s+(?:local|mac)\s+run(?:\s+(?:--cwd\s+${word}|--stdin|--write))*(?:\s+--)?\s+(?:['"]\s*)?)`;
+  const start = String.raw`(?:^|[;&|()\n])[^\S\n]*${prefix}*(?:/(?:[^\s/]+/)*|)(?:`;
   const end = String.raw`)(?=\s|$)`;
   const home = String.raw`(?:/+(?:\*)?|~/?(?:\*)?|\$(?:HOME|\{HOME\})/?(?:\*)?|/(?:Users|home)(?:/[^/\s"']+)?/?(?:\*)?|/root/?(?:\*)?)`;
   const rules = [
-    ["deleting the root or a home directory", new RegExp(start + String.raw`rm` + end + String.raw`[^;&|\n]*\s+["']?` + home + String.raw`["']?(?=\s|[;&|]|$)`, "m")],
+    ["deleting the root or a home directory", new RegExp(start + String.raw`rm` + end + String.raw`[^;&|\n]*\s+["']?` + home + String.raw`["']*(?=\s|[;&|)]|$)`, "m")],
     ["disabling root-deletion protection", new RegExp(start + String.raw`rm` + end + String.raw`[^;&|\n]*--no-preserve-root`, "m")],
     ["formatting a disk", new RegExp(start + String.raw`(?:mkfs(?:\.[\w]+)?|mke2fs)` + end, "m")],
     ["erasing or repartitioning a disk", new RegExp(start + String.raw`diskutil` + end + String.raw`\s+(?:erase\w*|partitionDisk|zeroDisk|secureErase|apfs\s+(?:delete|erase)\w*)\b`, "m")],

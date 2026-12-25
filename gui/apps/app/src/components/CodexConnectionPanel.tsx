@@ -1,34 +1,29 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@cloudroom/shared-ui/button";
-import { PersistentResponsiveDrawerShell } from "@cloudroom/shared-ui/responsive-overlay";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { PersistentResponsiveDrawerShell, POPUP_SURFACE_CLASS } from "@cloudroom/shared-ui/responsive-overlay";
 import { useInstallPercent } from "@/components/ClaudeConnection";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { RoomHttpError, sdk } from "@/lib/sdk";
-import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { CLOUD_LOGIN_FIXED_EVENT } from "@/lib/cloud-reconnect";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { sdk } from "@/lib/net/sdk";
+import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
+import {
+  CLOUD_LOGIN_FIXED_EVENT,
+  openChildSignIn,
+  openCodexConnection,
+  openCursorConnection,
+  openTeleportLogin,
+} from "@/lib/cloud-reconnect";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
+
+export {
+  openChildSignIn,
+  openCodexConnection,
+  openCursorConnection,
+  openTeleportLogin,
+};
 
 const eventName = "cloudroom:connect-codex";
-export function openCodexConnection(threadId?: string) {
-  window.dispatchEvent(new CustomEvent(eventName, { detail: threadId ?? null }));
-}
-
-export function openCursorConnection(threadId?: string) {
-  window.dispatchEvent(new CustomEvent("cloudroom:connect-cursor", { detail: threadId ?? null }));
-}
-/** Signs in for a child that failed on its login, then continues by itself: retries a child that never started
- *  (`child`), or asks the parent to run the task again. */
-export function openChildSignIn(provider: "codex" | "cursor", target: { child: string } | { parent: string; label: string }) {
-  window.dispatchEvent(new CustomEvent(provider === "cursor" ? "cloudroom:connect-cursor" : eventName, { detail: target }));
-}
-export function openTeleportLogin(error: unknown, providerId: string): boolean {
-  if (!(error instanceof RoomHttpError) || error.code !== "teleport_login_required") return false;
-  if (providerId === "acp-cursor") openCursorConnection();
-  else if (providerId === "codex") openCodexConnection();
-  else return false;
-  return true;
-}
 export function useCloudLogin(provider: "codex" | "cursor", enabled = true) {
   const account = useCloudroomAccount();
   return useQuery({
@@ -105,8 +100,8 @@ function ConnectionPanel({ provider }: { provider: "codex" | "cursor" }) {
       setSignedIn(kind !== "cancel");
       queryClient.setQueryData(queryKey, result);
       if (result.state !== "waiting") requestId.current = null;
-      // Without a device code, Codex is signing in on this Mac and has opened the browser itself.
-      if (!cursor && kind === "login" && result.verification_url && result.user_code) openUrlInExternalBrowser(result.verification_url);
+      // Device code (VM) or website-managed PKCE OAuth (`login_id === "oauth"`): open the sign-in URL in the browser.
+      if (!cursor && kind === "login" && result.verification_url && (result.user_code || result.login_id === "oauth")) openUrlInExternalBrowser(result.verification_url);
     },
     onSettled: () => queryClient.invalidateQueries({ queryKey }),
   });
@@ -127,15 +122,15 @@ function ConnectionPanel({ provider }: { provider: "codex" | "cursor" }) {
   }, [autoContinue, signedIn, state, action]);
   const rejected = !cursor && Boolean(threadId) && !signedIn && state === "connected";
   const close = () => { setApiKey(""); setAutoContinue(false); setOpen(false); };
-  if (!accountId || !account.data?.ready) return null;
+  if ((!accountId && !account.data?.selfHosted) || !account.data?.ready) return null;
   return <PersistentResponsiveDrawerShell
     open={open} onOpenChange={value => { if (!value) close(); }} labelledBy={titleId} describedBy={descriptionId}
     backdropClassName="bg-black/25 backdrop-blur-xs"
-    contentClassName="inset-0 m-auto h-fit w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-xl p-8 shadow-2xl data-[state=closed]:invisible [&>[data-persistent-drawer-handle]]:hidden"
+    contentClassName={cn(POPUP_SURFACE_CLASS, "inset-0 m-auto h-fit w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-2xl p-8 data-[state=closed]:invisible [&>[data-persistent-drawer-handle]]:hidden")}
   >
-    <div className="space-y-5">
+    <div className="space-y-5 [&_button]:rounded-full">
       <div className="space-y-2">
-        <h2 id={titleId} className="text-xl font-semibold">Connect {name}</h2>
+        <h2 id={titleId} className="text-xl leading-tight font-semibold tracking-[-0.025em]">Connect {name}</h2>
         <p id={descriptionId} className="text-sm text-muted-foreground">{cursor ? "Use your Cursor account on your cloud VM." : "Use your ChatGPT subscription on your cloud VM."}</p>
       </div>
       {(action.error || auth.error) && <p role="alert" className="text-sm text-destructive">{action.error?.message ?? auth.error?.message}</p>}
@@ -148,7 +143,7 @@ function ConnectionPanel({ provider }: { provider: "codex" | "cursor" }) {
         <Button className="w-full" disabled={action.isPending} onClick={() => action.mutate("continue")}>{threadId || parent ? "Continue to task" : "Done"}</Button>
       </> : state === "waiting" ? <>
         <p role="status" className="text-sm">{cursor ? "Open Cursor’s sign-in page. Credentials will be saved on your cloud VM." : installing !== null ? "Installing Codex first. Your browser opens next." : auth.data?.user_code ? "Enter this code on OpenAI’s sign-in page." : "Finish signing in to ChatGPT in your browser."}</p>
-        {!cursor && auth.data?.user_code && <div className="flex items-center justify-between gap-3 border p-3">
+        {!cursor && auth.data?.user_code && <div className="flex items-center justify-between gap-3 rounded-xl bg-surface-recessed p-3 pl-4">
           <code className="text-lg tracking-wider">{auth.data?.user_code}</code>
           <Button variant="outline" size="sm" onClick={() => void copyToClipboardWithToast(auth.data?.user_code ?? "", { successMessage: null, errorMessage: "Copy failed. Select the code and copy it manually." }).then(setCopied)}>{copied ? "Copied" : "Copy code"}</Button>
         </div>}

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +24,7 @@ import {
 
 interface CreateContractRuntimeArgs {
   additionalWorkspaceWriteRoots?: readonly string[];
+  threadStorageRootPath?: string;
   env?: Record<string, string>;
   launch?: CreateScriptedEchoLaunchOptions;
   onEvent?: (event: ThreadEvent) => void;
@@ -88,6 +89,9 @@ describe("createAgentRuntime command contracts", () => {
               additionalWorkspaceWriteRoots: args.additionalWorkspaceWriteRoots,
             }
           : {}),
+        ...(args.threadStorageRootPath !== undefined
+          ? { threadStorageRootPath: args.threadStorageRootPath }
+          : {}),
         onEvent: args.onEvent ?? (() => {}),
         ...(args.onStderr !== undefined ? { onStderr: args.onStderr } : {}),
         onToolCall: async () => ({
@@ -105,8 +109,10 @@ describe("createAgentRuntime command contracts", () => {
       "/repo/.git/worktrees/bb13",
       "/repo/.git/objects",
     ];
+    const threadStorageRootPath = join(tmpDir, "thread-storage");
     const { record, runtime } = createContractRuntime({
       additionalWorkspaceWriteRoots,
+      threadStorageRootPath,
     });
 
     try {
@@ -121,11 +127,22 @@ describe("createAgentRuntime command contracts", () => {
       expect(record.last("model/list")?.params).toEqual({
         providerOptions: { additionalWorkspaceWriteRoots },
       });
+      // Only this thread's own storage folder, which must exist; never the
+      // shared root that holds every other thread's folder.
+      const ownStorage = join(threadStorageRootPath, "t1");
       expect(record.last("thread/start")?.params).toMatchObject({
         threadId: "t1",
         cwd: tmpDir,
-        options: { providerOptions: { additionalWorkspaceWriteRoots } },
+        options: {
+          providerOptions: {
+            additionalWorkspaceWriteRoots: [
+              ...additionalWorkspaceWriteRoots,
+              ownStorage,
+            ],
+          },
+        },
       });
+      expect(existsSync(ownStorage)).toBe(true);
     } finally {
       await runtime.shutdown();
     }

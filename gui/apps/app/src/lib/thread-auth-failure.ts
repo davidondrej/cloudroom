@@ -1,5 +1,6 @@
 import type { TimelineRow } from "@cloudroom/server-contract";
 import { PROVIDER_AUTH_FAILED_TITLE } from "@cloudroom/thread-view";
+import { matchErrorRecovery } from "@/components/thread/timeline/ErrorRecoveryRow";
 
 export function hasThreadAuthFailure(rows: readonly TimelineRow[]): boolean {
   for (let index = rows.length - 1; index >= 0; index -= 1) {
@@ -9,7 +10,7 @@ export function hasThreadAuthFailure(rows: readonly TimelineRow[]): boolean {
     if (
       row.kind === "system" &&
       row.systemKind === "error" &&
-      row.title === PROVIDER_AUTH_FAILED_TITLE
+      (row.title === PROVIDER_AUTH_FAILED_TITLE || matchErrorRecovery(row)?.kind === "credits-empty")
     ) {
       return true;
     }

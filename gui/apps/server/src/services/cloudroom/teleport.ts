@@ -1,5 +1,5 @@
 import { readRegularFile } from "@cloudroom/config/chat-file-copies";
-import { COMPUTER, maskStoredShellEnvValues } from "@cloudroom/domain";
+import { COMPUTER, DIRECTOR_PLUGIN_ID, DIRECTOR_TELEPORT_MESSAGE, isStoredFile, maskStoredShellEnvValues, serviceTierSchema } from "@cloudroom/domain";
 import { randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { BlockList } from "node:net";
@@ -26,6 +26,7 @@ import {
   getEnvironment,
   getProject,
   getThread,
+  getThreadSpeed,
   listNonDeletedChildThreads,
   listQueuedThreadMessages,
   queuedThreadMessages,
@@ -41,7 +42,7 @@ import { runLiveHostCommand } from "../hosts/live-command.js";
 import { workspaceContextFromPath } from "../environments/workspace-command-target.js";
 import {
   restoreParkedWorktree,
-  shortenWorktreeRetirement,
+  startTeleportedWorktreeWait,
 } from "../environments/environment-engine.js";
 import {
   getLastExecutionOptions,
@@ -57,6 +58,7 @@ import { settleDanglingBackgroundTasksForStoppedThreadInTransaction } from "../t
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import { resolveThreadRuntimeCommandConfig } from "../threads/thread-runtime-config.js";
 import { cloudroomSystemPrompt } from "../threads/custom-instructions.js";
+import { withPluginContext } from "../plugins/plugin-mentions.js";
 import { cloudPromptLimit, cloudroom, promptPayload } from "./commands.js";
 import { clonePlace, cloudFolder, homeFolder, planProjectCopy, projectRepository, workspaceId } from "./project-copy.js";
 import { capabilitiesSchema, coreModel, harnessProfile, telemetryErrorCode } from "./protocol.js";
@@ -121,6 +123,11 @@ type Harness = (typeof HARNESSES)[keyof typeof HARNESSES];
 function harnessOf(providerId: string): Harness | undefined {
   return HARNESSES[providerId as keyof typeof HARNESSES];
 }
+export function assertTeleportAllowed(thread: Thread | null): void {
+  if (thread?.originPluginId === DIRECTOR_PLUGIN_ID)
+    throw new ApiError(409, "teleport_unavailable", DIRECTOR_TELEPORT_MESSAGE);
+}
+
 const blocksTeleport = (deps: AppDeps, child: Thread) =>
   child.executionTarget === "cloud" &&
   !child.archivedAt &&
@@ -156,7 +163,7 @@ for (const [address, prefix] of localNetworks)
   localAddresses.addSubnet(address, prefix, address.includes(":") ? "ipv6" : "ipv4");
 
 async function localPiEndpoint(provider: string) {
-  if (provider === "uncensored") return false; // The sandbox supplies this provider itself.
+  if (provider === "uncensored" || provider === "cloudroom") return false; // The sandbox supplies these providers itself.
   const home = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
   const file = await readRegularFile(join(home, "models.json"), 4 * 1024 * 1024);
   if (!file) return false;
@@ -380,9 +387,12 @@ class Teleport {
     choice?: { model: string; reasoning: string },
   ) {
     const thread = getThread(this.deps.db, threadId);
+    assertTeleportAllowed(thread);
     const environment = thread?.environmentId
       ? getEnvironment(this.deps.db, thread.environmentId)
       : null;
+    if (thread?.executionTarget === "cloud" && !thread.archivedAt && !thread.deletedAt)
+      throw new ApiError(409, "teleport_unavailable", "This thread is already in Cloud.");
     if (
       !thread ||
       thread.executionTarget === "cloud" ||
@@ -521,7 +531,7 @@ class Teleport {
     const execution = {
       model: choice?.model ?? last.model,
       reasoning: choice?.reasoning ?? last.reasoningLevel ?? "none",
-      serviceTier: last.serviceTier ?? "default",
+      serviceTier: getThreadSpeed(this.deps.db, threadId) ?? last.serviceTier ?? "default",
     };
     const queuedRows = sessions.flatMap((source) =>
       listQueuedThreadMessages(this.deps.db, source.threadId),
@@ -615,6 +625,7 @@ class Teleport {
   ): Promise<TeleportProgress> {
     const existing = teleportProgress(this.deps.db, threadId);
     if (existing && existing.phase !== "cancelled") {
+      assertTeleportAllowed(getThread(this.deps.db, threadId));
       if (existing.owner !== threadId)
         throw new ApiError(
           409,
@@ -742,7 +753,8 @@ class Teleport {
         for (const part of input)
           if (
             ["localImage", "localFile"].includes(part.type) &&
-            typeof part.path === "string"
+            typeof part.path === "string" &&
+            !isStoredFile(part)
           )
             attachments.add(
               isAbsolute(part.path)
@@ -1082,8 +1094,10 @@ class Teleport {
           "A queued message selects a different model. Cancel Teleport and align the queued models first; Cloud keeps one model per thread.",
         );
       state.queuedIds = rows.map((row) => row.id);
-      state.queuedDisplay = rows.map(
-        (row) => JSON.parse(row.content) as PromptInput[],
+      state.queuedDisplay = await Promise.all(
+        rows.map((row) =>
+          withPluginContext(JSON.parse(row.content) as PromptInput[]),
+        ),
       );
       state.queued = rows.map((row, index) => {
         const prompt = promptPayload(
@@ -1507,7 +1521,7 @@ class Teleport {
       if (!wasComplete) this.report(state.threadId, "ok", { id });
       // A project copy an app restart cut off waited for the move to finish (#1970).
       cloudroom(this.deps).resumeCopy(state.threadId, client);
-      shortenWorktreeRetirement(this.deps, state.environmentId);
+      startTeleportedWorktreeWait(this.deps, state.environmentId);
       for (const source of state.sessions.slice(1))
         saveTeleportProgress(this.deps.db, source.threadId, {
           id,
@@ -1547,6 +1561,7 @@ class Teleport {
           })
           .run();
       else saveBinding(tx, state.threadId, { sessionId: remote.session_id });
+      cloudroom(this.deps).saveSpeed(getThread(tx, state.threadId)!, serviceTierSchema.parse(state.serviceTier), tx);
       tx.update(threads)
         .set({
           executionTarget: "cloud",
@@ -1555,6 +1570,8 @@ class Teleport {
         })
         .where(eq(threads.id, state.threadId))
         .run();
+      // Cleanup can't take the worktree while files still upload, or as soon as the thread is stopped (#4923).
+      startTeleportedWorktreeWait({ db: tx, hub }, state.environmentId);
       for (const [index, queued] of state.queued.entries()) {
         const input = typeof queued === "string" ? { text: queued } : queued;
         tx.insert(cloudroomCommands)

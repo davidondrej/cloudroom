@@ -1,82 +1,238 @@
 import {
-  ProviderRequestDecodeError as ProviderRequestDecodeErrorValue,
+  ProviderRequestDecodeError,
   ProviderResponseEncodeError,
   type ApprovalInteractionOutcome,
   type DecodedInteractiveRequest,
-  type ProviderInboundRequest,
   type PendingInteractionApprovalDecision,
   type PendingInteractionGrantablePermissionProfile,
   type PendingInteractionGrantedPermissionProfile,
-  type PendingInteractionRequestedPermissionProfile,
+  type ProviderInboundRequest,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import type { CodexMacOsPermissionItem } from "./extension-kinds.js";
-import { normalizePendingInteractionRequestedPermissionProfile } from "./pending-interaction-normalization.js";
 import type { CommandExecutionRequestApprovalResponse } from "./generated/codex-app-server/schema/v2/CommandExecutionRequestApprovalResponse.js";
 import type { FileChangeRequestApprovalResponse } from "./generated/codex-app-server/schema/v2/FileChangeRequestApprovalResponse.js";
 import type { PermissionsRequestApprovalResponse } from "./generated/codex-app-server/schema/v2/PermissionsRequestApprovalResponse.js";
+import { normalizePendingInteractionRequestedPermissionProfile } from "./pending-interaction-normalization.js";
 import {
   codexCommandExecutionRequestApprovalParamsSchema,
   codexFileChangeRequestApprovalParamsSchema,
   codexPermissionsRequestApprovalParamsSchema,
-} from "./schemas.js";
-import type {
-  CodexAdditionalPermissions,
-  CodexCommandApprovalDecision,
-  CodexRequestedPermissionProfile,
-  CodexSimpleCommandApprovalDecision,
+  type CodexAdditionalPermissions,
+  type CodexCommandApprovalDecision,
+  type CodexRequestedPermissionProfile,
+  type CodexSimpleCommandApprovalDecision,
 } from "./schemas.js";
 
-type CodexInteractiveResponse =
+type CodexApprovalResponse =
   | CommandExecutionRequestApprovalResponse
   | FileChangeRequestApprovalResponse
   | PermissionsRequestApprovalResponse;
 
-function assertNever(value: never): never {
-  throw new ProviderResponseEncodeError(`Unexpected value: ${String(value)}`);
+export interface CodexMacOsPermissionRequest {
+  providerThreadId: string;
+  turnId: string;
+  item: CodexMacOsPermissionItem;
 }
 
-function requireGrantedPermissions(
-  args: Extract<
-    ApprovalInteractionOutcome["resolution"],
-    { decision: "allow_once" | "allow_for_session" }
-  >,
-) {
-  if (args.grantedPermissions === null) {
-    throw new ProviderResponseEncodeError(
-      "Permission grant approval must include granted permissions",
-    );
-  }
-  return args.grantedPermissions;
+const DEFAULT_DECISIONS: readonly PendingInteractionApprovalDecision[] = [
+  "allow_once",
+  "allow_for_session",
+  "deny",
+];
+
+const INBOUND_DECISION_MAP: Record<
+  CodexSimpleCommandApprovalDecision,
+  PendingInteractionApprovalDecision
+> = {
+  accept: "allow_once",
+  acceptForSession: "allow_for_session",
+  decline: "deny",
+  cancel: "deny",
+};
+
+const OUTBOUND_DECISION_MAP: Record<
+  PendingInteractionApprovalDecision,
+  Exclude<CodexSimpleCommandApprovalDecision, "cancel">
+> = {
+  allow_once: "accept",
+  allow_for_session: "acceptForSession",
+  deny: "decline",
+};
+
+function toGrantableProfile(
+  raw: CodexAdditionalPermissions | CodexRequestedPermissionProfile,
+): PendingInteractionGrantablePermissionProfile {
+  const macosInput = "macos" in raw && raw.macos ? { ...raw.macos } : null;
+  const normalized = normalizePendingInteractionRequestedPermissionProfile({
+    network: raw.network ? { enabled: raw.network.enabled } : null,
+    fileSystem: raw.fileSystem
+      ? {
+          read: raw.fileSystem.read ?? [],
+          write: raw.fileSystem.write ?? [],
+        }
+      : null,
+    macos: macosInput,
+  });
+  return {
+    network: normalized.network,
+    fileSystem: normalized.fileSystem,
+  };
 }
 
-function hasGrantablePermissions(
-  permissions: PendingInteractionGrantablePermissionProfile | null,
+function profileHasGrantableScope(
+  profile: PendingInteractionGrantablePermissionProfile | null,
 ): boolean {
-  const fileSystem = permissions?.fileSystem ?? null;
+  if (!profile) return false;
+  if (profile.network?.enabled === true) return true;
+  if (!profile.fileSystem) return false;
   return (
-    permissions?.network?.enabled === true ||
-    (fileSystem !== null &&
-      (fileSystem.read.length > 0 || fileSystem.write.length > 0))
+    profile.fileSystem.read.length > 0 || profile.fileSystem.write.length > 0
   );
 }
 
-function filterSessionDecisionWithoutGrant(
-  decisions: PendingInteractionApprovalDecision[],
-  sessionGrant: PendingInteractionGrantablePermissionProfile | null,
+function stripSessionAllowWhenUngrantable(
+  decisions: readonly PendingInteractionApprovalDecision[],
+  grant: PendingInteractionGrantablePermissionProfile | null,
 ): PendingInteractionApprovalDecision[] {
-  if (hasGrantablePermissions(sessionGrant)) {
-    return decisions;
-  }
-
-  const filtered = decisions.filter(
-    (decision) => decision !== "allow_for_session",
-  );
-  if (filtered.length === 0) {
-    throw new ProviderRequestDecodeErrorValue(
+  if (profileHasGrantableScope(grant)) return [...decisions];
+  const remaining = decisions.filter((item) => item !== "allow_for_session");
+  if (remaining.length === 0) {
+    throw new ProviderRequestDecodeError(
       "Approval request did not include decisions compatible with the requested permissions",
     );
   }
-  return filtered;
+  return remaining;
+}
+
+function decodeCommandDecisions(
+  raw: readonly CodexCommandApprovalDecision[] | null | undefined,
+): PendingInteractionApprovalDecision[] {
+  if (!raw) return [...DEFAULT_DECISIONS];
+  if (raw.length === 0) {
+    throw new ProviderRequestDecodeError(
+      "Command approval requests must include at least one available decision",
+    );
+  }
+
+  const deduped = new Set<PendingInteractionApprovalDecision>();
+  for (const decision of raw) {
+    if (typeof decision === "string") {
+      deduped.add(INBOUND_DECISION_MAP[decision]);
+    }
+  }
+
+  if (deduped.size === 0) {
+    throw new ProviderRequestDecodeError(
+      "Command approval request did not include provider-neutral decisions",
+    );
+  }
+  return Array.from(deduped);
+}
+
+function decodeCommandApproval(
+  requestId: string | number,
+  params: unknown,
+): DecodedInteractiveRequest | null {
+  const parsed =
+    codexCommandExecutionRequestApprovalParamsSchema.safeParse(params);
+  if (!parsed.success) return null;
+
+  const decisions = decodeCommandDecisions(parsed.data.availableDecisions);
+  if (!parsed.data.command) {
+    throw new ProviderRequestDecodeError(
+      "Command approval request did not include a command subject",
+    );
+  }
+
+  const sessionGrant = parsed.data.additionalPermissions
+    ? toGrantableProfile(parsed.data.additionalPermissions)
+    : null;
+
+  return {
+    requestId,
+    method: "item/commandExecution/requestApproval",
+    providerThreadId: parsed.data.threadId,
+    turnId: parsed.data.turnId,
+    payload: {
+      kind: "approval",
+      subject: {
+        kind: "command",
+        itemId: parsed.data.itemId,
+        command: parsed.data.command,
+        cwd: parsed.data.cwd ?? null,
+        actions: parsed.data.commandActions ?? [],
+        sessionGrant: profileHasGrantableScope(sessionGrant)
+          ? sessionGrant
+          : null,
+      },
+      reason: parsed.data.reason ?? null,
+      availableDecisions: stripSessionAllowWhenUngrantable(
+        decisions,
+        sessionGrant,
+      ),
+    },
+  };
+}
+
+function decodeFileChangeApproval(
+  requestId: string | number,
+  params: unknown,
+): DecodedInteractiveRequest | null {
+  const parsed = codexFileChangeRequestApprovalParamsSchema.safeParse(params);
+  if (!parsed.success) return null;
+
+  const grantRoot = parsed.data.grantRoot ?? null;
+  const sessionGrant: PendingInteractionGrantablePermissionProfile | null =
+    grantRoot
+      ? { network: null, fileSystem: { read: [], write: [grantRoot] } }
+      : null;
+
+  return {
+    requestId,
+    method: "item/fileChange/requestApproval",
+    providerThreadId: parsed.data.threadId,
+    turnId: parsed.data.turnId,
+    payload: {
+      kind: "approval",
+      subject: {
+        kind: "file_change",
+        itemId: parsed.data.itemId,
+        writeScope: grantRoot,
+        sessionGrant,
+      },
+      reason: parsed.data.reason ?? null,
+      availableDecisions: stripSessionAllowWhenUngrantable(
+        DEFAULT_DECISIONS,
+        sessionGrant,
+      ),
+    },
+  };
+}
+
+function decodePermissionGrantApproval(
+  requestId: string | number,
+  params: unknown,
+): DecodedInteractiveRequest | null {
+  const parsed = codexPermissionsRequestApprovalParamsSchema.safeParse(params);
+  if (!parsed.success) return null;
+
+  return {
+    requestId,
+    method: "item/permissions/requestApproval",
+    providerThreadId: parsed.data.threadId,
+    turnId: parsed.data.turnId,
+    payload: {
+      kind: "approval",
+      subject: {
+        kind: "permission_grant",
+        itemId: parsed.data.itemId,
+        toolName: null,
+        permissions: toGrantableProfile(parsed.data.permissions),
+      },
+      reason: parsed.data.reason,
+      availableDecisions: [...DEFAULT_DECISIONS],
+    },
+  };
 }
 
 export function decodeCodexInteractiveRequest(
@@ -85,243 +241,16 @@ export function decodeCodexInteractiveRequest(
   if (typeof request.id !== "string" && typeof request.id !== "number") {
     return null;
   }
-
   switch (request.method) {
-    case "item/commandExecution/requestApproval": {
-      const parsed = codexCommandExecutionRequestApprovalParamsSchema.safeParse(
-        request.params,
-      );
-      if (!parsed.success) {
-        return null;
-      }
-      const availableDecisions = parseCodexAvailableDecisions(
-        parsed.data.availableDecisions,
-      );
-      if (!parsed.data.command) {
-        throw new ProviderRequestDecodeErrorValue(
-          "Command approval request did not include a command subject",
-        );
-      }
-      const sessionGrant = parsed.data.additionalPermissions
-        ? toPendingInteractionGrantablePermissionProfile(
-            parsed.data.additionalPermissions,
-          )
-        : null;
-      return {
-        requestId: request.id,
-        method: request.method,
-        providerThreadId: parsed.data.threadId,
-        turnId: parsed.data.turnId,
-        payload: {
-          kind: "approval",
-          subject: {
-            kind: "command",
-            itemId: parsed.data.itemId,
-            command: parsed.data.command,
-            cwd: parsed.data.cwd ?? null,
-            actions: parsed.data.commandActions ?? [],
-            sessionGrant: hasGrantablePermissions(sessionGrant)
-              ? sessionGrant
-              : null,
-          },
-          reason: parsed.data.reason ?? null,
-          availableDecisions: filterSessionDecisionWithoutGrant(
-            availableDecisions,
-            sessionGrant,
-          ),
-        },
-      };
-    }
-    case "item/fileChange/requestApproval": {
-      const parsed = codexFileChangeRequestApprovalParamsSchema.safeParse(
-        request.params,
-      );
-      if (!parsed.success) {
-        return null;
-      }
-      const sessionGrant: PendingInteractionGrantablePermissionProfile | null =
-        parsed.data.grantRoot
-          ? {
-              network: null,
-              fileSystem: {
-                read: [],
-                write: [parsed.data.grantRoot],
-              },
-            }
-          : null;
-      return {
-        requestId: request.id,
-        method: request.method,
-        providerThreadId: parsed.data.threadId,
-        turnId: parsed.data.turnId,
-        payload: {
-          kind: "approval",
-          subject: {
-            kind: "file_change",
-            itemId: parsed.data.itemId,
-            writeScope: parsed.data.grantRoot ?? null,
-            sessionGrant,
-          },
-          reason: parsed.data.reason ?? null,
-          availableDecisions: filterSessionDecisionWithoutGrant(
-            ["allow_once", "allow_for_session", "deny"],
-            sessionGrant,
-          ),
-        },
-      };
-    }
-    case "item/permissions/requestApproval": {
-      const parsed = codexPermissionsRequestApprovalParamsSchema.safeParse(
-        request.params,
-      );
-      if (!parsed.success) {
-        return null;
-      }
-      const permissions = toPendingInteractionGrantablePermissionProfile(
-        parsed.data.permissions,
-      );
-      return {
-        requestId: request.id,
-        method: request.method,
-        providerThreadId: parsed.data.threadId,
-        turnId: parsed.data.turnId,
-        payload: {
-          kind: "approval",
-          subject: {
-            kind: "permission_grant",
-            itemId: parsed.data.itemId,
-            toolName: null,
-            permissions,
-          },
-          reason: parsed.data.reason,
-          availableDecisions: ["allow_once", "allow_for_session", "deny"],
-        },
-      };
-    }
+    case "item/commandExecution/requestApproval":
+      return decodeCommandApproval(request.id, request.params);
+    case "item/fileChange/requestApproval":
+      return decodeFileChangeApproval(request.id, request.params);
+    case "item/permissions/requestApproval":
+      return decodePermissionGrantApproval(request.id, request.params);
     default:
       return null;
   }
-}
-
-export function buildCodexInteractiveResponse(
-  args: ApprovalInteractionOutcome,
-): CodexInteractiveResponse {
-  switch (args.payload.subject.kind) {
-    case "command": {
-      const response: CommandExecutionRequestApprovalResponse = {
-        decision: toCodexCommandApprovalDecision(args.resolution.decision),
-      };
-      return response;
-    }
-    case "file_change": {
-      const response: FileChangeRequestApprovalResponse = {
-        decision:
-          pendingInteractionToCodexFileChangeApprovalDecision[
-            args.resolution.decision
-          ],
-      };
-      return response;
-    }
-    case "permission_grant": {
-      if (args.resolution.decision === "deny") {
-        const response: PermissionsRequestApprovalResponse = {
-          permissions: {},
-          scope: "turn",
-        };
-        return response;
-      }
-      const response: PermissionsRequestApprovalResponse = {
-        permissions: toCodexGrantedPermissionProfile(
-          requireGrantedPermissions(args.resolution),
-        ),
-        scope:
-          args.resolution.decision === "allow_for_session" ? "session" : "turn",
-      };
-      return response;
-    }
-    case "plan":
-      throw new ProviderResponseEncodeError(
-        "Codex plan-review interactive requests are unsupported",
-      );
-    case "tool_use":
-      throw new ProviderResponseEncodeError(
-        "tool_use approval subjects are not produced by the Codex bridge",
-      );
-    default:
-      return assertNever(args.payload.subject);
-  }
-}
-
-const codexToPendingInteractionApprovalDecision = {
-  accept: "allow_once",
-  acceptForSession: "allow_for_session",
-  decline: "deny",
-  cancel: "deny",
-} satisfies Record<
-  CodexSimpleCommandApprovalDecision,
-  PendingInteractionApprovalDecision
->;
-
-const pendingInteractionToCodexSimpleApprovalDecision = {
-  allow_once: "accept",
-  allow_for_session: "acceptForSession",
-  deny: "decline",
-} satisfies Record<
-  PendingInteractionApprovalDecision,
-  Exclude<CodexSimpleCommandApprovalDecision, "cancel">
->;
-
-const pendingInteractionToCodexFileChangeApprovalDecision = {
-  allow_once: "accept",
-  allow_for_session: "acceptForSession",
-  deny: "decline",
-} satisfies Record<
-  PendingInteractionApprovalDecision,
-  FileChangeRequestApprovalResponse["decision"]
->;
-
-function toPendingInteractionPermissionProfile(
-  permissions: CodexAdditionalPermissions | CodexRequestedPermissionProfile,
-): PendingInteractionRequestedPermissionProfile {
-  return normalizePendingInteractionRequestedPermissionProfile({
-    network: permissions.network
-      ? { enabled: permissions.network.enabled }
-      : null,
-    fileSystem: permissions.fileSystem
-      ? {
-          read: permissions.fileSystem.read ?? [],
-          write: permissions.fileSystem.write ?? [],
-        }
-      : null,
-    macos:
-      "macos" in permissions && permissions.macos
-        ? {
-            preferences: permissions.macos.preferences,
-            automations: permissions.macos.automations,
-            launchServices: permissions.macos.launchServices,
-            accessibility: permissions.macos.accessibility,
-            calendar: permissions.macos.calendar,
-            reminders: permissions.macos.reminders,
-            contacts: permissions.macos.contacts,
-          }
-        : null,
-  });
-}
-
-function toPendingInteractionGrantablePermissionProfile(
-  permissions: CodexAdditionalPermissions | CodexRequestedPermissionProfile,
-): PendingInteractionGrantablePermissionProfile {
-  const normalized = toPendingInteractionPermissionProfile(permissions);
-  return {
-    network: normalized.network,
-    fileSystem: normalized.fileSystem,
-  };
-}
-
-export interface CodexMacOsPermissionRequest {
-  providerThreadId: string;
-  turnId: string;
-  item: CodexMacOsPermissionItem;
 }
 
 export function extractCodexMacOsPermissionRequest(
@@ -333,13 +262,11 @@ export function extractCodexMacOsPermissionRequest(
   const parsed = codexCommandExecutionRequestApprovalParamsSchema.safeParse(
     request.params,
   );
-  if (!parsed.success) {
-    return null;
-  }
+  if (!parsed.success) return null;
+
   const macos = parsed.data.additionalPermissions?.macos;
-  if (macos === null || macos === undefined) {
-    return null;
-  }
+  if (macos == null) return null;
+
   return {
     providerThreadId: parsed.data.threadId,
     turnId: parsed.data.turnId,
@@ -351,75 +278,64 @@ export function extractCodexMacOsPermissionRequest(
   };
 }
 
-function toCodexGrantedPermissionProfile(
-  args: PendingInteractionGrantedPermissionProfile,
+function encodeGrantedPermissions(
+  granted: PendingInteractionGrantedPermissionProfile,
 ): PermissionsRequestApprovalResponse["permissions"] {
-  return {
-    ...(args.network ? { network: { enabled: args.network.enabled } } : {}),
-    ...(args.fileSystem
-      ? {
-          fileSystem: {
-            read: args.fileSystem.read.length > 0 ? args.fileSystem.read : null,
-            write:
-              args.fileSystem.write.length > 0 ? args.fileSystem.write : null,
-          },
-        }
-      : {}),
-  };
-}
-
-function fromCodexCommandApprovalDecision(
-  decision: CodexSimpleCommandApprovalDecision,
-): PendingInteractionApprovalDecision {
-  return codexToPendingInteractionApprovalDecision[decision];
-}
-
-type CodexPolicyAmendmentDecision = Extract<
-  CodexCommandApprovalDecision,
-  object
->;
-
-function isCodexPolicyAmendmentDecision(
-  decision: CodexCommandApprovalDecision,
-): decision is CodexPolicyAmendmentDecision {
-  return (
-    typeof decision === "object" &&
-    decision !== null &&
-    ("acceptWithExecpolicyAmendment" in decision ||
-      "applyNetworkPolicyAmendment" in decision)
-  );
-}
-
-function toCodexCommandApprovalDecision(
-  decision: PendingInteractionApprovalDecision,
-): CommandExecutionRequestApprovalResponse["decision"] {
-  return pendingInteractionToCodexSimpleApprovalDecision[decision];
-}
-
-function parseCodexAvailableDecisions(
-  decisions: CodexCommandApprovalDecision[] | null | undefined,
-): PendingInteractionApprovalDecision[] {
-  if (!decisions) {
-    return ["allow_once", "allow_for_session", "deny"];
+  const result: PermissionsRequestApprovalResponse["permissions"] = {};
+  if (granted.network) {
+    result.network = { enabled: granted.network.enabled };
   }
-  if (decisions.length === 0) {
-    throw new ProviderRequestDecodeErrorValue(
-      "Command approval requests must include at least one available decision",
-    );
+  if (granted.fileSystem) {
+    result.fileSystem = {
+      read: granted.fileSystem.read.length > 0 ? granted.fileSystem.read : null,
+      write:
+        granted.fileSystem.write.length > 0 ? granted.fileSystem.write : null,
+    };
   }
+  return result;
+}
 
-  const mappedDecisions: PendingInteractionApprovalDecision[] = [];
-  for (const decision of decisions) {
-    if (isCodexPolicyAmendmentDecision(decision)) {
-      continue;
+export function buildCodexInteractiveResponse(
+  outcome: ApprovalInteractionOutcome,
+): CodexApprovalResponse {
+  const { subject } = outcome.payload;
+  const { resolution } = outcome;
+
+  switch (subject.kind) {
+    case "command":
+    case "file_change":
+      return { decision: OUTBOUND_DECISION_MAP[resolution.decision] };
+
+    case "permission_grant": {
+      if (resolution.decision === "deny") {
+        return { permissions: {}, scope: "turn" };
+      }
+      if (resolution.grantedPermissions === null) {
+        throw new ProviderResponseEncodeError(
+          "Permission grant approval must include granted permissions",
+        );
+      }
+      return {
+        permissions: encodeGrantedPermissions(resolution.grantedPermissions),
+        scope: resolution.decision === "allow_for_session" ? "session" : "turn",
+      };
     }
-    mappedDecisions.push(fromCodexCommandApprovalDecision(decision));
+
+    case "plan":
+      throw new ProviderResponseEncodeError(
+        "Codex plan-review interactive requests are unsupported",
+      );
+
+    case "tool_use":
+      throw new ProviderResponseEncodeError(
+        "tool_use approval subjects are not produced by the Codex bridge",
+      );
+
+    default: {
+      const unreachable: never = subject;
+      throw new ProviderResponseEncodeError(
+        `Unexpected value: ${String(unreachable)}`,
+      );
+    }
   }
-  const uniqueDecisions = [...new Set(mappedDecisions)];
-  if (uniqueDecisions.length === 0) {
-    throw new ProviderRequestDecodeErrorValue(
-      "Command approval request did not include provider-neutral decisions",
-    );
-  }
-  return uniqueDecisions;
 }

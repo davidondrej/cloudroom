@@ -1956,14 +1956,18 @@ describe("turn submit failure settlement", () => {
     });
   });
 
-  // A session that never ran a turn holds nothing, so it continues by itself; one that ran a turn waits for the user.
-  it.each([false, true])(
-    "reruns a message in a fresh session Codex can't reopen (#335, ran a turn: %s)",
-    async (ranTurn) => {
+  it.each([
+    { providerId: "codex", ranTurn: false },
+    { providerId: "codex", ranTurn: true },
+    { providerId: "acp-dsh", ranTurn: true },
+  ])(
+    "recovers a lost $providerId session (ran a turn: $ranTurn)",
+    async ({ providerId, ranTurn }) => {
       await withTestHarness(async (harness) => {
         const { environment, thread } = seedProviderThreadFixture({
           harness,
           value: 10,
+          providerId,
         });
         if (ranTurn) {
           seedTurnStarted(harness.deps, {
@@ -1979,7 +1983,7 @@ describe("turn submit failure settlement", () => {
           payload: {
             input: textInput("what is the code word?"),
             mode: "queue-if-active",
-            model: "gpt-5",
+            model: providerId === "codex" ? "gpt-5" : '["deepseek-official","deepseek-flash"]',
             permissionMode: "full",
             reasoningLevel: "medium",
             serviceTier: "default",
@@ -1995,8 +1999,8 @@ describe("turn submit failure settlement", () => {
         );
         await reportQueuedCommandError(harness, failed, {
           errorCode: "command_failed",
-          errorMessage:
-            "no rollout found for thread id provider-send-dispatch-10",
+          errorMessage: providerId === "codex" ? "no rollout found for thread id provider-send-dispatch-10"
+            : "DeepSeek Harness could not reopen the saved session.",
         });
         const freshStart = () =>
           waitForQueuedCommand(
@@ -2006,7 +2010,7 @@ describe("turn submit failure settlement", () => {
               candidate.command.threadId === thread.id,
             2_000,
           );
-        if (ranTurn) {
+        if (ranTurn && providerId === "codex") {
           await expect(freshStart()).rejects.toThrow("Timed out");
           expect(getThread(harness.db, thread.id)?.status).toBe("error");
           // A stale request for another turn is refused before anything changes.

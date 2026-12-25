@@ -21,7 +21,7 @@ import {
   systemProvidersQueryKey,
   systemVersionQueryKey,
 } from "../src/hooks/queries/query-keys";
-import { createAppQueryClient } from "../src/lib/query-client";
+import { createAppQueryClient } from "@/lib/net/query";
 import { makeSystemConfig } from "../src/test/fixtures/system-config";
 import {
   MANUAL_MACHINE_PROVIDER,

@@ -1,12 +1,17 @@
 import { eq, inArray } from "drizzle-orm";
 import type {
-  ProjectExecutionDefaults,
   PermissionMode,
+  ProjectExecutionDefaults,
   ReasoningLevel,
   ServiceTier,
 } from "@cloudroom/domain";
 import type { DbConnection } from "../connection.js";
 import { projectExecutionDefaults } from "../schema.js";
+import {
+  findProjectedMany,
+  findProjectedOne,
+  upsertRowReturning,
+} from "./table-ops.js";
 
 export interface GetProjectExecutionDefaultsArgs {
   projectId: string;
@@ -16,32 +21,34 @@ export interface ListProjectExecutionDefaultsByProjectIdsArgs {
   projectIds: readonly string[];
 }
 
-export interface UpsertProjectExecutionDefaultsArgs extends GetProjectExecutionDefaultsArgs {
-  providerId: string;
+export interface UpsertProjectExecutionDefaultsArgs
+  extends GetProjectExecutionDefaultsArgs {
   model: string;
-  reasoningLevel: ReasoningLevel;
   permissionMode: PermissionMode;
+  providerId: string;
+  reasoningLevel: ReasoningLevel;
   serviceTier: ServiceTier;
   updatedAt?: number;
 }
+
+const EXECUTION_DEFAULTS_FIELDS = {
+  providerId: projectExecutionDefaults.providerId,
+  model: projectExecutionDefaults.model,
+  reasoningLevel: projectExecutionDefaults.reasoningLevel,
+  permissionMode: projectExecutionDefaults.permissionMode,
+  serviceTier: projectExecutionDefaults.serviceTier,
+};
 
 export function getProjectExecutionDefaults(
   db: DbConnection,
   args: GetProjectExecutionDefaultsArgs,
 ): ProjectExecutionDefaults | null {
-  const row = db
-    .select({
-      providerId: projectExecutionDefaults.providerId,
-      model: projectExecutionDefaults.model,
-      reasoningLevel: projectExecutionDefaults.reasoningLevel,
-      permissionMode: projectExecutionDefaults.permissionMode,
-      serviceTier: projectExecutionDefaults.serviceTier,
-    })
-    .from(projectExecutionDefaults)
-    .where(eq(projectExecutionDefaults.projectId, args.projectId))
-    .get();
-
-  return row ?? null;
+  return findProjectedOne<ProjectExecutionDefaults>(
+    db,
+    projectExecutionDefaults,
+    EXECUTION_DEFAULTS_FIELDS,
+    eq(projectExecutionDefaults.projectId, args.projectId),
+  );
 }
 
 export function listProjectExecutionDefaultsByProjectIds(
@@ -53,21 +60,21 @@ export function listProjectExecutionDefaultsByProjectIds(
     return byProjectId;
   }
 
-  const rows = db
-    .select({
+  const rows = findProjectedMany<
+    ProjectExecutionDefaults & { projectId: string }
+  >(
+    db,
+    projectExecutionDefaults,
+    {
       projectId: projectExecutionDefaults.projectId,
-      providerId: projectExecutionDefaults.providerId,
-      model: projectExecutionDefaults.model,
-      reasoningLevel: projectExecutionDefaults.reasoningLevel,
-      permissionMode: projectExecutionDefaults.permissionMode,
-      serviceTier: projectExecutionDefaults.serviceTier,
-    })
-    .from(projectExecutionDefaults)
-    .where(inArray(projectExecutionDefaults.projectId, [...args.projectIds]))
-    .all();
+      ...EXECUTION_DEFAULTS_FIELDS,
+    },
+    {
+      where: inArray(projectExecutionDefaults.projectId, [...args.projectIds]),
+    },
+  );
 
-  for (const row of rows) {
-    const { projectId, ...defaults } = row;
+  for (const { projectId, ...defaults } of rows) {
     byProjectId.set(projectId, defaults);
   }
   return byProjectId;
@@ -77,37 +84,22 @@ export function upsertProjectExecutionDefaults(
   db: DbConnection,
   args: UpsertProjectExecutionDefaultsArgs,
 ): ProjectExecutionDefaults {
-  const updatedAt = args.updatedAt ?? Date.now();
-  const row = db
-    .insert(projectExecutionDefaults)
-    .values({
-      projectId: args.projectId,
-      providerId: args.providerId,
-      model: args.model,
-      reasoningLevel: args.reasoningLevel,
-      permissionMode: args.permissionMode,
-      serviceTier: args.serviceTier,
-      updatedAt,
-    })
-    .onConflictDoUpdate({
-      target: [projectExecutionDefaults.projectId],
-      set: {
-        providerId: args.providerId,
-        model: args.model,
-        reasoningLevel: args.reasoningLevel,
-        permissionMode: args.permissionMode,
-        serviceTier: args.serviceTier,
-        updatedAt,
-      },
-    })
-    .returning({
-      providerId: projectExecutionDefaults.providerId,
-      model: projectExecutionDefaults.model,
-      reasoningLevel: projectExecutionDefaults.reasoningLevel,
-      permissionMode: projectExecutionDefaults.permissionMode,
-      serviceTier: projectExecutionDefaults.serviceTier,
-    })
-    .get();
+  const fields = {
+    providerId: args.providerId,
+    model: args.model,
+    reasoningLevel: args.reasoningLevel,
+    permissionMode: args.permissionMode,
+    serviceTier: args.serviceTier,
+    updatedAt: args.updatedAt ?? Date.now(),
+  };
 
-  return row;
+  return upsertRowReturning<
+    typeof projectExecutionDefaults,
+    ProjectExecutionDefaults
+  >(db, projectExecutionDefaults, {
+    target: [projectExecutionDefaults.projectId],
+    values: { projectId: args.projectId, ...fields },
+    set: fields,
+    fields: EXECUTION_DEFAULTS_FIELDS,
+  });
 }

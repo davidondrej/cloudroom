@@ -36,9 +36,9 @@ import { cloudTurnsElsewhere } from "../plugins/plugin-thread-events.js";
 const MAX_MESSAGE_LENGTH = 600;
 const MAX_REPLY_LENGTH = 2_000;
 const RECENT_MESSAGES = 4;
-const MAX_GOAL_LENGTH = 60;
+const MAX_GOAL_LENGTH = 75;
 const GIT_FACTS_TIMEOUT_MS = 10_000;
-const MAX_PURPOSE_LENGTH = 110;
+const MAX_PURPOSE_LENGTH = 150;
 const LOGIN_CHECK_MS = 5 * 60_000;
 const PERCENT_STAGES = [10, 25, 50, 75, 90, 100];
 const EARLIER_REPLIES = 3;
@@ -76,7 +76,7 @@ async function claudeSignedIn(deps: LoginDeps): Promise<boolean> {
   );
 }
 
-function signedInHarnesses(
+export function signedInHarnesses(
   deps: LoginDeps,
 ): Promise<{ claude: boolean; codex: boolean }> {
   if (!logins || Date.now() - logins.at > LOGIN_CHECK_MS) {

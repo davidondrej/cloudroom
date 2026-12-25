@@ -1,5 +1,5 @@
 import { serveWithCache } from "./cache.js";
-import { OFFLINE_HEADER, codePage, messagePage, offlinePage, reconnectingPage } from "./pages.js";
+import { OFFLINE_HEADER, messagePage, offlinePage, phoneSignInPage, reconnectingPage } from "./pages.js";
 import {
   GATE_AUTH_HEADER,
   GATE_MACHINE_ID_HEADER,
@@ -9,6 +9,7 @@ import {
   LEGACY_TUNNEL_SESSION_HEADER,
   LEGACY_TUNNEL_TARGET_HEADER,
   MACHINE_CREDENTIAL_HEADER,
+  PHONE_COUNTRY_HEADER,
   PHONE_SESSION_HEADER,
   PHONE_USER_HEADER,
   RELAY_SIGNAL_HEADER,
@@ -29,12 +30,10 @@ import {
   beginRevokeAllSessions,
   beginRevokeSession,
   sessionByToken,
-  codeHandle,
   completeRevokeSessions,
   createAppCode,
   createMacSession,
   createMachine,
-  createPhoneCode,
   createPhoneSession,
   createShareCode,
   deleteAccountServers,
@@ -43,7 +42,6 @@ import {
   deleteServerByCredential,
   deviceLabelFromUserAgent,
   endSession,
-  formatCode,
   hasPhone,
   dropAppCode,
   redeemAppCode,
@@ -52,10 +50,9 @@ import {
   machineByCredential,
   markSessionSeenByHash,
   newHandle,
-  normalizeCode,
   phoneUser,
   pickServer,
-  redeemCode,
+  redeemShareCode,
   registerServer,
   registerVps,
   retireAccountMacs,
@@ -67,6 +64,7 @@ import {
   serverByHandle,
   serverById,
   sessionLookup,
+  sessionWithServerLookup,
   setServerName,
   sha256Hex,
   type Server,
@@ -77,7 +75,6 @@ import { RelayTimeout, timedDb, withTimeout } from "./timeout.js";
 
 export { TunnelDO };
 
-const WRONG_CODE = "That code is wrong or expired. Get a new one in the Cloudroom desktop app.";
 const PORT = /^[1-9][0-9]{0,4}$/;
 const CLOUD_PATH = /^\/__cloud\/([a-z0-9_/-]{1,200})$/;
 const TOKEN = /^[a-f0-9]{64}$/;
@@ -169,8 +166,9 @@ const MAC_HEADER = "x-cloudroom-mac";
 const EDGE_FALLBACK_HEADER = "x-cloudroom-edge-fallback";
 const PHONE_SESSION_ID_HEADER = "x-cloudroom-phone-session-id";
 const EDGE_STATIC_PATHS = /^\/(?:assets\/.+|edge-plugins\/.+|edge-plugins\.json|sw\.js|app-files\.json|gitlab\.svg)$/;
+const EDGE_HASHED_ASSET = /^\/assets\/[^/]+$/;
 const EDGE_ONLY_PATHS = /^\/(?:edge-plugins\/.+|edge-plugins\.json)$/;
-const EDGE_PLUGIN_ASSET = /^\/api\/v1\/plugins\/(automations|director|secrets|gpu|push-notifications)\/assets\/(app\.js|app\.css)$/;
+const EDGE_PLUGIN_ASSET = /^\/api\/v1\/plugins\/(automations|director|secrets|gpu|push-notifications|streamer-mode)\/assets\/(app\.js|app\.css)$/;
 // Non-secret browser marker for the offline snippet library. It grants no server access.
 const OFFLINE_COOKIE = "__Host-cloudroom-offline-session";
 const NEXT_COOKIE = "__Host-cloudroom-next";
@@ -335,14 +333,34 @@ export function parseVisitorHost(host: string, baseDomain: string): Visitor | nu
   return PORT.test(target) && Number(target) <= 65535 ? { handle, target } : null;
 }
 
-export function readCookie(header: string | null, name: string): string | null {
-  for (const part of (header ?? "").split(";")) {
+/**
+ * A request's cookies, as the browser sent them. Only ASCII spaces and tabs are trimmed, as browsers trim cookie names
+ * (RFC 6265). Never `trim()`: it also strips Unicode spaces, so a page on another cloudroom.run address could set
+ * `\u2000__Host-cloudroom` for the whole domain, and the relay would read it as this host's own `__Host-` cookie.
+ * A part with no "=", or with "=" first, has no name and matches no cookie.
+ */
+function cookieParts(header: string | null): { name: string; value: string; part: string }[] {
+  // One pass from each end. A regex like /[ \t]+$/ rescans long runs of inner spaces: seconds of CPU on a 128 KB header.
+  const trimmed = (text: string) => {
+    let start = 0;
+    let end = text.length;
+    while (start < end && (text[start] === " " || text[start] === "\t")) start++;
+    while (end > start && (text[end - 1] === " " || text[end - 1] === "\t")) end--;
+    return text.slice(start, end);
+  };
+  return (header ?? "").split(";").map(trimmed).filter(Boolean).map((part) => {
     const index = part.indexOf("=");
-    if (index !== -1 && part.slice(0, index).trim() === name) {
-      return part.slice(index + 1).trim();
-    }
-  }
-  return null;
+    return index === -1
+      ? { name: "", value: part, part }
+      : { name: trimmed(part.slice(0, index)), value: trimmed(part.slice(index + 1)), part };
+  });
+}
+
+/** This host's cookie `name`. Relay cookies are `__Host-` cookies, which a browser keeps once per host: a second copy was
+ *  planted (a browser bug), so neither counts. */
+export function readCookie(header: string | null, name: string): string | null {
+  const found = cookieParts(header).filter((cookie) => cookie.name === name);
+  return found.length === 1 ? found[0]!.value : null;
 }
 
 export function requestForTunnelDo(
@@ -368,10 +386,12 @@ export function requestForTunnelDo(
   ]) {
     headers.delete(name);
   }
-  const cookie = (headers.get("cookie") ?? "")
-    .split(";")
-    .map((part) => part.trim())
-    .filter((part) => part && ![SESSION_COOKIE, HOME_COOKIE, OFFLINE_COOKIE, PREVIOUS_COOKIE, NEXT_COOKIE].some((name) => part.startsWith(`${name}=`)))
+  // The relay's own cookies (`__Host-cloudroom` and `__Host-cloudroom-*`) stay here. The Mac and its port shares get the
+  // others unchanged, but only plain ASCII ones, as RFC 6265 defines cookies: the Mac's HTTP client refuses characters
+  // past U+00FF and would fail the request, and a look-alike name must not reach an app that trims it.
+  const cookie = cookieParts(headers.get("cookie"))
+    .filter(({ name, part }) => name !== SESSION_COOKIE && !name.startsWith(`${SESSION_COOKIE}-`) && /^[\t\x20-\x7e]*$/.test(part))
+    .map(({ part }) => part)
     .join("; ");
   if (cookie) headers.set("cookie", cookie);
   else headers.delete("cookie");
@@ -610,7 +630,7 @@ async function vouch(env: Env, userId: string, token: string, method: string, pa
 }
 
 async function cloud(request: Request, path: string, url: URL, env: Env, token: string, userId: string): Promise<Response> {
-  const headers = new Headers({ [PHONE_SESSION_HEADER]: token });
+  const headers = new Headers({ [PHONE_SESSION_HEADER]: token, [PHONE_COUNTRY_HEADER]: String(request.cf?.country ?? "") });
   const vouched = await vouch(env, userId, token, request.method, `/api/connect/cloud/${path}`);
   if (vouched) headers.set(PHONE_USER_HEADER, vouched);
   for (const name of ["accept", "content-type"]) {
@@ -961,30 +981,13 @@ async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext)
       await retireServer(env.DB, server.id);
       return json({ ok: true });
     }
-    if (url.pathname === "/api/phone-code") {
-      const created = await createPhoneCode(env.DB, server);
-      if (!created) return json({ error: "Unknown Mac." }, 401);
-      const { code, expiresAt } = created;
-      const formatted = formatCode(code);
-      return json({
-        code: formatted,
-        expiresAt,
-        url: `https://${env.BASE_DOMAIN}/pair?code=${formatted}`,
-      });
-    }
     if (url.pathname === "/api/phone-sessions/revoke") {
       return signOutPhones(env, server.userId);
     }
   }
-  if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/pair")) {
-    const raw = url.searchParams.get("code");
-    if (raw === null && url.pathname === "/") return redirect(`${new URL(env.WEBSITE_URL).origin}/m`);
-    if (raw === null) return codePage("/pair", undefined, 200);
-    const code = normalizeCode(raw);
-    const handle = code === null ? null : await codeHandle(env.DB, code);
-    if (code === null || handle === null) return codePage("/pair", WRONG_CODE);
-    return redirect(`https://${handle}.${env.BASE_DOMAIN}/__pair?code=${code}`);
-  }
+  if (request.method === "GET" && url.pathname === "/") return redirect(new URL("/m", env.WEBSITE_URL).href);
+  // Old QR links and the release health check still open /pair.
+  if (request.method === "GET" && url.pathname === "/pair") return phoneSignInPage(env.WEBSITE_URL, 200);
   return text("Not found\n", 404);
 }
 
@@ -1010,6 +1013,23 @@ function shareHop(mac: Server, port: string, returnPath: string, env: Env, machi
 /** Icons and manifests come from the relay's own copy, so a Mac never answers a visitor who is not signed in. */
 function publicAppFile(request: Request, url: URL, env: Env): Promise<Response> | null {
   return env.ASSETS && request.method === "GET" && PUBLIC_APP_FILES.test(url.pathname) ? env.ASSETS.fetch(request) : null;
+}
+
+/** Exact content-hashed Vite bundles from our own trusted deployment serve straight from edge before D1/DO/Mac.
+ *  Older/dev builds whose hash isn't in ASSETS miss (404) and fall through to the authenticated per-Mac path. */
+async function edgeHashedAsset(request: Request, url: URL, env: Env): Promise<Response | null> {
+  if (!env.ASSETS || (request.method !== "GET" && request.method !== "HEAD")) return null;
+  if (!EDGE_HASHED_ASSET.test(url.pathname)) return null;
+  const asset = await env.ASSETS.fetch(request).catch(() => null);
+  if (!asset?.ok || (asset.headers.get("content-type") ?? "").startsWith("text/html")) {
+    void asset?.body?.cancel().catch(() => {});
+    return null;
+  }
+  if (request.method === "HEAD") void asset.body?.cancel().catch(() => {});
+  const response = new Response(request.method === "HEAD" ? null : asset.body, asset);
+  response.headers.set(EDGE_FALLBACK_HEADER, "edge");
+  response.headers.set("cache-control", "public, max-age=31536000, immutable");
+  return response;
 }
 
 /** A browser can only save an install download, never open it as a page on cloudroom.run. */
@@ -1063,6 +1083,8 @@ async function visitor(
   if (server.vps) return target === null || url.pathname.startsWith("/__") ? text("Not found\n", 404) : vpsForward(request, env, server, target);
 
   if (server.ownerServerId === null && target === null) {
+    const hashed = await edgeHashedAsset(request, url, env);
+    if (hashed) return hashed;
     const installType = request.method === "GET" ? INSTALL_FILES.get(url.pathname) : undefined;
     if (installType !== undefined) {
       return installFile(await callMac(stub, requestForTunnelDo(request, null)), installType);
@@ -1092,17 +1114,9 @@ async function visitor(
   }
 
   if (url.pathname === "/__pair") {
-    const code = normalizeCode(url.searchParams.get("code") ?? "");
-    const label = target === null ? deviceLabelFromUserAgent(request.headers.get("user-agent"), "Phone") : null;
-    const token = code === null ? null : await redeemCode(env.DB, code, server, target, label);
-    if (token === null) {
-      return target === null
-        ? codePage("/__pair", WRONG_CODE)
-        : messagePage("Link expired", "Open the link again.", 400);
-    }
-    if (target === null && label !== null) {
-      notifySessionConnected(env, ctx, server.handle, { label, kind: "phone", at: Date.now() });
-    }
+    if (target === null) return phoneSignInPage(env.WEBSITE_URL, 410);
+    const token = await redeemShareCode(env.DB, url.searchParams.get("code") ?? "", server, target);
+    if (token === null) return messagePage("Link expired", "Open the link again.", 400);
     return redirect(returnUrl(serverOrigin(server, target, env), url.searchParams.get("return")), sessionCookie(token));
   }
 
@@ -1170,7 +1184,7 @@ async function visitor(
       return sessionRevoked ? withRevokedSession(denied) : denied;
     }
     if (target === null) {
-      const denied = codePage("/__pair");
+      const denied = phoneSignInPage(env.WEBSITE_URL, 401);
       return sessionRevoked ? withRevokedSession(denied) : denied;
     }
     const hop = redirect(shareHop(server, target, url.pathname + url.search, env));
@@ -1521,11 +1535,13 @@ async function pageMac(
 async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (request.method === "POST" && url.pathname === "/__signin") return signIn(request, env, ctx);
   if (request.method === "POST" && url.pathname === "/__app-signin") return appSignIn(request, env, ctx);
+  const hashed = await edgeHashedAsset(request, url, env);
+  if (hashed) return hashed;
   const token = sessionToken(request);
-  const lookup = token ? await sessionLookup(env.DB, token) : { status: "missing" as const };
+  const lookup = token ? await sessionWithServerLookup(env.DB, token) : { status: "missing" as const };
   const session = lookup.status === "active" ? lookup.session : null;
   const sessionRevoked = lookup.status === "revoked";
-  // `/__cloud/*` talks to the cloud backend by `session.userId` and never needs the picked Mac row from D1.
+  // `/__cloud/*` talks to the cloud backend by `session.userId` and never needs the picked Mac row.
   const cloudPath = CLOUD_PATH.exec(url.pathname)?.[1];
   if (cloudPath !== undefined) {
     if (!token || !session?.userId || session.target !== null) {
@@ -1538,7 +1554,7 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
     }
     return cloud(request, cloudPath, url, env, token, session.userId);
   }
-  const picked = session?.userId && session.target === null ? await serverById(env.DB, session.serverId) : null;
+  const picked = lookup.status === "active" && session?.userId && session.target === null ? lookup.server : null;
   if (!token || !session?.userId || !picked || picked.userId !== session.userId) {
     const mac = url.searchParams.get("mac") ?? "";
     if (url.pathname === "/__share" && HANDLE.test(mac)) {

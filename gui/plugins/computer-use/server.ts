@@ -29,6 +29,8 @@ import {
   PID_REQUIRED_TOOLS,
   WHOLE_SCREEN,
 } from "./driver.js";
+import { fasterRoute } from "./routes.js";
+import { holdToApp, nested, stepsReply, tooManyZooms } from "./steps.js";
 
 const APPROVAL_WAIT_MS = 90_000;
 const APP_BUSY_MS = 60_000;
@@ -52,7 +54,7 @@ export const commands = [
   {
     name: "call",
     summary: "Run one Cua Driver tool; Cloudroom asks the user once per thread",
-    usage: "room-cli computer-use call <tool> ['<json-args>'] [--purpose <text>]",
+    usage: "room-cli computer-use call <tool> ['<json-args>' | --json-stdin] [--purpose <text>]",
   },
 ];
 
@@ -90,6 +92,8 @@ export function decideGate(args: {
   const { tool, input } = args;
   if (BLOCKED_TOOLS.has(tool))
     return { kind: "error", message: `${tool} is not available to agents in Cloudroom.` };
+  const outside = tool === "run_steps" ? (holdToApp(input) ?? tooManyZooms(input)) : null;
+  if (outside) return { kind: "error", message: outside };
   if (tool === "browser_prepare" && input.allow_launch === true)
     return { kind: "isolated_browser" };
   if (tool === "launch_app") {
@@ -128,7 +132,8 @@ const GENERIC_HOST_EXES = new Set(["com.github.electron", "electron.exe", "node.
 export function isCloudroomApp(key: string, selfBundleId?: string | null): boolean {
   const target = key.trim().toLowerCase();
   if (!target) return false;
-  if (CLOUDROOM_WIN_EXES.includes(target)) return true;
+  // Linux names an app by its process, cut to 15 characters: gui-cloudroom.b.
+  if (CLOUDROOM_WIN_EXES.includes(target) || target.startsWith("gui-cloudroom")) return true;
   const ids = [CLOUDROOM_BUNDLE_ID];
   const extra = selfBundleId?.trim().toLowerCase();
   if (extra && !GENERIC_HOST_EXES.has(extra) && !ids.includes(extra)) ids.push(extra);
@@ -137,39 +142,23 @@ export function isCloudroomApp(key: string, selfBundleId?: string | null): boole
 
 const BROWSER_APP_RE =
   /^(?:com\.brave\.(?:browser|origin)|com\.google\.chrome|org\.chromium\.chromium|com\.microsoft\.edgemac|company\.thebrowser\.(?:browser|dia)|ai\.perplexity\.comet|com\.apple\.safari(?:technologypreview)?|org\.mozilla\.(?:firefox(?:developeredition)?|nightly)|com\.vivaldi\.vivaldi|com\.operasoftware\.opera(?:gx)?|app\.zen-browser\.zen|com\.kagi\.kagimacos|net\.imput\.helium)(?:$|\.)|^(?:brave|google-chrome|chrome|chromium|msedge|microsoft-edge|firefox|vivaldi|opera|zen|arc)(?:[-.]|$)/i;
-const CHROMIUM_BROWSER_APP_RE =
-  /^(?:com\.brave\.(?:browser|origin)|com\.google\.chrome|org\.chromium\.chromium|com\.microsoft\.edgemac|company\.thebrowser\.(?:browser|dia)|ai\.perplexity\.comet)(?:$|\.)|^(?:brave|google-chrome|chrome|chromium|msedge|microsoft-edge|arc)(?:[-.]|$)/i;
 const NEW_BROWSER_WINDOW_MENU_RE = /^new\b.*\bwindow\b/i;
 
 export function isBrowserApp(key: string): boolean {
   return BROWSER_APP_RE.test(key.trim());
 }
 
-export function isChromiumBrowserApp(key: string): boolean {
-  return CHROMIUM_BROWSER_APP_RE.test(key.trim());
-}
-
 function newTabShortcut(platform: string): string {
   return platform === "darwin" ? "cmd+t" : "ctrl+t";
 }
 
-function keyChordTokens(tool: string, input: Record<string, unknown>): string[] {
-  if (tool === "hotkey" && Array.isArray(input.keys)) {
-    return input.keys
-      .filter((k): k is string => typeof k === "string")
-      .map((k) => k.trim().toLowerCase())
-      .filter(Boolean);
-  }
-  if (tool === "press_key" && typeof input.key === "string") {
-    const mods = Array.isArray(input.modifiers)
-      ? input.modifiers.filter((m): m is string => typeof m === "string")
-      : [];
-    return [...mods, ...input.key.split("+")]
-      .map((k) => k.trim().toLowerCase())
-      .filter(Boolean);
-  }
-  return [];
-}
+// Every way Cua takes a chord: keys as a list or "cmd+n", or key with modifiers.
+const keyChord = ({ keys, modifiers, key }: Record<string, unknown>) =>
+  [keys, modifiers, key]
+    .flat()
+    .flatMap((part) => (typeof part === "string" ? part.toLowerCase().split("+") : []))
+    .map((part) => part.trim())
+    .filter(Boolean);
 
 export function blockedBrowserAction(args: {
   tool: string;
@@ -187,15 +176,15 @@ export function blockedBrowserAction(args: {
     if (typeof last === "string" && NEW_BROWSER_WINDOW_MENU_RE.test(last.trim()))
       return `Refused to open a new ${app.name} window (${last.trim()}). ${tabHint}`;
   }
-  const keys = keyChordTokens(tool, input);
-  const primary =
-    platform === "darwin"
-      ? ["cmd", "command"]
-      : platform === "linux"
-        ? ["ctrl", "control"]
-        : ["cmd", "command", "ctrl", "control"];
-  if (keys.length >= 2 && keys.includes("n") && keys.some((m) => primary.includes(m)))
-    return `Refused to open a new ${app.name} window (${keys.join("+")}). ${tabHint}`;
+  // All of Cua's names for these keys.
+  const primary = [
+    ...(platform === "linux" ? [] : ["cmd", "command", "super", "meta", "win"]),
+    ...(platform === "darwin" ? [] : ["ctrl", "control"]),
+  ];
+  const chord = nested(input)
+    .map(keyChord)
+    .find((keys) => keys.includes("n") && keys.some((key) => primary.includes(key)));
+  if (chord) return `Refused to open a new ${app.name} window (${chord.join("+")}). ${tabHint}`;
   return null;
 }
 const sessionFor = (threadId: string) => `cr-${threadId.slice(-24)}${LIME_CURSOR_SUFFIX}`;
@@ -224,59 +213,18 @@ function consentHint(platform: string) {
 const UNRESOLVED_WINDOW_HINT =
   "Computer use can't read this window's controls. Click by position on the screenshot with delivery_mode:\"foreground\". If that fails, stop retrying, tell the user, and use another route if one exists (for iOS Simulator, `xcrun simctl` from the shell).";
 
-function withHint(stdout: string, platform: string) {
-  if (!stdout.includes("browser_consent_required") && !stdout.includes("ax_window_unresolved"))
+function withHint(stdout: string, platform: string, route?: string) {
+  if (!route && !stdout.includes("browser_consent_required") && !stdout.includes("ax_window_unresolved"))
     return stdout;
   try {
-    const parsed = JSON.parse(stdout) as { refusal?: { code?: unknown }; degraded_reason?: unknown };
-    if (parsed.refusal?.code === "browser_consent_required")
-      return `${JSON.stringify({ ...parsed, hint: consentHint(platform) }, null, 2)}\n`;
-    if (!String(parsed.degraded_reason).startsWith("ax_window_unresolved")) return stdout;
-    return `${JSON.stringify({ ...parsed, hint: UNRESOLVED_WINDOW_HINT }, null, 2)}\n`;
-  } catch {
-    return stdout;
-  }
-}
-
-// Cua Driver 0.59.5 advises run_steps, which `call` refuses (#3143): drop that advice, keep the rest.
-const RUN_STEPS_ADVICE = [
-  / ?Send known next actions in one run_steps call[\s\S]*$/, // batching nudge, always last in `hint`
-  / To target by role\/name\/app\/window, send the same arguments as one run_steps step:[\s\S]*$/,
-  /, or use two scroll steps in run_steps(?=\.$)/,
-];
-
-function withoutRunStepsAdvice(stdout: string) {
-  if (!stdout.includes("run_steps")) return stdout;
-  try {
-    const parsed = JSON.parse(stdout) as Record<string, unknown> & { refusal?: Record<string, unknown> };
-    let changed = false;
-    const strip = (owner: Record<string, unknown> | undefined, key: string) => {
-      const text = owner?.[key];
-      if (!owner || typeof text !== "string") return;
-      const kept = RUN_STEPS_ADVICE.reduce((rest, advice) => rest.replace(advice, ""), text);
-      if (kept === text) return;
-      changed = true;
-      if (kept) owner[key] = kept;
-      else delete owner[key];
-    };
-    strip(parsed, "hint");
-    strip(parsed, "detail");
-    strip(parsed.refusal, "message");
-    return changed ? `${JSON.stringify(parsed, null, 2)}\n` : stdout;
-  } catch {
-    return stdout;
-  }
-}
-
-function withBrowserHarnessNudge(stdout: string, appName: string, cloud: boolean): string {
-  try {
-    const parsed = JSON.parse(stdout) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return stdout;
-    const prev = typeof parsed.hint === "string" ? parsed.hint : "";
-    if (prev.includes("browser-harness")) return stdout;
-    const cmd = cloud ? "room-cli mac computer-use setup --browser" : "room-cli computer-use setup --browser";
-    const nudge = `For ${appName}, prefer browser-harness (background tabs, faster than desktop screenshots). If not set up yet, run \`${cmd}\`.`;
-    return `${JSON.stringify({ ...parsed, hint: prev ? `${prev} ${nudge}` : nudge }, null, 2)}\n`;
+    const parsed = JSON.parse(stdout) as { refusal?: { code?: unknown }; degraded_reason?: unknown; hint?: unknown };
+    const hint =
+      parsed.refusal?.code === "browser_consent_required"
+        ? consentHint(platform)
+        : String(parsed.degraded_reason).startsWith("ax_window_unresolved")
+          ? UNRESOLVED_WINDOW_HINT
+          : parsed.hint;
+    return `${JSON.stringify({ ...parsed, hint: [hint, route].filter(Boolean).join(" ") || undefined }, null, 2)}\n`;
   } catch {
     return stdout;
   }
@@ -346,6 +294,9 @@ export function outcomeOf(
   effect: string | null;
   route?: string;
   delivery_mode?: string;
+  steps?: number | null;
+  failed_step?: number | null;
+  phase?: string | null;
 } {
   const fallback =
     result.exitCode === 0
@@ -360,10 +311,16 @@ export function outcomeOf(
         route: z.string().optional(),
         delivery_mode: z.string().optional(),
         message: z.string().optional(),
+        total: z.number().optional(),
+        failed_step: z.number().nullish(),
+        steps: z.array(z.object({ code: z.string().optional(), phase: z.string().optional() })).optional(),
       })
       .passthrough()
       .parse(JSON.parse(result.stdout ?? ""));
-    const rawOutcome = parsed.error ?? parsed.code ?? fallback;
+    // run_steps stops at a failed step, so that one is its last.
+    const last = parsed.steps?.at(-1);
+    // A working call can carry a code too, like bring_to_front's.
+    const rawOutcome = (result.exitCode !== 0 && (parsed.error ?? parsed.code ?? last?.code)) || fallback;
     const outcome =
       rawOutcome === "error" && typeof parsed.message === "string"
         ? classifyUnstructuredError(parsed.message)
@@ -374,6 +331,9 @@ export function outcomeOf(
       effect: parsed.effect ?? null,
       ...(parsed.route ? { route: parsed.route } : {}),
       ...(delivery ? { delivery_mode: delivery } : {}),
+      ...(last
+        ? { steps: parsed.total ?? null, failed_step: parsed.failed_step ?? null, phase: last.phase ?? null }
+        : {}),
     };
   } catch {
     return {
@@ -410,13 +370,14 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
   >();
   const track = (name: string, properties: Record<string, string | number | boolean | null>) =>
     room.experimental_telemetry.capture(name, { execution: "local", ...properties });
-  const busy = new Map<string, { threadId: string; at: number }>();
+  // The thread using each app: while its calls run, then for APP_BUSY_MS.
+  const busy = new Map<string, { threadId: string; calls: number; at: number }>();
   const active = new Map<
     string,
     { hostId: string; appName: string | null; hasDriver: boolean }
   >();
   const releaseGen = new Map<string, number>();
-  const browserNudged = new Set<string>();
+  const routed = new Set<string>();
   const browserHarnessTracked = new Map<string, number>();
   const BROWSER_HARNESS_TRACK_INTERVAL_MS = 60 * 60_000;
   const bumpReleaseGen = (threadId: string) =>
@@ -680,17 +641,17 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     let purpose: string | null = null;
     for (let index = 2; index < argv.length; index++) {
       if (argv[index] === "--purpose") purpose = argv[++index] ?? null;
-      else json = argv[index]!;
+      else if (argv[index] !== "--json") json = argv[index]!;
     }
     let input: Record<string, unknown>;
     try {
       input = z.record(z.string(), z.unknown()).parse(JSON.parse(json));
     } catch {
-      return fail("invalid_json", "Tool arguments must be one JSON object, e.g. '{\"pid\":123}'.");
+      return fail("invalid_json", "Tool arguments must be one JSON object, e.g. '{\"pid\":123}'. If your shell breaks the quotes, pipe it on one line into the same command with --json-stdin.");
     }
     const gate = decideGate({ tool, input });
     if (gate.kind === "error") return fail("invalid_call", gate.message);
-    const status = await host.call("prepare", {}, { hostId, timeoutMs: 10 * 60_000 }).catch((error: unknown) => {
+    const status = await host.call("prepare", {}, { hostId, timeoutMs: 10 * 60_000 }).catch(async (error: unknown) => {
       const msg = error instanceof Error ? error.message : String(error);
       const { stage, error_code } = classifySetupFailure(msg);
       const scrubbed = scrubTelemetryError(msg);
@@ -701,14 +662,17 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
         stage,
         error_code,
         error: scrubbed,
+        os_version: (await host.call("status", {}, { hostId, timeoutMs: 5_000 }).catch(() => null))?.macosVersion ?? null,
       });
       throw error;
     });
+    const os_version = status.macosVersion ?? null;
     if (status.installMs !== null) {
       track("computer_use_setup", {
         step: "driver_install",
         ok: true,
         ms: status.installMs,
+        os_version,
         ...(status.downloadVia ? { download_via: status.downloadVia } : {}),
       });
     }
@@ -723,7 +687,8 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
       );
     if (gate.kind !== "free" && !app) return fail("app_not_found", "No running app has that pid.");
     seen.app = app?.key ?? null;
-    if (typeof input.delivery_mode === "string") seen.deliveryMode = input.delivery_mode;
+    const modes = nested(input).map((part) => part.delivery_mode);
+    seen.deliveryMode = ["foreground", "background"].find((mode) => modes.includes(mode)) ?? null;
     if (app && isCloudroomApp(app.key, status.selfBundleId))
       return fail(
         "app_blocked",
@@ -734,32 +699,39 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     // Clipboard (NSPasteboard, #1960) and isolated_browser (CDP launch) need approval,
     // not macOS Accessibility or a shared-app lock.
     const control = gate.kind !== "clipboard" && gate.kind !== "isolated_browser";
+    const holder = () => (app && control ? busy.get(app.key) : undefined);
+    const taken = () => {
+      const other = holder();
+      return other && other.threadId !== threadId && (other.calls > 0 || Date.now() - other.at < APP_BUSY_MS)
+        ? fail("app_busy", `${app?.name} is being used by @thread:${other.threadId}. Wait a minute or pick another app.`)
+        : null;
+    };
     if (app) {
-      const holder = busy.get(app.key);
-      if (
-        control &&
-        holder &&
-        holder.threadId !== threadId &&
-        Date.now() - holder.at < APP_BUSY_MS
-      )
-        return fail(
-          "app_busy",
-          `${app.name} is being used by @thread:${holder.threadId}. Wait a minute or pick another app.`,
-        );
-      const blocked = await approveThread({ threadId, app, tool, purpose, status, hostId });
+      const blocked = taken() ?? (await approveThread({ threadId, app, tool, purpose, status, hostId }));
       if (blocked) return blocked;
     }
-    if (app && control) busy.set(app.key, { threadId, at: Date.now() });
+    // From macOS 27.3 the user can allow only some apps, so ask about this one before a turn's first action in it. Ask
+    // again if permission was off a moment ago: they may have just turned it on in the approval card.
     if (
       app &&
       control &&
-      (await host.call("status", {}, { hostId })).permissions.accessibility ===
-        false
+      (holder()?.threadId !== threadId || status.permissions.accessibility === false) &&
+      (await host.call("status", gate.kind === "screen" ? {} : { targetApp: app.key }, { hostId })).permissions
+        .accessibility === false
     )
       return fail(
         "permissions_missing",
-        "Cloudroom needs macOS Accessibility permission. Ask the user to grant it in Settings > Plugins > Computer Use (or run `room-cli computer-use setup` while they watch), then retry.",
+        status.permissions.accessibility === false
+          ? "macOS doesn't let Cloudroom control apps yet. Ask the user to click Grant next to App control in Settings > Plugins > Computer Use (or run `room-cli computer-use setup` while they watch), then retry."
+          : `macOS lets Cloudroom control only some apps, and not ${app.name}. If macOS is asking the user about it now, they click Allow. Otherwise they open System Settings > Privacy & Security > System & App Protection Override, click ⓘ next to Cloudroom, and turn on Control Your Entire Mac and All Apps, or add only ${app.name}. Then retry.`,
       );
+    // Again, right before taking it: another thread may have started while we waited.
+    const late = taken();
+    if (late) return late;
+    const own = holder();
+    const lock = own?.threadId === threadId ? own : { threadId, calls: 0, at: 0 };
+    lock.calls++;
+    if (app && control) busy.set(app.key, lock);
     if (tool !== "end_session") markActive(threadId, hostId, app?.name ?? null);
     const session = sessionFor(threadId);
     const shotsKey = threadId.replace(/[^A-Za-z0-9_-]/g, "_");
@@ -781,9 +753,14 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
             ok: false,
             error_code,
             error: scrubbed,
+            os_version,
           });
         }
         throw error;
+      })
+      .finally(() => {
+        lock.calls--;
+        lock.at = Date.now();
       });
     if (tool === "end_session") {
       for (const [key, holder] of busy) if (holder.threadId === threadId) busy.delete(key);
@@ -808,20 +785,15 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
           : {}),
       });
     }
-    let stdout = withHint(withoutRunStepsAdvice(result.stdout), status.platform);
-    if (
-      app &&
-      tool !== "end_session" &&
-      isChromiumBrowserApp(app.key) &&
-      !browserNudged.has(threadId)
-    ) {
-      if (browserNudged.size >= 500) browserNudged.clear();
-      browserNudged.add(threadId);
-      stdout = withBrowserHarnessNudge(stdout, app.name, cloud);
+    const routeKey = `${threadId} ${app?.key}`;
+    const route = app && tool !== "end_session" && !routed.has(routeKey) ? fasterRoute(app, cloud) : undefined;
+    if (route) {
+      if (routed.size >= 500) routed.clear();
+      routed.add(routeKey);
     }
     return {
       exitCode: result.exitCode,
-      stdout,
+      stdout: withHint(result.stdout, status.platform, route),
       stderr: result.stderr,
     };
   }
@@ -852,6 +824,8 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
       ms: Date.now() - startedAt,
       ...outcomeOf(result, seen.deliveryMode),
     });
+    // Core still needs JSON from a Cloud thread's call, to save its inline screenshot in the sandbox.
+    if (argv[1] === "run_steps" && !cloud && result.stdout) return { ...result, stdout: stepsReply(result.stdout) };
     return result;
   }
 
@@ -861,6 +835,7 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
       ok: status.permissions.accessibility !== false,
       accessibility: status.permissions.accessibility,
       screen_recording: status.permissions.screenRecording,
+      os_version: status.macosVersion ?? null,
     });
   }
 
@@ -944,7 +919,7 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     }
     const parsed = browserSetupResponseSchema.parse(result.value);
     if (parsed.action === "dismiss") {
-      track("computer_use_setup", { step: "browser_control", ok: false, decision: "dismiss" });
+      track("computer_use_setup", { step: "browser_control", ok: false, decision: "dismiss", os_version: initial.macosVersion ?? null });
       return fail("setup_dismissed", "The user dismissed browser control setup. Ask what they want to do instead.");
     }
     const next = await host.call(
@@ -954,7 +929,7 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     );
     if (next.browserControl) browserCache.set(hostId, { status: next.browserControl, at: Date.now() });
     const ready = Boolean(next.browserControl?.ready);
-    track("computer_use_setup", { step: "browser_control", ok: ready, decision: "retry" });
+    track("computer_use_setup", { step: "browser_control", ok: ready, decision: "retry", os_version: next.macosVersion ?? null });
     return {
       exitCode: ready ? 0 : 1,
       stdout: `${JSON.stringify({ ready, browserControl: next.browserControl ?? null }, null, 2)}\n`,
@@ -965,7 +940,17 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     const threadId = ctx.threadId;
     if (!threadId) return fail("no_thread", "Run this from a Cloudroom thread (ROOM_THREAD_ID is not set).");
     const gen = releaseGen.get(threadId) ?? 0;
-    const { hostId, provider, cloud, status } = await threadInfo(threadId);
+    // A Cloud thread's call can land on a paired computer that hasn't adopted the thread (#4056): no card can show there.
+    const info = await threadInfo(threadId).catch((error: unknown) => {
+      if ((error as { status?: unknown } | null)?.status === 404) return null;
+      throw error;
+    });
+    if (!info)
+      return fail(
+        "thread_not_here",
+        "Cloudroom on the user's computer that ran this doesn't have this thread yet, so it can't show this thread's cards there. Tell the user this thread must first show in Cloudroom's sidebar on that computer (same account, with this thread's project there). Once it does, run the command again; don't retry before.",
+      );
+    const { hostId, provider, cloud, status } = info;
     if (!hostId) return fail("no_host", "This thread has no connected computer to control.");
     switch (argv[0]) {
       case "browser-active": {
@@ -1073,7 +1058,7 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
       if (hostId) {
         const next = await host.call("requestPermission", { kind }, { hostId, timeoutMs: 60_000 });
         if (kind === "fullDiskAccess") {
-          track("computer_use_setup", { step: "full_disk_access_opened" });
+          track("computer_use_setup", { step: "full_disk_access_opened", os_version: next.macosVersion ?? null });
         } else {
           reportPermissions("permission_request", next);
         }
@@ -1121,7 +1106,6 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
   for (const event of ["thread.archived", "thread.deleted"] as const) {
     room.events.on(event, async ({ thread }) => {
       bumpReleaseGen(thread.id);
-      browserNudged.delete(thread.id);
       browserHarnessTracked.delete(thread.id);
       await room.storage.kv.delete(threadGrantedKey(thread.id));
       await room.storage.kv.delete(legacyThreadKey(thread.id));

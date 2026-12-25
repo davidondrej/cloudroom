@@ -1,9 +1,7 @@
 export const permissionModeValues = ["accept-edits", "auto", "full"] as const;
 type PermissionMode = (typeof permissionModeValues)[number];
 
-export function permissionModeRank(permissionMode: PermissionMode): number {
-  return permissionModeValues.indexOf(permissionMode);
-}
+export const permissionModeRank = (mode: PermissionMode): number => permissionModeValues.indexOf(mode);
 
 /** Highest supported mode that does not exceed the inherited permissions. */
 export function supportedPermissionMode(ceiling: PermissionMode, modes: readonly PermissionMode[]): PermissionMode | null {

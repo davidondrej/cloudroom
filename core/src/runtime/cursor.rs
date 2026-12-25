@@ -1,5 +1,5 @@
 use super::{
-    Adapter, Event, Handle, Kind, Progress, Resume, antigravity, command as child_command,
+    Adapter, Event, Handle, Kind, Progress, Resume, antigravity, command as child_command, omp,
 };
 use crate::config::{Config, HarnessConfig};
 use serde_json::{Value, json};
@@ -87,7 +87,7 @@ fn cursor_plan_limit(message: &str) -> bool {
 pub(crate) fn capabilities(kind: Kind) -> Value {
     // Agent Zero can't take a prompt right after a cancel, so its follow-ups queue instead of steering.
     json!({"resume":true,"interrupt":true,"system_notice":false,"interactive_dialogs":false,
-        "steer":kind != Kind::AgentZero,"compact":kind == Kind::Antigravity,"rewind":true,"attachments":true,
+        "steer":kind != Kind::AgentZero,"compact":matches!(kind, Kind::Antigravity | Kind::Omp | Kind::A0Lite),"rewind":true,"attachments":true,
         "service_tier":kind.fast(),"subagents":false,"usage":kind != Kind::Cursor,"command_guard":false})
 }
 
@@ -114,7 +114,11 @@ pub(super) async fn open(handle: &Handle, name: &str) -> io::Result<(String, Val
     let mut params = json!({"cwd":handle.repository,"mcpServers":[]});
     let method = if let Some(saved) = &handle.resume {
         params["sessionId"] = json!(saved.id);
-        "session/load"
+        if handle.kind == Kind::Dsh {
+            "session/resume"
+        } else {
+            "session/load"
+        }
     } else {
         "session/new"
     };
@@ -131,7 +135,12 @@ pub(super) async fn initialize(handle: &Handle, name: &str) -> io::Result<Value>
         "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}),
         )
         .await?;
-    if init["protocolVersion"] != 1 || init["agentCapabilities"]["loadSession"] != true {
+    let can_restore = if handle.kind == Kind::Dsh {
+        init["agentCapabilities"]["sessionCapabilities"]["resume"].is_object()
+    } else {
+        init["agentCapabilities"]["loadSession"] == true
+    };
+    if init["protocolVersion"] != 1 || !can_restore {
         return Err(io::Error::other(format!(
             "{name} ACP session loading is unavailable"
         )));
@@ -213,7 +222,10 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
             )
             .await?;
     }
-    let inline = if matches!(handle.kind, Kind::Antigravity | Kind::Hermes) {
+    let inline = if matches!(
+        handle.kind,
+        Kind::Antigravity | Kind::Hermes | Kind::Omp | Kind::A0Lite | Kind::Dsh
+    ) {
         images(handle, input).await?
     } else {
         Vec::new()
@@ -1032,7 +1044,11 @@ impl Adapter for Protocol {
                         && self.thinking.is_empty()
                     {
                         self.agy_pending.push_str(text);
-                        if !antigravity::NOT_FOUND.starts_with(self.agy_pending.trim()) {
+                        let pending = self.agy_pending.trim();
+                        if !antigravity::RETRIED
+                            .iter()
+                            .any(|(notice, _)| notice.starts_with(pending))
+                        {
                             self.flush_agy_prefix(state, &mut events);
                         }
                     } else {
@@ -1151,6 +1167,7 @@ impl Adapter for Protocol {
             } else if stop == Some("end_turn")
                 && !(self.flavor.harness == "antigravity"
                     && antigravity::compaction_rejected(&text))
+                && !(self.flavor.harness == "omp" && omp::compaction_rejected(&text))
             {
                 "completed"
             } else {
@@ -1165,8 +1182,11 @@ impl Adapter for Protocol {
             && value.get("id") == self.prompt.as_ref()
         {
             let mut stop = value["result"]["stopReason"].as_str();
-            let not_found = self.agy_pending.trim() == antigravity::NOT_FOUND;
-            if not_found {
+            let pending = self.agy_pending.trim();
+            let refused = antigravity::RETRIED
+                .iter()
+                .find(|(notice, _)| *notice == pending);
+            if refused.is_some() {
                 self.agy_pending.clear();
                 // Stop can land between the warning and agy's normal end_turn.
                 if self.closing || self.cancel.is_some() {
@@ -1234,8 +1254,10 @@ impl Adapter for Protocol {
                     events.push(limited);
                 } else if agy_notice {
                     notice = antigravity::verify_error(&state.last_text);
-                } else if not_found && stop == Some("end_turn") {
-                    notice = Some(antigravity::NOT_FOUND_ERROR.to_owned());
+                } else if let Some((_, error)) = refused
+                    && stop == Some("end_turn")
+                {
+                    notice = Some((*error).to_owned());
                 }
                 // agy's executor errors end the turn the same way, even after earlier tool calls.
                 if notice.is_none()
@@ -1243,6 +1265,13 @@ impl Adapter for Protocol {
                     && stop == Some("end_turn")
                 {
                     notice = antigravity::executor_error(&state.last_text);
+                }
+                if notice.is_none()
+                    && self.flavor.harness == "omp"
+                    && stop == Some("end_turn")
+                    && self.outputs == 1
+                {
+                    notice = omp::limit_error(&state.last_text);
                 }
                 let status = match stop {
                     _ if (silent && self.flavor.empty_turn.is_some()) || notice.is_some() => {
@@ -1261,6 +1290,14 @@ impl Adapter for Protocol {
                     }
                     match (stop, value["error"]["message"].as_str()) {
                         (Some(stop), _) => format!("{} stopped the turn: {stop}", self.flavor.name),
+                        (None, Some(message))
+                            if self.flavor.harness == "dsh"
+                                && message.contains(
+                                    "no API key for provider route \"deepseek-official\"",
+                                ) =>
+                        {
+                            super::dsh::KEY_HINT.to_owned()
+                        }
                         (None, Some(message))
                             if self.flavor.harness == "cursor" && cursor_plan_limit(message) =>
                         {

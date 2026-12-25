@@ -24,15 +24,15 @@ import {
   maximizedPaneIdAtom,
   splitLayoutAtom,
   warmDirectorThreadAtom,
-} from "@/lib/split-layout/atoms";
-import { wsManager } from "@/lib/ws";
+} from "@/lib/split/state";
+import { wsManager } from "@/lib/net/socket";
 import {
   listPanes,
   movePane,
   serializeSplitLayout,
   SPLIT_LAYOUT_STORAGE_KEY,
-} from "@/lib/split-layout";
-import type { PaneContent, SplitLayout } from "@/lib/split-layout";
+} from "@/lib/split/layout";
+import type { PaneContent, SplitLayout } from "@/lib/split/layout";
 import { usePromptDraftStorage } from "@/hooks/usePromptDraftStorage";
 import { createRoomDesktopApi } from "@/test/room-desktop-test-utils";
 import { MACOS_COLLAPSED_TOP_LEFT_RESERVE_CLASS } from "@/lib/room-desktop";
@@ -40,7 +40,7 @@ import { resourceRouteLabelAtom } from "@/components/layout/resourceRouteLabelAt
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import {
   usePluginComposerHost,
   type PluginComposerHost,
@@ -203,7 +203,12 @@ vi.mock("@cloudroom/shared-ui/lib/resizable-panels", async () => {
       {children}
     </div>
   );
-  return { Panel, PanelGroup, PanelResizeHandle };
+  return {
+    Panel,
+    PanelGroup,
+    PanelResizeHandle,
+    disableGlobalCursorStyles: vi.fn(),
+  };
 });
 
 vi.mock("@/components/ui/sidebar.js", () => ({
@@ -929,7 +934,7 @@ describe("SplitThreadArea", () => {
     expect(store.get(splitLayoutAtom)?.focusedPaneId).toBe("pane-1");
   });
 
-  it("carries maximization through focus, CLI-style open, and pane move", async () => {
+  it("carries maximization through focus, split open, and pane move", async () => {
     const store = renderSplitArea({
       path: threadPath("thr-a"),
       layout: twoPaneLayout("pane-1"),

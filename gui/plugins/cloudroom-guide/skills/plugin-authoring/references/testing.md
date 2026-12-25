@@ -2,20 +2,20 @@
 
 ## Testing a plugin
 
-### Unit tests with `@get-bb/plugin-sdk/testing`
+### Unit tests with `@cloudroom-dev/plugin-sdk/testing`
 
-`@get-bb/plugin-sdk/testing` is the official framework-independent harness for
+`@cloudroom-dev/plugin-sdk/testing` is the official framework-independent harness for
 workspace and standalone plugins. The examples use Vitest. The packed package
 ships runtime JavaScript and portable
 declarations for all three testing entrypoints. A current scaffold already declares
-`@get-bb/plugin-sdk` as an exact devDependency, so the harness is on disk after
+`@cloudroom-dev/plugin-sdk` as an exact devDependency, so the harness is on disk after
 `npm install`; an older plugin that still vendors `types/` must add that
 devDependency (or run `room-cli plugin migrate`) before tests can import the harness.
 Either way, install its optional peers too: `better-sqlite3` for backend tests,
 and React, React DOM, and Testing Library for frontend tests. Add jsdom as a
 test-runner development dependency.
 
-The fake plugin host's `cloudroom` satisfies `BbPluginApi` with host-faithful
+The fake plugin host's `cloudroom` satisfies `RoomPluginApi` with host-faithful
 semantics: real better-sqlite3 temporary storage (never mock the db), the kv
 256KB cap, schema-RPC validation/error/strict-JSON behavior, additive events,
 keyed registration failures, atomic reload, conditional agent configuration,
@@ -29,7 +29,7 @@ import {
   createFakePluginHost,
   makePluginAgentConfigurationContext,
   makeThreadResponse,
-} from "@get-bb/plugin-sdk/testing";
+} from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "./server";
 
 const { bb, harness } = createFakePluginHost({
@@ -87,7 +87,7 @@ replacement leaves the current registrations and API live.
 
 Inspect: `harness.inspection.sdk.calls` /
 `harness.inspection.sdk.callsTo("threads.spawn")` (every
-`bb.sdk` call is recorded; unstubbed methods throw naming the path to stub —
+`room.sdk` call is recorded; unstubbed methods throw naming the path to stub —
 `harness.sdk.stub("projects.list", fn)` adds one late), `harness.logEntries`,
 `harness.realtimeSignals`, `harness.experimental_hostRpcCalls`,
 `harness.needsConfigurationMessages`, and
@@ -100,8 +100,7 @@ available to the configure driver.
 saved settings, SDK method overrides, manifest skill ids, shared-tunnel
 identities, host-entry presence, declared icon names, and a host-RPC driver. Inspect
 provider registrations, host RPC calls, signals, and shared-port declarations
-through the harness. The npm fake host checks BB's AI-service design, not
-Cloudroom's (backend-cli-agents.md).
+through the harness.
 
 `createFakeSdk` is available separately. Pass a nested `overrides` object.
 Inspect all calls or calls to one dot-separated method path. Use `stub` to add
@@ -125,10 +124,10 @@ the package, and private `@cloudroom/*` dependencies. It permits public SDK path
 Zod, Node modules, package-local files, and declared extra patterns. It skips
 `node_modules` and `dist`.
 
-Host entry (`host.ts`) — `@get-bb/plugin-sdk/testing/host`:
+Host entry (`host.ts`) — `@cloudroom-dev/plugin-sdk/testing/host`:
 
 ```ts
-import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
+import { experimental_createHostEntryHarness } from "@cloudroom-dev/plugin-sdk/testing/host";
 import hostEntry from "./host.js";
 
 const harness = experimental_createHostEntryHarness(hostEntry);
@@ -145,7 +144,7 @@ lifecycle signal. Disposal aborts calls and watches before it runs the entry
 dispose hook. Worker startup, crashes, artifact verification, and reconnect
 behavior belong in daemon integration tests, not this in-process harness.
 
-Frontend (`app.tsx`) — `@get-bb/plugin-sdk/testing/app` (vitest + jsdom):
+Frontend (`app.tsx`) — `@cloudroom-dev/plugin-sdk/testing/app` (vitest + jsdom):
 
 ```tsx
 // @vitest-environment jsdom
@@ -153,7 +152,7 @@ import {
   loadPluginApp,
   mountPluginContentScripts,
   renderSlot,
-} from "@get-bb/plugin-sdk/testing/app";
+} from "@cloudroom-dev/plugin-sdk/testing/app";
 
 // The thunk matters: app.tsx binds the plugin runtime at module load, so
 // loadPluginApp installs the test runtime BEFORE importing it. (For static
@@ -172,17 +171,19 @@ const slot = renderSlot(
       listNotes: () => ({ root: "/notes", notes: [], error: null }),
     }, // method → handler, calls logged
     settings: { greeting: "hi" }, // useSettings() values
-    context: { projectId: "p1", threadId: null }, // useBbContext()
+    context: { projectId: "p1", threadId: null }, // useRoomContext()
     realtimeConnectionState: "reconnecting", // useRealtimeConnectionState()
     openUrl: (url) => url.startsWith("https://"),
   },
 );
 await slot.findByText("…"); // Testing Library queries
 await slot.behavior.setRealtimeConnectionState("connected");
-await slot.behavior.setComposerScope(
-  { kind: "queued-message", threadId: "t1", queuedMessageId: "q1" },
-  "queued draft",
-);
+await slot.behavior.setComposerScope({
+  kind: "queued-message",
+  threadId: "t1",
+  queuedMessageId: "q1",
+});
+await slot.behavior.setComposerText("queued draft");
 slot.inspection.rpcCalls;
 slot.inspection.navigateCalls;
 slot.inspection.composer; // text, visuals, quotes, mentions, and focus activity
@@ -199,7 +200,7 @@ per-window instances. Working example: `plugins/theme-preview/app.test.tsx`.
 
 Fidelity boundaries: HTTP auth is recorded but not enforced; services and
 schedules run only when driven (no restart timers or cron sweep); storage is
-process-local and secrets stay in memory; `bb.sdk` is always bound and
+process-local and secrets stay in memory; `room.sdk` is always bound and
 unstubbed calls throw; cross-plugin collisions are outside one fake host. The
 frontend harness validates SDK registration and synthetic composer behavior.
 Its new-thread component does not reproduce host selection reconciliation,
@@ -208,14 +209,14 @@ arbitration. Use a live loop for those host boundaries.
 
 ### Live loop against a running Cloudroom
 
-- `room-cli plugin dev` is the loop: save → rebuild declared `bb.app` and `bb.host`
+- `room-cli plugin dev` is the loop: save → rebuild declared `room.app` and `room.host`
   artifacts → reload; open app pages pick new UI up live and
   host workers move to the new generation on their next call. Build/reload
   failures print and keep watching. The dev loop writes readable (unminified)
   `dist/app.js` + `app.css`; `room-cli plugin build` and installs minify them.
 - `room-cli plugin list` shows status, services, schedules (with last_error),
   handler stats, and the CLI command; `room-cli plugin logs <id> -f` follows
-  `bb.log` output. Use `--json` only when live help lists that option.
+  `room.log` output. Use `--json` only when live help lists that option.
 - Exercise wire surfaces directly: `curl -X POST -H "content-type:
 application/json" -d '{}' <server>/api/v1/plugins/<id>/rpc/<method>`,
   `room-cli <command> …` for the CLI, `room-cli plugin run <id> …` as the explicit form.
@@ -241,7 +242,7 @@ Remaining reference examples in `examples/plugins/`:
 
 ## Gotchas
 
-- `bb.sdk` is bind-gated: the real server binds it before plugins load, so
+- `room.sdk` is bind-gated: the real server binds it before plugins load, so
   factories can use it there, but isolated harnesses may not — prefer
   handlers, services, and timers.
 - kv values cap at 256KB; put caches and datasets in `storage.database()`.
@@ -281,7 +282,7 @@ Remaining reference examples in `examples/plugins/`:
   `PLUGIN_CLI_OUTPUT_MAX_BYTES`; validator imports are plugin dependencies. The
   scaffold tsconfig typechecks both `server.ts` and `app.tsx`.
 - The declarations you read are pinned to one SDK version, not a live view:
-  new plugins get them from the exact `@get-bb/plugin-sdk` devDependency, older
+  new plugins get them from the exact `@cloudroom-dev/plugin-sdk` devDependency, older
   ones from a vendored `types/*.d.ts` copy. Run `room-cli plugin types` before
   trusting either — it repins the devDependency or rewrites `types/` as
   appropriate — and never fall back to a minified `dist/` bundle — see

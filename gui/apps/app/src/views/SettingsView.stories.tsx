@@ -1,6 +1,7 @@
 import { CliSkillsSettingsSectionContent } from "@/components/settings/CliSkillsSettingsSection";
 import { useEffect, useRef, useState } from "react";
 import { Route, Routes, useNavigate } from "react-router";
+import type { OpenLinksInAppBrowser } from "@/lib/links/link-target";
 import {
   defaultAppTheme,
   type AppTheme,
@@ -24,11 +25,11 @@ import {
 import { SettingsStoryFixtures } from "../../.ladle/settings-story-fixtures";
 import type { ThemePreference } from "@/hooks/useTheme";
 import type { AudioInputDeviceOption } from "@/hooks/useAudioInputDevices";
-import type { PreferredAudioInputDeviceId } from "@/lib/audio-input-device-preference";
+import type { PreferredAudioInputDeviceId } from "@/lib/settings/preferences";
 import {
   SETTINGS_MACHINE_ROUTE_PATH,
   SETTINGS_PROJECT_ROUTE_PATH,
-} from "@/lib/route-paths";
+} from "@cloudroom/client-core";
 import {
   AppearanceSettingsSection,
   PrivacySettingsSection,
@@ -106,14 +107,15 @@ function useSettingsStoryState() {
     ...defaultAppTheme,
     faviconColor: "red",
   });
+  const [collapseFinishedTurns, setCollapseFinishedTurns] = useState(true);
   const [navigateToThreadAfterCreate, setNavigateToThreadAfterCreate] =
     useState(false);
-  const [openLinksInAppBrowser, setOpenLinksInAppBrowser] = useState(false);
+  const [openLinksInAppBrowser, setOpenLinksInAppBrowser] =
+    useState<OpenLinksInAppBrowser>("localhost");
   const [rewriteLocalhostLinks, setRewriteLocalhostLinks] = useState(true);
   const [richTextEditing, setRichTextEditing] = useState(false);
   const [steerActiveThreadOnEnter, setSteerActiveThreadOnEnter] =
     useState(false);
-  const [streamerMode, setStreamerMode] = useState(false);
   const [telemetryEnabled, setTelemetryEnabled] = useState(true);
   const [managedBranchPrefix, setManagedBranchPrefix] = useState(
     defaultAppSettings.managedBranchPrefix,
@@ -128,6 +130,7 @@ function useSettingsStoryState() {
 
   return {
     appearance,
+    collapseFinishedTurns,
     directoryTargetId,
     fileTargetId,
     managedBranchPrefix,
@@ -137,11 +140,11 @@ function useSettingsStoryState() {
     rewriteLocalhostLinks,
     richTextEditing,
     steerActiveThreadOnEnter,
-    streamerMode,
     telemetryEnabled,
     setTelemetryEnabled,
     showDiagnosticEvents,
     setAppearance,
+    setCollapseFinishedTurns,
     setDirectoryTargetId,
     setFileTargetId,
     setManagedBranchPrefix,
@@ -151,7 +154,6 @@ function useSettingsStoryState() {
     setRewriteLocalhostLinks,
     setRichTextEditing,
     setSteerActiveThreadOnEnter,
-    setStreamerMode,
     setShowDiagnosticEvents,
     setThemePreference,
     themePreference,
@@ -184,9 +186,11 @@ function GeneralSettingsStory({
   return (
     <>
       <GeneralSettingsSection
+        collapseFinishedTurns={state.collapseFinishedTurns}
         desktopBrowserAvailable={desktopBrowserAvailable}
         generalSettingsDisabled={false}
         managedBranchPrefix={state.managedBranchPrefix}
+        onCollapseFinishedTurnsChange={state.setCollapseFinishedTurns}
         onManagedBranchPrefixChange={state.setManagedBranchPrefix}
         navigateToThreadAfterCreate={state.navigateToThreadAfterCreate}
         onNavigateToThreadAfterCreateChange={
@@ -209,12 +213,10 @@ function GeneralSettingsStory({
       />
       <VoiceInputStory />
       <PrivacySettingsSection
-        onStreamerModeChange={state.setStreamerMode}
         telemetryEnabled={state.telemetryEnabled}
         onTelemetryEnabledChange={state.setTelemetryEnabled}
         bugReportsEnabled
         onBugReportsEnabledChange={() => {}}
-        streamerMode={state.streamerMode}
         disabled={false}
         enabled={state.showDiagnosticEvents}
         onEnabledChange={state.setShowDiagnosticEvents}

@@ -1,0 +1,167 @@
+diff --git a/android/src/main/java/com/reactnativecommunity/webview/CloudroomTopFrame.java b/android/src/main/java/com/reactnativecommunity/webview/CloudroomTopFrame.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..927cf50d13c86bb9e84e3abed7b8785f082ff51f
+--- /dev/null
++++ b/android/src/main/java/com/reactnativecommunity/webview/CloudroomTopFrame.java
+@@ -0,0 +1,61 @@
++package com.reactnativecommunity.webview;
++
++/**
++ * Cloudroom: what may load in the top frame, decided in native code before anything is sent. The app's JS check
++ * (onShouldStartLoadWithRequest) answers late on Android, and never sees POSTs, so it can't be the only one.
++ * Plain Java with no Android imports, so gui/apps/mobile/scripts/TopFrameTest.java runs it with the JDK alone.
++ */
++public final class CloudroomTopFrame {
++    public enum Verdict {
++        /** A frame's own navigation: frames (previews) are not limited. */
++        ALLOW,
++        /** A frame's link to a scheme the WebView can't load. */
++        BLOCK,
++        /** The app's own origin: the JS check still decides (sign-in pages on staging). */
++        ASK_JS,
++        /** Anything else in the top frame: kept out now, and handed to the JS to open outside. */
++        HAND_TO_JS,
++    }
++
++    private CloudroomTopFrame() {}
++
++    /**
++     * The exact origin (scheme, host and port) of the app. Chromium hands WebViewClient canonical URLs: lowercase
++     * scheme and host, no default port, and a path of at least "/", so a prefix check is exact.
++     * `https://app.cloudroom.run@evil.test/` and `https://app.cloudroom.run.evil.test/` don't match.
++     */
++    public static boolean isApp(String url, String appOrigin) {
++        return url != null && appOrigin != null && !appOrigin.isEmpty() && url.startsWith(appOrigin + "/");
++    }
++
++    private static boolean isWeb(String url) {
++        String lower = url == null ? "" : url.toLowerCase(java.util.Locale.ROOT);
++        return lower.startsWith("https:") || lower.startsWith("http:") || lower.startsWith("about:") || lower.startsWith("data:") || lower.startsWith("blob:");
++    }
++
++    public static Verdict navigation(String url, boolean mainFrame, String appOrigin) {
++        if (!mainFrame) return isWeb(url) ? Verdict.ALLOW : Verdict.BLOCK;
++        // A blank top page is never the app's: the JS would allow it and load it in place of the app.
++        if (url != null && url.toLowerCase(java.util.Locale.ROOT).startsWith("about:")) return Verdict.BLOCK;
++        return isApp(url, appOrigin) ? Verdict.ASK_JS : Verdict.HAND_TO_JS;
++    }
++
++    /**
++     * A top-frame request the check above never saw (a POST, a reload, a load by the app) that must not be sent:
++     * anywhere but the app, or anything but a GET there. Only the app's own sign-in exchange POSTs in the top frame.
++     * A POST answered with a 307 or 308 would keep its body and skip the check above, so no other POST starts.
++     */
++    public static boolean blocksRequest(String url, boolean mainFrame, String method, String appOrigin) {
++        if (!mainFrame) return false;
++        if (!isApp(url, appOrigin)) return true;
++        return !"GET".equalsIgnoreCase(method) && !("POST".equalsIgnoreCase(method) && url.equals(appOrigin + "/__app-signin"));
++    }
++
++    /**
++     * A finished load the WebView never showed: a navigation kept out above (a port share's redirect) can still report
++     * finishing while the app's page stays. Telling the JS would open the address a second time and go back.
++     */
++    public static boolean keptOut(String finishedUrl, String shownUrl, String appOrigin) {
++        return !isApp(finishedUrl, appOrigin) && isApp(shownUrl, appOrigin);
++    }
++}
+diff --git a/android/src/main/java/com/reactnativecommunity/webview/RNCWebChromeClient.java b/android/src/main/java/com/reactnativecommunity/webview/RNCWebChromeClient.java
+index 1b5c4c9f83159f15f710851e52558944b592d113..cf164ce3586746ee9fe8b90be7f8d6df368b8b95 100644
+--- a/android/src/main/java/com/reactnativecommunity/webview/RNCWebChromeClient.java
++++ b/android/src/main/java/com/reactnativecommunity/webview/RNCWebChromeClient.java
+@@ -101,6 +101,13 @@ public class RNCWebChromeClient extends WebChromeClient implements LifecycleEven
+ 
+                 return true;
+             }
++
++            // Cloudroom: the pop-up never loads anything itself. A GET goes to onOpenWindow above; a POST, which
++            // skips shouldOverrideUrlLoading, is dropped.
++            @Override
++            public android.webkit.WebResourceResponse shouldInterceptRequest(WebView subview, android.webkit.WebResourceRequest request) {
++                return new android.webkit.WebResourceResponse("text/plain", "utf-8", 204, "No Content", null, new java.io.ByteArrayInputStream(new byte[0]));
++            }
+             });
+         }
+ 
+diff --git a/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java b/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java
+index 209b85525f0ceadae168b7575de00eafe4dba1d0..e678cd5945b6ffaa077d932f749a633a40abd7d1 100644
+--- a/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java
++++ b/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java
+@@ -1,5 +1,8 @@
+ package com.reactnativecommunity.webview;
+ 
++import android.content.Context;
++import android.content.pm.ApplicationInfo;
++import android.content.pm.PackageManager;
+ import android.graphics.Bitmap;
+ import android.net.http.SslError;
+ import android.os.Build;
+@@ -32,6 +35,7 @@ import com.reactnativecommunity.webview.events.TopRenderProcessGoneEvent;
+ import com.reactnativecommunity.webview.events.TopShouldStartLoadWithRequestEvent;
+ import android.webkit.CookieManager;
+ 
++import java.io.ByteArrayInputStream;
+ import java.util.concurrent.atomic.AtomicReference;
+ 
+ public class RNCWebViewClient extends WebViewClient {
+@@ -59,7 +63,8 @@ public class RNCWebViewClient extends WebViewClient {
+ 
+             reactWebView.callInjectedJavaScript();
+ 
+-            emitFinishEvent(webView, url);
++            // Cloudroom: not for a navigation that was kept out (CloudroomTopFrame.keptOut).
++            if (!CloudroomTopFrame.keptOut(url, webView.getUrl(), cloudroomAppOrigin(webView.getContext()))) emitFinishEvent(webView, url);
+         }
+     }
+ 
+@@ -135,7 +140,49 @@ public class RNCWebViewClient extends WebViewClient {
+     @Override
+     public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+         final String url = request.getUrl().toString();
+-        return this.shouldOverrideUrlLoading(view, url);
++        // Cloudroom: only the app's own origin may start loading in the top frame (CloudroomTopFrame).
++        switch (CloudroomTopFrame.navigation(url, request.isForMainFrame(), cloudroomAppOrigin(view.getContext()))) {
++            case ALLOW:
++                return false;
++            case BLOCK:
++                return true;
++            case HAND_TO_JS:
++                // Kept out now. The JS still hears of it, without the wait, and opens it outside or shows sign-in.
++                // It never loads it: the app's rules allow no other origin in the top frame.
++                int reactTag = RNCWebViewWrapper.getReactTagFromWebView(view);
++                UIManagerHelper.getEventDispatcherForReactTag((ReactContext) view.getContext(), reactTag).dispatchEvent(
++                    new TopShouldStartLoadWithRequestEvent(reactTag, createWebViewEvent(view, url)));
++                return true;
++            default:
++                return this.shouldOverrideUrlLoading(view, url);
++        }
++    }
++
++    // Cloudroom: top-frame loads that skip shouldOverrideUrlLoading (POSTs, reloads, loadUrl) never leave for another
++    // origin, and no POST but the sign-in exchange starts there. A 204 drops the navigation; the page stays.
++    @Override
++    public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
++        if (CloudroomTopFrame.blocksRequest(request.getUrl().toString(), request.isForMainFrame(), request.getMethod(), cloudroomAppOrigin(view.getContext()))) {
++            return new WebResourceResponse("text/plain", "utf-8", 204, "No Content", null, new ByteArrayInputStream(new byte[0]));
++        }
++        return super.shouldInterceptRequest(view, request);
++    }
++
++    private static volatile String cloudroomOrigin;
++
++    /** The app's origin, from the manifest (app.config.ts adds it). None means nothing loads in the top frame. */
++    private static String cloudroomAppOrigin(Context context) {
++        String origin = cloudroomOrigin;
++        if (origin != null) return origin;
++        try {
++            Context app = context.getApplicationContext();
++            ApplicationInfo info = app.getPackageManager().getApplicationInfo(app.getPackageName(), PackageManager.GET_META_DATA);
++            origin = info.metaData != null ? info.metaData.getString("dev.cloudroom.APP_ORIGIN", "") : "";
++        } catch (Exception e) {
++            origin = "";
++        }
++        cloudroomOrigin = origin;
++        return origin;
+     }
+ 
+     @Override

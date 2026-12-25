@@ -1,38 +1,44 @@
 import { createHash } from "node:crypto";
+import { fableCreditsTitle } from "@cloudroom/thread-view";
 import { commandGuardBlockReason } from "@cloudroom/plugin-sdk/internal/command-guard";
-import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, deleteThreadSearchSegment, deriveStoredEventItemFields, events, isLiveStreamEventType, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, runAfterTransactionCommit, threads, threadConversationOutlines, getThread, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs, type LiveStreamBuffer } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, deleteThreadSearchSegment, deriveStoredEventItemFields, events, isLiveStreamEventType, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, runAfterTransactionCommit, threads, threadConversationOutlines, getThread, getThreadSpeed, setThreadExecutionOverride, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs, type LiveStreamBuffer } from "@cloudroom/db";
 import { and, desc, eq, gt } from "drizzle-orm";
 import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransaction, materializeBufferedLiveDeltasInTransaction } from "../threads/thread-events.js";
 import { markCustomInstructionsLost } from "../threads/custom-instructions.js";
 import { cloudTurnFailure, noteCloudReceiptError } from "../system/auth-failure-telemetry.js";
 import { CORE_PLAN_LIMIT, LIMIT_RESUME } from "../system/plan-limit-telemetry.js";
-import { cloudTurnsElsewhere, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
-import { LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
+import { cloudTurnsElsewhere, emitPluginProviderRateLimits, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
+import { DSH, LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudClaudeRateLimitsEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStoredFile, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, type ProviderRateLimitState, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import { cloudAccountSwitch } from "./account-switches.js";
 import { CloudroomError, type SessionRecord } from "./client.js";
+import { noteSlowRun } from "./slow-jobs.js";
 import { codexErrorFields, codexErrorFrameFields, mentionsOpenAISide401 } from "./codex-errors.js";
-import { binding, command, coreFailure, queuedPrompts, saveBinding, saveCommandState, saveStatus, showingEarlier, effectivePrompt, statusOf, unstartedTurn, type Binding, type Command } from "./store.js";
+import { binding, command, commands, coreFailure, isRetryOfFirst, queuedPrompts, saveBinding, saveCommandState, saveStatus, showingEarlier, effectivePrompt, statusOf, unstartedTurn, type Binding, type Command } from "./store.js";
 
 const object = z.record(z.string(), z.unknown());
 const nativeFrame = z.object({ method: z.string(), params: object.optional() });
 // GUI provider ID → cloud core harness ID.
-export const CLOUD_HARNESSES = { codex: "codex", pi: "pi", uncensored: "pi", "claude-code": "claude-code", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero" } as const;
+export const CLOUD_HARNESSES = { codex: "codex", pi: "pi", uncensored: "pi", "cloudroom-agent": "pi", "claude-code": "claude-code", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp", [DSH.providerId]: DSH.harness, "acp-a0lite": "a0lite" } as const;
 export type CloudProvider = keyof typeof CLOUD_HARNESSES;
 export const isCloudProvider = (id: string | undefined): id is CloudProvider => id !== undefined && Object.hasOwn(CLOUD_HARNESSES, id);
-export const HARNESS_NAMES: Record<CloudProvider, string> = { codex: "Codex", pi: "Pi", uncensored: "Uncensored", "claude-code": "Claude Code", "acp-cursor": "Cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "Hermes Agent", "acp-devin": "Devin", "acp-droid": "Droid", "acp-kimi": "Kimi Code", "acp-antigravity": "Antigravity", "acp-openclaw": "OpenClaw", "acp-agent-zero": "Agent Zero" };
-/** Uncensored runs on Core's Pi with its own provider (ADR 20261206-131201), so Pi's rules cover both. */
-export const isPi = (id: string | null | undefined): id is "pi" | "uncensored" => id === "pi" || id === "uncensored";
+export const HARNESS_NAMES: Record<CloudProvider, string> = { codex: "Codex", pi: "Pi", uncensored: "Uncensored", "cloudroom-agent": "Cloudroom", "claude-code": "Claude Code", "acp-cursor": "Cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "Hermes Agent", "acp-devin": "Devin", "acp-droid": "Droid", "acp-kimi": "Kimi Code", "acp-antigravity": "Antigravity", "acp-openclaw": "OpenClaw", "acp-agent-zero": "Agent Zero", "acp-omp": "omp", [DSH.providerId]: DSH.name, "acp-a0lite": "A0 Lite" };
+/** Uncensored and Cloudroom run on Core's Pi with their own providers, so Pi's rules cover all three. */
+export const isPi = (id: string | null | undefined): id is "pi" | "uncensored" | "cloudroom-agent" => id === "pi" || id === "uncensored" || id === "cloudroom-agent";
 /** The app's agent for one of Core's harnesses. */
 export const appProvider = (harness: unknown, model?: string | null): CloudProvider | undefined =>
-  harness === "pi" && model?.startsWith("uncensored/") ? "uncensored" : (Object.keys(CLOUD_HARNESSES) as CloudProvider[]).find((id) => CLOUD_HARNESSES[id] === harness);
+  harness === "pi" && model?.startsWith("uncensored/") ? "uncensored"
+  : harness === "pi" && model?.startsWith("cloudroom/") ? "cloudroom-agent"
+  : (Object.keys(CLOUD_HARNESSES) as CloudProvider[]).find((id) => CLOUD_HARNESSES[id] === harness);
 /** Accept a GUI provider ID or Core's harness ID. Pi models can identify Uncensored. */
 export const normalizeCloudProvider = (
   id: string,
   model?: string | null,
 ): CloudProvider | undefined =>
-  id !== "pi" && isCloudProvider(id) ? id : appProvider(id, model);
+  id === "pi" && model?.startsWith("uncensored/") ? "uncensored"
+  : isCloudProvider(id) ? id
+  : appProvider(id, model);
 export function unsupportedCloudProvider(providerId: string): ApiError {
   const valid = Object.keys(CLOUD_HARNESSES).join(", ");
   return new ApiError(
@@ -90,9 +96,17 @@ function lastStartedTurn(db: DbQueryConnection, threadId: string): string | null
   return db.select({ turnId: events.turnId }).from(events).where(and(eq(events.threadId, threadId), eq(events.type, "turn/started"))).orderBy(desc(events.sequence)).limit(1).get()?.turnId ?? null;
 }
 
+// A request Codex took into the turn already running has no turn/started of its own: that running turn owns it (#2022).
+function owningTurn(db: DbQueryConnection, threadId: string, turnId: string): string | null {
+  return turnStarted(db, threadId, turnId) ? turnId : lastStartedTurn(db, threadId);
+}
+
 const CHILD_NOTICE = /^\[Cloudroom\] Child thread (?:"(.*)" \((\S+)\)|(\S+)) (completed:|was interrupted\.|failed or)/;
 
-function childNotice(db: DbQueryConnection, saved: Binding, request: Command, text: unknown) {
+/** Who sent a prompt that no thread sent: the user, or Cloudroom itself. */
+function noticeSender(db: DbQueryConnection, saved: Binding, request: Command, text: unknown) {
+  // How a sandbox resize went (web/lib/sandbox-resize.ts).
+  if (request.id.startsWith("resize_")) return { initiator: "system" };
   const match = request.id.startsWith("notice_") && typeof text === "string" ? CHILD_NOTICE.exec(text) : null;
   if (!match) return { initiator: "user" };
   const [, title, titledId, untitledId, state] = match;
@@ -115,10 +129,16 @@ function switchContinuation(db: DbQueryConnection, threadId: string, provider: s
   const text = effectivePrompt(db, threadId, request.id).text;
   const core = request.id.startsWith("continue_");
   if (!provider || !(core || (typeof text === "string" && LIMIT_RESUME.test(text)))) return null;
-  const switched = cloudAccountSwitch(provider);
+  const switched = cloudAccountSwitch(provider, request.createdAt);
+  if (!switched) return null;
   const limit = db.select({ data: events.data, createdAt: events.createdAt }).from(events)
     .where(and(eq(events.threadId, threadId), eq(events.type, "system/error"))).orderBy(desc(events.sequence)).limit(1).get();
-  if (!switched || !limit?.data.includes(CORE_PLAN_LIMIT) || (!core && limit.createdAt > switched.at)) return null;
+  if (!limit || (!core && limit.createdAt > switched.at)) return null;
+  if (!limit.data.includes(CORE_PLAN_LIMIT)) {
+    const { message } = JSON.parse(limit.data);
+    if (provider !== "claude-code" || typeof message !== "string" ||
+        !fableCreditsTitle(message)) return null;
+  }
   return { provider, from: switched.from, to: switched.to };
 }
 
@@ -127,7 +147,7 @@ function promptRequestedEvent(db: DbQueryConnection, saved: Binding, request: Co
   const content = Array.isArray(stored.content) ? stored.content : [{ type: "text", text: stored.text ?? "", mentions: [] }];
   // A phone with the Mac off names its photos and files only in `attachments` (Core would read them twice from both):
   // they show from there when the content has none.
-  const local = content.some((part: { type?: unknown }) => part?.type === "localImage" || part?.type === "localFile");
+  const local = content.some((part: { type?: unknown }) => part?.type === "localImage" || (part?.type === "localFile" && !isStoredFile(part)));
   const attached = local || !Array.isArray(stored.attachments) ? [] : (stored.attachments as { kind?: unknown; path?: unknown }[])
     .filter(item => typeof item?.path === "string" && item.path)
     .map(item => ({ type: item.kind === "image" ? "localImage" : "localFile", path: item.path as string }));
@@ -136,11 +156,11 @@ function promptRequestedEvent(db: DbQueryConnection, saved: Binding, request: Co
   const sender = typeof stored.sender_thread_id === "string" ? stored.sender_thread_id : null;
   return threadEventSchema.parse({
     type: "client/turn/requested", scope: threadScope(), threadId: saved.threadId,
-    direction: "outbound", requestId: roomRequestId(request.id), source: initial ? "spawn" : "tell", ...(sender ? { initiator: "agent" } : childNotice(db, saved, request, stored.text)), senderThreadId: sender,
+    direction: "outbound", requestId: roomRequestId(request.id), source: initial ? "spawn" : "tell", ...(sender ? { initiator: "agent" } : noticeSender(db, saved, request, stored.text)), senderThreadId: sender,
     input: hidden ? input.map((block: Record<string, unknown>) => ({ ...block, visibility: "agent-only" })) : input,
     target: steeredTurnId ? { kind: "steer", expectedTurnId: steeredTurnId } : { kind: initial ? "thread-start" : "new-turn" },
     request: { method: initial ? "thread/start" : "turn/start", params: {} },
-    execution: { source: "client/turn/requested", model: saved.model, reasoningLevel: messageReasoning(JSON.stringify(stored), saved.reasoning), permissionMode: "full", serviceTier: serviceTierSchema.catch("default").parse(stored.service_tier) },
+    execution: { source: "client/turn/requested", model: saved.model, reasoningLevel: messageReasoning(JSON.stringify(stored), saved.reasoning), permissionMode: "full", serviceTier: serviceTierSchema.catch("default").parse(stored.service_tier ?? getThreadSpeed(db, saved.threadId)) },
   });
 }
 
@@ -199,15 +219,18 @@ export function startStepRunning(db: DbQueryConnection, threadId: string, key: s
   return rows.filter((row) => row.provisioningId === latest).flatMap((row) => row.entries).filter((entry) => entry.key === key).at(-1)?.status === "started";
 }
 
+/** Shows a message or a /compact as running the moment it's sent, so the next message queues behind it. */
 export function projectFollowUp(tx: DbTransaction, threadId: string, id: string): boolean {
   const saved = binding(tx, threadId);
   const request = command(tx, id);
   const status = getThread(tx, threadId)?.status;
   const lazySideChat = Boolean(saved && !saved.sessionId && command(tx, `first_${threadId}`)?.command === "side_chat");
-  if (!saved || (!saved.sessionId && !lazySideChat) || saved.queuePaused || request?.command !== "prompt" || (status !== "idle" && status !== "error") || queuedPrompts(tx, threadId).length) return false;
+  // A failed thread stays failed on a /compact: its next message must still restart the agent.
+  const free = request?.command === "prompt" ? status === "idle" || status === "error" : request?.command === "compact" && status === "idle";
+  if (!request || !free || !saved || (!saved.sessionId && !lazySideChat) || saved.queuePaused || queuedPrompts(tx, threadId).length) return false;
   saveBinding(tx, threadId, { turnId: id, error: null });
   saveStatus(tx, threadId, lazySideChat ? "starting" : "active");
-  appendPrompt(tx, saved, request);
+  if (request.command === "prompt") appendPrompt(tx, saved, request);
   return true;
 }
 
@@ -264,8 +287,11 @@ export function recordSaving(record: SessionRecord): "wait" | "now" | "alone" {
 export type EarlierSession = { session: string; after: number; nativeId: string | null; turnId: string | null; harness: string | null };
 /** The app's agent for a session, from its start receipt (Core names its own harness). */
 export function sessionHarness(records: readonly SessionRecord[]): string | null {
-  const start = records.find((record) => record.kind === "receipt" && (record.data as { command?: unknown }).command === "start")?.data as { input?: { harness?: unknown } } | undefined;
-  return appProvider(start?.input?.harness) ?? null;
+  const start = records.find((record) => record.kind === "receipt" && (record.data as { command?: unknown }).command === "start")?.data as { input?: { harness?: unknown; provider?: unknown; model?: unknown } } | undefined;
+  const model = typeof start?.input?.model === "string"
+    ? (typeof start?.input?.provider === "string" && !start.input.model.includes("/") ? `${start.input.provider}/${start.input.model}` : start.input.model)
+    : undefined;
+  return appProvider(start?.input?.harness, model) ?? null;
 }
 
 /** Saved history shown here (#237, App 4): never acted on, and its turns change no status or date and tell no plugin.
@@ -312,6 +338,7 @@ export function projectRecords(
   let cloudPlanLimit = false;
   let receiptPlanLimit = false;
   let turnedError = false;
+  const latestRateLimits: { current: { rateLimits: ProviderRateLimitState; observedAtMs: number } | null } = { current: null };
   const receiptErrors: Parameters<typeof noteCloudReceiptError>[1][] = [];
   const types = db.transaction((tx) => {
     // The newest streamed piece, not yet written, so the next piece can join it.
@@ -341,7 +368,8 @@ export function projectRecords(
       if (!parsed.success) throw new CloudroomError(`Invalid cloud event fields: ${parsed.error.issues.map((issue) => issue.path.join(".") || issue.message).join(", ")}`);
       projected.push(parsed.data);
     };
-    if (["storage_warning", "storage_pause", "storage_recovered"].includes(record.kind)) {
+    // An agent's `room-cli mac switch` shows as a plain row: "Switched to Windows PC" (ADR 20261221-111250).
+    if (["storage_warning", "storage_pause", "storage_recovered", "computer_switched"].includes(record.kind)) {
       emit({ type: "system/operation", scope: threadScope(), threadId, operation: record.kind,
         operationId: `cloud-storage:${record.sequence}`, status: "completed", message: z.string().parse(data.text) });
     }
@@ -353,6 +381,13 @@ export function projectRecords(
     if (record.kind === "model_fallback" && saved.nativeId && typeof data.original_model === "string" && data.original_model && typeof data.fallback_model === "string" && data.fallback_model) {
       emit({ type: "provider/modelFallback", scope: threadScope(), threadId, providerThreadId: saved.nativeId, reason: "refusal",
         originalModel: data.original_model, fallbackModel: data.fallback_model, message: String(data.message ?? "") });
+    }
+    if (record.kind === "rate_limits" && harness === "claude-code" && saved.nativeId) {
+      const mapped = cloudClaudeRateLimitsEvent(data, { threadId, providerThreadId: saved.nativeId, scope: threadScope() });
+      if (mapped) {
+        emit(mapped.event);
+        latestRateLimits.current = { rateLimits: mapped.rateLimits, observedAtMs: record.timestamp_ms ?? Date.now() };
+      }
     }
     if (record.kind === "teleport") {
       const imported = z.array(z.object({ request_id: z.string(), input: object, state: z.string() })).parse(data.prompts);
@@ -369,7 +404,19 @@ export function projectRecords(
       if (!previous && ["prompt", "edit", "cancel", "reorder", "steer"].includes(receipt.command) && data.input) {
         tx.insert(cloudroomCommands).values({ id: receipt.request_id, threadId, command: receipt.command as "prompt" | "edit" | "cancel" | "reorder" | "steer", input: JSON.stringify(data.input), state: receipt.state, createdAt: record.timestamp_ms ?? 0 }).run();
       }
-      if (saveCommandState(tx, threadId, receipt.request_id, receipt.state, { step: "core" })) turnedError = true;
+      // A speed picked on another device or by the website. One picked here since then wins.
+      const speed = !previous && receipt.command === "model" && !showingEarlier.has(threadId) && serviceTierSchema.safeParse(object.parse(data.input ?? {}).service_tier).data;
+      if (speed) {
+        tx.insert(cloudroomCommands).values({ id: receipt.request_id, threadId, command: "model", input: JSON.stringify({ service_tier: speed, session: record.session_id }), state: receipt.state, createdAt: record.timestamp_ms ?? 0 }).run();
+        if (!commands(tx, threadId, "sending").some((item) => item.command === "model" && JSON.parse(item.input).service_tier)) setThreadExecutionOverride(tx, { threadId, serviceTierOverride: speed });
+      }
+      // Core runs an accepted /compact at once, or holds it until the agent wakes or its turn ends.
+      const accepted = receipt.command === "compact" && receipt.state === "accepted", held = accepted && object.parse(data.input ?? {}).waiting === true;
+      if (saveCommandState(tx, threadId, receipt.request_id, accepted && !held ? "running" : receipt.state, { step: "core" })) turnedError = true;
+      // Codex reports its own compaction; other harnesses only confirm it with this receipt, so its row follows it from
+      // start to end. One held behind a running turn shows once it runs, not in the middle of that turn.
+      const compaction = receipt.command === "compact" && harness !== "codex" && saved.nativeId && (!held || saved.turnId === receipt.request_id)
+        ? { threadId, providerThreadId: saved.nativeId, scope: turnScope(receipt.request_id) } : null;
       if (["failed", "unknown", "unknown_after_restart"].includes(receipt.state)) lostInstructions(tx, threadId, previous);
       if (receipt.command === "start" && receipt.state === "accepted" && object.parse(data.input).workspace && (getThread(tx, threadId)?.status !== "idle" || unstartedTurn(tx, threadId))) saveStatus(tx, threadId, "pending");
       if ((isPi(harness) || isAcpProvider(harness) || harness === "claude-code") && (receipt.command === "auto" || (previous && receipt.command === "prompt")) && FINISHED.includes(receipt.state) && saved.nativeId && turnStarted(tx, threadId, receipt.request_id)) {
@@ -385,22 +432,29 @@ export function projectRecords(
         receiptPlanLimit = true;
       }
       if (["failed", "unknown", "unknown_after_restart"].includes(receipt.state) && error && !projected.some((event) => event.type === "system/error" && event.message === error.message) && !sameError(JSON.parse(lastError()?.data ?? "{}"), error.message)) {
-        emit({ type: "system/error", scope: threadScope(), threadId, ...error });
+        // The compaction's row already says it failed: only a real reason gets a row of its own.
+        if (!compaction || !error.message.startsWith("Context compaction failed")) emit({ type: "system/error", scope: threadScope(), threadId, ...error });
         if (!showingEarlier.has(threadId)) receiptErrors.push({
           requestId: receipt.request_id, command: receipt.command, state: receipt.state, message: error.message,
           turn: cloudTurnFailure(db, threadId, roomRequestId(receipt.request_id), harness),
         });
       }
-      // Codex reports its own compaction; other harnesses only confirm it with this receipt.
-      if (receipt.command === "compact" && receipt.state === "completed" && harness !== "codex" && saved.nativeId) {
-        const base = { threadId, providerThreadId: saved.nativeId, scope: turnScope(receipt.request_id) };
-        emit({ ...base, type: "turn/started" });
-        emit({ ...base, type: "thread/compacted" });
-        emit({ ...base, type: "turn/completed", status: "completed" });
+      if (compaction) {
+        const item = { type: "contextCompaction", id: receipt.request_id };
+        if (!turnStarted(tx, threadId, receipt.request_id)) {
+          emit({ ...compaction, type: "turn/started" });
+          emit({ ...compaction, type: "item/started", item });
+        }
+        if (receipt.state === "completed") {
+          emit({ ...compaction, type: "item/completed", item });
+          emit({ ...compaction, type: "thread/compacted" });
+        }
+        if (FINISHED.includes(receipt.state)) emit({ ...compaction, type: "turn/completed", status: turnStatus(receipt.state) });
       }
       if (receipt.state === "accepted" && (receipt.command === "stop" || (receipt.command === "resume" && !(data.input && object.parse(data.input).keep_paused)))) {
         saveBinding(tx, threadId, { queuePaused: receipt.command === "stop" });
-        if (receipt.command === "stop" && unstartedTurn(tx, threadId)) saveStatus(tx, threadId, "idle");
+        const unstarted = receipt.command === "stop" ? unstartedTurn(tx, threadId) : null;
+        if (unstarted) saveStatus(tx, threadId, "idle", undefined, undefined, unstarted.command === "compact");
       }
       if (receipt.command === "cancel" && ["accepted", "completed"].includes(receipt.state)) {
         const stored = data.input ? object.parse(data.input) : previous ? JSON.parse(previous.input) as { target_request_id?: string } : {};
@@ -411,8 +465,11 @@ export function projectRecords(
       }
       if (receipt.command === "steer" && receipt.state === "completed" && previous?.command === "steer" && saved.nativeId && !requestedTurns(tx, threadId).has(roomRequestId(previous.id))) {
         const target = z.object({ target_request_id: z.string() }).parse(JSON.parse(previous.input)).target_request_id;
-        emit(promptRequestedEvent(tx, saved, previous, target));
-        emit({ threadId, providerThreadId: saved.nativeId, scope: turnScope(target), type: "turn/input/accepted", clientRequestId: roomRequestId(previous.id) });
+        // Codex may never start the target turn (a child's notice it took into the running turn): history must still restore (#4703).
+        // The request names the same turn as the acceptance, or the timeline shows the steer as an editable message.
+        const accepted = owningTurn(tx, threadId, target);
+        emit(promptRequestedEvent(tx, saved, previous, accepted ?? target));
+        if (accepted) emit({ threadId, providerThreadId: saved.nativeId, scope: turnScope(accepted), type: "turn/input/accepted", clientRequestId: roomRequestId(previous.id) });
       }
     }
     if (record.kind === "receipt" && data.command === "rewind" && data.state === "accepted") saveStatus(tx, threadId, "starting");
@@ -522,8 +579,9 @@ export function projectRecords(
       if (state === "starting_turn" && typeof data.request_id === "string") {
         saveBinding(tx, threadId, { turnId: data.request_id });
         const request = command(tx, data.request_id);
+        const retryOfFirst = Boolean(request && isRetryOfFirst(request.input));
         saveCommandState(tx, threadId, data.request_id, "running");
-        if (request?.command === "prompt" && !JSON.parse(request.input).teleport_handoff && !requestedTurns(tx, threadId).has(roomRequestId(data.request_id))) {
+        if (request?.command === "prompt" && !JSON.parse(request.input).teleport_handoff && !retryOfFirst && !requestedTurns(tx, threadId).has(roomRequestId(data.request_id))) {
           const switched = switchContinuation(tx, threadId, harness, request);
           if (switched) emit({ type: "system/operation", scope: threadScope(), threadId, operation: THREAD_ACCOUNT_SWITCH_OPERATION, operationId: `account-switch:${data.request_id}`,
             status: "completed", message: `Continued on ${switched.to}.`, metadata: switched });
@@ -533,7 +591,7 @@ export function projectRecords(
         if ((isPi(harness) || isAcpProvider(harness) || harness === "claude-code") && saved.nativeId) {
           const base = { threadId, providerThreadId: saved.nativeId, scope: turnScope(data.request_id) };
           emit({ ...base, type: "turn/started" });
-          if (request) emit({ ...base, type: "turn/input/accepted", clientRequestId: roomRequestId(data.request_id) });
+          if (request) emit({ ...base, type: "turn/input/accepted", clientRequestId: roomRequestId(retryOfFirst ? `first_${threadId}` : data.request_id) });
         }
       }
       const status = statusOf(state);
@@ -660,7 +718,7 @@ export function projectRecords(
         const { method, params = {} } = parsed.data;
         // A follow-up can own saved.turnId before its turn starts while the turn before it still runs (shown idle
         // meanwhile, or taken by Codex into that turn): that turn's output stays with it, never dropped (#2022).
-        if (codexTurn?.request !== saved.turnId) codexTurn = { request: saved.turnId, turn: turnStarted(tx, threadId, saved.turnId) ? saved.turnId : lastStartedTurn(tx, threadId) };
+        if (codexTurn?.request !== saved.turnId) codexTurn = { request: saved.turnId, turn: owningTurn(tx, threadId, saved.turnId) };
         const turn = method === "turn/started" ? saved.turnId : codexTurn.turn;
         const late = !turn && method !== "error" && !method.startsWith("thread/goal/");
         if ((!params.threadId || params.threadId === saved.nativeId) && !late) {
@@ -670,7 +728,7 @@ export function projectRecords(
             emit({ ...base, type: method });
             const request = command(tx, saved.turnId);
             if (request?.command === "prompt") {
-              emit({ ...base, type: "turn/input/accepted", clientRequestId: roomRequestId(request.id) });
+              emit({ ...base, type: "turn/input/accepted", clientRequestId: roomRequestId(isRetryOfFirst(request.input) ? `first_${threadId}` : request.id) });
             }
           } else if (method === "turn/completed") {
             const turn = object.parse(params.turn);
@@ -725,6 +783,8 @@ export function projectRecords(
     const writes: AppendStoredThreadEventArgs[] = [];
     const useLiveRam = Boolean(liveStreamBuffer && !showingEarlier.has(threadId));
     for (const event of projected) {
+      if ((event.type === "item/completed" || event.type === "item/backgroundTask/completed") && "status" in event.item && event.item.status === "completed")
+        noteSlowRun(tx, { threadId, itemId: event.item.id }, record.timestamp_ms ?? Date.now());
       if (useLiveRam && liveStreamBuffer) {
         const fields = deriveStoredEventItemFields(event);
         const turnId = event.scope.kind === "turn" ? event.scope.turnId : null;
@@ -794,6 +854,9 @@ export function projectRecords(
     }
     return types;
   });
+  if (latestRateLimits.current !== null) {
+    emitPluginProviderRateLimits(threadId, latestRateLimits.current.rateLimits, latestRateLimits.current.observedAtMs);
+  }
   if (cloudPlanLimit && getThread(db, threadId)?.status === "error") {
     emitPluginTurnFailed(threadId);
   }

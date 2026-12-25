@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { Command } from "commander";
 import { requestThreadId } from "@cloudroom/config/spawn-request";
 import {
-  followModel,
   jsonValueSchema,
   looksLikePath,
   PERSONAL_PROJECT_ID,
@@ -67,6 +66,7 @@ const CLOUD_DESTINATION = {
 } as const;
 
 interface SpawnFlags {
+  allowMac?: boolean;
   baseBranch?: string;
   environment?: string;
   environmentInputs?: string;
@@ -91,6 +91,7 @@ interface SpawnFlags {
   provider?: string;
   reasoningLevel?: string;
   requestId?: string;
+  secrets?: string;
   section?: string;
   sendAt?: string;
   serviceTier?: string;
@@ -569,6 +570,11 @@ export function registerSpawnCommand(
       "--machine-inputs <json>",
       "Persisted non-secret inputs for --new-machine or a composed --environment-provider; store credentials in plugin settings",
     )
+    .option(
+      "--secrets <names>",
+      "With --machine cloud: the only API keys it gets, like KEY,.env or none. It can't use this computer either, unless you add --allow-mac",
+    )
+    .option("--allow-mac", "With --secrets: it can still use this computer")
     .option("--parent-thread <id>", "Parent thread ID for worker thread links")
     .option("--parent-self", "Parent the new thread to ROOM_THREAD_ID")
     .option(
@@ -581,7 +587,7 @@ export function registerSpawnCommand(
     )
     .option(
       "--reasoning-level <level>",
-      "Reasoning level: low, medium, high, xhigh, max (provider-dependent)",
+      "Reasoning level: low, medium, high, xhigh, max, ultra, persistent (model-dependent)",
     )
     .option("--title <title>", "Thread title")
     .option("--pin", "Pin the new thread in the sidebar")
@@ -667,6 +673,11 @@ export function registerSpawnCommand(
         if (isCloud && !opts.provider?.trim()) {
           throw new Error(
             "Select a provider with --provider for Cloud, such as claude-code or codex.",
+          );
+        }
+        if (!isCloud && (opts.secrets !== undefined || opts.allowMac)) {
+          throw new Error(
+            "--secrets and --allow-mac need --machine cloud: a Local thread can read everything on its computer.",
           );
         }
         if (isCloud && !opts.model) {
@@ -830,20 +841,26 @@ export function registerSpawnCommand(
               projectId,
               forkSourceThreadId,
             }));
-          // A family name ("astra") on Codex or Antigravity runs as the newest of it listed here (ADR 20261214-222358);
-          // Claude Code and Cursor take their own names. A Cloud thread keeps an exact model, so --cloud needs one.
+          // A family name ("astra") on Codex or Antigravity resolves on the server against the thread's selected
+          // account (ADR 20261214-222358); Claude Code and Cursor take their own names. A Cloud thread keeps an exact
+          // model, so --cloud needs one.
           const bare = asked && /^[a-z]+$/.test(asked) ? asked : null;
-          const provider = bare && (await spawnProvider(sdk, { providerId, projectId, forkSourceThreadId }).catch(() => undefined));
-          const family = provider === "codex" || provider === "acp-antigravity";
-          if (family && isCloud)
-            throw new Error(`Use a full model ID with --cloud, like gpt-6.3-astra (room-cli provider models ${provider}).`);
-          const model =
-            bare && family
-              ? await sdk.system.executionOptions({ providerId: provider, projectId }).then(
-                  (options) => (options.modelLoadError ? bare : followModel(bare, options.models.map((entry) => entry.model))),
-                  () => bare,
-                )
-              : asked;
+          const provider =
+            bare && isCloud
+              ? await spawnProvider(sdk, {
+                  providerId,
+                  projectId,
+                  forkSourceThreadId,
+                }).catch(() => undefined)
+              : undefined;
+          if (
+            isCloud &&
+            (provider === "codex" || provider === "acp-antigravity")
+          )
+            throw new Error(
+              `Use a full model ID with --cloud, like gpt-6.3-astra (room-cli provider models ${provider}).`,
+            );
+          const model = asked;
           const input = await uploadClientAttachmentInputs({
             input: buildPromptInputs({
               message: opts.prompt,
@@ -863,6 +880,8 @@ export function registerSpawnCommand(
                   ...(opts.baseBranch?.trim()
                     ? { baseBranch: opts.baseBranch.trim() }
                     : {}),
+                  cloudSecrets: opts.secrets,
+                  cloudAllowMac: opts.allowMac || undefined,
                 }
               : {}),
             origin: "cli",

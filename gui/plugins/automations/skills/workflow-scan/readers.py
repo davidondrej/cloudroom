@@ -164,11 +164,27 @@ def max_readers():
         return None
 
 
+def verify_cloud_reader(provider):
+    """Fail fast before spawning Cloud readers when the chosen agent has no Cloud login (never silently switch plans)."""
+    sub = {"claude-code": "claude", "codex": "codex"}.get(provider)
+    if not sub:
+        return
+    try:
+        state = room("cloud", sub, "status").get("state")
+    except (subprocess.CalledProcessError, ValueError, AttributeError):
+        return
+    if state in ("missing", "expired", "error", "waiting"):
+        name = "Claude Code" if provider == "claude-code" else "Codex"
+        detail = "sign-in is still in progress" if state == "waiting" else "is not connected in Cloud"
+        sys.exit(f"{name} {detail}. Finish connecting {name} in Settings → Agents (or use a connected Cloud provider), then run again.")
+
+
 def spawn(d, provider, model):
     started = os.path.exists(os.path.join(d, "readers.json"))
     state = load(d) if started else {"provider": provider, "model": model, "readers": {}, "all": [],
                                      "prompt": os.environ.get("SCAN_READER_PROMPT"), "title": os.environ.get("SCAN_TITLE"),
                                      "reasoning": os.environ.get("SCAN_READER_REASONING"), "wave": on_vps()}
+    verify_cloud_reader(state["provider"])
     paths = sorted(glob.glob(os.path.join(d, "slices", "slice-*.txt")))
     cap = max_readers()
     if cap is not None and len(paths) > cap:  # the lead skipped --max-readers: start none rather than spend Free's threads
@@ -223,37 +239,122 @@ def heading(d, state, n):
         return f"### reader {n}\n"
 
 
+def _show_reason(thread_id, budget):
+    """Cloud's notice for an errored or pending thread, the status `thread show` saw ("" when unread), and whether
+    the lookup confirmed Cloud's status (False on timeout, CLI error, missing status, or executionError)."""
+    if budget <= 0:
+        return "", "", False
+    try:
+        got = json.loads(cli("thread", "show", thread_id, "--no-pr", "--json", check=True, timeout=budget).stdout)
+        cloud = got.get("cloud") or {}
+        why = next((s.strip() for s in (cloud.get("error"), cloud.get("waiting"), got.get("lastError")) if isinstance(s, str) and s.strip()), "")
+        if not why and cloud.get("reconnecting"):
+            why = "Cloudroom can't reach this thread's cloud"
+        status = (got.get("thread") or {}).get("status")
+        status = status.strip() if isinstance(status, str) else ""
+        why = why.splitlines()[0].strip() if status in ("error", "pending") and why else ""
+        exec_err = got.get("executionError")
+        exec_failed = bool(exec_err.strip()) if isinstance(exec_err, str) else bool(exec_err)
+        confirmed = bool(status) and (bool(why) or status not in ("error", "pending") or not exec_failed)
+        return why, status, confirmed
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        return "", "", False
+
+
+def show_reason(thread_id, budget):
+    """Cloud's notice for an errored or pending thread, and the status `thread show` saw ("" when unread)."""
+    return _show_reason(thread_id, budget)[:2]
+
+
 def refusals(state, end):
     """At "done": why each reader that read nothing could not run (a failed retry spawn, or Cloud's error/wait notice
-    while `thread show` still says error or pending). At most 5 s a reader and 15 s in all, never past --max."""
+    while `thread show` still says error or pending, keeping the last confirmed notice if a later lookup fails).
+    At most 5 s a reader and 15 s in all, never past --max."""
     found, stop = {}, min(end, time.time() + 15)
     for n, r in state["readers"].items():
         if r["output"]:
+            r.pop("notice", None)
             continue
         if r.get("refused"):
+            r.pop("notice", None)
             found[n] = r["refused"]
             continue
-        if r.get("last"):
+        if (r.get("last") or "").strip():
+            r.pop("notice", None)
             continue
-        budget = min(5, stop - time.time())
-        if budget <= 0:
-            continue
-        try:
-            got = json.loads(cli("thread", "show", r["id"], "--no-pr", "--json", check=True, timeout=budget).stdout)
-            cloud = got.get("cloud") or {}
-            why = next((s.strip() for s in (cloud.get("error"), cloud.get("waiting"), got.get("lastError")) if isinstance(s, str) and s.strip()), "")
-            if not why and cloud.get("reconnecting"):
-                why = "Cloudroom can't reach this thread's cloud"
-            if (got.get("thread") or {}).get("status") in ("error", "pending") and why:
-                found[n] = why.splitlines()[0].strip()
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, AttributeError):
-            pass
+        why, _, confirmed = _show_reason(r["id"], min(5, stop - time.time()))
+        if why:
+            r["notice"] = found[n] = why
+        elif confirmed:
+            r.pop("notice", None)
+        else:
+            saved = r.get("notice")
+            saved = saved.strip().splitlines()[0].strip() if isinstance(saved, str) and saved.strip() else ""
+            if saved:
+                found[n] = saved
     return found
 
 
+_MONTH = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+_DAY = r"(?:3[01]|[12][0-9]|0?[1-9])(?:st|nd|rd|th)?(?![A-Za-z0-9])"
+_ISO_DATE = r"[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
+_DATE = rf"(?:{_MONTH} {_DAY}(?:, [0-9]{{4}})?|{_DAY} {_MONTH}(?: [0-9]{{4}})?|{_ISO_DATE})"
+_CLOCK_24 = r"(?:2[0-3]|[01]?[0-9]):[0-5][0-9](?::[0-5][0-9])?"
+_CLOCK = rf"(?:(?:1[0-2]|0?[1-9])(?::[0-5][0-9](?::[0-5][0-9])?)? ?[ap]m|{_CLOCK_24}(?! ?[ap]m\b))"
+_NUM_OFF = r"(?:\+(?:1[0-4]|0[0-9])|-(?:1[0-2]|0[0-9])):?[0-5][0-9]"
+_UTC_GMT = rf"(?:UTC|GMT)(?:{_NUM_OFF}|(?:\+(?:1[0-4]|0?[0-9])|-(?:1[0-2]|0?[0-9]))(?::[0-5][0-9])?)?"
+_IANA = r"(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Brazil|Canada|Chile|Etc|Europe|Indian|Mexico|Pacific|US)/[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)?"
+_TZ_ABBR = r"(?-i:EST|EDT|CST|CDT|MST|MDT|PST|PDT|CET|CEST|EET|EEST|WET|WEST|BST|IST|JST|KST|SGT|HKT|AEST|AEDT|AWST|ACST|ACDT|NZST|NZDT|HST|AKST|AKDT|AST|ADT|ET|PT|CT|MT)"
+_Z_END = r"(?![A-Za-z0-9_+/-]|[:.][0-9])"
+_T_END = r"(?![A-Za-z0-9+-]|[:.][0-9])"
+_ZONE_ATTACH = rf"(?:{_UTC_GMT}|(?-i:Z)|{_NUM_OFF}(?! ?(?:[ap]m|UTC|GMT)\b)){_Z_END}"
+RESET = re.compile(
+    rf"\b(?:resets(?: at| on)?|resumes at|try again (?:at|on)) "
+    rf"(?:(?P<iso_d>{_ISO_DATE})[Tt](?P<iso_t>{_CLOCK_24})(?P<iso_z>{_ZONE_ATTACH}|{_Z_END})"
+    rf"|(?P<when>(?:{_DATE}(?:,? at |, | ))?{_CLOCK})(?:(?P<att>{_ZONE_ATTACH})|{_T_END})"
+    rf"|(?P<day>{_DATE}){_T_END})"
+    rf"(?: ?\((?P<pz>{_IANA}|{_UTC_GMT}|{_NUM_OFF}|{_TZ_ABBR})\)| (?P<sz>{_IANA}|{_UTC_GMT}|{_NUM_OFF}|(?-i:Z)){_Z_END})?",
+    re.I,
+)
+
+
+def answer_reason(answer):
+    """Failed answers can echo private chats. Keep only known notices or a fixed description (#3982)."""
+    text = (answer or "").strip()
+    if not text or text.lower() in ("error | - | could not clone the repo | -", "error | clone failed: repo not found"):
+        return text
+    norm = re.sub(r"[ \t\u00a0\u2009\u202f]+", " ", text.replace("\u2212", "-"))
+    # Core's plan-limit notice and Claude/Codex's own wording (thread-view/messages.ts).
+    if re.match(r"You['’]ve (?:hit|reached) your (?:\S+ ){0,4}limit\b|\w+['’]s plan limit \(not Cloudroom['’]s\)|usage limit\b", norm, re.I):
+        # a structured date/clock time and an optional timezone only (local IANA zones and offsets too), never free text
+        reset = RESET.search(norm)
+        if not reset:
+            return "reader reported a usage limit"
+        when = f"{reset['iso_d']} {reset['iso_t']}" if reset["iso_d"] else (reset["when"] or reset["day"])
+        zone = reset["iso_z"] or reset["att"] or reset["pz"] or reset["sz"]
+        zone = "UTC" if zone == "Z" else zone
+        return f"reader reported a usage limit (resets {when}" + (f" {zone}" if zone else "") + ")"
+    if NOT_READ.match(answer):
+        return "reader reported an error"
+    return "answer contained no scan lines"
+
+
+def _same_reason(a, b):
+    def norm(s):
+        return re.sub(r"^(?:Failed to create thread:\s*)?(?:HTTP \d+:\s*)?", "", s.strip()).rstrip(".")
+    na, nb = norm(a or ""), norm(b or "")
+    return bool(na) and na == nb
+
+
 def not_checked(r, refused):
-    last = r.get("last")
-    if last and refused and last != refused:
+    last = answer_reason(r.get("last"))
+    if r.get("first"):
+        if r.get("stuck") and not r.get("refused"):
+            if _same_reason(r["first"], refused):
+                return r["first"]
+            return f"{r['first']}; retry never started" + (f": {refused}" if refused else "")
+        last, refused = r["first"], last or refused or "no output"
+    if last and refused and not _same_reason(last, refused):
         return f"{last}; retry failed: {refused}"
     return last or refused or ("never started" if r.get("stuck") else "no output")
 
@@ -266,7 +367,8 @@ def wait(d, limit=540):
         status = {t["id"]: t["status"] for t in threads or []}
         if threads is not None and time.time() < end and not starting(state, status):
             start_all(d, state, missing(d, state)[:WAVE], status)  # the next wave on a VPS; nothing is missing on Cloud
-        for n, r in list(state["readers"].items()):
+        show_left = 15.0
+        for n, r in sorted(state["readers"].items(), key=lambda nr: status.get(nr[1]["id"]) != "idle"):
             if errors:  # a stalled app makes every read wait out its 45 s timeout: end the pass
                 break
             now = status.get(r["id"], "error")
@@ -283,36 +385,77 @@ def wait(d, limit=540):
             if " | " in output and not error:  # a clone error is a failed reader, never a read (#2710)
                 r["output"], r["invented"] = drop_invented(output, slice_ids(d, n))
                 r["ok"] = now == "idle" and bool(CYBER_ROW.search(output))  # it finished and reported its repo; never a clone error (#3144)
+                r.pop("first_empty", None)  # its answer is final, even when every line named an invented chat
+                r.pop("notice", None)
+                if r["output"]:
+                    r.pop("first", None)
+                    r.pop("first_stuck", None)
                 continue
+            last = error[1] if error else output.splitlines()[-1].strip() if output else ""
             if r["tries"] < 2:
+                first = answer_reason(last) if last else ""
+                seen = status.get(r["id"])  # a missing ID (archived before a Stop) is no proof try 1 ran
+                if not first and now != "idle":
+                    at = time.time()
+                    budget = min(5, show_left, end - at)
+                    if budget > 0:
+                        first, shown = show_reason(r["id"], budget)
+                        seen = shown or seen
+                        show_left = max(0.0, show_left - max(0.0, time.time() - at))
+                if time.time() >= end:  # a slow output read or lookup ran out --max: the next wait reads and retries it (#3982)
+                    continue
+                stuck = seen == "pending"  # a resumed pending reader (absent from thread list) never started either (#3982)
                 cli("thread", "archive", r["id"])
                 try:
                     status[state["readers"][n]["id"]] = start(d, state, n) or "pending"  # the replacement counts as not started (#2675)
+                    if first:  # keep it separate from "last": refusals() still needs to check the replacement (#3982)
+                        state["readers"][n]["first"] = first
+                        if stuck:
+                            state["readers"][n]["first_stuck"] = True
+                    elif not stuck and seen in ("idle", "error"):  # try 1 ran but left no reason (#3982)
+                        state["readers"][n]["first_empty"] = True
                     continue
                 except (subprocess.CalledProcessError, ValueError, OSError) as e:  # Cloud unreachable, start refused or prompt gone; never print e: it holds the prompt (#2376)
-                    stuck = True
+                    if first and not last:
+                        r["first"] = first
+                        if stuck:
+                            r["first_stuck"] = True
                     r["refused"] = cli_error(e)
             # the last try: an answer with no line (a usage limit message) is a failed reader (#2515)
-            r["output"], r["stuck"], r["last"] = "", stuck, error[1] if error else output.splitlines()[-1] if output else ""
+            if r.pop("first_empty", None) and stuck:  # only the retry never started: "no output; retry never started" (#3982)
+                r["first"] = "no output"
+            r.pop("notice", None)
+            r["output"], r["stuck"], r["last"] = "", stuck, last
         save(d, state)
         done, queued = sum("output" in r for r in state["readers"].values()), len(missing(d, state))
         finished = done == len(state["readers"]) and not queued
         if not errors:  # its own retries would add ~50 s to a stalled pass
             report(d, state, "patterns" if finished else "reading")
         if finished:
+            notices = [(n, r["notice"]) for n, r in state["readers"].items() if "notice" in r]
             refused = refusals(state, end)
+            if [(n, r["notice"]) for n, r in state["readers"].items() if "notice" in r] != notices:
+                save(d, state)
             with open(os.path.join(d, "lines.txt"), "w", encoding="utf-8") as f:  # other scans list a failed reader's repo, never as clean
                 f.write("\n\n".join(heading(d, state, n) + (r["output"] or "not checked: " + not_checked(r, refused.get(n)))
                                     for n, r in state["readers"].items() if r["output"] or state.get("title")))
             failed = [n for n, r in state["readers"].items() if not r["output"]]
-            stuck = [n for n, r in state["readers"].items() if r.get("stuck")]
+            stuck = [n for n, r in state["readers"].items() if r.get("stuck") and (not r.get("first") or r.get("first_stuck"))]
             invented = [f"{n} ({r['invented']})" for n, r in state["readers"].items() if r.get("invented")]
             print("done" + (f", no output from readers {', '.join(failed)}" if failed else "")
                   + (f", never started: {', '.join(stuck)}" if stuck else "")
                   + (f", dropped invented chat IDs from readers {', '.join(invented)}" if invented else ""))
-            last = collections.Counter(r["last"] for r in state["readers"].values() if r.get("last")).most_common(1)
-            if last and last[0][1] * 2 > len(state["readers"]):  # most readers failed the same way, such as a usage limit
-                print(f"{last[0][1]} of {len(state['readers'])} readers answered only: {last[0][0]}")
+            answers = collections.Counter(s for s in ((r.get("last") or "").strip() for r in state["readers"].values()) if s)
+            common = next((s for s, count in answers.items() if count * 2 > len(state["readers"])), None)
+            if common:  # only a majority tells the Workflow lead to stop
+                print(f"{answers[common]} of {len(state['readers'])} readers answered only: {answer_reason(common)}")
+            for n in failed:
+                r = state["readers"][n]
+                last = (r.get("last") or "").strip()
+                if common and last == common and r.get("first") in (None, answer_reason(common)):
+                    continue
+                if r.get("first") or last:
+                    refused[n] = not_checked(r, refused.get(n))
             for why in dict.fromkeys(refused.values()):
                 print(f"Readers {', '.join(n for n in refused if refused[n] == why)} could not run: {why}")
             return

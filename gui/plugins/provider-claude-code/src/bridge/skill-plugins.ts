@@ -21,40 +21,91 @@ export interface ClaudeSkillPluginRoot {
   path: string;
 }
 
-interface ClaudePluginManifest {
-  $schema: string;
-  name: string;
-  version: string;
-  description: string;
-  author: { name: string };
-  skills: string;
-}
+export const CLAUDE_SKILL_PLUGIN_NAME = "cloudroom";
 
-const MANIFEST_SCHEMA = "https://anthropic.com/claude-code/plugin.schema.json";
+const SCHEMA_URL = "https://anthropic.com/claude-code/plugin.schema.json";
+const HEX_16_RE = /^[0-9a-f]{16}$/u;
 
-function pluginDirectoryName(root: ClaudeSkillPluginRoot): string {
+function hashRootFolder(root: ClaudeSkillPluginRoot): string {
   return createHash("sha256")
     .update(`${root.id}\0${root.path}`)
     .digest("hex")
     .slice(0, 16);
 }
 
-export const CLAUDE_SKILL_PLUGIN_NAME = "cloudroom";
-
-function pluginNameFor(
+function choosePluginName(
   root: ClaudeSkillPluginRoot,
-  takenBy: ReadonlyMap<string, string>,
+  dirHash: string,
+  taken: ReadonlyMap<string, string>,
 ): string {
-  const directory = pluginDirectoryName(root);
-  // A repo's own skills, a root of their own (#4258), keep one name too.
-  const name = root.id.startsWith("project-skills:")
+  // Repo-local skills get their own plugin root and name (#4258).
+  const preferred = root.id.startsWith("project-skills:")
     ? `${CLAUDE_SKILL_PLUGIN_NAME}-project`
     : CLAUDE_SKILL_PLUGIN_NAME;
-  const owner = takenBy.get(name);
-  if (owner === undefined || owner === directory) {
-    return name;
+  const owner = taken.get(preferred);
+  if (owner === undefined || owner === dirHash) return preferred;
+  return `${preferred}-${dirHash.slice(0, 8)}`;
+}
+
+function writeManifestIfChanged(
+  pluginDir: string,
+  name: string,
+  rootId: string,
+): void {
+  const manifestDir = join(pluginDir, ".claude-plugin");
+  mkdirSync(manifestDir, { recursive: true });
+  const manifestFile = join(manifestDir, "plugin.json");
+  const expected = `${JSON.stringify(
+    {
+      $schema: SCHEMA_URL,
+      name,
+      version: "0.1.0",
+      description: `Skills injected by Cloudroom (${rootId}).`,
+      author: { name: "Cloudroom" },
+      skills: "./skills",
+    },
+    null,
+    2,
+  )}\n`;
+
+  let existing: string | null = null;
+  try {
+    existing = readFileSync(manifestFile, "utf8");
+  } catch {
+    existing = null;
   }
-  return `${name}-${directory.slice(0, 8)}`;
+  if (existing !== expected) {
+    writeFileSync(manifestFile, expected, "utf8");
+  }
+}
+
+function syncSkillsSymlink(pluginDir: string, targetPath: string): void {
+  const linkPath = join(pluginDir, "skills");
+  let existingTarget: string | null = null;
+  try {
+    existingTarget = lstatSync(linkPath).isSymbolicLink()
+      ? readlinkSync(linkPath)
+      : "";
+  } catch {
+    existingTarget = null;
+  }
+  if (existingTarget === targetPath) return;
+
+  if (existingTarget) {
+    unlinkSync(linkPath);
+  } else if (existingTarget === "") {
+    rmSync(linkPath, { force: true, recursive: true });
+  }
+
+  try {
+    // Use "junction" so Windows links directories without admin privileges.
+    symlinkSync(targetPath, linkPath, "junction");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "EEXIST" || readlinkSync(linkPath) !== targetPath) {
+      throw err;
+    }
+  }
 }
 
 export function ensureClaudeSkillPlugin(args: {
@@ -62,116 +113,68 @@ export function ensureClaudeSkillPlugin(args: {
   root: ClaudeSkillPluginRoot;
   takenNames?: Map<string, string>;
 }): string {
-  const directory = pluginDirectoryName(args.root);
-  const pluginPath = join(args.pluginsRoot, directory);
-  const takenNames = args.takenNames ?? new Map<string, string>();
-  const name = pluginNameFor(args.root, takenNames);
-  takenNames.set(name, directory);
-  mkdirSync(join(pluginPath, ".claude-plugin"), { recursive: true });
-  const manifest: ClaudePluginManifest = {
-    $schema: MANIFEST_SCHEMA,
-    name,
-    version: "0.1.0",
-    description: `Skills injected by Cloudroom (${args.root.id}).`,
-    author: { name: "Cloudroom" },
-    skills: "./skills",
-  };
-  const manifestPath = join(pluginPath, ".claude-plugin", "plugin.json");
-  const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
-  let currentManifest: string | null = null;
-  try {
-    currentManifest = readFileSync(manifestPath, "utf8");
-  } catch {}
-  // Another bridge's Claude may be reading it: rewrite only a changed one.
-  if (currentManifest !== manifestText) {
-    writeFileSync(manifestPath, manifestText, "utf8");
-  }
-  const skillsLink = join(pluginPath, "skills");
-  let current: string | null = null;
-  try {
-    current = lstatSync(skillsLink).isSymbolicLink()
-      ? readlinkSync(skillsLink)
-      : "";
-  } catch {
-    current = null;
-  }
-  if (current !== args.root.path) {
-    // Unlink an old link so removal never reaches the skills it points to.
-    if (current) unlinkSync(skillsLink);
-    else rmSync(skillsLink, { recursive: true, force: true });
-    try {
-      // Windows needs admin or Developer Mode for a "dir" symlink, not a junction. Other platforms ignore the type.
-      symlinkSync(args.root.path, skillsLink, "junction");
-    } catch (error) {
-      // Another bridge process made the same link first.
-      if (
-        (error as NodeJS.ErrnoException).code !== "EEXIST" ||
-        readlinkSync(skillsLink) !== args.root.path
-      ) {
-        throw error;
-      }
-    }
-  }
-  return pluginPath;
+  const dirHash = hashRootFolder(args.root);
+  const pluginDir = join(args.pluginsRoot, dirHash);
+  const taken = args.takenNames ?? new Map<string, string>();
+  const pluginName = choosePluginName(args.root, dirHash, taken);
+  taken.set(pluginName, dirHash);
+
+  writeManifestIfChanged(pluginDir, pluginName, args.root.id);
+  syncSkillsSymlink(pluginDir, args.root.path);
+  return pluginDir;
 }
 
-function linkTargetIsGone(link: string): boolean {
+function isDanglingLink(linkPath: string): boolean {
   try {
-    statSync(link);
+    statSync(linkPath);
     return false;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT";
   }
 }
 
-// Removes wrappers whose skills folder is gone: the host daemon removes a
-// catalog's stage only once no runtime uses it, and a bridge given that catalog
-// again rebuilds the same wrapper. Only folders named like ours whose link
-// dangles, and the link first, so nothing it pointed to is reached.
-function removeUnusedSkillPlugins(pluginsRoot: string): void {
+function pruneStaleWrappers(pluginsRoot: string): void {
+  let entries: string[];
   try {
-    for (const name of readdirSync(pluginsRoot)) {
-      if (!/^[0-9a-f]{16}$/u.test(name)) continue;
-      const pluginPath = join(pluginsRoot, name);
-      const skillsLink = join(pluginPath, "skills");
-      try {
-        if (
-          lstatSync(pluginPath).isDirectory() &&
-          lstatSync(skillsLink).isSymbolicLink() &&
-          linkTargetIsGone(skillsLink)
-        ) {
-          unlinkSync(skillsLink);
-          rmSync(pluginPath, { recursive: true, force: true });
-        }
-      } catch {
-        // Not ours, half made by another bridge, or busy: left for a later start.
-      }
-    }
+    entries = readdirSync(pluginsRoot);
   } catch {
-    // Cleanup never stops skills from loading.
+    return;
+  }
+  for (const name of entries) {
+    if (!HEX_16_RE.test(name)) continue;
+    const wrapperDir = join(pluginsRoot, name);
+    const linkPath = join(wrapperDir, "skills");
+    try {
+      if (
+        lstatSync(wrapperDir).isDirectory() &&
+        lstatSync(linkPath).isSymbolicLink() &&
+        isDanglingLink(linkPath)
+      ) {
+        unlinkSync(linkPath);
+        rmSync(wrapperDir, { force: true, recursive: true });
+      }
+    } catch {
+      // Skip wrappers still in use or created concurrently by another bridge.
+    }
   }
 }
 
-/**
- * `<dataDir>/skill-plugins`, not the bridge's temp folder: a resumed Claude
- * session still runs scripts from the skill base folders it was given, so
- * they must outlive the bridge process (#3975). Wrapper names come from their
- * root, so a restarted bridge rebuilds the same paths.
- */
+// Keep skill wrappers under `<dataDir>/skill-plugins` so resumed Claude
+// sessions still resolve their script paths after bridge restarts (#3975).
 export function createClaudeSkillPluginsRoot(dataDir?: string): string {
   if (dataDir === undefined) {
     return mkdtempSync(join(tmpdir(), "bb-claude-skill-plugins-"));
   }
-  const pluginsRoot = join(dataDir, "skill-plugins");
-  mkdirSync(pluginsRoot, { recursive: true, mode: 0o700 });
-  // Claude runs these wrappers' scripts outside any sandbox: like the bridge's
-  // temp folder, only this account may write them.
-  const info = lstatSync(pluginsRoot);
-  const posix = process.platform !== "win32";
-  if (!info.isDirectory() || (posix && info.uid !== process.getuid?.())) {
-    throw new Error(`${pluginsRoot} must be a folder owned by this account`);
+  const rootDir = join(dataDir, "skill-plugins");
+  mkdirSync(rootDir, { mode: 0o700, recursive: true });
+  const stat = lstatSync(rootDir);
+  const isPosix = process.platform !== "win32";
+  if (!stat.isDirectory() || (isPosix && stat.uid !== process.getuid?.())) {
+    throw new Error(`${rootDir} must be a folder owned by this account`);
   }
-  if (posix && (info.mode & 0o077) !== 0) chmodSync(pluginsRoot, 0o700);
-  removeUnusedSkillPlugins(pluginsRoot);
-  return pluginsRoot;
+  if (isPosix && (stat.mode & 0o077) !== 0) {
+    chmodSync(rootDir, 0o700);
+  }
+  pruneStaleWrappers(rootDir);
+  return rootDir;
 }

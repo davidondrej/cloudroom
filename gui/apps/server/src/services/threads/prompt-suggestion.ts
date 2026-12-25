@@ -5,21 +5,33 @@ import { join } from "node:path";
 import { renderTemplate } from "@cloudroom/templates";
 import {
   events,
+  getAppSettings,
   getThread,
   threads,
   type DbConnection,
 } from "@cloudroom/db";
+import {
+  PROMPT_SUGGESTION_ANTIGRAVITY_MODEL,
+  PROMPT_SUGGESTION_CLAUDE_ULTRA_MODEL,
+  THREAD_PURPOSE_CLAUDE_MODEL,
+  THREAD_PURPOSE_CODEX_MODEL,
+} from "@cloudroom/domain";
 import { Type } from "@earendil-works/pi-ai";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { z } from "zod";
 import type { CommandResultSideEffectsDeps } from "../../internal/command-result-side-effects.js";
 import type { AppDeps } from "../../types.js";
 import {
   INFERENCE_POLICY,
   inferenceCompleteWithFallback,
 } from "../ai/inference.js";
+import { claudeAuthStatus } from "../cloudroom/claude-token.js";
+import { providerLoginEnv } from "../hosts/host-environment.js";
+import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
+import type { PluginService } from "../plugins/plugin-service.js";
 import { readUiPreferences } from "../system/ui-preferences.js";
 import { getLastThreadOutput } from "./thread-data.js";
-import { clip, purposeModels } from "./thread-purpose.js";
+import { clip, signedInHarnesses } from "./thread-purpose.js";
 
 const MAX_MESSAGE_LENGTH = 600;
 const MAX_REPLY_LENGTH = 3_000;
@@ -37,9 +49,21 @@ const MAX_SUGGESTION_LENGTH = 120;
 const MAX_CACHED_THREADS = 200;
 const CACHE_FILE = "cloudroom-prompt-suggestions.json";
 const SAVE_DEBOUNCE_MS = 1_000;
+const ACCOUNT_CHECK_TTL_MS = 5 * 60_000;
+const ULTRA_TIER_PATTERN = /(?:^|_)max_20x$/u;
 
 const suggestionSchema = Type.Object({ suggestion: Type.String() });
+const providerAccountsSchema = z.array(
+  z.object({
+    id: z.string(),
+    plan: z.string().nullable(),
+    inUse: z.boolean(),
+    signedOut: z.boolean().optional(),
+    localSignedOut: z.boolean().optional(),
+  }),
+);
 
+type ModelPair = { primary: string; fallback: string };
 type CacheEntry = { dataDir: string; promptHash: string; seq: number; value: Promise<string | null> };
 type DiskEntry = { seq: number; suggestion: string | null };
 type DiskCache = {
@@ -52,9 +76,103 @@ type DiskCache = {
 
 const cache = new Map<string, CacheEntry>();
 const reported = new Set<string>();
-let activeRun: { threadId: string; seq: number; controller: AbortController; waiters: number } | null = null;
+let activeRun: { threadId: string; seq: number; promptHash: string; controller: AbortController; waiters: number } | null = null;
 let styleCache: { dataDir: string; at: number; items: { threadId: string; text: string }[] } | null = null;
 let diskCache: DiskCache | null = null;
+let claudeUltraCache: { key: string; at: number; value: Promise<boolean> } | null = null;
+
+async function listProviderAccounts(
+  plugins: PluginService | undefined,
+  provider: "claude-code" | "acp-antigravity",
+) {
+  const plugin = plugins?.list().find((entry) => entry.source === "builtin:accounts");
+  const handler = plugin ? plugins?.getRpcHandler(plugin.id, "accounts.list") : null;
+  if (!plugin || handler?.outcome !== "found") return null;
+  const result = await plugins!.invokeRpcHandler(
+    plugin.id,
+    "accounts.list",
+    handler.value,
+    { provider },
+    { kind: "client" },
+  ).catch(() => null);
+  const parsed = result?.ok ? providerAccountsSchema.safeParse(result.result) : null;
+  return parsed?.success ? parsed.data : null;
+}
+
+async function savedClaudeAccountPlan(plugins?: PluginService): Promise<string | null> {
+  const accounts = await listProviderAccounts(plugins, "claude-code");
+  return accounts?.find((entry) => entry.inUse && entry.id !== "local")?.plan ?? null;
+}
+
+async function antigravitySignedIn(plugins?: PluginService): Promise<boolean> {
+  const accounts = await listProviderAccounts(plugins, "acp-antigravity");
+  return Boolean(
+    accounts?.some((entry) => entry.inUse && !entry.signedOut && !entry.localSignedOut),
+  );
+}
+
+async function claudeIsUltra(
+  deps: CommandResultSideEffectsDeps,
+  plugins?: PluginService,
+): Promise<boolean> {
+  const savedPlan = await savedClaudeAccountPlan(plugins);
+  if (savedPlan !== null) return savedPlan === "Ultra";
+  const hostId = readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir });
+  const env = hostId
+    ? await providerLoginEnv(deps, { hostId, providerId: "claude-code" }).catch(() => ({} as Record<string, string>))
+    : {};
+  const key = `${env.CLAUDE_CONFIG_DIR ?? ""}\0${env.CLAUDE_CODE_OAUTH_TOKEN ?? ""}`;
+  if (!claudeUltraCache || claudeUltraCache.key !== key || Date.now() - claudeUltraCache.at > ACCOUNT_CHECK_TTL_MS) {
+    claudeUltraCache = {
+      key,
+      at: Date.now(),
+      value: claudeAuthStatus(env)
+        .then((status) => typeof status?.planTier === "string" && ULTRA_TIER_PATTERN.test(status.planTier))
+        .catch(() => false),
+    };
+  }
+  return claudeUltraCache.value;
+}
+
+export async function promptSuggestionModels(
+  deps: CommandResultSideEffectsDeps,
+  chosen: string | null,
+  plugins?: PluginService,
+): Promise<ModelPair | null> {
+  if (chosen) return { primary: chosen, fallback: chosen };
+  const hidden = new Set(getAppSettings(deps.db).hiddenProviderIds);
+  const harnesses = await signedInHarnesses(deps);
+  if (harnesses.claude && !hidden.has("claude-code")) {
+    return (await claudeIsUltra(deps, plugins))
+      ? {
+          primary: PROMPT_SUGGESTION_CLAUDE_ULTRA_MODEL,
+          fallback: THREAD_PURPOSE_CLAUDE_MODEL,
+        }
+      : {
+          primary: THREAD_PURPOSE_CLAUDE_MODEL,
+          fallback: THREAD_PURPOSE_CLAUDE_MODEL,
+        };
+  }
+  if (harnesses.codex && !hidden.has("codex")) {
+    return {
+      primary: THREAD_PURPOSE_CODEX_MODEL,
+      fallback: THREAD_PURPOSE_CODEX_MODEL,
+    };
+  }
+  return !hidden.has("acp-antigravity") && (await antigravitySignedIn(plugins))
+    ? {
+        primary: PROMPT_SUGGESTION_ANTIGRAVITY_MODEL,
+        fallback: PROMPT_SUGGESTION_ANTIGRAVITY_MODEL,
+      }
+    : null;
+}
+
+export async function promptSuggestionDefaultModel(
+  deps: CommandResultSideEffectsDeps,
+  plugins?: PluginService,
+): Promise<string | null> {
+  return (await promptSuggestionModels(deps, null, plugins))?.primary ?? null;
+}
 
 const hashPrompt = (instructions: string) =>
   createHash("sha256").update(instructions).digest("hex").slice(0, 12);
@@ -134,7 +252,7 @@ function getCachedPromise(
 ): Promise<string | null> | null {
   const cached = cache.get(threadId);
   if (!cached || cached.dataDir !== dataDir || cached.promptHash !== promptHash || cached.seq !== seq) return null;
-  if (activeRun?.threadId === threadId && activeRun.seq === seq) {
+  if (activeRun?.threadId === threadId && activeRun.seq === seq && activeRun.promptHash === promptHash) {
     const detach = attachCallerSignal(activeRun, signal);
     return cached.value.finally(detach);
   }
@@ -145,6 +263,7 @@ export async function promptSuggestion(
   deps: CommandResultSideEffectsDeps,
   threadId: string,
   signal?: AbortSignal,
+  plugins?: PluginService,
 ): Promise<string | null> {
   if (signal?.aborted) return null;
   const preferences = readUiPreferences(deps);
@@ -154,10 +273,17 @@ export async function promptSuggestion(
   const turn = lastTurn(deps.db, threadId);
   if (!turn?.turnId || turn.status !== "completed") return null;
 
+  const models = await promptSuggestionModels(
+    deps,
+    preferences["promptSuggestions.model"].value,
+    plugins,
+  );
+  if (!models || signal?.aborted) return null;
+
   const { seq, turnId } = turn;
   const dataDir = deps.config.dataDir;
   const instructions = preferences["promptSuggestions.prompt"].value;
-  const promptHash = hashPrompt(instructions);
+  const promptHash = hashPrompt(`${instructions}\0${models.primary}`);
 
   const memoryHit = getCachedPromise(threadId, dataDir, promptHash, seq, signal);
   if (memoryHit) return memoryHit;
@@ -173,18 +299,18 @@ export async function promptSuggestion(
   const afterLoadHit = getCachedPromise(threadId, dataDir, promptHash, seq, signal);
   if (afterLoadHit) return afterLoadHit;
 
-  // Only one prompt suggestion runs at a time; switching threads kills the previous run.
-  if (activeRun && (activeRun.threadId !== threadId || activeRun.seq !== seq)) {
+  // Only one prompt suggestion runs at a time; switching threads or model kills the previous run.
+  if (activeRun && (activeRun.threadId !== threadId || activeRun.seq !== seq || activeRun.promptHash !== promptHash)) {
     activeRun.controller.abort();
   }
 
   const controller = new AbortController();
-  const run = { threadId, seq, controller, waiters: 0 };
+  const run = { threadId, seq, promptHash, controller, waiters: 0 };
   activeRun = run;
   const detach = attachCallerSignal(run, signal);
 
   let entry: CacheEntry;
-  const value = suggest(deps, threadId, turnId, instructions, controller.signal)
+  const value = suggest(deps, threadId, turnId, instructions, models, controller.signal)
     .then((suggestion) => {
       if (controller.signal.aborted) {
         if (cache.get(threadId) === entry) cache.delete(threadId);
@@ -250,19 +376,25 @@ async function suggest(
   threadId: string,
   turnId: string,
   instructions: string,
+  models: ModelPair,
   signal: AbortSignal,
 ): Promise<string | null> {
   if (signal.aborted) return null;
   const userMessage = lastUserMessage(deps.db, threadId);
   const reply = getLastThreadOutput(deps.db, threadId, turnId);
   if (!userMessage || !reply) return null;
-  const models = await purposeModels(deps, null);
-  if (!models || signal.aborted) return null;
+  const budgetSignal = AbortSignal.any([
+    signal,
+    AbortSignal.timeout(INFERENCE_POLICY.promptSuggestion.timeoutMs),
+  ]);
   const result = await inferenceCompleteWithFallback(deps, {
     fallbackOnAnyError: true,
     label: "Prompt suggestion inference",
     logContext: { threadId },
-    maxAttempts: INFERENCE_POLICY.promptSuggestion.maxAttempts,
+    maxAttempts:
+      models.fallback !== models.primary
+        ? INFERENCE_POLICY.promptSuggestion.maxAttempts
+        : 1,
     primaryModel: models.primary,
     fallbackModel: models.fallback,
     priority: "interactive",
@@ -276,7 +408,7 @@ async function suggest(
     reasoningEffort: "low",
     retryDelayMs: INFERENCE_POLICY.promptSuggestion.retryDelayMs,
     schema: suggestionSchema,
-    signal,
+    signal: budgetSignal,
     timeoutMs: INFERENCE_POLICY.promptSuggestion.timeoutMs,
   });
   const text = result ? cleanSuggestion(result.suggestion) : null;
@@ -347,7 +479,8 @@ function lastUserMessage(
   return null;
 }
 
-function requestUserText(data: string, max: number): string | null {
+/** What a person typed in this `client/turn/requested` event, or null when an agent, a loop or a retry sent it. */
+export function requestUserText(data: string, max: number): string | null {
   try {
     const request = JSON.parse(data) as {
       initiator?: string;
@@ -390,10 +523,9 @@ export function cleanSuggestion(raw: string): string | null {
     .replace(/^["'`“”‘’]+|["'`“”‘’]+$/gu, "");
   if (!text || text.length > MAX_SUGGESTION_LENGTH) return null;
   if (text.split(" ").length > 12) return null;
-  if (text.endsWith("?")) return null;
   if (/[.!?]\s+\S/u.test(text)) return null;
   if (
-    /^(let me|i'll|i will|i've|here's|here is|sure|great|thanks|thank you|looks good|perfect|awesome|nice)\b/iu.test(
+    /^(let me|i'll|i will|i've|here's|here is|sure|great|thanks|thank you|looks good|perfect|awesome|nice|want me to|would you like|should i|shall i|do you want me to)\b/iu.test(
       text,
     )
   )

@@ -8,8 +8,8 @@ import {
   resolveRelativeLocalFileHref,
   type MarkdownPreviewLocalFileLink,
 } from "@/components/ui/markdown-local-file-link";
-import { normalizeAbsoluteFilePath } from "@/lib/absolute-file-path";
-import { withLocalStorage } from "@/lib/browser-storage";
+import { normalizeAbsoluteFilePath } from "@/lib/links/paths";
+import { withLocalStorage } from "@/lib/settings/storage";
 
 const MAX_AUTO_OPENED_IMAGES = 5;
 const AUTO_OPENED_IMAGES_STORAGE_PREFIX = "room.thread.autoOpenedImages";

@@ -568,6 +568,7 @@ export const threads = sqliteTable(
     reasoningLevelOverride: text(
       "reasoning_level_override",
     ).$type<ReasoningLevel>(),
+    serviceTierOverride: text("service_tier_override").$type<ServiceTier>(),
     title: text("title"),
     titleFallback: text("title_fallback"),
     purpose: text("purpose", { mode: "json" }).$type<ThreadPurpose>(),
@@ -826,6 +827,9 @@ export const events = sqliteTable(
       table.threadId,
       table.sequence,
     ),
+    index("events_provider_thread_id_idx")
+      .on(table.providerThreadId)
+      .where(sql`${table.providerThreadId} IS NOT NULL`),
     index("events_delegating_item_lookup_idx")
       .on(table.threadId, table.itemId, table.sequence, table.itemKind)
       .where(sql`${table.itemKind} IN ('toolCall', 'delegation')`),

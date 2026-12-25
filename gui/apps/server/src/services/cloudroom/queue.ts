@@ -2,21 +2,21 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join, win32 } from "node:path";
 import { eq, max } from "drizzle-orm";
-import { cloudroomCommands, type DbQueryConnection } from "@cloudroom/db";
-import { serviceTierSchema, threadQueuedMessageSchema, type PromptInput, type Thread } from "@cloudroom/domain";
-import type { SendMessageRequest, SendMessageResponse } from "@cloudroom/server-contract";
+import { cloudroomCommands, getThreadSpeed, type DbQueryConnection } from "@cloudroom/db";
+import { serviceTierSchema, threadQueuedMessageSchema, type PromptInput, type ServiceTier, type Thread } from "@cloudroom/domain";
+import type { SendMessageResponse } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import type { CloudroomClient } from "./client.js";
 import { appRequestId } from "./cloud-threads.js";
-import { cloudPromptLimit, commandReasoning, feature, harnessProfile, promptPayload } from "./protocol.js";
+import { automaticReasoning, cloudOffersTier, cloudPromptLimit, commandReasoning, feature, harnessProfile, promptPayload, type Capabilities, type CloudMessageRequest } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
 import { binding, command, commands, effectivePrompt, queuedPrompts, saveCommandState, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
 
 export interface QueueHooks {
   deliver: (threadId: string) => Promise<void>;
-  send: (thread: Thread, payload: SendMessageRequest) => Promise<SendMessageResponse>;
-  control: (threadId: string, action: "stop" | "resume", offline?: boolean) => Promise<void>;
+  send: (thread: Thread, payload: CloudMessageRequest, options?: { skipPluginMentionResolution?: boolean }) => Promise<SendMessageResponse>;
+  control: (threadId: string, action: "stop" | "resume", offline?: boolean, sendNow?: string) => Promise<void>;
 }
 
 /** Owns the durable Cloud command outbox, attachment uploads, and queued-message CRUD. */
@@ -28,7 +28,46 @@ export class CloudQueue {
   }
 
   currentReasoning(threadId: string, saved: Binding, preloadedPrompts?: Command[]): string {
-    return this.rt.host.getExecutionOverride(threadId)?.reasoningLevelOverride ?? commandReasoning((preloadedPrompts ?? this.prompts(threadId)).at(-1)?.input ?? "") ?? saved.reasoning;
+    const thread = this.rt.host.getThread(threadId);
+    const effort = thread?.reasoningLevelOverride ?? commandReasoning((preloadedPrompts ?? this.prompts(threadId)).at(-1)?.input ?? "") ?? saved.reasoning;
+    return automaticReasoning(thread?.providerId ?? "", saved.model, effort, sandboxThread(saved.coreUrl) ? this.rt.sandboxCapabilities : this.rt.lastCapabilities);
+  }
+
+  /** The speed Core has for this session. An older Core refuses a pick, and a new session starts without one. */
+  private coreSpeed(threadId: string): ServiceTier {
+    const session = binding(this.rt.host.db, threadId)?.sessionId;
+    const picks = commands(this.rt.host.db, threadId).filter((item) => item.command === "model" && ["accepted", "completed"].includes(item.state)).map((item) => JSON.parse(item.input));
+    return picks.filter((pick) => pick.service_tier && pick.session === session).at(-1)?.service_tier ?? "default";
+  }
+
+  /** The thread's speed while Core doesn't have it, so messages carry it. */
+  unsharedSpeed(threadId: string): ServiceTier | undefined {
+    const speed = getThreadSpeed(this.rt.host.db, threadId);
+    return speed && speed !== this.coreSpeed(threadId) ? speed : undefined;
+  }
+
+  /** Fast belongs to the thread, like a picked effort: saved here at once, and queued for Core ahead of the next work. */
+  saveSpeed(thread: Thread, speed: ServiceTier, tx: DbQueryConnection = this.rt.host.db): void {
+    const before = getThreadSpeed(this.rt.host.db, thread.id) ?? "default";
+    if (speed !== before || speed !== this.coreSpeed(thread.id)) this.insertCommand(tx, thread, randomUUID(), "model", { service_tier: speed });
+    this.rt.host.setExecutionOverride({ threadId: thread.id, serviceTierOverride: speed }, tx);
+  }
+
+  /** A picked speed: every turn from the next one runs at it, whoever starts it. */
+  async updateSpeed(thread: Thread, speed: ServiceTier): Promise<void> {
+    const saved = binding(this.rt.host.db, thread.id);
+    if (!saved || thread.archivedAt || thread.deletedAt) throw new ApiError(409, "thread_not_writable", "Thread is archived or deleted");
+    await this.rt.requireOwnThread(saved);
+    const known = sandboxThread(saved.coreUrl) ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
+    if (known && !cloudOffersTier(harnessProfile(known, thread.providerId), speed, saved.model)) throw new ApiError(400, "cloudroom_unsupported", "Cloud does not offer this speed for the model");
+    this.saveSpeed(thread, speed);
+    if (saved.sessionId) void this.hooks.deliver(thread.id).catch(() => {});
+  }
+
+  retryReasoning(harness: string, saved: Binding, capabilities: Capabilities): string {
+    // Older Core stores effort picks only in the override. Without a session, replay the original start.
+    const pick = harness === "uncensored" && saved.sessionId ? this.rt.host.getExecutionOverride(saved.threadId)?.reasoningLevelOverride : null;
+    return automaticReasoning(harness, saved.model, pick ?? saved.reasoning, capabilities);
   }
 
   enqueue(threadId: string, id: string, action: Command["command"], input: object, at?: number): void {
@@ -79,32 +118,41 @@ export class CloudQueue {
     return uploaded;
   }
 
-  async queueMessage(thread: Thread, payload: SendMessageRequest) {
+  async queueMessage(thread: Thread, payload: CloudMessageRequest) {
     if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Messages are disabled until Teleport finishes.");
     const id = await this.rt.requestId(thread.id, payload.requestId);
     await this.hooks.send(thread, { ...payload, requestId: id });
-    return this.queuedMessage(binding(this.rt.host.db, thread.id)!, command(this.rt.host.db, id)!);
+    return this.queuedMessage(binding(this.rt.host.db, thread.id)!, command(this.rt.host.db, id)!, thread.providerId);
   }
 
-  queue(threadId: string) {
+  queue(threadId: string, providerId?: string) {
     const saved = binding(this.rt.host.db, threadId);
     if (!saved) return [];
-    return queuedPrompts(this.rt.host.db, threadId).map((c) => this.queuedMessage(saved, c));
+    const prompts = queuedPrompts(this.rt.host.db, threadId);
+    if (!prompts.length) return [];
+    const provider = providerId ?? (saved.model.startsWith("uncensored/") ? "uncensored" : "");
+    return prompts.map((c) => this.queuedMessage(saved, c, provider));
   }
 
-  private queuedMessage(saved: Binding, c: Command) {
-    const stored = effectivePrompt(this.rt.host.db, saved.threadId, c.id, true) as { text?: string; content?: PromptInput[]; revision?: number; service_tier?: string };
+  private queuedMessage(saved: Binding, c: Command, provider: string) {
+    const stored = effectivePrompt(this.rt.host.db, saved.threadId, c.id, true) as { text?: string; content?: PromptInput[]; revision?: number; service_tier?: string; hard_queue?: boolean };
     const revision = stored.revision ?? 1;
     const capabilities = sandboxThread(saved.coreUrl) ? this.rt.sandboxCapabilities : this.rt.lastCapabilities;
     return threadQueuedMessageSchema.parse({
       id: c.id, threadId: saved.threadId, initiator: "user", senderThreadId: null,
       content: Array.isArray(stored.content) ? stored.content : [{ type: "text", text: stored.text ?? "", mentions: [] }],
-      model: saved.model, reasoningLevel: commandReasoning(c.input) ?? saved.reasoning, permissionMode: "full",
-      serviceTier: serviceTierSchema.catch("default").parse(stored.service_tier),
+      model: saved.model, reasoningLevel: automaticReasoning(provider, saved.model, commandReasoning(c.input) ?? saved.reasoning, capabilities), permissionMode: "full",
+      serviceTier: serviceTierSchema.catch("default").parse(stored.service_tier ?? getThreadSpeed(this.rt.host.db, saved.threadId)),
+      ...(stored.hard_queue ? { hardQueue: true } : {}),
       sendAt: null, waitingOn: null, failureReason: null, payload: { kind: "inline" },
       editable: (c.state === "sending" || c.state === "accepted") && capabilities?.queue_edit === true,
       pausedByStop: this.stopHeld(saved), createdAt: c.createdAt, updatedAt: c.createdAt + revision - 1,
     });
+  }
+
+  paused(threadId: string): boolean {
+    const saved = binding(this.rt.host.db, threadId);
+    return saved ? this.stopHeld(saved) : false;
   }
 
   /** Stop pauses Core's queue until a resume, even across turns Core starts itself (#967). Only the session that Stop
@@ -125,8 +173,10 @@ export class CloudQueue {
     const stored = effectivePrompt(this.rt.host.db, thread.id, current.id, true);
     const revision = Number(stored.revision ?? 1);
     const expectedRevision = payload.expectedUpdatedAt - current.createdAt + 1;
-    const parsed = promptPayload(payload.input, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
-    const input = { target_request_id: queuedMessageId, expected_revision: expectedRevision, ...parsed, reasoning: stored.reasoning ?? saved.reasoning, service_tier: stored.service_tier ?? "default" };
+    const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input);
+    const parsed = promptPayload(resolvedInput, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
+    const reasoning = automaticReasoning(thread.providerId, saved.model, typeof stored.reasoning === "string" ? stored.reasoning : saved.reasoning, capabilities);
+    const input = { target_request_id: queuedMessageId, expected_revision: expectedRevision, ...parsed, reasoning, service_tier: stored.service_tier };
     const id = appRequestId(await this.rt.me(), `qe_${createHash("sha256").update(JSON.stringify([thread.id, input])).digest("hex").slice(0, 60)}`);
     const previous = command(this.rt.host.db, id);
     if (expectedRevision !== revision && !previous) throw new ApiError(409, "invalid_request", "Queued message changed since editing began");
@@ -138,7 +188,7 @@ export class CloudQueue {
     if (outcome !== "accepted" && outcome !== "completed" && !(outcome === "sending" && current.state === "sending")) {
       throw new ApiError(409, "cloudroom_command_failed", "The queue edit was not confirmed. Refresh the queue before retrying.");
     }
-    return this.queuedMessage(binding(this.rt.host.db, thread.id)!, command(this.rt.host.db, queuedMessageId)!);
+    return this.queuedMessage(binding(this.rt.host.db, thread.id)!, command(this.rt.host.db, queuedMessageId)!, thread.providerId);
   }
 
   async cancelQueued(thread: Thread, queuedMessageId: string) {
@@ -190,7 +240,7 @@ export class CloudQueue {
 
   async reorderQueued(thread: Thread, request: { queuedMessageId: string; previousQueuedMessageId: string | null; nextQueuedMessageId: string | null }) {
     const saved = binding(this.rt.host.db, thread.id);
-    const queue = this.queue(thread.id);
+    const queue = this.queue(thread.id, thread.providerId);
     if (!saved || !queue.some((item) => item.id === request.queuedMessageId)) throw new ApiError(404, "invalid_request", "Queued message not found");
     const capabilities = await this.rt.queueCapabilities(saved);
     if (!feature(capabilities, "queue_reorder")) throw new ApiError(409, "cloudroom_unsupported", "Update the cloud core to reorder queued messages.");
@@ -204,12 +254,12 @@ export class CloudQueue {
     await this.hooks.deliver(thread.id);
     const outcome = command(this.rt.host.db, id)?.state;
     if (outcome !== "accepted" && outcome !== "completed") throw new ApiError(409, "cloudroom_command_failed", "The queue reorder was not confirmed. Refresh the queue before retrying.");
-    return this.queue(thread.id);
+    return this.queue(thread.id, thread.providerId);
   }
 
   async sendQueued(thread: Thread, queuedMessageId: string): Promise<SendMessageResponse> {
     const saved = binding(this.rt.host.db, thread.id);
-    const queue = this.queue(thread.id);
+    const queue = this.queue(thread.id, thread.providerId);
     const queued = queue.find((item) => item.id === queuedMessageId);
     if (!saved || !queued) {
       // Core may deliver a queued prompt before its send arrives (#1203). Say so, and never send it again. `running`
@@ -222,7 +272,7 @@ export class CloudQueue {
     if (active) {
       const capabilities = await this.rt.queueCapabilities(saved);
       if (feature(capabilities, "steer") && feature(capabilities, "queue_cancel") && harnessProfile(capabilities, thread.providerId)?.steer !== false) {
-        await this.hooks.send(thread, { mode: "steer", input: queued.content, fromComposer: true });
+        await this.hooks.send(thread, { mode: "steer", input: queued.content, fromComposer: true }, { skipPluginMentionResolution: true });
         await this.cancelQueued(thread, queuedMessageId).catch(() => {});
         return { ok: true, delivery: "sent" };
       }
@@ -230,7 +280,7 @@ export class CloudQueue {
     if (queue[0]!.id !== queuedMessageId) throw new ApiError(409, "invalid_request", "This Cloud agent sends queued messages in order. Send or delete the earlier messages first.");
     // Over a plan limit this fails as a whole, never cancelling the message to send.
     if (active) await this.hooks.control(thread.id, "stop", false);
-    await this.hooks.control(thread.id, "resume");
+    await this.hooks.control(thread.id, "resume", true, queued.hardQueue ? queuedMessageId : undefined);
     return { ok: true, delivery: "queued", queuedMessage: { ...queued, pausedByStop: false } };
   }
 }

@@ -78,12 +78,16 @@ async function runGitIgnoredMatchingStatus(
         // A checkout's `core.fsmonitor` would run its program on every automatic status (#2189).
         "-c",
         "core.fsmonitor=false",
+        // Only reads ignored directories; never spawn Git inside a submodule (whose own config repoConfigSafety does not read).
+        "-c",
+        "status.submoduleSummary=false",
         "--no-optional-locks",
         "status",
         "--porcelain=v1",
         "-z",
         "--ignored=matching",
         "--untracked-files=normal",
+        "--ignore-submodules=all",
         "--no-renames",
       ],
       {

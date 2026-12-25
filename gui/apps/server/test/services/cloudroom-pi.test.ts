@@ -1,13 +1,39 @@
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { createServer, type ServerResponse } from "node:http";
 import { once } from "node:events";
-import { expect, it } from "vitest";
-import { cloudroomThreads, events, getThread } from "@cloudroom/db";
+import { expect, it, vi } from "vitest";
+import { cloudroomCommands, cloudroomThreads, createThread, events, getThread } from "@cloudroom/db";
 import { command } from "../../src/services/cloudroom/store.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { runThreadLifecycleSweep } from "../../src/services/system/periodic-sweeps.js";
 import { advanceThreadProvisioning } from "../../src/services/threads/thread-provisioning.js";
-import { createTestAppHarness } from "../helpers/test-app.js";
+import { createTestAppHarness, withTestHarness } from "../helpers/test-app.js";
 import { seedHostSession, seedProjectWithSource } from "../helpers/seed.js";
+
+it.each([null, "cr_started"])("keeps a Cloud thread on its agent when switching to a local Pi model (session %s)", async (sessionId) => {
+  await withTestHarness(async (harness) => {
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const thread = createThread(harness.db, harness.hub, { projectId: project.id, providerId: "codex", executionTarget: "cloud", status: sessionId ? "idle" : "error" });
+    harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: "http://localhost", sessionId, startRequestId: "start", model: "gpt-6.3-astra", reasoning: "high" }).run();
+    if (!sessionId) harness.db.insert(cloudroomCommands).values({ id: `first_${thread.id}`, threadId: thread.id, command: "prompt", input: '{"text":"Start"}', state: "failed", createdAt: Date.now() }).run();
+    const home = harness.deps.config.dataDir;
+    await writeFile(join(home, "models.json"), JSON.stringify({ providers: {
+      custom: { baseUrl: "https://api.example.org", models: [{ id: "family/chat", baseUrl: "http://192.168.1.2:8080" }] },
+    } }));
+    vi.stubEnv("PI_CODING_AGENT_DIR", home);
+    try {
+      const response = await harness.app.request(`/api/v1/threads/${thread.id}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ providerId: "pi", model: "custom/family/chat" }),
+      });
+      expect(response.status, await response.clone().text()).toBe(400);
+      expect(await response.json()).toMatchObject({ code: "cloudroom_model", message: expect.stringContaining("Local models") });
+      expect(getThread(harness.db, thread.id)?.providerId).toBe("codex");
+    } finally { vi.unstubAllEnvs(); }
+  });
+});
 
 it.each([false, true])("routes Pi through the core and replays messages without a native host (provider selection: %s)", async (providerSelection) => {
   const selectedProvider = providerSelection ? "openai-codex" : "openrouter";
@@ -116,8 +142,16 @@ it.each([false, true])("routes Pi through the core and replays messages without 
     expect(service.threadStatus(thread.id)?.reasoning).toBe("xhigh");
     const locked = await app.app.request(`/api/v1/threads/${thread.id}/send`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "auto", model: "other-model", reasoningLevel: "high", input: [{ type: "text", text: "no", mentions: [] }] }) });
     expect(locked.status).toBe(409);
+    // The follow-up POST can finish before its events reach SQLite. Wait for both turns to be saved before checking replay.
+    const cursor = () => app.db.select().from(cloudroomThreads).all().find(row => row.threadId === thread.id)?.cursor;
+    await expect.poll(cursor, { timeout: 5000 }).toBe(records.length);
+    expect(app.db.select().from(events).all().filter(e => e.type === "turn/completed")).toHaveLength(2);
     const replayed = app.db.select().from(events).all().length;
-    service.stop(); service.start(); await new Promise(r => setTimeout(r, 1700));
+    service.stop();
+    // A new record with no timeline events confirms replay has caught up after restart.
+    record("state", { state: "idle" });
+    service.start();
+    await expect.poll(cursor, { timeout: 5000 }).toBe(records.length);
     expect(app.db.select().from(events).all()).toHaveLength(replayed);
     const invalid = await app.app.request("/api/v1/threads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...input, requestId: "wrong-provider", model: providerSelection ? "missing-provider" : "anthropic/test-model" }) });
     expect(invalid.status).toBe(400);
@@ -139,7 +173,7 @@ it.each([false, true])("routes Pi through the core and replays messages without 
     record("text_delta", { harness: "pi" }, { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: 5 } });
     await expect.poll(() => deltas().slice(before).join("")).toBe("kept text");
     await expect.poll(() => JSON.stringify(service.threadStatus(thread.id))).toContain("Cloudroom history could not be restored");
-    expect(app.db.select().from(cloudroomThreads).all().find(row => row.threadId === thread.id)?.cursor).toBe(records.length - 1);
+    expect(cursor()).toBe(records.length - 1);
     expect(deltas().slice(before).join("")).toBe("kept text");
   } finally { finishStartup(); service.stop(); core.closeAllConnections(); await new Promise<void>(resolve => core.close(() => resolve())); await app.cleanup(); }
 }, 15000);

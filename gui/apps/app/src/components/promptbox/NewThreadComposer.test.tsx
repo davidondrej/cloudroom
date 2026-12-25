@@ -6,8 +6,11 @@ import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
 import { PermissionModePicker } from "@/components/pickers/PermissionModePicker";
 import { usePromptBoxPermissionModePreference } from "@/hooks/thread-creation-options/persisted-selection-fields";
 import { useThreadCreationOptions } from "@/hooks/useThreadCreationOptions";
-import { providerListCacheKey, writeCachedProviderList } from "@/lib/provider-list-cache";
-import { sdk } from "@/lib/sdk";
+import {
+  providerListCacheKey,
+  writeCachedProviderList,
+} from "@/lib/settings/caches";
+import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import {
   resolveNewThreadSubmitDisabledReason,
@@ -16,7 +19,7 @@ import {
   useNewThreadPermissionControl,
 } from "./NewThreadComposer";
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: { system: { executionOptions: vi.fn(), providerStates: vi.fn() } },
 }));
 

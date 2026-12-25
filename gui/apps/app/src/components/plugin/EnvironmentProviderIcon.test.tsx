@@ -6,7 +6,7 @@ import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   removePluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+} from "@/lib/plugins/slots";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 import { EnvironmentProviderIcon } from "./EnvironmentProviderIcon";
 

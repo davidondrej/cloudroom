@@ -47,6 +47,41 @@ async function readStdin(): Promise<Buffer> {
 }
 
 const AUTO_DELETE_CHOICES = ["30", "90", "180", "365", "never"];
+const ANTIGRAVITY_UUID_RE =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/;
+
+function antigravityRequestId(raw: string | undefined): string {
+  if (raw === undefined) return randomUUID();
+  const normalized = raw.trim().toLowerCase();
+  if (!ANTIGRAVITY_UUID_RE.test(normalized)) throw new Error("--request-id must be a UUID.");
+  return normalized;
+}
+
+function antigravityTicket(raw: string): string {
+  const ticket = raw.trim();
+  if (!ticket || ticket.length > 4096) throw new Error("Invalid Antigravity sign-in ticket.");
+  return ticket;
+}
+
+async function readPipedSecret(pipeWhat: string, label: string, maxChars = 4096): Promise<string> {
+  if (process.stdin.isTTY) throw new Error(`Pipe ${pipeWhat} into this command.`);
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of process.stdin) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    bytes += buf.byteLength;
+    if (bytes > maxChars + 64) throw new Error(`${label} is too long.`);
+    chunks.push(buf);
+  }
+  const value = Buffer.concat(chunks).toString("utf8").trim();
+  if (!value) throw new Error(`${label} is empty.`);
+  if (value.length > maxChars) throw new Error(`${label} is too long.`);
+  return value;
+}
+
+function antigravityConnectedLine(result: { email?: string | null }): string {
+  return `connected${result.email ? ` · ${result.email}` : ""}`;
+}
 
 type VmTarget = { thread?: string };
 const THREAD_OPTION = ["--thread <id>", "Cloud thread whose sandbox to use; required unless you have a cloud VM"] as const;
@@ -214,8 +249,19 @@ export function registerImportCommands(program: Command, getUrl: () => string): 
       for (const thread of result.skipped) console.log(`Skipped   ${thread.title}: ${thread.reason}`);
       if (!result.imported.length && !result.skipped.length) console.log("No open BB threads found.");
     }));
-  for (const [command, harness, app] of [["claude-code", "claude-code", "Claude Code"], ["codex", "codex", "Codex"], ["pi", "pi", "Pi"], ["hermes", "acp-hermes-agent", "Hermes Agent"], ["t3code", "t3code", "T3 Code"], ["conductor", "conductor", "Conductor"]] as const) {
-    const sub = group.command(command).description(`Copy recent ${app} chats from ${THIS_COMPUTER} into idle Local threads with their messages.${harness === "acp-hermes-agent" ? " Text only: the agent reads the old messages instead of resuming the session." : harness === "t3code" || harness === "conductor" ? " Claude Code and Codex chats keep their memory; chats from other agents come over as text." : ""}${harness === "conductor" ? " --path imports every chat in a Conductor Cloud export (its unzipped folder or the .zip)." : ""} Sends no prompts; ${app} is never changed.`)
+  for (const [command, harness, app] of [
+    ["claude-code", "claude-code", "Claude Code"],
+    ["codex", "codex", "Codex"],
+    ["pi", "pi", "Pi"],
+    ["hermes", "acp-hermes-agent", "Hermes Agent"],
+    ["antigravity", "acp-antigravity", "Antigravity"],
+    ["opencode", "acp-opencode", "OpenCode"],
+    ["cursor", "acp-cursor", "Cursor"],
+    ["t3code", "t3code", "T3 Code"],
+    ["conductor", "conductor", "Conductor"],
+  ] as const) {
+    const textOnly = harness === "acp-hermes-agent" || harness === "acp-antigravity" || harness === "acp-cursor";
+    const sub = group.command(command).description(`Copy recent ${app} chats from ${THIS_COMPUTER} into idle Local threads with their messages.${textOnly ? " Text only: the agent reads the old messages instead of resuming the session." : harness === "t3code" || harness === "conductor" ? " Claude Code and Codex chats keep their memory; chats from other agents come over as text." : ""}${harness === "conductor" ? " --path imports every chat in a Conductor Cloud export (its unzipped folder or the .zip)." : ""} Sends no prompts; ${app} is never changed.`)
       .option("--days <days>", "Only chats active in the last N days", "30")
       .option("--id <id>", "Only this chat, by the ID --dry-run prints. Repeat for more. Ignores --days", (id: string, ids: string[]) => [...ids, id], [] as string[])
       .option("--dry-run", "List the chats without importing them")
@@ -334,6 +380,11 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     await createCliRoomSdk(getUrl()).cloudroom.checkPreviews();
     if (!outputJson(options, { ok: true })) console.log("Checking now. Run room-cli cloud status in a few seconds for the result.");
   }));
+  const claude = group.command("claude").description("Check Claude Code authentication in Cloud");
+  claude.command("status").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
+    const result = await createCliRoomSdk(getUrl()).cloudroom.claudeAuth();
+    if (!outputJson(options, result)) console.log(`${result.state}${result.message ? `\n${result.message}` : ""}`);
+  }));
   const codex = group.command("codex").description("Connect Codex on your cloud VM");
   codex.command("status").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
     const result = await createCliRoomSdk(getUrl()).cloudroom.codexAuth();
@@ -399,6 +450,74 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     const result = await createCliRoomSdk(getUrl()).cloudroom.piApiKey(provider, (await readStdin()).toString().trim());
     if (!outputJson(options, result)) console.log(`Saved. Pi on your VM has logins for: ${result.providers.join(", ")}`);
   }));
+  const antigravity = group.command("antigravity").description("Connect Antigravity for Cloud threads (separate from local agy login)");
+  antigravity.command("status").description("Show whether Antigravity is connected in Cloud").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
+    const result = await createCliRoomSdk(getUrl()).cloudroom.antigravityAuth({ action: "status" });
+    if (!outputJson(options, result)) {
+      console.log(result.connected ? antigravityConnectedLine(result) : "not connected\nRun room-cli cloud antigravity login, pipe a Gemini API key into room-cli cloud antigravity key, or open Settings → Agents → Harness → Antigravity.");
+    }
+  }));
+  antigravity.command("login").description("Start Google sign-in for Antigravity in Cloud (prints a link and ticket; finish with complete)")
+    .option("--request-id <uuid>", "Reuse this UUID after an uncertain response")
+    .option("--json", "Print JSON")
+    .action(action(async (options: JsonOutputOptions & { requestId?: string }) => {
+      const requestId = antigravityRequestId(options.requestId);
+      (await import("../plugin-cli-proxy.js")).allowLongRequests();
+      const result = await createCliRoomSdk(getUrl()).cloudroom.antigravityAuth({ action: "begin", requestId });
+      const ok = Boolean(!result.restart && ((result.url && result.ticket) || result.connected));
+      if (!outputJson(options, result)) {
+        console.log(result.url && result.ticket
+          ? `Open ${result.url}\nTicket: ${result.ticket}\nPipe Google's code into: room-cli cloud antigravity complete ${result.ticket}\nCancel with: room-cli cloud antigravity cancel ${result.ticket}`
+          : result.connected ? antigravityConnectedLine(result)
+          : result.restart ? "Google could not verify this sign-in. Start sign-in again."
+          : "Antigravity sign-in did not return a link. Try again.");
+      }
+      if (!ok) process.exitCode = 1;
+    }));
+  antigravity.command("complete <ticket>").description("Finish Google sign-in by reading Google's code from stdin, never a command argument")
+    .option("--json", "Print JSON")
+    .action(action(async (rawTicket: string, options: JsonOutputOptions) => {
+      const ticket = antigravityTicket(rawTicket);
+      const code = await readPipedSecret("Google's sign-in code", "Google sign-in code");
+      (await import("../plugin-cli-proxy.js")).allowLongRequests();
+      const result = await createCliRoomSdk(getUrl()).cloudroom.antigravityAuth({ action: "complete", ticket, code });
+      const ok = Boolean(result.connected && !result.restart);
+      if (!outputJson(options, result)) {
+        console.log(ok ? antigravityConnectedLine(result)
+          : result.restart ? "Google could not verify this sign-in. Start sign-in again."
+          : "Antigravity sign-in did not finish. Try again.");
+      }
+      if (!ok) process.exitCode = 1;
+    }));
+  antigravity.command("cancel <ticket>").description("Cancel an in-progress Google sign-in attempt")
+    .option("--json", "Print JSON")
+    .action(action(async (rawTicket: string, options: JsonOutputOptions) => {
+      const ticket = antigravityTicket(rawTicket);
+      const result = await createCliRoomSdk(getUrl()).cloudroom.antigravityAuth({ action: "cancel", ticket });
+      if (!outputJson(options, result)) console.log("Sign-in cancelled.");
+    }));
+  antigravity.command("key").description("Read a Gemini API key from stdin, never a command argument")
+    .option("--request-id <uuid>", "Reuse this UUID after an uncertain response")
+    .option("--json", "Print JSON")
+    .action(action(async (options: JsonOutputOptions & { requestId?: string }) => {
+      const requestId = antigravityRequestId(options.requestId);
+      const apiKey = await readPipedSecret("your Gemini API key", "Gemini API key");
+      (await import("../plugin-cli-proxy.js")).allowLongRequests();
+      const result = await createCliRoomSdk(getUrl()).cloudroom.antigravityAuth({ action: "key", requestId, apiKey });
+      const ok = Boolean(result.connected && !result.restart);
+      if (!outputJson(options, result)) {
+        console.log(ok ? "connected"
+          : result.restart ? "Antigravity could not verify this Gemini API key. Try again."
+          : "Antigravity sign-in did not finish. Try again.");
+      }
+      if (!ok) process.exitCode = 1;
+    }));
+  antigravity.command("disconnect").description("Remove the Cloud Antigravity login (leaves local agy login untouched)")
+    .option("--json", "Print JSON")
+    .action(action(async (options: JsonOutputOptions) => {
+      const result = await createCliRoomSdk(getUrl()).cloudroom.antigravityAuth({ action: "disconnect" });
+      if (!outputJson(options, result)) console.log("Antigravity disconnected in Cloud.");
+    }));
   const change = async (update: CloudEnvironmentChange, options: JsonOutputOptions, done: string) => {
     const environment = await createCliRoomSdk(getUrl()).cloudroom.updateEnvironment(update);
     if (!outputJson(options, environment)) console.log(done);

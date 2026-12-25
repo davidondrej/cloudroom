@@ -8,7 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useAppNavigationHost } from "@/lib/app-navigation-host";
+import { useAppNavigationHost } from "@/lib/shell/navigation";
 import { AppFileExternalNavigationHost } from "./AppFileExternalNavigationHost";
 
 const openPreferred = vi.hoisted(() => vi.fn());

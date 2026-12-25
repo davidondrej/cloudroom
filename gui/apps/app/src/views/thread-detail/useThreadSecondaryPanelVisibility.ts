@@ -5,7 +5,7 @@ import type {
   WorkspaceFileTabState,
 } from "@cloudroom/client-core";
 import type { ThreadSecondaryPanel } from "@/components/right-panel/store/tab-model";
-import type { FileOpenerOverride } from "@/lib/plugin-slot-resolvers";
+import type { FileOpenerOverride } from "@/lib/plugins/resolvers";
 
 type ThreadSecondaryPanelThreadId = string | undefined;
 

@@ -18,6 +18,7 @@ import {
   REGISTRY_SKILL_PROVENANCE_FILE_NAME,
   writeRegistrySkillProvenance,
 } from "./registry-skill-provenance.js";
+import { isFakeSkill } from "./skill-safety.js";
 
 const SKILL_FILE_NAME = "SKILL.md";
 const SKILLS_INSTALL_TIMEOUT_MS = 120_000;
@@ -178,7 +179,8 @@ async function fetchGithubTarball(repo: string): Promise<Buffer | null> {
     }).catch(() => null);
     if (!res) return null;
     if (res.status >= 300 && res.status < 400) {
-      void res.body?.cancel();
+      // We discard this body; a failed cancel (e.g. already-errored body) is harmless.
+      void res.body?.cancel().catch(() => {});
       const location = res.headers.get("location");
       if (!location) return null;
       const next = new URL(location, url);
@@ -197,7 +199,8 @@ async function fetchGithubTarball(repo: string): Promise<Buffer | null> {
   if (!response?.ok || !response.body) return null;
   const contentLength = Number(response.headers.get("content-length") ?? 0);
   if (contentLength > MAX_GITHUB_ARCHIVE_BYTES) {
-    void response.body.cancel();
+    // We discard this body; a failed cancel (e.g. already-errored body) is harmless.
+    void response.body.cancel().catch(() => {});
     return null;
   }
   try {
@@ -205,10 +208,10 @@ async function fetchGithubTarball(repo: string): Promise<Buffer | null> {
     let total = 0;
     for await (const chunk of response.body) {
       total += chunk.byteLength;
-      if (total > MAX_GITHUB_ARCHIVE_BYTES) {
-        void response.body.cancel();
-        return null;
-      }
+      // Returning ends the for-await, which cancels the locked stream itself.
+      // Calling body.cancel() here rejects ("ReadableStream is locked") and
+      // crashed the server as an unhandled rejection (#4636).
+      if (total > MAX_GITHUB_ARCHIVE_BYTES) return null;
       chunks.push(chunk);
     }
     return await gunzipAsync(Buffer.concat(chunks, total), {
@@ -624,6 +627,13 @@ export async function installServerRegistrySkill(args: {
       path.join(extractedSkillPath, SKILL_FILE_NAME),
       args.skillId,
     );
+    if (await isFakeSkill(extractedSkillPath)) {
+      throw new ApiError(
+        422,
+        "registry_skill_fake",
+        "It's a fake that installs malware, so Cloudroom blocked it.",
+      );
+    }
     try {
       await copyBoundedSkillTree({
         sourcePath: extractedSkillPath,

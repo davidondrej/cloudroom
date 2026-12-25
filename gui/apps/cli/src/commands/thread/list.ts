@@ -1,7 +1,11 @@
 import { Command } from "commander";
 import { CALLER_PROOF_TIMED_OUT_MESSAGE } from "@cloudroom/config/caller-proof";
 import { threadStatusValues, type ThreadListEntry } from "@cloudroom/domain";
-import { RoomRequestTimeoutError, type RoomSdk } from "@cloudroom/sdk";
+import {
+  RoomHttpError,
+  RoomRequestTimeoutError,
+  type RoomSdk,
+} from "@cloudroom/sdk";
 import { action } from "../../action.js";
 import { CLI_READ_TIMEOUT_MS, createCliRoomSdk } from "../../client.js";
 import { resolveExplicitIdFlag } from "../../context-env.js";
@@ -74,11 +78,11 @@ function createdAfter(a: ThreadListEntry, b: ThreadListEntry): boolean {
 }
 
 /**
- * Every matching thread, a page at a time. Pages go by creation time, which never changes, so a thread that updates
- * meanwhile can't jump over a page boundary, and a new thread only repeats a row (dropped by ID). Threads that leave
- * the list shift later pages forward: if a page no longer reaches back to the last thread seen, step back, never skip.
+ * The pager for a server older than ID pages (#3674): pages go by creation time, which never changes, so a thread that
+ * updates meanwhile can't jump over a page boundary, and a new thread only repeats a row (dropped by ID). Threads that
+ * leave the list shift later pages forward: if a page no longer reaches back to the last thread seen, step back.
  */
-async function listEveryThread(
+async function listEveryThreadByOffset(
   sdk: RoomSdk,
   query: ListQuery,
 ): Promise<ThreadListEntry[]> {
@@ -102,9 +106,59 @@ async function listEveryThread(
     last = page[page.length - 1];
     offset += LIST_PAGE_SIZE - LIST_PAGE_OVERLAP;
   }
+  return [...byId.values()];
+}
+
+// What a server older than ID pages answers to `sort=id`: its query validator's rejection of the sort value.
+const OLD_SORT_REJECTION = 'Invalid option: expected one of "updated"|"created"';
+
+function rejectsIdSort(err: unknown): boolean {
+  return (
+    err instanceof RoomHttpError &&
+    err.status === 400 &&
+    err.code === "invalid_request" &&
+    (err.body as { message?: unknown } | null)?.message === OLD_SORT_REJECTION
+  );
+}
+
+/**
+ * Every matching thread, a page at a time by ID. Each page starts after the last ID seen, a primary-key seek, so the
+ * whole list costs the same per thread however many there are (#4656). IDs never change, so a thread that updates or
+ * leaves the list meanwhile can't shift a later page: none is skipped or repeated.
+ */
+async function listEveryThread(
+  sdk: RoomSdk,
+  query: ListQuery,
+): Promise<ThreadListEntry[]> {
+  let all: ThreadListEntry[] = [];
+  let beforeId: string | undefined;
+  for (;;) {
+    const page = await sdk.threads
+      .list({
+        ...query,
+        sort: "id",
+        limit: LIST_PAGE_SIZE,
+        ...(beforeId ? { beforeId } : {}),
+      })
+      .catch((err: unknown) => {
+        if (beforeId === undefined && rejectsIdSort(err)) return null;
+        throw err;
+      });
+    if (page === null) {
+      all = await listEveryThreadByOffset(sdk, query);
+      break;
+    }
+    all.push(...page);
+    if (page.length < LIST_PAGE_SIZE) break;
+    const lastId = page[page.length - 1]!.id;
+    if (beforeId !== undefined && lastId >= beforeId) {
+      throw new Error("Cloudroom returned thread pages out of order.");
+    }
+    beforeId = lastId;
+  }
   // The order one request for every thread would have: the sort's time, newest first, then ID descending.
   const key = query.sort === "created" ? "createdAt" : "updatedAt";
-  return [...byId.values()].sort(
+  return all.sort(
     (a, b) => b[key] - a[key] || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
   );
 }

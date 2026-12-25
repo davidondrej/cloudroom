@@ -97,7 +97,7 @@ it("lists granted threads in Settings and revokes one on click", async () => {
     platform: "darwin",
     supported: true,
     reason: null,
-    version: "0.73.7",
+    version: "0.84.0",
     installed: true,
     running: false,
     permissions: { accessibility: true, screenRecording: true },
@@ -131,8 +131,8 @@ it("lists granted threads in Settings and revokes one on click", async () => {
   });
 });
 
-// #2891: a stale Accessibility entry keeps trust off after Grant.
-it("explains the stale Accessibility entry after a denied Grant and rechecks", async () => {
+// #2891: a stale entry keeps trust off after Grant. From macOS 27.3 removing it loses a working permission.
+it("shows the App control steps after a denied Grant and rechecks", async () => {
   const settings = (accessibility: boolean) => ({
     hostId: "mac",
     status: {
@@ -164,14 +164,14 @@ it("explains the stale Accessibility entry after a denied Grant and rechecks", a
   expect(slot.queryByRole("button", { name: "Recheck" })).toBeNull();
   fireEvent.click(slot.getByRole("button", { name: "Grant" }));
   await waitFor(() =>
-    expect(slot.getByText(/click − to remove it/)).toBeTruthy(),
+    expect(slot.getByText(/27\.3 or later, don't remove it.*older macOS, remove it with −/)).toBeTruthy(),
   );
   trusted = true;
   fireEvent.click(slot.getByRole("button", { name: "Recheck" }));
   await waitFor(() =>
     expect(slot.queryByRole("button", { name: "Grant" })).toBeNull(),
   );
-  expect(slot.queryByText(/click − to remove it/)).toBeNull();
+  expect(slot.queryByText(/don't remove it/)).toBeNull();
 });
 
 // #2968: only a second instance on a fallback port answers while the default profile is locked.
@@ -235,7 +235,7 @@ it("shows Windows driver status and allowed threads without macOS permission row
             platform: "win32",
             supported: true,
             reason: null,
-            version: "0.73.7",
+            version: "0.84.0",
             installed: false,
             running: false,
             permissions: { accessibility: null, screenRecording: null },
@@ -247,7 +247,7 @@ it("shows Windows driver status and allowed threads without macOS permission row
     },
   );
   await waitFor(() =>
-    expect(slot.getByText(/Cua Driver 0\.73\.7 · downloads on first use/)).toBeTruthy(),
+    expect(slot.getByText(/Cua Driver 0\.84\.0 · downloads on first use/)).toBeTruthy(),
   );
   expect(slot.getByText("Windows QA")).toBeTruthy();
   expect(slot.queryByRole("button", { name: "Grant" })).toBeNull();

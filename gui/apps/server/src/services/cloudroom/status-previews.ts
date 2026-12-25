@@ -5,12 +5,13 @@ import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
 import { ApiError } from "../../errors.js";
 import { CloudroomClient, CloudroomError } from "./client.js";
-import { checkPreviewsNow, helperRunning, helperThreads, macAccess, previewStatus, previewsSetUp, setupPreviews } from "./previews.js";
+import { checkPreviewsNow, helperDevice, helperRunning, helperThreads, macAccess, previewStatus, previewsSetUp, setupPreviews } from "./previews.js";
 import { movedRepos, refreshProjectRemote } from "./project-copy.js";
 import { HOSTED_WEBSITE, publicError, type Capabilities, type CloudroomAccount, type Storage } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { type SandboxTrigger } from "./sandboxes.js";
 import { reportMacHelperDown, reportMacHelperProblem } from "./setup-telemetry.js";
+import { endedByWebsite } from "./signed-out.js";
 import { bindings, recentSandboxProject } from "./store.js";
 import { syncStatus } from "./sync.js";
 import { clearUnsentMinutes, markMinutesSent, unsentMinutes } from "./time-in-app.js";
@@ -189,7 +190,7 @@ export class CloudStatusPreviews {
     // Settings' own reason can name local paths and the user.
     const failed = access !== "off" && this.previewIssue && !await helperRunning(this.rt.host.deps, this.previewFailedAt);
     const problem = failed ? HELPER_NOT_STARTED : status.state === "offline" && status.detail ? status.message : null;
-    const report = { access, problem };
+    const report = { access, problem, device: await helperDevice(this.rt.host.deps) ?? undefined };
     const key = JSON.stringify(report), sent = this.macReports;
     this.macReports = new Map();
     for (const { url, token } of sandboxes) {
@@ -298,7 +299,7 @@ export class CloudStatusPreviews {
         queue_reorder: capabilities.queue_reorder, error: null, usedCloud: lastCloudAt !== null, lastCloudAt, recentThreads,
       };
     } catch (error) {
-      return { ready: false, account, signedOut, selfHosted, projectId, storage, workspaces: false, repository: null, model: null, error: publicError(error) };
+      return { ready: false, account, signedOut, signedOutByWebsite: signedOut && endedByWebsite(this.rt), selfHosted, projectId, storage, workspaces: false, repository: null, model: null, error: publicError(error) };
     }
   }
 }

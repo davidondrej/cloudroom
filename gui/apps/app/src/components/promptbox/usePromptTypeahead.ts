@@ -12,6 +12,10 @@ import {
   type TypeaheadTrigger,
 } from "@cloudroom/client-core";
 import type { PromptMentionResource } from "@cloudroom/domain";
+import {
+  CLOUDROOM_COMMANDS,
+  findStandaloneSlashCommands,
+} from "@cloudroom/server-contract";
 import type { Transaction } from "@tiptap/pm/state";
 import type { Editor } from "@tiptap/react";
 import { recordFeatureUse } from "@/lib/feature-usage";
@@ -734,6 +738,51 @@ export function usePromptTypeahead({
       if (item) apply(item);
       return item;
     },
+    /** A space after the full name of a Cloudroom command (`/swarm`) picks the menu's row for it: ours, or the user's own. */
+    pickTyped: () => {
+      if (
+        active?.kind !== "command" ||
+        !CLOUDROOM_COMMANDS.some(({ name }) => name === commandQuery)
+      ) {
+        return false;
+      }
+      const editor = api.ref.current;
+      if (editor) {
+        const { $from } = editor.state.selection;
+        for (let depth = $from.depth; depth > 0; depth -= 1) {
+          if ($from.node(depth).type.name === "blockquote") return false;
+        }
+        if (editor.isActive("code")) return false;
+        const blocks: string[] = [];
+        editor.state.doc.forEach((node, offset) => {
+          if (offset >= active.to) return;
+          blocks.push(
+            node.type.name === "blockquote"
+              ? ""
+              : editor.state.doc.textBetween(
+                  offset,
+                  Math.min(offset + node.nodeSize, active.to),
+                  "\n",
+                  (leaf) => (leaf.type.name === "hardBreak" ? "\n" : " "),
+                ),
+          );
+        });
+        const before = blocks.join("\n");
+        const match = findStandaloneSlashCommands(before).at(-1);
+        if (
+          !match ||
+          match.name !== commandQuery ||
+          match.end !== before.length
+        ) {
+          return false;
+        }
+      }
+      const item = commands.all.find(
+        (row) => row.kind === "command" && row.name === commandQuery,
+      );
+      if (item) apply(item);
+      return item !== undefined;
+    },
   };
 }
 
@@ -757,6 +806,7 @@ export interface TypeaheadBridge {
   selectNext: () => void;
   selectPrevious: () => void;
   applySelected: () => TypeaheadSuggestion | undefined;
+  pickTyped: () => boolean;
   onEditorFocus: () => void;
   /** @internal Connects the mounted island's latest handlers. */
   connect: (handlers: TypeaheadBridgeTarget | null) => void;
@@ -788,6 +838,7 @@ export function createTypeaheadBridge(): TypeaheadBridge {
     selectNext: () => target?.typeahead.selectNext(),
     selectPrevious: () => target?.typeahead.selectPrevious(),
     applySelected: () => target?.typeahead.applySelected(),
+    pickTyped: () => target?.typeahead.pickTyped() ?? false,
     onEditorFocus: () => {
       if (target?.onEditorFocus) {
         target.onEditorFocus();

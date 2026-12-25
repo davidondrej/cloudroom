@@ -9,17 +9,21 @@ import { COARSE_POINTER_PROMPT_ICON_ACTION_BUTTON_CLASS } from "@cloudroom/share
 import { DropdownMenuItem } from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@cloudroom/shared-ui/popover";
 import { appToast } from "@/components/ui/app-toast";
 import {
   recordPluginComposerActionUse,
   usePluginComposerActionUsage,
-} from "@/lib/plugin-composer-action-usage";
+} from "@/lib/plugins/action-usage";
+import { useComposer, useComposerView } from "@/lib/plugins/composer";
 import type {
   ResolvedComposerAction,
   ResolvedComposerPlusMenuItem,
-} from "@/lib/plugin-slot-resolvers";
-import { useComposer, useComposerView } from "@/lib/plugin-sdk-hooks";
+} from "@/lib/plugins/resolvers";
 import { useResolvedComposerActions } from "./composer-slot-hooks";
 import { PluginIcon } from "./PluginIcon";
 import { PluginSlotMount } from "./PluginSlotMount";
@@ -27,15 +31,14 @@ import {
   composerScopeIdentity,
   useOptionalPluginComposerView,
 } from "./plugin-composer-host";
+import { formatPluginError } from "./plugin-runtime-helpers";
 
-const PLUGIN_COMPOSER_INLINE_PLUGIN_LIMIT = 3;
+const MAX_INLINE_ACTION_PLUGINS = 3;
 
-type PluginComposerActionContribution = ResolvedComposerAction;
-
-interface PluginComposerActionGroup {
-  pluginId: string;
-  actions: readonly PluginComposerActionContribution[];
-  registrationIndex: number;
+interface ActionPluginBucket {
+  readonly pluginId: string;
+  readonly firstIndex: number;
+  readonly entries: ResolvedComposerAction[];
 }
 
 export type PluginComposerPlusMenuContribution = ResolvedComposerPlusMenuItem;
@@ -45,86 +48,133 @@ export interface PluginComposerPlusMenuSelection {
   selectedElement: Element | null;
 }
 
-export function ComposerActionsSlot({
-  view,
-  children,
-  includePluginContributions = true,
-}: {
-  view?: ComposerView;
-  children?: ReactNode;
-  includePluginContributions?: boolean;
-}) {
-  const providedView = useOptionalPluginComposerView();
-  const composerView = view ?? providedView;
-  const actions = useResolvedComposerActions(
-    includePluginContributions ? (composerView?.scope.kind ?? null) : null,
-  );
-  const scopeKey =
-    composerView === undefined
-      ? null
-      : composerScopeIdentity(composerView.scope);
+function groupAndRankActions(
+  contributions: readonly ResolvedComposerAction[],
+  usageByPlugin: Readonly<Record<string, number>>,
+): ActionPluginBucket[] {
+  const buckets = new Map<string, ActionPluginBucket>();
+  for (let idx = 0; idx < contributions.length; idx += 1) {
+    const entry = contributions[idx];
+    const existing = buckets.get(entry.pluginId);
+    if (existing) {
+      existing.entries.push(entry);
+    } else {
+      buckets.set(entry.pluginId, {
+        pluginId: entry.pluginId,
+        firstIndex: idx,
+        entries: [entry],
+      });
+    }
+  }
 
+  return Array.from(buckets.values()).sort((a, b) => {
+    const countDiff =
+      (usageByPlugin[b.pluginId] ?? 0) - (usageByPlugin[a.pluginId] ?? 0);
+    return countDiff !== 0 ? countDiff : a.firstIndex - b.firstIndex;
+  });
+}
+
+function sortByFrozenPluginOrder(
+  buckets: readonly ActionPluginBucket[],
+  frozenOrder: readonly string[],
+): ActionPluginBucket[] {
+  const rank = new Map<string, number>();
+  frozenOrder.forEach((id, position) => rank.set(id, position));
+
+  return [...buckets].sort((a, b) => {
+    const posA = rank.get(a.pluginId) ?? Number.MAX_SAFE_INTEGER;
+    const posB = rank.get(b.pluginId) ?? Number.MAX_SAFE_INTEGER;
+    return posA !== posB ? posA - posB : a.firstIndex - b.firstIndex;
+  });
+}
+
+function ComposerActionBucket({
+  bucket,
+  placement,
+  scopeKey,
+}: {
+  bucket: ActionPluginBucket;
+  placement: "inline" | "overflow";
+  scopeKey: string;
+}) {
   return (
-    <>
-      {actions.length > 0 && scopeKey !== null ? (
-        <PluginComposerActionList actions={actions} scopeKey={scopeKey} />
-      ) : null}
-      {children}
-    </>
+    <div
+      data-plugin-composer-action-plugin={bucket.pluginId}
+      data-plugin-composer-action-placement={placement}
+      className={
+        placement === "inline"
+          ? "contents"
+          : "flex min-w-0 flex-wrap items-center gap-1 rounded-sm px-1 py-0.5"
+      }
+      onClickCapture={() => recordPluginComposerActionUse(bucket.pluginId)}
+    >
+      {bucket.entries.map(({ key, pluginId, customizationId, action }) => {
+        const ActionControl = action.component;
+        return (
+          <div
+            key={`${key}/${scopeKey}`}
+            data-plugin-composer-action=""
+            className="flex h-9 max-h-9 shrink-0 items-center overflow-hidden"
+          >
+            <PluginSlotMount
+              pluginId={pluginId}
+              slotKind="composerAction"
+              slotId={`${customizationId}/${action.id}`}
+              crashFallback={<></>}
+            >
+              <ActionControl />
+            </PluginSlotMount>
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
-function PluginComposerActionList({
-  actions,
+function ComposerActionBar({
+  contributions,
   scopeKey,
 }: {
-  actions: readonly PluginComposerActionContribution[];
+  contributions: readonly ResolvedComposerAction[];
   scopeKey: string;
 }) {
   const usageCounts = usePluginComposerActionUsage();
-  const orderedGroups = useMemo(
-    () => orderActionGroups(actions, usageCounts),
-    [actions, usageCounts],
+  const rankedBuckets = useMemo(
+    () => groupAndRankActions(contributions, usageCounts),
+    [contributions, usageCounts],
   );
-  const [overflowOpen, setOverflowOpen] = useState(false);
-  const [openPluginOrder, setOpenPluginOrder] = useState<
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [frozenPluginIds, setFrozenPluginIds] = useState<
     readonly string[] | null
   >(null);
-  const presentedGroups = useMemo(
-    () =>
-      overflowOpen && openPluginOrder !== null
-        ? preserveOpenPluginOrder(orderedGroups, openPluginOrder)
-        : orderedGroups,
-    [openPluginOrder, orderedGroups, overflowOpen],
-  );
-  const inlineGroups = presentedGroups.slice(
-    0,
-    PLUGIN_COMPOSER_INLINE_PLUGIN_LIMIT,
-  );
-  const overflowGroups = presentedGroups.slice(
-    PLUGIN_COMPOSER_INLINE_PLUGIN_LIMIT,
-  );
+
+  const displayedBuckets = useMemo(() => {
+    if (!menuOpen || frozenPluginIds === null) return rankedBuckets;
+    return sortByFrozenPluginOrder(rankedBuckets, frozenPluginIds);
+  }, [frozenPluginIds, menuOpen, rankedBuckets]);
+
+  const inlineBuckets = displayedBuckets.slice(0, MAX_INLINE_ACTION_PLUGINS);
+  const overflowBuckets = displayedBuckets.slice(MAX_INLINE_ACTION_PLUGINS);
+
+  const handleOverflowToggle = (nextOpen: boolean) => {
+    setMenuOpen(nextOpen);
+    setFrozenPluginIds(
+      nextOpen ? rankedBuckets.map((bucket) => bucket.pluginId) : null,
+    );
+  };
 
   return (
     <>
-      {inlineGroups.map((group) => (
-        <PluginComposerActionGroupMount
-          key={group.pluginId}
-          group={group}
+      {inlineBuckets.map((bucket) => (
+        <ComposerActionBucket
+          key={bucket.pluginId}
+          bucket={bucket}
           placement="inline"
           scopeKey={scopeKey}
         />
       ))}
-      {overflowGroups.length > 0 ? (
-        <Popover
-          open={overflowOpen}
-          onOpenChange={(open) => {
-            setOverflowOpen(open);
-            setOpenPluginOrder(
-              open ? orderedGroups.map((group) => group.pluginId) : null,
-            );
-          }}
-        >
+      {overflowBuckets.length > 0 ? (
+        <Popover open={menuOpen} onOpenChange={handleOverflowToggle}>
           <PopoverTrigger asChild>
             <Button
               type="button"
@@ -149,10 +199,10 @@ function PluginComposerActionList({
             className="max-h-[min(24rem,calc(100dvh-4rem))] w-max max-w-[min(28rem,calc(100vw-2rem))] overflow-y-auto p-1.5"
           >
             <div className="flex flex-col gap-1">
-              {overflowGroups.map((group) => (
-                <PluginComposerActionGroupMount
-                  key={group.pluginId}
-                  group={group}
+              {overflowBuckets.map((bucket) => (
+                <ComposerActionBucket
+                  key={bucket.pluginId}
+                  bucket={bucket}
                   placement="overflow"
                   scopeKey={scopeKey}
                 />
@@ -165,85 +215,88 @@ function PluginComposerActionList({
   );
 }
 
-function PluginComposerActionGroupMount({
-  group,
-  placement,
-  scopeKey,
+export function ComposerActionsSlot({
+  view,
+  children,
+  includePluginContributions = true,
 }: {
-  group: PluginComposerActionGroup;
-  placement: "inline" | "overflow";
-  scopeKey: string;
+  view?: ComposerView;
+  children?: ReactNode;
+  includePluginContributions?: boolean;
 }) {
+  const inheritedView = useOptionalPluginComposerView();
+  const activeView = view ?? inheritedView;
+  const scopeKind = includePluginContributions
+    ? (activeView?.scope.kind ?? null)
+    : null;
+  const contributions = useResolvedComposerActions(scopeKind);
+  const scopeKey = activeView ? composerScopeIdentity(activeView.scope) : null;
+
   return (
-    <div
-      data-plugin-composer-action-plugin={group.pluginId}
-      data-plugin-composer-action-placement={placement}
-      className={
-        placement === "inline"
-          ? "contents"
-          : "flex min-w-0 flex-wrap items-center gap-1 rounded-sm px-1 py-0.5"
-      }
-      onClickCapture={() => recordPluginComposerActionUse(group.pluginId)}
-    >
-      {group.actions.map(({ key, pluginId, customizationId, action }) => (
-        <div
-          key={`${key}/${scopeKey}`}
-          data-plugin-composer-action=""
-          className="flex h-9 max-h-9 shrink-0 items-center overflow-hidden"
-        >
-          <PluginSlotMount
-            pluginId={pluginId}
-            slotKind="composerAction"
-            slotId={`${customizationId}/${action.id}`}
-            crashFallback={<></>}
-          >
-            <action.component />
-          </PluginSlotMount>
-        </div>
-      ))}
-    </div>
+    <>
+      {contributions.length > 0 && scopeKey !== null ? (
+        <ComposerActionBar contributions={contributions} scopeKey={scopeKey} />
+      ) : null}
+      {children}
+    </>
   );
 }
 
-function orderActionGroups(
-  actions: readonly PluginComposerActionContribution[],
-  usageCounts: Readonly<Record<string, number>>,
-): PluginComposerActionGroup[] {
-  const groupsByPluginId = new Map<string, PluginComposerActionGroup>();
-  actions.forEach((action, registrationIndex) => {
-    const existing = groupsByPluginId.get(action.pluginId);
-    if (existing) {
-      groupsByPluginId.set(action.pluginId, {
-        ...existing,
-        actions: [...existing.actions, action],
-      });
-      return;
+function PlusMenuEntryInner({
+  pluginId,
+  item,
+  onSelected,
+  className,
+  iconClassName,
+}: {
+  pluginId: string;
+  item: ComposerPlusMenuItem;
+  onSelected(selection: PluginComposerPlusMenuSelection): void;
+  className?: string;
+  iconClassName?: string;
+}) {
+  "use no memo"; // The compiler can't see that a handle's draft changes: the handle stays the same.
+  const composer = useComposer();
+  const view = useComposerView();
+  const disabledContext = { ...composer, draft: composer.draft, run: view.run };
+  const isDisabled =
+    typeof item.disabled === "function"
+      ? item.disabled(disabledContext)
+      : item.disabled;
+
+  const invokeItem = async (): Promise<void> => {
+    try {
+      await item.run({ composer, view } as { composer: PluginComposerApi });
+    } catch (failure) {
+      const reason = formatPluginError(failure);
+      console.error(
+        `[plugin:${pluginId}] composer plus-menu item "${item.id}" failed: ${reason}`,
+        failure,
+      );
+      appToast.error("Plugin action failed", { description: reason });
     }
-    groupsByPluginId.set(action.pluginId, {
-      pluginId: action.pluginId,
-      actions: [action],
-      registrationIndex,
-    });
-  });
-  return [...groupsByPluginId.values()].sort(
-    (left, right) =>
-      (usageCounts[right.pluginId] ?? 0) - (usageCounts[left.pluginId] ?? 0) ||
-      left.registrationIndex - right.registrationIndex,
-  );
-}
+  };
 
-function preserveOpenPluginOrder(
-  groups: readonly PluginComposerActionGroup[],
-  pluginOrder: readonly string[],
-): PluginComposerActionGroup[] {
-  const orderByPluginId = new Map(
-    pluginOrder.map((pluginId, index) => [pluginId, index]),
-  );
-  return [...groups].sort(
-    (left, right) =>
-      (orderByPluginId.get(left.pluginId) ?? Number.MAX_SAFE_INTEGER) -
-        (orderByPluginId.get(right.pluginId) ?? Number.MAX_SAFE_INTEGER) ||
-      left.registrationIndex - right.registrationIndex,
+  return (
+    <DropdownMenuItem
+      disabled={isDisabled}
+      aria-description={item.description}
+      className={className}
+      onSelect={() => {
+        onSelected({
+          restoreComposerFocus: () => composer.focus(),
+          selectedElement: document.activeElement,
+        });
+        void invokeItem();
+      }}
+    >
+      <PluginIcon
+        pluginId={pluginId}
+        icon={item.icon ?? null}
+        className={iconClassName}
+      />
+      {item.label}
+    </DropdownMenuItem>
   );
 }
 
@@ -267,7 +320,7 @@ export function PluginComposerPlusMenuEntry({
       slotId={`${customizationId}/${item.id}`}
       crashFallback={<></>}
     >
-      <PluginComposerPlusMenuEntryContent
+      <PlusMenuEntryInner
         pluginId={pluginId}
         item={item}
         onSelected={onSelected}
@@ -275,62 +328,5 @@ export function PluginComposerPlusMenuEntry({
         iconClassName={iconClassName}
       />
     </PluginSlotMount>
-  );
-}
-
-function PluginComposerPlusMenuEntryContent({
-  pluginId,
-  item,
-  onSelected,
-  className,
-  iconClassName,
-}: {
-  pluginId: string;
-  item: ComposerPlusMenuItem;
-  onSelected(selection: PluginComposerPlusMenuSelection): void;
-  className?: string;
-  iconClassName?: string;
-}) {
-  const composer = useComposer();
-  const view = useComposerView();
-  const composerOrView = { ...composer, draft: composer.draft, run: view.run };
-  const disabled =
-    typeof item.disabled === "function"
-      ? item.disabled(composerOrView)
-      : item.disabled;
-
-  const run = async () => {
-    try {
-      await item.run({ composer, view } as { composer: PluginComposerApi });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error(
-        `[plugin:${pluginId}] composer plus-menu item "${item.id}" failed: ${message}`,
-        error,
-      );
-      appToast.error(`Plugin action failed`, { description: message });
-    }
-  };
-
-  return (
-    <DropdownMenuItem
-      disabled={disabled}
-      aria-description={item.description}
-      className={className}
-      onSelect={() => {
-        onSelected({
-          restoreComposerFocus: () => composer.focus(),
-          selectedElement: document.activeElement,
-        });
-        void run();
-      }}
-    >
-      <PluginIcon
-        pluginId={pluginId}
-        icon={item.icon ?? null}
-        className={iconClassName}
-      />
-      {item.label}
-    </DropdownMenuItem>
   );
 }

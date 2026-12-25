@@ -12,6 +12,7 @@ const {
   findCliExecutable,
   isClaudeNpmPlaceholder,
   resolvePortableCommand,
+  resolveWindowsCommandFile,
   resolveWindowsShim,
 } = await import("../src/index.js");
 
@@ -108,7 +109,7 @@ it("runs an exe-target shim's exe directly", () => {
   });
 });
 
-it("leaves an earlier exe, a cwd command, and an unreadable shim alone, as cross-spawn picks them", () => {
+it("leaves an earlier PATH exe and an unreadable shim alone, while ignoring cwd commands", () => {
   const unchanged = { command: "pi", args: [] };
   const npm = dir({ "pi.cmd": PI_CMD });
   const bun = dir({ "pi.exe": "" });
@@ -121,22 +122,31 @@ it("leaves an earlier exe, a cwd command, and an unreadable shim alone, as cross
   const project = dir({ "pi.exe": "" });
   expect(
     resolveWindowsShim({ ...unchanged, cwd: project, env: { PATH: npm } }),
-  ).toEqual(unchanged);
-  // cross-spawn searches with the child's PATHEXT, as cmd.exe does (upper-case names match on POSIX hosts too).
+  ).toEqual({
+    command: join(npm, "node.exe"),
+    args: [join(npm, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js")],
+  });
+  // Searches PATH with the child's PATHEXT (upper-case names match on POSIX hosts too), never cwd.
   const upperNpm = dir({ "pi.CMD": PI_CMD });
+  const upperBun = dir({ "pi.EXE": "" });
   const upperProject = dir({ "pi.EXE": "" });
-  const pathextCwd = { ...unchanged, cwd: upperProject };
   expect(
-    resolveWindowsShim({ ...pathextCwd, env: { PATH: upperNpm, PATHEXT: ".CMD" } }),
+    resolveWindowsShim({ ...unchanged, cwd: upperProject, env: { PATH: `${upperBun};${upperNpm}`, PATHEXT: ".CMD" } }),
   ).toEqual({
     command: join(upperNpm, "node.exe"),
     args: [join(upperNpm, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js")],
   });
-  // Windows' default PATHEXT lists .EXE before .CMD.
+  // Windows' default PATHEXT lists .EXE before .CMD on PATH, while still ignoring cwd's .EXE.
   const windowsDefault = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
   expect(
-    resolveWindowsShim({ ...pathextCwd, env: { PATH: upperNpm, PATHEXT: windowsDefault } }),
+    resolveWindowsShim({ ...unchanged, cwd: upperProject, env: { PATH: `${upperBun};${upperNpm}`, PATHEXT: windowsDefault } }),
   ).toEqual(unchanged);
+  expect(
+    resolveWindowsShim({ ...unchanged, cwd: upperProject, env: { PATH: upperNpm, PATHEXT: windowsDefault } }),
+  ).toEqual({
+    command: join(upperNpm, "node.exe"),
+    args: [join(upperNpm, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js")],
+  });
   const broken = dir({ "pi.cmd": "<dir>" });
   expect(resolveWindowsShim({ ...unchanged, env: { PATH: broken } })).toEqual(
     unchanged,
@@ -184,7 +194,7 @@ it("leaves any shim but npm's exact templates alone", () => {
   }
 });
 
-it("leaves cwd's extensionless command alone when PATHEXT has an empty entry, as cross-spawn does", () => {
+it("ignores cwd's extensionless command even when PATHEXT has an empty entry", () => {
   vi.stubEnv("PATHEXT", ".exe;.cmd;");
   const project = dir({ pi: "#!/usr/bin/env node\nconsole.log(1)\n" });
   const npm = dir({ "pi.cmd": PI_CMD });
@@ -193,9 +203,12 @@ it("leaves cwd's extensionless command alone when PATHEXT has an empty entry, as
       command: "pi",
       args: [],
       cwd: project,
-      env: { PATH: npm },
+      env: { PATH: npm, PATHEXT: ".exe;.cmd;" },
     }),
-  ).toEqual({ command: "pi", args: [] });
+  ).toEqual({
+    command: join(npm, "node.exe"),
+    args: [join(npm, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js")],
+  });
 });
 
 it("finds a command in a quoted PATH entry", () => {
@@ -203,6 +216,35 @@ it("finds a command in a quoted PATH entry", () => {
   expect(
     resolvePortableCommand("npm.cmd", { env: { PATH: `"${nodejs}"` } }),
   ).toBe(join(nodejs, "npm.cmd"));
+});
+
+it("resolveWindowsCommandFile searches PATH only for bare names, never cwd or relative PATH entries", () => {
+  const project = dir({ "pi.cmd": PI_CMD, "node.exe": "" });
+  const relBin = join(project, "bin");
+  mkdirSync(relBin);
+  writeFileSync(join(relBin, "pi.cmd"), PI_CMD);
+  const npm = dir({ "pi.cmd": PI_CMD });
+  const nodejs = dir({ "node.exe": "" });
+
+  // Clean PATH: must ignore project/pi.cmd and project/node.exe in cwd.
+  expect(
+    resolveWindowsCommandFile({ command: "pi", cwd: project, env: { PATH: npm } }),
+  ).toBe(join(npm, "pi.cmd"));
+  expect(
+    resolveWindowsCommandFile({
+      command: "node",
+      cwd: project,
+      env: { PATH: `${npm};${nodejs}` },
+    }),
+  ).toBe(join(nodejs, "node.exe"));
+
+  // Relative PATH entries (`.` and `bin`) and missing PATH commands never fall back to cwd.
+  expect(
+    resolveWindowsCommandFile({ command: "pi", cwd: project, env: { PATH: ".;bin" } }),
+  ).toBeUndefined();
+  expect(
+    resolveWindowsCommandFile({ command: "node", cwd: project, env: { PATH: "" } }),
+  ).toBeUndefined();
 });
 
 it("skips npm's claude.cmd when it runs the unfinished Claude stub (#1148)", () => {

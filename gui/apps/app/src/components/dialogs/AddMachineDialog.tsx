@@ -8,6 +8,7 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@cloudroom/shared-ui/dialog";
@@ -20,10 +21,10 @@ import { MachineAccessControls } from "@/components/settings/MachineAccessSettin
 import { useHosts } from "@/hooks/queries/host-queries";
 import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
-import { useClipboardCopy } from "@/lib/clipboard";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { getSettingsMachineRoutePath } from "@/lib/route-paths";
-import { sdk } from "@/lib/sdk";
+import { useClipboardCopy } from "@/lib/composer/clipboard";
+import { getMutationErrorMessage } from "@/lib/display/errors";
+import { getSettingsMachineRoutePath } from "@cloudroom/client-core";
+import { sdk } from "@/lib/net/sdk";
 
 const POLL_INTERVAL_MS = 1_000;
 
@@ -274,11 +275,11 @@ export function MachineAccessGate({
             Couldn’t check whether machines can reach this server.
           </DialogDescription>
         </DialogHeader>
-        <div className="flex justify-end">
-          <Button variant="outline" size="sm" onClick={state.onRetry}>
+        <DialogFooter>
+          <Button variant="secondary" onClick={state.onRetry}>
             Try again
           </Button>
-        </div>
+        </DialogFooter>
       </>
     );
   }
@@ -291,7 +292,7 @@ export function MachineAccessGate({
           address it should use.
         </DialogDescription>
       </DialogHeader>
-      {children}
+      <div className="[&_a]:rounded-full">{children}</div>
     </>
   );
 }
@@ -394,11 +395,11 @@ export function ManualMachineSetupView({
       </DialogHeader>
       {methodPicker}
       {errorMessage !== null && (
-        <div className="flex justify-end">
-          <Button variant="outline" size="sm" onClick={onRetry}>
+        <DialogFooter>
+          <Button variant="secondary" onClick={onRetry}>
             Try again
           </Button>
-        </div>
+        </DialogFooter>
       )}
       {command !== null && (
         <MachineLaunchCommand

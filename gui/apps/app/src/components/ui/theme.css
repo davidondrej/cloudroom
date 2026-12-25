@@ -20,6 +20,7 @@
  * group element itself instead.
  */
 @custom-variant tab-pill-close-focus-visible (:where(.group\/tab-pill):has([data-tab-pill-close]:focus-visible) &);
+@custom-variant pr-close-focus-visible (:where(.group\/pr):has(button:focus-visible) &);
 
 @theme inline {
   --color-background: var(--background);
@@ -613,13 +614,6 @@
     --room-sidebar-sticky-tier-shield-bottom-height: var(
       --room-sidebar-sticky-child-row-gap
     );
-  }
-
-  [data-sidebar-sticky-stack]
-    [data-sidebar-sticky-project-item]
-    > :not([hidden])
-    ~ :not([hidden]) {
-    margin-top: var(--room-sidebar-sticky-row-gap);
   }
 
   /* Section-variant trees (Pinned, projectless Threads) have no project tier:
@@ -1387,13 +1381,6 @@
     animation: harness-fusion-strip var(--fusion-duration) steps(var(--spinner-frames)) infinite;
   }
 
-  /* The phone's running pill: lime pixels at rest, so the grid reads as running in every frame and the wave runs
-     brighter across it. */
-  .working-grid-lit i::before {
-    background: var(--primary);
-    opacity: 0.4;
-  }
-
   /*
    * A subagent's smaller cousin of the grid above: 2x2 pixels, lit one after
    * another clockwise. `--n` is a cell's place in the orbit; `--o` shifts the
@@ -1448,6 +1435,20 @@
 
   .subagent-grid.is-waiting i::after {
     background: var(--muted-foreground);
+  }
+
+  /* A sidebar row that burns credits fast: whichever loader it shows is red. */
+  .room-credit-burn {
+    --room-working: var(--destructive);
+  }
+
+  .room-credit-burn .subagent-grid.is-waiting {
+    opacity: 1;
+  }
+
+  .room-credit-burn .subagent-grid.is-waiting i::before,
+  .room-credit-burn .subagent-grid.is-waiting i::after {
+    background: var(--destructive);
   }
 
   /*

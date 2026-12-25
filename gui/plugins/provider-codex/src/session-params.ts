@@ -1,26 +1,32 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
+  buildShellEnvOverrides,
+  experimental_privateDataPaths as privateDataPaths,
   jsonValueSchema,
-  type PermissionEscalation,
   type PromptInput,
   type ReasoningLevel,
   type RuntimePermissionPolicy,
   type ServiceTier,
-  buildShellEnvOverrides,
-  experimental_privateDataPaths as privateDataPaths,
 } from "@cloudroom/plugin-sdk/provider-bridge";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import type { ReasoningEffort as CodexReasoningEffort } from "./generated/codex-app-server/schema/ReasoningEffort.js";
 import type { JsonValue } from "./generated/codex-app-server/schema/serde_json/JsonValue.js";
-import type { SandboxPolicy } from "./generated/codex-app-server/schema/v2/SandboxPolicy.js";
+import type { ApprovalsReviewer } from "./generated/codex-app-server/schema/v2/ApprovalsReviewer.js";
+import type { AskForApproval } from "./generated/codex-app-server/schema/v2/AskForApproval.js";
 import type { DynamicToolSpec } from "./generated/codex-app-server/schema/v2/DynamicToolSpec.js";
 import type { SandboxMode as CodexSandboxMode } from "./generated/codex-app-server/schema/v2/SandboxMode.js";
+import type { SandboxPolicy } from "./generated/codex-app-server/schema/v2/SandboxPolicy.js";
 import type { ThreadStartParams } from "./generated/codex-app-server/schema/v2/ThreadStartParams.js";
 import type { UserInput as CodexUserInput } from "./generated/codex-app-server/schema/v2/UserInput.js";
-import type { AskForApproval } from "./generated/codex-app-server/schema/v2/AskForApproval.js";
-import type { ApprovalsReviewer } from "./generated/codex-app-server/schema/v2/ApprovalsReviewer.js";
+import {
+  gitWritableRootsForWorkspace,
+  isPathContainedWithin,
+  resolveRealDirectory,
+} from "./git-writable-roots.js";
 import { mapRoomReasoningLevelToCodex } from "./models.js";
+
+export { gitWritableRootsForWorkspace };
 
 export type CodexSessionOptions = {
   model?: string;
@@ -33,17 +39,14 @@ export type CodexSessionOptions = {
   envVars?: Record<string, string>;
 } & RuntimePermissionPolicy;
 
-interface CodexPermissionSettings {
-  approvalPolicy: AskForApproval;
-  approvalsReviewer: ApprovalsReviewer;
-  sandbox: CodexSandboxMode;
-  sandboxPolicy: SandboxPolicy;
-}
-
 export interface CodexThreadPermissionSettings {
   approvalPolicy: AskForApproval;
   approvalsReviewer: ApprovalsReviewer;
   sandbox: CodexSandboxMode;
+}
+
+interface CodexFullPermissionSettings extends CodexThreadPermissionSettings {
+  sandboxPolicy: SandboxPolicy;
 }
 
 export type RoomThreadStartParams = ThreadStartParams & {
@@ -67,76 +70,89 @@ export type RoomThreadForkParams = {
   dynamicTools?: DynamicToolSpec[];
 };
 
-interface ToCodexPermissionSettingsArgs {
-  additionalWorkspaceWriteRoots: readonly string[];
-  gitWritableRoots: readonly string[];
-  options: CodexSessionOptions;
+export interface CodexManagedRequirements {
+  allowedApprovalPolicies?: readonly unknown[] | null;
+  allowedApprovalsReviewers?: readonly unknown[] | null;
+  allowedSandboxModes?: readonly unknown[] | null;
+  autoReview?: { requiredOnModels?: readonly string[] | null } | null;
 }
 
-interface BuildCodexConfigArgs {
-  additionalWorkspaceWriteRoots: readonly string[];
-  /** The session's folder, which its sandbox can write. */
-  cwd?: string;
-  gitWritableRoots: readonly string[];
-  options?: CodexSessionOptions;
-  threadId: string;
+export interface CodexShellEnvironmentFilters {
+  include_only?: string[] | null;
+  filters?: Record<string, string> | null;
 }
 
-interface RealpathContainedDirectoryArgs {
-  candidatePath: string;
-  trustedParentPath: string;
-}
+// Guidance injected into developer instructions for Codex-specific runtime behaviors:
+// - ADR 0108 / #885: Codex 0.153-0.162 exposes request_user_input_async with no user channel.
+// - #1294: Workspace sandbox keeps .agents and .codex read-only during git branch operations.
+// - #1805: Windows sandbox grants install-folder read access lazily, delaying room-cli discovery.
+// - #1456: Full Access (approval "never") cannot prompt when a Codex .rules entry requires approval.
+const NOTE_PLAIN_CHAT =
+  "request_user_input and request_user_input_async don't reach the user; ask in plain chat instead.";
 
-interface RegularFileInsideDirectoryArgs {
-  filePath: string;
-  trustedParentPath: string;
-}
+const NOTE_READ_ONLY_GIT =
+  "Your sandbox keeps .agents and .codex read-only. git switch, checkout, reset, merge, pull or stash can leave old files there even with exit 0, so run them with escalation. Record git status --porcelain first. After a sandboxed command, preserve pre-existing edits and staged changes, inspect .agents and .codex against that command's intended result, and fix only verified stale files before committing. For merge, pull or stash recovery, do not restore from HEAD or clean; that can discard intended changes. If the intended state is unclear, stop and tell the user.";
 
-interface AddRefWritableRootsArgs {
-  commonDir: string;
-  headRef: string | null;
-  writableRoots: string[];
-}
+const NOTE_WINDOWS_ROOM_CLI =
+  "On Windows, Codex's sandbox can take minutes to get read access to Cloudroom's install folder. If room-cli or room-cli.cmd is \"not recognized\" inside the sandbox, rerun the same command with escalation instead of retrying or giving up.";
 
-interface AddDetachedHeadWritableRootsArgs {
-  commonDir: string;
-  writableRoots: string[];
-}
+const NOTE_APPROVAL_NEVER =
+  "This permission mode can't ask the user for approval. If a command fails with \"approval required by policy, but AskForApproval is set to Never\", a Codex rule requires approval for that command. Do not retry or work around it. Tell the user that a Codex rule needs approval: they can switch this thread to Manual and send again to approve it themselves, use Auto to let Codex's automatic review decide, or change that rule.";
 
-interface AddOptionalContainedDirectoryArgs extends RealpathContainedDirectoryArgs {
-  writableRoots: string[];
-}
+const SHELL_ENV_SET_PREFIX = "shell_environment_policy.set.";
 
-interface LinkedWorktreeGitDirBelongsToWorkspaceArgs {
-  gitDir: string;
-  workspaceGitFile: string;
-  workspacePath: string;
-}
+const IDENTITY_ENV_NAMES = [
+  "ROOM_THREAD_ID",
+  "ROOM_THREAD_STORAGE",
+  "ROOM_PROJECT_ID",
+  "ROOM_ENVIRONMENT_ID",
+] as const;
 
-interface ContainedDirectoryResult {
-  path: string;
-  status: "contained";
-}
+// Codex.app bundled browser/CUA plugins depend on Codex.app's local host (#3770).
+const BUNDLED_APP_HOST_PLUGINS = [
+  "browser",
+  "chrome",
+  "chrome-dev",
+  "chrome-internal",
+  "computer-use",
+  "unified-computer-use",
+] as const;
 
-interface MissingDirectoryResult {
-  status: "missing";
-}
+const DENY_PROFILE_NAME = "cloudroom";
+const CALLER_PROOFS_SEGMENT = "caller-proofs";
+const SERVER_KEY_SEGMENT = "server-key";
 
-interface EscapedDirectoryResult {
-  status: "escaped";
-}
+const ROOM_MODE_PROFILES: ReadonlyArray<{
+  readonly label: string;
+  readonly settings: CodexThreadPermissionSettings;
+}> = [
+  {
+    label: "Manual",
+    settings: {
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+      sandbox: "workspace-write",
+    },
+  },
+  {
+    label: "Auto",
+    settings: {
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+      sandbox: "workspace-write",
+    },
+  },
+  {
+    label: "Full Access",
+    settings: {
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      sandbox: "danger-full-access",
+    },
+  },
+];
 
-type RealpathContainedDirectoryResult =
-  | ContainedDirectoryResult
-  | MissingDirectoryResult
-  | EscapedDirectoryResult;
-
-type GitHeadState =
-  | { type: "detached" }
-  | { ref: string; type: "ref" }
-  | { type: "unsafe" };
-
-interface CodexInstructionSource {
+export function resolveCodexInstructionOverrides(source: {
   approvalPolicy?: AskForApproval;
   instructionMode: "append" | "replace";
   platform?: NodeJS.Platform;
@@ -144,411 +160,51 @@ interface CodexInstructionSource {
     instructions?: string;
     permissionScope?: CodexSessionOptions["permissionScope"];
   };
-}
-
-interface CodexInstructionOverrides {
+}): {
   baseInstructions?: ThreadStartParams["baseInstructions"];
   developerInstructions?: ThreadStartParams["developerInstructions"];
-}
+} {
+  const sections: string[] = [NOTE_PLAIN_CHAT];
+  const isWorkspace = source.options.permissionScope === "workspace";
+  const targetPlatform = source.platform ?? process.platform;
 
-// ADR 0108. Codex 0.153-0.162 offers request_user_input_async despite the config
-// keys below; it returns accepted:true though no question reaches the user (#885).
-const CODEX_PLAIN_CHAT =
-  "request_user_input and request_user_input_async don't reach the user; ask in plain chat instead.";
+  if (isWorkspace) {
+    sections.push(NOTE_READ_ONLY_GIT);
+    if (targetPlatform === "win32") {
+      sections.push(NOTE_WINDOWS_ROOM_CLI);
+    }
+  }
+  if (source.approvalPolicy === "never") {
+    sections.push(NOTE_APPROVAL_NEVER);
+  }
 
-// #1294. The workspace sandbox keeps .agents and .codex read-only, so in a linked
-// worktree git can half finish a branch change and still exit 0.
-const CODEX_READ_ONLY_GIT =
-  "Your sandbox keeps .agents and .codex read-only. git switch, checkout, reset, merge, pull or stash can leave old files there even with exit 0, so run them with escalation. Record git status --porcelain first. After a sandboxed command, preserve pre-existing edits and staged changes, inspect .agents and .codex against that command's intended result, and fix only verified stale files before committing. For merge, pull or stash recovery, do not restore from HEAD or clean; that can discard intended changes. If the intended state is unclear, stop and tell the user.";
-
-// #1805. Codex's Windows sandbox grants itself read access to the user profile
-// in the background, minutes after the first command, so room-cli can't be found yet.
-const CODEX_WINDOWS_ROOM_CLI =
-  "On Windows, Codex's sandbox can take minutes to get read access to Cloudroom's install folder. If room-cli or room-cli.cmd is \"not recognized\" inside the sandbox, rerun the same command with escalation instead of retrying or giving up.";
-
-// #1456. With approval "never" (Full Access), Codex rejects any command that a
-// prompt rule matches (user, project or managed .rules), and the model can't ask.
-const CODEX_NEVER_ASKS =
-  "This permission mode can't ask the user for approval. If a command fails with \"approval required by policy, but AskForApproval is set to Never\", a Codex rule requires approval for that command. Do not retry or work around it. Tell the user that a Codex rule needs approval: they can switch this thread to Manual and send again to approve it themselves, use Auto to let Codex's automatic review decide, or change that rule.";
-
-export function resolveCodexInstructionOverrides(
-  command: CodexInstructionSource,
-): CodexInstructionOverrides {
-  const notes = [
-    CODEX_PLAIN_CHAT,
-    ...(command.options.permissionScope === "workspace"
-      ? [CODEX_READ_ONLY_GIT]
-      : []),
-    ...(command.options.permissionScope === "workspace" &&
-    (command.platform ?? process.platform) === "win32"
-      ? [CODEX_WINDOWS_ROOM_CLI]
-      : []),
-    ...(command.approvalPolicy === "never" ? [CODEX_NEVER_ASKS] : []),
-  ].join("\n\n");
-  const instructions = command.options.instructions?.trim();
-  if (instructions && command.instructionMode === "replace") {
-    return { baseInstructions: instructions, developerInstructions: notes };
+  const preamble = sections.join("\n\n");
+  const custom = source.options.instructions?.trim();
+  if (custom && source.instructionMode === "replace") {
+    return { baseInstructions: custom, developerInstructions: preamble };
   }
   return {
-    developerInstructions: instructions ? `${notes}\n\n${instructions}` : notes,
+    developerInstructions: custom ? `${preamble}\n\n${custom}` : preamble,
   };
 }
 
-// Codex makes a command's own TMPDIR writable, and a repo's
-// `.codex/config.toml` can set it to any folder, even one above the data
-// folder (#4449). So Codex skips TMPDIR, and these temp folders, the ones
-// Cloudroom knows, are writable roots instead.
+// Skip untrusted TMPDIR overrides from repo configs (#4449) and explicitly grant known temp roots.
 export function codexTempRoots(
   envVars: Record<string, string> | undefined,
 ): string[] {
-  const custom = envVars?.TMPDIR?.trim();
-  return [
-    ...new Set([
-      os.tmpdir(),
-      ...(custom && path.isAbsolute(custom) ? [custom] : []),
-    ]),
-  ];
-}
-
-function toWorkspaceWriteCodexSandboxPolicy(
-  writableRoots: readonly string[],
-  envVars: Record<string, string> | undefined,
-): SandboxPolicy {
-  return {
-    type: "workspaceWrite",
-    writableRoots: [...new Set([...writableRoots, ...codexTempRoots(envVars)])],
-    networkAccess: true,
-    excludeTmpdirEnvVar: true,
-    excludeSlashTmp: false,
-  };
-}
-
-function toEscalationApprovalPolicy(
-  escalation: PermissionEscalation,
-): AskForApproval {
-  return escalation === "deny" ? "never" : "on-request";
-}
-
-function toWorkspaceApprovalPolicy(options: {
-  approvalReviewer: "automatic" | "user";
-  permissionEscalation: PermissionEscalation;
-}): AskForApproval {
-  if (options.approvalReviewer === "automatic") {
-    return "on-request";
+  const roots = new Set<string>([os.tmpdir()]);
+  const configured = envVars?.TMPDIR?.trim();
+  if (configured && path.isAbsolute(configured)) {
+    roots.add(configured);
   }
-  return toEscalationApprovalPolicy(options.permissionEscalation);
-}
-
-function readTextFileIfPresent(filePath: string): string | null {
-  try {
-    return fs.readFileSync(filePath, "utf8");
-  } catch {
-    return null;
-  }
-}
-
-function realpathDirectoryIfPresent(directoryPath: string): string | null {
-  try {
-    if (!fs.statSync(directoryPath).isDirectory()) {
-      return null;
-    }
-    return fs.realpathSync.native(directoryPath);
-  } catch {
-    return null;
-  }
-}
-
-function regularFilePathInsideDirectoryIfPresent(
-  args: RegularFileInsideDirectoryArgs,
-): string | null {
-  try {
-    const filePath = path.normalize(args.filePath);
-    if (
-      !fs.lstatSync(filePath).isFile() ||
-      !isPathInsideOrEqual(args.trustedParentPath, filePath)
-    ) {
-      return null;
-    }
-    return filePath;
-  } catch {
-    return null;
-  }
-}
-
-function resolveGitPath(cwd: string, rawPath: string): string {
-  return path.isAbsolute(rawPath)
-    ? path.normalize(rawPath)
-    : path.normalize(path.resolve(cwd, rawPath));
-}
-
-function parseGitDirPointer(content: string): string | null {
-  const firstLine = content.split(/\r?\n/u)[0]?.trim();
-  if (!firstLine?.startsWith("gitdir:")) {
-    return null;
-  }
-  const rawGitDir = firstLine.slice("gitdir:".length).trim();
-  return rawGitDir.length > 0 ? rawGitDir : null;
-}
-
-function parseGitHeadState(content: string | null): GitHeadState {
-  const firstLine = content?.split(/\r?\n/u)[0]?.trim();
-  if (!firstLine) {
-    return { type: "unsafe" };
-  }
-  if (!firstLine.startsWith("ref:")) {
-    return /^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$/u.test(firstLine)
-      ? { type: "detached" }
-      : { type: "unsafe" };
-  }
-  const ref = firstLine.slice("ref:".length).trim();
-  return ref.length > 0 ? { type: "ref", ref } : { type: "unsafe" };
-}
-
-function resolveCommonGitDir(gitDir: string): string | null {
-  const commonDirContent = readTextFileIfPresent(
-    path.join(gitDir, "commondir"),
-  );
-  const commonDir = commonDirContent?.split(/\r?\n/u)[0]?.trim();
-  if (!commonDir) {
-    return null;
-  }
-  return path.isAbsolute(commonDir)
-    ? path.normalize(commonDir)
-    : path.normalize(path.resolve(gitDir, commonDir));
-}
-
-function linkedWorktreeGitDirBelongsToWorkspace(
-  args: LinkedWorktreeGitDirBelongsToWorkspaceArgs,
-): boolean {
-  const rawBacklink = readTextFileIfPresent(path.join(args.gitDir, "gitdir"))
-    ?.split(/\r?\n/u)[0]
-    ?.trim();
-  if (!rawBacklink) {
-    return false;
-  }
-
-  const linkedGitFile = regularFilePathInsideDirectoryIfPresent({
-    filePath: resolveGitPath(args.gitDir, rawBacklink),
-    trustedParentPath: args.workspacePath,
-  });
-  return linkedGitFile === args.workspaceGitFile;
-}
-
-function isPathInsideOrEqual(
-  parentPath: string,
-  candidatePath: string,
-): boolean {
-  const relative = path.relative(parentPath, candidatePath);
-  return (
-    relative === "" ||
-    (relative.length > 0 &&
-      !relative.startsWith("..") &&
-      !path.isAbsolute(relative))
-  );
-}
-
-function realpathContainedDirectory(
-  args: RealpathContainedDirectoryArgs,
-): RealpathContainedDirectoryResult {
-  const realCandidatePath = realpathDirectoryIfPresent(args.candidatePath);
-  if (!realCandidatePath) {
-    return { status: "missing" };
-  }
-  if (!isPathInsideOrEqual(args.trustedParentPath, realCandidatePath)) {
-    return { status: "escaped" };
-  }
-  return { status: "contained", path: realCandidatePath };
-}
-
-function isSafeGitHeadRef(ref: string): boolean {
-  return (
-    ref.startsWith("refs/") &&
-    !path.isAbsolute(ref) &&
-    !ref.includes("\\") &&
-    !ref.split("/").some((part) => part === "" || part === "." || part === "..")
-  );
-}
-
-function addOptionalContainedDirectory(
-  args: AddOptionalContainedDirectoryArgs,
-): boolean {
-  const result = realpathContainedDirectory({
-    trustedParentPath: args.trustedParentPath,
-    candidatePath: args.candidatePath,
-  });
-  switch (result.status) {
-    case "contained":
-      args.writableRoots.push(result.path);
-      return true;
-    case "missing":
-      return true;
-    case "escaped":
-      return false;
-  }
-}
-
-function addRefWritableRoots(args: AddRefWritableRootsArgs): boolean {
-  if (!args.headRef || !isSafeGitHeadRef(args.headRef)) {
-    return true;
-  }
-
-  const refsRoot = realpathContainedDirectory({
-    trustedParentPath: args.commonDir,
-    candidatePath: path.join(args.commonDir, "refs"),
-  });
-  if (refsRoot.status === "escaped") {
-    return false;
-  }
-  if (
-    refsRoot.status === "contained" &&
-    !addOptionalContainedDirectory({
-      trustedParentPath: refsRoot.path,
-      candidatePath: path.dirname(path.join(args.commonDir, args.headRef)),
-      writableRoots: args.writableRoots,
-    })
-  ) {
-    return false;
-  }
-
-  const logsRefsRoot = realpathContainedDirectory({
-    trustedParentPath: args.commonDir,
-    candidatePath: path.join(args.commonDir, "logs", "refs"),
-  });
-  if (logsRefsRoot.status === "escaped") {
-    return false;
-  }
-  if (
-    logsRefsRoot.status === "contained" &&
-    !addOptionalContainedDirectory({
-      trustedParentPath: logsRefsRoot.path,
-      candidatePath: path.dirname(
-        path.join(args.commonDir, "logs", args.headRef),
-      ),
-      writableRoots: args.writableRoots,
-    })
-  ) {
-    return false;
-  }
-  return true;
-}
-
-function addDetachedHeadWritableRoots(
-  args: AddDetachedHeadWritableRootsArgs,
-): boolean {
-  return (
-    addOptionalContainedDirectory({
-      trustedParentPath: args.commonDir,
-      candidatePath: path.join(args.commonDir, "refs", "heads"),
-      writableRoots: args.writableRoots,
-    }) &&
-    addOptionalContainedDirectory({
-      trustedParentPath: args.commonDir,
-      candidatePath: path.join(args.commonDir, "logs", "refs", "heads"),
-      writableRoots: args.writableRoots,
-    })
-  );
-}
-
-export function gitWritableRootsForWorkspace(
-  cwd: string | undefined,
-): string[] {
-  const workspacePath = cwd ? realpathDirectoryIfPresent(cwd) : null;
-  if (!workspacePath) {
-    return [];
-  }
-
-  const dotGitPath = path.join(workspacePath, ".git");
-  const workspaceGitFile = regularFilePathInsideDirectoryIfPresent({
-    filePath: dotGitPath,
-    trustedParentPath: workspacePath,
-  });
-  if (!workspaceGitFile) {
-    return [];
-  }
-  const dotGitContent = readTextFileIfPresent(workspaceGitFile);
-  if (!dotGitContent) {
-    return [];
-  }
-  const rawGitDir = parseGitDirPointer(dotGitContent);
-  if (!rawGitDir) {
-    return [];
-  }
-  const gitDir = realpathDirectoryIfPresent(
-    resolveGitPath(workspacePath, rawGitDir),
-  );
-  if (!gitDir) {
-    return [];
-  }
-  if (
-    !linkedWorktreeGitDirBelongsToWorkspace({
-      gitDir,
-      workspaceGitFile,
-      workspacePath,
-    })
-  ) {
-    return [];
-  }
-
-  const commonDirCandidate = resolveCommonGitDir(gitDir);
-  const commonDir = commonDirCandidate
-    ? realpathDirectoryIfPresent(commonDirCandidate)
-    : null;
-  if (!commonDir) {
-    return [];
-  }
-
-  const worktreesRoot = realpathContainedDirectory({
-    trustedParentPath: commonDir,
-    candidatePath: path.join(commonDir, "worktrees"),
-  });
-  if (
-    worktreesRoot.status !== "contained" ||
-    !isPathInsideOrEqual(worktreesRoot.path, gitDir)
-  ) {
-    return [];
-  }
-
-  const objectsRoot = realpathContainedDirectory({
-    trustedParentPath: commonDir,
-    candidatePath: path.join(commonDir, "objects"),
-  });
-  if (objectsRoot.status !== "contained") {
-    return [];
-  }
-
-  const writableRoots = [gitDir, objectsRoot.path];
-  const headState = parseGitHeadState(
-    readTextFileIfPresent(path.join(gitDir, "HEAD")),
-  );
-  switch (headState.type) {
-    case "detached":
-      if (!addDetachedHeadWritableRoots({ commonDir, writableRoots })) {
-        return [];
-      }
-      break;
-    case "ref":
-      if (
-        !addRefWritableRoots({
-          commonDir,
-          headRef: headState.ref,
-          writableRoots,
-        })
-      ) {
-        return [];
-      }
-      break;
-    case "unsafe":
-      break;
-  }
-
-  return [...new Set(writableRoots)];
+  return Array.from(roots);
 }
 
 export function combineWorkspaceWriteRoots(
   roots: readonly string[],
   additionalRoots: readonly string[],
 ): string[] {
-  return [...new Set([...additionalRoots, ...roots])];
+  return Array.from(new Set([...additionalRoots, ...roots]));
 }
 
 export function shouldCaptureWorkspaceWriteGitRoots(
@@ -557,146 +213,148 @@ export function shouldCaptureWorkspaceWriteGitRoots(
   return options.permissionScope === "workspace";
 }
 
-function toCodexApprovalsReviewer(
-  options: CodexSessionOptions,
-): ApprovalsReviewer {
-  return options.approvalReviewer === "automatic" ? "auto_review" : "user";
-}
-
 export function toCodexThreadPermissionSettings(
   options: CodexSessionOptions,
 ): CodexThreadPermissionSettings {
-  const permissionPolicy = options;
-  switch (permissionPolicy.permissionScope) {
-    case "workspace":
-      return {
-        approvalPolicy: toWorkspaceApprovalPolicy(permissionPolicy),
-        approvalsReviewer: toCodexApprovalsReviewer(options),
-        sandbox: "workspace-write",
-      };
-    case "full":
-      return {
-        approvalPolicy: "never",
-        approvalsReviewer: toCodexApprovalsReviewer(options),
-        sandbox: "danger-full-access",
-      };
+  const approvalsReviewer: ApprovalsReviewer =
+    options.approvalReviewer === "automatic" ? "auto_review" : "user";
+
+  if (options.permissionScope === "full") {
+    return {
+      approvalPolicy: "never",
+      approvalsReviewer,
+      sandbox: "danger-full-access",
+    };
   }
+
+  const approvalPolicy: AskForApproval =
+    options.approvalReviewer === "automatic"
+      ? "on-request"
+      : options.permissionEscalation === "deny"
+        ? "never"
+        : "on-request";
+
+  return {
+    approvalPolicy,
+    approvalsReviewer,
+    sandbox: "workspace-write",
+  };
 }
 
-/** Allowed lists from Codex `configRequirements/read`; null means unrestricted. */
-export interface CodexManagedRequirements {
-  allowedApprovalPolicies?: readonly unknown[] | null;
-  allowedApprovalsReviewers?: readonly unknown[] | null;
-  allowedSandboxModes?: readonly unknown[] | null;
-  autoReview?: { requiredOnModels?: readonly string[] | null } | null;
+export function toCodexPermissionSettings(args: {
+  additionalWorkspaceWriteRoots: readonly string[];
+  gitWritableRoots: readonly string[];
+  options: CodexSessionOptions;
+}): CodexFullPermissionSettings {
+  const threadSettings = toCodexThreadPermissionSettings(args.options);
+  if (args.options.permissionScope !== "workspace") {
+    return {
+      ...threadSettings,
+      sandboxPolicy: { type: "dangerFullAccess" },
+    };
+  }
+
+  const combinedRoots = combineWorkspaceWriteRoots(
+    args.gitWritableRoots,
+    args.additionalWorkspaceWriteRoots,
+  );
+  const writableRoots = Array.from(
+    new Set([...combinedRoots, ...codexTempRoots(args.options.envVars)]),
+  );
+  return {
+    ...threadSettings,
+    sandboxPolicy: {
+      type: "workspaceWrite",
+      writableRoots,
+      networkAccess: true,
+      excludeTmpdirEnvVar: true,
+      excludeSlashTmp: false,
+    },
+  };
 }
 
-// Codex settings of Cloudroom's modes, as toCodexThreadPermissionSettings maps them.
-const CLOUDROOM_PERMISSION_MODES = [
-  ["Manual", "on-request", "user", "workspace-write"],
-  ["Auto", "on-request", "auto_review", "workspace-write"],
-  ["Full Access", "never", "user", "danger-full-access"],
-] as const;
-
-/** Codex's rule: one `namespace/` prefix is stripped; other slashes never match. */
-function requiresAutoReview(
+function modelNeedsAutoReview(
   model: string,
   requirements: CodexManagedRequirements,
 ): boolean {
-  const slug = /^(?:[\w-]+\/)?([^/]+)$/.exec(model)?.[1];
-  return (
-    slug !== undefined &&
-    (requirements.autoReview?.requiredOnModels?.includes(slug) ?? false)
-  );
+  const required = requirements.autoReview?.requiredOnModels;
+  if (!required || required.length === 0) return false;
+  const matched = /^(?:[\w-]+\/)?([^/]+)$/.exec(model);
+  return matched?.[1] !== undefined && required.includes(matched[1]);
 }
 
-function managedPolicyConflicts(
+function findPolicyViolations(
   settings: CodexThreadPermissionSettings,
   requirements: CodexManagedRequirements,
   model: string | null,
 ): string[] {
-  // Codex 0.136 reports auto_review under its old name, guardian_subagent.
-  const reviewers = requirements.allowedApprovalsReviewers?.map((reviewer) =>
-    reviewer === "guardian_subagent" ? "auto_review" : reviewer,
+  // Codex 0.136 names auto_review as "guardian_subagent".
+  const allowedReviewers = requirements.allowedApprovalsReviewers?.map(
+    (entry) => (entry === "guardian_subagent" ? "auto_review" : entry),
   );
-  const autoReviewOnly: readonly unknown[] | null =
-    model !== null && requiresAutoReview(model, requirements)
+  const forcedReviewer =
+    model !== null && modelNeedsAutoReview(model, requirements)
       ? ["auto_review"]
       : null;
-  const checks = [
+
+  const constraints: ReadonlyArray<
+    readonly [string, unknown, readonly unknown[] | null | undefined]
+  > = [
     [
       "approval_policy",
       settings.approvalPolicy,
       requirements.allowedApprovalPolicies,
     ],
-    ["approvals_reviewer", settings.approvalsReviewer, reviewers],
+    ["approvals_reviewer", settings.approvalsReviewer, allowedReviewers],
     [
       `model "${model}" with approvals_reviewer`,
       settings.approvalsReviewer,
-      autoReviewOnly,
+      forcedReviewer,
     ],
     ["sandbox_mode", settings.sandbox, requirements.allowedSandboxModes],
-  ] as const;
-  return checks.flatMap(([key, value, allowed]) =>
-    allowed == null || allowed.includes(value)
-      ? []
-      : [
-          `${key} "${value}" (allowed: ${allowed.map((v) => JSON.stringify(v)).join(", ")})`,
-        ],
-  );
+  ];
+
+  const violations: string[] = [];
+  for (const [label, current, allowed] of constraints) {
+    if (allowed != null && !allowed.includes(current)) {
+      const formattedAllowed = allowed.map((v) => JSON.stringify(v)).join(", ");
+      violations.push(
+        `${label} "${String(current)}" (allowed: ${formattedAllowed})`,
+      );
+    }
+  }
+  return violations;
 }
 
-/**
- * Codex starts a thread despite a managed requirements.toml conflict, then
- * rejects every turn (#1096). Names the conflict and the modes that fit.
- * `model` is null when Codex picks it (its default, or a resumed thread's
- * saved model); then only suggestions assume it could require auto review.
- */
+// Detect enterprise requirements.toml conflicts up front before Codex rejects turns (#1096).
 export function codexManagedPolicyError(
   policy: RuntimePermissionPolicy,
   requirements: CodexManagedRequirements | null | undefined,
   model: string | null,
 ): string | null {
   if (!requirements) return null;
-  const conflicts = managedPolicyConflicts(
+
+  const violations = findPolicyViolations(
     toCodexThreadPermissionSettings(policy),
     requirements,
     model,
   );
-  if (conflicts.length === 0) return null;
-  const worstModel =
-    model ?? requirements.autoReview?.requiredOnModels?.[0] ?? null;
-  const fits = CLOUDROOM_PERMISSION_MODES.filter(
-    ([, approvalPolicy, approvalsReviewer, sandbox]) =>
-      managedPolicyConflicts(
-        { approvalPolicy, approvalsReviewer, sandbox },
-        requirements,
-        worstModel,
-      ).length === 0,
-  ).map(([label]) => label);
-  return `Your organization's Codex policy (requirements.toml) does not allow ${conflicts.join(" or ")}. ${
-    fits.length > 0
-      ? `Switch this thread's permission mode to ${fits.join(" or ")}.`
-      : "No Cloudroom permission mode fits it; ask your Codex admin."
-  }`;
-}
+  if (violations.length === 0) return null;
 
-export function toCodexPermissionSettings(
-  args: ToCodexPermissionSettingsArgs,
-): CodexPermissionSettings {
-  return {
-    ...toCodexThreadPermissionSettings(args.options),
-    sandboxPolicy:
-      args.options.permissionScope === "workspace"
-        ? toWorkspaceWriteCodexSandboxPolicy(
-            combineWorkspaceWriteRoots(
-              args.gitWritableRoots,
-              args.additionalWorkspaceWriteRoots,
-            ),
-            args.options.envVars,
-          )
-        : { type: "dangerFullAccess" },
-  };
+  const checkModel =
+    model ?? requirements.autoReview?.requiredOnModels?.[0] ?? null;
+  const compatibleModes = ROOM_MODE_PROFILES.filter(
+    (mode) =>
+      findPolicyViolations(mode.settings, requirements, checkModel).length ===
+      0,
+  ).map((mode) => mode.label);
+
+  const guidance =
+    compatibleModes.length > 0
+      ? `Switch this thread's permission mode to ${compatibleModes.join(" or ")}.`
+      : "No Cloudroom permission mode fits it; ask your Codex admin.";
+
+  return `Your organization's Codex policy (requirements.toml) does not allow ${violations.join(" or ")}. ${guidance}`;
 }
 
 export function toCodexServiceTier(
@@ -708,99 +366,66 @@ export function toCodexServiceTier(
 export function toCodexReasoningEffort(
   reasoningLevel: ReasoningLevel,
 ): CodexReasoningEffort {
-  const codexEffort = mapRoomReasoningLevelToCodex(reasoningLevel);
-  if (codexEffort == null) {
+  const mapped = mapRoomReasoningLevelToCodex(reasoningLevel);
+  if (mapped === null) {
     throw new Error(
       `Codex does not support the ${reasoningLevel} reasoning level.`,
     );
   }
-  return codexEffort;
+  return mapped;
 }
 
 export function toCodexUserInput(input: PromptInput[]): CodexUserInput[] {
-  return input.map((chunk): CodexUserInput => {
-    switch (chunk.type) {
+  return input.map((part): CodexUserInput => {
+    switch (part.type) {
       case "text":
-        return { type: "text", text: chunk.text, text_elements: [] };
+        return { type: "text", text: part.text, text_elements: [] };
       case "image":
-        return { type: "image", url: chunk.url };
+        return { type: "image", url: part.url };
       case "localImage":
-        return { type: "localImage", path: chunk.path };
+        return { type: "localImage", path: part.path };
       case "localFile":
         return {
           type: "text",
-          text: `[Attached file: ${chunk.path}]`,
+          text: `[Attached file: ${part.path}]`,
           text_elements: [],
         };
     }
   });
 }
 
-function buildShellEnvironmentPolicyConfig(
-  envVars?: Record<string, string>,
-): Record<string, string> | undefined {
-  if (!envVars) {
-    return undefined;
-  }
-  const config: Record<string, string> = {};
-  for (const [key, value] of Object.entries(buildShellEnvOverrides(envVars))) {
-    if (key.startsWith("CLOUDROOM_CODEX_")) continue;
-    config[`shell_environment_policy.set.${key}`] = value;
-  }
-  return Object.keys(config).length > 0 ? config : undefined;
-}
-
-export interface CodexShellEnvironmentFilters {
-  include_only?: string[] | null;
-  filters?: Record<string, string> | null;
-}
-
-/**
- * Codex applies a user's `include_only` (or `filters` set to "include") after
- * `set`, so that allowlist would drop the thread identity Cloudroom sets (#840).
- * Adds exactly the keys this config sets to the user's allowlist.
- */
+// Preserve Cloudroom's injected env keys when the user configures an env allowlist (#840).
 export function keepShellEnvironmentSetKeys(
   config: { [key in string]?: JsonValue },
   policy: CodexShellEnvironmentFilters | null | undefined,
 ): { [key in string]?: JsonValue } {
-  const prefix = "shell_environment_policy.set.";
-  const keys = Object.keys(config)
-    .filter((key) => key.startsWith(prefix))
-    .map((key) => key.slice(prefix.length));
-  if (keys.length === 0) return {};
+  const setKeys = Object.keys(config)
+    .filter((k) => k.startsWith(SHELL_ENV_SET_PREFIX))
+    .map((k) => k.slice(SHELL_ENV_SET_PREFIX.length));
+
+  if (setKeys.length === 0) return {};
+
   if (policy?.filters) {
-    return Object.values(policy.filters).includes("include")
-      ? Object.fromEntries(
-          keys.map((key) => [
-            `shell_environment_policy.filters.${key}`,
-            "include",
-          ]),
-        )
-      : {};
+    if (!Object.values(policy.filters).includes("include")) return {};
+    const extras: Record<string, JsonValue> = {};
+    for (const key of setKeys) {
+      extras[`shell_environment_policy.filters.${key}`] = "include";
+    }
+    return extras;
   }
-  return policy?.include_only?.length
-    ? {
-        "shell_environment_policy.include_only": [
-          ...new Set([...policy.include_only, ...keys]),
-        ],
-      }
-    : {};
+
+  if (policy?.include_only && policy.include_only.length > 0) {
+    return {
+      "shell_environment_policy.include_only": Array.from(
+        new Set([...policy.include_only, ...setKeys]),
+      ),
+    };
+  }
+
+  return {};
 }
 
-const THREAD_IDENTITY_ENV_KEYS = [
-  "ROOM_THREAD_ID",
-  "ROOM_THREAD_STORAGE",
-  "ROOM_PROJECT_ID",
-  "ROOM_ENVIRONMENT_ID",
-] as const;
-
-/**
- * Codex starts stdio MCP servers with only a few of its own variables, so tool
- * hosts with a shell tool (such as ctx_shell) never saw the thread identity
- * (#1532). Gives each configured stdio server the identity keys this config
- * sets for shells. A key the server's own `env` already sets is left alone.
- */
+// Propagate thread identity env keys to configured stdio MCP servers unless overridden (#1532).
 export function shareThreadIdentityWithMcpServers(
   config: { [key in string]?: JsonValue },
   servers:
@@ -811,173 +436,176 @@ export function shareThreadIdentityWithMcpServers(
     | null
     | undefined,
 ): Record<string, string> {
-  const env = THREAD_IDENTITY_ENV_KEYS.flatMap((key) => {
-    const value = config[`shell_environment_policy.set.${key}`];
-    return typeof value === "string" ? [[key, value] as const] : [];
-  });
-  const result: Record<string, string> = {};
-  for (const [name, server] of Object.entries(servers ?? {})) {
-    if (!/^[\w-]+$/u.test(name) || typeof server.command !== "string") continue;
-    for (const [key, value] of env) {
-      if (server.env?.[key] !== undefined) continue;
-      result[`mcp_servers.${name}.env.${key}`] = value;
+  if (!servers) return {};
+
+  const identityPairs: Array<readonly [string, string]> = [];
+  for (const envKey of IDENTITY_ENV_NAMES) {
+    const val = config[`${SHELL_ENV_SET_PREFIX}${envKey}`];
+    if (typeof val === "string") identityPairs.push([envKey, val]);
+  }
+  if (identityPairs.length === 0) return {};
+
+  const overrides: Record<string, string> = {};
+  for (const [serverName, def] of Object.entries(servers)) {
+    if (!/^[\w-]+$/u.test(serverName) || typeof def.command !== "string")
+      continue;
+    for (const [envKey, envValue] of identityPairs) {
+      if (def.env?.[envKey] !== undefined) continue;
+      overrides[`mcp_servers.${serverName}.env.${envKey}`] = envValue;
     }
   }
-  return result;
+  return overrides;
 }
 
-/**
- * The Codex app's bundled browser and computer-use plugins (`node_repl`,
- * `cua_repl`). They need that app's browser access host, so in Cloudroom they
- * fail with "The browser access host is unavailable" (#3770). Codex 0.151+
- * honors these per thread; older ones ignore them. `features.browser_use` and
- * the like gate only the Codex app, not these tools.
- */
-const CODEX_APP_HOST_PLUGINS = [
-  "browser",
-  "chrome",
-  "chrome-dev",
-  "chrome-internal",
-  "computer-use",
-  "unified-computer-use",
-] as const;
-
-export function buildCodexConfig(
-  args: BuildCodexConfigArgs,
-): { [key in string]?: JsonValue } | undefined {
-  const config: { [key in string]?: JsonValue } = {};
-  if (args.threadId) {
-    config["shell_environment_policy.set.ROOM_THREAD_ID"] = args.threadId;
-  }
-  const shellEnvironmentConfig = buildShellEnvironmentPolicyConfig(
-    args.options?.envVars,
-  );
-  if (shellEnvironmentConfig) {
-    Object.assign(config, shellEnvironmentConfig);
-  }
-  if (args.options?.reasoningLevel) {
-    config["model_reasoning_effort"] = toCodexReasoningEffort(
-      args.options.reasoningLevel,
-    );
-  }
-  if (args.options?.contextWindow) {
-    config["model_context_window"] = args.options.contextWindow;
-  }
-  config["features.default_mode_request_user_input"] = false;
-  // Codex 0.163+: also removes request_user_input_async, which always returns
-  // accepted:true though Cloudroom has no answer path (ADR 0108, #885).
-  config["tools.experimental_request_user_input.enabled"] = false;
-  if (args.options?.providerSubagentsEnabled === false) {
-    config["features.multi_agent"] = false;
-    config["features.multi_agent_v2.max_concurrent_threads_per_session"] = 1;
-  }
-  for (const plugin of CODEX_APP_HOST_PLUGINS) {
-    config[`plugins.${plugin}@openai-bundled.enabled`] = false;
-  }
-  config["memories.use_memories"] = args.options?.memoryEnabled ?? true;
-  config["memories.generate_memories"] = args.options?.memoryEnabled ?? true;
-  if (args.options?.permissionScope === "workspace") {
-    const writableRoots = combineWorkspaceWriteRoots(
-      args.gitWritableRoots,
-      args.additionalWorkspaceWriteRoots,
-    );
-    // Workspace only: Full access runs commands unsandboxed, and with the
-    // profile on, Codex still runs bwrap to read AGENTS.md (#3622).
-    Object.assign(
-      config,
-      buildPrivateDataDenyConfig(
-        args.options.envVars,
-        process.platform,
-        args.cwd ? [args.cwd, ...writableRoots] : writableRoots,
-      ),
-    );
-    if (writableRoots.length > 0) {
-      config["sandbox_workspace_write.writable_roots"] = [...writableRoots];
-    }
-  }
-  return Object.keys(config).length > 0 ? config : undefined;
-}
-
-const CLOUDROOM_PERMISSION_PROFILE = "cloudroom";
-// CALLER_PROOF_DIRECTORY_NAME and its server key in @cloudroom/config.
-const CALLER_PROOF_DIR_NAME = "caller-proofs";
-const SERVER_KEY_FILE_NAME = "server-key";
-
-/**
- * A Codex permission profile that denies sandboxed commands Cloudroom's
- * credential files (#2191). Each turn's `sandboxPolicy` still sets writes and
- * network, and Codex keeps this profile's deny entries on top. A thread-level
- * `sandbox` mode would replace the profile, so the bridge leaves it out while
- * this profile is set. Not on Windows, whose sandbox was not tested.
- */
+// Build a workspace permission profile denying Cloudroom's private credential files (#2191, #3947, #4449).
 export function buildPrivateDataDenyConfig(
   envVars: Record<string, string> | undefined,
   platform: NodeJS.Platform = process.platform,
   writableRoots: readonly string[] = [],
 ): { [key in string]?: JsonValue } {
-  // The data folder's real path: Codex also hides a symlinked path's target,
-  // and its Linux sandbox fails to start when it hides the same file twice
-  // (Fedora Atomic's `/home` -> `var/home`).
-  const dataDir = envVars?.ROOM_DATA_DIR?.trim();
-  if (platform === "win32" || !dataDir) return {};
-  // On Linux, to hide a missing path in a folder the sandbox can write
-  // (the session's folder, its writable roots, /tmp, $TMPDIR), Codex's bwrap
-  // makes an empty mode-444 file there, and a killed sandbox leaves it:
-  // Cloudroom can't read that `cloudroom.json` (#3947). Such paths are left
-  // out; a sandbox that can write the data folder can't protect it anyway.
-  // Anywhere else bwrap makes no file, and hides a missing path from the
-  // first command after it appears.
-  const writable = [
-    ...writableRoots,
-    "/tmp",
-    ...codexTempRoots(envVars),
-  ].flatMap((root) => [root, realpathDirectoryIfPresent(root) ?? root]);
-  const inWritable = (entry: string) =>
-    writable.some((root) => isPathInsideOrEqual(root, entry));
-  const realDataDir = realpathDirectoryIfPresent(dataDir) ?? dataDir;
-  const proofs = path.join(realDataDir, CALLER_PROOF_DIR_NAME);
-  const paths = privateDataPaths(realDataDir)
-    // Codex keeps every deny entry for a command the user approved to run
-    // outside the sandbox, so a denied `caller-proofs` failed room-cli's caller
-    // proof there too (#4449). Outside every folder the sandbox can write, it
-    // can't write the proofs anyway: only the server key in it stays denied.
-    .map((entry) =>
-      entry === proofs && fs.existsSync(entry) && !inWritable(entry)
-        ? path.join(entry, SERVER_KEY_FILE_NAME)
-        : entry,
-    )
-    .filter(
-      (entry) =>
-        platform !== "linux" || fs.existsSync(entry) || !inWritable(entry),
-    );
-  if (paths.length === 0) return {};
+  const rawDataDir = envVars?.ROOM_DATA_DIR?.trim();
+  if (platform === "win32" || !rawDataDir) return {};
+
+  const expandedWritable: string[] = [];
+  for (const root of [...writableRoots, "/tmp", ...codexTempRoots(envVars)]) {
+    expandedWritable.push(root);
+    const real = resolveRealDirectory(root);
+    if (real && real !== root) expandedWritable.push(real);
+  }
+  const isInsideWritable = (target: string) =>
+    expandedWritable.some((root) => isPathContainedWithin(root, target));
+
+  const realDataDir = resolveRealDirectory(rawDataDir) ?? rawDataDir;
+  const callerProofsDir = path.join(realDataDir, CALLER_PROOFS_SEGMENT);
+
+  const deniedPaths: string[] = [];
+  for (const candidate of privateDataPaths(realDataDir)) {
+    // Only deny the server key inside caller-proofs when it sits outside writable roots (#4449).
+    const effective =
+      candidate === callerProofsDir &&
+      fs.existsSync(candidate) &&
+      !isInsideWritable(candidate)
+        ? path.join(candidate, SERVER_KEY_SEGMENT)
+        : candidate;
+
+    // On Linux, skip missing paths inside writable roots so bwrap does not leave empty 0444 placeholders (#3947).
+    if (
+      platform === "linux" &&
+      !fs.existsSync(effective) &&
+      isInsideWritable(effective)
+    ) {
+      continue;
+    }
+    deniedPaths.push(effective);
+  }
+
+  if (deniedPaths.length === 0) return {};
+
+  const fsRules: Record<string, JsonValue> = {
+    ":root": "read",
+    ":workspace_roots": { ".": "write" },
+  };
+  for (const entry of deniedPaths) {
+    fsRules[entry] = "deny";
+  }
+
   return {
-    default_permissions: CLOUDROOM_PERMISSION_PROFILE,
-    [`permissions.${CLOUDROOM_PERMISSION_PROFILE}.filesystem`]: {
-      ":root": "read",
-      ":workspace_roots": { ".": "write" },
-      ...Object.fromEntries(paths.map((entry) => [entry, "deny"])),
-    },
-    [`permissions.${CLOUDROOM_PERMISSION_PROFILE}.network.enabled`]: true,
+    default_permissions: DENY_PROFILE_NAME,
+    [`permissions.${DENY_PROFILE_NAME}.filesystem`]: fsRules,
+    [`permissions.${DENY_PROFILE_NAME}.network.enabled`]: true,
   };
 }
 
 export function usesPrivateDataDenyProfile(
   config: { [key in string]?: JsonValue } | undefined,
 ): boolean {
-  return config?.default_permissions === CLOUDROOM_PERMISSION_PROFILE;
+  return config?.default_permissions === DENY_PROFILE_NAME;
 }
 
-interface CodexDynamicToolInput {
-  name: string;
-  description: string;
-  inputSchema: unknown;
+export function buildCodexConfig(args: {
+  additionalWorkspaceWriteRoots: readonly string[];
+  cwd?: string;
+  gitWritableRoots: readonly string[];
+  options?: CodexSessionOptions;
+  threadId: string;
+}): { [key in string]?: JsonValue } | undefined {
+  const cfg: { [key in string]?: JsonValue } = {};
+
+  if (args.threadId) {
+    cfg[`${SHELL_ENV_SET_PREFIX}ROOM_THREAD_ID`] = args.threadId;
+  }
+
+  if (args.options?.envVars) {
+    for (const [key, value] of Object.entries(
+      buildShellEnvOverrides(args.options.envVars),
+    )) {
+      if (key.startsWith("CLOUDROOM_CODEX_")) continue;
+      cfg[`${SHELL_ENV_SET_PREFIX}${key}`] = value;
+    }
+  }
+
+  if (args.options?.reasoningLevel) {
+    cfg["model_reasoning_effort"] = toCodexReasoningEffort(
+      args.options.reasoningLevel,
+    );
+  }
+  if (args.options?.contextWindow) {
+    cfg["model_context_window"] = args.options.contextWindow;
+  }
+
+  // Disable request_user_input tools that have no Cloudroom UI path (ADR 0108, #885).
+  cfg["features.default_mode_request_user_input"] = false;
+  cfg["tools.experimental_request_user_input.enabled"] = false;
+
+  if (args.options?.providerSubagentsEnabled === false) {
+    cfg["features.multi_agent"] = false;
+    cfg["features.multi_agent_v2.max_concurrent_threads_per_session"] = 1;
+  }
+
+  for (const pluginId of BUNDLED_APP_HOST_PLUGINS) {
+    cfg[`plugins.${pluginId}@openai-bundled.enabled`] = false;
+  }
+
+  const useMemory = args.options?.memoryEnabled ?? true;
+  cfg["memories.use_memories"] = useMemory;
+  cfg["memories.generate_memories"] = useMemory;
+
+  // Apply private-data deny profile only in workspace mode; Full Access must stay unsandboxed (#3622).
+  if (args.options?.permissionScope === "workspace") {
+    const writableRoots = combineWorkspaceWriteRoots(
+      args.gitWritableRoots,
+      args.additionalWorkspaceWriteRoots,
+    );
+    const rootsWithCwd = args.cwd
+      ? [args.cwd, ...writableRoots]
+      : writableRoots;
+    Object.assign(
+      cfg,
+      buildPrivateDataDenyConfig(
+        args.options.envVars,
+        process.platform,
+        rootsWithCwd,
+      ),
+    );
+    if (writableRoots.length > 0) {
+      cfg["sandbox_workspace_write.writable_roots"] = [...writableRoots];
+    }
+  }
+
+  return Object.keys(cfg).length > 0 ? cfg : undefined;
 }
 
 export function toCodexDynamicTools(
-  dynamicTools: readonly CodexDynamicToolInput[] | undefined,
+  dynamicTools:
+    | readonly {
+        name: string;
+        description: string;
+        inputSchema: unknown;
+      }[]
+    | undefined,
 ): DynamicToolSpec[] | undefined {
-  return dynamicTools?.map((tool) => ({
+  if (!dynamicTools) return undefined;
+  return dynamicTools.map((tool) => ({
     type: "function",
     name: tool.name,
     description: tool.description,

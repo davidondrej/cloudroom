@@ -37,7 +37,7 @@ import { useHiddenProjects } from "@/hooks/queries/project-queries";
 import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useQuickCreateProject } from "@/hooks/useQuickCreateProject";
-import { getSettingsProjectRoutePath } from "@/lib/route-paths";
+import { getSettingsProjectRoutePath } from "@cloudroom/client-core";
 import { arrayMove } from "@/lib/sortable";
 import {
   SortableSettingsRowList,

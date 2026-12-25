@@ -1,15 +1,36 @@
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { eq, isNull, sql } from "drizzle-orm";
 import {
   stripGitUrlCredentials,
   stripTextGitUrlCredentials,
 } from "@cloudroom/domain";
 import type { DbConnection, DbQueryConnection } from "../connection.js";
 import { installedPlugins, pluginArtifacts, pluginSettings } from "../schema.js";
+import {
+  allOf,
+  deleteWhere,
+  findOneRow,
+  findProjectedMany,
+  findProjectedOne,
+  rowExists,
+  updateManyRows,
+  upsertRow,
+} from "./table-ops.js";
+
+export { stripTextGitUrlCredentials };
 
 export type PluginProvenance =
   | { kind: "builtin" }
   | { kind: "direct" }
   | { kind: "catalog"; marketplace: string; entryId: string };
+
+export type PluginGitSelector =
+  | { kind: "ref"; ref: string; refKind: "branch" | "tag" | "commit" }
+  | {
+      kind: "range";
+      range: string;
+      tagPrefix: string;
+      resolvedTag: string;
+    };
 
 export type PluginSourceIntent =
   | { kind: "path"; canonicalPath: string }
@@ -26,15 +47,6 @@ export type PluginSourceIntent =
       url: string;
       subdirectory: string | null;
       selector: PluginGitSelector;
-    };
-
-export type PluginGitSelector =
-  | { kind: "ref"; ref: string; refKind: "branch" | "tag" | "commit" }
-  | {
-      kind: "range";
-      range: string;
-      tagPrefix: string;
-      resolvedTag: string;
     };
 
 export type PluginExactResolution =
@@ -77,232 +89,212 @@ export interface LegacyInstalledPluginRegistration {
   enabled: boolean;
 }
 
-type NormalizeLegacyPluginSourceIntent =
+type LegacyPluginGitSourceIntent = {
+  kind: "git";
+  url: string;
+  subdirectory: string | null;
+  selector: {
+    kind: "ref";
+    ref: string;
+    refKind: "branch" | "tag" | "commit" | null;
+  };
+};
+
+type LegacyPluginSourceIntent =
   | Exclude<PluginSourceIntent, { kind: "git" }>
-  | {
-      kind: "git";
-      url: string;
-      subdirectory: string | null;
-      selector: {
-        kind: "ref";
-        ref: string;
-        refKind: "branch" | "tag" | "commit" | null;
-      };
-    };
+  | LegacyPluginGitSourceIntent;
 
 export type NormalizeLegacyInstalledPluginInput = Omit<
   UpsertInstalledPluginInput,
   "exactResolution" | "sourceIntent"
 > & {
-  sourceIntent: NormalizeLegacyPluginSourceIntent;
+  sourceIntent: LegacyPluginSourceIntent;
   exactResolution: LegacyPluginExactResolution;
 };
 
-function gitSelectorColumns(
-  selector:
-    | PluginGitSelector
-    | Extract<NormalizeLegacyPluginSourceIntent, { kind: "git" }>["selector"]
-    | null,
-) {
-  return {
-    sourceGitRequestedRef:
-      selector?.kind === "ref" ? selector.ref : (null as string | null),
-    sourceGitRefKind:
-      selector?.kind === "ref"
-        ? selector.refKind
-        : (null as "branch" | "tag" | "commit" | null),
-    sourceGitRange:
-      selector?.kind === "range" ? selector.range : (null as string | null),
-    sourceGitTagPrefix:
-      selector?.kind === "range" ? selector.tagPrefix : (null as string | null),
-    sourceGitResolvedTag:
-      selector?.kind === "range"
-        ? selector.resolvedTag
-        : (null as string | null),
-  } as const;
-}
+const EMPTY_SOURCE_COLUMNS = {
+  sourcePath: null as string | null,
+  sourceBuiltinName: null as string | null,
+  sourceNpmPackage: null as string | null,
+  sourceNpmRegistry: null as string | null,
+  sourceNpmRequestedSpec: null as string | null,
+  sourceNpmSpecKind: null as "default" | "exact" | "tag" | "range" | null,
+  sourceGitUrl: null as string | null,
+  sourceGitSubdirectory: null as string | null,
+  sourceGitRequestedRef: null as string | null,
+  sourceGitRefKind: null as "branch" | "tag" | "commit" | null,
+  sourceGitRange: null as string | null,
+  sourceGitTagPrefix: null as string | null,
+  sourceGitResolvedTag: null as string | null,
+};
 
-function normalizedColumns(
-  plugin: UpsertInstalledPluginInput | NormalizeLegacyInstalledPluginInput,
-) {
-  if (plugin.sourceIntent.kind !== plugin.exactResolution.kind) {
-    throw new Error(
-      `plugin source intent and exact resolution kinds differ for ${plugin.id}`,
-    );
-  }
-  return {
-    provenance: plugin.provenance.kind,
-    catalogEntryId:
-      plugin.provenance.kind === "catalog" ? plugin.provenance.entryId : null,
-    catalogMarketplaceName:
-      plugin.provenance.kind === "catalog"
-        ? plugin.provenance.marketplace
-        : null,
-    sourceKind: plugin.sourceIntent.kind,
-    sourcePath:
-      plugin.sourceIntent.kind === "path"
-        ? plugin.sourceIntent.canonicalPath
-        : null,
-    sourceBuiltinName:
-      plugin.sourceIntent.kind === "builtin" ? plugin.sourceIntent.name : null,
-    sourceNpmPackage:
-      plugin.sourceIntent.kind === "npm"
-        ? plugin.sourceIntent.packageName
-        : null,
-    sourceNpmRegistry:
-      plugin.sourceIntent.kind === "npm" ? plugin.sourceIntent.registry : null,
-    sourceNpmRequestedSpec:
-      plugin.sourceIntent.kind === "npm"
-        ? plugin.sourceIntent.requestedSpec
-        : null,
-    sourceNpmSpecKind:
-      plugin.sourceIntent.kind === "npm"
-        ? plugin.sourceIntent.specKind
-        : null,
-    sourceGitUrl:
-      plugin.sourceIntent.kind === "git" ? plugin.sourceIntent.url : null,
-    sourceGitSubdirectory:
-      plugin.sourceIntent.kind === "git"
-        ? plugin.sourceIntent.subdirectory
-        : null,
-    ...gitSelectorColumns(
-      plugin.sourceIntent.kind === "git" ? plugin.sourceIntent.selector : null,
-    ),
-    npmResolvedVersion:
-      plugin.exactResolution.kind === "npm"
-        ? plugin.exactResolution.version
-        : null,
-    npmIntegrity:
-      plugin.exactResolution.kind === "npm"
-        ? plugin.exactResolution.integrity
-        : null,
-    gitResolvedCommit:
-      plugin.exactResolution.kind === "git"
-        ? plugin.exactResolution.commit
-        : null,
-    lastUpdateCheckAt: plugin.updateState.lastCheckAt,
-    availableCompatibleVersion: plugin.updateState.availableCompatibleVersion,
-    newestIncompatibleVersion: plugin.updateState.newestIncompatibleVersion,
-    updateStatusDetail: plugin.updateState.statusDetail,
-    lastFailureVersion: null,
-    lastFailureAt: null,
-    lastFailureDetail: null,
-    activeArtifactId: plugin.activeArtifactId,
-    normalizationVersion: 1,
-  } as const;
-}
-
-// Rows saved before #1935 can hold Git URLs with a username or token. Strip
-// them on read so they never reach git argv, update details, or the API.
-// A plugin source can also be `git:user:TOKEN@host/repo@ref`.
+/** Strip embedded credentials from git URLs and `git:user:token@host/repo@ref` specifiers. */
 export function stripPluginGitUrlCredentials(value: string): string {
   return stripGitUrlCredentials(value).replace(/^git:[^/?#\\]*@/iu, "git:");
 }
-export { stripTextGitUrlCredentials };
 
-function withoutGitUrlCredentials(row: InstalledPluginRow): InstalledPluginRow {
+function redactRowCredentials(row: InstalledPluginRow): InstalledPluginRow {
   return {
     ...row,
     source: stripPluginGitUrlCredentials(row.source),
-    sourceGitUrl:
-      row.sourceGitUrl && stripPluginGitUrlCredentials(row.sourceGitUrl),
-    updateStatusDetail:
-      row.updateStatusDetail &&
-      stripTextGitUrlCredentials(row.updateStatusDetail),
-    lastFailureDetail:
-      row.lastFailureDetail &&
-      stripTextGitUrlCredentials(row.lastFailureDetail),
+    sourceGitUrl: row.sourceGitUrl
+      ? stripPluginGitUrlCredentials(row.sourceGitUrl)
+      : row.sourceGitUrl,
+    updateStatusDetail: row.updateStatusDetail
+      ? stripTextGitUrlCredentials(row.updateStatusDetail)
+      : row.updateStatusDetail,
+    lastFailureDetail: row.lastFailureDetail
+      ? stripTextGitUrlCredentials(row.lastFailureDetail)
+      : row.lastFailureDetail,
   };
 }
 
-export function listInstalledPlugins(db: DbConnection): InstalledPluginRow[] {
+function resolveJoinedPluginRow(joined: {
+  artifactPath: string | null;
+  plugin: InstalledPluginRow;
+}): InstalledPluginRow {
+  const rootDir =
+    joined.plugin.activeArtifactId !== null && joined.artifactPath !== null
+      ? joined.artifactPath
+      : joined.plugin.rootDir;
+  return redactRowCredentials({ ...joined.plugin, rootDir });
+}
+
+function selectActivePluginsWithArtifacts(db: DbConnection) {
   return db
-    .select({ plugin: installedPlugins, artifactPath: pluginArtifacts.path })
+    .select({
+      plugin: installedPlugins,
+      artifactPath: pluginArtifacts.path,
+    })
     .from(installedPlugins)
     .leftJoin(
       pluginArtifacts,
       eq(installedPlugins.activeArtifactId, pluginArtifacts.id),
-    )
+    );
+}
+
+function encodeSourceIntentColumns(
+  sourceIntent: PluginSourceIntent | LegacyPluginSourceIntent,
+) {
+  const base = { ...EMPTY_SOURCE_COLUMNS };
+  if (sourceIntent.kind === "path") {
+    base.sourcePath = sourceIntent.canonicalPath;
+  } else if (sourceIntent.kind === "builtin") {
+    base.sourceBuiltinName = sourceIntent.name;
+  } else if (sourceIntent.kind === "npm") {
+    base.sourceNpmPackage = sourceIntent.packageName;
+    base.sourceNpmRegistry = sourceIntent.registry;
+    base.sourceNpmRequestedSpec = sourceIntent.requestedSpec;
+    base.sourceNpmSpecKind = sourceIntent.specKind;
+  } else {
+    base.sourceGitUrl = sourceIntent.url;
+    base.sourceGitSubdirectory = sourceIntent.subdirectory;
+    if (sourceIntent.selector.kind === "ref") {
+      base.sourceGitRequestedRef = sourceIntent.selector.ref;
+      base.sourceGitRefKind = sourceIntent.selector.refKind;
+    } else {
+      base.sourceGitRange = sourceIntent.selector.range;
+      base.sourceGitTagPrefix = sourceIntent.selector.tagPrefix;
+      base.sourceGitResolvedTag = sourceIntent.selector.resolvedTag;
+    }
+  }
+  return base;
+}
+
+function toNormalizedPluginColumns(
+  input: UpsertInstalledPluginInput | NormalizeLegacyInstalledPluginInput,
+) {
+  const { sourceIntent, exactResolution, provenance, updateState } = input;
+  if (sourceIntent.kind !== exactResolution.kind) {
+    throw new Error(
+      `plugin source intent and exact resolution kinds differ for ${input.id}`,
+    );
+  }
+  return {
+    provenance: provenance.kind,
+    catalogEntryId: provenance.kind === "catalog" ? provenance.entryId : null,
+    catalogMarketplaceName:
+      provenance.kind === "catalog" ? provenance.marketplace : null,
+    sourceKind: sourceIntent.kind,
+    ...encodeSourceIntentColumns(sourceIntent),
+    npmResolvedVersion:
+      exactResolution.kind === "npm" ? exactResolution.version : null,
+    npmIntegrity:
+      exactResolution.kind === "npm" ? exactResolution.integrity : null,
+    gitResolvedCommit:
+      exactResolution.kind === "git" ? exactResolution.commit : null,
+    lastUpdateCheckAt: updateState.lastCheckAt,
+    availableCompatibleVersion: updateState.availableCompatibleVersion,
+    newestIncompatibleVersion: updateState.newestIncompatibleVersion,
+    updateStatusDetail: updateState.statusDetail,
+    lastFailureVersion: null,
+    lastFailureAt: null,
+    lastFailureDetail: null,
+    activeArtifactId: input.activeArtifactId,
+    normalizationVersion: 1,
+  } as const;
+}
+
+export function listInstalledPlugins(db: DbConnection): InstalledPluginRow[] {
+  return selectActivePluginsWithArtifacts(db)
     .where(isNull(installedPlugins.removedAt))
     .all()
-    .map(({ plugin, artifactPath }) =>
-      withoutGitUrlCredentials({
-        ...plugin,
-        rootDir:
-          plugin.activeArtifactId !== null && artifactPath !== null
-            ? artifactPath
-            : plugin.rootDir,
-      }),
-    );
+    .map(resolveJoinedPluginRow);
 }
 
 export function getInstalledPlugin(
   db: DbConnection,
   id: string,
 ): InstalledPluginRow | undefined {
-  const result = db
-    .select({ plugin: installedPlugins, artifactPath: pluginArtifacts.path })
-    .from(installedPlugins)
-    .leftJoin(
-      pluginArtifacts,
-      eq(installedPlugins.activeArtifactId, pluginArtifacts.id),
-    )
-    .where(and(eq(installedPlugins.id, id), isNull(installedPlugins.removedAt)))
+  const row = selectActivePluginsWithArtifacts(db)
+    .where(allOf(eq(installedPlugins.id, id), isNull(installedPlugins.removedAt)))
     .get();
-  if (result === undefined) return undefined;
-  return withoutGitUrlCredentials({
-    ...result.plugin,
-    rootDir:
-      result.plugin.activeArtifactId !== null && result.artifactPath !== null
-        ? result.artifactPath
-        : result.plugin.rootDir,
-  });
+  return row ? resolveJoinedPluginRow(row) : undefined;
 }
 
 export function getInstalledPluginRegistration(
   db: DbConnection,
   id: string,
 ): InstalledPluginRow | undefined {
-  const row = db
-    .select()
-    .from(installedPlugins)
-    .where(eq(installedPlugins.id, id))
-    .get();
-  return row && withoutGitUrlCredentials(row);
+  const row = findOneRow(db, installedPlugins, eq(installedPlugins.id, id));
+  return row ? redactRowCredentials(row) : undefined;
 }
 
 export function listUnnormalizedPluginRegistrations(
   db: DbConnection,
 ): LegacyInstalledPluginRegistration[] {
-  return db
-    .select({
+  return findProjectedMany<LegacyInstalledPluginRegistration>(
+    db,
+    installedPlugins,
+    {
       id: installedPlugins.id,
       source: installedPlugins.source,
       rootDir: installedPlugins.rootDir,
       version: installedPlugins.version,
       enabled: installedPlugins.enabled,
-    })
-    .from(installedPlugins)
-    .where(eq(installedPlugins.normalizationVersion, 0))
-    .all()
-    .map((row) => ({ ...row, source: stripPluginGitUrlCredentials(row.source) }));
+    },
+    { where: eq(installedPlugins.normalizationVersion, 0) },
+  ).map((row) => ({
+    ...row,
+    source: stripPluginGitUrlCredentials(row.source),
+  }));
 }
 
 export function normalizeInstalledPluginRegistration(
   db: DbConnection,
   plugin: NormalizeLegacyInstalledPluginInput,
 ): boolean {
-  const result = db
-    .update(installedPlugins)
-    .set(normalizedColumns(plugin))
-    .where(
-      and(
+  return (
+    updateManyRows(
+      db,
+      installedPlugins,
+      allOf(
         eq(installedPlugins.id, plugin.id),
         eq(installedPlugins.normalizationVersion, 0),
       ),
-    )
-    .run();
-  return result.changes > 0;
+      toNormalizedPluginColumns(plugin),
+    ) > 0
+  );
 }
 
 export function upsertInstalledPlugin(
@@ -310,72 +302,73 @@ export function upsertInstalledPlugin(
   plugin: UpsertInstalledPluginInput,
 ): InstalledPluginRow {
   const now = Date.now();
-  const normalized = normalizedColumns(plugin);
-  db.insert(installedPlugins)
-    .values({
+  const normalized = toNormalizedPluginColumns(plugin);
+  const shared = {
+    source: plugin.source,
+    rootDir: plugin.rootDir,
+    version: plugin.version,
+    enabled: plugin.enabled,
+    ...normalized,
+    removedAt: null,
+    updatedAt: now,
+  };
+
+  upsertRow(db, installedPlugins, {
+    target: installedPlugins.id,
+    values: {
       id: plugin.id,
-      source: plugin.source,
-      rootDir: plugin.rootDir,
-      version: plugin.version,
-      enabled: plugin.enabled,
-      ...normalized,
-      removedAt: null,
+      ...shared,
       installedAt: now,
-      updatedAt: now,
       changedAt: now,
-    })
-    .onConflictDoUpdate({
-      target: installedPlugins.id,
-      set: {
-        source: plugin.source,
-        rootDir: plugin.rootDir,
-        version: plugin.version,
-        enabled: plugin.enabled,
-        ...normalized,
-        removedAt: null,
-        // A plugin installed again after its removal counts as new.
-        installedAt: sql`CASE WHEN ${installedPlugins.removedAt} IS NULL THEN ${installedPlugins.installedAt} ELSE ${now} END`,
-        updatedAt: now,
-      },
-    })
-    .run();
-  const row = getInstalledPlugin(db, plugin.id);
-  if (!row) throw new Error(`plugin row missing after upsert: ${plugin.id}`);
-  return row;
+    },
+    set: {
+      ...shared,
+      installedAt: sql`CASE WHEN ${installedPlugins.removedAt} IS NULL THEN ${installedPlugins.installedAt} ELSE ${now} END`,
+    },
+  });
+
+  const stored = getInstalledPlugin(db, plugin.id);
+  if (!stored) {
+    throw new Error(`plugin row missing after upsert: ${plugin.id}`);
+  }
+  return stored;
 }
 
 export function listInstalledPluginsFromMarketplace(
   db: DbQueryConnection,
   marketplaceName: string,
 ): { id: string }[] {
-  return db
-    .select({ id: installedPlugins.id })
-    .from(installedPlugins)
-    .where(
-      and(
+  return findProjectedMany<{ id: string }>(
+    db,
+    installedPlugins,
+    { id: installedPlugins.id },
+    {
+      where: allOf(
         eq(installedPlugins.provenance, "catalog"),
         eq(installedPlugins.catalogMarketplaceName, marketplaceName),
         isNull(installedPlugins.removedAt),
       ),
-    )
-    .all();
+    },
+  );
 }
 
 export function setInstalledPluginDirectProvenance(
   db: DbQueryConnection,
   id: string,
 ): boolean {
-  const result = db
-    .update(installedPlugins)
-    .set({
-      provenance: "direct",
-      catalogEntryId: null,
-      catalogMarketplaceName: null,
-      updatedAt: Date.now(),
-    })
-    .where(and(eq(installedPlugins.id, id), isNull(installedPlugins.removedAt)))
-    .run();
-  return result.changes > 0;
+  return (
+    updateManyRows(
+      db,
+      installedPlugins,
+      allOf(eq(installedPlugins.id, id), isNull(installedPlugins.removedAt)),
+      {
+        provenance: "direct",
+        catalogEntryId: null,
+        catalogMarketplaceName: null,
+        updatedAt: Date.now(),
+      },
+    ) > 0
+  );
 }
 
 export function setInstalledPluginEnabled(
@@ -383,20 +376,20 @@ export function setInstalledPluginEnabled(
   id: string,
   enabled: boolean,
 ): boolean {
-  const result = db
-    .update(installedPlugins)
-    .set({ enabled, updatedAt: Date.now(), changedAt: Date.now() })
-    .where(eq(installedPlugins.id, id))
-    .run();
-  return result.changes > 0;
+  const now = Date.now();
+  return (
+    updateManyRows(db, installedPlugins, eq(installedPlugins.id, id), {
+      enabled,
+      updatedAt: now,
+      changedAt: now,
+    }) > 0
+  );
 }
 
-/** The user installed, updated, or reconfigured this plugin. Settings → Plugins lists the latest first. */
 export function markInstalledPluginChanged(db: DbConnection, id: string): void {
-  db.update(installedPlugins)
-    .set({ changedAt: Date.now() })
-    .where(eq(installedPlugins.id, id))
-    .run();
+  updateManyRows(db, installedPlugins, eq(installedPlugins.id, id), {
+    changedAt: Date.now(),
+  });
 }
 
 export function setInstalledPluginUpdateState(
@@ -404,40 +397,40 @@ export function setInstalledPluginUpdateState(
   id: string,
   state: PluginUpdateState,
 ): boolean {
-  const result = db
-    .update(installedPlugins)
-    .set({
-      lastUpdateCheckAt: state.lastCheckAt,
-      availableCompatibleVersion: state.availableCompatibleVersion,
-      newestIncompatibleVersion: state.newestIncompatibleVersion,
-      updateStatusDetail: state.statusDetail,
-      updatedAt: Date.now(),
-    })
-    .where(and(eq(installedPlugins.id, id), isNull(installedPlugins.removedAt)))
-    .run();
-  return result.changes > 0;
+  return (
+    updateManyRows(
+      db,
+      installedPlugins,
+      allOf(eq(installedPlugins.id, id), isNull(installedPlugins.removedAt)),
+      {
+        lastUpdateCheckAt: state.lastCheckAt,
+        availableCompatibleVersion: state.availableCompatibleVersion,
+        newestIncompatibleVersion: state.newestIncompatibleVersion,
+        updateStatusDetail: state.statusDetail,
+        updatedAt: Date.now(),
+      },
+    ) > 0
+  );
 }
 
 export function setInstalledPluginLastFailure(
   db: DbConnection,
   id: string,
-  failure: {
-    version: string;
-    detail: string;
-    at: number;
-  },
+  failure: { version: string; detail: string; at: number },
 ): boolean {
-  const result = db
-    .update(installedPlugins)
-    .set({
-      lastFailureVersion: failure.version,
-      lastFailureAt: failure.at,
-      lastFailureDetail: failure.detail,
-      updatedAt: failure.at,
-    })
-    .where(and(eq(installedPlugins.id, id), isNull(installedPlugins.removedAt)))
-    .run();
-  return result.changes > 0;
+  return (
+    updateManyRows(
+      db,
+      installedPlugins,
+      allOf(eq(installedPlugins.id, id), isNull(installedPlugins.removedAt)),
+      {
+        lastFailureVersion: failure.version,
+        lastFailureAt: failure.at,
+        lastFailureDetail: failure.detail,
+        updatedAt: failure.at,
+      },
+    ) > 0
+  );
 }
 
 export function setInstalledPluginSourceClassification(
@@ -447,71 +440,70 @@ export function setInstalledPluginSourceClassification(
     | { kind: "npm"; specKind: "default" | "exact" | "tag" | "range" }
     | { kind: "git"; refKind: "branch" | "tag" | "commit" },
 ): boolean {
-  const values =
+  const fieldPatch =
     classification.kind === "npm"
       ? { sourceNpmSpecKind: classification.specKind }
       : { sourceGitRefKind: classification.refKind };
-  const result = db
-    .update(installedPlugins)
-    .set({ ...values, updatedAt: Date.now() })
-    .where(
-      and(
+  return (
+    updateManyRows(
+      db,
+      installedPlugins,
+      allOf(
         eq(installedPlugins.id, id),
         eq(installedPlugins.sourceKind, classification.kind),
         isNull(installedPlugins.removedAt),
       ),
-    )
-    .run();
-  return result.changes > 0;
+      { ...fieldPatch, updatedAt: Date.now() },
+    ) > 0
+  );
 }
 
-/**
- * Move a built-in plugin to a new id, keeping whether it is on, whether it was
- * removed, and its settings. Does nothing when there is no old row or the new
- * id is already installed, so it is safe to run on every start.
- */
 export function renameBuiltinPlugin(
   db: DbConnection,
   args: { from: string; to: string; settingKeys?: Record<string, string> },
 ): boolean {
   const { from, to } = args;
   return db.transaction((tx) => {
-    const rowWithId = (id: string) =>
-      tx
-        .select({ source: installedPlugins.source })
-        .from(installedPlugins)
-        .where(eq(installedPlugins.id, id))
-        .get();
-    if (rowWithId(from)?.source !== `builtin:${from}` || rowWithId(to)) {
+    const sourceRow = findProjectedOne<{ source: string }>(
+      tx,
+      installedPlugins,
+      { source: installedPlugins.source },
+      eq(installedPlugins.id, from),
+    );
+    if (sourceRow?.source !== `builtin:${from}`) {
       return false;
     }
-    tx.update(installedPlugins)
-      .set({ id: to, source: `builtin:${to}`, sourceBuiltinName: to })
-      .where(eq(installedPlugins.id, from))
-      .run();
-    tx.delete(pluginSettings).where(eq(pluginSettings.pluginId, to)).run();
-    tx.update(pluginSettings)
-      .set({ pluginId: to })
-      .where(eq(pluginSettings.pluginId, from))
-      .run();
+    if (rowExists(tx, installedPlugins, eq(installedPlugins.id, to))) {
+      return false;
+    }
+
+    updateManyRows(tx, installedPlugins, eq(installedPlugins.id, from), {
+      id: to,
+      source: `builtin:${to}`,
+      sourceBuiltinName: to,
+    });
+    deleteWhere(tx, pluginSettings, eq(pluginSettings.pluginId, to));
+    updateManyRows(tx, pluginSettings, eq(pluginSettings.pluginId, from), {
+      pluginId: to,
+    });
+
     for (const [oldKey, newKey] of Object.entries(args.settingKeys ?? {})) {
-      tx.update(pluginSettings)
-        .set({ key: newKey })
-        .where(
-          and(eq(pluginSettings.pluginId, to), eq(pluginSettings.key, oldKey)),
-        )
-        .run();
+      updateManyRows(
+        tx,
+        pluginSettings,
+        allOf(
+          eq(pluginSettings.pluginId, to),
+          eq(pluginSettings.key, oldKey),
+        ),
+        { key: newKey },
+      );
     }
     return true;
   });
 }
 
 export function deleteInstalledPlugin(db: DbConnection, id: string): boolean {
-  const result = db
-    .delete(installedPlugins)
-    .where(eq(installedPlugins.id, id))
-    .run();
-  return result.changes > 0;
+  return deleteWhere(db, installedPlugins, eq(installedPlugins.id, id)) > 0;
 }
 
 export function markInstalledPluginRemoved(
@@ -519,10 +511,11 @@ export function markInstalledPluginRemoved(
   id: string,
 ): boolean {
   const now = Date.now();
-  const result = db
-    .update(installedPlugins)
-    .set({ enabled: false, removedAt: now, updatedAt: now })
-    .where(eq(installedPlugins.id, id))
-    .run();
-  return result.changes > 0;
+  return (
+    updateManyRows(db, installedPlugins, eq(installedPlugins.id, id), {
+      enabled: false,
+      removedAt: now,
+      updatedAt: now,
+    }) > 0
+  );
 }

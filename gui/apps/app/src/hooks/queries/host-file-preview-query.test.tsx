@@ -15,12 +15,12 @@ const filesSdk = vi.hoisted(() => ({
   read: vi.fn(),
 }));
 
-vi.mock("@/lib/sdk", () => ({
+vi.mock("@/lib/net/sdk", () => ({
   sdk: { files: filesSdk },
 }));
 
 const openUrlInExternalBrowser = vi.hoisted(() => vi.fn(async () => true));
-vi.mock("@/lib/url-open-routing", () => ({ openUrlInExternalBrowser }));
+vi.mock("@/lib/links/open-url", () => ({ openUrlInExternalBrowser }));
 
 const toastError = vi.hoisted(() => vi.fn());
 vi.mock("@/components/ui/app-toast", () => ({

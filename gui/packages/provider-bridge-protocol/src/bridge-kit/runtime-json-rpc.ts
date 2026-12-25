@@ -1,6 +1,6 @@
 import type { ChildProcess } from "node:child_process";
-import { isClosedPipeError } from "@cloudroom/process-utils";
 import type { Writable } from "node:stream";
+import { isClosedPipeError } from "@cloudroom/process-utils";
 import { z } from "zod";
 import { bridgeErrorDataSchema, type ProviderRecoveryHint } from "../errors.js";
 import type { ProviderRequestCommandPlan } from "./contracts.js";
@@ -23,6 +23,8 @@ export interface ProviderInboundRequest {
 export type ProviderRuntimeEvent = JsonRpcObject;
 
 export const JSON_RPC_INVALID_PARAMS_CODE = -32602;
+const FALLBACK_ERROR_CODE = -32000;
+const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 
 export class ProviderRequestDecodeError extends Error {
   readonly code = JSON_RPC_INVALID_PARAMS_CODE;
@@ -45,7 +47,7 @@ export class ProviderResponseEncodeError extends Error {
 export class JsonRpcResponseError extends Error {
   readonly code: number;
   readonly recovery: ProviderRecoveryHint | null;
-  /** The failure's own code from the bridge (`cli_missing`), when it sent one. */
+  /** Optional string reason code sent by the bridge (such as `cli_missing`). */
   readonly reason: string | null;
 
   constructor(
@@ -113,277 +115,236 @@ export interface SendJsonRpcRequestArgs<TResult> {
   timeoutMs?: number;
 }
 
-interface SendJsonRpcResultArgs {
-  child: ChildProcess;
-  id: string | number;
-  result: unknown;
+const protectedPipes = new WeakSet<Writable>();
+
+function isObjectRecord(value: unknown): value is JsonRpcObject {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-interface SendJsonRpcErrorArgs {
-  child: ChildProcess;
-  code?: number;
-  id: string | number;
-  message: string;
-}
-
-interface SendProviderResponseEncodeErrorArgs {
-  child: ChildProcess;
-  error: unknown;
-  id: string | number;
-}
-
-interface SettleJsonRpcResponseArgs {
-  id: string | number;
-  pending: Map<string | number, PendingJsonRpcRequest>;
-  response: JsonRpcObject;
-}
-
-const jsonRpcStdinErrorHandledStreams = new WeakSet<Writable>();
-
-function isJsonRpcObject(value: unknown): value is JsonRpcObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function isJsonRpcId(value: unknown): value is string | number {
+function isValidRpcId(value: unknown): value is string | number {
   return typeof value === "string" || typeof value === "number";
 }
 
-function formatJsonRpcErrorMessage(error: unknown): string {
-  if (isJsonRpcObject(error) && typeof error.message === "string") {
-    return error.message;
-  }
-  return JSON.stringify(error);
+function guardBrokenStdin(stream: Writable): void {
+  if (protectedPipes.has(stream)) return;
+  protectedPipes.add(stream);
+  stream.on("error", (err: Error) => {
+    if (isClosedPipeError(err)) return;
+    throw err;
+  });
 }
 
-function jsonRpcResponseError(error: unknown): Error {
-  if (
-    isJsonRpcObject(error) &&
-    typeof error.code === "number" &&
-    typeof error.message === "string"
-  ) {
-    return new JsonRpcResponseError(
-      error.code,
-      error.message,
-      decodeRecoveryHint(error.data),
-      bridgeErrorDataSchema.safeParse(error.data).data?.reason ?? null,
-    );
-  }
-  return new Error(formatJsonRpcErrorMessage(error));
-}
-
-function decodeRecoveryHint(data: unknown): ProviderRecoveryHint | null {
-  if (data === undefined) {
-    return null;
-  }
-  const parsed = bridgeErrorDataSchema.safeParse(data);
-  return parsed.success ? (parsed.data.recovery ?? null) : null;
-}
-
-function handleJsonRpcStdinError(error: Error): void {
-  if (isClosedPipeError(error)) {
-    return;
-  }
-  throw error;
-}
-
-function ensureJsonRpcStdinErrorHandler(stdin: Writable): void {
-  if (jsonRpcStdinErrorHandledStreams.has(stdin)) {
-    return;
-  }
-  jsonRpcStdinErrorHandledStreams.add(stdin);
-  stdin.on("error", handleJsonRpcStdinError);
-}
-
-function writeJsonRpcLine(child: ChildProcess, line: string): void {
+function writeFramedPayload(child: ChildProcess, payload: unknown): void {
   const stdin = child.stdin;
-  if (!stdin || stdin.destroyed || !stdin.writable) {
-    return;
-  }
-  ensureJsonRpcStdinErrorHandler(stdin);
-  stdin.write(line + "\n");
+  if (!stdin || stdin.destroyed || !stdin.writable) return;
+  guardBrokenStdin(stdin);
+  stdin.write(`${JSON.stringify(payload)}\n`);
 }
 
-export function parseJsonRpcLine(line: string): ParsedJsonRpcLine {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return { kind: "non_json" };
+function buildRpcTimeoutError(method: string): Error {
+  const err = new Error(`JSON-RPC request timed out: ${method}`) as Error & {
+    code: string;
+  };
+  err.code = "rpc_timeout";
+  return err;
+}
+
+function decodeStructuredError(rawError: unknown): Error {
+  if (!isObjectRecord(rawError)) {
+    return new Error(JSON.stringify(rawError));
+  }
+  const { code, message, data } = rawError;
+  if (typeof code === "number" && typeof message === "string") {
+    const meta =
+      data !== undefined ? bridgeErrorDataSchema.safeParse(data) : null;
+    const recovery = meta?.success ? (meta.data.recovery ?? null) : null;
+    const reason = meta?.success ? (meta.data.reason ?? null) : null;
+    return new JsonRpcResponseError(code, message, recovery, reason);
+  }
+  return new Error(
+    typeof message === "string" ? message : JSON.stringify(rawError),
+  );
+}
+
+function classifyWireRecord(record: JsonRpcObject): ParsedJsonRpcLine {
+  const id = record.id;
+  const method = record.method;
+  const hasId = isValidRpcId(id);
+
+  // An id with no non-empty method string is always treated as a response.
+  if (hasId && !method) {
+    return { kind: "response", parsed: record, parsedId: id };
   }
 
-  if (!isJsonRpcObject(parsed)) {
+  if (typeof method !== "string") {
     return { kind: "invalid_json_rpc" };
   }
 
-  const parsedId = parsed.id;
-  const parsedMethod = parsed.method;
-  if (isJsonRpcId(parsedId) && !parsedMethod) {
-    return {
-      kind: "response",
-      parsed,
-      parsedId,
-    };
-  }
-
-  if (isJsonRpcId(parsedId) && typeof parsedMethod === "string") {
+  if (hasId) {
     const rawRequest: JsonRpcMessage = {
       jsonrpc: "2.0",
-      id: parsedId,
-      method: parsedMethod,
-      ...(Object.hasOwn(parsed, "params") ? { params: parsed.params } : {}),
+      id,
+      method,
+      ...(Object.hasOwn(record, "params") ? { params: record.params } : {}),
     };
     return {
       kind: "request",
-      parsedId,
-      parsedMethod,
+      parsedId: id,
+      parsedMethod: method,
       rawRequest,
     };
   }
 
-  if (typeof parsedMethod === "string") {
-    return {
-      kind: "notification",
-      notificationMethod: parsedMethod,
-      parsed,
-    };
-  }
+  return {
+    kind: "notification",
+    notificationMethod: method,
+    parsed: record,
+  };
+}
 
-  return { kind: "invalid_json_rpc" };
+export function parseJsonRpcLine(line: string): ParsedJsonRpcLine {
+  let value: unknown;
+  try {
+    value = JSON.parse(line);
+  } catch {
+    return { kind: "non_json" };
+  }
+  return isObjectRecord(value)
+    ? classifyWireRecord(value)
+    : { kind: "invalid_json_rpc" };
 }
 
 export function getJsonRpcStringParam(
   message: JsonRpcObject,
   key: string,
 ): string | undefined {
-  if (!isJsonRpcObject(message.params)) {
-    return undefined;
-  }
-
-  const value = message.params[key];
-  return typeof value === "string" ? value : undefined;
+  const params = message.params;
+  if (!isObjectRecord(params)) return undefined;
+  const field = params[key];
+  return typeof field === "string" ? field : undefined;
 }
 
-export function settleJsonRpcResponse(args: SettleJsonRpcResponseArgs): void {
-  const pending = args.pending.get(args.id);
-  if (!pending) {
-    return;
-  }
+export function settleJsonRpcResponse(args: {
+  id: string | number;
+  pending: Map<string | number, PendingJsonRpcRequest>;
+  response: JsonRpcObject;
+}): void {
+  const { id, pending, response } = args;
+  const inflight = pending.get(id);
+  if (inflight === undefined) return;
+  pending.delete(id);
 
-  args.pending.delete(args.id);
-  if (args.response.error) {
-    pending.reject(jsonRpcResponseError(args.response.error));
-    return;
+  if (response.error) {
+    inflight.reject(decodeStructuredError(response.error));
+  } else {
+    inflight.resolve(response.result);
   }
+}
 
-  pending.resolve(args.response.result);
+export function toJsonRpcMessage(
+  message: JsonRpcMessage | ProviderRequestCommandPlan,
+): JsonRpcMessage {
+  if ("jsonrpc" in message) return message;
+  const frame: JsonRpcMessage = { jsonrpc: "2.0", method: message.method };
+  if (message.params !== undefined) {
+    frame.params = message.params;
+  }
+  return frame;
 }
 
 export function sendJsonRpc(
   child: ChildProcess,
   message: JsonRpcMessage | ProviderRequestCommandPlan,
 ): void {
-  const line = JSON.stringify(toJsonRpcMessage(message));
-  writeJsonRpcLine(child, line);
+  writeFramedPayload(child, toJsonRpcMessage(message));
 }
 
-export function toJsonRpcMessage(
-  message: JsonRpcMessage | ProviderRequestCommandPlan,
-): JsonRpcMessage {
-  if ("jsonrpc" in message) {
-    return message;
-  }
-  return {
-    jsonrpc: "2.0",
-    method: message.method,
-    ...(message.params !== undefined ? { params: message.params } : {}),
-  };
+function formatSchemaFailure(method: string, error: z.ZodError): Error {
+  const details = error.issues
+    .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+    .join("; ");
+  return new Error(`Invalid JSON-RPC result for ${method}: ${details}`);
 }
 
 export function sendJsonRpcRequest<TResult>(
   args: SendJsonRpcRequestArgs<TResult>,
 ): Promise<TResult> {
-  const id = args.getNextId();
-  const message = toJsonRpcMessage(args.message);
-  const withId: JsonRpcMessage = { ...message, id };
-  return new Promise((resolve, reject) => {
-    const expire = () => {
-      args.pending.delete(id);
-      reject(
-        Object.assign(
-          new Error(`JSON-RPC request timed out: ${message.method}`),
-          { code: "rpc_timeout" },
-        ),
-      );
+  const requestId = args.getNextId();
+  const frame = toJsonRpcMessage(args.message);
+  const defaultWindowMs = args.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+
+  return new Promise<TResult>((resolvePromise, rejectPromise) => {
+    const expire = (): void => {
+      args.pending.delete(requestId);
+      rejectPromise(buildRpcTimeoutError(frame.method));
     };
-    const timeoutMs = args.timeoutMs ?? 30_000;
-    let timer = setTimeout(expire, timeoutMs);
-    args.pending.set(id, {
-      resetTimeout: (ms = timeoutMs) => {
-        clearTimeout(timer);
-        timer = setTimeout(expire, ms);
+
+    let deadlineHandle = setTimeout(expire, defaultWindowMs);
+
+    const record: PendingJsonRpcRequest = {
+      resetTimeout(windowMs = defaultWindowMs) {
+        clearTimeout(deadlineHandle);
+        deadlineHandle = setTimeout(expire, windowMs);
       },
-      resolve: (result) => {
-        clearTimeout(timer);
-        const parsedResult = args.resultSchema.safeParse(result);
-        if (!parsedResult.success) {
-          const issues = parsedResult.error.issues
-            .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
-            .join("; ");
-          reject(
-            new Error(
-              `Invalid JSON-RPC result for ${message.method}: ${issues}`,
-            ),
-          );
-          return;
+      resolve(payload) {
+        clearTimeout(deadlineHandle);
+        const check = args.resultSchema.safeParse(payload);
+        if (check.success) {
+          resolvePromise(check.data);
+        } else {
+          rejectPromise(formatSchemaFailure(frame.method, check.error));
         }
-        resolve(parsedResult.data);
       },
-      reject: (error) => {
-        clearTimeout(timer);
-        reject(error);
+      reject(error) {
+        clearTimeout(deadlineHandle);
+        rejectPromise(error);
       },
-    });
-    sendJsonRpc(args.child, withId);
+    };
+
+    args.pending.set(requestId, record);
+    writeFramedPayload(args.child, { ...frame, id: requestId });
   });
 }
 
-export function sendJsonRpcResult(args: SendJsonRpcResultArgs): void {
-  writeJsonRpcLine(
-    args.child,
-    JSON.stringify({
-      jsonrpc: "2.0",
-      id: args.id,
-      result: args.result,
-    }),
-  );
+export function sendJsonRpcResult(args: {
+  child: ChildProcess;
+  id: string | number;
+  result: unknown;
+}): void {
+  writeFramedPayload(args.child, {
+    jsonrpc: "2.0",
+    id: args.id,
+    result: args.result,
+  });
 }
 
-export function sendJsonRpcError(args: SendJsonRpcErrorArgs): void {
-  writeJsonRpcLine(
-    args.child,
-    JSON.stringify({
-      jsonrpc: "2.0",
-      id: args.id,
-      error: {
-        code: args.code ?? -32000,
-        message: args.message,
-      },
-    }),
-  );
+export function sendJsonRpcError(args: {
+  child: ChildProcess;
+  code?: number;
+  id: string | number;
+  message: string;
+}): void {
+  writeFramedPayload(args.child, {
+    jsonrpc: "2.0",
+    id: args.id,
+    error: {
+      code: args.code ?? FALLBACK_ERROR_CODE,
+      message: args.message,
+    },
+  });
 }
 
-export function sendProviderResponseEncodeErrorIfKnown(
-  args: SendProviderResponseEncodeErrorArgs,
-): boolean {
-  if (!(args.error instanceof ProviderResponseEncodeError)) {
-    return false;
-  }
-
+export function sendProviderResponseEncodeErrorIfKnown(args: {
+  child: ChildProcess;
+  error: unknown;
+  id: string | number;
+}): boolean {
+  if (!(args.error instanceof ProviderResponseEncodeError)) return false;
   sendJsonRpcError({
     child: args.child,
     id: args.id,
-    message: args.error.message,
     code: args.error.code,
+    message: args.error.message,
   });
   return true;
 }

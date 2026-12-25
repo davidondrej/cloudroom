@@ -1,11 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
-import type { HostPlatform } from "@cloudroom/domain";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
-import { sdk } from "@/lib/sdk";
+import { sdk } from "@/lib/net/sdk";
 
 const LOOPS_PLUGIN_ID = "automations";
 const DAYS = 91;
@@ -62,15 +61,6 @@ const CYBER_REPOS_ONLY_WAITING_TEXT: [string, string, string] = [
   "Repos are cloned to the cloud",
 ];
 
-function resolveCyberComputerChecks(
-  saved: boolean | undefined,
-  hostPlatform: HostPlatform | null | undefined,
-): boolean {
-  if (saved !== undefined) return saved;
-  if (!hostPlatform || hostPlatform === "unknown") return true;
-  return hostPlatform === "darwin";
-}
-
 const fmt = (n: number) => n.toLocaleString("en-US");
 
 export function ScanProgress({ threadId }: { threadId: string }) {
@@ -119,10 +109,7 @@ function ScanProgressLoader({
     <ScanProgressCard
       scan={scan}
       busy={busy}
-      computerChecks={resolveCyberComputerChecks(
-        scan.computerChecks,
-        primaryHostPlatform,
-      )}
+      computerChecks={scan.computerChecks ?? primaryHostPlatform === "darwin"}
     />
   );
 }

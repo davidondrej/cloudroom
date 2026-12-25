@@ -1,14 +1,9 @@
-import { useMemo, type CSSProperties } from "react";
 import type {
   DraggableAttributes,
   DraggableSyntheticListeners,
 } from "@dnd-kit/core";
+import { useMemo, type CSSProperties } from "react";
 import { sortableTranslate, useSortable } from "@/lib/sortable";
-
-const SIDEBAR_SORTABLE_TRANSITION = {
-  duration: 160,
-  easing: "cubic-bezier(0.2, 0, 0, 1)",
-};
 
 export const SIDEBAR_DRAG_OVERLAY_DROP_ANIMATION = null;
 
@@ -19,48 +14,67 @@ export interface SidebarSortableDragBindings {
   setActivatorNodeRef: (element: HTMLElement | null) => void;
 }
 
-interface UseSidebarSortableArgs {
+interface SidebarSortableOptions {
   id: string;
   disabled: boolean;
   displace?: boolean;
 }
 
-interface UseSidebarSortableResult {
+interface SidebarSortableBindingState {
   dragBindings: SidebarSortableDragBindings;
   isOver: boolean;
   setNodeRef: (element: HTMLElement | null) => void;
   style: CSSProperties;
 }
 
-export function useSidebarSortable({
-  id,
-  disabled,
-  displace = true,
-}: UseSidebarSortableArgs): UseSidebarSortableResult {
-  const {
-    attributes,
-    isDragging,
-    isOver,
-    listeners,
-    setActivatorNodeRef,
-    setNodeRef,
-    transform,
-    transition,
-  } = useSortable({ id, disabled, transition: SIDEBAR_SORTABLE_TRANSITION });
-  const style = useMemo<CSSProperties>(
-    () => ({
-      transform: displace ? sortableTranslate(transform) : undefined,
-      transition: displace ? transition : undefined,
-      position: isDragging ? "relative" : undefined,
-      zIndex: isDragging ? 100 : undefined,
-      opacity: isDragging ? 0.8 : undefined,
-    }),
-    [displace, isDragging, transform, transition],
-  );
+const REORDER_EASING = {
+  duration: 160,
+  easing: "cubic-bezier(0.2, 0, 0, 1)",
+} as const;
+
+export function useSidebarSortable(
+  options: SidebarSortableOptions,
+): SidebarSortableBindingState {
+  const { id, disabled, displace = true } = options;
+  const sortable = useSortable({
+    id,
+    disabled,
+    transition: REORDER_EASING,
+  });
+
+  const style = useMemo<CSSProperties>(() => {
+    const computed: CSSProperties = {};
+    if (displace) {
+      computed.transform = sortableTranslate(sortable.transform);
+      computed.transition = sortable.transition;
+    }
+    if (sortable.isDragging) {
+      computed.position = "relative";
+      computed.zIndex = 100;
+      computed.opacity = 0.8;
+    }
+    return computed;
+  }, [displace, sortable.isDragging, sortable.transform, sortable.transition]);
+
   const dragBindings = useMemo<SidebarSortableDragBindings>(
-    () => ({ attributes, disabled, listeners, setActivatorNodeRef }),
-    [attributes, disabled, listeners, setActivatorNodeRef],
+    () => ({
+      attributes: sortable.attributes,
+      disabled,
+      listeners: sortable.listeners,
+      setActivatorNodeRef: sortable.setActivatorNodeRef,
+    }),
+    [
+      disabled,
+      sortable.attributes,
+      sortable.listeners,
+      sortable.setActivatorNodeRef,
+    ],
   );
 
-  return { dragBindings, isOver, setNodeRef, style };
+  return {
+    dragBindings,
+    isOver: sortable.isOver,
+    setNodeRef: sortable.setNodeRef,
+    style,
+  };
 }

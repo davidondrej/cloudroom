@@ -10,7 +10,41 @@ import {
   pluginListQueryKey,
 } from "@/hooks/queries/query-keys";
 import { appToast } from "@/components/ui/app-toast.js";
-import { AddPluginDialog } from "./AddPluginDialog";
+import { AddPluginDialog, type AddPluginInitial } from "./AddPluginDialog";
+
+/** A plugin that ships with Cloudroom. */
+const BUNDLED: AddPluginInitial = {
+  entryId: "linear",
+  pluginId: "linear",
+  marketplace: "room-official",
+  displayName: "Linear",
+  description: "Shows your Linear issues. Then a lot more about it.",
+  author: { name: "Cloudroom", github: null, url: null },
+  icon: "Github",
+  iconUrl: null,
+  iconTinted: false,
+  source: "builtin:linear",
+};
+/** A plugin somebody listed in the open catalog. */
+const LISTED: AddPluginInitial = {
+  ...BUNDLED,
+  entryId: "notes",
+  pluginId: "notes",
+  marketplace: "bb-community",
+  displayName: "Community Notes",
+  author: { name: "Acme", github: "acme", url: "https://github.com/acme" },
+  icon: "Zap",
+  source: "git:https://github.com/acme/plugins.git@>=0.1.0 (tags vX.Y.Z)",
+};
+const COMMIT = "a".repeat(40);
+
+const installButton = () =>
+  screen.getByRole("button", { name: "Install" }) as HTMLButtonElement;
+/** Opens the full account behind the popup's top line, once the version is known. */
+const openDetails = async (line: string) =>
+  fireEvent.click(
+    await screen.findByRole("button", { name: `${line}. Details` }),
+  );
 
 interface RecordedRequest {
   url: string;
@@ -48,7 +82,7 @@ function installPlanFor(url: string): unknown {
       url: "https://github.com/acme/plugins.git",
       range: "^1.0.0",
       resolvedTag: "v1.2.3",
-      resolvedCommit: "a".repeat(40),
+      resolvedCommit: COMMIT,
     },
     compatible: true,
     incompatibleReason: null,
@@ -75,6 +109,7 @@ const INSTALLED_PLUGIN_RESPONSE = {
     sourceDisplay: "npm · @bb-plugins/linear · pinned",
     updateState: {},
     enabled: true,
+    alwaysEnabled: false,
     description: "Linear integration",
     name: "Linear",
     screenshots: [],
@@ -106,6 +141,7 @@ afterEach(() => {
 function stubFetch(
   installBody: unknown = INSTALLED_PLUGIN_RESPONSE,
   installStatus = 200,
+  resolvedSource?: Record<string, unknown>,
 ): RecordedRequest[] {
   const requests: RecordedRequest[] = [];
   vi.stubGlobal(
@@ -119,7 +155,11 @@ function stubFetch(
         return jsonResponse(installBody, installStatus);
       }
       if (url.startsWith("/api/v1/plugin-catalog/install-plan")) {
-        return jsonResponse({ plan: installPlanFor(url) });
+        const plan = installPlanFor(url) as Record<string, unknown>;
+        return jsonResponse({
+          plan:
+            resolvedSource === undefined ? plan : { ...plan, resolvedSource },
+        });
       }
       return jsonResponse({ error: "not found" }, 404);
     }),
@@ -128,7 +168,7 @@ function stubFetch(
 }
 
 function renderDialog(
-  initial?: Parameters<typeof AddPluginDialog>[0]["initial"],
+  initial?: AddPluginInitial,
   onInstalled?: Parameters<typeof AddPluginDialog>[0]["onInstalled"],
 ) {
   const { wrapper } = createQueryClientTestHarness();
@@ -150,10 +190,10 @@ describe("AddPluginDialog", () => {
     const source = "https://github.com/acme/bb-plugin-usage";
     const input = screen.getByLabelText("Plugin source") as HTMLInputElement;
 
-    expect(input.placeholder).toBe("https://github.com/owner/bb-plugin-name");
-    expect(screen.getByText(/GitHub repository URL/)).toBeTruthy();
+    expect(input.placeholder).toBe("https://github.com/owner/room-plugin-name");
+    expect(screen.getByText("GitHub, npm or a folder")).toBeTruthy();
     fireEvent.change(input, { target: { value: source } });
-    fireEvent.click(screen.getByRole("button", { name: /install plugin/i }));
+    fireEvent.click(installButton());
 
     await vi.waitFor(() => {
       const post = requests.find(
@@ -165,14 +205,13 @@ describe("AddPluginDialog", () => {
     });
   });
 
-  it("installs a direct local path in one step behind the full-trust warning", async () => {
+  it("installs a local path in one step, after saying it gets full access", async () => {
     const requests = stubFetch();
     renderDialog();
 
-    expect(screen.getByTestId("full-trust-warning")).toBeTruthy();
-    const install = screen.getByRole("button", {
-      name: /install plugin/i,
-    }) as HTMLButtonElement;
+    expect(screen.getByText("Not reviewed.")).toBeTruthy();
+    expect(screen.getByText("Full access to your computer.")).toBeTruthy();
+    const install = installButton();
     expect(install.disabled).toBe(true);
 
     fireEvent.change(screen.getByLabelText("Plugin source"), {
@@ -205,146 +244,80 @@ describe("AddPluginDialog", () => {
     fireEvent.change(screen.getByLabelText("Plugin source"), {
       target: { value: "./plugins/linear" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /install plugin/i }));
+    fireEvent.click(installButton());
 
-    await vi.waitFor(() => {
-      expect(
-        screen.getByRole("button", { name: /installing plugin/i }),
-      ).toBeTruthy();
-    });
-    expect(screen.getByRole("progressbar")).toBeTruthy();
-    expect(screen.queryByTestId("full-trust-warning")).toBeNull();
+    const running = await screen.findByRole("button", { name: "Installing…" });
+    expect((running as HTMLButtonElement).disabled).toBe(true);
+    expect(document.querySelector("[data-press=printing]")).not.toBeNull();
 
     release?.();
     await vi.waitFor(() => {
-      expect(screen.queryByRole("progressbar")).toBeNull();
+      expect(document.querySelector("[data-press=printing]")).toBeNull();
     });
   });
 
-  it("describes each catalog source kind truthfully", () => {
-    stubFetch();
-    const { unmount } = renderDialog({
-      entryId: "linear",
-      pluginId: "linear",
-      marketplace: "room-official",
-      publisherLabel: "Cloudroom Official",
-      displayName: "Linear",
-      icon: "Github",
-      iconUrl: null,
-      iconTinted: false,
-      source: "builtin:linear",
-    });
-    expect(
-      screen.getByText("Install this plugin, bundled with Cloudroom."),
-    ).not.toBeNull();
-    unmount();
-
-    const git = renderDialog({
-      entryId: "thread-hover-cards",
-      pluginId: "thread-hover-cards",
-      marketplace: "bb-community",
-      publisherLabel: "BB Community",
-      displayName: "Thread Hover Cards",
-      icon: "Github",
-      iconUrl: null,
-      iconTinted: false,
-      source: "git:https://github.com/brsbl/bb-plugins@b173b67",
-    });
-    expect(
-      screen.getByText(
-        "Install this plugin from the source its marketplace lists.",
-      ),
-    ).not.toBeNull();
-    expect(screen.queryByText(/bundled with BB/)).toBeNull();
-    git.unmount();
-
-    renderDialog({
-      entryId: "widgets",
-      pluginId: "widgets",
-      marketplace: "bb-community",
-      publisherLabel: "BB Community",
-      displayName: "Widgets",
-      icon: "Zap",
-      iconUrl: null,
-      iconTinted: false,
-      source: "npm:bb-plugin-widgets@^1.0.0",
-    });
-    expect(
-      screen.getByText(
-        "Install this plugin from the source its marketplace lists.",
-      ),
-    ).not.toBeNull();
-  });
-
-  it("shows the exact source, including a pinned npm registry", () => {
-    stubFetch();
-    renderDialog({
-      entryId: "widgets",
-      pluginId: "widgets",
-      displayName: "Widgets",
-      icon: "Zap",
-      iconUrl: null,
-      iconTinted: false,
-      marketplace: "bb-community",
-      publisherLabel: "BB Community",
-      source: "npm:bb-plugin-widgets@^1.0.0 (registry https://npm.acme.test)",
-    });
-
-    expect(
-      screen.getByText(
-        "npm:bb-plugin-widgets@^1.0.0 (registry https://npm.acme.test)",
-      ),
-    ).not.toBeNull();
-  });
-
-  it("installs official catalog entries through the catalog endpoint", async () => {
+  it("prints a bundled plugin: what it does in one sentence, and that it is ours", async () => {
     const requests = stubFetch();
-    renderDialog({
-      entryId: "linear",
-      pluginId: "linear",
-      marketplace: "room-official",
-      publisherLabel: "Cloudroom Official",
-      displayName: "Linear",
-      icon: "Github",
-      iconUrl: null,
-      iconTinted: false,
-      source: "builtin:linear",
-    });
+    renderDialog(BUNDLED);
 
+    expect(
+      screen.getByRole("heading", { name: "Install plugin Linear" }),
+    ).toBeTruthy();
+    expect(screen.getByText("Shows your Linear issues.")).toBeTruthy();
+    expect(screen.getByText("Full access to your computer.")).toBeTruthy();
+    expect(screen.queryByText("Not reviewed.")).toBeNull();
     expect(document.querySelector('[data-icon="Github"]')).not.toBeNull();
-    expect(document.querySelector('[data-icon="Zap"]')).toBeNull();
+    // The technical part waits behind the top line.
+    expect(screen.queryByText("builtin:linear")).toBeNull();
+    await openDetails("by Cloudroom");
+    expect(screen.getByText("builtin:linear")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /install linear/i }));
-
+    fireEvent.click(installButton());
     await vi.waitFor(() => {
       const post = requests.find(
         (request) => request.url === "/api/v1/plugin-catalog/install",
       );
-      expect(post).toBeDefined();
       expect(JSON.parse(String(post?.init?.body))).toEqual({
         entryId: "linear",
         marketplace: "room-official",
       });
     });
+    expect(
+      requests.some((request) =>
+        request.url.startsWith("/api/v1/plugin-catalog/install-plan"),
+      ),
+    ).toBe(false);
   });
 
-  it("shows the cached marketplace icon in the confirmation", () => {
+  it("gives only our own plugins the drawing of their card", () => {
+    stubFetch();
+    const own = renderDialog({ ...BUNDLED, pluginId: "streamer-mode" });
+    expect(screen.getByText("REC")).toBeTruthy();
+    own.unmount();
+
+    renderDialog({ ...LISTED, pluginId: "streamer-mode" });
+    expect(screen.queryByText("REC")).toBeNull();
+    expect(document.querySelector('[data-icon="Zap"]')).not.toBeNull();
+  });
+
+  it("prints a listing's icon only when it has one color", () => {
     stubFetch();
     const iconUrl =
       "/api/v1/plugin-catalog/icons/bb-community/widgets?h=icon-hash";
-    renderDialog({
-      entryId: "widgets",
-      pluginId: "widgets",
-      marketplace: "bb-community",
-      publisherLabel: "BB Community",
-      displayName: "Widgets",
+    const printed = () =>
+      document.querySelector(`[data-plugin-icon-asset="${iconUrl}"]`);
+    const svg = renderDialog({
+      ...LISTED,
       icon: null,
       iconUrl,
-      iconTinted: false,
-      source: "npm:bb-plugin-widgets@1.0.0",
+      iconTinted: true,
     });
+    expect(printed()).not.toBeNull();
+    svg.unmount();
 
-    expect(document.querySelector(`img[src="${iconUrl}"]`)).not.toBeNull();
+    renderDialog({ ...LISTED, icon: null, iconUrl, iconTinted: false });
+    expect(printed()).toBeNull();
+    expect(document.querySelector('[data-icon="Plug02"]')).not.toBeNull();
   });
 
   it("returns the installed plugin so the caller can open canonical details", async () => {
@@ -356,17 +329,7 @@ describe("AddPluginDialog", () => {
       <AddPluginDialog
         open
         onOpenChange={() => {}}
-        initial={{
-          entryId: "linear",
-          pluginId: "linear",
-          marketplace: "room-official",
-          publisherLabel: "Cloudroom Official",
-          displayName: "Linear",
-          icon: "Github",
-          iconUrl: null,
-          iconTinted: false,
-          source: "builtin:linear",
-        }}
+        initial={BUNDLED}
         onInstalled={(plugin) => {
           onInstalled(plugin);
           expect(
@@ -379,7 +342,7 @@ describe("AddPluginDialog", () => {
       { wrapper },
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /install linear/i }));
+    fireEvent.click(installButton());
 
     await vi.waitFor(() => {
       expect(onInstalled).toHaveBeenCalledWith(
@@ -394,18 +357,8 @@ describe("AddPluginDialog", () => {
       { ok: false, error: "requires Cloudroom >= 0.15 — you have 0.14.1" },
       422,
     );
-    renderDialog({
-      entryId: "linear",
-      pluginId: "linear",
-      marketplace: "room-official",
-      publisherLabel: "Cloudroom Official",
-      displayName: "Linear",
-      icon: null,
-      iconUrl: null,
-      iconTinted: false,
-      source: "builtin:linear",
-    });
-    fireEvent.click(screen.getByRole("button", { name: /install linear/i }));
+    renderDialog(BUNDLED);
+    fireEvent.click(installButton());
 
     await vi.waitFor(() => {
       expect(errorToast).toHaveBeenCalledTimes(1);
@@ -424,91 +377,29 @@ describe("AddPluginDialog", () => {
     );
   });
 
-  it("shows a third-party listing's resolved source before confirming", async () => {
+  it("shows a community listing's author and exact commit, and installs only that commit", async () => {
     const requests = stubFetch();
-    renderDialog({
-      entryId: "notes",
-      pluginId: "notes",
-      marketplace: "acme-plugins",
-      publisherLabel: "Acme Plugins",
-      displayName: "Acme Notes",
-      icon: "Zap",
-      iconUrl: null,
-      iconTinted: false,
-      source: "git:https://github.com/acme/plugins.git@semver:^1.0.0",
-    });
+    renderDialog(LISTED);
 
-    await vi.waitFor(() => {
-      expect(screen.getByText("v1.2.3")).toBeTruthy();
-    });
-    expect(screen.getByText("a".repeat(40))).toBeTruthy();
+    // No click before the exact version is known.
+    expect(screen.getByText("by Acme · checking the version…")).toBeTruthy();
+    expect(installButton().disabled).toBe(true);
+    expect(screen.getByText("Not reviewed.")).toBeTruthy();
+    expect(screen.getByText("Full access to your computer.")).toBeTruthy();
+
+    await openDetails("by Acme · aaaaaaa");
+    expect(screen.getByText(COMMIT)).toBeTruthy();
+    expect(screen.getByText("v1.2.3")).toBeTruthy();
+    expect(
+      screen.getByText("no: anyone can list a plugin in this catalog"),
+    ).toBeTruthy();
     expect(
       screen
         .getByRole("link", { name: "https://github.com/acme/plugins.git" })
         .getAttribute("href"),
     ).toBe("https://github.com/acme/plugins.git");
-    expect(screen.getByText("^1.0.0")).toBeTruthy();
-    expect(
-      screen.getByText(
-        /third-party marketplace that Cloudroom does not review/,
-      ),
-    ).toBeTruthy();
-    expect(screen.getByText("Acme Plugins")).toBeTruthy();
-    expect(
-      requests.some((request) =>
-        request.url.startsWith("/api/v1/plugin-catalog/install-plan"),
-      ),
-    ).toBe(true);
 
-    fireEvent.click(
-      screen.getByRole("button", { name: /install acme notes/i }),
-    );
-    await vi.waitFor(() => {
-      const post = requests.find(
-        (request) => request.url === "/api/v1/plugin-catalog/install",
-      );
-      expect(JSON.parse(String(post?.init?.body))).toEqual({
-        entryId: "notes",
-        marketplace: "acme-plugins",
-        confirmedSource: {
-          kind: "git",
-          url: "https://github.com/acme/plugins.git",
-          range: "^1.0.0",
-          resolvedTag: "v1.2.3",
-          resolvedCommit: "a".repeat(40),
-        },
-      });
-    });
-  });
-
-  it("shows a community listing's author and exact commit, and installs only that commit", async () => {
-    const requests = stubFetch();
-    renderDialog({
-      entryId: "notes",
-      pluginId: "notes",
-      marketplace: "bb-community",
-      publisherLabel: "BB Community",
-      displayName: "Community Notes",
-      icon: "Zap",
-      iconUrl: null,
-      iconTinted: false,
-      source: "git:https://github.com/acme/plugins.git@>=0.1.0 (tags vX.Y.Z)",
-    });
-
-    await vi.waitFor(() => {
-      expect(screen.getByText("a".repeat(40))).toBeTruthy();
-    });
-    expect(
-      screen.getByText(/where anyone can list a plugin\. Cloudroom does not review it\./),
-    ).toBeTruthy();
-    expect(screen.queryByText(/reviewed by Cloudroom/)).toBeNull();
-    expect(screen.getByRole("link", { name: "Acme" }).getAttribute("href")).toBe(
-      "https://github.com/acme",
-    );
-
-    fireEvent.click(
-      screen.getByRole("button", { name: /install community notes/i }),
-    );
+    fireEvent.click(installButton());
     await vi.waitFor(() => {
       const post = requests.find(
         (request) => request.url === "/api/v1/plugin-catalog/install",
@@ -521,49 +412,48 @@ describe("AddPluginDialog", () => {
           url: "https://github.com/acme/plugins.git",
           range: "^1.0.0",
           resolvedTag: "v1.2.3",
-          resolvedCommit: "a".repeat(40),
+          resolvedCommit: COMMIT,
         },
       });
     });
   });
 
-  it("shows the npm version an install is pinned to", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) =>
-        url.startsWith("/api/v1/plugin-catalog/install-plan")
-          ? jsonResponse({
-              plan: {
-                ...(installPlanFor(url) as Record<string, unknown>),
-                source: "npm:bb-plugin-widgets@^1.0.0",
-                resolvedSource: {
-                  kind: "npm",
-                  package: "bb-plugin-widgets",
-                  range: "^1.0.0",
-                  resolvedVersion: "1.4.2",
-                  resolvedIntegrity: "sha512-listed",
-                },
-              },
-            })
-          : jsonResponse({ error: "not found" }, 404),
-      ),
-    );
-    renderDialog({
-      entryId: "widgets",
-      pluginId: "widgets",
-      marketplace: "bb-community",
-      publisherLabel: "BB Community",
-      displayName: "Widgets",
-      icon: "Zap",
-      iconUrl: null,
-      iconTinted: false,
-      source: "npm:bb-plugin-widgets@^1.0.0",
-    });
+  it("names a third-party marketplace on the top line", async () => {
+    stubFetch();
+    renderDialog({ ...LISTED, marketplace: "acme-plugins" });
 
-    await vi.waitFor(() => {
-      expect(screen.getByText("1.4.2")).toBeTruthy();
+    await openDetails("by Acme · aaaaaaa · Acme Plugins");
+    expect(screen.getByText("no: a third-party marketplace")).toBeTruthy();
+  });
+
+  it("shows the npm version and registry an install is pinned to", async () => {
+    stubFetch(undefined, undefined, {
+      kind: "npm",
+      package: "bb-plugin-widgets",
+      range: "^1.0.0",
+      registry: "https://npm.acme.test",
+      resolvedVersion: "1.4.2",
+      resolvedIntegrity: "sha512-listed",
     });
-    expect(screen.getByText("resolves to version")).toBeTruthy();
+    renderDialog({ ...LISTED, source: "npm:bb-plugin-widgets@^1.0.0" });
+
+    await openDetails("by Acme · 1.4.2");
+    expect(screen.getByText("1.4.2")).toBeTruthy();
+    expect(screen.getByText("https://npm.acme.test")).toBeTruthy();
+  });
+
+  it("says why a listing has no version to install", async () => {
+    stubFetch(undefined, undefined, {
+      kind: "git",
+      url: "https://github.com/acme/plugins.git",
+      range: "^9.0.0",
+      unresolvedReason: "no tag matches ^9.0.0",
+    });
+    renderDialog(LISTED);
+
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Could not find the version to install: no tag matches ^9.0.0",
+    );
   });
 
   it("resolves the source again after a refused install, before another click", async () => {
@@ -575,65 +465,22 @@ describe("AddPluginDialog", () => {
       422,
     );
     vi.spyOn(appToast, "error").mockReturnValue("toast");
-    renderDialog({
-      entryId: "notes",
-      pluginId: "notes",
-      marketplace: "bb-community",
-      publisherLabel: "BB Community",
-      displayName: "Community Notes",
-      icon: "Zap",
-      iconUrl: null,
-      iconTinted: false,
-      source: "git:https://github.com/acme/plugins.git@>=0.1.0 (tags vX.Y.Z)",
-    });
+    renderDialog(LISTED);
     const plans = () =>
       requests.filter((request) =>
         request.url.startsWith("/api/v1/plugin-catalog/install-plan"),
       ).length;
-    const button = () =>
-      screen.getByRole("button", {
-        name: /install community notes/i,
-      }) as HTMLButtonElement;
-    await vi.waitFor(() => expect(button().disabled).toBe(false));
+    await vi.waitFor(() => expect(installButton().disabled).toBe(false));
     expect(plans()).toBe(1);
 
-    fireEvent.click(button());
+    fireEvent.click(installButton());
     await vi.waitFor(() => expect(plans()).toBe(2));
-    await vi.waitFor(() => expect(button().disabled).toBe(false));
+    await vi.waitFor(() => expect(installButton().disabled).toBe(false));
     expect(
       requests.filter(
         (request) => request.url === "/api/v1/plugin-catalog/install",
       ),
     ).toHaveLength(1);
-  });
-
-  it("does not resolve a plan for a bundled plugin", async () => {
-    const requests = stubFetch();
-    renderDialog({
-      entryId: "linear",
-      pluginId: "linear",
-      marketplace: "room-official",
-      publisherLabel: "Cloudroom Official",
-      displayName: "Linear",
-      icon: "Github",
-      iconUrl: null,
-      iconTinted: false,
-      source: "builtin:linear",
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: /install linear/i }));
-    await vi.waitFor(() => {
-      expect(
-        requests.some(
-          (request) => request.url === "/api/v1/plugin-catalog/install",
-        ),
-      ).toBe(true);
-    });
-    expect(
-      requests.some((request) =>
-        request.url.startsWith("/api/v1/plugin-catalog/install-plan"),
-      ),
-    ).toBe(false);
   });
 
   it("invalidates catalog-search queries after a successful install", async () => {
@@ -645,7 +492,7 @@ describe("AddPluginDialog", () => {
     fireEvent.change(screen.getByLabelText("Plugin source"), {
       target: { value: "npm:@bb-plugins/linear" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /install plugin/i }));
+    fireEvent.click(installButton());
 
     await vi.waitFor(() => {
       expect(

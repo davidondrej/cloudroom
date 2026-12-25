@@ -2,7 +2,8 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as cloudMode from "@/cloud/cloud-mode";
-import { HttpError, transcribeVoiceInput } from "./api";
+import { HttpError } from "@/lib/net/http";
+import { transcribeVoiceInput } from "@/lib/net/voice";
 import { retryTransient } from "./retry-transient";
 
 function jsonResponse(body: unknown, status = 200): Response {

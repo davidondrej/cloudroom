@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { experimental_defineProviderBridge } from "@cloudroom/plugin-sdk/provider-bridge";
+import { BRIDGE_JSON_RPC_ERRORS, createBridgeIo, experimental_defineProviderBridge } from "@cloudroom/plugin-sdk/provider-bridge";
 import { piProviderBridgeDefinition } from "room-plugin-provider-pi/src/bridge/bridge.js";
 
 // Uncensored runs Pi in its own isolated home directory (mirroring provider-cloudroom-agent/src/host.ts), offering
 // only the curated Venice Private ZDR models through Cloudroom's OpenAI-compatible proxy.
 
+const { sendError } = createBridgeIo();
 const PI_PROVIDER = "uncensored";
+const DEFAULT_MODEL_ID = "deepseek-v4-1-flash-1214-uncensored";
 const CATALOG_REFRESH_MS = 60_000;
 const CATALOG_TIMEOUT_MS = 3_000;
 let home: string | null = null;
@@ -124,10 +126,8 @@ const FIRST: Omit<Grant, "token"> = {
     "kimi-k3-1-pro-abliterated": "2.8T",
     "amazon-ergo-abliterated": "1.1T",
     "glm-5-3-abliterated": "744B",
-    "deepseek-v4-1-flash-1017-uncensored": "552B",
     "deepseek-v4-1-flash-1214-uncensored": "552B",
     "glm-5-3-flash-uncensored": "320B",
-    "qwen4-35b-a3b-abliterated": "35B",
   },
   modelInfo: {
     "kimi-k3-1-pro-abliterated": {
@@ -136,7 +136,7 @@ const FIRST: Omit<Grant, "token"> = {
       contextWindow: 256_000,
       vision: true,
       zeroDataRetention: true,
-      creditsPer1M: { input: 3_894, output: 19_470, cachedInput: 389 },
+      creditsPer1M: { input: 4_700, output: 23_500, cachedInput: 470 },
     },
     "amazon-ergo-abliterated": {
       creator: "Amazon",
@@ -154,21 +154,13 @@ const FIRST: Omit<Grant, "token"> = {
       zeroDataRetention: true,
       creditsPer1M: { input: 2_960, output: 5_919, cachedInput: 592 },
     },
-    "deepseek-v4-1-flash-1017-uncensored": {
-      creator: "DeepSeek",
-      parameters: "552B",
-      contextWindow: 256_000,
-      vision: true,
-      zeroDataRetention: true,
-      creditsPer1M: { input: 234, output: 877, cachedInput: 37 },
-    },
     "deepseek-v4-1-flash-1214-uncensored": {
       creator: "DeepSeek",
       parameters: "552B",
       contextWindow: 256_000,
       vision: true,
       zeroDataRetention: true,
-      creditsPer1M: { input: 468, output: 1_754, cachedInput: 74 },
+      creditsPer1M: { input: 234, output: 877, cachedInput: 37 },
     },
     "glm-5-3-flash-uncensored": {
       creator: "Z.ai (Zhipu)",
@@ -177,14 +169,6 @@ const FIRST: Omit<Grant, "token"> = {
       vision: true,
       zeroDataRetention: true,
       creditsPer1M: { input: 325, output: 1_082, cachedInput: 65 },
-    },
-    "qwen4-35b-a3b-abliterated": {
-      creator: "Alibaba (Qwen)",
-      parameters: "35B",
-      contextWindow: 256_000,
-      vision: true,
-      zeroDataRetention: true,
-      creditsPer1M: { input: 192, output: 576, cachedInput: 19 },
     },
   },
   models: [
@@ -222,17 +206,6 @@ const FIRST: Omit<Grant, "token"> = {
       compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
     },
     {
-      id: "deepseek-v4-1-flash-1017-uncensored",
-      name: "DeepSeek V4.1 Flash 1017 Abliterated",
-      reasoning: true,
-      input: ["text", "image"],
-      contextWindow: 256_000,
-      maxTokens: 32_768,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
-      compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
-    },
-    {
       id: "deepseek-v4-1-flash-1214-uncensored",
       name: "DeepSeek V4.1 Flash 1214 Uncensored",
       reasoning: true,
@@ -254,38 +227,21 @@ const FIRST: Omit<Grant, "token"> = {
       thinkingLevelMap: { off: null, minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
       compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
     },
-    {
-      id: "qwen4-35b-a3b-abliterated",
-      name: "Qwen4 35B A3B Abliterated",
-      reasoning: true,
-      input: ["text", "image"],
-      contextWindow: 256_000,
-      maxTokens: 32_768,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
-      compat: { ...COMPAT_BASE, supportsReasoningEffort: true },
-    },
   ],
 };
 
-function grantOf(line: string): Grant | null {
-  if (!line.includes('"uncensored"')) return null;
-  try {
-    const grant = (JSON.parse(line) as { params?: { options?: { providerOptions?: { uncensored?: Partial<Grant> } } } }).params?.options?.providerOptions?.uncensored;
-    if (typeof grant?.token !== "string" || typeof grant.baseUrl !== "string" || !Array.isArray(grant.models) || !grant.models.length) return null;
-    if (!grant.models.every((m) => typeof m?.id === "string")) return null;
-    const parameterCounts = parseParameterCounts(grant.parameterCounts);
-    const modelInfo = parseModelInfo(grant.modelInfo);
-    return {
-      token: grant.token,
-      baseUrl: grant.baseUrl,
-      models: grant.models,
-      ...(parameterCounts ? { parameterCounts } : {}),
-      ...(modelInfo ? { modelInfo } : {}),
-    };
-  } catch {
-    return null;
-  }
+function grantOf(grant?: Partial<Grant>): Grant | null {
+  if (!grant?.token || typeof grant.token !== "string" || !grant.baseUrl || typeof grant.baseUrl !== "string") return null;
+  if (!Array.isArray(grant.models) || !grant.models.length || !grant.models.every((m) => typeof m?.id === "string")) return null;
+  const parameterCounts = parseParameterCounts(grant.parameterCounts);
+  const modelInfo = parseModelInfo(grant.modelInfo);
+  return {
+    token: grant.token,
+    baseUrl: grant.baseUrl,
+    models: grant.models,
+    ...(parameterCounts ? { parameterCounts } : {}),
+    ...(modelInfo ? { modelInfo } : {}),
+  };
 }
 
 function describe(dir: string, { baseUrl, models, parameterCounts, modelInfo }: Omit<Grant, "token">): void {
@@ -317,20 +273,11 @@ function describe(dir: string, { baseUrl, models, parameterCounts, modelInfo }: 
   writePrivate(join(dir, "models.json"), payload);
   writePrivate(join(dir, "settings.json"), JSON.stringify({
     defaultProvider: PI_PROVIDER,
-    defaultModel: models[0]!.id,
+    defaultModel: models.find((m) => m.id === DEFAULT_MODEL_ID)?.id ?? models[0]!.id,
     enabledModels: models.map((m) => `${PI_PROVIDER}/${m.id}`),
     quietStartup: true,
   }, null, 2));
   written = payload;
-}
-
-function isModelList(line: string): boolean {
-  if (!line.includes('"model/list"')) return false;
-  try {
-    return (JSON.parse(line) as { method?: unknown }).method === "model/list";
-  } catch {
-    return false;
-  }
 }
 
 function readSavedBaseUrl(text: string): string | null {
@@ -405,18 +352,24 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
     piProviderBridgeDefinition.start?.(context);
   },
   handleLine: (line) => {
-    const grant = grantOf(line);
+    let request: { id: string | number; method?: string; params?: { options?: { providerOptions?: { uncensored?: Partial<Grant> } } } };
+    try { request = JSON.parse(line); } catch { return piProviderBridgeDefinition.handleLine(line); }
+    const grant = grantOf(request?.params?.options?.providerOptions?.uncensored);
+    // Never let Pi fall back to the last sign-in's token on disk.
+    if (request?.method === "turn/start" || request?.method === "turn/steer") {
+      if (!grant || !home) return sendError(request.id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "Uncensored has no valid sign-in. Please sign in again.");
+    }
     if (grant && home !== null) {
       try {
+        writePrivate(tokenPath(home), grant.token);
+        describe(home, grant);
         catalogGen++;
         activeBaseUrl = grant.baseUrl;
         catalogFetchedAt = Date.now();
-        writePrivate(tokenPath(home), grant.token);
-        describe(home, grant);
-      } catch (error) {
-        process.stderr.write(`Uncensored couldn't save its settings: ${error instanceof Error ? error.message : String(error)}\n`);
+      } catch {
+        return sendError(request.id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "Uncensored couldn't save its settings. Check the folder permissions and try again.");
       }
-    } else if (isModelList(line) && home !== null) {
+    } else if (request?.method === "model/list" && home !== null) {
       void refreshCatalog(home).finally(() => piProviderBridgeDefinition.handleLine(line));
       return;
     }

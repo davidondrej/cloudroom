@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { COMPUTER_TITLE, computerName } from "../src/computer-name.js";
-import { hostSchema, machineLifecycleSchema } from "../src/host.js";
+import { hostSchema, machineLifecycleSchema } from "../src/workspaces.js";
 
 describe("host contract", () => {
   it("exposes persistent and ephemeral host types", () => {

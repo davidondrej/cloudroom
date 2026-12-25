@@ -35,9 +35,11 @@ const entrypoints = [
 
 for (const [sourceName, outputName] of entrypoints) {
   await buildNodeEsmEntry({
+    ascii: sourceName === "room-runtime",
     cleanDist: sourceName === "room-runtime",
     entryPoint: resolve(packageRoot, "src", "bin", `${sourceName}.ts`),
     executable: true,
+    minify: sourceName === "room-runtime",
     outfile: resolve(packageRoot, "dist", outputName),
     packageRoot,
   });

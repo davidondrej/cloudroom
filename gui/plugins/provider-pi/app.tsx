@@ -77,7 +77,7 @@ function ExtensionUiInteraction({
               key={option}
               className={cn(
                 "flex cursor-pointer items-center gap-2 rounded-md border border-border px-3 py-2 text-sm text-foreground",
-                selected === option && "border-ring bg-surface-raised",
+                selected === option && "border-primary bg-surface-raised",
               )}
             >
               <input

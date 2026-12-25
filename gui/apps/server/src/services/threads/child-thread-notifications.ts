@@ -4,6 +4,7 @@ import {
   describeThreadInterruption,
   queuedMessageSystemNoticeSchema,
   THREAD_ACCOUNT_SWITCH_OPERATION,
+  THREAD_HARNESS_SWITCH_OPERATION,
   UNDELIVERED_MESSAGE_WARNING,
   withoutHtmlPages,
   type PromptInput,
@@ -64,6 +65,7 @@ import { defuseInstructions } from "./custom-instructions.js";
 import { getLastThreadOutput, getTurnErrorText } from "./thread-data.js";
 import {
   releaseMovedOnChildNotices,
+  requestQueuedMessageDispatch,
   waitForHeldMessageDrain,
 } from "./queued-message-dispatch.js";
 import { waitForHeldTurnFailures } from "../plugins/plugin-thread-events.js";
@@ -206,6 +208,39 @@ const toldChildThreadFailures = new Map<string, number>();
 const TOLD_CHILD_THREAD_FAILURES_LIMIT = 1_000;
 /** Queued child reports being delivered, as "child:sequence" (#2255). */
 const deliveringChildReports = new Set<string>();
+/** In-flight child report flushes and deliveries per parent thread, so Hard Queue waits until they land. */
+const deliveringChildReportsByParent = new Map<string, number>();
+
+function trackParentChildReportDelivery(parentThreadId: string): () => void {
+  deliveringChildReportsByParent.set(
+    parentThreadId,
+    (deliveringChildReportsByParent.get(parentThreadId) ?? 0) + 1,
+  );
+  return () => {
+    const next = (deliveringChildReportsByParent.get(parentThreadId) ?? 1) - 1;
+    if (next <= 0) {
+      deliveringChildReportsByParent.delete(parentThreadId);
+    } else {
+      deliveringChildReportsByParent.set(parentThreadId, next);
+    }
+  };
+}
+
+/** Reports in the batch window or already being delivered. */
+export function hasPendingChildThreadNotifications(
+  parentThreadId: string,
+): boolean {
+  return (
+    childThreadTurnNotificationBatches.has(parentThreadId) ||
+    deliveringChildReportsByParent.has(parentThreadId)
+  );
+}
+
+/** Only a live child still assigned to this parent can hold its queue. */
+export function hasHeldChildThreadReport(childId: string, parentId: string): boolean {
+  return heldChildThreadTurnItems.get(childId)?.parentThreadId === parentId;
+}
+
 /** Follows the child's subject: "It" or its ID (#2255). */
 const formatChildThreadContinued = (failure: "this" | "its") =>
   `has since continued on another account, so ${failure} failure is not final. Don't start a replacement; it will report again when it finishes.`;
@@ -617,8 +652,10 @@ async function flushChildThreadTurnNotificationBatch(
   if (!batch) {
     return;
   }
+  const finishDelivery = trackParentChildReportDelivery(parentThreadId);
   childThreadTurnNotificationBatches.delete(parentThreadId);
   let retained = false;
+  let deliveredAny = false;
   try {
     // Progress messages a settled interaction just released go first (#851).
     await waitForHeldMessageDrain(parentThreadId);
@@ -759,6 +796,7 @@ async function flushChildThreadTurnNotificationBatch(
     for (const item of sent) {
       rememberChildReport(deps.db, childTurnReport(parentThreadId, item));
     }
+    deliveredAny = sent.length > 0;
   } catch (error) {
     // A full disk rolled the send and its queue fallback back, and a retried
     // notice is never written stale or queued, so nothing reached the parent:
@@ -784,10 +822,21 @@ async function flushChildThreadTurnNotificationBatch(
         "Failed to queue batched parent turn notifications",
       );
   } finally {
+    finishDelivery();
     for (const item of retained ? [] : batch.items) {
       if (latestChildThreadTurnItems.get(item.childThread.id) === item) {
         latestChildThreadTurnItems.delete(item.childThread.id);
       }
+    }
+    if (
+      !retained &&
+      !deliveredAny &&
+      !hasPendingChildThreadNotifications(parentThreadId)
+    ) {
+      requestQueuedMessageDispatch(deps, {
+        kind: "thread-ready",
+        threadId: parentThreadId,
+      });
     }
   }
 }
@@ -882,7 +931,7 @@ function readRunningChildThreads(
       and(
         eq(events.threadId, threads.id),
         eq(events.type, "system/operation"),
-        sql`json_extract(${events.data}, '$.operation') = ${THREAD_ACCOUNT_SWITCH_OPERATION}`,
+        sql`(json_extract(${events.data}, '$.operation') = ${THREAD_ACCOUNT_SWITCH_OPERATION} OR (json_extract(${events.data}, '$.operation') = ${THREAD_HARNESS_SWITCH_OPERATION} AND json_extract(${events.data}, '$.metadata.neverStop.kind') = 'bridge'))`,
       ),
     )
     .where(
@@ -1557,24 +1606,26 @@ export function releaseHeldChildThreadReport(
   clearTimeout(held.timer);
   held.timer = setTimeout(() => {
     try {
+      if (heldChildThreadTurnItems.get(childThreadId) !== held) return;
       const child = getThread(deps.db, childThreadId);
       if (
-        heldChildThreadTurnItems.get(childThreadId) !== held ||
-        child?.status !== "idle"
-      )
+        !child ||
+        child.archivedAt !== null ||
+        child.deletedAt !== null ||
+        child.parentThreadId !== held.parentThreadId ||
+        !isParentNotifiableChildThread(child)
+      ) {
+        discardHeldChildThreadReport(deps, childThreadId);
         return;
+      }
+      if (child.status !== "idle") return;
       const counts = getChildThreadRunningTaskCounts(deps, held.item);
       if (counts.activeWorkflowCount + counts.activeBackgroundCommandCount > 0)
         return;
       heldChildThreadTurnItems.delete(childThreadId);
       const { parentThreadId } = held;
       const item = { ...held.item, ...counts };
-      // Archived, removed, moved, or hidden since, or now a repeat: not news.
       if (
-        child.archivedAt !== null ||
-        child.deletedAt !== null ||
-        child.parentThreadId !== parentThreadId ||
-        !isParentNotifiableChildThread(child) ||
         isQuietChildThread(deps, { ...item, parentThreadId }) ||
         isRepeatedChildReport(deps.db, childTurnReport(parentThreadId, item))
       )
@@ -1587,6 +1638,19 @@ export function releaseHeldChildThreadReport(
       );
     }
   }, HELD_CHILD_THREAD_REPORT_RELEASE_MS).unref();
+}
+
+export function discardHeldChildThreadReport(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  childThreadId: string,
+): void {
+  const held = heldChildThreadTurnItems.get(childThreadId);
+  if (!held) return;
+  dropHeldChildThreadReport(childThreadId);
+  requestQueuedMessageDispatch(deps, {
+    kind: "thread-ready",
+    threadId: held.parentThreadId,
+  });
 }
 
 function dropHeldChildThreadReport(childThreadId: string): void {
@@ -1819,6 +1883,7 @@ export async function deliverQueuedParentNotice(
     ([id, sequence]) => `${id}:${sequence}`,
   );
   keys.forEach((key) => deliveringChildReports.add(key));
+  const finishDelivery = trackParentChildReportDelivery(args.parentThread.id);
   try {
     let advise = true;
     let { parentThread } = args;
@@ -1868,6 +1933,7 @@ export async function deliverQueuedParentNotice(
       }
     }
   } finally {
+    finishDelivery();
     keys.forEach((key) => deliveringChildReports.delete(key));
   }
 }
@@ -1926,6 +1992,7 @@ async function queueChildThreadListNotice(
   parentThreadId: string,
   lines: readonly { child: ChildThreadNotificationSource; text: string }[],
   guidance: string,
+  delivered?: () => void,
 ): Promise<void> {
   const segments = lines.flatMap(
     ({ child, text }, index): ParentSystemInputSegment[] => [
@@ -1955,6 +2022,7 @@ async function queueChildThreadListNotice(
     systemMessageSubject: single
       ? childThreadSubject(single)
       : { kind: "thread-batch", count: lines.length },
+    delivered,
   }).catch(() => undefined);
 }
 
@@ -1967,7 +2035,9 @@ const CHILD_THREAD_STUCK_GUIDANCE: Record<ChildThreadStuck, string> = {
   "not-started":
     "Cloudroom keeps trying, and it starts by itself once that clears, so don't spawn a duplicate. If the work can't wait, tell the user.",
 };
-const childThreadStuckBatches = new Map<string, Map<string, string>>();
+/** `queued`: runs once the host accepted the parent's notice or it is durably queued, for a child it names (#3574). */
+type ChildThreadStuckLine = { text: string; queued?: () => void };
+const childThreadStuckBatches = new Map<string, Map<string, ChildThreadStuckLine>>();
 
 /**
  * A child that sent nothing for 10 minutes, or hasn't started after 10
@@ -1977,7 +2047,7 @@ const childThreadStuckBatches = new Map<string, Map<string, string>>();
  */
 export function queueChildThreadStuckNotice(
   deps: LoggedPendingInteractionWorkSessionDeps,
-  args: { childThreadId: string; kind: ChildThreadStuck; reason?: string },
+  args: { childThreadId: string; kind: ChildThreadStuck; reason?: string; queued?: () => void },
   batchMs = CHILD_THREAD_STUCK_BATCH_MS,
 ): void {
   const child = getThread(deps.db, args.childThreadId);
@@ -1992,7 +2062,7 @@ export function queueChildThreadStuckNotice(
     return;
   }
   const key = `${child.parentThreadId}:${args.kind}`;
-  const batch = childThreadStuckBatches.get(key) ?? new Map<string, string>();
+  const batch = childThreadStuckBatches.get(key) ?? new Map<string, ChildThreadStuckLine>();
   if (!childThreadStuckBatches.has(key)) {
     childThreadStuckBatches.set(key, batch);
     const parentThreadId = child.parentThreadId;
@@ -2008,21 +2078,22 @@ export function queueChildThreadStuckNotice(
     }, batchMs).unref();
   }
   const reason = args.reason?.trim().replace(/\.$/u, "");
-  batch.set(
-    child.id,
-    args.kind === "silent"
-      ? " has sent nothing for 10 minutes and may be stuck."
-      : ` has not started after 10 minutes${reason ? `: ${reason.length > 300 ? `${reason.slice(0, 299)}…` : reason}` : ""}.`,
-  );
+  batch.set(child.id, {
+    text:
+      args.kind === "silent"
+        ? " has sent nothing for 10 minutes and may be stuck."
+        : ` has not started after 10 minutes${reason ? `: ${reason.length > 300 ? `${reason.slice(0, 299)}…` : reason}` : ""}.`,
+    queued: args.queued,
+  });
 }
 
 async function queueChildThreadStuckBatch(
   deps: LoggedPendingInteractionWorkSessionDeps,
   parentThreadId: string,
   kind: ChildThreadStuck,
-  batch: ReadonlyMap<string, string>,
+  batch: ReadonlyMap<string, ChildThreadStuckLine>,
 ): Promise<void> {
-  const lines = [...batch].flatMap(([id, text]) => {
+  const lines = [...batch].flatMap(([id, { text, queued }]) => {
     const child = getThread(deps.db, id);
     // Archived, removed, or moved to another parent during the wait: not this parent's to hear of.
     if (
@@ -2038,7 +2109,7 @@ async function queueChildThreadStuckBatch(
       kind === "silent"
         ? child.status === "active"
         : child.status === "pending" || child.status === "starting";
-    return stuck ? [{ child, text }] : [];
+    return stuck ? [{ child, text, queued }] : [];
   });
   if (lines.length === 0) return;
   await queueChildThreadListNotice(
@@ -2046,5 +2117,18 @@ async function queueChildThreadStuckBatch(
     parentThreadId,
     lines,
     CHILD_THREAD_STUCK_GUIDANCE[kind],
+    () => {
+      // One child's failed save never skips the others' (#3574).
+      for (const line of lines) {
+        try {
+          line.queued?.();
+        } catch (error) {
+          deps.logger.warn(
+            { err: error, parentThreadId, childThreadId: line.child.id },
+            "Stuck-child notice callback failed",
+          );
+        }
+      }
+    },
   );
 }

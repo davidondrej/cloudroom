@@ -8,6 +8,7 @@ import {
   getLatestThreadSequence,
   getThread,
   hasQueuedThreadNoticeWaitingForTurnEnd,
+  isHermesLostTurnErrorText,
   isLiveStreamEventType,
   listStoredEventRows,
   listStoredTurnCompletedKeys,
@@ -35,9 +36,11 @@ import {
   LOCAL_WORKFLOW_TASK_TYPE,
   requireThreadEventScopeTurnId,
   UNDELIVERED_MESSAGE_WARNING,
+  type ProviderRateLimitState,
   type ThreadEventType,
   type ThreadEventTurnStatus,
 } from "@cloudroom/domain";
+import { emitPluginProviderRateLimits } from "../services/plugins/plugin-thread-events.js";
 import type { Hono } from "hono";
 import { ApiError } from "../errors.js";
 import type {
@@ -242,11 +245,6 @@ interface HasThreadCommandFailureSystemErrorForTurnArgs {
   turnId: string;
 }
 
-interface HasThreadStopBeforeTurnStartedArgs {
-  threadId: string;
-  turnId: string;
-}
-
 interface ActivePruneCandidate {
   latestPrunableSequence: number;
   threadId: string;
@@ -445,6 +443,7 @@ function addParentTurnNotificationFollowUp(
 
 async function applyEventEffects(
   deps: LoggedPendingInteractionWorkSessionDeps,
+  hostId: string,
   events: HostDaemonEventEnvelope[],
 ): Promise<EventEffectFollowUp[]> {
   const followUps: EventEffectFollowUp[] = [];
@@ -458,10 +457,10 @@ async function applyEventEffects(
           scope: event.scope,
         });
         if (
-          hasThreadStopBeforeTurnStarted(deps, {
+          readTurnStart(deps, {
             threadId: entry.threadId,
             turnId,
-          })
+          })?.interruption
         ) {
           continue;
         }
@@ -496,21 +495,30 @@ async function applyEventEffects(
           type: event.type,
           scope: event.scope,
         });
+        const start =
+          event.status === "interrupted"
+            ? null
+            : readTurnStart(deps, {
+                threadId: entry.threadId,
+                turnId,
+              });
+        const interruption = start?.interruption;
         if (
-          event.status !== "interrupted" &&
-          hasThreadStopBeforeTurnStarted(deps, {
-            threadId: entry.threadId,
-            turnId,
-          })
+          interruption &&
+          (event.status !== "completed" || !interruption.hostLossOnly)
         ) {
           continue;
         }
-        const turnCompleted = applyTurnCompletedEvent(deps, {
-          ...event,
-          threadId: entry.threadId,
-        });
+        const turnCompleted = applyTurnCompletedEvent(
+          deps,
+          { ...event, threadId: entry.threadId },
+          interruption?.requestSequence,
+        );
         if (turnCompleted.isRootTurnCompletion) {
           clearTurnEndDeadline(entry.threadId);
+          if (start && event.status === "completed" && turnCompleted.thread?.providerId === "claude-code") {
+            deps.lifecycleDedupers.providerModelCatalogs.afterClaudeTurn(deps, hostId, start.startedAt);
+          }
         }
         // `room-cli thread compact`'s follow-up says how the compaction went, and runs next even after a failure.
         const followUp =
@@ -653,10 +661,18 @@ async function applyEventEffects(
 
       if (
         event.type === "provider/error" &&
-        event.willRetry !== true &&
-        event.errorInfo?.providerCode === "modelNotFound"
+        event.willRetry !== true
       ) {
-        refreshThreadModelCatalog(deps, entry.threadId);
+        if (event.errorInfo?.providerCode === "modelNotFound") {
+          refreshThreadModelCatalog(deps, entry.threadId);
+        }
+        const errText = `${event.detail ?? ""} ${event.message ?? ""}`;
+        if (
+          isHermesLostTurnErrorText(errText) &&
+          getThread(deps.db, entry.threadId)?.providerId === "acp-hermes-agent"
+        ) {
+          deps.hub.notifyThread(entry.threadId, ["queue-changed"]);
+        }
       }
     } catch (error) {
       deps.logger.error(
@@ -822,12 +838,12 @@ function hasThreadCommandFailureSystemErrorForTurn(
   );
 }
 
-function hasThreadStopBeforeTurnStarted(
+function readTurnStart(
   deps: Pick<AppDeps, "db">,
-  args: HasThreadStopBeforeTurnStartedArgs,
-): boolean {
+  args: TurnKeyArgs,
+) {
   const turnStarted = deps.db
-    .select({ sequence: storedEvents.sequence })
+    .select({ sequence: storedEvents.sequence, startedAt: storedEvents.createdAt })
     .from(storedEvents)
     .where(
       and(
@@ -839,7 +855,7 @@ function hasThreadStopBeforeTurnStarted(
     .limit(1)
     .get();
   if (!turnStarted) {
-    return false;
+    return null;
   }
 
   const latestTurnRequest = deps.db
@@ -857,21 +873,27 @@ function hasThreadStopBeforeTurnStarted(
     .get();
   const lowerSequence = latestTurnRequest?.sequence ?? 0;
 
-  return (
-    deps.db
-      .select({ id: storedEvents.id })
-      .from(storedEvents)
-      .where(
-        and(
-          eq(storedEvents.threadId, args.threadId),
-          eq(storedEvents.type, "system/thread/interrupted"),
-          gt(storedEvents.sequence, lowerSequence),
-          lt(storedEvents.sequence, turnStarted.sequence),
-        ),
-      )
-      .limit(1)
-      .get() !== undefined
-  );
+  // A real Stop anywhere since the request wins, even if the host also dropped (#3460).
+  const interruption = deps.db
+    .select({
+      first: sql<number | null>`min(${storedEvents.sequence})`,
+      hostLossOnly: sql<number>`min(json_extract(${storedEvents.data}, '$.reason') IS 'host-daemon-restarted')`,
+    })
+    .from(storedEvents)
+    .where(
+      and(
+        eq(storedEvents.threadId, args.threadId),
+        eq(storedEvents.type, "system/thread/interrupted"),
+        gt(storedEvents.sequence, lowerSequence),
+      ),
+    )
+    .get();
+  return {
+    startedAt: turnStarted.startedAt,
+    interruption: interruption?.first != null && interruption.first < turnStarted.sequence
+      ? { hostLossOnly: interruption.hostLossOnly === 1, requestSequence: lowerSequence }
+      : null,
+  };
 }
 
 function hasThreadAlreadyStartedRun(
@@ -1505,6 +1527,22 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
         eventInputs,
         insertedInputIndexes: appendResult.insertedInputIndexes,
       });
+      const latestRateLimitsByThread = new Map<
+        string,
+        { rateLimits: ProviderRateLimitState; observedAtMs: number }
+      >();
+      for (const index of appendResult.insertedInputIndexes) {
+        const item = postableEvents[index];
+        if (item?.event.type === "provider/rateLimits/updated") {
+          latestRateLimitsByThread.set(item.threadId, {
+            rateLimits: item.event.rateLimits,
+            observedAtMs: Date.now(),
+          });
+        }
+      }
+      for (const [threadId, entry] of latestRateLimitsByThread) {
+        emitPluginProviderRateLimits(threadId, entry.rateLimits, entry.observedAtMs);
+      }
       // The daemon says a job finished, by completion or progress, so it was
       // never lost, even if the server already marked it stopped (#1026).
       for (const input of eventInputs) {
@@ -1531,6 +1569,7 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
 
       const followUps = await applyEventEffects(
         deps,
+        session.hostId,
         resolveEventsToApply({
           db: deps.db,
           events: postableEvents,

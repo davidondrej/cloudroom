@@ -1,11 +1,16 @@
+import { readFile } from "node:fs/promises";
 import type { MachineBootstrapApi } from "@cloudroom/plugin-sdk";
 import type { PluginMachineProviderProgress } from "@cloudroom/plugin-sdk/machine-provider";
-import type { EnrollmentBootstrap, MachineEnrollments } from "./enrollments.js";
-import { readFile } from "node:fs/promises";
-import { insecureMachineUrlAllowed } from "./server-access.js";
 import { INSTALL_MACHINE_SCRIPT_PATH } from "../../install-machine-asset.js";
+import type { EnrollmentBootstrap, MachineEnrollments } from "./enrollments.js";
+import { insecureMachineUrlAllowed } from "./server-access.js";
 
-const installerScript = `
+const EXEC_TIMEOUT_MS = 600_000;
+const CONNECTION_WAIT_TIMEOUT_MS = 120_000;
+const MAX_TAIL_LINES = 20;
+const MAX_ERROR_REASON_CHARS = 300;
+
+const DOWNLOAD_AND_RUN_SCRIPT = `
 set -eu
 umask 077
 bundle=$(cat)
@@ -52,15 +57,89 @@ done
 ROOM_ENROLLMENT=$bundle sh "$installer_file" --bootstrap-env ROOM_ENROLLMENT
 `;
 
-function installerCommand(bootstrap: EnrollmentBootstrap) {
+let cachedInstallerAsset: Promise<string> | null = null;
+
+function loadInstallerAsset(): Promise<string> {
+  if (cachedInstallerAsset === null) {
+    cachedInstallerAsset = readFile(INSTALL_MACHINE_SCRIPT_PATH, "utf8").catch(
+      (err: unknown) => {
+        cachedInstallerAsset = null;
+        throw err;
+      },
+    );
+  }
+  return cachedInstallerAsset;
+}
+
+class LineBufferedTailReporter {
+  private buffer = "";
+  private readonly recentLines: string[] = [];
+
+  constructor(private readonly progress: PluginMachineProviderProgress) {}
+
+  readonly handleChunk = (chunk: string): void => {
+    this.buffer += chunk;
+    let boundary = /\r\n|\r|\n/u.exec(this.buffer);
+    while (boundary !== null) {
+      this.recordLine(this.buffer.slice(0, boundary.index), true);
+      this.buffer = this.buffer.slice(boundary.index + boundary[0].length);
+      boundary = /\r\n|\r|\n/u.exec(this.buffer);
+    }
+  };
+
+  flush(): void {
+    if (this.buffer.length === 0) {
+      return;
+    }
+    this.recordLine(this.buffer, false);
+    this.buffer = "";
+  }
+
+  formatFailure(): string {
+    if (this.recentLines.length === 0) {
+      return "Machine bootstrap command failed";
+    }
+    return `Machine bootstrap command failed:\n${this.recentLines.join("\n")}`;
+  }
+
+  private recordLine(line: string, withNewline: boolean): void {
+    this.progress.log(withNewline ? `${line}\n` : line);
+    this.recentLines.push(line);
+    if (this.recentLines.length > MAX_TAIL_LINES) {
+      this.recentLines.shift();
+    }
+  }
+}
+
+// Executor errors can echo their input: keep one bounded line with the
+// enrollment credential and access header values removed.
+function scrubExecutorReason(
+  error: unknown,
+  redactions: readonly string[],
+): string {
+  let raw = error instanceof Error ? error.message : String(error);
+  for (const secret of redactions) {
+    if (secret.length > 0) {
+      raw = raw.replaceAll(secret, "[redacted]");
+    }
+  }
+  const firstLine = (raw.trim().split(/\r?\n/u)[0] ?? "").slice(
+    0,
+    MAX_ERROR_REASON_CHARS,
+  );
+  return firstLine.length > 0 ? firstLine : "unknown error";
+}
+
+function buildInstallPayload(bootstrap: EnrollmentBootstrap) {
+  const envPrefix = insecureMachineUrlAllowed(bootstrap.serverUrl)
+    ? ["env", "ROOM_ALLOW_INSECURE_SERVER_URL=1"]
+    : [];
   return {
     command: [
-      ...(insecureMachineUrlAllowed(bootstrap.serverUrl)
-        ? ["env", "ROOM_ALLOW_INSECURE_SERVER_URL=1"]
-        : []),
+      ...envPrefix,
       "sh",
       "-c",
-      installerScript,
+      DOWNLOAD_AND_RUN_SCRIPT,
       "room-machine-install",
       new URL("/install.sh", bootstrap.serverUrl).href,
     ],
@@ -68,55 +147,10 @@ function installerCommand(bootstrap: EnrollmentBootstrap) {
   };
 }
 
-const installerSource = readFile(INSTALL_MACHINE_SCRIPT_PATH, "utf8");
-
-function createOutputReporter(report: PluginMachineProviderProgress) {
-  let pending = "";
-  const tail: string[] = [];
-  const emit = (line: string, terminated: boolean): void => {
-    report.log(line + (terminated ? "\n" : ""));
-    tail.push(line);
-    if (tail.length > 20) tail.shift();
-  };
-  return {
-    onOutput(chunk: string): void {
-      pending += chunk;
-      for (;;) {
-        const match = /\r\n|\r|\n/u.exec(pending);
-        if (match === null) return;
-        emit(pending.slice(0, match.index), true);
-        pending = pending.slice(match.index + match[0].length);
-      }
-    },
-    finish(): void {
-      if (pending.length === 0) return;
-      emit(pending, false);
-      pending = "";
-    },
-    failureMessage(): string {
-      return tail.length === 0
-        ? "Machine bootstrap command failed"
-        : `Machine bootstrap command failed:\n${tail.join("\n")}`;
-    },
-  };
-}
-
-// Executor errors can echo their input: keep one bounded line with the
-// enrollment credential and access header values removed.
-function safeReason(error: unknown, secrets: readonly string[]): string {
-  let text = error instanceof Error ? error.message : String(error);
-  for (const secret of secrets) {
-    if (secret.length > 0) text = text.replaceAll(secret, "[redacted]");
-  }
-  return (
-    (text.trim().split(/\r?\n/u)[0] ?? "").slice(0, 300) || "unknown error"
-  );
-}
-
-async function installerStartCommand(hostId: string) {
+async function buildStartPayload(hostId: string) {
   return {
     command: ["sh", "-s", "--", "--start", "--host-id", hostId],
-    stdin: await installerSource,
+    stdin: await loadInstallerAsset(),
   };
 }
 
@@ -126,62 +160,72 @@ export function createMachineBootstrapApi(
   return {
     async bootstrap(request) {
       request.signal.throwIfAborted();
-      let stage = "Preparing machine enrollment";
-      const step = (text: string) => {
-        stage = text;
-        request.report.step(text);
+      let currentStage = "Preparing machine enrollment";
+      const advanceStage = (label: string) => {
+        currentStage = label;
+        request.report.step(label);
       };
-      step(stage);
+
+      advanceStage(currentStage);
       try {
-        const enrollment = await enrollments.prepare({
+        const prepared = await enrollments.prepare({
           key: request.key,
           signal: request.signal,
         });
         request.signal.throwIfAborted();
-        step(
-          enrollment.state === "enrolled"
+
+        const alreadyEnrolled = prepared.state === "enrolled";
+        advanceStage(
+          alreadyEnrolled
             ? "Starting enrolled machine"
             : "Bootstrapping machine",
         );
-        const execution = await (enrollment.state === "enrolled"
-          ? installerStartCommand(enrollment.hostId)
-          : installerCommand(enrollment.bootstrap));
-        const output = createOutputReporter(request.report);
-        let result;
+
+        const payload = alreadyEnrolled
+          ? await buildStartPayload(prepared.hostId)
+          : buildInstallPayload(prepared.bootstrap);
+
+        const reporter = new LineBufferedTailReporter(request.report);
+        let execOutcome: { exitCode: number };
         try {
-          result = await request.executor.exec({
-            ...execution,
-            timeoutMs: 600_000,
+          execOutcome = await request.executor.exec({
+            ...payload,
+            timeoutMs: EXEC_TIMEOUT_MS,
             signal: request.signal,
-            onOutput: output.onOutput,
+            onOutput: reporter.handleChunk,
           });
-        } catch (error) {
+        } catch (execErr) {
           request.signal.throwIfAborted();
-          const secrets =
-            enrollment.state === "enrolled"
-              ? []
-              : [
-                  enrollment.bootstrap.credential,
-                  ...Object.values(enrollment.bootstrap.headers ?? {}),
-                ];
+          const secrets = alreadyEnrolled
+            ? []
+            : [
+                prepared.bootstrap.credential,
+                ...Object.values(prepared.bootstrap.headers ?? {}),
+              ];
           throw new Error(
-            `Machine bootstrap command failed: ${safeReason(error, secrets)}`,
+            `Machine bootstrap command failed: ${scrubExecutorReason(execErr, secrets)}`,
           );
         }
-        output.finish();
-        if (result.exitCode !== 0) throw new Error(output.failureMessage());
+
+        reporter.flush();
+        if (execOutcome.exitCode !== 0) {
+          throw new Error(reporter.formatFailure());
+        }
+
         request.signal.throwIfAborted();
-        step("Waiting for machine connection");
+        advanceStage("Waiting for machine connection");
         await enrollments.waitForConnection({
-          enrollmentId: enrollment.id,
-          timeoutMs: 120_000,
+          enrollmentId: prepared.id,
+          timeoutMs: CONNECTION_WAIT_TIMEOUT_MS,
           signal: request.signal,
         });
-        return { hostId: enrollment.hostId };
-      } catch (error) {
+        return { hostId: prepared.hostId };
+      } catch (err) {
         enrollments.clearPending(request.key);
-        if (request.signal.aborted || !(error instanceof Error)) throw error;
-        throw new Error(`${stage}: ${error.message}`, { cause: error });
+        if (request.signal.aborted || !(err instanceof Error)) {
+          throw err;
+        }
+        throw new Error(`${currentStage}: ${err.message}`, { cause: err });
       }
     },
   };

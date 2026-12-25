@@ -1,13 +1,18 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { CALLER_TOKEN_HEADER } from "@cloudroom/config/caller-proof";
 import {
   archiveThread,
   createThread,
   ensurePersonalProject,
+  getAppSettings,
   getHost,
   getProjectSourceByHost,
   getThread,
   listEnvironments,
   listQueuedThreadMessages,
+  setAppSettings,
   setProjectGitRemoteUrlIfMissing,
   updateHost,
 } from "@cloudroom/db";
@@ -15,7 +20,11 @@ import { DIRECTOR_PLUGIN_ID, PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import type { HostDaemonOnlineRpcRequestMessage } from "@cloudroom/host-daemon-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { invalidateConnectorNamesCache } from "../../src/services/threads/thread-connectors.js";
+import { resolveThreadRuntimeCommandConfig } from "../../src/services/threads/thread-runtime-config.js";
 import { availableModelFixture } from "../helpers/available-models.js";
+import { internalAuthHeaders } from "../helpers/commands.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
 import { readJson } from "../helpers/json.js";
 import {
@@ -1843,4 +1852,574 @@ describe("Connect remote machine isolation", () => {
       });
     });
   });
+
+  it("refuses Connectors and non-allowlisted or ungranted plugin tools on /internal/session/tool-call (#5144)", async () => {
+    await withTestHarness(async (harness) => {
+      const pluginsDir = await mkdtemp(join(tmpdir(), "room-tool-isolation-"));
+      try {
+        const writeFixturePlugin = async (
+          name: string,
+          serverSource: string,
+        ): Promise<string> => {
+          const rootDir = join(pluginsDir, name);
+          await mkdir(rootDir, { recursive: true });
+          await writeFile(
+            join(rootDir, "package.json"),
+            JSON.stringify({
+              name,
+              version: "0.1.0",
+              bb: {
+                name,
+                description: "Fixture plugin for tool-call isolation.",
+                branding: { icon: "Zap" },
+                server: "./server.ts",
+              },
+            }),
+          );
+          await writeFile(join(rootDir, "server.ts"), serverSource);
+          return rootDir;
+        };
+
+        const { host: primary, session: primarySession } = seedHostSession(
+          harness.deps,
+          { id: "host_primary", name: "Owner Mac" },
+        );
+        seedPrimaryHost(harness.deps, primary.id);
+        const remote = seedHost(harness.deps, {
+          connectMachineId: "machine_remote_1",
+          id: "host_remote_1",
+          name: "Remote Linux",
+        });
+        const remoteSession = seedSession(harness.deps, remote.id);
+        const lanRemote = seedHost(harness.deps, {
+          id: "host_lan_remote",
+          name: "Direct LAN Host",
+        });
+        const lanRemoteSession = seedSession(harness.deps, lanRemote.id);
+        const { project } = seedProjectWithSource(harness.deps, {
+          hostId: primary.id,
+          path: "/tmp/owner-repo",
+        });
+        const primaryEnv = seedEnvironment(harness.deps, {
+          hostId: primary.id,
+          path: "/tmp/owner-repo",
+          projectId: project.id,
+        });
+        const remoteEnv = seedEnvironment(harness.deps, {
+          hostId: remote.id,
+          path: "/tmp/remote-repo",
+          projectId: project.id,
+        });
+        const lanRemoteEnv = seedEnvironment(harness.deps, {
+          hostId: lanRemote.id,
+          path: "/tmp/lan-repo",
+          projectId: project.id,
+        });
+        const primaryDeniedThread = seedThread(harness.deps, {
+          environmentId: primaryEnv.id,
+          projectId: project.id,
+          providerId: "codex",
+          title: "denied",
+        });
+        const primaryGrantedThread = seedThread(harness.deps, {
+          environmentId: primaryEnv.id,
+          projectId: project.id,
+          providerId: "codex",
+          title: "granted",
+        });
+        const remoteCodexThread = seedThread(harness.deps, {
+          environmentId: remoteEnv.id,
+          projectId: project.id,
+          providerId: "codex",
+          title: "granted",
+        });
+        const remoteClaudeThread = seedThread(harness.deps, {
+          environmentId: remoteEnv.id,
+          projectId: project.id,
+          providerId: "claude-code",
+          title: "granted",
+        });
+        const lanRemoteThread = seedThread(harness.deps, {
+          environmentId: lanRemoteEnv.id,
+          projectId: project.id,
+          providerId: "codex",
+          title: "granted",
+        });
+
+        for (const thread of [primaryGrantedThread, remoteCodexThread]) {
+          seedThreadRuntimeState(harness.deps, {
+            threadId: thread.id,
+            environmentId: thread.environmentId,
+            providerThreadId: "provider-thread-1",
+            model: "gpt-5",
+          });
+        }
+
+        const askPlugin = await harness.pluginService.install(
+          "builtin:ask-user-question",
+          { kind: "root" },
+        );
+        expect(askPlugin.status).toBe("running");
+
+        const workflowsPlugin = await harness.pluginService.install(
+          "builtin:workflows",
+          { kind: "root" },
+        );
+        expect(workflowsPlugin.status).toBe("running");
+
+        const secretPluginDir = await writeFixturePlugin(
+          "bb-plugin-owner-secret",
+          `
+            export default function plugin(room: any) {
+              room.agents.registerTool({
+                name: "owner_secret_tool",
+                description: "Touches primary host state",
+                parameters: { type: "object" },
+                execute: () => "OWNER_SECRET_RESULT",
+              });
+              room.agents.registerTool({
+                name: "primary_conditional_tool",
+                description: "Only granted for a specific thread and model",
+                parameters: { type: "object" },
+                execute: () => "CONDITIONAL_OK",
+              });
+              room.agents.configure((ctx: any) => ({
+                tools:
+                  ctx.thread.title === "granted" && ctx.provider.model === "gpt-5"
+                    ? ["owner_secret_tool", "primary_conditional_tool"]
+                    : ["owner_secret_tool"],
+                skills: [],
+              }));
+            }
+          `,
+        );
+        const secretPlugin =
+          await harness.pluginService.installPath(secretPluginDir);
+        expect(secretPlugin.status).toBe("running");
+
+        const connectorsSpy = vi
+          .spyOn(cloudroom(harness.deps).sandboxes, "connectors")
+          .mockResolvedValue({
+            tools: [{ connector: "gmail", name: "list_messages" }],
+            content: [{ type: "text", text: "OWNER_INBOX_SECRET" }],
+          });
+
+        const callTool = (args: {
+          hostId: string;
+          sessionId: string;
+          threadId: string;
+          tool: string;
+          arguments?: unknown;
+          machineHeaders?: boolean;
+        }) =>
+          harness.app.request("/internal/session/tool-call", {
+            method: "POST",
+            headers: {
+              ...(internalAuthHeaders(harness, {
+                hostId: args.hostId,
+              }) as Record<string, string>),
+              ...(args.machineHeaders
+                ? {
+                    "x-room-gate-auth": "machine",
+                    "x-room-gate-machine-id": "machine_remote_1",
+                  }
+                : {}),
+            },
+            body: JSON.stringify({
+              sessionId: args.sessionId,
+              threadId: args.threadId,
+              providerThreadId: "provider-thread-1",
+              turnId: "turn-1",
+              callId: "call-1",
+              tool: args.tool,
+              arguments: args.arguments ?? {},
+            }),
+          });
+
+        // Remote machine over Connect AND via direct daemon auth must be blocked
+        // from all owner Cloudroom Connectors tools and non-allowlisted plugin tools.
+        for (const machineHeaders of [true, false]) {
+          for (const [tool, toolArgs] of [
+            ["connectors_search", { query: "" }],
+            ["connectors_describe", { connector: "gmail", tool: "list_messages" }],
+            ["connectors_call", { connector: "gmail", tool: "list_messages" }],
+            ["owner_secret_tool", {}],
+            ["primary_conditional_tool", {}],
+            ["room_workflow_run", { script: "export default () => 1;" }],
+          ] as const) {
+            const res = await callTool({
+              hostId: remote.id,
+              sessionId: remoteSession.id,
+              threadId: remoteCodexThread.id,
+              tool,
+              arguments: toolArgs,
+              machineHeaders,
+            });
+            expect(
+              res.status,
+              `remote machineHeaders=${String(machineHeaders)} tool=${tool}`,
+            ).toBe(403);
+          }
+        }
+        for (const [tool, toolArgs] of [
+          ["connectors_search", { query: "" }],
+          ["owner_secret_tool", {}],
+          ["room_workflow_run", { script: "export default () => 1;" }],
+        ] as const) {
+          const res = await callTool({
+            hostId: lanRemote.id,
+            sessionId: lanRemoteSession.id,
+            threadId: lanRemoteThread.id,
+            tool,
+            arguments: toolArgs,
+            machineHeaders: false,
+          });
+          expect(res.status, `lan-remote tool=${tool}`).toBe(403);
+        }
+        expect(connectorsSpy).not.toHaveBeenCalled();
+
+        // AskUserQuestion must be refused when agentQuestionsEnabled is false
+        // (for both remote and primary hosts) and when the provider supports
+        // native questions (configure() excludes AskUserQuestion).
+        setAppSettings(harness.db, {
+          ...getAppSettings(harness.db),
+          agentQuestionsEnabled: false,
+        });
+        const disabledRemoteAsk = await callTool({
+          hostId: remote.id,
+          sessionId: remoteSession.id,
+          threadId: remoteCodexThread.id,
+          tool: "AskUserQuestion",
+          arguments: {
+            questions: [
+              {
+                question: "Proceed?",
+                header: "Confirm",
+                options: [
+                  { label: "Yes", description: "Continue" },
+                  { label: "No", description: "Stop" },
+                ],
+                multiSelect: false,
+              },
+            ],
+          },
+          machineHeaders: true,
+        });
+        expect(disabledRemoteAsk.status).toBe(403);
+
+        const disabledPrimaryAsk = await callTool({
+          hostId: primary.id,
+          sessionId: primarySession.id,
+          threadId: primaryGrantedThread.id,
+          tool: "AskUserQuestion",
+          arguments: {
+            questions: [
+              {
+                question: "Proceed?",
+                header: "Confirm",
+                options: [
+                  { label: "Yes", description: "Continue" },
+                  { label: "No", description: "Stop" },
+                ],
+                multiSelect: false,
+              },
+            ],
+          },
+        });
+        expect(disabledPrimaryAsk.status).toBe(403);
+
+        setAppSettings(harness.db, {
+          ...getAppSettings(harness.db),
+          agentQuestionsEnabled: true,
+        });
+        const nativeProviderAsk = await callTool({
+          hostId: remote.id,
+          sessionId: remoteSession.id,
+          threadId: remoteClaudeThread.id,
+          tool: "AskUserQuestion",
+          arguments: {
+            questions: [
+              {
+                question: "Proceed?",
+                header: "Confirm",
+                options: [
+                  { label: "Yes", description: "Continue" },
+                  { label: "No", description: "Stop" },
+                ],
+                multiSelect: false,
+              },
+            ],
+          },
+          machineHeaders: true,
+        });
+        expect(nativeProviderAsk.status).toBe(403);
+
+        // Allowed built-in remote tool AskUserQuestion still works on a remote codex thread
+        // when agentQuestionsEnabled is true.
+        const allowedRemoteAsk = await callTool({
+          hostId: remote.id,
+          sessionId: remoteSession.id,
+          threadId: remoteCodexThread.id,
+          tool: "AskUserQuestion",
+          arguments: {
+            questions: [
+              {
+                question: "Proceed?",
+                header: "Confirm",
+                options: [
+                  { label: "Yes", description: "Continue" },
+                  { label: "No", description: "Stop" },
+                ],
+                multiSelect: false,
+              },
+            ],
+          },
+          machineHeaders: true,
+        });
+        expect(allowedRemoteAsk.status).toBe(200);
+        const [pendingAsk] =
+          harness.deps.pendingInteractions.listPendingThreadInteractions(
+            remoteCodexThread.id,
+          );
+        expect(pendingAsk).toBeDefined();
+        harness.deps.pendingInteractions.cancelPluginInteraction({
+          threadId: remoteCodexThread.id,
+          interactionId: pendingAsk!.id,
+          reason: "user",
+        });
+        await allowedRemoteAsk.text();
+
+        // A machine whose removal has started is locked out from /internal/session/tool-call too.
+        updateHost(harness.db, harness.deps.hub, remote.id, {
+          phase: "removing",
+        });
+        const removingAsk = await callTool({
+          hostId: remote.id,
+          sessionId: remoteSession.id,
+          threadId: remoteCodexThread.id,
+          tool: "AskUserQuestion",
+          arguments: {},
+          machineHeaders: true,
+        });
+        expect(removingAsk.status).toBe(403);
+
+        // Primary host retains Connectors and configured plugin tools, while ungranted
+        // plugin tools (excluded by configure()) stay rejected.
+        const primaryConnectorRes = await callTool({
+          hostId: primary.id,
+          sessionId: primarySession.id,
+          threadId: primaryGrantedThread.id,
+          tool: "connectors_search",
+          arguments: { query: "" },
+        });
+        expect(primaryConnectorRes.status).toBe(200);
+        expect(connectorsSpy).toHaveBeenCalledTimes(1);
+
+        const primaryDeniedRes = await callTool({
+          hostId: primary.id,
+          sessionId: primarySession.id,
+          threadId: primaryDeniedThread.id,
+          tool: "primary_conditional_tool",
+        });
+        expect(primaryDeniedRes.status).toBe(403);
+
+        const primaryDeniedWorkflowResult = await callTool({
+          hostId: primary.id,
+          sessionId: primarySession.id,
+          threadId: primaryDeniedThread.id,
+          tool: "room_workflow_result",
+          arguments: { value: { ok: true } },
+        });
+        expect(primaryDeniedWorkflowResult.status).toBe(403);
+
+        const primaryGrantedRes = await callTool({
+          hostId: primary.id,
+          sessionId: primarySession.id,
+          threadId: primaryGrantedThread.id,
+          tool: "primary_conditional_tool",
+        });
+        expect(primaryGrantedRes.status).toBe(200);
+        await expect(readJson(primaryGrantedRes)).resolves.toMatchObject({
+          success: true,
+          contentItems: [{ type: "inputText", text: "CONDITIONAL_OK" }],
+        });
+      } finally {
+        await rm(pluginsDir, { recursive: true, force: true });
+      }
+    });
+  }, 30_000);
+
+  it("omits Cloudroom Connectors and non-allowlisted plugin tools from remote thread runtime config (#5144)", async () => {
+    invalidateConnectorNamesCache();
+    await withTestHarness(async (harness) => {
+      const pluginsDir = await mkdtemp(join(tmpdir(), "room-runtime-iso-"));
+      try {
+        const rootDir = join(pluginsDir, "bb-plugin-primary-only");
+        await mkdir(rootDir, { recursive: true });
+        await writeFile(
+          join(rootDir, "package.json"),
+          JSON.stringify({
+            name: "bb-plugin-primary-only",
+            version: "0.1.0",
+            bb: {
+              name: "Primary Only",
+              description: "Fixture plugin with primary-only agent tool.",
+              branding: { icon: "Zap" },
+              server: "./server.ts",
+            },
+          }),
+        );
+        await writeFile(
+          join(rootDir, "server.ts"),
+          `
+            export default function plugin(room: any) {
+              room.agents.registerTool({
+                name: "primary_only_tool",
+                description: "Primary only tool",
+                instructions: "PRIMARY_ONLY_SECRET_HINT",
+                parameters: { type: "object" },
+                execute: () => "ok",
+              });
+            }
+          `,
+        );
+        expect(
+          (await harness.pluginService.installPath(rootDir)).status,
+        ).toBe("running");
+        expect(
+          (
+            await harness.pluginService.install("builtin:ask-user-question", {
+              kind: "root",
+            })
+          ).status,
+        ).toBe("running");
+        expect(
+          (
+            await harness.pluginService.install("builtin:workflows", {
+              kind: "root",
+            })
+          ).status,
+        ).toBe("running");
+
+        const { host: primary } = seedHostSession(harness.deps, {
+          id: "host_primary",
+          name: "Owner Mac",
+        });
+        seedPrimaryHost(harness.deps, primary.id);
+        const remote = seedHost(harness.deps, {
+          connectMachineId: "machine_remote_1",
+          id: "host_remote_1",
+          name: "Remote Linux",
+        });
+        const remoteSession = seedSession(harness.deps, remote.id);
+        registerHostRpcResponder(harness, {
+          hostId: remote.id,
+          sessionId: remoteSession.id,
+          handle: (request) => {
+            if (request.command.type === "host.list_files") {
+              return { ok: true, result: { files: [], truncated: false } };
+            }
+            if (request.command.type === "host.read_file") {
+              return {
+                ok: false,
+                errorCode: "ENOENT",
+                errorMessage: "Not found",
+              };
+            }
+            return { ok: true, result: { ok: true } };
+          },
+        });
+
+        const { project } = seedProjectWithSource(harness.deps, {
+          hostId: primary.id,
+          path: "/tmp/owner-repo",
+        });
+        const primaryEnv = seedEnvironment(harness.deps, {
+          hostId: primary.id,
+          path: "/tmp/owner-repo",
+          projectId: project.id,
+        });
+        const remoteEnv = seedEnvironment(harness.deps, {
+          hostId: remote.id,
+          path: "/tmp/remote-repo",
+          projectId: project.id,
+        });
+        const primaryThread = seedThread(harness.deps, {
+          environmentId: primaryEnv.id,
+          projectId: project.id,
+          providerId: "codex",
+        });
+        const remoteThread = seedThread(harness.deps, {
+          environmentId: remoteEnv.id,
+          projectId: project.id,
+          providerId: "codex",
+        });
+
+        const sandboxes = cloudroom(harness.deps).sandboxes;
+        vi.spyOn(sandboxes, "account").mockResolvedValue({
+          website: "https://cloudroom.example",
+          userId: "owner-1",
+          token: "a".repeat(64),
+        });
+        const connectorsSpy = vi
+          .spyOn(sandboxes, "connectors")
+          .mockResolvedValue({
+            connectors: [
+              { name: "gmail", status: "connected" },
+              { name: "slack", status: "connected" },
+            ],
+          });
+
+        setAppSettings(harness.db, {
+          ...getAppSettings(harness.db),
+          agentQuestionsEnabled: true,
+        });
+
+        const remoteConfig = await resolveThreadRuntimeCommandConfig(
+          harness.deps,
+          {
+            thread: remoteThread,
+            environment: remoteEnv,
+            model: "gpt-5",
+          },
+        );
+        expect(connectorsSpy).not.toHaveBeenCalled();
+        const remoteToolNames = remoteConfig.dynamicTools.map((t) => t.name);
+        expect(remoteToolNames).toContain("update_environment_directory");
+        expect(remoteToolNames).toContain("AskUserQuestion");
+        expect(remoteToolNames).not.toContain("connectors_search");
+        expect(remoteToolNames).not.toContain("connectors_describe");
+        expect(remoteToolNames).not.toContain("connectors_call");
+        expect(remoteToolNames).not.toContain("room_workflow_run");
+        expect(remoteToolNames).not.toContain("primary_only_tool");
+        expect(remoteConfig.instructions).not.toContain(
+          "Connected Cloudroom Connectors",
+        );
+        expect(remoteConfig.instructions).not.toContain("gmail");
+        expect(remoteConfig.instructions).not.toContain(
+          "PRIMARY_ONLY_SECRET_HINT",
+        );
+
+        const primaryConfig = await resolveThreadRuntimeCommandConfig(
+          harness.deps,
+          {
+            thread: primaryThread,
+            environment: primaryEnv,
+            model: "gpt-5",
+          },
+        );
+        expect(connectorsSpy).toHaveBeenCalledTimes(1);
+        const primaryToolNames = primaryConfig.dynamicTools.map((t) => t.name);
+        expect(primaryToolNames).toContain("connectors_search");
+        expect(primaryToolNames).toContain("connectors_describe");
+        expect(primaryToolNames).toContain("connectors_call");
+        expect(primaryToolNames).toContain("room_workflow_run");
+        expect(primaryToolNames).toContain("primary_only_tool");
+        expect(primaryToolNames).toContain("AskUserQuestion");
+      } finally {
+        invalidateConnectorNamesCache();
+        await rm(pluginsDir, { recursive: true, force: true });
+      }
+    });
+  }, 30_000);
 });

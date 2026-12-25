@@ -4,9 +4,9 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { appToast } from "@/components/ui/app-toast";
 import { SettingsSection } from "@/components/ui/settings-section";
 import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "@/components/dialogs/ConfirmDeleteDialog";
+  ConfirmDialog,
+  ConfirmDialogContent,
+} from "@cloudroom/shared-ui/confirm-dialog";
 import { clearCloudroomLocalData } from "@/lib/browser-local-data";
 import { SIDEBAR_NAVIGATION_QUERY_KEY } from "@/hooks/queries/query-keys";
 
@@ -60,21 +60,17 @@ export function LocalDataSettingsSection() {
           settings are not touched.
         </p>
       </SettingsSection>
-      <ConfirmDeleteDialog
-        open={confirming}
-        onOpenChange={setConfirming}
-      >
+      <ConfirmDialog open={confirming} onOpenChange={setConfirming}>
         {confirming ? (
-          <ConfirmDeleteDialogContent
+          <ConfirmDialogContent
             title="Clear local data?"
             description="This removes drafts, voice recordings, and cached thread rows from this browser only. Server threads and files are not changed."
             confirmLabel="Clear local data"
             pending={pending}
             onConfirm={() => void clearLocalData()}
-            onCancel={() => setConfirming(false)}
           />
         ) : null}
-      </ConfirmDeleteDialog>
+      </ConfirmDialog>
     </>
   );
 }

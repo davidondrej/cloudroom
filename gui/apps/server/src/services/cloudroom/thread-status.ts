@@ -1,9 +1,10 @@
+import { getThreadSpeed } from "@cloudroom/db";
 import { serviceTierSchema } from "@cloudroom/domain";
 import { authRequiredMessages } from "./client.js";
 import type { CloudQueue } from "./queue.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
-import { binding, commands, effectivePrompt, type Command } from "./store.js";
+import { binding, commands, effectivePrompt, initialPromptCommand, isFailedStart, type Command } from "./store.js";
 
 /** A Cloud thread's live status for the app: start, sleep, wake, move, restore, limits, and delivery. */
 export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId: string) {
@@ -16,7 +17,8 @@ export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId:
   // An idle thread's queue hides prompts still being sent, e.g. while a stopped thread's sandbox wakes (#4202).
   const idle = !["active", "pending", "starting"].includes(rt.host.getThread(threadId)?.status ?? "");
   for (const item of allCommands) {
-    if (item.state === "sending") pendingDelivery++;
+    // A model or effort pick isn't work: it may wait days for the next wake.
+    if (item.state === "sending" && item.command !== "model") pendingDelivery++;
     if (item.command === "prompt" && !JSON.parse(item.input).teleport_handoff) {
       prompts.push(item);
       if (idle && item.state === "sending") undelivered++;
@@ -26,23 +28,25 @@ export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId:
   const latestPrompt = prompts.at(-1);
   const reasoning = queue.currentReasoning(threadId, saved, prompts);
   const input = latestPrompt ? effectivePrompt(rt.host.db, threadId, latestPrompt.id, false, allCommands) : transfer ? JSON.parse(transfer.input).manifest ?? {} : {};
-  const serviceTier = serviceTierSchema.catch("default").parse(input.service_tier);
-  const initial = prompts.find((item) => item.id === `first_${threadId}`);
-  const firstCommand = initial ?? allCommands.find((item) => item.id === `first_${threadId}`);
+  const serviceTier = serviceTierSchema.catch("default").parse(getThreadSpeed(rt.host.db, threadId) ?? input.service_tier);
+  const initial = initialPromptCommand(rt.host.db, threadId, allCommands);
   const entry = rt.peek(threadId);
   const issues = Object.values(entry?.connectionIssues ?? {});
   const sandbox = sandboxThread(saved.coreUrl);
   return {
+    cloudEnvironmentId: sandbox ? rt.sandboxes.knownEnvironment(sandbox) : null,
     authRequired: !saved.sessionId && authRequiredMessages.has(saved.error ?? ""),
-    starting: !saved.queuePaused && Boolean(initial && ["sending", "accepted"].includes(initial.state)),
+    starting: !saved.queuePaused && Boolean(initial?.command === "prompt" && ["sending", "accepted"].includes(initial.state)),
     sessionId: saved.sessionId,
     paused: saved.queuePaused,
-    failedStart: !saved.sessionId && firstCommand?.state === "failed",
+    failedStart: isFailedStart(rt.host.db, threadId, saved, allCommands),
     model: saved.model,
     reasoning,
     serviceTier,
     error: saved.error ?? issues.find((issue) => !issue.reconnecting)?.message ?? null,
     reconnecting: issues.some((issue) => issue.reconnecting),
+    reconnectReason: sandbox && !saved.sessionId && entry?.connectionIssues?.delivery?.reconnecting
+      ? rt.sandboxes.reconnectReason(sandbox) : undefined,
     usageLimit: Boolean(sandbox) && (rt.sandboxes.usageLimited() || rt.sandboxes.agentLimited(sandbox ?? "")),
     launchCap: !rt.sandboxes.usageLimited() && rt.sandboxes.agentLimited(sandbox ?? ""),
     disk: entry?.disk ?? null,

@@ -38,7 +38,7 @@ import {
   formatUsdCents,
   usageBarColorClass,
 } from "@cloudroom/shared-ui/lib/usage-format";
-import { hideEmail, usePrivacyMode } from "@cloudroom/shared-ui/lib/privacy-mode";
+import { hideEmail, useStreamerMode } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { LIST_HOVER_TRANSITION } from "@cloudroom/shared-ui/motion";
 import {
   OPTION_BASE_CLASS_NAME,
@@ -331,7 +331,7 @@ function PlanUsage({ plan }: { plan: PlanSummary }) {
           target="_blank"
           rel="noreferrer"
           onClick={() => { lastPlanAt = 0; }}
-          className="ml-auto shrink-0 border border-primary/60 px-1.5 leading-5 text-primary-text no-underline hover:bg-primary/10"
+          className="ml-auto shrink-0 border border-border px-1.5 leading-5 text-primary-text no-underline hover:bg-primary/10"
         >
           + buy more
         </UrlLink>}
@@ -716,8 +716,8 @@ function AccountChip({
   const shown =
     accounts.find((account) => account.inUse) ??
     (accounts.length === 1 ? accounts[0] : undefined);
-  // Privacy mode hides emails. A name the user wrote stays.
-  const [privacy] = usePrivacyMode();
+  // Streamer mode hides emails. A name the user wrote stays.
+  const [privacy] = useStreamerMode();
   const name = (account: UsageProvider) => {
     const label = accountName(account);
     return label === null ? null : hideEmail(label, privacy);
@@ -961,7 +961,7 @@ export function ProviderUsageStatusContent({
   reloadPlan?: () => void;
   refreshEnabled?: boolean;
 }) {
-  const [privacy] = usePrivacyMode();
+  const [privacy] = useStreamerMode();
   const [, refreshCountdowns] = useState(0);
   useEffect(() => {
     const timer = window.setInterval(

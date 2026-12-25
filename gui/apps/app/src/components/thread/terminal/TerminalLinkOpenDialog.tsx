@@ -34,14 +34,14 @@ export function TerminalLinkOpenDialog({
             </DialogHeader>
             <div
               aria-label="Link target"
-              className="max-h-40 overflow-y-auto break-all rounded-md border bg-muted/40 p-3 font-mono text-xs text-foreground"
+              className="max-h-40 overflow-y-auto break-all rounded-xl bg-surface-recessed p-3.5 font-mono text-xs text-foreground"
             >
               {target.uri}
             </div>
             <DialogFooter>
               <Button
                 type="button"
-                variant="outline"
+                variant="secondary"
                 onClick={() => onOpenChange(false)}
               >
                 Cancel

@@ -1,6 +1,6 @@
 ---
 name: cyber-scan
-description: Scan the user's computer and active repos for security problems, show the findings, and suggest 2 loops that prevent them. Use when the Scans tab starts a Cyber scan or the user asks for one.
+description: Scan the user's active repos for security problems. Computer checks run only on macOS. Show the findings and suggest 2 preventive loops. Use when the Scans tab starts a Cyber scan or the user asks for one.
 ---
 
 # Cyber scan
@@ -47,8 +47,8 @@ Cheap readers review GitHub repos in the cloud.
      "$py" -B "$s/../workflow-scan/readers.py" spawn "$d" claude-code claude-haiku-5-5
    ```
    On Codex, use `codex gpt-6.1-terra`.
-   On another agent (Antigravity, Cursor, Uncensored, ...), use Claude Code's readers if `room-cli provider models claude-code` lists any model.
-   Else use Codex's.
+   On another agent (Antigravity, Cursor, Uncensored, Cloudroom, ...), use Claude Code's readers only if `room-cli cloud claude status --json` reports `connected` or `limited`.
+   Else use Codex's if `room-cli cloud codex status --json` reports `connected` or `limited`.
    A Codex reader uses only a model that `room-cli provider models codex` lists.
    Cloud refuses other Codex models.
    A refused reader still uses one of the plan's new Cloud threads.
@@ -76,7 +76,7 @@ Cheap readers review GitHub repos in the cloud.
    With 0 readers, say why:
    - You skipped them in step 2 for no reader model: code review needs Claude Code or Codex.
    - `room-cli loop scan-progress --data '{}' --json` shows `"readersReason": "region"`: Cloud code review isn't available in your region.
-   - It shows `"readersReason": "quota"`: this month's Free Cloud threads are used up.
+   - It shows `"readersReason": "quota"`: Free's 10 Cloud threads are used up.
 6. **Loops:** find the 2 biggest gaps. Pick the 2 loops that would prevent that class of problem from coming back.
    - Base each on the closest security template (`room-cli loop templates`). Tune its prompt to what you found.
    - Each runs on one repo's Cloudroom project. Give its schedule and what it checks.

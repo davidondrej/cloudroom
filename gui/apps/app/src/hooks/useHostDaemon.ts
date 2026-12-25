@@ -8,8 +8,8 @@ import {
   localHostIdAtom,
   localHostStatusAtom,
   requestLocalHostDaemonAccessAtom,
-} from "@/lib/system-config-atoms";
-import { useAsyncAtomValue } from "@/lib/use-async-atom-value";
+} from "@/lib/settings/system-config";
+import { useAsyncAtomValue } from "@/lib/settings/async-atom";
 
 export function useHostDaemon() {
   const localHostDaemonReachable = useAsyncAtomValue(

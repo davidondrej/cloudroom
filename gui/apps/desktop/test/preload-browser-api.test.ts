@@ -227,6 +227,7 @@ describe("desktop preload browser API", () => {
     expect(Object.keys(api.browser).sort()).toEqual([
       ...[
       "attach",
+      "captureStill",
       "detach",
       "findInPage",
       "focus",

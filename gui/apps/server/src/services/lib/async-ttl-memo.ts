@@ -1,14 +1,16 @@
+import { createAsyncDeduper } from "./async-deduper.js";
+
 export interface AsyncTtlMemo<TKey, TValue> {
   clear(): void;
   run(key: TKey, task: () => Promise<TValue>): Promise<TValue>;
 }
 
-interface CreateAsyncTtlMemoOptions {
+interface AsyncTtlMemoOptions {
   ttlMs: number;
   now?: () => number;
 }
 
-interface MemoEntry<TValue> {
+interface CachedMemoValue<TValue> {
   expiresAt: number;
   value: TValue;
 }
@@ -16,50 +18,45 @@ interface MemoEntry<TValue> {
 export function createAsyncTtlMemo<TKey, TValue>({
   ttlMs,
   now = Date.now,
-}: CreateAsyncTtlMemoOptions): AsyncTtlMemo<TKey, TValue> {
-  const settledByKey = new Map<TKey, MemoEntry<TValue>>();
-  const pendingByKey = new Map<TKey, Promise<TValue>>();
+}: AsyncTtlMemoOptions): AsyncTtlMemo<TKey, TValue> {
+  const entries = new Map<TKey, CachedMemoValue<TValue>>();
+  let inFlight = createAsyncDeduper<TKey, TValue>();
+  let generation = 0;
 
-  function pruneExpired(currentTime: number): void {
-    for (const [key, entry] of settledByKey) {
-      if (entry.expiresAt <= currentTime) {
-        settledByKey.delete(key);
+  function evictExpired(timestamp: number): void {
+    for (const [entryKey, entry] of entries) {
+      if (entry.expiresAt <= timestamp) {
+        entries.delete(entryKey);
       }
     }
   }
 
   return {
     clear() {
-      settledByKey.clear();
-      pendingByKey.clear();
+      generation += 1;
+      entries.clear();
+      inFlight = createAsyncDeduper<TKey, TValue>();
     },
     run(key, task) {
-      const currentTime = now();
-      const settled = settledByKey.get(key);
-      if (settled !== undefined) {
-        if (settled.expiresAt > currentTime) {
-          return Promise.resolve(settled.value);
+      const timestamp = now();
+      const cached = entries.get(key);
+      if (cached !== undefined) {
+        if (cached.expiresAt > timestamp) {
+          return Promise.resolve(cached.value);
         }
-        settledByKey.delete(key);
+        entries.delete(key);
       }
-      const pending = pendingByKey.get(key);
-      if (pending !== undefined) {
-        return pending;
-      }
-      const started = task()
-        .then((value) => {
+
+      const runGeneration = generation;
+      return inFlight.run(key, async () => {
+        const value = await task();
+        if (generation === runGeneration) {
           const settledAt = now();
-          pruneExpired(settledAt);
-          settledByKey.set(key, { value, expiresAt: settledAt + ttlMs });
-          return value;
-        })
-        .finally(() => {
-          if (pendingByKey.get(key) === started) {
-            pendingByKey.delete(key);
-          }
-        });
-      pendingByKey.set(key, started);
-      return started;
+          evictExpired(settledAt);
+          entries.set(key, { expiresAt: settledAt + ttlMs, value });
+        }
+        return value;
+      });
     },
   };
 }

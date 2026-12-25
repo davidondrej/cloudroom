@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { atom, useAtom, useAtomValue, useSetAtom } from "jotai";
+import { useAtom, useSetAtom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useGitlabConnection } from "@/hooks/useGitlabConnection";
@@ -7,11 +7,13 @@ import { useNavigate } from "react-router";
 import { deriveProjectNameFromPath } from "@cloudroom/domain";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { ClaudeConnectionButton, useClaudeConnection, useInstallPercent } from "@/components/ClaudeConnection";
+import { cancelPendingClaudeSignIn, ClaudeConnectionButton, useClaudeConnection, useInstallPercent } from "@/components/ClaudeConnection";
 import { openCodexConnection } from "@/components/CodexConnectionPanel";
-import { selectCloudForNewThreads } from "@/components/promptbox/NewThreadComposer";
+import { selectCloudForNewThreads } from "@/hooks/useStartingMachine";
+import { onboardingOpenAtom } from "@/lib/popups";
 import { ImportChats } from "@/components/settings/ImportChats";
 import { useOwnCoreConnection } from "@/components/settings/SelfHostedCoreForm";
+import { CLOUDROOM_AGENT_ID } from "@/components/thread/timeline/plan-limit-agents";
 import { RoomLogo } from "@/components/ui/cloudroom-logo";
 import { appToast } from "@/components/ui/app-toast";
 import { useCreateProject } from "@/hooks/mutations/project-mutations";
@@ -26,19 +28,29 @@ import { GitForWindowsBanner } from "@/components/layout/DesktopUpdateBanner";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
 import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
 import { usePromptBoxProviderPreference } from "@/hooks/thread-creation-options/persisted-selection-fields";
-import { booleanLocalStorage, createLocalStorageSyncStorage } from "@/lib/browser-storage";
+import {
+  booleanLocalStorage,
+  createLocalStorageSyncStorage,
+} from "@/lib/settings/storage";
 import { getRoomDesktopInfo, MACOS_APP_REGION_NO_DRAG_CLASS, MACOS_WINDOW_DRAG_CLASS } from "@/lib/room-desktop";
-import { copyTextToClipboard, copyToClipboardWithToast, useClipboardCopy } from "@/lib/clipboard";
-import { fetchWithAppSurface } from "@/lib/app-surface";
+import {
+  copyTextToClipboard,
+  copyToClipboardWithToast,
+  useClipboardCopy,
+} from "@/lib/composer/clipboard";
+import { fetchWithAppSurface } from "@/lib/shell/surface";
 import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
-import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
-import { getRootComposeRoutePath } from "@/lib/route-paths";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
-import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import {
+  getProviderIconInfo,
+  getProviderIconTintStyle,
+} from "@/lib/display/provider-icons";
+import { getRootComposeRoutePath } from "@cloudroom/client-core";
+import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
+import { sdk } from "@/lib/net/sdk";
+import { openUrlInExternalBrowser } from "@/lib/links/open-url";
+import cloudUrl from "../../../../assets/room-cloud.png";
 
 const dismissedAtom = atomWithStorage("cloudroom.setup.dismissed", false, booleanLocalStorage, { getOnInit: true });
-const openAtom = atom(false);
 // Auto-open sign-in at most once on a fresh desktop install (ADR 20261215-123826, docs/scopes/onboarding.md).
 // Legacy "auto_done" from the retired 20% holdout also counts as done.
 const autoSignInDoneAtom = atomWithStorage("cloudroom.setup.signInGroup", false, createLocalStorageSyncStorage<boolean>({ parse: (value) => value === "true" || value === '"auto_done"', serialize: String }), { getOnInit: true });
@@ -46,7 +58,7 @@ const autoSignInDoneAtom = atomWithStorage("cloudroom.setup.signInGroup", false,
 const STEPS = ["Sign in", "Connect an agent", "Connect GitHub", "Import your work"];
 const STEP_IDS = ["account", "agent", "github", "project"] as const;
 type SetupStepId = (typeof STEP_IDS)[number];
-type SetupDetail = "gitlab" | "claude" | "codex" | "both" | "none" | "existing" | "found" | "folder" | "recent_folder" | "bb_import" | "chat_import" | "pi" | "opencode" | "cursor" | "hermes" | "grok" | "devin" | "droid" | "kimi" | "antigravity" | "fx" | "openclaw" | "agent-zero" | "auto" | "repos" | "mac";
+type SetupDetail = "gitlab" | "claude" | "codex" | "both" | "none" | "existing" | "found" | "folder" | "recent_folder" | "bb_import" | "chat_import" | "pi" | "opencode" | "cursor" | "hermes" | "grok" | "devin" | "droid" | "kimi" | "antigravity" | "fx" | "openclaw" | "agent-zero" | "omp" | "a0lite" | "cloudroom" | "auto" | "repos" | "mac";
 const agentDetail = (id: string) => id.replace(/^acp-/, "").replace(/-agent$/, "") as SetupDetail;
 function track(step: SetupStepId, action: "viewed" | "started" | "done" | "skipped" | "closed" | "detected", detail: SetupDetail | null = null, agents?: SetupDetail[]) {
   void fetchWithAppSurface("/api/v1/cloudroom/setup-step", {
@@ -57,11 +69,11 @@ const LATER = ["Your Cloudroom account", "Claude Code or Codex", "For private re
 // Follows the app theme, which follows the system by default.
 const PALETTE = {
   light: {
-    "--ob-bg": "#faf7ef", "--ob-rail": "#f2ecde", "--ob-card": "#fffdf7", "--ob-line": "#e2dac6", "--ob-dash": "#c9bfa6",
+    "--ob-bg": "#faf7ef", "--ob-rail": "#f2ecde", "--ob-card": "#fffdf7", "--ob-line": "#e2dac6", "--ob-dash": "#c9bfa6", "--ob-slot": "#a79c84",
     "--ob-ink": "#29251e", "--ob-muted": "#7a7263", "--ob-lime": "#bfff00", "--ob-ok": "#4d6b00", "--ob-green": "#17803f", "--ob-error": "#b42318", "--ob-mark": "#bfff00", "--ob-edge": "#29251e", "--ob-shadow": "#29251e", "--ob-strong": "#29251e", "--ob-btn-shadow": "#29251e",
   },
   dark: {
-    "--ob-bg": "#0f0f0f", "--ob-rail": "#151515", "--ob-card": "#1b1b1b", "--ob-line": "#2b2b2b", "--ob-dash": "#3d3d3d",
+    "--ob-bg": "#0f0f0f", "--ob-rail": "#151515", "--ob-card": "#1b1b1b", "--ob-line": "#2b2b2b", "--ob-dash": "#3d3d3d", "--ob-slot": "#5e5e5e",
     "--ob-ink": "#f1f1f1", "--ob-muted": "#9b9b9b", "--ob-lime": "#bfff00", "--ob-ok": "#bfff00", "--ob-green": "#3ecf6e", "--ob-error": "#ff7a6b", "--ob-mark": "transparent", "--ob-mark-ink": "#bfff00", "--ob-edge": "#000000", "--ob-shadow": "#3a4d00", "--ob-strong": "#5e5e5e", "--ob-btn-shadow": "#464646",
   },
 } as Record<Theme, CSSProperties>;
@@ -92,20 +104,20 @@ export function useSetupProgress() {
   const defaultAgent = useSystemConfig().data?.generalSettings.defaultProviderId ?? null;
   const extra = defaultAgent === "claude-code" || defaultAgent === "codex" ? null : defaultAgent;
   const provider = useSystemProviders().data?.find((entry) => entry.id === extra);
-  const signedIn = useMacAgents(extra !== null).data?.includes(extra ?? "") === true;
+  // Cloudroom is built in: the account is its login, so there is nothing to look for on this computer.
+  const builtIn = extra === CLOUDROOM_AGENT_ID;
+  const onMac = useMacAgents(extra !== null && !builtIn).data?.includes(extra ?? "") === true;
+  const signedIn = builtIn ? Boolean(accountId) && ready : onMac;
   const other = provider && signedIn ? provider.id : null;
   const agents = { claude: claude.data?.state === "connected", codex: codex.data?.state === "connected", other, otherName: other && provider?.displayName };
   const gitlab = useGitlabConnection(Boolean(accountId) && ready);
   const done = [Boolean(accountId) || ownCore, agents.claude || agents.codex || other !== null, github.data?.state === "connected" || Boolean(gitlab.state?.login && !gitlab.state.expired) || ownCore];
-  return { account, ownCore, ready, offline, agents, codex, github, gitlab, done, complete: done.every(Boolean), checking: account.isPending };
+  return { account, ownCore, ready, offline, agents, claude, codex, github, gitlab, done, complete: done.every(Boolean), checking: account.isPending };
 }
-
-/** True while setup is open, so a pop-up waits for it to close. */
-export const useOnboardingOpen = () => useAtomValue(openAtom);
 
 export function Onboarding() {
   const [dismissed, setDismissed] = useAtom(dismissedAtom);
-  const [open, setOpen] = useAtom(openAtom);
+  const [open, setOpen] = useAtom(onboardingOpenAtom);
   const projects = useSidebarNavigation().data?.projects;
   const account = useCloudroomAccount();
   // No account and no Core of their own. Setup never locks: the app works without sign-in (ADR 20261116-210853).
@@ -157,11 +169,18 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
     void saveShownChoices();
     close(autoStart);
   };
-  useFirstAgentDefault(progress.agents);
+  const [pickedExtra, setPickedExtra] = useState(false);
+  const pickedExtraRef = useRef(false);
+  useFirstAgentDefault(progress.agents, pickedExtraRef);
   const first = done.findIndex((isDone) => !isDone);
   const [picked, setPicked] = useState<number | null>(null);
   const step = picked ?? (first === -1 ? 3 : first);
-  const skip = () => { track(STEP_IDS[step] ?? "project", "closed"); close(); };
+  const cancelPendingClaude = () => {
+    if (progress.claude.data?.state === "waiting" && !progress.claude.data.verification_url) {
+      cancelPendingClaudeSignIn(progress.claude.data.login_id);
+    }
+  };
+  const skip = () => { cancelPendingClaude(); track(STEP_IDS[step] ?? "project", "closed"); close(); };
   const next = () => setPicked(nextStep(done, step));
   const finishAgentStep = () => setPicked(nextStep(done, 1));
   const agentDoneTracked = useRef(false);
@@ -177,10 +196,15 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
     wasSignedIn.current = signedIn;
   }, [signedIn, step, done]);
   // Stay on the agent step after one agent connects; only both connecting moves on by itself, after a countdown.
-  const { claude, codex } = progress.agents;
+  const { claude, codex, other } = progress.agents;
   const hadAgents = useRef({ claude, codex });
   const [stamped, setStamped] = useState(false);
   const [countdown, setCountdown] = useState<number | null>(null);
+  const markPickedExtra = useCallback(() => {
+    pickedExtraRef.current = true;
+    setPickedExtra(true);
+    setCountdown(null);
+  }, []);
   const stepRef = useRef(step);
   useEffect(() => {
     stepRef.current = step;
@@ -194,16 +218,18 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
       return setCountdown(null);
     }
     if ((claude && !had.claude) || (codex && !had.codex)) setStamped(true);
+    if (pickedExtra || other !== null) return setCountdown(null);
     if (claude && codex && !(had.claude && had.codex)) setCountdown(AGENT_COUNTDOWN);
-  }, [claude, codex, step, picked]);
+  }, [claude, codex, other, pickedExtra, step, picked]);
   const advanceAfterCountdown = useRef<() => void>(() => {});
   useEffect(() => {
     advanceAfterCountdown.current = () => {
       void (async () => {
+        if (stepRef.current !== 1 || pickedExtraRef.current) return;
         await saveShownChoices().catch((error: unknown) => {
           appToast.error(error instanceof Error ? error.message : "Could not save setup preferences.");
         });
-        if (stepRef.current !== 1) return;
+        if (stepRef.current !== 1 || pickedExtraRef.current) return;
         trackAgentDone("both");
         finishAgentStep();
       })();
@@ -255,6 +281,7 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
                     type="button"
                     disabled={!reachable}
                     onClick={() => {
+                      if (step === 1 && index !== 1) cancelPendingClaude();
                       if (step === 1 && index > 1) void saveShownChoices();
                       setPicked(index);
                     }}
@@ -303,7 +330,7 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
             {step === 1 && stamped ? <TickStamp key={`${claude}-${codex}`} /> : <RoomLogo className="mb-6 size-[72px] -rotate-[5deg]" />}
             <p className="font-serif text-base text-(--ob-muted) italic">Step {step + 1} of 4</p>
             {step === 0 && (progress.ownCore ? <OwnCoreDone next={next} /> : signedOut && ownCoreForm ? <OwnCoreStep /> : <AccountStep email={account.data?.account?.email ?? null} signingIn={account.data?.signingIn === true} error={account.data?.signInError ?? null} next={next} fresh={fresh} skip={signedOut ? skip : null} />)}
-            {step === 1 && <AgentStep progress={progress} onDone={(detail) => { trackAgentDone(detail); finishAgentStep(); }} stamped={stamped} left={countdown} choices={choices} setChoices={setChoices} onChoiceShown={markChoiceShown} />}
+            {step === 1 && <AgentStep progress={progress} onDone={(detail) => { trackAgentDone(detail); finishAgentStep(); }} onPickExtra={markPickedExtra} stamped={stamped} left={countdown} choices={choices} setChoices={setChoices} onChoiceShown={markChoiceShown} />}
             {step === 2 && <GithubStep progress={progress} next={next} stay={()=>setPicked(2)} />}
             {step === 3 && <ProjectStep close={leave} added={added} setAdded={setAdded} imported={imported} setImported={setImported} />}
             <SharingNote className="mt-10 md:hidden" />
@@ -332,16 +359,16 @@ function useSetDefaultAgent() {
   };
 }
 
-function useFirstAgentDefault({ claude, codex }: { claude: boolean; codex: boolean }) {
+function useFirstAgentDefault({ claude, codex, other }: { claude: boolean; codex: boolean; other: string | null }, pickedExtra: { current: boolean }) {
   const settings = useSystemConfig().data?.generalSettings;
   const setDefault = useSetDefaultAgent();
   const assigned = useRef(false);
   const agent = claude ? "claude-code" : codex ? "codex" : null;
   useEffect(() => {
-    if (assigned.current || !agent || !settings || settings.defaultProviderId !== null) return;
+    if (assigned.current || !agent || !settings || settings.defaultProviderId !== null || pickedExtra.current || other !== null) return;
     assigned.current = true;
     setDefault(agent);
-  }, [agent, settings, setDefault]);
+  }, [agent, other, pickedExtra, settings, setDefault]);
 }
 
 function nextStep(done: boolean[], from: number) {
@@ -526,7 +553,7 @@ const FIELD = "h-11 w-full border border-(--ob-line) bg-(--ob-card) px-3.5 text-
 function OwnCoreStep() {
   const [url, setUrl] = useState("");
   const [token, setToken] = useState("");
-  const keepOpen = useSetAtom(openAtom);
+  const keepOpen = useSetAtom(onboardingOpenAtom);
   const connect = useOwnCoreConnection(() => keepOpen(true));
   const failure = connect.failure;
   return (
@@ -558,8 +585,8 @@ function OwnCoreDone({ next }: { next: () => void }) {
 }
 
 type Choices = { macAccess: boolean; copyLogins: boolean };
-function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onChoiceShown }: { progress: ReturnType<typeof useSetupProgress>; onDone: (detail: SetupDetail) => void; stamped: boolean; left: number | null; choices: Choices; setChoices: (choices: Choices) => void; onChoiceShown: (kind: "mac" | "logins") => void }) {
-  const { account, agents, codex, ready, offline } = progress;
+function AgentStep({ progress, onDone, onPickExtra, stamped, left, choices, setChoices, onChoiceShown }: { progress: ReturnType<typeof useSetupProgress>; onDone: (detail: SetupDetail) => void; onPickExtra: () => void; stamped: boolean; left: number | null; choices: Choices; setChoices: (choices: Choices) => void; onChoiceShown: (kind: "mac" | "logins") => void }) {
+  const { account, agents, claude, codex, ready, offline } = progress;
   const defaultAgent = useSystemConfig().data?.generalSettings.defaultProviderId;
   const { localHostId } = useHostDaemon();
   const here = useThisComputer();
@@ -577,6 +604,7 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
   }, [installedMacAgents.isPending, installedMacAgents.data]);
   const setDefault = useSetDefaultAgent();
   const pick = (agent: string) => {
+    onPickExtra();
     if (agent === defaultAgent) return;
     track("agent", "started", agentDetail(agent));
     setDefault(agent);
@@ -596,6 +624,7 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
   const ask = { ...askedAccess, mac: askedAccess.mac && os !== undefined };
   const { macAccess, copyLogins } = choices;
   const showingChoices = Boolean(agents.claude || agents.codex || agents.other);
+  const [choicesFromStart] = useState(showingChoices);
   useEffect(() => {
     if (!showingChoices) return;
     if (ask.mac) onChoiceShown("mac");
@@ -609,11 +638,10 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
     ]);
   const connectCodex = useMutation({
     mutationFn: async () => {
-      // Codex sandbox sign-in needs copyLogins, never macAccess before that box is even shown.
-      if (ask.logins && account.data?.copyLogins !== copyLogins) await saveCopyLogins.mutateAsync(copyLogins);
       const result = await sdk.cloudroom.codexLogin(crypto.randomUUID());
-      // A VM signs in with a device code; a sandbox signs in on this Mac, where Codex opens the browser itself.
+      // A VM signs in with a device code; website-managed OAuth returns an authorize URL to open here.
       if (result.state === "waiting" && result.user_code) openCodexConnection();
+      else if (result.state === "waiting" && result.verification_url && result.login_id === "oauth") openUrlInExternalBrowser(result.verification_url);
       else if (result.state !== "connected" && result.state !== "waiting") throw new Error(result.message ?? "Codex could not connect. Try again.");
       client.setQueryData(["cloudroom-codex-auth", account.data?.account?.id], result);
     },
@@ -629,8 +657,9 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
   });
   const finish = useMutation({
     mutationFn: async () => {
-      // If the user picked another agent while Codex was still installing, cancel the pending sign-in so it never opens a stray tab later.
+      // If the user picked another agent while Codex or Claude was still installing/starting, cancel the pending sign-in so it never opens a stray tab later.
       if (codex.data?.installing_since != null) void sdk.cloudroom.cancelCodexLogin(codex.data.login_id ?? "mac").catch(() => {});
+      if (claude.data?.state === "waiting" && !claude.data.verification_url) cancelPendingClaudeSignIn(claude.data.login_id);
       return saveChoices();
     },
     onSuccess: () => {
@@ -651,6 +680,8 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
     codexWasWaiting.current = codexState === "waiting";
   }, [codexState, codexMessage]);
   const waiting = progress.ownCore ? (ready ? null : "Your Core isn't reachable") : !account.data?.account ? "Log in first" : offline ? "Cloud unreachable" : !ready ? "Starting your cloud…" : null;
+  const cloudroomOn = agents.other === CLOUDROOM_AGENT_ID;
+  const cloudroomOffered = useSystemProviders().data?.some((entry) => entry.id === CLOUDROOM_AGENT_ID && entry.available) === true;
   const connectedLead = agents.claude && agents.codex ? "Agents" : agents.claude ? "Claude Code" : "Codex";
   const action = (connected: boolean, button: ReactNode) => (connected ? <Connected /> : waiting ? <Note>{waiting}</Note> : button);
   return (
@@ -687,14 +718,32 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
             <Outline className={cn(CONNECT, "tabular-nums")} disabled={connectCodex.isPending} onClick={() => { started("codex"); connectCodex.mutate(); }}>{connectCodex.isPending ? "Connecting…" : "Connect"}</Outline>
           ))}
         </Card>
+        {Boolean(account.data?.account) && cloudroomOffered && (cloudroomOn || !(agents.claude || agents.codex)) && (
+          <CloudroomSlot
+            on={cloudroomOn}
+            waiting={waiting}
+            // Only promise free credits when a Free account has confirmed remaining balance.
+            freeCredits={
+              account.data?.plan === "free" &&
+              account.data?.planUsage != null &&
+              account.data.planUsage.credits !== null &&
+              account.data.planUsage.creditsLimit > 0 &&
+              account.data.planUsage.credits < account.data.planUsage.creditsLimit
+            }
+            onClick={() => pick(CLOUDROOM_AGENT_ID)}
+          />
+        )}
       </div>
       <MoreAgents agents={macAgents.data ?? []} picked={agents.other} pick={pick} />
       {offline && <CloudOffline />}
       {/* Hidden until an agent connects, so the choices don't distract from Connect. */}
       {showingChoices && (ask.mac || ask.logins) && (
-        <div className="mt-4 flex gap-6 text-[12.5px] text-(--ob-muted) duration-300 animate-in fade-in-0">
-          {ask.logins && <Choice checked={copyLogins} onChange={(value) => { setChoices({ ...choices, copyLogins: value }); if (account.data?.copyLogins != null && account.data.copyLogins !== value) saveCopyLogins.mutate(value); }} label="Copy logins to the cloud" detail="Agent logins, API keys, and model providers." />}
-          {ask.mac && <Choice checked={macAccess} onChange={(value) => { setChoices({ ...choices, macAccess: value }); if (account.data?.macAccess != null && account.data.macAccess !== value) saveMacAccess.mutate(value); }} label="Let cloud agents use this computer" detail="Far more powerful agents. Turn off anytime." />}
+        // Opens its own height, so connecting an agent never makes the page jump.
+        <div className={cn("mt-4 grid grid-rows-[1fr] transition-[grid-template-rows,margin-top] duration-300 motion-reduce:transition-none", !choicesFromStart && "starting:mt-0 starting:grid-rows-[0fr]")}>
+          <div className="flex min-h-0 gap-6 overflow-y-clip text-[12.5px] text-(--ob-muted) duration-300 animate-in fade-in-0">
+            {ask.logins && <Choice checked={copyLogins} onChange={(value) => { setChoices({ ...choices, copyLogins: value }); if (account.data?.copyLogins != null && account.data.copyLogins !== value) saveCopyLogins.mutate(value); }} label="Copy logins to the cloud" detail="Agent logins, API keys, and model providers." />}
+            {ask.mac && <Choice checked={macAccess} onChange={(value) => { setChoices({ ...choices, macAccess: value }); if (account.data?.macAccess != null && account.data.macAccess !== value) saveMacAccess.mutate(value); }} label="Let cloud agents use this computer" detail="Far more powerful agents. Turn off anytime." />}
+          </div>
         </div>
       )}
       <div className="mt-8 flex items-center gap-5">
@@ -713,6 +762,62 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
         </div>
       )}
     </>
+  );
+}
+
+/** A dashed box. Dashes are counted per side, so its corners always close. */
+function DashedBox({ across, down, className }: { across: number; down: number; className: string }) {
+  return (
+    <svg aria-hidden className={cn("ob-dashes pointer-events-none absolute inset-0 size-full", className)}>
+      <line y1=".5" x2="100%" y2=".5" pathLength={across} />
+      <line y1="100%" x2="100%" y2="100%" transform="translate(0 -.5)" pathLength={across} />
+      <line x1=".5" x2=".5" y2="100%" pathLength={down} />
+      <line x1="100%" x2="100%" y2="100%" transform="translate(-.5)" pathLength={down} />
+    </svg>
+  );
+}
+
+/** For people with no Claude or ChatGPT plan: an empty slot that one click fills with built-in Cloudroom (docs/scopes/onboarding.md). */
+function CloudroomSlot({ on, waiting, freeCredits, onClick }: { on: boolean; waiting: string | null; freeCredits: boolean; onClick: () => void }) {
+  // Coming back to an already connected Cloudroom shows the plain card, with no animation.
+  const [wasEmpty, setWasEmpty] = useState(!on);
+  if (!on && !wasEmpty) setWasEmpty(true);
+  const card = (
+    <Card
+      on
+      isDefault
+      logo={(
+        <span className="relative grid size-11 place-items-center">
+          <span className="ob-slot-lime absolute inset-0 bg-(--ob-lime)" />
+          <img src={cloudUrl} alt="" className="relative size-[41px]" />
+        </span>
+      )}
+      name="Cloudroom"
+      detail={freeCredits ? "1,000 free credits included" : "Uses your Cloud Credits"}
+    >
+      <Connected />
+    </Card>
+  );
+  if (on && !wasEmpty) return card;
+  return (
+    <div data-on={on || undefined} className={cn("ob-slot relative grid min-h-[85px] transition-colors duration-150 *:[grid-area:1/1]", on ? "bg-(--ob-card)" : "has-[button:enabled:hover]:bg-[color-mix(in_oklab,var(--ob-card)_70%,var(--ob-bg))]")}>
+      <button type="button" aria-hidden={on || undefined} disabled={on || waiting !== null} onClick={onClick} className="group peer flex items-center gap-4 px-[23px] py-[18px] text-left outline-none">
+        <span className="relative grid size-11 shrink-0 place-items-center">
+          <DashedBox across={6} down={6} className="stroke-(--ob-slot) group-enabled:group-hover:stroke-(--ob-muted) group-focus-visible:stroke-(--ob-muted)" />
+          <img src={cloudUrl} alt="" className="size-[41px] opacity-40 grayscale transition-[opacity,filter] duration-200 group-enabled:group-hover:opacity-100 group-enabled:group-hover:grayscale-0 group-focus-visible:opacity-100 group-focus-visible:grayscale-0" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <b className="block text-base font-semibold">No Claude or ChatGPT?</b>
+          <span className="text-[13px] text-(--ob-muted)">{freeCredits ? "Cloudroom comes with 1,000 free credits" : "Cloudroom uses your Cloud Credits"}</span>
+        </span>
+        {waiting ? <Note>{waiting}</Note> : (
+          // The padding lines its arrow up with the Connect buttons' arrows.
+          <span className="shrink-0 text-[15px] font-semibold text-(--ob-muted) transition-colors duration-150 group-hover:text-(--ob-ink) group-focus-visible:text-(--ob-ink) after:ml-2.5 after:content-['→'] sm:pr-[26px]">{freeCredits ? "Start free" : "Use Cloudroom"}</span>
+        )}
+      </button>
+      {on && card}
+      <DashedBox across={50} down={7} className={on ? "stroke-(--ob-strong)" : "stroke-(--ob-slot) peer-enabled:peer-hover:stroke-(--ob-muted) peer-focus-visible:stroke-(--ob-ink)"} />
+    </div>
   );
 }
 
@@ -999,9 +1104,9 @@ function ProjectStep({ close, added, setAdded, imported, setImported }: {
   const openAtLogin = useOpenAtLoginSetting();
   const { localHostId } = useHostDaemon();
   const importRoom = useImportRoom();
-  const scan = useNativeSessions().data;
+  const scan = useNativeSessions();
   // An import empties the scan; keep "Import your work" with Continue instead of flipping to "No agent chats to import".
-  const empty = scan?.sessions.length === 0 && !scan.t3Error && !imported;
+  const empty = scan.empty && !imported;
   // Unless the scan found no chats, added folders stay on this step with a tick, and the lime Continue button leaves it.
   const addedPaths = new Set(added.map((folder) => folder.path));
   const suggested = useProjectSuggestions()?.repos.filter((repo) => repo.source === "mac").filter((repo) => !addedPaths.has(repo.path)) ?? [];
@@ -1052,7 +1157,7 @@ function ProjectStep({ close, added, setAdded, imported, setImported }: {
     <>
       {empty ? <Heading lead="Start your first" mark="project" /> : <Heading lead="Import your" mark="work" />}
       <p className="mt-3 max-w-[560px] text-base text-(--ob-muted)">{empty ? "No agent chats to import. Pick a folder and your first agent starts there." : "Your agent chats move over. Originals stay untouched."}</p>
-      <div className="mt-7 dark:[&>div]:border-[#565656] dark:[&>div]:shadow-[6px_6px_0_var(--ob-shadow)] dark:[&>div_p_button]:border-[#525252] dark:[&>div_p_button]:bg-[#242424] dark:[&>div_p_button]:hover:bg-[#2c2c2c]">
+      <div className={cn("mt-7 max-w-[640px]", !empty && "rounded-lg bg-(--ob-card) px-4 py-3.5")}>
         <ImportChats
           onStart={() => { track("project", "started", "chat_import"); setImported(true); }}
           empty={(

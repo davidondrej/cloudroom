@@ -7,17 +7,16 @@ editingNotes: Keep accurate against the server's agent-instructions reader and s
 ---
 Agent configuration
 
-cloudroom reads agent configuration from the app data dir and, for Local threads,
-from a project's .cloudroom/ directory (the older .bb/ still works). These files
-shape how agents behave in provider-backed threads. Cloud threads use each
-harness's own project files instead (see Cloud threads below).
+For Local threads, Cloudroom reads instructions from the app data directory
+and the workspace. Cloud threads use each harness's own project files
+(see Cloud threads below).
 
-User instructions (<dataDir>/AGENTS.md):
+User instructions (<dataDir>/AGENTS.md, Local threads only):
 
-  Add an AGENTS.md file to the cloudroom data dir (usually ~/.bb/AGENTS.md) to give
-  every provider-backed thread across all projects default user-level
-  instructions. cloudroom reads <dataDir>/AGENTS.md and appends its contents to the
-  thread system prompt for all providers when a provider session starts.
+  To set defaults across projects, add AGENTS.md to the Cloudroom data
+  directory. The packaged app uses ~/.gui-cloudroom/AGENTS.md by default.
+  Cloudroom appends the contents to the system prompt for all providers
+  when a session starts.
 
 Workspace instructions (.cloudroom/AGENTS.md, Local threads only):
 
@@ -83,8 +82,9 @@ Skills (.cloudroom/skills/, Local threads only):
 
 Cloud threads (shared-sandbox children too):
 
-  Cloud threads never read a workspace's .cloudroom/ or .bb/ files. Each
-  harness reads its own project files from the sandbox checkout instead:
+  For Cloud threads, Cloudroom skips <dataDir>/AGENTS.md and the workspace
+  instructions and skills in .cloudroom/ and .bb/. Each harness reads its
+  own project files from the sandbox checkout instead:
 
     Claude Code   Rules in CLAUDE.md (or .claude/CLAUDE.md).
                   Skills in .claude/skills/<name>/SKILL.md.

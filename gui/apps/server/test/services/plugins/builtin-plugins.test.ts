@@ -272,7 +272,7 @@ describe("builtin plugin reconciliation", () => {
 
   it("keeps official plugins bundled but out of the auto-install builtins", () => {
     const optionalNames = OFFICIAL_PLUGINS.map((plugin) => plugin.name);
-    expect(optionalNames).toEqual(["github", "skill-cleanup", "tasks", "theme-preview"]);
+    expect(optionalNames).toEqual(["github", "skill-cleanup", "streamer-mode", "tasks", "theme-preview"]);
     for (const name of optionalNames) {
       expect(BUILTIN_PLUGINS.map((plugin) => plugin.name)).not.toContain(name);
     }
@@ -326,6 +326,7 @@ describe("builtin plugin reconciliation", () => {
       ["pdf-preview", "FileText"],
       ["environment-project-checkout", "Laptop"],
       ["environment-personal-workspace", "Folder"],
+      ["provider-a0lite", "./icons/a0lite.svg"],
       ["provider-acp", "./icons/acp.svg"],
       ["provider-claude-code", "./icons/claude-code.svg"],
       ["provider-codex", "./icons/codex.svg"],
@@ -343,6 +344,8 @@ describe("builtin plugin reconciliation", () => {
       ["side-chat", "SideChat"],
       ["organization", "UserRound"],
       ["shared-projects", "UserRoundPlus"],
+      ["sites", "Globe"],
+      ["swarm", "Bot"],
       ["time-in-cloudroom", "Clock"],
       ["wallpaper", "Image"],
       ["workflows", "Workflow"],

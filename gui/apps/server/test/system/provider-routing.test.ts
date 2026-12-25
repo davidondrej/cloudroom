@@ -298,6 +298,8 @@ const interleavedProviderOrder = [
   "pi",
   "acp-cursor",
   "acp-antigravity",
+  "acp-hermes-agent",
+  "acp-dsh",
 ];
 
 describe("usage-based provider ordering", () => {
@@ -405,7 +407,7 @@ describe("usage-based provider ordering", () => {
         await providerIds(
           await harness.app.request("/api/v1/system/providers"),
         ),
-      ).toEqual(["claude-code", "codex", "pi", "acp-cursor", "acp-antigravity"]);
+      ).toEqual(["claude-code", "codex", "pi", "acp-cursor", "acp-antigravity", "acp-hermes-agent", "acp-dsh"]);
     });
   });
 

@@ -167,11 +167,32 @@ fn catalog_fingerprint(config: &Config, kind: runtime::Kind) -> u64 {
                 &mut hasher,
                 &config.account_home.join(".config/opencode/opencode.jsonc"),
             );
+            hash_file(&mut hasher, &runtime::cloudroom_inference::key_path(config));
+            hash_file(
+                &mut hasher,
+                &runtime::cloudroom_inference::catalog_path(config),
+            );
         }
         runtime::Kind::Hermes => {
             hash_file(&mut hasher, &profile.home.join("auth.json"));
             hash_file(&mut hasher, &profile.home.join(".env"));
             hash_file(&mut hasher, &profile.home.join("config.yaml"));
+            hash_file(&mut hasher, &runtime::cloudroom_inference::key_path(config));
+            hash_file(
+                &mut hasher,
+                &runtime::cloudroom_inference::catalog_path(config),
+            );
+        }
+        runtime::Kind::Pi
+        | runtime::Kind::Omp
+        | runtime::Kind::OpenClaw
+        | runtime::Kind::A0Lite
+        | runtime::Kind::Kimi => {
+            hash_file(&mut hasher, &runtime::cloudroom_inference::key_path(config));
+            hash_file(
+                &mut hasher,
+                &runtime::cloudroom_inference::catalog_path(config),
+            );
         }
         runtime::Kind::Antigravity => {
             hash_file(&mut hasher, &profile.home.join("cloudroom-api-key"));
@@ -664,7 +685,10 @@ impl Manager {
                 | runtime::Kind::Kimi
                 | runtime::Kind::Antigravity
                 | runtime::Kind::OpenClaw
-                | runtime::Kind::AgentZero => {
+                | runtime::Kind::AgentZero
+                | runtime::Kind::Omp
+                | runtime::Kind::Dsh
+                | runtime::Kind::A0Lite => {
                     let capabilities = runtime::cursor::capabilities(*kind);
                     for (key, value) in capabilities.as_object().unwrap() {
                         harness[key] = value.clone();
@@ -678,19 +702,26 @@ impl Manager {
                         runtime::Kind::Antigravity => runtime::antigravity::LEVELS,
                         runtime::Kind::OpenClaw => runtime::OPENCLAW_REASONING_LEVELS,
                         runtime::Kind::AgentZero => runtime::AGENT_ZERO_REASONING_LEVELS,
+                        runtime::Kind::Omp => runtime::OMP_REASONING_LEVELS,
+                        runtime::Kind::A0Lite => runtime::A0LITE_REASONING_LEVELS,
+                        runtime::Kind::Dsh => runtime::DSH_REASONING_LEVELS,
                         _ => runtime::PI_REASONING_LEVELS,
                     });
                     // Cursor and OpenCode open images from the attached path; fx gets them inline.
                     harness["attachments"] = json!({"images":true,"files":true});
                     harness["provider_selection"] = json!(false);
-                    // fx, Antigravity, and Hermes switch effort per turn; the others keep the launch level.
+                    // Only the harnesses below can switch effort per turn.
                     if *kind == runtime::Kind::Fx {
                         harness["reasoning_levels"] =
                             json!([runtime::PI_REASONING_LEVELS, &["max"]].concat());
                     }
                     if matches!(
                         *kind,
-                        runtime::Kind::Fx | runtime::Kind::Antigravity | runtime::Kind::Hermes
+                        runtime::Kind::Fx
+                            | runtime::Kind::Antigravity
+                            | runtime::Kind::Hermes
+                            | runtime::Kind::Dsh
+                            | runtime::Kind::A0Lite
                     ) {
                         harness["prompt_reasoning"] = json!(true);
                     }
@@ -736,12 +767,18 @@ impl Manager {
 
     /// A model pick for Claude or Hermes, which switch in their session (`set_model`); other agents keep their launch model.
     /// Returns the effort it runs with: the one asked for, or the session's nearest one the model takes.
+    /// Without a model, any agent that takes an effort per turn changes only that (`set_effort`).
     pub async fn check_model_switch(
         &self,
         id: &str,
-        model: &str,
+        model: Option<&str>,
         reasoning: Option<&str>,
     ) -> Result<String> {
+        let Some(model) = model else {
+            let level = reasoning.ok_or(Error::Conflict("pick a model or an effort"))?;
+            self.check_prompt_reasoning(id, Some(level)).await?;
+            return Ok(level.to_owned());
+        };
         if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
             return Err(Error::Conflict("invalid model"));
         }
@@ -806,6 +843,7 @@ impl Manager {
                     | runtime::Kind::Kimi
                     | runtime::Kind::OpenClaw
                     | runtime::Kind::AgentZero
+                    | runtime::Kind::Omp
             ) && session.reasoning.as_deref() != Some(reasoning)
             {
                 return Err(Error::Conflict("invalid reasoning effort"));
@@ -863,8 +901,7 @@ mod tests {
         vec![runtime::Model {
             model: "test-model".into(),
             reasoning_levels: vec!["high".into()],
-            service_tiers: vec![],
-            hidden: false,
+            ..Default::default()
         }]
     }
 

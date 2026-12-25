@@ -13,6 +13,13 @@ import { projectCopyProgress, saveProjectCopyProgress } from "../../src/services
 import { seedHostSession, seedPrimaryHost, seedProjectWithSource } from "../helpers/seed.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
 
+it("gives a GitHub repo's Cloud clone and loops one URL, whatever the remote's form, without credentials", () => {
+  // The Loops picker shows these as GitHub repos too, so their Cloud loops are not refused as "not on GitHub".
+  const remotes = ["https://github.com/acme/app", "git@github.com:acme/app.git", "ssh://git@github.com/acme/app.git", "https://x-access-token:SECRET@GitHub.com/acme/app/", "http://www.github.com/acme/app"];
+  expect(remotes.map(githubRepository)).toEqual(remotes.map(() => "https://github.com/acme/app"));
+  expect(["https://notgithub.com/acme/app", "https://github.example.com/acme/app", "/Users/me/app", null].map(githubRepository)).toEqual([null, null, null, null]);
+});
+
 it("Teleport to Cloud copies staged, unstaged, and untracked work plus ignored .env files", async () => {
   const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-"));
   const git = (...args: string[]) => execFileSync("git", ["-C", root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args]);
@@ -154,6 +161,30 @@ it("copies a non-repo-root project's .env files only from its root and the roots
     execFileSync("git", ["init", "-q", join(root, "checkout")]);
     writeFileSync(join(root, "checkout/.gitignore"), ".env*\n");
     expect((await localFiles(inner, "env")).sort()).toEqual([".env"]);
+
+    // An untracked `.env` link that can never work in Cloud stays here: an absolute one, or one out of the checkout, or out
+    // of a folder in none. One to a new untracked file in the checkout still goes, and so does one Git tracks (#1370).
+    symlinkSync("/Users/a/.env", join(root, ".env.local"));
+    symlinkSync("../../.env", join(root, "checkout/.env.up"));
+    symlinkSync("/Users/a/.env", join(root, "checkout/.env.example"));
+    symlinkSync("config/dev.env", join(inner, ".env.dev"));
+    symlinkSync("../../.env", join(inner, ".env.out"));
+    symlinkSync("/Users/a/.env", join(inner, ".env.kept"));
+    writeFileSync(join(inner, "config/dev.env"), "x");
+    execFileSync("git", ["-C", join(root, "checkout"), "add", "-f", ".env.example", "workspace/.env.kept"]);
+    expect((await localFiles(root, "env")).sort()).toEqual([".env", "api/.env.production", "checkout/.env.example", "web/.env"]);
+    expect((await localFiles(inner, "env")).sort()).toEqual([".env", ".env.dev", ".env.kept"]);
+
+    // Git failing in a subfolder opened through a symlink must not drop a loop's link to its parent.
+    const alias = join(root, "alias");
+    symlinkSync(inner, alias, "dir");
+    symlinkSync("../.env.shared", join(inner, ".env.shared"));
+    vi.stubEnv("GIT_DIR", join(root, "missing"));
+    try {
+      expect(await localFiles(alias, "env")).toContain(".env.shared");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -366,7 +397,7 @@ it("a project folder on this computer decides its repo: its own checkout's origi
     git(app, "remote", "add", "origin", "git@github.com:example/app.git");
     await refreshProjectRemote(deps, here!.project.id);
     expect(saved(here!.project)).toEqual(["git@github.com:example/app.git", null]);
-    expect(await repository(here!.thread)).toBe("https://github.com/example/app.git");
+    expect(await repository(here!.thread)).toBe("https://github.com/example/app");
     // A rename check that looked up the old repo before the fix can't put it back.
     setProjectGithubRepo(deps.db, deps.hub, here!.project.id, { githubRepoId: 1, gitRemoteUrl: "git@github.com:Example/Outer" }, "git@github.com:Example/Outer");
     expect(saved(here!.project)).toEqual(["git@github.com:example/app.git", null]);
@@ -378,7 +409,7 @@ it("a project folder on this computer decides its repo: its own checkout's origi
     // a warm-up sends it, whatever saved it: here a new thread's copy (#2548).
     movedRepos.clear();
     git(app, "remote", "set-url", "origin", "git@github.com:example/split.git");
-    expect(await repository(here!.thread)).toBe("https://github.com/example/split.git");
+    expect(await repository(here!.thread)).toBe("https://github.com/example/split");
     expect(saved(here!.project)).toEqual(["git@github.com:example/split.git", null]);
     await refreshProjectRemote(deps, here!.project.id);
     expect([...movedRepos]).toEqual([here!.project.id]);

@@ -29,11 +29,27 @@ it("counts every Cloud loop run this computer hasn't seen, and none twice", () =
   expect(tokenUsageSince(db, { ...input, providerId: "codex", threadIds: [] }, cloud).total).toBe(3000);
 });
 
-it("keeps Claude's fresh input when it equals its cache reads; Codex and Antigravity count reads inside input", () => {
-  const reading = { input: 100, cacheRead: 100, cached: null, cacheWrite: null, output: null };
-  expect(weightedTokens(reading, "claude-code")).toBe(110);
-  expect(weightedTokens(reading, "acp-antigravity")).toBe(10);
-  expect(weightedTokens(reading, "codex")).toBe(10);
+it("keeps Claude's fresh input even when greater than or equal to cache reads; Codex and Antigravity count reads inside input", () => {
+  expect(weightedTokens({ input: 100, cacheRead: 100, cached: null, cacheWrite: null, output: null }, "claude-code")).toBe(110);
+  expect(weightedTokens({ input: 1000, cacheRead: 200, cached: null, cacheWrite: null, output: null }, "claude-code")).toBe(1020);
+  expect(weightedTokens({ input: 100, cacheRead: 100, cached: null, cacheWrite: null, output: null }, "acp-antigravity")).toBe(10);
+  expect(weightedTokens({ input: 100, cacheRead: 100, cached: null, cacheWrite: null, output: null }, "codex")).toBe(10);
+});
+
+it("sums deltas across counter resets (Antigravity restarts and compactions)", () => {
+  const db = createTestDb(), now = 1_000_000_000, week = now - 100;
+  db.insert(projects).values({ id: "proj_1", name: "p", createdAt: 1, updatedAt: 1 } as never).run();
+  db.insert(threads).values({ id: "thr_agy", projectId: "proj_1", providerId: "acp-antigravity", status: "idle", latestAttentionAt: now, createdAt: now, updatedAt: now } as never).run();
+  const reading = (sequence: number, at: number, outputTokens: number) => db.insert(events).values({ id: `e_${sequence}`, threadId: "thr_agy", scopeKind: "thread", sequence,
+    type: "thread/tokenUsage/updated", data: JSON.stringify({ tokenUsage: { total: { inputTokens: 0, outputTokens } } }), createdAt: at } as never).run();
+  // Pre-week session reached 200 output; after week reset, agy restarted at 30, grew to 50, then restarted again at 20.
+  reading(1, week - 10, 200);
+  reading(2, week + 1, 30);
+  reading(3, week + 2, 50);
+  reading(4, week + 3, 20);
+  const res = tokenUsageSince(db, { providerId: "acp-antigravity", threadIds: ["thr_agy"], threadsSince: week, totalSince: week });
+  expect(res.total).toBe((30 + 20 + 20) * 5);
+  expect(res.threads.thr_agy).toBe((30 + 20 + 20) * 5);
 });
 
 it("reads an account's Cloud runs at most every 10 minutes, never another account's, and retries a failed read", async () => {

@@ -3,7 +3,7 @@ import type { ExperimentalFileOpenOptions } from "@cloudroom/plugin-sdk";
 import { appToast } from "@/components/ui/app-toast";
 import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
 import { useResolvedLiveFileTarget } from "@/hooks/useResolvedLiveFileTarget";
-import { getExperimentalFileLocationStart } from "@/lib/live-file-navigation";
+import { getExperimentalFileLocationStart } from "@/lib/links/plugin-files";
 
 export function AppFileExternalNavigationDispatcher({
   intent,
@@ -12,46 +12,44 @@ export function AppFileExternalNavigationDispatcher({
   intent: ExperimentalFileOpenOptions;
   onSettled: () => void;
 }) {
-  const didSettleRef = useRef(false);
-  const resolvedTarget = useResolvedLiveFileTarget(intent.target, {
+  const handledRef = useRef(false);
+  const targetResult = useResolvedLiveFileTarget(intent.target, {
     enabled: true,
   });
-  const { isLoading: areLocalTargetsLoading, openPathInPreferredFileTarget } =
-    useLocalOpenTargets({
-      enabled: resolvedTarget.status === "available",
-      ...(resolvedTarget.status === "available"
-        ? { openContext: resolvedTarget.openContext }
-        : {}),
-    });
+  const isAvailable = targetResult.status === "available";
+
+  const { isLoading, openPathInPreferredFileTarget } = useLocalOpenTargets(
+    isAvailable
+      ? { enabled: true, openContext: targetResult.openContext }
+      : { enabled: false },
+  );
 
   useEffect(() => {
-    if (
-      didSettleRef.current ||
-      resolvedTarget.status === "loading" ||
-      areLocalTargetsLoading
-    ) {
-      return;
-    }
-    didSettleRef.current = true;
+    if (handledRef.current) return;
+    if (targetResult.status === "loading" || isLoading) return;
+
+    handledRef.current = true;
     onSettled();
-    if (resolvedTarget.status === "unavailable") {
+
+    if (targetResult.status === "unavailable") {
       appToast.error("Failed to open file externally", {
         description: "The file target is not available on its declared host.",
       });
       return;
     }
-    const location = getExperimentalFileLocationStart(intent.location);
+
+    const position = getExperimentalFileLocationStart(intent.location);
     void openPathInPreferredFileTarget({
-      columnNumber: location.columnNumber,
-      lineNumber: location.lineNumber,
-      path: resolvedTarget.absolutePath,
+      path: targetResult.absolutePath,
+      lineNumber: position.lineNumber,
+      columnNumber: position.columnNumber,
     });
   }, [
     intent.location,
-    areLocalTargetsLoading,
-    openPathInPreferredFileTarget,
+    isLoading,
     onSettled,
-    resolvedTarget,
+    openPathInPreferredFileTarget,
+    targetResult,
   ]);
 
   return null;

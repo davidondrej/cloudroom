@@ -13,7 +13,7 @@ const pluginsDir = resolve(import.meta.dirname, "../../../plugins");
 const outDir = resolve(import.meta.dirname, "../.edge-assets");
 
 // Built-in plugin frontends that work directly against Cloudroom Cloud while the Mac is offline.
-const EDGE_PLUGINS = ["automations", "director", "secrets", "gpu", "push-notifications"];
+const EDGE_PLUGINS = ["automations", "director", "secrets", "gpu", "push-notifications", "streamer-mode"];
 
 try {
   const dirty = execFileSync("git", ["status", "--porcelain", "--", "../app"], { encoding: "utf8" }).trim();

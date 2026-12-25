@@ -13,7 +13,7 @@ import { CONTROL_HOVER_TRANSITION } from "@cloudroom/shared-ui/motion";
 import {
   observedBorderBoxBlockSize,
   observeSharedResize,
-} from "@/lib/shared-resize-observer";
+} from "@/lib/shell/resize-observer";
 import { layoutAnimationInFlightCountAtom } from "./layoutAnimationAtoms.js";
 
 const PANEL_TRANSITION_MS = 200;

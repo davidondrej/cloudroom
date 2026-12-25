@@ -2,10 +2,11 @@ export function perDbRegistry<T>(
   registry: WeakMap<object, Map<string, T>>,
   db: object,
 ): Map<string, T> {
-  let map = registry.get(db);
-  if (map === undefined) {
-    map = new Map();
-    registry.set(db, map);
+  const existing = registry.get(db);
+  if (existing !== undefined) {
+    return existing;
   }
-  return map;
+  const created = new Map<string, T>();
+  registry.set(db, created);
+  return created;
 }

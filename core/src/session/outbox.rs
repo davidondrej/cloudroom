@@ -55,7 +55,7 @@ struct Segment {
 /// An uncompacted framed `.wal` segment: `entries[i]` holds `(payload_offset, len, crc32)` for record `first + i`.
 struct WalSegment {
     first: u64,
-    /// Open while active or holding unsaved records; dropped once saved so uncompacted WALs never hit EMFILE.
+    /// Open only while this segment is the active writer; dropped on rotation so WALs never hit EMFILE.
     file: Option<Arc<File>>,
     entries: Vec<(u64, u32, u32)>,
     len: u64,
@@ -70,10 +70,36 @@ struct WalRef {
     crc: u32,
 }
 
+/// Caller-owned decompressed segment cache for off-lock reads (`RecordSource::read_cached`).
+#[derive(Default)]
+pub(super) struct SegmentCache(Option<Segment>);
+
+fn read_from_segment(
+    directory: &Path,
+    id: u64,
+    cache: &mut Option<Segment>,
+) -> io::Result<Vec<u8>> {
+    let cached = |s: &Segment| (s.first..s.first + s.ends.len() as u64).contains(&id);
+    if !cache.as_ref().is_some_and(cached) {
+        *cache = None;
+        let (first, last) = segment_of(directory, id)
+            .ok_or_else(|| io::Error::other("record missing from journal"))?;
+        *cache = Some(read_segment(directory, first, last)?);
+    }
+    let segment = cache.as_ref().unwrap();
+    let line = (id - segment.first) as usize;
+    let start = line.checked_sub(1).map_or(0, |i| segment.ends[i] + 1);
+    Ok(segment.text[start..segment.ends[line]].to_vec())
+}
+
 /// Handle for reading an already-written record without holding `Journal`.
 pub(super) enum RecordSource {
-    File(PathBuf),
+    File {
+        directory: PathBuf,
+        id: u64,
+    },
     Wal {
+        directory: PathBuf,
         file: Option<Arc<File>>,
         path: PathBuf,
         offset: u64,
@@ -86,6 +112,7 @@ pub(super) enum RecordSource {
 impl RecordSource {
     fn wal(directory: &Path, id: u64, entry: WalRef) -> Self {
         Self::Wal {
+            directory: directory.to_owned(),
             file: entry.file,
             path: directory.join(wal_name(entry.first)),
             offset: entry.offset,
@@ -95,25 +122,41 @@ impl RecordSource {
         }
     }
 
-    pub(super) fn read(&self) -> io::Result<Vec<u8>> {
-        match self {
-            Self::File(path) => fs::read(path),
+    pub(super) fn read_cached(&self, cache: &mut SegmentCache) -> io::Result<Vec<u8>> {
+        let (directory, id) = match self {
+            Self::File { directory, id } => (directory.as_path(), *id),
             Self::Wal {
+                directory,
                 file: Some(file),
                 offset,
                 len,
                 id,
                 crc,
                 ..
-            } => read_wal_payload(file, *offset, *len, *id, *crc),
+            } => match read_wal_payload(file, *offset, *len, *id, *crc) {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (directory.as_path(), *id),
+                Err(e) => return Err(e),
+            },
             Self::Wal {
+                directory,
                 file: None,
                 path,
                 offset,
                 len,
                 id,
                 crc,
-            } => read_wal_payload(&File::open(path)?, *offset, *len, *id, *crc),
+            } => match File::open(path) {
+                Ok(file) => return read_wal_payload(&file, *offset, *len, *id, *crc),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (directory.as_path(), *id),
+                Err(e) => return Err(e),
+            },
+        };
+        match fs::read(directory.join(record_name(id))) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                read_from_segment(directory, id, &mut cache.0)
+            }
+            read => read,
         }
     }
 }
@@ -227,8 +270,9 @@ fn parse_canonical_id(path: &Path, expected: fn(u64) -> String) -> io::Result<u6
 }
 
 /// Scans a `.wal` file, validating every frame's header CRC, sequence, bounds, and payload CRC32.
-/// Only an incomplete or torn trailing frame at EOF of the active tail file (above `min_keep`) is truncated;
-/// any header-CRC failure, mid-file corruption, non-tail error, or truncation below `min_keep` fails closed.
+/// Only an incomplete or zero-filled trailing frame at EOF of the active tail file (above `min_keep`) is truncated;
+/// any complete frame with a bad checksum, header-CRC failure, mid-file corruption, non-tail error, or truncation below
+/// `min_keep` fails closed.
 fn open_wal_segment(
     path: &Path,
     first: u64,
@@ -273,7 +317,7 @@ fn open_wal_segment(
         let seq = u64::from_le_bytes(hdr[4..12].try_into().unwrap());
         let len = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
         let crc = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
-        if seq != first + entries.len() as u64 || (len as usize) > MAX_WAL_RECORD {
+        if first.checked_add(entries.len() as u64) != Some(seq) || (len as usize) > MAX_WAL_RECORD {
             return Err(io::Error::other("corrupt journal wal frame metadata"));
         }
         let payload_offset = offset + WAL_HEADER as u64;
@@ -290,10 +334,6 @@ fn open_wal_segment(
         let mut payload = vec![0u8; len as usize];
         reader.read_exact(&mut payload)?;
         if frame_crc(seq, len, &payload) != crc {
-            if is_tail && frame_end == file_len {
-                truncated = true;
-                break;
-            }
             return Err(io::Error::other("corrupt journal wal checksum"));
         }
         entries.push((payload_offset, len, crc));
@@ -453,7 +493,7 @@ impl Journal {
             }
             (last, BTreeMap::new(), None)
         } else {
-            Self::scan_uncompacted(directory, compacted, saved, min_keep)?
+            Self::scan_uncompacted(directory, compacted, min_keep)?
         };
         if saved > last {
             return Err(io::Error::other("saved cursor exceeds journal"));
@@ -478,17 +518,15 @@ impl Journal {
     pub fn set_wal(&mut self, enabled: bool) {
         self.write_wal = enabled;
         if !enabled {
-            self.active_wal = None;
-            self.release_saved_wal_fds();
+            self.set_active_wal(None);
         }
     }
 
     /// Scans all uncompacted `.record` and `.wal` files, checks contiguous IDs without gaps or duplicates,
-    /// and truncates any torn EOF frame on the active tail `.wal` above `min_keep`.
+    /// and truncates any incomplete or zero-filled EOF frame on the active tail `.wal` above `min_keep`.
     fn scan_uncompacted(
         directory: &Path,
         compacted: u64,
-        saved: u64,
         min_keep: u64,
     ) -> io::Result<(u64, BTreeMap<u64, WalSegment>, Option<u64>)> {
         let mut record_ids = Vec::new();
@@ -527,7 +565,10 @@ impl Journal {
             let Some(mut seg) = open_wal_segment(path, *first, is_tail, min_keep)? else {
                 continue;
             };
-            let seg_last = seg.first + seg.entries.len() as u64 - 1;
+            let seg_last = seg
+                .first
+                .checked_add(seg.entries.len() as u64 - 1)
+                .ok_or_else(|| io::Error::other("corrupt journal wal frame metadata"))?;
             if seg_last <= compacted {
                 continue;
             }
@@ -536,7 +577,7 @@ impl Journal {
             }
             if is_tail {
                 active_wal = Some(seg.first);
-            } else if seg_last <= saved {
+            } else {
                 seg.file = None;
             }
             wals.insert(seg.first, seg);
@@ -550,10 +591,15 @@ impl Journal {
             return Err(io::Error::other("journal has missing or duplicate records"));
         }
         let last = compacted + ids.len() as u64;
-        if active_wal.is_some_and(|first| {
-            wals.get(&first)
-                .is_none_or(|s| s.first + s.entries.len() as u64 - 1 != last)
-        }) {
+        if let Some(first) = active_wal
+            && wals.get(&first).is_none_or(|s| {
+                let seg_last = s.first + s.entries.len() as u64 - 1;
+                seg_last != last || seg_last.is_multiple_of(SEGMENT) || s.len >= SEGMENT_BYTES
+            })
+        {
+            if let Some(seg) = wals.get_mut(&first) {
+                seg.file = None;
+            }
             active_wal = None;
         }
         Ok((last, wals, active_wal))
@@ -774,7 +820,7 @@ impl Journal {
             let take = self.chunk_len(&records[idx..]);
             if !self.write_wal || framed_len(records[idx]) > SEGMENT_BYTES {
                 // Giant records stay standalone `.record` files so `compacted` and segment splitting stay simple.
-                self.active_wal = None;
+                self.set_active_wal(None);
                 self.append_legacy(records[idx])?;
             } else {
                 self.append_wal_chunk(&records[idx..idx + take])?;
@@ -895,8 +941,7 @@ impl Journal {
                     len: buf.len() as u64,
                 },
             );
-            self.active_wal = Some(first_id);
-            self.release_saved_wal_fds();
+            self.set_active_wal(Some(first_id));
         }
         self.next += records.len() as u64;
         if self.active_wal.is_some_and(|first| {
@@ -906,20 +951,19 @@ impl Journal {
                     .get(&first)
                     .is_some_and(|s| s.len >= SEGMENT_BYTES)
         }) {
-            self.active_wal = None;
-            self.release_saved_wal_fds();
+            self.set_active_wal(None);
         }
         Ok(())
     }
 
-    /// Drops open file handles on non-active `.wal` segments already uploaded (`<= saved`) to prevent fd buildup.
-    fn release_saved_wal_fds(&mut self) {
-        let (saved, active) = (self.saved, self.active_wal);
-        for (&first, seg) in &mut self.wals {
-            if Some(first) != active && seg.first + seg.entries.len() as u64 - 1 <= saved {
-                seg.file = None;
-            }
+    /// Switches `active_wal` and drops the previous segment's open file handle so at most one WAL fd stays open.
+    fn set_active_wal(&mut self, next: Option<u64>) {
+        if let Some(prev) = self.active_wal.filter(|&p| Some(p) != next)
+            && let Some(seg) = self.wals.get_mut(&prev)
+        {
+            seg.file = None;
         }
+        self.active_wal = next;
     }
 
     /// Releases open handles to `.wal` segments completely covered by `compacted_through` (no disk I/O).
@@ -985,27 +1029,27 @@ impl Journal {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             read => return read,
         }
-        let cached = |s: &Segment| (s.first..s.first + s.ends.len() as u64).contains(&id);
-        if !self.segment.as_ref().is_some_and(cached) {
-            self.segment = None;
-            let (first, last) = segment_of(&self.directory, id)
-                .ok_or_else(|| io::Error::other("record missing from journal"))?;
-            self.segment = Some(read_segment(&self.directory, first, last)?);
+        read_from_segment(&self.directory, id, &mut self.segment)
+    }
+
+    fn locate(&self, id: u64) -> RecordSource {
+        match wal_lookup(&self.wals, id) {
+            Some(entry) => RecordSource::wal(&self.directory, id, entry),
+            None => RecordSource::File {
+                directory: self.directory.clone(),
+                id,
+            },
         }
-        let segment = self.segment.as_ref().unwrap();
-        let line = (id - segment.first) as usize;
-        let start = line.checked_sub(1).map_or(0, |i| segment.ends[i] + 1);
-        Ok(segment.text[start..segment.ends[line]].to_vec())
     }
 
     /// Snapshots file handles/offsets for `first..=last` purely from memory (zero disk I/O under lock).
     pub(super) fn locate_range(&self, first: u64, last: u64) -> Vec<RecordSource> {
-        (first..=last)
-            .map(|id| match wal_lookup(&self.wals, id) {
-                Some(entry) => RecordSource::wal(&self.directory, id, entry),
-                None => RecordSource::File(self.directory.join(record_name(id))),
-            })
-            .collect()
+        (first..=last).map(|id| self.locate(id)).collect()
+    }
+
+    /// Snapshots file handles/offsets for explicit sequence `ids` purely from memory (zero disk I/O under lock).
+    pub(super) fn locate_ids(&self, ids: &[u64]) -> Vec<RecordSource> {
+        ids.iter().map(|&id| self.locate(id)).collect()
     }
 
     pub fn directory(&self) -> &Path {
@@ -1029,6 +1073,10 @@ impl Journal {
         self.writable
     }
 
+    pub(super) fn disable_writes(&mut self) {
+        self.writable = false;
+    }
+
     pub fn last(&self) -> u64 {
         self.next - 1
     }
@@ -1043,7 +1091,6 @@ impl Journal {
         }
         self.write_atomic("saved", id.to_string().as_bytes())?;
         self.saved = id;
-        self.release_saved_wal_fds();
         Ok(())
     }
 
@@ -1209,7 +1256,7 @@ pub(super) mod tests {
             size_before
         );
         // Partial write + ENOSPC on a brand-new WAL removes the file cleanly and stays writable.
-        journal.active_wal = None;
+        journal.set_active_wal(None);
         PARTIAL_FULL_WRITES.set(1);
         assert_eq!(
             journal.append(b"new-wal-partial").unwrap_err().kind(),
@@ -1241,6 +1288,40 @@ pub(super) mod tests {
         let mut after_uncertain = Journal::open(&dir).unwrap();
         assert_eq!(after_uncertain.last(), 6);
         assert_eq!(after_uncertain.read(6).unwrap(), b"uncertain");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rotated_unsaved_wals_keep_at_most_one_open_handle() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-wal-fds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut journal = Journal::open(&dir).unwrap();
+        journal.set_wal(true);
+        let batch = vec![b"x".as_slice(); SEGMENT as usize];
+        for _ in 0..3 {
+            journal.append_batch(&batch).unwrap();
+        }
+        journal.append(b"tail").unwrap();
+        assert_eq!(journal.saved(), 0);
+        assert_eq!(journal.wals.len(), 4);
+        assert_eq!(
+            journal.wals.values().filter(|s| s.file.is_some()).count(),
+            1
+        );
+        drop(journal);
+
+        let mut reopened = Journal::open(&dir).unwrap();
+        assert_eq!(reopened.wals.len(), 4);
+        assert_eq!(
+            reopened.wals.values().filter(|s| s.file.is_some()).count(),
+            1
+        );
+        assert_eq!(reopened.read(1).unwrap(), b"x");
+        reopened.set_wal(false);
+        assert_eq!(
+            reopened.wals.values().filter(|s| s.file.is_some()).count(),
+            0
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

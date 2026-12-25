@@ -1,12 +1,11 @@
 import { constants } from "node:fs";
 import {
-  chmod,
-  copyFile,
   lstat,
   mkdir,
   open,
   readFile,
   readdir,
+  readlink,
   realpath,
   rename,
   rm,
@@ -27,7 +26,12 @@ import {
 } from "node:path";
 import { HOST_ARTIFACT_MAX_BYTES } from "@cloudroom/host-daemon-contract";
 import { runGit } from "@cloudroom/host-workspace";
-import { execPortableFile, findCliExecutable } from "@cloudroom/process-utils";
+import {
+  ensureDataTempDir,
+  execPortableFile,
+  findCliExecutable,
+  resolveContainedPath,
+} from "@cloudroom/process-utils";
 import { userExecutableProcessOptions } from "../user-executable-env.js";
 import { requireResolvedWorkspaceForCommand } from "../workspace-resolution.js";
 import type {
@@ -61,6 +65,15 @@ type Source = {
   symlink?: boolean;
 };
 type Capture = { nativeId: string; files: Source[]; omitted: string[] };
+// A mentioned file is read on a handle that no link anywhere in its path led to
+// (macOS: O_NOFOLLOW_ANY, which Node has no name for; Linux: the kernel's own
+// path for the handle), and O_NONBLOCK keeps a FIFO from hanging the open, as
+// in site-files.ts. macOS rejects O_NOFOLLOW together with O_NOFOLLOW_ANY
+// (EINVAL), and O_NOFOLLOW_ANY already covers the last part.
+const TRANSFER_READ_FLAGS =
+  constants.O_RDONLY |
+  (constants.O_NONBLOCK ?? 0) |
+  (process.platform === "darwin" ? 0x20000000 : (constants.O_NOFOLLOW ?? 0));
 const signature = (s: Awaited<ReturnType<typeof stat>>) =>
   `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
 
@@ -224,6 +237,10 @@ async function firstLine(path: string): Promise<string> {
   }
 }
 
+/** `<data folder>/.cloudroom-tmp/teleport/<thread>[/<transfer>]`: owner-only and on the deny-read list. */
+export const teleportStagingPath = (dataDir: string, threadId: string, transferId = "") =>
+  join(ensureDataTempDir(dataDir), "teleport", threadId, transferId);
+
 const captures = new Map<string, Promise<unknown>>();
 export function captureTeleport(
   command: CommandOf<"thread.teleport">,
@@ -248,10 +265,12 @@ async function runCapture(
   if (!/^[a-zA-Z0-9_-]+$/.test(command.threadId))
     throw new Error("Invalid thread identity");
   if (command.action === "size") return { files: await nativeSizes(command) };
-  const root = join(
-    options.threadStorageRootPath,
+  // Staged outside every sandbox's reach: a sandboxed agent can write its
+  // thread storage, so it could edit capture.json there and have the daemon
+  // copy any file (docs/scopes/security.md, chat image copies).
+  const root = teleportStagingPath(
+    options.dataDir,
     command.threadId,
-    "teleport",
     command.transferId,
   );
   await mkdir(root, { recursive: true, mode: 0o700 });
@@ -294,19 +313,45 @@ async function runCapture(
         },
       );
       if (!existing) {
-        const before = await lstat(file.source);
-        if (!before.isFile() || before.size > 4 * 1024 ** 3)
-          throw new Error(`Unsupported transfer file: ${file.path}`);
+        // Read through a handle that follows no link, and only while the real
+        // path capture saw still leads to it: a folder swapped for a link since
+        // then could lead out of the workspace.
+        const unsupported = new Error(`Unsupported transfer file: ${file.path}`);
+        const source = await open(file.source, TRANSFER_READ_FLAGS).catch(
+          (error: NodeJS.ErrnoException) => {
+            if (["ELOOP", "EMLINK", "ENOTDIR"].includes(error.code ?? ""))
+              throw unsupported;
+            throw error;
+          },
+        );
         const temporary = `${frozen}.${randomUUID()}`;
         try {
-          await copyFile(file.source, temporary, constants.COPYFILE_EXCL);
-          if (process.platform === "win32") await chmod(temporary, 0o600);
-          if (signature(await lstat(file.source)) !== signature(before))
+          const before = await source.stat();
+          const named = await lstat(file.source);
+          if (
+            !before.isFile() ||
+            before.size > 4 * 1024 ** 3 ||
+            // A second name could be a file the agent may not read.
+            (file.kind === "project" && before.nlink !== 1) ||
+            (process.platform === "linux" &&
+              (await readlink(`/proc/self/fd/${source.fd}`)) !== file.source) ||
+            (await realpath(file.source)) !== file.source ||
+            named.dev !== before.dev ||
+            named.ino !== before.ino
+          )
+            throw unsupported;
+          await writeFile(
+            temporary,
+            source.createReadStream({ start: 0, autoClose: false }),
+            { flag: "wx", mode: 0o600 },
+          );
+          if (signature(await source.stat()) !== signature(before))
             return { pending: true };
           await syncPath(temporary);
           await rename(temporary, frozen);
           await syncPath(root);
         } finally {
+          await source.close();
           await rm(temporary, { force: true });
         }
       }
@@ -674,7 +719,13 @@ async function runCapture(
   if (git) {
     const gitState = join(root, "git-state.txt");
     const status = await runGit(
-      ["status", "--short", "--branch", "--untracked-files=no"],
+      [
+        "status",
+        "--short",
+        "--branch",
+        "--untracked-files=no",
+        "--ignore-submodules=dirty",
+      ],
       gitOptions,
     );
     const head = await runGit(["log", "-1", "--format=HEAD %H %s"], {
@@ -696,8 +747,17 @@ async function runCapture(
       continue;
     const source = join(workspace, path);
     const info = await lstat(source).catch(() => null);
-    if (info?.isFile() && info.size <= 4 * 1024 ** 3)
-      await add(source, path, "project");
+    // A linked folder on the way, or a hard link (a second name), can lead to
+    // files the local sandbox hides, like Cloudroom's logins.
+    const real =
+      info?.isFile() && info.size <= 4 * 1024 ** 3 && info.nlink === 1
+        ? await realpath(source).catch(() => null)
+        : null;
+    if (
+      real &&
+      resolveContainedPath({ rootPath: workspace, candidatePath: real })
+    )
+      await add(real, path, "project");
   }
   for (const source of command.attachments ?? []) {
     const path = await realpath(source).catch(
