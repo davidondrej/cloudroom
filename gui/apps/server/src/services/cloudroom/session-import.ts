@@ -3,11 +3,10 @@ import {
   accessSync,
   constants,
   createReadStream,
-  existsSync,
   readdirSync,
   statSync,
 } from "node:fs";
-import { copyFile, mkdir, open, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, open, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, win32 } from "node:path";
 import { promisify } from "node:util";
@@ -28,6 +27,7 @@ import { assertUsableHostId } from "../hosts/primary-host.js";
 import { parseStoredEvent } from "../threads/thread-data.js";
 import { createClientTurnRequestId } from "../threads/thread-events.js";
 import { requireThisComputer, waitForStart } from "./bb-import.js";
+import { invalidateGhostChatsCache } from "./ghost-chats.js";
 import { folderExists, missingDir, scanFiles, type FileScan } from "./session-files.js";
 import { conductorClaims, conductorExport, createMoreThread, isMoreHarness, linkExportFolder, conductorSessions, hermesSessions, moreTurns, piSessions, scanT3, type MoreHarness } from "./session-import-more.js";
 import { antigravitySessions, cursorSessions, opencodeSessions } from "./session-import-agents.js";
@@ -88,7 +88,13 @@ function oneAtATime(task: () => Promise<SessionImportResult>): Promise<SessionIm
 
 // `allOrNothing` (`room-cli import --id`): if any chosen chat is gone after the rescan, create nothing.
 export function importNativeSessions(deps: AppDeps, hostId: string, wanted: { harness: SessionHarness; id: string }[], claudeDir?: string, allOrNothing = false): Promise<SessionImportResult> {
-  return oneAtATime(() => run(deps, hostId, wanted, async () => findSessions(deps, await claudeSource(claudeDir), { wanted }), allOrNothing));
+  return oneAtATime(async () => {
+    try {
+      return await run(deps, hostId, wanted, async () => findSessions(deps, await claudeSource(claudeDir), { wanted }), allOrNothing);
+    } finally {
+      invalidateGhostChatsCache(deps.db, hostId);
+    }
+  });
 }
 
 // `room-cli import claude-code --config-dir`: another Claude Code config folder (a CLAUDE_CONFIG_DIR) on this computer.
@@ -131,9 +137,23 @@ export function importConductorExport(deps: AppDeps, hostId: string, path: strin
       const fresh = sessions.filter(await importFilter(deps));
       return await run(deps, hostId, fresh.map(({ harness, id }) => ({ harness, id })), async () => ({ sessions: fresh }));
     } finally {
+      invalidateGhostChatsCache(deps.db, hostId);
       await cleanup();
     }
   });
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  return access(path).then(() => true, () => false);
+}
+
+async function readImportMap(mapPath: string): Promise<Record<string, string>> {
+  try {
+    return JSON.parse(await readFile(mapPath, "utf8")) as Record<string, string>;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
+  }
 }
 
 async function run(deps: AppDeps, hostId: string, wanted: { harness: SessionHarness; id: string }[], scan: () => Promise<{ sessions: Found[]; t3Error?: string }>, allOrNothing = false): Promise<SessionImportResult> {
@@ -142,7 +162,7 @@ async function run(deps: AppDeps, hostId: string, wanted: { harness: SessionHarn
   requireThisComputer(deps, hostId);
   await deps.providerRegistry.whenRegistrationsSettled();
   const mapPath = join(deps.config.dataDir, "session-imports.json");
-  const map: Record<string, string> = existsSync(mapPath) ? JSON.parse(await readFile(mapPath, "utf8")) : {};
+  const map = await readImportMap(mapPath);
   const { sessions, t3Error } = await scan();
   const missing = (harness: SessionHarness) => harness === "t3code" && t3Error ? t3Error : "Not found, or already in Cloudroom.";
   const found = new Map(sessions.map((session) => [`${session.harness}:${session.id}`, session]));
@@ -183,7 +203,7 @@ async function run(deps: AppDeps, hostId: string, wanted: { harness: SessionHarn
 // Why an import skips this chat, or its turns. `copy` stages a Claude chat from another config folder into the default one.
 async function prepare(session: Found, copy: boolean): Promise<{ reason: string } | { turns: Turn[] }> {
   const { harness } = session;
-  if (!existsSync(session.cwd)) return { reason: `Its folder no longer exists: ${session.cwd}` };
+  if (!(await pathExists(session.cwd))) return { reason: `Its folder no longer exists: ${session.cwd}` };
   const turns = harness === "claude-code" ? await claudeTurns(session.path) : harness === "codex" ? await codexTurns(session.path) : await moreTurns(session);
   if (!turns.length) return { reason: harness === "codex" ? "This Codex chat has no text messages Cloudroom can read, for example only images or shell commands." : "No messages to bring over." };
   const conflict = harness === "claude-code" ? await stageClaudeSession(session.path, copy) : undefined;
@@ -198,7 +218,21 @@ interface ScanOptions {
 }
 
 export async function findSessions(deps: AppDeps, claudeDir: string, { left, wanted, report, signal }: ScanOptions) {
-  const exists: FileScan["exists"] = (folder, look) => folderExists(folder, wanted !== undefined, look);
+  const clicked = wanted !== undefined;
+  const existsCache = new Map<string, boolean>();
+  const customExistsCache = new WeakMap<(folder: string) => boolean, Map<string, boolean>>();
+  const exists: FileScan["exists"] = (folder, look) => {
+    const cache = look ? customExistsCache.get(look) ?? (() => {
+      const next = new Map<string, boolean>();
+      customExistsCache.set(look, next);
+      return next;
+    })() : existsCache;
+    const hit = cache.get(folder);
+    if (hit !== undefined) return hit;
+    const result = folderExists(folder, clicked, look);
+    cache.set(folder, result);
+    return result;
+  };
   // Resolve cross-app ownership before publishing any counts.
   const t3 = scanT3(deps, !wanted || wanted.some(item => item.harness === "t3code"), exists);
   const claimed = new Set([...t3.claimed, ...conductorClaims(deps)]);
@@ -264,7 +298,7 @@ function uniqueSessions(sessions: Found[], exists: FileScan["exists"]) {
 
 async function importFilter(deps: AppDeps) {
   const mapPath = join(deps.config.dataDir, "session-imports.json");
-  const map: Record<string, string> = existsSync(mapPath) ? JSON.parse(await readFile(mapPath, "utf8")) : {};
+  const map = await readImportMap(mapPath);
   const known = new Set(deps.db.selectDistinct({ id: events.providerThreadId }).from(events).where(isNotNull(events.providerThreadId)).all().map((row) => row.id));
   const imported = ({ harness, id }: { harness: string; id?: string }) => {
     const threadId = map[`${harness}:${id}`];
@@ -317,7 +351,11 @@ async function claudeSessions(files: string[], options: FileScan): Promise<Found
     const skip = first ? undefined : "No message typed by a person, only slash commands, images, or messages from other agents or apps.";
     return { id, title: shorten(title ?? first ?? id), cwd, moved, updatedAt, path, ...skip ? { skip } : {} };
   });
-  return chats.map(({ moved, ...chat }) => ({ ...chat, cwd: movedClaudeFolder(stripWindowsVerbatimPrefix(moved && options.exists(moved, canOpen) ? moved : chat.cwd)) }));
+  const movedFs = createMovedClaudeFolderFs();
+  return chats.map(({ moved, ...chat }) => ({
+    ...chat,
+    cwd: movedClaudeFolder(stripWindowsVerbatimPrefix(moved && options.exists(moved, canOpen) ? moved : chat.cwd), process.platform, process.env, movedFs),
+  }));
 }
 
 function canOpen(folder: string): boolean {
@@ -336,6 +374,25 @@ const disk = {
   stat: (path: string) => statSync(path, { throwIfNoEntry: false }),
   list: (dir: string) => readdirSync(dir),
 };
+/** Memoizes directory listings and stat lookups across one session scan. */
+export function createMovedClaudeFolderFs(baseFs = disk): typeof disk {
+  const stats = new Map<string, ReturnType<typeof disk.stat>>();
+  const lists = new Map<string, string[]>();
+  return {
+    stat(path) {
+      if (stats.has(path)) return stats.get(path);
+      const info = baseFs.stat(path);
+      stats.set(path, info);
+      return info;
+    },
+    list(dir) {
+      if (lists.has(dir)) return lists.get(dir)!;
+      const entries = baseFs.list(dir);
+      lists.set(dir, entries);
+      return entries;
+    },
+  };
+}
 export function movedClaudeFolder(cwd: string, platform = process.platform, env = process.env, fs = disk): string {
   if (platform !== "win32" || !env.APPDATA || !env.LOCALAPPDATA) return cwd;
   const old = win32.join(env.APPDATA, "Claude", "\\"), path = win32.normalize(cwd), base = win32.join(env.LOCALAPPDATA, "Claude-Data");
@@ -560,7 +617,7 @@ async function projectFolder(deps: AppDeps, hostId: string, session: Found): Pro
   const best = matches
     .filter((match) => same(match.real, root) || (within(match.real, root) && within(cwd, match.real)))
     .sort((a, b) => b.real.length - a.real.length)[0];
-  return best?.path ?? (existsSync(repo) ? repo : start);
+  return best?.path ?? ((await pathExists(repo)) ? repo : start);
 }
 
 export function historyRows(session: Found, turns: Turn[]): StoredEventRow[] {
