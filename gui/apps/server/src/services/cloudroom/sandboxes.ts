@@ -62,7 +62,7 @@ export function wakeNotice(error: unknown): string | undefined {
   return "";
 }
 
-const reachSchema = z.object({ keys: z.array(z.string()).nullable(), environment: z.string().nullable(), allow_mac: z.boolean() });
+const reachSchema = z.object({ keys: z.array(z.string()).nullable(), environment: z.string().nullable(), allow_mac: z.boolean(), mac_jobs: z.boolean().optional(), unlockable: z.boolean().optional() });
 class TransferCreditRefusal extends CloudroomError {
   constructor(accountMessage: string, status: number, readonly transferMessage: string) {
     super(accountMessage, status, USAGE_LIMIT);
@@ -208,8 +208,11 @@ export type PlanUsage = { plan: string; credits: number | null; creditsLimit: nu
 export type CreditBurn = { credits: number; subagents: number; programs?: string[] };
 const burningSchema = z.array(z.object({ thread: z.string(), credits: z.number(), hot: z.boolean(), subagents: z.number(), burst: z.boolean().optional(), programs: z.array(z.string()).optional() })).catch([]);
 /** The website's `secrets` answer for a thread's sandbox (web/app/api/desktop/sandboxes/route.ts). */
-const secretsAnswerSchema = z.object({ secrets: z.array(z.string()).nullable(), keys: z.array(z.string()).nullable().optional(), allow_mac: z.boolean().optional(), found: z.boolean().optional(), environment: z.string().nullable().optional(), unlockable: z.boolean().optional() });
+const secretsAnswerSchema = z.object({ secrets: z.array(z.string()).nullable(), keys: z.array(z.string()).nullable().optional(), allow_mac: z.boolean().optional(), mac_jobs: z.boolean().optional(), found: z.boolean().optional(), environment: z.string().nullable().optional(), unlockable: z.boolean().optional() });
 type SecretsAnswer = z.infer<typeof secretsAnswerSchema>;
+/** What the sandbox a thread runs in may reach (`sandboxReach`). `macJobs`: its own Mac access or the user's thread-only
+ *  grant (#4236); it and `unlockable` come from websites that say. */
+export type SandboxReach = { keys: string[] | null; environment: string | null; allowMac: boolean; macJobs?: boolean; unlockable?: boolean };
 /** All attempts and backoffs share one budget inside the 17 s `threadRequest` deadline (#4153). */
 const SECRETS_TIMEOUT_MS = 15_000;
 const SECRETS_RETRY_MS = [250, 500] as const;
@@ -1210,7 +1213,7 @@ export async function macSkills(): Promise<MacSkill[]> {
   return [...found.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-type ConfigPathFiles = { files: string[]; bytes: number; skipped: number; leftOut: string[] };
+type ConfigPathFiles = { files: string[]; stamps: number[]; bytes: number; skipped: number; leftOut: string[] };
 
 class ConfigTarError extends CloudroomError {
   constructor(message: string, readonly transient: boolean) { super(message); }
@@ -1279,6 +1282,7 @@ function flattenSyncedSkills(tar: Buffer): Buffer {
 
 async function configFiles(home: string, paths: string[]): Promise<ConfigPathFiles> {
   const files: string[] = [];
+  const stamps: number[] = [];
   let bytes = 0;
   let skipped = 0;
   const leftOut: string[] = [];
@@ -1303,6 +1307,7 @@ async function configFiles(home: string, paths: string[]): Promise<ConfigPathFil
       if (info.isFile()) {
         if (!fitsUstarPath(tarPath) || !await access(full, constants.R_OK).then(() => true, () => false)) { skipped += 1; return; }
         files.push(tarPath);
+        stamps.push(info.size, info.mtimeMs, info.ctimeMs);
         bytes += 512 + Math.ceil(info.size / 512) * 512;
         return;
       }
@@ -1320,7 +1325,7 @@ async function configFiles(home: string, paths: string[]): Promise<ConfigPathFil
     };
     await visit(path);
   }
-  return { files, bytes, skipped, leftOut };
+  return { files, stamps, bytes, skipped, leftOut };
 }
 
 type ExecFileError = Error & {
@@ -1615,7 +1620,7 @@ export class SandboxDirectory {
         if (progress) this.restoreProgress.set(body.thread, progress);
         else this.restoreProgress.delete(body.thread);
       }
-      if (code === USAGE_LIMIT) this.limit = { on: true, at: Date.now() };
+      if (code === USAGE_LIMIT) { this.limit = { on: true, at: Date.now() }; this.modeEvery = RECHECK_MS; }
       // Refused for the cloud queue, region, or reserved capacity: ask again soon, so the composer shows the right card.
       if (code === CLOUD_QUEUE || code === CLOUD_REGION || code === CAPACITY_LIMIT) this.mode = null;
       if (code === SIGNED_OUT) this.onSignedOut(account.token);
@@ -1848,8 +1853,9 @@ export class SandboxDirectory {
       const lookup = this.secretsInFlight.get(view.thread);
       if (lookup && lookup.key !== key) this.cancelSecretsLookup(view.thread);
       if (known && view.reach) {
-        const { keys, environment, allow_mac } = view.reach;
-        this.saveConfirmedReach(view.thread, key, { secrets: environment ? [] : keys, keys, allow_mac, found: true, environment });
+        // An older website's wake view lacks `mac_jobs` and `unlockable`: parent checks then fail closed (#5045).
+        const { keys, environment, ...rest } = view.reach;
+        this.saveConfirmedReach(view.thread, key, { secrets: environment ? [] : keys, keys, ...rest, found: true, environment });
       } else if (this.confirmedReach.get(view.thread)?.key !== key) {
         this.confirmedReach.delete(view.thread);
       }
@@ -2283,11 +2289,12 @@ export class SandboxDirectory {
   /** A thread's sandbox's key list (as `loopSecrets` confirms it) and its Cloud environment (null: Default, ADR
    *  20261201-163000), from the same answer: undefined unless the website says it found the row and names its
    *  environment, which an older website doesn't. A named environment's `secrets` is always empty, so `keys`, its row's
-   *  real list, decides its Thread access when the website sends it. */
-  async sandboxReach(thread: string, fresh = false): Promise<{ keys: string[] | null; environment: string | null; allowMac: boolean; unlockable?: boolean } | undefined> {
-    const { secrets, keys, allow_mac, found, environment, unlockable } = await this.secretsAnswer(thread, fresh);
+   *  real list, decides its Thread access when the website sends it. `macJobs`: whether the Mac helper runs its jobs, with
+   *  the user's thread-only grant (#4236), which only the parent check reads (`reachHolds`). */
+  async sandboxReach(thread: string, fresh = false): Promise<SandboxReach | undefined> {
+    const { secrets, keys, allow_mac, mac_jobs, found, environment, unlockable } = await this.secretsAnswer(thread, fresh);
     const resolvedKeys = keys === undefined ? secrets : keys;
-    return found === true && environment !== undefined ? { keys: resolvedKeys, environment, allowMac: environment ? false : (allow_mac ?? resolvedKeys === null), ...(unlockable !== undefined ? { unlockable } : {}) } : undefined;
+    return found === true && environment !== undefined ? { keys: resolvedKeys, environment, allowMac: environment ? false : (allow_mac ?? resolvedKeys === null), ...(mac_jobs !== undefined ? { macJobs: !environment && mac_jobs } : {}), ...(unlockable !== undefined ? { unlockable } : {}) } : undefined;
   }
   /** Thread status polls locally. Wait for the wake or stream to confirm the environment before showing MCP prompts. */
   knownEnvironment(thread: string): string | null | undefined {
@@ -2585,7 +2592,7 @@ export class SandboxDirectory {
     this.pulledAt = 0;
     cloudClaude = null;
     this.configAt = 0;
-    this.configDigest = "";
+    this.configDigest = this.configStamp = "";
     this.configIssue = null;
     this.configLeftOut = [];
     this.configOwner = null;
@@ -3110,7 +3117,7 @@ export class SandboxDirectory {
     this.uncensoredGrant = entry;
     entry.pending = (async () => {
       try {
-        const body = action === "accept" ? { action } : {};
+        const body = action === "status" ? {} : { action };
         const value = await this.call(body, "uncensored", { account, signal }) as UncensoredStatus;
         cancelled(signal);
         entry.value = value;
@@ -3526,6 +3533,8 @@ export class SandboxDirectory {
 
   private configAt = 0;
   private configDigest = "";
+  /** The files behind the last copy that worked, by size and time. */
+  private configStamp = "";
   private configRun: Promise<unknown> = Promise.resolve();
   /** Why the last skills upload failed, until one succeeds. */
   configIssue: string | null = null;
@@ -3551,6 +3560,7 @@ export class SandboxDirectory {
     // One upload at a time, so an older skill choice never lands after a newer one.
     const run = this.configRun.then(() => this.uploadConfig(inCloud, force, claim)).catch((error: unknown) => {
       this.configIssue = error instanceof Error ? error.message : String(error);
+      this.configStamp = "";
       throw error;
     });
     this.configRun = run.catch(() => {});
@@ -3560,6 +3570,7 @@ export class SandboxDirectory {
   private async uploadConfig(inCloud: (name: string) => boolean, force: boolean, claim: boolean): Promise<void> {
     if (!force && !claim && Date.now() - this.configAt < RECHECK_MS) return;
     this.configAt = Date.now();
+    const session = this.session.signal;
     const me = await this.computerIdentity();
     if (!claim && this.configOwner && me && this.configOwner.id !== me.id) {
       this.configIssue = null;
@@ -3622,6 +3633,9 @@ export class SandboxDirectory {
     };
 
     let picked = await collect();
+    // Packing and compressing every skill each minute, only to find the same digest, blocked the server for 0.3 s.
+    let stamp = createHash("sha256").update(JSON.stringify(picked)).digest("hex");
+    if (stamp === this.configStamp && !force && !claim) return;
     let files = filesOf(picked);
     if (!files.length) {
       const issue = summarizeConfigIssue({ fallbackReason: null, oversized: picked.oversized, unreadable: picked.unreadable, copiedAny: false });
@@ -3639,6 +3653,7 @@ export class SandboxDirectory {
       if (firstError instanceof ConfigTarError && firstError.transient) throw firstError;
       // Re-scan once to survive a file edited or removed mid-tar before falling back to global instructions only.
       picked = await collect();
+      stamp = ""; // Files are changing right now, so the next check packs again.
       files = filesOf(picked);
       if (!files.length) {
         const issue = summarizeConfigIssue({ fallbackReason: null, oversized: picked.oversized, unreadable: picked.unreadable, copiedAny: false });
@@ -3663,9 +3678,15 @@ export class SandboxDirectory {
     const leftOut = fallbackReason ? [] : [...new Set(picked.keptSkills.flatMap(entry => entry.leftOut.map(name => `${entry.name}/${name}`)))];
     const prevIssue = this.configIssue;
     const digest = contentDigest(tar);
+    // Awake sandboxes get the change now; sleeping ones apply it when they wake.
+    const push = () => this.call({ action: "push" }, "config").catch((error: unknown) => {
+      throw new CloudroomError(`Your skills were saved, but awake sandboxes could not get them yet: ${error instanceof Error ? error.message : String(error)}`);
+    });
     if (digest === this.configDigest && !claim) {
+      if (!this.configStamp) await push(); // The last push failed.
       this.configIssue = issue;
       this.configLeftOut = leftOut;
+      if (!fallbackReason) this.configStamp = stamp;
       if (issue && issue !== prevIssue) throw new CloudroomError(issue);
       return;
     }
@@ -3685,9 +3706,11 @@ export class SandboxDirectory {
     }
     const response = await fetch(reply.url, { method: "PUT", redirect: "error", headers: { "Content-Type": "application/gzip", "x-upsert": "true" }, body, signal: AbortSignal.timeout(120_000) });
     if (!response.ok) throw new CloudroomError(`Your skills could not be copied to cloud sandboxes (HTTP ${response.status}).`);
+    if (session.aborted) return; // Another account signed in meanwhile, and it needs its own copy.
     if (reply.owner) this.configOwner = reply.owner;
     else if (claim && me) this.configOwner = me;
     this.configDigest = digest;
+    if (!fallbackReason) this.configStamp = stamp;
     this.configIssue = issue;
     this.configLeftOut = leftOut;
     const account = await this.account().catch(() => null);
@@ -3696,10 +3719,7 @@ export class SandboxDirectory {
       const file = this.copiedFile, temp = `${file}.${randomUUID()}.tmp`;
       await writeFile(temp, JSON.stringify({ userId: account.userId, at: Date.now() }), { mode: 0o600 }).then(() => rename(temp, file)).catch(() => rm(temp, { force: true }).catch(() => {}));
     }
-    // Awake sandboxes get the change now; sleeping ones apply it when they wake.
-    await this.call({ action: "push" }, "config").catch((error: unknown) => {
-      throw new CloudroomError(`Your skills were saved, but awake sandboxes could not get them yet: ${error instanceof Error ? error.message : String(error)}`);
-    });
+    await push();
     if (issue && issue !== prevIssue) throw new CloudroomError(issue);
   }
 }

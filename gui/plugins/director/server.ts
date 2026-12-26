@@ -22,7 +22,7 @@ import {
 import { DEFAULT_GOAL, delegateText, directorState, formatLearnings, goalReachedHint, isAutonomous, learnedSchema, milestoneHint, nextMilestone, patchForState, qualifiesForPostScanAutonomous, type Learned, type Lesson } from "./src/learn.js";
 import { EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs, logEntrySchema, openSends, recentSends, settleSends, summarizeUnreadDirectorActivity, syncAllDirectorLogs, syncDirectorThreadLogs, unreadActivitySchema, type LogMode } from "./src/logs.js";
 import { HOMES, canAutoPick, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
-import { LIVE_THREAD_STATUSES, focusThreads, listedOf, mergeSeen, pruneSeen, skippedStops } from "./src/pick.js";
+import { LIVE_THREAD_STATUSES, SCAN_WINDOW_MS, focusThreads, listedOf, mergeSeen, pruneSeen, scanExpired, scanOpen, skippedStops } from "./src/pick.js";
 import { DEFAULT_MINUTES, DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, LIGHT_PINGS_PER_SWEEP, NEW_SESSION, NO_PROJECT, WELCOME_ONLY, WELCOME_THEN, buildPing, candidateLine, oneLine, parseLearnForget, parseLearnUpdate, roleChange, titleOf, welcome } from "./src/prompt.js";
 import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, STARTER_PACK, buildScanDigest, consumeUpskillBatch, extractHumanMessages, formatCompactLessons, formatScanData, miniScanPrompt, miniScanThreshold, ownCount, parseScanProposal, recordMiniScanOutcome, recordUpskillMessages, scanItemSchema, scanTrigger, scansMapSchema, upskillStateSchema, userText, type ScanRecord, type UpskillState } from "./src/scan.js";
 import { estimatedCredits, nextCreditRetry, uncensoredFailure } from "./src/uncensored.js";
@@ -220,7 +220,6 @@ const stateSchema = z.object({
 type State = z.infer<typeof stateSchema>;
 /** The website's answer, kept so a ping needs no network. It belongs to one account. */
 const savedSchema = learnedSchema.extend({ account: z.string(), at: z.number() });
-const SCAN_WINDOW_MS = 15 * 60_000;
 
 const viewSchema = z.object({
   config: configSchema,
@@ -468,6 +467,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   /** True once the website has answered with the migrated `threadId` field (guards pre-migration deploys). */
   let cloudSchemaReady = false;
   let reconcilingThreadId = false;
+  let scanGeneration = 0;
+  let pushingScan = false;
   /** The signed-in account as last seen, so the Director's instructions (built synchronously) can follow it. */
   let signedIn: string | null = null;
   /** Off, Learning or Autonomous, from what is already in memory: signed out, the last saved meter. The logs and usage tracking share it. */
@@ -527,7 +528,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     role: null, synced: null, handover: null, subject: null, pendingAgentSync: true,
   };
 
-  async function applyRemoteSnapshot(remote: RemoteDirector, generation: number): Promise<void> {
+  async function applyRemoteSnapshot(remote: RemoteDirector, generation: number, scanGen: number): Promise<void> {
     remoteSnapshot = remote;
     if (remote.threadId !== undefined) cloudSchemaReady = true;
     // Merge scan cards proposed in Cloud (via `room-cli director scan-propose`) or saved on another computer.
@@ -582,6 +583,10 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     }
     if (remote.state?.subject && (!state.subject || remote.state.subject.at > state.subject.at || (remote.state.subject.at === state.subject.at && remote.state.subject.threadId === state.subject.threadId && remote.state.subject.open !== state.subject.open))) {
       statePatch.subject = remote.state.subject;
+    }
+    // A Cloud Director clears `scanPending` on the website (`scan-propose`); clear the local copy once synced.
+    if (!pushingScan && scanGen === scanGeneration && state.scanPending !== null && remote.threadId != null && remote.threadId === state.threadId && remote.state?.scanPending === null) {
+      statePatch.scanPending = null;
     }
     if (remote.state?.seen) {
       const seen = mergeSeen(state.seen, remote.state.seen, Date.now());
@@ -649,6 +654,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
 
   async function requestDirector(owner: string, input: Parameters<typeof room.sdk.cloudroom.director>[0]): Promise<RemoteDirector> {
     const generation = environmentGeneration;
+    const scanGen = scanGeneration;
     const answer = await room.sdk.cloudroom.director(input);
     if (owner !== signedIn) throw new Error("The Director account changed. Try again.");
     const wasPing = config.ping;
@@ -656,7 +662,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     const core = parsedRemote.success ? parsedRemote.data : learnedSchema.parse(answer);
     saved = { reviewed: core.reviewed, approved: core.approved, goal: core.goal, lessons: core.lessons, account: owner, at: Date.now() };
     await kv.set("learned", saved);
-    if (parsedRemote.success && owner === signedIn) await applyRemoteSnapshot(parsedRemote.data, generation);
+    if (parsedRemote.success && owner === signedIn) await applyRemoteSnapshot(parsedRemote.data, generation, scanGen);
     if (!wasPing && config.ping) resetUpskillWindow();
     room.realtime.publish(CHANGED, { at: Date.now() });
     return core;
@@ -688,18 +694,21 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   /** The one read in flight, shared by every caller; a failed one is not tried again for a minute. */
   let reading: Promise<Learned> | null = null, failedAt = 0;
   /** The lessons and the meter, or null: learning is off, or nobody is signed in. An old copy answers at once while a
-   *  fresh one is fetched; its answer redraws the app. Only the very first read is waited for. */
-  async function learned(): Promise<Learned | null> {
+   *  fresh one is fetched; its answer redraws the app. Only the very first read is waited for, or every read when
+   *  `fresh`: a ping must see a question the Cloud cron asked while this computer slept (#4446). */
+  async function learned(fresh = false): Promise<Learned | null> {
     const owner = config.learning ? await account() : null;
     if (owner === null) return null;
     const mine = saved?.account === owner ? saved : null, now = Date.now();
-    if (mine !== null && now - mine.at < SYNC_MS) return mine;
+    // `fresh` joins a read in flight even when the copy looks new: `requestDirector` dates it before the Cloud state merges.
+    if (mine !== null && now - mine.at < SYNC_MS && !(fresh && reading)) return mine;
     if (reading === null && now - failedAt >= 60_000) {
       reading = requestDirector(owner, { action: "read" });
       reading.catch(() => (failedAt = Date.now())).finally(() => (reading = null));
     }
     // Unreachable and never read: nothing taught, so it asks before it acts.
     const nothing = { reviewed: 0, approved: 0, goal: DEFAULT_GOAL, lessons: [] };
+    if (fresh && reading) return reading.catch(() => mine ?? nothing);
     return mine ?? (reading ? reading.catch(() => nothing) : nothing);
   }
   /** Count an answered turn, save a lesson, update one, or forget one. The website answers with the whole record. */
@@ -1577,18 +1586,21 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         let live = await director();
         const status = await cloudStatus();
         const cloudMode = cloudSchemaReady && (remoteSnapshot?.threadId != null || live?.executionTarget === "cloud" || (live === null && cloudAvailable(status)));
+        let remoteScanOpen: boolean | undefined;
         if (cloudMode) {
           const claim = await room.sdk.cloudroom
             .director({ action: "claim_ping", environment: config.environment, minutes: config.minutes, force })
             .then((res) => {
-              if (!res || typeof res !== "object") return { claimed: true, nextPingAt: null as number | null };
-              const obj = res as { claimed?: unknown; nextPingAt?: unknown };
+              if (!res || typeof res !== "object") return { claimed: true, nextPingAt: null as number | null, scanOpen: undefined as boolean | undefined };
+              const obj = res as { claimed?: unknown; nextPingAt?: unknown; scanOpen?: unknown };
               return {
                 claimed: "claimed" in obj ? Boolean(obj.claimed) : true,
                 nextPingAt: typeof obj.nextPingAt === "number" ? obj.nextPingAt : null,
+                scanOpen: typeof obj.scanOpen === "boolean" ? obj.scanOpen : undefined,
               };
             })
-            .catch(() => ({ claimed: true, nextPingAt: null as number | null }));
+            .catch(() => ({ claimed: true, nextPingAt: null as number | null, scanOpen: undefined as boolean | undefined }));
+          remoteScanOpen = claim.scanOpen;
           if (!claim.claimed && (!force || claim.nextPingAt === null)) {
             await syncAccount();
             // Back off at least 60 s so the 5 s ticker never spams claim_ping while another Mac or cron holds the lease.
@@ -1610,6 +1622,14 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           }
           return done("busy", "Skipped: the Director was still working", {}, cloudMode);
         }
+        // A Cloud scan finishes on the website (`scan-propose`), leaving local `scanPending` behind until synced.
+        if (live?.executionTarget === "cloud" && remoteScanOpen === false && scanOpen(state.scanPending, now)) {
+          await setState({ scanPending: null });
+        }
+        // A scan just started: its turn may not show as working yet, and a ping now would end it before `scan-data`.
+        if (!force && (remoteScanOpen === true || scanOpen(state.scanPending, now))) {
+          return done("busy", "Skipped: the Director is scanning your threads", {}, cloudMode);
+        }
         if (live !== null) {
           if (state.pendingAgentSync) {
             const synced = await flushPendingAgentSync(live);
@@ -1623,7 +1643,9 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         const compactedAt = await maybeAutoCompact(live);
         if (compactedAt !== null) return soon(`Auto-compacting context (${compactedAt}%)`);
         // Until the user answers a proposal, it asks about nothing else.
-        const known = await learned(), teaching = !isAutonomous(config, known ?? saved);
+        const before = directorId(), known = await learned(true), teaching = !isAutonomous(config, known ?? saved);
+        // That read may have adopted another Director chat: ping again soon, so every check runs on that chat.
+        if (directorId() !== before) return soon("Switched to another Director chat");
         // Lessons are saved with the account, so Learning waits for a sign-in instead of acting alone.
         if (known === null && teaching) return done("waiting", "Sign in to Cloudroom to keep learning", {}, cloudMode);
         if (waiting(known, live)) {
@@ -1795,7 +1817,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         return done(
           "sent",
           summary,
-          { subject, spentTurn, seen, scanPending: null, synced: nextSynced, activeAgent: state.activeAgent, limitedAgents: limited },
+          { subject, spentTurn, seen, ...(scanExpired(state.scanPending, now) ? { scanPending: null } : {}), synced: nextSynced, activeAgent: state.activeAgent, limitedAgents: limited },
           cloudMode || sentToCloud,
           sentToCloud,
           guardSnapshot,
@@ -2108,8 +2130,15 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       goal: known?.goal ?? null,
       ...(offersPack(known) ? { pack: [...STARTER_PACK] } : {}),
     };
+    scanGeneration++;
+    pushingScan = true;
     await setState({ scanPending: pending });
-    await pushToCloud({ state: { scanPending: pending } });
+    try {
+      await pushToCloud({ state: { scanPending: pending } });
+    } finally {
+      pushingScan = false;
+      scanGeneration++;
+    }
     try {
       const threadId = await say(scanTrigger(digest.scannedThreads, firstOpen));
       track.event("scan", { step: "started", first: firstOpen, threads: digest.scannedThreads });
@@ -2338,6 +2367,18 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         } else if (!state.pendingAgentSync) {
           await adoptThreadAgent(live);
         }
+      }
+      // No main chat, but the Local fallback is still live: open that one instead of sending the intro again (#4741),
+      // unless sending could start the Cloud Director. First confirm a missing Cloud chat was deleted, as `say()` does.
+      const missing = live === null && config.environment === "auto" && state.fallbackThreadId ? remoteSnapshot?.threadId : null;
+      if (missing && cloudAvailable(status)) {
+        const remote = await pushToCloud({ recoverThreadId: missing });
+        if (remote?.threadId === null && state.threadId === missing) await setState({ threadId: null });
+        live = await director();
+      }
+      if (live === null && config.environment === "auto" && state.fallbackThreadId && (!cloudAvailable(status) || remoteSnapshot?.threadId)) {
+        const fallback = await room.sdk.threads.get({ threadId: state.fallbackThreadId }).catch(() => null);
+        if (fallback !== null && fallback.archivedAt === null && fallback.deletedAt === null) live = fallback;
       }
       // A first-time user gets the initial thread scan (or plain intro if they have <5 threads), unless the Director is busy.
       const intro = live === null || live.status === "idle" || live.status === "error" ? await welcomeText(live?.id ?? null) : null;

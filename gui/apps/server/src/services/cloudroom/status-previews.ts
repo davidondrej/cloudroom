@@ -5,7 +5,7 @@ import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
 import { ApiError } from "../../errors.js";
 import { CloudroomClient, CloudroomError } from "./client.js";
-import { checkPreviewsNow, helperDevice, helperRunning, helperThreads, macAccess, previewStatus, previewsSetUp, setupPreviews } from "./previews.js";
+import { checkPreviewsNow, helperDevice, helperRunning, helperThreads, macAccess, previewStatus, previewsSetUp, setupPreviews, syncRelayLine } from "./previews.js";
 import { movedRepos, refreshProjectRemote } from "./project-copy.js";
 import { HOSTED_WEBSITE, publicError, type Capabilities, type CloudroomAccount, type Storage } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
@@ -179,6 +179,7 @@ export class CloudStatusPreviews {
   async reportMacAccess(): Promise<void> {
     if (Date.now() < this.macReportDue) return;
     this.macReportDue = Date.now() + 15_000;
+    await syncRelayLine(this.rt.host.deps);
     // Only sandboxes this Mac's helper pairs with: Dev's skips threads it didn't wake, so "access on" there would keep
     // agents waiting for a Mac that never connects (#2927).
     const served = await helperThreads(this.rt.host.deps);

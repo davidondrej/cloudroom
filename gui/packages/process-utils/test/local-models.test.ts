@@ -18,6 +18,7 @@ import {
   listOllamaManifestModels,
   localEngineForModel,
   managedLlamaContextWindow,
+  managedLlamaWindowCap,
   parseLmStudioRuntimes,
   startLocalEngine,
   stopManagedLlamaServer,
@@ -916,6 +917,21 @@ describe("local-models", () => {
       expect(model?.runtimeContext).toBe(runtime);
     },
   );
+
+  it("reads the smaller window our llama.cpp server starts with, for its endpoint only (#4372)", () => {
+    const dir = makeTmpDir();
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", dir);
+    const managed = "http://127.0.0.1:9931/v1";
+    const cap = { contextWindow: 4096, maxTokens: 2048 };
+    writeFileSync(join(dir, "llama-server.ctx-size"), "4096\n");
+    expect(managedLlamaWindowCap(managed)).toEqual(cap); // stopped: the next start uses it
+    // A pid file left by a crash, with no process behind it, changes nothing.
+    writeFileSync(join(dir, "llama-server.pid"), "2147483646\n");
+    expect(managedLlamaWindowCap(managed)).toEqual(cap);
+    expect(managedLlamaWindowCap("http://127.0.0.1:8080/v1")).toBeNull();
+    writeFileSync(join(dir, "llama-server.ctx-size"), `${managedCtx}\n`);
+    expect(managedLlamaWindowCap(managed)).toBeNull(); // no smaller cap
+  });
 
   it("gives Hermes the llama.cpp window it runs with, but no guess and none it refuses on ours (#4279)", async () => {
     vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());

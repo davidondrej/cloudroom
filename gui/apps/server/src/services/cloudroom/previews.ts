@@ -6,6 +6,7 @@ import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { getPluginSettingsValues } from "@cloudroom/db";
 import { readOrCreateSecretFile } from "@cloudroom/secret-storage";
 import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
 import type { AppDeps } from "../../types.js";
@@ -61,6 +62,11 @@ export async function checkPreviewsNow(deps: Deps): Promise<void> {
   await writeFile(join(folder(deps), "woke"), "").catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
   });
+}
+/** Remote access off means no relay connection at all (privacy policy), so without this file the helper opens none either. */
+export async function syncRelayLine(deps: Pick<AppDeps, "config" | "db">): Promise<void> {
+  const file = join(folder(deps), "relay");
+  await (getPluginSettingsValues(deps.db, "connect").enabled === "false" ? rm(file, { force: true }) : writeFile(file, "", { flag: "wx" })).catch(() => {});
 }
 const statusSchema = z.object({ state: z.enum(["connected", "offline"]), count: z.number().int().nonnegative().optional(), message: z.string().max(512).optional(), detail: z.string().max(512).optional(), checkedAt: z.number() });
 

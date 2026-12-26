@@ -17,15 +17,18 @@ export function fitUncensoredRequest(payload: unknown): void {
   }
 }
 
-/** Pi's extension registerProvider() ignores top-level compat; each model must carry it. */
+/** Pi's extension registerProvider() ignores top-level compat; each model must carry it.
+ *  Returns `${provider.id}/${model.id}` keys whose window was shrunk mid-thread (#4372). */
 export function registerLocalProviders(
   pi: { registerProvider?: (name: string, config: Record<string, unknown>) => void },
   rawLocalProviders: string | undefined,
-): void {
-  if (!rawLocalProviders || typeof pi.registerProvider !== "function") return;
+): Set<string> {
+  const reducedWindowModels = new Set<string>();
+  if (!rawLocalProviders || typeof pi.registerProvider !== "function")
+    return reducedWindowModels;
   try {
     const providers = JSON.parse(rawLocalProviders);
-    if (!Array.isArray(providers)) return;
+    if (!Array.isArray(providers)) return reducedWindowModels;
     const defaultCompat = {
       supportsStore: false,
       supportsDeveloperRole: false,
@@ -48,15 +51,23 @@ export function registerLocalProviders(
           compat: defaultCompat,
           models: provider.models.map((model: unknown) => {
             if (!model || typeof model !== "object") return model;
-            const own = (model as { compat?: unknown }).compat;
+            const { windowReduced, ...rest } = model as {
+              id?: unknown;
+              windowReduced?: unknown;
+              compat?: unknown;
+              reasoning?: unknown;
+            };
+            if (windowReduced === true && typeof rest.id === "string") {
+              reducedWindowModels.add(`${provider.id}/${rest.id}`);
+            }
+            const own = rest.compat;
             // Ollama reads reasoning_effort "none" as think=false (#4111). Compaction skips before_provider_request,
             // so Pi itself must send it right. With "baseten", Pi 0.84 and 1.x send the off value for None, and a
             // level mapped to false stays selectable but sends nothing, keeping the model's default (#5151).
             const ollamaThinking =
-              provider.id === "ollama" &&
-              (model as { reasoning?: unknown }).reasoning === true;
+              provider.id === "ollama" && rest.reasoning === true;
             return {
-              ...model,
+              ...rest,
               ...(ollamaThinking
                 ? {
                     thinkingLevelMap: {
@@ -86,6 +97,7 @@ export function registerLocalProviders(
   } catch {
     // Malformed local provider env: ignore rather than failing Pi startup.
   }
+  return reducedWindowModels;
 }
 
 /** Registers Cloudroom Inference in Pi when Cloudroom passes ROOM_PI_CLOUDROOM_PROVIDER. */
@@ -668,6 +680,252 @@ export function fitLocalSystemPrompt(
   return;
 }
 
+/** Keeps local compaction prompts inside the model's context window (e.g. after a
+ *  llama.cpp window step-down, #4372) by dropping oldest messages and trimming any
+ *  oversized boundary message. Avoids inner named functions so `.toString()` embeds
+ *  into `ROOM_PI_EXTENSION_SOURCE` without esbuild `__name(...)`. */
+export function fitLocalCompaction(
+  preparation: unknown,
+  model: unknown,
+  customInstructions?: unknown,
+): void {
+  if (!preparation || typeof preparation !== "object" || !isLocalPiModel(model))
+    return;
+  const contextWindow = (model as { contextWindow?: unknown } | null)
+    ?.contextWindow;
+  if (
+    typeof contextWindow !== "number" ||
+    !Number.isFinite(contextWindow) ||
+    contextWindow <= 0
+  ) {
+    return;
+  }
+  const prep = preparation as {
+    messagesToSummarize?: unknown[];
+    turnPrefixMessages?: unknown[];
+    isSplitTurn?: boolean;
+    previousSummary?: string;
+  };
+  // Budget ~60% of the window for the summarization input so dense code/JSON
+  // tokens and the generated summary both fit comfortably inside contextWindow.
+  const maxPromptChars = Math.floor(contextWindow * 2.4);
+  const customLen =
+    typeof customInstructions === "string" ? customInstructions.length + 25 : 0;
+
+  if (typeof prep.previousSummary === "string") {
+    const maxPrev = Math.max(400, Math.floor((maxPromptChars - 1850) * 0.25));
+    if (prep.previousSummary.length > maxPrev) {
+      prep.previousSummary =
+        prep.previousSummary.slice(0, maxPrev - 20) + "\n[... truncated]";
+    }
+  }
+
+  const lists: Array<["messagesToSummarize" | "turnPrefixMessages", number]> =
+    [];
+  if (
+    Array.isArray(prep.messagesToSummarize) &&
+    prep.messagesToSummarize.length > 0
+  ) {
+    const overhead =
+      (prep.previousSummary ? 1850 + prep.previousSummary.length : 1500) +
+      customLen;
+    lists.push([
+      "messagesToSummarize",
+      Math.max(400, maxPromptChars - overhead),
+    ]);
+  }
+  if (
+    prep.isSplitTurn &&
+    Array.isArray(prep.turnPrefixMessages) &&
+    prep.turnPrefixMessages.length > 0
+  ) {
+    lists.push([
+      "turnPrefixMessages",
+      Math.max(400, maxPromptChars - 1150 - customLen),
+    ]);
+  }
+
+  for (const [key, budget] of lists) {
+    const list = prep[key]!;
+    const sizes: number[] = [];
+    let total = 0;
+    for (let i = 0; i < list.length; i += 1) {
+      const msg = list[i] as Record<string, unknown> | null;
+      let chars = 0;
+      if (msg && typeof msg === "object") {
+        const role = msg.role;
+        if (role === "user" || role === "custom" || role === "toolResult") {
+          let textLen = 0;
+          if (typeof msg.content === "string") {
+            textLen = msg.content.length;
+          } else if (Array.isArray(msg.content)) {
+            for (const block of msg.content as Array<{
+              type?: unknown;
+              text?: unknown;
+            }>) {
+              if (block?.type === "text" && typeof block.text === "string") {
+                textLen += block.text.length;
+              }
+            }
+          }
+          chars =
+            role === "toolResult"
+              ? Math.min(textLen, 2000) + 60
+              : textLen + 16;
+        } else if (role === "assistant" && Array.isArray(msg.content)) {
+          for (const block of msg.content as Array<{
+            type?: unknown;
+            text?: unknown;
+            name?: unknown;
+            arguments?: unknown;
+          }>) {
+            if (block?.type === "text" && typeof block.text === "string") {
+              chars += block.text.length + 16;
+            } else if (block?.type === "toolCall") {
+              chars +=
+                (typeof block.name === "string" ? block.name.length : 0) +
+                (block.arguments !== undefined
+                  ? JSON.stringify(block.arguments).length
+                  : 2) +
+                32;
+            }
+          }
+        } else if (role === "bashExecution" && !msg.excludeFromContext) {
+          chars =
+            (typeof msg.command === "string" ? msg.command.length : 0) +
+            (typeof msg.output === "string" ? msg.output.length : 0) +
+            60;
+        } else if (role === "branchSummary" || role === "compactionSummary") {
+          chars =
+            (typeof msg.summary === "string" ? msg.summary.length : 0) + 120;
+        }
+      }
+      sizes.push(chars);
+      total += chars;
+    }
+
+    if (total <= budget) continue;
+
+    // Reserve space for the omission marker prepended when older history is cut.
+    let remaining = Math.max(200, budget - 90);
+    const kept: unknown[] = [];
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const msg = list[i] as Record<string, unknown> | null;
+      const size = sizes[i]!;
+      if (size <= remaining) {
+        kept.push(msg);
+        remaining -= size;
+        continue;
+      }
+      if (kept.length > 0 && remaining < 400) break;
+      if (!msg || typeof msg !== "object") break;
+
+      const cap = Math.max(120, remaining - 80);
+      const role = msg.role;
+      if (role === "user" || role === "custom" || role === "toolResult") {
+        let text = "";
+        if (typeof msg.content === "string") {
+          text = msg.content;
+        } else if (Array.isArray(msg.content)) {
+          const parts: string[] = [];
+          for (const block of msg.content as Array<{
+            type?: unknown;
+            text?: unknown;
+          }>) {
+            if (block?.type === "text" && typeof block.text === "string") {
+              parts.push(block.text);
+            }
+          }
+          text = parts.join("\n");
+        }
+        const clipped =
+          text.length > cap ? text.slice(0, cap) + "\n[... truncated]" : text;
+        kept.push({
+          ...msg,
+          content:
+            typeof msg.content === "string"
+              ? clipped
+              : [{ type: "text", text: clipped }],
+        });
+      } else if (role === "assistant" && Array.isArray(msg.content)) {
+        let left = cap;
+        const nextBlocks: unknown[] = [];
+        for (const block of msg.content as Array<Record<string, unknown>>) {
+          if (left <= 0) break;
+          if (block?.type === "text" && typeof block.text === "string") {
+            const slice =
+              block.text.length > left
+                ? block.text.slice(0, left) + "\n[... truncated]"
+                : block.text;
+            nextBlocks.push({ ...block, text: slice });
+            left -= block.text.length > left ? left : block.text.length;
+          } else if (block?.type === "toolCall") {
+            const nameLen =
+              typeof block.name === "string" ? block.name.length : 0;
+            const rawArgs =
+              block.arguments !== undefined
+                ? JSON.stringify(block.arguments)
+                : "{}";
+            if (nameLen + rawArgs.length + 16 <= left) {
+              nextBlocks.push(block);
+              left -= nameLen + rawArgs.length + 16;
+            } else if (left > nameLen + 48) {
+              nextBlocks.push({
+                ...block,
+                arguments: {
+                  truncated:
+                    rawArgs.slice(
+                      0,
+                      Math.floor(Math.max(0, left - nameLen - 48) / 2),
+                    ) + "...",
+                },
+              });
+              left = 0;
+            }
+          }
+        }
+        if (nextBlocks.length > 0) {
+          kept.push({ ...msg, content: nextBlocks });
+        }
+      } else if (role === "bashExecution" && !msg.excludeFromContext) {
+        const command =
+          typeof msg.command === "string"
+            ? msg.command.slice(
+                0,
+                Math.min(msg.command.length, Math.floor(cap / 4)),
+              )
+            : "";
+        const outCap = Math.max(60, cap - command.length);
+        const output =
+          typeof msg.output === "string" && msg.output.length > outCap
+            ? msg.output.slice(0, outCap) + "\n[... truncated]"
+            : msg.output;
+        kept.push({ ...msg, command, output });
+      } else if (role === "branchSummary" || role === "compactionSummary") {
+        const summary =
+          typeof msg.summary === "string" && msg.summary.length > cap
+            ? msg.summary.slice(0, cap) + "\n[... truncated]"
+            : msg.summary;
+        kept.push({ ...msg, summary });
+      }
+      break;
+    }
+
+    kept.reverse();
+    kept.unshift({
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: "[Earlier context trimmed to fit the smaller context window.]",
+        },
+      ],
+      timestamp: 0,
+    });
+    prep[key] = kept;
+  }
+}
+
 export const ROOM_PI_EXTENSION_SOURCE = String.raw`
 const inspectCloudroomCommand = (${checkCommand.toString()});
 const fitUncensoredRequest = (${fitUncensoredRequest.toString()});
@@ -681,6 +939,7 @@ const LOCAL_LENGTH_CONTINUE_PROMPT = ${JSON.stringify(LOCAL_LENGTH_CONTINUE_PROM
 const fitLocalMaxTokens = (${fitLocalMaxTokens.toString()});
 const shouldContinueLocalLength = (${shouldContinueLocalLength.toString()});
 const fitLocalSystemPrompt = (${fitLocalSystemPrompt.toString()});
+const fitLocalCompaction = (${fitLocalCompaction.toString()});
 import { readFileSync, renameSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { StringDecoder } from "node:string_decoder";
@@ -849,7 +1108,7 @@ function buildParameters(inputSchema) {
 // ---- the extension ----
 
 export default function bbExtension(pi) {
-  registerLocalProviders(pi, process.env.ROOM_PI_LOCAL_PROVIDERS);
+  const reducedWindowModels = registerLocalProviders(pi, process.env.ROOM_PI_LOCAL_PROVIDERS);
   registerCloudroomProvider(pi, process.env.ROOM_PI_CLOUDROOM_PROVIDER);
   const toolsFile = process.env.PI_BB_TOOLS_FILE;
   const config = toolsFile ? JSON.parse(readFileSync(toolsFile, "utf8")) : { tools: [], commandGuardEnabled: true };
@@ -974,15 +1233,26 @@ export default function bbExtension(pi) {
 
   // Pi may cut right after messages the model never answered, such as a big paste, and summarize them unread. Cut before
   // them, or not at all. A failed or stopped reply is no answer, nor is a cut-off one Pi is about to retry.
-  pi.on("session_before_compact", ({ preparation, branchEntries, willRetry }, ctx) => {
+  pi.on("session_before_compact", ({ preparation, branchEntries, customInstructions, reason, willRetry }, ctx) => {
+    if (!isLocalPiModel(ctx.model)) return;
     const messages = branchEntries.filter(({ type, message }) => type === "message" && !["error", "aborted"].includes(message.stopReason));
     if (willRetry && messages.at(-1)?.message.role === "assistant") messages.pop();
     const first = messages[messages.findLastIndex(({ message }) => message.role !== "user") + 1];
     const summarized = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
     const at = summarized.indexOf(first?.message);
-    if (at < 0 || !isLocalPiModel(ctx.model)) return;
     if (at === 0) return { cancel: true };
-    Object.assign(preparation, { firstKeptEntryId: first.id, messagesToSummarize: summarized.slice(0, at), turnPrefixMessages: [], isSplitTurn: false });
+    if (at > 0) {
+      Object.assign(preparation, { firstKeptEntryId: first.id, messagesToSummarize: summarized.slice(0, at), turnPrefixMessages: [], isSplitTurn: false });
+    }
+    const modelKey = ctx.model?.provider && ctx.model?.id ? ctx.model.provider + "/" + ctx.model.id : "";
+    if (reason === "overflow" || reducedWindowModels.has(modelKey)) {
+      fitLocalCompaction(preparation, ctx.model, customInstructions);
+    }
+  });
+  pi.on("session_compact", (_event, ctx) => {
+    if (ctx?.model?.provider && ctx?.model?.id) {
+      reducedWindowModels.delete(ctx.model.provider + "/" + ctx.model.id);
+    }
   });
 
   const onBridgeLine = (line) => {

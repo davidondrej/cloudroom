@@ -129,12 +129,12 @@ export async function openThreadFile(root: string, path: string): Promise<(Uploa
   return opened && { handle: opened.handle, size: Number(opened.info.size), name: basename(full), changedAt: Number(opened.info.mtimeMs) };
 }
 
-/** The first `size` bytes of an open file, read by position. A file stream would close the handle when a failed try
- *  destroys it, even with `autoClose: false`, and the next try needs it. */
-async function* bytesOf(handle: FileHandle, size: number, name: string, onSent?: (bytes: number) => void) {
+/** `size` bytes of an open file from byte `start`, read by position. A file stream would close the handle when a failed
+ *  try destroys it, even with `autoClose: false`, and the next try needs it. */
+async function* bytesOf(handle: FileHandle, start: number, size: number, name: string, onSent?: (bytes: number) => void) {
   for (let at = 0; at < size; ) {
     const want = Math.min(65_536, size - at);
-    const { bytesRead, buffer } = await handle.read(Buffer.allocUnsafe(want), 0, want, at);
+    const { bytesRead, buffer } = await handle.read(Buffer.allocUnsafe(want), 0, want, start + at);
     if (bytesRead === 0) throw new Error(`${name} changed while it was uploading`);
     at += bytesRead;
     yield buffer.subarray(0, bytesRead);
@@ -142,11 +142,11 @@ async function* bytesOf(handle: FileHandle, size: number, name: string, onSent?:
   }
 }
 
-/** Streams an opened file to R2, so a 5 GB video never sits in memory: exactly the size its link was signed for, from
- *  the first byte on every try. A dropped or stalled upload starts over twice. */
-export async function uploadToR2(url: string, source: UploadSource, contentType: string, onSent?: (bytes: number) => void, retries = 2): Promise<void> {
-  const { handle, size, name } = source;
-  if ((await handle.stat()).size !== size) throw new Error(`${name} changed while it was uploading`);
+/** Streams an opened file, or one part of it, to R2, so a big video never sits in memory: exactly the size its link was
+ *  signed for, from the first byte on every try. A dropped or stalled upload starts over twice. */
+export async function uploadToR2(url: string, source: UploadSource, contentType: string, onSent?: (bytes: number) => void, part = { start: 0, size: source.size }, retries = 2): Promise<void> {
+  const { handle, name } = source, { start, size } = part;
+  if ((await handle.stat()).size !== source.size) throw new Error(`${name} changed while it was uploading`);
   const failure = await new Promise<string | null>((done, reject) => {
     const upload = request(url, { method: "PUT", timeout: 60_000, headers: { "content-type": contentType, "content-length": size } }, (res) => {
       res.resume();
@@ -154,10 +154,23 @@ export async function uploadToR2(url: string, source: UploadSource, contentType:
     });
     upload.on("timeout", () => upload.destroy(new Error("stalled for a minute")));
     upload.on("error", reject); // pipeline stops listening once the file is sent, before R2 answers.
-    pipeline(Readable.from(bytesOf(handle, size, name, onSent)), upload).catch(reject);
+    pipeline(Readable.from(bytesOf(handle, start, size, name, onSent)), upload).catch(reject);
   }).catch((error: unknown) => String(error));
-  if (failure && retries > 0) return uploadToR2(url, source, contentType, onSent, retries - 1);
+  if (failure && retries > 0) return uploadToR2(url, source, contentType, onSent, part, retries - 1);
   if (failure) throw new Error(`Upload failed for ${name} (${failure})`);
+}
+
+/** Where the website puts a file in cloud storage (`storage-init` in web/lib/user-storage.ts): one link, or one for each
+ *  `partBytes` of a file over the 5 GB R2 takes in a request. `storage-commit` needs `upload` to join those. */
+export type StoragePlace = { key: string; contentType: string; uploadUrl?: string; upload?: string; partBytes?: number; uploadUrls?: string[] };
+
+/** Uploads an opened file to its place in storage. In parts, only one that dropped is sent again. */
+export async function uploadToStorage(place: StoragePlace, source: UploadSource, onSent?: (bytes: number) => void): Promise<void> {
+  const { contentType, partBytes = source.size, uploadUrls = [place.uploadUrl!] } = place;
+  for (const [index, url] of uploadUrls.entries()) {
+    const start = index * partBytes;
+    await uploadToR2(url, source, contentType, (sent) => onSent?.(start + sent), { start, size: Math.min(partBytes, source.size - start) });
+  }
 }
 
 /** Uploads listed site files, each from one handle checked to still be the file listed. After a failure no other file

@@ -185,7 +185,7 @@ type TextPromptInput = Extract<PromptInput, { type: "text" }>;
 export const PROMPT_IMAGE_ATTACHMENT_LIMIT_BYTES = 10 * 1024 * 1024;
 export const PROMPT_FILE_ATTACHMENT_LIMIT_BYTES = 100 * 1024 * 1024;
 /** The most cloud storage takes in one file (web/lib/user-storage.ts). */
-export const STORED_FILE_LIMIT_BYTES = 5_000_000_000;
+export const STORED_FILE_LIMIT_BYTES = 50_000_000_000;
 
 /**
  * A file too big to attach goes to the account's cloud storage

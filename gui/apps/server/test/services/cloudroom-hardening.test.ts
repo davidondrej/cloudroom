@@ -6,12 +6,13 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { chatFileCopyPath, saveChatFileCopy } from "@cloudroom/config/chat-file-copies";
-import { createThread } from "@cloudroom/db";
+import { createThread, setPluginSettingsValues } from "@cloudroom/db";
 import { CHAT_FILE_COPIES_DIR_NAME, ensureDataPrivateDir } from "@cloudroom/process-utils";
 import { CloudroomConnectionError, CloudroomError, type CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { CloudSync, type SyncHost } from "../../src/services/cloudroom/cloud-sync.js";
 import { CloudThreadStates } from "../../src/services/cloudroom/cloud-threads.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { syncRelayLine } from "../../src/services/cloudroom/previews.js";
 import { isProjectNudgeEnabled, writeSummaries } from "../../src/services/cloudroom/project-nudge.js";
 import { SandboxDirectory } from "../../src/services/cloudroom/sandboxes.js";
 import { cloudFile } from "../../src/services/cloudroom/teleport-local.js";
@@ -281,6 +282,29 @@ describe("project-nudge plan gating", () => {
       writeUiPreference(harness.deps, { expectedRevision: 1, key: "projectNudge.enabled", value: null });
       planSpy.mockReturnValue("pro");
       expect(isProjectNudgeEnabled(harness.deps)).toBe(true);
+    });
+  });
+});
+
+describe("The background helper's line to our relay (ADR 20261225-220500)", () => {
+  it("uses the relay's own heartbeat and `check`", async () => {
+    const read = (path: string) => readFile(new URL(`../../../../../${path}`, import.meta.url), "utf8");
+    const [helper, relay, contract] = await Promise.all(["core/src/preview/client.py", "gui/apps/connect/src/tunnel-do.ts", "gui/packages/tunnel-contract/src/index.ts"].map(read));
+    const heartbeat = /HEARTBEAT_REQUEST = "(.+)"/.exec(contract!)![1]!;
+    expect(helper).toContain(`HEARTBEAT, QUIET_SECONDS = b'\\x81\\x${(0x80 + heartbeat.length).toString(16)}\\0\\0\\0\\0${heartbeat}'`);
+    expect(helper).toContain("if b'check' in data:");
+    expect(relay).toContain('this.trySend(helper, "check")');
+  });
+
+  it("opens only while Remote access is on", async () => {
+    await withTestHarness(async ({ deps }) => {
+      const folder = join(deps.config.dataDir, "cloudroom-preview");
+      await mkdir(folder, { recursive: true });
+      for (const on of [true, false, true]) {
+        setPluginSettingsValues(deps.db, "connect", { enabled: String(on) });
+        await syncRelayLine(deps);
+        expect(existsSync(join(folder, "relay"))).toBe(on);
+      }
     });
   });
 });

@@ -794,6 +794,15 @@ function phoneEventsSocket(
   );
 }
 
+/** A background helper's line to its account's live events, where it only ever hears "check now". The website checks its
+ *  sign-in on every connect, so a signed-out computer can't come back. */
+async function helperEvents(request: Request, env: Env): Promise<Response> {
+  if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return text("expected websocket\n", 426);
+  const userId = await websiteUser(env, "/api/desktop/connect", request.headers.get("authorization") ?? "");
+  if (typeof userId !== "string") return json({ error: "Could not verify this computer." }, userId ?? 503);
+  return phoneEventsStub(env, userId).fetch(new Request(`https://phone.${env.BASE_DOMAIN}/__helper-events`, { headers: { upgrade: "websocket" } }));
+}
+
 /** The website signed the account out everywhere (password reset, account deleted; #1920): its phones and codes go,
  *  and its Mac keys retire, so an old key can't open its Macs. With `delete_servers`, all server rows go too. Safe to repeat. */
 export async function accountSignedOut(request: Request, env: Env): Promise<Response> {
@@ -834,24 +843,26 @@ async function phoneSessionsLive(request: Request, env: Env): Promise<Response> 
 /** Apps seen in this window get "threads changed"; older installs that never come back don't. */
 const SIGNAL_SEEN_MS = 30 * 86_400_000;
 /** The website says an account's Cloud threads changed (#237): notifies connected Mac-off PWAs and (unless
- *  `scope: "phones"`) each online app computer. Only the website may send it, with the shared secret. */
+ *  `scope: "phones"`) each online app computer, and its background helpers when a sandbox `woke`. Only the website may
+ *  send it, with the shared secret. A failed delivery is logged: Core asks again while a command waits. */
 async function threadsChanged(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const verified = await websiteCall(request, env);
   if (verified instanceof Response) return verified;
   const { userId, body } = verified;
   const phonesOnly = body.scope === "phones";
+  const failed = (error: unknown) => console.log({ event: "signal_failed", error: String(error) });
   ctx.waitUntil((async () => {
     await phoneEventsStub(env, userId)
-      .fetch(new Request(`https://phone.${env.BASE_DOMAIN}/__control/phone-notify`, { method: "POST" }))
-      .catch(() => {});
+      .fetch(new Request(`https://phone.${env.BASE_DOMAIN}/__control/phone-notify${body.scope === "woke" ? "?helpers" : ""}`, { method: "POST" }))
+      .catch(failed);
     if (phonesOnly) return;
     const seen = Date.now() - SIGNAL_SEEN_MS;
     for (const server of await accountServers(env.DB, userId)) {
       if ((server.lastSeenAt ?? 0) < seen) continue;
       await env.TUNNEL_DO.get(env.TUNNEL_DO.idFromName(server.handle))
-        .fetch(new Request(`https://${server.handle}.${env.BASE_DOMAIN}/__control/threads-changed`, { method: "POST" })).catch(() => {});
+        .fetch(new Request(`https://${server.handle}.${env.BASE_DOMAIN}/__control/threads-changed`, { method: "POST" })).catch(failed);
     }
-  })().catch(() => {}));
+  })().catch(failed));
   return json({ ok: true }, 202);
 }
 
@@ -935,6 +946,7 @@ async function signOutPhones(env: Env, userId: string): Promise<Response> {
 async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (request.method === "POST" && url.pathname === "/api/threads-changed") return threadsChanged(request, env, ctx);
   if (request.method === "POST" && url.pathname === "/api/phones-changed") return phonesChanged(request, env, ctx);
+  if (request.method === "GET" && url.pathname === "/api/helper-events") return helperEvents(request, env);
   if (request.method === "POST" && url.pathname === "/api/account-signed-out") return accountSignedOut(request, env);
   // The website's Settings > Phones > Sign out all phones: an account with no Mac has no other way to end them.
   if (request.method === "POST" && url.pathname === "/api/account/phones/revoke") {

@@ -39,6 +39,7 @@ import {
 } from "@cloudroom/shared-ui/select";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
+import { Shine } from "@cloudroom/shared-ui/shine";
 import type {
   CloudAutomation,
   CloudAutomationActions,
@@ -553,14 +554,9 @@ function RecentRuns({
                     />
                     <span
                       title={run.text}
-                      className={cn(
-                        "min-w-0 flex-1 truncate",
-                        run.status === "running"
-                          ? "animate-shine text-muted-foreground"
-                          : "text-foreground/85",
-                      )}
+                      className="min-w-0 flex-1 truncate text-foreground/85"
                     >
-                      {run.text}
+                      <Shine active={run.status === "running"}>{run.text}</Shine>
                     </span>
                     <span className="shrink-0 tabular-nums text-subtle-foreground">
                       {runTime(run.at, now)}

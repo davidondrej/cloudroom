@@ -4,6 +4,7 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { WHITE_BUTTON_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { Shine } from "@cloudroom/shared-ui/shine";
 import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount, type CloudRestore } from "@/hooks/queries/cloudroom-queries";
 import { fetchWithAppSurface } from "@/lib/shell/surface";
@@ -77,6 +78,7 @@ export function CloudUsageLimitNotice({ launchCap = false, onRunLocal, className
             : <Button type="button" size="sm" variant="outline" disabled={ask.isPending} onClick={() => ask.mutate()}>Ask for more usage</Button>)}
         </div>
       )}
+      {plan && !plan.startsWith("business") && !native && !launchCap && <p className="pl-7 text-sm text-muted-foreground">Keep auto top-up on when you pay, so your agents don't stop again.</p>}
       {ask.error && <p role="alert" className="pl-7 text-sm text-destructive">{ask.error.message}</p>}
     </div>
   );
@@ -109,10 +111,12 @@ const RESTORE_STEPS = ["Wake cloud", "Load files", "Start agent"] as const;
 
 function RestoreSpinner() {
   return (
-    <svg viewBox="0 0 16 16" aria-hidden className="size-2.5 shrink-0 animate-spin">
-      <circle cx="8" cy="8" r="5.8" fill="none" strokeWidth="1.6" className="stroke-foreground/12" />
-      <circle cx="8" cy="8" r="5.8" fill="none" strokeWidth="1.6" strokeLinecap="round" strokeDasharray="10 38" className="stroke-muted-foreground/85" />
-    </svg>
+    <span aria-hidden className="block size-2.5 shrink-0 animate-spin">
+      <svg viewBox="0 0 16 16">
+        <circle cx="8" cy="8" r="5.8" fill="none" strokeWidth="1.6" className="stroke-foreground/12" />
+        <circle cx="8" cy="8" r="5.8" fill="none" strokeWidth="1.6" strokeLinecap="round" strokeDasharray="10 38" className="stroke-muted-foreground/85" />
+      </svg>
+    </span>
   );
 }
 
@@ -215,12 +219,11 @@ export function CloudRestoreNotice({
                 <span
                   className={cn(
                     "transition-colors duration-300",
-                    active && "animate-shine",
                     done && (idx === 2 && ready ? "text-foreground/75" : "text-muted-foreground/45"),
                     !done && !active && "text-muted-foreground/30",
                   )}
                 >
-                  {displayLabel}
+                  <Shine active={active}>{displayLabel}</Shine>
                 </span>
                 {idx === 1 && active && detail && (
                   <span className="tabular-nums text-subtle-foreground/70">{detail}</span>

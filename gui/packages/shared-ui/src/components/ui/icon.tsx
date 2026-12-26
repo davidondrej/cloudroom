@@ -291,11 +291,31 @@ export function Icon({
   );
 }
 
+/** Chromium turns an `<svg>` on the GPU only at 100% screen scale. Elsewhere it redraws the window every frame, so a wrapper spins instead. */
+function Glyph({
+  icon,
+  className,
+  ...root
+}: Omit<IconProps, "name" | "fallback"> & { icon: IconSvgElement }) {
+  if (!className?.includes("animate-spin")) {
+    return <HugeiconsIcon icon={icon} className={className} {...root} />;
+  }
+  return (
+    <span
+      className={cn("block w-fit shrink-0", className)}
+      role={root["aria-label"] ? "img" : undefined}
+      {...root}
+    >
+      <HugeiconsIcon icon={icon} className="size-full" />
+    </span>
+  );
+}
+
 function BuiltinIcon(props: IconProps) {
   const coreIcon = CORE_ICON_LOOKUP[props.name];
   if (coreIcon !== undefined) {
     return (
-      <HugeiconsIcon
+      <Glyph
         icon={coreIcon}
         className={cn(props.className)}
         style={props.style}
@@ -326,7 +346,7 @@ function ExtendedIcon({ name, className, style, ...aria }: IconProps) {
   });
 
   return (
-    <HugeiconsIcon
+    <Glyph
       icon={glyph ?? EMPTY_ICON}
       className={cn(className)}
       style={style}

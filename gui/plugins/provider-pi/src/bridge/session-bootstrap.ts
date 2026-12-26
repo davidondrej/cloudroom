@@ -25,6 +25,8 @@ export interface PiRpcSessionOptions {
   extensionPath: string;
   recordThreadId: string;
   noSession?: boolean;
+  /** Local models to register instead of discovering them at spawn. */
+  localProvidersEnv?: string;
   onExtensionUiRequest?: (request: Record<string, unknown>) => void;
 }
 

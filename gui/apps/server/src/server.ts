@@ -83,6 +83,7 @@ import {
 import { enforceMachineAccessGuard } from "./machine-access-guard.js";
 import { notePhoneUse } from "./services/cloudroom/activation.js";
 import { startWindowsSetupToken } from "./services/cloudroom/claude-token.js";
+import { syncRelayLine } from "./services/cloudroom/previews.js";
 import { runEventLoopWork } from "./services/system/event-loop-work.js";
 import { runWithTelemetryAppSurface } from "./services/system/telemetry.js";
 import {
@@ -733,6 +734,7 @@ export function createApp(
     onSettingsChanged: (pluginId) => {
       deps.providerNativeRoots.invalidate(pluginId);
       deps.providerRegistry.forgetAllInstalled();
+      if (pluginId === "connect") void syncRelayLine(deps);
     },
     onPluginUnregistered: (pluginId) => {
       requestQueuedMessageDispatch(deps, {

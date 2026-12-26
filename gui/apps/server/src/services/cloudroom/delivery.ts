@@ -94,7 +94,7 @@ export class CloudDelivery {
     this.stopWatching = this.rt.host.onThreadWatched((threadId) => this.onThreadWatched(threadId));
     void this.rt.me().catch(() => {});
     this.rt.sync.start();
-    void this.children.deliverChildReports();
+    void this.children.reports.deliver();
     for (const saved of bindings(this.rt.host.db)) {
       this.messaging.holdRejectedStart(saved.threadId);
       this.transfers.pauseCutCopy(saved.threadId);
@@ -628,12 +628,12 @@ export class CloudDelivery {
       const resume = JSON.parse(pending.input);
       const keepPaused = resume.keep_paused === true;
       // Cached capabilities can describe another sandbox or an older Core; never fall back to releasing Stop.
-      if (keepPaused && !feature(await this.rt.capabilities(client), "resume_keep_paused")) throw new ApiError(503, "cloudroom_update", "Update the cloud core to restart this stopped agent safely. Your message is saved.");
+      if (keepPaused && !feature(await this.rt.capabilities(client, undefined, { models: false }), "resume_keep_paused")) throw new ApiError(503, "cloudroom_update", "Update the cloud core to restart this stopped agent safely. Your message is saved.");
       return hedge((signal) => client.resume(sessionId, pending.id, keepPaused, signal, resume.send_now));
     }
     if (pending.command === "stop" || pending.command === "sleep") {
       const { after, guarded } = pending.command === "stop" ? z.object({ after: z.string().optional(), guarded: z.boolean().optional() }).catch({}).parse(JSON.parse(pending.input)) : {};
-      const scoped = after && feature(await this.rt.capabilities(client), "cloud_threads") ? after : null;
+      const scoped = after && feature(await this.rt.capabilities(client, undefined, { models: false }), "cloud_threads") ? after : null;
       // A stop held while the sandbox was unreachable (#1699) never goes out without its turn: it could stop a newer one.
       if (guarded && !scoped) { saveCommandState(this.rt.host.db, threadId, pending.id, "cancelled"); return null; }
       return hedge((signal) => scoped ? client.stop(sessionId, pending.id, scoped, signal) : pending.command === "stop" ? client.stop(sessionId, pending.id, undefined, signal) : client.sleep(sessionId, pending.id, signal));

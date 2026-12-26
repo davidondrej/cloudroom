@@ -1,4 +1,5 @@
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { Shine } from "@cloudroom/shared-ui/shine";
 import type { MiniMapSlot } from "./paneContentSplitIndicator";
 
 const CANVAS_PX = 14;
@@ -35,33 +36,34 @@ export function SplitPaneMiniMap(props: MiniMapProps) {
   const hasFocusedMatch = slots.some((entry) => entry.isMe && entry.isFocused);
 
   return (
-    <svg
-      width={CANVAS_PX}
-      height={CANVAS_PX}
-      viewBox={`0 0 ${CANVAS_PX} ${CANVAS_PX}`}
-      shapeRendering="crispEdges"
-      role="img"
-      aria-label={label}
-      className={cn(
-        "pointer-events-none !size-3.5 shrink-0",
-        !hasFocusedMatch && "opacity-60",
-        isWorking && "animate-shine-icon",
-      )}
-    >
-      {slots.map((slot) => {
-        const box = projectSlotBox(slot);
-        return (
-          <rect
-            key={slot.paneId}
-            x={box.x}
-            y={box.y}
-            width={box.width}
-            height={box.height}
-            strokeWidth={slot.isMe ? 0 : STROKE_PX}
-            className={resolveSlotClass(slot)}
-          />
-        );
-      })}
-    </svg>
+    <Shine active={isWorking}>
+      <svg
+        width={CANVAS_PX}
+        height={CANVAS_PX}
+        viewBox={`0 0 ${CANVAS_PX} ${CANVAS_PX}`}
+        shapeRendering="crispEdges"
+        role="img"
+        aria-label={label}
+        className={cn(
+          "pointer-events-none !size-3.5 shrink-0",
+          !hasFocusedMatch && "opacity-60",
+        )}
+      >
+        {slots.map((slot) => {
+          const box = projectSlotBox(slot);
+          return (
+            <rect
+              key={slot.paneId}
+              x={box.x}
+              y={box.y}
+              width={box.width}
+              height={box.height}
+              strokeWidth={slot.isMe ? 0 : STROKE_PX}
+              className={resolveSlotClass(slot)}
+            />
+          );
+        })}
+      </svg>
+    </Shine>
   );
 }

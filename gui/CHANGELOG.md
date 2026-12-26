@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 223
+
+Upload files up to 50 GB (2026-12-26)
+
+### Changes
+
+- Keep files of up to 50 GB each in Cloud Storage, and if your connection drops, only the missing part is sent again.
+- On paid plans, save AI models and checkpoints on a private GPU volume, ready for your next GPU session.
+- Cloudroom uses less CPU while many agents work, because their animations now run on your graphics chip.
+- The 3D Editor keeps your unsaved edits when you switch tabs or threads, and checks every save before it replaces your file.
+- Security fixes.
+
 ## 222
 
 Lite mode for slower computers (2026-12-25)

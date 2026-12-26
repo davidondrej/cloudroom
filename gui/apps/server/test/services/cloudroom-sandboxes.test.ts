@@ -62,7 +62,7 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
     if (coreDown === "storage") return json({ error: "storage unsafe; new execution is blocked", code: "storage_blocked" }, 409);
     if (req.url === "/v1/health") return json({});
     if (req.url === "/v1/ready") return json({ ready: true });
-    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }] });
+    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }] });
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(`id: 1\nevent: record\ndata: ${JSON.stringify({ sequence: 1, session_id: "cr_one", kind: "state", data: { state: "running" } })}\n\n`); return; }
     const input = await body(req);
     if (req.url === "/v1/sessions") return json({ session_id: "cr_one", receipt: { request_id: input.request_id, command: "start", input, state: "accepted" }, saving: {} }, 202);
@@ -908,6 +908,8 @@ it("sends a new thread's first message before its project copy starts, so a slow
   const service = cloudroom(harness.deps);
   const core: string[] = [];
   let firstPrompt: { text: string; copyStarted: boolean } | null = null;
+  let secondCame!: () => void;
+  const second = new Promise<void>(resolve => { secondCame = resolve; });
   let coreUrl = "";
   // Workspace lookups: the copy plan, then the `room-cli files wait` status, then the copy itself starting. The copy's
   // heartbeat (#2168) starts at once and moves no files.
@@ -915,6 +917,8 @@ it("sends a new thread's first message before its project copy starts, so a slow
   const coreServer = createServer(async (req, res) => {
     const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
     core.push(req.url!);
+    // Every agent's models take long to list on a new sandbox: here, until the second message arrives.
+    if (req.url === "/v1/capabilities") await second;
     if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model" }] });
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
     const input = await body(req);
@@ -922,6 +926,7 @@ it("sends a new thread's first message before its project copy starts, so a slow
     if (req.url?.startsWith("/v1/sessions/cr_one/prompts")) {
       // A slow connection: the message takes a while to land. The copy must not start meanwhile.
       await new Promise(resolve => setTimeout(resolve, 400));
+      if (firstPrompt) secondCame();
       firstPrompt ??= { text: input.text, copyStarted: copyStarted() };
       return json({ session_id: "cr_one", receipt: { request_id: input.request_id, command: "prompt", input, state: "accepted" }, saving: {} }, 202);
     }
@@ -946,6 +951,11 @@ it("sends a new thread's first message before its project copy starts, so a slow
     await waitFor(copyStarted, "copy after the first message");
     // Its own agent's models came before the message, every agent's only after it: they take about 10 s.
     await waitFor(() => core.indexOf("/v1/capabilities") > core.findIndex(path => path.includes("/prompts")), "full list after the first message");
+    // A second message doesn't wait for that list either.
+    const { id } = await created.json() as { id: string };
+    const sent = await harness.app.request(`/api/v1/threads/${id}/send`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ requestId: "second", mode: "auto", input: [{ type: "text", text: "And this", mentions: [] }] }) });
+    expect(sent.status, await sent.clone().text()).toBe(200);
+    await second;
   } finally {
     service.stop();
     coreServer.close(); websiteServer.close();
@@ -1588,7 +1598,7 @@ it("a message to a stopped thread is saved first, then resumes it once its resto
     core.push(req.url!);
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
     // Live Core is newer than the app's saved capabilities: it has a fast tier and queue reordering.
-    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, queue_reorder: true, harnesses: [{ id: "codex", model: "test-model", service_tier: true }] });
+    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, queue_reorder: true, harnesses: [{ id: "codex", model: "test-model", service_tier: true }] });
     const input = await body(req);
     const command = req.url?.match(/^\/v1\/sessions\/cr_0\/(prompts|resume|reorder)/)?.[1];
     if (command) return json({ session_id: "cr_0", receipt: { request_id: input.request_id, command: command === "prompts" ? "prompt" : command, input, state: "accepted" }, saving: {} }, 202);
@@ -2588,13 +2598,14 @@ it("preserves cached harness models when a sandbox capabilities poll returns mod
     await vi.waitFor(async () => {
       latest = await service.status();
       expect(latest.queue_reorder).toBe(true);
+      // Status can see the new capabilities before the background write finishes.
+      const onDisk = JSON.parse(await readFile(cachePath, "utf8")) as { queue_reorder?: boolean; harnesses: { id: string; models?: unknown[] }[] };
+      expect(onDisk.queue_reorder).toBe(true);
+      expect(onDisk.harnesses.find((h) => h.id === "antigravity")?.models).toHaveLength(1);
     }, { timeout: 5_000 });
     expect(latest.harnesses?.find((h) => h.id === "antigravity")?.models).toEqual([{ model: "gemini-4-neon", reasoning_levels: ["low", "medium", "high", "xhigh"] }]);
     expect(latest.harnesses?.find((h) => h.id === "codex")?.models).toEqual([{ model: "gpt-6-astra", reasoning_levels: ["low", "high", "xhigh"] }]);
     expect(latest.harnesses?.find((h) => h.id === "claude-code")?.models).toEqual([{ model: "claude-opus-5-5", reasoning_levels: ["low", "high", "xhigh"] }]);
-    const onDisk = JSON.parse(await readFile(cachePath, "utf8")) as { queue_reorder?: boolean; harnesses: { id: string; models?: unknown[] }[] };
-    expect(onDisk.queue_reorder).toBe(true);
-    expect(onDisk.harnesses.find((h) => h.id === "antigravity")?.models).toHaveLength(1);
   } finally {
     service.stop();
     websiteServer.close();

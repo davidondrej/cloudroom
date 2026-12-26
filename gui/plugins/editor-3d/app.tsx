@@ -1,20 +1,17 @@
 import {
-  useCallback,
   useEffect,
   useRef,
   useState,
   useSyncExternalStore,
   type KeyboardEvent,
-  type ReactNode,
 } from "react";
 import {
   definePluginApp,
-  experimental_saveFile as downloadFile,
+  experimental_saveFile as saveFile,
   useComposer,
   useRealtime,
   useRpc,
   type PluginFileOpenerProps,
-  type PluginFileOpenerSource,
 } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
@@ -25,67 +22,18 @@ import {
 } from "@cloudroom/shared-ui/dropdown-menu";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Slider } from "@cloudroom/shared-ui/slider";
+import { fileUrl, openFile } from "./open-file.js";
 import type { rpcContract } from "./server.js";
 import { TURN_ENDED } from "./shared.js";
-import {
-  SHAPES,
-  Viewport,
-  type Shape,
-  type Tool,
-  type Vec3,
-  type ViewState,
-} from "./viewport.js";
-
-const EMPTY: ViewState = {
-  parts: [],
-  selected: null,
-  tool: "translate",
-  triangles: 0,
-  dirty: false,
-  canUndo: false,
-  canRedo: false,
-  animated: false,
-  playing: false,
-  isLossy: false,
-};
-
-const enc = encodeURIComponent;
-
-function fileUrl(path: string, source: PluginFileOpenerSource): string | null {
-  const { kind, threadId, projectId, experimental_hostId: hostId } = source;
-  const parts = path.split("/").map(enc).join("/");
-  if (threadId) {
-    const thread = `/api/v1/threads/${enc(threadId)}`;
-    if (kind === "host")
-      return `${thread}/host-files/content?path=${enc(path)}`;
-    if (kind === "thread-storage")
-      return `${thread}/thread-storage/files/${parts}`;
-    return `${thread}/worktree/files/${parts}`;
-  }
-  if (kind !== "workspace" || !projectId) return null;
-  return `/api/v1/projects/${enc(projectId)}/files/content?path=${enc(path)}${hostId ? `&hostId=${enc(hostId)}` : ""}`;
-}
-
-async function sha256(bytes: ArrayBuffer): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-}
-
-const toBase64 = (bytes: ArrayBuffer) =>
-  new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () =>
-      resolve((reader.result as string).split(",")[1] ?? "");
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(new Blob([bytes]));
-  });
+import { SHAPES, type Shape, type Tool, type Vec3 } from "./viewport.js";
 
 const round = (value: number) => Number(value.toPrecision(3));
 const measures = (values: Vec3) => values.map(round).join(" × ");
-const message = (error: unknown) =>
-  error instanceof Error ? error.message : String(error);
+
+async function download(fileName: string, blob: Blob): Promise<void> {
+  if ((await saveFile({ fileName, blob })) === "failed")
+    throw new Error("The download could not start.");
+}
 
 const GLYPHS = {
   translate:
@@ -175,96 +123,85 @@ function Amount({
   );
 }
 
-function ModelEditor({ path, source, Original }: PluginFileOpenerProps) {
+/** One editor per file. A shared one would mix up the files of two tabs. */
+function ModelTab({ path, source, Original }: PluginFileOpenerProps) {
+  const url = fileUrl(path, source);
+  if (!url) return <Original />;
+  return <ModelEditor key={url} url={url} path={path} source={source} />;
+}
+
+function ModelEditor({
+  url,
+  path,
+  source,
+}: Pick<PluginFileOpenerProps, "path" | "source"> & { url: string }) {
+  const name = path.split(/[\\/]/).at(-1) ?? path;
+  const extension = name.split(".").at(-1)!.toLowerCase();
+  const baseName = name.slice(0, -extension.length - 1);
+  const [file] = useState(() => openFile(url, extension));
+  const { view } = file;
+  const state = useSyncExternalStore(view.subscribe, view.getState);
+  const { isReady, selected } = state;
   const rpc = useRpc<typeof rpcContract>();
   const composer = useComposer();
   const stage = useRef<HTMLDivElement>(null);
   const partList = useRef<HTMLUListElement>(null);
-  /** The hash of the file version on screen. */
-  const onScreen = useRef<string | null>(null);
-  const [view, setView] = useState<Viewport | null>(null);
-  const [ready, setReady] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
-  const [newerOnDisk, setNewerOnDisk] = useState(false);
-  const [canWrite, setCanWrite] = useState(false);
+  const [canWrite, setCanWrite] = useState(file.canWrite);
   const [busy, setBusy] = useState<"saving" | "recording" | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [isConflict, setIsConflict] = useState(false);
   const [showParts, setShowParts] = useState(true);
-  const state = useSyncExternalStore(
-    view?.subscribe ?? (() => () => {}),
-    view?.getState ?? (() => EMPTY),
-  );
-
-  const url = fileUrl(path, source);
-  const name = path.split(/[\\/]/).at(-1) ?? path;
-  const extension = name.split(".").at(-1)!.toLowerCase();
-  const baseName = name.slice(0, -extension.length - 1);
-  const { selected } = state;
   const canSave = canWrite && !state.isLossy;
 
+  /** Runs one load, save or export and says what went wrong. `false` means the file on disk is newer. */
+  const attempt = async (
+    work: () => Promise<boolean | void>,
+    label: typeof busy = null,
+  ) => {
+    if (label) setBusy(label);
+    let problem: string | null = null;
+    const result = await work().catch((error: unknown) => {
+      const text = error instanceof Error ? error.message : String(error);
+      problem = text.replace(/^HTTP \d+: /, "");
+    });
+    if (result === false)
+      problem = "The agent changed this file. You have unsaved edits.";
+    setIsConflict(result === false);
+    setNotice(problem);
+    if (label) setBusy(null);
+  };
+  const refresh = (force = false) => attempt(() => file.refresh(force));
+  const save = () =>
+    attempt(
+      () =>
+        file.save((base64, expectedSha256) =>
+          rpc.call("save", { path, source, base64, expectedSha256 }),
+        ),
+      "saving",
+    );
+  const downloadCopy = () =>
+    attempt(async () => {
+      const glb = await file.inTurn(() => view.exportGlb(false));
+      const type = "model/gltf-binary";
+      await download(`${baseName}.glb`, new Blob([glb], { type }));
+    }, "saving");
+  const spin = () =>
+    attempt(async () => {
+      const video = await file.inTurn(() => view.recordSpin());
+      const type = video.type.includes("mp4") ? "mp4" : "webm";
+      await download(`${baseName}-spin.${type}`, video);
+    }, "recording");
+
   useEffect(() => {
-    if (!stage.current || !url) return;
-    let next: Viewport;
-    try {
-      next = new Viewport(stage.current);
-    } catch {
-      setProblem(
-        "This window can't draw 3D. Turn on hardware acceleration and reopen the file.",
-      );
-      return;
-    }
-    setView(next);
-    return () => {
-      onScreen.current = null;
-      next.dispose();
-      setView(null);
-      setReady(false);
-    };
-  }, [url]);
-
-  const sourceKey = JSON.stringify(source);
-  useEffect(() => {
-    if (extension !== "glb") return;
-    let active = true;
-    rpc
-      .call("canSave", {
-        path,
-        source: JSON.parse(sourceKey) as PluginFileOpenerSource,
-      })
-      .then((can) => active && setCanWrite(can))
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [extension, path, rpc, sourceKey]);
-
-  /** Shows the file's current version. Unsaved edits stay, unless `force` drops them. */
-  const refresh = useCallback(
-    async (force = false) => {
-      if (!view || !url) return;
-      try {
-        const response = await fetch(url, {
-          credentials: "same-origin",
-          cache: "no-store",
-        });
-        if (!response.ok)
-          throw new Error(`The file could not be read (${response.status}).`);
-        const bytes = await response.arrayBuffer();
-        const hash = await sha256(bytes);
-        if (hash === onScreen.current) return;
-        if (view.getState().dirty && !force) return setNewerOnDisk(true);
-        if (!(await view.load(bytes, extension))) return;
-        onScreen.current = hash;
-        setNewerOnDisk(false);
-        setProblem(null);
-        setReady(true);
-      } catch (error) {
-        setProblem(message(error));
-      }
-    },
-    [extension, url, view],
-  );
-
-  useEffect(() => void refresh(), [refresh]);
+    file.attach(stage.current!);
+    void refresh();
+    rpc.call("canSave", { path, source }).then(
+      (can) => setCanWrite((file.canWrite = can)),
+      () => {},
+    );
+    return () => file.detach();
+    // oxlint-disable-next-line react/exhaustive-deps -- the rest belongs to `file`, and `ModelTab` never swaps that
+  }, [file]);
   useRealtime(TURN_ENDED, (payload) => {
     if ((payload as { threadId: string }).threadId === source.threadId)
       void refresh();
@@ -277,61 +214,10 @@ function ModelEditor({ path, source, Original }: PluginFileOpenerProps) {
       ?.scrollIntoView({ block: "nearest" });
   }, [selected?.id]);
 
-  const run = useCallback(
-    async (kind: "saving" | "recording", work: () => Promise<void>) => {
-      setBusy(kind);
-      try {
-        await work();
-        setProblem(null);
-        return true;
-      } catch (error) {
-        setProblem(message(error));
-        return false;
-      } finally {
-        setBusy(null);
-      }
-    },
-    [],
-  );
-
-  const save = () =>
-    run("saving", async () => {
-      if (!view) return;
-      const glb = await view.exportGlb();
-      if (!canSave) {
-        await downloadFile({
-          fileName: `${baseName}.glb`,
-          blob: new Blob([glb], { type: "model/gltf-binary" }),
-        });
-        return;
-      }
-      const base64 = await toBase64(glb);
-      const outcome = await rpc.call("save", {
-        path,
-        source,
-        base64,
-        expectedSha256: onScreen.current,
-      });
-      if (outcome === "conflict") {
-        setNewerOnDisk(true);
-        throw new Error("Not saved: the file changed since you opened it.");
-      }
-      onScreen.current = await sha256(glb);
-      view.markSaved();
-    });
-
-  const spin = () =>
-    run("recording", async () => {
-      if (!view) return;
-      const video = await view.recordSpin();
-      const type = video.type.includes("mp4") ? "mp4" : "webm";
-      await downloadFile({ fileName: `${baseName}-spin.${type}`, blob: video });
-    });
-
   /** Puts the part into the chat box as a pill. The agent reads the file, so edits are saved first. */
   const ask = async () => {
     if (!selected) return;
-    if (state.dirty && canSave && !(await save())) return;
+    if (state.dirty && canSave) await save();
     const label = selected.name.slice(0, 80);
     const id = JSON.stringify({
       file:
@@ -342,6 +228,7 @@ function ModelEditor({ path, source, Original }: PluginFileOpenerProps) {
       size: measures(selected.size),
       center: selected.center.map(round).join(", "),
       color: selected.look?.color ?? null,
+      isUnsaved: view.getState().dirty,
     });
     composer.replace(({ text, mentions }) => {
       const before = text === "" || /\s$/u.test(text) ? text : `${text} `;
@@ -364,7 +251,7 @@ function ModelEditor({ path, source, Original }: PluginFileOpenerProps) {
 
   const onKeyDown = (event: KeyboardEvent) => {
     const target = event.target as Element;
-    if (!view || busy || target.closest("input,[role=menu]")) return;
+    if (!isReady || busy || target.closest("input,[role=menu]")) return;
     const key = event.key.toLowerCase();
     const command = event.metaKey || event.ctrlKey;
     const tools: Record<string, Tool> = {
@@ -372,7 +259,7 @@ function ModelEditor({ path, source, Original }: PluginFileOpenerProps) {
       r: "rotate",
       s: "scale",
     };
-    if (command && key === "z") event.shiftKey ? view.redo() : view.undo();
+    if (command && key === "z") view.travel(event.shiftKey ? 1 : -1);
     else if (command && key === "s") void (canSave && state.dirty && save());
     else if (command || event.altKey) return;
     else if (event.shiftKey && key === "d") view.duplicate();
@@ -384,39 +271,6 @@ function ModelEditor({ path, source, Original }: PluginFileOpenerProps) {
     event.preventDefault();
     event.stopPropagation();
   };
-
-  if (!url) return <Original />;
-
-  let notice: ReactNode = null;
-  if (newerOnDisk) {
-    notice = (
-      <>
-        <span className="min-w-0 flex-1">
-          The agent changed this file. You have unsaved edits.
-        </span>
-        <Button
-          size="sm"
-          variant="secondary"
-          onClick={() => void refresh(true)}
-        >
-          Load the new version
-        </Button>
-      </>
-    );
-  } else if (problem) {
-    notice = (
-      <>
-        <span className="min-w-0 flex-1 text-destructive" role="alert">
-          {problem}
-        </span>
-        {ready ? null : (
-          <Button size="sm" variant="secondary" onClick={() => void refresh()}>
-            Try again
-          </Button>
-        )}
-      </>
-    );
-  }
 
   return (
     <div
@@ -437,45 +291,65 @@ function ModelEditor({ path, source, Original }: PluginFileOpenerProps) {
           <ToolButton
             glyph={state.playing ? "pause" : "play"}
             label={state.playing ? "Stop animation" : "Play animation"}
-            onClick={() => view?.setPlaying(!state.playing)}
+            onClick={() => view.setPlaying(!state.playing)}
           />
         ) : null}
         <ToolButton
           glyph="undo"
           label="Undo"
-          disabled={!state.canUndo}
-          onClick={() => view?.undo()}
+          disabled={!state.canUndo || busy !== null}
+          onClick={() => view.travel(-1)}
         />
         <ToolButton
           glyph="redo"
           label="Redo"
-          disabled={!state.canRedo}
-          onClick={() => view?.redo()}
+          disabled={!state.canRedo || busy !== null}
+          onClick={() => view.travel(1)}
         />
         <ToolButton
           glyph="video"
           label="Make a spin video"
-          disabled={!ready || busy !== null}
+          disabled={!isReady || busy !== null}
           onClick={() => void spin()}
         />
         <Button
           size="sm"
           className="ml-1 h-6 px-2.5"
           variant={canSave && state.dirty ? "default" : "secondary"}
-          disabled={!ready || busy !== null || (canSave && !state.dirty)}
+          disabled={!isReady || busy !== null || (canSave && !state.dirty)}
           aria-description={
             state.isLossy
               ? "Your file holds data this editor can't keep, so it stays as it is."
               : undefined
           }
-          onClick={() => void save()}
+          onClick={() => void (canSave ? save() : downloadCopy())}
         >
           {busy === "saving" ? "Saving…" : canSave ? "Save" : "Download .glb"}
         </Button>
       </div>
       {notice ? (
-        <div className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2 text-xs">
-          {notice}
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-4 py-2 text-xs">
+          <span className="min-w-0 flex-1" role="alert">
+            {notice}
+          </span>
+          {isConflict || !isReady ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => void refresh(true)}
+            >
+              {isReady ? "Load the new version" : "Try again"}
+            </Button>
+          ) : null}
+          {isReady ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => void downloadCopy()}
+            >
+              Download a copy
+            </Button>
+          ) : null}
         </div>
       ) : null}
 
@@ -484,8 +358,12 @@ function ModelEditor({ path, source, Original }: PluginFileOpenerProps) {
         tabIndex={0}
         aria-label={`3D view of ${name}`}
       >
-        <div ref={stage} className="absolute inset-0 bg-background" />
-        {ready || problem ? null : (
+        <div
+          ref={stage}
+          inert={busy !== null}
+          className="absolute inset-0 bg-background"
+        />
+        {isReady || notice ? null : (
           <div
             className="absolute inset-0 flex items-center justify-center text-sm text-muted-foreground"
             role="status"
@@ -503,7 +381,7 @@ function ModelEditor({ path, source, Original }: PluginFileOpenerProps) {
           >
             Recording one turn…
           </div>
-        ) : ready ? (
+        ) : isReady ? (
           <>
             <div
               className={cn(
@@ -515,19 +393,19 @@ function ModelEditor({ path, source, Original }: PluginFileOpenerProps) {
                 glyph="translate"
                 label="Move (G)"
                 active={state.tool === "translate"}
-                onClick={() => view?.setTool("translate")}
+                onClick={() => view.setTool("translate")}
               />
               <ToolButton
                 glyph="rotate"
                 label="Rotate (R)"
                 active={state.tool === "rotate"}
-                onClick={() => view?.setTool("rotate")}
+                onClick={() => view.setTool("rotate")}
               />
               <ToolButton
                 glyph="scale"
                 label="Scale (S)"
                 active={state.tool === "scale"}
-                onClick={() => view?.setTool("scale")}
+                onClick={() => view.setTool("scale")}
               />
               <div className="mx-1 my-0.5 h-px bg-border" />
               <DropdownMenu>
@@ -542,7 +420,7 @@ function ModelEditor({ path, source, Original }: PluginFileOpenerProps) {
                   {(Object.keys(SHAPES) as Shape[]).map((shape) => (
                     <DropdownMenuItem
                       key={shape}
-                      onSelect={() => view?.addShape(shape)}
+                      onSelect={() => view.addShape(shape)}
                     >
                       {shape}
                     </DropdownMenuItem>
@@ -552,14 +430,14 @@ function ModelEditor({ path, source, Original }: PluginFileOpenerProps) {
               <ToolButton
                 glyph="duplicate"
                 label="Duplicate (Shift D)"
-                disabled={!selected}
-                onClick={() => view?.duplicate()}
+                disabled={!selected?.canDetach}
+                onClick={() => view.duplicate()}
               />
               <ToolButton
                 glyph="remove"
                 label="Delete (X)"
-                disabled={!selected}
-                onClick={() => view?.remove()}
+                disabled={!selected?.canDetach}
+                onClick={() => view.remove()}
               />
             </div>
 
@@ -596,7 +474,7 @@ function ModelEditor({ path, source, Original }: PluginFileOpenerProps) {
                           paddingLeft: 8 + Math.min(part.depth, 6) * 10,
                         }}
                         className="block w-full cursor-pointer truncate rounded-md py-1 pr-2 text-left hover:bg-state-hover aria-pressed:bg-primary aria-pressed:text-primary-foreground"
-                        onClick={() => view?.selectById(part.id)}
+                        onClick={() => view.selectById(part.id)}
                       >
                         {part.name}
                       </button>
@@ -637,19 +515,19 @@ function ModelEditor({ path, source, Original }: PluginFileOpenerProps) {
                       aria-label="Color"
                       value={selected.look.color}
                       onChange={(event) =>
-                        view?.setLook({ color: event.target.value })
+                        view.setLook({ color: event.target.value })
                       }
                       className="size-6 shrink-0 cursor-pointer appearance-none rounded-md border border-border bg-transparent p-0 [&::-webkit-color-swatch]:rounded-md [&::-webkit-color-swatch]:border-0 [&::-webkit-color-swatch-wrapper]:p-0"
                     />
                     <Amount
                       label="Metal"
                       value={selected.look.metalness}
-                      onChange={(metalness) => view?.setLook({ metalness })}
+                      onChange={(metalness) => view.setLook({ metalness })}
                     />
                     <Amount
                       label="Rough"
                       value={selected.look.roughness}
-                      onChange={(roughness) => view?.setLook({ roughness })}
+                      onChange={(roughness) => view.setLook({ roughness })}
                     />
                   </div>
                 ) : null}
@@ -671,6 +549,6 @@ export default definePluginApp((app) => {
     id: "model",
     title: "3D Editor",
     extensions: ["glb", "gltf", "obj", "stl"],
-    component: ModelEditor,
+    component: ModelTab,
   });
 });

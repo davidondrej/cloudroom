@@ -8,7 +8,7 @@ import { markCustomInstructionsLost } from "../threads/custom-instructions.js";
 import { cloudTurnFailure, noteCloudReceiptError } from "../system/auth-failure-telemetry.js";
 import { CORE_PLAN_LIMIT, LIMIT_RESUME } from "../system/plan-limit-telemetry.js";
 import { cloudTurnsElsewhere, emitPluginProviderRateLimits, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
-import { DSH, LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudClaudeRateLimitsEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStoredFile, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, type ProviderRateLimitState, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
+import { DSH, LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudClaudeRateLimitsEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStoredFile, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, isCloudroomNote, type ProviderRateLimitState, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import { cloudAccountSwitch } from "./account-switches.js";
@@ -105,10 +105,9 @@ const CHILD_NOTICE = /^\[Cloudroom\] Child thread (?:"(.*)" \((\S+)\)|(\S+)) (co
 
 /** Who sent a prompt that no thread sent: the user, or Cloudroom itself. */
 function noticeSender(db: DbQueryConnection, saved: Binding, request: Command, text: unknown) {
-  // How a sandbox resize went (web/lib/sandbox-resize.ts).
-  if (request.id.startsWith("resize_")) return { initiator: "system" };
-  const match = request.id.startsWith("notice_") && typeof text === "string" ? CHILD_NOTICE.exec(text) : null;
-  if (!match) return { initiator: "user" };
+  if (!isCloudroomNote(request.id, text)) return { initiator: "user" };
+  const match = CHILD_NOTICE.exec(text);
+  if (!match) return { initiator: "system" };
   const [, title, titledId, untitledId, state] = match;
   const sessionId = (titledId ?? untitledId)!;
   // A child in a sandbox of its own (ADR 0229) is named by its thread ID.

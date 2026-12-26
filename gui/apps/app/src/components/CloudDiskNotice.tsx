@@ -169,7 +169,6 @@ const HEADLINE = "text-[15px] font-medium leading-[21px] text-foreground dark:te
 function ConfirmMove({ file, paid, onConfirm }: { file: MovableFile; paid: boolean; onConfirm: () => void }) {
   const { plan, planUsage } = useCloudroomAccount().data ?? {};
   const month = (file.size / 1e9) * CREDITS_PER_GB_MONTH, day = Math.max(1, Math.round(month / 30));
-  // The biggest file, 5 GB, is 300 credits a month: under 1% of every paid plan.
   const all = paid ? planUsage?.creditsLimit : planUsage?.extraCredits, percent = all ? (month / all) * 100 : 0;
   return (
     <>

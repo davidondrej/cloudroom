@@ -204,6 +204,11 @@
       "types": "./src/components/ui/select.tsx",
       "default": "./src/components/ui/select.tsx"
     },
+    "./shine": {
+      "source": "./src/components/ui/shine.tsx",
+      "types": "./src/components/ui/shine.tsx",
+      "default": "./src/components/ui/shine.tsx"
+    },
     "./skeleton": {
       "source": "./src/components/ui/skeleton.tsx",
       "types": "./src/components/ui/skeleton.tsx",

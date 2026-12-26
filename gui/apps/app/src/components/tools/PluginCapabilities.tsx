@@ -19,6 +19,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@cloudroom/shared-ui/tooltip";
+import { Shine } from "@cloudroom/shared-ui/shine";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import type { PluginRuntimeStatusPresentation } from "@/components/plugin/management/plugin-status";
@@ -162,6 +163,7 @@ function DetailItemRow({
   icon,
   iconLabel,
   iconClassName,
+  iconShine = false,
   name,
   nameClassName,
   mono = false,
@@ -170,6 +172,7 @@ function DetailItemRow({
   icon: IconName;
   iconLabel: string;
   iconClassName?: string;
+  iconShine?: boolean;
   name: ReactNode;
   nameClassName?: string;
   mono?: boolean;
@@ -202,11 +205,13 @@ function DetailItemRow({
                   tabIndex={0}
                   className="inline-flex size-4 shrink-0 items-center justify-center rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 >
-                  <Icon
-                    name={icon}
-                    className={cn("size-4", iconClassName)}
-                    aria-hidden
-                  />
+                  <Shine active={iconShine}>
+                    <Icon
+                      name={icon}
+                      className={cn("size-4", iconClassName)}
+                      aria-hidden
+                    />
+                  </Shine>
                 </span>
               </TooltipTrigger>
               <TooltipContent>{iconLabel}</TooltipContent>
@@ -693,19 +698,16 @@ const SERVICE_STATES: Record<
   PluginListItem["services"][number]["state"],
   {
     label: string;
-    labelClassName?: string;
     cellClassName?: string;
     tone: ResourceStatusTone;
   }
 > = {
   running: {
     label: "Running",
-    labelClassName: "animate-shine",
     tone: "success",
   },
   backoff: {
     label: "Restarting",
-    labelClassName: "animate-shine",
     tone: "muted",
   },
   stopped: { label: "Stopped", cellClassName: "opacity-50", tone: "muted" },
@@ -754,9 +756,9 @@ export function PluginServices({ plugin }: { plugin: PluginListItem }) {
                   )}
                 >
                   <ResourceStatus tone={status.tone}>
-                    <span className={status.labelClassName}>
+                    <Shine active={status !== SERVICE_STATES.stopped}>
                       {status.label}
-                    </span>
+                    </Shine>
                   </ResourceStatus>
                 </td>
                 <th
@@ -789,7 +791,7 @@ const SCHEDULE_STATES: Record<
   },
   running: {
     icon: "Clock",
-    className: "animate-shine-icon text-muted-foreground",
+    className: "text-muted-foreground",
     label: "Running",
   },
   ok: { icon: "CircleCheck", className: "text-success", label: "Succeeded" },
@@ -810,6 +812,7 @@ export function PluginSchedules({ plugin }: { plugin: PluginListItem }) {
               icon={status.icon}
               iconLabel={status.label}
               iconClassName={status.className}
+              iconShine={status === SCHEDULE_STATES.running}
               name={schedule.name}
               detail={
                 schedule.lastError ??

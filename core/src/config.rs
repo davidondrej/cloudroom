@@ -213,7 +213,7 @@ impl Config {
             storage,
             rpc_timeout,
             // Unprotected tests check uploads within seconds.
-            diagnostic_upload: Duration::from_secs(if unprotected_test_mode { 1 } else { 300 }),
+            diagnostic_upload: Duration::from_secs(if unprotected_test_mode { 1 } else { 900 }),
             // Unprotected tests check the give-up in seconds.
             previous_exit_wait: Duration::from_secs(if unprotected_test_mode { 3 } else { 60 }),
             default_harness,

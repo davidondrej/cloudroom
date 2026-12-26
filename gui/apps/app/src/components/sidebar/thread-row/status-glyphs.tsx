@@ -16,6 +16,7 @@ import {
 } from "@cloudroom/shared-ui/coarse-pointer-sizing";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { Shine } from "@cloudroom/shared-ui/shine";
 import type { CSSProperties } from "react";
 import { pluginIconName } from "@/components/plugin/PluginIcon";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
@@ -130,19 +131,21 @@ function DraftGlyph(props: { isWorking: boolean; hideIdleLabel?: boolean }) {
   const omitLabel = !isWorking && hideIdleLabel;
 
   return (
-    <Icon
-      name="Edit"
-      className={cn(
-        "pointer-events-none shrink-0",
-        COARSE_POINTER_ICON_SIZE_CLASS,
-        isWorking
-          ? ["animate-shine-icon", SIDEBAR_WORKING_STATUS_COLOR_CLASS]
-          : "text-muted-foreground",
-      )}
-      {...(omitLabel
-        ? { "aria-hidden": true }
-        : { "aria-label": label ?? undefined })}
-    />
+    <Shine active={isWorking}>
+      <Icon
+        name="Edit"
+        className={cn(
+          "pointer-events-none shrink-0",
+          COARSE_POINTER_ICON_SIZE_CLASS,
+          isWorking
+            ? SIDEBAR_WORKING_STATUS_COLOR_CLASS
+            : "text-muted-foreground",
+        )}
+        {...(omitLabel
+          ? { "aria-hidden": true }
+          : { "aria-label": label ?? undefined })}
+      />
+    </Shine>
   );
 }
 
@@ -158,18 +161,19 @@ export function PluginThreadRowStatusIndicator(props: {
         className={cn(
           "inline-flex items-center justify-center motion-safe:animate-pulse",
           COARSE_POINTER_ICON_SIZE_CLASS,
-          "text-success",
+          "text-success motion-safe:[&_.shine]:[--shine-time:1.5s]",
         )}
       >
-        <Icon
-          name={iconName}
-          aria-label={status.label}
-          className={cn(
-            "pointer-events-none shrink-0 animate-shine-icon",
-            COARSE_POINTER_ICON_SIZE_CLASS,
-            "motion-safe:[animation-duration:1.5s]",
-          )}
-        />
+        <Shine active>
+          <Icon
+            name={iconName}
+            aria-label={status.label}
+            className={cn(
+              "pointer-events-none shrink-0",
+              COARSE_POINTER_ICON_SIZE_CLASS,
+            )}
+          />
+        </Shine>
       </span>
     );
   }
@@ -288,16 +292,17 @@ export function ThreadStatusGlyph(props: ThreadStatusGlyphProps) {
   const activitySpec = ACTIVITY_ICON_BY_KIND[kind];
   if (activitySpec) {
     return (
-      <Icon
-        name={activitySpec.icon}
-        aria-label={accessibleLabel}
-        className={cn(
-          activitySpec.animate === "shine" && "animate-shine-icon",
-          activitySpec.animate === "pulse" && "motion-safe:animate-pulse",
-          SIDEBAR_WORKING_STATUS_COLOR_CLASS,
-          COARSE_POINTER_ICON_SIZE_CLASS,
-        )}
-      />
+      <Shine active={activitySpec.animate === "shine"}>
+        <Icon
+          name={activitySpec.icon}
+          aria-label={accessibleLabel}
+          className={cn(
+            activitySpec.animate === "pulse" && "motion-safe:animate-pulse",
+            SIDEBAR_WORKING_STATUS_COLOR_CLASS,
+            COARSE_POINTER_ICON_SIZE_CLASS,
+          )}
+        />
+      </Shine>
     );
   }
 

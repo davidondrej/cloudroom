@@ -266,8 +266,6 @@ describe("WorkflowWorkRowBody", () => {
       expect(activityTextClass(state)).toBeTruthy();
       expect(activityMetaClass(state)).toBeTruthy();
     }
-    expect(activityTextClass("active")).toContain("animate-shine");
-    expect(activityTextClass("running")).not.toContain("animate-shine");
     expect(activityTextClass("completed")).toContain("line-through");
     expect(activityRowClass("muted")).toContain("opacity-60");
 

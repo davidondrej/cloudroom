@@ -1,6 +1,6 @@
 ---
 name: storage
-description: Store and download private files of up to 5 GB each with `room-cli storage`, get a link that plays or opens one, and show how much the user stores and the Cloud Credits it uses. Use for big or lasting files, such as videos, datasets, and exports, and when the user asks about their storage. For website files, use the hosting skill.
+description: Store and download private files of up to 50 GB each with `room-cli storage`, get a link that plays or opens one, and show how much the user stores and the Cloud Credits it uses. Use for big or lasting files, such as videos, datasets, and exports, and when the user asks about their storage. For website files, use the hosting skill.
 ---
 
 # Cloudroom Storage
@@ -25,10 +25,19 @@ No website needed.
 - `put` refuses a name that is taken.
 - Pass `--replace` only when the user wants the old file gone.
 - Ask before you delete a file.
+- A file over 5 GB can take an hour. Run `put` and `get` in the background.
+- A Cloud thread's disk is 50 GB.
+- `get` refuses a file that doesn't fit there. Read it from its link instead.
 - Links are for the user's own apps and plugins, like a `<video>` player.
 - They can jump to any point in a video.
 - Get a new link when one expires. Never save it.
 - Anyone with a link can open the file. Never send one to other people.
+
+## Limits
+
+- 50 GB per file.
+- 1 TB and 10,000 files per user.
+- 10 TB after two months on a paid plan.
 
 ## Price
 

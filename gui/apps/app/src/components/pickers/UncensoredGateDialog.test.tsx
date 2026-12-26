@@ -33,7 +33,7 @@ describe("Uncensored dialog's locked state", () => {
   it("offers credits and a plan on the web and desktop", () => {
     renderIneligible();
     expect(screen.getByRole("link", { name: "Add $20 of credits" })).toBeTruthy();
-    expect(billingLinks()).toHaveLength(4);
+    expect(billingLinks()).toHaveLength(5);
   });
 
   it("explains the requirement with no purchase links in the native app (#4746)", () => {
@@ -42,6 +42,6 @@ describe("Uncensored dialog's locked state", () => {
     expect(screen.getByText("Cloud Credits")).toBeTruthy();
     expect(screen.getByText("Any paid Cloudroom plan")).toBeTruthy();
     expect(billingLinks()).toHaveLength(0);
-    expect(screen.queryByText(/^\$(?:10|20|50|100)$/)).toBeNull();
+    expect(screen.queryByText(/^\$(?:10|20|50|100|200)$/)).toBeNull();
   });
 });

@@ -69,7 +69,7 @@ function useActivation() {
 type ScanKind = "workflow" | "cyber";
 type ScanAgent = { id: string; name: string; sessions: number; days: number[] };
 /** Per kind: the last scan's thread on this computer (if it still exists), and whether one ever started here. */
-type ScanState = Record<ScanKind, { thread: string | null; used: boolean }> & { cheapPlan?: CheapScanPlan | null };
+type ScanState = Record<ScanKind, { thread: string | null; used: boolean }> & { cheapPlan?: CheapScanPlan | null; computerChecks?: boolean };
 const CELL_OFF = "color-mix(in srgb, currentColor 7%, transparent)";
 const BLUE = "#4F9BFF", GREEN = "#34D399", YELLOW = "#F6C945", ORANGE = "#F5873A", RED = "#EF4444";
 /** A fixed scatter, so each square keeps its color between renders. */
@@ -212,7 +212,10 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
           ))}
         </ScanDoor>
       </div>
-      <p className="mt-3 text-center text-xs text-muted-foreground/70">{free && kinds.some((kind) => !state[kind].used) ? "Your first scan of each kind is free." : "Read only. Each scan ends with loops made for you."}</p>
+      <p className="mt-3 text-center text-xs text-muted-foreground/70">
+        {free && kinds.some((kind) => !state[kind].used) ? "Your first scan of each kind is free." : "Read only. Each scan ends with loops made for you."}
+        {state.computerChecks ? "" : " Cyber computer checks are Mac only."}
+      </p>
       <ScanPlanConfirmDialog
         open={confirming !== null}
         kind={confirming ?? "workflow"}

@@ -25,6 +25,7 @@ import {
   invokeEnvironmentProviderCreate,
   isLocalManagedWorktree,
   noopProgressReporter,
+  resolveRetireGraceMs,
   TELEPORTED_WORKTREE_RETENTION_MS,
   WORK_RECHECK_MS,
   worktreeNotesDir,
@@ -372,7 +373,7 @@ export function refreshProviderRetirement(
         ? now
         : row.retireAt;
   } else {
-    const graceMs = record.provider.policy.retireGraceMs;
+    const graceMs = resolveRetireGraceMs(deps, record.provider, row);
     nextRetireAt =
       graceMs === null ? null : (row.retireAt ?? Date.now() + graceMs);
   }
@@ -389,7 +390,7 @@ export function refreshProviderRetirement(
   deps.hub.notifyEnvironment(environmentId, ["metadata-changed"]);
 }
 
-/** A thread moved to Cloud: its old worktree goes in 2 days, unless another open thread uses it. */
+/** A thread moved to Cloud: its old worktree or personal workspace goes in 2 days, unless another open thread uses it. */
 export function startTeleportedWorktreeWait(
   deps: Parameters<typeof writeEnvironmentFields>[0],
   environmentId: string,
@@ -397,7 +398,10 @@ export function startTeleportedWorktreeWait(
   const row = getEnvironment(deps.db, environmentId);
   if (
     row === null ||
-    row.environmentProviderId !== DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree ||
+    (row.environmentProviderId !==
+      DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree &&
+      row.environmentProviderId !==
+        DEFAULT_ENVIRONMENT_PROVIDER_ID.personalWorkspace) ||
     row.teardownStatus !== null ||
     environmentHasLiveThreads(deps.db, environmentId)
   ) {

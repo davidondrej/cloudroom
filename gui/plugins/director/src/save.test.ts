@@ -296,3 +296,129 @@ it("only the Director's own bare learn skip marks every thread its ping listed (
   }
   expect((await after((h) => h.runCli(["learn", "skip"], { threadId: "thr_dir" }))).seen).toEqual(listed);
 });
+
+it("a scheduled ping waits while a scan is open, and a stale scan does not hold it back (#4941)", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  type Saved = { scanPending: unknown; last: { text: string } | null };
+  const pushed: Record<string, unknown>[] = [];
+  const tick = async (at: number | null) => {
+    const sent: unknown[] = [];
+    // Once sent, the Director reads as a Cloud thread, so the ping pushes its state patch to the website.
+    const row = (id: string) => ({
+      id, providerId: DEFAULTS.agent.providerId, title: id, titleFallback: null, projectId: "proj_1", status: "idle", parentThreadId: null,
+      visibility: "visible", archivedAt: null, deletedAt: null, pinnedAt: null, executionTarget: sent.length ? "cloud" : "local",
+      latestAttentionAt: Date.now() - 3_600_000, hasPendingInteraction: false, queuedWork: "none",
+    });
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "director",
+      sdk: {
+        cloudroom: { status: async () => ({ ready: false, account: { id: "acct_1" } }) as never, director: async (input: { action?: string; state?: Record<string, unknown> }) => {
+          if (input.action === "sync" && input.state) pushed.push(input.state);
+          return LEARNED;
+        } } as never,
+        projects: { list: async () => [] as never },
+        system: { executionOptions: async () => ({ models: [], providers: [] }) as never } as never,
+        threads: {
+          get: async () => row("thr_dir") as never,
+          list: async (input: { hasParent?: boolean }) => (input.hasParent ? [] : [row("thr_a")]) as never,
+          send: async (input: unknown) => void sent.push(input) as never,
+          defaultExecutionOptions: async () => DEFAULTS.agent as never,
+          context: async () => ({ usage: null }) as never,
+          events: { list: async () => [] as never },
+        } as never,
+      },
+    });
+    disposers.push(() => harness.dispose());
+    await bb.storage.kv.set("look", 3);
+    await bb.storage.kv.set("agentSet", true);
+    await bb.storage.kv.set("config", { ...DEFAULTS, ping: true, environment: "auto", mode: "autonomous", autonomous: true });
+    await bb.storage.kv.set("learned", { ...LEARNED, account: "acct_1", at: Date.now() });
+    await bb.storage.kv.set("state", { threadId: "thr_dir", seen: {}, nextAt: 0, last: null, scanPending: at === null ? null : { scannedThreads: 12, at } });
+    await directorPlugin(bb);
+    harness.runService("ping");
+    vi.advanceTimersByTime(5_000);
+    for (let i = 0; i < 200 && (await bb.storage.kv.get<Saved>("state"))!.last === null; i++) await new Promise((r) => setTimeout(r, 5));
+    const { scanPending, last } = (await bb.storage.kv.get<Saved>("state"))!;
+    return { scanPending, text: last?.text, sent: sent.length };
+  };
+  try {
+    const at = Date.now();
+    expect(await tick(at)).toEqual({ scanPending: { scannedThreads: 12, at }, text: "Skipped: the Director is scanning your threads", sent: 0 });
+    // Past the window, the stale scan neither holds the ping back nor survives it.
+    expect(await tick(at - 16 * 60_000)).toMatchObject({ scanPending: null, sent: 1 });
+    // A ping that saw no scan pushes no `scanPending`, so it can't clear one another computer just opened.
+    pushed.length = 0;
+    expect(await tick(null)).toMatchObject({ sent: 1 });
+    expect(pushed.length).toBeGreaterThan(0);
+    expect(pushed.some((p) => "scanPending" in p)).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("Cloud Director pings clear finished local scanPending and respect a remote open scan (#4941)", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  type Saved = { scanPending: unknown; last: { text: string } | null };
+  const tickCloud = async (localAt: number | null, remoteScanOpen: boolean, clearViaRead = false) => {
+    const sent: unknown[] = [];
+    let claimCalls = 0;
+    const row = (id: string) => ({
+      id, providerId: DEFAULTS.agent.providerId, title: id, titleFallback: null, projectId: "proj_1", status: "idle", parentThreadId: null,
+      visibility: "visible", archivedAt: null, deletedAt: null, pinnedAt: null, executionTarget: "cloud",
+      latestAttentionAt: Date.now() - 3_600_000, hasPendingInteraction: false, queuedWork: "none",
+    });
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "director",
+      sdk: {
+        cloudroom: {
+          status: async () => ({ ready: true, account: { id: "acct_1" } }) as never,
+          claudeAuth: async () => ({ state: "connected" }) as never,
+          director: async (input: { action?: string }) => {
+            if (input.action === "claim_ping") {
+              claimCalls++;
+              return { claimed: true, nextPingAt: Date.now() + 30 * 60_000, scanOpen: remoteScanOpen };
+            }
+            // On the initial read, keep scanPending open unless testing applyRemoteSnapshot's sync-clear path.
+            const readPending = clearViaRead ? null : localAt !== null ? { scannedThreads: 12, at: localAt } : remoteScanOpen ? { scannedThreads: 12, at: Date.now() } : null;
+            return { ...LEARNED, threadId: "thr_dir", state: { scanPending: readPending } };
+          },
+        } as never,
+        projects: { list: async () => [] as never },
+        system: { executionOptions: async () => ({ models: [], providers: [] }) as never } as never,
+        threads: {
+          get: async () => row("thr_dir") as never,
+          list: async (input: { hasParent?: boolean }) => (input.hasParent ? [] : [row("thr_a")]) as never,
+          send: async (input: unknown) => void sent.push(input) as never,
+          defaultExecutionOptions: async () => DEFAULTS.agent as never,
+          context: async () => ({ usage: null }) as never,
+          events: { list: async () => [] as never },
+        } as never,
+      },
+    });
+    disposers.push(() => harness.dispose());
+    await bb.storage.kv.set("look", 3);
+    await bb.storage.kv.set("agentSet", true);
+    await bb.storage.kv.set("config", { ...DEFAULTS, ping: true, environment: "auto", mode: "autonomous", autonomous: true });
+    await bb.storage.kv.set("state", { threadId: "thr_dir", seen: {}, nextAt: 0, last: null, scanPending: localAt === null ? null : { scannedThreads: 12, at: localAt } });
+    await directorPlugin(bb);
+    // Warm up cloudSchemaReady via an actual `action: "read"` (no cached learned snapshot).
+    await harness.callRpc("get");
+    if (clearViaRead) return { scanPending: (await bb.storage.kv.get<Saved>("state"))!.scanPending, text: undefined, sent: 0, claimCalls };
+    harness.runService("ping");
+    vi.advanceTimersByTime(5_000);
+    for (let i = 0; i < 200 && (await bb.storage.kv.get<Saved>("state"))!.last === null; i++) await new Promise((r) => setTimeout(r, 5));
+    const { scanPending, last } = (await bb.storage.kv.get<Saved>("state"))!;
+    return { scanPending, text: last?.text, sent: sent.length, claimCalls };
+  };
+  try {
+    const at = Date.now();
+    // Cloud scan already finished (`scan-propose` cleared it on the website): desktop clears stale local scanPending via claim_ping and pings.
+    expect(await tickCloud(at, false)).toMatchObject({ scanPending: null, sent: 1, claimCalls: 1 });
+    // Remote snapshot with scanPending: null also clears local scanPending for the Cloud Director thread.
+    expect(await tickCloud(at, false, true)).toMatchObject({ scanPending: null });
+    // Another computer opened a Cloud scan: website reports scanOpen: true, so this desktop waits.
+    expect(await tickCloud(null, true)).toEqual({ scanPending: null, text: "Skipped: the Director is scanning your threads", sent: 0, claimCalls: 1 });
+  } finally {
+    vi.useRealTimers();
+  }
+});

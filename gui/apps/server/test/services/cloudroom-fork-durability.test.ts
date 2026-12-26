@@ -16,8 +16,7 @@ import { seedHostSession, seedProjectWithSource, seedThread } from "../helpers/s
 
 type Internals = {
   children: {
-    holdChildReport(child: string, status: string, turn: string): Promise<void>;
-    deliverChildReports(): Promise<void>;
+    reports: { hold(child: string, status: string, turn: string): Promise<void>; deliver(): Promise<void> };
     saveAgentFork(requestId: string, threadId: string): Promise<void>;
     agentFork(parent: unknown, client: unknown, record: unknown): Promise<void>;
   };
@@ -37,15 +36,15 @@ it("delivers a child report held during Teleport once, after the app restarts", 
     const before = cloudroom(harness.deps) as unknown as Internals;
     const lost = vi.fn();
     before.childTurnEnded = lost;
-    await before.children.holdChildReport(child.id, "completed", "turn-1");
+    await before.children.reports.hold(child.id, "completed", "turn-1");
     before.stop();
 
     const after = new (before.constructor as new (deps: unknown) => Internals)(harness.deps);
     const reports = vi.fn();
     after.childTurnEnded = reports;
     saveTeleportProgress(harness.db, parent.id, { ...progress, phase: "complete" });
-    await after.children.deliverChildReports();
-    await after.children.deliverChildReports();
+    await after.children.reports.deliver();
+    await after.children.reports.deliver();
 
     expect(lost).not.toHaveBeenCalled();
     expect(reports).toHaveBeenCalledTimes(1);

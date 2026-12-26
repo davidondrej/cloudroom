@@ -60,6 +60,45 @@ const SONAR_ARCS = Array.from({ length: 12 }, (_, i) => ({
   opacity: 0.27 * (1 - i / 12),
 }));
 
+/** The main button. During a sale the website reports (`sale`), a red bar on top counts down to its end (David,
+ *  2026-12-26, design 4 of 4, ADR 20261226-145245). Then the normal price is back by itself. */
+function UpgradeToPro({ sale, onClick }: { sale: CloudroomUncensoredStatus["sale"]; onClick: () => void }) {
+  const [now, setNow] = useState(Date.now);
+  const minutes = sale ? Math.ceil((Date.parse(sale.endsAt) - now) / 60_000) : 0;
+  const days = Math.floor(minutes / 1440), hours = Math.floor((minutes % 1440) / 60);
+  const deal = minutes > 0 ? sale : undefined, ticking = Boolean(deal);
+  useEffect(() => {
+    if (!ticking) return;
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [ticking]);
+  return (
+    <a
+      href={billingUrl("uncensored_gate")}
+      target="_blank"
+      rel="noreferrer"
+      onClick={onClick}
+      className="block w-full overflow-hidden rounded-[12px] bg-white text-[16px] tracking-[-0.012em] text-[#0a0a0c] shadow-[0_1px_0_rgba(0,0,0,0.5),0_10px_30px_-18px_rgba(255,255,255,0.22)] transition-[background-color,transform] duration-150 hover:bg-[#e8e8ec] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50"
+    >
+      {deal && (
+        <span className="flex h-[30px] items-center justify-between bg-[#d92c27] pl-5 pr-[18px] text-[13px] font-[620] tracking-[-0.003em] text-white">
+          {deal.name}
+          <span className="tabular-nums">Ends in {days > 0 && `${days}d `}{(days > 0 || hours > 0) && `${hours}h `}{minutes % 60}m</span>
+        </span>
+      )}
+      <span className="flex h-[54px] items-center pl-5 pr-[18px]">
+        <span className="font-[640]">Upgrade to Pro</span>
+        <span className="relative top-[0.5px] ml-auto mr-3 text-[14.5px] font-medium text-[#0a0a0c]/64">
+          {deal
+            ? <><b className="font-[640] text-[#0a0a0c]">${deal.usd} first month</b>, then $50</>
+            : <><b className="font-[640] text-[#0a0a0c]">$50/mo</b> · 55,000 credits</>}
+        </span>
+        <Icon name="ArrowUpRight" className="size-4 shrink-0" aria-hidden />
+      </span>
+    </a>
+  );
+}
+
 export type UncensoredGateState =
   | { kind: "signed_out" }
   | { kind: "ineligible"; status: CloudroomUncensoredStatus }
@@ -329,29 +368,20 @@ export function UncensoredGateDialog({
                 </DialogDescription>
               </header>
               <div>
-                <a
-                  href={billingUrl("uncensored_gate")}
-                  target="_blank"
-                  rel="noreferrer"
+                <UpgradeToPro
+                  sale={shownGate.status.sale}
                   onClick={() => {
                     pendingBillingRef.current = true;
                     reportUpgradePromptClick("uncensored_gate", "plan");
                   }}
-                  className="flex h-[54px] w-full items-center rounded-[12px] bg-white pl-5 pr-[18px] text-[16px] tracking-[-0.012em] text-[#0a0a0c] shadow-[0_1px_0_rgba(0,0,0,0.5),0_10px_30px_-18px_rgba(255,255,255,0.22)] transition-[background-color,transform] duration-150 hover:bg-[#e8e8ec] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50"
-                >
-                  <span className="font-[640]">Upgrade to Pro</span>
-                  <span className="relative top-[0.5px] ml-auto mr-3 text-[14.5px] font-medium text-[#0a0a0c]/64">
-                    <b className="font-[640] text-[#0a0a0c]">$50/mo</b> · 55,000 credits
-                  </span>
-                  <Icon name="ArrowUpRight" className="size-4 shrink-0" aria-hidden />
-                </a>
+                />
                 <div className="mt-[26px] mb-[11px] flex items-center justify-between text-[13px] leading-[18px] tracking-[-0.003em]">
                   <span className="text-[#b4b4ba]">Or one-time Cloud Credits</span>
                   <span className="text-[#898990]">No subscription</span>
                 </div>
-                {/* One click per amount, $20 default, no $10 button (David, 2026-12-16, option 1A). */}
-                <div className="grid grid-cols-3 gap-2.5">
-                  {[20, 50, 100].map((usd) => (
+                {/* One click per amount, $20 default, no $10 button (David, 2026-12-16, option 1A). $200 since ADR 20261226-151755. */}
+                <div className="grid grid-cols-4 gap-2.5">
+                  {[20, 50, 100, 200].map((usd) => (
                     <a
                       key={usd}
                       href={billingUrl("uncensored_gate", usd * 1000)}

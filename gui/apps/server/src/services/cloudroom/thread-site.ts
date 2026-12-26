@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { glob, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { collectFiles, IGNORED_DIRS, listSiteFiles, mimeFor, uploadAll, type ListedFile, type LocalFile } from "@cloudroom/config/site-files";
 import { getEnvironment, getProject } from "@cloudroom/db";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
@@ -130,9 +131,11 @@ export function siteNames(deps: AppDeps, thread: ReturnType<typeof requirePublic
 }
 
 /** A hosting or storage request to the website as this account. */
-export async function hostingRequest<T>(deps: AppDeps, body: Record<string, unknown>, product: "hosting" | "storage" = "hosting"): Promise<T> {
+export async function hostingRequest<T>(deps: AppDeps, body: Record<string, unknown>, product: "hosting" | "storage" = "hosting", tries = product === "storage" && body.action === "storage-commit" ? 3 : 1): Promise<T> {
   const follow = product === "hosting" ? followSites(deps.db, body) : null;
-  const reply = await cloudroom(deps).sandboxes.hosting(body, product).catch((error: unknown) => {
+  const reply = await cloudroom(deps).sandboxes.hosting(body, product).catch(async (error: unknown) => {
+    // An upload's last step is safe to repeat, and its lost answer would waste the whole upload.
+    if (tries > 1 && error instanceof CloudroomError && error.retryable) return sleep(2_000).then(() => hostingRequest<T>(deps, body, product, tries - 1));
     const status = error instanceof CloudroomError ? error.status : null;
     throw new ApiError(status === 401 || status === 402 || status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_hosting", error instanceof Error ? error.message : String(error));
   });

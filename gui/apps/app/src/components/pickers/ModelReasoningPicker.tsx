@@ -75,6 +75,7 @@ import {
   OPTION_MUTED_CLASS_NAME,
   OPTION_TRIGGER_CONTENT_CLASS_NAME,
 } from "@cloudroom/shared-ui/option-display";
+import { Shine } from "@cloudroom/shared-ui/shine";
 import { type PickerOption } from "./OptionPicker";
 import { ModelPickerHarnessStrip, useEdgeFade } from "./ModelPickerHarnessStrip";
 import {
@@ -1275,10 +1276,12 @@ export function ModelReasoningPicker({
               className="size-3.5 shrink-0 animate-spin text-muted-foreground"
               aria-hidden
             />
-            <span className="min-w-0 truncate animate-shine text-subtle-foreground">
-              {hasSelectedModel
-                ? `Switching to ${triggerModelBase}…`
-                : "Switching agent…"}
+            <span className="min-w-0 truncate">
+              <Shine active>
+                {hasSelectedModel
+                  ? `Switching to ${triggerModelBase}…`
+                  : "Switching agent…"}
+              </Shine>
             </span>
           </>
         ) : modelIsLoading ? (

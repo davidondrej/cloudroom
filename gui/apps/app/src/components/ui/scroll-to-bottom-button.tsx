@@ -1,4 +1,5 @@
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { Shine } from "@cloudroom/shared-ui/shine";
 
 interface ScrollToBottomButtonProps {
   visible: boolean;
@@ -27,23 +28,22 @@ export function ScrollToBottomButton({
         aria-label="Scroll to latest event"
         type="button"
       >
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={2.5}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-          className={cn(
-            "size-5 overflow-visible",
-            active && visible && "animate-shine-icon",
-          )}
-        >
-          <g className="transition-[translate] duration-450 ease-[cubic-bezier(.34,1.8,.64,1)] group-hover:translate-y-0.5 group-hover:animate-[scroll-bottom-bob_1.1s_ease-in-out_0.45s_infinite] motion-reduce:group-hover:animate-none">
-            <path d="M5.5 9l6.5 6.5L18.5 9" />
-          </g>
-        </svg>
+        <Shine active={active && visible}>
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={2.5}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+            className="size-5 overflow-visible"
+          >
+            <g className="transition-[translate] duration-450 ease-[cubic-bezier(.34,1.8,.64,1)] group-hover:translate-y-0.5 group-hover:animate-[scroll-bottom-bob_1.1s_ease-in-out_0.45s_infinite] motion-reduce:group-hover:animate-none">
+              <path d="M5.5 9l6.5 6.5L18.5 9" />
+            </g>
+          </svg>
+        </Shine>
       </button>
     </div>
   );

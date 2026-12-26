@@ -1,3 +1,6 @@
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import type { HostPlatform } from "@cloudroom/host-daemon-contract";
 import { appendThreadProvisioningEvent } from "../../../src/services/threads/thread-events.js";
 import { requestThreadStopForCurrentState } from "../../../src/services/threads/thread-lifecycle.js";
@@ -27,6 +30,7 @@ import {
   listEvents,
   claimEnvironmentPath,
   createEnvironment,
+  deleteThread,
   environments,
   getEnvironment,
   getPreparingEnvironment,
@@ -46,6 +50,8 @@ import {
   advanceEnvironmentProvisioning,
   markProviderEnvironmentAttached,
   cancelProviderEnvironmentCreation,
+  refreshProviderRetirement,
+  startTeleportedWorktreeWait,
   sweepProviderEnvironment,
   sweepProviderLifecycles,
 } from "../../../src/services/environments/environment-engine.js";
@@ -1758,6 +1764,87 @@ describe("core environment orchestration", () => {
         teardownStatus: null,
         status: "ready",
       });
+    }));
+
+  function personalWorkspace(harness: TestAppHarness) {
+    const dir = mkdtempSync(path.join(tmpdir(), "personal-5382-"));
+    writeFileSync(path.join(dir, "notes.txt"), "only copy");
+    const fixture = setup(harness, {
+      id: "personal-workspace",
+      create: async () => ({ status: "created", path: dir, ownsPath: true }),
+      remove: async () => {
+        rmSync(dir, { recursive: true, force: true });
+        return { status: "removed" };
+      },
+    });
+    return { dir, fixture };
+  }
+
+  it("keeps an archived thread's personal workspace an older version set to go, until its threads are deleted (#5382)", async () =>
+    withTestHarness(async (harness) => {
+      const { dir, fixture } = personalWorkspace(harness);
+      fixture.ask();
+      await fixture.settled();
+      const environmentId = fixture.attach();
+      harness.db
+        .update(threads)
+        .set({ environmentId, archivedAt: Date.now() })
+        .where(eq(threads.id, fixture.thread.id))
+        .run();
+      // An older version's 5-minute wait, over by the time the app starts.
+      harness.db
+        .update(environments)
+        .set({ retireAt: Date.now() - 1 })
+        .where(eq(environments.id, environmentId))
+        .run();
+      // The start-up sweep alone keeps it, ready to unarchive.
+      await sweepProviderLifecycles(harness.deps);
+      expect(getEnvironment(harness.db, environmentId)).toMatchObject({
+        retireAt: null,
+        status: "ready",
+        teardownStatus: null,
+      });
+      expect(existsSync(path.join(dir, "notes.txt"))).toBe(true);
+
+      // Deleting its thread removes it after main's 5 minutes.
+      deleteThread(harness.db, harness.hub, fixture.thread.id);
+      refreshProviderRetirement(harness.deps, environmentId);
+      expect(
+        getEnvironment(harness.db, environmentId)?.retireAt,
+      ).toBeGreaterThan(Date.now() + 4 * 60_000);
+      harness.db
+        .update(environments)
+        .set({ retireAt: Date.now() - 1 })
+        .where(eq(environments.id, environmentId))
+        .run();
+      await sweepProviderLifecycles(harness.deps);
+      expect(getEnvironment(harness.db, environmentId)?.teardownStatus).toBe(
+        "removed",
+      );
+      expect(existsSync(dir)).toBe(false);
+    }));
+
+  it("keeps a personal workspace for 2 days after its only thread moves to Cloud (#5382)", async () =>
+    withTestHarness(async (harness) => {
+      const { dir, fixture } = personalWorkspace(harness);
+      fixture.ask();
+      await fixture.settled();
+      const environmentId = fixture.attach();
+      // Teleport: the thread leaves the folder while its files still upload.
+      harness.db
+        .update(threads)
+        .set({ environmentId: null, executionTarget: "cloud" })
+        .where(eq(threads.id, fixture.thread.id))
+        .run();
+      startTeleportedWorktreeWait(harness.deps, environmentId);
+      refreshProviderRetirement(harness.deps, environmentId);
+      // Directly, like a cleanup queued before the move.
+      await sweepProviderEnvironment(harness.deps, environmentId);
+      expect(
+        getEnvironment(harness.db, environmentId)?.retireAt,
+      ).toBeGreaterThan(Date.now() + 47 * 60 * 60_000);
+      expect(existsSync(path.join(dir, "notes.txt"))).toBe(true);
+      rmSync(dir, { recursive: true, force: true });
     }));
 
   it("cancels retirement when a live thread returns", async () =>

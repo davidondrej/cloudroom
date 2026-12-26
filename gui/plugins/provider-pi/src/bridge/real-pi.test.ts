@@ -6,12 +6,25 @@ import { FULL_PERMISSION_OPTIONS, startFakePiBridge } from "./test-support.js";
 
 // Local models in the exact Pi we ship. The model server refuses what Ollama, llama.cpp and strict chat templates refuse.
 const desktop = new URL("../../../../apps/desktop/", import.meta.url);
-const local = vi.hoisted(() => ({ providers: "" }));
+const local = vi.hoisted(() => ({ providers: "", cap: null as number | null }));
 vi.mock("./local-providers.js", () => ({ buildPiLocalProvidersEnv: async () => local.providers }));
+vi.mock("@cloudroom/plugin-sdk/provider-bridge", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@cloudroom/plugin-sdk/provider-bridge")>();
+  return {
+    ...actual,
+    experimental_managedLlamaWindowCap: (baseUrl: string) =>
+      local.cap !== null
+        ? { contextWindow: local.cap, maxTokens: Math.floor(local.cap / 2) }
+        : actual.experimental_managedLlamaWindowCap(baseUrl),
+  };
+});
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 120_000 });
 beforeAll(async () => (await import(new URL("scripts/prepare-runtimes.mjs", desktop).href)).preparePi());
 let close = async () => {};
-afterEach(() => close());
+afterEach(async () => {
+  local.cap = null;
+  await close();
+});
 
 type Reply = { text?: string; think?: string; tool?: string; error?: string; cutOff?: boolean; hang?: boolean };
 type Request = { messages: { role: string }[]; tools?: unknown };
@@ -23,16 +36,17 @@ const ONLY_THINKS = { think: "hmm", cutOff: true };
 const BROKEN_CALL = { error: "error parsing tool call: raw='{', err=unexpected end of JSON input" };
 
 /** The model gives `replies` in order and repeats the last one. */
-async function chat(replies: Reply[], { engine = "ollama", strict = false, tools = true } = {}) {
+async function chat(replies: Reply[], { engine = "ollama", strict = false, tools = true, window = WINDOW } = {}) {
   const requests: Request[] = [];
   const summaries: Request[] = [];
+  let limit = window;
   const server = createServer(async (req, res) => {
     const body: Request = JSON.parse(Buffer.concat(await req.toArray()).toString());
     const tokens = Math.ceil(JSON.stringify([body.messages, body.tools]).length / 4);
     const summary = JSON.stringify(body.messages[0]).includes("context summarization assistant");
     (summary ? summaries : requests).push(body);
     const refuse = (message: string) => res.writeHead(400).end(JSON.stringify({ error: { code: 400, message } }));
-    if (tokens > WINDOW) return refuse(`request (${tokens} tokens) exceeds the available context size (${WINDOW} tokens)`);
+    if (tokens > limit) return refuse(`request (${tokens} tokens) exceeds the available context size (${limit} tokens)`);
     if (!tools && body.tools) return refuse("m does not support tools");
     if (strict && body.messages.some(({ role }, i) => role === "user" && body.messages[i - 1]?.role === role))
       return refuse("Conversation roles must alternate user/assistant/user/assistant");
@@ -40,14 +54,14 @@ async function chat(replies: Reply[], { engine = "ollama", strict = false, tools
     if (hang) return;
     const tool_calls = tool && [{ index: 0, id: "call", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: tool }) } }];
     const delta = { role: "assistant", content: text, reasoning_content: think, tool_calls };
-    const usage = { prompt_tokens: tokens, completion_tokens: cutOff ? Math.min(WINDOW / 2, WINDOW - tokens) : Math.ceil(text.length / 4) };
+    const usage = { prompt_tokens: tokens, completion_tokens: cutOff ? Math.min(limit / 2, limit - tokens) : Math.ceil(text.length / 4) };
     const choices = [{ index: 0, delta, finish_reason: cutOff ? "length" : tool ? "tool_calls" : "stop" }];
     res.end(`data: ${JSON.stringify(error ? { error: { message: error } } : { choices, usage })}\n\ndata: [DONE]\n\n`);
   });
   await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
   const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  const model = { id: "m", name: "m", reasoning: true, tools, input: ["text"], cost, contextWindow: WINDOW, maxTokens: WINDOW / 2 };
+  const model = { id: "m", name: "m", reasoning: true, tools, input: ["text"], cost, contextWindow: window, maxTokens: window / 2 };
   local.providers = JSON.stringify([{ id: engine, baseUrl, apiKey: "x", models: [model] }]);
 
   const bridge = await startFakePiBridge({ prefix: "real-pi-", initialize: false });
@@ -75,6 +89,10 @@ async function chat(replies: Reply[], { engine = "ollama", strict = false, tools
     ask,
     requests,
     summaries,
+    shrink(next: number) {
+      limit = next;
+      local.cap = next;
+    },
     asked: (count: number) => bridge.waitFor(() => requests.length === count, `request ${count}`),
     /** Sends a message and returns the errors that ended the turn. */
     async say(text: string) {
@@ -142,4 +160,25 @@ it("every message gets one retry after a broken tool call, also on a strict mode
 it("a chat-only model gets no tools", async () => {
   const { say } = await chat([OK], { tools: false });
   expect(await say("hi")).toEqual([]);
+});
+
+it.each([
+  ["a follow-up turn", "continue after step-down"],
+  ["/compact", "/compact"],
+])("an existing llama.cpp chat recovers on %s after the server steps down from 16K to 8K (#4372)", async (_label, next) => {
+  const { say, shrink, summaries } = await chat([{ text: words(1050) }], { engine: "llamacpp" });
+  for (let i = 0; i < 5; i++) expect(await say(words(1050))).toEqual([]);
+  expect(summaries).toHaveLength(0);
+  shrink(8_192);
+  expect(await say(next)).toEqual([]);
+  expect(summaries.length).toBeGreaterThan(0);
+  if (next === "/compact") expect(await say("continue after compact")).toEqual([]);
+});
+
+it("an unchanged 32K Ollama chat keeps the original user request during compaction (#4372)", async () => {
+  const { say, summaries } = await chat([{ text: words(3000) }], { engine: "ollama", window: 32_768 });
+  expect(await say(`ORIGINAL_TASK_CONSTRAINT ${words(3000)}`)).toEqual([]);
+  for (let i = 0; i < 4; i++) expect(await say(words(3000))).toEqual([]);
+  expect(summaries.length).toBeGreaterThan(0);
+  expect(JSON.stringify(summaries[0])).toContain("ORIGINAL_TASK_CONSTRAINT");
 });

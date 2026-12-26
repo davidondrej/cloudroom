@@ -39,7 +39,7 @@ const LOSSES: BandRow[] = [
   [<Icon key="money" name="CreditCard" className="size-[18px]" aria-hidden />, "Your money", "no refund"],
 ];
 const SOFT_EFFECTS: BandRow[] = [
-  [<UncensoredIcon key="uncensored" />, "Uncensored", "turned off on next violation"],
+  [<UncensoredIcon key="uncensored" />, "Uncensored", "gets turned off"],
   [<Icon key="cloud" name="Cloud" className="size-[18px]" aria-hidden />, "Account & Cloud", "stay active"],
 ];
 

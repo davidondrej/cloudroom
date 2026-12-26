@@ -436,7 +436,7 @@ describe("requesting a drain", () => {
         });
       }
 
-      vi.useFakeTimers();
+      vi.useFakeTimers({ toFake: ["setImmediate", "clearImmediate"] });
       try {
         requestQueuedMessageDispatch(harness.deps, {
           kind: "plugin-unregistered",
@@ -485,7 +485,7 @@ describe("requesting a drain", () => {
       });
       expect(passes).toBe(1);
 
-      vi.useFakeTimers();
+      vi.useFakeTimers({ toFake: ["setImmediate", "clearImmediate"] });
       try {
         requestPluginWake(harness);
         requestPluginWake(harness);
@@ -502,7 +502,7 @@ describe("requesting a drain", () => {
 
       // The flag cleared when that walk started, so the next burst is its own
       // walk — a thread freeing mid-walk is not silently dropped.
-      vi.useFakeTimers();
+      vi.useFakeTimers({ toFake: ["setImmediate", "clearImmediate"] });
       try {
         requestPluginWake(harness);
         expect(vi.getTimerCount()).toBe(1);
@@ -516,7 +516,7 @@ describe("requesting a drain", () => {
   it("scopes coalescing to one server instance", async () => {
     await withTestHarness(async (first) => {
       await withTestHarness(async (second) => {
-        vi.useFakeTimers();
+        vi.useFakeTimers({ toFake: ["setImmediate", "clearImmediate"] });
         try {
           requestPluginWake(first);
           requestPluginWake(first);

@@ -48,6 +48,8 @@ export class ComputerPicks {
     private readonly deps: Deps,
     private readonly agentOf: (threadId: string) => string | undefined,
     private readonly mac?: MacGrant,
+    /** Syncs the thread list and detaches a shared-sandbox parent weaker than the thread's new access (#5045). */
+    private readonly afterGrant?: (sandbox: string, sync?: boolean) => Promise<void>,
   ) {}
 
   private agentName(threadId: string): string {
@@ -132,6 +134,9 @@ export class ComputerPicks {
           if (allowed) {
             try {
               await this.mac.allowMac(sandbox);
+              // The website moves it to the top level if a parent lacks its new access; this app follows and also
+              // detaches a parent sharing a weaker sandbox before Core hears (#5045).
+              await this.afterGrant?.(sandbox).catch(() => {});
               await checkPreviewsNow(this.deps).catch(() => {});
             } catch (error) {
               this.deps.logger?.warn({ threadId, err: error }, "Thread Mac access could not be saved");
@@ -160,7 +165,10 @@ export class ComputerPicks {
     this.open.get(request.id)?.abort();
     if (request.state === "closed") {
       const closedSandbox = this.deps.db ? sandboxThread(binding(this.deps.db, threadId)?.coreUrl ?? "") : null;
-      if (closedSandbox) this.mac?.invalidateReach?.(closedSandbox);
+      if (closedSandbox) {
+        this.mac?.invalidateReach?.(closedSandbox);
+        void this.afterGrant?.(closedSandbox, false).catch(() => {});
+      }
       return;
     }
     if (record.timestamp_ms && Date.now() - record.timestamp_ms > CARD_MS) return;
@@ -179,8 +187,9 @@ export class ComputerPicks {
           await deny();
           return;
         }
-        // Already unlocked (e.g. from another device): let Core retry right away.
+        // Already unlocked (e.g. from another device): sync/detach any weaker parent before letting Core retry.
         if (reach.keys === null && reach.allowMac) {
+          await this.afterGrant?.(sandbox).catch(() => {});
           await client.answerAccessUnlock(record.session_id, request.id, true);
           return;
         }
@@ -207,6 +216,7 @@ export class ComputerPicks {
           if (allowed) {
             try {
               await this.mac.unlockAccess(sandbox);
+              await this.afterGrant?.(sandbox).catch(() => {});
               await checkPreviewsNow(this.deps).catch(() => {});
             } catch (error) {
               this.deps.logger?.warn({ threadId, err: error }, "Thread full access could not be saved");

@@ -1,6 +1,9 @@
+import type { DbQueryConnection } from "@cloudroom/db";
 import type { Thread, ThreadQueuedMessage } from "@cloudroom/domain";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
+import { sandboxThread, type SandboxReach } from "./sandboxes.js";
+import { binding, type Binding } from "./store.js";
 
 export const threadAccessSchema = z.enum(["off", "read", "full"]);
 export type ThreadAccess = z.infer<typeof threadAccessSchema>;
@@ -51,6 +54,79 @@ export function accessRefusal(level: ThreadAccess, action: ThreadRequest["action
   const fix = [keys && "give it all secrets in its Secrets row", mac && "turn on its Mac access in its loop settings"].filter(Boolean).join(" and ");
   return `${why}, so it can't read, search or message the user's other threads. Do not retry. Its own subagents and \`room-cli thread tell --parent\` still work. If a loop needs other threads, the user can ${fix}. That applies from its next run. A child thread keeps what it was started with.`;
 }
+
+/** Whether a sandbox with `holder`'s reach holds every key, Mac access and trust scope of `target`'s, like the website's
+ *  `sandboxHolds` (web/lib/loop-secrets.ts, #5004): a narrower Cloud parent never steers, reads or hears from a wider
+ *  thread under it. What an older website doesn't say fails closed. */
+export function reachHolds(holder: SandboxReach, target: SandboxReach): boolean {
+  if (holder.keys !== null && (target.keys === null || !target.keys.every((key) => holder.keys!.includes(key)))) return false;
+  if (!target.environment && (target.macJobs ?? true) && !holder.allowMac) return false;
+  return Boolean(target.environment || target.unlockable === false || holder.unlockable);
+}
+
+/** One request's view of where threads run and what each sandbox holds: each thread's row is read once, and each
+ *  sandbox looked up once, for this request only (#5045). `saved`: the caller's row, if the database lost it. A thread
+ *  with no sandbox (Local, or a VM) holds everything. A lookup that fails rejects, as `SandboxDirectory.sandboxReach`.
+ *  `row` takes the thread when it was just read: one that isn't Cloud has no row to read, as Teleport to Local drops it. */
+export function reachLookup(rt: { host: { db: DbQueryConnection }; sandboxes: { sandboxReach: (thread: string) => Promise<SandboxReach | undefined> } }, saved?: Binding) {
+  const rows = new Map<string, Binding | null>(), reaches = new Map<string, Promise<SandboxReach | undefined>>();
+  const row = (threadId: string, thread?: Pick<Thread, "executionTarget">) => {
+    if (!rows.has(threadId)) rows.set(threadId, thread && thread.executionTarget !== "cloud" ? null : binding(rt.host.db, threadId) ?? (saved?.threadId === threadId ? saved : null));
+    return rows.get(threadId) ?? null;
+  };
+  const sandbox = (threadId: string) => sandboxThread(row(threadId)?.coreUrl ?? "") ?? "";
+  const reach = (threadId: string) => {
+    const box = sandbox(threadId);
+    let found = reaches.get(box);
+    if (!found) reaches.set(box, found = box ? rt.sandboxes.sandboxReach(box) : Promise.resolve({ keys: null, environment: null, allowMac: true, macJobs: true, unlockable: true }));
+    return found;
+  };
+  return { row, sandbox, reach };
+}
+export type ReachLookup = ReturnType<typeof reachLookup>;
+
+/** Whether each thread on `path` (a thread, then each parent up to the one that would steer, read or hear from it) runs
+ *  in a sandbox its parent's holds (`reachHolds`), as the website checks each link (web/lib/mobile.ts `subagent`, #5045).
+ *  Threads sharing a sandbox hold each other, and a Local one holds all. A reach the website confirms it can't say (no
+ *  row, an older website) is false; one it couldn't answer rejects, so a caller may retry, never deliver. */
+export async function pathHolds(look: ReachLookup, path: string[]): Promise<boolean> {
+  for (let i = 1; i < path.length; i++) {
+    const below = path[i - 1]!, above = path[i]!;
+    if (look.sandbox(below) && look.sandbox(below) === look.sandbox(above)) continue;
+    const [held, holder] = await Promise.all([look.reach(below), look.reach(above)]);
+    if (!held || !holder || !reachHolds(holder, held)) return false;
+  }
+  return true;
+}
+
+/** Whether `top` is above `thread`, at most 64 links up, and each link on the way holds (`pathHolds`). */
+export async function underHolds(look: ReachLookup, parentOf: (threadId: string) => string | null | undefined, thread: Pick<Thread, "id" | "parentThreadId">, top: string): Promise<boolean> {
+  const path = [thread.id];
+  for (let above: string | null | undefined = thread.id === top ? null : thread.parentThreadId; above && path.length < 64; above = parentOf(above)) {
+    path.push(above);
+    if (above === top) return pathHolds(look, path);
+  }
+  return false;
+}
+
+/** Whether each Cloud thread from `parent` up runs in a sandbox that holds `threadId`'s, which the website checks
+ *  before it saves a move (`labelSandbox`, #5004) for each one with a row. Its walk ends at a thread with none, such as
+ *  one sharing another's sandbox, so from there up only this app sees them (#5045). A Local or VM thread holds all and
+ *  ends the walk, as there. One the website can't answer now rejects. */
+export async function ancestorsHold(look: ReachLookup, parentOf: (threadId: string) => string | null | undefined, threadId: string, parent: string): Promise<boolean> {
+  let blind = false, above: string | null | undefined = parent;
+  for (let depth = 0; above && depth < 64; above = parentOf(above), depth++) {
+    const box = look.sandbox(above);
+    if (!box) return true;
+    blind ||= box !== above;
+    if (!blind) continue;
+    const [held, holder] = await Promise.all([look.reach(threadId), look.reach(above)]);
+    if (!held || !holder || !reachHolds(holder, held)) return false;
+  }
+  return !above;
+}
+/** As the website words a move it refuses (web/lib/thread-metadata.ts `labelSandbox`). */
+export const NARROWER_PARENT = "This thread can't move under that one: it lacks some of this thread's API keys, Mac access or Cloud environment. Move it under a thread with full access, or to the top level.";
 
 /** Why a Cloud agent may not reach a thread outside its own Cloud environment past its parent (ADR 20261201-163000).
  *  Like the website's (web/lib/mobile.ts). */

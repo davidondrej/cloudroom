@@ -3,6 +3,7 @@
 use super::{ATTACH, Failure, Result};
 use crate::{preview::Peer, session::Manager};
 use axum::http::StatusCode;
+use serde_json::json;
 use std::{
     collections::HashMap,
     sync::Mutex,
@@ -13,6 +14,8 @@ use tokio::{sync::watch, time::timeout_at};
 /// Marks a refusal because the computer is away. Any other, like Mac access turned off, reaches the agent as it is.
 pub(super) const AWAY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const TRIES: u32 = 3;
+/// How often a waiting command has the website tell the user's computers to look for this sandbox.
+pub(super) const ASK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const LATER: &str = "Continue cloud work and try again later.";
 const GAVE_UP: &str = "Cloudroom already waited for it several times in a row and this thread never reached it, so it won't wait again. Tell the user what is left to do.";
 
@@ -28,9 +31,34 @@ pub(super) fn code(reason: &str) -> StatusCode {
     }
 }
 
+/// `attempts`, while the website tells the user's computers to look for this sandbox: now and every `ASK` of one try, as
+/// long as the computer this needs isn't connected. So one lost message never costs a command its whole try.
+pub(super) async fn settle<T, F: Future<Output = Result<T>>>(
+    m: &Manager,
+    peer: Peer,
+    started: Instant,
+    attempt: impl FnMut() -> F,
+) -> Result<T> {
+    let asking = async {
+        while started.elapsed() < ATTACH {
+            if let Some(api) = &m.history.api
+                && m.mac.line(super::pick::chosen(m).as_deref()).is_none()
+            {
+                let _ = api.post("mac", &json!({"ask": true})).await;
+            }
+            tokio::time::sleep(ASK).await;
+        }
+        std::future::pending().await
+    };
+    tokio::select! {
+        done = attempts(m, peer, started, attempt) => done,
+        never = asking => never,
+    }
+}
+
 /// Runs a computer command or check that began at `started`, again if its computer connects within the try. While the
 /// computer is away, tells the agent what to do next.
-pub(super) async fn settle<T, F: Future<Output = Result<T>>>(
+async fn attempts<T, F: Future<Output = Result<T>>>(
     m: &Manager,
     peer: Peer,
     started: Instant,
@@ -65,7 +93,13 @@ async fn next(
     let (Some(session), Some((device, name)), true) =
         (session, m.previews.awaitable(), m.history.api.is_some())
     else {
-        return Some(LATER.into());
+        // An awake computer hears `settle`'s ask within seconds; one that is away shouldn't hold the agent up. Twice `ASK`, so a
+        // second call or a slow answer still counts. A VPS never asks.
+        let connected = m.history.api.is_some()
+            && timeout_at((started + ASK * 2).into(), changed.changed())
+                .await
+                .is_ok();
+        return (!connected).then(|| LATER.into());
     };
     let waiting = format!(
         "Cloudroom now waits for {name} at no cost, and continues this thread by itself once it is back. Don't try again. Finish what doesn't need it, tell the user in one line that you continue then, and end your turn. In a loop run, don't file the report or archive the thread yet. If the user writes first, that ends the wait: run this again if you still need it."

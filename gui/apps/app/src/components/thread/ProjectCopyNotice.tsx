@@ -46,10 +46,12 @@ export function ProjectCopyNotice({ thread }: { thread: Thread }) {
           <span aria-hidden className="text-subtle-foreground">·</span>
           <span className="truncate text-muted-foreground">{detail}</span>
           {!waiting && (
-            <svg viewBox="0 0 16 16" aria-hidden className="ml-1 size-3.5 shrink-0 animate-spin">
-              <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2" className="stroke-border" />
-              <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2" strokeLinecap="round" strokeDasharray="10 40" className="stroke-primary" />
-            </svg>
+            <span aria-hidden className="ml-1 size-3.5 shrink-0 animate-spin">
+              <svg viewBox="0 0 16 16">
+                <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2" className="stroke-border" />
+                <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2" strokeLinecap="round" strokeDasharray="10 40" className="stroke-primary" />
+              </svg>
+            </span>
           )}
         </div>
         {!waiting && (

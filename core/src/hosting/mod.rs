@@ -4,6 +4,7 @@ use crate::{
     preview::Peer,
     session::{
         Manager,
+        history::{ApiError, with_unlock},
         thread::{Failure, caller, fail},
     },
 };
@@ -43,7 +44,7 @@ Usage:
   room-cli deploy delete <slug>
 ";
 const STORAGE_HELP: &str = "\
-Private files, up to 5 GB each. You pay only for what you store.
+Private files, up to 50 GB each. You pay only for what you store.
 
 Usage:
   room-cli storage put <file> [--key NAME] [--replace] [--json]
@@ -83,12 +84,24 @@ async fn hosting(
     } else {
         "deploy or manage hosted sites"
     };
-    let reply = crate::session::history::with_unlock(&m, Some(&session), label, None, || {
-        api.post_waking(product, &body)
-    })
-    .await
+    let commits = product == "storage" && body["action"] == "storage-commit";
+    let mut tries = if commits { 3 } else { 1 };
+    let reply = loop {
+        tries -= 1;
+        match with_unlock(&m, Some(&session), label, None, || {
+            api.post_waking(product, &body)
+        })
+        .await
+        {
+            // An upload's last step is safe to repeat, and its lost answer would waste the whole upload.
+            Err(ApiError::Network(_) | ApiError::Status(409 | 500.., _)) if tries > 0 => {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await
+            }
+            reply => break reply,
+        }
+    }
     .map_err(|error| match error {
-        crate::session::history::ApiError::Status(status, message) => fail(
+        ApiError::Status(status, message) => fail(
             StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
             &message,
         ),
@@ -220,7 +233,7 @@ fn resolve_deploy_dir(arg: Option<&str>) -> io::Result<PathBuf> {
     ))
 }
 
-/// Streams a file to or from R2, so a 5 GB video never sits in memory. A dropped or stalled transfer starts over.
+/// Streams a file to or from R2, so a big video never sits in memory. A dropped or stalled transfer starts over.
 async fn curl(args: &[&OsStr]) -> io::Result<()> {
     let run = tokio::process::Command::new("curl")
         .args(["-gfsS", "--retry", "2", "--retry-all-errors"])
@@ -248,6 +261,34 @@ async fn put_file(url: &str, path: &Path, content_type: &str) -> io::Result<()> 
     curl(&args)
         .await
         .map_err(|e| io::Error::other(format!("Upload failed for {}: {e}", path.display())))
+}
+
+/// A file over the 5 GB R2 takes in one request goes up in parts, a link each. curl holds one part at a time in memory,
+/// so it can send a dropped one again.
+async fn put_parts(urls: &[Value], part_bytes: u64, path: &Path) -> io::Result<()> {
+    const SEND: &str = r#"dd if="$1" iflag=skip_bytes,count_bytes bs=1M skip="$2" count="$3" status=none | curl -gfsS -o /dev/null --retry 2 --retry-all-errors --speed-time 60 --speed-limit 1 -X PUT -H 'content-type: application/octet-stream' --data-binary @- "$4""#;
+    for (part, url) in (0u64..).zip(urls) {
+        let url = url
+            .as_str()
+            .ok_or_else(|| io::Error::other("Missing uploadUrl"))?;
+        let run = tokio::process::Command::new("sh")
+            .args(["-c", SEND, "sh"])
+            .arg(path)
+            .args([&(part * part_bytes).to_string(), &part_bytes.to_string()])
+            .arg(url)
+            .output()
+            .await?;
+        if !run.status.success() {
+            return Err(io::Error::other(format!(
+                "Upload failed for {} in part {} of {}: {}",
+                path.display(),
+                part + 1,
+                urls.len(),
+                String::from_utf8_lossy(&run.stderr).trim()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn print_sites(reply: &Value, as_json: bool) {
@@ -486,10 +527,17 @@ pub async fn cli_storage(args: &[String]) -> io::Result<i32> {
                 return Err(io::Error::other(format!("Not a file: {file}")));
             }
             let key = name.unwrap_or_else(|| file_name(file));
-            let init = json!({ "key": key, "size": meta.len(), "contentType": mime_for(path), "replace": replace });
+            let init = json!({ "key": key, "size": meta.len(), "contentType": mime_for(path), "replace": replace, "parts": true });
             let init = call("init", init).await?;
-            put_file(text(&init, "uploadUrl")?, path, text(&init, "contentType")?).await?;
-            call("commit", json!({ "key": init["key"] })).await?
+            match (init["uploadUrls"].as_array(), init["partBytes"].as_u64()) {
+                (Some(urls), Some(part_bytes)) => put_parts(urls, part_bytes, path).await?,
+                _ => put_file(text(&init, "uploadUrl")?, path, text(&init, "contentType")?).await?,
+            }
+            call(
+                "commit",
+                json!({ "key": init["key"], "upload": init["upload"], "size": meta.len() }),
+            )
+            .await?
         }
         ["get", key] => {
             let out = out.unwrap_or_else(|| file_name(key));
@@ -499,6 +547,18 @@ pub async fn cli_storage(args: &[String]) -> io::Result<i32> {
                 )));
             }
             let mut link = call("link", json!({ "key": key })).await?;
+            // A stored file can be as big as this disk, and Core pauses every agent under 2 GB free.
+            if let (Some(size), Ok(disk)) = (
+                link["size"].as_u64(),
+                crate::workspace::storage::disk(Path::new(".")),
+            ) && size + size.min(2_000_000_000) > disk.available_bytes
+            {
+                return Err(io::Error::other(format!(
+                    "{key} is {:.1} GB, and this disk has {:.1} GB free. Free up space, or read it from its link: room-cli storage link",
+                    size as f64 / 1e9,
+                    disk.available_bytes as f64 / 1e9
+                )));
+            }
             let args = ["--remove-on-error", "-o", &out, text(&link, "url")?].map(OsStr::new);
             curl(&args).await?;
             link["text"] = json!(format!("Saved {out}"));

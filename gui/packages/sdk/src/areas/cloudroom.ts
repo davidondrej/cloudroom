@@ -235,6 +235,8 @@ export type CloudroomUncensoredStatus = {
   models?: ({ id: string; name?: string } & Record<string, unknown>)[];
   parameterCounts?: Record<string, string>;
   modelInfo?: Record<string, Record<string, unknown>>;
+  /** A sale on Pro for this account, for the pop-up's button. Only after `refresh`, and never from older websites. */
+  sale?: { name: string; usd: number; endsAt: string };
 };
 
 export type LocalEngineId = "ollama" | "lmstudio" | "llamacpp" | "vllm" | "mlx";
@@ -913,10 +915,12 @@ export interface ThreadFileSave {
   error: string | null;
 }
 
-/** Where a file goes in cloud storage. `upload` takes its parts. Null when the same file is there already. */
+/** Where a file goes in cloud storage. `upload` takes its bytes. Null when the same file is there already. A dropped upload
+ *  goes on from the last whole `partBytes`. */
 export interface StoredFileStart {
   key: string;
   upload: string | null;
+  partBytes?: number;
 }
 
 /** Progress of saving uploaded chat attachments to cloud storage. */
@@ -1139,16 +1143,17 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     movableFile: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/movable-file`, { signal })) as Promise<{ path: string; size: number } | null>,
     storeFile: async ({ file, onPercent, signal, ...input }) => {
       const call = (path: string, init: RequestInit) => transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/stored-files${path}`, { ...init, signal });
-      const { key, upload } = await transport.readJson(call("", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...input, size: file.size }) })) as StoredFileStart;
+      const { key, upload, partBytes = file.size } = await transport.readJson(call("", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...input, size: file.size }) })) as StoredFileStart;
       for (let at = 0, drops = 0; upload !== null && at < file.size; onPercent?.(at / file.size * 100)) {
         try {
           await transport.readVoid(call(`/${upload}?at=${at}`, { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: file.slice(at, at + STORED_FILE_PART_BYTES) }));
           at = Math.min(at + STORED_FILE_PART_BYTES, file.size);
+          if (at % partBytes === 0) drops = 0;
         } catch (error) {
           drops += 1;
           if (signal?.aborted || drops > 2) throw error;
           await new Promise((resolve) => setTimeout(resolve, drops * 2_000));
-          at = 0; // Storage takes a file in one go, so a dropped upload starts over.
+          at -= at % partBytes;
         }
       }
       return { key };

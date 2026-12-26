@@ -14,6 +14,7 @@ import {
 } from "@cloudroom/thread-view";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import { Shine } from "@cloudroom/shared-ui/shine";
 import { DiffStatsTally } from "@/components/ui/diff-stats-tally.js";
 import { RouteAnchor } from "@/components/ui/app-route-anchor.js";
 import { LiveDurationText } from "./LiveDurationText.js";
@@ -119,11 +120,8 @@ function renderSegment(
       : segment.em
         ? emToneClass(tone)
         : plainToneClass(tone);
-  const baseClass = cn(
-    widthClass,
-    toneClass,
-    segment.shimmer ? "animate-shine" : null,
-  );
+  const baseClass = cn(widthClass, toneClass);
+  const text = <Shine active={segment.shimmer}>{segment.text}</Shine>;
 
   if (interactive.linkHref !== null) {
     const href = interactive.linkHref;
@@ -144,7 +142,7 @@ function renderSegment(
           }
         }}
       >
-        {segment.text}
+        {text}
       </RouteAnchor>
     );
   }
@@ -173,14 +171,14 @@ function renderSegment(
           }
         }}
       >
-        {segment.text}
+        {text}
       </span>
     );
   }
 
   return (
     <span key={index} className={baseClass}>
-      {segment.text}
+      {text}
     </span>
   );
 }

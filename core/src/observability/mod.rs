@@ -568,7 +568,7 @@ impl Observability {
         let mut idle_minutes = 0;
         let mut summaries = BTreeMap::new();
         let mut summary_at = Instant::now() + SUMMARY_INTERVAL;
-        let mut upload_at = Instant::now() + config.diagnostic_upload;
+        let mut uploaded_at = Instant::now();
         let (mut local_write_failures, mut upload_failures) = (0, 0);
         loop {
             if !*stop.borrow() {
@@ -641,6 +641,19 @@ impl Observability {
                     eprintln!("Cloudroom diagnostic file write failed");
                 }
                 for record in batch {
+                    // The website keeps one resource sample a minute and only non-zero counters, so the rest stay here too.
+                    if matches!(&record.signal, Signal::Resources(sample) if sample.cpu_minute.is_none())
+                        || matches!(
+                            record.signal,
+                            Signal::Diagnostics {
+                                dropped: 0,
+                                local_write_failures: 0,
+                                upload_failures: 0
+                            }
+                        )
+                    {
+                        continue;
+                    }
                     // The Mac helper reports, and a copy's heartbeat beats (#2168), once a minute: a good one stays in the
                     // local files only, so it adds no website rows (db-load-budget).
                     if matches!(&record.signal, Signal::Api { method, route, status, duration_ms }
@@ -722,8 +735,10 @@ impl Observability {
             }
             // Batched, so hundreds of idle cores (e.g. hot spares answering capability checks) cost the website
             // little. The website prunes them after 7 days. Without an API they stay in the local files only.
-            if !pending.is_empty() && (stopping || Instant::now() >= upload_at) {
-                upload_at = Instant::now() + config.diagnostic_upload;
+            // Sooner once the queue is half full, so a chatty sandbox drops no records.
+            let wait = config.diagnostic_upload / if pending.len() > CAPACITY / 2 { 3 } else { 1 };
+            if !pending.is_empty() && (stopping || uploaded_at.elapsed() >= wait) {
+                uploaded_at = Instant::now();
                 let Some(api) = &api else {
                     pending.clear();
                     continue;

@@ -109,6 +109,14 @@
   --shadow-lift: var(--shadow-lift);
   --shadow-message: var(--shadow-message);
   --shadow-menu: var(--shadow-menu);
+
+  /* 1.2s a turn. Ten turns per lap, because every finished lap wakes the main thread. */
+  --animate-spin: spin-10 12s steps(480) infinite;
+  @keyframes spin-10 {
+    to {
+      transform: rotate(3600deg);
+    }
+  }
 }
 
 /*
@@ -133,7 +141,6 @@
    * never paired with a tier below --subtle-foreground or it fails AA at 10px. */
   --text-2xs: 0.625rem;
   --text-2xs--line-height: 0.875rem;
-  --animate-spin: spin 1.2s steps(48) infinite;
 }
 
 @media (max-width: 767px) and (pointer: coarse) {
@@ -1216,54 +1223,52 @@
   }
 
   /*
-   * The sweep animates `background-position` / `mask-position`, which the
-   * compositor cannot run: every frame is a main-thread repaint. `will-change:
-   * transform` gives the shimmering element its own layer while the class is
-   * present (only while a row is active), so that repaint covers the small
-   * label or glyph instead of the tile of the scroller layer it sits in — on
-   * WebKit that tile otherwise re-rasterizes surrounding timeline text every
-   * frame of a streaming turn.
+   * A bright band sweeps across text or an icon (`Shine`). The outer span is
+   * the band, a mask that slides. The middle one slides back, so the content in
+   * the inner one stands still. Both only move, so the GPU runs the sweep.
+   * Animating `background-position` or `mask-position` instead repaints the
+   * window from the main thread every frame. The band repeats every two content
+   * widths. It is five wide and moves four per lap, so it always covers the
+   * content. Never size it with padding: Safari widens it at every layout.
    */
-  .animate-shine {
+  .shine {
     display: inline-block;
-    background: linear-gradient(
-      90deg,
-      color-mix(in srgb, var(--foreground) 50%, transparent) 0%,
-      var(--foreground) 50%,
-      color-mix(in srgb, var(--foreground) 50%, transparent) 100%
-    );
-    background-size: 200% 100%;
-    background-clip: text;
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    animation: shine 2s steps(40) infinite;
-    will-change: transform;
+    max-width: 100%;
+    overflow-x: clip;
+    vertical-align: top;
+    color: var(--foreground);
   }
 
-  /*
-   * Icon counterpart to `.animate-shine`: `background-clip: text` only shimmers
-   * glyphs, so for an SVG icon we sweep the same bright band as a mask instead
-   * (the icon retains 45% opacity at the edges with a full-opacity band moving
-   * across). The longer cycle keeps this small status cue from pulling focus.
-   */
-  .animate-shine-icon {
-    --shine-icon-edge-opacity: 0.45;
-    -webkit-mask-image: linear-gradient(
-      90deg,
-      rgb(0 0 0 / var(--shine-icon-edge-opacity)) 0%,
-      rgba(0, 0, 0, 1) 50%,
-      rgb(0 0 0 / var(--shine-icon-edge-opacity)) 100%
-    );
-    mask-image: linear-gradient(
-      90deg,
-      rgb(0 0 0 / var(--shine-icon-edge-opacity)) 0%,
-      rgba(0, 0, 0, 1) 50%,
-      rgb(0 0 0 / var(--shine-icon-edge-opacity)) 100%
-    );
-    -webkit-mask-size: 200% 100%;
-    mask-size: 200% 100%;
-    animation: shine-mask 2.6s steps(52) infinite;
-    will-change: transform;
+  /* A slower sweep keeps a small status cue from pulling focus. */
+  .shine:has(svg, canvas) {
+    --shine-time: 2.6s;
+    --shine-steps: 52;
+    color: inherit;
+  }
+
+  .shine > span,
+  .shine > span > span {
+    display: block;
+    height: 100%;
+    animation: shine var(--shine-time, 2s) steps(var(--shine-steps, 40)) infinite;
+  }
+
+  .shine > span {
+    --shine-from: -80%;
+    width: 500%;
+    mask: linear-gradient(90deg, rgb(0 0 0 / 0.5), #000, rgb(0 0 0 / 0.5)) 0 0 / 40% 100%;
+  }
+
+  .shine > span > span {
+    --shine-from: 80%;
+  }
+
+  .shine > span > span > span {
+    display: block;
+    width: 20%;
+    height: 100%;
+    overflow-x: clip;
+    text-overflow: ellipsis;
   }
 
   /*
@@ -1301,7 +1306,7 @@
     opacity: 0.32;
   }
 
-  /* --r and --c are the cell's row and column; --k is its ring (0 center, 1 edge, 1.7 corner). */
+  /* --r and --c are the cell's row and column. */
   .working-grid i::after {
     background: var(--primary);
     opacity: 0;
@@ -1309,50 +1314,24 @@
     animation-delay: calc((var(--r) + var(--c)) * 150ms);
   }
 
-  /* Per-harness "Working..." icon: a strip of 28px frames, shown at 14px and stepped frame by frame. */
-  .harness-spinner {
-    flex: none;
-    width: var(--spinner-width);
-    height: 14px;
-    --spinner-size: calc(var(--spinner-width) * var(--spinner-frames)) 14px;
-    animation: harness-spinner var(--spinner-duration) steps(var(--spinner-frames)) infinite;
-    will-change: transform;
-  }
-
-  .harness-spinner[data-mode="mask"] {
-    /* Light brand colors fade on the light canvas; darken them there. */
-    background-color: color-mix(in oklab, var(--spinner-color), black 30%);
-    mask: var(--spinner-url) 0 0 / var(--spinner-size) no-repeat;
-  }
-
-  .dark .harness-spinner[data-mode="mask"] {
-    background-color: var(--spinner-color);
-  }
-
-  .harness-spinner[data-mode="color"] {
-    background: var(--spinner-url) 0 0 / var(--spinner-size) no-repeat;
-  }
-
   /*
-   * Fusion: the harness icon and Cloudroom's grid take turns in one box. The
-   * strip plays once (40% of the cycle), its nine pieces shrink into the nine
-   * cubes, the lime wave crosses twice, and the cubes grow back into the icon.
-   * Still (reduced motion), it is the icon's first frame.
+   * Per-harness "Working..." icon and Cloudroom's grid, taking turns in one
+   * box. A strip of 28px frames, shown at 14px, slides through once (40% of the
+   * cycle). Then nine pieces of its first frame shrink onto the nine cubes, the
+   * lime wave crosses twice, and the pieces grow back into the icon. All of it
+   * moves on the GPU. Still (reduced motion), it is the icon's first frame.
    */
   .harness-fusion {
     position: relative;
     display: inline-block;
     flex: none;
-    width: var(--spinner-width);
+    width: 14px;
     height: 14px;
     --fusion-duration: calc(var(--spinner-duration) * 2.5);
-    --grid-left: calc((var(--spinner-width) - 14px) / 2);
   }
 
   .harness-fusion .working-grid {
     position: absolute;
-    top: 0;
-    left: var(--grid-left);
     opacity: 0;
     animation: harness-fusion-grid var(--fusion-duration) ease-in-out infinite;
   }
@@ -1365,38 +1344,54 @@
     );
   }
 
-  /*
-   * Nine windows onto the icon, one mask layer each. Whole, they overlap by
-   * half a pixel so no seam shows; split, each sits exactly on a resting cube.
-   */
-  .harness-tiles {
+  /* Holds the timing, so pausing it pauses the strip (b) and the pieces (i). */
+  .harness-spinner {
     position: absolute;
     inset: 0;
-    display: flex;
-    --tile: linear-gradient(#000 0 0);
-    --x0: -0.5px;
-    --x1: calc(var(--spinner-width) / 3 - 0.5px);
-    --x2: calc(var(--spinner-width) * 2 / 3 - 0.5px);
-    --y0: -0.5px;
-    --y1: calc(14px / 3 - 0.5px);
-    --y2: calc(28px / 3 - 0.5px);
-    --cube0: calc(var(--grid-left) + 0.8px);
-    --cube1: calc(var(--grid-left) + 5.8px);
-    --cube2: calc(var(--grid-left) + 10.8px);
-    mask-image:
-      var(--tile), var(--tile), var(--tile), var(--tile), var(--tile),
-      var(--tile), var(--tile), var(--tile), var(--tile);
-    mask-repeat: no-repeat;
-    mask-size: calc(var(--spinner-width) / 3 + 1px) calc(14px / 3 + 1px);
-    mask-position:
-      var(--x0) var(--y0), var(--x1) var(--y0), var(--x2) var(--y0),
-      var(--x0) var(--y1), var(--x1) var(--y1), var(--x2) var(--y1),
-      var(--x0) var(--y2), var(--x1) var(--y2), var(--x2) var(--y2);
-    animation: harness-fusion-tiles var(--fusion-duration) ease-in-out infinite;
+    overflow: clip;
+    animation-duration: var(--fusion-duration);
+    animation-timing-function: ease-in-out;
+    animation-iteration-count: infinite;
   }
 
-  .harness-fusion .harness-spinner {
-    animation: harness-fusion-strip var(--fusion-duration) steps(var(--spinner-frames)) infinite;
+  .harness-spinner > * {
+    position: absolute;
+    top: var(--y, 0);
+    left: var(--x, 0);
+    animation: inherit;
+    --strip: var(--spinner-url) calc(var(--x, 0px) * -1) calc(var(--y, 0px) * -1) /
+      calc(14px * var(--spinner-frames)) 14px no-repeat;
+  }
+
+  /* Light brand colors fade on the light canvas; darken them there. */
+  .harness-spinner[data-mode="mask"] > * {
+    background: color-mix(in oklab, var(--spinner-color), black 30%);
+    mask: var(--strip);
+  }
+
+  .dark .harness-spinner[data-mode="mask"] > * {
+    background: var(--spinner-color);
+  }
+
+  .harness-spinner[data-mode="color"] > * {
+    background: var(--strip);
+  }
+
+  .harness-spinner > b {
+    width: calc(14px * var(--spinner-frames));
+    height: 14px;
+    animation-name: harness-strip;
+    animation-timing-function: steps(calc(var(--spinner-frames) * 2.5));
+  }
+
+  /* 5, 4 and 5 whole pixels, so no seam shows between the pieces. */
+  .harness-spinner > i {
+    --x: round(var(--c) * 14px / 3, 1px);
+    --y: round(var(--r) * 14px / 3, 1px);
+    width: calc(5px - mod(var(--c), 2) * 1px);
+    height: calc(5px - mod(var(--r), 2) * 1px);
+    opacity: 0;
+    animation-name: harness-piece;
   }
 
   /*
@@ -1476,21 +1471,18 @@
    * every frame. The rightmost compound is a class, so toggling `inert` or
    * `aria-hidden` on the host invalidates only these elements.
    */
-  [inert] .animate-shine,
-  [inert] .animate-shine-icon,
+  [inert] .shine,
   [inert] .working-grid i::after,
   [inert] .subagent-grid i::after,
   [inert] .harness-spinner,
-  [inert] .harness-tiles,
   [inert] .harness-fusion .working-grid,
   [inert] .cloud-retry-cap[data-retrying="true"] .cloud-retry-icon,
-  [aria-hidden="true"] .animate-shine,
-  [aria-hidden="true"] .animate-shine-icon,
+  [aria-hidden="true"] .shine,
   [aria-hidden="true"] .working-grid i::after,
   [aria-hidden="true"] .subagent-grid i::after,
   [aria-hidden="true"] .harness-spinner,
-  [aria-hidden="true"] .harness-tiles,
   [aria-hidden="true"] .harness-fusion .working-grid {
+    --shine-time: 0s;
     animation-play-state: paused;
     will-change: auto;
   }
@@ -1644,18 +1636,10 @@
       width: 50%;
     }
 
-    .animate-shine {
+    .shine > span,
+    .shine > span > span {
       animation: none;
-      background: none;
-      -webkit-text-fill-color: currentColor;
-      will-change: auto;
-    }
-
-    .animate-shine-icon {
-      animation: none;
-      -webkit-mask-image: none;
-      mask-image: none;
-      will-change: auto;
+      mask: none;
     }
 
     /* The still gray grid plus the label still reads as "busy". */
@@ -1664,13 +1648,8 @@
       animation: none;
     }
 
-    .harness-spinner {
-      animation: none;
-      will-change: auto;
-    }
-
     /* The icon stays whole and the grid stays hidden. */
-    .harness-tiles,
+    .harness-spinner > *,
     .harness-fusion .working-grid {
       animation: none;
     }
@@ -1690,49 +1669,32 @@
   }
 }
 
-@keyframes harness-spinner {
+/* Past -100%, the strip is out of sight until the next cycle. */
+@keyframes harness-strip {
   to {
-    mask-position: calc(var(--spinner-width) * var(--spinner-frames) * -1) 0;
-    background-position: calc(var(--spinner-width) * var(--spinner-frames) * -1) 0;
+    transform: translateX(-250%);
   }
 }
 
-/* The strip once through, then its first frame while the grid has its turn. */
-@keyframes harness-fusion-strip {
-  0% {
-    mask-position: 0 0;
-    background-position: 0 0;
-  }
-  40% {
-    mask-position: calc(var(--spinner-width) * var(--spinner-frames) * -1) 0;
-    background-position: calc(var(--spinner-width) * var(--spinner-frames) * -1) 0;
-  }
-  40.01%,
-  100% {
-    mask-position: 0 0;
-    background-position: 0 0;
-  }
-}
-
-@keyframes harness-fusion-tiles {
+@keyframes harness-piece {
   0%,
+  39.99% {
+    opacity: 0;
+    transform: none;
+  }
   40%,
   100% {
     opacity: 1;
-    mask-size: calc(var(--spinner-width) / 3 + 1px) calc(14px / 3 + 1px);
-    mask-position:
-      var(--x0) var(--y0), var(--x1) var(--y0), var(--x2) var(--y0),
-      var(--x0) var(--y1), var(--x1) var(--y1), var(--x2) var(--y1),
-      var(--x0) var(--y2), var(--x1) var(--y2), var(--x2) var(--y2);
+    transform: none;
   }
   46.67%,
   93.33% {
     opacity: 0;
-    mask-size: 2.4px 2.4px;
-    mask-position:
-      var(--cube0) 0.8px, var(--cube1) 0.8px, var(--cube2) 0.8px,
-      var(--cube0) 5.8px, var(--cube1) 5.8px, var(--cube2) 5.8px,
-      var(--cube0) 10.8px, var(--cube1) 10.8px, var(--cube2) 10.8px;
+    transform: translate(
+        calc((var(--c) - 1) * 0.5px),
+        calc((var(--r) - 1) * 0.5px)
+      )
+      scale(0.5);
   }
 }
 
@@ -1797,11 +1759,8 @@
 }
 
 @keyframes shine {
-  0% {
-    background-position: 200% 0%;
-  }
-  100% {
-    background-position: -200% 0%;
+  from {
+    transform: translateX(var(--shine-from));
   }
 }
 
@@ -1821,17 +1780,6 @@
   }
   50% {
     transform: translateY(-1.5px);
-  }
-}
-
-@keyframes shine-mask {
-  0% {
-    -webkit-mask-position: 200% 0%;
-    mask-position: 200% 0%;
-  }
-  100% {
-    -webkit-mask-position: -200% 0%;
-    mask-position: -200% 0%;
   }
 }
 

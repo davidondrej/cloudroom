@@ -16,6 +16,11 @@ const plain = (value: unknown): Data | null =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Data) : null;
 const text = (value: unknown) => (typeof value === "string" ? value : "");
 
+/** A note Cloudroom itself sent the agent, not the user: a child's report, RepoSync, how a resize went, a child that didn't
+ *  start, or a message that didn't arrive. The tag alone isn't enough: a fork's or /swarm's prompt has it too. */
+export const isCloudroomNote = (requestId: string, prompt: unknown): prompt is string =>
+  /^(?:notice|resize|start|slow|relay)_/.test(requestId) && text(prompt).startsWith("[Cloudroom] ");
+
 /** A streamed piece of a reply (`text_delta`) or of reasoning (`thinking_delta`). */
 export function cloudDeltaEvent(kind: string, data: Data, base: CloudEventBase, itemId: string): Data | null {
   if (kind !== "text_delta" && kind !== "thinking_delta") return null;

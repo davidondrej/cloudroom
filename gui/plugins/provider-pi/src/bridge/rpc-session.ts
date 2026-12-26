@@ -203,6 +203,7 @@ export class PiRpcSession {
   } | null = null;
   private pendingPostCompactTokens: number | null = null;
   private observedModel: PiRpcSessionState["model"] | undefined;
+  private registeredLocalProviders: string | undefined;
 
   constructor(
     private readonly options: PiRpcSessionOptions,
@@ -237,6 +238,11 @@ export class PiRpcSession {
 
   getLiveModel(): PiRpcSessionState["model"] | undefined {
     return this.observedModel;
+  }
+
+  /** The local models this Pi registered at spawn. */
+  getLocalProvidersEnv(): string | undefined {
+    return this.registeredLocalProviders;
   }
 
   getContextUsage(): { tokens: number | null; contextWindow: number } | null {
@@ -475,7 +481,9 @@ export class PiRpcSession {
       const spawnArgs = buildSessionSpawnArgs(this.options, staged.promptArgs);
       this.extensionReady = makeDeferred();
 
-      const localProvidersEnv = await buildPiLocalProvidersEnv();
+      const localProvidersEnv =
+        this.options.localProvidersEnv ?? (await buildPiLocalProvidersEnv());
+      this.registeredLocalProviders = localProvidersEnv;
       if (this.stopController.signal.aborted) {
         throw new Error("Pi session stopped");
       }

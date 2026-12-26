@@ -964,14 +964,8 @@
   backdrop-filter: none !important;
 }
 /* A stopped shimmer would stay half faded. */
-[data-lite] .animate-shine {
-  background: none;
-  -webkit-text-fill-color: currentColor;
-  will-change: auto;
-}
-[data-lite] .animate-shine-icon {
-  mask-image: none;
-  will-change: auto;
+[data-lite] .shine > span {
+  mask: none;
 }
 
 /* Opt-in unfocused throttling (ADR 20261128-224732): main.tsx only sets
@@ -980,17 +974,14 @@
    still in plain view on a second monitor (#832). Keep them moving at about 4 frames a
    second: same cycle, fewer steps, so they don't jump when focus changes. */
 [data-window-blurred] .animate-spin {
-  animation-timing-function: steps(6) !important;
+  animation-timing-function: steps(60) !important;
 }
-[data-window-blurred] .animate-shine {
-  animation-timing-function: steps(8) !important;
+[data-window-blurred] .shine {
+  --shine-steps: 8;
 }
-[data-window-blurred] .animate-shine-icon {
-  animation-timing-function: steps(10) !important;
-}
-/* 10 steps divide every strip's frame count (60, 80, 100), so each step lands on a whole frame. */
-[data-window-blurred] .harness-spinner {
-  animation-timing-function: steps(10) !important;
+/* 10 steps per strip divide every frame count (60, 80, 100), so each step lands on a whole frame. */
+[data-window-blurred] .harness-spinner > b {
+  animation-timing-function: steps(25) !important;
 }
 [data-window-blurred] .working-grid i::after,
 [data-window-blurred] .subagent-grid i::after {

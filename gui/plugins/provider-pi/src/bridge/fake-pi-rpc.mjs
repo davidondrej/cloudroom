@@ -190,6 +190,13 @@ const MODELS = [
     contextWindow: 32_000,
   },
 ];
+// Local models from the bridge, registered the way room-pi-extension does.
+for (const provider of JSON.parse(
+  process.env.ROOM_PI_LOCAL_PROVIDERS ?? "[]",
+)) {
+  for (const local of provider.models)
+    MODELS.push({ ...local, provider: provider.id });
+}
 
 let model = MODELS[0];
 const requestedModel = flag("--model");

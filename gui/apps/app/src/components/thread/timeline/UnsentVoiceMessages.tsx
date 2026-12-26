@@ -1,3 +1,4 @@
+import { Shine } from "@cloudroom/shared-ui/shine";
 import { useEffect, useRef, useState } from "react";
 import {
   VoiceLength,
@@ -34,8 +35,8 @@ export function UnsentVoiceMessages({ threadId }: { threadId: string }) {
       </VoiceMenu>
       <div className="flex h-8 items-center gap-1.5 pr-1 text-xs">
         {voice.status === "retrying" ? (
-          <span role="status" className="animate-shine text-muted-foreground">
-            Retrying…
+          <span role="status">
+            <Shine active>Retrying…</Shine>
           </span>
         ) : (
           <>

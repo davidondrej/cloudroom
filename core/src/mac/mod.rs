@@ -2970,6 +2970,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_waiting_command_has_its_computer_called_until_it_connects() {
+        use super::*;
+        let Away { m, calls, .. } = away("ask").await;
+        // The first call gets lost. The second one brings the computer, and nothing calls it after that.
+        let command = async || match calls.load(Ordering::Relaxed) {
+            2 => Ok(()),
+            _ => Err(Failure(away::AWAY, "It is away.".into())),
+        };
+        let computer = async {
+            while calls.load(Ordering::Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            m.mac.touch();
+            std::future::pending().await
+        };
+        let settled = away::settle(&m, Peer(None, None), Instant::now(), command);
+        let done = tokio::select! { done = settled => done, never = computer => never };
+        assert!(done.is_ok());
+        tokio::time::sleep(away::ASK * 2).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
     async fn callers_at_once_share_one_website_call() {
         use super::*;
         let Away {

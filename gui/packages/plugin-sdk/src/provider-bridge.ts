@@ -472,6 +472,7 @@ export {
   createPiLocalModelChecker as experimental_createPiLocalModelChecker,
   detectLocalInference as experimental_detectLocalInference,
   isLocalProviderId as experimental_isLocalProviderId,
+  managedLlamaWindowCap as experimental_managedLlamaWindowCap,
   syncHermesLocalProvidersConfig as experimental_syncHermesLocalProvidersConfig,
 } from "@cloudroom/process-utils/local-models";
 export type {

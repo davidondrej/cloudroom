@@ -1,16 +1,20 @@
-// The 3D scene behind the panel: loads a model, lets you pick, move and paint
-// its parts, and writes a .glb back. React only reads `getState()`.
+// The 3D scene behind the panel: shows a model and lets you pick, move and
+// paint its parts. React only reads `getState()`.
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { TransformControls } from "three/addons/controls/TransformControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
-import { GLTFExporter } from "three/addons/exporters/GLTFExporter.js";
-import { MeshoptDecoder } from "three/addons/libs/meshopt_decoder.module.js";
-import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
-import { OBJLoader } from "three/addons/loaders/OBJLoader.js";
-import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import { mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
 import { clone as cloneWithBones } from "three/addons/utils/SkeletonUtils.js";
+import {
+  emptyModel,
+  isIntact,
+  isMesh,
+  paint,
+  readModel,
+  writeGlb,
+  type Model,
+} from "./glb.js";
 
 export type Tool = "translate" | "rotate" | "scale";
 export type Vec3 = [number, number, number];
@@ -32,9 +36,13 @@ export interface SelectedPart extends Part {
   look: Look | null;
   size: Vec3;
   center: Vec3;
+  /** False for half of a skeleton. Taking it away would break the rest of the model. */
+  canDetach: boolean;
 }
 
 export interface ViewState {
+  /** A model is on screen. */
+  isReady: boolean;
   parts: Part[];
   selected: SelectedPart | null;
   tool: Tool;
@@ -44,7 +52,6 @@ export interface ViewState {
   canRedo: boolean;
   animated: boolean;
   playing: boolean;
-  /** Saving would drop something this editor doesn't know, so the original file must stay. */
   isLossy: boolean;
 }
 
@@ -72,12 +79,6 @@ const nameOf = (object: THREE.Object3D): string =>
   // GLTFLoader turns "Left arm" into "Left_arm" and keeps the real name here.
   (object.userData.name as string | undefined) || object.name;
 
-const isMesh = (object: THREE.Object3D): object is THREE.Mesh =>
-  (object as THREE.Mesh).isMesh === true;
-
-const paint = (color: THREE.ColorRepresentation = "#b8bcc4") =>
-  new THREE.MeshStandardMaterial({ color, roughness: 0.55, metalness: 0.05 });
-
 /** Any CSS color, `oklch()` included, as the browser paints it. */
 function cssColor(value: string): THREE.Color {
   const canvas = document.createElement("canvas");
@@ -89,131 +90,31 @@ function cssColor(value: string): THREE.Color {
   return new THREE.Color(`rgb(${r},${g},${b})`);
 }
 
-interface Parsed {
-  roots: THREE.Object3D[];
-  parts: THREE.Object3D[];
-  clips?: THREE.AnimationClip[];
-  /** Each picture as it was in the file. */
-  images?: Map<unknown, Blob>;
-  isLossy?: boolean;
-}
-
-/** What GLTFExporter writes back, or what only made the file smaller. */
-const KEPT_EXTENSIONS =
-  /^(KHR_(lights_punctual|mesh_quantization|texture_transform|materials_(anisotropy|clearcoat|dispersion|emissive_strength|ior|iridescence|sheen|specular|transmission|unlit|volume))|EXT_(materials_bump|mesh_gpu_instancing|meshopt_compression|texture_webp))$/;
-
-/** The parts of GLTFExporter's writer that its types leave out. */
-interface ImageWriter {
-  json: { images?: { mimeType: string; bufferView?: number }[] };
-  pending: Promise<unknown>[];
-  processImage(image: unknown, ...rest: unknown[]): number;
-  processBufferViewImage(blob: Blob): Promise<number>;
-}
-
-async function parseModel(
-  bytes: ArrayBuffer,
-  extension: string,
-): Promise<Parsed> {
-  if (extension === "stl") {
-    const mesh = new THREE.Mesh(new STLLoader().parse(bytes), paint());
-    mesh.name = "Model";
-    mesh.rotateX(-Math.PI / 2); // STL files are Z-up.
-    return { roots: [mesh], parts: [mesh] };
-  }
-  const parts: THREE.Object3D[] = [];
-  if (extension === "obj") {
-    const model = new OBJLoader().parse(new TextDecoder().decode(bytes));
-    model.traverse((object) => {
-      if (!isMesh(object)) return;
-      const old = [object.material].flat()[0] as THREE.MeshPhongMaterial;
-      object.material = paint(old.color);
-      parts.push(object);
-    });
-    return { roots: [...model.children], parts };
-  }
-  const manager = new THREE.LoadingManager();
-  // Opening a model must not call the web, whatever the file links to.
-  manager.setURLModifier((url) => {
-    if (/^(blob|data):/.test(url)) return url;
-    throw new Error(
-      "This model keeps its data in separate files. Ask the agent to save it as one .glb file.",
-    );
-  });
-  const { scene, animations, parser } = await new GLTFLoader(manager)
-    .setMeshoptDecoder(MeshoptDecoder)
-    .parseAsync(bytes, "")
-    .catch((error: Error) => {
-      throw /DRACO|KTX2/.test(error.message)
-        ? new Error(
-            "This model is compressed with Draco or KTX2, which can't open here yet. Ask the agent to save it without compression.",
-          )
-        : error;
-    });
-  scene.traverse((object) => {
-    const isNode = parser.associations.get(object)?.nodes !== undefined;
-    if (isNode && !(object as THREE.Bone).isBone) parts.push(object);
-  });
-
-  const {
-    extensionsUsed = [],
-    scenes = [],
-    textures = [],
-    images: files = [],
-  } = parser.json;
-  const images = new Map<unknown, Blob>();
-  for (const [object, { textures: index }] of parser.associations) {
-    if (!(object instanceof THREE.Texture) || index === undefined) continue;
-    const { source, extensions } = textures[index];
-    const file = files[extensions?.EXT_texture_webp?.source ?? source];
-    if (file?.bufferView === undefined) continue;
-    const data = (await parser.getDependency(
-      "bufferView",
-      file.bufferView,
-    )) as ArrayBuffer;
-    images.set(object.image, new Blob([data], { type: file.mimeType }));
-  }
-  const isLossy =
-    scenes.length > 1 ||
-    files.some(
-      ({ uri }: { uri?: string }) => uri && !uri.startsWith("data:"),
-    ) ||
-    extensionsUsed.some((name: string) => !KEPT_EXTENSIONS.test(name));
-  return {
-    roots: [...scene.children],
-    parts,
-    clips: animations,
-    images,
-    isLossy,
-  };
-}
-
 export class Viewport {
-  private readonly renderer: THREE.WebGLRenderer;
+  /** Exists only while a tab shows the scene. All the rest is plain data that outlives the tab. */
+  private renderer: THREE.WebGLRenderer | null = null;
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.PerspectiveCamera(32, 1, 0.01, 1000);
-  private readonly orbit: OrbitControls;
-  private readonly gizmo: TransformControls;
-  private readonly model = new THREE.Group();
+  private readonly orbit = new OrbitControls(this.camera);
+  private readonly gizmo = new TransformControls(this.camera);
   private readonly helpers = new THREE.Group();
   private readonly sun = new THREE.DirectionalLight("#ffffff", 1.6);
   /** The gizmo moves this, at the middle of the part. Many files keep every part's own origin at 0,0,0. */
   private readonly pivot = new THREE.Object3D();
-  private readonly resize: ResizeObserver;
+  private readonly resize = new ResizeObserver(() => this.fit());
   private readonly outline: THREE.ShaderMaterial;
   private readonly listeners = new Set<() => void>();
 
-  private parts = new Set<THREE.Object3D>();
-  private clips: THREE.AnimationClip[] = [];
-  private images = new Map<unknown, Blob>();
-  private isLossy = false;
+  private model: Model = emptyModel();
+  private isReady = false;
   private mixer: THREE.AnimationMixer | null = null;
   private selected: THREE.Object3D | null = null;
   private outlines: THREE.Object3D[] = [];
   private steps: Step[] = [];
   private position = 0;
-  private savedPosition = 0;
-  private exportedPosition = 0;
-  private loads = 0;
+  /** The newest step in the file on disk, and in the last export. */
+  private saved: Step | undefined;
+  private exported: Step | undefined;
   private playing = false;
   private recording = false;
   private radius = 1;
@@ -222,28 +123,13 @@ export class Viewport {
   private lastFrame = 0;
   private state: ViewState;
 
-  constructor(private readonly container: HTMLElement) {
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-    this.renderer.toneMapping = THREE.NeutralToneMapping;
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
-    const canvas = this.renderer.domElement;
-    canvas.style.cssText =
-      "display:block;width:100%;height:100%;object-fit:contain;touch-action:none";
-    container.append(canvas);
-
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(
-      new RoomEnvironment(),
-      0.03,
-    ).texture;
+  constructor() {
     this.scene.environmentIntensity = 0.75;
-    pmrem.dispose();
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(2048, 2048);
     this.sun.shadow.radius = 5;
     this.scene.add(
-      this.model,
+      this.model.root,
       this.helpers,
       this.pivot,
       this.sun,
@@ -253,12 +139,7 @@ export class Viewport {
     this.outline = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       uniforms: {
-        color: {
-          value: cssColor(
-            getComputedStyle(container).getPropertyValue("--primary") ||
-              "#c6f135",
-          ),
-        },
+        color: { value: new THREE.Color("#c6f135") },
         size: { value: new THREE.Vector2(1, 1) },
       },
       vertexShader: `uniform vec2 size;
@@ -272,21 +153,61 @@ export class Viewport {
       toneMapped: false,
     });
 
-    this.orbit = new OrbitControls(this.camera, canvas);
     this.orbit.enableDamping = true;
     this.orbit.addEventListener("change", this.invalidate);
 
-    this.gizmo = new TransformControls(this.camera, canvas);
     this.gizmo.setSize(0.75);
     this.gizmo.setSpace("local");
     this.scene.add(this.gizmo.getHelper());
     this.gizmo.addEventListener("change", this.invalidate);
     this.listenToGizmo();
-    this.listenToClicks(canvas);
-
-    this.resize = new ResizeObserver(() => this.fit());
-    this.resize.observe(container);
     this.state = this.readState();
+  }
+
+  /** Shows the scene in `container`. */
+  attach(container: HTMLElement): void {
+    this.renderer ??= this.createRenderer();
+    container.append(this.renderer.domElement);
+    this.resize.disconnect();
+    this.resize.observe(container);
+    const lime = getComputedStyle(container).getPropertyValue("--primary");
+    if (lime) this.outline.uniforms.color!.value = cssColor(lime);
+  }
+
+  /** Gives the graphics memory back. Edits, undo steps and the camera stay. */
+  detach(): void {
+    this.setPlaying(false);
+    cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    this.resize.disconnect();
+    this.orbit.disconnect();
+    this.gizmo.disconnect();
+    this.release(this.scene);
+    this.sun.dispose();
+    this.scene.environment?.dispose();
+    this.renderer?.dispose();
+    // Browsers keep only about 16 WebGL views alive, so give this one back now.
+    this.renderer?.forceContextLoss();
+    this.renderer?.domElement.remove();
+    this.renderer = null;
+  }
+
+  private createRenderer(): THREE.WebGLRenderer {
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.toneMapping = THREE.NeutralToneMapping;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const { texture } = pmrem.fromScene(new RoomEnvironment(), 0.03);
+    this.scene.environment = texture;
+    pmrem.dispose();
+    const canvas = renderer.domElement;
+    canvas.style.cssText =
+      "display:block;width:100%;height:100%;object-fit:contain";
+    this.orbit.connect(canvas);
+    this.gizmo.connect(canvas);
+    this.listenToClicks(canvas);
+    return renderer;
   }
 
   // --- What React reads ---
@@ -301,7 +222,7 @@ export class Viewport {
     const parts: Part[] = [];
     let triangles = 0;
     const visit = (object: THREE.Object3D, depth: number) => {
-      const isPart = this.parts.has(object);
+      const isPart = this.model.parts.has(object);
       if (isPart)
         parts.push({
           id: object.id,
@@ -315,7 +236,7 @@ export class Viewport {
       for (const child of object.children)
         visit(child, isPart ? depth + 1 : depth);
     };
-    visit(this.model, 0);
+    visit(this.model.root, 0);
 
     const part = parts.find(({ id }) => id === this.selected?.id);
     let selected: SelectedPart | null = null;
@@ -340,19 +261,21 @@ export class Viewport {
                 roughness: material.roughness,
               }
             : null,
+        canDetach: !this.splitsRig(this.selected),
       };
     }
     return {
+      isReady: this.isReady,
       parts,
       selected,
       triangles: Math.round(triangles),
       tool: this.gizmo.mode as Tool,
-      dirty: this.position !== this.savedPosition,
+      dirty: this.steps[this.position - 1] !== this.saved,
       canUndo: this.position > 0,
       canRedo: this.position < this.steps.length,
-      animated: this.clips.length > 0,
+      animated: this.model.clips.length > 0,
       playing: this.playing,
-      isLossy: this.isLossy,
+      isLossy: this.model.isLossy,
     };
   }
 
@@ -365,97 +288,58 @@ export class Viewport {
   // --- Loading and saving ---
 
   /**
-   * Replaces the model. The camera stays where it is, except the first time.
-   * False when a newer load or `dispose` came in between.
+   * Shows another version of the model. The camera stays where it is, except the first time.
+   * False when that would drop unsaved edits, unless `force` allows it.
    */
-  async load(bytes: ArrayBuffer, extension: string): Promise<boolean> {
-    const turn = ++this.loads;
-    const parsed = await parseModel(bytes, extension);
-    if (turn !== this.loads) return false;
-    const isFirst = this.model.children.length === 0;
-    const selectedName = this.selected ? nameOf(this.selected) : null;
+  async load(
+    bytes: ArrayBuffer,
+    extension: string,
+    force: boolean,
+  ): Promise<boolean> {
+    const model = await readModel(bytes, extension);
+    // Asked only now: the user may have edited while the file was read.
+    if ((this.state.dirty || this.gizmo.dragging) && !force) return false;
+    const isFirst = !this.isReady;
+    const name = this.selected && nameOf(this.selected);
     this.select(null);
     this.setPlaying(false);
-    this.release(this.model);
-    this.model.clear();
-    this.model.add(...parsed.roots);
-    this.model.traverse((object) => {
+    this.release(this.model.root);
+    this.scene.remove(this.model.root);
+    this.scene.add(model.root);
+    model.root.traverse((object) => {
       object.castShadow = object.receiveShadow = isMesh(object);
     });
-    this.parts = new Set(parsed.parts);
-    this.clips = parsed.clips ?? [];
-    this.images = parsed.images ?? new Map();
-    this.isLossy = parsed.isLossy ?? false;
+    this.model = model;
+    this.isReady = true;
     this.mixer =
-      this.clips.length > 0 ? new THREE.AnimationMixer(this.model) : null;
+      model.clips.length > 0 ? new THREE.AnimationMixer(model.root) : null;
     this.steps = [];
-    this.position = this.savedPosition = this.exportedPosition = 0;
+    this.position = 0;
+    this.saved = undefined;
     this.measure();
     if (isFirst) this.frameModel();
     this.select(
-      (selectedName &&
-        parsed.parts.find((part) => nameOf(part) === selectedName)) ||
-        null,
+      [...model.parts].find((part) => name && nameOf(part) === name) ?? null,
     );
     this.changed();
     return true;
   }
 
-  async exportGlb(): Promise<ArrayBuffer> {
+  /** The model as a .glb. `checked` refuses one that lost something on the way. */
+  async exportGlb(checked: boolean): Promise<ArrayBuffer> {
     this.setPlaying(false);
-    this.exportedPosition = this.position;
-    const exporter = new GLTFExporter();
-    exporter.register((untyped) => {
-      // Pictures go back as they came. Encoding them again on every save would slowly ruin them.
-      const writer = untyped as unknown as ImageWriter;
-      const encode = writer.processImage.bind(writer);
-      const written = new Map<unknown, number>();
-      writer.processImage = (image, ...rest) => {
-        const original = this.images.get(image);
-        if (!original) return encode(image, ...rest);
-        const known = written.get(image);
-        if (known !== undefined) return known;
-        const entry: { mimeType: string; bufferView?: number } = {
-          mimeType: original.type,
-        };
-        writer.pending.push(
-          writer
-            .processBufferViewImage(original)
-            .then((view) => (entry.bufferView = view)),
-        );
-        const index = (writer.json.images ??= []).push(entry) - 1;
-        written.set(image, index);
-        return index;
-      };
-      return {
-        writeNode(
-          object: THREE.Object3D,
-          node: { name?: string; extras?: Record<string, unknown> },
-        ) {
-          // Undo GLTFLoader's renaming, so names survive any number of saves.
-          if (!object.userData.name) return;
-          node.name = object.userData.name as string;
-          if (!node.extras) return;
-          delete node.extras.name;
-          if (Object.keys(node.extras).length === 0) delete node.extras;
-        },
-      };
-    });
-    // One root, or animations of all but the first object get lost. A Scene, because a Group would nest
-    // the file one level deeper on every save. Not `add`, which would take the model out of the view.
-    const root = new THREE.Scene();
-    root.children = [...this.model.children];
-    const glb = await exporter.parseAsync(root, {
-      binary: true,
-      onlyVisible: false,
-      animations: this.clips,
-    });
-    return glb as ArrayBuffer;
+    this.exported = this.steps[this.position - 1];
+    const glb = await writeGlb(this.model);
+    if (checked && !(await isIntact(glb, this.model)))
+      throw new Error(
+        "Not saved: the new file would miss something from this model. Your file is unchanged.",
+      );
+    return glb;
   }
 
   /** The last export is on disk. Edits made since then still count as unsaved. */
   markSaved(): void {
-    this.savedPosition = this.exportedPosition;
+    this.saved = this.exported;
     this.changed();
   }
 
@@ -467,7 +351,7 @@ export class Viewport {
   }
 
   selectById(id: number | null): void {
-    this.select([...this.parts].find((part) => part.id === id) ?? null);
+    this.select([...this.model.parts].find((part) => part.id === id) ?? null);
     this.changed();
   }
 
@@ -507,16 +391,16 @@ export class Viewport {
     );
     mesh.name = this.freeName(shape);
     mesh.castShadow = mesh.receiveShadow = true;
-    this.insert(mesh, this.model, [mesh]);
+    this.insert(mesh, this.model.root, [mesh]);
   }
 
   duplicate(): void {
     const part = this.selected;
-    if (!part?.parent) return;
+    if (!part?.parent || this.splitsRig(part)) return;
     const copy = cloneWithBones(part);
     const copies: THREE.Object3D[] = [];
     const pair = (from: THREE.Object3D, to: THREE.Object3D) => {
-      if (this.parts.has(from)) copies.push(to);
+      if (this.model.parts.has(from)) copies.push(to);
       from.children.forEach((child, index) => pair(child, to.children[index]!));
     };
     pair(part, copy);
@@ -528,7 +412,7 @@ export class Viewport {
   remove(): void {
     const part = this.selected;
     const parent = part?.parent;
-    if (!part || !parent) return;
+    if (!part || !parent || this.splitsRig(part)) return;
     this.run({
       redo: () => {
         this.select(null);
@@ -541,30 +425,31 @@ export class Viewport {
     });
   }
 
-  undo(): void {
-    if (this.position === 0) return;
-    this.steps[--this.position]!.undo();
-    this.refreshSelection();
-  }
-
-  redo(): void {
-    if (this.position === this.steps.length) return;
-    this.steps[this.position++]!.redo();
+  /** Undoes the last step (-1), or redoes the next one (1). */
+  travel(by: -1 | 1): void {
+    const step = this.steps[by < 0 ? this.position - 1 : this.position];
+    if (!step) return;
+    this.setPlaying(false);
+    if (by < 0) step.undo();
+    else step.redo();
+    this.position += by;
     this.refreshSelection();
   }
 
   setPlaying(playing: boolean): void {
     if (!this.mixer || playing === this.playing) return;
     this.playing = playing;
-    if (playing)
-      for (const clip of this.clips) this.mixer.clipAction(clip).play();
-    else this.mixer.stopAllAction(); // Back to the pose the file was made in.
+    if (playing) {
+      this.select(null);
+      for (const clip of this.model.clips) this.mixer.clipAction(clip).play();
+    } else this.mixer.stopAllAction(); // Back to the pose the file was made in.
     this.changed();
   }
 
   /** One turn around the model as a square video, ready to post. */
   async recordSpin(seconds = 6, size = 1080): Promise<Blob> {
-    const canvas = this.renderer.domElement;
+    const renderer = this.renderer!;
+    const canvas = renderer.domElement;
     const type =
       ["video/mp4;codecs=avc1.640028", "video/mp4", "video/webm"].find((mime) =>
         MediaRecorder.isTypeSupported(mime),
@@ -582,12 +467,12 @@ export class Viewport {
     this.recording = true;
     this.orbit.enabled = false;
     this.helpers.getObjectByName("grid")!.visible = false;
-    this.renderer.setPixelRatio(1);
-    this.renderer.setSize(size, size, false);
+    renderer.setPixelRatio(1);
+    renderer.setSize(size, size, false);
     this.camera.aspect = 1;
     this.camera.updateProjectionMatrix();
-    this.renderer.setClearColor(
-      cssColor(getComputedStyle(this.container).backgroundColor),
+    renderer.setClearColor(
+      cssColor(getComputedStyle(canvas.parentElement!).backgroundColor),
       1,
     );
     this.changed();
@@ -631,25 +516,11 @@ export class Viewport {
       this.recording = false;
       this.orbit.enabled = true;
       this.helpers.getObjectByName("grid")!.visible = true;
-      this.renderer.setClearColor(0, 0);
+      renderer.setClearColor(0, 0);
       this.camera.position.copy(cameraStart);
       this.sun.position.copy(sunStart);
       this.fit();
     }
-  }
-
-  dispose(): void {
-    this.loads += 1;
-    cancelAnimationFrame(this.frame);
-    this.resize.disconnect();
-    this.gizmo.dispose();
-    this.orbit.dispose();
-    this.release(this.scene);
-    this.scene.environment?.dispose();
-    this.renderer.dispose();
-    // Browsers keep only about 16 WebGL views alive, so give this one back now.
-    this.renderer.forceContextLoss();
-    this.renderer.domElement.remove();
   }
 
   // --- History ---
@@ -657,26 +528,15 @@ export class Viewport {
   private run(step: Step): void {
     step.redo();
     const last = this.steps[this.position - 1];
-    const now = performance.now();
-    if (
-      step.key &&
+    const at = performance.now();
+    const isSameDrag =
+      step.key !== undefined &&
       last?.key === step.key &&
-      now - last.at! < MERGE_MS &&
-      this.position === this.steps.length &&
-      // Merging into a saved step would hide that something changed.
-      this.position !== this.savedPosition &&
-      this.position !== this.exportedPosition
-    ) {
-      last.redo = step.redo;
-      last.at = now;
-    } else {
-      this.steps.length = this.position;
-      this.steps.push({ ...step, at: now });
-      this.position += 1;
-      // That version was undone and then edited away, so no undo leads back to it.
-      if (this.savedPosition >= this.position) this.savedPosition = -1;
-      if (this.exportedPosition >= this.position) this.exportedPosition = -1;
-    }
+      at - last.at! < MERGE_MS;
+    this.steps.length = isSameDrag ? this.position - 1 : this.position;
+    // Always a new object, because `saved` is recognized by identity.
+    this.steps.push({ ...step, undo: isSameDrag ? last.undo : step.undo, at });
+    this.position = this.steps.length;
     this.refreshSelection();
   }
 
@@ -685,7 +545,7 @@ export class Viewport {
     parent: THREE.Object3D,
     parts: THREE.Object3D[],
   ): void {
-    for (const part of parts) this.parts.add(part);
+    for (const part of parts) this.model.parts.add(part);
     this.run({
       redo: () => {
         parent.add(object);
@@ -715,13 +575,29 @@ export class Viewport {
     const visit = (object: THREE.Object3D) => {
       if (isMesh(object)) meshes.push(object);
       for (const child of object.children)
-        if (!this.parts.has(child)) visit(child);
+        if (!this.model.parts.has(child)) visit(child);
     };
     visit(part);
     return meshes;
   }
 
+  /** Taking half of a skeleton away breaks the model, so a rig goes as a whole or not at all. */
+  private splitsRig(part: THREE.Object3D): boolean {
+    const inside = new Set<THREE.Object3D>();
+    part.traverse((object) => inside.add(object));
+    let splits = false;
+    this.model.root.traverse((object) => {
+      const { skeleton } = object as THREE.SkinnedMesh;
+      splits ||= !!skeleton?.bones.some(
+        (bone) => inside.has(bone) !== inside.has(object),
+      );
+    });
+    return splits;
+  }
+
   private select(part: THREE.Object3D | null): void {
+    // An animation would pull the part back from every edit.
+    if (part) this.setPlaying(false);
     this.selected = part;
     for (const outline of this.outlines) {
       outline.removeFromParent();
@@ -758,7 +634,7 @@ export class Viewport {
   private placePivot(): void {
     const part = this.selected;
     if (!part) return;
-    this.model.updateMatrixWorld(true);
+    this.model.root.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(part);
     if (box.isEmpty()) part.getWorldPosition(this.pivot.position);
     else box.getCenter(this.pivot.position);
@@ -831,8 +707,8 @@ export class Viewport {
       );
       raycaster.setFromCamera(pointer, this.camera);
       let hit: THREE.Object3D | null =
-        raycaster.intersectObject(this.model, true)[0]?.object ?? null;
-      while (hit && !this.parts.has(hit)) hit = hit.parent;
+        raycaster.intersectObject(this.model.root, true)[0]?.object ?? null;
+      while (hit && !this.model.parts.has(hit)) hit = hit.parent;
       this.select(hit);
       this.changed();
     });
@@ -858,20 +734,21 @@ export class Viewport {
     if (this.playing)
       this.mixer?.update(Math.min((now - this.lastFrame) / 1000, 0.1));
     this.lastFrame = now;
-    this.model.updateMatrixWorld();
+    this.model.root.updateMatrixWorld();
     for (const outline of this.outlines) {
       outline.matrix.copy((outline.userData.of as THREE.Object3D).matrixWorld);
       outline.matrixWorldNeedsUpdate = true;
     }
-    this.renderer.render(this.scene, this.camera);
+    this.renderer?.render(this.scene, this.camera);
   }
 
   private fit(): void {
-    if (this.recording) return;
-    const { clientWidth: width, clientHeight: height } = this.container;
-    if (width === 0 || height === 0) return;
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-    this.renderer.setSize(width, height, false);
+    const { renderer } = this;
+    const { clientWidth: width = 0, clientHeight: height = 0 } =
+      renderer?.domElement.parentElement ?? {};
+    if (!renderer || this.recording || !width || !height) return;
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.setSize(width, height, false);
     this.outline.uniforms.size!.value.set(width, height);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
@@ -880,7 +757,7 @@ export class Viewport {
 
   /** Sizes the floor, the light and the shadow to the model. */
   private measure(): void {
-    const box = new THREE.Box3().setFromObject(this.model);
+    const box = new THREE.Box3().setFromObject(this.model.root);
     if (box.isEmpty())
       box.set(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 2, 1));
     const { center, radius } = box.getBoundingSphere(new THREE.Sphere());
@@ -989,11 +866,13 @@ export class Viewport {
     this.orbit.update();
   }
 
+  /** Frees what `root` holds on the graphics card. Drawing it again brings that back. */
   private release(root: THREE.Object3D): void {
     root.traverse((object) => {
-      if (!isMesh(object)) return;
-      object.geometry.dispose();
-      for (const material of [object.material].flat()) {
+      const { geometry, material: materials } = object as THREE.Mesh;
+      if (!geometry) return;
+      geometry.dispose();
+      for (const material of [materials].flat()) {
         for (const value of Object.values(material))
           if (value instanceof THREE.Texture) value.dispose();
         material.dispose();

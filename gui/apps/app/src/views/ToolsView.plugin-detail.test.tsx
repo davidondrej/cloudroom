@@ -1797,12 +1797,11 @@ describe("PluginDetail capability inventory", () => {
     for (const label of ["Running", "Restarting", "Stopped"]) {
       expect(serviceTableQueries.getByText(label)).toBeTruthy();
     }
-    expect(
-      serviceTableQueries.getByText("Running").getAttribute("class"),
-    ).toContain("animate-shine");
-    expect(
-      serviceTableQueries.getByText("Restarting").getAttribute("class"),
-    ).toContain("animate-shine");
+    for (const label of ["Running", "Restarting"]) {
+      expect(
+        serviceTableQueries.getByText(label).closest(".shine"),
+      ).not.toBeNull();
+    }
     const scheduleTable = within(schedules as HTMLElement);
     expect(scheduleTable.getByText("Scheduled jobs")).toBeTruthy();
     expect(scheduleTable.getByText("daily-cleanup")).toBeTruthy();
@@ -1828,12 +1827,7 @@ describe("PluginDetail capability inventory", () => {
     expect(
       scheduleTable
         .getAllByRole("img", { name: "Running" })
-        .some((element) =>
-          element
-            .querySelector('[data-icon="Clock"]')
-            ?.getAttribute("class")
-            ?.includes("animate-shine-icon"),
-        ),
+        .some((element) => element.querySelector('.shine [data-icon="Clock"]')),
     ).toBe(true);
   });
 

@@ -2,6 +2,8 @@
 
 import { cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router";
+import { OneClickScans } from "@/components/ActivationChecklist";
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
 import { PermissionModePicker } from "@/components/pickers/PermissionModePicker";
 import { usePromptBoxPermissionModePreference } from "@/hooks/thread-creation-options/persisted-selection-fields";
@@ -118,3 +120,37 @@ it("a plugin composer still asks for access after another field changes (#2166)"
   fireEvent.click(screen.getByRole("menuitem", { name: /Full Access/ }));
   await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/^null\|full\|explicit/));
 });
+
+it.each([
+  ["free", false, "Your first scan of each kind is free. Cyber computer checks are Mac only."],
+  ["pro", false, "Read only. Each scan ends with loops made for you. Cyber computer checks are Mac only."],
+  ["free", undefined, "Your first scan of each kind is free. Cyber computer checks are Mac only."],
+  ["free", true, "Your first scan of each kind is free."],
+  ["pro", true, "Read only. Each scan ends with loops made for you."],
+])(
+  "one-click scans footnote on %s with computerChecks=%s (#3758)",
+  (plan, computerChecks, expected) => {
+    const { queryClient, wrapper } = createQueryClientTestHarness({
+      queries: { staleTime: Infinity },
+    });
+    queryClient.setQueryData(["cloudroom-account"], { account: {}, plan });
+    queryClient.setQueryData(["cloudroom-activation"], {
+      steps: {},
+      started: 1,
+    });
+    queryClient.setQueryData(["one-click-scans", "agents"], []);
+    const scan = { used: false, thread: null };
+    queryClient.setQueryData(["one-click-scans", "state"], {
+      workflow: scan,
+      cyber: scan,
+      ...(computerChecks === undefined ? {} : { computerChecks }),
+    });
+    render(
+      <MemoryRouter>
+        <OneClickScans />
+      </MemoryRouter>,
+      { wrapper },
+    );
+    expect(screen.getByText(expected).textContent).toBe(expected);
+  },
+);

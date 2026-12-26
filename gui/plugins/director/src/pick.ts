@@ -51,6 +51,13 @@ export const SEEN_TTL_MS = 30 * 24 * 60 * 60_000;
 export const MAX_FOCUS_THREADS = 30;
 /** Child thread statuses that mean a parent is still actively waiting on subagent work. */
 export const LIVE_THREAD_STATUSES = new Set(["pending", "starting", "active", "stopping"]);
+/** How long a started scan waits for `scan-data` and its card. */
+export const SCAN_WINDOW_MS = 15 * 60_000;
+/** A scan started within the window. A start time ahead of `now` (a skewed clock) gets the same bound, so it never holds pings back for long. */
+export const scanOpen = (pending: { at: number } | null | undefined, now: number): boolean =>
+  pending != null && Math.abs(now - pending.at) <= SCAN_WINDOW_MS;
+/** A scan this ping saw that is past its window. Only that one may be cleared: a ping never erases a scan it didn't see. */
+export const scanExpired = (pending: { at: number } | null | undefined, now: number): boolean => pending != null && !scanOpen(pending, now);
 const MAX_SEEN_ENTRIES = 500;
 
 /** Keep recent seen timestamps, newest first, bounded in size. */

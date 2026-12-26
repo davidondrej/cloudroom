@@ -26,6 +26,18 @@ export function loopRun(text: string) {
   };
 }
 
+/** When a row came in: the time, with the date unless it was today. */
+export function rowTime(createdAt: number): string {
+  const date = new Date(createdAt);
+  return date.toLocaleString(undefined, {
+    ...(date.toDateString() === new Date().toDateString()
+      ? {}
+      : { month: "short", day: "numeric" }),
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
 /** A loop's or wake event's prompt as one quiet gray line, so it doesn't look like the user wrote it. Click shows it. */
 export function LoopRunMarker({
   run,
@@ -35,14 +47,7 @@ export function LoopRunMarker({
   createdAt: number;
 }) {
   const [open, setOpen] = useState(false);
-  const date = new Date(createdAt);
-  const time = date.toLocaleString(undefined, {
-    ...(date.toDateString() === new Date().toDateString()
-      ? {}
-      : { month: "short", day: "numeric" }),
-    hour: "numeric",
-    minute: "2-digit",
-  });
+  const time = rowTime(createdAt);
 
   return (
     <div className="w-full pt-3" data-message-column="">

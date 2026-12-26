@@ -4,7 +4,7 @@ import { basename, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { Command } from "commander";
-import { listSiteFiles, mimeFor, openNamedFile, uploadAll, uploadToR2 } from "@cloudroom/config/site-files";
+import { listSiteFiles, mimeFor, openNamedFile, uploadAll, uploadToStorage, type StoragePlace } from "@cloudroom/config/site-files";
 import { action } from "../action.js";
 import { cliFetch } from "../client.js";
 import { outputJson, type JsonOutputOptions } from "./helpers.js";
@@ -118,11 +118,11 @@ export function registerDeployCommands(program: Command, getUrl: () => string): 
 }
 
 type StorageOptions = JsonOutputOptions & { site?: string; key?: string; out?: string; replace?: boolean };
-type StorageReply = { key: string; text: string; url: string; uploadUrl: string; contentType: string };
+type StorageReply = StoragePlace & { text: string; url: string };
 
 /** The user's own private files (docs/scopes/storage-offering.md). With `--site`, a hosted website's public ones. */
 export function registerStorageCommands(program: Command, getUrl: () => string): void {
-  const storage = program.command("storage").description("Store private files up to 5 GB each, and pay only for what you store");
+  const storage = program.command("storage").description("Store private files up to 50 GB each, and pay only for what you store");
   const call = (action: string, opts: StorageOptions, body: Record<string, unknown> = {}) =>
     callHosting<StorageReply>(getUrl(), { action: `storage-${action}`, slug: opts.site, ...body }, opts.site ? "hosting" : "storage");
   const print = (opts: StorageOptions, reply: StorageReply) => { if (!outputJson(opts, reply)) console.log(reply.text); };
@@ -134,15 +134,14 @@ export function registerStorageCommands(program: Command, getUrl: () => string):
   add("put <file>", "Upload a file", async (file, opts) => {
     // Opened once: the size sent here and the bytes uploaded come from this same file.
     const source = await openNamedFile(resolve(file));
-    let key: string;
+    let place: StoragePlace;
     try {
-      const init = await call("init", opts, { key: opts.key ?? source.name, size: source.size, contentType: mimeFor(source.name), replace: opts.replace });
-      await uploadToR2(init.uploadUrl, source, init.contentType);
-      key = init.key;
+      place = await call("init", opts, { key: opts.key ?? source.name, size: source.size, contentType: mimeFor(source.name), replace: opts.replace, parts: true });
+      await uploadToStorage(place, source);
     } finally {
       await source.handle.close();
     }
-    return call("commit", opts, { key });
+    return call("commit", opts, { key: place.key, upload: place.upload, size: source.size });
   }).option("--key <name>", "Name to store it under, like clients/acme/cut-1.mp4").option("--replace", "Replace the stored file with this name").option(...SITE);
   add("get <key>", "Download a file", async (key, opts) => {
     const link = await call("link", opts, { key }), out = resolve(opts.out ?? basename(key)), res = await fetch(link.url);

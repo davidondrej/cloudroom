@@ -672,6 +672,9 @@ export class CloudLifecycle {
         await drainCloudSession(this.rt.host.db, client, thread.id, oldSession);
         // Core saved the new agent on the website, so the change goes nowhere from here.
         this.rt.quietly(thread.id, () => saveSwitch(started.session_id));
+        if (target.providerId !== thread.providerId) {
+          void this.rt.sandboxes.label(thread.id, { v: 2, harness: target.providerId, model: provider ? `${provider}/${model}` : model, ...(reasoning ? { reasoning } : {}) }).catch(() => {});
+        }
         this.rt.sandboxes.invalidateAutomations();
         continues.done = true;
         return true;

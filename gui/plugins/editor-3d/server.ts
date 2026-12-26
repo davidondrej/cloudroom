@@ -18,10 +18,11 @@ export const rpcContract = defineRpcContract({
   save: {
     input: fileSchema.extend({
       base64: z.string(),
-      /** The version on screen. Null: the file must not exist yet. */
+      /** The version the edits are based on. */
       expectedSha256: z.string().nullable(),
     }),
-    output: z.enum(["written", "conflict"]),
+    /** False: the file is newer than that, so nothing was written. */
+    output: z.boolean(),
   },
 });
 
@@ -38,11 +39,13 @@ const pillSchema = z.object({
   size: z.string().max(100),
   center: z.string().max(100),
   color: z.string().max(20).nullable(),
+  isUnsaved: z.boolean().optional(),
 });
 
 export default function editor3d(room: RoomPluginApi): void {
-  /** Null when this computer has no copy to write to, as in a Cloud thread. */
+  /** Null when the file can't be saved in place: not a .glb, or no copy on a computer, as in a Cloud thread. */
   async function locate({ path: file, source }: FileRef) {
+    if (!/\.glb$/i.test(file)) return null;
     const { threadId, environmentId, projectId, experimental_hostId } = source;
     if (threadId) {
       const thread = await room.sdk.threads.get({ threadId });
@@ -82,17 +85,16 @@ export default function editor3d(room: RoomPluginApi): void {
     canSave: async (file) => (await locate(file)) !== null,
     async save({ base64, expectedSha256, ...file }) {
       const target = await locate(file);
-      if (!target)
-        throw new Error(
-          "Files in a Cloud thread can't be saved from here yet.",
-        );
+      // How every .glb starts, so nothing else can ever replace a user's file.
+      if (!target || !base64.startsWith("Z2xURgIAAA"))
+        throw new Error("This file can't be saved in place.");
       const { outcome } = await room.sdk.files.write({
         ...target,
         content: base64,
         contentEncoding: "base64",
         expectedSha256,
       });
-      return outcome;
+      return outcome === "written";
     },
   });
 
@@ -108,14 +110,17 @@ export default function editor3d(room: RoomPluginApi): void {
     triggers: [],
     search: () => [],
     resolve(itemId) {
-      const { file, part, size, center, color } = pillSchema.parse(
+      const { file, part, size, center, color, isUnsaved } = pillSchema.parse(
         JSON.parse(itemId),
       );
       return {
         context: [
-          `The user clicked the part ${JSON.stringify(part)} in the 3D model ${JSON.stringify(file)}, open in the 3D Editor.`,
+          `The user points at the part ${JSON.stringify(part)} in the 3D model ${JSON.stringify(file)}, open in the 3D Editor.`,
           `Size: ${size}. Center: ${center}. Y is up.${color ? ` Color: ${color}.` : ""}`,
-          "Change that part in that file and keep the other parts and all names. The panel shows the new version when you finish.",
+          ...(isUnsaved
+            ? ["They have edits in the editor that are not in the file yet."]
+            : []),
+          "If you change the model, keep the other parts and all names. The panel shows the new version when you finish.",
         ].join("\n"),
       };
     },

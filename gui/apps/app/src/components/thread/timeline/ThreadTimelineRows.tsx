@@ -123,6 +123,7 @@ import {
 import { isBackgroundCommandTaskType } from "@cloudroom/domain";
 import { BackgroundCommandBubble } from "./BackgroundCommandBubble.js";
 import { LoopRunMarker, loopRun } from "./LoopRunMarker.js";
+import { RepoSyncRow, repoSyncNote } from "./RepoSyncRow.js";
 import { SandboxResizeNotice, sandboxResize } from "./SandboxResizeNotice.js";
 import {
   HermesLoginRow,
@@ -1214,6 +1215,10 @@ const ConversationRowContent = memo(function ConversationRowContent({
   const resize = row.role === "user" ? sandboxResize(row.text) : null;
   if (resize !== null) {
     return <SandboxResizeNotice resize={resize} />;
+  }
+  const syncNote = row.role === "user" ? repoSyncNote(row.text) : null;
+  if (syncNote !== null) {
+    return <RepoSyncRow note={syncNote} createdAt={row.createdAt} />;
   }
   if (row.role === "user") {
     const originKind = isForkSeedAnchorRow(row) ? threadOriginKind : null;

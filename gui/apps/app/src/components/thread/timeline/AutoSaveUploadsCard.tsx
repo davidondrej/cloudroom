@@ -16,7 +16,7 @@ import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 const BENEFITS = [
   "They stay after you delete a thread",
   "Any thread can use them",
-  "Up to 5 GB a file",
+  "Up to 50 GB a file",
   "Private to you. 60 credits per GB a month",
 ] as const;
 

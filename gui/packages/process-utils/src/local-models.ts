@@ -151,6 +151,21 @@ function effectiveManagedLlamaCtx(): number {
   return base;
 }
 
+/**
+ * The smaller window and reply cap a failed load stepped our llama.cpp server down
+ * to (#4372). Every start and restart uses that saved cap, so it holds whether or
+ * not a server runs now, and a stale pid file changes nothing. Null for any other
+ * endpoint or with no saved cap. Reads one file, never probes.
+ */
+export function managedLlamaWindowCap(
+  baseUrl: string,
+): { contextWindow: number; maxTokens: number } | null {
+  if (baseUrl !== `http://127.0.0.1:${LLAMACPP_PORT}/v1`) return null;
+  const ctx = effectiveManagedLlamaCtx();
+  if (ctx >= managedLlamaContextWindow()) return null;
+  return { contextWindow: ctx, maxTokens: localModelMaxTokens(ctx) };
+}
+
 async function saveManagedLlamaCtxCap(ctx: number): Promise<void> {
   await mkdir(localModelsRoot(), { recursive: true }).catch(() => {});
   await writeFile(managedLlamaCtxFile(), `${ctx}\n`).catch(() => {});

@@ -5,7 +5,7 @@ import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
 import { Miniflare, Response as MiniflareResponse } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { decodeFrame, encodeFrame, type Frame } from "@cloudroom/tunnel-contract";
+import { decodeFrame, encodeFrame, HEARTBEAT_REQUEST, HEARTBEAT_RESPONSE, type Frame } from "@cloudroom/tunnel-contract";
 import { OFFLINE_HEADER } from "./pages";
 import { GATE_AUTH_HEADER, GATE_MACHINE_ID_HEADER, MACHINE_CREDENTIAL_HEADER, PHONE_SESSION_HEADER, RELAY_SIGNAL_HEADER, SESSION_COOKIE, TUNNEL_SESSION_HEADER, TUNNEL_TARGET_HEADER } from "./protocol-headers";
 import { accountSignedOut, parseVisitorHost, readCookie, requestForTunnelDo, returnUrl, vpsRevoke } from "./worker";
@@ -1912,6 +1912,31 @@ describe("Cloudroom Connect relay", () => {
       closed,
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`events socket stayed open after revoke (readyState=${eventsWs.readyState})`)), 1000)),
     ]);
+  });
+
+  it("tells an account's background helpers to check now when a sandbox woke, never for other news, and only a signed-in one", async () => {
+    const connect = () => fetchRelay(`https://${BASE}/api/helper-events`, { headers: { upgrade: "websocket", authorization: DESKTOP_AUTH } });
+    const signedIn = website;
+    website = () => new MiniflareResponse(null, { status: 403 });
+    expect((await connect()).status).toBe(403);
+    website = signedIn;
+    const helper = (await connect()).webSocket!;
+    const heard: string[] = [];
+    helper.accept();
+    helper.addEventListener("message", (event) => { heard.push(String(event.data)); });
+    const closed = new Promise<void>((resolve) => { helper.addEventListener("close", () => { helper.close(); resolve(); }); });
+    const signal = (scope: string, path = "threads-changed") => fetchRelay(`https://${BASE}/api/${path}`, {
+      method: "POST", headers: { authorization: "Bearer signal-secret", "content-type": "application/json" }, body: JSON.stringify({ user_id: "user-1", scope }),
+    });
+    await signal("phones", "phones-changed");
+    await signal("all");
+    await signal("woke");
+    await expect.poll(() => heard).toEqual(["check"]);
+    helper.send(HEARTBEAT_REQUEST);
+    await expect.poll(() => heard.at(-1)).toBe(HEARTBEAT_RESPONSE);
+    // Every sign-out of the account's devices ends it. A helper still signed in just connects again.
+    await fetchRelay(`https://${BASE}/api/phone-sessions/revoke`, { method: "POST", headers: { authorization: `Bearer ${credential}` } });
+    await closed;
   });
 
   it("falls back to edge ASSETS when an online Mac returns 404 for a content-hashed /assets/* file", async () => {

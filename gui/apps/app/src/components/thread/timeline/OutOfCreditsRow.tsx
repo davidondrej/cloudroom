@@ -83,6 +83,7 @@ export function OutOfCreditsRow({
           </>
         )}
       </div>
+      {!paying && plan && !plan.startsWith("business") && <p className="pl-7 text-sm text-muted-foreground">Keep auto top-up on when you pay, so your agents don't stop again.</p>}
       {error ? (
         <p role="alert" className="-mt-1 pl-7 text-xs text-destructive">
           {error.message.replace(/^HTTP \d+: /, "")}

@@ -42,8 +42,8 @@ export function createLastKnownCache<T>({
     keys.forEach((key) => storage.removeItem(key));
 
   function tidy(storage: Storage, accessed: string, writing = false): void {
-    // Looking through every stored key is slow, so an unlimited cache does it only once.
-    if (cleaned && limit === Infinity) return;
+    // Looking through every stored key is slow. After the first time, only a write can go over the limit.
+    if (cleaned && (!writing || limit === Infinity)) return;
     const keys = Object.keys(storage);
     if (!cleaned) {
       cleaned = true;

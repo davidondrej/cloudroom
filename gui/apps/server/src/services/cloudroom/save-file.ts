@@ -4,9 +4,9 @@ import { homedir, tmpdir } from "node:os";
 import { basename, extname, isAbsolute, parse } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { lookupMimeType } from "@cloudroom/config/mime-types";
-import { openThreadFile, uploadToR2 } from "@cloudroom/config/site-files";
+import { openThreadFile, uploadToStorage, type StoragePlace } from "@cloudroom/config/site-files";
 import { getEnvironment, getProject, getProjectSourceByHost, listStoredEventRows } from "@cloudroom/db";
-import { PERSONAL_PROJECT_ID, storedFileKey } from "@cloudroom/domain";
+import { PERSONAL_PROJECT_ID, STORED_FILE_LIMIT_BYTES, storedFileKey } from "@cloudroom/domain";
 import { isPathWithinDirectory } from "@cloudroom/process-utils";
 import type { AttachmentBatchSave, ThreadFileSave } from "@cloudroom/sdk";
 import { z } from "zod";
@@ -110,7 +110,7 @@ const OPEN_FILES = String.raw`find /proc/[0-9]*/fd -type l -printf '%l\n' 2>/dev
  *  can be full. */
 const BIG_FILES = String.raw`disk=$(stat -c %d .)
 open=$(${OPEN_FILES})
-find "$PWD" "$HOME" /repos /tmp -xdev \( -name .git -o -name node_modules -o -path "$HOME/.*" \) -prune -o -type f -size +500000000c -size -5000000001c -printf '%D %s %p\n' 2>/dev/null | sort -u | while read -r on size path; do
+find "$PWD" "$HOME" /repos /tmp -xdev \( -name .git -o -name node_modules -o -path "$HOME/.*" \) -prune -o -type f -size +500000000c -size -${STORED_FILE_LIMIT_BYTES + 1}c -printf '%D %s %p\n' 2>/dev/null | sort -u | while read -r on size path; do
   [ "$on" = "$disk" ] && ! printf '%s\n' "$open" | grep -qxF -- "$path" && ! git -C "$(dirname "$path")" ls-files --error-unmatch -- "$path" >/dev/null 2>&1 && echo "$size $path"
 done
 true`;
@@ -158,7 +158,7 @@ async function upload(deps: AppDeps, thread: Thread, path: string, save: Uploadi
     // The name these bytes went up under before: in a save, or in a move that couldn't finish.
     const sentAs = save.sent && save.version?.size === version.size && save.version.changedAt === version.changedAt ? save.key : null;
     Object.assign(save, { version, key: null, sent: false });
-    const key = await store(deps, thread, path, version, async (url, type) => { await sendFromSandbox(deps, thread.id, path, url, type, onPercent); save.sent = true; }, save.move ? sentAs : undefined);
+    const key = await store(deps, thread, path, version, async (place) => { await sendFromSandbox(deps, thread.id, path, version.size, place, onPercent); save.sent = true; }, save.move ? sentAs : undefined);
     save.sent ||= key === sentAs;
     return key;
   }
@@ -170,34 +170,36 @@ async function upload(deps: AppDeps, thread: Thread, path: string, save: Uploadi
   if (!file) throw new ApiError(409, "file_linked", "This file moved, or it is a link to another one, so it can’t be saved.");
   try {
     save.version = { size: file.size, changedAt: file.changedAt };
-    return await store(deps, thread, path, save.version, (url, type) => uploadToR2(url, file, type, (bytes) => onPercent(bytes / file.size * 100)));
+    return await store(deps, thread, path, save.version, (place) => uploadToStorage(place, file, (bytes) => onPercent(bytes / file.size * 100)));
   } finally {
     await file.handle.close();
   }
 }
 
 /** Sends the file to its place in storage, unless it is there already. */
-async function store(deps: AppDeps, thread: Thread, path: string, version: Version, send: (url: string, contentType: string) => Promise<void>, sentAs?: string | null): Promise<string> {
+async function store(deps: AppDeps, thread: Thread, path: string, version: Version, send: (place: StoragePlace) => Promise<void>, sentAs?: string | null): Promise<string> {
   const { key, upload } = await placeInStorage(deps, thread.projectId, basename(path), version, sentAs);
   if (!upload) return key;
-  await send(upload.url, upload.contentType);
-  const stored = await hostingRequest<{ size: number }>(deps, { action: "storage-commit", key }, "storage");
-  if (stored.size !== version.size) throw new Error("The stored file has another size");
+  await send(upload);
+  await commitStored(deps, upload, version.size);
   return key;
+}
+
+/** Tells the website the whole file was sent. It joins one that went up in parts. */
+export async function commitStored(deps: AppDeps, { key, upload }: StoragePlace, size: number): Promise<void> {
+  const stored = await hostingRequest<{ size: number }>(deps, { action: "storage-commit", key, upload, size }, "storage");
+  if (stored.size !== size) throw new Error("The stored file has another size");
 }
 
 /** Takes a name in the project's folder. Another file is never replaced: like Save to Downloads, a taken name gets a
  *  number. A file already in storage, and not changed since, isn't sent again: its `upload` is null. A move deletes the
  *  original, so for one that isn't enough: only the name it went up under before (`sentAs`), if it's still there. */
-export async function placeInStorage(deps: AppDeps, projectId: string, name: string, { size, changedAt }: Version, sentAs?: string | null): Promise<{ key: string; upload: { url: string; contentType: string } | null }> {
+export async function placeInStorage(deps: AppDeps, projectId: string, name: string, { size, changedAt }: Version, sentAs?: string | null): Promise<{ key: string; upload: StoragePlace | null }> {
   const clean = (text: string) => text.replace(/[\\/\p{Cc}]+/gu, "-");
   const project = projectId === PERSONAL_PROJECT_ID ? undefined : getProject(deps.db, projectId)?.name, file = clean(name);
   const end = extname(file), start = `${project ? `${clean(project)}/` : ""}${file.slice(0, file.length - end.length)}`;
   const ask = <T>(body: Record<string, unknown>) => hostingRequest<T>(deps, body, "storage");
-  const init = async (key: string) => {
-    const { uploadUrl: url, contentType } = await ask<{ uploadUrl: string; contentType: string }>({ action: "storage-init", key, size, contentType: lookupMimeType(file) || "application/octet-stream" });
-    return { key, upload: { url, contentType } };
-  };
+  const init = async (key: string) => ({ key, upload: await ask<StoragePlace>({ action: "storage-init", key, size, contentType: lookupMimeType(file) || "application/octet-stream", parts: true }) });
   return init(`${start}${end}`).catch(async (error: unknown) => {
     if (!(error instanceof ApiError) || error.status !== 409) throw error;
     const { files } = await ask<{ files: { key: string; size: number; modified_at: string }[] }>({ action: "storage-list" });
@@ -210,8 +212,23 @@ export async function placeInStorage(deps: AppDeps, projectId: string, name: str
   });
 }
 
-/** The sandbox uploads its own file. Its progress is read from curl's log, kept in memory: the disk can be full. */
-async function sendFromSandbox(deps: AppDeps, threadId: string, path: string, url: string, contentType: string, onPercent: (percent: number) => void): Promise<void> {
+/** The sandbox uploads its own file. */
+async function sendFromSandbox(deps: AppDeps, threadId: string, path: string, size: number, { uploadUrl, uploadUrls = [], partBytes = size, contentType }: StoragePlace, onPercent: (percent: number) => void): Promise<void> {
+  if (uploadUrl) return sendWhole(deps, threadId, path, uploadUrl, contentType, onPercent);
+  // Each part is held in memory, as the disk can be full, and sent again if it drops.
+  for (const [index, url] of uploadUrls.entries()) {
+    const command = `dd if=${quote(path)} iflag=skip_bytes,count_bytes bs=1M skip=${index * partBytes} count=${partBytes} status=none | curl -gfsS -o /dev/null --speed-time 30 --speed-limit 1 -X PUT -H 'content-type: application/octet-stream' --data-binary @- ${quote(url)}`;
+    for (let tries = 1; ; tries++) {
+      const failed = await cloudroom(deps).runOnVm({ command }, threadId, AbortSignal.timeout(UPLOAD_MS)).then(({ code }) => (code === 0 ? null : new Error("The sandbox did not upload the file")), (error: unknown) => error);
+      if (!failed) break;
+      if (tries === 3) throw failed;
+    }
+    onPercent((index + 1) / uploadUrls.length * 100);
+  }
+}
+
+/** One request for the whole file. Its progress is read from curl's log, kept in memory: the disk can be full. */
+async function sendWhole(deps: AppDeps, threadId: string, path: string, url: string, contentType: string, onPercent: (percent: number) => void): Promise<void> {
   const log = `log=$([ -w /dev/shm ] && echo /dev/shm || echo /tmp)/cloudroom-save-${randomUUID()}`, started = Date.now();
   const run = (command: string, keep = false) => cloudroom(deps).runOnVm({ command: `${log}; ${command}`, keep }, threadId, AbortSignal.timeout(keep ? UPLOAD_MS : 5_000));
   const curl = `curl -gf --progress-bar -o /dev/null --retry 2 --retry-all-errors --speed-time 30 --speed-limit 1 -T ${quote(path)} -H ${quote(`content-type: ${contentType}`)} ${quote(url)}`;
@@ -336,11 +353,10 @@ async function uploadAttachmentBatch(
     for (const { file, name } of opened) {
       const { key, upload } = await placeInStorage(deps, projectId, name, { size: file.size, changedAt: file.changedAt });
       if (upload) {
-        await uploadToR2(upload.url, file, upload.contentType, (sent) => {
+        await uploadToStorage(upload, file, (sent) => {
           state.percent = Math.min(99, Math.floor(((completedBytes + sent) / totalBytes) * 100));
         });
-        const stored = await hostingRequest<{ size: number }>(deps, { action: "storage-commit", key }, "storage");
-        if (stored.size !== file.size) throw new Error("The stored file has another size");
+        await commitStored(deps, upload, file.size);
       }
       completedBytes += file.size;
       state.saved += 1;

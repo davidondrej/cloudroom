@@ -33,10 +33,11 @@ export function macHarnessVersions(): Promise<HarnessVersions> {
 export function startClaudeVersionSync(deps: AppDeps, vm: () => Promise<CloudroomClient>): void {
   let reported: string | undefined;
   const sync = async () => {
-    const version = (await macHarnessVersions()).claude;
-    if (!version) return;
     try {
-      const result = await (await vm()).matchClaudeVersion(version);
+      const client = await vm(); // Throws without a VM, before any CLI starts.
+      const version = await versionOf(claudeBinary());
+      if (!version) return;
+      const result = await client.matchClaudeVersion(version);
       const problem = result.error ? `${result.state}: ${result.error}` : undefined;
       if (problem && problem !== reported) deps.logger?.warn({ target: version, state: result.state, error: result.error }, "Cloud Claude Code version could not match this Mac");
       reported = problem;

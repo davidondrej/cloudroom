@@ -10,7 +10,7 @@ import { useIsNativeBrowserViewShown } from "@/hooks/useBrowserDimmingModal";
 import { useReleaseNotes } from "@/lib/popups";
 import { getAppSurface } from "@/lib/shell/surface";
 
-/** On screen for less than this, the card was a glimpse, and comes back. */
+/** Seen for less than this, the card was a glimpse, and comes back. The clock starts at the first mouse move, click, or key. */
 const READ_MS = 3_000;
 const CLOSE_MS = 250;
 const ROW = "text-[13px] leading-[18px] duration-300 animate-in fade-in-0 slide-in-from-bottom-1 fill-mode-backwards";
@@ -34,8 +34,11 @@ export function ReleaseNotesCard() {
   const leave = useCallback(() => { setGone(true); dismiss(); }, [dismiss]);
   useEffect(() => {
     if (!shows) return;
-    const since = Date.now();
-    return () => { if (Date.now() - since > READ_MS) leave(); };
+    let since = Infinity;
+    const stop = new AbortController();
+    const here = () => { since = Math.min(since, Date.now()); };
+    for (const type of ["pointermove", "pointerdown", "keydown"]) window.addEventListener(type, here, { capture: true, once: true, signal: stop.signal });
+    return () => { stop.abort(); if (Date.now() - since > READ_MS) leave(); };
   }, [shows, leave]);
   if (!shows) return null;
   const { version, fixed, lines } = notes;

@@ -809,7 +809,8 @@ class Core:
 
 
 AWAKE = {'at': 0.0, 'checked': 0.0, 'key': None, 'list': [], 'blocked': 0, 'every': 60.0, 'lock': threading.Lock(),
-         'seen': 0.0, 'told': 0.0}
+         'seen': 0.0, 'since': 0.0, 'told': 0.0, 'online': None,  # tell_back
+         'push': None, 'live': False, 'slow': 0.0}  # listen: where to connect, whether it is, and the timer meanwhile
 # Default poll when the server omits recheck_ms; clamped to [30s, 30m]. Idle helpers with Mac access off back off to 15m.
 # The app touches `woke` after any wake, so new sandboxes still show up immediately.
 AWAKE_SECONDS = 60
@@ -887,20 +888,59 @@ def issuer(url):
 
 
 def tell_back(config, url, headers):
-    """After a good check: tells the website once this computer has been awake and online for a minute, so Cloud threads
-    waiting for it continue (ADR 20261217-233500). A sleeping laptop wakes only for seconds. Again each hour, in case one
-    was missed."""
+    """Each pass while the last check worked, however rare checks are: tells the website once this computer has been awake
+    and online for a minute, so Cloud threads waiting for it continue (ADR 20261217-233500). A sleeping laptop wakes only
+    for seconds. Again each hour, in case one was missed."""
     now = time.time()
-    gap = now - AWAKE['seen']
-    if 0 <= gap < 45:
-        return
-    AWAKE['seen'] = now
-    if not 0 <= gap < 2 * AWAKE_SECONDS:  # It slept, was offline or just started.
-        AWAKE['told'] = 0.0
-    elif now - AWAKE['told'] >= 3600 and not dark_wake():
+    gap, AWAKE['seen'] = now - AWAKE['seen'], now
+    if not 0 <= gap < 45:  # It slept, was offline or just started.
+        AWAKE.update(since=now, told=0.0)
+    elif now - AWAKE['since'] >= AWAKE_SECONDS and now - AWAKE['told'] >= 3600 and not dark_wake():
+        AWAKE['told'] = now - 3600 + AWAKE_SECONDS  # One that fails is sent again in a minute.
         with contextlib.suppress(OSError, ValueError):
             control(url, {'action': 'back', 'device': config['device']}, 'POST', headers)
             AWAKE['told'] = now
+
+
+def recheck_seconds(answer):
+    recheck = answer.get('recheck_ms')
+    valid = isinstance(recheck, (int, float)) and not isinstance(recheck, bool) and recheck > 0
+    return max(AWAKE_MIN_SECONDS, min(AWAKE_MAX_SECONDS, recheck / 1000.0)) if valid else AWAKE_SECONDS
+
+
+HEARTBEAT, QUIET_SECONDS = b'\x81\x86\0\0\0\0bbt:hb', 30  # tunnel-contract's heartbeat, as a WebSocket frame.
+
+
+def listen(folder):
+    """Keeps one quiet connection to our relay, so this computer hears at once that a sandbox woke or needs it: `check` touches
+    `woke`, as the app does. While it is down, checks keep their usual timer.
+    Only while the app's `relay` file is there: Remote access off means no relay connection at all."""
+    delay, allowed = 5, folder / 'relay'
+    while True:
+        time.sleep(random.uniform(0, delay))
+        url, key = AWAKE['push'], AWAKE['key']
+        if not url or not allowed.exists():
+            continue
+        delay = min(delay * 2, 600)
+        try:
+            status, remote, _ = upgrade(url, {'Authorization': 'Basic ' + base64.b64encode(':'.join(key).encode()).decode(),
+                                              'Sec-WebSocket-Version': 13, 'Sec-WebSocket-Key': base64.b64encode(os.urandom(16)).decode()})
+            with remote:
+                remote.settimeout(QUIET_SECONDS)
+                data, heard, AWAKE['live'] = b'check', True, status == b'101'
+                while data and AWAKE['live'] and AWAKE['key'] == key and allowed.exists():
+                    delay = 120  # After a relay deploy, helpers come back spread over two minutes.
+                    if b'check' in data:
+                        (folder / 'woke').touch()
+                    try:
+                        data, heard = remote.recv(4096), True
+                    except socket.timeout:  # The relay answers a heartbeat, a dead connection doesn't. (No TimeoutError before Python 3.10.)
+                        AWAKE['live'], data, heard = heard, b'quiet', False
+                        remote.sendall(HEARTBEAT)
+        except (OSError, ValueError):
+            pass
+        finally:
+            AWAKE['live'] = False
 
 
 def cores(config):
@@ -919,12 +959,13 @@ def cores(config):
         nudged = False
         with contextlib.suppress(OSError):
             nudged = woke.stat().st_mtime > AWAKE['checked']
-        due = AWAKE['key'] != (account, token) or nudged or time.monotonic() - AWAKE['at'] >= AWAKE['every']
+        every = max(AWAKE['every'], AWAKE['slow']) if AWAKE['live'] else AWAKE['every']
+        due = AWAKE['key'] != (account, token) or nudged or time.monotonic() - AWAKE['at'] >= every
         # While something fails, reread the proxy setting every 30 s and before each new list.
         if PROBLEMS and (due or time.monotonic() - NET['at'] >= NETWORK_SECONDS):
             network()
         if due:
-            AWAKE.update(at=time.monotonic(), checked=time.time(), key=(account, token), every=AWAKE_SECONDS)
+            AWAKE.update(at=time.monotonic(), checked=time.time(), key=(account, token), every=AWAKE_SECONDS, slow=0.0, online=None)
             try:
                 uuid.UUID(account)
                 credential = base64.b64encode((account + ':' + token).encode()).decode()
@@ -936,13 +977,12 @@ def cores(config):
                     if not isinstance(origin, str) or not isinstance(secret, str) or not (thread is None or isinstance(thread, str)):
                         raise ValueError('Invalid sandbox list entry')
                     parsed.append((origin, secret, thread))
-                recheck = listed.get('recheck_ms')
-                every = max(AWAKE_MIN_SECONDS, min(AWAKE_MAX_SECONDS, recheck / 1000.0)) if isinstance(recheck, (int, float)) and not isinstance(recheck, bool) and recheck > 0 else AWAKE_SECONDS
+                every, push = recheck_seconds(listed), listed.get('push')
                 if not parsed and (saved_level(config) or mac_level(config)) == 'off':
                     every = max(every, AWAKE_IDLE_SECONDS)
-                AWAKE.update(list=parsed, every=every, blocked=0)
+                push = push if isinstance(push, dict) and str(push.get('url')).startswith(('https://', 'http://127.0.0.1:')) else None
+                AWAKE.update(list=parsed, every=every, blocked=0, online=(url + 'automations', headers), push=push and push['url'], slow=recheck_seconds(push or {}))
                 PROBLEMS.pop('sandboxes', None)
-                tell_back(config, url + 'automations', headers)
             except (OSError, ValueError, KeyError, TypeError) as error:
                 # Keep the last list. A request that never reached our servers is retried in 10-20 s, at random so Macs
                 # never line up after an outage; that costs our servers nothing (db-load-budget). Others wait a minute.
@@ -952,6 +992,8 @@ def cores(config):
                 # Under the lock, so a status written meanwhile never misses it. A certificate failure first probes the
                 # website, once per run.
                 PROBLEMS['sandboxes'] = describe('list', error, connection.get('websiteUrl') or 'https://www.cloudroom.dev')
+        if AWAKE['online']:
+            tell_back(config, *AWAKE['online'])
         awake = list(AWAKE['list'])
     if nudged:
         with NUDGE:
@@ -1188,6 +1230,24 @@ def reachable(path):
     return path in RELAYS if WINDOWS else path.exists()
 
 
+def upgrade(url, headers, protocol='websocket'):
+    """Asks `url` to switch protocols: the answer's status, the open socket, and any bytes already read past the headers."""
+    url = urllib.parse.urlsplit(url)
+    remote = socket.create_connection((url.hostname, url.port or (443 if url.scheme == 'https' else 80)), timeout=10)
+    if url.scheme == 'https':
+        remote = tls().wrap_socket(remote, server_hostname=url.hostname)
+    headers = ''.join(f'{key}: {value}\r\n' for key, value in {'User-Agent': USER_AGENT, **headers}.items())
+    remote.sendall(f'GET {url.path}?{url.query} HTTP/1.1\r\nHost: {url.netloc}\r\nConnection: Upgrade\r\nUpgrade: {protocol}\r\n{headers}\r\n'.encode())
+    head = b''
+    while b'\r\n\r\n' not in head:
+        chunk = remote.recv(4096)
+        if not chunk or len(head) > 16384:
+            raise OSError('Preview tunnel closed')
+        head += chunk
+    head, rest = head.split(b'\r\n\r\n', 1)
+    return b''.join(head.split(b'\r\n', 1)[0].split()[1:2]), remote, rest
+
+
 class Relay:
     """Sandbox previews (no SSH): each local connection becomes an HTTPS upgrade to the sandbox core, which
     joins it to the agent's port. It mimics the SSH process interface the tunnel code expects."""
@@ -1231,26 +1291,13 @@ class Relay:
             return self.connect('cloudroom-tunnel')
 
     def connect(self, protocol):
-        url = urllib.parse.urlsplit(self.core.url)
-        remote = socket.create_connection((url.hostname, url.port or (443 if url.scheme == 'https' else 80)), timeout=10)
-        if url.scheme == 'https':
-            remote = tls().wrap_socket(remote, server_hostname=url.hostname)
-        headers = ''.join(f'{key}: {value}\r\n' for key, value in {'User-Agent': USER_AGENT, **self.core.headers}.items())
-        remote.sendall(f'GET /v1/previews/{self.port}/tunnel?device={self.device} HTTP/1.1\r\nHost: {url.netloc}\r\n'
-                       f'Connection: Upgrade\r\nUpgrade: {protocol}\r\n{headers}\r\n'.encode())
-        head = b''
-        while b'\r\n\r\n' not in head:
-            chunk = remote.recv(4096)
-            if not chunk or len(head) > 16384:
-                raise OSError('Preview tunnel closed')
-            head += chunk
-        status, rest = head.split(b'\r\n', 1)[0].split(), head.split(b'\r\n\r\n', 1)[1]
-        self.refused = status[1:2] != [b'409']
-        if len(status) >= 2 and status[1] == b'400':
+        status, remote, rest = upgrade(f'{self.core.url}/v1/previews/{self.port}/tunnel?device={self.device}', self.core.headers, protocol)
+        self.refused = status != b'409'
+        if status == b'400':
             remote.close()
             raise PermissionError('Preview tunnel protocol refused')
-        self.down = status[1:2] == [b'409']
-        if len(status) < 2 or status[1] != b'101':
+        self.down = status == b'409'
+        if status != b'101':
             raise OSError('Preview tunnel refused')
         remote.settimeout(None)
         return remote, rest
@@ -2433,7 +2480,8 @@ class MacJobs:
                         streams[key].start()
             with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
                 self.end_unwanted()  # Also when the list failed: it ends only what no listed stream keeps.
-            time.sleep(5)
+            with NUDGE:
+                NUDGE.wait(5)
 
     def end_unwanted(self):
         """Ends each read-only command whose core's stream ended (Mac access Off, sign-out, or a sandbox no longer awake),
@@ -2905,6 +2953,7 @@ def run(folder):
         claim(folder, lock)  # Before Mac jobs, so a second helper never takes any.
         jobs = MacJobs(folder)
         threading.Thread(target=jobs.serve, daemon=True).start()
+        threading.Thread(target=listen, args=(folder,), daemon=True).start()
         try:
             while True:
                 if dark_wake():

@@ -1328,7 +1328,7 @@ class CloudServer {
       const seq = ++this.uncensoredSeq;
       try {
         const value = await cloudApi.uncensored(
-          action === "accept" ? { action: "accept" } : {},
+          action === "status" ? {} : { action },
           request.signal,
         );
         if (seq === this.uncensoredSeq) {

@@ -211,6 +211,76 @@ class ControlTests(unittest.TestCase):
                     self.assertEqual(preview.cores(config), [])
 
 
+class PushTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.folder)
+        for patch in (mock.patch.dict(preview.AWAKE, {'at': 0.0, 'checked': 0.0, 'key': None, 'list': [], 'seen': 0.0, 'told': 0.0, 'online': None, 'push': None, 'live': False}),
+                      mock.patch.dict(preview.PROBLEMS, {}, clear=True), mock.patch.object(preview, 'dark_wake', return_value=False)):
+            patch.start(); self.addCleanup(patch.stop)
+        account = str(uuid.uuid4())
+        connection = self.folder / 'connection.json'
+        connection.write_text(json.dumps({'account': {'id': account}, 'sandboxToken': 'desktop-token', 'url': ''})); connection.chmod(0o600)
+        self.config = {'connectionFile': str(connection), 'binding': ['', account], 'device': 'd' * 32}
+        (self.folder / 'cloudroom-preview').mkdir()
+
+    def until(self, done):
+        end = time.monotonic() + 10
+        while not done():
+            self.assertLess(time.monotonic(), end, 'timed out')
+            time.sleep(.01)
+
+    def test_the_relays_line_finds_a_restarted_sandbox_at_once_and_a_dropped_one_restores_the_minute_check(self):
+        relay, folder = socket.create_server(('127.0.0.1', 0)), self.folder / 'cloudroom-preview'
+        self.addCleanup(relay.close); relay.settimeout(10)
+        push = {'url': f'http://127.0.0.1:{relay.getsockname()[1]}/api/helper-events', 'recheck_ms': 600_000}
+        answer = {'sandboxes': [{'origin': 'http://127.0.0.1:9', 'token': 'before', 'thread': 'thr_a'}], 'recheck_ms': 60_000, 'push': push}
+        tokens = lambda: [core.headers['Authorization'] for core in preview.cores(self.config)]
+        with mock.patch.object(preview, 'control', side_effect=lambda *_: answer) as control, mock.patch.object(preview, 'QUIET_SECONDS', .2), \
+                mock.patch.object(preview.random, 'uniform', return_value=.01):
+            self.assertEqual(tokens(), ['Bearer before'])
+            threading.Thread(target=preview.listen, args=(folder,), daemon=True).start()
+            time.sleep(.1)
+            self.assertFalse(preview.AWAKE['live'])  # Remote access is off: no `relay` file, no connection.
+            (folder / 'relay').touch()
+            line, _ = relay.accept()
+            self.assertIn(b'Authorization: Basic ', line.recv(4096))
+            line.sendall(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n')
+            self.until(lambda: (folder / 'woke').exists())
+            tokens(); asked = control.call_count
+            preview.AWAKE['at'] -= 120  # Two quiet minutes: the line is up, so no check is due.
+            tokens(); self.assertEqual(control.call_count, asked)
+            self.assertEqual(line.recv(64), preview.HEARTBEAT); line.sendall(b'\x81\x0abbt:hb-ack\x89\0')  # Its answer, and a ping: no news.
+            time.sleep(.1); tokens(); self.assertEqual(control.call_count, asked)
+            answer['sandboxes'][0]['token'] = 'after'  # The sandbox restarted with a new token.
+            line.sendall(b'\x81\x05check')
+            self.until(lambda: tokens() == ['Bearer after'])
+            (folder / 'relay').unlink()
+            self.until(lambda: not preview.AWAKE['live'])  # No answer to the next heartbeat, or Remote access off.
+            asked = control.call_count
+            preview.AWAKE['at'] -= 120
+            tokens(); self.assertEqual(control.call_count, asked + 1)
+
+    def test_the_computer_is_back_after_a_minute_awake_however_rare_checks_are(self):
+        backs, clock = [], [1_000_000.0]
+        def control(url, body, *_):
+            if body['action'] == 'back':
+                backs.append(clock[0])
+                if len(backs) == 1:
+                    raise OSError('The website is down')
+            return {'sandboxes': [], 'recheck_ms': 1_800_000}
+        def passes(seconds):
+            for _ in range(seconds // 10):
+                clock[0] += 10; preview.cores(self.config)
+        with mock.patch.object(preview, 'control', side_effect=control), mock.patch.object(preview.time, 'time', side_effect=lambda: clock[0]):
+            passes(50); self.assertEqual(backs, [])
+            passes(60); self.assertEqual(len(backs), 1)
+            passes(60); self.assertEqual(len(backs), 2)  # Tried again once, not at every pass.
+            clock[0] += 8 * 3600  # Asleep overnight, but for a few seconds.
+            passes(20); clock[0] += 600
+            passes(50); self.assertEqual(len(backs), 2)
+            passes(60); self.assertEqual(len(backs), 3)
+
+
 class UpstreamTimeoutTests(unittest.TestCase):
     @unittest.skipIf(sys.platform == 'win32', 'Unix sockets')
     def test_connect_to_a_full_socket_times_out(self):

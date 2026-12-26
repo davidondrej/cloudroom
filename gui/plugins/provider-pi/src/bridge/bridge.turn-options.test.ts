@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -13,6 +13,33 @@ import {
 } from "./test-support.js";
 
 const TURN_OPTIONS_TEST_TIMEOUT_MS = 60_000;
+
+// No local servers run in tests; the #4372 cases register local models and count discovery.
+const local = vi.hoisted(() => ({
+  env: undefined as string | undefined,
+  discovery: 0,
+}));
+vi.mock("./local-providers.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./local-providers.js")>()),
+  buildPiLocalProvidersEnv: async () => {
+    local.discovery += 1;
+    return local.env;
+  },
+}));
+vi.mock("./catalog.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./catalog.js")>();
+  const counted =
+    <A extends unknown[], R>(call: (...args: A) => R) =>
+    (...args: A) => {
+      local.discovery += 1;
+      return call(...args);
+    };
+  return {
+    ...actual,
+    getPiCatalog: counted(actual.getPiCatalog),
+    peekPiCatalog: counted(actual.peekPiCatalog),
+  };
+});
 
 const MINI = {
   ...FULL_PERMISSION_OPTIONS,
@@ -38,6 +65,8 @@ beforeEach(async () => {
 }, 30_000);
 
 afterEach(async () => {
+  local.env = undefined;
+  local.discovery = 0;
   await harness.teardown();
 }, 30_000);
 
@@ -87,6 +116,107 @@ function turnStart(
     options,
   });
 }
+
+/** Our llama.cpp server and LM Studio, each serving 32K models, then a saved 4K step-down cap. */
+function registerLocalModels(): () => void {
+  const dir = join(harness.workspaceDir, "local-models");
+  mkdirSync(dir);
+  vi.stubEnv("ROOM_LOCAL_MODELS_DIR", dir);
+  const model = (id: string) => ({
+    id,
+    name: id,
+    contextWindow: 32768,
+    maxTokens: 8192,
+  });
+  local.env = JSON.stringify([
+    {
+      id: "llamacpp",
+      baseUrl: "http://127.0.0.1:9931/v1",
+      apiKey: "llamacpp",
+      models: [model("qwen.gguf"), model("gemma.gguf")],
+    },
+    {
+      id: "lmstudio",
+      baseUrl: "http://127.0.0.1:1234/v1",
+      apiKey: "lm-studio",
+      models: [model("lms.gguf")],
+    },
+  ]);
+  return () => writeFileSync(join(dir, "llama-server.ctx-size"), "4096\n");
+}
+
+it(
+  "gives an open llama.cpp thread the smaller window our server stepped down to, without discovery (#4372)",
+  async () => {
+    const stepDown = registerLocalModels();
+    const threads = {
+      thr_bare: { ...FULL_PERMISSION_OPTIONS, model: "qwen.gguf" },
+      thr_warm: { ...FULL_PERMISSION_OPTIONS, model: "llamacpp/gemma.gguf" },
+      thr_lms: { ...FULL_PERMISSION_OPTIONS, model: "lmstudio/lms.gguf" },
+    };
+    for (const [threadId, options] of Object.entries(threads)) {
+      await harness.startThread(threadId, { options });
+    }
+    stepDown();
+    const discovery = local.discovery;
+    let id = 0;
+    for (const [threadId, options] of [
+      ...Object.entries(threads),
+      ["thr_bare", threads.thr_bare] as const,
+    ]) {
+      const seen = harness.deltasOf(threadId).length;
+      expect(
+        (await turnStart((id += 1), threadId, "go", options)).error,
+      ).toBeUndefined();
+      await harness.waitForTurnBoundary(threadId, seen);
+    }
+    // One rebuild each with the saved window; LM Studio is left alone.
+    expect(sessionReplacements("thr_bare")).toHaveLength(1);
+    expect(sessionReplacements("thr_warm")).toHaveLength(1);
+    expect(sessionReplacements("thr_lms")).toHaveLength(0);
+    expect(contextWindowSizes("thr_bare").at(-1)).toBe(4096);
+    expect(contextWindowSizes("thr_warm").at(-1)).toBe(4096);
+    expect(contextWindowSizes("thr_lms").at(-1)).toBe(32768);
+    expect(local.discovery).toBe(discovery);
+  },
+  TURN_OPTIONS_TEST_TIMEOUT_MS,
+);
+
+it(
+  "Stop during that rebuild leaves no Pi behind and runs no discovery (#4372)",
+  async () => {
+    const processLog = join(harness.workspaceDir, "process.log");
+    vi.stubEnv("FAKE_PI_PROCESS_LOG", processLog);
+    const stepDown = registerLocalModels();
+    const threadId = "thr_stop_rebuild";
+    const options = { ...FULL_PERMISSION_OPTIONS, model: "llamacpp/qwen.gguf" };
+    await harness.startThread(threadId, { options });
+    stepDown();
+    const discovery = local.discovery;
+    // The replacement never reports ready, so Stop lands while it starts.
+    vi.stubEnv("FAKE_PI_NO_SESSION_START", "1");
+    const turn = turnStart(1, threadId, "go", options);
+    await harness.waitFor(
+      () => harness.readProcessLog().spawned.length === 2,
+      "replacement spawn",
+    );
+    const stop = await harness.request(2, "thread/stop", {
+      threadId,
+      providerThreadId: providerThreadIdFor(threadId),
+      intent: "interrupt",
+      activeTurnId: null,
+    });
+    expect(stop.result).toMatchObject({ ok: true });
+    expect((await turn).error).toMatchObject({ code: -32000 });
+    await harness.waitFor(() => {
+      const log = harness.readProcessLog();
+      return log.spawned.every((pid) => log.exited.includes(pid));
+    }, "every Pi exits");
+    expect(sessionReplacements(threadId)).toEqual([]);
+    expect(local.discovery).toBe(discovery);
+  },
+  TURN_OPTIONS_TEST_TIMEOUT_MS,
+);
 
 it(
   "rebuilds the session with environment from a later turn",

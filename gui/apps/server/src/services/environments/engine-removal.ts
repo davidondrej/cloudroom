@@ -21,6 +21,7 @@ import { withEnvironmentCleanupSlot } from "./cleanup-concurrency.js";
 import {
   buildRetireAtPatch,
   environmentOpsForDb,
+  isKeptPersonalWorkspace,
   isLocalManagedWorktree,
   resolveRetireGraceMs,
   worktreeNotesDir,
@@ -214,6 +215,18 @@ class EnvironmentRemovalCoordinator {
           teardownStatus: "failed",
         });
       }
+      return;
+    }
+
+    // A removal an older version set when its last thread was archived (#5382).
+    // Its archived thread keeps the folder.
+    if (
+      env.retireAt !== null &&
+      env.teardownStatus === null &&
+      env.status !== "destroyed" &&
+      isKeptPersonalWorkspace(this.deps, env)
+    ) {
+      writeEnvironmentFields(this.deps, envId, { retireAt: null });
       return;
     }
 

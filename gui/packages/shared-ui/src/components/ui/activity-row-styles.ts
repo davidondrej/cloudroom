@@ -24,8 +24,8 @@ const DESTRUCTIVE = "text-destructive-text";
 const STATE_STYLES: Record<ActivityRowState, SlotClasses> = {
   active: {
     row: ELEVATED_ROW,
-    icon: "animate-shine-icon text-foreground",
-    text: "animate-shine font-medium text-foreground",
+    icon: "text-foreground",
+    text: "font-medium text-foreground",
     meta: "text-muted-foreground",
   },
   running: {

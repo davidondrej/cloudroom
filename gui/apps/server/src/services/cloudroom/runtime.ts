@@ -57,9 +57,10 @@ import {
   SandboxDirectory,
   SandboxWakeBackoff,
   sandboxThread,
-  type AutomationRun, type SandboxProject, type SandboxWakeTrigger,
+  type AutomationRun, type SandboxProject, type SandboxReach, type SandboxWakeTrigger,
 } from "./sandboxes.js";
 import { CloudSecrets } from "./secrets.js";
+import { ownHarness } from "./start-models.js";
 import { binding, command, coreInUse, hasPendingForkFrom, saveBinding, saveSlowStartTold, type Binding } from "./store.js";
 import { copyMacLogin, loginMarkers, markLogin, stopSync } from "./sync.js";
 
@@ -144,6 +145,7 @@ export interface RuntimeHooks {
   queueSnapshot?: (threadId: string) => unknown[];
   measureDisk?: (threadId: string, client: CloudroomClient) => void;
   restore?: (threadId: string, retry?: boolean) => Promise<void>;
+  syncGrantedParent?: (threadId: string, sync?: boolean) => Promise<void>;
 }
 
 const emptyThreadState = (): ThreadState => ({ activeSends: 0, prepTries: 0, catchUpTries: 0, rewoken: 0, creditsTold: 0, burnToldAt: 0, burnToldCredits: 0 });
@@ -233,7 +235,7 @@ export class CloudRuntime implements SyncHost {
       return skip;
     };
     this.gpuApprovals = new GpuApprovals(host.deps, (body) => this.sandboxes.gpu(body), (body) => this.sandboxes.sandboxResize(body));
-    this.computerPicks = new ComputerPicks(host.deps, (threadId) => host.getThread(threadId)?.providerId, this.sandboxes);
+    this.computerPicks = new ComputerPicks(host.deps, (threadId) => host.getThread(threadId)?.providerId, this.sandboxes, (sandbox, sync) => this.hooks.syncGrantedParent?.(sandbox, sync) ?? (sync === false ? Promise.resolve() : this.sync.run()));
     this.codexAccounts = new CodexAccounts(
       (body, account) => this.sandboxes.codexAccounts(body, account), () => this.sandboxes.account(),
       join(host.config.dataDir, "cloudroom-codex-accounts.json"),
@@ -480,9 +482,9 @@ export class CloudRuntime implements SyncHost {
   /** `keyList`, with the Cloud environment of the sandbox a thread runs in (null: Default, ADR 20261201-163000), from
    *  the same answer: undefined unless the website found its row. A thread without a sandbox, like a VM's, has every
    *  key and is in Default. */
-  async sandboxReach(threadId: string, saved?: Binding): Promise<{ keys: string[] | null; environment: string | null; allowMac: boolean } | undefined> {
+  async sandboxReach(threadId: string, saved?: Binding): Promise<SandboxReach | undefined> {
     const sandbox = sandboxThread((binding(this.host.db, threadId) ?? saved)?.coreUrl ?? "");
-    return sandbox ? this.sandboxes.sandboxReach(sandbox) : { keys: null, environment: null, allowMac: true };
+    return sandbox ? this.sandboxes.sandboxReach(sandbox) : { keys: null, environment: null, allowMac: true, macJobs: true, unlockable: true };
   }
 
   /** Capture the signed-in account once; check the entire family before changing any thread. */
@@ -576,7 +578,7 @@ export class CloudRuntime implements SyncHost {
   }
 
   async liveCapabilities(saved: Binding): Promise<Capabilities> {
-    try { return await this.capabilities(await this.client(saved)); }
+    try { return await this.capabilities(await this.client(saved), undefined, { harness: ownHarness(this.host.getThread(saved.threadId)?.providerId) }); }
     catch (error) {
       if (error instanceof ApiError) throw error;
       throw new ApiError(503, error instanceof CloudroomError ? error.code ?? "cloudroom_unavailable" : "cloudroom_unavailable", publicError(error));

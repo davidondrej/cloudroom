@@ -1,6 +1,6 @@
 {
   "name": "room-plugin-editor-3d",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Open, edit and save 3D models beside the chat. Click a part and tell the agent what to change.",

@@ -456,9 +456,15 @@ export class CloudStream {
     const owned = ended && acts(record) && this.rt.ownsTurn(saved.threadId, turn) ? ended : null;
     // Core's words for why the turn failed, as its own child notices say (#2513).
     const cause = owned === "failed" ? z.object({ error: z.string() }).safeParse(record.data).data?.error : undefined;
-    if (owned) await this.children.noticeCloudParent(saved.threadId, owned, turn);
-    const held = owned && this.children.teleportingParent(saved.threadId) ? owned : null;
-    if (held) await this.children.holdChildReport(saved.threadId, held, turn, cause);
+    // A report goes behind one of this child's still queued, in order. One that couldn't go now (a parent check the
+    // website couldn't answer, #5045) is kept for later, as one to a moving parent, so this stream carries on. Behind
+    // one, whether its parent moves can't change that it waits and goes now; an unsent one goes once it lands, or waits
+    // for the retry.
+    const behind = owned ? await this.children.reports.queued(saved.threadId) : false;
+    const unsent = owned && !behind ? await this.children.noticeCloudParent(saved.threadId, owned, turn).then(() => false, () => true) : false;
+    const teleporting = Boolean(owned) && !behind && this.children.teleportingParent(saved.threadId);
+    const held = owned && (behind || unsent || teleporting) ? owned : null;
+    if (held) await this.children.reports.hold(saved.threadId, held, turn, cause);
     const receipt = fresh && record.kind === "receipt" ? record.data as { request_id?: string; command?: string; state?: string; input?: { keep_paused?: boolean } } : null;
     if (receipt?.state === "accepted" && receipt.command === "stop") {
       this.rt.state(saved.threadId).stopReceipt = { session: record.session_id, at: Date.now() };
@@ -498,8 +504,12 @@ export class CloudStream {
       try { this.rt.host.pruneEvents("idle", saved.threadId); } catch (error) { this.rt.host.warn("A finished Cloud turn's streamed pieces could not be cleared", error, { threadId: saved.threadId }); }
       this.rt.refreshGitStatus(saved.threadId);
     }
-    if (held) void this.children.deliverChildReports();
-    else if (owned) this.children.tellLocalParent(saved.threadId, owned, turn, cause);
+    // One behind a queued one, or for a moving parent, goes now; one whose check just failed waits for the retry.
+    if (held) this.children.reports.wait(behind || teleporting);
+    else if (owned) {
+      this.children.tellLocalParent(saved.threadId, owned, turn, cause);
+      this.children.reports.retryKept();
+    }
     if (record.kind === "parent_tell" && fresh && acts(record)) this.children.tellParent(saved.threadId, record.data);
     const replies = ended ? this.rt.host.getTurnOutputs(saved.threadId, turn) : [];
     if (replies.length) void saveCloudImages(this.rt.host.deps, saved.threadId, replies).catch((error: unknown) => this.rt.host.warn("Chat images could not be saved", error, { threadId: saved.threadId }));

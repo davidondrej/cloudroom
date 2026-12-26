@@ -47,11 +47,18 @@ export function VoiceRecordingBar({
         <div
           className={cn(
             "h-7 w-full",
-            isTranscribing && "animate-shine-icon",
+            isTranscribing && "shine",
             isStarting && "motion-safe:animate-pulse",
           )}
         >
-          <WaveformVisualizer stream={stream} active={!isTranscribing} />
+          {/* The spans of Shine, always here: remounting would clear the waveform. */}
+          <span>
+            <span>
+              <span>
+                <WaveformVisualizer stream={stream} active={!isTranscribing} />
+              </span>
+            </span>
+          </span>
         </div>
         <span className="sr-only" aria-live="polite">
           {isTranscribing

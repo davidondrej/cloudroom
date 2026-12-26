@@ -96,7 +96,7 @@ class CloudroomService {
 
     this.auth = new CloudAccountAuth(this.rt, {
       start: () => this.delivery.start(),
-      stop: () => this.delivery.stop(),
+      stop: () => this.stop(),
       retryStart: (threadId) => this.messaging.retryStart(threadId),
     });
     this.statusPreviews = new CloudStatusPreviews(this.rt, {
@@ -168,6 +168,7 @@ class CloudroomService {
     this.rt.hooks.queueSnapshot = (threadId) => this.queueEngine.queue(threadId);
     this.rt.hooks.measureDisk = (threadId, client) => void this.stream.measureDisk(threadId, client, true);
     this.rt.hooks.restore = (threadId, retry) => this.lifecycle.restore(threadId, retry);
+    this.rt.hooks.syncGrantedParent = (threadId, sync) => this.children.syncGrantedParent(threadId, sync);
   }
 
   localBurnCoach(threadId: string) { return burnCoachNote(this.rt, threadId); }
@@ -293,5 +294,5 @@ class CloudroomService {
 
   // Delivery engine
   start() { this.delivery.start(); }
-  stop() { this.delivery.stop(); }
+  stop() { this.delivery.stop(); this.children.reports.clear(); }
 }

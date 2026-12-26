@@ -221,6 +221,21 @@ export function isLocalManagedWorktree(
   );
 }
 
+/** Every thread that used it was deleted, archived ones included: none can bring it back. */
+function allEnvironmentThreadsDeleted(
+  db: DbConnection | DbTransaction,
+  environmentId: string,
+): boolean {
+  return (
+    db
+      .select({ id: threads.id })
+      .from(threads)
+      .where(eq(threads.environmentId, environmentId))
+      .limit(1)
+      .get() === undefined
+  );
+}
+
 /** A Local worktree whose threads were all deleted: none can bring it back. */
 export function allWorktreeThreadsDeleted(
   ctx: {
@@ -229,22 +244,31 @@ export function allWorktreeThreadsDeleted(
   },
   env: EnvironmentRow,
 ): boolean {
-  if (!isLocalManagedWorktree(ctx, env)) {
-    return false;
-  }
   return (
-    ctx.db
-      .select({ id: threads.id })
-      .from(threads)
-      .where(eq(threads.environmentId, env.id))
-      .limit(1)
-      .get() === undefined
+    isLocalManagedWorktree(ctx, env) &&
+    allEnvironmentThreadsDeleted(ctx.db, env.id)
+  );
+}
+
+/** A personal workspace folder is the only copy of its files, so archiving
+ *  never removes it: it goes once every thread that used it is deleted (#5382). */
+export function isKeptPersonalWorkspace(
+  ctx: { db: DbConnection | DbTransaction },
+  env: EnvironmentRow,
+): boolean {
+  return (
+    env.environmentProviderId ===
+      DEFAULT_ENVIRONMENT_PROVIDER_ID.personalWorkspace &&
+    !allEnvironmentThreadsDeleted(ctx.db, env.id)
   );
 }
 
 /** Local worktrees are saved and parked at once. Other machines' worktrees can't be saved first, so they wait. */
 export function resolveRetireGraceMs(
-  engineDeps: Pick<EnvironmentEngineDeps, "config">,
+  engineDeps: {
+    config: EnvironmentEngineDeps["config"];
+    db: DbConnection | DbTransaction;
+  },
   provider: PluginEnvironmentProviderRecord["provider"],
   env: EnvironmentRow,
 ): number | null {
@@ -252,6 +276,9 @@ export function resolveRetireGraceMs(
     return isLocalManagedWorktree(engineDeps, env)
       ? 0
       : REMOTE_WORKTREE_GRACE_MS;
+  }
+  if (isKeptPersonalWorkspace(engineDeps, env)) {
+    return null;
   }
   return provider.policy.retireGraceMs;
 }

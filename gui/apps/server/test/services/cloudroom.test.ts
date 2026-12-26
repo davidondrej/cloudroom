@@ -88,7 +88,7 @@ it("reports storage before models and preserves transiently blocked messages thr
   const core = createServer(async (req, res) => {
     const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
     if (req.url === "/v1/health") return json({ storage: { enabled: true, level, reason, workspace_available_bytes: level === "blocked" ? 0 : 3e9, history_available_bytes: level === "blocked" ? 0 : 3e9, workspace_total_bytes: 80e9, history_total_bytes: 80e9, sampled_at: Date.now() - sampleAge } });
-    if (req.url === "/v1/capabilities") { discoveryCalls++; return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model", models: level === "blocked" ? null : [{ model: "test-model", reasoning_levels: ["high"] }] }] }); }
+    if (req.url?.startsWith("/v1/capabilities")) { discoveryCalls++; return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "codex", model: "test-model", models: level === "blocked" ? null : [{ model: "test-model", reasoning_levels: ["high"] }] }] }); }
     if (req.url === "/v1/ready") return json({ ready: level !== "blocked" }, level === "blocked" ? 503 : 200);
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
     if (req.method !== "POST") return json({}, 404);
@@ -921,7 +921,7 @@ it.each(["codex", "pi"])("renames and hides a Cloud %s thread offline without na
 
 it("lets a Cloud thread clear or keep its parent, re-links one in its own sandbox, and keeps a shared-sandbox child put", async () => {
   const harness = await createTestAppHarness();
-  let labelFails = false, replyLost = false;
+  let labelFails = false, replyLost = false, narrow = "";
   const labels: { thread: string; parent: string | null; local: string | null | undefined }[] = [];
   const website = createServer(async (req, res) => {
     let text = ""; for await (const chunk of req) text += chunk;
@@ -932,7 +932,10 @@ it("lets a Cloud thread clear or keep its parent, re-links one in its own sandbo
     // An older website: it refuses to list threads (#1655).
     if (input.action === "threads") { res.writeHead(400, { "Content-Type": "application/json" }); return void res.end('{"error":"Invalid sandbox request."}'); }
     res.writeHead((labelFails || lost) && input.action === "label" ? 503 : 200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(req.url === "/api/desktop/logins" ? { claude: false, codex: false, pi: false, github: false } : input.action === "label" ? { saved: true } : {}));
+    // Every sandbox has every key and the Mac in Default, so its parent hears its turns (#5045).
+    const reach = { secrets: null, keys: null, allow_mac: true, mac_jobs: true, found: true, environment: null, unlockable: true };
+    const client = { ...reach, secrets: [], keys: [], allow_mac: false, mac_jobs: false, environment: "cenv_client000001", unlockable: false };
+    res.end(JSON.stringify(req.url === "/api/desktop/logins" ? { claude: false, codex: false, pi: false, github: false } : input.action === "label" ? { saved: true } : input.action === "secrets" ? input.thread === narrow ? client : reach : {}));
   });
   website.listen(0, "127.0.0.1"); await once(website, "listening");
   const address = website.address(); if (!address || typeof address === "string") throw new Error("fixture did not listen");
@@ -1001,6 +1004,11 @@ it("lets a Cloud thread clear or keep its parent, re-links one in its own sandbo
     harness.db.insert(cloudroomCommands).values({ id: `first_${own.id}`, threadId: own.id, command: "prompt", input: JSON.stringify({ text: "Start", parent_thread: cloudParent.id }), state: "completed", createdAt: 1 }).run();
     await service.children.noticeCloudParent(own.id, "completed", "turn-2");
     expect(notices(cloudParent.id)).toEqual([]);
+    // A thread sharing a Client sandbox has no row the website checks, so the app refuses that move itself (#5045).
+    narrow = cloudParent.id;
+    const sent = labels.length, refused = await patch(own.id, shared.id);
+    expect({ status: refused.status, body: await refused.json(), parent: parentOf(own.id), labels: labels.length }).toMatchObject({ status: 400, body: { message: expect.stringMatching(/^This thread can't move under that one/) }, parent: cloudParent.id, labels: sent });
+    narrow = "";
     expect((await patch(own.id, shared.id)).status).toBe(200);
     await service.children.noticeCloudParent(own.id, "completed", "turn-3");
     expect(notices(shared.id)).toEqual([expect.stringContaining(`Child thread ${own.id} completed`)]);
@@ -1360,7 +1368,7 @@ it("keeps each queued follow-up's reasoning and rejects locked or conflicting ch
   const core = createServer(async (req, res) => {
     const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
     if (req.url === "/v1/health") return json({});
-    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, ...(promptReasoning ? { prompt_reasoning: true } : {}), harnesses: [{ id: "codex", model: "test-model", models: [{ model: "test-model", reasoning_levels: ["medium", "high", "xhigh", "max"] }] }] });
+    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, ...(promptReasoning ? { prompt_reasoning: true } : {}), harnesses: [{ id: "codex", model: "test-model", models: [{ model: "test-model", reasoning_levels: ["medium", "high", "xhigh", "max"] }] }] });
     if (req.url === "/v1/ready") return json({ ready: true });
     if (req.url?.includes("/stream?")) {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -2660,7 +2668,7 @@ it("a message to a lost Cloud agent restarts it from its saved chat, and a refus
   const core = createServer(async (req, res) => {
     const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
     if (req.url === "/v1/health") return json({});
-    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, queue_reorder: true, resume_keep_paused: keepPausedCapability, harnesses: [{ id: "codex", model: "test-model", models: [{ model: "test-model", reasoning_levels: ["high"] }] }] });
+    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, queue_reorder: true, resume_keep_paused: keepPausedCapability, harnesses: [{ id: "codex", model: "test-model", models: [{ model: "test-model", reasoning_levels: ["high"] }] }] });
     if (req.url === "/v1/ready") return json({ ready: true });
     if (req.url?.includes("/stream?")) {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -3399,6 +3407,7 @@ it("allows continue_from switches and project moves with active Cloud loops whil
   try {
     const connectionSpy = vi.spyOn(service.sandboxes, "connection").mockResolvedValue({ url: coreUrl, token: "x".repeat(40), gate: null } as never);
     const invalidateSpy = vi.spyOn(service.sandboxes, "invalidateAutomations");
+    const labelSpy = vi.spyOn(service.sandboxes, "label").mockResolvedValue(true);
     let listedLoops: Array<{ id: string; name: string; session_id: string | null; enabled: boolean }> = [];
     const deletedLoopIds: string[] = [];
     const automationsSpy = vi.spyOn(service.sandboxes, "automations").mockImplementation(async (body) => {
@@ -3426,6 +3435,7 @@ it("allows continue_from switches and project moves with active Cloud loops whil
     expect(starts[0]?.continue_from).toBe("cr_modern");
     expect(automationsSpy).not.toHaveBeenCalled();
     expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    expect(labelSpy).toHaveBeenCalledWith(modern.id, expect.objectContaining({ v: 2, harness: "codex", model: "gpt-5.4" }));
 
     const moved = await harness.app.request(`/api/v1/threads/${modern.id}/move`, {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -3435,6 +3445,7 @@ it("allows continue_from switches and project moves with active Cloud loops whil
     expect(starts[1]?.continue_from).toBe("cr_next_1");
     expect(automationsSpy).not.toHaveBeenCalled();
     expect(invalidateSpy).toHaveBeenCalledTimes(2);
+    expect(labelSpy).toHaveBeenCalledTimes(1);
 
     // 2. Legacy Core (cloud_threads: false): blocks active user loops and multi-word fake resume names, allows + deletes Antigravity resume loop.
     cloudThreads = false;

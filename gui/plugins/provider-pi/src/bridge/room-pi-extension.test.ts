@@ -11,6 +11,7 @@ import {
 import { expect, it, onTestFinished } from "vitest";
 import { getSupportedThinkingLevels } from "./catalog.js";
 import {
+  fitLocalCompaction,
   fitLocalMaxTokens,
   fitLocalSystemPrompt,
   fitUncensoredRequest,
@@ -726,4 +727,87 @@ it("sends a chat-only model no tools and tells it so", async () => {
   handlers.get("before_provider_request")!({ payload }, ctx);
   expect(payload).toEqual({});
   expect(handlers.get("before_agent_start")!({}, ctx)).toEqual({ systemPrompt: expect.stringContaining("no tools") });
+});
+
+it("trims oversized local compaction inputs to fit a smaller context window (#4372)", () => {
+  const bigUser = { role: "user", content: [{ type: "text", text: "u".repeat(12_000) }] };
+  const bigTool = {
+    role: "assistant",
+    content: [{ type: "toolCall", name: "write", arguments: { content: "x".repeat(20_000) } }],
+  };
+  const recent = { role: "user", content: [{ type: "text", text: "keep-me" }] };
+  const prep = {
+    messagesToSummarize: [bigUser, bigTool, recent],
+    turnPrefixMessages: [{ role: "user", content: "p".repeat(25_000) }],
+    isSplitTurn: true,
+    previousSummary: "s".repeat(10_000),
+  };
+  fitLocalCompaction(prep, { provider: "llamacpp", contextWindow: 8_192 });
+  // Drops/truncates oldest without mutating original message objects, keeps recent message.
+  expect(bigUser.content[0]!.text).toHaveLength(12_000);
+  expect(bigTool.content[0]!.arguments.content).toHaveLength(20_000);
+  expect(JSON.stringify(prep.messagesToSummarize)).toContain("keep-me");
+  expect(JSON.stringify(prep.messagesToSummarize).length).toBeLessThan(20_000);
+  expect(JSON.stringify(prep.turnPrefixMessages).length).toBeLessThan(20_000);
+  expect(prep.previousSummary.length).toBeLessThan(5_000);
+
+  // Non-local models and already-small local compactions are left untouched.
+  const untouched = [recent];
+  const cloudPrep = { messagesToSummarize: untouched, turnPrefixMessages: [], isSplitTurn: false };
+  fitLocalCompaction(cloudPrep, { provider: "anthropic", contextWindow: 8_192 });
+  expect(cloudPrep.messagesToSummarize).toBe(untouched);
+  fitLocalCompaction(cloudPrep, { provider: "llamacpp", contextWindow: 8_192 });
+  expect(cloudPrep.messagesToSummarize).toBe(untouched);
+});
+
+it("only trims local compaction on a reduced window or overflow recovery, and clears after compact (#4372)", async () => {
+  const prevEnv = process.env.ROOM_PI_LOCAL_PROVIDERS;
+  process.env.ROOM_PI_LOCAL_PROVIDERS = JSON.stringify([
+    {
+      id: "llamacpp",
+      baseUrl: "http://127.0.0.1:9931/v1",
+      apiKey: "llamacpp",
+      models: [{ id: "qwen.gguf", name: "qwen.gguf", contextWindow: 8_192, maxTokens: 4_096, windowReduced: true }],
+    },
+    {
+      id: "ollama",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      apiKey: "ollama",
+      models: [{ id: "llama3", name: "llama3", contextWindow: 32_768, maxTokens: 16_384 }],
+    },
+  ]);
+  try {
+    const { handlers } = await loadExtension();
+    const onBefore = handlers.get("session_before_compact")!;
+    const onCompact = handlers.get("session_compact")!;
+    const bigMessages = () => [
+      { role: "user", content: [{ type: "text", text: "ORIGINAL " + "a".repeat(40_000) }] },
+      { role: "assistant", content: [{ type: "text", text: "b".repeat(45_000) }] },
+    ];
+
+    // Unchanged 32K Ollama chat on threshold/manual compaction keeps all messages intact.
+    const ollamaThreshold = { firstKeptEntryId: "k", messagesToSummarize: bigMessages(), turnPrefixMessages: [], isSplitTurn: false };
+    onBefore({ preparation: ollamaThreshold, branchEntries: [], reason: "threshold", willRetry: false }, { model: { provider: "ollama", id: "llama3", contextWindow: 32_768 } });
+    expect(JSON.stringify(ollamaThreshold.messagesToSummarize)).toContain("ORIGINAL");
+
+    // Actual overflow recovery trims even without windowReduced.
+    const ollamaOverflow = { firstKeptEntryId: "k", messagesToSummarize: bigMessages(), turnPrefixMessages: [], isSplitTurn: false };
+    onBefore({ preparation: ollamaOverflow, branchEntries: [], reason: "overflow", willRetry: true }, { model: { provider: "ollama", id: "llama3", contextWindow: 8_192 } });
+    expect(JSON.stringify(ollamaOverflow.messagesToSummarize).length).toBeLessThan(20_000);
+
+    // Reduced-window llama.cpp trims before its first compaction, then clears the one-shot flag.
+    const llamaReduced = { firstKeptEntryId: "k", messagesToSummarize: bigMessages(), turnPrefixMessages: [], isSplitTurn: false };
+    const llamaCtx = { model: { provider: "llamacpp", id: "qwen.gguf", contextWindow: 8_192 } };
+    onBefore({ preparation: llamaReduced, branchEntries: [], reason: "manual", willRetry: false }, llamaCtx);
+    expect(JSON.stringify(llamaReduced.messagesToSummarize).length).toBeLessThan(20_000);
+    onCompact({}, llamaCtx);
+
+    // Subsequent normal compaction at 8K is not trimmed on manual/threshold.
+    const llamaAfter = { firstKeptEntryId: "k", messagesToSummarize: bigMessages(), turnPrefixMessages: [], isSplitTurn: false };
+    onBefore({ preparation: llamaAfter, branchEntries: [], reason: "threshold", willRetry: false }, llamaCtx);
+    expect(JSON.stringify(llamaAfter.messagesToSummarize)).toContain("ORIGINAL");
+  } finally {
+    if (prevEnv === undefined) delete process.env.ROOM_PI_LOCAL_PROVIDERS;
+    else process.env.ROOM_PI_LOCAL_PROVIDERS = prevEnv;
+  }
 });

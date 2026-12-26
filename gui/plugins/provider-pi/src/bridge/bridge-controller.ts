@@ -18,6 +18,7 @@ import {
   createBridgeIo,
   createPendingToolCallTracker,
   decodeBridgeJsonRpcResponse,
+  experimental_managedLlamaWindowCap as managedLlamaWindowCap,
   isStandaloneBuiltinCompactCommand,
   runBridgeRequest,
   type BridgeToolCallRequest,
@@ -86,6 +87,35 @@ export type BridgeTransport = ReturnType<
     BridgeNotification | BridgeToolCallRequest | InteractionUiRequest
   >
 >;
+
+/**
+ * `env` with one model's window cut to the smaller one Cloudroom's llama.cpp
+ * server steps down to (#4372), keeping its endpoint and the other entries.
+ * Undefined when the model is elsewhere or its window did not shrink.
+ */
+function withManagedLlamaCap(
+  env: string,
+  provider: string,
+  id: string,
+): string | undefined {
+  const providers: Array<{
+    id: string;
+    baseUrl: string;
+    models: Array<{
+      id: string;
+      contextWindow: number;
+      maxTokens: number;
+      windowReduced?: boolean;
+    }>;
+  }> = JSON.parse(env);
+  const entry = providers.find((item) => item.id === provider);
+  const model = entry?.models.find((item) => item.id === id);
+  const cap = entry ? managedLlamaWindowCap(entry.baseUrl) : null;
+  if (!model || !cap || cap.contextWindow >= model.contextWindow)
+    return undefined;
+  Object.assign(model, cap, { windowReduced: true });
+  return JSON.stringify(providers);
+}
 
 export class PiBridgeController {
   private nativePi = true;
@@ -634,8 +664,22 @@ export class PiBridgeController {
     const thinkingChanged =
       desired.thinkingLevel !== undefined &&
       desired.thinkingLevel !== construction.thinkingLevel;
+    // Pi keeps the window it started with. After our llama.cpp server steps down,
+    // rebuild on the same model with the smaller window and no discovery (#4372).
+    const live = active.session.getLiveModel();
+    const registered = active.session.getLocalProvidersEnv();
+    const cappedLocalProviders =
+      live?.provider && live.id && registered
+        ? withManagedLlamaCap(registered, live.provider, live.id)
+        : undefined;
+    const windowShrank = cappedLocalProviders !== undefined;
 
-    if (!envChanged && candidateModel === undefined && !thinkingChanged) {
+    if (
+      !envChanged &&
+      candidateModel === undefined &&
+      !thinkingChanged &&
+      !windowShrank
+    ) {
       return active;
     }
 
@@ -649,7 +693,7 @@ export class PiBridgeController {
         active.constructionModel.provider !== resolvedModel.provider ||
         active.constructionModel.id !== resolvedModel.id);
 
-    if (!envChanged && !modelChanged && !thinkingChanged) {
+    if (!envChanged && !modelChanged && !thinkingChanged && !windowShrank) {
       return active;
     }
 
@@ -669,6 +713,9 @@ export class PiBridgeController {
       threadId: owner.threadId,
       preResolvedModel: modelChanged ? resolvedModel : active.constructionModel,
     });
+    if (!modelChanged && windowShrank) {
+      sessionOptions.localProvidersEnv = cappedLocalProviders;
+    }
     const effectiveCwd =
       findUsablePersistedCwd(active.providerThreadId) ?? nextParams.cwd;
 

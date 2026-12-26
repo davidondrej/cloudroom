@@ -9,6 +9,7 @@ import {
   cloudItemEvent,
   codexItemEvent,
   encodeClientTurnRequestIdNumber,
+  isCloudroomNote,
   isStoredFile,
   promptInputSchema,
   takeVisiblePromptHistoryEntries,
@@ -386,8 +387,7 @@ export class CloudThreadEvents {
             direction: "outbound",
             requestId: requestNumber(requestId),
             source: "tell",
-            // Cloudroom itself says how a sandbox resize went (web/lib/sandbox-resize.ts).
-            initiator: requestId.startsWith("resize_") ? "system" : "user",
+            initiator: isCloudroomNote(requestId, promptText(prompt)) ? "system" : "user",
             senderThreadId: null,
             input: promptInput(prompt),
             target: { kind: "new-turn" },

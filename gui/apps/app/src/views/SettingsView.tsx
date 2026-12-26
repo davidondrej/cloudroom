@@ -1185,6 +1185,8 @@ export function PrivacySettingsSection({
                 and how far you scroll, never typed text, prompts, or
                 credentials. Email sign-in, sign-up, and password reset on
                 cloudroom.dev run Cloudflare Turnstile to check for bots.
+                Customer call links send Cal.com an encrypted account reference
+                so you get your credits even if you book with a different email.
               </p>
               <button
                 type="button"

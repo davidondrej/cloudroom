@@ -348,7 +348,7 @@ def main():
             api.down = False
             until(lambda: any(f'{r["run_id"]}-{r["sequence"]}' == denied_id for r in diagnostics()), "diagnostic upload after the API recovers", 30)
             def resource_sample():
-                return next((r for r in diagnostics() if r["kind"] == "resources" and r["cpu_used_percent"] is not None), None)
+                return next((r for r in local_diagnostics() if r["kind"] == "resources" and r["cpu_used_percent"] is not None), None)
             resource = until(resource_sample, "real Linux resource measurements", 30)
             assert 0 <= resource["cpu_used_percent"] <= 100
             assert 0 <= resource["memory_used_bytes"] <= resource["memory_total_bytes"]

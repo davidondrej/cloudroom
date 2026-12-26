@@ -9,6 +9,7 @@ import {
 } from "@cloudroom/shared-ui/activity-row-styles";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { Shine } from "@cloudroom/shared-ui/shine";
 import { MarkdownPreview } from "../../ui/markdown-preview.js";
 
 export function PresentationDetail({
@@ -86,7 +87,7 @@ export function PlanStepsWorkRowBody({
                 )}
                 title={step.step}
               >
-                {step.step}
+                <Shine active={activityState === "active"}>{step.step}</Shine>
               </span>
             </li>
           );

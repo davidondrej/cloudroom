@@ -22,7 +22,7 @@ description: Rent a GPU box with `room-cli gpu` for training, large models, CUDA
 6. `room-cli gpu pull ID work/out ./results` copies results back.
 7. `room-cli gpu stop ID` as soon as the GPU work is done. It's charged by the minute until then.
 
-## Persistent storage (private beta)
+## Persistent storage (paid plans)
 
 - On paid plans, add `--volume models` at start to create or reattach a private volume at `/models`. Each attachment needs approval. Storage costs 80 credits per GB per month, even without a GPU. Only one session can attach a volume.
 - Save complete, uniquely named checkpoints. Close the files before stopping. Keep temporary files, caches and credentials outside the mount. For Hugging Face, run `hf upload OWNER/REPO /models/FOLDER` on the GPU with the user's authorization and a scoped token.

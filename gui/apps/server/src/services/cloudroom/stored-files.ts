@@ -3,17 +3,18 @@ import { once } from "node:events";
 import { request } from "node:https";
 import { PassThrough } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import type { StoragePlace } from "@cloudroom/config/site-files";
 import { formatStoredSize, STORED_FILE_LIMIT_BYTES } from "@cloudroom/domain";
 import type { StoredFileStart } from "@cloudroom/sdk";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import type { AppDeps } from "../../types.js";
-import { placeInStorage } from "./save-file.js";
-import { hostingRequest } from "./thread-site.js";
+import { commitStored, placeInStorage } from "./save-file.js";
 
 // A file too big to attach (docs/scopes/storage-offering.md#too-big-to-attach). Its bytes are in the app's page, which
 // can't send them to R2 itself, so they pass through here in parts, never on disk. One long request would end after
-// Node's 5 minutes, or at Connect's 100 MB. R2 takes a file in one go, so a dropped upload starts over at its first part.
+// Node's 5 minutes, or at Connect's 100 MB. R2 takes up to 5 GB in one go, so a dropped upload starts over, and a bigger
+// file goes on from the last of the website's own, larger parts (`partBytes`).
 
 const storedFileSchema = z.object({
   projectId: z.string().min(1).max(200),
@@ -23,7 +24,7 @@ const storedFileSchema = z.object({
 }).strict();
 
 /** R2's side of an upload: a request that stays open between parts. */
-function openPut({ url, size, contentType }: Pick<Upload, "url" | "size" | "contentType">) {
+function openPut(url: string, size: number, contentType: string) {
   const body = new PassThrough({ highWaterMark: 1024 * 1024 });
   const done = new Promise<void>((resolve, reject) => {
     const put = request(url, { method: "PUT", timeout: 60_000, headers: { "content-type": contentType, "content-length": size } }, (res) => {
@@ -45,8 +46,8 @@ function openPut({ url, size, contentType }: Pick<Upload, "url" | "size" | "cont
   };
 }
 
-interface Upload { key: string; url: string; contentType: string; size: number; sent: number; put: ReturnType<typeof openPut> | null }
-/** By a random ID. R2's link works for an hour, and an upload that began in time may take longer. */
+interface Upload { place: StoragePlace; size: number; partBytes: number; sent: number; put: ReturnType<typeof openPut> | null }
+/** By a random ID. R2's link works for an hour, or a day for parts, and an upload that began in time may take longer. */
 const uploads = new Map<string, Upload>();
 const FORGET_MS = 24 * 3_600_000;
 
@@ -56,32 +57,36 @@ export async function startStoredFile(deps: AppDeps, input: unknown): Promise<St
   if (!file.success) throw new ApiError(400, "invalid_request", file.error.issues[0]?.message ?? "This file can’t be stored.");
   const { projectId, name, size, changedAt } = file.data;
   const { key, upload } = await placeInStorage(deps, projectId, name, { size, changedAt });
-  if (!upload) return { key, upload: null };
+  const partBytes = upload?.partBytes ?? size;
+  if (!upload) return { key, upload: null, partBytes };
   const id = randomUUID();
-  uploads.set(id, { key, ...upload, size, sent: 0, put: null });
+  uploads.set(id, { place: upload, size, partBytes, sent: 0, put: null });
   setTimeout(() => uploads.delete(id), FORGET_MS).unref();
-  return { key, upload: id };
+  return { key, upload: id, partBytes };
 }
 
 /** Takes the part that starts at byte `at`. The last one ends the upload, once R2 has the whole file. */
 export async function sendStoredFilePart(deps: AppDeps, id: string, at: number, part: AsyncIterable<Uint8Array>): Promise<void> {
   const upload = uploads.get(id);
   if (!upload) throw new ApiError(404, "upload_gone", "This upload has ended. Add the file again.");
-  if (at === 0) {
+  const { place, size, partBytes } = upload, end = Math.min(at - at % partBytes + partBytes, size);
+  if (at % partBytes === 0 && at < size) {
     upload.put?.stop();
-    upload.put = openPut(upload);
-    upload.sent = 0;
+    upload.put = openPut(place.uploadUrls?.[at / partBytes] ?? place.uploadUrl!, end - at, place.contentType);
+    upload.sent = at;
   }
   const { put } = upload;
   if (!put || at !== upload.sent) throw new ApiError(409, "upload_dropped", "The upload was interrupted.");
   try {
     for await (const chunk of part) {
       upload.sent += chunk.length;
-      if (upload.sent > upload.size) throw new Error("the file changed while it was uploading");
+      if (upload.sent > end) throw new Error("the file changed while it was uploading");
       await put.write(chunk);
     }
-    if (upload.sent < upload.size) return;
+    if (upload.sent < end) return;
     await put.end();
+    if (end < size) return;
+    if (place.upload) await commitStored(deps, place, size); // Only now do its parts become a file.
   } catch (error) {
     put.stop();
     if (upload.put === put) upload.put = null;
@@ -90,5 +95,5 @@ export async function sendStoredFilePart(deps: AppDeps, id: string, at: number, 
   }
   uploads.delete(id);
   // The file is stored. If this count fails, the website's next one, at most a day later, includes it.
-  await hostingRequest(deps, { action: "storage-commit", key: upload.key }, "storage").catch((error: unknown) => deps.logger.warn({ err: error }, "A stored file could not be counted"));
+  if (!place.upload) await commitStored(deps, place, size).catch((error: unknown) => deps.logger.warn({ err: error }, "A stored file could not be counted"));
 }

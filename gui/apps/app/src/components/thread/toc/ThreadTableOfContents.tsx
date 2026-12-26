@@ -5,6 +5,7 @@ import type {
   TimelineConversationRow,
   TimelineRow,
 } from "@cloudroom/server-contract";
+import { repoSyncNote } from "@/components/thread/timeline/RepoSyncRow";
 import { sandboxResize } from "@/components/thread/timeline/SandboxResizeNotice";
 import { useScrollOverflowState } from "@/components/thread/timeline/useScrollOverflowState";
 import { useBottomAnchoredScroll } from "@/components/ui/bottom-anchored-scroll-body.js";
@@ -112,7 +113,10 @@ function partitionTocItems(items: Iterable<TocItem>): {
   for (const item of items) {
     if (item.role !== "user") {
       agentItems.push(item);
-    } else if (sandboxResize(item.label) === null) {
+    } else if (
+      sandboxResize(item.label) === null &&
+      repoSyncNote(item.label) === null
+    ) {
       userItems.push(item);
     }
   }

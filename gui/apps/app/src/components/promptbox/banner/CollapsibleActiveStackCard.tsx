@@ -11,6 +11,7 @@ import {
 } from "@cloudroom/shared-ui/activity-row-styles";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { Shine } from "@cloudroom/shared-ui/shine";
 
 const HEADER_GROUP_CLASS = activityRowClass(
   "active",
@@ -80,23 +81,27 @@ export function CollapsibleActiveStackCard({
           onClick={onToggle}
           className={HEADER_BUTTON_CLASS}
         >
-          <Icon
-            name={iconName}
-            className={activityIconClass("active", "size-3.5 shrink-0")}
-            aria-hidden="true"
-          />
+          <Shine active>
+            <Icon
+              name={iconName}
+              className={activityIconClass("active", "size-3.5 shrink-0")}
+              aria-hidden="true"
+            />
+          </Shine>
           <span
             className={activityTextClass(
               "active",
               "min-w-0 flex-1 truncate text-left",
             )}
           >
-            {title}
+            <Shine active>{title}</Shine>
           </span>
-          <PromptStackCardChevron
-            isExpanded={isExpanded}
-            className={activityIconClass("active")}
-          />
+          <Shine active>
+            <PromptStackCardChevron
+              isExpanded={isExpanded}
+              className={activityIconClass("active")}
+            />
+          </Shine>
         </button>
         {action ? (
           <button

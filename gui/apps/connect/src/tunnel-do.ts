@@ -26,6 +26,7 @@ export interface Env {
 
 const TUNNEL_TAG = "tunnel";
 const PHONE_EVENT_TAG = "phone-event";
+const HELPER_TAG = "helper";
 const PHONE_SESSION_ID_HEADER = "x-cloudroom-phone-session-id";
 const RESP_HEAD_TIMEOUT_MS = 30_000;
 /** Static app shell and assets have an edge fallback, so fail a zombie lid-close socket in 5 s instead of 30 s. */
@@ -205,8 +206,10 @@ export class TunnelDO {
     if (url.pathname === "/__phone-events") {
       return this.acceptPhoneEvents(request);
     }
+    if (url.pathname === "/__helper-events") return this.acceptPhoneEvents(request, HELPER_TAG);
     if (request.method === "POST" && url.pathname === "/__control/phone-notify") {
       this.signalPhones();
+      if (url.searchParams.has("helpers")) for (const helper of this.state.getWebSockets(HELPER_TAG)) this.trySend(helper, "check");
       return new Response(null, { status: 202 });
     }
     if (request.method === "POST" && url.pathname === "/__control/threads-changed") {
@@ -466,15 +469,16 @@ export class TunnelDO {
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
-  /** Accepts a Mac-off PWA live-events WebSocket (keyed by account DO `phone:<userId>`). Hibernatable: zero idle cost. */
-  private acceptPhoneEvents(request: Request): Response {
+  /** Accepts a Mac-off PWA's or background helper's live-events WebSocket (keyed by account DO `phone:<userId>`).
+   *  Hibernatable: zero idle cost. */
+  private acceptPhoneEvents(request: Request, tag = PHONE_EVENT_TAG): Response {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
       return new Response("expected websocket", { status: 426 });
     }
     const sessionId = request.headers.get(PHONE_SESSION_ID_HEADER);
     const pair = new WebSocketPair();
-    const tags = sessionId ? [PHONE_EVENT_TAG, `session:${sessionId}`] : [PHONE_EVENT_TAG];
-    pair[1].serializeAttachment({ kind: PHONE_EVENT_TAG, ...(sessionId ? { sessionId } : {}) });
+    const tags = sessionId ? [tag, `session:${sessionId}`] : [tag];
+    pair[1].serializeAttachment({ kind: tag, ...(sessionId ? { sessionId } : {}) });
     this.state.acceptWebSocket(pair[1], tags);
     return new Response(null, { status: 101, webSocket: pair[0] });
   }

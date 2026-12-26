@@ -15,6 +15,7 @@ import {
 } from "@cloudroom/domain";
 import type { CreateThreadRequest } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
+import { ChildReports, type ChildReport } from "./child-reports.js";
 import { CloudroomClient, CloudroomError, type SessionRecord } from "./client.js";
 import { sharedChildId } from "./cloud-threads.js";
 import { appProvider, HARNESS_NAMES, isCloudProvider, isPi, projectFollowUp, type CloudProvider } from "./events.js";
@@ -22,8 +23,6 @@ import { defuseInstructions } from "./host-bridge.js";
 import {
   AGENT_FORK_WAIT,
   AGENT_FORKS,
-  CHILD_REPORTS,
-  childReportSchema,
   feature,
   harnessProfile,
   isCloudThread,
@@ -38,7 +37,7 @@ import {
 } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread, type AutomationRun } from "./sandboxes.js";
-import { accessRefusal, chatAnswer, handleThreadQueueRequest, isThreadWriteAction, OTHER_ENVIRONMENT, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, THREAD_STOP_REQUEST_MS, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, type CloudQueueAccess, type ThreadRequest } from "./thread-access.js";
+import { accessRefusal, ancestorsHold, chatAnswer, handleThreadQueueRequest, isThreadWriteAction, NARROWER_PARENT, OTHER_ENVIRONMENT, pathHolds, reachLookup, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, THREAD_STOP_REQUEST_MS, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, underHolds, type CloudQueueAccess, type ReachLookup, type ThreadRequest } from "./thread-access.js";
 import { binding, command, commands, localTeleports, teleportBlocked, type Binding, type Command } from "./store.js";
 
 export interface ChildrenHooks {
@@ -55,11 +54,14 @@ export class CloudChildren {
   private readonly heldStarts = new Set<string>();
   private readonly threadRequests = new Set<string>();
   private readonly told = new Map<string, unknown>();
-  private delivering?: Promise<void>;
+  /** Child turn reports that couldn't go when the turn ended (`sendReport`). */
+  readonly reports: ChildReports;
   /** Each parent's Cloud child tells still going out, in order (tellParent). */
   private readonly telling = new Map<string, Promise<void>>();
 
-  constructor(private readonly rt: CloudRuntime, private readonly hooks: ChildrenHooks) {}
+  constructor(private readonly rt: CloudRuntime, private readonly hooks: ChildrenHooks) {
+    this.reports = new ChildReports(rt, (report) => this.sendReport(report));
+  }
 
   isHeldStart(requestId: string): boolean { return this.heldStarts.has(requestId); }
 
@@ -180,11 +182,12 @@ export class CloudChildren {
 
   async changeParent(threadId: string, parent: string | null, apply: () => Promise<void>): Promise<void> {
     await this.oneLabelSave(threadId, async () => {
-      const saved = binding(this.rt.host.db, threadId);
-      if (saved && sandboxThread(saved.coreUrl) === threadId && !saved.sessionId) {
-        throw new ApiError(503, "cloudroom_parent_unsaved", "This Cloud thread is still starting. Change its parent once it has started.");
-      }
+      const look = reachLookup(this.rt);
+      const saved = look.row(threadId);
+      if (saved && sandboxThread(saved.coreUrl) === threadId && !saved.sessionId) throw new ApiError(503, "cloudroom_parent_unsaved", "This Cloud thread is still starting. Change its parent once it has started.");
       try {
+        // Refused as the website refuses it, also where the website can't see (#5045); a lookup that failed is retried.
+        if (parent && !await ancestorsHold(look, (id) => this.rt.host.getThread(id)?.parentThreadId, threadId, parent)) throw new CloudroomError(NARROWER_PARENT, 400);
         if (await this.saveLabel(threadId, "parent", parent) === false) {
           const entry = this.rt.peek(threadId);
           if (entry) entry.labelKey = undefined;
@@ -207,6 +210,17 @@ export class CloudChildren {
       }
       finally { await this.saveLabel(threadId, "parent").catch((error: unknown) => this.rt.host.warn("Cloud thread label not saved", error, { threadId })); }
     });
+  }
+
+  /** After Unlock or Allow Mac, the website detaches any parent row that lacks the thread's new access; this app syncs
+   *  that and also detaches a parent sharing a weaker sandbox, which has no row the website can check (#5045). */
+  async syncGrantedParent(threadId: string, sync = true): Promise<void> {
+    if (sync) await this.rt.sync.run().catch(() => {});
+    const parent = this.rt.host.getThread(threadId)?.parentThreadId;
+    if (!parent) return;
+    const look = reachLookup(this.rt);
+    if (await ancestorsHold(look, (id) => this.rt.host.getThread(id)?.parentThreadId, threadId, parent)) return;
+    await this.changeParent(threadId, null, async () => { this.rt.host.updateThread(this.rt.host.db, threadId, { parentThreadId: null }); });
   }
 
   /** A thread the website started, say while this Mac was off: an automation's run (ADR 0239) or a top-level thread
@@ -359,10 +373,10 @@ export class CloudChildren {
 
   /** The parent the app reports this child's turns to: a Local parent, or a Cloud parent whose child runs in a
    *  sandbox of its own (ADR 0228). Core reports the children in a Cloud parent's own sandbox. */
-  reportedParent(thread: Thread | null): Thread | null {
+  reportedParent(thread: Thread | null, look = reachLookup(this.rt)): Thread | null {
     const parent = thread && this.rt.host.isParentNotifiableChild(thread) ? this.rt.host.getThread(thread.parentThreadId) : null;
     if (!parent || !isCloudThread(parent)) return parent;
-    return binding(this.rt.host.db, thread!.id)?.coreUrl !== binding(this.rt.host.db, parent.id)?.coreUrl ? parent : null;
+    return look.row(thread!.id, thread!)?.coreUrl !== look.row(parent.id)?.coreUrl ? parent : null;
   }
 
   /** Reports a finished child turn to a Local parent (after the record is shown, as before). */
@@ -371,7 +385,7 @@ export class CloudChildren {
     const parent = this.reportedParent(thread);
     if (!thread?.parentThreadId || !parent || isCloudThread(parent)) return;
     if (teleportBlocked(this.rt.host.db, parent.id)) {
-      void this.holdChildReport(threadId, status, turn, error).then(() => this.deliverChildReports(), (error: unknown) => this.rt.host.warn("A child report could not be saved", error, { threadId }));
+      void this.reports.hold(threadId, status, turn, error).then(() => this.reports.deliver(), (error: unknown) => this.rt.host.warn("A child report could not be saved", error, { threadId }));
       return;
     }
     this.rt.host.hooks.childTurnEnded?.({ ...thread, parentThreadId: thread.parentThreadId }, status, error, turn);
@@ -416,36 +430,13 @@ export class CloudChildren {
     return teleportBlocked(this.rt.host.db, threadId) || localTeleports.has(threadId);
   }
 
-  holdChildReport(child: string, status: ThreadEventTurnStatus, turn: string, error?: string): Promise<void> {
-    return this.rt.updateRecords(CHILD_REPORTS, childReportSchema, (reports) => ({ ...reports, [`${child}:${turn}`]: { child, status, turn, ...(error ? { error } : {}) } }));
-  }
-
-  deliverChildReports(): Promise<void> {
-    this.delivering ??= (async () => {
-      try {
-        for (;;) {
-          const reports = Object.entries(await this.rt.records(CHILD_REPORTS, childReportSchema));
-          if (!reports.length || this.rt.stopped) return;
-          let waiting = false, failed = false;
-          for (const [key, report] of reports) {
-            const thread = this.rt.host.getThread(report.child);
-            const parent = this.reportedParent(thread);
-            if (parent && this.moving(parent.id)) { waiting = true; continue; }
-            const status = report.status as ThreadEventTurnStatus;
-            if (parent && isCloudThread(parent)) {
-              const sent = await this.noticeCloudParent(report.child, status, report.turn).then(() => true, (error: unknown) => { this.rt.host.warn("A child report could not be sent", error, { threadId: report.child }); return false; });
-              if (!sent) { failed = true; continue; }
-            } else if (parent && thread?.parentThreadId) {
-              this.rt.host.hooks.childTurnEnded?.({ ...thread, parentThreadId: thread.parentThreadId }, status, report.error, report.turn);
-            }
-            await this.rt.updateRecords(CHILD_REPORTS, childReportSchema, ({ [key]: _done, ...rest }) => rest);
-          }
-          if (failed && !waiting) return;
-          if (waiting) await new Promise((resolve) => setTimeout(resolve, 2000));
-        }
-      } finally { this.delivering = undefined; }
-    })();
-    return this.delivering;
+  /** Sends one queued report, or drops one gone stale: "waiting" while its parent moves. */
+  private async sendReport(report: ChildReport): Promise<"done" | "waiting"> {
+    const thread = this.rt.host.getThread(report.child), parent = this.reportedParent(thread), status = report.status as ThreadEventTurnStatus;
+    if (parent && this.moving(parent.id)) return "waiting";
+    if (parent && isCloudThread(parent)) await this.noticeCloudParent(report.child, status, report.turn, undefined, true);
+    else if (parent && thread?.parentThreadId) this.rt.host.hooks.childTurnEnded?.({ ...thread, parentThreadId: thread.parentThreadId }, status, report.error, report.turn);
+    return "done";
   }
 
   /** Reports a child in a sandbox of its own to its Cloud parent, in the words of Core's own child notices, so the
@@ -453,24 +444,35 @@ export class CloudChildren {
    *  Core reports a child whose start named its parent instead (ADR 0259), Mac on or off, when its current parent has
    *  a sandbox of its own: a child a Cloud parent started, or a loop run the website started under its manager. This
    *  covers every other child. A parent in another Cloudroom account never hears from it. */
-  async noticeCloudParent(threadId: string, status: ThreadEventTurnStatus | "not_started" | "refused" | "blocked", turn: string, cause?: string): Promise<void> {
-    const child = this.rt.host.getThread(threadId);
-    const parent = this.reportedParent(child);
+  async noticeCloudParent(threadId: string, status: ThreadEventTurnStatus | "not_started" | "refused" | "blocked", turn: string, cause?: string, kept = false): Promise<void> {
+    const child = this.rt.host.getThread(threadId), look = reachLookup(this.rt), epoch = this.rt.epoch;
+    const parent = this.reportedParent(child, look);
     if (!child || !parent || !isCloudThread(parent)) return;
-    const parentSaved = binding(this.rt.host.db, parent.id);
+    const parentSaved = look.row(parent.id);
     if (parentSaved && await this.rt.otherAccountThread(parentSaved)) return;
     // A start notice is stale once the child was archived, removed or started meanwhile (#865).
     const now = this.rt.host.getThread(threadId);
     if ((status === "refused" || status === "blocked") && (!now || now.archivedAt || now.deletedAt || binding(this.rt.host.db, threadId)?.sessionId)) return;
-    const first = command(this.rt.host.db, `first_${child.id}`), own = parentSaved?.coreUrl === SANDBOX_PREFIX + parent.id;
-    if (status !== "not_started" && status !== "refused" && status !== "blocked" && first && JSON.parse(first.input).parent_thread && own) return;
+    const first = command(this.rt.host.db, `first_${child.id}`), own = parentSaved?.coreUrl === SANDBOX_PREFIX + parent.id, ran = status !== "not_started" && status !== "refused" && status !== "blocked";
+    if (ran && first && JSON.parse(first.input).parent_thread && own) return;
     // One this app didn't start (a website child or loop run, ADR 20261104-015709, #1239) has Core report its turns
     // when its start named a parent, so the parent hears of each turn once (#1579).
     if (!first && await this.coreReports(child.id, own)) return;
+    // A turn's reply goes only to a parent whose sandbox holds this one's, as the website's reports (`relay`, 410), so a
+    // narrower parent never reads a wider child (#5045). A start notice has only Cloudroom's words, and may have no row.
+    // One the website couldn't answer throws, so the report is kept (`ChildReports`), never sent unchecked.
+    if (ran && !await pathHolds(look, [child.id, parent.id])) return;
+    // After the checks above waited, a stop keeps the report for the next start; one moved off this parent since, or a
+    // kept one archived or removed meanwhile, is stale (#5045).
+    if (this.rt.epoch !== epoch) throw new Error("Cloudroom stopped before this child report went out.");
+    const after = this.rt.host.getThread(threadId);
+    if (after?.parentThreadId !== parent.id || (kept && (after.archivedAt || after.deletedAt))) return;
     const name = child.title ? `"${child.title}" (${child.id})` : child.id;
-    const reply = this.rt.host.getLastOutput(child.id)?.trim();
+    // A kept report has only its own turn's reply, as a follow-up may have run since (#5045). A first send has the
+    // latest, as a prompt Codex took into a running turn has none of its own.
+    const output = this.rt.host.getLastOutput(child.id, turn), reply = (kept ? output : this.rt.host.getLastOutput(child.id))?.trim();
     // Judged on this turn's own reply; a parent mid-move gets the held report afterwards, judged then (#1395).
-    const report = { childThreadId: child.id, parentThreadId: parent.id, reply: this.rt.host.getLastOutput(child.id, turn), turnId: turn, turnStatus: status };
+    const report = { childThreadId: child.id, parentThreadId: parent.id, reply: output, turnId: turn, turnStatus: status };
     const moving = this.moving(parent.id);
     if (!moving && this.rt.host.isRepeatedChildReport(report)) return;
     const text = status === "refused" || status === "blocked"
@@ -503,9 +505,9 @@ export class CloudChildren {
   }
 
   /** Saves a message from a parent or child thread and delivers it. Saving the same ID again does nothing. Unlike
-   *  a user's message it never resumes a thread the user stopped: like Core's own notices, it waits in the queue. */
-  private queuePrompt(threadId: string, id: string, text: string, sender?: string): boolean {
-    const thread = this.rt.host.getThread(threadId);
+   *  a user's message it never resumes a thread the user stopped: like Core's own notices, it waits in the queue.
+   *  `thread`: its row, if the caller just read it. */
+  private queuePrompt(threadId: string, id: string, text: string, sender?: string, thread = this.rt.host.getThread(threadId)): boolean {
     if (!thread || thread.archivedAt || thread.deletedAt || command(this.rt.host.db, id)) return false;
     try { this.hooks.enqueue(threadId, id, "prompt", { text, ...(sender ? { sender_thread_id: sender } : {}) }); }
     catch (error) { this.rt.host.warn("A message between parent and child threads was not saved", error, { threadId }); return false; }
@@ -524,13 +526,14 @@ export class CloudChildren {
     const once = (kind: string) => `${kind}_${createHash("sha256").update(`${parent.sessionId}:${record.sequence}`).digest("hex").slice(0, 40)}`;
     if (record.kind === "child_command") {
       const input = z.object({ id: z.string(), action: z.enum(["tell", "stop", "archive"]), text: z.string().min(1).optional() }).parse(record.data);
-      const child = this.rt.host.getThread(input.id);
-      if (!child || child.parentThreadId !== parentThread.id || this.reportedParent(child)?.id !== parentThread.id) {
+      const child = this.rt.host.getThread(input.id), look = reachLookup(this.rt, parent), epoch = this.rt.epoch;
+      if (!child || child.parentThreadId !== parentThread.id || this.reportedParent(child, look)?.id !== parentThread.id || !await pathHolds(look, [child.id, parentThread.id]).catch(() => false)) {
         // Not a child this app reports for: a subagent sharing its parent's sandbox messages another thread this way
-        // once the website refused or didn't know it (Core's `via_app`), so only as `threadRequest` would allow it.
+        // once the website refused or didn't know it (Core's `via_app`), so only as `threadRequest` would allow it. Nor
+        // one whose sandbox its own doesn't hold, which is outside its tree, as on the website (#5045).
         const text = input.action === "tell" ? input.text : undefined;
-        if (child && text && await this.servable(child.id)) {
-          await this.outsideRefusal(parent, "tell", child)
+        if (child && text && await this.servable(child.id, look)) {
+          await this.outsideRefusal(parent, "tell", child, look)
             .then((refusal) => {
               if (refusal) throw new ApiError(403, "thread_access", refusal);
               this.rt.host.requireActiveSender(parentThread.id);
@@ -540,8 +543,13 @@ export class CloudChildren {
         }
         return;
       }
+      // Moved off this parent, or the app stopped, while that was checked, it isn't steered. Archived meanwhile, the
+      // parent steers nothing. Its tell names it, as the website's does, so the child's app shows who sent it (#5045).
+      const now = this.rt.host.getThread(child.id);
+      if (this.rt.epoch !== epoch || now?.parentThreadId !== parentThread.id) return;
+      this.rt.host.requireActiveSender(parentThread.id);
       if (input.action === "archive") this.rt.host.hooks.archiveRequest?.(child.id);
-      else if (input.action === "tell" && input.text) this.queuePrompt(child.id, once("tell"), defuseInstructions(input.text));
+      else if (input.action === "tell" && input.text) this.queuePrompt(child.id, once("tell"), defuseInstructions(input.text), parentThread.id, now);
       else if (input.action === "stop" && !command(this.rt.host.db, once("stop"))) {
         this.hooks.enqueue(child.id, once("stop"), "stop", {});
         void this.hooks.deliver(child.id).catch(() => {});
@@ -661,7 +669,9 @@ export class CloudChildren {
     const key = `${parent.threadId}:${parsed.data?.id}`;
     if (!parsed.success || this.threadRequests.has(key) || !await live()) return;
     const request = parsed.data, home = this.rt.isHome(parent.threadId);
-    const held = request.action === "search" ? null : await this.servable(request.thread);
+    // Each thread's row and sandbox are read once for this request (`reachLookup`).
+    const look = reachLookup(this.rt, parent);
+    const held = request.action === "search" ? null : await this.servable(request.thread, look);
     // A search adds this computer's Local threads wherever the thread was started; a thread no computer holds gets
     // its answer from home.
     if (!held && !home && request.action !== "search") return;
@@ -672,7 +682,7 @@ export class CloudChildren {
     try {
       // A thread this computer lacks gets "not found" without the check, which Core holds for the computer holding
       // it: that one's own check decides, so a refusal here never beats it (#3124).
-      const refusal = !held && request.action !== "search" ? null : await this.outsideRefusal(parent, request.action, held);
+      const refusal = !held && request.action !== "search" ? null : await this.outsideRefusal(parent, request.action, held, look);
       if (refusal) throw new ApiError(403, "thread_access", refusal);
       // The sender can be archived during authorization, even while its shared sandbox stays awake.
       if (!await live()) return;
@@ -704,9 +714,8 @@ export class CloudChildren {
    *  level, and the key list, Mac access and Cloud environment of the sandbox it runs in, read together; a failed check
    *  is unconfirmed. A thread in the caller's own sandbox, such as its shared child or sibling, is never outside: it has
    *  the same Core and keys. */
-  private async outsideRefusal(caller: Binding, action: ThreadRequest["action"], target: Thread | null): Promise<string | null> {
-    const sandbox = sandboxThread((binding(this.rt.host.db, caller.threadId) ?? caller).coreUrl);
-    if (action !== "stop" && sandbox && target && sandboxThread(binding(this.rt.host.db, target.id)?.coreUrl ?? "") === sandbox) return null;
+  private async outsideRefusal(caller: Binding, action: ThreadRequest["action"], target: Thread | null, look = reachLookup(this.rt, caller)): Promise<string | null> {
+    if (action !== "stop" && target && look.sandbox(caller.threadId) && look.sandbox(target.id) === look.sandbox(caller.threadId)) return null;
     // Up its own tree (its parent and the threads under it) needs no Thread access, as on the website. A tell to its
     // parent always works; a read still needs every key and the Mac, since that parent may hold them (ADR 0342).
     // A stop is downward-only without Full access; outside threads need Director or Full + full sandbox reach.
@@ -716,21 +725,24 @@ export class CloudChildren {
     const isDirector = Boolean(callerThread && callerThread.originPluginId === DIRECTOR_PLUGIN_ID && callerThread.visibility === "hidden" && callerThread.parentThreadId === null);
     const up = callerThread?.parentThreadId;
     const parent = Boolean(up && target?.id === up);
-    const tree = Boolean(up && target && (target.id === up || target.parentThreadId === up));
+    // A sibling only while its sandbox is held by their parent's, as on the website (#5045). Only a tell or a read
+    // asks; each sandbox is looked up once per request (`look`), and one the website couldn't answer is unconfirmed.
+    const tree = Boolean(up && target && (action === "tell" || !isThreadWriteAction(action)) && (target.id === up || (target.parentThreadId === up && await pathHolds(look, [target.id, up]).catch(() => false))));
     if (parent && action === "tell") return null;
     // Past its parent and the threads under it at any depth (mobile.ts `under`), only threads of its own Cloud
     // environment (ADR 20261201-163000), as on the website: a Local thread (all a search here finds) counts as Default,
     // and a Cloud thread sharing another sandbox as that sandbox's. The Director watches them all.
-    let above = target?.parentThreadId ?? null;
-    for (let depth = 0; above && above !== caller.threadId && depth < 64; depth++) above = this.rt.host.getThread(above)?.parentThreadId ?? null;
+    // Under the caller only while each sandbox on the way is held by the one above it, as on the website: a narrower
+    // thread never reads, steers or stops a wider one under it, whatever its Thread access (#5045).
+    const under = Boolean(target) && await underHolds(look, (id) => this.rt.host.getThread(id)?.parentThreadId, target!, caller.threadId).catch(() => false);
     // A stop of a thread under the caller works at any level, like `stop CHILD_ID`.
-    if (action === "stop" && above === caller.threadId) return null;
-    const own = (parent && !isThreadWriteAction(action)) || (parent && action === "tell") || isDirector || above === caller.threadId;
-    const theirs = own || target?.executionTarget !== "cloud" ? null : sandboxThread(binding(this.rt.host.db, target.id)?.coreUrl ?? "");
+    if (action === "stop" && under) return null;
+    const own = (parent && !isThreadWriteAction(action)) || (parent && action === "tell") || isDirector || under;
+    const theirs = own || target?.executionTarget !== "cloud" ? null : look.sandbox(target.id);
     const [setting, reach, home] = await Promise.all([
-      (tree && (action === "tell" || !isThreadWriteAction(action))) || isDirector || above === caller.threadId ? { level: "full" } : this.rt.sandboxes.threadAccess({ action: "get" }),
-      this.rt.sandboxReach(caller.threadId, caller).catch(() => undefined),
-      theirs ? this.rt.sandboxes.sandboxReach(theirs).then((found) => found?.environment, () => undefined) : null,
+      tree || isDirector || under ? { level: "full" } : this.rt.sandboxes.threadAccess({ action: "get" }),
+      look.reach(caller.threadId).catch(() => undefined),
+      theirs ? look.reach(target!.id).then((found) => found?.environment, () => undefined) : null,
     ]);
     const level = threadAccessSettingSchema.parse(setting).level;
     if (!own) {
@@ -745,11 +757,11 @@ export class CloudChildren {
   /** A thread only this computer serves (ADR 0286): a Local one, or a subagent sharing its parent's sandbox under the
    *  signed-in account. The website answers for every other Cloud thread, so one it doesn't know is never read here:
    *  it may be another account's, or deleted. */
-  private async servable(threadId: string): Promise<Thread | null> {
+  private async servable(threadId: string, look: ReachLookup) {
     const target = this.rt.host.getThread(threadId);
     if (!target || target.deletedAt || target.visibility === "hidden") return null;
+    const saved = look.row(target.id, target);
     if (target.executionTarget !== "cloud") return target;
-    const saved = binding(this.rt.host.db, target.id);
     return saved && sandboxThread(saved.coreUrl) !== target.id && !await this.rt.otherAccountThread(saved) ? target : null;
   }
 

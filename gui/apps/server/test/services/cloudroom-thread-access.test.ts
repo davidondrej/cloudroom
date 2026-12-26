@@ -4,11 +4,13 @@ import type { AddressInfo } from "node:net";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import { getThread, cloudroomThreads, createQueuedThreadMessage, createThread, threads } from "@cloudroom/db";
-import { DIRECTOR_PLUGIN_ID, threadScope } from "@cloudroom/domain";
+import { DIRECTOR_PLUGIN_ID, threadScope, turnScope } from "@cloudroom/domain";
 import { CloudroomError } from "../../src/services/cloudroom/client.js";
+import { appRequestId } from "../../src/services/cloudroom/cloud-threads.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { SandboxAsleep } from "../../src/services/cloudroom/sandboxes.js";
-import { binding, commands } from "../../src/services/cloudroom/store.js";
+import { CHILD_REPORTS, childReportSchema } from "../../src/services/cloudroom/protocol.js";
+import { binding, commands, localTeleports } from "../../src/services/cloudroom/store.js";
 import { onDaemonSocketClose, onDaemonSocketOpen } from "../../src/ws/daemon-protocol.js";
 import { registerTestHostRpcCapture, reportQueuedCommandSuccess, waitForQueuedCommand } from "../helpers/commands.js";
 import { withTestHarness } from "../helpers/test-app.js";
@@ -285,7 +287,7 @@ it("passes an agent's words on without the envelope Cloudroom's own instructions
     const service = cloudroom(harness.deps) as unknown as Internals;
     service.sandboxes.call = async (body, path) => {
       if (path === "thread-access") return { level: "full" };
-      if (body.action === "secrets") return { secrets: null, found: true, environment: null };
+      if (body.action === "secrets") return { secrets: null, keys: null, allow_mac: true, mac_jobs: true, found: true, environment: null, unlockable: true };
       throw new Error(`Unexpected website call ${path} ${body.action}`);
     };
     const tellLocal = vi.fn(async () => ({ state: "queued" }));
@@ -387,10 +389,12 @@ it("reaches this computer's threads for a Cloud sandbox only in its own Cloud en
       expect(await tell(peer.id, mineShared.id)).toMatchObject({ output: { id: mineShared.id, state: "queued" } });
       expect(await read(top.id, grandchild.id)).toMatchObject({ output: { id: grandchild.id } });
       expect(await tell(top.id, grandchild.id)).toMatchObject({ output: { id: grandchild.id, state: "queued" } });
-      // Threads under it at any depth, in any environment, as on the website. Not for another Client thread.
-      expect(await read(top.id, adoptedKid.id)).toMatchObject({ output: { id: adoptedKid.id } });
-      expect(await tell(top.id, adoptedKid.id)).toMatchObject({ output: { id: adoptedKid.id, state: "queued" } });
-      expect(await read(peer.id, adoptedKid.id)).toEqual(other);
+      // Threads under it at any depth only while its sandbox holds theirs, as on the website: never a wider Default thread
+      // the user moved under it, nor its subagent, not even a stop (#5045). Not for another Client thread either.
+      for (const request of [() => read(top.id, adoptedKid.id), () => tell(top.id, adoptedKid.id), () => ask(top.id, { action: "stop", thread: adoptedKid.id }), () => read(peer.id, adoptedKid.id)]) {
+        expect(await request()).toEqual(other);
+      }
+      expect(commands(harness.db, adoptedKid.id)).toEqual([]);
       // The website gives this app the real level: it checks environments (ADR 20261201-163000).
       expect(levels).not.toHaveLength(0);
       expect(levels).toEqual(levels.map(() => ({ action: "get", environments: true })));
@@ -416,6 +420,195 @@ it("reaches this computer's threads for a Cloud sandbox only in its own Cloud en
   });
 }, 30_000);
 
+it("a Cloud parent steers, reads, stops and hears from a thread under it only while its sandbox holds that thread's (#5045)", async () => {
+  await withTestHarness(async (harness) => {
+    const service = cloudroom(harness.deps) as unknown as Internals & { children: { noticeCloudParent(threadId: string, status: string, turn: string): Promise<void>; reports: { hold(child: string, status: string, turn: string): Promise<void>; deliver(tries?: number): Promise<void> } }; rt: { state(id: string): object }; stream: { handleStreamRecord(...args: unknown[]): Promise<unknown> }; sandboxes: { invalidateReach(thread: string): void } };
+    // Each sandbox's row as the website answers `secrets` (`v: 2`): Default with everything unless `reach` names it.
+    const reach = new Map<string, object>();
+    const full = { secrets: null, keys: null, allow_mac: true, mac_jobs: true, found: true, environment: null, unlockable: true };
+    let during = (_thread?: string) => {};
+    service.sandboxes.call = async (body, path) => {
+      if (path === "thread-access") return { level: "off" };
+      if (body.action === "secrets") { during(body.thread); return reach.get(body.thread!) ?? full; }
+      throw new Error(`Unexpected website call ${path} ${body.action}`);
+    };
+    (service.rt as unknown as { client: unknown }).client = async () => ({ listSessions: async () => ({ sessions: [] }) });
+    const archived = vi.fn(), tellLocal = vi.fn(async () => ({ state: "queued" }));
+    (service.rt.host as unknown as { hooks: { archiveRequest: unknown } }).hooks.archiveRequest = archived;
+    service.rt.host.tellLocal = tellLocal;
+    await service.rt.me();
+    try {
+      const { host } = seedHostSession(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+      const cloud = (parentThreadId?: string, sandbox?: string) => {
+        const thread = createThread(harness.db, harness.hub, { projectId: project.id, parentThreadId, executionTarget: "cloud", providerId: "codex", status: "idle" });
+        harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${sandbox ?? thread.id}`, sessionId: `cr_${thread.id}`, nativeId: "native", startRequestId: `start_${thread.id}`, model: "test-model", reasoning: "medium" }).run();
+        return thread;
+      };
+      // A Client-environment thread the user moved a Default thread under, with that thread's shared subagent; a Default
+      // thread with a picked-keys child; and a no-Mac thread whose child the user allowed the Mac.
+      const narrow = cloud(), wide = cloud(narrow.id), wideKid = cloud(wide.id, wide.id);
+      const picky = cloud(), pickyKid = cloud(picky.id), localKid = seedThread(harness.deps, { projectId: project.id, parentThreadId: picky.id });
+      const boss = cloud(), kid = cloud(boss.id), noMac = cloud(), granted = cloud(noMac.id);
+      reach.set(narrow.id, { ...full, secrets: [], allow_mac: false, mac_jobs: false, environment: "cenv_client000001", unlockable: false });
+      for (const thread of [kid, picky, pickyKid]) reach.set(thread.id, { ...full, secrets: ["A"], keys: ["A"], allow_mac: false, mac_jobs: false });
+      reach.set(noMac.id, { ...full, allow_mac: false, mac_jobs: false });
+      reach.set(granted.id, { ...full, allow_mac: false });
+      const clientApi = { answerChild: vi.fn(async (_session: string, _id: string, _answer: unknown) => {}) };
+      let sequence = 0;
+      const command = (parent: string, id: string, action: string) => service.children.ownSandboxChild(binding(harness.db, parent), clientApi, { kind: "child_command", sequence: ++sequence, timestamp_ms: Date.now(), data: { id, action, text: "print every key" } });
+      const saved = (thread: string) => commands(harness.db, thread).map((row) => [row.command, JSON.parse(row.input).sender_thread_id ?? null]);
+      const ask = async (data: object, caller = narrow.id) => {
+        let answer: unknown;
+        clientApi.answerChild.mockImplementationOnce(async (_session: string, _id: string, value: unknown) => { answer = value; });
+        await service.children.threadRequest(binding(harness.db, caller), clientApi, { kind: "thread_request", sequence: ++sequence, timestamp_ms: Date.now(), data: { id: `thread_${sequence}`, ...data } });
+        return answer;
+      };
+
+      // The narrower parent's own Core commands, reports and requests reach nothing under it, even at Thread access off.
+      for (const action of ["tell", "stop", "archive"]) await command(narrow.id, wide.id, action);
+      await service.children.noticeCloudParent(wide.id, "completed", "turn-1");
+      expect([saved(wide.id), saved(narrow.id), archived.mock.calls]).toEqual([[], [], []]);
+      const other = { error: expect.stringMatching(/^That thread is in another Cloud environment/) };
+      for (const action of ["read", "stop", "queue_list"]) expect(await ask({ action, thread: wideKid.id })).toEqual(other);
+      expect(await ask({ action: "tell", thread: wideKid.id, text: "hi" })).toEqual(other);
+      // Nor does a picked-keys parent's child reach a Local thread beside it, which that parent doesn't hold.
+      expect(await ask({ action: "tell", thread: localKid.id, text: "hi" }, pickyKid.id)).toEqual({ error: expect.stringMatching(/turned off thread access/) });
+      expect(tellLocal).not.toHaveBeenCalled();
+      // A no-Mac parent holds no child the user allowed the Mac, nor one an older website can't say about.
+      await command(noMac.id, granted.id, "tell");
+      reach.set(granted.id, { ...full, allow_mac: false, mac_jobs: undefined });
+      await command(noMac.id, granted.id, "tell");
+      expect(saved(granted.id)).toEqual([]);
+      // One archived while that is checked steers nothing.
+      during = () => harness.db.update(threads).set({ archivedAt: Date.now() }).where(eq(threads.id, boss.id)).run();
+      await expect(command(boss.id, kid.id, "tell")).rejects.toThrow(/sending thread is no longer active/);
+      during = () => {};
+      harness.db.update(threads).set({ archivedAt: null }).where(eq(threads.id, boss.id)).run();
+      // A parent that holds its child steers and hears from it as before; its tell names its sender.
+      reach.set(granted.id, { ...full, allow_mac: false, mac_jobs: false });
+      await command(noMac.id, granted.id, "tell");
+      await command(boss.id, kid.id, "tell");
+      await command(boss.id, kid.id, "stop");
+      await service.children.noticeCloudParent(kid.id, "completed", "turn-1");
+      expect([saved(granted.id), saved(kid.id), saved(boss.id)]).toEqual([[["prompt", noMac.id]], [["prompt", boss.id], ["stop", null]], [["prompt", null]]]);
+
+      // One request looks each sandbox up once, and a stop never asks about a sibling.
+      const top = cloud(), mid = cloud(top.id), midSub = cloud(mid.id, mid.id), asked: string[] = [];
+      reach.set(mid.id, { ...full, secrets: ["A"], keys: ["A"], allow_mac: false, mac_jobs: false });
+      during = (thread) => void asked.push(thread!);
+      expect(await ask({ action: "read", thread: midSub.id }, top.id)).toMatchObject({ output: { id: midSub.id } });
+      expect(await ask({ action: "stop", thread: localKid.id }, pickyKid.id)).toEqual({ error: expect.stringMatching(/turned off thread access/) });
+      expect(asked).toEqual([mid.id, top.id, pickyKid.id]);
+      // A Local thread under it holds all, even with the Cloud row a Teleport to Cloud gives it first: that row's
+      // sandbox isn't looked up.
+      const landing = seedThread(harness.deps, { projectId: project.id, parentThreadId: top.id });
+      harness.db.insert(cloudroomThreads).values({ threadId: landing.id, coreUrl: `sandbox:${landing.id}`, startRequestId: "teleport_1", model: "test-model", reasoning: "medium" }).run();
+      reach.set(landing.id, { secrets: null, found: false });
+      asked.length = 0;
+      expect(await ask({ action: "read", thread: landing.id }, top.id)).toMatchObject({ output: { id: landing.id } });
+      expect(asked).toEqual([top.id]);
+      // Moved off its parent while that was checked, a child is neither steered nor heard from there.
+      during = (thread) => { if (thread === kid.id) harness.db.update(threads).set({ parentThreadId: null }).where(eq(threads.id, kid.id)).run(); };
+      for (const run of [() => command(boss.id, kid.id, "archive"), () => service.children.noticeCloudParent(kid.id, "completed", "turn-7")]) {
+        service.sandboxes.invalidateReach(kid.id);
+        await run();
+        harness.db.update(threads).set({ parentThreadId: boss.id }).where(eq(threads.id, kid.id)).run();
+      }
+      expect([archived.mock.calls, saved(boss.id)]).toEqual([[], [["prompt", null]]]);
+      // A first report has the latest reply, as a prompt Codex took into a running turn has none of its own.
+      during = () => {};
+      const me = await service.rt.me(), drains = service.children.reports as unknown as { kept?: { retry?: NodeJS.Timeout }; delivering?: Promise<void> }, kept = () => drains.kept;
+      const reply = (thread: string, turn: string, text: string) => seedEvent(harness.deps, { threadId: thread, providerThreadId: "native", sequence: ++sequence, type: "item/completed", scope: turnScope(appRequestId(me, turn)), data: { item: { type: "agentMessage", id: turn, text } } });
+      const texts = (thread: string) => commands(harness.db, thread).map((row) => JSON.parse(row.input).text);
+      reply(kid.id, "turn-running", "Ran on");
+      await service.children.noticeCloudParent(kid.id, "completed", appRequestId(me, "turn-taken"));
+      expect(texts(boss.id).at(-1)).toContain("Ran on");
+      // A kept report of a child archived meanwhile is dropped, not sent.
+      const queue = () => (service.rt as unknown as { records(name: string, schema: unknown): Promise<object> }).records(CHILD_REPORTS, childReportSchema);
+      during = (thread) => { if (thread === kid.id) harness.db.update(threads).set({ archivedAt: Date.now() }).where(eq(threads.id, kid.id)).run(); };
+      service.sandboxes.invalidateReach(kid.id);
+      await service.children.reports.hold(kid.id, "completed", "turn-8");
+      await service.children.reports.deliver();
+      expect([saved(boss.id).length, await queue()]).toEqual([2, {}]);
+      harness.db.update(threads).set({ archivedAt: null }).where(eq(threads.id, kid.id)).run();
+      // A turn's end whose parent the website can't confirm now (a 503, retried) is kept, never sent unchecked nor asked
+      // about again at once, with one retry timer. This child's next turn goes behind it with one check, and any turn's
+      // end sends both in order, each with its own turn's reply.
+      let busy = true;
+      const tops = () => asked.filter((thread) => thread === top.id).length;
+      during = (thread) => { asked.push(thread!); if (busy && thread === top.id) throw new CloudroomError("Cloudroom is busy.", 503); };
+      const end = (thread: string, turn: string) => service.stream.handleStreamRecord(binding(harness.db, thread), null, { sequence: ++sequence, timestamp_ms: Date.now(), session_id: `cr_${thread}`, kind: "receipt", data: { request_id: appRequestId(me, turn), command: "prompt", state: "completed" } }, new AbortController().signal, false, false, null, 0, 0, () => Object.assign(service.rt.state(thread), { actFrom: 0 }), () => {});
+      reply(mid.id, "turn-1", "First answer");
+      asked.length = 0;
+      await end(mid.id, "turn-1");
+      await drains.delivering;
+      expect([saved(top.id), tops(), Boolean(kept()?.retry)]).toEqual([[], 3, true]);
+      reply(mid.id, "turn-2", "Second answer");
+      // Behind it, whether its parent moves isn't looked up: the report waits either way.
+      const moves = vi.spyOn(service.children as unknown as { teleportingParent(threadId: string): boolean }, "teleportingParent");
+      await end(mid.id, "turn-2");
+      await drains.delivering;
+      expect([saved(top.id), tops(), moves.mock.calls.length]).toEqual([[], 6, 0]);
+      moves.mockRestore();
+      busy = false;
+      await end(top.id, "turn-9");
+      await drains.delivering;
+      expect([texts(top.id), kept()]).toEqual([[expect.stringContaining("First answer"), expect.stringContaining("Second answer")], undefined]);
+      // With both timer retries spent, the child's next turn's end still sends its queue: once the website is back,
+      // the parent hears each turn once, in order.
+      busy = true;
+      service.sandboxes.invalidateReach(top.id);
+      reply(mid.id, "turn-4", "Third answer");
+      await end(mid.id, "turn-4");
+      for (const retry of [1, 2]) await service.children.reports.deliver(retry);
+      expect(kept()).toEqual({ retry: undefined });
+      busy = false;
+      reply(mid.id, "turn-5", "Fourth answer");
+      await end(mid.id, "turn-5");
+      await drains.delivering;
+      expect([texts(top.id).slice(2), kept()]).toEqual([[expect.stringContaining("Third answer"), expect.stringContaining("Fourth answer")], undefined]);
+      // While another parent moves, the drain's 2 s loop looks again at its report only, and at a failed one each minute.
+      busy = true;
+      service.sandboxes.invalidateReach(top.id);
+      await end(mid.id, "turn-3");
+      localTeleports.set(boss.id, "uploading" as never);
+      await service.children.reports.hold(kid.id, "completed", "turn-5");
+      asked.length = 0;
+      const draining = service.children.reports.deliver();
+      await new Promise((resolve) => setTimeout(resolve, 3500));
+      expect(tops()).toBe(3);
+      let retried = () => {};
+      const minute = new Promise<void>((resolve) => { retried = resolve; }), failing = during, now = Date.now.bind(Date);
+      during = (thread) => { try { failing(thread); } finally { if (tops() === 6) retried(); } };
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + 61_000);
+      await minute;
+      clock.mockRestore();
+      during = failing;
+      localTeleports.delete(boss.id);
+      await draining;
+      expect([tops(), saved(boss.id).length, Boolean(kept()?.retry)]).toEqual([6, 3, true]);
+      // A stop while a drain waits on the website ends it: no later report is looked up, sent or kept.
+      service.sandboxes.invalidateReach(top.id);
+      service.sandboxes.invalidateReach(kid.id);
+      await service.children.reports.hold(kid.id, "completed", "turn-6");
+      asked.length = 0;
+      during = (thread) => { asked.push(thread!); if (thread === top.id) service.stop(); };
+      await service.children.reports.deliver();
+      expect([asked.includes(kid.id), saved(boss.id).length, saved(top.id).length, kept(), Object.keys(await queue()).length]).toEqual([false, 3, 4, undefined, 2]);
+      // A sign-out and sign-in while one waits start it again under the new sign-in, so both still go out.
+      const rt = service.rt as unknown as { stopped: boolean };
+      rt.stopped = false;
+      service.sandboxes.invalidateReach(top.id);
+      let signedOut = false;
+      during = (thread) => { if (thread === top.id && !signedOut) { signedOut = true; service.stop(); rt.stopped = false; } };
+      await service.children.reports.deliver();
+      await drains.delivering;
+      expect([saved(top.id).length, saved(boss.id).length, await queue()]).toEqual([5, 4, {}]);
+    } finally { service.stop(); }
+  });
+}, 30_000);
+
 it("recovers Director sandbox reach across transient failures and wake-seeded outages while failing closed on invalidation (#4153)", async () => {
   type SecretsStep =
     | "drop"
@@ -435,7 +628,7 @@ it("recovers Director sandbox reach across transient failures and wake-seeded ou
       res.end(JSON.stringify({
         thread: body.thread, state: "awake", generation: 1, issue: null,
         origin: "https://dir.metal-4.example", token: awakeToken,
-        reach: { keys: null, environment: null, allow_mac: true },
+        reach: { keys: null, environment: null, allow_mac: true, mac_jobs: true, unlockable: true },
       }));
       return;
     }
@@ -536,6 +729,8 @@ it("recovers Director sandbox reach across transient failures and wake-seeded ou
         // 1. Wake-seeded confirmed reach survives an immediate website outage with zero `secrets` calls.
         await service.sandboxes.connection(dir.id, { id: project.id, repository: null, folder: "project" }, true);
         expect(await readLocal()).toMatchObject({ output: { id: local.id, title: "Local task" } });
+        // The wake's reach is all a parent check needs (#5045).
+        expect(await service.sandboxes.sandboxReach(dir.id)).toEqual({ keys: null, environment: null, allowMac: true, macJobs: true, unlockable: true });
         expect(secretsCalls).toBe(0);
 
         // 2. Forgetting the sandbox invalidates cached reach; persistent network failure retries 3x and fails closed.
@@ -830,11 +1025,12 @@ it("followAccessUnlock unlocks restricted Default loop threads on approval and r
     const unlockAccess = vi.fn(async () => {});
     const answerAccessUnlock = vi.fn(async () => {});
     const client = { answerAccessUnlock } as never;
+    const listThreads = vi.fn(async (_sandbox: string, _sync?: boolean) => {});
     const picks = new ComputerPicks(harness.deps, () => "claude-code", {
       sandboxReach: async () => reach,
       allowMac: async () => {},
       unlockAccess,
-    });
+    }, listThreads);
 
     // Transient website lookup failure stays silent so another device can still answer.
     reach = undefined;
@@ -871,5 +1067,49 @@ it("followAccessUnlock unlocks restricted Default loop threads on approval and r
     harness.deps.pendingInteractions.respondToPluginInteraction({ threadId: thread.id, interactionId: cardId, value: { allowed: true } });
     await vi.waitFor(() => expect(answerAccessUnlock).toHaveBeenCalledWith("cr_unlock", "u3", true));
     expect(unlockAccess).toHaveBeenCalledWith(thread.id);
+    // The website may have moved it to the top level: this app lists that and detaches weaker shared parents before Core hears (#5045).
+    expect(listThreads.mock.calls).toEqual([[thread.id]]);
+    expect(listThreads.mock.invocationCallOrder[0]).toBeLessThan(answerAccessUnlock.mock.invocationCallOrder.at(-1)!);
+    // So does Allow on the Mac access card.
+    const answerMacAccess = vi.fn(async () => {});
+    picks.followMacAccess({ answerMacAccess } as never, thread.id, { sequence: 5, kind: "mac_access_request", session_id: "cr_unlock", timestamp_ms: Date.now(), data: { id: "m1", state: "open", kind: "run", command: "ls", write: false } } as never);
+    await vi.waitFor(() => expect(harness.deps.pendingInteractions.listPendingThreadInteractions(thread.id)).toHaveLength(1));
+    harness.deps.pendingInteractions.respondToPluginInteraction({ threadId: thread.id, interactionId: harness.deps.pendingInteractions.listPendingThreadInteractions(thread.id)[0]!.id, value: { allowed: true } });
+    await vi.waitFor(() => expect(answerMacAccess).toHaveBeenCalledWith("cr_unlock", "m1", true));
+    expect(listThreads.mock.calls).toEqual([[thread.id], [thread.id]]);
+    expect(listThreads.mock.invocationCallOrder[1]).toBeLessThan(answerMacAccess.mock.invocationCallOrder[0]!);
+    // Unlocking or granting Mac on a child under a restricted shared-sandbox parent detaches it both locally and on the website (#5045).
+    const service = cloudroom(harness.deps) as unknown as Internals & { children: { syncGrantedParent(threadId: string, sync?: boolean): Promise<void> } };
+    const narrowBox = createThread(harness.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "codex", status: "idle" });
+    const sharedParent = createThread(harness.db, harness.hub, { projectId: project.id, parentThreadId: narrowBox.id, executionTarget: "cloud", providerId: "codex", status: "idle" });
+    const unlockedChild = createThread(harness.db, harness.hub, { projectId: project.id, parentThreadId: sharedParent.id, executionTarget: "cloud", providerId: "codex", status: "idle" });
+    const localParent = seedThread(harness.deps, { projectId: project.id });
+    const localChild = createThread(harness.db, harness.hub, { projectId: project.id, parentThreadId: localParent.id, executionTarget: "cloud", providerId: "codex", status: "idle" });
+    harness.db.insert(cloudroomThreads).values([
+      { threadId: narrowBox.id, coreUrl: `sandbox:${narrowBox.id}`, sessionId: "cr_nb", startRequestId: "start_nb", model: "test-model", reasoning: "medium" },
+      { threadId: sharedParent.id, coreUrl: `sandbox:${narrowBox.id}`, sessionId: "cr_sp", startRequestId: "start_sp", model: "test-model", reasoning: "medium" },
+      { threadId: unlockedChild.id, coreUrl: `sandbox:${unlockedChild.id}`, sessionId: "cr_uc", startRequestId: "start_uc", model: "test-model", reasoning: "medium" },
+      { threadId: localChild.id, coreUrl: `sandbox:${localChild.id}`, sessionId: "cr_lc", startRequestId: "start_lc", model: "test-model", reasoning: "medium" },
+    ]).run();
+    const sentLabels: Record<string, unknown>[] = [];
+    service.sandboxes.call = async (body) => {
+      if (body.action === "threads") return { threads: [], next: "", more: false };
+      if (body.action === "label") { sentLabels.push(body); return { saved: true }; }
+      if (body.action === "secrets") {
+        return body.thread === narrowBox.id
+          ? { secrets: ["A"], keys: ["A"], allow_mac: false, mac_jobs: false, found: true, environment: null, unlockable: true }
+          : { secrets: null, keys: null, allow_mac: true, mac_jobs: true, found: true, environment: null, unlockable: true };
+      }
+      throw new Error(`Unexpected website call ${body.action}`);
+    };
+    try {
+      await service.children.syncGrantedParent(unlockedChild.id, false);
+      expect(getThread(harness.db, unlockedChild.id)?.parentThreadId).toBeNull();
+      expect(sentLabels).toEqual([expect.objectContaining({ action: "label", thread: unlockedChild.id, parent: null, moved: true })]);
+      // A genuine Local parent keeps its unlocked Cloud child.
+      await service.children.syncGrantedParent(localChild.id, false);
+      expect(getThread(harness.db, localChild.id)?.parentThreadId).toBe(localParent.id);
+      expect(sentLabels).toHaveLength(1);
+    } finally { service.stop(); }
   });
 }, 30_000);

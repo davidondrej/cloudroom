@@ -69,7 +69,7 @@ export function CloudStorageSettingsSection({
               Turn on auto-save?
             </p>
             <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-              Files you attach stay after their thread is deleted, up to 5 GB
+              Files you attach stay after their thread is deleted, up to 50 GB
               each. Any thread can use them. Only you can see them.
             </p>
             <div className="mt-3.5 flex items-center justify-between gap-3">
