@@ -307,15 +307,52 @@ export function macRows(
   });
 }
 
+/**
+ * Runs at most one process-table listing at a time. Callers arriving while a
+ * listing is in flight share the next one, started after it finishes, so no
+ * caller receives a snapshot that began before its request.
+ */
+export function coalesceProcessList(
+  read: () => Promise<ProcessRow[]>,
+): () => Promise<ProcessRow[]> {
+  let running: Promise<ProcessRow[]> | null = null;
+  let next: Promise<ProcessRow[]> | null = null;
+
+  const start = () => {
+    let work: Promise<ProcessRow[]>;
+    try {
+      work = read();
+    } catch (error) {
+      work = Promise.reject(error);
+    }
+    const mine = work.finally(() => {
+      if (running === mine) running = null;
+    });
+    return (running = mine);
+  };
+
+  return () => {
+    if (next) return next;
+    if (!running) return start();
+    const go = () => {
+      next = null;
+      return start();
+    };
+    return (next = running.then(go, go));
+  };
+}
+
+const listMacProcesses = coalesceProcessList(async () => {
+  const [details, commands, withEnv] = await Promise.all([
+    ps(["-A", "-o", "pid=,ppid=,lstart=,comm="]),
+    ps(["-A", "-o", "pid=,command="]),
+    ps(["-A", "-E", "-o", "pid=,command="]),
+  ]);
+  return macRows(details, commands, withEnv);
+});
+
 const mac: ProcessTable = {
-  async list() {
-    const [details, commands, withEnv] = await Promise.all([
-      ps(["-A", "-o", "pid=,ppid=,lstart=,comm="]),
-      ps(["-A", "-o", "pid=,command="]),
-      ps(["-A", "-E", "-o", "pid=,command="]),
-    ]);
-    return macRows(details, commands, withEnv);
-  },
+  list: listMacProcesses,
   async started(pids) {
     if (pids.length === 0) return new Map();
     const rows = await ps(["-o", "pid=,lstart=", "-p", pids.join(",")]);
