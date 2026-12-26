@@ -12,18 +12,27 @@ const state = vi.hoisted(() => ({
   keychain: "",
   file: "",
   throttle: null as string | null,
+  securityCalls: [] as string[][],
+  // One entry per `security` call, in order: an error fails that call, null (or no entry) answers with `keychain`.
+  securityErrors: [] as (Error | null)[],
 }));
 
 vi.mock("node:child_process", () => ({
   execFile: (
-    _file: string,
-    _args: readonly string[],
+    file: string,
+    args: readonly string[],
     _options: object,
     callback: (
       error: Error | null,
       result: { stdout: string; stderr: string },
     ) => void,
-  ) => callback(null, { stdout: state.keychain, stderr: "" }),
+  ) => {
+    // Only a `security` run counts as a Keychain lookup.
+    if (file !== "security") return callback(null, { stdout: "", stderr: "" });
+    state.securityCalls.push([...args]);
+    const error = state.securityErrors.shift() ?? null;
+    callback(error, { stdout: error ? "" : state.keychain, stderr: "" });
+  },
 }));
 
 vi.mock("node:fs/promises", () => ({
@@ -100,8 +109,19 @@ function saveLogin(fields: Record<string, unknown>) {
   state.keychain = Buffer.from(credentials, "utf8").toString("hex");
 }
 
+/** The error Node's execFile gives when `security` exits with `code`, or is killed at the timeout (null). */
+function securityFailure(code: number | null) {
+  return Object.assign(new Error("Command failed: security"), {
+    code,
+    killed: code === null,
+    signal: code === null ? "SIGTERM" : null,
+  });
+}
+
 beforeEach(() => {
   state.throttle = null;
+  state.securityCalls = [];
+  state.securityErrors = [];
   __testing.resetUsageThrottle();
   saveLogin({});
   vi.stubGlobal(
@@ -137,6 +157,44 @@ describe("Claude Code credential loading", () => {
     expect(result).toEqual({
       supported: true,
       usage: expect.objectContaining({ status: "ok" }),
+    });
+  });
+
+  it.each([
+    // `security` exits with the low byte of the OSStatus: -128 (userCanceledErr) gives 128.
+    ["the user pressed Cancel", 128],
+    // Node kills `security` with SIGTERM at the 10 second timeout, so there is no exit code.
+    ["the 10 second timeout ended it", null],
+  ])(
+    "does not ask the Keychain a second time after it refuses a read (%s)",
+    async (_refusal, code) => {
+      state.securityErrors = [securityFailure(code)];
+
+      const result = await getClaudeProviderUsage();
+
+      expect(state.securityCalls).toHaveLength(1);
+      expect(result).toEqual({
+        supported: true,
+        usage: expect.objectContaining({ status: "ok" }),
+      });
+    },
+  );
+
+  it("still finds a Keychain login saved under another account name", async () => {
+    state.file = "";
+    state.securityErrors = [securityFailure(44)];
+
+    const result = await getClaudeProviderUsage();
+
+    expect(state.securityCalls).toHaveLength(2);
+    expect(state.securityCalls[0]).toContain("-a");
+    expect(state.securityCalls[1]).not.toContain("-a");
+    expect(result).toEqual({
+      supported: true,
+      usage: expect.objectContaining({ status: "ok" }),
+    });
+    expect(vi.mocked(fetch).mock.calls[0]?.[1]?.headers).toMatchObject({
+      Authorization: "Bearer test-access-token",
     });
   });
 
